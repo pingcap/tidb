@@ -35,11 +35,11 @@ import (
 	"github.com/pingcap/tidb/pkg/util/set"
 )
 
-// lateMaterializationName names the optimization in mysql.opt_rule_blacklist,
+// joinLateMaterializationName names the optimization in mysql.opt_rule_blacklist,
 // which turns it off.
-const lateMaterializationName = "late_materialization"
+const joinLateMaterializationName = "join_late_materialization"
 
-// Late materialization defers reading a table's rows until after the operators
+// Join late materialization defers reading a table's rows until after the operators
 // that discard rows.
 //
 // In a region of joins and filters, optionally topped by a Limit or TopN, a
@@ -73,19 +73,19 @@ const lateMaterializationName = "late_materialization"
 // the same merge joins in both plans, the difference in cost is the table rows
 // not read.
 
-// lateMaterializeTarget is one DataSource whose output-only columns may be
+// joinLateMaterializeTarget is one DataSource whose output-only columns may be
 // fetched above its region.
-type lateMaterializeTarget struct {
+type joinLateMaterializeTarget struct {
 	ds        *logicalop.DataSource
 	nullable  bool // the DataSource is on the null-supplying side of an outer join
 	handle    *expression.Column
 	aboveOnly map[int64]struct{} // UniqueIDs of the columns moved above the region
 }
 
-// lateMaterializeRegion is a maximal subtree of inner/outer joins, selections
+// joinLateMaterializeRegion is a maximal subtree of inner/outer joins, selections
 // and column-only projections over DataSources, optionally topped by a Limit
 // or TopN.
-type lateMaterializeRegion struct {
+type joinLateMaterializeRegion struct {
 	root base.LogicalPlan
 	// parent and childIdx locate the root in the plan; parent is nil when the
 	// root is the plan's root.
@@ -96,10 +96,10 @@ type lateMaterializeRegion struct {
 	// nodes holds the joins and projections below the root, plus the root when
 	// it is one of them, in post order.
 	nodes   []base.LogicalPlan
-	targets []*lateMaterializeTarget
+	targets []*joinLateMaterializeTarget
 }
 
-func isLateMaterializeLimitRoot(p base.LogicalPlan) bool {
+func isJoinLateMaterializeLimitRoot(p base.LogicalPlan) bool {
 	switch x := p.(type) {
 	case *logicalop.LogicalLimit:
 		return len(x.PartitionBy) == 0
@@ -119,7 +119,7 @@ func isColumnOnlyProjection(proj *logicalop.LogicalProjection) bool {
 	return true
 }
 
-func isLateMaterializeInterior(p base.LogicalPlan) bool {
+func isJoinLateMaterializeInterior(p base.LogicalPlan) bool {
 	switch x := p.(type) {
 	case *logicalop.LogicalJoin:
 		return x.JoinType == base.InnerJoin || x.JoinType == base.LeftOuterJoin || x.JoinType == base.RightOuterJoin
@@ -131,26 +131,26 @@ func isLateMaterializeInterior(p base.LogicalPlan) bool {
 	return false
 }
 
-// findLateMaterializeRegions collects the regions in the plan. A Limit or TopN
+// findJoinLateMaterializeRegions collects the regions in the plan. A Limit or TopN
 // always starts a region; a join, selection or column-only projection starts
 // one when its parent is neither.
-func findLateMaterializeRegions(p, parent base.LogicalPlan, childIdx int, regions *[]*lateMaterializeRegion) {
-	isRoot := isLateMaterializeLimitRoot(p) ||
-		(isLateMaterializeInterior(p) && (parent == nil ||
-			(!isLateMaterializeInterior(parent) && !isLateMaterializeLimitRoot(parent))))
+func findJoinLateMaterializeRegions(p, parent base.LogicalPlan, childIdx int, regions *[]*joinLateMaterializeRegion) {
+	isRoot := isJoinLateMaterializeLimitRoot(p) ||
+		(isJoinLateMaterializeInterior(p) && (parent == nil ||
+			(!isJoinLateMaterializeInterior(parent) && !isJoinLateMaterializeLimitRoot(parent))))
 	if isRoot {
-		if r := buildLateMaterializeRegion(p); r != nil {
+		if r := buildJoinLateMaterializeRegion(p); r != nil {
 			r.parent, r.childIdx = parent, childIdx
 			*regions = append(*regions, r)
 		}
 	}
 	for i, child := range p.Children() {
-		findLateMaterializeRegions(child, p, i, regions)
+		findJoinLateMaterializeRegions(child, p, i, regions)
 	}
 }
 
-func buildLateMaterializeRegion(root base.LogicalPlan) *lateMaterializeRegion {
-	r := &lateMaterializeRegion{root: root}
+func buildJoinLateMaterializeRegion(root base.LogicalPlan) *joinLateMaterializeRegion {
+	r := &joinLateMaterializeRegion{root: root}
 	belowUsed := make(map[int64]struct{})
 	tree := root
 	switch x := root.(type) {
@@ -170,8 +170,8 @@ func buildLateMaterializeRegion(root base.LogicalPlan) *lateMaterializeRegion {
 			}
 		}
 	}
-	var candidates []*lateMaterializeTarget
-	if !collectLateMaterializeTree(tree, false, belowUsed, &candidates, &r.nodes) {
+	var candidates []*joinLateMaterializeTarget
+	if !collectJoinLateMaterializeTree(tree, false, belowUsed, &candidates, &r.nodes) {
 		return nil
 	}
 	if !slices.ContainsFunc(r.nodes, func(p base.LogicalPlan) bool {
@@ -181,7 +181,7 @@ func buildLateMaterializeRegion(root base.LogicalPlan) *lateMaterializeRegion {
 		return nil
 	}
 	for _, t := range candidates {
-		if prepareLateMaterializeTarget(t, belowUsed) {
+		if prepareJoinLateMaterializeTarget(t, belowUsed) {
 			r.targets = append(r.targets, t)
 		}
 	}
@@ -191,14 +191,14 @@ func buildLateMaterializeRegion(root base.LogicalPlan) *lateMaterializeRegion {
 	return r
 }
 
-// collectLateMaterializeTree walks the subtree of a region. It accepts only
+// collectJoinLateMaterializeTree walks the subtree of a region. It accepts only
 // inner/outer joins, selections, column-only projections (join reorder adds
 // them to restore column order) and DataSources, and records every column that
 // is evaluated inside the region in belowUsed. Joins and projections are
 // collected in post order into nodes, whose schemas are rebuilt after the
 // DataSources are split.
-func collectLateMaterializeTree(p base.LogicalPlan, nullable bool, belowUsed map[int64]struct{},
-	targets *[]*lateMaterializeTarget, nodes *[]base.LogicalPlan) bool {
+func collectJoinLateMaterializeTree(p base.LogicalPlan, nullable bool, belowUsed map[int64]struct{},
+	targets *[]*joinLateMaterializeTarget, nodes *[]base.LogicalPlan) bool {
 	switch x := p.(type) {
 	case *logicalop.DataSource:
 		for _, col := range expression.ExtractColumnsFromExpressions(x.AllConds, nil) {
@@ -207,18 +207,18 @@ func collectLateMaterializeTree(p base.LogicalPlan, nullable bool, belowUsed map
 		for _, col := range expression.ExtractColumnsFromExpressions(x.PushedDownConds, nil) {
 			belowUsed[col.UniqueID] = struct{}{}
 		}
-		*targets = append(*targets, &lateMaterializeTarget{ds: x, nullable: nullable})
+		*targets = append(*targets, &joinLateMaterializeTarget{ds: x, nullable: nullable})
 		return true
 	case *logicalop.LogicalSelection:
 		for _, col := range expression.ExtractColumnsFromExpressions(x.Conditions, nil) {
 			belowUsed[col.UniqueID] = struct{}{}
 		}
-		return collectLateMaterializeTree(x.Children()[0], nullable, belowUsed, targets, nodes)
+		return collectJoinLateMaterializeTree(x.Children()[0], nullable, belowUsed, targets, nodes)
 	case *logicalop.LogicalProjection:
 		if !isColumnOnlyProjection(x) {
 			return false
 		}
-		if !collectLateMaterializeTree(x.Children()[0], nullable, belowUsed, targets, nodes) {
+		if !collectJoinLateMaterializeTree(x.Children()[0], nullable, belowUsed, targets, nodes) {
 			return false
 		}
 		*nodes = append(*nodes, x)
@@ -250,8 +250,8 @@ func collectLateMaterializeTree(p base.LogicalPlan, nullable bool, belowUsed map
 		for _, col := range expression.ExtractColumnsFromExpressions(conds, nil) {
 			belowUsed[col.UniqueID] = struct{}{}
 		}
-		if !collectLateMaterializeTree(x.Children()[0], leftNullable, belowUsed, targets, nodes) ||
-			!collectLateMaterializeTree(x.Children()[1], rightNullable, belowUsed, targets, nodes) {
+		if !collectJoinLateMaterializeTree(x.Children()[0], leftNullable, belowUsed, targets, nodes) ||
+			!collectJoinLateMaterializeTree(x.Children()[1], rightNullable, belowUsed, targets, nodes) {
 			return false
 		}
 		*nodes = append(*nodes, x)
@@ -261,11 +261,11 @@ func collectLateMaterializeTree(p base.LogicalPlan, nullable bool, belowUsed map
 	}
 }
 
-// prepareLateMaterializeTarget decides whether a DataSource benefits from the
+// prepareJoinLateMaterializeTarget decides whether a DataSource benefits from the
 // rewrite: it must have analyzed statistics, an int handle, at least one
 // output-only column, and an index covering every column used inside the
 // region.
-func prepareLateMaterializeTarget(t *lateMaterializeTarget, belowUsed map[int64]struct{}) bool {
+func prepareJoinLateMaterializeTarget(t *joinLateMaterializeTarget, belowUsed map[int64]struct{}) bool {
 	ds := t.ds
 	// Without analyzed statistics the row reduction that justifies the split is
 	// a guess, so leave such tables alone.
@@ -307,11 +307,11 @@ func prepareLateMaterializeTarget(t *lateMaterializeTarget, belowUsed map[int64]
 	return false
 }
 
-// splitLateMaterializeTarget removes the output-only columns from the
+// splitJoinLateMaterializeTarget removes the output-only columns from the
 // DataSource inside the region, makes sure it outputs its handle, and returns a
 // new DataSource over the same table that outputs those columns plus a fresh
 // handle column to join back on.
-func splitLateMaterializeTarget(t *lateMaterializeTarget) (*logicalop.DataSource, *expression.Column) {
+func splitJoinLateMaterializeTarget(t *joinLateMaterializeTarget) (*logicalop.DataSource, *expression.Column) {
 	ds := t.ds
 	sctx := ds.SCtx()
 
@@ -328,7 +328,7 @@ func splitLateMaterializeTarget(t *lateMaterializeTarget) (*logicalop.DataSource
 		keptCols = append(keptCols, col)
 		keptInfos = append(keptInfos, ds.Columns[i])
 	}
-	handleInfo := lateMaterializeHandleInfo(ds, t.handle)
+	handleInfo := joinLateMaterializeHandleInfo(ds, t.handle)
 	if ds.Schema().ColumnIndex(t.handle) == -1 {
 		keptCols = append(keptCols, t.handle)
 		keptInfos = append(keptInfos, handleInfo)
@@ -397,9 +397,9 @@ func splitLateMaterializeTarget(t *lateMaterializeTarget) (*logicalop.DataSource
 	return fetch, newHandle
 }
 
-// rebuildLateMaterializeProjection drops the moved columns from a column-only
+// rebuildJoinLateMaterializeProjection drops the moved columns from a column-only
 // projection and passes the handles of the split DataSources through it.
-func rebuildLateMaterializeProjection(proj *logicalop.LogicalProjection, targets []*lateMaterializeTarget) {
+func rebuildJoinLateMaterializeProjection(proj *logicalop.LogicalProjection, targets []*joinLateMaterializeTarget) {
 	childSchema := proj.Children()[0].Schema()
 	cols := make([]*expression.Column, 0, proj.Schema().Len()+len(targets))
 	exprs := make([]expression.Expression, 0, proj.Schema().Len()+len(targets))
@@ -428,7 +428,7 @@ func rebuildLateMaterializeProjection(proj *logicalop.LogicalProjection, targets
 	proj.SetSchema(expression.NewSchema(cols...))
 }
 
-func lateMaterializeHandleInfo(ds *logicalop.DataSource, handle *expression.Column) *model.ColumnInfo {
+func joinLateMaterializeHandleInfo(ds *logicalop.DataSource, handle *expression.Column) *model.ColumnInfo {
 	if handle.ID == model.ExtraHandleID {
 		return model.NewExtraHandleColInfo()
 	}
@@ -440,10 +440,10 @@ func lateMaterializeHandleInfo(ds *logicalop.DataSource, handle *expression.Colu
 	return handle.ToInfo()
 }
 
-// rewriteLateMaterializeRegion splits the region's targets and joins them back
+// rewriteJoinLateMaterializeRegion splits the region's targets and joins them back
 // above the region root. It edits the region in place, so it is applied to a
 // fresh AST build. A failed rewrite discards that alternative round.
-func rewriteLateMaterializeRegion(r *lateMaterializeRegion) (base.LogicalPlan, bool) {
+func rewriteJoinLateMaterializeRegion(r *joinLateMaterializeRegion) (base.LogicalPlan, bool) {
 	root := r.root
 	sctx := root.SCtx()
 	originSchema := root.Schema().Clone()
@@ -452,7 +452,7 @@ func rewriteLateMaterializeRegion(r *lateMaterializeRegion) (base.LogicalPlan, b
 	fetches := make([]*logicalop.DataSource, 0, len(r.targets))
 	newHandles := make([]*expression.Column, 0, len(r.targets))
 	for _, t := range r.targets {
-		fetch, newHandle := splitLateMaterializeTarget(t)
+		fetch, newHandle := splitJoinLateMaterializeTarget(t)
 		fetches = append(fetches, fetch)
 		newHandles = append(newHandles, newHandle)
 	}
@@ -462,7 +462,7 @@ func rewriteLateMaterializeRegion(r *lateMaterializeRegion) (base.LogicalPlan, b
 		case *logicalop.LogicalJoin:
 			x.MergeSchema()
 		case *logicalop.LogicalProjection:
-			rebuildLateMaterializeProjection(x, r.targets)
+			rebuildJoinLateMaterializeProjection(x, r.targets)
 		}
 	}
 
@@ -540,16 +540,16 @@ func rewriteLateMaterializeRegion(r *lateMaterializeRegion) (base.LogicalPlan, b
 	return proj, true
 }
 
-// lateMaterializeReaderPath returns the path from the plan root to the root
+// joinLateMaterializeReaderPath returns the path from the plan root to the root
 // reader of the DataSource, or nil if it is not read exactly once by a TiKV
 // table, index or index lookup reader.
-func lateMaterializeReaderPath(plan base.PhysicalPlan, ds *logicalop.DataSource) []base.PhysicalPlan {
+func joinLateMaterializeReaderPath(plan base.PhysicalPlan, ds *logicalop.DataSource) []base.PhysicalPlan {
 	var found []base.PhysicalPlan
 	matches := 0
 	var walk func(p base.PhysicalPlan, path []base.PhysicalPlan)
 	walk = func(p base.PhysicalPlan, path []base.PhysicalPlan) {
 		path = append(path, p)
-		if lateMaterializeReaderReads(p, ds) {
+		if joinLateMaterializeReaderReads(p, ds) {
 			matches++
 			found = slices.Clone(path)
 			return
@@ -565,7 +565,7 @@ func lateMaterializeReaderPath(plan base.PhysicalPlan, ds *logicalop.DataSource)
 	return found
 }
 
-func lateMaterializeReaderReads(p base.PhysicalPlan, ds *logicalop.DataSource) bool {
+func joinLateMaterializeReaderReads(p base.PhysicalPlan, ds *logicalop.DataSource) bool {
 	var copPlans []base.PhysicalPlan
 	switch x := p.(type) {
 	case *physicalop.PhysicalTableReader:
@@ -604,7 +604,7 @@ func lateMaterializeReaderReads(p base.PhysicalPlan, ds *logicalop.DataSource) b
 	return false
 }
 
-func isLateMaterializePhysicalInterior(p base.PhysicalPlan) bool {
+func isJoinLateMaterializePhysicalInterior(p base.PhysicalPlan) bool {
 	switch x := p.(type) {
 	case *physicalop.PhysicalHashJoin, *physicalop.PhysicalMergeJoin, *physicalop.PhysicalIndexJoin,
 		*physicalop.PhysicalIndexHashJoin, *physicalop.PhysicalIndexMergeJoin,
@@ -633,18 +633,18 @@ func physicalIndexJoinInnerIdx(p base.PhysicalPlan) (int, bool) {
 	return 0, false
 }
 
-// lateMaterializeMinReduction is how many times more rows a table must produce
+// joinLateMaterializeMinReduction is how many times more rows a table must produce
 // than reach the fetch point before splitting it is tried.
-const lateMaterializeMinReduction = 1.2
+const joinLateMaterializeMinReduction = 1.2
 
-// worthLateMaterializing reports whether, in plan, the target's table produces
+// worthJoinLateMaterializing reports whether, in plan, the target's table produces
 // noticeably more rows than reach the point where its fetch would go. A table
 // read on the inner side of an index join produces as many rows as that join
 // outputs; any other table produces as many as its reader returns. The fetch
 // point is the top of the region: the Limit or TopN, or the highest join,
 // selection or column-only projection above the reader.
-func worthLateMaterializing(plan base.PhysicalPlan, t *lateMaterializeTarget) bool {
-	path := lateMaterializeReaderPath(plan, t.ds)
+func worthJoinLateMaterializing(plan base.PhysicalPlan, t *joinLateMaterializeTarget) bool {
+	path := joinLateMaterializeReaderPath(plan, t.ds)
 	if path == nil {
 		return false
 	}
@@ -654,7 +654,7 @@ func worthLateMaterializing(plan base.PhysicalPlan, t *lateMaterializeTarget) bo
 	innerFound := false
 	for i := len(path) - 2; i >= 0; i-- {
 		op := path[i]
-		if !isLateMaterializePhysicalInterior(op) {
+		if !isJoinLateMaterializePhysicalInterior(op) {
 			break
 		}
 		if innerIdx, ok := physicalIndexJoinInnerIdx(op); ok && !innerFound && op.Children()[innerIdx] == path[i+1] {
@@ -669,13 +669,13 @@ func worthLateMaterializing(plan base.PhysicalPlan, t *lateMaterializeTarget) bo
 			break
 		}
 	}
-	return produced > fetch.StatsInfo().RowCount*lateMaterializeMinReduction
+	return produced > fetch.StatsInfo().RowCount*joinLateMaterializeMinReduction
 }
 
-// lateMaterializeAllowedMergeJoins returns the IDs of the logical joins that the
+// joinLateMaterializeAllowedMergeJoins returns the IDs of the logical joins that the
 // physical plan implements as merge joins. Joins are matched on their join key
 // columns, which the rewrite leaves unchanged.
-func lateMaterializeAllowedMergeJoins(logic base.LogicalPlan, plan base.PhysicalPlan) map[int]struct{} {
+func joinLateMaterializeAllowedMergeJoins(logic base.LogicalPlan, plan base.PhysicalPlan) map[int]struct{} {
 	keyOf := func(cols []*expression.Column) string {
 		ids := make([]int64, 0, len(cols))
 		for _, col := range cols {
@@ -715,60 +715,60 @@ func lateMaterializeAllowedMergeJoins(logic base.LogicalPlan, plan base.Physical
 	return allowed
 }
 
-// LateMaterializationAlternative owns the proposal for one statement. It is
+// JoinLateMaterializationAlternative owns the proposal for one statement. It is
 // carried by the optimization context, never by a session or a logical node.
 // Each ordinary round records a proposal; Enabled applies the winning one to an AST
 // build in the dedicated alternative round.
-type LateMaterializationAlternative struct {
+type JoinLateMaterializationAlternative struct {
 	Enabled    bool
 	recorded   bool
-	tasks      []lateMaterializationTask
+	tasks      []joinLateMaterializationTask
 	mergeJoins map[string]struct{}
 	warnings   map[string]struct{}
 }
 
-type lateMaterializationTask struct {
+type joinLateMaterializationTask struct {
 	region  int
-	targets []lateMaterializationTargetID
-	shape   []lateMaterializationRegionNode
+	targets []joinLateMaterializationTargetID
+	shape   []joinLateMaterializationRegionNode
 }
 
-// lateMaterializationTargetID identifies a table occurrence across AST builds.
+// joinLateMaterializationTargetID identifies a table occurrence across AST builds.
 // Eligibility can change when physical optimization prunes access paths, so
 // neither a position in the eligible-target list nor a table ID is sufficient.
 // Query blocks distinguish repeated aliases in separate derived tables.
-type lateMaterializationTargetID struct {
+type joinLateMaterializationTargetID struct {
 	tableID          int64
 	alias            string
 	queryBlockOffset int
 }
 
-func (t *lateMaterializeTarget) identity() lateMaterializationTargetID {
+func (t *joinLateMaterializeTarget) identity() joinLateMaterializationTargetID {
 	alias := t.ds.TableInfo.Name.L
 	if t.ds.TableAsName != nil && t.ds.TableAsName.L != "" {
 		alias = t.ds.TableAsName.L
 	}
-	return lateMaterializationTargetID{tableID: t.ds.TableInfo.ID, alias: alias, queryBlockOffset: t.ds.QueryBlockOffset()}
+	return joinLateMaterializationTargetID{tableID: t.ds.TableInfo.ID, alias: alias, queryBlockOffset: t.ds.QueryBlockOffset()}
 }
 
-// lateMaterializationRegionNode records only table identities and binary join
+// joinLateMaterializationRegionNode records only table identities and binary join
 // types in preorder. Unary operators and schemas do not participate. A join
 // consumes two subtrees, so the sequence also distinguishes join nesting.
-type lateMaterializationRegionNode struct {
+type joinLateMaterializationRegionNode struct {
 	isJoin   bool
 	tableID  int64
 	joinType base.JoinType
 }
 
-func lateMaterializationRegionShape(root base.LogicalPlan) []lateMaterializationRegionNode {
-	var shape []lateMaterializationRegionNode
+func joinLateMaterializationRegionShape(root base.LogicalPlan) []joinLateMaterializationRegionNode {
+	var shape []joinLateMaterializationRegionNode
 	var walk func(base.LogicalPlan)
 	walk = func(p base.LogicalPlan) {
 		switch x := p.(type) {
 		case *logicalop.DataSource:
-			shape = append(shape, lateMaterializationRegionNode{tableID: x.TableInfo.ID})
+			shape = append(shape, joinLateMaterializationRegionNode{tableID: x.TableInfo.ID})
 		case *logicalop.LogicalJoin:
-			shape = append(shape, lateMaterializationRegionNode{isJoin: true, joinType: x.JoinType})
+			shape = append(shape, joinLateMaterializationRegionNode{isJoin: true, joinType: x.JoinType})
 		}
 		for _, child := range p.Children() {
 			walk(child)
@@ -781,31 +781,31 @@ func lateMaterializationRegionShape(root base.LogicalPlan) []lateMaterialization
 // validate checks all regions and resolves target occurrences before any
 // rewrite. The returned lists belong to the rebuilt plan, in proposal order;
 // their positions in the current eligibility lists may differ from baseline.
-func (a *LateMaterializationAlternative) validate(regions []*lateMaterializeRegion) ([][]*lateMaterializeTarget, error) {
-	resolved := make([][]*lateMaterializeTarget, 0, len(a.tasks))
+func (a *JoinLateMaterializationAlternative) validate(regions []*joinLateMaterializeRegion) ([][]*joinLateMaterializeTarget, error) {
+	resolved := make([][]*joinLateMaterializeTarget, 0, len(a.tasks))
 	for _, task := range a.tasks {
 		if task.region >= len(regions) {
-			return nil, errors.New("late materialization region missing from rebuilt plan")
+			return nil, errors.New("join late materialization region missing from rebuilt plan")
 		}
 		r := regions[task.region]
-		shape := lateMaterializationRegionShape(r.root)
-		failpoint.InjectCall("lateMaterializationReplayShape", task.region, task.shape, shape)
+		shape := joinLateMaterializationRegionShape(r.root)
+		failpoint.InjectCall("joinLateMaterializationReplayShape", task.region, task.shape, shape)
 		if !slices.Equal(task.shape, shape) {
-			return nil, errors.New("late materialization region tables or join types changed during replay")
+			return nil, errors.New("join late materialization region tables or join types changed during replay")
 		}
-		byIdentity := make(map[lateMaterializationTargetID]*lateMaterializeTarget, len(r.targets))
+		byIdentity := make(map[joinLateMaterializationTargetID]*joinLateMaterializeTarget, len(r.targets))
 		for _, target := range r.targets {
 			id := target.identity()
 			if _, exists := byIdentity[id]; exists {
-				return nil, errors.New("late materialization target occurrence is ambiguous in rebuilt plan")
+				return nil, errors.New("join late materialization target occurrence is ambiguous in rebuilt plan")
 			}
 			byIdentity[id] = target
 		}
-		targets := make([]*lateMaterializeTarget, 0, len(task.targets))
+		targets := make([]*joinLateMaterializeTarget, 0, len(task.targets))
 		for _, id := range task.targets {
 			target, exists := byIdentity[id]
 			if !exists {
-				return nil, errors.New("late materialization target missing from rebuilt plan")
+				return nil, errors.New("join late materialization target missing from rebuilt plan")
 			}
 			targets = append(targets, target)
 		}
@@ -814,53 +814,53 @@ func (a *LateMaterializationAlternative) validate(regions []*lateMaterializeRegi
 	return resolved, nil
 }
 
-type lateMaterializationContextKey struct{}
+type joinLateMaterializationContextKey struct{}
 
-// WithLateMaterializationAlternative attaches statement-local proposal state.
-func WithLateMaterializationAlternative(ctx context.Context, alternative *LateMaterializationAlternative) context.Context {
-	return context.WithValue(ctx, lateMaterializationContextKey{}, alternative)
+// WithJoinLateMaterializationAlternative attaches statement-local proposal state.
+func WithJoinLateMaterializationAlternative(ctx context.Context, alternative *JoinLateMaterializationAlternative) context.Context {
+	return context.WithValue(ctx, joinLateMaterializationContextKey{}, alternative)
 }
 
 // HasProposal reports whether the baseline plan justified an alternative.
-func (a *LateMaterializationAlternative) HasProposal() bool { return len(a.tasks) > 0 }
+func (a *JoinLateMaterializationAlternative) HasProposal() bool { return len(a.tasks) > 0 }
 
-func walkLateMaterializationJoins(p base.LogicalPlan, path string, visit func(string, *logicalop.LogicalJoin)) {
+func walkJoinLateMaterializationJoins(p base.LogicalPlan, path string, visit func(string, *logicalop.LogicalJoin)) {
 	if join, ok := p.(*logicalop.LogicalJoin); ok {
 		visit(path, join)
 	}
 	for i, child := range p.Children() {
-		walkLateMaterializationJoins(child, fmt.Sprintf("%s/%d", path, i), visit)
+		walkJoinLateMaterializationJoins(child, fmt.Sprintf("%s/%d", path, i), visit)
 	}
 }
 
-func (a *LateMaterializationAlternative) record(logic base.LogicalPlan, plan base.PhysicalPlan) {
+func (a *JoinLateMaterializationAlternative) record(logic base.LogicalPlan, plan base.PhysicalPlan) {
 	a.recorded = true
 	sv := logic.SCtx().GetSessionVars()
 	if !sv.StmtCtx.InSelectStmt || sv.IsMPPEnforced() ||
-		DefaultDisabledLogicalRulesList.Load().(set.StringSet).Exist(lateMaterializationName) {
+		DefaultDisabledLogicalRulesList.Load().(set.StringSet).Exist(joinLateMaterializationName) {
 		return
 	}
-	var regions []*lateMaterializeRegion
-	findLateMaterializeRegions(logic, nil, 0, &regions)
+	var regions []*joinLateMaterializeRegion
+	findJoinLateMaterializeRegions(logic, nil, 0, &regions)
 	for i, r := range regions {
-		var chosen []lateMaterializationTargetID
+		var chosen []joinLateMaterializationTargetID
 		for _, target := range r.targets {
-			if worthLateMaterializing(plan, target) {
+			if worthJoinLateMaterializing(plan, target) {
 				chosen = append(chosen, target.identity())
 			}
 		}
 		if len(chosen) > 0 {
-			a.tasks = append(a.tasks, lateMaterializationTask{
-				region: i, targets: chosen, shape: lateMaterializationRegionShape(r.root),
+			a.tasks = append(a.tasks, joinLateMaterializationTask{
+				region: i, targets: chosen, shape: joinLateMaterializationRegionShape(r.root),
 			})
 		}
 	}
 	if !a.HasProposal() {
 		return
 	}
-	allowed := lateMaterializeAllowedMergeJoins(logic, plan)
+	allowed := joinLateMaterializeAllowedMergeJoins(logic, plan)
 	a.mergeJoins = make(map[string]struct{})
-	walkLateMaterializationJoins(logic, "r", func(path string, join *logicalop.LogicalJoin) {
+	walkJoinLateMaterializationJoins(logic, "r", func(path string, join *logicalop.LogicalJoin) {
 		if _, ok := allowed[join.ID()]; ok {
 			a.mergeJoins[path] = struct{}{}
 		}
@@ -875,19 +875,19 @@ func (a *LateMaterializationAlternative) record(logic base.LogicalPlan, plan bas
 // round's flags and session setup. Positional mappings rely on that replay;
 // validate checks table/join shape before mutation without comparing schemas.
 // No plan or column allocator IDs cross builds.
-func (a *LateMaterializationAlternative) apply(logic base.LogicalPlan) (base.LogicalPlan, error) {
+func (a *JoinLateMaterializationAlternative) apply(logic base.LogicalPlan) (base.LogicalPlan, error) {
 	if !a.HasProposal() {
-		return nil, errors.New("late materialization proposal has no targets")
+		return nil, errors.New("join late materialization proposal has no targets")
 	}
 	// Resolve the baseline's allowed joins before adding the fetch joins.
 	allowed := make(map[int]struct{})
-	walkLateMaterializationJoins(logic, "r", func(path string, join *logicalop.LogicalJoin) {
+	walkJoinLateMaterializationJoins(logic, "r", func(path string, join *logicalop.LogicalJoin) {
 		if _, ok := a.mergeJoins[path]; ok {
 			allowed[join.ID()] = struct{}{}
 		}
 	})
-	var regions []*lateMaterializeRegion
-	findLateMaterializeRegions(logic, nil, 0, &regions)
+	var regions []*joinLateMaterializeRegion
+	findJoinLateMaterializeRegions(logic, nil, 0, &regions)
 	resolved, err := a.validate(regions)
 	if err != nil {
 		return nil, err
@@ -895,9 +895,9 @@ func (a *LateMaterializationAlternative) apply(logic base.LogicalPlan) (base.Log
 	for i, task := range a.tasks {
 		r := regions[task.region]
 		r.targets = resolved[i]
-		rewritten, ok := rewriteLateMaterializeRegion(r)
+		rewritten, ok := rewriteJoinLateMaterializeRegion(r)
 		if !ok {
-			return nil, errors.New("cannot wire late materialization fetch joins")
+			return nil, errors.New("cannot wire join late materialization fetch joins")
 		}
 		if r.parent == nil {
 			logic = rewritten
@@ -905,16 +905,16 @@ func (a *LateMaterializationAlternative) apply(logic base.LogicalPlan) (base.Log
 			r.parent.SetChild(r.childIdx, rewritten)
 		}
 	}
-	logic.SCtx().GetSessionVars().StmtCtx.LateMaterializationMergeJoins = allowed
+	logic.SCtx().GetSessionVars().StmtCtx.JoinLateMaterializationMergeJoins = allowed
 	return logic, nil
 }
 
 // checkWarnings preserves hint applicability: a candidate with a new warning
 // cannot displace the default plan, regardless of its estimated cost.
-func (a *LateMaterializationAlternative) checkWarnings(logic base.LogicalPlan) error {
+func (a *JoinLateMaterializationAlternative) checkWarnings(logic base.LogicalPlan) error {
 	for _, warning := range logic.SCtx().GetSessionVars().StmtCtx.GetWarnings() {
 		if _, ok := a.warnings[warning.Err.Error()]; !ok {
-			return errors.New("late materialization alternative introduced an optimization warning")
+			return errors.New("join late materialization alternative introduced an optimization warning")
 		}
 	}
 	return nil

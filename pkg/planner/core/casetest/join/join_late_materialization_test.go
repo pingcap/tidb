@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func prepareLateMaterializationTables(tk *testkit.TestKit) {
+func prepareJoinLateMaterializationTables(tk *testkit.TestKit) {
 	tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans = on")
 	tk.MustExec("use test")
 	tk.MustExec("set @@cte_max_recursion_depth = 100000")
@@ -50,16 +50,16 @@ func prepareLateMaterializationTables(tk *testkit.TestKit) {
 	tk.MustExec("analyze table o, u, h, m, r, cp, pt")
 }
 
-func setLateMaterialization(tk *testkit.TestKit, enabled bool) {
+func setJoinLateMaterialization(tk *testkit.TestKit, enabled bool) {
 	if enabled {
-		tk.MustExec("delete from mysql.opt_rule_blacklist where name = 'late_materialization'")
+		tk.MustExec("delete from mysql.opt_rule_blacklist where name = 'join_late_materialization'")
 	} else {
-		tk.MustExec("insert into mysql.opt_rule_blacklist values ('late_materialization')")
+		tk.MustExec("insert into mysql.opt_rule_blacklist values ('join_late_materialization')")
 	}
 	tk.MustExec("admin reload opt_rule_blacklist")
 }
 
-func lateMaterializationPlan(tk *testkit.TestKit, sql string) []string {
+func joinLateMaterializationPlan(tk *testkit.TestKit, sql string) []string {
 	rows := tk.MustQuery("explain format = 'plan_tree' " + sql).Rows()
 	plan := make([]string, 0, len(rows))
 	for _, r := range rows {
@@ -68,13 +68,13 @@ func lateMaterializationPlan(tk *testkit.TestKit, sql string) []string {
 	return plan
 }
 
-// TestLateMaterializationResults checks that queries whose table fetches are
+// TestJoinLateMaterializationResults checks that queries whose table fetches are
 // deferred past joins, filters and Limits return the same rows as without the
 // rewrite.
-func TestLateMaterializationResults(t *testing.T) {
+func TestJoinLateMaterializationResults(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
-	prepareLateMaterializationTables(tk)
+	prepareJoinLateMaterializationTables(tk)
 
 	paged := []string{
 		// Inner join, unique inner key.
@@ -101,7 +101,7 @@ func TestLateMaterializationResults(t *testing.T) {
 		"select o.pad, u.pad, h.pad from o join u on o.id = u.k join h on u.id = h.id order by o.c, o.id limit 10 offset %d",
 		"select o.pad, u.pad, h.pad from o join u on o.id = u.k left join h on u.id = h.id order by o.c, o.id limit 10 offset %d",
 		// An independent scalar subquery is optimized while building the AST,
-		// before the outer join records its late-materialization proposal.
+		// before the outer join records its join-late-materialization proposal.
 		"select o.pad, u.pad, (select max(v) from h) from o join u on o.id = u.k order by o.c, o.id limit 10 offset %d",
 		// Expressions over deferred columns.
 		"select concat(o.pad, '-', u.pad), u.v + 1 from o join u on o.id = u.k order by o.c, o.id limit 10 offset %d",
@@ -144,18 +144,18 @@ func TestLateMaterializationResults(t *testing.T) {
 
 	changed := 0
 	for _, sql := range queries {
-		setLateMaterialization(tk, true)
+		setJoinLateMaterialization(tk, true)
 		got := tk.MustQuery(sql).Sort().Rows()
-		plan := lateMaterializationPlan(tk, sql)
-		setLateMaterialization(tk, false)
+		plan := joinLateMaterializationPlan(tk, sql)
+		setJoinLateMaterialization(tk, false)
 		want := tk.MustQuery(sql).Sort().Rows()
-		basePlan := lateMaterializationPlan(tk, sql)
+		basePlan := joinLateMaterializationPlan(tk, sql)
 		require.Equal(t, want, got, "sql: %s\nplan:\n%s", sql, strings.Join(plan, "\n"))
 		if !slices.Equal(plan, basePlan) {
 			changed++
 		}
 	}
-	setLateMaterialization(tk, true)
+	setJoinLateMaterialization(tk, true)
 	// Most of the paged queries are rewritten; a broken eligibility check would
 	// turn this test into a comparison of identical plans.
 	require.Greater(t, changed, len(queries)/2)
@@ -176,11 +176,11 @@ func TestLateMaterializationResults(t *testing.T) {
 	}
 }
 
-// TestLateMaterializationPlans checks which tables are deferred.
-func TestLateMaterializationPlans(t *testing.T) {
+// TestJoinLateMaterializationPlans checks which tables are deferred.
+func TestJoinLateMaterializationPlans(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
-	prepareLateMaterializationTables(tk)
+	prepareJoinLateMaterializationTables(tk)
 
 	// Both tables are read from their indexes below the Limit and fetched for
 	// the 10 surviving rows.
@@ -200,7 +200,7 @@ func TestLateMaterializationPlans(t *testing.T) {
 		"  │   └─TableRangeScan cop[tikv] table:u",
 		"  └─TableReader(Probe) root",
 		"    └─TableRangeScan cop[tikv] table:o",
-	}, lateMaterializationPlan(tk, "select o.pad, u.pad from o join u on o.id = u.k order by o.c, o.id limit 10 offset 2000"))
+	}, joinLateMaterializationPlan(tk, "select o.pad, u.pad from o join u on o.id = u.k order by o.c, o.id limit 10 offset 2000"))
 
 	// Without OFFSET: u's filter on a non-indexed column discards most o rows,
 	// so o is fetched after the join. u keeps its row for the filter.
@@ -219,7 +219,7 @@ func TestLateMaterializationPlans(t *testing.T) {
 		"  │         └─TableRowIDScan cop[tikv] table:u",
 		"  └─TableReader(Probe) root",
 		"    └─TableRangeScan cop[tikv] table:o",
-	}, lateMaterializationPlan(tk, "select o.pad, u.pad from o join u on o.c = u.k where o.d = 3 and u.v < 300 order by o.c, o.id limit 5"))
+	}, joinLateMaterializationPlan(tk, "select o.pad, u.pad from o join u on o.c = u.k where o.d = 3 and u.v < 300 order by o.c, o.id limit 5"))
 
 	tk.MustExec("create table zo like o")
 	tk.MustExec("create table zu like u")
@@ -233,43 +233,43 @@ func TestLateMaterializationPlans(t *testing.T) {
 		// Tables that were never analyzed give no reliable row reduction.
 		"select zo.pad, zu.pad from zo join zu on zo.id = zu.k order by zo.c, zo.id limit 10 offset 2000",
 	} {
-		plan := lateMaterializationPlan(tk, sql)
-		setLateMaterialization(tk, false)
-		require.Equal(t, lateMaterializationPlan(tk, sql), plan, sql)
-		setLateMaterialization(tk, true)
+		plan := joinLateMaterializationPlan(tk, sql)
+		setJoinLateMaterialization(tk, false)
+		require.Equal(t, joinLateMaterializationPlan(tk, sql), plan, sql)
+		setJoinLateMaterialization(tk, true)
 	}
 }
 
-// TestLateMaterializationAlternativeRound checks that the rewrite participates
+// TestJoinLateMaterializationAlternativeRound checks that the rewrite participates
 // in the common alternative framework and leaves the first round intact when
 // its candidate fails, adds a warning, or costs more.
-func TestLateMaterializationAlternativeRound(t *testing.T) {
+func TestJoinLateMaterializationAlternativeRound(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
-	prepareLateMaterializationTables(tk)
+	prepareJoinLateMaterializationTables(tk)
 	const sql = "select o.pad, u.pad from o join u on o.id = u.k order by o.c, o.id limit 10 offset 2000"
 	const roundFailpoint = "github.com/pingcap/tidb/pkg/planner/failIfAlternativeLogicalPlanRoundTriggered"
 	const coreFailpointPrefix = "github.com/pingcap/tidb/pkg/planner/core/"
 
 	t.Run("gates", func(t *testing.T) {
-		require.NoError(t, failpoint.Enable(roundFailpoint, fmt.Sprintf("return(%q)", "late-materialization:"+sql)))
+		require.NoError(t, failpoint.Enable(roundFailpoint, fmt.Sprintf("return(%q)", "join-late-materialization:"+sql)))
 		t.Cleanup(func() { _ = failpoint.Disable(roundFailpoint) })
 		require.EqualError(t, tk.ExecToErr(sql), "unexpected alternative logical plan round")
 
 		tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans = off")
 		tk.MustQuery(sql)
 		tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans = on")
-		setLateMaterialization(tk, false)
+		setJoinLateMaterialization(tk, false)
 		tk.MustQuery(sql)
-		setLateMaterialization(tk, true)
+		setJoinLateMaterialization(tk, true)
 
 		const scalarSQL = "select o.pad, u.pad, (select max(v) from h) from o join u on o.id = u.k order by o.c, o.id limit 10 offset 2000"
-		require.NoError(t, failpoint.Enable(roundFailpoint, fmt.Sprintf("return(%q)", "late-materialization:"+scalarSQL)))
+		require.NoError(t, failpoint.Enable(roundFailpoint, fmt.Sprintf("return(%q)", "join-late-materialization:"+scalarSQL)))
 		require.EqualError(t, tk.ExecToErr(scalarSQL), "unexpected alternative logical plan round")
 	})
 
 	t.Run("replay stability", func(t *testing.T) {
-		const hook = coreFailpointPrefix + "lateMaterializationReplayShape"
+		const hook = coreFailpointPrefix + "joinLateMaterializationReplayShape"
 		for _, query := range []string{
 			sql,
 			"select o.pad, m.pad from o left join m on o.id = m.k order by o.c, o.id, m.id limit 10 offset 2000",
@@ -290,7 +290,7 @@ func TestLateMaterializationAlternativeRound(t *testing.T) {
 			var previous []string
 			for range 3 {
 				before := attempts
-				plan := lateMaterializationPlan(tk, query)
+				plan := joinLateMaterializationPlan(tk, query)
 				require.Greater(t, attempts, before, "query must actually replay a proposal: %s", query)
 				if previous != nil {
 					require.Equal(t, previous, plan, query)
@@ -301,20 +301,20 @@ func TestLateMaterializationAlternativeRound(t *testing.T) {
 		}
 	})
 
-	setLateMaterialization(tk, false)
+	setJoinLateMaterialization(tk, false)
 	basePlan := tk.MustQuery("explain format = 'brief' " + sql).Rows()
 	baseWarnings := tk.Session().GetSessionVars().StmtCtx.GetWarnings()
 	basePlanID := tk.Session().GetSessionVars().PlanID.Load()
 	baseColumnID := tk.Session().GetSessionVars().PlanColumnID.Load()
 	want := tk.MustQuery(sql).Rows()
-	setLateMaterialization(tk, true)
+	setJoinLateMaterialization(tk, true)
 
 	for _, tt := range []struct {
 		name, expression string
 	}{
-		{"lateMaterializationAlternativeError", "return(true)"},
-		{"lateMaterializationAlternativeWarning", "return(true)"},
-		{"lateMaterializationAlternativeCost", "return(1000000000000000)"},
+		{"joinLateMaterializationAlternativeError", "return(true)"},
+		{"joinLateMaterializationAlternativeWarning", "return(true)"},
+		{"joinLateMaterializationAlternativeCost", "return(1000000000000000)"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			name := coreFailpointPrefix + tt.name
@@ -325,22 +325,22 @@ func TestLateMaterializationAlternativeRound(t *testing.T) {
 			require.Equal(t, baseWarnings, sv.StmtCtx.GetWarnings())
 			require.Equal(t, basePlanID, sv.PlanID.Load())
 			require.Equal(t, baseColumnID, sv.PlanColumnID.Load())
-			require.Nil(t, sv.StmtCtx.LateMaterializationMergeJoins)
+			require.Nil(t, sv.StmtCtx.JoinLateMaterializationMergeJoins)
 			require.Equal(t, want, tk.MustQuery(sql).Rows())
-			require.Nil(t, sv.StmtCtx.LateMaterializationMergeJoins)
+			require.Nil(t, sv.StmtCtx.JoinLateMaterializationMergeJoins)
 		})
 	}
 
 	// Repeated planning must not retain a failed round's rewrite state.
 	require.NotEqual(t, basePlan, tk.MustQuery("explain format = 'brief' "+sql).Rows())
-	require.Nil(t, tk.Session().GetSessionVars().StmtCtx.LateMaterializationMergeJoins)
+	require.Nil(t, tk.Session().GetSessionVars().StmtCtx.JoinLateMaterializationMergeJoins)
 }
 
-// TestLateMaterializationKeepsMergeJoin checks that a merge join the original
+// TestJoinLateMaterializationKeepsMergeJoin checks that a merge join the original
 // plan chose survives the rewrite: the same merge join runs over index-only
 // readers and the table rows are joined back after the Limit. A merge join the
 // original plan did not choose is never introduced.
-func TestLateMaterializationKeepsMergeJoin(t *testing.T) {
+func TestJoinLateMaterializationKeepsMergeJoin(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans = on")
@@ -356,12 +356,12 @@ func TestLateMaterializationKeepsMergeJoin(t *testing.T) {
 	// k is not unique, so tied rows may come in either order; the k values of
 	// the page are the same for every valid answer.
 	sql := "select a.k, a.pad, b.pad from a join b on a.k = b.k where a.f < 50 and b.g < 5 order by a.k limit 10"
-	plan := strings.Join(lateMaterializationPlan(tk, sql), "\n")
+	plan := strings.Join(joinLateMaterializationPlan(tk, sql), "\n")
 	got := tk.MustQuery(sql).Rows()
-	setLateMaterialization(tk, false)
-	basePlan := strings.Join(lateMaterializationPlan(tk, sql), "\n")
+	setJoinLateMaterialization(tk, false)
+	basePlan := strings.Join(joinLateMaterializationPlan(tk, sql), "\n")
 	want := tk.MustQuery(sql).Rows()
-	setLateMaterialization(tk, true)
+	setJoinLateMaterialization(tk, true)
 
 	require.Len(t, got, 10)
 	require.Len(t, want, 10)

@@ -4,8 +4,8 @@ go_test(
     name = "join_test",
     timeout = "short",
     srcs = [
+        "join_late_materialization_test.go",
         "join_test.go",
-        "late_materialization_test.go",
         "main_test.go",
     ],
     flaky = True,

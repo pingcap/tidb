@@ -393,14 +393,14 @@ func VolcanoOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, lo
 		return nil, nil, 0, errors.Trace(plannererrors.ErrCartesianProductUnsupported)
 	}
 	failpoint.Inject("ConsumeVolcanoOptimizePanic", nil)
-	alternative, _ := ctx.Value(lateMaterializationContextKey{}).(*LateMaterializationAlternative)
+	alternative, _ := ctx.Value(joinLateMaterializationContextKey{}).(*JoinLateMaterializationAlternative)
 	if alternative != nil && alternative.Enabled {
 		logic, err = alternative.apply(logic)
-		defer func() { sctx.GetSessionVars().StmtCtx.LateMaterializationMergeJoins = nil }()
+		defer func() { sctx.GetSessionVars().StmtCtx.JoinLateMaterializationMergeJoins = nil }()
 		if err != nil {
 			return nil, nil, 0, err
 		}
-		failpoint.Inject("lateMaterializationAlternativeError", func() { err = errors.New("injected late materialization alternative error") })
+		failpoint.Inject("joinLateMaterializationAlternativeError", func() { err = errors.New("injected join late materialization alternative error") })
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -411,13 +411,13 @@ func VolcanoOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, lo
 	}
 	if alternative != nil {
 		if alternative.Enabled {
-			failpoint.Inject("lateMaterializationAlternativeWarning", func() {
-				sctx.GetSessionVars().StmtCtx.AppendWarning(errors.New("injected late materialization warning"))
+			failpoint.Inject("joinLateMaterializationAlternativeWarning", func() {
+				sctx.GetSessionVars().StmtCtx.AppendWarning(errors.New("injected join late materialization warning"))
 			})
 			if err := alternative.checkWarnings(logic); err != nil {
 				return nil, nil, 0, err
 			}
-			failpoint.Inject("lateMaterializationAlternativeCost", func(value failpoint.Value) { cost = float64(value.(int)) })
+			failpoint.Inject("joinLateMaterializationAlternativeCost", func(value failpoint.Value) { cost = float64(value.(int)) })
 		} else if !alternative.recorded {
 			alternative.record(logic, physical)
 		}
