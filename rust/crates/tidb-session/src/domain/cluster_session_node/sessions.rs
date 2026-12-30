@@ -39,36 +39,30 @@ pub trait DomainSessions {
     fn open_system_session(&self) -> Result<Session, MysqlError>;
 
     /// [`Self::open_system_session`] whose transactions come from
-    /// `transactions` and whose writes stage into `buffer`: Go's DDL worker
-    /// session, whose transaction is the job step's own (`w.sess`).
-    fn open_system_session_over(
-        &self,
-        transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
-    ) -> Result<Session, MysqlError>;
+    /// `transactions`: Go's DDL worker session, whose transaction is the job
+    /// step's own (`w.sess`).
+    fn open_system_session_over(&self, transactions: Arc<dyn ClusterTransactions>) -> Result<Session, MysqlError>;
 
     /// Opens a session in `context` on this domain.
     fn open_session(&self, context: SessionContext) -> Result<Session, MysqlError>;
 
-    /// [`Self::open_session`] over the given transactions and buffer.
+    /// [`Self::open_session`] over the given transactions.
     fn open_session_over(
         &self,
         context: SessionContext,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError>;
 
     /// A session over this node's storage for internal work: no
     /// authentication identity, process-list entry or user transaction.
     fn open_storage_session(&self, connection_id: u64) -> Result<Session, MysqlError>;
 
-    /// [`Self::open_storage_session`] over the given transactions and
-    /// buffer (Go: a session whose `kv.Transaction` is someone else's).
+    /// [`Self::open_storage_session`] over the given transactions (Go: a
+    /// session whose `kv.Transaction` is someone else's).
     fn open_storage_session_over(
         &self,
         connection_id: u64,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError>;
 }
 
@@ -113,34 +107,32 @@ impl DomainSessions for Domain {
     }
 
     fn open_system_session(&self) -> Result<Session, MysqlError> {
-        self.open_system_session_over(Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_system_session_over(Arc::clone(&self.transactions))
     }
 
     fn open_system_session_over(
         &self,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Apart from client connections and the advanced pool's range.
         static NEXT_SYSTEM_CONNECTION_ID: AtomicU64 = AtomicU64::new(1_u64 << 62);
         let connection_id = NEXT_SYSTEM_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        let mut session = self.open_session_over(SessionContext::internal(connection_id), transactions, buffer)?;
+        let mut session = self.open_session_over(SessionContext::internal(connection_id), transactions)?;
         init_pooled_session(&mut session)?;
         Ok(session)
     }
 
     fn open_session(&self, context: SessionContext) -> Result<Session, MysqlError> {
-        self.open_session_over(context, Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_session_over(context, Arc::clone(&self.transactions))
     }
 
     fn open_session_over(
         &self,
         context: SessionContext,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError> {
-        let mut opened = self.open_storage_session_over(context.connection_id, transactions, buffer)?;
+        let mut opened = self.open_storage_session_over(context.connection_id, transactions)?;
         let session = &mut opened;
         let identity = &context.identity;
         session.set_restricted_sql(identity.is_internal());
@@ -209,14 +201,13 @@ impl DomainSessions for Domain {
     // copied into internal storage work. Its MDL holds nest in the caller's
     // connection scope, while its storage and transaction are independent.
     fn open_storage_session(&self, connection_id: u64) -> Result<Session, MysqlError> {
-        self.open_storage_session_over(connection_id, Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_storage_session_over(connection_id, Arc::clone(&self.transactions))
     }
 
     fn open_storage_session_over(
         &self,
         connection_id: u64,
         transactions: Arc<dyn ClusterTransactions>,
-        buffer: MutationBuffer,
     ) -> Result<Session, MysqlError> {
         let transactions = transactions.for_session().unwrap_or(transactions);
         // The connection's own snapshot slot and staged writes: one session,
@@ -226,6 +217,7 @@ impl DomainSessions for Domain {
         let read_slot = Arc::new(SwappableSnapshot::new());
         let slot = Arc::new(SwappableSnapshot::with_read_view(Arc::clone(&read_slot)));
         let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
+        let buffer = MutationBuffer::new();
         let mut storage = ClusterTableStorage::new(buffer.clone(), handle).with_read_view_slot(read_slot);
         if let Some(mpp) = self.mpp_client.as_ref() {
             storage = storage.with_mpp_client(Arc::clone(mpp));
@@ -282,7 +274,6 @@ impl DomainSessions for Domain {
                 });
                 move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
             }),
-            buffer: buffer.clone(),
             connection_id: connection_id,
             parked_local_infile: None,
             new_txn_in_stmt: None,
@@ -874,8 +865,8 @@ pub(crate) struct ClusterStatsSessionContext {
     pub(crate) state: Arc<ClusterStatsSessionState>,
     /// Go `GetSQLExecutor()`.
     executor: ClusterStatsSqlExecutor,
-    /// The session is a DDL job step's `w.sess`: its writes stage into the
-    /// step's buffer, which the step commits with its meta writes.
+    /// The session is a DDL job step's `w.sess`: its writes go into the
+    /// step's MemDB, which the step commits with its meta writes.
     step: bool,
 }
 
@@ -885,7 +876,7 @@ impl ClusterStatsSessionContext {
     }
 
     /// A DDL job step's `w.sess` over `session`, whose transaction reads at
-    /// the step's start timestamp and stages into the step's buffer.
+    /// the step's start timestamp and writes into the step's MemDB.
     pub(crate) fn new_step(session: Session) -> Self {
         Self::with_step(session, true)
     }
@@ -934,14 +925,12 @@ impl ClusterStatsSessionContext {
 }
 
 impl Drop for ClusterStatsSessionContext {
-    /// A step session ends; its writes stay in the step's buffer, which the
-    /// step commits (the transaction's own commit publishes nothing) --
-    /// closing would otherwise reset the buffer.
+    /// A step session ends by its commit, which publishes nothing and leaves
+    /// the writes in the step's MemDB; closing would roll them back.
     fn drop(&mut self) {
         if self.step {
             let _ = self.with_session(|session| {
                 let _ = session.commit_txn();
-                session.release_step_buffer();
                 Ok(())
             });
         }
@@ -1721,7 +1710,7 @@ pub fn setup_extract_handle(domain: &Arc<Domain>) {
 /// The schema image of `snapshot`: the info cache's `load_with_ts` over its
 /// meta, built into a session catalog.
 fn load_snapshot_catalog(
-    snapshot: Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
+    snapshot: std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
     catalogs: &tidb_infoschema_issyncer::catalog_watch::InfoCache,
     globals: &tidb_domain::global_sysvars::GlobalSysvars,
     statistics_view: &Arc<tidb_stats_handle::StatisticsView>,

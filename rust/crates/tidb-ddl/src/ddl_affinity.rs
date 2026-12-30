@@ -1620,7 +1620,7 @@ mod tests {
         fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
             unreachable!()
         }
-        fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        fn get_snapshot(&self, _: u64) -> std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
             unreachable!()
         }
     }

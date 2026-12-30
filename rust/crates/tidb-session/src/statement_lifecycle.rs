@@ -676,7 +676,7 @@ impl StatementLifecycle<'_> {
         &mut self,
         shape: StatementReadShape,
         is_dml: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
         // The explicit transaction, or an autocommit statement's implicit
         // one: its provider decides the timestamp (Go
         // `GetSnapshotWithStmtReadTS` / `GetSnapshotWithStmtForUpdateTS`; a
@@ -970,7 +970,7 @@ impl StatementLifecycle<'_> {
     }
 
     /// See [`bind_snapshot`].
-    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
+    pub fn bind(&self, snapshot: Arc<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
         bind_snapshot(self.slot, self.session, snapshot)
     }
 
@@ -996,7 +996,7 @@ pub fn prepare_snapshot(slot: &SnapshotSlot) -> Result<(), MysqlError> {
 pub fn bind_snapshot(
     slot: &SnapshotSlot,
     session: &Session,
-    snapshot: Box<dyn ClusterSnapshot>,
+    snapshot: Arc<dyn ClusterSnapshot>,
 ) -> Option<Arc<dyn ClusterSnapshot>> {
     // Go passes the statement ctx (its `RUDetails`) to every snapshot
     // call and sets the statement's resource-group tagger on it.
@@ -1077,9 +1077,8 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[tidb_kv::Key],
-        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<(), tidb_kv::storage::StorageError>> {
-        Some(self.txn.current()?.lock_keys(lock_ctx, keys, duplicate_hints))
+        Some(self.txn.current()?.lock_keys(lock_ctx, keys))
     }
 }
 

@@ -20,12 +20,12 @@ use tidb_store_driver_txn::session_commit_protocol::{CommitHook, SessionTransact
 
 /// client-go's `onCommitted(err)` for the mock's two-phase publication:
 /// the commit hook gets the `TxnInfo`, success or failure. The value is Go
-/// `CommitTS()`; the error is Go `ToSQLError` of the commit's error.
+/// `CommitTS()`; the error is `tikvTxn.Commit`'s, `extractKeyErr` applied.
 fn on_committed(
     hook: Option<&CommitHook>,
     start_ts: u64,
-    result: Result<u64, Box<dyn std::error::Error + Send + Sync>>,
-) -> Result<u64, MysqlError> {
+    result: Result<u64, tidb_kv::Error>,
+) -> Result<u64, tidb_kv::Error> {
     if let Some(hook) = hook {
         let info = tikv_client::transaction::TxnInfo {
             txn_scope: "global".to_owned(),
@@ -37,16 +37,11 @@ fn on_committed(
         };
         (hook.0)(info.marshal(), result.as_ref().err().map(ToString::to_string));
     }
-    result.map_err(commit_error)
+    result.map_err(tidb_store_driver_txn::txn_error::extract_key_err)
 }
 
-/// The session's conversion of a commit's client-go error: `tikvTxn.Commit`'s
-/// `extractKeyErr`, then `ToSQLError`.
-fn commit_error(error: Box<dyn std::error::Error + Send + Sync>) -> MysqlError {
-    let error = tidb_store_driver_txn::txn_error::extract_key_err(error);
-    tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
-}
 use tidb_kv::cluster_storage::SnapshotPairs;
+use tidb_kv::kv_storage::Transaction;
 use tidb_kv::storage::StorageError;
 use tidb_kv::Key;
 
@@ -94,8 +89,9 @@ pub(super) struct MockCluster {
     /// client-go's error the next statement lock fails with (Go
     /// `tikvTxn.LockKeys` applies `extractKeyErr` to it).
     pub(super) fail_next_lock: Mutex<Option<tikv_client::Error>>,
-    /// Read handles still bound. A statement that leaks one leaves this
-    /// above zero, which is the lock-left-behind failure in miniature.
+    /// The transactions and snapshots still open ([`Open`]). A statement that
+    /// leaks one leaves this above zero, which is the lock-left-behind
+    /// failure in miniature.
     pub(super) live: AtomicUsize,
     /// Publications that actually carried mutations.
     pub(super) publications: AtomicUsize,
@@ -135,29 +131,26 @@ pub(super) struct MockCluster {
 
 impl MockCluster {
     /// `txn.LockKeys`: the failure the test asked for, or the lock.
-    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx) -> Result<(), StorageError> {
-        use tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error;
+    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx) -> Result<(), tidb_kv::Error> {
         self.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
         if let Some(failure) = self.fail_next_lock.lock().unwrap().take() {
-            return Err(StorageError::Sql(lock_error_to_sql_error(
-                &*tidb_store_driver_txn::txn_error::extract_key_err(Box::new(failure)),
-            )));
+            return Err(tidb_store_driver_txn::txn_error::extract_key_err(Box::new(failure)));
         }
         let conflict = self.retry_pessimistic_locks.try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
             remaining.checked_sub(1)
         });
         if conflict.is_ok() {
-            return Err(StorageError::Sql(lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
+            return Err(Box::new(tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
                 0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(),
                 "".into(), "LockedWithConflict".into(),
-            ]))));
+            ])));
         }
         Ok(())
     }
 
     /// The one-shot region failures a commit is told to report, whichever
     /// transaction commits.
-    fn injected_commit_failure(&self) -> Option<MysqlError> {
+    fn injected_commit_failure(&self) -> Option<tidb_kv::Error> {
         let error: tikv_client::Error = if self.fail_next_region_commit.swap(false, Ordering::AcqRel) {
             // client-go's backoffer returns `BoRegionMiss`'s sentinel.
             tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable)
@@ -168,7 +161,7 @@ impl MockCluster {
         } else {
             return None;
         };
-        Some(commit_error(Box::new(error)))
+        Some(tidb_store_driver_txn::txn_error::extract_key_err(Box::new(error)))
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -293,6 +286,24 @@ impl MockCluster {
     }
 }
 
+/// One of [`MockCluster::live`]: a transaction with the snapshots it answers,
+/// or a snapshot of no transaction.
+#[derive(Debug)]
+struct Open(Arc<MockCluster>);
+
+impl Open {
+    fn new(cluster: &Arc<MockCluster>) -> Arc<Self> {
+        cluster.live.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self(Arc::clone(cluster)))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct MockSnapshot {
     pub(super) data: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -303,12 +314,7 @@ pub(super) struct MockSnapshot {
     /// but `versions` plus this number reproduce TiKV's conflict rule exactly,
     /// which is the half the lost-update bug lived in.
     pub(super) start_ts: u64,
-}
-
-impl Drop for MockSnapshot {
-    fn drop(&mut self) {
-        self.cluster.live.fetch_sub(1, Ordering::AcqRel);
-    }
+    _open: Arc<Open>,
 }
 
 impl ClusterSnapshot for MockSnapshot {
@@ -343,7 +349,7 @@ impl ClusterSnapshot for MockSnapshot {
         lock_ctx: &mut tidb_kv::LockCtx,
         _keys: &[Key],
     ) -> Result<(), StorageError> {
-        self.cluster.lock_keys(lock_ctx)
+        self.cluster.lock_keys(lock_ctx).map_err(tidb_store_driver_txn::cluster_table_storage::lock_error)
     }
 }
 
@@ -370,28 +376,32 @@ struct MockPendingTransaction {
 
 impl TxnFuture for MockPendingTransaction {
     /// The transaction turns valid, which `opened` counts.
-    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
+    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn Transaction>, StorageError> {
         self.cluster.opened.fetch_add(1, Ordering::AcqRel);
+        let open = Open::new(&self.cluster);
         Ok(Box::new(MockSessionTransaction {
             start_ts: self.start_ts,
             data: self.data,
             cluster: self.cluster,
-            max_ts: false,
             pessimistic: self.pessimistic,
             commit_hook: options.commit_hook,
+            memdb: Arc::default(),
+            tables: Default::default(),
+            snapshot: None,
+            open,
         }))
     }
 }
 
 impl PendingClusterSnapshot for MockPendingSnapshot {
-    fn wait(self: Box<Self>) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn wait(self: Box<Self>) -> Result<std::sync::Arc<dyn ClusterSnapshot>, String> {
         if let Some(error) = self.failure {
             return Err(error);
         }
         self.cluster.opened.fetch_add(1, Ordering::AcqRel);
-        self.cluster.live.fetch_add(1, Ordering::AcqRel);
-        Ok(Box::new(MockSnapshot {
+        Ok(std::sync::Arc::new(MockSnapshot {
             data: self.data,
+            _open: Open::new(&self.cluster),
             cluster: Arc::clone(&self.cluster),
             start_ts: self.start_ts,
         }))
@@ -420,7 +430,7 @@ impl tidb_kv::kv_storage::Storage for MockTransactions {
         panic!("unexpected mock Store call")
     }
 
-    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+    fn get_snapshot(&self, _: u64) -> std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         panic!("unexpected mock Store call")
     }
 }
@@ -470,10 +480,9 @@ impl ClusterTransactions for MockTransactions {
         }))
     }
 
-    fn open_snapshot(&self, resource_group: &str) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn open_snapshot(&self, resource_group: &str) -> Result<std::sync::Arc<dyn ClusterSnapshot>, String> {
         self.0.record_resource_group(resource_group);
         self.0.opened.fetch_add(1, Ordering::AcqRel);
-        self.0.live.fetch_add(1, Ordering::AcqRel);
         // The order is the whole point: this statement's rows and its
         // timestamp are taken FIRST, and only then does the racing session
         // commit -- so the race lands inside the statement.
@@ -484,8 +493,9 @@ impl ClusterTransactions for MockTransactions {
         {
             self.0.commit_from_another_session();
         }
-        Ok(Box::new(MockSnapshot {
+        Ok(std::sync::Arc::new(MockSnapshot {
             data,
+            _open: Open::new(&self.0),
             cluster: Arc::clone(&self.0),
             start_ts,
         }))
@@ -494,14 +504,14 @@ impl ClusterTransactions for MockTransactions {
     fn open_max_ts_snapshot(
         &self,
         resource_group: &str,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
+    ) -> Result<Arc<dyn ClusterSnapshot>, String> {
         self.0.record_resource_group(resource_group);
         self.0.opened_at_max_ts.fetch_add(1, Ordering::AcqRel);
-        self.0.live.fetch_add(1, Ordering::AcqRel);
         // No `timestamp()` call: that absence IS what this branch buys, and
         // the clock the tests read is what proves it.
-        Ok(Box::new(MockSnapshot {
+        Ok(Arc::new(MockSnapshot {
             data: self.0.snapshot(),
+            _open: Open::new(&self.0),
             cluster: Arc::clone(&self.0),
             // The shortcut's marker, not a timestamp. A statement that took it
             // and then tried to write must fail closed, exactly as
@@ -541,17 +551,21 @@ impl ClusterTransactions for MockTransactions {
 /// One `BEGIN` ... `COMMIT` over the mock cluster: the rows it saw at
 /// `start_ts`, served to every statement, and a publication checked against
 /// that same `start_ts`.
-#[derive(Debug)]
 pub(super) struct MockSessionTransaction {
     pub(super) start_ts: u64,
     pub(super) data: BTreeMap<Vec<u8>, Vec<u8>>,
     pub(super) cluster: Arc<MockCluster>,
-    pub(super) max_ts: bool,
     pub(super) pessimistic: bool,
     pub(super) commit_hook: Option<CommitHook>,
+    memdb: Arc<tikv_client::transaction::unionstore::MemDb>,
+    /// Go `tikvTxn.idxNameCache`.
+    tables: tidb_kv::table_info_cache::TableInfoCache,
+    /// Go `tikvTxn`'s snapshot, one for the timestamp the statement reads at.
+    snapshot: Option<Arc<MockSnapshot>>,
+    open: Arc<Open>,
 }
 
-impl OpenClusterTransaction for MockSessionTransaction {
+impl Transaction for MockSessionTransaction {
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
@@ -560,105 +574,65 @@ impl OpenClusterTransaction for MockSessionTransaction {
         self.cluster.txn_sources.lock().unwrap().push(source);
     }
 
-    fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
+    fn set_resource_group_name(&mut self, name: &str) {
         self.cluster.record_resource_group(name);
-        Ok(())
     }
 
-    fn set_statement_assertion_level(
-        &self,
-        _level: tidb_proto::KvrpcAssertionLevel,
-    ) -> Result<(), StorageError> {
-        Ok(())
+    fn get_mem_buffer(&mut self) -> Option<std::sync::Weak<tikv_client::transaction::unionstore::MemDb>> {
+        Some(Arc::downgrade(&self.memdb))
     }
 
-    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        if self.max_ts {
-            self.cluster.opened_at_max_ts.fetch_add(1, Ordering::AcqRel);
+    fn set_table_info_cache(&mut self, tables: tidb_kv::table_info_cache::TableInfoCache) {
+        self.tables = tables;
+    }
+
+    /// Every statement of the transaction reads at what BEGIN took, which is
+    /// also what the eventual publication is checked against, unless its
+    /// provider answers a later timestamp.
+    fn snapshot_at(&mut self, read_ts: u64) -> Result<Arc<dyn ClusterSnapshot>, tidb_kv::Error> {
+        if let Some(snapshot) = self.snapshot.as_ref().filter(|snapshot| snapshot.start_ts == read_ts) {
+            return Ok(Arc::clone(snapshot) as _);
         }
-        self.cluster.live.fetch_add(1, Ordering::AcqRel);
-        Ok(Box::new(MockSnapshot {
-            data: if self.max_ts {
-                self.cluster.snapshot()
-            } else {
-                self.data.clone()
-            },
+        let snapshot = Arc::new(MockSnapshot {
+            data: if read_ts == self.start_ts { self.data.clone() } else { self.cluster.rows_at(read_ts) },
             cluster: Arc::clone(&self.cluster),
-            // Every statement of the transaction reads at what BEGIN took,
-            // which is also what the eventual publication is checked against.
-            start_ts: self.start_ts,
-        }))
+            start_ts: read_ts,
+            _open: Arc::clone(&self.open),
+        });
+        self.snapshot = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
     }
 
-    fn commit(
-        self: Box<Self>,
-        buffer: &MutationBuffer,
-    ) -> Result<u64, MysqlError> {
-        let staged = buffer.snapshot();
-        if staged.is_empty() {
-            return Ok(0);
-        }
-        if let Some(error) = self.cluster.injected_commit_failure() {
-            buffer.reset();
-            return Err(error);
-        }
-        for key in buffer.presume_not_exists_keys() {
-            if self.data.contains_key(&key) {
-                let hint = buffer.duplicate_key_hint_for(&key);
-                buffer.reset();
-                return Err(MysqlError::new(
-                    1062,
-                    *b"23000",
-                    format!("Duplicate entry '{}' for key '{}'", hint.value, hint.key),
-                ));
-            }
-        }
-        let commit_ts =
-            on_committed(self.commit_hook.as_ref(), self.start_ts, self.cluster.publish(staged, self.start_ts))?;
-        buffer.reset();
-        Ok(commit_ts)
-    }
-
-    fn rollback(self: Box<Self>) -> Result<(), StorageError> {
-        Ok(())
+    fn set_snapshot_read_options(&mut self, options: &tidb_kv::SnapshotReadOptions) {
+        self.cluster.read_options.lock().unwrap().push(options.clone());
     }
 
     fn is_pessimistic(&self) -> bool {
         self.pessimistic
     }
 
-    /// The fixture's snapshot takes no locks during execution, so every
-    /// statement reads at the timestamp its provider answers,
-    /// and its keys are locked by the statement's lock step.
-    fn deferred_statement_snapshot(
-        &self,
-        source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        if !self.pessimistic {
-            return Err(StorageError::Backend("only a pessimistic transaction reads at a statement timestamp".to_owned()));
-        }
-        let read_ts = source().map_err(StorageError::Backend)?.max(self.start_ts());
-        self.snapshot_at(read_ts)
-    }
-
-    fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.cluster.live.fetch_add(1, Ordering::AcqRel);
-        Ok(Box::new(MockSnapshot {
-            data: self.cluster.snapshot(),
-            cluster: Arc::clone(&self.cluster),
-            start_ts: read_ts,
-        }))
-    }
-
-    fn lock_keys(
-        &self,
-        lock_ctx: &mut tidb_kv::LockCtx,
-        _keys: &[tidb_kv::Key],
-        _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Result<(), StorageError> {
-        if !self.pessimistic {
-            return Err(StorageError::Backend("only a pessimistic transaction locks statement keys".to_owned()));
-        }
+    fn lock_keys(&mut self, lock_ctx: &mut tidb_kv::LockCtx, _keys: &[Key]) -> Result<(), tidb_kv::Error> {
         self.cluster.lock_keys(lock_ctx)
+    }
+
+    fn commit(self: Box<Self>, _call: &tidb_gocontext::Context) -> Result<u64, tidb_kv::Error> {
+        if let Some(error) = self.cluster.injected_commit_failure() {
+            return Err(error);
+        }
+        let buffer = MutationBuffer::new();
+        buffer.bind_native(self.start_ts, |_| Some(Arc::downgrade(&self.memdb)));
+        for key in buffer.presume_not_exists_keys() {
+            if self.data.contains_key(&key) {
+                let value = tidb_store_driver_txn::cluster_storage::select_staged_value(&self.memdb, &key);
+                let hint = tidb_store_driver_txn::txn_error::extract_key_exists_err(&key, &value, |id| {
+                    self.tables.get_table_info(id)
+                });
+                return Err(Box::new(
+                    tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()]),
+                ));
+            }
+        }
+        let published = self.cluster.publish(buffer.snapshot(), self.start_ts);
+        on_committed(self.commit_hook.as_ref(), self.start_ts, published)
     }
 }

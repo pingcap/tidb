@@ -61,14 +61,15 @@
 use tidb_kv::mem_buffer::MemBufferSnapshot;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
-use tidb_goruntime::sync::{Mutex, RwLock};
+use tidb_goruntime::sync::RwLock;
 
 use tidb_model::{GoShared, TableInfo};
 use tidb_kv::Key;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
+use tidb_kv::table_info_cache::TableInfoCache;
 use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorage};
 
 
@@ -268,51 +269,6 @@ impl NativeMemBuffer {
         if self.pending().is_none() {
             self.read(|b| b.inspect_stage(handle, inspect));
         }
-    }
-}
-
-/// Go `tikvTxn.idxNameCache`: the tables whose keys a transaction wrote,
-/// by physical and logical ID, so a duplicate found later -- by prewrite or
-/// a lock -- is named from the key and the schema
-/// (`extractKeyExistsErr`). A leaf lock: it is read while the transaction's
-/// own state is held.
-#[derive(Clone, Default)]
-pub struct TableInfoCache {
-    entries: Arc<Mutex<HashMap<i64, GoShared<TableInfo>>>>,
-    has_entries: Arc<AtomicBool>,
-}
-
-impl TableInfoCache {
-    /// Go `tikvTxn.CacheTableInfo`.
-    pub fn cache_table_info(&self, id: i64, info: &GoShared<TableInfo>) {
-        let mut cache = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(id, GoShared::clone(info));
-        // For partition table, also cached tblInfo with TableID for global index.
-        let table_id = info.read().id;
-        if table_id != id {
-            cache.insert(table_id, GoShared::clone(info));
-        }
-        self.has_entries.store(true, Ordering::Release);
-    }
-
-    /// Go `tikvTxn.extractKeyExistsErr` once `value`, the transaction's
-    /// staged value for `key` (`SelectValueHistory`), is read.
-    #[must_use]
-    pub fn extract_key_exists_err(&self, key: &[u8], value: &[u8]) -> DuplicateKeyHint {
-        if !self.has_entries.load(Ordering::Acquire) {
-            return crate::txn_error::extract_key_exists_err(key, value, |_| None);
-        }
-        let cache = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        crate::txn_error::extract_key_exists_err(key, value, |id| cache.get(&id).cloned())
-    }
-
-    fn clear(&self) {
-        if !self.has_entries.load(Ordering::Acquire) {
-            return;
-        }
-        let mut cache = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.clear();
-        self.has_entries.store(false, Ordering::Release);
     }
 }
 
@@ -595,11 +551,18 @@ impl MutationBuffer {
         drop(state);
         self.store_state(bound);
     }
-    /// The bound native transaction's start timestamp and MemDB, if any: a
-    /// session that serves another owner's transaction (Go's DDL step
+    /// The MemDB this buffer writes into, the bound transaction's if there is
+    /// one: a session that serves another owner's transaction (Go's DDL step
     /// session, whose `Txn()` is the step's) binds its own buffer to it.
-    pub fn native_binding(&self) -> Option<(u64, NativeMemDb)> {
-        self.state().memdb.bound.clone()
+    pub fn native_mem_db(&self) -> NativeMemDb {
+        let state = self.state();
+        match &state.memdb.bound {
+            Some((_, memdb)) => memdb.clone(),
+            None => {
+                state.memdb.local();
+                Arc::downgrade(state.memdb.local.get().expect("just made"))
+            }
+        }
     }
     /// The start timestamp of the bound native transaction, if any.
     pub fn native_owner(&self) -> Option<u64> {
@@ -649,8 +612,8 @@ impl MutationBuffer {
     ) -> Result<(), StorageError> {
         self.state().set_with_flags(key, value, flags, assertion)
     }
-    /// Go `tikvTxn.CacheTableInfo`: a table whose keys this transaction
-    /// writes, to name a duplicate a deferred absence check finds.
+    /// See [`TableInfoCache::cache_table_info`]: a table whose keys this
+    /// transaction writes.
     pub fn cache_table_info(&self, id: i64, info: &GoShared<TableInfo>) {
         self.idx_name_cache.cache_table_info(id, info);
     }
@@ -668,7 +631,12 @@ impl MutationBuffer {
             .state()
             .memdb
             .write(|buffer| select_staged_value(buffer, key));
-        self.idx_name_cache.extract_key_exists_err(key, &value)
+        self.extract_key_exists_err(key, &value)
+    }
+    /// Go `tikvTxn.extractKeyExistsErr`: names a duplicate from the tables
+    /// the statements cached.
+    fn extract_key_exists_err(&self, key: &[u8], value: &[u8]) -> DuplicateKeyHint {
+        crate::txn_error::extract_key_exists_err(key, value, |id| self.idx_name_cache.get_table_info(id))
     }
     /// Lists current native absence checks.
     pub fn presume_not_exists_keys(&self) -> BTreeSet<Vec<u8>> {
@@ -791,8 +759,7 @@ impl MutationBuffer {
                         key: "UNKNOWN".to_owned(),
                     }
                 } else {
-                    self.idx_name_cache
-                        .extract_key_exists_err(&error.already_exist.key, &error.value)
+                    self.extract_key_exists_err(&error.already_exist.key, &error.value)
                 };
                 Err(StorageError::Sql(tidb_terror::MysqlError::from_terror(
                     &tidb_kv::kv_errors::ERR_KEY_EXISTS
@@ -1213,7 +1180,7 @@ impl SwappableSnapshot {
     /// Binds the statement's read-timestamp snapshot into the read view (a
     /// slot without one drops it). [`Self::unbind`] releases it with the
     /// statement's snapshot.
-    pub fn bind_read_view(&self, snapshot: Box<dyn ClusterSnapshot>) {
+    pub fn bind_read_view(&self, snapshot: Arc<dyn ClusterSnapshot>) {
         if let Some(read_view) = &self.read_view {
             drop(read_view.bind(snapshot));
             self.read_view_bound.store(true, Ordering::Release);
@@ -1224,15 +1191,7 @@ impl SwappableSnapshot {
     ///
     /// A returned `Some` means the previous statement never unbound; the
     /// caller owns finishing it.
-    pub fn bind(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
-        self.bound
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(Arc::from(snapshot))
-    }
-
-    /// Binds a snapshot an earlier statement unbound back as it was.
-    pub fn bind_shared(&self, snapshot: Arc<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
+    pub fn bind(&self, snapshot: Arc<dyn ClusterSnapshot>) -> Option<Arc<dyn ClusterSnapshot>> {
         self.bound
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1304,10 +1263,6 @@ impl ClusterSnapshot for SwappableSnapshot {
 
     fn clear_snapshot_runtime_stats(&self) {
         self.with_bound(|snapshot| snapshot.clear_snapshot_runtime_stats());
-    }
-
-    fn set_not_fill_cache(&self, not_fill_cache: bool) {
-        self.with_bound(|snapshot| snapshot.set_not_fill_cache(not_fill_cache));
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
@@ -2119,7 +2074,7 @@ impl TableStorage for ClusterTableStorage {
         Box::new(self.clone())
     }
 
-    fn snapshot_reader_at(&self, snapshot: Box<dyn ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
+    fn snapshot_reader_at(&self, snapshot: Arc<dyn ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
         let slot = SwappableSnapshot::new();
         drop(slot.bind(snapshot));
         let mut next = (*self.shared).clone();
@@ -2321,6 +2276,7 @@ impl StorageIterator for MergedIterator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_goruntime::sync::Mutex;
     use crate::cluster_storage_test_util::*;
 
     /// A snapshot whose point reads each wait, up to a deadline, until
@@ -2944,13 +2900,13 @@ mod tests {
             data: [(b"a".to_vec(), b"first".to_vec())].into_iter().collect(),
             ..MockSnapshot::default()
         };
-        assert!(slot.bind(Box::new(SharedMockSnapshot::new(first))).is_none());
+        assert!(slot.bind(Arc::new(SharedMockSnapshot::new(first))).is_none());
         assert_eq!(store.get(&key(b"a")).unwrap(), b"first".to_vec());
 
         // The next statement's snapshot replaces it without touching the
         // table, which is the whole point of the slot.
         let previous = slot
-            .bind(Box::new(SharedMockSnapshot::new(MockSnapshot {
+            .bind(Arc::new(SharedMockSnapshot::new(MockSnapshot {
                 data: [(b"a".to_vec(), b"second".to_vec())].into_iter().collect(),
                 ..MockSnapshot::default()
             })))

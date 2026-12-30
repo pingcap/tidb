@@ -53,10 +53,6 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// ...)`, as `meta.NewReader` labels a metadata snapshot.
     fn set_request_source(&self, _source: &crate::RequestSource) {}
 
-    /// Go `snapshot.SetOption(kv.NotFillCache, ...)`: whether this handle's
-    /// transaction reads without filling TiKV's block cache.
-    fn set_not_fill_cache(&self, _not_fill_cache: bool) {}
-
     /// Go `snapshot.SetOption(kv.Priority, ...)`.
     fn set_priority(&self, _priority: crate::Priority) {}
 

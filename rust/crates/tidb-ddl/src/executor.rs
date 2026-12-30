@@ -11,8 +11,6 @@ use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnaps
 use crate::real_tikv_ddl::ddl_transaction_options;
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
-use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
-use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
 
 /// Go `executor.CreateTable`.
 pub fn create_table<E: ExecutorStore>(
@@ -646,16 +644,14 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     }
 
     fn open_meta(&self) -> Result<StatementMeta<SnapshotMetaSnapshot>, MysqlError> {
-        let transaction = self
+        let mut transaction = self
             .opener
             .begin()
             .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
             .map_err(cluster_ddl_error)?;
-        let transaction = SessionTransaction::new(transaction, ddl_transaction_options(), false);
+        ddl_transaction_options().apply(&mut transaction);
         let snapshot = SnapshotMetaSnapshot::new(
-            transaction
-                .snapshot()
-                .map_err(|error| MysqlError::unknown(error.to_string()))?,
+            transaction.snapshot() as Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
         )
         .with_auto_ids_opt(self.auto_ids.as_ref())
         .with_latest_info_schema(self.latest_schema());

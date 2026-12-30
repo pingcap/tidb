@@ -125,7 +125,7 @@ impl Storage for TestStore {
     fn begin(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
         unreachable!("the daemon opens no transaction")
     }
-    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+    fn get_snapshot(&self, _: u64) -> std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!("the daemon reads no snapshot")
     }
 }

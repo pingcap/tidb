@@ -126,11 +126,11 @@ impl PagedMetaSnapshot for TransactionMetaSnapshot<'_> {
 /// that: it has to read the catalog AND walk the table's rows through the
 /// executor's own [`ClusterSnapshot`] seam, and both must be served at the one
 /// timestamp whose write set they end up in. This adapter is what makes the
-/// two the same read: a `SessionTransaction` hands out as many
+/// two the same read: a transaction hands out as many
 /// [`ClusterSnapshot`] handles as are needed, all on the one transaction, and
 /// this turns one of them back into the loader's interface.
 pub struct SnapshotMetaSnapshot {
-    snapshot: Box<dyn ClusterSnapshot>,
+    snapshot: std::sync::Arc<dyn ClusterSnapshot>,
     /// The node's auto-ID service client.
     auto_ids: Option<std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     /// The node's latest schema image (see
@@ -140,13 +140,13 @@ pub struct SnapshotMetaSnapshot {
 
 impl SnapshotMetaSnapshot {
     /// Returns the same snapshot after reading metadata, so rows share its timestamp.
-    pub fn into_snapshot(self) -> Box<dyn ClusterSnapshot> {
+    pub fn into_snapshot(self) -> std::sync::Arc<dyn ClusterSnapshot> {
         self.snapshot
     }
 
     /// Binds one read handle.
     #[must_use]
-    pub fn new(snapshot: Box<dyn ClusterSnapshot>) -> Self {
+    pub fn new(snapshot: std::sync::Arc<dyn ClusterSnapshot>) -> Self {
         Self {
             snapshot,
             auto_ids: None,
@@ -448,8 +448,8 @@ mod tests {
         fn current_version(&self) -> Result<u64, tidb_kv::Error> {
             Ok(FLASHBACK_START_TS + 20)
         }
-        fn get_snapshot(&self, ver: u64) -> Box<dyn ClusterSnapshot> {
-            Box::new(FlashbackSnapshot(ver))
+        fn get_snapshot(&self, ver: u64) -> std::sync::Arc<dyn ClusterSnapshot> {
+            std::sync::Arc::new(FlashbackSnapshot(ver))
         }
     }
 

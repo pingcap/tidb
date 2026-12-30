@@ -187,7 +187,7 @@ impl RawTransaction for KvTransaction<'_> {
 }
 
 /// The `kv.Snapshot` Go `meta.NewReader(snapshot)` takes.
-pub struct SnapshotReader(pub(crate) Box<dyn ClusterSnapshot>);
+pub struct SnapshotReader(pub(crate) Arc<dyn ClusterSnapshot>);
 
 /// client-go's `defaultScanBatchSize`.
 const DEFAULT_SCAN_BATCH_SIZE: usize = 256;
@@ -258,7 +258,7 @@ impl RawTransaction for SnapshotReader {
 
 /// Go `meta.NewReader(snapshot)`: its reads are internal metadata requests.
 #[must_use]
-pub fn new_reader(snapshot: Box<dyn ClusterSnapshot>) -> Mutator<SnapshotReader> {
+pub fn new_reader(snapshot: Arc<dyn ClusterSnapshot>) -> Mutator<SnapshotReader> {
     Mutator::new_reader(SnapshotReader(snapshot))
 }
 

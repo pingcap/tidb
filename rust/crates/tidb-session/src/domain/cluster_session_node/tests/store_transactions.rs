@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+use tidb_store_driver_txn::cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer};
 use tidb_kv::Key;
 
 use tidb_domain_core::cluster_transactions::*;
@@ -59,10 +60,10 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
         };
         let pending = transactions
             .prepare_ts_future(TsFuture::Oracle { low_resolution: false }, "default", pessimistic, None);
-        let transaction = pending.wait(options).unwrap();
+        let mut transaction = pending.wait(options).unwrap();
         assert!(!oracle.fail.load(Ordering::Acquire));
         let buffer = MutationBuffer::new();
-        transaction.bind_mutation_buffer(&buffer);
+        bind_mutation_buffer(&mut *transaction, &buffer);
         buffer
             .stage_owned_batch([(
                 Key::from_bytes(b"absent"),
@@ -71,8 +72,7 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
                 tidb_kv::AssertionOp::AssertExist,
             )])
             .unwrap();
-        let error = transaction
-            .commit(&buffer)
+        let error = commit_mem_buffer(transaction, &buffer, Vec::new())
             .expect_err("fallback must retain Strict");
         assert_eq!(error.code, 8141, "{error:?}");
     }

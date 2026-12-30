@@ -612,7 +612,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// `isStaleness`): this backend's readers over `snapshot` alone, without
     /// the transaction's staged writes. `None` for a backend with no
     /// snapshot half.
-    fn snapshot_reader_at(&self, _snapshot: Box<dyn crate::cluster_storage::ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
+    fn snapshot_reader_at(&self, _snapshot: std::sync::Arc<dyn crate::cluster_storage::ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
         None
     }
 }

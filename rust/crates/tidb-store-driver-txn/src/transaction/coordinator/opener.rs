@@ -395,8 +395,8 @@ where
         self.store.current_timestamp().map_err(tidb_kv::Error::from)
     }
 
-    fn get_snapshot(&self, ver: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
-        Box::new(TikvStorage::get_snapshot(self, ver))
+    fn get_snapshot(&self, ver: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        Arc::new(TikvStorage::get_snapshot(self, ver))
     }
 }
 
@@ -441,7 +441,7 @@ where
         let buffer = crate::cluster_storage::MutationBuffer::new();
         buffer.bind_native(TikvTxn::start_ts(self), |_| Some(Arc::downgrade(self.mem_buffer())));
         self.set_idx_name_cache(buffer.table_info_cache());
-        Ok(Box::new(crate::cluster_storage::ClusterTableStorage::new(buffer, Arc::new(self.snapshot()))))
+        Ok(Box::new(crate::cluster_storage::ClusterTableStorage::new(buffer, self.snapshot())))
     }
 
     fn set_snapshot_runtime_stats(&mut self, stats: tidb_kv::SnapshotRuntimeStatsHandle) {
@@ -450,6 +450,106 @@ where
 
     fn set_commit_details(&mut self, slot: tikv_client::util::SharedCommitDetails) {
         TikvTxn::set_commit_details(self, slot);
+    }
+
+    fn set_schema_lease_checker(&mut self, checker: Arc<dyn tidb_kv::transaction::SchemaLeaseChecker>) {
+        TikvTxn::set_schema_lease_checker(self, checker);
+    }
+
+    fn set_enable_async_commit(&mut self, enable: bool) {
+        self.kv_txn.inner_mut().set_enable_async_commit(enable);
+    }
+
+    fn set_enable_1pc(&mut self, enable: bool) {
+        self.kv_txn.inner_mut().set_enable_one_pc(enable);
+    }
+
+    fn set_prewrite_encounter_lock_policy(&mut self, policy: tikv_client::PrewriteEncounterLockPolicy) {
+        TikvTxn::set_prewrite_encounter_lock_policy(self, policy);
+    }
+
+    fn set_commit_ts_upper_bound_check(&mut self, check: Arc<dyn Fn(u64) -> bool + Send + Sync>) {
+        TikvTxn::set_commit_ts_upper_bound_check(
+            self,
+            crate::session_commit_protocol::CommitTsUpperBoundCheck(check),
+        );
+    }
+
+    fn set_statement_kv_context(&mut self, context: tidb_kv::StatementKvContextCell) {
+        TikvTxn::set_statement_kv_context(self, context);
+    }
+
+    fn set_statement_assertion_level(&mut self, level: tidb_proto::KvrpcAssertionLevel) {
+        TikvTxn::set_statement_assertion_level(self, level);
+    }
+
+    fn set_snapshot_read_options(&mut self, options: &tidb_kv::SnapshotReadOptions) {
+        TikvTxn::set_snapshot_read_options(self, options);
+    }
+
+    fn reset_statement_reads(&mut self) {
+        TikvTxn::reset_statement_reads(self);
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.kv_txn.inner().is_read_only()
+    }
+
+    fn is_pessimistic(&self) -> bool {
+        TikvTxn::is_pessimistic(self)
+    }
+
+    fn get_mem_buffer(&mut self) -> Option<crate::cluster_storage::NativeMemDb> {
+        Some(Arc::downgrade(self.mem_buffer()))
+    }
+
+    fn set_table_info_cache(&mut self, cache: tidb_kv::table_info_cache::TableInfoCache) {
+        self.set_idx_name_cache(cache);
+    }
+
+    fn snapshot_at(
+        &mut self,
+        read_ts: u64,
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, tidb_kv::Error> {
+        Ok(TikvTxn::snapshot_at(self, read_ts))
+    }
+
+    fn get_snapshot(
+        &mut self,
+        read_ts: u64,
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, tidb_kv::Error> {
+        Ok(Arc::new(self.committed_snapshot(read_ts)))
+    }
+
+    fn point_rpc_counts(&self) -> (u64, u64) {
+        self.snapshot_point_rpc_counts()
+    }
+
+    fn lock_keys(&mut self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[tidb_kv::Key]) -> Result<(), tidb_kv::Error> {
+        // Go's `LockKeys` runs on the statement's ctx, which carries no
+        // deadline of its own: each lock RPC is bounded by the client's
+        // request timeout.
+        self.lock_keys_in_statement(lock_ctx, keys, &tidb_gocontext::Context::background())
+    }
+
+    fn start_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        TikvTxn::start_fair_locking(self)
+    }
+
+    fn retry_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        TikvTxn::retry_fair_locking(self)
+    }
+
+    fn cancel_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        TikvTxn::cancel_fair_locking(self)
+    }
+
+    fn done_fair_locking(&mut self) -> Result<(), tidb_kv::Error> {
+        TikvTxn::done_fair_locking(self)
+    }
+
+    fn is_in_fair_locking_mode(&self) -> bool {
+        TikvTxn::is_in_fair_locking_mode(self)
     }
 
     fn get(

@@ -470,7 +470,6 @@ pub trait PessimisticDmlSession {
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[tidb_kv::Key],
-        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<(), tidb_kv::storage::StorageError>>;
 
     /// Go `handlePessimisticDML`'s lock step for the statement that just
@@ -559,14 +558,13 @@ pub trait PessimisticDmlSession {
         }
         // Go `extractKeyExistsErr` names a duplicate the lock meets from the
         // transaction's cached table infos, keys of earlier statements too.
-        let duplicate_hints = self.statement_buffer().table_info_cache();
         let Some((for_update_ts, kv_context)) = self.lock_ctx_inputs() else {
             return Ok(());
         };
         let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
         let start_locking = tidb_goruntime::time::Instant::now();
-        let locked = self.lock_txn_keys(&mut lock_ctx, &keys, duplicate_hints);
+        let locked = self.lock_txn_keys(&mut lock_ctx, &keys);
         locking.record(start_locking);
         self.publish_lock_waiting(false);
         locked.unwrap_or(Ok(())).map_err(|error| {

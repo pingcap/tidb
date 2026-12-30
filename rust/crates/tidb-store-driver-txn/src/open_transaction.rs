@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
-use tidb_kv::transaction::SchemaLeaseChecker;
+use tidb_kv::kv_storage::Transaction;
 use tidb_terror::MysqlError;
 
 use crate::cluster_storage::MutationBuffer;
@@ -33,9 +33,6 @@ use crate::session_commit_protocol::SessionTransactionOptions;
 /// same timestamp -- which is what makes a racing writer a write conflict
 /// instead of a silent overwrite.
 pub trait OpenClusterTransaction: Send {
-    /// Production stores expose the client MemDB to executor staging.
-    fn bind_mutation_buffer(&self, _buffer: &MutationBuffer) {}
-
     /// The transaction timestamp shared by every statement until it ends.
     fn start_ts(&self) -> u64;
 
@@ -76,48 +73,19 @@ pub trait OpenClusterTransaction: Send {
         Ok(())
     }
 
-    /// Go `KVTxn.SetOption(kv.RequestSource...)` after `Begin`.
-    fn set_request_source(&self, _source: &tidb_kv::RequestSource) {}
-
     /// Refreshes the current statement's pessimistic existence-check setting.
     fn set_statement_assertion_level(
         &self,
         level: tidb_proto::KvrpcAssertionLevel,
     ) -> Result<(), StorageError>;
 
-    /// Go `txn.SetOption(kv.SchemaChecker, checker)`: the commit asks it
-    /// whether the schema the transaction was planned against is still in
-    /// force.
-    fn set_schema_lease_checker(&mut self, _checker: Arc<dyn SchemaLeaseChecker>) {}
-
-    /// Go `txn.SetOption(kv.EnableAsyncCommit, ...)` and
-    /// `SetOption(kv.Enable1PC, ...)`.
-    fn set_commit_protocol(&mut self, _protocol: crate::transaction::CommitProtocol) {}
-
-    /// Go `kv.TxnSource`: who writes the transaction, for TiCDC. A tier
-    /// without a TiKV client has nobody to tell.
-    fn set_txn_source(&mut self, _source: u64) {}
-
-    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`. A tier
-    /// without a TiKV client prewrites nothing.
-    fn set_prewrite_encounter_lock_policy(
-        &mut self,
-        _policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
-    ) {
-    }
-
-    /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`: the
-    /// commit fails on a commit ts the check refuses. A tier with no commit
-    /// ts commits unchecked.
-    fn set_commit_ts_upper_bound_check(
-        &mut self,
-        _check: crate::session_commit_protocol::CommitTsUpperBoundCheck,
-    ) {
-    }
+    /// Go `txn.SetOption(...)`: `set` runs over the valid transaction. One no
+    /// statement activated has nothing to commit, and takes no option.
+    fn set_options(&mut self, _set: &mut dyn FnMut(&mut dyn Transaction)) {}
 
     /// One statement's read handle. Dropping it ends the statement, never the
     /// transaction.
-    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError>;
+    fn snapshot(&self) -> Result<Arc<dyn ClusterSnapshot>, StorageError>;
 
     /// Publishes the staged writes at the transaction's own start timestamp and
     /// empties the buffer.
@@ -174,15 +142,15 @@ pub trait OpenClusterTransaction: Send {
     fn deferred_statement_snapshot(
         &self,
         _source: ForUpdateTsSource,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        Err(StorageError::Backend("only a pessimistic transaction reads at a statement timestamp".to_owned()))
+    ) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        Err(reads_at_start_ts())
     }
 
     /// A read handle at an explicit statement timestamp -- the pessimistic
     /// retry's advanced `for_update_ts`. Only a pessimistic transaction can
     /// serve one.
-    fn snapshot_at(&self, _read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        Err(StorageError::Backend("only a pessimistic transaction reads at a statement timestamp".to_owned()))
+    fn snapshot_at(&self, _read_ts: u64) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        Err(reads_at_start_ts())
     }
 
     /// Go `txn.LockKeys(ctx, lockCtx, keys)` of the statement's lock step
@@ -193,7 +161,6 @@ pub trait OpenClusterTransaction: Send {
         &self,
         _lock_ctx: &mut tidb_kv::LockCtx,
         _keys: &[tidb_kv::Key],
-        _duplicate_hints: crate::cluster_storage::TableInfoCache,
     ) -> Result<(), StorageError> {
         Err(StorageError::Backend("only a pessimistic transaction locks statement keys".to_owned()))
     }
@@ -205,6 +172,13 @@ pub trait OpenClusterTransaction: Send {
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
         None
     }
+}
+
+/// Go's pessimistic providers alone read past the start timestamp: an
+/// optimistic caller would mix timestamps under snapshot isolation.
+#[must_use]
+pub fn reads_at_start_ts() -> StorageError {
+    StorageError::Backend("only a pessimistic transaction reads at a statement timestamp".to_owned())
 }
 
 /// Go `baseTxnContextProvider`'s steps on the session's pending transaction

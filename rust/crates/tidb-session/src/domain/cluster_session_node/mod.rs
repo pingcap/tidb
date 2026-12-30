@@ -50,7 +50,7 @@
 //! read alone cannot tell a point-get `SELECT` from an `UPDATE`'s
 //! read-before-write or from one row lookup of a double read. Inside `BEGIN`
 //! ... `COMMIT` the connection holds
-//! one [`SessionTransaction`], every statement reads through it at the single
+//! one transaction ([`LazyTxn`]), every statement reads through it at the single
 //! timestamp `BEGIN` took, and `COMMIT` prewrites the accumulated buffer on
 //! that same transaction. That is Go's one `kv.Transaction` per session: later
 //! statements do not see commits made after `BEGIN` (repeatable read), and a
@@ -163,7 +163,7 @@
 //!
 //! [`ClusterTableStorage`]: tidb_store_driver_txn::cluster_storage::ClusterTableStorage
 //! [`TikvSnapshot`]: tidb_store_driver_txn::transaction::snapshot::TikvSnapshot
-//! [`SessionTransaction`]: tidb_store_driver_txn::cluster_table_storage::SessionTransaction
+//! [`LazyTxn`]: crate::lazy_transaction::LazyTxn
 
 use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use crate::statement_lifecycle::CatalogFollowing as _;
@@ -369,9 +369,6 @@ pub struct NodeConn {
     /// The catalog the session follows.
     follower: catalog_follower::CatalogFollower,
     commit_hooks: crate::store_session::CommitHooksFactory,
-    /// This connection's staged writes, published by `COMMIT` (or by the end
-    /// of an autocommit statement).
-    buffer: MutationBuffer,
     /// This connection's id, the registry's key.
     connection_id: u64,
     /// Go `LoadDataVarKey` / `LoadStatsVarKey`: the statement a LOCAL load
@@ -782,15 +779,6 @@ impl<'s> ClusterServerSession<'s> {
     #[must_use]
     pub fn commit_hooks(&self) -> Box<dyn CommitHooks> {
         (self.node.commit_hooks)(&self.session, self.node.follower.schema_version())
-    }
-
-    /// The borrowed context one statement runs in.
-    /// Hands the staged buffer back to the DDL step that lent it (see
-    /// [`TxnManager::release_buffer`]); the session closes over a fresh one.
-    pub(crate) fn release_step_buffer(&mut self) {
-        let node = &mut *self.node;
-        node.txn.release_buffer();
-        node.buffer = MutationBuffer::new();
     }
 
     /// See [`StatementLifecycle::retry_after_query_error`].

@@ -927,7 +927,7 @@ fn a_failed_autocommit_statement_publishes_nothing() {
 fn staged_handles(session: &Session, table_id: i64) -> Vec<i64> {
     session
         .node()
-        .buffer
+        .txn.buffer()
         .snapshot()
         .into_iter()
         .filter_map(|(key, _)| {
@@ -971,7 +971,7 @@ fn a_failed_statement_leaves_no_bytes_of_its_own_in_the_mutation_buffer() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (3, 30)")
         .expect("first insert");
-    let staged_before = session.node().buffer.snapshot();
+    let staged_before = session.node().txn.buffer().snapshot();
     assert_eq!(staged_handles(&session, 101), vec![3]);
 
     assert!(session
@@ -980,7 +980,7 @@ fn a_failed_statement_leaves_no_bytes_of_its_own_in_the_mutation_buffer() {
         .is_err());
     // Not merely "no new rows are visible": the staged bytes ARE the ones
     // the failing statement started from.
-    assert_eq!(session.node().buffer.snapshot(), staged_before);
+    assert_eq!(session.node().txn.buffer().snapshot(), staged_before);
 
     session
         .node_conn()
@@ -1071,7 +1071,7 @@ fn rollback_to_a_savepoint_restores_the_buffer_and_keeps_the_transaction_open() 
             .unwrap(),
         Some(true)
     );
-    let staged_at_savepoint = session.node().buffer.snapshot();
+    let staged_at_savepoint = session.node().txn.buffer().snapshot();
     session
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (2, 20)")
@@ -1086,7 +1086,7 @@ fn rollback_to_a_savepoint_restores_the_buffer_and_keeps_the_transaction_open() 
             .unwrap(),
         Some(true)
     );
-    assert_eq!(session.node().buffer.snapshot(), staged_at_savepoint);
+    assert_eq!(session.node().txn.buffer().snapshot(), staged_at_savepoint);
     assert_eq!(staged_handles(&session, 101), vec![1]);
     assert_eq!(cluster.publications.load(Ordering::Acquire), 0);
 

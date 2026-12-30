@@ -409,8 +409,8 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     }
 
     /// Go `tikvTxn.IsInFairLockingMode`.
-    pub fn is_in_fair_locking_mode(&mut self) -> bool {
-        self.kv_txn.inner_mut().is_in_aggressive_locking_mode()
+    pub fn is_in_fair_locking_mode(&self) -> bool {
+        self.kv_txn.inner().is_in_aggressive_locking_mode()
     }
 }
 

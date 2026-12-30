@@ -56,7 +56,7 @@ impl PessimisticRRTxnContextProvider {
         }
     }
 
-    fn retry_snapshot(&self) -> Option<Result<Box<dyn ClusterSnapshot>, MysqlError>> {
+    fn retry_snapshot(&self) -> Option<Result<Arc<dyn ClusterSnapshot>, MysqlError>> {
         self.retry_ts.map(|ts| self.txn.snapshot_at(ts).map_err(MysqlError::from))
     }
 }
@@ -91,7 +91,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         _cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
         // No retry moves Go's `getTxnStartTS`.
         self.txn.snapshot().map_err(MysqlError::from)
     }
@@ -99,7 +99,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
         self.retry_snapshot().unwrap_or_else(|| {
             let source = super::for_update_ts_source(
                 Arc::clone(&self.optimize_for_not_fetching_latest_ts),
@@ -331,7 +331,7 @@ mod tests {
         fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }
-        fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
+        fn snapshot(&self) -> Result<Arc<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
             Err(tidb_kv::storage::StorageError::Backend("unused".to_owned()))
         }
         fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, MysqlError> {
@@ -354,7 +354,7 @@ mod tests {
         fn deferred_statement_snapshot(
             &self,
             source: tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource,
-        ) -> Result<Box<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
+        ) -> Result<Arc<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
             *self.source.lock().unwrap() = Some(source);
             Err(tidb_kv::storage::StorageError::Backend("captured".to_owned()))
         }

@@ -47,7 +47,7 @@ use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_domain_core::cluster_transactions::ClusterTransactions;
 use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
-use crate::lazy_transaction::{ConstantFuture, LazyClusterTransaction, OracleFuture, TransactionOpener};
+use crate::lazy_transaction::{ConstantFuture, LazyTxn, OracleFuture, TransactionOpener};
 use crate::Session;
 use tidb_metrics::ttl::TTL_INSERT_ROWS_COUNT;
 use tidb_txninfo::txn_info::TxnRunningState;
@@ -258,7 +258,7 @@ impl TxnStart {
         self,
         future: Box<dyn tidb_domain_core::cluster_transactions::TxnFuture>,
         options: SessionTransactionOptions,
-    ) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
+    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, StorageError> {
         let begin = tidb_goruntime::time::Instant::now();
         let transaction = future.wait(options);
         // Go `txnFuture.wait`.
@@ -698,10 +698,10 @@ impl TxnManager {
             let start = TxnStart::new(session, read_ts);
             Box::new(move |pipelined| {
                 let future = start.prepare(&*transactions, &resource_group, pessimistic, pipelined);
-                Box::new(move |options| start.wait(future, options.clone()))
+                Box::new(move |options| start.wait(future, options))
             })
         };
-        let txn: Box<dyn OpenClusterTransaction> = Box::new(LazyClusterTransaction::new_unprepared(
+        let txn = Box::new(LazyTxn::new_unprepared(
             pessimistic,
             Self::statement_transaction_options(session),
             self.buffer.clone(),
@@ -732,9 +732,8 @@ impl TxnManager {
     ) {
         let future = tidb_domain_core::cluster_transactions::TsFuture::Constant(ts);
         let future = self.transactions.prepare_ts_future(future, resource_group, false, None);
-        let opener: TransactionOpener = Box::new(move |options| future.wait(options.clone()));
-        let txn: Box<dyn OpenClusterTransaction> =
-            Box::new(LazyClusterTransaction::new_implicit_read(options, opener));
+        let opener: TransactionOpener = Box::new(move |options| future.wait(options));
+        let txn = Box::new(LazyTxn::new_implicit_read(options, opener));
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
         self.could_retry = false;
         self.txn = Some(EnteredTxn {
@@ -771,13 +770,6 @@ impl TxnManager {
     #[must_use]
     pub fn buffer(&self) -> &MutationBuffer {
         &self.buffer
-    }
-
-    /// Gives up the staged buffer to the owner it was lent by, keeping a
-    /// fresh one: a DDL step session's buffer is the step's (Go `w.sess`'s
-    /// transaction), which the step, not the session, commits or drops.
-    pub(crate) fn release_buffer(&mut self) {
-        self.buffer = MutationBuffer::new();
     }
 
     /// The store the session's transactions open on.
@@ -940,9 +932,9 @@ impl TxnManager {
         let future = start.prepare(&*self.transactions, resource_group, pessimistic, None);
         let transaction =
             start.wait(future, Self::statement_transaction_options(session)).map_err(MysqlError::from)?;
-        transaction.bind_mutation_buffer(&self.buffer);
         related.check_activated().map_err(|error| error.to_mysql_error())?;
-        self.set_explicit(transaction, pessimistic, &session.isolation_for_provider());
+        let txn = Box::new(LazyTxn::new_active(pessimistic, transaction, &self.buffer));
+        self.set_explicit(txn, pessimistic, &session.isolation_for_provider());
         self.pin_schema(session, schema_version);
         Ok(())
     }
@@ -1309,25 +1301,32 @@ impl TxnManager {
                 related.push(*id);
             }
         }
-        // Go: "transactions that skipped MDL on any table must use standard
-        // 2PC to re-validate schema at commitTS after prewrite".
-        if !skipped.is_empty() {
-            transaction.set_commit_protocol(tidb_store_driver_txn::transaction::CommitProtocol::two_phase_only());
-        }
-        if let Some(checker) = hooks.schema_lease_checker(related, skipped) {
-            transaction.set_schema_lease_checker(checker);
-        }
-        transaction.set_txn_source(Self::txn_source(session)?);
-        if let Some(renew) = renew {
-            transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
-        }
+        let two_phase_commit = !skipped.is_empty();
+        let mut checker = hooks.schema_lease_checker(related, skipped);
+        let source = Self::txn_source(session)?;
         // Go: "If an auto-commit optimistic transaction can retry in
         // pessimistic mode, do not resolve locks when prewrite": the retry
         // waits for them, within `innodb_lock_wait_timeout`. COMMIT has left
         // `InTxn` when it reaches here.
-        if self.could_retry && session.is_autocommit() && !transaction.is_pessimistic() {
-            transaction.set_prewrite_encounter_lock_policy(PrewriteEncounterLockPolicy::NoResolve);
-        }
+        let no_resolve = self.could_retry && session.is_autocommit() && !transaction.is_pessimistic();
+        transaction.set_options(&mut |transaction| {
+            // Go: "transactions that skipped MDL on any table must use
+            // standard 2PC to re-validate schema at commitTS after prewrite".
+            if two_phase_commit {
+                transaction.set_enable_async_commit(false);
+                transaction.set_enable_1pc(false);
+            }
+            if let Some(checker) = checker.take() {
+                transaction.set_schema_lease_checker(checker);
+            }
+            transaction.set_txn_source(source);
+            if let Some(renew) = renew {
+                transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check().0);
+            }
+            if no_resolve {
+                transaction.set_prewrite_encounter_lock_policy(PrewriteEncounterLockPolicy::NoResolve);
+            }
+        });
         Ok(())
     }
 

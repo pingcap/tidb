@@ -44,17 +44,16 @@ pub struct TikvTxn<S: PdClient> {
     authority_id: u64,
     /// Go `tikvSnapshot` over this transaction's union store: its reads,
     /// shared with every reader of the transaction.
-    snapshot: TikvSnapshot<S>,
+    snapshot: Arc<TikvSnapshot<S>>,
     /// The statement's snapshot at a timestamp other than `start_ts` (Go
     /// `getSnapshotByTS`'s `GetSnapshotWithTS`), which the statement's
     /// readers at that timestamp share.
-    ts_snapshot: Option<TikvSnapshot<S>>,
+    ts_snapshot: Option<Arc<TikvSnapshot<S>>>,
     /// Go `tikvTxn.idxNameCache`: the tables the transaction wrote, which
     /// `extractKeyExistsErr` names a duplicate from (the SQL buffer's cache,
-    /// shared).
-    /// Go `tikvTxn.idxNameCache`, installed by the statements that write
+    /// shared), installed by the statements that write
     /// (`None` until one does: an empty cache, kept unallocated).
-    idx_name_cache: Option<crate::cluster_storage::TableInfoCache>,
+    idx_name_cache: Option<tidb_kv::table_info_cache::TableInfoCache>,
     /// Go `KVTxn.isPessimistic`.
     pessimistic: bool,
     /// The statement values last installed on the client transaction.
@@ -158,12 +157,12 @@ impl<S: PdClient> TikvTxn<S> {
         let pipelined_dml = transaction.is_pipelined();
         let kv_txn =
             tikv_client::transaction::SyncTransaction::new(transaction, Arc::clone(store.runtime()));
-        let snapshot = TikvSnapshot::new(
+        let snapshot = Arc::new(TikvSnapshot::new(
             kv_txn.get_union_store(),
             calls.clone(),
             start_ts,
             snapshot_stats,
-        );
+        ));
         let mut txn = Box::new(Self {
             snapshot,
             ts_snapshot: None,
@@ -433,8 +432,8 @@ impl<S: PdClient> TikvTxn<S> {
     }
     /// Go `KVTxn.GetSnapshot`: this transaction's reads, which readers share.
     #[must_use]
-    pub fn snapshot(&self) -> TikvSnapshot<S> {
-        self.snapshot.clone()
+    pub fn snapshot(&self) -> Arc<TikvSnapshot<S>> {
+        Arc::clone(&self.snapshot)
     }
     /// Go `derr.ToTiDBErr(err)` of a transaction call's failure, as
     /// `tikvSnapshot` / `tikvTxn` return it.
@@ -463,15 +462,15 @@ impl<S: PdClient> TikvTxn<S> {
     /// statement's other readers at that timestamp. A shared snapshot is never
     /// moved to a reader's timestamp: concurrent readers at two timestamps
     /// (a locking and a plain branch of one UNION) would read at each other's.
-    pub fn snapshot_at(&mut self, read_ts: u64) -> TikvSnapshot<S> {
+    pub fn snapshot_at(&mut self, read_ts: u64) -> Arc<TikvSnapshot<S>> {
         if read_ts == self.start_ts {
-            return self.snapshot.clone();
+            return Arc::clone(&self.snapshot);
         }
         if let Some(snapshot) = self.ts_snapshot.as_ref().filter(|snapshot| snapshot.read_ts() == read_ts) {
-            return snapshot.clone();
+            return Arc::clone(snapshot);
         }
-        let snapshot = self.snapshot_with_ts(read_ts, true);
-        self.ts_snapshot = Some(snapshot.clone());
+        let snapshot = Arc::new(self.snapshot_with_ts(read_ts, true));
+        self.ts_snapshot = Some(Arc::clone(&snapshot));
         snapshot
     }
     /// Go `txn.SetOption(kv.SnapshotTS, ts)`, which a READ COMMITTED provider
@@ -584,7 +583,7 @@ impl<S: PdClient> TikvTxn<S> {
     }
     /// Go `tikvTxn.CacheTableInfo`'s cache: the SQL buffer's, which the
     /// executors fill.
-    pub fn set_idx_name_cache(&mut self, cache: crate::cluster_storage::TableInfoCache) {
+    pub fn set_idx_name_cache(&mut self, cache: tidb_kv::table_info_cache::TableInfoCache) {
         self.idx_name_cache = Some(cache);
     }
     /// Go `tikvTxn.Commit(ctx)`: client-go's commit of the staged buffer, its
@@ -628,10 +627,9 @@ impl<S: PdClient> TikvTxn<S> {
         } else {
             crate::cluster_storage::select_staged_value(self.kv_txn.get_mem_buffer(), key)
         };
-        let hint = self
-            .idx_name_cache
-            .get_or_insert_with(Default::default)
-            .extract_key_exists_err(key, &value);
+        let hint = crate::txn_error::extract_key_exists_err(key, &value, |id| {
+            self.idx_name_cache.as_ref().and_then(|cache| cache.get_table_info(id))
+        });
         tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()])
     }
     /// Go `KVTxn.Rollback`: ends the transaction and releases its locks

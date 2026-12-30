@@ -72,8 +72,8 @@ impl Storage for SharedStore {
     fn current_version(&self) -> TxnResult<u64> {
         Ok(self.0.ts.fetch_add(1, Ordering::SeqCst) + 1)
     }
-    fn get_snapshot(&self, _: u64) -> Box<dyn ClusterSnapshot> {
-        Box::new(MemSnapshot(self.0.data.lock().unwrap().clone()))
+    fn get_snapshot(&self, _: u64) -> Arc<dyn ClusterSnapshot> {
+        Arc::new(MemSnapshot(self.0.data.lock().unwrap().clone()))
     }
 }
 

@@ -1629,9 +1629,9 @@ impl tidb_kv::kv_storage::Storage for MemoryStore {
         unreachable!()
     }
 
-    fn get_snapshot(&self, ver: u64) -> Box<dyn ClusterSnapshot> {
+    fn get_snapshot(&self, ver: u64) -> Arc<dyn ClusterSnapshot> {
         self.timestamps.lock().unwrap().push(ver);
-        Box::new(MemorySnapshot {
+        Arc::new(MemorySnapshot {
             data: Mutex::new(self.snapshot.clone()),
             marks: Arc::clone(&self.marks),
         })
@@ -2279,7 +2279,7 @@ impl tidb_kv::kv_storage::Storage for RecordedMvcc {
         unreachable!()
     }
 
-    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+    fn get_snapshot(&self, _: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }
@@ -2370,7 +2370,7 @@ impl tidb_kv::kv_storage::Storage for PlainStore {
     fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+    fn get_snapshot(&self, _: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }
@@ -2385,7 +2385,7 @@ impl tidb_kv::kv_storage::Storage for HelperStore {
     fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+    fn get_snapshot(&self, _: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!()
     }
 }

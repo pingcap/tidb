@@ -2403,7 +2403,7 @@ fn assert_global_statistics_and_session_bindings_match_go(connection_id: u64) {
 /// The retry exists so the statement recomputes from the winner's committed
 /// row: Go re-runs it after `UpdateForUpdateTS`, and every read of the
 /// re-executed statement -- point get and range scan alike -- uses the new
-/// timestamp. This tier moved only the point path: `SessionSnapshot::start_ts`
+/// timestamp. This tier moved only the point path: the snapshot's `start_ts`
 /// answered the transaction's `start_ts` while ignoring the statement's
 /// `read_ts`, and that value is what stamps `request.snapshot_ts` for a
 /// pushdown (`tidb-executor/src/cluster_storage.rs`). A range-shaped DML
@@ -2651,13 +2651,13 @@ fn shared_update_record_uses_cluster_statement_buffer() {
         &mut session,
         "INSERT INTO test.merged_update VALUES (3,50,60)",
     );
-    let before = session.node().buffer.snapshot();
+    let before = session.node().txn.buffer().snapshot();
     let error = match session.node_conn().execute("UPDATE test.merged_update a JOIN test.merged_update b ON a.id=b.id SET a.id=IF(a.id=1,11,3) WHERE a.id<3") {
         Err(error) => error,
         Ok(_) => panic!("the later duplicate must fail the statement"),
     };
     assert_eq!(error.code, 1062);
-    assert_eq!(session.node().buffer.snapshot(), before);
+    assert_eq!(session.node().txn.buffer().snapshot(), before);
     session.node_conn().control_transaction("COMMIT").unwrap();
     let mut reader = stack.factory.open_session(session_context(684)).unwrap();
     assert_eq!(
@@ -3126,7 +3126,7 @@ fn deferred_uniqueness_batch_terminal_dml_error_aborts_prior_writes() {
     );
     assert!(!session.in_transaction());
     assert!(session.node().txn.explicit().is_none());
-    assert!(session.node().buffer.is_empty());
+    assert!(session.node().txn.buffer().is_empty());
     assert!(rows(&mut session, "SELECT * FROM t").is_empty());
     rows(&mut session, "INSERT INTO t VALUES (2)");
     assert_eq!(

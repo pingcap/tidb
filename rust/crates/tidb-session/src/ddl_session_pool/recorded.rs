@@ -154,7 +154,7 @@ impl RecordedDdlSession {
         use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
         use tidb_kv::kv_storage::Storage as _;
         let at = self.opener.current_version().map_err(|e| error(e.to_string()))?;
-        let snapshot = Box::new(self.opener.get_snapshot(at));
+        let snapshot = Arc::new(self.opener.get_snapshot(at));
         let after: BTreeMap<_, _> = pairs(&mut SnapshotMetaSnapshot::new(snapshot))?
             .into_iter()
             .collect();

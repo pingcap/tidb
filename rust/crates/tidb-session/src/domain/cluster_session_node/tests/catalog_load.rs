@@ -434,7 +434,7 @@ fn wide_sql_runs_on_cluster_storage_without_committing() {
     // The rows are staged, not committed: the cluster is untouched and the
     // session's buffer holds the bytes.
     assert_eq!(node.rows(), 0);
-    assert_eq!(session.node().buffer.len(), 3);
+    assert_eq!(session.node().txn.buffer().len(), 3);
 
     // The whole read path -- scan, WHERE, an expression over columns,
     // ORDER BY -- runs over the buffer-in-front-of-snapshot storage.

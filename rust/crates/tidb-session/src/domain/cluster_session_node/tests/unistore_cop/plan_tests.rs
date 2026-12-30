@@ -1072,7 +1072,7 @@ fn deferred_uniqueness_batch_binary_prepared_dml_shares_abort_policy() {
     assert_eq!(error.code, 8147, "{error:?}");
     assert!(!session.in_transaction());
     assert!(session.node().txn.explicit().is_none());
-    assert!(session.node().buffer.is_empty());
+    assert!(session.node().txn.buffer().is_empty());
     assert!(rows(&mut session, "SELECT * FROM t").is_empty());
 }
 

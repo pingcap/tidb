@@ -87,8 +87,8 @@ impl ClusterServerSession<'_> {
             return Ok(());
         }
         let transaction = self.node.txn.explicit().expect("checked above");
-        let mut snapshot = transaction.snapshot().map_err(MysqlError::from)?;
-        set_resource_group_tagger_for_multi_stmt_prefetch(snapshot.as_mut(), sqls);
+        let snapshot = transaction.snapshot().map_err(MysqlError::from)?;
+        set_resource_group_tagger_for_multi_stmt_prefetch(&*snapshot, sqls);
         let to_keys = |keys: &[Vec<u8>]| keys.iter().cloned().map(tidb_kv::Key::from_bytes).collect::<Vec<_>>();
         let idx_vals = snapshot
             .batch_get(&to_keys(&idx_keys))
@@ -136,7 +136,7 @@ impl ClusterServerSession<'_> {
 
 /// Go `setResourceGroupTaggerForMultiStmtPrefetch`: with Top SQL on, the
 /// prefetch's reads carry the whole query's SQL digest.
-fn set_resource_group_tagger_for_multi_stmt_prefetch(snapshot: &mut dyn ClusterSnapshot, sqls: &str) {
+fn set_resource_group_tagger_for_multi_stmt_prefetch(snapshot: &dyn ClusterSnapshot, sqls: &str) {
     if !tidb_topsql_state::top_profiling_enabled() {
         return;
     }

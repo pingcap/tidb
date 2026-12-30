@@ -36,23 +36,16 @@ pub fn create_cross_ks_session(
     connection_id: u64,
 ) -> Result<Session, MysqlError> {
     let transactions = target.transactions.clone();
-    create_cross_ks_session_over(
-        current_keyspace,
-        target,
-        connection_id,
-        transactions,
-        MutationBuffer::new(),
-    )
+    create_cross_ks_session_over(current_keyspace, target, connection_id, transactions)
 }
 
-/// [`create_cross_ks_session`] over the given transactions and buffer (Go:
-/// a target session whose `kv.Transaction` is a DDL step's).
+/// [`create_cross_ks_session`] over the given transactions (Go: a target
+/// session whose `kv.Transaction` is a DDL step's).
 pub(crate) fn create_cross_ks_session_over(
     current_keyspace: &str,
     target: Arc<CrossKsSessionResources>,
     connection_id: u64,
     transactions: Arc<dyn ClusterTransactions>,
-    buffer: MutationBuffer,
 ) -> Result<Session, MysqlError> {
     if current_keyspace == target.keyspace {
         return Err(MysqlError::unknown(
@@ -61,6 +54,7 @@ pub(crate) fn create_cross_ks_session_over(
     }
     let slot = Arc::new(SwappableSnapshot::new());
     let handle: Arc<dyn ClusterSnapshot> = slot.clone();
+    let buffer = MutationBuffer::new();
     let mut storage = ClusterTableStorage::new(buffer.clone(), handle);
     if let Some(client) = target.store.get_client() {
         storage = storage.with_client(client);
@@ -98,7 +92,6 @@ pub(crate) fn create_cross_ks_session_over(
             });
             move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
         }),
-        buffer,
         connection_id,
         parked_local_infile: None,
         new_txn_in_stmt: None,

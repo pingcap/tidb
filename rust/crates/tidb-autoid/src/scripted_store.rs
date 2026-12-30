@@ -64,7 +64,7 @@ impl Storage for Handle {
         let ts = self.0.begun.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         Ok(Box::new(Txn { store: Arc::clone(&self.0), start_ts: ts }))
     }
-    fn get_snapshot(&self, _: u64) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+    fn get_snapshot(&self, _: u64) -> Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         unreachable!("the test reads no snapshot")
     }
 }

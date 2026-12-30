@@ -128,15 +128,15 @@ impl<S: Storage> Storage for InjectedStore<S> {
         self.storage.current_version()
     }
 
-    fn get_snapshot(&self, ver: u64) -> Box<dyn ClusterSnapshot> {
-        Box::new(InjectedSnapshot { snapshot: self.storage.get_snapshot(ver), cfg: self.cfg.clone() })
+    fn get_snapshot(&self, ver: u64) -> Arc<dyn ClusterSnapshot> {
+        Arc::new(InjectedSnapshot { snapshot: self.storage.get_snapshot(ver), cfg: self.cfg.clone() })
     }
 }
 
 /// Go `InjectedSnapshot`.
 #[derive(Debug)]
 struct InjectedSnapshot {
-    snapshot: Box<dyn ClusterSnapshot>,
+    snapshot: Arc<dyn ClusterSnapshot>,
     cfg: InjectionConfig,
 }
 

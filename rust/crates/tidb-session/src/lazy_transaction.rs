@@ -23,17 +23,16 @@
 //! The transaction becomes valid at the first caller of `ActivateTxn`
 //! (`base.go:283`) -- a table read, a point get, a DML builder, `SAVEPOINT`
 //! -- which waits the timestamp future and publishes `StartTS`. `BEGIN`
-//! (`EnterNewTxnWithBeginStmt`) activates at once and does not come here.
+//! (`EnterNewTxnWithBeginStmt`) activates at once ([`LazyTxn::new_active`]).
 //!
-//! [`LazyClusterTransaction`] is that state over the store transaction a
-//! `begin` call would have opened eagerly: every method that needs the store
-//! transaction opens it first, and the few that Go answers without one (the
-//! pessimistic flag, the statement count, a pending resource group) are
-//! answered from what the wrapper holds. A snapshot handed out before the
-//! activation opens the transaction at its first read.
+//! [`LazyTxn`] holds the store's transaction, or the future of a pending
+//! one: every method that needs the transaction activates it first, and the
+//! few that Go answers without one (the pessimistic flag, a pending resource
+//! group) are answered from what is kept for it. A statement's snapshot
+//! activates the transaction at its first read.
 
 use std::fmt;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
@@ -42,16 +41,19 @@ use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
-use tidb_kv::transaction::SchemaLeaseChecker;
+use tidb_kv::kv_storage::Transaction;
 use tidb_kv::Key;
 
-use tidb_store_driver_txn::open_transaction::{OpenClusterTransaction, TxnFuturePreparer};
+use tidb_store_driver_txn::cluster_table_storage::{
+    bind_mutation_buffer, commit_mem_buffer, invalid_txn, lock_error, rollback_transaction, ForUpdateTsSource,
+};
+use tidb_store_driver_txn::open_transaction::{reads_at_start_ts, OpenClusterTransaction, TxnFuturePreparer};
 use tidb_terror::MysqlError;
 
 /// Opens the store transaction from the options in force at the activation
 /// (Go `SetOptionsOnTxnActive`), and publishes its start timestamp.
 pub type TransactionOpener = Box<
-    dyn FnOnce(&SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError> + Send,
+    dyn FnOnce(SessionTransactionOptions) -> Result<Box<dyn Transaction>, StorageError> + Send,
 >;
 
 /// Go `newOracleFuture` with `PrepareTSFuture`'s `txnFuture`: requests the
@@ -73,7 +75,7 @@ pub struct ConstantFuture {
 
 impl ConstantFuture {
     /// Opens the read-only transaction valid at `ts`.
-    fn open(self, ts: u64) -> Box<dyn OpenClusterTransaction> {
+    fn open(self, ts: u64) -> Box<dyn Transaction> {
         debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
         self.read_ts.activate_const_start_ts(ts);
         Box::new(tidb_domain_core::cluster_transactions::MaxTsReadTransaction::new(
@@ -212,6 +214,8 @@ pub(crate) fn read_only_state_changed(db: &str) -> tidb_terror::MysqlError {
     )))
 }
 
+/// A transaction's future and what was set while it is pending, for the
+/// activation (Go `LazyTxn.txnFuture` and the provider's options).
 struct Pending {
     /// The prepared future (Go `isTxnPrepared`); `None` until `prepareTxn`
     /// or `forcePrepareConstStartTS` for a transaction entered unprepared.
@@ -227,15 +231,8 @@ struct Pending {
     /// checkpoint included, which is the statement's one staging (Go
     /// `LazyTxn.stagingHandle`).
     buffer: Option<MutationBuffer>,
-    /// Go `enterFairLockingOnValid`: fair locking was started while the
-    /// transaction was pending, for the activation to start.
-    enter_fair_locking_on_valid: bool,
-    /// The activation's own failure, reported by every later call that needs
-    /// the transaction.
-    failed: Option<StorageError>,
     /// The databases to check once the transaction is active.
     related: Option<Arc<RelatedTableForReadOnly>>,
-    open: Option<Box<dyn OpenClusterTransaction>>,
 }
 
 impl Pending {
@@ -249,10 +246,101 @@ impl Pending {
             resource_group: None,
             assertion_level: None,
             buffer,
-            enter_fair_locking_on_valid: false,
-            failed: None,
             related: None,
-            open: None,
+        }
+    }
+
+    /// Go `prepareTxn`: requests the timestamp of a transaction entered
+    /// unprepared, `pipelined` answering `PrepareTSFuture`'s
+    /// `usePipelinedDmlOrWarn` only when it does.
+    fn prepare(&mut self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>) {
+        if self.opener.is_some() {
+            return;
+        }
+        if let Some(oracle) = self.oracle_future.take() {
+            // Go `PrepareTSFuture`: the failpoint swaps the future for
+            // `txnFailFuture`, whose `Wait` fails.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
+                self.opener = Some(Opener::Future(Box::new(|_| Err(StorageError::Backend("mock get timestamp fail".to_owned())))));
+                return;
+            }
+            self.opener = Some(Opener::Future(oracle(pipelined())));
+        }
+    }
+
+    /// Go `ActivateTxn`: waits for the start timestamp, and gives the
+    /// transaction what the session set while it was pending.
+    fn activate(mut self) -> Result<Box<dyn Transaction>, StorageError> {
+        if let Some(related) = &self.related {
+            related.before_activate();
+        }
+        // Go `ActivateTxn` -> `prepareTxn`.
+        self.prepare(&mut || None);
+        let opener = self.opener.ok_or_else(invalid_txn)?;
+        // Go `ActivateTxn`: "Inject delay before TSO wait for testing
+        // maxExecutionTime".
+        if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+        }
+        let mut transaction = match opener {
+            Opener::Future(opener) => opener(self.options)?,
+            Opener::Constant(constant, ts) => {
+                let mut transaction = constant.open(ts);
+                if let Some(context) = self.options.kv_context {
+                    transaction.set_statement_kv_context(context);
+                }
+                transaction
+            }
+        };
+        if let Some(Err(error)) = self.related.map(|related| related.check_activated()) {
+            let _ = rollback_transaction(transaction);
+            return Err(error);
+        }
+        if let Some(buffer) = &self.buffer {
+            bind_mutation_buffer(&mut *transaction, buffer);
+        }
+        if let Some(group) = &self.resource_group {
+            tidb_kv::set_txn_resource_group(&mut *transaction, group);
+        }
+        if let Some(level) = self.assertion_level {
+            transaction.set_statement_assertion_level(level);
+        }
+        Ok(transaction)
+    }
+}
+
+/// Go `LazyTxn`'s fields: valid with a `transaction`, pending with a
+/// `pending` one, invalid with neither.
+#[derive(Default)]
+struct State {
+    transaction: Option<Box<dyn Transaction>>,
+    pending: Option<Pending>,
+    /// The activation's own failure, reported by every later call that needs
+    /// the transaction.
+    failed: Option<StorageError>,
+    /// Go `enterFairLockingOnValid`: fair locking was started while the
+    /// transaction was pending, for the activation to start.
+    enter_fair_locking_on_valid: bool,
+}
+
+impl State {
+    /// Go `ActivateTxn`: the valid transaction, once its future is waited
+    /// for.
+    fn activate(&mut self) -> Result<&mut dyn Transaction, StorageError> {
+        if let Some(pending) = self.pending.take() {
+            match pending.activate() {
+                Ok(transaction) => {
+                    let transaction = self.transaction.insert(transaction);
+                    if std::mem::take(&mut self.enter_fair_locking_on_valid) {
+                        transaction.start_fair_locking().map_err(lock_error)?;
+                    }
+                }
+                Err(error) => self.failed = Some(error),
+            }
+        }
+        match &mut self.transaction {
+            Some(transaction) => Ok(&mut **transaction),
+            None => Err(self.failed.clone().unwrap_or_else(invalid_txn)),
         }
     }
 
@@ -264,187 +352,148 @@ impl Pending {
 
 struct Shared {
     pessimistic: bool,
-    state: Mutex<Pending>,
+    /// The valid transaction's start timestamp, zero while there is none: the
+    /// statements ask for it, and whether there is one, without the lock.
+    start_ts: AtomicU64,
+    state: Mutex<State>,
 }
 
 impl Shared {
     #[track_caller]
-    fn state(&self) -> MutexGuard<'_, Pending> {
+    fn state(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Go `ActivateTxn`: opens the store transaction the first time it is
-    /// needed and replays what the session set while it was pending.
-    fn activate_in(state: &mut Pending) -> Result<(), StorageError> {
-        if state.open.is_some() {
-            return Ok(());
+    /// [`State::activate`], its start timestamp published.
+    fn activate<'a>(&self, state: &'a mut State) -> Result<&'a mut dyn Transaction, StorageError> {
+        let transaction = state.activate()?;
+        if self.start_ts.load(Relaxed) == 0 {
+            self.start_ts.store(transaction.start_ts(), Release);
         }
-        if let Some(error) = &state.failed {
-            return Err(error.clone());
-        }
-        let related = state.related.take();
-        if let Some(related) = &related {
-            related.before_activate();
-        }
-        // Go `ActivateTxn` -> `prepareTxn`.
-        Self::prepare_in(state, &mut || None);
-        let Some(opener) = state.opener.take() else {
-            return Err(StorageError::Backend("the pending transaction was already consumed".to_owned()));
-        };
-        // Go `ActivateTxn`: "Inject delay before TSO wait for testing
-        // maxExecutionTime".
-        if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
-        }
-        let opened = match opener {
-            Opener::Future(opener) => opener(&state.options),
-            Opener::Constant(constant, ts) => Ok(constant.open(ts)),
-        };
-        let opened = opened.and_then(|transaction| {
-            let checked = related.map_or(Ok(()), |related| related.check_activated());
-            match checked {
-                Ok(()) => Ok(transaction),
-                Err(error) => {
-                    let _ = transaction.rollback();
-                    Err(error)
-                }
-            }
-        });
-        match opened {
-            Ok(transaction) => {
-                if let Some(buffer) = &state.buffer {
-                    transaction.bind_mutation_buffer(buffer);
-                }
-                if std::mem::take(&mut state.enter_fair_locking_on_valid) {
-                    transaction.start_fair_locking()?;
-                }
-                Self::replay_statement_settings(state, transaction.as_ref())?;
-                state.open = Some(transaction);
-                Ok(())
-            }
-            Err(error) => {
-                state.failed = Some(error.clone());
-                Err(error)
-            }
+        Ok(transaction)
+    }
+
+    /// Go `LazyTxn.changeToInvalid`: the transaction, if it was valid.
+    fn change_to_invalid(&self) -> Option<Box<dyn Transaction>> {
+        self.start_ts.store(0, Release);
+        std::mem::take(&mut *self.state()).transaction
+    }
+
+    /// The start timestamp of a valid transaction.
+    fn start_ts_if_valid(&self) -> Option<u64> {
+        Some(self.start_ts.load(Acquire)).filter(|start_ts| *start_ts != 0)
+    }
+
+    /// The start timestamp, the transaction activated first.
+    fn start_ts(&self) -> Result<u64, StorageError> {
+        match self.start_ts_if_valid() {
+            Some(start_ts) => Ok(start_ts),
+            None => self.with_txn(|transaction| Ok(transaction.start_ts())),
         }
     }
 
-    fn replay_statement_settings(
-        state: &Pending,
-        transaction: &dyn OpenClusterTransaction,
-    ) -> Result<(), StorageError> {
-        if let Some(group) = &state.resource_group {
-            transaction.set_resource_group_name(group)?;
-        }
-        if let Some(level) = state.assertion_level {
-            transaction.set_statement_assertion_level(level)?;
-        }
-        Ok(())
-    }
-
-    /// Go `prepareTxn`: requests the timestamp of a transaction entered
-    /// unprepared, `pipelined` answering `PrepareTSFuture`'s
-    /// `usePipelinedDmlOrWarn` only when it does.
-    fn prepare_in(
-        state: &mut Pending,
-        pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
-    ) {
-        if state.open.is_some() || state.opener.is_some() {
-            return;
-        }
-        if let Some(oracle) = state.oracle_future.take() {
-            // Go `PrepareTSFuture`: the failpoint swaps the future for
-            // `txnFailFuture`, whose `Wait` fails.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
-                state.opener = Some(Opener::Future(Box::new(|_| Err(StorageError::Backend("mock get timestamp fail".to_owned())))));
-                return;
-            }
-            state.opener = Some(Opener::Future(oracle(pipelined())));
-        }
-    }
-
-    /// Runs `use_open` against the activated transaction.
-    fn with_open<T>(
+    /// Runs `use_txn` over the transaction, activated first (Go `Txn(true)`).
+    fn with_txn<T>(
         &self,
-        use_open: impl FnOnce(&dyn OpenClusterTransaction) -> Result<T, StorageError>,
+        use_txn: impl FnOnce(&mut dyn Transaction) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let mut state = self.state();
-        if let Err(error) = Self::activate_in(&mut state) {
-            drop(state);
-            tidb_logutil::bg_logger().warn("active transaction fail", &[tidb_logutil::zap_error(&error)]);
-            return Err(error);
-        }
-        use_open(state.open.as_deref().expect("just activated"))
+        let error = match self.activate(&mut state) {
+            Ok(transaction) => return use_txn(transaction),
+            Err(error) => error,
+        };
+        drop(state);
+        tidb_logutil::bg_logger().warn("active transaction fail", &[tidb_logutil::zap_error(&error)]);
+        Err(error)
+    }
+
+    /// Runs `use_txn` over the transaction if it is active; what it sets is
+    /// nothing to one that is not.
+    fn with_valid_txn<T>(&self, use_txn: impl FnOnce(&mut dyn Transaction) -> T) -> Option<T> {
+        self.state().transaction.as_mut().map(|transaction| use_txn(&mut **transaction))
+    }
+
+    /// Go `LazyTxn.LockKeysFunc`.
+    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
+        self.with_txn(|transaction| transaction.lock_keys(lock_ctx, keys).map_err(lock_error))
     }
 }
 
 impl TxnFuturePreparer for Shared {
     fn prepare_txn(&self) -> Result<(), StorageError> {
-        Self::prepare_in(&mut self.state(), &mut || None);
-        Ok(())
+        self.prepare_txn_pipelined(&mut || None)
     }
 
     fn prepare_txn_pipelined(
         &self,
         pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
     ) -> Result<(), StorageError> {
-        Self::prepare_in(&mut self.state(), pipelined);
+        if let Some(pending) = &mut self.state().pending {
+            pending.prepare(pipelined);
+        }
         Ok(())
     }
 
     fn is_txn_prepared(&self) -> bool {
         let state = self.state();
-        state.open.is_some() || state.opener.is_some()
+        state.transaction.is_some() || state.pending.as_ref().is_some_and(|pending| pending.opener.is_some())
     }
 
     fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), StorageError> {
         let mut state = self.state();
-        if state.open.is_some() {
+        if state.transaction.is_some() {
             return Err(StorageError::Backend("cannot force prepare const start ts because txn is active".to_owned()));
         }
-        let Some(constant) = state.constant_future.take() else {
+        let Some(pending) = &mut state.pending else {
+            return Err(invalid_txn());
+        };
+        let Some(constant) = pending.constant_future.take() else {
             return Err(StorageError::Backend("the transaction's start timestamp cannot be a constant".to_owned()));
         };
-        state.oracle_future = None;
-        state.opener = Some(Opener::Constant(constant, ts));
+        pending.oracle_future = None;
+        pending.opener = Some(Opener::Constant(constant, ts));
         Ok(())
     }
 }
 
-/// A transaction that has entered but not yet activated; see the module
-/// documentation.
-pub struct LazyClusterTransaction {
+/// Go `LazyTxn`: the session's transaction, pending until its first use; see
+/// the module documentation.
+pub struct LazyTxn {
     shared: Arc<Shared>,
 }
 
-impl LazyClusterTransaction {
-    /// A transaction that opens on first use with `options`, writing into
-    /// `buffer`.
-    pub fn new(
-        pessimistic: bool,
-        options: SessionTransactionOptions,
-        buffer: MutationBuffer,
-        opener: TransactionOpener,
-    ) -> Self {
-        Self::entered(pessimistic, Pending { opener: Some(Opener::Future(opener)), ..Pending::new(options, Some(buffer)) })
-    }
-
-    fn entered(pessimistic: bool, state: Pending) -> Self {
+impl LazyTxn {
+    fn entered(pessimistic: bool, state: State) -> Self {
+        let start_ts = state.transaction.as_ref().map_or(0, |transaction| transaction.start_ts());
         Self {
             shared: Arc::new(Shared {
                 pessimistic,
+                start_ts: AtomicU64::new(start_ts),
                 state: Mutex::new(state),
             }),
         }
+    }
+
+    fn pending(pessimistic: bool, pending: Pending) -> Self {
+        Self::entered(pessimistic, State { pending: Some(pending), ..State::default() })
+    }
+
+    /// `BEGIN`'s transaction, activated as it is entered, writing into
+    /// `buffer`.
+    #[must_use]
+    pub fn new_active(pessimistic: bool, mut transaction: Box<dyn Transaction>, buffer: &MutationBuffer) -> Self {
+        bind_mutation_buffer(&mut *transaction, buffer);
+        Self::entered(pessimistic, State { transaction: Some(transaction), ..State::default() })
     }
 
     /// An autocommit read's implicit transaction: it never takes the SQL
     /// buffer over (a read stages nothing; a commit is handed the buffer).
     #[must_use]
     pub fn new_implicit_read(options: SessionTransactionOptions, opener: TransactionOpener) -> Self {
-        Self::entered(false, Pending { opener: Some(Opener::Future(opener)), ..Pending::new(options, None) })
+        Self::pending(false, Pending { opener: Some(Opener::Future(opener)), ..Pending::new(options, None) })
     }
 
     /// Go `EnterNewTxnBeforeStmt`: a transaction entered UNPREPARED (no
@@ -460,7 +509,7 @@ impl LazyClusterTransaction {
         constant: Option<ConstantFuture>,
         related: Arc<RelatedTableForReadOnly>,
     ) -> Self {
-        Self::entered(
+        Self::pending(
             pessimistic,
             Pending {
                 oracle_future: Some(oracle),
@@ -471,110 +520,89 @@ impl LazyClusterTransaction {
         )
     }
 
-    /// A snapshot that opens the transaction at its first read and is then
-    /// the snapshot `make` builds over it.
-    fn lazy_snapshot(
-        &self,
-        make: impl FnOnce(&dyn OpenClusterTransaction) -> Result<Box<dyn ClusterSnapshot>, StorageError>
-            + Send
-            + 'static,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        let already_open = self.shared.state().open.is_some();
-        if already_open {
-            return self.shared.with_open(|transaction| make(transaction));
-        }
-        Ok(Box::new(LazySnapshot {
-            opened: std::sync::OnceLock::new(),
-            pending: Mutex::new(LazySnapshotState {
-                shared: Arc::clone(&self.shared),
-                make: Some(Box::new(make)),
-                read_options: None,
-                kv_context: None,
-            }),
-        }))
+    fn statement_snapshot(&self, read_ts: u64, for_update_ts: Option<ForUpdateTsSource>) -> Arc<dyn ClusterSnapshot> {
+        Arc::new(StatementSnapshot {
+            shared: Arc::clone(&self.shared),
+            read_ts: AtomicU64::new(read_ts),
+            for_update_ts,
+            settings: Default::default(),
+        })
+    }
+
+    fn check_pessimistic(&self) -> Result<(), StorageError> {
+        if self.shared.pessimistic { Ok(()) } else { Err(reads_at_start_ts()) }
     }
 }
 
-impl fmt::Debug for LazyClusterTransaction {
+impl fmt::Debug for LazyTxn {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("LazyClusterTransaction")
+            .debug_struct("LazyTxn")
             .field("pessimistic", &self.shared.pessimistic)
-            .field("active", &self.shared.state().open.is_some())
+            .field("active", &self.shared.state().transaction.is_some())
             .finish()
     }
 }
 
-impl OpenClusterTransaction for LazyClusterTransaction {
-    fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
-        let mut state = self.shared.state();
-        match state.open.as_ref() {
-            Some(transaction) => transaction.bind_mutation_buffer(buffer),
-            None => state.buffer = Some(buffer.clone()),
-        }
+impl Drop for LazyTxn {
+    /// A statement's leftover snapshot does not keep the transaction.
+    fn drop(&mut self) {
+        drop(self.shared.change_to_invalid());
     }
+}
 
+impl OpenClusterTransaction for LazyTxn {
     fn start_ts(&self) -> u64 {
         // `Txn(true)`: reading the start timestamp activates, and an
         // activation that failed is reported by the call that needs a
         // transaction, so the zero here is never used to read or commit.
-        self.shared
-            .with_open(|transaction| Ok(transaction.start_ts()))
-            .unwrap_or(0)
+        self.shared.start_ts().unwrap_or(0)
     }
 
     fn start_ts_if_active(&self) -> Option<u64> {
-        self.shared
-            .state()
-            .open
-            .as_ref()
-            .map(|transaction| transaction.start_ts())
+        self.shared.start_ts_if_valid()
     }
 
-    /// Never activated (Go's invalid `LazyTxn`), or activated as a
-    /// transaction that cannot write.
+    /// Never activated (Go's invalid `LazyTxn`), or activated and neither
+    /// written nor locked.
     fn is_read_only(&self) -> bool {
-        self.shared
-            .state()
-            .open
-            .as_ref()
-            .is_none_or(|transaction| transaction.is_read_only())
+        self.shared.with_valid_txn(|transaction| transaction.is_read_only()).unwrap_or(true)
     }
 
     fn activate(&self) -> Result<(), StorageError> {
-        self.shared.with_open(|_| Ok(()))
+        self.shared.with_txn(|_| Ok(()))
     }
 
     fn set_activation_options(&self, options: &mut dyn FnMut() -> SessionTransactionOptions) {
-        // Built only for a transaction still to activate: once it is open,
+        // Built only for a transaction still to activate: once it is active,
         // every later statement's values would be dropped unread.
-        if self.shared.state().open.is_some() {
+        if self.shared.start_ts_if_valid().is_some() || self.shared.state().pending.is_none() {
             return;
         }
         let options = options();
-        let mut state = self.shared.state();
-        if state.open.is_none() {
-            state.options = options;
+        if let Some(pending) = &mut self.shared.state().pending {
+            pending.options = options;
         }
     }
 
     fn set_activation_resource_group(&self, name: &str) -> Result<(), StorageError> {
-        let mut state = self.shared.state();
-        if state.open.is_none() {
-            state.resource_group = Some(name.to_owned());
+        if self.shared.start_ts_if_valid().is_some() {
+            return Ok(());
+        }
+        if let Some(pending) = &mut self.shared.state().pending {
+            pending.resource_group = Some(name.to_owned());
         }
         Ok(())
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self.shared.state();
-        match state.open.as_ref() {
-            Some(transaction) => transaction.set_resource_group_name(name),
-            None => {
-                state.resource_group = Some(name.to_owned());
-                Ok(())
-            }
+        if let Some(transaction) = &mut state.transaction {
+            tidb_kv::set_txn_resource_group(&mut **transaction, name);
+        } else if let Some(pending) = &mut state.pending {
+            pending.resource_group = Some(name.to_owned());
         }
+        Ok(())
     }
 
     fn set_statement_assertion_level(
@@ -582,88 +610,44 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         level: tidb_proto::KvrpcAssertionLevel,
     ) -> Result<(), StorageError> {
         let mut state = self.shared.state();
-        match state.open.as_ref() {
-            Some(transaction) => transaction.set_statement_assertion_level(level),
-            None => {
-                state.assertion_level = Some(level);
-                Ok(())
-            }
+        if let Some(transaction) = &mut state.transaction {
+            transaction.set_statement_assertion_level(level);
+        } else if let Some(pending) = &mut state.pending {
+            pending.assertion_level = Some(level);
         }
+        Ok(())
     }
 
-    /// A transaction never opened commits nothing to check.
-    fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
-        if let Some(transaction) = self.shared.state().open.as_mut() {
-            transaction.set_schema_lease_checker(checker);
-        }
+    fn set_options(&mut self, set: &mut dyn FnMut(&mut dyn Transaction)) {
+        self.shared.with_valid_txn(|transaction| set(transaction));
     }
 
-    /// See [`Self::set_schema_lease_checker`].
-    fn set_commit_protocol(&mut self, protocol: tidb_store_driver_txn::transaction::CommitProtocol) {
-        if let Some(transaction) = self.shared.state().open.as_mut() {
-            transaction.set_commit_protocol(protocol);
-        }
-    }
-
-    /// A transaction never opened wrote nothing for TiCDC to read.
-    fn set_txn_source(&mut self, source: u64) {
-        if let Some(transaction) = self.shared.state().open.as_mut() {
-            transaction.set_txn_source(source);
-        }
-    }
-
-    /// A transaction never opened wrote nothing, so it prewrites nothing.
-    fn set_prewrite_encounter_lock_policy(
-        &mut self,
-        policy: tidb_store_driver_txn::session_commit_protocol::PrewriteEncounterLockPolicy,
-    ) {
-        if let Some(transaction) = self.shared.state().open.as_mut() {
-            transaction.set_prewrite_encounter_lock_policy(policy);
-        }
-    }
-
-    /// A transaction never opened wrote nothing, so it has no commit to
-    /// check.
-    fn set_commit_ts_upper_bound_check(
-        &mut self,
-        check: tidb_store_driver_txn::session_commit_protocol::CommitTsUpperBoundCheck,
-    ) {
-        if let Some(transaction) = self.shared.state().open.as_mut() {
-            transaction.set_commit_ts_upper_bound_check(check);
-        }
-    }
-
-    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.lazy_snapshot(|transaction| transaction.snapshot())
+    fn snapshot(&self) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        Ok(self.statement_snapshot(0, None))
     }
 
     fn commit(
         self: Box<Self>,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
     ) -> Result<u64, MysqlError> {
-        let activated = self.shared.state().open.is_some();
-        // Go commits a transaction that never became valid by doing
-        // nothing (`doCommitWithRetry` returns for `!txn.Valid()`). A buffer
-        // that holds writes means a statement staged them without
-        // activating, which the statement builders prevent; open one then so
-        // they are published rather than dropped.
-        if !activated && buffer.is_empty() {
-            return Ok(0);
-        }
-        let transaction = {
+        {
             let mut state = self.shared.state();
-            Shared::activate_in(&mut state).map_err(|error| error.to_mysql_error())?;
-            state.open.take().expect("just activated")
-        };
-        transaction.commit(buffer)
+            // Go commits a transaction that never became valid by doing
+            // nothing (`doCommitWithRetry` returns for `!txn.Valid()`). A
+            // buffer that holds writes means a statement staged them without
+            // activating, which the statement builders prevent; activate one
+            // then so they are published rather than dropped.
+            if state.transaction.is_none() && buffer.is_empty() {
+                return Ok(0);
+            }
+            self.shared.activate(&mut state).map_err(|error| error.to_mysql_error())?;
+        }
+        let transaction = self.shared.change_to_invalid().expect("just activated");
+        commit_mem_buffer(transaction, buffer, Vec::new())
     }
 
     fn rollback(self: Box<Self>) -> Result<(), StorageError> {
-        let transaction = self.shared.state().open.take();
-        match transaction {
-            Some(transaction) => transaction.rollback(),
-            None => Ok(()),
-        }
+        self.shared.change_to_invalid().map_or(Ok(()), rollback_transaction)
     }
 
     fn is_pessimistic(&self) -> bool {
@@ -674,8 +658,8 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     // it is active, and `enterFairLockingOnValid` while it is pending.
     fn start_fair_locking(&self) -> Result<(), StorageError> {
         let mut state = self.shared.state();
-        match state.open.as_ref() {
-            Some(transaction) => transaction.start_fair_locking(),
+        match &mut state.transaction {
+            Some(transaction) => transaction.start_fair_locking().map_err(lock_error),
             None => {
                 state.enter_fair_locking_on_valid = true;
                 Ok(())
@@ -684,59 +668,56 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     }
 
     fn retry_fair_locking(&self) -> Result<(), StorageError> {
-        self.shared.state().open.as_ref().map_or(Ok(()), |transaction| transaction.retry_fair_locking())
+        self.shared
+            .with_valid_txn(|transaction| transaction.retry_fair_locking().map_err(lock_error))
+            .unwrap_or(Ok(()))
     }
 
     fn cancel_fair_locking(&self) -> Result<(), StorageError> {
         let mut state = self.shared.state();
-        match state.open.as_ref() {
-            Some(transaction) => transaction.cancel_fair_locking(),
+        match &mut state.transaction {
+            Some(transaction) => transaction.cancel_fair_locking().map_err(lock_error),
             None => state.leave_pending_fair_locking("trying to cancel fair locking when it's not started"),
         }
     }
 
     fn done_fair_locking(&self) -> Result<(), StorageError> {
         let mut state = self.shared.state();
-        match state.open.as_ref() {
-            Some(transaction) => transaction.done_fair_locking(),
+        match &mut state.transaction {
+            Some(transaction) => transaction.done_fair_locking().map_err(lock_error),
             None => state.leave_pending_fair_locking("trying to finish fair locking when it's not started"),
         }
     }
 
     fn is_in_fair_locking_mode(&self) -> bool {
         let state = self.shared.state();
-        match state.open.as_ref() {
+        match &state.transaction {
             Some(transaction) => transaction.is_in_fair_locking_mode(),
             None => state.enter_fair_locking_on_valid,
         }
     }
 
     fn reset_statement_reads(&self) {
-        if let Some(transaction) = self.shared.state().open.as_ref() {
-            transaction.reset_statement_reads();
+        if self.shared.pessimistic {
+            self.shared.with_valid_txn(|transaction| transaction.reset_statement_reads());
         }
     }
 
     fn deferred_statement_snapshot(
         &self,
-        source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(source))
+        source: ForUpdateTsSource,
+    ) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        self.check_pessimistic()?;
+        Ok(self.statement_snapshot(0, Some(source)))
     }
 
-    fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.lazy_snapshot(move |transaction| transaction.snapshot_at(read_ts))
+    fn snapshot_at(&self, read_ts: u64) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        self.check_pessimistic()?;
+        Ok(self.statement_snapshot(read_ts, None))
     }
 
-    fn lock_keys(
-        &self,
-        lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[tidb_kv::Key],
-        duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Result<(), StorageError> {
-        // Go `LazyTxn.LockKeysFunc`.
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
-        self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
+    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
+        self.shared.lock_keys(lock_ctx, keys)
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
@@ -744,142 +725,153 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     }
 }
 
-type SnapshotMaker =
-    Box<dyn FnOnce(&dyn OpenClusterTransaction) -> Result<Box<dyn ClusterSnapshot>, StorageError> + Send>;
-
-struct LazySnapshotState {
+/// One statement's view of the session's transaction, which its first read
+/// activates (Go `getSnapshotByTS` with the statement's snapshot options).
+///
+/// It owns nothing of the transaction: dropping it is the end of the
+/// statement, and the transaction stays open for the next one.
+struct StatementSnapshot {
     shared: Arc<Shared>,
-    make: Option<SnapshotMaker>,
-    read_options: Option<tidb_kv::SnapshotReadOptions>,
-    kv_context: Option<tidb_kv::StatementKvContextCell>,
+    /// The timestamp the statement reads at; zero until its first read finds
+    /// the transaction's start timestamp or asks `for_update_ts`.
+    read_ts: AtomicU64,
+    /// Go's provider `getForUpdateTs`; `None` when the statement reads at a
+    /// timestamp the transaction already has.
+    for_update_ts: Option<ForUpdateTsSource>,
+    /// The statement's snapshot settings (Go `SetOption` on the snapshot,
+    /// under `KVSnapshot.mu`).
+    settings: Mutex<StatementReadSettings>,
 }
 
-/// One statement's read handle over a transaction that may still be pending:
-/// the first act that reads opens the transaction. Once open, the snapshot
-/// is read with no lock, by any number of readers at once (Go's snapshot
-/// reads take none); the mutex guards only the open and the settings kept
-/// for it.
-struct LazySnapshot {
-    opened: std::sync::OnceLock<Box<dyn ClusterSnapshot>>,
-    pending: Mutex<LazySnapshotState>,
+/// A statement's settings on its transaction's snapshot.
+#[derive(Default)]
+struct StatementReadSettings {
+    read_options: tidb_kv::SnapshotReadOptions,
+    /// Go `checkTSInWriteStmt`: the statement keeps the latest timestamp
+    /// and reads it under `RCCheckTS` isolation.
+    check_ts_in_write_stmt: bool,
 }
 
-impl LazySnapshot {
-    #[track_caller]
-    fn pending(&self) -> MutexGuard<'_, LazySnapshotState> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+impl StatementSnapshot {
+    fn settings(&self) -> MutexGuard<'_, StatementReadSettings> {
+        self.settings.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// The opened snapshot, opening it (activating the transaction) on the
-    /// first call.
-    fn open(&self) -> Result<&dyn ClusterSnapshot, StorageError> {
-        if let Some(opened) = self.opened.get() {
-            return Ok(&**opened);
+    /// The timestamp this statement reads at, which its first read settles.
+    fn statement_read_ts(&self) -> Result<u64, StorageError> {
+        match self.read_ts.load(Acquire) {
+            0 => {}
+            read_ts => return Ok(read_ts),
         }
-        let mut pending = self.pending();
-        // Another reader may have opened it while this one waited.
-        if let Some(opened) = self.opened.get() {
-            return Ok(&**opened);
-        }
-        let make = pending.make.take().ok_or_else(|| {
-            StorageError::Backend("the snapshot was already consumed".to_owned())
-        })?;
-        let snapshot = pending
-            .shared
-            .with_open(|transaction| make(transaction))?;
-        // Read once, here: the snapshot opens once (`make` is consumed).
-        if let Some(options) = pending.read_options.take() {
-            snapshot.set_snapshot_read_options(options);
-        }
-        if let Some(context) = pending.kv_context.take() {
-            snapshot.set_statement_kv_context(&context);
-        }
-        // Set under the lock, so a setter that takes it next finds it.
-        let _ = self.opened.set(snapshot);
-        Ok(&**self.opened.get().expect("just opened"))
+        let start_ts = self.shared.start_ts()?;
+        let Some(for_update_ts) = &self.for_update_ts else {
+            self.read_ts.store(start_ts, Release);
+            return Ok(start_ts);
+        };
+        let read_ts = for_update_ts().map_err(StorageError::Backend)?.max(start_ts);
+        // Of two first reads at once, the statement reads at one's answer.
+        Ok(self.read_ts.compare_exchange(0, read_ts, AcqRel, Acquire).map_or_else(|settled| settled, |_| read_ts))
+    }
+
+    /// Installs the statement's options on the transaction's snapshot (Go
+    /// `SetOption`) and takes a reader of it under the transaction's lock; the
+    /// read itself runs without it, so the statement's readers read at once.
+    fn reader(
+        &self,
+        snapshot: fn(&mut dyn Transaction, u64) -> Result<Arc<dyn ClusterSnapshot>, tidb_kv::Error>,
+    ) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        let settled = if self.for_update_ts.is_some() { self.statement_read_ts()? } else { self.read_ts.load(Acquire) };
+        // The settings are read in place under their own lock (taken before
+        // the transaction's, never after it): no copy per read.
+        let settings = self.settings();
+        self.shared.with_txn(|transaction| {
+            transaction.set_snapshot_read_options(&settings.read_options);
+            drop(settings);
+            // The first read is the one that activates the transaction.
+            let read_ts = if settled == 0 { transaction.start_ts() } else { settled };
+            self.read_ts.store(read_ts, Release);
+            snapshot(transaction, read_ts).map_err(tidb_store_driver_txn::cluster_table_storage::classify)
+        })
+    }
+
+    /// The statement's reads, the transaction's own writes included.
+    fn statement_reader(&self) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        self.reader(|transaction, read_ts| transaction.snapshot_at(read_ts))
+    }
+
+    /// Go `KVTxn.GetSnapshot()`: the committed rows alone.
+    fn committed_reader(&self) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
+        self.reader(|transaction, read_ts| transaction.get_snapshot(read_ts))
     }
 }
 
-impl fmt::Debug for LazySnapshot {
+impl fmt::Debug for StatementSnapshot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("LazySnapshot")
-            .field("opened", &self.opened.get().is_some())
-            .finish()
+            .debug_struct("StatementSnapshot")
+            .field("read_ts", &self.read_ts)
+            .finish_non_exhaustive()
     }
 }
 
-impl ClusterSnapshot for LazySnapshot {
-    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        if let Some(opened) = self.opened.get() {
-            opened.set_snapshot_read_options(options);
-            return;
-        }
-        let mut pending = self.pending();
-        // Kept only for the open still to come.
-        match self.opened.get() {
-            Some(opened) => opened.set_snapshot_read_options(options),
-            None => pending.read_options = Some(options),
-        }
-    }
-
-    fn clear_snapshot_runtime_stats(&self) {
-        if let Some(opened) = self.opened.get() {
-            opened.clear_snapshot_runtime_stats();
-            return;
-        }
-        let mut pending = self.pending();
-        match self.opened.get() {
-            Some(opened) => opened.clear_snapshot_runtime_stats(),
-            None => {
-                if let Some(options) = &mut pending.read_options {
-                    options.runtime_stats = None;
-                }
-            }
-        }
-    }
-
-    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        if let Some(opened) = self.opened.get() {
-            opened.set_statement_kv_context(context);
-            return;
-        }
-        let mut pending = self.pending();
-        // Kept only for the open still to come.
-        match self.opened.get() {
-            Some(opened) => opened.set_statement_kv_context(context),
-            None => pending.kv_context = Some(context.clone()),
-        }
-    }
-
+impl ClusterSnapshot for StatementSnapshot {
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
-        self.open()?.stmt_for_update_ts()
+        self.statement_read_ts()
     }
 
     fn stmt_read_ts(&self) -> Result<u64, StorageError> {
-        self.open()?.stmt_read_ts()
+        self.statement_read_ts()
+    }
+
+    fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
+        let mut settings = self.settings();
+        settings.read_options = options;
+        settings.read_options.rc_check_ts |= settings.check_ts_in_write_stmt;
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.settings().read_options.runtime_stats = None;
+    }
+
+    fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
+        // Go's `optimizeForNotFetchingLatestTS` is the provider's (its plan
+        // advisor tells the `getForUpdateTs` this handle asks).
+        let mut settings = self.settings();
+        settings.check_ts_in_write_stmt = check_ts;
+        settings.read_options.rc_check_ts |= check_ts;
+    }
+
+    fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
+        let mut state = self.shared.state();
+        if let Some(transaction) = &mut state.transaction {
+            transaction.set_statement_kv_context(context.clone());
+        } else if let Some(pending) = &mut state.pending {
+            pending.options.kv_context = Some(context.clone());
+        }
     }
 
     fn point_rpc_counts(&self) -> (u64, u64) {
-        self.opened.get().map_or((0, 0), |opened| opened.point_rpc_counts())
+        self.shared.with_valid_txn(|transaction| transaction.point_rpc_counts()).unwrap_or_default()
     }
 
-    fn lock_keys(
-        &self,
-        lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Key],
-    ) -> Result<(), StorageError> {
-        self.open()?.lock_keys(lock_ctx, keys)
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` from the statement's executors.
+    /// In an optimistic transaction it acquires no lock: each key only takes
+    /// `flagKeyLocked`, so prewrite carries it as an `Op_Lock` mutation and
+    /// COMMIT conflicts on a row a peer committed after the transaction's
+    /// start.
+    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.shared.lock_keys(lock_ctx, keys)
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.open()?.get(key)
+        self.statement_reader()?.get(key)
     }
 
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        self.open()?.batch_get(keys)
+        self.statement_reader()?.batch_get(keys)
     }
 
     fn scan(
@@ -888,7 +880,7 @@ impl ClusterSnapshot for LazySnapshot {
         end: &Key,
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
-        self.open()?.scan(start, end, limit)
+        self.statement_reader()?.scan(start, end, limit)
     }
 
     fn scan_committed(
@@ -897,22 +889,90 @@ impl ClusterSnapshot for LazySnapshot {
         end: &Key,
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
-        self.open()?.scan_committed(start, end, limit)
+        self.committed_reader()?.scan(start, end, limit)
     }
 
     fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.open()?.get_committed(key)
+        self.committed_reader()?.get(key)
     }
 
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        self.open()?.batch_get_committed(keys)
+        self.committed_reader()?.batch_get(keys)
     }
 
+    /// The timestamp the statement reads at, which a coprocessor request
+    /// names. Go re-executes a retried pessimistic statement wholly at
+    /// `forUpdateTS` (`handlePessimisticDML` -> `UpdateForUpdateTS`),
+    /// pushdown included. `0` is the trait's "no MVCC timestamp" answer when
+    /// the transaction or its timestamp fails; the read that follows reports
+    /// it.
     fn start_ts(&self) -> u64 {
-        self.open().map_or(0, |opened| opened.start_ts())
+        self.statement_read_ts().unwrap_or(0)
     }
 
     fn activate(&self) -> Result<(), StorageError> {
-        self.open().map(|_| ())
+        self.shared.with_txn(|_| Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A valid transaction that started at 100.
+    struct StartedAt100;
+
+    impl Transaction for StartedAt100 {
+        fn start_ts(&self) -> u64 {
+            100
+        }
+
+        fn commit(self: Box<Self>, _: &tidb_gocontext::Context) -> Result<u64, tidb_kv::Error> {
+            Ok(0)
+        }
+    }
+
+    /// Go re-executes a retried pessimistic statement wholly at `forUpdateTS`
+    /// (`handlePessimisticDML` -> `UpdateForUpdateTS`): a coprocessor read
+    /// names the timestamp the statement's point reads use, not the
+    /// transaction's own.
+    #[test]
+    fn a_statement_snapshot_reports_the_timestamp_it_reads_at() {
+        let txn = LazyTxn::new_active(true, Box::new(StartedAt100), &MutationBuffer::new());
+        assert_eq!(txn.snapshot().unwrap().start_ts(), 100);
+        assert_eq!(txn.snapshot_at(200).unwrap().start_ts(), 200);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let deferred = |for_update_ts: u64| {
+            let asked = Arc::clone(&asked);
+            txn.deferred_statement_snapshot(Arc::new(move || {
+                asked.fetch_add(1, Relaxed);
+                Ok(for_update_ts)
+            }))
+            .unwrap()
+        };
+        let retried = deferred(300);
+        assert_eq!((retried.start_ts(), retried.start_ts()), (300, 300));
+        assert_eq!(asked.load(Relaxed), 1, "the statement keeps its for-update timestamp");
+        assert_eq!(deferred(0).start_ts(), 100, "never before the transaction");
+        assert_eq!(txn.start_ts(), 100);
+    }
+
+    /// Go `LazyTxn.changeToInvalid`: a statement's leftover snapshot answers
+    /// `ErrInvalidTxn` once the transaction ended, and activates no other.
+    #[test]
+    fn a_snapshot_does_not_outlive_its_transaction() {
+        let key = Key::from_bytes(b"k");
+        let ended = LazyTxn::new_active(false, Box::new(StartedAt100), &MutationBuffer::new());
+        let snapshot = ended.snapshot().unwrap();
+        Box::new(ended).rollback().unwrap();
+        assert_eq!(snapshot.get(&key).unwrap_err(), invalid_txn());
+        let opener: TransactionOpener = Box::new(|_| panic!("the transaction never activates"));
+        let options = SessionTransactionOptions::from(
+            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+        );
+        let pending = LazyTxn::new_implicit_read(options, opener);
+        let snapshot = pending.snapshot().unwrap();
+        drop(pending);
+        assert_eq!(snapshot.get(&key).unwrap_err(), invalid_txn());
     }
 }

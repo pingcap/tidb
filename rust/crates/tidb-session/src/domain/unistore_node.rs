@@ -47,8 +47,8 @@ use tidb_terror::MysqlError;
 mod transaction_buffer_tests {
     use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
-    use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
-    use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
+    use tidb_store_driver_txn::cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer};
+    use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     use tidb_kv::{transaction::BufferMutation, AssertionOp, Key};
 
@@ -91,13 +91,10 @@ mod transaction_buffer_tests {
         )
         .unwrap();
 
-        let transaction = SessionTransaction::new(
-            opener.begin().unwrap(),
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-            false,
-        );
+        let mut transaction = opener.begin().unwrap();
+        SessionTransactionOptions::from(bootstrap_commit_protocol()).apply(&mut transaction);
         let buffer = MutationBuffer::new();
-        transaction.bind_mutation_buffer(&buffer);
+        bind_mutation_buffer(&mut *transaction, &buffer);
         buffer
             .stage_owned_batch([
                 (
@@ -109,8 +106,7 @@ mod transaction_buffer_tests {
                 (key.clone(), None, true, AssertionOp::AssertNone),
             ])
             .unwrap();
-        let error = transaction
-            .commit(&buffer)
+        let error = commit_mem_buffer(transaction, &buffer, Vec::new())
             .expect_err("deleting a lazy insert must retain its native CheckNotExists mutation");
         assert_eq!(error.code, 1062, "{error:?}");
         assert_eq!(buffer.native_owner(), None);
@@ -126,29 +122,22 @@ mod transaction_buffer_tests {
     #[test]
     fn restricted_session_commit_keeps_locks_when_attaching_an_empty_sql_handle() {
         let (_pd, opener) = in_process_write_stack().unwrap();
-        let transaction = SessionTransaction::new(
-            opener.begin().unwrap(),
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-            true,
-        );
+        let mut transaction = opener.begin().unwrap();
+        SessionTransactionOptions::from(bootstrap_commit_protocol()).apply(&mut transaction);
+        transaction.set_pessimistic(true);
         let key = b"locked".to_vec();
-        transaction
-            .lock_keys(
-                &mut tidb_kv::LockCtx::new(
-                    transaction.start_ts(),
-                    tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
-                    std::time::SystemTime::now(),
-                ),
-                &[key.clone().into()],
-                Default::default(),
-            )
-            .unwrap();
-        transaction
-            .commit_with(
-                &MutationBuffer::new(),
-                vec![BufferMutation::set(key.clone(), b"value").unwrap()],
-            )
-            .unwrap();
+        let mut lock_ctx = tidb_kv::LockCtx::new(
+            transaction.start_ts(),
+            tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
+            std::time::SystemTime::now(),
+        );
+        tidb_kv::kv_storage::Transaction::lock_keys(&mut *transaction, &mut lock_ctx, &[key.clone().into()]).unwrap();
+        commit_mem_buffer(
+            transaction,
+            &MutationBuffer::new(),
+            vec![BufferMutation::set(key.clone(), b"value").unwrap()],
+        )
+        .unwrap();
         let reader = opener.begin().unwrap();
         let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
         assert_eq!(

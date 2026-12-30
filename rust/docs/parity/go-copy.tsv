@@ -398,6 +398,7 @@ name	kv_table	2	read: same name, different job
 name	load_info_schema	2	one calls the other and turns its error or session into this layer's type
 name	load_info_schema_for_mode	2	one calls the other and turns its error or session into this layer's type
 name	local_time	2	read: same name, different job
+name	lock_error	2	the client's mock store builds a Locked answer from a lock record; the driver's converts a transaction call's error
 name	lock_unpoison	2	read: same name, different job
 name	log_info	2	read: same name, different job
 name	lookup_addr	2	one calls the other and turns its error or session into this layer's type

@@ -68,7 +68,7 @@ pub(crate) fn bind_temporary_read_snapshot(
         drop(crate::statement_lifecycle::bind_snapshot(
             slot,
             session,
-            Box::new(tidb_temptable::interceptor::EmptySnapshot),
+            std::sync::Arc::new(tidb_temptable::interceptor::EmptySnapshot),
         ));
     }
     unbound
@@ -121,14 +121,14 @@ impl Session {
     /// Go `temptable.SessionSnapshotInterceptor(sctx, is)` over `snapshot`.
     pub(crate) fn session_snapshot_interceptor(
         &self,
-        snapshot: Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
-    ) -> Box<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
+        snapshot: std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
+    ) -> std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot> {
         match tidb_temptable::interceptor::session_snapshot_interceptor(
             snapshot,
             std::sync::Arc::clone(&self.temporary.kinds),
             self.temporary_table_data.clone(),
         ) {
-            Ok(interceptor) => Box::new(interceptor),
+            Ok(interceptor) => std::sync::Arc::new(interceptor),
             Err(snapshot) => snapshot,
         }
     }

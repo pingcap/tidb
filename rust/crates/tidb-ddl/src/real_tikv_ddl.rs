@@ -34,7 +34,6 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_model::{ActionType, Job};
 use tidb_store_driver_txn::transaction::StoreClient;
@@ -45,7 +44,7 @@ use tidb_meta::transaction::{KvTransaction, Mutator};
 use crate::cluster_ddl::{transit_one_job_step, DdlWrite, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
-use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
+use tidb_store_driver_txn::cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer, lock_error};
 use tidb_terror::MysqlError;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 
@@ -1569,21 +1568,20 @@ where
     F: FnMut(&[tidb_ddl_jobsubmit::JobSpec]) -> Option<Cleanup>,
     Cleanup: FnOnce(),
 {
-    let transaction = SessionTransaction::new(TikvStorage::begin(opener)?, ddl_transaction_options(), true);
+    let mut transaction = TikvStorage::begin(opener)?;
+    ddl_transaction_options().apply(&mut transaction);
+    transaction.set_pessimistic(true);
     let buffer = MutationBuffer::new();
     let mut cleanup = None;
     // Go `ddlSe`: the job insert is the submitting session's statement in
     // this transaction.
     let planned = (|| -> Result<_, ClusterDdlError> {
-        let for_update_ts = lock_global_id_key(opener.as_ref(), &transaction)?;
-        let mut snapshot = SnapshotMetaSnapshot::new(
-            transaction
-                .snapshot_at(for_update_ts)
-                .map_err(ClusterDdlError::backfill_storage)?,
-        );
+        let for_update_ts = lock_global_id_key(opener.as_ref(), &mut *transaction)?;
+        let mut snapshot =
+            SnapshotMetaSnapshot::new(transaction.snapshot_at(for_update_ts) as Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>);
         // The statement stages into the transaction that holds the lock: the
         // session's BEGIN binds its buffer to it.
-        transaction.bind_mutation_buffer(&buffer);
+        bind_mutation_buffer(&mut *transaction, &buffer);
         let ddl_se = sess_pool
             .open_step_session(transaction.start_ts(), &buffer)
             .map_err(DdlPlanError::from_mysql_error)?;
@@ -1604,8 +1602,7 @@ where
         Ok(mutations)
     })();
     let committed = match planned {
-        Ok(mutations) => transaction
-            .commit_with(&buffer, mutations)
+        Ok(mutations) => commit_mem_buffer(transaction, &buffer, mutations)
             .map(drop)
             .map_err(|error| classify_session_ddl_commit_error(0, error)),
         Err(error) => {
@@ -1624,9 +1621,9 @@ where
 /// Go `lockGlobalIDKey`: locks the global ID key in the meta store and
 /// answers the timestamp it was locked at. "It keeps retrying on write
 /// conflicts because we cannot have a fixed retry count for this error."
-fn lock_global_id_key<S: StoreClient>(
+fn lock_global_id_key(
     store: &dyn Storage,
-    txn: &SessionTransaction<S>,
+    txn: &mut dyn tidb_kv::kv_storage::Transaction,
 ) -> Result<u64, ClusterDdlError> {
     let wait_time = tidb_kv::transaction::LockWaitTime::default().lock_wait_time();
     let id_key = [tidb_kv::Key::from(tidb_meta::key::next_global_id_kv_key())];
@@ -1634,10 +1631,10 @@ fn lock_global_id_key<S: StoreClient>(
     let mut iteration = 0_u32;
     loop {
         let mut lock_ctx = tidb_kv::LockCtx::new(for_update_ts, wait_time, std::time::SystemTime::now());
-        match txn.lock_keys(&mut lock_ctx, &id_key, Default::default()) {
+        match txn.lock_keys(&mut lock_ctx, &id_key) {
             Ok(()) => return Ok(for_update_ts),
             Err(error) => {
-                let error = error.to_mysql_error();
+                let error = lock_error(error).to_mysql_error();
                 if error.identity != Some(tidb_kv::kv_errors::ERR_WRITE_CONFLICT.identity()) {
                     return Err(DdlPlanError::from_mysql_error(error).into());
                 }
@@ -1763,11 +1760,10 @@ fn run_step_transaction<S: StoreClient>(
     // Go `prepareTxn`: the step's transaction carries the job's resource
     // group tagger, published once the step has loaded the job.
     let step_kv_context = tidb_kv::StatementKvContextCell::default();
-    let transaction = SessionTransaction::new(
-        TikvStorage::begin(opener)?,
-        ddl_transaction_options().with_statement_kv_context(step_kv_context.clone()),
-        false,
-    );
+    let mut transaction = TikvStorage::begin(opener)?;
+    ddl_transaction_options()
+        .with_statement_kv_context(step_kv_context.clone())
+        .apply(&mut transaction);
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockRunJobTime", |val| {
         if val.bool() {
             tidb_goruntime::proc::sleep(Duration::from_millis(tidb_go_rand::int31n(500) as u64));
@@ -1778,7 +1774,7 @@ fn run_step_transaction<S: StoreClient>(
     // step's session statements stage into it, and it commits with the
     // step's meta writes.
     let buffer = MutationBuffer::new();
-    transaction.bind_mutation_buffer(&buffer);
+    bind_mutation_buffer(&mut *transaction, &buffer);
     let step_start = buffer.checkpoint();
     schema_state.step_kv_context = Some(step_kv_context);
     // Go `w.sess` for this step, kept until the step commits: the MDL row
@@ -1836,7 +1832,7 @@ fn run_step_transaction<S: StoreClient>(
     };
     let schema_ver = step.write.schema_version;
     buffer.release(step_start);
-    transaction.commit_with(&buffer, step.write.mutations).map_err(|error| {
+    commit_mem_buffer(transaction, &buffer, step.write.mutations).map_err(|error| {
         match classify_session_ddl_commit_error(schema_ver, error) {
             undetermined @ ClusterDdlError::Undetermined(_) => undetermined,
             error => delivered.compensate(error),
@@ -1853,13 +1849,12 @@ fn run_step_transaction<S: StoreClient>(
 /// Runs the step over the transaction's snapshot; its writes are not in the
 /// store yet.
 fn plan_step<S: StoreClient>(
-    transaction: &SessionTransaction<S>,
+    transaction: &tidb_store_driver_txn::transaction::TikvTxn<S>,
     schema_state: &crate::cluster_ddl::DdlJobSchemaState,
     ddl_job_id: i64,
 ) -> Result<PersistedDdlJobPlan, ClusterDdlError> {
-    let snapshot = transaction.snapshot().map_err(ClusterDdlError::backfill_storage)?;
-    let mut snapshot =
-        SnapshotMetaSnapshot::new(snapshot).with_auto_ids_opt(schema_state.worker.auto_ids.as_ref());
+    let mut snapshot = SnapshotMetaSnapshot::new(transaction.snapshot() as Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>)
+        .with_auto_ids_opt(schema_state.worker.auto_ids.as_ref());
     transit_one_job_step(&mut snapshot, transaction.start_ts(), schema_state, &|| {
         refresh_ddl_error_count_limit(&*schema_state.worker.sess_pool, ddl_job_id)
     })
@@ -1883,7 +1878,7 @@ fn end_step_session(slot: &crate::job_txn::StepSqlSlot) {
     drop(slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
 }
 
-/// Restores the DDL-domain identity after [`SessionTransaction`] has rendered
+/// Restores the DDL-domain identity after [`commit_mem_buffer`] has rendered
 /// a terminal commit outcome as a SQL error.
 #[must_use]
 pub fn classify_session_ddl_commit_error(

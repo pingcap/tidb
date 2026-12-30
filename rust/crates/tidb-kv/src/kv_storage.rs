@@ -27,10 +27,10 @@ pub trait Transaction: Send {
 
     /// Go `SetOption(kv.RequestSourceInternal / kv.RequestSourceType /
     /// kv.ExplicitRequestSourceType, ...)`.
-    fn set_request_source(&mut self, source: &crate::RequestSource);
+    fn set_request_source(&mut self, _source: &crate::RequestSource) {}
 
     /// Go `SetOption(kv.Priority, ...)` and `SetDiskFullOpt(...)`.
-    fn set_write_level(&mut self, level: crate::TxnWriteLevel);
+    fn set_write_level(&mut self, _level: crate::TxnWriteLevel) {}
 
     /// Go `SetOption(kv.ResourceGroupName, name)`: the group of the
     /// transaction's requests.
@@ -59,18 +59,127 @@ pub trait Transaction: Send {
 
     /// Go `SetOption(kv.CollectRuntimeStats, stats)`: the snapshot's reads
     /// also collect their RPCs into `stats`.
-    fn set_snapshot_runtime_stats(&mut self, stats: crate::SnapshotRuntimeStatsHandle);
+    fn set_snapshot_runtime_stats(&mut self, _stats: crate::SnapshotRuntimeStatsHandle) {}
 
     /// Go `ctx.Value(util.CommitDetailCtxKey)` for `Commit`: the commit
     /// publishes its details into `slot`.
-    fn set_commit_details(&mut self, slot: tikv_client::util::SharedCommitDetails);
+    fn set_commit_details(&mut self, _slot: tikv_client::util::SharedCommitDetails) {}
+
+    /// Go `SetOption(kv.SchemaChecker, checker)`: the commit asks it whether
+    /// the schema the transaction was planned against is still in force.
+    fn set_schema_lease_checker(&mut self, _checker: std::sync::Arc<dyn crate::transaction::SchemaLeaseChecker>) {}
+
+    /// Go `SetOption(kv.EnableAsyncCommit, enable)`.
+    fn set_enable_async_commit(&mut self, _enable: bool) {}
+
+    /// Go `SetOption(kv.Enable1PC, enable)`.
+    fn set_enable_1pc(&mut self, _enable: bool) {}
+
+    /// Go `SetOption(kv.PrewriteEncounterLockPolicy, policy)`.
+    fn set_prewrite_encounter_lock_policy(&mut self, _policy: tikv_client::PrewriteEncounterLockPolicy) {}
+
+    /// Go `SetOption(kv.CommitTSUpperBoundCheck, check)`: the commit fails on
+    /// a commit timestamp the check refuses.
+    fn set_commit_ts_upper_bound_check(&mut self, _check: std::sync::Arc<dyn Fn(u64) -> bool + Send + Sync>) {}
+
+    /// The statement's ctx values for the transaction's requests (Go's
+    /// `RUDetails`, `ExecDetails` and taggers).
+    fn set_statement_kv_context(&mut self, _context: crate::StatementKvContextCell) {}
+
+    /// Go `newLockCtx`'s assertion level of the running statement, which says
+    /// whether its locks check that their keys exist.
+    fn set_statement_assertion_level(&mut self, _level: tidb_proto::KvrpcAssertionLevel) {}
+
+    /// Go `GetSnapshot().SetOption(...)`: the statement's settings of the
+    /// transaction's reads.
+    fn set_snapshot_read_options(&mut self, _options: &crate::SnapshotReadOptions) {}
+
+    /// Go `SetOption(kv.SnapshotTS, ts)` of a READ COMMITTED statement: its
+    /// reads ask the store again, at whatever timestamp.
+    fn reset_statement_reads(&mut self) {}
+
+    /// Go `IsReadOnly`: the transaction wrote and locked nothing.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// Go `IsPessimistic`.
+    fn is_pessimistic(&self) -> bool {
+        false
+    }
+
+    /// Go `GetMemBuffer`, held weakly: it ends with the transaction. `None`
+    /// for a transaction that stages nothing.
+    fn get_mem_buffer(&mut self) -> Option<std::sync::Weak<tikv_client::transaction::unionstore::MemDb>> {
+        None
+    }
+
+    /// Where Go's `CacheTableInfo` of the transaction's writers puts the
+    /// tables, which name a duplicate the transaction meets.
+    fn set_table_info_cache(&mut self, _cache: crate::table_info_cache::TableInfoCache) {}
+
+    /// Go `getSnapshotByTS`: what a statement reads at `read_ts`, the
+    /// transaction's own writes included.
+    fn snapshot_at(
+        &mut self,
+        _read_ts: u64,
+    ) -> Result<std::sync::Arc<dyn crate::cluster_storage::ClusterSnapshot>, crate::Error> {
+        Err("this transaction has no snapshot".into())
+    }
+
+    /// Go `GetSnapshot` at `read_ts`: the committed rows alone.
+    fn get_snapshot(
+        &mut self,
+        read_ts: u64,
+    ) -> Result<std::sync::Arc<dyn crate::cluster_storage::ClusterSnapshot>, crate::Error> {
+        self.snapshot_at(read_ts)
+    }
+
+    /// Go `SnapshotRuntimeStats.GetCmdRPCCount` of the Get and BatchGet
+    /// commands the transaction's snapshot sent.
+    fn point_rpc_counts(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    /// Go `LockKeys(ctx, lockCtx, keys)`.
+    fn lock_keys(&mut self, _lock_ctx: &mut crate::LockCtx, _keys: &[crate::Key]) -> Result<(), crate::Error> {
+        Err("this transaction locks no keys".into())
+    }
+
+    /// Go `FairLockingController.StartFairLocking`.
+    fn start_fair_locking(&mut self) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Go `FairLockingController.RetryFairLocking`.
+    fn retry_fair_locking(&mut self) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Go `FairLockingController.CancelFairLocking`.
+    fn cancel_fair_locking(&mut self) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Go `FairLockingController.DoneFairLocking`.
+    fn done_fair_locking(&mut self) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Go `FairLockingController.IsInFairLockingMode`.
+    fn is_in_fair_locking_mode(&self) -> bool {
+        false
+    }
 
     /// Go `Get`.
     fn get(
         &mut self,
         key: &[u8],
-        call: &tidb_gocontext::Context,
-    ) -> Result<Option<Vec<u8>>, crate::Error>;
+        _call: &tidb_gocontext::Context,
+    ) -> Result<Option<Vec<u8>>, crate::Error> {
+        let start_ts = self.start_ts();
+        Ok(self.snapshot_at(start_ts)?.get(&crate::Key::from_bytes(key))?)
+    }
 
     /// Go `BatchGet` as `BatchGetValue` answers it: the keys that exist, with
     /// their values.
@@ -94,13 +203,19 @@ pub trait Transaction: Send {
         start: &[u8],
         end: &[u8],
         limit: Option<usize>,
-        call: &tidb_gocontext::Context,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::Error>;
+        _call: &tidb_gocontext::Context,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, crate::Error> {
+        let start_ts = self.start_ts();
+        let (start, end) = (crate::Key::from_bytes(start), crate::Key::from_bytes(end));
+        Ok(self.snapshot_at(start_ts)?.scan(&start, &end, limit)?)
+    }
 
     /// A write into the transaction's MemBuffer with its flags and
     /// assertion (Go `GetMemBuffer().SetWithFlags` / `SetAssertion`, as the
     /// table layer writes).
-    fn stage(&mut self, mutation: BufferMutation) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    fn stage(&mut self, _mutation: BufferMutation) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("this transaction only reads".into())
+    }
 
     /// Go `kv.Mutator.Set`.
     fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -118,7 +233,9 @@ pub trait Transaction: Send {
     fn commit(self: Box<Self>, call: &tidb_gocontext::Context) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Go `Rollback`.
-    fn rollback(self: Box<Self>) -> Result<(), crate::Error>;
+    fn rollback(self: Box<Self>) -> Result<(), crate::Error> {
+        Ok(())
+    }
 }
 
 /// Go `helper.Storage` (`pkg/store/helper`): a TiKV-compatible store, with
@@ -251,7 +368,7 @@ pub trait Storage: Send + Sync {
 
     /// Go `GetSnapshot(kv.NewVersion(ver))`: every read of it is served at
     /// `ver`; `u64::MAX` (Go `kv.MaxVersion`) reads the latest rows.
-    fn get_snapshot(&self, ver: u64) -> Box<dyn crate::cluster_storage::ClusterSnapshot>;
+    fn get_snapshot(&self, ver: u64) -> std::sync::Arc<dyn crate::cluster_storage::ClusterSnapshot>;
 }
 
 impl std::fmt::Debug for dyn Storage {
@@ -311,7 +428,7 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
         (**self).current_version()
     }
 
-    fn get_snapshot(&self, ver: u64) -> Box<dyn crate::cluster_storage::ClusterSnapshot> {
+    fn get_snapshot(&self, ver: u64) -> std::sync::Arc<dyn crate::cluster_storage::ClusterSnapshot> {
         (**self).get_snapshot(ver)
     }
 }

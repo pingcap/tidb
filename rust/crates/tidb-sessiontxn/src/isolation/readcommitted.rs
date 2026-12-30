@@ -96,7 +96,7 @@ impl PessimisticRCTxnContextProvider {
 
     /// Go `GetSnapshotWithStmtReadTS` and `GetSnapshotWithStmtForUpdateTS`
     /// both read at `getStmtTS`.
-    fn stmt_snapshot(&self, cx: &dyn TxnContext) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    fn stmt_snapshot(&self, cx: &dyn TxnContext) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
         if let Some(ts) = self.retry_ts {
             self.txn.snapshot_at(ts)
         } else if cx.rc_check_ts() {
@@ -159,14 +159,14 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
         self.stmt_snapshot(cx)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<Arc<dyn ClusterSnapshot>, MysqlError> {
         self.stmt_snapshot(cx)
     }
 

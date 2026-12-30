@@ -309,10 +309,10 @@ pub trait DdlSessionPool: Send + Sync {
 
     /// Go `w.sess` for one job step (`w.sess.Begin`): an internal session in
     /// an optimistic transaction that reads at the step's `start_ts` and
-    /// stages its writes, key flags included, into the step's `buffer`; the
+    /// writes, key flags included, into the MemDB of the step's `buffer`; the
     /// step commits them with its meta writes. Every statement of the step
     /// runs on the one session, as Go's do. Dropping the last handle ends the
-    /// session and leaves its writes in the step's buffer.
+    /// session and leaves its writes there.
     ///
     /// # Errors
     ///

@@ -21,12 +21,12 @@
 //! # The pessimistic explicit transaction
 //!
 //! `BEGIN` under Go's default `tidb_txn_mode = 'pessimistic'` (and `BEGIN
-//! PESSIMISTIC` outright) opens a pessimistic [`SessionTransaction`]:
+//! PESSIMISTIC` outright) opens a pessimistic transaction:
 //! after each DML statement the session locks the statement's staged keys
 //! (`OpenClusterTransaction::lock_keys`, Go `handlePessimisticDML`'s
 //! lock step over `KeysNeedToLock`), a conflict rolls the STATEMENT back and
 //! re-executes it reading at the advanced `for_update_ts`
-//! ([`OpenClusterTransaction::snapshot_at`]), and `COMMIT` prewrites with
+//! (`OpenClusterTransaction::snapshot_at`), and `COMMIT` prewrites with
 //! pessimistic constraints on the held locks. `BEGIN OPTIMISTIC` keeps the
 //! old contract -- no locks, the loser's `COMMIT` reports 9007 -- exactly as
 //! Go keeps it. Both are pinned by
@@ -60,21 +60,18 @@ pub use tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource;
 
 use std::fmt;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_store_driver_txn::cluster_table_storage::{
     classify, MaxTsSnapshot,
-    SessionTransaction,
 };
 use tidb_terror::MysqlError;
-use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_store_driver_txn::transaction::{TikvStorage, TxnOptions};
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
-use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+use tidb_kv::kv_storage::Transaction;
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
 
 
@@ -170,7 +167,7 @@ pub trait ClusterTransactions: Send + Sync {
     /// Synchronously opens one autocommit statement's read snapshot at its own
     /// timestamp. This is the fail-closed fallback when no prepared future was
     /// installed; ordinary statements use [`Self::prepare_snapshot`].
-    fn open_snapshot(&self, resource_group: &str) -> Result<Box<dyn ClusterSnapshot>, String>;
+    fn open_snapshot(&self, resource_group: &str) -> Result<Arc<dyn ClusterSnapshot>, String>;
 
     /// Opens one autocommit statement's read snapshot at `u64::MAX` -- the
     /// latest committed version -- spending no PD timestamp.
@@ -181,7 +178,7 @@ pub trait ClusterTransactions: Send + Sync {
     fn open_max_ts_snapshot(
         &self,
         resource_group: &str,
-    ) -> Result<Box<dyn ClusterSnapshot>, String>;
+    ) -> Result<Arc<dyn ClusterSnapshot>, String>;
 
     /// Go `PrepareTSFuture`: the future of a transaction starting at `future`,
     /// which `ActivateTxn` waits for. `pessimistic` is Go `decideTxnMode`'s
@@ -214,7 +211,7 @@ pub enum TsFuture {
 pub trait PendingClusterSnapshot: Send {
     /// Waits for preparation and returns the snapshot every statement read
     /// will share.
-    fn wait(self: Box<Self>) -> Result<Box<dyn ClusterSnapshot>, String>;
+    fn wait(self: Box<Self>) -> Result<Arc<dyn ClusterSnapshot>, String>;
 }
 
 /// Go `store.GetSnapshot(ver)` with `SetOption(kv.ResourceGroupName, ...)`: a
@@ -224,7 +221,7 @@ pub fn get_snapshot_for_group(
     store: &dyn tidb_kv::kv_storage::Storage,
     ver: u64,
     resource_group: &str,
-) -> Box<dyn ClusterSnapshot> {
+) -> Arc<dyn ClusterSnapshot> {
     let snapshot = store.get_snapshot(ver);
     snapshot.set_resource_group_name(resource_group);
     snapshot
@@ -234,7 +231,7 @@ pub fn get_snapshot_for_group(
 pub trait TxnFuture: Send {
     /// Go `txnFuture.wait`, then `SetOptionsOnTxnActive`: waits for the
     /// timestamp and begins the transaction under `options`.
-    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError>;
+    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn Transaction>, StorageError>;
 }
 
 /// The transaction Go's `ActivateTxn` begins over
@@ -244,17 +241,23 @@ pub trait TxnFuture: Send {
 /// ([`ClusterTransactions::open_max_ts_snapshot`]).
 pub struct MaxTsReadTransaction {
     transactions: Arc<dyn ClusterTransactions>,
-    resource_group: Mutex<std::borrow::Cow<'static, str>>,
+    resource_group: std::borrow::Cow<'static, str>,
+    /// The one snapshot it reads.
+    snapshot: Option<Arc<dyn ClusterSnapshot>>,
 }
 
 impl MaxTsReadTransaction {
     /// The transaction, reading through `transactions` as `resource_group`.
     #[must_use]
     pub fn new(transactions: Arc<dyn ClusterTransactions>, resource_group: std::borrow::Cow<'static, str>) -> Self {
-        Self {
-            transactions,
-            resource_group: Mutex::new(resource_group),
+        Self { transactions, resource_group, snapshot: None }
+    }
+
+    fn snapshot(&mut self) -> Result<&Arc<dyn ClusterSnapshot>, tidb_kv::Error> {
+        if self.snapshot.is_none() {
+            self.snapshot = Some(self.transactions.open_max_ts_snapshot(&self.resource_group)?);
         }
+        Ok(self.snapshot.as_ref().expect("just opened"))
     }
 }
 
@@ -264,41 +267,42 @@ impl fmt::Debug for MaxTsReadTransaction {
     }
 }
 
-impl OpenClusterTransaction for MaxTsReadTransaction {
+impl Transaction for MaxTsReadTransaction {
     fn start_ts(&self) -> u64 {
         u64::MAX
     }
 
-    fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
-        *self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            tidb_kv::resource_group_name_cow(name);
-        Ok(())
+    fn set_resource_group_name(&mut self, name: &str) {
+        self.resource_group = tidb_kv::resource_group_name_cow(name);
     }
 
-    fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), StorageError> {
-        Ok(())
+    fn set_snapshot_read_options(&mut self, options: &tidb_kv::SnapshotReadOptions) {
+        if let Ok(snapshot) = self.snapshot() {
+            snapshot.set_snapshot_read_options(options.clone());
+        }
     }
 
-    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        let resource_group = self
-            .resource_group
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        self.transactions.open_max_ts_snapshot(&resource_group).map_err(StorageError::Backend)
+    fn snapshot_at(&mut self, _read_ts: u64) -> Result<Arc<dyn ClusterSnapshot>, tidb_kv::Error> {
+        self.snapshot().map(Arc::clone)
     }
 
-    // Go commits a read-only transaction without reaching the store.
+    fn set_statement_kv_context(&mut self, context: tidb_kv::StatementKvContextCell) {
+        if let Ok(snapshot) = self.snapshot() {
+            snapshot.set_statement_kv_context(&context);
+        }
+    }
+
+    fn point_rpc_counts(&self) -> (u64, u64) {
+        self.snapshot.as_ref().map_or((0, 0), |snapshot| snapshot.point_rpc_counts())
+    }
+
     fn is_read_only(&self) -> bool {
         true
     }
 
-    fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, MysqlError> {
-        Ok(0)
-    }
-
-    fn rollback(self: Box<Self>) -> Result<(), StorageError> {
-        Ok(())
+    /// Reached only with writes staged, which no timestamp could publish.
+    fn commit(self: Box<Self>, _call: &tidb_gocontext::Context) -> Result<u64, tidb_kv::Error> {
+        Err("a transaction at the latest committed version publishes nothing".into())
     }
 }
 
@@ -411,9 +415,9 @@ impl<S> PendingClusterSnapshot for RealPendingSnapshot<S>
 where
     S: StoreClient,
 {
-    fn wait(self: Box<Self>) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn wait(self: Box<Self>) -> Result<Arc<dyn ClusterSnapshot>, String> {
         let start_ts = self.start_ts.wait().map_err(|error| tidb_kv::Error::from(error).to_string())?;
-        Ok(Box::new(self.opener.get_snapshot(start_ts)))
+        Ok(Arc::new(self.opener.get_snapshot(start_ts)))
     }
 }
 
@@ -493,7 +497,7 @@ impl<S> TxnFuture for StoreTxnFuture<S>
 where
     S: StoreClient + Send + Sync + 'static,
 {
-    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
+    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn Transaction>, StorageError> {
         let start_ts = match self.start_ts {
             StartTsFuture::Constant(ts) => Some(ts),
             StartTsFuture::Oracle(future) => future
@@ -508,11 +512,17 @@ where
                 })
                 .ok(),
         };
-        let transaction = self
+        let mut transaction = self
             .opener
             .begin_with_options(TxnOptions { start_ts, pipelined: self.pipelined })
             .map_err(classify)?;
-        Ok(SessionTransaction::new(transaction, options, self.pessimistic))
+        options.apply(&mut transaction);
+        // Go's pessimistic providers' `onTxnActiveFunc`: only a pessimistic
+        // transaction sets `kv.Pessimistic`; a pipelined one refuses it.
+        if self.pessimistic {
+            transaction.set_pessimistic(true);
+        }
+        Ok(transaction)
     }
 }
 
@@ -547,15 +557,15 @@ where
         Ok(Box::new(RealPendingSnapshot { opener, start_ts }))
     }
 
-    fn open_snapshot(&self, resource_group: &str) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn open_snapshot(&self, resource_group: &str) -> Result<Arc<dyn ClusterSnapshot>, String> {
         self.prepare_snapshot(resource_group, false)?.wait()
     }
 
     fn open_max_ts_snapshot(
         &self,
         resource_group: &str,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        Ok(Box::new(MaxTsSnapshot::new(
+    ) -> Result<Arc<dyn ClusterSnapshot>, String> {
+        Ok(Arc::new(MaxTsSnapshot::new(
             self.opener_for_resource_group(resource_group),
         )))
     }

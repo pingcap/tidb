@@ -100,7 +100,7 @@ Steps:
      the context does not hold; both run only after a `SET`, so this is for
      maintenance, not speed;
   c. (done) `PlanBuilder` reads the statement context.
-- [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
+- [ ] P4 Transactions and cancellation (R2b-6, R2e, R3, B2.3): `LazyTxn` over
   `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
   in the coprocessor and transaction code. Client changes go upstream together.
 - With P3 and P4: the remaining assert sites (R5-47) and testkit (E6, R4). In every
@@ -142,28 +142,8 @@ of this plan.
 
 ### C. Commit error path (R2 continued, after B)
 
-- [ ] R2b-5 `SessionTransaction` (state behind a Mutex) against Go
-  `LazyTxn`: the fourth layer folds or becomes `LazyTxn`'s shape.
-  Recon 2026-12-01: the stack is `LazyClusterTransaction` (session, 710
-  lines: Go `LazyTxn`'s pending state) -> `dyn OpenClusterTransaction`
-  (domain-core) -> `SessionTransaction` (store-driver-txn, Mutex'd
-  `Option<Box<TikvTxn>>`) -> `TikvTxn`; Go is
-  `LazyTxn` -> `tikvTxn{*KVTxn}`. `OpenClusterTransaction` (34 methods:
-  activation, snapshot, commit / rollback, the lock family,
-  for-update-ts, option setters) is a second Go `kv.Transaction` beside
-  `tidb_kv::kv_storage::Transaction`. Order: (1) one `kv.Transaction`
-  trait in `tidb-kv` with Go's method names, the lock family as Go's
-  `LockKeys(ctx, lockCtx, keys)` with `LockCtx`; (2) `TikvTxn` implements
-  it (Go `tikvTxn`), and `SessionTransaction`'s per-state fields
-  (`lock_values` = `LockCtx.Values`, assertion level) move to
-  where Go keeps them; (3) `LazyClusterTransaction` holds it as `LazyTxn`
-  holds `kv.Transaction`, and `SessionTransaction` goes.
-  Step 1b: the executor builds the statement's `LockCtx`
-  (`select_lock::new_lock_ctx`) from `GetStmtForUpdateTS()`, and
-  `TxnCtx.forUpdateTS` has one home, the session's cell its provider
-  advances; `LockKeys` answers the error itself, whose class
-  `handlePessimisticLockError` decides. Left: `StatementKvContext` splits
-  into ctx values (R3-5) and the session vars `newLockCtx` reads.
+- [ ] R2b-6 `StatementKvContext` splits into ctx values (R3-5) and the
+  session vars Go's `newLockCtx` reads.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations. After R3:

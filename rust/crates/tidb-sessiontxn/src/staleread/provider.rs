@@ -45,14 +45,14 @@ impl TxnContextProvider for StalenessTxnContextProvider {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         _cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError> {
         self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         _cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError> {
         Err(MysqlError::unknown(
             "GetSnapshotWithStmtForUpdateTS not supported for stalenessTxnProvider",
         ))

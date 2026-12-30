@@ -21,10 +21,9 @@
 //! statement in `WakeUpModeForceLock`, so a contended key never costs the
 //! PessimisticRollback + fresh timestamp + second lock round that a Normal-mode
 //! write conflict does. The txnkv contract (single key => ForceLock) is pinned
-//! by `pessimistic_lock_source.rs`; what had no coverage was the seam above it:
-//! [`SessionTransaction`] carries the switch from `BEGIN` and must apply it when
-//! its lazy pessimistic state is promoted by the first locking statement. A
-//! TPC-C Payment run on this node issued 0.76 pessimistic rollbacks per
+//! by `pessimistic_lock_source.rs`; this covers the driver's transaction above
+//! it, which keeps the statement's fair locking through its locks. A TPC-C
+//! Payment run on this node issued 0.76 pessimistic rollbacks per
 //! transaction against Go's none precisely because that seam dropped the flag.
 //!
 //! The playground lifecycle is the runner's; nothing here is mocked.
@@ -37,10 +36,10 @@ use tidb_jemalloc as _;
 use std::time::Duration;
 
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
-use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
-use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
+use tidb_kv::kv_storage::Transaction;
+use tidb_store_driver_txn::cluster_table_storage::rollback_transaction;
 use tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority;
-use tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol;
+use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const TABLE_ID: i64 = 528_492;
@@ -54,9 +53,7 @@ fn row_key(handle: i64) -> Vec<u8> {
 }
 
 /// Go `kv.NewLockCtx(forUpdateTS, lockWaitTime, waitStartTime)`.
-fn new_lock_ctx<S: tidb_store_driver_txn::transaction::StoreClient>(
-    transaction: &SessionTransaction<S>,
-) -> tidb_kv::LockCtx {
+fn new_lock_ctx(transaction: &dyn Transaction) -> tidb_kv::LockCtx {
     tidb_kv::LockCtx::new(
         transaction.start_ts(),
         tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
@@ -66,18 +63,21 @@ fn new_lock_ctx<S: tidb_store_driver_txn::transaction::StoreClient>(
 
 #[test]
 #[ignore = "requires a live cluster: FAIR_LOCKING_PD_ADDR=127.0.0.1:2379"]
-fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
+fn a_transaction_locks_fairly_when_the_switch_is_on() {
     let authority =
         ProductionReadProcessAuthority::connect([pd_address()], RPC_TIMEOUT, |_| Ok(()))
             .expect("connect one real read/write authority");
     let opener = authority.transaction_opener();
 
-    let transaction =
-        SessionTransaction::new(opener.begin().expect("a transaction begins"), bootstrap_commit_protocol(), true);
+    let mut transaction = opener.begin().expect("a transaction begins");
+    SessionTransactionOptions::from(bootstrap_commit_protocol()).apply(&mut transaction);
+    transaction.set_pessimistic(true);
+    let mut transaction: Box<dyn Transaction> = transaction;
+    let mut lock_ctx = new_lock_ctx(&*transaction);
     transaction.start_fair_locking().expect("fair locking starts");
 
     transaction
-        .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(1).into()], Default::default())
+        .lock_keys(&mut lock_ctx, &[row_key(1).into()])
         .expect("an uncontended key is granted outright");
     assert!(
         transaction.is_in_fair_locking_mode(),
@@ -85,25 +85,28 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     );
     transaction.done_fair_locking().expect("the statement ends");
     assert!(!transaction.is_in_fair_locking_mode());
-    transaction.rollback().expect("the lock is released");
+    rollback_transaction(transaction).expect("the lock is released");
 }
 
 #[test]
 #[ignore = "requires a live cluster: FAIR_LOCKING_PD_ADDR=127.0.0.1:2379"]
-fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() {
+fn a_transaction_stays_in_normal_mode_when_the_switch_is_off() {
     let authority =
         ProductionReadProcessAuthority::connect([pd_address()], RPC_TIMEOUT, |_| Ok(()))
             .expect("connect one real read/write authority");
     let opener = authority.transaction_opener();
 
-    let transaction =
-        SessionTransaction::new(opener.begin().expect("a transaction begins"), bootstrap_commit_protocol(), true);
+    let mut transaction = opener.begin().expect("a transaction begins");
+    SessionTransactionOptions::from(bootstrap_commit_protocol()).apply(&mut transaction);
+    transaction.set_pessimistic(true);
+    let mut transaction: Box<dyn Transaction> = transaction;
+    let mut lock_ctx = new_lock_ctx(&*transaction);
     transaction
-        .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(2).into()], Default::default())
+        .lock_keys(&mut lock_ctx, &[row_key(2).into()])
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(
         !transaction.is_in_fair_locking_mode(),
         "`@@tidb_pessimistic_txn_fair_locking = OFF` locks in Normal mode"
     );
-    transaction.rollback().expect("the lock is released");
+    rollback_transaction(transaction).expect("the lock is released");
 }

@@ -56,6 +56,7 @@ mod iteration;
 pub mod key;
 pub mod key_flags;
 pub mod kv_storage;
+pub mod table_info_cache;
 mod keyspace;
 mod kv_api;
 mod kv_contract;

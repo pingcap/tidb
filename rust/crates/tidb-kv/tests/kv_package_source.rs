@@ -673,8 +673,8 @@ impl Storage for MockStorage {
         self.0.fetch_add(1, Relaxed);
         Ok(Box::new(MockTxn::default()))
     }
-    fn get_snapshot(&self, _: u64) -> Box<dyn ClusterSnapshot> {
-        Box::new(MockSnapshot)
+    fn get_snapshot(&self, _: u64) -> Arc<dyn ClusterSnapshot> {
+        Arc::new(MockSnapshot)
     }
 }
 

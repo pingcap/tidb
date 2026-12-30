@@ -268,7 +268,7 @@ pub trait TxnContextProvider: Send {
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError>;
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError>;
     /// Go `GetSnapshotWithStmtForUpdateTS`.
     ///
     /// # Errors
@@ -277,7 +277,7 @@ pub trait TxnContextProvider: Send {
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
-    ) -> Result<Box<dyn ClusterSnapshot>, MysqlError>;
+    ) -> Result<std::sync::Arc<dyn ClusterSnapshot>, MysqlError>;
     /// Whether one statement's `GetStmtReadTS` can lie below its
     /// `GetStmtForUpdateTS`, so Go `executorBuilder.getSnapshotTS` gives a
     /// locking statement's readers outside `SelectLock` a snapshot of their

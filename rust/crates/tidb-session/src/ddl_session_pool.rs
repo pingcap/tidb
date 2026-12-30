@@ -453,10 +453,10 @@ impl DdlSessionPool for NodeDdlSessionPool {
         let transactions: Arc<dyn ClusterTransactions> = Arc::new(StepTransactions {
             inner: Arc::clone(&domain.transactions),
             start_ts,
-            binding: buffer.native_binding(),
+            memdb: buffer.native_mem_db(),
+            tables: buffer.table_info_cache(),
         });
-        let mut session = domain
-            .open_system_session_over(transactions, buffer.clone())?;
+        let mut session = domain.open_system_session_over(transactions)?;
         // Go `sess.Begin`: `sessiontxn.NewTxn` enters an optimistic
         // transaction.
         session
@@ -496,11 +496,7 @@ struct CrossKsDdlResourcePool {
 
 impl CrossKsDdlResourcePool {
     /// Go `createCrossKSSession` under the DDL's request source.
-    fn open(
-        &self,
-        transactions: Arc<dyn ClusterTransactions>,
-        buffer: tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<crate::Session, MysqlError> {
+    fn open(&self, transactions: Arc<dyn ClusterTransactions>) -> Result<crate::Session, MysqlError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Apart from client connections and the advanced pool's range.
         static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1_u64 << 61);
@@ -509,17 +505,13 @@ impl CrossKsDdlResourcePool {
             Arc::clone(&self.target),
             NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             transactions,
-            buffer,
         )?;
         set_up_ddl_session(&mut session);
         Ok(session)
     }
 
     fn open_fresh(&self) -> Result<crate::Session, MysqlError> {
-        self.open(
-            Arc::clone(&self.target.transactions),
-            tidb_store_driver_txn::cluster_storage::MutationBuffer::new(),
-        )
+        self.open(Arc::clone(&self.target.transactions))
     }
 }
 
@@ -634,9 +626,10 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
         let transactions: Arc<dyn ClusterTransactions> = Arc::new(StepTransactions {
             inner: Arc::clone(&self.resources.target.transactions),
             start_ts,
-            binding: buffer.native_binding(),
+            memdb: buffer.native_mem_db(),
+            tables: buffer.table_info_cache(),
         });
-        let mut session = self.resources.open(transactions, buffer.clone())?;
+        let mut session = self.resources.open(transactions)?;
         // Go `sess.Begin`: `sessiontxn.NewTxn` enters an optimistic transaction.
         session
             .node_conn()
@@ -668,8 +661,11 @@ fn step_session(session: crate::Session) -> tidb_ddl_session::DdlSession {
 struct StepTransactions {
     inner: Arc<dyn ClusterTransactions>,
     start_ts: u64,
-    /// The step transaction's MemDB the step session's buffer writes into.
-    binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
+    /// The step transaction's MemDB, which the step session's statements
+    /// write into.
+    memdb: tidb_store_driver_txn::cluster_storage::NativeMemDb,
+    /// The tables the step wrote, which name a duplicate its commit meets.
+    tables: tidb_kv::table_info_cache::TableInfoCache,
 }
 
 impl ClusterTransactions for StepTransactions {
@@ -688,14 +684,14 @@ impl ClusterTransactions for StepTransactions {
     fn open_snapshot(
         &self,
         resource_group: &str,
-    ) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
         Ok(tidb_domain_core::cluster_transactions::get_snapshot_for_group(self.inner.store(), self.start_ts, resource_group))
     }
 
     fn open_max_ts_snapshot(
         &self,
         resource_group: &str,
-    ) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
         self.inner.open_max_ts_snapshot(resource_group)
     }
 
@@ -710,7 +706,9 @@ impl ClusterTransactions for StepTransactions {
         Box::new(StepTransaction {
             inner: Arc::clone(&self.inner),
             start_ts: self.start_ts,
-            binding: self.binding.clone(),
+            memdb: self.memdb.clone(),
+            tables: self.tables.clone(),
+            session_tables: Default::default(),
         })
     }
 }
@@ -719,7 +717,7 @@ impl tidb_domain_core::cluster_transactions::TxnFuture for StepTransaction {
     fn wait(
         self: Box<Self>,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_store_driver_txn::open_transaction::OpenClusterTransaction>, tidb_kv::storage::StorageError> {
+    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::storage::StorageError> {
         Ok(self)
     }
 }
@@ -728,52 +726,38 @@ impl tidb_domain_core::cluster_transactions::TxnFuture for StepTransaction {
 struct StepTransaction {
     inner: Arc<dyn ClusterTransactions>,
     start_ts: u64,
-    binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
+    memdb: tidb_store_driver_txn::cluster_storage::NativeMemDb,
+    tables: tidb_kv::table_info_cache::TableInfoCache,
+    /// The tables the session's statements wrote.
+    session_tables: tidb_kv::table_info_cache::TableInfoCache,
 }
 
-impl tidb_store_driver_txn::open_transaction::OpenClusterTransaction for StepTransaction {
-    /// Go `sess.Begin` on `w.sess`: the session's `Txn()` is the step's
-    /// transaction, so its statements write into the step's MemDB.
-    fn bind_mutation_buffer(&self, buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer) {
-        let Some((owner, memdb)) = &self.binding else {
-            return;
-        };
-        buffer.bind_native(*owner, |stages| {
-            let native = memdb.upgrade()?;
-            tidb_store_driver_txn::cluster_storage::init_stmt_buf(&native, stages);
-            Some(memdb.clone())
-        });
-    }
-
+impl tidb_kv::kv_storage::Transaction for StepTransaction {
     fn start_ts(&self) -> u64 {
         self.start_ts
     }
 
-    fn set_resource_group_name(&self, _name: &str) -> Result<(), tidb_kv::storage::StorageError> {
-        Ok(())
+    /// Go `sess.Begin` on `w.sess`: the session's `Txn()` is the step's
+    /// transaction, so its statements write into the step's MemDB.
+    fn get_mem_buffer(&mut self) -> Option<tidb_store_driver_txn::cluster_storage::NativeMemDb> {
+        Some(self.memdb.clone())
     }
 
-    fn set_statement_assertion_level(
-        &self,
-        _level: tidb_proto::KvrpcAssertionLevel,
-    ) -> Result<(), tidb_kv::storage::StorageError> {
-        Ok(())
+    fn set_table_info_cache(&mut self, tables: tidb_kv::table_info_cache::TableInfoCache) {
+        self.session_tables = tables;
     }
 
-    fn snapshot(&self) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, tidb_kv::storage::StorageError> {
+    fn snapshot_at(
+        &mut self,
+        _read_ts: u64,
+    ) -> Result<Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>, tidb_kv::Error> {
         Ok(self.inner.store().get_snapshot(self.start_ts))
     }
 
-    /// The writes stay in the step's buffer; the step commits them.
-    fn commit(
-        self: Box<Self>,
-        _buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
-    ) -> Result<u64, tidb_terror::MysqlError> {
+    /// The writes stay in the step's MemDB; the step commits them.
+    fn commit(self: Box<Self>, _call: &tidb_gocontext::Context) -> Result<u64, tidb_kv::Error> {
+        self.tables.extend(&self.session_tables);
         Ok(0)
-    }
-
-    fn rollback(self: Box<Self>) -> Result<(), tidb_kv::storage::StorageError> {
-        Ok(())
     }
 }
 
@@ -840,7 +824,12 @@ mod keyspace_tests {
         if !tidb_config_kerneltype::is_next_gen() { return; }
         let domain = crate::domain::mock_store::MockStoreDomain::create().unwrap();
         let inner = domain.domain().transactions.clone();
-        let step = StepTransactions { inner: inner.clone(), start_ts: 1, binding: None };
+        let step = StepTransactions {
+            inner: inner.clone(),
+            start_ts: 1,
+            memdb: Default::default(),
+            tables: Default::default(),
+        };
         assert_eq!(step.store().get_codec().context_keyspace_id(), Some(16777214));
         assert!(Arc::ptr_eq(&step.kv_storage(), &inner.kv_storage()));
     }

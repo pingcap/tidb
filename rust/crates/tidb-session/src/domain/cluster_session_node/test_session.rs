@@ -107,7 +107,7 @@ impl<'s> ClusterServerSession<'s> {
         let result = body(&mut self.session);
         let _ = crate::statement_lifecycle::finish_snapshot(&self.node.slot);
         if let Some(previous) = previous {
-            self.node.slot.bind_shared(previous);
+            self.node.slot.bind(previous);
         }
         Ok(result)
     }

@@ -628,7 +628,7 @@ impl Session {
                 request_source_type,
                 txn_priority,
                 // The session sets its transaction's group per statement
-                // itself (`SessionTransaction::set_resource_group_name`).
+                // itself (`LazyTxn::set_resource_group_name`).
                 resource_group_name,
                 allow_shared_lock_upgrade: context_shared_lock_upgrade,
                 write_runaway,

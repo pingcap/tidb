@@ -359,7 +359,7 @@ fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::Record
 /// handled one by one.
 pub struct LazyRefreshedSnapshot {
     store: Arc<dyn Storage>,
-    snapshot: Option<Box<dyn ClusterSnapshot>>,
+    snapshot: Option<Arc<dyn ClusterSnapshot>>,
     last_refresh_time: Instant,
     traffic_rec: Option<Arc<dyn TrafficRecorder>>,
 }

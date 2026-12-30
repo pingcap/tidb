@@ -11,14 +11,14 @@ use tidb_goruntime::sync::Mutex;
 use tidb_gocontext::Context;
 use tidb_store_driver_txn::{
     cluster_storage::MutationBuffer,
-    cluster_table_storage::SessionTransaction,
-    open_transaction::OpenClusterTransaction,
+    cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer},
+    session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions},
     transaction::{TikvStorage, StoreClient},
 };
 /// Go `MockBackendCtx`.
 pub struct MockBackendCtx<S: StoreClient> {
     opener: Arc<TikvStorage<S>>,
-    transaction: Mutex<Option<Box<SessionTransaction<S>>>>,
+    transaction: Mutex<Option<Box<dyn tidb_kv::kv_storage::Transaction>>>,
     buffer: MutationBuffer,
     checkpoint: Option<Arc<CheckpointManager>>,
 }
@@ -43,13 +43,10 @@ impl<S: StoreClient> BackendCtx for MockBackendCtx<S> {
         _: &[bool],
         _: &tidb_model::TableInfo,
     ) -> Result<Vec<Arc<dyn IngestEngine>>> {
-        let transaction = SessionTransaction::new(
-            self.opener.begin().map_err(|e| Error::Other(e.to_string()))?,
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-            false,
-        );
+        let mut transaction = self.opener.begin().map_err(|e| Error::Other(e.to_string()))?;
+        SessionTransactionOptions::from(bootstrap_commit_protocol()).apply(&mut transaction);
         self.buffer.reset();
-        transaction.bind_mutation_buffer(&self.buffer);
+        bind_mutation_buffer(&mut *transaction, &self.buffer);
         *self.transaction.lock().unwrap() = Some(transaction);
         let lock = Arc::new(Mutex::new(()));
         Ok(index_ids
@@ -65,7 +62,7 @@ impl<S: StoreClient> BackendCtx for MockBackendCtx<S> {
     }
     fn finish_and_unregister_engines(&self, _: &Context, _: UnregisterOpt) -> Result<()> {
         if let Some(transaction) = self.transaction.lock().unwrap().take() {
-            if let Err(error) = transaction.commit(&self.buffer) {
+            if let Err(error) = commit_mem_buffer(transaction, &self.buffer, Vec::new()) {
                 tidb_log::warn(
                     "mock backend ctx unregister",
                     &[tidb_log::Field::new(
