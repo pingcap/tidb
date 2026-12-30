@@ -55,7 +55,7 @@ pub(crate) fn create_materialized_view_log_job(
     context: &dyn DdlSessionContext,
 ) -> Result<(crate::JobWrapper, String), MysqlError> {
     check_materialized_view_enabled(context)?;
-    let (schema_name, table_name) = crate::cluster_ddl::split_name(&stmt.table, current_db, "materialized view log table")?;
+    let (schema_name, table_name) = crate::cluster_ddl::split_name(&stmt.table, current_db)?;
     let (schema, base) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &table_name)
         .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();
@@ -124,7 +124,7 @@ fn materialized_view_schema(
     path: &[tidb_ast::Name],
     current_db: &str,
 ) -> Result<(String, String), MysqlError> {
-    let (schema, table) = crate::cluster_ddl::split_name(path, current_db, "materialized view table")?;
+    let (schema, table) = crate::cluster_ddl::split_name(path, current_db)?;
     if catalog.schema_by_name(&schema).is_none() {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into()]),
@@ -1064,7 +1064,7 @@ pub(crate) fn create_materialized_view_plan(
     context: &dyn DdlSessionContext,
 ) -> Result<CreateMaterializedViewPlan, MysqlError> {
     check_materialized_view_enabled(context)?;
-    let (schema_name, view_name) = crate::cluster_ddl::split_name(&stmt.view_name, current_db, "materialized view")?;
+    let (schema_name, view_name) = crate::cluster_ddl::split_name(&stmt.view_name, current_db)?;
     let Some(schema) = catalog.schema_by_name(&schema_name) else {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema_name.into()]),
@@ -1381,7 +1381,7 @@ pub(crate) fn drop_materialized_view_target(
     stmt: &tidb_ast::DropMaterializedViewStmt,
     current_db: &str,
 ) -> Result<Result<(String, String), String>, MysqlError> {
-    let (schema, view) = crate::cluster_ddl::split_name(&stmt.view_name, current_db, "materialized view")?;
+    let (schema, view) = crate::cluster_ddl::split_name(&stmt.view_name, current_db)?;
     if catalog.schema_by_name(&schema).is_none() {
         if stmt.if_exists {
             return Ok(Err(format!("{schema}.{view}")));
@@ -1481,7 +1481,7 @@ pub(crate) fn alter_materialized_view_steps(
     current_db: &str,
     context: &dyn DdlSessionContext,
 ) -> Result<Vec<AlterMaterializedViewStep>, MysqlError> {
-    let (schema_name, view) = crate::cluster_ddl::split_name(&stmt.view_name, current_db, "materialized view")?;
+    let (schema_name, view) = crate::cluster_ddl::split_name(&stmt.view_name, current_db)?;
     let (schema, table) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &view)
         .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();

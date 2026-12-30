@@ -1512,18 +1512,8 @@ pub trait MlogPurgeExec: MvSession {
     /// latest schema.
     fn resolve_purge_materialized_view_log_meta(&self, stmt: &PurgeMaterializedViewLogStmt) -> Result<PurgeTarget, DriverError> {
         let catalog = self.refresh_latest_info_schema();
-        let (schema, table) = match stmt.table.as_slice() {
-            [schema, table] if !schema.is_empty() => (schema.to_string(), table.to_string()),
-            [.., table] => {
-                if self.current_database().is_empty() {
-                    return Err(DriverError::Mysql(MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                    )));
-                }
-                (self.current_database().to_owned(), table.to_string())
-            }
-            [] => return Err(plain("purge materialized view log: missing table name")),
-        };
+        let (schema, table) = tidb_infoschema::split_table_path(&stmt.table, self.current_database())?;
+        let (schema, table) = (schema.to_owned(), table.to_owned());
         if catalog.schema_by_name(&schema).is_none() {
             return Err(DriverError::Mysql(MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into()]),

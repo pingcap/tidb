@@ -129,11 +129,8 @@ struct TableSource {
 
 impl TableSource {
     fn from_ref(table: &TableRef) -> Option<Self> {
-        let (schema, name) = match table.name.as_slice() {
-            [schema, name] => (schema.to_string(), name.to_string()),
-            [name] => (String::new(), name.to_string()),
-            _ => return None,
-        };
+        let (schema, name) = tidb_ast::schema_and_name(&table.name, "");
+        let (schema, name) = (schema.to_owned(), name.to_owned());
         Some(Self {
             schema,
             name,

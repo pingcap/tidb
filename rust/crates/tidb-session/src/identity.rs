@@ -1838,11 +1838,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         &self,
         path: &[tidb_ast::Name],
     ) -> Result<bool, tidb_planner_core_base::PlanError> {
-        let (db, name) = match path {
-            [name] => (self.vars.current_db.as_str(), name.as_str()),
-            [db, name] => (db.as_str(), name.as_str()),
-            _ => return Ok(false),
-        };
+        let (db, name) = tidb_ast::schema_and_name(path, &self.vars.current_db);
         if self.is_local_temporary_table(db, name) {
             return Ok(true);
         }
@@ -1878,8 +1874,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
     fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db)?;
         let (database, name) = (tidb_hack::go_to_lower(database), name.to_owned());
         // The session's infoschema Go resolves through carries its LOCAL
         // temporary tables (`AttachLocalTemporaryTableInfoSchema`).
@@ -1911,8 +1906,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         use tidb_planner_core_base::PlanError;
         use tidb_util::misc::SequenceSchema;
         self.table_by_name(path, verb)?;
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db)?;
         let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         tidb_infoschema::SequenceSnapshot::new(catalog, None)
@@ -1926,8 +1920,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         path: &[tidb_ast::Name],
     ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db)?;
         let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         match catalog.table_by_name(database, name)? {
@@ -1958,7 +1951,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
     }
 
     fn resolved_table(&self, path: &[tidb_ast::Name]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok()?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.vars.current_db).ok()?;
         let shared = self.lock_catalog().ok()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         let stored = catalog.schema_by_name(database)?.read().name.original().to_owned();

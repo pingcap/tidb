@@ -751,8 +751,7 @@ mod tests {
             let error = build_materialized_view_log_table_info(
                 &context, &NoColumns, "e29", "utf8mb4", "utf8mb4_bin", None, &base, &create_log(sql), false,
             )
-            .expect_err(sql)
-            .to_mysql_error();
+            .expect_err(sql);
             assert_eq!((error.code, error.message.as_str()), (code, message), "{sql}");
         }
     }

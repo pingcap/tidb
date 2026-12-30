@@ -82,10 +82,7 @@ pub fn build_table_info_from_ast(
     context: &tidb_metabuild::Context,
     enable_check_constraint: bool,
 ) -> Result<TableInfo, MysqlError> {
-    let schema = match create.name.as_slice() {
-        [schema, _] => schema.to_string(),
-        _ => String::new(),
-    };
+    let schema = tidb_ast::schema_and_name(&create.name, "").0.to_owned();
     let mut tb_info = crate::create_table::build_table_info_with_stmt(
         context,
         create,

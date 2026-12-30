@@ -1387,12 +1387,8 @@ impl Session {
             let mut names = std::borrow::Cow::Borrowed(names);
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
-                    let (db, table) = match purge.table.as_slice() {
-                        [table] => (String::new(), table.to_string()),
-                        [db, table] => (db.to_string(), table.to_string()),
-                        _ => (String::new(), String::new()),
-                    };
-                    names.to_mut().push((tidb_ast::lower_name(&db), tidb_ast::lower_name(&table)));
+                    let (db, table) = tidb_ast::schema_and_name(&purge.table, "");
+                    names.to_mut().push((tidb_ast::lower_name(db), tidb_ast::lower_name(table)));
                 }
             }
             // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`): a write

@@ -687,11 +687,9 @@ pub trait TemporaryTableDdlExec:
     /// [`Self::has_local_temporary_table`] for a written name path, an
     /// unqualified one in the current database.
     fn local_temporary_path(&self, path: &[tidb_ast::Name]) -> bool {
-        match path {
-            [table] => self.has_local_temporary_table(&self.session_vars().current_db, table),
-            [schema, table] => self.has_local_temporary_table(schema, table),
-            _ => false,
-        }
+        let vars = self.session_vars();
+        let (schema, table) = tidb_ast::schema_and_name(path, &vars.current_db);
+        self.has_local_temporary_table(schema, table)
     }
 
     /// Go `DDLExec.Next`'s statement switch: where it takes `ddl`, judged
@@ -759,7 +757,7 @@ pub trait TemporaryTableDdlExec:
             return Ok(());
         };
         let check = |path: &[tidb_ast::Name]| {
-            let (schema, _) = tidb_infoschema::split_table_path_pub(path, &self.session_vars().current_db)?;
+            let (schema, _) = tidb_infoschema::split_table_path(path, &self.session_vars().current_db)?;
             self.check_latest_schema_read_only(schema)
         };
         match &**ddl {
@@ -796,7 +794,7 @@ pub trait TemporaryTableDdlExec:
                 let names = names
                     .iter()
                     .map(|path| {
-                        tidb_infoschema::split_table_path_pub(path, &current_db)
+                        tidb_infoschema::split_table_path(path, &current_db)
                             .map(|(schema, name)| format!("{schema}.{name}"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -815,7 +813,7 @@ pub trait TemporaryTableDdlExec:
             DdlExecNext::TruncateLocalTemporaryTable(path) => {
                 let current_db = self.session_vars().current_db.clone();
                 let (schema, table) =
-                    tidb_infoschema::split_table_path_pub(path, &current_db)?;
+                    tidb_infoschema::split_table_path(path, &current_db)?;
                 tidb_temptable::get_temporary_table_ddl(self)
                     .truncate_local_temporary_table(schema, table)?;
             }
@@ -838,7 +836,7 @@ pub trait TemporaryTableDdlExec:
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.clone();
         for path in local {
-            let (schema, name) = tidb_infoschema::split_table_path_pub(path, &current_db)?;
+            let (schema, name) = tidb_infoschema::split_table_path(path, &current_db)?;
             tidb_temptable::get_temporary_table_ddl(self)
                 .drop_local_temporary_table(schema, name)?;
         }
@@ -852,7 +850,7 @@ pub trait TemporaryTableDdlExec:
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.clone();
         let (schema, table) =
-            tidb_infoschema::split_table_path_pub(&create.name, &current_db)?;
+            tidb_infoschema::split_table_path(&create.name, &current_db)?;
         let info_schema = self.session_info_schema().ok_or_else(|| {
             DriverError::unsupported("a LOCAL temporary table needs the session's infoschema")
         })?;
@@ -860,7 +858,7 @@ pub trait TemporaryTableDdlExec:
         let like = match &create.like_table {
             Some(source) => {
                 let (source_schema, source_table) =
-                    tidb_infoschema::split_table_path_pub(source, &current_db)?;
+                    tidb_infoschema::split_table_path(source, &current_db)?;
                 let source = tidb_ddl::cluster_ddl::create_table::resolve_like_source(
                     &info_schema,
                     source_schema,

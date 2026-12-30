@@ -619,14 +619,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go `resolveCtx.GetTableName(tbl)` for an `ANALYZE` target.
     fn analyze_table_name(&self, path: &[tidb_ast::Name]) -> Result<TableNameW, PlanError> {
-        let (schema, name) = match path {
-            [name] => (self.source.current_database().to_owned(), name.to_string()),
-            [schema, name] => (schema.to_string(), name.to_string()),
-            _ => return Err(errorf(format!("`{}` does not name a table", path.join(".")))),
-        };
-        if schema.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
+        let (schema, name) = tidb_infoschema::split_table_path(path, self.source.current_database())?;
+        let (schema, name) = (schema.to_owned(), name.to_owned());
         // Go `buildAnalyzeTable`'s refusals: the planner's catalog answers a
         // view and a sequence apart from the tables.
         let (schema_l, name_l) = (tidb_hack::go_to_lower(&schema), tidb_hack::go_to_lower(&name));

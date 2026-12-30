@@ -200,7 +200,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
         allow_materialized_view_related: bool,
     ) -> ExecutorResult {
         let mut alter = resolve_alter_table_spec(statement, self.context)?;
-        let (schema, name) = split_name(&alter.name, self.current_db, "table")?;
+        let (schema, name) = split_name(&alter.name, self.current_db)?;
         let ident = Ident {
             schema: CiString::new(schema),
             name: CiString::new(name),
@@ -352,7 +352,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                     self.alter_column(ident, column.as_str(), action.default_value.as_ref())?;
                 }
                 AlterTableAction::RenameTable { new_name } => {
-                    let (schema, name) = split_name(new_name, self.current_db, "new table name")?;
+                    let (schema, name) = split_name(new_name, self.current_db)?;
                     let new_ident = Ident {
                         schema: CiString::new(schema),
                         name: CiString::new(name),
@@ -477,7 +477,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 self.truncate_table_partition(ident, *all, names)?;
             }
             AlterPartitionAction::Exchange { partition, table, with_validation } => {
-                let (schema, name) = split_name(table, self.current_db, "exchange table")?;
+                let (schema, name) = split_name(table, self.current_db)?;
                 let table = Ident {
                     schema: CiString::new(schema),
                     name: CiString::new(name),

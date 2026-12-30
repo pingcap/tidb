@@ -37,6 +37,8 @@ pub use hypo_index::set_advisor_hypo_index;
 #[cfg(any(test, feature = "test-util"))]
 use tidb_infoschema::SessionExtendedInfoSchema;
 #[cfg(any(test, feature = "test-util"))]
+use tidb_driver_error::DriverError;
+#[cfg(any(test, feature = "test-util"))]
 use tidb_ast::{DdlStmt, Stmt};
 
 /// Go `CREATE TABLE` through its job, in one process: the table built from
@@ -53,7 +55,7 @@ pub fn create_table_in_catalog(
     ctx: &crate::StmtContext,
     reserved_table_id: Option<i64>,
 ) -> Result<bool, DriverError> {
-    let (database, name) = tidb_infoschema::split_table_path_pub(&create.name, current_db)?;
+    let (database, name) = tidb_infoschema::split_table_path(&create.name, current_db)?;
     let (database, name) = (database.to_owned(), name.to_owned());
     let Some(charset) = catalog.database_charset(&database) else {
         return Err(DriverError::from(
@@ -78,7 +80,7 @@ pub fn create_table_in_catalog(
         // the source, then `BuildTableInfoWithLike` over `referTbl.Meta()`.
         Some(source) => {
             let (source_database, source_name) =
-                tidb_infoschema::split_table_path_pub(source, current_db)?;
+                tidb_infoschema::split_table_path(source, current_db)?;
             let not_exists = || {
                 DriverError::from(
                     tidb_infoschema::err_table_not_exists(&source_database, &source_name),
@@ -107,8 +109,7 @@ pub fn create_table_in_catalog(
                 &refer,
                 create.temporary,
                 create.on_commit_delete,
-            )
-            ?
+            )?
         }
         None => tidb_ddl_build::create_table::build_table_info_with_stmt(
             &mb_ctx,
@@ -119,8 +120,7 @@ pub fn create_table_in_catalog(
             charset.collation.name(),
             None,
             ctx.enable_check_constraint(),
-        )
-        ?,
+        )?,
     };
     // Go `CreateTable`: `checkTableInfoValidWithStmt` and the region split
     // policies, then `createTableWithInfoJob`'s `checkTableInfoValidExtra`.
@@ -130,23 +130,20 @@ pub fn create_table_in_catalog(
         &database,
         create,
         false,
-    )
-    ?;
+    )?;
     tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
         .map_err(DriverError::Mysql)?;
     tidb_ddl_build::table_info_build::set_create_table_split_policies(
         create,
         &mut info,
         &tidb_exprctx::Columns::time_zone(mb_ctx.get_expr_ctx().get_eval_ctx()),
-    )
-        ?;
+    )?;
     tidb_ddl_build::table_info_build::check_table_info_valid_extra(
         &mut |warning| mb_ctx.append_warning(warning),
         None,
         &database,
         &mut info,
-    )
-    ?;
+    )?;
     info.id = reserved_table_id.unwrap_or_else(fixture_global_id);
     if let Some(partition) = info.partition.as_ref() {
         let count = partition.read().definitions.len();

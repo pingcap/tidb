@@ -48,7 +48,7 @@ pub fn resolve_view_definition(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<(String, tidb_model::TableInfo), DriverError> {
-    let (database, name) = tidb_infoschema::split_table_path_pub(&create.name, current_db)?;
+    let (database, name) = tidb_infoschema::split_table_path(&create.name, current_db)?;
     let (database, name) = (database.to_owned(), name.to_owned());
     let mut create = create.clone();
     // Go `preprocess`: `checkCreateViewWithSelect` turns the lock of each

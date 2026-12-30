@@ -126,8 +126,7 @@ pub trait PrepareExec: super::CompilerSession {
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.as_str();
         for (path, _) in tidb_planner::preprocess::table_names_by_verb(statement) {
-            let (database, table) = tidb_infoschema::split_table_path_pub(&path, current_db)
-                .map_err(|_| DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+            let (database, table) = tidb_infoschema::split_table_path(&path, current_db)?;
             catalog.table_by_name(&tidb_hack::go_to_lower(database), table)?;
         }
         Ok(())

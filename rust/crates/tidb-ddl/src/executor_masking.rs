@@ -206,8 +206,7 @@ impl MaskingExec<'_> {
         &self,
         path: &[tidb_ast::Name],
     ) -> Result<(CiString, TableInfo), MysqlError> {
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.current_db)
-            .map_err(|error| error.to_mysql_error())?;
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.current_db)?;
         let (schema, table) = crate::executor::get_schema_and_table_by_ident(self.catalog, database, name)
             .map_err(|error| MysqlError::from_terror(&error))?;
         let schema_name = schema.read().name.clone();

@@ -833,9 +833,8 @@ mod tests {
         let ctx = tidb_metabuild::Context::new([]);
         let table_name = CiString::from(create.name.last().unwrap().as_str());
         let (_, mut constraints) =
-            build_columns_and_constraints(&ctx, create, None, "utf8mb4", "utf8mb4_bin", true)
-                .map_err(|error| error.to_mysql_error())?;
-        check_constraint_names(&table_name, &mut constraints).map_err(|error| error.to_mysql_error())?;
+            build_columns_and_constraints(&ctx, create, None, "utf8mb4", "utf8mb4_bin", true)?;
+        check_constraint_names(&table_name, &mut constraints)?;
         Ok(constraints.into_iter().map(|constraint| constraint.name.into_owned()).collect())
     }
 

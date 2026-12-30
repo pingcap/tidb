@@ -1627,12 +1627,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ) -> Result<String, DriverError> {
         match database {
             Some(database) => Ok(database.to_owned()),
-            None if !self.session_vars().current_db.is_empty() => {
-                Ok(self.session_vars().current_db.clone())
-            }
-            None => Err(DriverError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            )),
+            None => Ok(tidb_infoschema::selected_database(&self.session_vars().current_db)?.to_owned()),
         }
     }
 

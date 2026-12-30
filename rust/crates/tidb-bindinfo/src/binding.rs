@@ -130,11 +130,7 @@ struct TableNameCollector {
 
 impl TableNameCollector {
     fn push(&mut self, path: &[tidb_ast::Name]) {
-        let (schema, table) = match path {
-            [table] => (String::new(), table.to_string()),
-            [schema, table] => (schema.to_string(), table.to_string()),
-            _ => return,
-        };
+        let (schema, table) = tidb_ast::schema_and_name(path, "");
         self.names.push((go_to_lower(schema), go_to_lower(table)));
     }
 }

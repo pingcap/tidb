@@ -68,10 +68,7 @@ pub fn split_region(
                 .gen_with_stack_by_args(&[]),
         ));
     }
-    let database = match &*stmt.table {
-        [database, _] => database.as_str(),
-        _ => current_db,
-    };
+    let (database, _) = tidb_ast::schema_and_name(&stmt.table, current_db);
     let meta = table.meta();
     let meta = meta.read();
     let converter = ValueConverter { catalog, current_db, table: (database, &meta), ctx };

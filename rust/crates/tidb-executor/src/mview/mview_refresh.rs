@@ -1295,11 +1295,7 @@ pub trait MviewRefreshExec: MvSession {
         let mut progress = RefreshProgress::default();
         let result = self.execute_refresh_materialized_view(s, sql, &mut progress);
         if let Some(mut fields) = slow_refresh_fields(start, &mut progress.execute_data_changes) {
-            let (schema, name) = match s.view_name.as_slice() {
-                [schema, name] => (schema.to_string(), name.to_string()),
-                [name] => (self.current_database().to_owned(), name.to_string()),
-                _ => Default::default(),
-            };
+            let (schema, name) = tidb_ast::schema_and_name(&s.view_name, self.current_database());
             fields.extend([
                 Field::string("schema", schema),
                 Field::string("mview", name),
@@ -1427,18 +1423,8 @@ pub trait MviewRefreshExec: MvSession {
         view_name: &[tidb_ast::Name],
         op: &str,
     ) -> Result<(String, tidb_model::TableInfo), DriverError> {
-        let (schema, view) = match view_name {
-            [schema, view] => (schema.to_string(), view.to_string()),
-            [view] => {
-                if self.current_database().is_empty() {
-                    return Err(DriverError::Mysql(MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                    )));
-                }
-                (self.current_database().to_owned(), view.to_string())
-            }
-            _ => return Err(plain(format!("{op}: missing view name"))),
-        };
+        let (schema, view) = tidb_infoschema::split_table_path(view_name, self.current_database())?;
+        let (schema, view) = (schema.to_owned(), view.to_owned());
         if catalog.schema_by_name(&schema).is_none() {
             return Err(DriverError::Mysql(MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into()]),

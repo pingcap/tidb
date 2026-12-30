@@ -379,16 +379,7 @@ pub fn resolve_insert_target(
     sv: &impl Columns,
     insert: &InsertStmt,
 ) -> Result<InsertTarget, PlanError> {
-    let (database, name) = match insert.table.as_slice() {
-        [_] if source.current_database().is_empty() => {
-            return Err(PlanError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            ))
-        }
-        [name] => (source.current_database(), name.as_str()),
-        [database, name] => (database.as_str(), name.as_str()),
-        _ => return Err(PlanError::internal("an INSERT target has no name")),
-    };
+    let (database, name) = tidb_infoschema::split_table_path(&insert.table, source.current_database())?;
     let table = match source.try_find_table(database, name)? {
         Some(table) => table,
         None => {

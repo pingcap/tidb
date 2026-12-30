@@ -49,13 +49,13 @@ impl<E: ExecutorStore> Executor<'_, E> {
         if statement.temporary == tidb_ast::CreateTableTemporary::Local {
             return Err(MysqlError::unknown("LOCAL temporary-table DDL belongs to the session catalog").into());
         }
-        let (schema_name, name) = split_name(&statement.name, self.current_db, "table")?;
+        let (schema_name, name) = split_name(&statement.name, self.current_db)?;
         let catalog = self.info_schema()?;
         // Go's preprocessor finds the LIKE source before the executor looks
         // for the database.
         let like = match &statement.like_table {
             Some(source) => {
-                let (source_schema, source) = split_name(source, self.current_db, "table")?;
+                let (source_schema, source) = split_name(source, self.current_db)?;
                 let table = resolve_like_source(&catalog, &source_schema, &source)?;
                 Some((source_schema, source, table))
             }

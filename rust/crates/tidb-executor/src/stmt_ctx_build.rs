@@ -1139,11 +1139,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         if !has_as_of && read_staleness == 0 {
             return Ok(());
         }
-        let (schema, name) = match create.name.as_slice() {
-            [schema, name] => (schema.as_str(), name.as_str()),
-            [name] => (self.session_vars().current_db.as_str(), name.as_str()),
-            _ => ("", ""),
-        };
+        let (schema, name) = tidb_ast::schema_and_name(&create.name, &self.session_vars().current_db);
         Err(DriverError::from(
             tidb_plannererrors::ERR_VIEW_INVALID.gen_with_stack_by_args(&[
                 schema.go_to_lower().into(),

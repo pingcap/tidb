@@ -251,11 +251,8 @@ impl Session {
     /// [`Self::is_local_temporary_table`] for a written name path, an
     /// unqualified one in the current database.
     pub(crate) fn is_local_temporary_table_path(&self, path: &[tidb_ast::Name]) -> bool {
-        match path {
-            [table] => self.is_local_temporary_table(&self.vars.current_db, table),
-            [schema, table] => self.is_local_temporary_table(schema, table),
-            _ => false,
-        }
+        let (schema, table) = tidb_ast::schema_and_name(path, &self.vars.current_db);
+        self.is_local_temporary_table(schema, table)
     }
 }
 

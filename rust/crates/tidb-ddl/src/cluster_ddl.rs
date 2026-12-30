@@ -144,37 +144,9 @@ fn coded_refusal(proto: &'static TerrorError, message: impl Into<String>) -> Ddl
 
 /// A statement's `[schema.]name` as `(schema, name)`, the schema defaulting
 /// to `default_schema` (Go `preprocess`'s `handleTableName`).
-pub fn split_name(
-    path: &[tidb_ast::Name],
-    default_schema: &str,
-    what: &str,
-) -> Result<(String, String), tidb_terror::MysqlError> {
-    match path {
-        // Go `preprocess.go handleTableName`, the ONE pass every statement's
-        // table names go through:
-        //
-        //     if tn.Schema.L == "" {
-        //         currentDB := p.sctx.GetSessionVars().CurrentDB
-        //         if currentDB == "" { p.err = ErrNoDB; return }
-        //         tn.Schema = ast.NewCIStr(currentDB)
-        //     }
-        //
-        // The refusal comes BEFORE the `inCreateOrDropTable` handling there,
-        // so `CREATE` is not exempt. Filling an EMPTY schema in instead left
-        // this tier looking a table up in the database called `""`, which
-        // answered `1049 Unknown database ''` where TiDB answers 1046 -- and
-        // on a node that defaulted its sessions into `test`, the same
-        // statement had silently created the table in the wrong schema.
-        [object] if default_schema.is_empty() => Err(tidb_terror::MysqlError::from_terror(
-            &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-        )),
-        [object] => Ok((default_schema.to_owned(), object.to_string())),
-        [schema, object] => Ok((schema.to_string(), object.to_string())),
-        _ => Err(tidb_terror::MysqlError::unknown(format!(
-            "{what} name `{}` is not a `[schema.]name` path",
-            path.join(".")
-        ))),
-    }
+pub fn split_name(path: &[tidb_ast::Name], default_schema: &str) -> Result<(String, String), tidb_terror::MysqlError> {
+    let (schema, name) = tidb_infoschema::split_table_path(path, default_schema)?;
+    Ok((schema.to_owned(), name.to_owned()))
 }
 
 /// One worker transaction decoded from a persisted active DDL job.

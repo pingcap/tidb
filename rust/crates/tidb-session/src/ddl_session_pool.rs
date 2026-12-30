@@ -228,7 +228,7 @@ pub(crate) fn execute_bootstrap_ddl(
     let result = match &**ddl_statement {
         tidb_ast::DdlStmt::CreateView(create) => {
             let (schema, name) =
-                tidb_ddl::cluster_ddl::split_name(&create.name, "mysql", "view")
+                tidb_ddl::cluster_ddl::split_name(&create.name, "mysql")
                     .map_err(|error| error.to_string())?;
             ddl.create_view(
                 &schema,

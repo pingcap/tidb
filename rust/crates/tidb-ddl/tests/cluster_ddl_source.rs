@@ -3986,7 +3986,7 @@ fn an_unqualified_name_resolves_against_the_sessions_default_schema() {
     let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else { panic!("a CREATE TABLE") };
     // Go `preprocess.go handleTableName`, as `executor.CreateTable` reads it.
     let (schema, table) =
-        tidb_ddl::cluster_ddl::split_name(&create.name, "campaign31", "table").unwrap();
+        tidb_ddl::cluster_ddl::split_name(&create.name, "campaign31").unwrap();
     assert_eq!((schema.as_str(), table.as_str()), ("campaign31", "t"));
 }
 
@@ -5741,7 +5741,7 @@ pub(crate) fn table_info_of(ddl: &Ddl) -> tidb_model::TableInfo {
     let tidb_ast::DdlStmt::CreateTable(create) = &**stmt else {
         panic!("the fixture is not CREATE TABLE")
     };
-    let (schema, _) = tidb_ddl::cluster_ddl::split_name(&create.name, &ddl.current_db, "table")
+    let (schema, _) = tidb_ddl::cluster_ddl::split_name(&create.name, &ddl.current_db)
         .expect("the fixture names a table");
     tidb_ddl_build::create_table::build_table_info_with_stmt(
         &ddl.context.metabuild_context(),

@@ -737,7 +737,6 @@ mod tests {
         let (mut info, create) = build_split_policy_test_table_info(create_sql);
         tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, SessionTimeZone::utc_ref())
             .expect_err("the policy is refused")
-            .to_mysql_error()
             .code
     }
 

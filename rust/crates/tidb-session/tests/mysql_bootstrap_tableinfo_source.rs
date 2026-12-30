@@ -303,7 +303,7 @@ fn bootstrap_mode_none_is_not_replaced_by_the_live_ddl_mode() {
     .expect_err("strict live DDL rejects an empty LONGTEXT default");
     assert_eq!(error.code, 1101);
     assert_eq!(
-        error.reason,
+        error.message,
         "BLOB/TEXT/JSON column 'Priv' can't have a default value"
     );
 }

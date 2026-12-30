@@ -2342,14 +2342,9 @@ fn sequence_call(
     resolver: &impl ColumnResolver,
     child_resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
-    let (schema, sequence) = match path.as_slice() {
-        [schema, sequence] => (tidb_hack::go_to_lower(schema.as_str()), sequence.as_str()),
-        [sequence] => (
-            tidb_hack::go_to_lower(&resolver.current_database().unwrap_or_default()),
-            sequence.as_str(),
-        ),
-        _ => return Err(EvalError::Unsupported("a sequence name has one or two parts")),
-    };
+    let current_database = resolver.current_database().unwrap_or_default();
+    let (schema, sequence) = tidb_ast::schema_and_name(path, &current_database);
+    let schema = tidb_hack::go_to_lower(schema);
     // A DDL's expression has no plan context: Go looks its
     // names up only where the DDL does.
     if resolver.has_plan_ctx() {

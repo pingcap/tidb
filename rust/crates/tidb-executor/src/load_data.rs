@@ -65,16 +65,7 @@ pub fn build_load_data(
     env: &LoadDataEnv,
     check_privileges: impl FnOnce(&str, &str) -> Result<(), DriverError>,
 ) -> Result<LoadDataWorker, DriverError> {
-    let (database, name) = match load.table.as_slice() {
-        [database, name] => (database.as_str(), name.as_str()),
-        [_] if current_db.is_empty() => {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            ));
-        }
-        [name] => (current_db, name.as_str()),
-        _ => return Err(DriverError::unsupported("LOAD DATA names a table path")),
-    };
+    let (database, name) = tidb_infoschema::split_table_path(&load.table, current_db)?;
     let entry = catalog.table_by_name(database, name)?;
     // Go master `buildLoadData`: the plan's guard, before its visit infos.
     if let TableEntry::Kv(table) = entry {

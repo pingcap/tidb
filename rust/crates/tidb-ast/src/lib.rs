@@ -223,6 +223,17 @@ pub fn path_name(path: &[Name]) -> &str {
     path.last().map_or("", |part| part.as_str())
 }
 
+/// The schema and name a table path writes, as Go's `ast.TableName` holds
+/// them once `handleTableName` has filled an unwritten schema.
+#[must_use]
+pub fn schema_and_name<'a>(path: &'a [Name], default_schema: &'a str) -> (&'a str, &'a str) {
+    let schema = match path {
+        [.., schema, _] if !schema.is_empty() => schema.as_str(),
+        _ => default_schema,
+    };
+    (schema, path_name(path))
+}
+
 pub mod ast_errors;
 #[path = "stmt/admin.rs"]
 mod admin;

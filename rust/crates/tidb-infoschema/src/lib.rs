@@ -184,32 +184,23 @@ fn table_flags_from_meta(meta: &tidb_model::TableInfo) -> (bool, bool, bool) {
 /// Splits a table reference into its schema and table names. A bare name
 /// resolves in the default schema; `db.t` names its schema explicitly.
 ///
-/// Splits a table path for executor-adjacent statement arms.
-pub fn split_table_path_pub<'a>(
-    path: &'a [tidb_ast::Name],
-    current_db: &'a str,
-) -> Result<(&'a str, &'a str), DriverError> {
-    split_table_path(path, current_db)
+/// The session's selected schema (Go `SessionVars.CurrentDB`); an empty one
+/// is Go's `ErrNoDB`.
+pub fn selected_database(current_db: &str) -> Result<&str, tidb_terror::MysqlError> {
+    if current_db.is_empty() {
+        return Err(tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+    }
+    Ok(current_db)
 }
 
-/// `current_db` is the session's selected schema (Go `SessionVars.CurrentDB`);
-/// an empty one is Go's `ErrNoDB`.
+/// A table path's schema and name, an unwritten schema being
+/// [`selected_database`].
 pub fn split_table_path<'a>(
     path: &'a [tidb_ast::Name],
     current_db: &'a str,
-) -> Result<(&'a str, &'a str), DriverError> {
-    match path {
-        [name] => {
-            if current_db.is_empty() {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
-            Ok((current_db, name))
-        }
-        [database, name] => Ok((database, name)),
-        _ => Err(DriverError::unsupported("empty table name")),
-    }
+) -> Result<(&'a str, &'a str), tidb_terror::MysqlError> {
+    let (schema, name) = tidb_ast::schema_and_name(path, current_db);
+    Ok((selected_database(schema)?, name))
 }
 
 /// Go's default schema: TiDB's bootstrap runs

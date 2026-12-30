@@ -81,8 +81,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &self,
         path: &[tidb_ast::Name],
     ) -> Result<(String, String), DriverError> {
-        tidb_infoschema::split_table_path(path, &self.session_vars().current_db)
-            .map(|(database, name)| (database.to_owned(), name.to_owned()))
+        let (database, name) = tidb_infoschema::split_table_path(path, &self.session_vars().current_db)?;
+        Ok((database.to_owned(), name.to_owned()))
     }
 
     /// go `SplitTableRegionExec` / `SplitIndexRegionExec`

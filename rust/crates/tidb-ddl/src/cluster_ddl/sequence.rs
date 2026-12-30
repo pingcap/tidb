@@ -27,7 +27,7 @@ use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 impl<E: ExecutorStore> Executor<'_, E> {
     /// Go `executor.CreateSequence`.
     pub(crate) fn create_sequence(&mut self, statement: &tidb_ast::CreateSequenceStmt) -> ExecutorResult {
-        let (schema, name) = split_name(&statement.name, self.current_db, "sequence")?;
+        let (schema, name) = split_name(&statement.name, self.current_db)?;
         let (sequence, comment) = tidb_ddl_build::sequence::build_create_sequence(statement, &schema, &name)?;
         self.create_table_with_info(
             &schema,
@@ -42,7 +42,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
 
     /// Go `executor.AlterSequence`.
     pub(crate) fn alter_sequence(&mut self, statement: &tidb_ast::AlterSequenceStmt) -> ExecutorResult {
-        let (schema, name) = split_name(&statement.name, self.current_db, "sequence")?;
+        let (schema, name) = split_name(&statement.name, self.current_db)?;
         // Go's preprocessor resolves the name before the executor runs, so a
         // missing sequence or database is 1146, IF EXISTS or not.
         let (database, stored) = self

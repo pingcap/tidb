@@ -72,7 +72,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let mut lock_tables = Vec::with_capacity(locks.len());
         let mut unique_table_id = std::collections::HashSet::new();
         for lock in locks {
-            let (db, name) = split_name(&lock.table, self.current_db, "table")?;
+            let (db, name) = split_name(&lock.table, self.current_db)?;
             let (schema_id, table) = lockable_table(&catalog, context, (&db, &name))?;
             let table = table.read();
             let held = table.lock.as_ref().map(|lock| lock.read().clone());
@@ -166,7 +166,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let mut cleanup_tables = Vec::with_capacity(tables.len());
         let mut unlocked = 0;
         for path in tables {
-            let (db, name) = split_name(path, self.current_db, "table")?;
+            let (db, name) = split_name(path, self.current_db)?;
             let (schema_id, table) = lockable_table(&catalog, self.context, (&db, &name))?;
             let table = table.read();
             if !table.is_locked() {

@@ -484,7 +484,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 .gen_with_stack("SPATIAL index is not supported")
                 .into());
         }
-        let (schema, table) = split_name(&statement.table, self.current_db, "table")?;
+        let (schema, table) = split_name(&statement.table, self.current_db)?;
         let ident = crate::executor::ident_of(&schema, &table);
         if is_columnar {
             return self.create_columnar_index(&ident, statement, tp);

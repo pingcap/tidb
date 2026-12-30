@@ -623,30 +623,18 @@ impl Preprocessor<'_> {
     }
 
     fn collect_table_name(&mut self, name: &[tidb_ast::Name]) {
-        let (schema, table) = match name {
-            [table] => (tidb_ast::Name::default(), table),
-            [schema, table] => (tidb_ast::lower_name(schema), table),
-            _ => return,
-        };
+        let (schema, table) = tidb_ast::schema_and_name(name, "");
         self.result.select_reads_table |= matches!(self.stmt_tp, StmtType::Select);
         self.result
             .table_names
-            .push((schema, tidb_ast::lower_name(table)));
+            .push((tidb_ast::lower_name(schema), tidb_ast::lower_name(table)));
     }
 
     /// Go `handleTableName`'s schema fill for a repair lookup: the lowered
     /// schema (the current one for a bare name, `ErrNoDB` without one) and
     /// table names.
     fn repair_table_name(&self, path: &[tidb_ast::Name]) -> Result<(String, String), PlanError> {
-        let (schema, name) = match path {
-            [schema, name] => (schema.as_str(), name.as_str()),
-            [name] if !self.ctx.current_db().is_empty() => (self.ctx.current_db(), name.as_str()),
-            _ => {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
-        };
+        let (schema, name) = tidb_infoschema::split_table_path(path, self.ctx.current_db())?;
         Ok((
             tidb_ast::CiString::new(schema).lowercase().to_owned(),
             tidb_ast::CiString::new(name).lowercase().to_owned(),
@@ -1795,11 +1783,7 @@ pub fn resolve_show_stmt(
     }
     if let Some(table) = node.table.as_mut() {
         if let [name] = table.as_slice() {
-            if current_db.is_empty() {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-                ));
-            }
+            let current_db = tidb_infoschema::selected_database(current_db)?;
             *table = tidb_ast::name_path([current_db, name.as_str()]);
         }
     }
@@ -2710,17 +2694,9 @@ fn check_auto_increment(create: &CreateTableStmt) -> Result<(), MysqlError> {
 /// Go `checkContainDotColumn`: a column written `db.t.c` must name the
 /// table being created.
 fn check_contain_dot_column(create: &CreateTableStmt) -> Result<(), MysqlError> {
-    let table = tidb_ast::path_name(&create.name);
-    let schema = match create.name.as_slice() {
-        [schema, _] => schema.as_str(),
-        _ => "",
-    };
+    let (schema, table) = tidb_ast::schema_and_name(&create.name, "");
     for column in &create.columns {
-        let (column_schema, column_table) = match column.qualifier.as_slice() {
-            [table] => ("", table.as_str()),
-            [schema, table] => (schema.as_str(), table.as_str()),
-            _ => ("", ""),
-        };
+        let (column_schema, column_table) = tidb_ast::schema_and_name(&column.qualifier, "");
         if !column_schema.is_empty() && column_schema != schema {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_WRONG_DB_NAME.gen_with_stack_by_args(&[column_schema.into()]),

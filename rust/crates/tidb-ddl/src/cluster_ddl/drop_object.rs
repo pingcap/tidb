@@ -50,7 +50,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
     pub(crate) fn drop_targets(&self, paths: &[tidb_ast::NamePath]) -> ExecutorResult<Vec<(String, String)>> {
         paths
             .iter()
-            .map(|path| Ok(split_name(path, self.current_db, "table")?))
+            .map(|path| Ok(split_name(path, self.current_db)?))
             .collect()
     }
 

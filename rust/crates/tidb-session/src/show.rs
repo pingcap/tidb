@@ -122,10 +122,7 @@ impl tidb_executor::show::exec::ShowExec for Session {
 
     /// The current database, or Go's `ErrNoDB` when none is selected.
     fn require_current_database(&self) -> Result<&str, DriverError> {
-        if self.vars.current_db.is_empty() {
-            return Err(DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
-        Ok(&self.vars.current_db)
+        Ok(tidb_infoschema::selected_database(&self.vars.current_db)?)
     }
 
     fn column_stats_usage_provider(&self) -> Option<std::sync::Arc<dyn ColumnStatsUsageProvider>> {

@@ -50,7 +50,7 @@ pub fn truncate_table<E: ExecutorStore>(
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, MysqlError> {
     Executor::run(executor, current_db, context, |executor| {
-        let (schema, table) = split_name(name, current_db, "table")?;
+        let (schema, table) = split_name(name, current_db)?;
         executor.truncate_table(&ident_of(&schema, &table))
     })
 }
@@ -833,8 +833,8 @@ pub fn rename_table<E: ExecutorStore>(
     Executor::run(executor, current_db, context, |executor| {
         let mut pairs = Vec::with_capacity(statement.pairs.len());
         for (from, to) in &statement.pairs {
-            let (from_schema, from_table) = split_name(from, current_db, "renamed table")?;
-            let (to_schema, to_table) = split_name(to, current_db, "new table name")?;
+            let (from_schema, from_table) = split_name(from, current_db)?;
+            let (to_schema, to_table) = split_name(to, current_db)?;
             pairs.push((ident_of(&from_schema, &from_table), ident_of(&to_schema, &to_table)));
         }
         match pairs.as_slice() {
@@ -1024,7 +1024,7 @@ pub fn drop_index<E: ExecutorStore>(
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, MysqlError> {
     Executor::run(executor, current_db, context, |executor| {
-        let (schema, table) = split_name(&statement.table, current_db, "table")?;
+        let (schema, table) = split_name(&statement.table, current_db)?;
         executor.drop_index(&ident_of(&schema, &table), &statement.name, statement.if_exists, statement.is_hypo)
     })
 }
@@ -1043,7 +1043,7 @@ pub(super) fn recover_table<S: StoreClient>(
     Executor::run(executor, current_db, context, |executor| {
         let table = table
             .as_ref()
-            .map(|path| split_name(path, current_db, "table"))
+            .map(|path| split_name(path, current_db))
             .transpose()?;
         let catalog = executor.info_schema()?;
         let source = recover_table::RecoverSource {

@@ -690,11 +690,7 @@ impl Walk<'_> {
     /// Go `extractTableNames`'s `*ast.TableName`: the name with the current
     /// database filled in.
     fn push_table(&mut self, name: &[tidb_ast::Name]) {
-        let table = name.last().map_or("", tidb_ast::Name::as_str);
-        let schema = match name {
-            [.., schema, _] => schema.as_str(),
-            _ => self.context.current_database,
-        };
+        let (schema, table) = tidb_ast::schema_and_name(name, self.context.current_database);
         self.tables.push((go_simple_lowercase(schema), go_simple_lowercase(table)));
     }
 

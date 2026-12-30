@@ -410,8 +410,7 @@ fn verify_remain_records_for_check_constraint(
     let rows = txn
         .session()
         .pool
-        .exec_restricted_sql(&sql)
-        ?;
+        .exec_restricted_sql(&sql)?;
     if !rows.is_empty() {
         return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED
             .gen_with_stack_by_args(&[constraint.read().name.lowercase().into()])

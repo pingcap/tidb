@@ -2622,11 +2622,8 @@ impl TableNameExtractor<'_> {
 
 /// Go `t.Schema`/`t.Name` with the empty-schema default to the current db.
 fn resolve_schema_table(t: &TableRef, cur_db: &str) -> (String, String) {
-    match t.name.as_slice() {
-        [db, table] => (db.to_string(), table.to_string()),
-        [table] => (cur_db.to_owned(), table.to_string()),
-        _ => (String::new(), String::new()),
-    }
+    let (schema, table) = tidb_ast::schema_and_name(&t.name, cur_db);
+    (schema.to_owned(), table.to_owned())
 }
 
 /// Go `(*tableNameExtractor).Leave` (the `Enter` half returns `false` to

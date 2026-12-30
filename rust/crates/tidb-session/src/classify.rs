@@ -350,7 +350,7 @@ impl Session {
             return Ok(());
         };
         let (schema, table) =
-            tidb_infoschema::split_table_path_pub(&alter.name, self.current_database())?;
+            tidb_infoschema::split_table_path(&alter.name, self.current_database())?;
         let catalog = self.lock_catalog()?;
         for action in &alter.actions {
             if let tidb_ast::AlterTableAction::Partition(
@@ -360,7 +360,7 @@ impl Session {
             ) = action
             {
                 let (standalone_schema, standalone_table) =
-                    tidb_infoschema::split_table_path_pub(standalone, self.current_database())?;
+                    tidb_infoschema::split_table_path(standalone, self.current_database())?;
                 Self::exchange_local_temporary_refusal(
                     &catalog,
                     (schema, table),

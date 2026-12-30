@@ -2091,7 +2091,6 @@ mod tests {
             false,
         )
         .map(|info| partition_of(&info))
-        .map_err(|error| error.to_mysql_error())
     }
 
     /// The stored bounds of a table partitioned by `column` RANGE, or the

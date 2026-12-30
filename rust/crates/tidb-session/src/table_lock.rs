@@ -130,7 +130,7 @@ impl Session {
             .filter(|id| self.check_table_locked(*id).0);
         match &**ddl {
             tidb_ast::DdlStmt::TruncateTable(path) => {
-                let Ok((schema, table)) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db) else {
+                let Ok((schema, table)) = tidb_infoschema::split_table_path(path, &self.vars.current_db) else {
                     return ClusterDdlLockEffect::None;
                 };
                 match (held(schema, table), catalog.database_id(schema)) {
@@ -139,7 +139,7 @@ impl Session {
                 }
             }
             tidb_ast::DdlStmt::DropTable(drop) => ClusterDdlLockEffect::Release(drop.names.iter()
-                .filter_map(|path| tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok())
+                .filter_map(|path| tidb_infoschema::split_table_path(path, &self.vars.current_db).ok())
                 .filter_map(|(schema, table)| held(schema, table)).collect()),
             tidb_ast::DdlStmt::DropDatabase { name, .. } => ClusterDdlLockEffect::Release(
                 catalog.table_names(name).unwrap_or_default().iter().filter_map(|table| held(name, table)).collect()),
@@ -187,16 +187,8 @@ impl Session {
     /// A `LOCK TABLES` name, its schema defaulted to the current database as
     /// Go's preprocessor does.
     fn table_lock_name(&self, path: &[tidb_ast::Name]) -> Result<(String, String), DriverError> {
-        match path {
-            [_] if self.vars.current_db.is_empty() => Err(DriverError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            )),
-            [table] => Ok((self.vars.current_db.clone(), table.to_string())),
-            [db, table] => Ok((db.to_string(), table.to_string())),
-            _ => Err(DriverError::unsupported(
-                "a LOCK TABLES name has one or two parts",
-            )),
-        }
+        let (schema, table) = tidb_infoschema::split_table_path(path, &self.vars.current_db)?;
+        Ok((schema.to_owned(), table.to_owned()))
     }
 }
 
