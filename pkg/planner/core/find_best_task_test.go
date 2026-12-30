@@ -340,6 +340,88 @@ func TestRangeCountComparison(t *testing.T) {
 	}
 }
 
+// TestRiskSkylinePruning checks how the worst case of CountAfterAccess changes skyline pruning.
+// Every case is also run without a worst case, where the result must be what it was before risk
+// was considered.
+func TestRiskSkylinePruning(t *testing.T) {
+	ctx := mock.NewContext().GetPlanCtx()
+	prop := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64}
+	type side struct {
+		cols            []int64
+		eqOrInCount     int
+		count, min, max float64
+		countAfterIndex float64
+	}
+	newCandidate := func(id int64, s side, withRisk bool) *candidatePath {
+		colMap := make(map[int64]int, len(s.cols))
+		for _, col := range s.cols {
+			colMap[col] = -1
+		}
+		path := &util.AccessPath{
+			Index:            &model.IndexInfo{ID: id},
+			Ranges:           make(ranger.Ranges, 1),
+			IsSingleScan:     true,
+			CountAfterAccess: s.count,
+			CountAfterIndex:  s.countAfterIndex,
+		}
+		if withRisk {
+			path.MinCountAfterAccess, path.MaxCountAfterAccess = s.min, s.max
+		}
+		return &candidatePath{path: path, accessCondsColMap: colMap, eqOrInCount: s.eqOrInCount}
+	}
+	for _, tc := range []struct {
+		name                 string
+		lhs, rhs             side
+		wantNoRisk, wantRisk int
+	}{
+		{
+			// The same columns, lhs has one more equal/IN predicate. lhs is estimated out of range,
+			// so it must not prune rhs on predicate counts.
+			name:       "riskier candidate does not prune on predicates",
+			lhs:        side{cols: []int64{1}, eqOrInCount: 2, count: 10, min: 1, max: 5000},
+			rhs:        side{cols: []int64{1}, eqOrInCount: 1, count: 10, min: 10, max: 10},
+			wantNoRisk: 1, wantRisk: 0,
+		},
+		{
+			// rhs reads over 1000 times fewer rows by its estimate, but its worst case is larger
+			// than what lhs reads. The row count rule must not prune lhs.
+			name:       "row count rule does not prefer the riskier candidate",
+			lhs:        side{cols: []int64{1}, count: 200000, min: 200000, max: 200000},
+			rhs:        side{cols: []int64{1}, count: 150, min: 1, max: 500000},
+			wantNoRisk: -1, wantRisk: 0,
+		},
+		{
+			// Different columns are not comparable. lhs has lower risk and more equal/IN
+			// predicates, which is enough to win.
+			name:       "lower risk wins between incomparable candidates",
+			lhs:        side{cols: []int64{1}, eqOrInCount: 2, count: 10, min: 10, max: 10},
+			rhs:        side{cols: []int64{2}, eqOrInCount: 1, count: 10, min: 1, max: 5000},
+			wantNoRisk: 0, wantRisk: 1,
+		},
+		{
+			// Lower risk alone does not win between incomparable candidates.
+			name:       "lower risk alone does not win",
+			lhs:        side{cols: []int64{1}, eqOrInCount: 1, count: 10, min: 10, max: 10},
+			rhs:        side{cols: []int64{2}, eqOrInCount: 1, count: 10, min: 1, max: 5000},
+			wantNoRisk: 0, wantRisk: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, withRisk := range []bool{false, true} {
+				want := tc.wantNoRisk
+				if withRisk {
+					want = tc.wantRisk
+				}
+				lhs, rhs := newCandidate(1, tc.lhs, withRisk), newCandidate(2, tc.rhs, withRisk)
+				result, _ := compareCandidates(ctx, nil, prop, lhs, rhs)
+				require.Equal(t, want, result, "withRisk=%v", withRisk)
+				result, _ = compareCandidates(ctx, nil, prop, rhs, lhs)
+				require.Equal(t, -want, result, "reversed: withRisk=%v", withRisk)
+			}
+		})
+	}
+}
+
 func TestRangeCountSkyline(t *testing.T) {
 	ctx := mock.NewContext()
 	prop := property.NewPhysicalProperty(property.RootTaskType, nil, false, 0, false)

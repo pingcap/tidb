@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -234,7 +235,44 @@ func TestOutOfRangeRowCountZeroTimestampLowerBound(t *testing.T) {
 	ctx := mock.NewContext()
 	right := types.NewTimeDatum(types.NewTime(types.FromDate(1970, 1, 1, 0, 0, 4, 0), mysql.TypeTimestamp, types.DefaultFsp))
 	estimate := hg.OutOfRangeRowCount(ctx, &upper, &right, 100, 100, 2)
-	require.InDelta(t, 36.74999998775, estimate, eps)
+	require.InDelta(t, 36.74999998775, estimate.Est, eps)
+}
+
+// TestOutOfRangeRowCountWorstCase checks the bounds OutOfRangeRowCount returns with its estimate.
+func TestOutOfRangeRowCountWorstCase(t *testing.T) {
+	// 1000 rows with values in [1, 100].
+	hg := NewHistogram(0, 100, 0, 0, types.NewFieldType(mysql.TypeLonglong), 1, 0)
+	lower, upper := types.NewIntDatum(1), types.NewIntDatum(100)
+	hg.AppendBucket(&lower, &upper, 1000, 10)
+	ctx := mock.NewContext()
+	l, r := types.NewIntDatum(101), types.NewIntDatum(150)
+
+	// No modification is recorded. The estimate stays 0, and the worst case assumes that 1% of
+	// the table was added outside the range.
+	est := hg.OutOfRangeRowCount(ctx, &l, &r, 1000, 0, 100)
+	require.Equal(t, RowEstimate{Est: 0, MinEst: 0, MaxEst: 10}, est)
+
+	// 200 rows were added. In the worst case all of them are in the range.
+	est = hg.OutOfRangeRowCount(ctx, &l, &r, 1200, 200, 100)
+	require.GreaterOrEqual(t, est.Est, float64(1))
+	require.LessOrEqual(t, est.Est, float64(200))
+	require.Equal(t, float64(1), est.MinEst)
+	require.Equal(t, float64(200), est.MaxEst)
+
+	// The modify count is set but the row count did not change (rows were updated or replaced).
+	est = hg.OutOfRangeRowCount(ctx, &l, &r, 1000, 200, 100)
+	// The worst case is 1% of the table unless the estimate is already above it.
+	require.Equal(t, max(est.Est, 10), est.MaxEst)
+	require.LessOrEqual(t, est.MinEst, est.Est)
+
+	// An empty range has no worst case.
+	est = hg.OutOfRangeRowCount(ctx, &r, &l, 1200, 200, 100)
+	require.Equal(t, DefaultRowEst(0), est)
+
+	// Real-time statistics must not be used in the determinate mode.
+	ctx.GetSessionVars().OptObjective = variable.OptObjectiveDeterminate
+	est = hg.OutOfRangeRowCount(ctx, &l, &r, 1200, 200, 100)
+	require.Equal(t, DefaultRowEst(est.Est), est)
 }
 
 func TestEnumRangeValues(t *testing.T) {

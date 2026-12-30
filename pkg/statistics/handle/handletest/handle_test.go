@@ -46,6 +46,11 @@ import (
 	"github.com/tikv/client-go/v2/oracle"
 )
 
+// rowEst returns the estimate of a RowEstimate result.
+func rowEst(result statistics.RowEstimate, err error) (float64, error) {
+	return result.Est, err
+}
+
 func TestEmptyTable(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	testKit := testkit.NewTestKit(t, store)
@@ -83,7 +88,7 @@ func TestColumnIDs(t *testing.T) {
 		HighExclude: true,
 		Collators:   collate.GetBinaryCollatorSlice(1),
 	}
-	count, err := cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, tableInfo.Columns[0].ID, []*ranger.Range{ran})
+	count, err := rowEst(cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, tableInfo.Columns[0].ID, []*ranger.Range{ran}))
 	require.NoError(t, err)
 	require.Equal(t, float64(1), count)
 
@@ -98,7 +103,7 @@ func TestColumnIDs(t *testing.T) {
 	tableInfo = tbl.Meta()
 	statsTbl = do.StatsHandle().GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	// At that time, we should get c2's stats instead of c1's.
-	count, err = cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, tableInfo.Columns[0].ID, []*ranger.Range{ran})
+	count, err = rowEst(cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, tableInfo.Columns[0].ID, []*ranger.Range{ran}))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 }

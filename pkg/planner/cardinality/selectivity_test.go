@@ -54,6 +54,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// rowEst returns the estimate of a RowEstimate result.
+func rowEst(result statistics.RowEstimate, err error) (float64, error) {
+	return result.Est, err
+}
+
 func TestCollationColumnEstimate(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
@@ -136,7 +141,7 @@ func TestOutOfRangeEstimation(t *testing.T) {
 	statsTbl := h.GetPhysicalTableStats(table.Meta().ID, table.Meta())
 	sctx := mock.NewContext()
 	col := statsTbl.GetCol(table.Meta().Columns[0].ID)
-	count, err := cardinality.GetColumnRowCount(sctx, col, getRange(900, 900), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+	count, err := rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(900, 900), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 	require.NoError(t, err)
 	// Because the ANALYZE collect data by random sampling, so the result is not an accurate value.
 	// so we use a range here.
@@ -157,7 +162,7 @@ func TestOutOfRangeEstimation(t *testing.T) {
 	increasedTblRowCount := int64(float64(statsTbl.RealtimeCount) * 1.5)
 	modifyCount := int64(float64(statsTbl.RealtimeCount) * 0.5)
 	for i, ran := range input {
-		count, err = cardinality.GetColumnRowCount(sctx, col, getRange(ran.Start, ran.End), increasedTblRowCount, modifyCount, false)
+		count, err = rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(ran.Start, ran.End), increasedTblRowCount, modifyCount, false))
 		require.NoError(t, err)
 		testdata.OnRecord(func() {
 			output[i].Start = ran.Start
@@ -167,6 +172,36 @@ func TestOutOfRangeEstimation(t *testing.T) {
 		require.Truef(t, count < output[i].Count*1.2, "for [%v, %v], needed: around %v, got: %v", ran.Start, ran.End, output[i].Count, count)
 		require.Truef(t, count > output[i].Count*0.8, "for [%v, %v], needed: around %v, got: %v", ran.Start, ran.End, output[i].Count, count)
 	}
+
+	// The worst case of an out-of-range estimate. Without a recorded modification it adds 1% of
+	// the table to the estimate, and the estimate itself does not change.
+	onePercent := float64(statsTbl.RealtimeCount) / 100
+	colEst, err := cardinality.GetColumnRowCount(sctx, col, getRange(1000, 2000), statsTbl.RealtimeCount, 0, false)
+	require.NoError(t, err)
+	count, err = rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(1000, 2000), statsTbl.RealtimeCount, 0, false))
+	require.NoError(t, err)
+	require.Equal(t, count, colEst.Est)
+	require.InDelta(t, onePercent, colEst.MaxEst-colEst.Est, 0.001)
+	require.LessOrEqual(t, colEst.MinEst, colEst.Est)
+	// With added rows, all of them may be in the range.
+	colEst, err = cardinality.GetColumnRowCount(sctx, col, getRange(1000, 2000), increasedTblRowCount, modifyCount, false)
+	require.NoError(t, err)
+	require.Less(t, colEst.Est, colEst.MaxEst)
+	require.GreaterOrEqual(t, colEst.MaxEst, float64(modifyCount))
+	require.LessOrEqual(t, colEst.MaxEst, float64(increasedTblRowCount))
+	// The same worst case reaches the estimate of an index range.
+	coll := statsTbl.HistColl
+	idxID := table.Meta().Indices[0].ID
+	coll.Idx2ColUniqueIDs = map[int64][]int64{idxID: {table.Meta().Columns[0].ID}}
+	idxEst, err := cardinality.GetRowCountByIndexRanges(sctx, &coll, idxID, getRange(1000, 2000), nil)
+	require.NoError(t, err)
+	require.Equal(t, float64(1), idxEst.Est)
+	require.InDelta(t, onePercent, idxEst.MaxEst, 0.001)
+	// A range inside the histogram has no worst case beyond its estimate.
+	colEst, err = cardinality.GetColumnRowCount(sctx, col, getRange(400, 500), statsTbl.RealtimeCount, 0, false)
+	require.NoError(t, err)
+	require.Equal(t, colEst.Est, colEst.MaxEst)
+	require.Equal(t, colEst.Est, colEst.MinEst)
 }
 
 // TestOutOfRangeEstimationAfterDelete tests the out-of-range estimation after deletion happen.
@@ -242,24 +277,24 @@ func TestEstimationForUnknownValues(t *testing.T) {
 
 	sctx := mock.NewContext()
 	colID := table.Meta().Columns[0].ID
-	count, err := cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(30, 30))
+	count, err := rowEst(cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(30, 30)))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 
-	count, err = cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(9, 30))
+	count, err = rowEst(cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(9, 30)))
 	require.NoError(t, err)
 	require.Equal(t, 7.2, count)
 
-	count, err = cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(9, math.MaxInt64))
+	count, err = rowEst(cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(9, math.MaxInt64)))
 	require.NoError(t, err)
 	require.Equal(t, 7.2, count)
 
 	idxID := table.Meta().Indices[0].ID
-	count, err = cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(30, 30), nil)
+	count, err = rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(30, 30), nil))
 	require.NoError(t, err)
 	require.Equal(t, 0.1, count)
 
-	count, err = cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(9, 30), nil)
+	count, err = rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(9, 30), nil))
 	require.NoError(t, err)
 	require.Equal(t, 7.0, count)
 
@@ -271,7 +306,7 @@ func TestEstimationForUnknownValues(t *testing.T) {
 	statsTbl = h.GetPhysicalTableStats(table.Meta().ID, table.Meta())
 
 	colID = table.Meta().Columns[0].ID
-	count, err = cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(1, 30))
+	count, err = rowEst(cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(1, 30)))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 
@@ -284,12 +319,12 @@ func TestEstimationForUnknownValues(t *testing.T) {
 	statsTbl = h.GetPhysicalTableStats(table.Meta().ID, table.Meta())
 
 	colID = table.Meta().Columns[0].ID
-	count, err = cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(2, 2))
+	count, err = rowEst(cardinality.GetRowCountByColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(2, 2)))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 
 	idxID = table.Meta().Indices[0].ID
-	count, err = cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(2, 2), nil)
+	count, err = rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(2, 2), nil))
 	require.NoError(t, err)
 	require.Equal(t, 0.0, count)
 }
@@ -370,7 +405,7 @@ func TestCanSkipIndexEstimation(t *testing.T) {
 	// async load — otherwise the optimization would still pay for the wasted I/O.
 	asyncload.AsyncLoadHistogramNeededItems.Delete(idxItem)
 	fullRanges := ranger.FullRange()
-	countResult, err := cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, fullRanges, nil)
+	countResult, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, fullRanges, nil))
 	require.NoError(t, err)
 	require.Equal(t, float64(realtimeCount), countResult,
 		"full range [NULL,+inf) should use fast path and return RealtimeCount")
@@ -381,14 +416,14 @@ func TestCanSkipIndexEstimation(t *testing.T) {
 	// With nullCount > 0, the histogram estimate must be strictly below RealtimeCount;
 	// equality would mean the fast path was wrongly taken.
 	fullNotNullRanges := ranger.FullNotNullRange()
-	countResult2, err := cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, fullNotNullRanges, nil)
+	countResult2, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, fullNotNullRanges, nil))
 	require.NoError(t, err)
 	require.Less(t, countResult2, float64(realtimeCount),
 		"full not-null range excludes %d NULL row(s), estimate must be < RealtimeCount", nullCount)
 
 	// Bounded range should NOT use fast path.
 	boundedRanges := getRange(1, 10)
-	countResult3, err := cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, boundedRanges, nil)
+	countResult3, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, boundedRanges, nil))
 	require.NoError(t, err)
 	require.Less(t, countResult3, float64(realtimeCount),
 		"bounded range should use histogram estimation, not fast path")
@@ -403,7 +438,7 @@ func TestCanSkipIndexEstimation(t *testing.T) {
 		LowExclude: true,
 		Collators:  collate.GetBinaryCollatorSlice(1),
 	}}
-	countResult4, err := cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, exclusiveNullRanges, nil)
+	countResult4, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, exclusiveNullRanges, nil))
 	require.NoError(t, err)
 	require.Less(t, countResult4, float64(realtimeCount),
 		"exclusive lower bound on NULL must drop the NULL row, estimate must be < RealtimeCount")
@@ -435,12 +470,12 @@ func TestEstimationForUnknownValuesAfterModify(t *testing.T) {
 	// Search for a found value == 10.0
 	sctx := mock.NewContext()
 	col := statsTbl.GetCol(table.Meta().Columns[0].ID)
-	count, err := cardinality.GetColumnRowCount(sctx, col, getRange(5, 5), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+	count, err := rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(5, 5), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 	require.NoError(t, err)
 	require.Equal(t, 10.0, count)
 
 	// Search for a not found value with zero modifyCount. Defaults to count == 1.0
-	count, err = cardinality.GetColumnRowCount(sctx, col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+	count, err = rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 
@@ -454,7 +489,7 @@ func TestEstimationForUnknownValuesAfterModify(t *testing.T) {
 	// Search for a not found value based upon post-analyze modifications. It
 	// should be higher than the no-modification fallback, but lower than a value
 	// already present in the analyzed histogram.
-	count, err = cardinality.GetColumnRowCount(sctx, col, getRange(15, 15), statsTblNew.RealtimeCount, statsTblNew.ModifyCount, false)
+	count, err = rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(15, 15), statsTblNew.RealtimeCount, statsTblNew.ModifyCount, false))
 	require.NoError(t, err)
 	require.Greater(t, count, 1.0)
 	require.Less(t, count, 10.0)
@@ -1141,20 +1176,20 @@ func TestEstimationUniqueKeyEqualConds(t *testing.T) {
 
 	sctx := mock.NewContext()
 	idxID := table.Meta().Indices[0].ID
-	count, err := cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(7, 7), nil)
+	count, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(7, 7), nil))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 
-	count, err = cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(6, 6), nil)
+	count, err = rowEst(cardinality.GetRowCountByIndexRanges(sctx, &statsTbl.HistColl, idxID, getRange(6, 6), nil))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 
 	colID := table.Meta().Columns[0].ID
-	count, err = cardinality.GetRowCountByIntColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(7, 7))
+	count, err = rowEst(cardinality.GetRowCountByIntColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(7, 7)))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 
-	count, err = cardinality.GetRowCountByIntColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(6, 6))
+	count, err = rowEst(cardinality.GetRowCountByIntColumnRanges(sctx, &statsTbl.HistColl, colID, getRange(6, 6)))
 	require.NoError(t, err)
 	require.Equal(t, 1.0, count)
 }
@@ -1455,7 +1490,7 @@ func TestSmallRangeEstimation(t *testing.T) {
 	statsSuiteData := cardinality.GetCardinalitySuiteData()
 	statsSuiteData.LoadTestCases(t, &input, &output)
 	for i, ran := range input {
-		count, err := cardinality.GetColumnRowCount(sctx, col, getRange(ran.Start, ran.End), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+		count, err := rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(ran.Start, ran.End), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 		require.NoError(t, err)
 		testdata.OnRecord(func() {
 			output[i].Start = ran.Start
@@ -1894,12 +1929,12 @@ func TestIssue39593(t *testing.T) {
 	sctx := testKit.Session()
 	idxID := tblInfo.Indices[0].ID
 	vals := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
-	count, err := cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, idxID, getRanges(vals, vals), nil)
+	count, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, idxID, getRanges(vals, vals), nil))
 	require.NoError(t, err)
 	// estimated row count without any changes
 	require.Equal(t, float64(360), count)
 	statsTbl.RealtimeCount *= 10
-	count, err = cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, idxID, getRanges(vals, vals), nil)
+	count, err = rowEst(cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, idxID, getRanges(vals, vals), nil))
 	require.NoError(t, err)
 	// estimated row count after mock modify on the table
 	require.Equal(t, float64(3600), count)
@@ -2514,7 +2549,7 @@ func TestLastBucketEndValueHeuristic(t *testing.T) {
 	col := statsTbl.GetCol(table.Meta().Columns[0].ID)
 
 	// Get baseline estimation for value 11 which should be 1
-	baselineCount, err := cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+	baselineCount, err := rowEst(cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 	require.NoError(t, err)
 	require.Equal(t, baselineCount, float64(1))
 
@@ -2531,7 +2566,7 @@ func TestLastBucketEndValueHeuristic(t *testing.T) {
 	statsTbl = h.GetPhysicalTableStats(table.Meta().ID, table.Meta())
 	col = statsTbl.GetCol(table.Meta().Columns[0].ID)
 
-	insufficientCount, err := cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+	insufficientCount, err := rowEst(cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 	require.NoError(t, err)
 
 	// Should be close to baseline since heuristic didn't trigger
@@ -2550,25 +2585,25 @@ func TestLastBucketEndValueHeuristic(t *testing.T) {
 	statsTbl = h.GetPhysicalTableStats(table.Meta().ID, table.Meta())
 	col = statsTbl.GetCol(table.Meta().Columns[0].ID)
 
-	enhancedCount, err := cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+	enhancedCount, err := rowEst(cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(11, 11), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 	require.NoError(t, err)
 
 	// Should be much higher due to heuristic
 	require.InDelta(t, 100.09, enhancedCount, 0.1, "Enhanced count should be approximately 100.09")
 
 	// Verify other end values don't trigger heuristic
-	otherCount, err := cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(3, 3), statsTbl.RealtimeCount, statsTbl.ModifyCount, false)
+	otherCount, err := rowEst(cardinality.GetColumnRowCount(sctx.GetPlanCtx(), col, getRange(3, 3), statsTbl.RealtimeCount, statsTbl.ModifyCount, false))
 	require.NoError(t, err)
 	require.InDelta(t, 109.99, otherCount, 0.1, "Other value count should be approximately 109.99")
 
 	// Test index estimation as well
 	idx := statsTbl.GetIdx(table.Meta().Indices[0].ID)
 	if idx != nil {
-		idxEnhancedCount, err := cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, table.Meta().Indices[0].ID, getRange(11, 11), nil)
+		idxEnhancedCount, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, table.Meta().Indices[0].ID, getRange(11, 11), nil))
 		require.NoError(t, err)
 		require.InDelta(t, 100.09, idxEnhancedCount, 0.1, "Index enhanced count should be approximately 100.09")
 
-		idxOtherCount, err := cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, table.Meta().Indices[0].ID, getRange(3, 3), nil)
+		idxOtherCount, err := rowEst(cardinality.GetRowCountByIndexRanges(sctx.GetPlanCtx(), &statsTbl.HistColl, table.Meta().Indices[0].ID, getRange(3, 3), nil))
 		require.NoError(t, err)
 		require.InDelta(t, 109.99, idxOtherCount, 0.1, "Index other count should be approximately 109.99")
 	}
@@ -2615,12 +2650,12 @@ func TestEqualEstimateOnZeroRepeatBucketUpper(t *testing.T) {
 	}
 	sctx := mock.NewContext()
 
-	est, err := cardinality.GetColumnRowCount(sctx, col, getRange(50, 50), 200, 0, false)
+	est, err := rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(50, 50), 200, 0, false))
 	require.NoError(t, err)
 	require.Equal(t, 2.0, est,
 		"a zero Repeat must fall back to the uniform average, not report zero rows")
 
-	est, err = cardinality.GetColumnRowCount(sctx, col, getRange(100, 100), 200, 0, false)
+	est, err = rowEst(cardinality.GetColumnRowCount(sctx, col, getRange(100, 100), 200, 0, false))
 	require.NoError(t, err)
 	require.Equal(t, 5.0, est, "an observed Repeat must still be used as is")
 }

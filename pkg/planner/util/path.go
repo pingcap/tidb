@@ -56,6 +56,12 @@ type AccessPath struct {
 	// CountAfterAccess is the row count after we apply range seek and before we use other filter to filter data.
 	// For index merge path, CountAfterAccess is the row count after partial paths and before we apply table filters.
 	CountAfterAccess float64
+	// MinCountAfterAccess and MaxCountAfterAccess bound CountAfterAccess. MaxCountAfterAccess is
+	// the row count in a worst case that the estimate does not cover, such as rows added outside
+	// the histogram range since the last ANALYZE. Both are zero when no bound was tracked.
+	// They are used to compare the risk of two access paths, never for costing.
+	MinCountAfterAccess float64
+	MaxCountAfterAccess float64
 	// CountAfterIndex is the row count after we apply filters on index and before we apply the table filters.
 	CountAfterIndex float64
 	AccessConds     []expression.Expression
@@ -183,6 +189,8 @@ func (path *AccessPath) Clone() *AccessPath {
 		ConstCols:                    slices.Clone(path.ConstCols),
 		Ranges:                       CloneRanges(path.Ranges),
 		CountAfterAccess:             path.CountAfterAccess,
+		MinCountAfterAccess:          path.MinCountAfterAccess,
+		MaxCountAfterAccess:          path.MaxCountAfterAccess,
 		CountAfterIndex:              path.CountAfterIndex,
 		AccessConds:                  CloneExprs(path.AccessConds),
 		EqCondCount:                  path.EqCondCount,

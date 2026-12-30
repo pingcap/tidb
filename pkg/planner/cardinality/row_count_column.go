@@ -34,14 +34,19 @@ func init() {
 	statistics.GetRowCountByIndexRanges = GetRowCountByIndexRanges
 }
 
+// estOf returns the estimate of a RowEstimate result, for callers that do not track its bounds.
+func estOf(result statistics.RowEstimate, err error) (float64, error) {
+	return result.Est, err
+}
+
 // GetRowCountByColumnRanges estimates the row count by a slice of Range.
-func GetRowCountByColumnRanges(sctx planctx.PlanContext, coll *statistics.HistColl, colUniqueID int64, colRanges []*ranger.Range) (result float64, err error) {
+func GetRowCountByColumnRanges(sctx planctx.PlanContext, coll *statistics.HistColl, colUniqueID int64, colRanges []*ranger.Range) (result statistics.RowEstimate, err error) {
 	var name string
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
 		debugtrace.EnterContextCommon(sctx)
 		debugTraceGetRowCountInput(sctx, colUniqueID, colRanges)
 		defer func() {
-			debugtrace.RecordAnyValuesWithNames(sctx, "Name", name, "Result", result)
+			debugtrace.RecordAnyValuesWithNames(sctx, "Name", name, "Result", result.Est)
 			debugtrace.LeaveContextCommon(sctx)
 		}()
 	}
@@ -56,11 +61,12 @@ func GetRowCountByColumnRanges(sctx planctx.PlanContext, coll *statistics.HistCo
 		name = c.Info.Name.O
 	}
 	if statistics.ColumnStatsIsInvalid(c, sctx, coll, colUniqueID) {
-		result, err = getPseudoRowCountByColumnRanges(sc.TypeCtx(), float64(coll.RealtimeCount), colRanges, 0)
+		var pseudoResult float64
+		pseudoResult, err = getPseudoRowCountByColumnRanges(sc.TypeCtx(), float64(coll.RealtimeCount), colRanges, 0)
 		if err == nil && sc.EnableOptimizerCETrace && c != nil {
-			ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, colRanges, "Column Stats-Pseudo", uint64(result))
+			ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, colRanges, "Column Stats-Pseudo", uint64(pseudoResult))
 		}
-		return result, err
+		return statistics.DefaultRowEst(pseudoResult), err
 	}
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
 		debugtrace.RecordAnyValuesWithNames(sctx,
@@ -71,19 +77,19 @@ func GetRowCountByColumnRanges(sctx planctx.PlanContext, coll *statistics.HistCo
 	}
 	result, err = GetColumnRowCount(sctx, c, colRanges, coll.RealtimeCount, coll.ModifyCount, false)
 	if sc.EnableOptimizerCETrace {
-		ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, colRanges, "Column Stats", uint64(result))
+		ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, colRanges, "Column Stats", uint64(result.Est))
 	}
 	return result, errors.Trace(err)
 }
 
 // GetRowCountByIntColumnRanges estimates the row count by a slice of IntColumnRange.
-func GetRowCountByIntColumnRanges(sctx planctx.PlanContext, coll *statistics.HistColl, colUniqueID int64, intRanges []*ranger.Range) (result float64, err error) {
+func GetRowCountByIntColumnRanges(sctx planctx.PlanContext, coll *statistics.HistColl, colUniqueID int64, intRanges []*ranger.Range) (result statistics.RowEstimate, err error) {
 	var name string
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
 		debugtrace.EnterContextCommon(sctx)
 		debugTraceGetRowCountInput(sctx, colUniqueID, intRanges)
 		defer func() {
-			debugtrace.RecordAnyValuesWithNames(sctx, "Name", name, "Result", result)
+			debugtrace.RecordAnyValuesWithNames(sctx, "Name", name, "Result", result.Est)
 			debugtrace.LeaveContextCommon(sctx)
 		}()
 	}
@@ -99,17 +105,18 @@ func GetRowCountByIntColumnRanges(sctx planctx.PlanContext, coll *statistics.His
 	}
 	if statistics.ColumnStatsIsInvalid(c, sctx, coll, colUniqueID) {
 		if len(intRanges) == 0 {
-			return 0, nil
+			return statistics.DefaultRowEst(0), nil
 		}
+		var pseudoResult float64
 		if intRanges[0].LowVal[0].Kind() == types.KindInt64 {
-			result = getPseudoRowCountBySignedIntRanges(intRanges, float64(coll.RealtimeCount))
+			pseudoResult = getPseudoRowCountBySignedIntRanges(intRanges, float64(coll.RealtimeCount))
 		} else {
-			result = getPseudoRowCountByUnsignedIntRanges(intRanges, float64(coll.RealtimeCount))
+			pseudoResult = getPseudoRowCountByUnsignedIntRanges(intRanges, float64(coll.RealtimeCount))
 		}
 		if sc.EnableOptimizerCETrace && c != nil {
-			ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, intRanges, "Column Stats-Pseudo", uint64(result))
+			ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, intRanges, "Column Stats-Pseudo", uint64(pseudoResult))
 		}
-		return result, nil
+		return statistics.DefaultRowEst(pseudoResult), nil
 	}
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
 		debugtrace.RecordAnyValuesWithNames(sctx,
@@ -120,7 +127,7 @@ func GetRowCountByIntColumnRanges(sctx planctx.PlanContext, coll *statistics.His
 	}
 	result, err = GetColumnRowCount(sctx, c, intRanges, coll.RealtimeCount, coll.ModifyCount, true)
 	if sc.EnableOptimizerCETrace {
-		ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, intRanges, "Column Stats", uint64(result))
+		ceTraceRange(sctx, coll.PhysicalID, []string{c.Info.Name.O}, intRanges, "Column Stats", uint64(result.Est))
 	}
 	return result, errors.Trace(err)
 }
@@ -188,14 +195,16 @@ func equalRowCountOnColumn(sctx planctx.PlanContext, c *statistics.Column, val t
 }
 
 // GetColumnRowCount estimates the row count by a slice of Range.
-func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []*ranger.Range, realtimeRowCount, modifyCount int64, pkIsHandle bool) (float64, error) {
+// MinEst and MaxEst of the result differ from Est only for the out-of-range part of a range,
+// see (*statistics.Histogram).OutOfRangeRowCount.
+func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []*ranger.Range, realtimeRowCount, modifyCount int64, pkIsHandle bool) (statistics.RowEstimate, error) {
 	sc := sctx.GetSessionVars().StmtCtx
 	debugTrace := sc.EnableOptimizerDebugTrace
 	if debugTrace {
 		debugtrace.EnterContextCommon(sctx)
 		defer debugtrace.LeaveContextCommon(sctx)
 	}
-	var rowCount float64
+	var totalCount statistics.RowEstimate
 	for _, rg := range ranges {
 		highVal := *rg.HighVal[0].Clone()
 		lowVal := *rg.LowVal[0].Clone()
@@ -207,27 +216,27 @@ func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []
 		}
 		cmp, err := lowVal.Compare(sc.TypeCtx(), &highVal, collate.GetBinaryCollator())
 		if err != nil {
-			return 0, errors.Trace(err)
+			return statistics.DefaultRowEst(0), errors.Trace(err)
 		}
 		lowEncoded, err := codec.EncodeKey(sc.TimeZone(), nil, lowVal)
 		err = sc.HandleError(err)
 		if err != nil {
-			return 0, err
+			return statistics.DefaultRowEst(0), err
 		}
 		highEncoded, err := codec.EncodeKey(sc.TimeZone(), nil, highVal)
 		err = sc.HandleError(err)
 		if err != nil {
-			return 0, err
+			return statistics.DefaultRowEst(0), err
 		}
 		if debugTrace {
-			debugTraceStartEstimateRange(sctx, rg, lowEncoded, highEncoded, rowCount)
+			debugTraceStartEstimateRange(sctx, rg, lowEncoded, highEncoded, totalCount.Est)
 		}
 		if cmp == 0 {
 			// case 1: it's a point
 			if !rg.LowExclude && !rg.HighExclude {
 				// In this case, the row count is at most 1.
 				if pkIsHandle {
-					rowCount++
+					totalCount.AddAll(1)
 					if debugTrace {
 						debugTraceEndEstimateRange(sctx, 1, debugTraceUniquePoint)
 					}
@@ -236,11 +245,11 @@ func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []
 				var cnt float64
 				cnt, err = equalRowCountOnColumn(sctx, c, lowVal, lowEncoded, realtimeRowCount, modifyCount)
 				if err != nil {
-					return 0, errors.Trace(err)
+					return statistics.DefaultRowEst(0), errors.Trace(err)
 				}
 				// If the current table row count has changed, we should scale the row count accordingly.
 				cnt *= c.GetIncreaseFactor(realtimeRowCount)
-				rowCount += cnt
+				totalCount.AddAll(cnt)
 				if debugTrace {
 					debugTraceEndEstimateRange(sctx, cnt, debugTracePoint)
 				}
@@ -257,14 +266,14 @@ func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []
 				for _, val := range rangeVals {
 					cnt, err := equalRowCountOnColumn(sctx, c, val, lowEncoded, realtimeRowCount, modifyCount)
 					if err != nil {
-						return 0, err
+						return statistics.DefaultRowEst(0), err
 					}
 					// If the current table row count has changed, we should scale the row count accordingly.
 					cnt *= c.GetIncreaseFactor(realtimeRowCount)
 					if debugTrace {
 						debugTraceEndEstimateRange(sctx, cnt, debugTraceVer1SmallRange)
 					}
-					rowCount += cnt
+					totalCount.AddAll(cnt)
 				}
 
 				continue
@@ -281,7 +290,7 @@ func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []
 		if rg.LowExclude && !lowVal.IsNull() && lowVal.Kind() != types.KindMaxValue && lowVal.Kind() != types.KindMinNotNull {
 			lowCnt, err := equalRowCountOnColumn(sctx, c, lowVal, lowEncoded, realtimeRowCount, modifyCount)
 			if err != nil {
-				return 0, errors.Trace(err)
+				return statistics.DefaultRowEst(0), errors.Trace(err)
 			}
 			cnt -= lowCnt
 			cnt = mathutil.Clamp(cnt, 0, c.NotNullCount())
@@ -292,7 +301,7 @@ func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []
 		if !rg.HighExclude && highVal.Kind() != types.KindMaxValue && highVal.Kind() != types.KindMinNotNull {
 			highCnt, err := equalRowCountOnColumn(sctx, c, highVal, highEncoded, realtimeRowCount, modifyCount)
 			if err != nil {
-				return 0, errors.Trace(err)
+				return statistics.DefaultRowEst(0), errors.Trace(err)
 			}
 			cnt += highCnt
 		}
@@ -307,32 +316,35 @@ func GetColumnRowCount(sctx planctx.PlanContext, c *statistics.Column, ranges []
 		// Use a tolerance factor to avoid precision issues.
 		atFullRange := cnt >= float64(realtimeRowCount)*(1-cost.ToleranceFactor)
 		// handling the out-of-range part if the estimate does not cover the full range.
+		var outOfRangeCnt statistics.RowEstimate
 		if !atFullRange && ((c.OutOfRange(lowVal) && !lowVal.IsNull()) || c.OutOfRange(highVal)) {
 			histNDV := c.NDV
 			// Exclude the TopN
 			if c.StatsVer == statistics.Version2 {
 				histNDV -= int64(c.TopN.Num())
 			}
-			cnt += c.Histogram.OutOfRangeRowCount(sctx, &lowVal, &highVal, realtimeRowCount, modifyCount, histNDV)
+			outOfRangeCnt = c.Histogram.OutOfRangeRowCount(sctx, &lowVal, &highVal, realtimeRowCount, modifyCount, histNDV)
 		}
+		rangeCnt := statistics.DefaultRowEst(cnt)
+		rangeCnt.Add(outOfRangeCnt)
 
 		if debugTrace {
-			debugTraceEndEstimateRange(sctx, cnt, debugTraceRange)
+			debugTraceEndEstimateRange(sctx, rangeCnt.Est, debugTraceRange)
 		}
-		rowCount += cnt
+		totalCount.Add(rangeCnt)
 	}
 	allowZeroEst := fixcontrol.GetBoolWithDefault(
 		sctx.GetSessionVars().GetOptimizerFixControlMap(),
 		fixcontrol.Fix47400,
 		false,
 	)
+	// Don't allow the final result to go below 1 row
+	minCount := float64(1)
 	if allowZeroEst {
-		rowCount = mathutil.Clamp(rowCount, 0, float64(realtimeRowCount))
-	} else {
-		// Don't allow the final result to go below 1 row
-		rowCount = mathutil.Clamp(rowCount, 1, float64(realtimeRowCount))
+		minCount = 0
 	}
-	return rowCount, nil
+	totalCount.Clamp(minCount, float64(realtimeRowCount))
+	return totalCount, nil
 }
 
 // betweenRowCountOnColumn estimates the row count for interval [l, r).

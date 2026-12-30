@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
+	"github.com/pingcap/tidb/pkg/util/mathutil"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tipb/go-tipb"
@@ -583,6 +584,50 @@ func (hg *Histogram) BetweenRowCount(sctx planctx.PlanContext, a, b types.Datum)
 	return rangeEst
 }
 
+// RowEstimate stores the results of row count estimation.
+// Est is the estimate the optimizer uses. MinEst and MaxEst bound it: MaxEst is the row count
+// in a worst case the estimate does not cover, for example rows added outside the range of the
+// histogram since the last ANALYZE. MinEst <= Est <= MaxEst always holds after Clamp.
+type RowEstimate struct {
+	Est    float64
+	MinEst float64
+	MaxEst float64
+}
+
+// DefaultRowEst returns a RowEstimate whose three fields are all the given estimate.
+func DefaultRowEst(est float64) RowEstimate {
+	return RowEstimate{Est: est, MinEst: est, MaxEst: est}
+}
+
+// Add adds another RowEstimate to this one, field by field.
+func (r *RowEstimate) Add(r1 RowEstimate) {
+	r.Est += r1.Est
+	r.MinEst += r1.MinEst
+	r.MaxEst += r1.MaxEst
+}
+
+// AddAll adds a value to all three fields of the RowEstimate.
+func (r *RowEstimate) AddAll(f float64) {
+	r.Est += f
+	r.MinEst += f
+	r.MaxEst += f
+}
+
+// MultiplyAll multiplies all three fields of the RowEstimate by a value.
+func (r *RowEstimate) MultiplyAll(f float64) {
+	r.Est *= f
+	r.MinEst *= f
+	r.MaxEst *= f
+}
+
+// Clamp clamps all three fields of the RowEstimate to [lower, upper].
+// It does not allow MinEst to be greater than Est, or MaxEst to be less than Est.
+func (r *RowEstimate) Clamp(lower, upper float64) {
+	r.Est = mathutil.Clamp(r.Est, lower, upper)
+	r.MinEst = mathutil.Clamp(min(r.MinEst, r.Est), lower, upper)
+	r.MaxEst = mathutil.Clamp(max(r.MaxEst, r.Est), lower, upper)
+}
+
 // TotalRowCount returns the total count of this histogram.
 func (hg *Histogram) TotalRowCount() float64 {
 	return hg.NotNullCount() + float64(hg.NullCount)
@@ -927,11 +972,47 @@ func (hg *Histogram) OutOfRange(val types.Datum) bool {
 // The percentage of shaded area on the left side calculation formula is:
 // leftPercent = (math.Pow(actualR-boundL, 2) - math.Pow(actualL-boundL, 2)) / math.Pow(histWidth, 2)
 // You can find more details at https://github.com/pingcap/tidb/pull/47966#issuecomment-1778866876
+//
+// The returned Est is the estimate described above. MaxEst is the worst case: every row added
+// since the last ANALYZE may be in the out-of-range part. Updates to the modify count can lag
+// behind the data, and sampling can miss the true lowest and highest values, so when no
+// modification or no change of the row count is recorded, MaxEst still assumes that 1% of the
+// table (1/outOfRangeBetweenRate) was added. MinEst assumes that at most one row qualifies.
 func (hg *Histogram) OutOfRangeRowCount(
 	sctx planctx.PlanContext,
 	lDatum, rDatum *types.Datum,
 	realtimeRowCount, modifyCount, histNDV int64,
-) (result float64) {
+) (result RowEstimate) {
+	est, hasWorstCase := hg.outOfRangeRowCount(sctx, lDatum, rDatum, realtimeRowCount, modifyCount, histNDV)
+	result = DefaultRowEst(est)
+	if !hasWorstCase {
+		return result
+	}
+	addedRows := hg.AbsRowCountDifference(realtimeRowCount)
+	if modifyCount == 0 || addedRows == 0 {
+		if realtimeRowCount <= 0 {
+			realtimeRowCount = int64(hg.TotalRowCount())
+		}
+		addedRows = max(addedRows, float64(realtimeRowCount)/outOfRangeBetweenRate)
+	}
+	result.MinEst = min(est, 1)
+	result.MaxEst = max(est, addedRows)
+	return result
+}
+
+// outOfRangeBetweenRate is the divisor that gives the share of the table assumed to have been
+// added when no modification is recorded. It matches the constant of the same name in the
+// cardinality package.
+const outOfRangeBetweenRate = 100
+
+// outOfRangeRowCount is the estimate of OutOfRangeRowCount. hasWorstCase reports whether the
+// range has an out-of-range part that added rows could fall into and real-time statistics may
+// be used, that is, whether a worst case beyond the estimate exists.
+func (hg *Histogram) outOfRangeRowCount(
+	sctx planctx.PlanContext,
+	lDatum, rDatum *types.Datum,
+	realtimeRowCount, modifyCount, histNDV int64,
+) (result float64, hasWorstCase bool) {
 	debugTrace := sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace
 	if debugTrace {
 		debugtrace.EnterContextCommon(sctx)
@@ -947,15 +1028,7 @@ func (hg *Histogram) OutOfRangeRowCount(
 		}()
 	}
 	if hg.Len() == 0 {
-		return 0
-	}
-
-	// If there are no modifications to the table, return 0 - since all of this logic is
-	// redundant if we get to the end and return the min - which includes zero,
-	// TODO: The execution here is if we are out of range due to sampling of the histograms - which
-	// may miss the lowest/highest values - and we are out of range without any modifications.
-	if modifyCount == 0 {
-		return 0
+		return 0, false
 	}
 
 	// For bytes and string type, we need to cut the common prefix when converting them to scalar value.
@@ -996,10 +1069,19 @@ func (hg *Histogram) OutOfRangeRowCount(
 
 	// make sure l < r
 	if l >= r {
-		return 0
+		return 0, false
 	}
 
 	allowUseModifyCount := sctx.GetSessionVars().GetOptObjective() != variable.OptObjectiveDeterminate
+
+	// If there are no modifications to the table, the estimate is 0 - since all of this logic is
+	// redundant if we get to the end and return the min - which includes zero.
+	// We may still be out of range without any recorded modification, because sampling can miss
+	// the lowest/highest values and the modify count can lag: OutOfRangeRowCount covers that case
+	// in its worst-case estimate.
+	if modifyCount == 0 {
+		return 0, allowUseModifyCount
+	}
 
 	// Convert the lower and upper bound of the histogram to scalar value(float64)
 	histL := convertDatumToScalar(hg.GetLower(0), commonPrefix)
@@ -1010,14 +1092,14 @@ func (hg *Histogram) OutOfRangeRowCount(
 	histInvalid := false
 	if histWidth <= 0 {
 		if !allowUseModifyCount {
-			return 0
+			return 0, false
 		}
 		histInvalid = true
 	}
 	if math.IsInf(histWidth, 1) {
 		if !allowUseModifyCount {
 			// The histogram is too wide. As a quick fix, we return 0 to indicate that the overlap percentage is near 0.
-			return 0
+			return 0, false
 		}
 		histInvalid = true
 	}
@@ -1086,7 +1168,7 @@ func (hg *Histogram) OutOfRangeRowCount(
 		// In OptObjectiveDeterminate mode, we can't rely on the modify count anymore.
 		// An upper bound is necessary to make the estimation make sense for predicates with bound on only one end, like a > 1.
 		// We use 1/NDV here to assume that at most 1 value qualifies.
-		return min(rowCount, oneValue)
+		return min(rowCount, oneValue), false
 	}
 
 	addedRows := float64(realtimeRowCount) - hg.TotalRowCount()
@@ -1102,7 +1184,7 @@ func (hg *Histogram) OutOfRangeRowCount(
 	}
 
 	// Use modifyCount as a final bound
-	return min(rowCount, float64(modifyCount))
+	return min(rowCount, float64(modifyCount)), true
 }
 
 // Copy deep copies the histogram.

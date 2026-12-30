@@ -937,6 +937,45 @@ func (c *candidatePath) getCountAfterAccess4SkylinePruning() (float64, bool) {
 	return c.path.CountAfterAccess, true
 }
 
+// compareRiskRatio compares the risk that the actual CountAfterAccess of two candidates is higher than
+// estimated. The first return value is 1 if lhs has the lower risk, -1 if rhs has, 0 if neither does.
+// The second is the risk ratio of the winner.
+func compareRiskRatio(lhs, rhs *candidatePath) (int, float64) {
+	lhsRiskRatio, rhsRiskRatio := 0.0, 0.0
+	// MaxCountAfterAccess tracks the worst case "CountAfterAccess", accounting for scenarios that could
+	// increase our row estimation, thus lhs/rhsRiskRatio represents the "risk" of the CountAfterAccess value.
+	// Lower value means less risk that the actual row count is higher than the estimated one.
+	if lhs.path.MaxCountAfterAccess > lhs.path.CountAfterAccess && lhs.path.CountAfterAccess > 0 {
+		lhsRiskRatio = lhs.path.MaxCountAfterAccess / lhs.path.CountAfterAccess
+	}
+	if rhs.path.MaxCountAfterAccess > rhs.path.CountAfterAccess && rhs.path.CountAfterAccess > 0 {
+		rhsRiskRatio = rhs.path.MaxCountAfterAccess / rhs.path.CountAfterAccess
+	}
+	sumLHS := lhs.path.CountAfterAccess + lhs.path.MaxCountAfterAccess
+	sumRHS := rhs.path.CountAfterAccess + rhs.path.MaxCountAfterAccess
+	// lhs has lower risk
+	if lhsRiskRatio < rhsRiskRatio {
+		if lhs.path.CountAfterAccess <= rhs.path.CountAfterAccess {
+			return 1, lhsRiskRatio
+		}
+		if sumLHS < sumRHS && lhs.path.MinCountAfterAccess > 0 &&
+			(lhs.path.MinCountAfterAccess <= rhs.path.MinCountAfterAccess || lhs.path.CountAfterIndex <= rhs.path.CountAfterIndex) {
+			return 1, lhsRiskRatio
+		}
+	}
+	// rhs has lower risk
+	if rhsRiskRatio < lhsRiskRatio {
+		if rhs.path.CountAfterAccess <= lhs.path.CountAfterAccess {
+			return -1, rhsRiskRatio
+		}
+		if sumRHS < sumLHS && rhs.path.MinCountAfterAccess > 0 &&
+			(rhs.path.MinCountAfterAccess <= lhs.path.MinCountAfterAccess || rhs.path.CountAfterIndex <= lhs.path.CountAfterIndex) {
+			return -1, rhsRiskRatio
+		}
+	}
+	return 0, 0
+}
+
 // compareCandidates is the core of skyline pruning, which is used to decide which candidate path is better.
 // The first return value is 1 if lhs is better, -1 if rhs is better, 0 if they are equivalent or not comparable.
 // The 2nd return value indicates whether the "better path" is missing statistics or not.
@@ -973,13 +1012,24 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 	scanResult, comparable2 := compareIndexBack(lhs, rhs)
 	// eqOrInResult: comparison result of equal/IN predicate coverage (1=LHS better, -1=RHS better, 0=equal)
 	eqOrInResult := compareEqOrIn(lhs, rhs, sctx.GetSessionVars().RangeMaxCount)
+	// riskResult: comparison result of risk factor (1=LHS better, -1=RHS better, 0=equal)
+	// It is non-zero only when the worst case of one candidate's CountAfterAccess is above its estimate,
+	// which today means that its ranges reach outside the statistics. When it is zero, every rule below
+	// decides exactly as it did before risk was considered.
+	riskResult, _ := compareRiskRatio(lhs, rhs)
 
 	// totalSum is the aggregate score of all comparison metrics
-	// riskResult is excluded because more work is required.
-	// TODO: - extend riskResult such that risk factors can be integrated into the aggregate score. Risk should
-	// consider what "type" of risk is being evaluated (eg. out of range, implied independence, data skew, whether a
-	// bound was applied, etc.)
 	totalSum := accessResult + scanResult + matchResult + globalResult + eqOrInResult
+
+	// predicateResult and riskTotalSum are used only when riskResult is non-zero.
+	// An index may "win" because it has a better accessResult - but that access has high risk.
+	// accessResult does not differentiate between range or equal/IN predicates.
+	// Summing these 3 metrics ensures that a "high risk" index won't win ONLY on accessResult.
+	// The high risk will negate that accessResult with eqOrIn being the tiebreaker or equalizer.
+	predicateResult := accessResult + riskResult + eqOrInResult
+	riskTotalSum := accessResult + scanResult + matchResult + globalResult
+	leftDidNotLose := predicateResult >= 0 && scanResult >= 0 && matchResult >= 0 && globalResult >= 0
+	rightDidNotLose := predicateResult <= 0 && scanResult <= 0 && matchResult <= 0 && globalResult <= 0
 
 	pseudoResult := 0
 	// Determine winner if one index doesn't have statistics and another has statistics
@@ -1016,16 +1066,44 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 		prop.ExpectedCnt == math.MaxFloat64 { // Limit may affect access row count
 		threshold := float64(fixcontrol.GetIntWithDefault(sctx.GetSessionVars().OptimizerFixControl, fixcontrol.Fix45132, 1000))
 		if threshold > 0 { // set it to 0 to disable this rule
-			if lhsCountAfterAccess/rhsCountAfterAccess > threshold {
+			// riskResult is included to ensure we don't preference to a higher risk plan given that
+			// this rule does not check the other criteria included below.
+			if lhsCountAfterAccess/rhsCountAfterAccess > threshold && riskResult <= 0 {
 				return -1, rhsPseudo // right wins - also return whether it has statistics (pseudo) or not
 			}
-			if rhsCountAfterAccess/lhsCountAfterAccess > threshold {
+			if rhsCountAfterAccess/lhsCountAfterAccess > threshold && riskResult >= 0 {
 				return 1, lhsPseudo // left wins - also return whether it has statistics (pseudo) or not
 			}
 		}
 	}
 
 	if !comparable1 || !comparable2 {
+		// These aren't comparable - meaning that they have different combinations of columns in
+		// the access conditions or filters.
+		// One or more predicates could carry high risk - so we want to compare that risk and other
+		// metrics to see if we can determine a clear winner.
+		// The 2 key metrics here are riskResult and predicateResult.
+		// - riskResult tells us which candidate has lower risk
+		// - predicateResult already includes risk - we need ">1" or "<-1" to counteract the risk factor.
+		// "DidNotLose" and riskTotalSum are also factored in to ensure that the winner is better overall.
+		if riskResult > 0 && leftDidNotLose && riskTotalSum >= 0 && predicateResult > 1 {
+			return 1, lhsPseudo // left wins - also return whether it has statistics (pseudo) or not
+		}
+		if riskResult < 0 && rightDidNotLose && riskTotalSum <= 0 && predicateResult < -1 {
+			return -1, rhsPseudo // right wins - also return whether it has statistics (pseudo) or not
+		}
+		return 0, false // No winner (0). Do not return the pseudo result
+	}
+	if riskResult != 0 {
+		// One candidate carries more risk than the other: it must not win on accessResult alone.
+		// leftDidNotLose, but one of the metrics is a win
+		if leftDidNotLose && riskTotalSum > 0 {
+			return 1, lhsPseudo // left wins - also return whether it has statistics (pseudo) or not
+		}
+		// rightDidNotLose, but one of the metrics is a win
+		if rightDidNotLose && riskTotalSum < 0 {
+			return -1, rhsPseudo // right wins - also return whether it has statistics (pseudo) or not
+		}
 		return 0, false // No winner (0). Do not return the pseudo result
 	}
 	if accessResult >= 0 && scanResult >= 0 && matchResult >= 0 && globalResult >= 0 && eqOrInResult >= 0 && totalSum > 0 {
@@ -2041,10 +2119,11 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 	prunedPath.TableFilters = tableFilters
 
 	// Estimate row count the same way detachCondAndBuildRangeForPath does for the original path.
-	count, err := cardinality.GetRowCountByIndexRanges(sctx, ds.TableStats.HistColl, prunedPath.Index.ID, prunedPath.Ranges, prunedPath.IdxCols)
+	countEst, err := cardinality.GetRowCountByIndexRanges(sctx, ds.TableStats.HistColl, prunedPath.Index.ID, prunedPath.Ranges, prunedPath.IdxCols)
 	if err != nil {
 		return nil, err
 	}
+	count := countEst.Est
 	// The pruned ranges are a superset of the original ranges, so they cannot return fewer rows.
 	// Bound the estimate by the original path's CountAfterAccess, which has already been through
 	// adjustCountAfterAccess. Calling adjustCountAfterAccess here instead would charge the

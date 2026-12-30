@@ -477,14 +477,14 @@ func fractionOfBasePoints(
 	if len(pointRanges) == 0 {
 		return -1
 	}
-	total, err := GetRowCountByColumnRanges(ctx, coll, base.UniqueID, pointRanges)
+	total, err := estOf(GetRowCountByColumnRanges(ctx, coll, base.UniqueID, pointRanges))
 	if err != nil || total <= 0 {
 		return -1
 	}
 	if len(matchedRanges) == 0 {
 		return 0
 	}
-	matched, err := GetRowCountByColumnRanges(ctx, coll, base.UniqueID, matchedRanges)
+	matched, err := estOf(GetRowCountByColumnRanges(ctx, coll, base.UniqueID, matchedRanges))
 	if err != nil {
 		return -1
 	}

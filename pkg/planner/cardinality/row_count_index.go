@@ -35,7 +35,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
-	"github.com/pingcap/tidb/pkg/util/mathutil"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 )
 
@@ -44,13 +43,13 @@ import (
 // It can be nil, in which case virtual-column fallback is skipped.
 // When exp-backoff cannot estimate a virtual column, prefer the composite-index estimate as a fallback.
 // This may improve estimation but remains subject to encoded index histogram interpolation accuracy.
-func GetRowCountByIndexRanges(sctx planctx.PlanContext, coll *statistics.HistColl, idxID int64, indexRanges []*ranger.Range, idxCols []*expression.Column) (result float64, err error) {
+func GetRowCountByIndexRanges(sctx planctx.PlanContext, coll *statistics.HistColl, idxID int64, indexRanges []*ranger.Range, idxCols []*expression.Column) (result statistics.RowEstimate, err error) {
 	var name string
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
 		debugtrace.EnterContextCommon(sctx)
 		debugTraceGetRowCountInput(sctx, idxID, indexRanges)
 		defer func() {
-			debugtrace.RecordAnyValuesWithNames(sctx, "Name", name, "Result", result)
+			debugtrace.RecordAnyValuesWithNames(sctx, "Name", name, "Result", result.Est)
 			debugtrace.LeaveContextCommon(sctx)
 		}()
 	}
@@ -72,7 +71,7 @@ func GetRowCountByIndexRanges(sctx planctx.PlanContext, coll *statistics.HistCol
 	// histogram load whenever the index stats are not fully loaded.
 	if idx != nil && canSkipIndexEstimation(idx, indexRanges) {
 		realtimeCnt, _ := coll.GetScaledRealtimeAndModifyCnt(idx)
-		return float64(realtimeCnt), nil
+		return statistics.DefaultRowEst(float64(realtimeCnt)), nil
 	}
 	if statistics.IndexStatsIsInvalid(sctx, idx, coll, idxID) {
 		colsLen := -1
@@ -85,15 +84,16 @@ func GetRowCountByIndexRanges(sctx planctx.PlanContext, coll *statistics.HistCol
 		result, ok, err = getRowCountByColumnStatsForIndex(sctx, coll, indexRanges, idxCols, colsLen)
 		if err != nil || ok {
 			if err == nil && sc.EnableOptimizerCETrace && idx != nil {
-				ceTraceRange(sctx, coll.PhysicalID, colNames, indexRanges, "Index Stats-Column Stats", uint64(result))
+				ceTraceRange(sctx, coll.PhysicalID, colNames, indexRanges, "Index Stats-Column Stats", uint64(result.Est))
 			}
 			return result, errors.Trace(err)
 		}
-		result, err = getPseudoRowCountByIndexRanges(sc.TypeCtx(), indexRanges, float64(coll.RealtimeCount), colsLen)
+		var pseudoResult float64
+		pseudoResult, err = getPseudoRowCountByIndexRanges(sc.TypeCtx(), indexRanges, float64(coll.RealtimeCount), colsLen)
 		if err == nil && sc.EnableOptimizerCETrace && idx != nil {
-			ceTraceRange(sctx, coll.PhysicalID, colNames, indexRanges, "Index Stats-Pseudo", uint64(result))
+			ceTraceRange(sctx, coll.PhysicalID, colNames, indexRanges, "Index Stats-Pseudo", uint64(pseudoResult))
 		}
-		return result, err
+		return statistics.DefaultRowEst(pseudoResult), err
 	}
 	realtimeCnt, modifyCount := coll.GetScaledRealtimeAndModifyCnt(idx)
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
@@ -104,12 +104,14 @@ func GetRowCountByIndexRanges(sctx planctx.PlanContext, coll *statistics.HistCol
 		)
 	}
 	if idx.CMSketch != nil && idx.StatsVer == statistics.Version1 {
-		result, err = getIndexRowCountForStatsV1(sctx, coll, idxID, indexRanges)
+		var v1Result float64
+		v1Result, err = getIndexRowCountForStatsV1(sctx, coll, idxID, indexRanges)
+		result = statistics.DefaultRowEst(v1Result)
 	} else {
 		result, err = getIndexRowCountForStatsV2(sctx, idx, coll, indexRanges, idxCols, realtimeCnt, modifyCount)
 	}
 	if sc.EnableOptimizerCETrace {
-		ceTraceRange(sctx, coll.PhysicalID, colNames, indexRanges, "Index Stats", uint64(result))
+		ceTraceRange(sctx, coll.PhysicalID, colNames, indexRanges, "Index Stats", uint64(result.Est))
 	}
 	return result, errors.Trace(err)
 }
@@ -141,10 +143,11 @@ func getIndexRowCountForStatsV1(sctx planctx.PlanContext, coll *statistics.HistC
 		// values in this case.
 		if rangePosition == 0 || isSingleColIdxNullRange(idx, ran) {
 			realtimeCnt, modifyCount := coll.GetScaledRealtimeAndModifyCnt(idx)
-			count, err := getIndexRowCountForStatsV2(sctx, idx, nil, []*ranger.Range{ran}, nil, realtimeCnt, modifyCount)
+			countEst, err := getIndexRowCountForStatsV2(sctx, idx, nil, []*ranger.Range{ran}, nil, realtimeCnt, modifyCount)
 			if err != nil {
 				return 0, errors.Trace(err)
 			}
+			count := countEst.Est
 			if debugTrace {
 				debugTraceEndEstimateRange(sctx, count, debugTraceRange)
 			}
@@ -205,9 +208,13 @@ func getIndexRowCountForStatsV1(sctx planctx.PlanContext, coll *statistics.HistC
 			// prefer index stats over column stats
 			if idxIDs, ok := coll.ColUniqueID2IdxIDs[colUniqueID]; ok && len(idxIDs) > 0 {
 				idxID := idxIDs[0]
-				count, err = GetRowCountByIndexRanges(sctx, coll, idxID, []*ranger.Range{&rang}, nil)
+				var countEst statistics.RowEstimate
+				countEst, err = GetRowCountByIndexRanges(sctx, coll, idxID, []*ranger.Range{&rang}, nil)
+				count = countEst.Est
 			} else {
-				count, err = GetRowCountByColumnRanges(sctx, coll, colUniqueID, []*ranger.Range{&rang})
+				var countEst statistics.RowEstimate
+				countEst, err = GetRowCountByColumnRanges(sctx, coll, colUniqueID, []*ranger.Range{&rang})
+				count = countEst.Est
 			}
 			if err != nil {
 				return 0, errors.Trace(err)
@@ -239,29 +246,30 @@ func isSingleColIdxNullRange(idx *statistics.Index, ran *ranger.Range) bool {
 }
 
 // It uses the modifyCount to validate, and realtimeRowCount to adjust the influence of modifications on the table.
-func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index, coll *statistics.HistColl, indexRanges []*ranger.Range, idxCols []*expression.Column, realtimeRowCount, modifyCount int64) (float64, error) {
+func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index, coll *statistics.HistColl, indexRanges []*ranger.Range, idxCols []*expression.Column, realtimeRowCount, modifyCount int64) (statistics.RowEstimate, error) {
 	sc := sctx.GetSessionVars().StmtCtx
 	debugTrace := sc.EnableOptimizerDebugTrace
 	if debugTrace {
 		debugtrace.EnterContextCommon(sctx)
 		defer debugtrace.LeaveContextCommon(sctx)
 	}
-	totalCount := float64(0)
+	var totalCount statistics.RowEstimate
 	isSingleColIdx := len(idx.Info.Columns) == 1
 	for _, indexRange := range indexRanges {
-		var count float64
+		// count is the estimate of this range. maxExtra is what its worst case adds to it.
+		var count, maxExtra float64
 		lb, err := codec.EncodeKey(sc.TimeZone(), nil, indexRange.LowVal...)
 		err = sc.HandleError(err)
 		if err != nil {
-			return 0, err
+			return statistics.DefaultRowEst(0), err
 		}
 		rb, err := codec.EncodeKey(sc.TimeZone(), nil, indexRange.HighVal...)
 		err = sc.HandleError(err)
 		if err != nil {
-			return 0, err
+			return statistics.DefaultRowEst(0), err
 		}
 		if debugTrace {
-			debugTraceStartEstimateRange(sctx, indexRange, lb, rb, totalCount)
+			debugTraceStartEstimateRange(sctx, indexRange, lb, rb, totalCount.Est)
 		}
 		fullLen := len(indexRange.LowVal) == len(indexRange.HighVal) && len(indexRange.LowVal) == len(idx.Info.Columns)
 		if bytes.Equal(lb, rb) {
@@ -276,13 +284,13 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 				// At most 1 in this case.
 				if idx.Info.Unique {
 					if !indexRange.IsOnlyNull() {
-						totalCount++
+						totalCount.AddAll(1)
 						if debugTrace {
 							debugTraceEndEstimateRange(sctx, 1, debugTraceUniquePoint)
 						}
 						continue
 					}
-					totalCount = float64(idx.NullCount)
+					totalCount = statistics.DefaultRowEst(float64(idx.NullCount))
 					if debugTrace {
 						debugTraceEndEstimateRange(sctx, float64(idx.NullCount), debugTraceUniquePoint)
 					}
@@ -294,7 +302,7 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 				if debugTrace {
 					debugTraceEndEstimateRange(sctx, count, debugTracePoint)
 				}
-				totalCount += count
+				totalCount.AddAll(count)
 				continue
 			}
 		}
@@ -317,10 +325,10 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 		// Due to the limitation of calcFraction and convertDatumToScalar, the histogram actually won't estimate anything.
 		// If the first column's range is point.
 		if rangePosition := getOrdinalOfRangeCond(sc, indexRange); rangePosition > 0 && idx.StatsVer >= statistics.Version2 && coll != nil {
-			var expBackoffSel float64
-			expBackoffSel, expBackoffSuccess, err = expBackoffEstimation(sctx, idx, coll, indexRange, idxCols)
+			var expBackoffSel, expBackoffMaxSel float64
+			expBackoffSel, expBackoffMaxSel, expBackoffSuccess, err = expBackoffEstimation(sctx, idx, coll, indexRange, idxCols)
 			if err != nil {
-				return 0, err
+				return statistics.DefaultRowEst(0), err
 			}
 			if expBackoffSuccess {
 				expBackoffCnt := expBackoffSel * idx.TotalRowCount()
@@ -350,6 +358,11 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 					expBackoffCnt = upperLimit
 				}
 				count += expBackoffCnt
+				// The worst case of a column is rows that are outside its histogram, which the
+				// histogram of the index does not have either, so upperLimit does not apply to it.
+				if expBackoffMaxSel > expBackoffSel {
+					maxExtra += max(expBackoffMaxSel*idx.TotalRowCount()-expBackoffCnt, 0)
+				}
 			}
 		}
 		if !expBackoffSuccess {
@@ -359,11 +372,13 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 		// If the current table row count has changed, we should scale the row count accordingly.
 		increaseFactor := idx.GetIncreaseFactor(realtimeRowCount)
 		count *= increaseFactor
+		maxExtra *= increaseFactor
 
 		// Calculate if the estimate already covers the full range of realtimeRowCount.
 		// Use a tolerance factor to avoid precision issues.
 		atFullRange := count >= float64(realtimeRowCount)*(1-cost.ToleranceFactor)
 		// handling the out-of-range part if the estimate does not cover the full range.
+		var outOfRangeCnt statistics.RowEstimate
 		if !atFullRange && ((outOfRangeOnIndex(idx, l) && !(isSingleColIdx && lowIsNull)) || outOfRangeOnIndex(idx, r)) {
 			histNDV := idx.NDV
 			// Exclude the TopN in Stats Version 2
@@ -378,33 +393,37 @@ func getIndexRowCountForStatsV2(sctx planctx.PlanContext, idx *statistics.Index,
 				// table, while the row counts given here are those of the index.
 				if isSingleColRange && !idx.Info.HasCondition() && c != nil && c.Histogram.NDV > 0 && c.Histogram.Len() > 0 {
 					histNDV = c.Histogram.NDV - int64(c.TopN.Num())
-					count += c.Histogram.OutOfRangeRowCount(sctx, &indexRange.LowVal[0], &indexRange.HighVal[0], realtimeRowCount, modifyCount, histNDV)
+					outOfRangeCnt = c.Histogram.OutOfRangeRowCount(sctx, &indexRange.LowVal[0], &indexRange.HighVal[0], realtimeRowCount, modifyCount, histNDV)
 				} else {
 					// TODO: Extend original datatype out-of-range estimation to multi-column
 					histNDV -= int64(idx.TopN.Num())
-					count += idx.Histogram.OutOfRangeRowCount(sctx, &l, &r, realtimeRowCount, modifyCount, histNDV)
+					outOfRangeCnt = idx.Histogram.OutOfRangeRowCount(sctx, &l, &r, realtimeRowCount, modifyCount, histNDV)
 				}
 			} else {
-				count += idx.Histogram.OutOfRangeRowCount(sctx, &l, &r, realtimeRowCount, modifyCount, histNDV)
+				outOfRangeCnt = idx.Histogram.OutOfRangeRowCount(sctx, &l, &r, realtimeRowCount, modifyCount, histNDV)
 			}
 		}
 
+		rangeCnt := statistics.DefaultRowEst(count)
+		rangeCnt.MaxEst += maxExtra
+		rangeCnt.Add(outOfRangeCnt)
+
 		if debugTrace {
-			debugTraceEndEstimateRange(sctx, count, debugTraceRange)
+			debugTraceEndEstimateRange(sctx, rangeCnt.Est, debugTraceRange)
 		}
-		totalCount += count
+		totalCount.Add(rangeCnt)
 	}
 	allowZeroEst := fixcontrol.GetBoolWithDefault(
 		sctx.GetSessionVars().GetOptimizerFixControlMap(),
 		fixcontrol.Fix47400,
 		false,
 	)
+	// Don't allow the final result to go below 1 row
+	minCount := float64(1)
 	if allowZeroEst {
-		totalCount = mathutil.Clamp(totalCount, 0, float64(realtimeRowCount))
-	} else {
-		// Don't allow the final result to go below 1 row
-		totalCount = mathutil.Clamp(totalCount, 1, float64(realtimeRowCount))
+		minCount = 0
 	}
+	totalCount.Clamp(minCount, float64(realtimeRowCount))
 	return totalCount, nil
 }
 
@@ -552,24 +571,24 @@ func equalRowCountOnIndex(sctx planctx.PlanContext, idx *statistics.Index, b []b
 // uniqueColsLen is the number of columns of a unique index, or -1 for a non-unique index: a point
 // range over all of its columns matches at most one row.
 func getRowCountByColumnStatsForIndex(sctx planctx.PlanContext, coll *statistics.HistColl, indexRanges []*ranger.Range,
-	idxCols []*expression.Column, uniqueColsLen int) (count float64, ok bool, err error) {
+	idxCols []*expression.Column, uniqueColsLen int) (count statistics.RowEstimate, ok bool, err error) {
 	if coll == nil || coll.RealtimeCount <= 0 || len(idxCols) == 0 || len(indexRanges) == 0 {
-		return 0, false, nil
+		return statistics.DefaultRowEst(0), false, nil
 	}
 	colsIDs := make([]int64, len(idxCols))
 	for i, col := range idxCols {
 		if col == nil {
-			return 0, false, nil
+			return statistics.DefaultRowEst(0), false, nil
 		}
 		colsIDs[i] = col.UniqueID
 	}
 	for _, ran := range indexRanges {
 		if len(ran.LowVal) == 0 || len(ran.LowVal) > len(idxCols) {
-			return 0, false, nil
+			return statistics.DefaultRowEst(0), false, nil
 		}
 		for _, colID := range colsIDs[:len(ran.LowVal)] {
 			if statistics.ColumnStatsIsInvalid(coll.GetCol(colID), sctx, coll, colID) {
-				return 0, false, nil
+				return statistics.DefaultRowEst(0), false, nil
 			}
 		}
 	}
@@ -579,35 +598,40 @@ func getRowCountByColumnStatsForIndex(sctx planctx.PlanContext, coll *statistics
 		if uniqueColsLen > 0 && !ran.LowExclude && !ran.HighExclude {
 			eqLen, err := ran.PrefixEqualLen(tc)
 			if err != nil {
-				return 0, false, errors.Trace(err)
+				return statistics.DefaultRowEst(0), false, errors.Trace(err)
 			}
 			if eqLen == uniqueColsLen {
-				count++
+				count.AddAll(1)
 				continue
 			}
 		}
 		if len(ran.LowVal) == 1 {
 			cnt, err := GetRowCountByColumnRanges(sctx, coll, colsIDs[0], []*ranger.Range{ran})
 			if err != nil {
-				return 0, false, errors.Trace(err)
+				return statistics.DefaultRowEst(0), false, errors.Trace(err)
 			}
-			count += cnt
+			count.Add(cnt)
 			continue
 		}
-		sel, success, err := expBackoffEstimationByColIDs(sctx, coll, colsIDs, 0, len(idxCols), false, ran, idxCols)
+		sel, maxSel, success, err := expBackoffEstimationByColIDs(sctx, coll, colsIDs, 0, len(idxCols), false, ran, idxCols)
 		if err != nil {
-			return 0, false, errors.Trace(err)
+			return statistics.DefaultRowEst(0), false, errors.Trace(err)
 		}
 		if !success {
-			return 0, false, nil
+			return statistics.DefaultRowEst(0), false, nil
 		}
-		count += sel * realtimeCount
+		rangeCnt := statistics.DefaultRowEst(sel * realtimeCount)
+		rangeCnt.MaxEst = max(rangeCnt.MaxEst, maxSel*realtimeCount)
+		count.Add(rangeCnt)
 	}
-	return mathutil.Clamp(count, 1, realtimeCount), true, nil
+	count.Clamp(1, realtimeCount)
+	return count, true, nil
 }
 
 // expBackoffEstimation estimate the multi-col cases following the Exponential Backoff. See comment below for details.
-func expBackoffEstimation(sctx planctx.PlanContext, idx *statistics.Index, coll *statistics.HistColl, indexRange *ranger.Range, idxCols []*expression.Column) (sel float64, success bool, err error) {
+// maxSel is the same estimation made from the worst case of each column (RowEstimate.MaxEst). It equals sel
+// unless some column has a worst case above its estimate.
+func expBackoffEstimation(sctx planctx.PlanContext, idx *statistics.Index, coll *statistics.HistColl, indexRange *ranger.Range, idxCols []*expression.Column) (sel, maxSel float64, success bool, err error) {
 	idxHasStats := idx.Histogram.Len() > 0 || idx.TopN.Num() > 0
 	return expBackoffEstimationByColIDs(sctx, coll, coll.Idx2ColUniqueIDs[idx.Histogram.ID], idx.NDV, len(idx.Info.Columns), idxHasStats, indexRange, idxCols)
 }
@@ -616,7 +640,7 @@ func expBackoffEstimation(sctx planctx.PlanContext, idx *statistics.Index, coll 
 // colsIDs are the unique IDs of the index columns, idxNDV is the index NDV (0 if unknown), numIdxCols is the
 // number of index columns, and idxHasStats indicates whether the index itself has a histogram or TopN.
 func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.HistColl, colsIDs []int64, idxNDV int64, numIdxCols int, idxHasStats bool,
-	indexRange *ranger.Range, idxCols []*expression.Column) (sel float64, success bool, err error) {
+	indexRange *ranger.Range, idxCols []*expression.Column) (sel, maxSel float64, success bool, err error) {
 	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
 		debugtrace.EnterContextCommon(sctx)
 		defer func() {
@@ -636,6 +660,8 @@ func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.His
 		},
 	}
 	singleColumnEstResults := make([]float64, 0, len(indexRange.LowVal))
+	singleColumnMaxResults := make([]float64, 0, len(indexRange.LowVal))
+	hasWorstCase := false
 	// The following codes uses Exponential Backoff to reduce the impact of independent assumption. It works like:
 	//   1. Calc the selectivity of each column.
 	//   2. Sort them and choose the first 4 most selective filter and the corresponding selectivity is sel_1, sel_2, sel_3, sel_4 where i < j => sel_i < sel_j.
@@ -651,15 +677,19 @@ func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.His
 		}
 		colID := colsIDs[i]
 		var (
-			count       float64
-			selectivity float64
-			err         error
-			foundStats  bool
+			count          float64
+			selectivity    float64
+			maxSelectivity float64
+			err            error
+			foundStats     bool
 		)
 		if !statistics.ColumnStatsIsInvalid(coll.GetCol(colID), sctx, coll, colID) {
 			foundStats = true
-			count, err = GetRowCountByColumnRanges(sctx, coll, colID, tmpRan)
+			var countEst statistics.RowEstimate
+			countEst, err = GetRowCountByColumnRanges(sctx, coll, colID, tmpRan)
+			count = countEst.Est
 			selectivity = count / float64(coll.RealtimeCount)
+			maxSelectivity = countEst.MaxEst / float64(coll.RealtimeCount)
 		}
 		if idxIDs, ok := coll.ColUniqueID2IdxIDs[colID]; ok && !foundStats && len(indexRange.LowVal) > 1 {
 			// Note the `len(indexRange.LowVal) > 1` condition here, it means we only recursively call
@@ -671,7 +701,9 @@ func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.His
 					continue
 				}
 				foundStats = true
-				count, err = GetRowCountByIndexRanges(sctx, coll, idxID, tmpRan, nil)
+				var countEst statistics.RowEstimate
+				countEst, err = GetRowCountByIndexRanges(sctx, coll, idxID, tmpRan, nil)
+				count = countEst.Est
 				if err == nil {
 					break
 				}
@@ -687,26 +719,33 @@ func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.His
 			// Any other column lacking statistics keeps the existing behavior:
 			// skip it and estimate from the remaining columns.
 			if i < len(idxCols) && idxCols[i] != nil && idxCols[i].VirtualExpr != nil && idxHasStats {
-				return 0, false, nil
+				return 0, 0, false, nil
 			}
 			continue
 		}
 		if err != nil {
-			return 0, false, err
+			return 0, 0, false, err
 		}
 		singleColumnEstResults = append(singleColumnEstResults, selectivity)
+		if maxSelectivity > selectivity {
+			hasWorstCase = true
+		} else {
+			maxSelectivity = selectivity
+		}
+		singleColumnMaxResults = append(singleColumnMaxResults, maxSelectivity)
 	}
 	// Sort them.
 	slices.Sort(singleColumnEstResults)
+	slices.Sort(singleColumnMaxResults)
 	l := len(singleColumnEstResults)
 	failpoint.Inject("cleanEstResults", func() {
 		singleColumnEstResults = singleColumnEstResults[:0]
 		l = 0
 	})
 	if l == 1 {
-		return singleColumnEstResults[0], true, nil
+		return singleColumnEstResults[0], singleColumnMaxResults[0], true, nil
 	} else if l == 0 {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	// Do not allow the exponential backoff to go below the available index bound. If the number of predicates
 	// is less than the number of index columns - use 90% of the bound to differentiate a subset from full index match.
@@ -720,19 +759,31 @@ func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.His
 	if l < numIdxCols {
 		idxLowBound /= 0.9
 	}
-	minTwoCol := min(singleColumnEstResults[0], singleColumnEstResults[1], idxLowBound)
-	multTwoCol := singleColumnEstResults[0] * math.Sqrt(singleColumnEstResults[1])
+	sel = expBackoffSelectivity(singleColumnEstResults, idxLowBound)
+	maxSel = sel
+	if hasWorstCase {
+		maxSel = max(sel, expBackoffSelectivity(singleColumnMaxResults, idxLowBound))
+	}
+	return sel, maxSel, true, nil
+}
+
+// expBackoffSelectivity applies exponential backoff to at least two single column selectivities,
+// sorted in ascending order. See expBackoffEstimationByColIDs.
+func expBackoffSelectivity(sels []float64, idxLowBound float64) float64 {
+	l := len(sels)
+	minTwoCol := min(sels[0], sels[1], idxLowBound)
+	multTwoCol := sels[0] * math.Sqrt(sels[1])
 	if l == 2 {
-		return max(minTwoCol, multTwoCol), true, nil
+		return max(minTwoCol, multTwoCol)
 	}
-	minThreeCol := min(minTwoCol, singleColumnEstResults[2])
-	multThreeCol := multTwoCol * math.Sqrt(math.Sqrt(singleColumnEstResults[2]))
+	minThreeCol := min(minTwoCol, sels[2])
+	multThreeCol := multTwoCol * math.Sqrt(math.Sqrt(sels[2]))
 	if l == 3 {
-		return max(minThreeCol, multThreeCol), true, nil
+		return max(minThreeCol, multThreeCol)
 	}
-	minFourCol := min(minThreeCol, singleColumnEstResults[3])
-	multFourCol := multThreeCol * math.Sqrt(math.Sqrt(math.Sqrt(singleColumnEstResults[3])))
-	return max(minFourCol, multFourCol), true, nil
+	minFourCol := min(minThreeCol, sels[3])
+	multFourCol := multThreeCol * math.Sqrt(math.Sqrt(math.Sqrt(sels[3])))
+	return max(minFourCol, multFourCol)
 }
 
 // outOfRangeOnIndex checks if the datum is out of the range.
