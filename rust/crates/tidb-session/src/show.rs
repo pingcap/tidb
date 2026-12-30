@@ -253,10 +253,18 @@ impl tidb_executor::admin::AdminExec for Session {
         kind: tidb_ast::AdminDdlJobControlKind,
         job_ids: &[i64],
     ) -> Result<Vec<Option<String>>, DriverError> {
-        match self.domain_services() {
-            Some(services) => services.ddl.command_ddl_jobs(kind, job_ids),
-            None => Ok(tidb_executor::admin::ddl_jobs_not_found(job_ids)),
-        }
+        use tidb_ddl::job_control;
+        let Some(sess) = self.ddl_job_session()? else {
+            return Ok(tidb_executor::admin::ddl_jobs_not_found(job_ids));
+        };
+        let process: job_control::JobCommand = match kind {
+            tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,
+            tidb_ast::AdminDdlJobControlKind::Pause => tidb_ddl_util::pause_running_job,
+            tidb_ast::AdminDdlJobControlKind::Resume => job_control::resume_paused_job,
+        };
+        let errs = job_control::process_jobs(process, &sess, job_ids, tidb_model::AdminCommandOperator::BY_END_USER)
+            .map_err(DriverError::Mysql)?;
+        Ok(errs.into_iter().map(|err| err.map(|err| err.to_string())).collect())
     }
 
     fn set_compile_failed(&mut self) {

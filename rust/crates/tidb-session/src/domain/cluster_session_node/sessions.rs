@@ -79,10 +79,7 @@ impl DomainSessions for Domain {
         session.attach_process(connection_id, process);
         session.attach_privileges(self.privileges.clone());
         session.install_domain_services(crate::domain_services::DomainServices {
-            ddl: Arc::new(ClusterDdlService {
-                ddl: Arc::clone(&self.ddl),
-                domain: self.binding_session_factory.clone(),
-            }),
+            ddl: Arc::clone(&self.ddl),
             accounts: Arc::new(ClusterAccountService {
                 accounts: Arc::clone(&self.accounts),
                 factory: self.binding_session_factory.clone(),

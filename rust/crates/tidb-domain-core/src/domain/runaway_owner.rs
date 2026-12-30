@@ -67,7 +67,7 @@ impl runaway::InfoCache for RunawayInfoCache {
 }
 
 /// Go `do.ddl`'s `OwnerManager().IsOwner()`.
-struct RunawayDdl(Arc<dyn tidb_ddl::worker::ClusterDdl>);
+struct RunawayDdl(Arc<dyn tidb_ddl::ClusterDdl>);
 
 impl runaway::DdlOwner for RunawayDdl {
     fn is_owner(&self) -> bool {

@@ -3539,8 +3539,9 @@ impl tidb_executor::builder::BuildSession for Session {
     }
 
     fn alter_ddl_job(&mut self, alter: &tidb_planner::common_plans::AlterDdlJob) -> Result<(), DriverError> {
-        match self.domain_services() {
-            Some(services) => services.ddl.alter_ddl_job(alter),
+        match self.ddl_job_session()? {
+            Some(sess) => tidb_executor::operate_ddl_jobs::process_alter_ddl_job_config(&sess, alter.job_id, &alter.options)
+                .map_err(DriverError::Mysql),
             None => Err(DriverError::Mysql(tidb_executor::operate_ddl_jobs::ddl_job_not_running(alter.job_id))),
         }
     }

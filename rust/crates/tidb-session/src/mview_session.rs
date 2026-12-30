@@ -241,7 +241,7 @@ impl tidb_executor::mview::MvSession for Session {
         Ok(running_domain(self)?.get_snapshot_meta(ts))
     }
 
-    fn ddl_service(&self) -> Option<Arc<dyn tidb_executor::ddl_exec::DdlService + Send + Sync>> {
+    fn ddl_executor(&self) -> Option<Arc<dyn tidb_ddl::ClusterDdl>> {
         self.domain_services().map(|services| Arc::clone(&services.ddl))
     }
 

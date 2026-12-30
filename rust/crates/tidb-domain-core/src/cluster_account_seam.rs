@@ -40,7 +40,7 @@
 //! Nothing the node serves from is touched before the commit: a statement
 //! that fails to validate or to commit leaves the live table as it was.
 //!
-//! `ClusterDdl`: tidb_ddl::worker::ClusterDdl
+//! `ClusterDdl`: tidb_ddl::ClusterDdl
 
 use std::sync::Arc;
 

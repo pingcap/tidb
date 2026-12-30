@@ -224,7 +224,7 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// The snapshot's failure.
     fn get_snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String>;
     /// Go's DDL executor.
-    fn ddl_service(&self) -> Option<std::sync::Arc<dyn crate::ddl_exec::DdlService + Send + Sync>>;
+    fn ddl_executor(&self) -> Option<std::sync::Arc<dyn tidb_ddl::ClusterDdl>>;
     /// Go `newDataReaderBuilderWithSnapshot`'s reader: `ctx` reading at a
     /// snapshot timestamp.
     #[allow(clippy::type_complexity)]

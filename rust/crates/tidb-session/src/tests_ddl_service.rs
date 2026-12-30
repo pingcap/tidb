@@ -1,40 +1,14 @@
 #![cfg(test)]
 
-//! The session's shared DDL orchestration, driven by a fake service so the
-//! behavior around the call (not the publish itself) is pinned.
+//! The session's shared DDL orchestration, with a fake executor call so the
+//! behavior around it (not the publish itself) is pinned.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_executor::ddl_exec::{DdlExecSession as _, DdlService};
+use tidb_executor::ddl_exec::DdlExecSession as _;
 use crate::tests_support::*;
 use crate::*;
 use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
 use tidb_context::WarningLevel;
-
-struct Fake(Result<ClusterDdlReport, (u16, &'static str)>);
-
-impl DdlService for Fake {
-    fn set_tiflash_replica(&self, schema: &str, table: &str, count: u64, labels: &[String], context: &tidb_sessionctx::StmtContext) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> { let _ = (schema, table, count, labels, context); self.0.clone().map_err(|(code, message)| DriverError::Mysql(tidb_terror::MysqlError::sql_error(code, message))) }
-
-    fn create_view(&self, schema: &str, name: &str, or_replace: bool, info: &tidb_model::TableInfo, context: &tidb_sessionctx::StmtContext)
-        -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
-        let _ = (schema, name, or_replace, info, context);
-        self.0.clone().map_err(|(code, message)| DriverError::Mysql(tidb_terror::MysqlError::sql_error(code, message)))
-    }
-
-    fn do_ddl_job_wrapper(&self, _: &tidb_sessionctx::StmtContext, _: tidb_ddl::JobWrapper)
-        -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> { self.0.clone().map_err(|(code, message)| DriverError::Mysql(tidb_terror::MysqlError::sql_error(code, message))) }
-
-    fn execute_ddl(
-        &self, _: &tidb_ast::Stmt, _: &str, _: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
-        self.0.clone().map_err(|(code, message)| DriverError::Mysql(tidb_terror::MysqlError::sql_error(code, message)))
-    }
-
-    /// A cluster without TiFlash stores.
-    fn tiflash_store_count(&self) -> Result<u64, String> {
-        Ok(0)
-    }
-}
 
 fn drop_database(session: &mut Session, name: &str) -> tidb_ast::Stmt {
     session.parse_statement(&format!("DROP DATABASE {name}")).unwrap()
@@ -45,7 +19,7 @@ fn a_dropped_current_database_is_deselected_and_job_warnings_reach_the_session()
     session.run("CREATE DATABASE d_svc").unwrap();
     session.run("USE d_svc").unwrap();
     let parsed = drop_database(&mut session, "d_svc");
-    let service = Fake(Ok(ClusterDdlReport::Applied {
+    let report = ClusterDdlReport::Applied {
         schema_version: 7,
         created_id: None,
         warnings: vec![
@@ -53,10 +27,10 @@ fn a_dropped_current_database_is_deselected_and_job_warnings_reach_the_session()
             tidb_context::SqlWarn::with_code(WarningLevel::Warning, 1105, "a warning"),
         ],
         seq_num: 0,
-    }));
+    };
     session.begin_ddl_statement(&parsed).unwrap();
     session
-        .run_executor_statement("DROP DATABASE d_svc", &parsed, &service)
+        .run_executor_call("DROP DATABASE d_svc", &parsed, |_| Ok(report))
         .unwrap();
     // Go `dropSchema`: the next unqualified statement answers ErrNoDB.
     assert_eq!(session.current_database(), "");
@@ -71,14 +45,13 @@ fn a_dropped_current_database_is_deselected_and_job_warnings_reach_the_session()
 }
 
 #[test]
-fn a_failed_job_leaves_the_session_untouched_and_surfaces_the_service_error() {
+fn a_failed_job_leaves_the_session_untouched_and_surfaces_its_error() {
     let mut session = Session::new();
     session.run("CREATE DATABASE d_svc2").unwrap();
     session.run("USE d_svc2").unwrap();
     let parsed = drop_database(&mut session, "d_svc2");
-    let service = Fake(Err((1105, "the owner is gone")));
     let error = session
-        .run_executor_statement("DROP DATABASE d_svc2", &parsed, &service)
+        .run_executor_call("DROP DATABASE d_svc2", &parsed, |_| Err(tidb_terror::MysqlError::sql_error(1105, "the owner is gone")))
         .unwrap_err();
     let mysql = error.to_mysql_error();
     assert_eq!((mysql.code, mysql.message.as_str()), (1105, "the owner is gone"));

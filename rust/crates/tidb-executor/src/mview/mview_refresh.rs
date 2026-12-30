@@ -2212,7 +2212,7 @@ pub trait MviewRefreshExec: MvSession {
         // Go: the build session runs under the task's cancelable context.
         let _build_watch = controller.watch_guard(&build);
         let ddl = self
-            .ddl_service()
+            .ddl_executor()
             .ok_or_else(|| DriverError::unsupported("the session has no DDL to refresh out of place with"))?;
         let target = capture_refresh_execution_session_vars(self);
         let is_internal_sql = self.vars().restricted_sql;
@@ -2247,6 +2247,7 @@ pub trait MviewRefreshExec: MvSession {
                 timed(&mut durations.create_shadow, || {
                     controller.err()?;
                     ddl.create_materialized_view_shadow_table(info.db_id, schema, shadow, &refresh.ddl_statement_context())
+                        .map_err(DriverError::from)
                 })
             })?;
             shadow_needs_cleanup = true;
@@ -2375,6 +2376,7 @@ pub trait MviewRefreshExec: MvSession {
                         args,
                         &context,
                     )
+                    .map_err(DriverError::from)
                 })
             })?;
             shadow_needs_cleanup = false;
@@ -2388,7 +2390,7 @@ pub trait MviewRefreshExec: MvSession {
                 )
                 .unwrap_or_default();
                 let context = build.ddl_statement_context().with_ddl_query(query);
-                match timed(&mut durations.cleanup_shadow, || ddl.drop_materialized_view_shadow_table(schema, &shadow_name, &context)) {
+                match timed(&mut durations.cleanup_shadow, || ddl.drop_materialized_view_shadow_table(schema, &shadow_name, &context).map_err(DriverError::from)) {
                     Ok(_) => Err(error),
                     Err(drop_error) => {
                         tidb_logutil::bg_logger().warn(

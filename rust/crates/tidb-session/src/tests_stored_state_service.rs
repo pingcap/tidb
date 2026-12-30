@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tidb_executor::analyze::exec::AnalyzeService;
-use tidb_executor::ddl_exec::DdlService;
 use crate::domain_services::DomainServices;
 use tidb_executor::stats_exec::StatsStatementService;
 use crate::stored_state_service::{AccountService, PendingSysvarChange, SysvarService};
@@ -48,29 +47,6 @@ impl PendingSysvarChange for FakePendingSysvars {
 
 /// The services a `SET` never reaches.
 struct Unreached;
-
-impl DdlService for Unreached {
-    fn set_tiflash_replica(&self, schema: &str, table: &str, count: u64, labels: &[String], context: &tidb_sessionctx::StmtContext) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> { let _ = (schema, table, count, labels, context); unreachable!("a SET runs no DDL job") }
-
-    fn create_view(&self, schema: &str, name: &str, or_replace: bool, info: &tidb_model::TableInfo, context: &tidb_sessionctx::StmtContext)
-        -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
-        let _ = (schema, name, or_replace, info, context);
-        unreachable!("a SET runs no DDL job")
-    }
-
-    fn do_ddl_job_wrapper(&self, _: &tidb_sessionctx::StmtContext, _: tidb_ddl::JobWrapper)
-        -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> { unreachable!("a SET runs no DDL job") }
-
-    fn execute_ddl(
-        &self, _: &tidb_ast::Stmt, _: &str, _: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
-        unreachable!("a SET runs no DDL job")
-    }
-
-    fn tiflash_store_count(&self) -> Result<u64, String> {
-        unreachable!("a SET runs no DDL job")
-    }
-}
 
 impl crate::domain_services::AnalyzePlanService for Unreached {
     fn get_predicate_columns(&self, _table: &tidb_model::TableInfo) -> Result<Vec<i64>, DriverError> {
@@ -114,7 +90,7 @@ impl AccountService for Unreached {
 
 fn domain_with_sysvars(sysvars: FakeSysvars) -> DomainServices {
     DomainServices {
-        ddl: Arc::new(Unreached),
+        ddl: Arc::new(crate::domain::cluster_session_node::tests::mock_seams::MockDdl::new()),
         accounts: Arc::new(Unreached),
         sysvars: Arc::new(sysvars),
         analyze: crate::domain_services::AnalyzeStatsHandle {

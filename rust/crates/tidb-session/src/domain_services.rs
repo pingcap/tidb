@@ -22,7 +22,6 @@
 use std::sync::Arc;
 
 use tidb_executor::analyze::exec::AnalyzeService;
-use tidb_executor::ddl_exec::DdlService;
 use tidb_executor::stats_exec::StatsStatementService;
 use crate::stored_state_service::{AccountService, SysvarService};
 use crate::Session;
@@ -35,8 +34,8 @@ pub type StatementService<S> = Arc<dyn Fn(&Session) -> Box<S> + Send + Sync>;
 /// The domain's services one session's executors use.
 #[derive(Clone)]
 pub struct DomainServices {
-    /// Go `ddl.DDL` (`DoDDLJob`).
-    pub ddl: Arc<dyn DdlService + Send + Sync>,
+    /// Go `domain.DDLExecutor()`.
+    pub ddl: Arc<dyn tidb_ddl::ClusterDdl>,
     /// The privilege tables, a system session to write them on, and the
     /// privilege cache's reload.
     pub accounts: Arc<dyn AccountService + Send + Sync>,

@@ -5,7 +5,7 @@
 //! -- and the rest assert one subject each.
 
 mod mock_cluster;
-mod mock_seams;
+pub(crate) mod mock_seams;
 mod node_fixture;
 mod observation_batch;
 

@@ -1650,56 +1650,20 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         }
     }
 
-    fn run_set_tiflash_replica(
-        &mut self,
-        sql: &str,
-        parsed: &Stmt,
-        schema: &str,
-        table: &str,
-        count: u64,
-        labels: &[String],
-    ) -> Result<(), tidb_driver_error::DriverError> {
-        let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_set_tiflash_replica(&mut *self.session, 
-            sql,
-            parsed,
-            schema,
-            table,
-            count,
-            labels,
-            service.as_ref(),
-        )
+    fn ddl_executor(&self) -> Arc<dyn ClusterDdl> {
+        Arc::clone(&self.domain_services().ddl)
     }
 
-    fn run_create_view(
+    fn run_executor_call(
         &mut self,
         sql: &str,
         parsed: &Stmt,
-        schema: &str,
-        name: &str,
-        or_replace: bool,
-        info: &tidb_model::TableInfo,
+        execute: impl FnOnce(&dyn ClusterDdl, &tidb_sessionctx::StmtContext) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, MysqlError>,
     ) -> Result<(), tidb_driver_error::DriverError> {
-        let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_create_view(&mut *self.session, 
-            sql,
-            parsed,
-            schema,
-            name,
-            or_replace,
-            info,
-            service.as_ref(),
-        )
-    }
-
-    fn run_ddl_job_wrapper(
-        &mut self,
-        sql: &str,
-        parsed: &Stmt,
-        job: tidb_ddl::JobWrapper,
-    ) -> Result<(), tidb_driver_error::DriverError> {
-        let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_ddl_job_wrapper(&mut *self.session, sql, parsed, job, service.as_ref())
+        let ddl = self.ddl_executor();
+        tidb_executor::ddl_exec::DdlExecSession::run_executor_call(&mut *self.session, sql, parsed, |context| {
+            execute(ddl.as_ref(), context)
+        })
     }
 
     fn begin_ddl_statement(&mut self, parsed: &Stmt) -> Result<(), tidb_driver_error::DriverError> {
@@ -1895,19 +1859,6 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
 
     fn published_catalog(&self) -> Arc<SessionExtendedInfoSchema> {
         self.node.catalog.get_latest()
-    }
-
-    fn run_executor_statement(
-        &mut self,
-        sql: &str,
-        parsed: &Stmt,
-    ) -> Result<(), tidb_driver_error::DriverError> {
-        let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_executor_statement(&mut *self.session, sql, parsed, service.as_ref())
-    }
-
-    fn tiflash_store_count(&self) -> Result<u64, String> {
-        self.domain_services().ddl.tiflash_store_count()
     }
 }
 
@@ -2698,9 +2649,6 @@ impl<'s> ClusterServerSession<'s> {
 }
 
 
-/// The cluster's [`ClusterDdl`] as the session's [`tidb_executor::ddl_exec::DdlService`]:
-/// the same publish-and-refresh call, with its client error carried across the
-/// crate boundary as the already-classified `(code, state, message)` triple.
 /// The cluster account writer and this node's system sessions as the
 /// session's [`AccountService`].
 ///
@@ -3237,169 +3185,8 @@ impl crate::stored_state_service::PendingSysvarChange for ClusterPendingSysvarCh
     }
 }
 
-struct ClusterDdlService {
-    ddl: Arc<dyn ClusterDdl>,
-    /// The domain whose system sessions the job commands run on.
-    domain: Weak<Domain>,
-}
-
-impl ClusterDdlService {
-    /// The system session `AlterDDLJobExec` and `CommandDDLJobsExec` change jobs
-    /// on, under Go's `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
-    fn ddl_job_session(&self) -> Result<tidb_ddl_session::DdlSession, tidb_driver_error::DriverError> {
-        let domain = self.domain.upgrade().ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported("the node's domain is closed")
-        })?;
-        let mut session = domain
-            .open_system_session()
-            .map_err(tidb_driver_error::DriverError::from)?;
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
-        Ok(crate::ddl_session_pool::ddl_session(session))
-    }
-}
-
-impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
-    fn set_tiflash_replica(
-        &self,
-        schema: &str,
-        table: &str,
-        count: u64,
-        labels: &[String],
-        context: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
-        self.ddl
-            .alter_table_set_tiflash_replica(
-                schema,
-                table,
-                count,
-                labels,
-                false,
-                false,
-                &(Arc::new(context.clone()) as tidb_ddl::cluster_ddl::DdlContext),
-            )
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn create_view(
-        &self,
-        schema: &str,
-        name: &str,
-        or_replace: bool,
-        info: &tidb_model::TableInfo,
-        context: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
-        self.ddl
-            .create_view(schema, name, or_replace, info, context)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn do_ddl_job_wrapper(
-        &self,
-        context: &tidb_sessionctx::StmtContext,
-        job: tidb_ddl::JobWrapper,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
-        self.ddl
-            .do_ddl_job_wrapper(context, job)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn store_name(&self) -> &'static str {
-        self.ddl.store_name()
-    }
-
-    fn create_materialized_view_shadow_table(
-        &self,
-        schema_id: i64,
-        schema_name: &str,
-        shadow: tidb_model::TableInfo,
-        context: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
-        self.ddl
-            .create_materialized_view_shadow_table(schema_id, schema_name, shadow, context)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn drop_materialized_view_shadow_table(
-        &self,
-        schema_name: &str,
-        shadow_name: &str,
-        context: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
-        self.ddl
-            .drop_materialized_view_shadow_table(schema_name, shadow_name, context)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn refresh_materialized_view_complete_out_of_place_cutover(
-        &self,
-        schema_id: i64,
-        schema_name: &str,
-        view_name: &str,
-        args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
-        context: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
-        self.ddl
-            .refresh_materialized_view_complete_out_of_place_cutover(schema_id, schema_name, view_name, args, context)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn execute_ddl(
-        &self,
-        statement: &Stmt,
-        current_db: &str,
-        context: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
-        let context: tidb_ddl::cluster_ddl::DdlContext = Arc::new(context.clone());
-        self.ddl
-            .execute_ddl(statement, current_db, &context)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn alter_ddl_job(
-        &self,
-        plan: &tidb_planner::common_plans::AlterDdlJob,
-    ) -> Result<(), tidb_driver_error::DriverError> {
-        let sess = self.ddl_job_session()?;
-        tidb_executor::operate_ddl_jobs::process_alter_ddl_job_config(
-            &sess,
-            plan.job_id,
-            &plan.options,
-        )
-        .map_err(tidb_driver_error::DriverError::Mysql)
-    }
-
-    fn command_ddl_jobs(
-        &self,
-        kind: tidb_ast::AdminDdlJobControlKind,
-        job_ids: &[i64],
-    ) -> Result<Vec<Option<String>>, tidb_driver_error::DriverError> {
-        use tidb_ddl::job_control;
-        let sess = self.ddl_job_session()?;
-        let process: job_control::JobCommand = match kind {
-            tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,
-            tidb_ast::AdminDdlJobControlKind::Pause => tidb_ddl_util::pause_running_job,
-            tidb_ast::AdminDdlJobControlKind::Resume => job_control::resume_paused_job,
-        };
-        let errs = job_control::process_jobs(
-            process,
-            &sess,
-            job_ids,
-            tidb_model::AdminCommandOperator::BY_END_USER,
-        )
-        .map_err(tidb_driver_error::DriverError::Mysql)?;
-        Ok(errs
-            .into_iter()
-            .map(|err| err.map(|err| err.to_string()))
-            .collect())
-    }
-
-    fn tiflash_store_count(&self) -> Result<u64, String> {
-        self.ddl.tiflash_store_count().map_err(|error| error.message)
-    }
-}
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod login_policy;
 mod settings;

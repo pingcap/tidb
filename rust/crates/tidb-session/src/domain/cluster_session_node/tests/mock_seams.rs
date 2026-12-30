@@ -59,13 +59,13 @@ impl DeprecatedTables for tidb_model::GoShared<tidb_model::db::DBInfo> {
 /// mock-node test that reaches it fails loudly. DDL runs on the in-process
 /// cluster (`unistore_cop`), where the executor, the job queue and the
 /// schema loader are the real ones.
-pub(super) struct MockDdl {
+pub(crate) struct MockDdl {
     /// How many times Go's `DDL.Stop` reached this executor.
     pub(super) stops: std::sync::atomic::AtomicUsize,
 }
 
 impl MockDdl {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { stops: std::sync::atomic::AtomicUsize::new(0) }
     }
 }

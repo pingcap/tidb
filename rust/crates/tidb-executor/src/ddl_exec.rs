@@ -7,6 +7,7 @@
 //! temporary tables, which it answers before (or instead of) a job.
 
 use std::sync::Arc;
+use tidb_ddl::ClusterDdl;
 use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
 use tidb_hack::GoCaseCompare as _;
 use tidb_sessionctx::StmtContext;
@@ -56,7 +57,7 @@ pub type StartTsFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
 
 /// The connection Go's `DDLExec` runs over: the session (Go `sctx`) and the
 /// store-side steps its node takes for it.
-pub trait DdlExec {
+pub trait DdlExec: Sized {
     /// Go `DDLExec.Next`'s error path: "If the owner return ErrTableNotExists
     /// error when running this DDL, it may be caused by schema changed,
     /// otherwise, ErrTableNotExists can be returned before putting this DDL
@@ -66,34 +67,14 @@ pub trait DdlExec {
 
     /// Go `DDLExec.Next`'s deferred `StmtCtx.IsDDLJobInQueue.Store(false)`.
     fn clear_ddl_job_in_queue(&mut self);
-    /// Go `executor.ModifySchemaSetTiFlashReplica` calling its per-table method.
-    fn run_set_tiflash_replica(
+    /// Go `domain.GetDomain(ctx).DDLExecutor()`.
+    fn ddl_executor(&self) -> Arc<dyn ClusterDdl>;
+    /// See [`DdlExecSession::run_executor_call`].
+    fn run_executor_call(
         &mut self,
         sql: &str,
         parsed: &Stmt,
-        schema: &str,
-        table: &str,
-        count: u64,
-        labels: &[String],
-    ) -> Result<(), DriverError>;
-
-    /// Go `DDLExec.executeCreateView` calling the owning DDL method.
-    fn run_create_view(
-        &mut self,
-        sql: &str,
-        parsed: &Stmt,
-        schema: &str,
-        name: &str,
-        or_replace: bool,
-        info: &tidb_model::TableInfo,
-    ) -> Result<(), DriverError>;
-
-    /// Go `executor.DoDDLJobWrapper` for the job built by the owning method.
-    fn run_ddl_job_wrapper(
-        &mut self,
-        sql: &str,
-        parsed: &Stmt,
-        job: tidb_ddl::JobWrapper,
+        execute: impl FnOnce(&dyn ClusterDdl, &StmtContext) -> Result<ClusterDdlReport, MysqlError>,
     ) -> Result<(), DriverError>;
 
     /// Go `DDLExec.Next`'s statement checks before `NewTxnInStmt`.
@@ -183,9 +164,10 @@ pub trait DdlExec {
         &mut self,
         sql: &str,
         parsed: &Stmt,
-    ) -> Result<(), DriverError>;
-    /// The cluster's TiFlash stores, for a replica count's check.
-    fn tiflash_store_count(&self) -> Result<u64, String>;
+    ) -> Result<(), DriverError> {
+        let current_db = self.current_database().to_owned();
+        self.run_executor_call(sql, parsed, |ddl, context| ddl.execute_ddl(parsed, &current_db, context))
+    }
 
     /// Go `DDLExec.Next` after its `NewTxnInStmt` (`executor/ddl.go:151`):
     /// one arm per statement type, over this node's catalog. Every refusal
@@ -209,7 +191,7 @@ pub trait DdlExec {
             // submits none.
             DdlStmt::CreateResourceGroup(_) | DdlStmt::AlterResourceGroup(_) | DdlStmt::DropResourceGroup(_) => {
                 match self.probe_resource_group_job(ddl, sql)? {
-                    Some(job) => self.run_ddl_job_wrapper(sql, stmt, job).map_err(MysqlError::from),
+                    Some(job) => self.run_executor_call(sql, stmt, |ddl, context| ddl.do_ddl_job_wrapper(context, job)).map_err(MysqlError::from),
                     None => Ok(()),
                 }
             }
@@ -279,7 +261,7 @@ pub trait DdlExec {
             return Err(tidb_dbterror::unsupported_ddl("Unsupported FLASHBACK database TO TIMESTAMP"));
         }
         let job = self.flashback_cluster_job(flashback, sql)?;
-        self.run_ddl_job_wrapper(sql, stmt, job).map_err(MysqlError::from)
+        self.run_executor_call(sql, stmt, |ddl, context| ddl.do_ddl_job_wrapper(context, job)).map_err(MysqlError::from)
     }
 
     /// Go `ErrFuncNotEnabled` as the warning of a table lock statement while
@@ -327,7 +309,10 @@ pub trait DdlExec {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/afterCreateViewPreprocess", &mut ());
         // Go starts an empty transaction for the job.
         self.record_new_txn_in_stmt();
-        self.run_create_view(sql, stmt, &database, info.name.original(), or_replace, &info).map_err(MysqlError::from)
+        self.run_executor_call(sql, stmt, |ddl, context| {
+            ddl.create_view(&database, info.name.original(), or_replace, &info, context)
+        })
+        .map_err(MysqlError::from)
     }
 
     /// Go `executeAlterDatabase` calling `executor.AlterSchema`: one job per
@@ -429,7 +414,7 @@ pub trait DdlExec {
             (database.id, database.name.original().to_owned())
         };
         tidb_ddl::cluster_ddl::alter_table::check_tiflash_replica_count(count, &|| {
-            self.tiflash_store_count()
+            self.ddl_executor().tiflash_store_count().map_err(|error| error.message)
         })
         .map_err(|error| MysqlError::from(ddl_error(&error)))?;
         let total = tables.len();
@@ -517,14 +502,9 @@ pub trait DdlExec {
                     return convert_kill_flag(killed);
                 }
             }
-            match self.run_set_tiflash_replica(
-                sql,
-                parsed,
-                &schema,
-                table.name.original(),
-                count,
-                labels,
-            ) {
+            match self.run_executor_call(sql, parsed, |ddl, context| {
+                ddl.alter_table_set_tiflash_replica(&schema, table.name.original(), count, labels, false, false, context)
+            }) {
                 Ok(_) => succeeded += 1,
                 Err(error) => {
                     let mut fields = table_fields();
@@ -959,122 +939,6 @@ fn temporary_table_ddl_error(error: &tidb_ddl_build::plan_error::DdlPlanError) -
     ))
 }
 
-/// Go `ddl.Executor` for one parsed statement: publishes the change,
-/// then brings the caller's own catalog up to it before answering.
-///
-/// The two halves are one method because a caller that published without
-/// refreshing would answer the next statement from a catalog it knows to be
-/// stale. `job_context` is what Go's submitter copies from the issuing
-/// session into the job: the statement text (`Job.Query`), SQL mode and
-/// `tidb_cdc_write_source`.
-pub trait DdlService {
-    /// Go `executor.AlterTableSetTiFlashReplica` for a database-level change.
-    fn set_tiflash_replica(
-        &self,
-        schema: &str,
-        table: &str,
-        count: u64,
-        labels: &[String],
-        context: &StmtContext,
-    ) -> Result<ClusterDdlReport, DriverError>;
-
-    /// Go `executor.CreateView` with the preprocessed view definition.
-    fn create_view(
-        &self,
-        schema: &str,
-        name: &str,
-        or_replace: bool,
-        info: &tidb_model::TableInfo,
-        context: &StmtContext,
-    ) -> Result<ClusterDdlReport, DriverError>;
-
-    /// Go `executor.DoDDLJobWrapper`.
-    fn do_ddl_job_wrapper(
-        &self,
-        context: &StmtContext,
-        job: tidb_ddl::JobWrapper,
-    ) -> Result<ClusterDdlReport, DriverError>;
-
-    /// Go `DDLExec.Next` calling the DDL executor for the parsed statement.
-    fn execute_ddl(
-        &self,
-        statement: &tidb_ast::Stmt,
-        current_db: &str,
-        job_context: &StmtContext,
-    ) -> Result<ClusterDdlReport, DriverError>;
-
-    /// Go `infoschema.GetTiFlashStoreCount(ctx.GetStore())`.
-    fn tiflash_store_count(&self) -> Result<u64, String>;
-
-    /// Go `store.Name()`: `TiKV`, or `mock-storage` for the embedded store.
-    fn store_name(&self) -> &'static str {
-        "TiKV"
-    }
-
-    /// Go master `executor.CreateMaterializedViewShadowTable`.
-    fn create_materialized_view_shadow_table(
-        &self,
-        _schema_id: i64,
-        _schema_name: &str,
-        _shadow: tidb_model::TableInfo,
-        _context: &StmtContext,
-    ) -> Result<ClusterDdlReport, DriverError> {
-        Err(DriverError::unsupported("materialized view complete out-of-place refresh"))
-    }
-
-    /// Go master `executor.DropMaterializedViewShadowTable`.
-    fn drop_materialized_view_shadow_table(
-        &self,
-        _schema_name: &str,
-        _shadow_name: &str,
-        _context: &StmtContext,
-    ) -> Result<ClusterDdlReport, DriverError> {
-        Err(DriverError::unsupported("materialized view complete out-of-place refresh"))
-    }
-
-    /// Go master `executor.RefreshMaterializedViewCompleteOutOfPlaceCutover`.
-    fn refresh_materialized_view_complete_out_of_place_cutover(
-        &self,
-        _schema_id: i64,
-        _schema_name: &str,
-        _view_name: &str,
-        _args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
-        _context: &StmtContext,
-    ) -> Result<ClusterDdlReport, DriverError> {
-        Err(DriverError::unsupported("materialized view complete out-of-place refresh"))
-    }
-
-    /// Go `ddl.CancelJobs` / `PauseJobs` / `ResumeJobs` on a system session
-    /// (`CommandDDLJobsExec.Open`'s `GetSysSession`): one error per id,
-    /// `None` where the command succeeded.
-    ///
-    /// # Errors
-    ///
-    /// The command's transaction error.
-    fn command_ddl_jobs(
-        &self,
-        kind: tidb_ast::AdminDdlJobControlKind,
-        job_ids: &[i64],
-    ) -> Result<Vec<Option<String>>, DriverError> {
-        let _ = kind;
-        Ok(crate::admin::ddl_jobs_not_found(job_ids))
-    }
-
-    /// Go `AlterDDLJobExec.Open` on a system session (`GetSysSession`). A
-    /// session without the domain's DDL finds no job, as Go's executor does
-    /// in an empty `mysql.tidb_ddl_job`.
-    ///
-    /// # Errors
-    ///
-    /// Go `processAlterDDLJobConfig`'s error.
-    fn alter_ddl_job(
-        &self,
-        plan: &tidb_planner::common_plans::AlterDdlJob,
-    ) -> Result<(), DriverError> {
-        Err(DriverError::Mysql(crate::operate_ddl_jobs::ddl_job_not_running(plan.job_id)))
-    }
-}
-
 /// The session state Go's `DDLExec.Next` reads and writes around the DDL
 /// executor's call.
 pub trait DdlExecSession {
@@ -1113,72 +977,12 @@ pub trait DdlExecSession {
     /// Go `setHypoTiFlashReplica`.
     fn set_hypo_tiflash_replica(&mut self, schema: &str, table: &str, add: bool);
 
-    /// Go `DDLExec.Next`: the statement calls its DDL executor method
-    /// after `NewTxnInStmt`, with the session context carried through the job.
-    fn run_executor_statement(
-        &mut self,
-        sql: &str,
-        parsed: &tidb_ast::Stmt,
-        service: &dyn DdlService,
-    ) -> Result<(), DriverError> {
-        let current_db = self.current_database().to_owned();
-        self.run_executor_call(sql, parsed, service, |service, context| {
-            service.execute_ddl(parsed, &current_db, context)
-        })
-    }
-
-    /// Go `executor.ModifySchemaSetTiFlashReplica` calling its per-table method.
-    fn run_set_tiflash_replica(
-        &mut self,
-        sql: &str,
-        parsed: &tidb_ast::Stmt,
-        schema: &str,
-        table: &str,
-        count: u64,
-        labels: &[String],
-        service: &dyn DdlService,
-    ) -> Result<(), DriverError> {
-        self.run_executor_call(sql, parsed, service, |service, context| {
-            service.set_tiflash_replica(schema, table, count, labels, context)
-        })
-    }
-
-    /// Go `DDLExec.executeCreateView` calling the owning DDL method.
-    fn run_create_view(
-        &mut self,
-        sql: &str,
-        parsed: &tidb_ast::Stmt,
-        schema: &str,
-        name: &str,
-        or_replace: bool,
-        info: &tidb_model::TableInfo,
-        service: &dyn DdlService,
-    ) -> Result<(), DriverError> {
-        self.run_executor_call(sql, parsed, service, |service, context| {
-            service.create_view(schema, name, or_replace, info, context)
-        })
-    }
-
-    /// Go `executor.DoDDLJobWrapper` with the statement's session effects.
-    fn run_ddl_job_wrapper(
-        &mut self,
-        sql: &str,
-        parsed: &tidb_ast::Stmt,
-        job: tidb_ddl::JobWrapper,
-        service: &dyn DdlService,
-    ) -> Result<(), DriverError> {
-        self.run_executor_call(sql, parsed, service, |service, context| {
-            service.do_ddl_job_wrapper(context, job)
-        })
-    }
-
     /// Go `DDLExec.Next`: common context and session effects around an executor call.
     fn run_executor_call(
         &mut self,
         sql: &str,
         parsed: &tidb_ast::Stmt,
-        service: &dyn DdlService,
-        execute: impl FnOnce(&dyn DdlService, &StmtContext) -> Result<ClusterDdlReport, DriverError>,
+        execute: impl FnOnce(&StmtContext) -> Result<ClusterDdlReport, MysqlError>,
     ) -> Result<(), DriverError> {
         let drop_database = match parsed {
             tidb_ast::Stmt::Ddl(ddl) => match &**ddl {
@@ -1196,7 +1000,7 @@ pub trait DdlExecSession {
         self.validate_executor_ddl_references(parsed)?;
         let lock_effect = self.cluster_executor_lock_effect(parsed);
         let context = self.ddl_statement_context().with_ddl_query(sql);
-        let report = execute(service, &context);
+        let report = execute(&context);
         self.finish_ddl_statement_context(&context);
         self.drain_fold_stash();
         let (created_id, applied, warnings) = match report? {
