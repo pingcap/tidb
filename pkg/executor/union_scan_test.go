@@ -505,6 +505,26 @@ func TestUnionScanVirtualColumnIndexOrder(t *testing.T) {
 	tk.MustExec("commit")
 }
 
+func TestUnionScanVirtualColumnNegativeUnsigned(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tu (id int primary key, a int, " +
+		"g bigint unsigned as (a) virtual, key idx_g (g))")
+	tk.MustExec("insert into tu (id, a) values (1, 5)")
+	tk.MustExec("set @@sql_mode = ''")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tu (id, a) values (2, -1)")
+	// The uncommitted row must clip the negative value to zero exactly like the
+	// snapshot rows do, otherwise the wrapped value decides the merge order.
+	for _, tc := range []struct{ sql, want string }{
+		{"select id, a, g from tu order by g desc limit 1", "1 5 5"},
+		{"select id, a, g from tu order by g asc limit 1", "2 -1 0"},
+	} {
+		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.want))
+	}
+}
+
 func TestUnionScanVirtualColumnUpdateLimit(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

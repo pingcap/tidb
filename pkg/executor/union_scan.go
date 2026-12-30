@@ -174,7 +174,7 @@ func (us *UnionScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		}
 		// The virtual generated columns of the rows read from the membuffer are
 		// already evaluated when they are fetched.
-		if !us.rowFromAddedRows {
+		if !us.rowFromAddedRows && len(us.virtualColumnIndex) > 0 {
 			if err := us.fillVirtualColumns(row); err != nil {
 				return err
 			}
@@ -195,6 +195,9 @@ func (us *UnionScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 // fillVirtualColumns evaluates the virtual generated columns of the
 // given row in place.
 func (us *UnionScanExec) fillVirtualColumns(row []types.Datum) error {
+	if len(us.virtualColumnIndex) == 0 {
+		return nil
+	}
 	mutableRow := chunk.MutRowFromTypes(exec.RetTypes(us))
 	mutableRow.SetDatums(row...)
 	for _, idx := range us.virtualColumnIndex {
@@ -280,7 +283,60 @@ func (us *UnionScanExec) evalVirtualColumn(
 	if err != nil {
 		return castDatum, err
 	}
+	tc := evalCtx.TypeCtx()
+	castDatum = clipNegativeUnsigned(colInfo, datum, castDatum, tc)
 	return fixNullVirtualColumn(colInfo, castDatum), nil
+}
+
+// clipNegativeUnsigned clips the value to zero when a negative value is cast
+// to an unsigned column. The snapshot rows are filled by
+// table.FillVirtualColumnValue with the same rule, so the uncommitted rows
+// must follow it to be merged with a consistent sort key.
+func clipNegativeUnsigned(
+	colInfo *model.ColumnInfo, datum, castDatum types.Datum,
+	tc types.Context,
+) types.Datum {
+	if !clipsNegative(colInfo, castDatum, tc) || !isNegativeDatum(datum) {
+		return castDatum
+	}
+	return table.GetZeroValue(colInfo)
+}
+
+// clipsNegative reports whether a negative value cast to this column has to be
+// clipped to zero.
+func clipsNegative(
+	colInfo *model.ColumnInfo, castDatum types.Datum, tc types.Context,
+) bool {
+	return mysql.HasUnsignedFlag(colInfo.FieldType.GetFlag()) &&
+		!castDatum.IsNull() &&
+		tc.Flags().AllowNegativeToUnsigned()
+}
+
+// isNegativeDatum reports whether the datum holds a negative number.
+func isNegativeDatum(datum types.Datum) bool {
+	if isNegativeNumber(datum) {
+		return true
+	}
+	return datum.Kind() == types.KindMysqlDecimal &&
+		datum.GetMysqlDecimal().IsNegative()
+}
+
+// isNegativeNumber reports whether the datum holds a negative integer or
+// float value.
+func isNegativeNumber(datum types.Datum) bool {
+	if datum.Kind() == types.KindInt64 {
+		return datum.GetInt64() < 0
+	}
+	return isNegativeFloat(datum)
+}
+
+// isNegativeFloat reports whether the datum holds a negative float value.
+func isNegativeFloat(datum types.Datum) bool {
+	kind := datum.Kind()
+	if kind != types.KindFloat32 && kind != types.KindFloat64 {
+		return false
+	}
+	return types.RoundFloat(datum.GetFloat64()) < 0
 }
 
 // fixNullVirtualColumn replaces a NULL result with the zero value of the
