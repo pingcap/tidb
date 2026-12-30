@@ -43,7 +43,6 @@ use tidb_timer::timer::{
     TimerSpec,
 };
 use tidb_pd_client::EtcdClient;
-use tidb_sqlexec::SqlExecError;
 use tidb_syssession::{GetSessionVars as _, SessionContext};
 use tidb_vardef::option_values::tidb_opt_on;
 use tidb_vardef::sysvar::TIME_ZONE;
@@ -216,7 +215,7 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
         sctx: &C,
         cond: Option<&dyn Cond>,
     ) -> Result<Vec<TimerRecord>> {
-        let se_tz: SessionTimeZone = sctx.session_vars(|vars| Ok::<_, SqlExecError>(vars.session_time_zone().into()))?;
+        let se_tz = sctx.location();
         let (sql, args) = build_select_timer_sql(&self.db_name, &self.tbl_name, cond)?;
         let exec = sctx.sql_executor();
         let rows = execute_sql(exec.as_ref(), &sql, &args)?;

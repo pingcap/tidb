@@ -25,7 +25,7 @@ use tidb_datatype::Datum;
 pub trait DomainSysSession:
     tidb_stats_handle_util::StatsSessionContext
     + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext
-    + tidb_ttl_ttlworker::SysSessionContext
+    + tidb_ttl::session::SessionContext
 {
     /// Go `GetSessionVars` fields captured by internal DDL job construction.
     fn ddl_statement_context(&self) -> Result<tidb_sessionctx::StmtContext, String>;

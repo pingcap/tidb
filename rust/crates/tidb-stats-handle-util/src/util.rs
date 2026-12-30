@@ -532,6 +532,17 @@ mod tests {
         }
     }
 
+    impl tidb_syssession::SessionVarsProvider for MockContext {
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+
+        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), SqlExecError> {
+            f(&mut self.vars.lock().unwrap());
+            Ok(())
+        }
+    }
+
     impl SessionContext for MockContext {
         fn close(&self) {
             self.closed.fetch_add(1, Ordering::SeqCst);
@@ -574,14 +585,6 @@ mod tests {
             true
         }
 
-        fn affected_rows(&self) -> u64 {
-            0
-        }
-
-        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), SqlExecError> {
-            f(&mut self.vars.lock().unwrap());
-            Ok(())
-        }
     }
 
     impl StatsSessionContext for MockContext {

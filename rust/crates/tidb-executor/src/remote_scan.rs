@@ -16,7 +16,7 @@
 //! context (Go `session.GetDistSQLCtx`).
 
 use tidb_distsql::remote_scan::PushdownStatementContext;
-use tidb_distsql::{DistSQLContext, SessionContext};
+use tidb_distsql::DistSQLContext;
 
 /// Go `DistSQLContext.EnablePaging`: the session's `tidb_enable_paging`.
 pub(crate) fn statement_paging(ctx: &crate::StmtContext) -> bool {
@@ -34,10 +34,8 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         in_restricted_sql: source.internal,
         request_source_type: source.source_type.clone(),
         explicit_request_source_type: source.explicit_source_type.clone(),
-        session: SessionContext {
-            connection_id: tidb_exprctx::Columns::connection_id(ctx).unwrap_or_default(),
-            alias: ctx.ddl_session_alias().to_owned(),
-        },
+        connection_id: tidb_exprctx::Columns::connection_id(ctx).unwrap_or_default(),
+        session_alias: ctx.ddl_session_alias().to_owned(),
         replica_read: ctx.replica_read(),
         tiflash_replica_read: ctx.tiflash_replica_read(),
         tiflash_conf_vars: *ctx.tiflash_conf_vars(),

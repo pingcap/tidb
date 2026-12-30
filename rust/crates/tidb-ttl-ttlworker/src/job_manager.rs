@@ -32,6 +32,7 @@ use tidb_pd_client::EtcdClient;
 use tidb_timer::client::new_default_timer_client;
 use tidb_timer::go_time::GoTime;
 use tidb_timer::store::TimerStore;
+use tidb_syssession::GetSessionVars as _;
 use tidb_ttl::cache::infoschema::InfoSchemaCache;
 use tidb_ttl::cache::table::{KeyLocation, PhysicalTable, RegionCache};
 use tidb_ttl::cache::task::{self as cache_task, TaskStatus};
@@ -936,7 +937,7 @@ impl JobManagerState {
             }
         };
 
-        let location = se.get_session_vars().location();
+        let location = se.location();
         let mut all_tasks = Vec::with_capacity(rows.len());
         for r in &rows {
             match Task::from_row(&location, r) {
@@ -1217,7 +1218,7 @@ impl JobManagerState {
                     return Err(SessionError(format!("couldn't lock timeout TTL job for table id '{table_id}'")));
                 };
 
-                let location = se.get_session_vars().location();
+                let location = se.location();
                 job_id = table_status.current_job_id.clone();
                 job_start = status_time(&table_status.current_job_start_time, &location);
                 expire_time = status_time(&table_status.current_job_ttl_expire, &location);
@@ -1261,8 +1262,8 @@ impl JobManagerState {
 
                 expire_time = eval_expire_time(&self.ctx, table, se, now).map_err(SessionError)?;
 
-                debug_assert_eq!(se.get_session_vars().location(), *now.location());
-                debug_assert_eq!(se.get_session_vars().location(), *expire_time.location());
+                debug_assert_eq!(se.location(), *now.location());
+                debug_assert_eq!(se.location(), *expire_time.location());
 
                 let (sql, args) = set_table_status_owner_sql(job_id, table.id, now, now, &expire_time, &self.id);
                 self.exec(se, sql, &args).map_err(SessionError)?;
@@ -1272,7 +1273,7 @@ impl JobManagerState {
 
                 let region_cache = self.store.as_deref().map(StoreRegionCache);
                 let region_cache = region_cache.as_ref().map(|cache| cache as &dyn RegionCache);
-                let time_zone = SessionTimeZone::from(se.get_session_vars().location());
+                let time_zone = SessionTimeZone::from(se.location());
                 let split_cnt = get_scan_split_cnt(&se.get_store()) as i64;
                 let mut ranges = None;
                 let mut scan_index_id = None;
@@ -1434,10 +1435,10 @@ impl JobManagerState {
             return Ok(());
         }
 
-        debug_assert_eq!(se.get_session_vars().location(), *now.location());
+        debug_assert_eq!(se.location(), *now.location());
         let (sql, args) = update_heart_beat_sql(job.table_id, now, &self.id);
         se.execute_sql(ctx, sql, &args).map_err(|err| wrap_execute_sql(err, sql))?;
-        let affected_rows = se.get_session_vars().affected_rows();
+        let affected_rows = se.affected_rows();
         if affected_rows != 1 {
             return Err(format!(
                 "fail to update job heartbeat, maybe the owner is not myself ({}), affected rows: {affected_rows}",

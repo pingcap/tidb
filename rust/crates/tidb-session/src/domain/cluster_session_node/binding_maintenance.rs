@@ -137,7 +137,7 @@ impl InternalSqlRunner for PooledBindingRunner<'_> {
     }
 
     fn affected_rows(&self) -> u64 {
-        tidb_syssession::SessionContext::affected_rows(self.context)
+        tidb_syssession::SessionVarsProvider::affected_rows(self.context)
     }
 
     fn use_plan_baselines(&self) -> bool {

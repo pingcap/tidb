@@ -31,6 +31,7 @@ use tidb_timer::client::{
 use tidb_timer::error::TimerError;
 use tidb_timer::go_time::{GoTime, SECOND};
 use tidb_timer::timer::{SchedPolicyType, TimerRecord, TimerSpec};
+use tidb_syssession::GetSessionVars as _;
 use tidb_ttl::cache::table::PhysicalTable;
 use tidb_ttl::cache::ttlstatus::{row_to_table_status, select_from_ttl_table_status_with_id, TableStatus};
 use tidb_ttl_client::context::Context;
@@ -352,7 +353,7 @@ impl TtlTimersSyncer {
                         &[tidb_log::Field::string("error", err), tidb_log::Field::string("key", key.clone())],
                     ),
                     Ok(Some(ttl_table_status)) => {
-                        let location = se.get_session_vars().location();
+                        let location = se.location();
                         let at = |time: &Option<tidb_datatype::Time>| {
                             time.map_or_else(GoTime::zero, |time| mysql_time_to_go(time, &location))
                         };

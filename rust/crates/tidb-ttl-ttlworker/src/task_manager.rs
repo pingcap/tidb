@@ -25,6 +25,7 @@ use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_datatype::Datum;
 use tidb_logutil::Logger;
 use tidb_timer::go_time::GoTime;
+use tidb_syssession::GetSessionVars as _;
 use tidb_ttl::cache::infoschema::InfoSchemaCache;
 use tidb_ttl::cache::task::{self as cache_task, TTLTaskState, TaskStatus};
 use tidb_ttl::session::{SessionError, TxnMode};
@@ -593,11 +594,11 @@ impl TaskManager {
 
     /// Go `peekWaitingScanTasks`.
     fn peek_waiting_scan_tasks(&self, se: &Session, now: &GoTime) -> Result<Vec<Task>> {
-        debug_assert_eq!(se.get_session_vars().location(), *now.location());
+        debug_assert_eq!(se.location(), *now.location());
         let hb_expire = now.add(-2 * get_task_manager_heart_beat_interval().as_nanos() as i64);
         let (sql, args) = cache_task::peek_waiting_ttl_task(&hb_expire.format_date_time());
         let rows = self.exec(se, &sql, &args)?;
-        let location = se.get_session_vars().location();
+        let location = se.location();
         rows.iter().map(|row| Task::from_row(&location, row)).collect()
     }
 
@@ -648,7 +649,7 @@ impl TaskManager {
                     );
                 }
 
-                debug_assert_eq!(se.get_session_vars().location(), *now.location());
+                debug_assert_eq!(se.location(), *now.location());
                 let (sql, args) = set_ttl_task_owner_sql(task.job_id(), task.scan_id(), &self.id, now);
                 self.exec(se, sql, &args).map(drop).map_err(SessionError)
             },
@@ -685,7 +686,7 @@ impl TaskManager {
         let Some(row) = rows.first() else {
             return Err(format!("didn't find task with jobID: {job_id}, scanID: {scan_id}"));
         };
-        Task::from_row(&se.get_session_vars().location(), row)
+        Task::from_row(&se.location(), row)
     }
 
     /// Go `updateHeartBeat`: heartbeats every task this instance owns.
@@ -709,7 +710,7 @@ impl TaskManager {
         is_resign_owner: bool,
     ) -> Result<()> {
         let mut state = task.dump_new_task_state();
-        debug_assert_eq!(se.get_session_vars().location(), *now.location());
+        debug_assert_eq!(se.location(), *now.location());
         let (sql, args) = if is_resign_owner {
             state.previous_owner = self.id.clone();
             resign_owner_sql(task.job_id(), task.scan_id(), now, &state, &self.id)
@@ -717,7 +718,7 @@ impl TaskManager {
             update_ttl_task_heart_beat_sql(task.job_id(), task.scan_id(), now, &state, &self.id)
         };
         se.execute_sql(ctx, sql, &args).map_err(|err| wrap_execute_sql(err, sql))?;
-        let affected_rows = se.get_session_vars().affected_rows();
+        let affected_rows = se.affected_rows();
         if affected_rows != 1 {
             return Err(format!(
                 "fail to update task status, maybe the owner is not myself ({}), affected rows: {affected_rows}",
@@ -813,13 +814,13 @@ impl TaskManager {
     /// write has no counterpart.
     fn report_task_finished(&self, se: &Session, now: &GoTime, task: &RunningScanTask) -> Result<()> {
         let state = task.dump_new_task_state();
-        debug_assert_eq!(se.get_session_vars().location(), *now.location());
+        debug_assert_eq!(se.location(), *now.location());
         let (sql, args) = set_ttl_task_finished_sql(task.job_id(), task.scan_id(), &state, now, &self.id);
         let (timeout_ctx, cancel) = Context::with_timeout(&self.ctx, TTL_INTERNAL_SQL_TIMEOUT);
         let result = se.execute_sql(&timeout_ctx, sql, &args);
         cancel.cancel();
         result.map_err(|err| err.to_string())?;
-        let affected_rows = se.get_session_vars().affected_rows();
+        let affected_rows = se.affected_rows();
         if affected_rows != 1 {
             return Err(format!(
                 "fail to update task status, maybe the owner is not myself ({}) or task is not running, affected rows: {affected_rows}",
@@ -865,7 +866,7 @@ impl TaskManager {
                 task.cancel.cancel();
                 continue;
             };
-            let t = match Task::from_row(&se.get_session_vars().location(), row) {
+            let t = match Task::from_row(&se.location(), row) {
                 Ok(t) => t,
                 Err(err) => {
                     fields.push(tidb_log::Field::string("error", err));

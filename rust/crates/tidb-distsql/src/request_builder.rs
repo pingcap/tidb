@@ -381,8 +381,8 @@ impl RequestBuilder {
         request.max_keys_read = dctx.max_keys_read;
         request.max_keys_read_counter = max_keys_read_counter;
         request.query_cop_store_limiter.clone_from(&dctx.query_cop_store_limiter);
-        request.connection_id = dctx.session.connection_id;
-        request.connection_alias.clone_from(&dctx.session.alias);
+        request.connection_id = dctx.connection_id;
+        request.connection_alias.clone_from(&dctx.session_alias);
         self
     }
 

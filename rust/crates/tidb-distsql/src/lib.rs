@@ -39,7 +39,7 @@ mod table_handle_ranges;
 mod transport;
 
 pub use chunk_decode::decode_default_rows;
-pub use context::{set_tiflash_conf_vars_in_context, DistSQLContext, SessionContext, TiFlashConfVars, DEFAULT_DIST_SQL_CONCURRENCY};
+pub use context::{set_tiflash_conf_vars_in_context, DistSQLContext, TiFlashConfVars, DEFAULT_DIST_SQL_CONCURRENCY};
 #[cfg(test)]
 use tidb_mysql::Priority;
 pub use distsql_runtime::{analyze_request_source, analyze_result_metadata, checksum_result_metadata, mpp_result_metadata, select_result_metadata, select_with_runtime_stats, set_encode_type, system_endian, EncodeType, SelectInput, SelectResultMetadata, SystemEndian, ANALYZE_RESULT_LABEL, CHECKSUM_RESULT_LABEL, DAG_RESULT_LABEL, GENERAL_SQL_TYPE, INTERNAL_SQL_TYPE, INTERNAL_TXN_STATS_SOURCE, MPP_RESULT_LABEL};

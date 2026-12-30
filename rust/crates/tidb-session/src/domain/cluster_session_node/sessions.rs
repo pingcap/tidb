@@ -859,7 +859,10 @@ impl tidb_sqlexec::RestrictedSqlExecutor for ClusterStatsSqlExecutor {
 pub(crate) struct ClusterStatsSessionContext {
     pub(crate) state: Arc<ClusterStatsSessionState>,
     /// Go `GetSQLExecutor()`.
-    executor: ClusterStatsSqlExecutor,
+    pub(super) executor: ClusterStatsSqlExecutor,
+    /// Go `GetSessionVars().SQLKiller`, reachable while a statement holds the
+    /// session.
+    pub(super) killer: Arc<tidb_sqlkiller::SqlKiller>,
     /// The session is a DDL job step's `w.sess`: its writes go into the
     /// step's MemDB, which the step commits with its meta writes.
     step: bool,
@@ -877,12 +880,14 @@ impl ClusterStatsSessionContext {
     }
 
     fn with_step(session: Session, step: bool) -> Self {
+        let killer = session.sql_killer();
         let state = Arc::new(ClusterStatsSessionState {
             session: Mutex::new(Some(session)),
             registered: std::sync::atomic::AtomicBool::new(false),
         });
         Self {
             executor: ClusterStatsSqlExecutor::new(Arc::clone(&state)),
+            killer,
             state,
             step,
         }
@@ -933,6 +938,20 @@ impl ClusterStatsSessionContext {
         if was_registered != registered && matches!(own, Ok(true)) {
             tidb_metrics::server::INTERNAL_SESSIONS.add(if registered { 1 } else { -1 });
         }
+    }
+}
+
+impl tidb_syssession::SessionVarsProvider for ClusterStatsSessionContext {
+    /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
+    fn affected_rows(&self) -> u64 {
+        self.with_session(|session| Ok(session.session.affected_rows())).unwrap_or(0)
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), tidb_sqlexec::SqlExecError> {
+        self.with_session(|session| {
+            f(&mut session.session.vars);
+            Ok(())
+        })
     }
 }
 
@@ -998,17 +1017,6 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
         true
     }
 
-    /// Go `StatementContext.AffectedRows()`: the last statement's OK-packet count.
-    fn affected_rows(&self) -> u64 {
-        self.with_session(|session| Ok(session.session.affected_rows())).unwrap_or(0)
-    }
-
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), tidb_sqlexec::SqlExecError> {
-        self.with_session(|session| {
-            f(&mut session.session.vars);
-            Ok(())
-        })
-    }
 }
 
 impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext {

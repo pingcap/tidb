@@ -808,6 +808,17 @@ struct RoutedSessionContext {
     exec: Arc<MockSession>,
 }
 
+impl tidb_syssession::SessionVarsProvider for RoutedSessionContext {
+    fn affected_rows(&self) -> u64 {
+        0
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> tidb_sqlexec::Result<()> {
+        f(&mut tidb_syssession::SessionVars::new());
+        Ok(())
+    }
+}
+
 impl SessionContext for RoutedSessionContext {
     fn close(&self) {}
 
@@ -841,14 +852,6 @@ impl SessionContext for RoutedSessionContext {
         true
     }
 
-    fn affected_rows(&self) -> u64 {
-        0
-    }
-
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> tidb_sqlexec::Result<()> {
-        f(&mut tidb_syssession::SessionVars::new());
-        Ok(())
-    }
 }
 
 /// Go's `mockSessionPool`.

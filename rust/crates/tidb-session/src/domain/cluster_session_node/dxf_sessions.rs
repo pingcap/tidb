@@ -25,7 +25,7 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     }
 
     fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
-        self.with_session(|session| Ok(session.session.sql_killer())).expect("a pooled system session is open")
+        std::sync::Arc::clone(&self.killer)
     }
 
     /// Go `session.GetStore().GetKeyspace`: the opened store owns the identity.

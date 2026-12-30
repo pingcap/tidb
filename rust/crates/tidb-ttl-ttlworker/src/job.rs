@@ -16,6 +16,7 @@
 
 use tidb_sqlescape::SqlArg;
 use tidb_timer::go_time::GoTime;
+use tidb_syssession::GetSessionVars as _;
 use tidb_ttl::cache::table::PhysicalTable;
 use tidb_ttl::cache::ttlstatus::JobStatus;
 use tidb_ttl::session::{SessionError, TxnMode};
@@ -156,7 +157,7 @@ impl TtlJob {
     /// Go `finish`: turns the current job into the last job, and records its
     /// summary.
     pub fn finish(&self, se: &Session, now: &GoTime, summary: &TtlSummary) -> Result<()> {
-        debug_assert_eq!(se.get_session_vars().location(), *now.location());
+        debug_assert_eq!(se.location(), *now.location());
         // at this time, the job.ctx may have been canceled (to cancel this job)
         // even when it's canceled, we'll need to update the states, so use another context
         se.run_in_txn(&tidb_gocontext::Context::background(), 

@@ -22,15 +22,6 @@ pub const DEFAULT_DIST_SQL_CONCURRENCY: u64 = 15;
 /// Go `DistSQLContext.Priority`: the statement's `mysql.PriorityEnum`.
 use tidb_mysql::Priority;
 
-/// Session identity needed by a read-only request builder.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SessionContext {
-    /// TiDB connection identifier.
-    pub connection_id: u64,
-    /// Optional session alias used by request source tagging.
-    pub alias: String,
-}
-
 /// Go `distsqlctx.DistSQLContext`: what a statement gives every request. A
 /// reader owns its copy, so Go's `Detach` has nothing to do here.
 #[derive(Clone, Debug)]
@@ -44,8 +35,10 @@ pub struct DistSQLContext {
     /// Host layout compatibility remains a separate runtime gate; enabling
     /// this setting alone never selects chunk encoding.
     pub enable_chunk_rpc: bool,
-    /// Session identity used by the request builder.
-    pub session: SessionContext,
+    /// Go `ConnectionID`.
+    pub connection_id: u64,
+    /// Go `SessionAlias`.
+    pub session_alias: String,
     /// Replica routing preference.
     pub replica_read: ReplicaReadType,
     /// TiFlash node-selection policy projected into client-send metadata.
@@ -95,7 +88,8 @@ impl Default for DistSQLContext {
             warning_handler: WarningCollector::default(),
             in_restricted_sql: false,
             enable_chunk_rpc: false,
-            session: SessionContext::default(),
+            connection_id: 0,
+            session_alias: String::new(),
             replica_read: ReplicaReadType::default(),
             tiflash_replica_read: ReplicaRead::default(),
             tiflash_conf_vars: TiFlashConfVars::default(),

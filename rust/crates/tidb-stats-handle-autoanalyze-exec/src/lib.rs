@@ -459,6 +459,17 @@ use tidb_charset::Collation;
         }
     }
 
+    impl tidb_syssession::SessionVarsProvider for SessionForTest {
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+
+        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> Result<(), SqlExecError> {
+            f(&mut self.vars.lock().unwrap());
+            Ok(())
+        }
+    }
+
     impl SessionContext for SessionForTest {
         fn close(&self) {}
         fn rollback_txn(&self, _context: &dyn ExecutionContext) {}
@@ -485,13 +496,6 @@ use tidb_charset::Collation;
         }
         fn store_internal_session(&self) -> bool {
             self.registered.swap(true, Ordering::SeqCst)
-        }
-        fn affected_rows(&self) -> u64 {
-            0
-        }
-        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> Result<(), SqlExecError> {
-            f(&mut self.vars.lock().unwrap());
-            Ok(())
         }
     }
 

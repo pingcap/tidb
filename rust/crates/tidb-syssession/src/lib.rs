@@ -34,6 +34,7 @@ use tidb_sqlexec::{
 };
 pub use tidb_variable::SessionVars;
 use tidb_sqlescape::SqlArg;
+use tidb_timeutil::SessionTimeZone;
 
 /// Maximum size of a system-session pool.
 pub const POOL_MAX_SIZE: usize = 1024 * 1024 * 1024;
@@ -66,8 +67,20 @@ impl From<SysSessionError> for String {
 /// Result returned by this package.
 pub type Result<T> = std::result::Result<T, SysSessionError>;
 
+/// Go `variable.SessionVarsProvider`; its callers use [`GetSessionVars`].
+pub trait SessionVarsProvider {
+    /// Go `GetSessionVars().StmtCtx.AffectedRows()`: the rows the last
+    /// statement changed.
+    fn affected_rows(&self) -> u64;
+    /// Go `GetSessionVars()`: runs `f` on the session's variables.
+    ///
+    /// # Errors
+    /// The session is closed.
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut SessionVars)) -> std::result::Result<(), SqlExecError>;
+}
+
 /// The `sessionctx.Context` operations used by this package.
-pub trait SessionContext: Send + Sync {
+pub trait SessionContext: SessionVarsProvider + Send + Sync {
     /// Closes the underlying context.
     fn close(&self);
     /// Rolls back its current transaction.
@@ -88,14 +101,6 @@ pub trait SessionContext: Send + Sync {
     fn contains_internal_session(&self) -> bool;
     /// Attempts to register the context, returning whether it is registered.
     fn store_internal_session(&self) -> bool;
-    /// Go `GetSessionVars().StmtCtx.AffectedRows()`: the rows the last
-    /// statement changed.
-    fn affected_rows(&self) -> u64;
-    /// Go `GetSessionVars()`: runs `f` on the session's variables.
-    ///
-    /// # Errors
-    /// The session is closed.
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut SessionVars)) -> std::result::Result<(), SqlExecError>;
     /// Go `ctx.SetValue(schemaReadOnlyBypassKey{}, databases)`, answering
     /// the previous value (see [`SchemaReadOnlyBypass`]).
     fn swap_schema_read_only_bypass(&self, databases: Vec<String>) -> Vec<String> {
@@ -104,7 +109,7 @@ pub trait SessionContext: Send + Sync {
 }
 
 /// Go `sctx.GetSessionVars()`'s reads and writes by name.
-pub trait GetSessionVars: SessionContext {
+pub trait GetSessionVars: SessionVarsProvider {
     /// What `f` answers for the session's variables.
     ///
     /// # Errors
@@ -134,6 +139,12 @@ pub trait GetSessionVars: SessionContext {
         self.session_vars(|vars| vars.get_global(name))
     }
 
+    /// Go `SessionVars.Location()`; UTC for a closed session.
+    fn location(&self) -> SessionTimeZone {
+        self.session_vars(|vars| Ok::<_, SqlExecError>(vars.session_time_zone().into()))
+            .unwrap_or(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC))
+    }
+
     /// Go `SessionVars.SetSystemVar`.
     ///
     /// # Errors
@@ -143,7 +154,7 @@ pub trait GetSessionVars: SessionContext {
     }
 }
 
-impl<C: SessionContext + ?Sized> GetSessionVars for C {}
+impl<C: SessionVarsProvider + ?Sized> GetSessionVars for C {}
 
 /// Go `privilege.WithInternalSchemaReadOnlyBypass` (bf712cf67f6):
 /// "authorizes a trusted internal operation for the specified databases. The
@@ -1407,6 +1418,17 @@ mod tests {
         }
     }
 
+    impl SessionVarsProvider for MockContext {
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+
+        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
+            f(&mut tidb_variable::SessionVars::new());
+            Ok(())
+        }
+    }
+
     impl SessionContext for MockContext {
         fn close(&self) {
             self.closed.fetch_add(1, Ordering::SeqCst);
@@ -1454,13 +1476,6 @@ mod tests {
             }
             self.stored.store(true, Ordering::SeqCst);
             true
-        }
-        fn affected_rows(&self) -> u64 {
-            0
-        }
-        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
-            f(&mut tidb_variable::SessionVars::new());
-            Ok(())
         }
     }
 

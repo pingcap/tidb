@@ -24,9 +24,7 @@
 //! neighbours is narrowed to traits here, each named at its definition site:
 //!
 //! - [`SessionContext`] `// boundary:` `pkg/sessionctx.Context` plus
-//!   `pkg/sessiontxn.GetTxnManager(...).GetTxnInfoSchema()`. Neither package is
-//!   transcreated, so the context operations are represented by narrow traits
-//!   and opaque handles, including Go's session-vars and SQL-executor accessors.
+//!   `pkg/sessiontxn.GetTxnManager(...).GetTxnInfoSchema()`.
 //! - [`SessionContext::get_sql_executor`] is `tidb_sqlexec`'s
 //!   [`SqlExecutor`]: `ExecuteSQL` opens, drains (8) and closes its record set
 //!   as Go does, the `nil` record set of a non-query statement being no rows.
@@ -61,6 +59,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecutor;
+use tidb_syssession::{GetSessionVars, SessionVars, SessionVarsProvider};
 use tidb_ttl_metrics::{PhaseTracer, PhaseTracerExt, PHASE_BEGIN_TXN, PHASE_COMMIT_TXN, PHASE_OTHER};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 use tidb_timeutil::{parse_time_zone, SessionTimeZone};
@@ -108,14 +107,9 @@ pub type Store = Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
 /// `// boundary:` `pkg/sessionctx.Context` and
 /// `pkg/sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()`.
 ///
-/// Neither package is transcreated. `session.go` reaches through `sctx` for
-/// exactly the operations below — the store, the two info schemas, the internal
-/// SQL executor, two system-variable reads, the session time zone, the session
-/// location, and the SQL killer — so exactly those are declared.
-pub trait SessionContext {
-    /// `// boundary:` `variable.SessionVars`, retained as an opaque handle.
-    type SessionVars: ?Sized;
-
+/// `session.go` reaches through `sctx` for the operations below, and for the
+/// session variables.
+pub trait SessionContext: SessionVarsProvider + Send + Sync {
     /// Go `sessionctx.Context.GetStore`.
     fn get_store(&self) -> Store;
 
@@ -128,26 +122,8 @@ pub trait SessionContext {
     /// Go `sessionctx.Context.GetSQLExecutor`.
     fn get_sql_executor(&self) -> &dyn SqlExecutor;
 
-    /// Go `variable.SessionVarsProvider.GetSessionVars`.
-    fn get_session_vars(&self) -> &Self::SessionVars;
-
-    /// Go `vars.TTLJobID = jobID`, answering the job ID it replaces.
-    fn swap_ttl_job_id(&self, job_id: String) -> String;
-
-    /// Go `SessionVars.GetGlobalSystemVar`.
-    fn get_global_system_var(&self, name: &str) -> Result<String>;
-
-    /// Go `SessionVars.GetSessionOrGlobalSystemVar`.
-    fn get_session_or_global_system_var(&self, name: &str) -> Result<String>;
-
-    /// Go `SessionVars.TimeZone`, which is `nil` until the session sets one.
-    fn time_zone(&self) -> Option<SessionTimeZone>;
-
-    /// Go `SessionVars.Location()`.
-    fn location(&self) -> SessionTimeZone;
-
     /// Go `SessionVars.SQLKiller`.
-    fn sql_killer(&self) -> &SqlKiller;
+    fn sql_killer(&self) -> Arc<SqlKiller>;
 }
 
 /// Go's `Now()` return: a `time.Time` in the session location.
@@ -164,17 +140,11 @@ pub struct SessionNow {
 
 /// Go `Session`: the interface TTL executes queries through.
 ///
-/// Go embeds `variable.SessionVarsProvider` for `GetSessionVars`. `sessionctx`
-/// is unported, so the two members TTL actually reads off the session variables
-/// — the location and the SQL killer — are exposed directly instead.
-pub trait Session {
-    /// `// boundary:` `variable.SessionVars`, retained as an opaque handle.
-    type SessionVars: ?Sized;
-
+/// Go embeds `variable.SessionVarsProvider`: read the variables through
+/// [`GetSessionVars`].
+pub trait Session: SessionVarsProvider {
     /// Go `Session.GetStore`.
     fn get_store(&self) -> Store;
-    /// Go `Session.GetSessionVars` (from the embedded provider).
-    fn get_session_vars(&self) -> &Self::SessionVars;
     /// Go `Session.GetLatestInfoSchema`.
     fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema>;
     /// Go `Session.SessionInfoSchema`.
@@ -199,8 +169,6 @@ pub trait Session {
     fn now(&self) -> SessionNow;
     /// Go `Session.AvoidReuse`.
     fn avoid_reuse(&self);
-    /// Go's embedded `variable.SessionVarsProvider.GetSessionVars().Location()`.
-    fn location(&self) -> SessionTimeZone;
 }
 
 fn sql_exec_error(error: tidb_sqlexec::SqlExecError) -> SessionError {
@@ -228,36 +196,35 @@ fn ttl_job_id(ctx: &tidb_gocontext::Context) -> &str {
 /// Go caches `sctx.GetSQLExecutor()` in a field so `GetSQLExecutor` can hand it
 /// back. The executor remains an opaque boundary handle here and is forwarded
 /// by reference from the context.
-pub struct TtlSession<C: SessionContext + ?Sized> {
-    sctx: Arc<C>,
+pub struct TtlSession<'a, C: SessionContext + ?Sized> {
+    sctx: &'a C,
     avoid_reuse: Box<dyn Fn() + Send + Sync>,
 }
 
-impl<C: SessionContext + ?Sized> TtlSession<C> {
+impl<'a, C: SessionContext + ?Sized> TtlSession<'a, C> {
     /// Go `NewSession`.
     ///
     /// Go's `intest.AssertNotNil` on both arguments is a debug assertion; a
     /// non-optional `sctx` and an explicit `avoid_reuse` carry the same
     /// requirement in the type system.
-    pub fn new(sctx: Arc<C>, avoid_reuse: Box<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(sctx: &'a C, avoid_reuse: Box<dyn Fn() + Send + Sync>) -> Self {
         Self { sctx, avoid_reuse }
-    }
-
-    /// The wrapped context, for callers that hold the concrete type.
-    pub fn context(&self) -> &C {
-        &self.sctx
     }
 }
 
-impl<C: SessionContext + ?Sized> Session for TtlSession<C> {
-    type SessionVars = C::SessionVars;
-
-    fn get_store(&self) -> Store {
-        self.sctx.get_store()
+impl<C: SessionContext + ?Sized> SessionVarsProvider for TtlSession<'_, C> {
+    fn affected_rows(&self) -> u64 {
+        self.sctx.affected_rows()
     }
 
-    fn get_session_vars(&self) -> &Self::SessionVars {
-        self.sctx.get_session_vars()
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
+        self.sctx.with_session_vars(f)
+    }
+}
+
+impl<C: SessionContext + ?Sized> Session for TtlSession<'_, C> {
+    fn get_store(&self) -> Store {
+        self.sctx.get_store()
     }
 
     fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
@@ -273,10 +240,11 @@ impl<C: SessionContext + ?Sized> Session for TtlSession<C> {
     }
 
     fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
-        let previous_job_id = self.sctx.swap_ttl_job_id(ttl_job_id(ctx).to_owned());
+        let swap_job_id = |job_id: String| self.session_vars(|vars| Ok::<_, SessionError>(std::mem::replace(&mut vars.ttl_job_id, job_id)));
+        let previous_job_id = swap_job_id(ttl_job_id(ctx).to_owned()).map_err(sql_exec_error)?;
         let rows = self.execute_sql_in_job(ctx, sql, args);
         // Go `defer func() { vars.TTLJobID = previousJobID }()`.
-        self.sctx.swap_ttl_job_id(previous_job_id);
+        let _ = swap_job_id(previous_job_id);
         rows
     }
 
@@ -312,7 +280,7 @@ impl<C: SessionContext + ?Sized> Session for TtlSession<C> {
     }
 
     fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> Result<SessionTimeZone> {
-        let name = self.sctx.get_global_system_var(TIME_ZONE)?;
+        let name = self.get_global_system_var(TIME_ZONE).map_err(sql_exec_error)?;
         parse_time_zone(&name).map_err(|err| error(err.to_string()))
     }
 
@@ -329,20 +297,16 @@ impl<C: SessionContext + ?Sized> Session for TtlSession<C> {
         SessionNow {
             unix_nanos: i128::from(elapsed.as_secs()) * 1_000_000_000
                 + i128::from(elapsed.subsec_nanos()),
-            location: self.sctx.location(),
+            location: self.location(),
         }
     }
 
     fn avoid_reuse(&self) {
         (self.avoid_reuse)();
     }
-
-    fn location(&self) -> SessionTimeZone {
-        self.sctx.location()
-    }
 }
 
-impl<C: SessionContext + ?Sized> TtlSession<C> {
+impl<C: SessionContext + ?Sized> TtlSession<'_, C> {
     /// Go `ExecuteSQL` with `SessionVars.TTLJobID` set.
     fn execute_sql_in_job(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
         // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.

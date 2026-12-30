@@ -215,6 +215,17 @@ impl tidb_sqlexec::SqlExecutor for RecordingExecutor {
     }
 }
 
+impl tidb_syssession::SessionVarsProvider for RecordingSessionContext {
+    fn affected_rows(&self) -> u64 {
+        self.0.lock().unwrap().affected_rows
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), tidb_sqlexec::SqlExecError> {
+        f(&mut self.0.lock().unwrap().vars);
+        Ok(())
+    }
+}
+
 impl tidb_syssession::SessionContext for RecordingSessionContext {
     fn close(&self) {}
 
@@ -248,14 +259,6 @@ impl tidb_syssession::SessionContext for RecordingSessionContext {
         true
     }
 
-    fn affected_rows(&self) -> u64 {
-        self.0.lock().unwrap().affected_rows
-    }
-
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), tidb_sqlexec::SqlExecError> {
-        f(&mut self.0.lock().unwrap().vars);
-        Ok(())
-    }
 }
 
 impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {

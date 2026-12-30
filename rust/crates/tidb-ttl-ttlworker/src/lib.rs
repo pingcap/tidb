@@ -29,10 +29,8 @@
 //!
 //! Go reaches every statement through `pkg/ttl/session.Session` over a
 //! `sessionctx.Context` from `syssession.Pool`. Here that is
-//! [`tidb_ttl::session::Session`] with the associated types fixed below
-//! ([`Session`]), over a pool whose contexts implement
-//! [`SysSessionContext`]: the timer table store's view of the session plus
-//! the TTL session context the pool's owner builds for it.
+//! [`tidb_ttl::session::Session`] over a pool whose contexts implement
+//! [`SysSessionContext`].
 //!
 //! `// boundary:` Go's `ExecuteSQL(ctx, ...)` takes the caller's context, so
 //! a `ttlInternalSQLTimeout` context bounds the statement; the Rust
@@ -56,11 +54,9 @@ pub mod timer;
 pub mod timer_sync;
 pub mod worker;
 
-use std::sync::Arc;
 
 use tidb_datatype::{CoreTime, Time, TimeType};
 use tidb_timer::go_time::GoTime;
-use tidb_timeutil::SessionTimeZone;
 
 pub use job_manager::JobManager;
 
@@ -70,64 +66,16 @@ pub type Error = String;
 /// This package's `Result`.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// `// boundary:` Go `*variable.SessionVars`, restricted to the fields
-/// `pkg/ttl/ttlworker` reads or writes.
-pub trait SessionVars: Send + Sync {
-    /// Go `StatementContext.AffectedRows()` of the last statement.
-    fn affected_rows(&self) -> u64;
-    /// Go `Location()`.
-    fn location(&self) -> SessionTimeZone;
-    /// Go `RetryLimit`.
-    fn retry_limit(&self) -> i64;
-    /// Go `Enable1PC`.
-    fn enable_1pc(&self) -> bool;
-    /// Go `EnableAsyncCommit`.
-    fn enable_async_commit(&self) -> bool;
-    /// Go's `IsolationReadEngines` holding all of `kv.TiDB`, `kv.TiKV` and
-    /// `kv.TiFlash`.
-    fn isolation_read_engines_are_all(&self) -> bool;
-    /// Go `DistSQLScanConcurrency()`.
-    fn distsql_scan_concurrency(&self) -> i64;
-    /// Go `EnablePaging`.
-    fn enable_paging(&self) -> bool;
-    /// Go `InternalSQLScanUserTable`.
-    fn internal_sql_scan_user_table(&self) -> bool;
-    /// Go `InternalSQLScanUserTable = value`.
-    fn set_internal_sql_scan_user_table(&self, value: bool);
-}
-
-/// Go's `sessionctx.Context` as `pkg/ttl/session` drives it, with this
-/// package's session-variable type.
-pub trait TtlSessionContext:
-    tidb_ttl::session::SessionContext<
-        SessionVars = dyn SessionVars,
-    > + Send
-    + Sync
-{
-}
-
-impl<T> TtlSessionContext for T where
-    T: tidb_ttl::session::SessionContext<
-                        SessionVars = dyn SessionVars,
-        > + Send
-        + Sync
-{
-}
-
 pub use tidb_ttl::session::Store;
 
-/// Go `pkg/ttl/session.Session` with this package's session variables.
-pub type Session = dyn tidb_ttl::session::Session<
-        SessionVars = dyn SessionVars,
-    > + Send
-    + Sync;
+/// Go `pkg/ttl/session.Session`.
+pub type Session<'a> = dyn tidb_ttl::session::Session + Send + Sync + 'a;
 
 /// The `sessionctx.Context` a `syssession.Pool` hands out, as this package
-/// needs it, plus the session the TTL statements run on.
-pub trait SysSessionContext: tidb_syssession::SessionContext {
-    /// The session's context as `pkg/ttl/session.NewSession` wraps it.
-    fn ttl_session_context(&self) -> Arc<dyn TtlSessionContext>;
-}
+/// needs it.
+pub trait SysSessionContext: tidb_syssession::SessionContext + tidb_ttl::session::SessionContext {}
+
+impl<C: tidb_syssession::SessionContext + tidb_ttl::session::SessionContext + ?Sized> SysSessionContext for C {}
 
 /// Go `se.Now()` as a Go `time.Time`.
 pub fn session_now(se: &Session) -> GoTime {

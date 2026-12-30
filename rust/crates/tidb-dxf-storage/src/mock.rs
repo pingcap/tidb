@@ -31,6 +31,17 @@ impl MockSession {
     }
 }
 
+impl tidb_syssession::SessionVarsProvider for MockSession {
+    fn affected_rows(&self) -> u64 {
+        0
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
+        f(&mut self.vars.lock().unwrap());
+        Ok(())
+    }
+}
+
 impl tidb_syssession::SessionContext for MockSession {
     fn close(&self) {}
     fn rollback_txn(&self, _: &dyn tidb_sqlexec::ExecutionContext) {}
@@ -53,13 +64,6 @@ impl tidb_syssession::SessionContext for MockSession {
     }
     fn store_internal_session(&self) -> bool {
         true
-    }
-    fn affected_rows(&self) -> u64 {
-        0
-    }
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
-        f(&mut self.vars.lock().unwrap());
-        Ok(())
     }
 }
 

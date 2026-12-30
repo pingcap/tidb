@@ -20,6 +20,8 @@ tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-table = { path = "../tidb-table" }
 tidb-ast = { path = "../tidb-ast" }
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
+tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }

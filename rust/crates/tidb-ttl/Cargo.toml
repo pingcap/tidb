@@ -31,6 +31,7 @@ tidb-timer = { path = "../tidb-timer" }
 tidb-parser-format = { path = "../tidb-parser-format" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
+tidb-syssession = { path = "../tidb-syssession" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono = { workspace = true }
@@ -46,6 +47,7 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-variable = { path = "../tidb-variable" }
 tikv-client.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-ddl-build = { path = "../tidb-ddl-build" }

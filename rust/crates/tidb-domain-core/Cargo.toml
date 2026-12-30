@@ -27,6 +27,7 @@ tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 tidb-metering-sdk = { path = "../tidb-metering-sdk" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-ttl-ttlworker = { path = "../tidb-ttl-ttlworker" }
+tidb-ttl = { path = "../tidb-ttl" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
 tidb-cpu = { path = "../tidb-cpu" }
 tidb-dxf = { path = "../tidb-dxf" }
