@@ -82,6 +82,66 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	err = tk.ExecToErr("create materialized view mv_rand (a, cnt) as select a, count(1) from t_mv_validation where rand() > 0 group by a")
 	require.ErrorContains(t, err, "WHERE clause must be deterministic")
 
+	t.Run("WEEK requires an explicit mode", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set default_week_format = 3")
+		tk.MustExec("create table t_mv_week (g int not null, d date not null)")
+		tk.MustExec("create materialized view log on t_mv_week (g, d)")
+		tk.MustExec("insert into t_mv_week values (1, '2023-01-01')")
+
+		for i, predicate := range []string{"week(d) = 52", "WEEK('2023-01-01') = 52", "if(1, 1, week(d)) = 1"} {
+			t.Run(predicate, func(t *testing.T) {
+				err := tk.ExecToErr(fmt.Sprintf("create materialized view mv_week_%d (g, cnt) refresh fast as select g, count(*) from t_mv_week where %s group by g", i, predicate))
+				require.ErrorContains(t, err, "WEEK() requires an explicit mode")
+			})
+		}
+
+		tk.MustExec("create materialized view mv_week (g, cnt) refresh fast as select g, count(*) from t_mv_week where week(d, 3) = 52 group by g")
+		tk.MustQuery("select * from mv_week").Check(testkit.Rows("1 1"))
+		tk.MustExec("set default_week_format = 0")
+		tk.MustExec("insert into t_mv_week values (1, '2023-01-01')")
+		tk.MustExec("refresh materialized view mv_week fast")
+		tk.MustQuery("select * from mv_week").Check(testkit.Rows("1 2"))
+	})
+
+	t.Run("virtual column determinism", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set default_week_format = 3")
+		tk.MustExec(`create table t_mv_virtual (
+			k int not null, tm time, d date,
+			cast_dt datetime as (cast(tm as datetime)) virtual,
+			implicit_dt datetime as (tm) virtual,
+			folded_dt datetime as (if(1, d, cast(tm as datetime))) virtual,
+			unlogged_dt datetime as (cast(tm as datetime)) virtual,
+			indirect_dt datetime as (unlogged_dt + interval 1 second) virtual,
+			any_k int as (any_value(k)) virtual,
+			stored_dt datetime as (cast(tm as datetime)) stored,
+			safe_dt datetime as (stored_dt + interval 1 second) virtual,
+			w int as (week(d)) virtual)`)
+		tk.MustExec("create materialized view log on t_mv_virtual (k, cast_dt, implicit_dt, folded_dt, indirect_dt, any_k, safe_dt, w)")
+		tk.MustExec("insert into t_mv_virtual (k, tm, d) values (1, '12:00:00', '2023-01-01')")
+
+		for _, tt := range []struct{ invalidCol, query string }{
+			{"cast_dt", "(k, cnt) as select k, count(*) from t_mv_virtual t where t.cast_dt is not null group by k"},
+			{"implicit_dt", "(dt, cnt) as select implicit_dt, count(*) from t_mv_virtual group by implicit_dt"},
+			{"folded_dt", "(k, c, cnt) as select k, count(folded_dt), count(*) from t_mv_virtual group by k"},
+			{"unlogged_dt", "(dt, cnt) as select indirect_dt, count(*) from t_mv_virtual group by indirect_dt"},
+			{"any_k", "(k, cnt) as select k, count(*) from t_mv_virtual where any_k > 0 group by k"},
+		} {
+			t.Run(tt.invalidCol, func(t *testing.T) {
+				err := tk.ExecToErr("create materialized view mv_" + tt.invalidCol + " " + tt.query)
+				require.ErrorContains(t, err, "virtual generated column "+tt.invalidCol+" must be deterministic")
+			})
+		}
+
+		// Stored values stop the dependency chain, and WEEK's mode was fixed at table creation.
+		tk.MustExec("set default_week_format = 0")
+		tk.MustExec("create materialized view mv_safe (k, cnt) refresh fast as select k, count(*) from t_mv_virtual where safe_dt is not null and w = 52 group by k")
+		tk.MustQuery("select * from mv_safe").Check(testkit.Rows("1 1"))
+	})
+
 	// COUNT(column) is supported when the required COUNT(*)/COUNT(1) is also present.
 	tk.MustExec("create materialized view mv_count_column (a, cnt_b, cnt) as select a, count(b), count(1) from t_mv_validation group by a")
 	tk.MustQuery("select a, cnt_b, cnt from mv_count_column order by a").Check(testkit.Rows("1 2 2", "2 1 1"))
@@ -415,9 +475,9 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set time_zone = '+00:00'")
-	tk.MustExec("create table t_mv_time_where (g int not null, deadline datetime(6) not null)")
-	tk.MustExec("create materialized view log on t_mv_time_where (g, deadline)")
-	tk.MustExec("insert into t_mv_time_where values (1, '2020-01-01 00:00:00')")
+	tk.MustExec("create table t_mv_time_where (g int not null, deadline datetime(6) not null, tm time not null)")
+	tk.MustExec("create materialized view log on t_mv_time_where (g, deadline, tm)")
+	tk.MustExec("insert into t_mv_time_where values (1, '2020-01-01 00:00:00', '12:00:00')")
 
 	for i, predicate := range []string{
 		"deadline > now()",
@@ -437,6 +497,28 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 		"unix_timestamp() > 0",
 		"tidb_current_tso() > 0",
 		"deadline > tidb_parse_tso(tidb_current_tso())",
+		"deadline > tidb_bounded_staleness('2000-01-01', '2099-01-01')",
+		"deadline > cast(cast('00:00:00' as time) as datetime)",
+		"deadline > cast(tm as date)",
+		"deadline > cast(tm as datetime)",
+		"g = cast(tm as year)",
+		"g = convert(tm, year)",
+		"g = cast(cast('14:15:00' as time) as year)",
+		"deadline > tm",
+		"deadline > cast('00:00:00' as time)",
+		"if(1, 1, deadline > cast(tm as datetime)) = 1",
+		"deadline > date_add(tm, interval 1 day)",
+		"deadline > date_sub(tm, interval 1 month)",
+		"deadline > tm + interval 1 day",
+		"deadline > adddate(tm, 1)",
+		"deadline > subdate(tm, 1)",
+		"deadline > date_add(cast('00:00:00' as time), interval 1 day)",
+		"deadline > cast(cast(tm as json) as datetime)",
+		"deadline > cast(cast(cast('00:00:00' as time) as json) as date)",
+		"deadline > cast(json_extract(json_array(tm), '$[0]') as datetime)",
+		"deadline > date(cast(tm as json))",
+		// A JSON value can carry a TIME, so reject even a fixed JSON date string.
+		`deadline > cast(cast('"2000-01-01"' as json) as datetime)`,
 		"deadline > date_add(now(6), interval 1 day)",
 		"deadline > coalesce(now(6), deadline)",
 		"unix_timestamp(deadline) > unix_timestamp(now(6))",
@@ -451,6 +533,14 @@ func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
 
 	for _, predicate := range []string{
 		"deadline > '2000-01-01'",
+		"deadline > cast('2000-01-01' as datetime)",
+		"cast(deadline as date) = '2020-01-01'",
+		"tm > cast('00:00:00' as time)",
+		"cast(tm as signed) = 120000",
+		"cast(tm as unsigned) = 120000",
+		"date_add(tm, interval 1 hour) = cast('13:00:00' as time)",
+		"date_sub(tm, interval 1 day_microsecond) < tm",
+		"cast(cast(tm as json) as time) = tm",
 		"date_add(deadline, interval 1 day) > '2000-01-01'",
 		"unix_timestamp(deadline) > unix_timestamp('2000-01-01')",
 		"deadline > tidb_parse_tso(404411537129996288)",

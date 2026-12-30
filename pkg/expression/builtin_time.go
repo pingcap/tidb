@@ -3800,9 +3800,10 @@ func (c *addSubDateFunctionClass) getFunction(ctx BuildContext, args []Expressio
 		}
 	} else if dateEvalTp == types.ETDuration {
 		if types.IsDateUnit(unit) && unit != "DAY_MICROSECOND" {
-			// First arg is time and unit contains YMD (except DAY_MICROSECOND), return datetime.
+			// Arithmetic on TIME fills in the current date when it returns DATETIME.
 			resultTp = mysql.TypeDatetime
 			resultEvalTp = types.ETDatetime
+			markTimeDependent(ctx)
 		} else {
 			// First arg is time and unit contains no YMD or is DAY_MICROSECOND, return time.
 			resultTp = mysql.TypeDuration
