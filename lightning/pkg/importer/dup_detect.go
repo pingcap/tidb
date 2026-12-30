@@ -212,6 +212,9 @@ func (d *dupDetector) addKeysByChunk(
 	}()
 
 	offset, _ := parser.Pos()
+	if offset >= chunk.Chunk.EndOffset {
+		return nil
+	}
 	if err := parser.ReadRow(); err != nil {
 		if errors.Cause(err) == io.EOF {
 			return nil
@@ -291,6 +294,9 @@ func (d *dupDetector) addKeysByChunk(
 
 		parser.RecycleRow(lastRow)
 		offset, _ = parser.Pos()
+		if offset >= chunk.Chunk.EndOffset {
+			return nil
+		}
 		if err := parser.ReadRow(); err != nil {
 			if errors.Cause(err) == io.EOF {
 				return nil

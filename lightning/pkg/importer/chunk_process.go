@@ -486,36 +486,33 @@ func (cr *chunkProcessor) encodeLoop(
 					return
 				}
 				if isDupIgnored {
-					cr.parser.RecycleRow(lastRow)
-					lastOffset := curOffset
-					curOffset = newOffset
-
-					if rc.errorMgr.ConflictRecordsRemain() <= 0 {
-						continue
+					if rc.errorMgr.ConflictRecordsRemain() > 0 {
+						dupMsg := cr.getDuplicateMessage(
+							originalTableEncoder,
+							lastRow,
+							curOffset,
+							dupIgnoreRowsIter.UnsafeValue(),
+							t.tableInfo.Desired,
+							logger,
+						)
+						rowText := tidb.EncodeRowForRecord(ctx, t.encTable, rc.cfg.TiDB.SQLMode, lastRow.Row, cr.chunk.ColumnPermutation)
+						err = rc.errorMgr.RecordDuplicate(
+							ctx,
+							logger,
+							t.tableName,
+							cr.chunk.Key.Path,
+							newOffset,
+							dupMsg,
+							lastRow.RowID,
+							rowText,
+						)
 					}
-
-					dupMsg := cr.getDuplicateMessage(
-						originalTableEncoder,
-						lastRow,
-						lastOffset,
-						dupIgnoreRowsIter.UnsafeValue(),
-						t.tableInfo.Desired,
-						logger,
-					)
-					rowText := tidb.EncodeRowForRecord(ctx, t.encTable, rc.cfg.TiDB.SQLMode, lastRow.Row, cr.chunk.ColumnPermutation)
-					err = rc.errorMgr.RecordDuplicate(
-						ctx,
-						logger,
-						t.tableName,
-						cr.chunk.Key.Path,
-						newOffset,
-						dupMsg,
-						lastRow.RowID,
-						rowText,
-					)
+					cr.parser.RecycleRow(lastRow)
+					curOffset = newOffset
 					if err != nil {
 						return 0, 0, err
 					}
+					canDeliver = newOffset >= cr.chunk.Chunk.EndOffset
 					continue
 				}
 			}
@@ -540,6 +537,7 @@ func (cr *chunkProcessor) encodeLoop(
 				return
 			}
 			if hasIgnoredEncodeErr {
+				canDeliver = newOffset >= cr.chunk.Chunk.EndOffset
 				continue
 			}
 
@@ -552,7 +550,7 @@ func (cr *chunkProcessor) encodeLoop(
 			// pebble cannot allow > 4.0G kv in one batch.
 			// we will meet pebble panic when import sql file and each kv has the size larger than 4G / maxKvPairsCnt.
 			// so add this check.
-			if kvSize >= minDeliverBytes || len(kvPacket) >= maxKvPairsCnt || newOffset == cr.chunk.Chunk.EndOffset {
+			if kvSize >= minDeliverBytes || len(kvPacket) >= maxKvPairsCnt || newOffset >= cr.chunk.Chunk.EndOffset {
 				canDeliver = true
 				kvSize = 0
 			}
