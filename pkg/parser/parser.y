@@ -1049,20 +1049,21 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	hexLit "hexadecimal literal"
 
 	/*yy:token "%b"     */
-	bitLit       "bit literal"
-	andnot       "&^"
-	assignmentEq ":="
-	eq           "="
-	ge           ">="
-	le           "<="
-	jss          "->"
-	juss         "->>"
-	lsh          "<<"
-	neq          "!="
-	neqSynonym   "<>"
-	nulleq       "<=>"
-	paramMarker  "?"
-	rsh          ">>"
+	bitLit        "bit literal"
+	andnot        "&^"
+	assignmentEq  ":="
+	namedArgArrow "=>"
+	eq            "="
+	ge            ">="
+	le            "<="
+	jss           "->"
+	juss          "->>"
+	lsh           "<<"
+	neq           "!="
+	neqSynonym    "<>"
+	nulleq        "<=>"
+	paramMarker   "?"
+	rsh           ">>"
 
 %token not2
 %type	<expr>
@@ -1359,6 +1360,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	FullTextParserParamList                "fulltext parser parameter list"
 	FullTextParserParam                    "fulltext parser parameter"
 	FTSMatchWordArgs                       "full-text match word argument list"
+	FTSMatchWordOptionValue                "literal full-text word option"
 	PluginNameList                         "Plugin Name List"
 	ShowImportJobTarget                    "IMPORT JOB target with optional RAW keyword"
 	ShowImportJobsTarget                   "IMPORT JOBS target with optional RAW keyword"
@@ -9829,7 +9831,7 @@ FunctionCallNonKeyword:
 	}
 |	builtinFTSMatchWord '(' FTSMatchWordArgs ')'
 	{
-		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: $3.([]ast.ExprNode)}
+		$$ = $3.(*ast.FuncCallExpr)
 	}
 |	builtinCurTime '(' FuncDatetimePrecListOpt ')'
 	{
@@ -10330,11 +10332,51 @@ OptGConcatSeparator:
 FTSMatchWordArgs:
 	Expression
 	{
-		$$ = []ast.ExprNode{$1.(ast.ExprNode)}
+		$$ = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.FTSMatchWord), Args: []ast.ExprNode{$1.(ast.ExprNode)}}
 	}
 |	FTSMatchWordArgs ',' FTSQueryField
 	{
-		$$ = append($1.([]ast.ExprNode), $3.(ast.ExprNode))
+		call := $1.(*ast.FuncCallExpr)
+		if call.FTSOptions != nil {
+			yylex.AppendError(yylex.Errorf("FTS_MATCH_WORD columns must precede named options"))
+			return 1
+		}
+		call.Args = append(call.Args, $3.(ast.ExprNode))
+		$$ = call
+	}
+|	FTSMatchWordArgs ',' Identifier "=>" FTSMatchWordOptionValue
+	{
+		call := $1.(*ast.FuncCallExpr)
+		if len(call.Args) < 2 {
+			yylex.AppendError(yylex.Errorf("FTS_MATCH_WORD requires at least one column"))
+			return 1
+		}
+		if call.FTSOptions == nil {
+			call.FTSOptions = &ast.FTSMatchWordOptions{}
+		}
+		if err := call.FTSOptions.Set($3, $5); err != nil {
+			yylex.AppendError(err)
+			return 1
+		}
+		$$ = call
+	}
+
+FTSMatchWordOptionValue:
+	stringLit
+	{
+		$$ = $1
+	}
+|	SignedNum
+	{
+		$$ = $1
+	}
+|	"TRUE"
+	{
+		$$ = true
+	}
+|	"FALSE"
+	{
+		$$ = false
 	}
 
 FTSQueryField:

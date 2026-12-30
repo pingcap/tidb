@@ -334,10 +334,15 @@ func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*e
 				return nil, errors.Errorf("unknown full-text parser type %q", storedType)
 			}
 		}
-		if parserType == ast.FullTextParserTypeExactV1 {
-			return nil, errors.NewNoStackError(
-				"FTS_MATCH_WORD does not support fields using the EXACT parser; use = or IN predicates instead",
-			)
+		switch parserType {
+		case ast.FullTextParserTypeExactV1:
+			if column.RetType == nil || !types.IsNonBinaryStr(column.RetType) {
+				return nil, errors.Errorf("FTS_MATCH_WORD requires a text column for the EXACT parser, got %s", column.OrigName)
+			}
+		case ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+			if clause.MatchOptions.Distance > 0 || clause.MatchOptions.LastAsPrefix {
+				return nil, errors.Errorf("FTS_MATCH_WORD distance > 0 or last_as_prefix = TRUE is not supported by the %s parser for column %s", parserType.SQLName(), column.OrigName)
+			}
 		}
 
 		clause.Fields = append(clause.Fields, expression.QueryField{
@@ -387,6 +392,22 @@ type ftsIndexCandidate struct {
 // evaluating one candidate index. Only the winning bindings are serialized.
 type ftsIndexBindings map[*expression.ScalarFunction]*expression.QueryClause
 
+// hasExactWordMatch excludes native filters generated from SQL predicates.
+// An explicit EXACT selector requires that analyzer on every eligible path.
+func (bindings ftsIndexBindings) hasExactWordMatch() bool {
+	for _, clause := range bindings {
+		if clause.ScoreMode != expression.FtsScoreModeInherit {
+			continue
+		}
+		for _, field := range clause.Fields {
+			if field.IndexField == string(ast.FullTextParserTypeExactV1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // additionalCoveredConditionCount excludes the required FTS predicates,
 // which every eligible candidate must already cover.
 func (c *ftsIndexCandidate) additionalCoveredConditionCount() int {
@@ -413,11 +434,13 @@ func selectFTSIndex(
 		return nil, errors.NewNoStackError("invalid full-text pushed-down condition index")
 	}
 
-	// Evaluate every current FTS path. A greater covered-condition count wins;
-	// retaining the existing winner on ties makes metadata order deterministic.
+	// Before text EXACT was supported, a parser-less match could only use a
+	// tokenizing index. Preserve that choice even when EXACT covers more filters.
+	// Within each group prefer greater coverage, then metadata order.
 	var bindingErr error
 	var matchedAcrossIndexes intset.FastIntSet
 	var best *ftsIndexCandidate
+	var bestUsesExact bool
 	for _, index := range ds.TableInfo.Indices {
 		if index == nil || !index.IsPublic() || index.FullTextInfo == nil {
 			continue
@@ -461,8 +484,11 @@ func selectFTSIndex(
 			coveredCondIndexes:   coveredCondIndexes,
 			rebuiltConds:         rebuiltConds,
 		}
-		if best == nil || candidate.additionalCoveredConditionCount() > best.additionalCoveredConditionCount() {
+		usesExact := bindings.hasExactWordMatch()
+		if best == nil || (bestUsesExact && !usesExact) ||
+			(usesExact == bestUsesExact && candidate.additionalCoveredConditionCount() > best.additionalCoveredConditionCount()) {
 			best = candidate
+			bestUsesExact = usesExact
 		}
 	}
 	if best != nil {

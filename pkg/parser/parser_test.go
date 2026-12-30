@@ -7825,6 +7825,26 @@ func TestFulltextSearch(t *testing.T) {
 
 	RunTest(t, []testCase{
 		{
+			src:     "SELECT fts_match_word('revov', title, body WITH PARSER EXACT, LAST_AS_PREFIX => true, operator => 'and', distance => 1) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'revov', `title`, `body` WITH PARSER EXACT, OPERATOR => 'AND', DISTANCE => 1, LAST_AS_PREFIX => TRUE) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('x', operator, distance, last_as_prefix, distance=>0, last_as_prefix=>FALSE) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'x', `operator`, `distance`, `last_as_prefix`, DISTANCE => 0, LAST_AS_PREFIX => FALSE) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('reocvery', title, transpositions => true, distance => 1) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'reocvery', `title`, DISTANCE => 1, TRANSPOSITIONS => TRUE) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('x', transpositions, TRANSPOSITIONS => FALSE) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'x', `transpositions`, TRANSPOSITIONS => FALSE) FROM `t`",
+		},
+		{
 			src:     "SELECT fts_match_word('hello', col1, col2 WITH PARSER STANDARD, t.col3 WITH PARSER nGram) FROM t",
 			ok:      true,
 			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1`, `col2` WITH PARSER STANDARD, `t`.`col3` WITH PARSER NGRAM) FROM `t`",
@@ -7848,6 +7868,17 @@ func TestFulltextSearch(t *testing.T) {
 			ok:  false,
 		},
 	}, false, false)
+
+	for _, args := range []string{
+		"distance => 1", "c, distance => 1, d", "c, distance => 1, DISTANCE => 2",
+		"c, operator => 'xor'", "c, operator => true", "c, distance => -1", "c, distance => 3",
+		"c, distance => '1'", "c, distance => true", "c, distance => 1.5", "c, distance => ?",
+		"c, last_as_prefix => 1", "c, last_as_prefix => 'TRUE'", "c, unknown => 'OR'",
+		"c, transpositions => 1", "c, transpositions => 'TRUE'", "c, transpositions => false, TRANSPOSITIONS => true",
+	} {
+		_, err := p.ParseOneStmt("select fts_match_word('x', "+args+") from t", "", "")
+		require.Error(t, err, args)
+	}
 
 	stmt, err := p.ParseOneStmt("SELECT fts_match_word('hello', col1, (col2), t.col3 WITH PARSER NGRAM) FROM t", "", "")
 	require.NoError(t, err)

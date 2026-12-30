@@ -90,6 +90,27 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	tk.MustExec("insert into t1 values (1, 'this is title', 'this is body')")
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
+	t.Run("score one word match and filter another with different options", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		const fuzzy = "fts_match_word('starter', title, distance => 2, transpositions => true)"
+		const noSwaps = "fts_match_word('starter', title, distance => 2)"
+		const from = " from t1 where " + fuzzy + " and " + noSwaps
+		const scored = "starter IN test.t1.title WITH PARSER STANDARD [operator=OR, distance=2, last_as_prefix=false, transpositions=true]"
+		const filtered = "starter IN test.t1.title WITH PARSER STANDARD [operator=OR, distance=2, last_as_prefix=false, transpositions=false]"
+		tk.MustContainErrMsg("explain select id from t1 where "+noSwaps+" order by "+fuzzy+" desc limit 5", "must match the one in WHERE")
+		tk.MustQuery("explain format='brief' select " + fuzzy + from + " order by " + fuzzy + " desc limit 5").
+			CheckContain("ftsIndex:top5 (" + scored + " AND filter(" + filtered + "))->_FTS_SCORE")
+		tk.MustQuery("explain format='brief' select " + noSwaps + from).
+			CheckContain("ftsIndex:(filter(" + scored + ") AND " + filtered + ")->_FTS_SCORE")
+		explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+		for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+			if scan, ok := op.Origin.(*physicalop.PhysicalTableScan); ok {
+				require.Contains(t, scan.ExplainNormalizedInfo(), "? IN test.t1.title WITH PARSER STANDARD [operator=?, distance=?, last_as_prefix=?, transpositions=?]")
+				return
+			}
+		}
+		t.Fatal("missing full-text scan")
+	})
 	t.Run("score request matches the pruned scan schema", func(t *testing.T) {
 		const match = "fts_match_word('starter', title)"
 		for _, tc := range []struct {
