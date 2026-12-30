@@ -448,6 +448,35 @@ func (b *builtinIntervalIntSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, 
 	return nil
 }
 
+func (b *builtinIntervalDecimalSig) vectorized() bool {
+	return true
+}
+
+func (b *builtinIntervalDecimalSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+	buf, err := b.bufAllocator.get()
+	if err != nil {
+		return err
+	}
+	defer b.bufAllocator.put(buf)
+	if err = b.args[0].VecEvalDecimal(ctx, input, buf); err != nil {
+		return err
+	}
+	targets := buf.Decimals()
+	result.ResizeInt64(input.NumRows(), false)
+	res := result.Int64s()
+	for i := range targets {
+		if buf.IsNull(i) {
+			res[i] = -1
+			continue
+		}
+		res[i], err = b.search(ctx, &targets[i], input.GetRow(i))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *builtinIntervalRealSig) vectorized() bool {
 	return true
 }

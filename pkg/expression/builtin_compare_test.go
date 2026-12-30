@@ -244,11 +244,20 @@ func TestIntervalFunc(t *testing.T) {
 	}()
 	sc.SetTypeFlags(oldTypeFlags.WithIgnoreTruncateErr(true))
 
+	lower := types.NewDecFromStringForTest("9223372036854775807")
+	upper := types.NewDecFromStringForTest("9223372036854775808")
 	for _, test := range []struct {
 		args   []types.Datum
 		ret    int64
 		getErr bool
 	}{
+		{types.MakeDatums(lower, upper), 0, false},
+		{types.MakeDatums(lower, nil, upper), 1, false},
+		{types.MakeDatums(lower, upper, nil), 0, false},
+		{types.MakeDatums(int64(9223372036854775806), nil, int64(9223372036854775807)), 1, false},
+		{types.MakeDatums(upper, lower), 1, false},
+		{types.MakeDatums(lower, 1, lower, upper), 2, false},
+		{types.MakeDatums(int64(9223372036854775807), upper), 0, false},
 		{types.MakeDatums(nil, 1, 2), -1, false},
 		{types.MakeDatums(1, 2, 3), 0, false},
 		{types.MakeDatums(2, 1, 3), 1, false},
@@ -307,6 +316,7 @@ func TestIntervalFuncCloneKeepsHasNullable(t *testing.T) {
 	for _, n := range []*Constant{
 		{Value: types.NewIntDatum(5), RetType: notNullIntTp},
 		{Value: types.NewFloat64Datum(5.5), RetType: notNullRealTp},
+		{Value: types.NewDecimalDatum(types.NewDecFromInt(5)), RetType: types.NewFieldType(mysql.TypeNewDecimal)},
 	} {
 		f, err := funcs[ast.Interval].getFunction(ctx, append([]Expression{n}, cols...))
 		require.NoError(t, err)

@@ -641,6 +641,13 @@ func (b *builtinIntervalIntSig) CloneWithArgs(args []Expression) builtinFunc {
 	return newSig
 }
 
+func (b *builtinIntervalDecimalSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinIntervalDecimalSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	newSig.hasNullable = b.hasNullable
+	return newSig
+}
+
 func (b *builtinIntervalRealSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinIntervalRealSig{}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)

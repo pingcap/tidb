@@ -47,6 +47,11 @@ func (s *builtinIntervalIntSig) SafeToShareAcrossSession() bool {
 }
 
 // SafeToShareAcrossSession implements BuiltinFunc.SafeToShareAcrossSession.
+func (s *builtinIntervalDecimalSig) SafeToShareAcrossSession() bool {
+	return false
+}
+
+// SafeToShareAcrossSession implements BuiltinFunc.SafeToShareAcrossSession.
 func (s *builtinIntervalRealSig) SafeToShareAcrossSession() bool {
 	return false
 }
