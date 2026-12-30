@@ -64,6 +64,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
@@ -910,12 +911,12 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
-			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			allowed, err := objstore.IsAllowedEndpoint(u, seCtx.GetSessionVars().GlobalVarsAccessor)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
 			if !allowed {
-				return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a cloud_storage_uri endpoint outside the allowed domains")
+				return exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(opt.Name, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
 			}
 			b, err := objstore.ParseBackendFromURL(u, nil)
 			if err != nil {
@@ -1788,6 +1789,7 @@ func newLoadDataParser(
 	sqlMode mysql.SQLMode,
 	charset *string,
 	csvConfig *config.CSVConfig,
+	fieldMappings []*FieldMapping,
 	dataStore storeapi.Storage,
 	dataFileInfo LoadDataReaderInfo,
 ) (parser mydump.Parser, err error) {
@@ -1845,6 +1847,15 @@ func newLoadDataParser(
 	if err != nil {
 		return nil, exeerrors.ErrLoadDataWrongFormatConfig.GenWithStack(err.Error())
 	}
+	if csvParser, ok := parser.(*mydump.CSVParser); ok {
+		binaryColumns := make([]bool, len(fieldMappings))
+		for i, mapping := range fieldMappings {
+			if col := mapping.Column; col != nil {
+				binaryColumns[i] = types.IsBinaryStr(&col.FieldType) || col.GetType() == mysql.TypeBit
+			}
+		}
+		csvParser.SetBinaryColumns(binaryColumns)
+	}
 	parser.SetLogger(litlog.Logger{Logger: logutil.Logger(ctx)})
 	return parser, nil
 }
@@ -1861,6 +1872,7 @@ func (e *LoadDataController) GetParser(
 		e.SQLMode,
 		e.Charset,
 		e.GenerateCSVConfig(),
+		e.FieldMappings,
 		e.dataStore,
 		dataFileInfo,
 	)

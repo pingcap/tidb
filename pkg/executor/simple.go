@@ -1465,22 +1465,24 @@ func addHistoricalData(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, use
 	return nil
 }
 
-// checkPasswordsMatch used to compare whether the password encrypted with mysql.AuthCachingSha2Password or mysql.AuthTiDBSM3Password is repeated.
-func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) (bool, error) {
+// checkPasswordsMatch checks whether oldPwd matches any valid password history entry
+// for mysql.AuthCachingSha2Password or mysql.AuthTiDBSM3Password.
+// Malformed legacy history rows are warned and skipped so they do not block password rotation.
+func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) bool {
 	for _, row := range rows {
 		if !row.IsNull(0) {
 			pwd := row.GetString(0)
 			authok, err := auth.CheckHashingPassword([]byte(pwd), oldPwd, authPlugin)
 			if err != nil {
-				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(err))
-				return false, err
+				logutil.BgLogger().Warn("skip malformed password history entry", zap.String("plugin", authPlugin), zap.Error(err))
+				continue
 			}
 			if authok {
-				return false, nil
+				return false
 			}
 		}
 	}
-	return true, nil
+	return true
 }
 
 func getUserPasswordNum(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, userDetail *userInfo) (deleteNum int64, err error) {
@@ -1530,7 +1532,7 @@ func fullRecordCheck(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, userD
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(rows, userDetail.authString, authPlugin), nil
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -1570,7 +1572,7 @@ func checkPasswordHistoryRule(ctx context.Context, sqlExecutor sqlexec.SQLExecut
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(rows, userDetail.authString, authPlugin), nil
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -1606,7 +1608,7 @@ func checkPasswordTimeRule(ctx context.Context, sqlExecutor sqlexec.SQLExecutor,
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(rows, userDetail.authString, authPlugin), nil
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}

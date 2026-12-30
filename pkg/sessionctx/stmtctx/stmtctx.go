@@ -266,7 +266,7 @@ type StatementContext struct {
 	// this cache is set on `StatementContext` because it has to be updated after each statement.
 	distSQLCtxCache struct {
 		init sync.Once
-		dctx *distsqlctx.DistSQLContext
+		dctx atomic.Pointer[distsqlctx.DistSQLContext]
 	}
 
 	// rangerCtxCache is used to persist all variables and tools needed by the `ranger`
@@ -315,7 +315,6 @@ type StatementContext struct {
 	contextutil.RangeFallbackHandler
 
 	IgnoreExplainIDSuffix bool
-	MultiSchemaInfo       *model.MultiSchemaInfo
 	// If the select statement was like 'select * from t as of timestamp ...' or in a stale read transaction
 	// or is affected by the tidb_read_staleness session variable, then the statement will be makred as isStaleness
 	// in stmtCtx
@@ -503,6 +502,8 @@ type StatementContext struct {
 	UseDynamicPruneMode bool
 	// ColRefFromPlan mark the column ref used by assignment in update statement.
 	ColRefFromUpdatePlan intset.FastIntSet
+	// SkipAlternativeLogicalPlans prevents re-evaluating unsafe expressions during plan rebuilds.
+	SkipAlternativeLogicalPlans bool
 	// AlternativeLogicalPlanDecorrelatedApply indicates whether the current logical
 	// optimization round decorrelated at least one Apply into Join.
 	AlternativeLogicalPlanDecorrelatedApply bool
@@ -611,6 +612,10 @@ type StatementContext struct {
 	// statement because its shape has no native count plan and
 	// tidb_enable_noop_functions is ON or WARN.
 	IgnoreCalcFoundRows bool
+
+	// HasNativeSelectForShare indicates whether the current statement contains a `for share`
+	// clause executing under native `tidb_enable_select_for_share` mode.
+	HasNativeSelectForShare bool
 
 	// OperatorNum is used to record the number of operators in the current logical plan.
 	OperatorNum uint64
@@ -778,6 +783,7 @@ const (
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
 func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
+	sc.SkipAlternativeLogicalPlans = false
 	sc.AlternativeLogicalPlanDecorrelatedApply = false
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = false
@@ -1362,6 +1368,7 @@ func (sc *StatementContext) ResetForRetry() {
 
 	// `TaskID` is reset, we'll need to reset distSQLCtx
 	sc.distSQLCtxCache.init = sync.Once{}
+	sc.distSQLCtxCache.dctx.Store(nil)
 }
 
 // GetExecDetails gets the execution details for the statement.
@@ -1545,10 +1552,16 @@ func (sc *StatementContext) TypeCtxOrDefault() types.Context {
 // the `create` function.
 func (sc *StatementContext) GetOrInitDistSQLFromCache(create func() *distsqlctx.DistSQLContext) *distsqlctx.DistSQLContext {
 	sc.distSQLCtxCache.init.Do(func() {
-		sc.distSQLCtxCache.dctx = create()
+		sc.distSQLCtxCache.dctx.Store(create())
 	})
 
-	return sc.distSQLCtxCache.dctx
+	return sc.distSQLCtxCache.dctx.Load()
+}
+
+// HasCachedDistSQLCtx reports whether this attempt has initialized DistSQL
+// without triggering initialization itself.
+func (sc *StatementContext) HasCachedDistSQLCtx() bool {
+	return sc.distSQLCtxCache.dctx.Load() != nil
 }
 
 // GetOrInitRangerCtxFromCache returns the `RangerContext` inside cache. If it didn't exist, return a new one created by

@@ -288,6 +288,8 @@ func (e *FastCheckTableExec) Open(ctx context.Context) error {
 	return nil
 }
 
+const fastCheckTableIndexConcurrency = 3
+
 // Next implements the Executor Next interface.
 func (e *FastCheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	if e.done || len(e.indexInfos) == 0 {
@@ -307,7 +309,7 @@ func (e *FastCheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	wctx := workerpool.NewContext(ctx)
 	op := operator.NewAsyncOperator(wctx,
 		workerpool.NewWorkerPool("checkIndex",
-			poolutil.CheckTable, 3, e.createWorker))
+			poolutil.CheckTable, fastCheckTableIndexConcurrency, e.createWorker))
 	op.SetSource(dc)
 	//nolint: errcheck
 	op.Open()
@@ -458,7 +460,7 @@ func (w *checkIndexWorker) quickPassGlobalChecksum(ctx context.Context, se sessi
 		tblName, rowChecksumExpr, tblName, idxCondition)
 	indexGlobalQuery := fmt.Sprintf(
 		"select /*+ AGG_TO_COP() */ bit_xor(%s), count(*) from %s use index(`%s`) where %s(0 = 0)",
-		rowChecksumExpr, tblName, idxInfo.Name, idxCondition)
+		rowChecksumExpr, tblName, escapeName(idxInfo.Name.O), idxCondition)
 
 	tableGlobalChecksum, tableGlobalCnt, err := getGlobalCheckSum(w.e.contextCtx, se, tableGlobalQuery)
 	if err != nil {
@@ -606,7 +608,7 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 			tblName, md5HandleAndIndexCol, groupByKey, tblName, idxCondition, whereKey, groupByKey)
 		idxQuery := fmt.Sprintf(
 			"select /*+ AGG_TO_COP() */ bit_xor(%s), %s, count(*) from %s use index(`%s`) where %s (%s = 0) group by%s",
-			md5HandleAndIndexCol, groupByKey, tblName, idxInfo.Name, idxCondition, whereKey, groupByKey)
+			md5HandleAndIndexCol, groupByKey, tblName, escapeName(idxInfo.Name.O), idxCondition, whereKey, groupByKey)
 
 		logger := logutil.BgLogger().With(
 			zap.String("table name", tblMeta.Name.String()),
@@ -719,7 +721,7 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 		groupByKey := fmt.Sprintf("((cast(%s as signed) - %d) %% %d)", md5Handle, offset, mod)
 		indexSQL := fmt.Sprintf(
 			"select /*+ AGG_TO_COP() */ %s, %s, %s from %s use index(`%s`) where %s(%s = 0) order by %s",
-			handleColumns, indexColumns, md5HandleAndIndexCol, tblName, idxInfo.Name, idxCondition, groupByKey, handleColumns)
+			handleColumns, indexColumns, md5HandleAndIndexCol, tblName, escapeName(idxInfo.Name.O), idxCondition, groupByKey, handleColumns)
 		tableSQL := fmt.Sprintf(
 			"select /*+ read_from_storage(tikv[%s]), AGG_TO_COP() */ %s, %s, %s from %s use index() where %s(%s = 0) order by %s",
 			tblName, handleColumns, indexColumns, md5HandleAndIndexCol, tblName, idxCondition, groupByKey, handleColumns)

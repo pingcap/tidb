@@ -1190,6 +1190,17 @@ const (
 	ErrCheckPartialIndexWithoutFastCheck        = 8273
 	ErrMaxKeysReadExceeded                      = 8274
 
+	// Affinity table group errors.
+	ErrAffinityTableGroupExists       = 8279
+	ErrAffinityTableGroupNotExists    = 8280
+	ErrAffinityTableGroupUnavailable  = 8281
+	ErrInvalidAffinityTableGroup      = 8282
+	ErrAffinityTableGroupIDBudget     = 8283
+	ErrAffinityTableGroupInconsistent = 8284
+	ErrAffinityTableGroupInUse        = 8285
+	ErrAffinityTableGroupSlotsUsedUp  = 8286
+	ErrAffinityTableGroupMember       = 8287
+
 	// [8800, 8900) are reserved for a downstream fork
 
 	// TiKV/PD/TiFlash errors.

@@ -50,6 +50,47 @@ func TestGrammar(t *testing.T) {
 	tk.MustGetErrCode("set session_states 1", errno.ErrParse)
 }
 
+func TestSessionStatesQueryDiagnostic(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	reader := testkit.NewTestKit(t, store)
+	restored := testkit.NewTestKit(t, store)
+	reader.MustExec(`set session_states '{"query-info":{"start_ts":101,"for_update_ts":102,"ru_consumption":3,"ru_v2_consumption":4,"error":"old diagnostic"}}'`)
+	info := reader.Session().GetSessionVars().LastQueryInfo
+	require.Empty(t, info.ErrMsg)
+	require.Equal(t, uint64(101), info.StartTS)
+	require.Equal(t, uint64(102), info.ForUpdateTS)
+	require.Equal(t, float64(3), info.RUConsumption)
+	require.Equal(t, float64(4), info.RUV2Consumption)
+
+	// Seed the diagnostic as it would be recorded by an executor on the current node.
+	info.ErrMsg = "current diagnostic"
+	reader.Session().GetSessionVars().LastQueryInfo = info
+	showSessionStatesAndSet(t, reader, restored)
+	require.Equal(t, info, restored.Session().GetSessionVars().LastQueryInfo)
+
+	t.Run("legacy warnings", func(t *testing.T) {
+		const state = `{"warnings":[
+			{"level":"Warning","err":{"code":1406,"message":"Data Too Long, field len 5, data len 17","rfccode":"types:1406"}},
+			{"level":"Error","err":{"code":1406,"message":"Data too long for column 'c' at row 1","rfccode":"types:1406"}},
+			{"level":"Note","msg":"ordinary note"}
+		]}`
+		restored.MustExec("set session_states " + strconv.Quote(state))
+		restored.MustQuery("show warnings").Check(testkit.Rows(
+			"Warning 1406 Data Too Long, field len 5, data len ?",
+			"Error 1406 Data too long for column 'c' at row 1",
+			"Note 1105 ordinary note",
+		))
+	})
+
+	t.Run("current warnings", func(t *testing.T) {
+		reader.MustQuery("select cast('sample' as char(2))").Check(testkit.Rows("sa"))
+		want := testkit.Rows("Warning 1406 Data Too Long, field len 2, data len 6")
+		reader.MustQuery("show warnings").Check(want)
+		showSessionStatesAndSet(t, reader, restored)
+		restored.MustQuery("show warnings").Check(want)
+	})
+}
+
 func TestUserVars(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

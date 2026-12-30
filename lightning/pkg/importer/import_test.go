@@ -429,6 +429,37 @@ func TestFilterColumns(t *testing.T) {
 			expectedFilteredColumns: []string{"b", "c_source", "c_schema", "c_table"},
 			expectedExtendValues:    []string{"01", "1", "1"},
 		},
+		// a headerless source must list the non-generated columns explicitly,
+		// because the encoder skips the generated ones (issue #74704)
+		{
+			columnNames:             []string{},
+			createTableSQL:          "CREATE TABLE t (a int primary key, b int as (a + 1) stored, c int)",
+			expectedFilteredColumns: []string{"a", "c"},
+			expectedExtendValues:    []string{},
+		},
+		{
+			columnNames:             []string{},
+			ignoreColsMap:           map[string]struct{}{"c": {}},
+			createTableSQL:          "CREATE TABLE t (a int primary key, b int as (a + 1) virtual, c int, d int)",
+			expectedFilteredColumns: []string{"a", "d"},
+			expectedExtendValues:    []string{},
+		},
+		{
+			columnNames: []string{},
+			extendData: mydump.ExtendColumnData{
+				Columns: []string{"c_source"},
+				Values:  []string{"01"},
+			},
+			createTableSQL:          "CREATE TABLE t (a int primary key, b int as (a + 1) stored, c_source varchar(11))",
+			expectedFilteredColumns: []string{"a", "c_source"},
+			expectedExtendValues:    []string{"01"},
+		},
+		{
+			columnNames:             []string{"a", "c"},
+			createTableSQL:          "CREATE TABLE t (a int primary key, b int as (a + 1) stored, c int)",
+			expectedFilteredColumns: []string{"a", "c"},
+			expectedExtendValues:    []string{},
+		},
 	}
 	for i, tc := range testCases {
 		t.Logf("test case #%d", i)
