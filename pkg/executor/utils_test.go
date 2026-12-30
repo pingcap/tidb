@@ -16,6 +16,7 @@ package executor
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -337,6 +338,61 @@ func TestEncodedPassword(t *testing.T) {
 	pwd, ok = encodedPassword(&u, "")
 	require.True(t, ok)
 	require.Equal(t, "", pwd)
+
+	// Strict hash validation for caching_sha2_password and tidb_sm3_password with AS '<hash>'.
+	validSalt := "01234567890123456789"
+	validDigest := strings.Repeat("a", 43)
+	validPayload := validSalt + validDigest
+	validHashes := []string{
+		"",
+		"$A$001$" + validPayload,
+		"$A$005$" + validPayload,
+		"$A$00A$" + validPayload,
+		"$A$FFF$" + validPayload,
+	}
+	invalidHashes := []string{
+		hashCachingString,
+		strings.Repeat("x", 58) + "$A$005$12345",
+		"$B$005$" + validPayload,
+		"$A$000$" + validPayload,
+		"$A$-01$" + validPayload,
+		"$A$+05$" + validPayload,
+		"$A$05$" + validSalt + strings.Repeat("a", 44),
+		"$A$0005$" + validSalt + strings.Repeat("a", 42),
+		"$A$005$" + strings.Repeat("s", 10) + "$" + strings.Repeat("d", 52),
+		"$A$005$short",
+		"$A$005$" + validPayload + "x",
+	}
+	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
+		for _, h := range validHashes {
+			spec := ast.UserSpec{
+				User: &auth.UserIdentity{Username: "test"},
+				AuthOpt: &ast.AuthOption{
+					AuthPlugin:   plugin,
+					ByAuthString: false,
+					ByHashString: true,
+					HashString:   h,
+				},
+			}
+			pwd, ok = encodedPassword(&spec, "")
+			require.True(t, ok, "plugin=%s hash=%q", plugin, h)
+			require.Equal(t, h, pwd)
+		}
+		for _, h := range invalidHashes {
+			spec := ast.UserSpec{
+				User: &auth.UserIdentity{Username: "test"},
+				AuthOpt: &ast.AuthOption{
+					AuthPlugin:   plugin,
+					ByAuthString: false,
+					ByHashString: true,
+					HashString:   h,
+				},
+			}
+			pwd, ok = encodedPassword(&spec, "")
+			require.False(t, ok, "plugin=%s hash=%q", plugin, h)
+			require.Equal(t, "", pwd)
+		}
+	}
 }
 
 func TestCancelMaterializedViewJobPrecheckErrorNotRewritten(t *testing.T) {

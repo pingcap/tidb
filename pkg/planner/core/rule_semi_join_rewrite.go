@@ -22,9 +22,8 @@ import (
 )
 
 // SemiJoinRewriter rewrites semi join to inner join with aggregation.
-// Note: This rewriter is only used for exists subquery.
-// And it also requires the hint `SEMI_JOIN_REWRITE` or variable tidb_opt_enable_sem_join_rewrite
-// to be set.
+// It applies to semi joins from EXISTS or IN when SEMI_JOIN_REWRITE() or
+// tidb_opt_enable_semi_join_rewrite is enabled.
 // For example:
 //
 //	select * from t where exists (select /*+ SEMI_JOIN_REWRITE() */ * from s where s.a = t.a);

@@ -1546,6 +1546,16 @@ func (*SchemaTracker) AlterPlacementPolicy(_ sessionctx.Context, _ *ast.AlterPla
 	return nil
 }
 
+// CreateAffinityTableGroup implements the DDL interface, it's no-op in DM's case.
+func (*SchemaTracker) CreateAffinityTableGroup(_ sessionctx.Context, _ *ast.CreateAffinityTableGroupStmt) error {
+	return nil
+}
+
+// DropAffinityTableGroup implements the DDL interface, it's no-op in DM's case.
+func (*SchemaTracker) DropAffinityTableGroup(_ sessionctx.Context, _ *ast.DropAffinityTableGroupStmt) error {
+	return nil
+}
+
 // AddResourceGroup implements the DDL interface, it's no-op in DM's case.
 func (*SchemaTracker) AddResourceGroup(_ sessionctx.Context, _ *ast.CreateResourceGroupStmt) error {
 	return nil

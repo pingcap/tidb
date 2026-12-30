@@ -3888,6 +3888,7 @@ func TestDDL(t *testing.T) {
 		{"CREATE FULLTEXT INDEX idx ON t (a)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`)"},
 		{"CREATE FULLTEXT INDEX IF NOT EXISTS idx ON t (a)", true, "CREATE FULLTEXT INDEX IF NOT EXISTS `idx` ON `t` (`a`)"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ident", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER `ident`"},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER JaPaNeSe", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER JAPANESE"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER `ngram`", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM"},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (MIN_GRAM = 2, MAX_GRAM = 3)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 3)"},
@@ -3901,6 +3902,7 @@ func TestDDL(t *testing.T) {
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER exact(MIN_GRAM = 3)", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER path_hierarchy(MAX_GRAM = 3)", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER multilingual(DELIMITER = '/')", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER japanese(MIN_GRAM = 2)", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a, b, c) WITH PARSER ngram(MIN_GRAM = 2, MAX_GRAM = 4)", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a`, `b`, `c`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 4)"},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (standard), b WITH (exact), c WITH (path_hierarchy))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD), `b` WITH (EXACT), `c` WITH (PATH_HIERARCHY))"},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (`standard`, `ngram`(MIN_GRAM = 2)))", true, "CREATE FULLTEXT INDEX `idx` ON `t` (`a` WITH (STANDARD, NGRAM(MIN_GRAM = 2)))"},
@@ -3912,6 +3914,7 @@ func TestDDL(t *testing.T) {
 		{"ALTER TABLE t ADD FULLTEXT INDEX (a WITH (standard, multilingual), b WITH (ngram(MIN_GRAM = 3), exact), c WITH (path_hierarchy(DELIMITER = '/')))", true, "ALTER TABLE `t` ADD FULLTEXT(`a` WITH (STANDARD, MULTILINGUAL), `b` WITH (NGRAM(MIN_GRAM = 3), EXACT), `c` WITH (PATH_HIERARCHY(DELIMITER = '/')))"},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (ngram(MIN_GRAM = 2, MIN_GRAM = 3)))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (exact(MIN_GRAM = 3)))", false, ""},
+		{"CREATE FULLTEXT INDEX idx ON t (a WITH (japanese(DELIMITER = '/')))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (path_hierarchy(MAX_GRAM = 3)))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a WITH (ngram(DELIMITER = '/')))", false, ""},
 		{"CREATE FULLTEXT INDEX idx ON t (a) WITH PARSER ngram (`MIN_GRAM` = 2)", false, ""},
@@ -6562,6 +6565,19 @@ func TestExplain(t *testing.T) {
 		{"EXPLAIN ALTER TABLE t1 ADD INDEX (a)", true, "EXPLAIN FORMAT = 'row' ALTER TABLE `t1` ADD INDEX(`a`)"},
 		{"EXPLAIN ALTER TABLE t1 ADD a varchar(255)", true, "EXPLAIN FORMAT = 'row' ALTER TABLE `t1` ADD COLUMN `a` VARCHAR(255)"},
 		{"EXPLAIN FORMAT = TIDB_JSON FOR CONNECTION 1", true, "EXPLAIN FORMAT = 'TIDB_JSON' FOR CONNECTION 1"},
+		{"EXPLAIN FORMAT = VARS SELECT 1", true, "EXPLAIN FORMAT = 'VARS' SELECT 1"},
+		{"EXPLAIN FORMAT = vars SELECT 1", true, "EXPLAIN FORMAT = 'vars' SELECT 1"},
+		{"EXPLAIN FORMAT = 'vars' SELECT 1", true, "EXPLAIN FORMAT = 'vars' SELECT 1"},
+		// VARS is not a parser keyword: the format name is accepted as a plain identifier and
+		// validated later, so vars stays usable as an identifier everywhere.
+		{"SELECT vars FROM vars", true, "SELECT `vars` FROM `vars`"},
+		{"CALL vars()", true, "CALL `vars`()"},
+		{"CREATE ROLE vars", true, "CREATE ROLE `vars`@`%`"},
+		{"SET ROLE vars", true, "SET ROLE `vars`@`%`"},
+		{"GRANT vars TO u1", true, "GRANT `vars`@`%` TO `u1`@`%`"},
+		{"SELECT vars()", true, "SELECT VARS()"},
+		{"SELECT `vars`()", true, "SELECT VARS()"},
+		{"CREATE TABLE t (a INT DEFAULT vars())", true, "CREATE TABLE `t` (`a` INT DEFAULT (VARS()))"},
 		{"EXPLAIN FORMAT = tidb_json SELECT 1", true, "EXPLAIN FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN ANALYZE FORMAT = tidb_json SELECT 1", true, "EXPLAIN ANALYZE FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN 'sqldigest'", true, "EXPLAIN FORMAT = 'row' 'sqldigest'"},
@@ -7828,6 +7844,11 @@ func TestFulltextSearch(t *testing.T) {
 			src:     "SELECT fts_match_word('hello', col1 WITH PARSER EXACT, col2 WITH PARSER PATH_HIERARCHY, col3 WITH PARSER MULTILINGUAL) FROM t",
 			ok:      true,
 			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1` WITH PARSER EXACT, `col2` WITH PARSER PATH_HIERARCHY, `col3` WITH PARSER MULTILINGUAL) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('東京', col1 WITH PARSER japanese) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'東京', `col1` WITH PARSER JAPANESE) FROM `t`",
 		},
 		{
 			src: "SELECT fts_match_word('hello', col1@'STANDARD_V1') FROM t",
@@ -9110,6 +9131,24 @@ func TestTableAffinityOption(t *testing.T) {
 		{"create table t (a int) AFFINITY 1", false, ""},
 		{"create table t (a int) AFFINITY = 1", false, ""},
 		{"create table t (a int) AFFINITY", false, ""},
+
+		// affinity table group option
+		{"create table t (a int) affinity table group = g partition by hash (a) partitions 4", true, "CREATE TABLE `t` (`a` INT) AFFINITY TABLE GROUP = `g` PARTITION BY HASH (`a`) PARTITIONS 4"},
+		{"create table t (a int) AFFINITY TABLE GROUP g", true, "CREATE TABLE `t` (`a` INT) AFFINITY TABLE GROUP = `g`"},
+		{"create table t (a int) affinity table group 'G1'", true, "CREATE TABLE `t` (`a` INT) AFFINITY TABLE GROUP = `G1`"},
+		{"create table t (a int) affinity table group = `select`", true, "CREATE TABLE `t` (`a` INT) AFFINITY TABLE GROUP = `select`"},
+		{"create table t (a int) affinity table group = 'a`b-c'", true, "CREATE TABLE `t` (`a` INT) AFFINITY TABLE GROUP = `a``b-c`"},
+		{"create table t (a int) /*T![affinity_table_group] AFFINITY TABLE GROUP=`g` */", true, "CREATE TABLE `t` (`a` INT) AFFINITY TABLE GROUP = `g`"},
+		{"create table t (a int) affinity = 'partition' affinity table group = g", true, "CREATE TABLE `t` (`a` INT) AFFINITY = 'partition' AFFINITY TABLE GROUP = `g`"},
+		{"alter table t affinity table group = g", true, "ALTER TABLE `t` AFFINITY TABLE GROUP = `g`"},
+		{"alter table t affinity table group 'g', comment 'c'", true, "ALTER TABLE `t` AFFINITY TABLE GROUP = `g`, COMMENT = 'c'"},
+		{"create table t (a int) affinity table group", false, ""},
+		{"create table t (a int) affinity table group = db.g", false, ""},
+		{"create table t (a int) affinity table group = 1", false, ""},
+		{"create table t (a int) affinity table g", false, ""},
+		{"create table t (a int) affinity group g", false, ""},
+		{"create table t (a int) partition by hash (a) (partition p0 affinity table group = g)", false, ""},
+		{"alter table t affinity table group = g, affinity_policy = 'fixed'", false, ""},
 	}
 
 	RunTest(t, table, false, false)
@@ -9205,6 +9244,92 @@ func TestTableAffinityPolicy(t *testing.T) {
 			require.Equal(t, spec.AffinityPolicy, reparsed.(*ast.AlterTableStmt).Specs[0].AffinityPolicy)
 			require.Equal(t, "ALTER TABLE `t` AFFINITY_POLICY = "+tc.restoredLit, sql.String())
 		})
+	}
+}
+
+func TestAffinityTableGroupStatements(t *testing.T) {
+	table := []testCase{
+		{"create affinity table group g partitions 4", true, "CREATE AFFINITY TABLE GROUP `g` PARTITIONS 4"},
+		{"CREATE AFFINITY TABLE GROUP IF NOT EXISTS tpcc_atg PARTITIONS 128 MEMBER_SLOTS = 65536", true, "CREATE AFFINITY TABLE GROUP IF NOT EXISTS `tpcc_atg` PARTITIONS 128 MEMBER_SLOTS = 65536"},
+		{"create affinity table group g partitions 4 member_slots 16", true, "CREATE AFFINITY TABLE GROUP `g` PARTITIONS 4 MEMBER_SLOTS = 16"},
+		{"create affinity table group g partitions 4 member_slots = 0", true, "CREATE AFFINITY TABLE GROUP `g` PARTITIONS 4 MEMBER_SLOTS = 0"},
+		{"create affinity table group `select` partitions 1", true, "CREATE AFFINITY TABLE GROUP `select` PARTITIONS 1"},
+		{"create affinity table group `a``b-c` partitions 1", true, "CREATE AFFINITY TABLE GROUP `a``b-c` PARTITIONS 1"},
+		{"create affinity table group member_slots partitions 2 member_slots 3", true, "CREATE AFFINITY TABLE GROUP `member_slots` PARTITIONS 2 MEMBER_SLOTS = 3"},
+		{"drop affinity table group g", true, "DROP AFFINITY TABLE GROUP `g`"},
+		{"drop affinity table group if exists `select`", true, "DROP AFFINITY TABLE GROUP IF EXISTS `select`"},
+		{"admin repair affinity table group g", true, "ADMIN REPAIR AFFINITY TABLE GROUP `g`"},
+		{"admin repair affinity table group `a``b-c` force", true, "ADMIN REPAIR AFFINITY TABLE GROUP `a``b-c` FORCE"},
+		{"/*T![affinity_table_group] admin repair affinity table group g force */", true, "ADMIN REPAIR AFFINITY TABLE GROUP `g` FORCE"},
+		{"show affinity table groups", true, "SHOW AFFINITY TABLE GROUPS"},
+		{"show affinity table groups like 'g%'", true, "SHOW AFFINITY TABLE GROUPS LIKE _UTF8MB4'g%'"},
+		{"show affinity table groups where Remaining_slots < 10", true, "SHOW AFFINITY TABLE GROUPS WHERE `Remaining_slots`<10"},
+		{"show affinity table group status g", true, "SHOW AFFINITY TABLE GROUP STATUS `g`"},
+		{"show affinity table group status g where single_region = 'NO'", true, "SHOW AFFINITY TABLE GROUP STATUS `g` WHERE `single_region`=_UTF8MB4'NO'"},
+		{"show affinity table group status `select`", true, "SHOW AFFINITY TABLE GROUP STATUS `select`"},
+		{"show create affinity table group g", true, "SHOW CREATE AFFINITY TABLE GROUP `g`"},
+		{"show create affinity table group `a``b-c`", true, "SHOW CREATE AFFINITY TABLE GROUP `a``b-c`"},
+
+		{"create affinity table group g partitions 4 Member_Slots = 8", true, "CREATE AFFINITY TABLE GROUP `g` PARTITIONS 4 MEMBER_SLOTS = 8"},
+		{"create affinity table group g partitions 4 MEMBER_SLOTS 8", true, "CREATE AFFINITY TABLE GROUP `g` PARTITIONS 4 MEMBER_SLOTS = 8"},
+
+		// MEMBER_SLOTS is not a keyword, so names that only accept plain identifiers still parse.
+		{"create role member_slots", true, "CREATE ROLE `member_slots`@`%`"},
+		{"call member_slots()", true, "CALL `member_slots`()"},
+		{"grant member_slots to u", true, "GRANT `member_slots`@`%` TO `u`@`%`"},
+		{"create database member_slots", true, "CREATE DATABASE `member_slots`"},
+		{"create table member_slots.member_slots (member_slots int)", true, "CREATE TABLE `member_slots`.`member_slots` (`member_slots` INT)"},
+		{"select member_slots from member_slots.member_slots", true, "SELECT `member_slots` FROM `member_slots`.`member_slots`"},
+
+		{"create affinity table group db.g partitions 4", false, ""},
+		{"create affinity table group g", false, ""},
+		{"create affinity table group g partitions = 4", false, ""},
+		{"create affinity table group g partitions 'a'", false, ""},
+		{"create affinity table group g member_slots 4 partitions 4", false, ""},
+		{"create affinity table group g partitions 4 member_slots 4 member_slots 4", false, ""},
+		{"create affinity table group g partitions 4 `member_slots` = 8", false, ""},
+		{"create affinity table group g partitions 4 member_slot = 8", false, ""},
+		{"create affinity table group g partitions 4 slots 8", false, ""},
+		{"create affinity table group g partitions 4 member_slots", false, ""},
+		{"create affinity table group g partitions 4 placement policy p", false, ""},
+		{"create affinity table group g partitions 4 comment 'c'", false, ""},
+		{"create or replace affinity table group g partitions 4", false, ""},
+		{"create affinity group g partitions 4", false, ""},
+		{"alter affinity table group g partitions 8", false, ""},
+		{"alter affinity table group g member_slots 8", false, ""},
+		{"drop affinity table group db.g", false, ""},
+		{"drop affinity table group g, h", false, ""},
+		{"admin repair affinity table group db.g", false, ""},
+		{"admin repair affinity table group g force force", false, ""},
+		{"show affinity table `groups`", false, ""},
+		{"show affinity table group status g like 'x'", false, ""},
+		{"show affinity table group status", false, ""},
+		{"show affinity table group status db.g", false, ""},
+		{"show affinity table status g", false, ""},
+		{"show affinity table foo", false, ""},
+		{"show create affinity table group db.g", false, ""},
+	}
+	// GROUPS is a keyword only when window functions are enabled.
+	RunTest(t, table, false, false)
+	RunTest(t, table, true, false)
+
+	// Quoted identifiers under ANSI_QUOTES must not match identifier-based keywords.
+	pANSI := parser.New()
+	pANSI.SetSQLMode(mysql.ModeANSIQuotes)
+	for _, sql := range []string{
+		`create affinity table group g partitions 4 "member_slots" = 8`,
+		`show affinity table "groups"`,
+	} {
+		_, err := pANSI.ParseOneStmt(sql, "", "")
+		require.Error(t, err, sql)
+	}
+
+	// Existing SHOW AFFINITY keeps parsing to the same statement type.
+	p := parser.New()
+	for _, sql := range []string{"show affinity", "show affinity like 't%'", "show affinity where table_name = 't'"} {
+		stmt, err := p.ParseOneStmt(sql, "", "")
+		require.NoError(t, err, sql)
+		require.EqualValues(t, ast.ShowAffinity, stmt.(*ast.ShowStmt).Tp, sql)
 	}
 }
 

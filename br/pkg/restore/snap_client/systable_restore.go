@@ -187,6 +187,7 @@ var unRecoverableTable = map[string]map[string]struct{}{
 		// cannot be meaningfully restored into another cluster.
 		"tidb_mview_refresh_info":             {},
 		"tidb_mview_fast_refresh_source_info": {},
+		"tidb_mvservice_schedule_sync_state":  {},
 		"tidb_mlog_purge_info":                {},
 		"tidb_mview_refresh_hist":             {},
 		"tidb_mview_refresh_alert":            {},

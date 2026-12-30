@@ -1787,6 +1787,8 @@ func (c *fromUnixTimeFunctionClass) getFunction(ctx BuildContext, args []Express
 			//used to adjust FromUnixTime precision #Fixbug35184
 			if x.FuncName.L == ast.Cast {
 				if x.RetType.GetDecimal() == 0 && (x.RetType.GetType() == mysql.TypeNewDecimal) {
+					x = cloneIfShared(ctx.GetEvalCtx(), x).(*ScalarFunction)
+					bf.args[0] = x
 					x.RetType.SetDecimal(6)
 					fieldLen := min(x.RetType.GetFlen()+6, mysql.MaxDecimalWidth)
 					x.RetType.SetFlen(fieldLen)
@@ -2802,6 +2804,7 @@ func (c *extractFunctionClass) getFunction(ctx BuildContext, args []Expression) 
 			if err != nil {
 				return nil, err
 			}
+			bf.args[1] = cloneIfShared(ctx.GetEvalCtx(), bf.args[1])
 			bf.args[1].GetType(ctx.GetEvalCtx()).SetDecimal(int(types.MaxFsp))
 			sig = &builtinExtractDatetimeFromStringSig{bf}
 			sig.setPbCode(tipb.ScalarFuncSig_ExtractDatetimeFromString)
@@ -3797,9 +3800,10 @@ func (c *addSubDateFunctionClass) getFunction(ctx BuildContext, args []Expressio
 		}
 	} else if dateEvalTp == types.ETDuration {
 		if types.IsDateUnit(unit) && unit != "DAY_MICROSECOND" {
-			// First arg is time and unit contains YMD (except DAY_MICROSECOND), return datetime.
+			// Arithmetic on TIME fills in the current date when it returns DATETIME.
 			resultTp = mysql.TypeDatetime
 			resultEvalTp = types.ETDatetime
+			markTimeDependent(ctx)
 		} else {
 			// First arg is time and unit contains no YMD or is DAY_MICROSECOND, return time.
 			resultTp = mysql.TypeDuration

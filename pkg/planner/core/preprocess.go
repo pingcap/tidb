@@ -91,6 +91,11 @@ func useProvidedInfoSchemaAsIs(p *preprocessor) {
 	p.useInfoSchemaAsIs = true
 }
 
+func forMViewSchemaInference(proc *preprocessor) {
+	useProvidedInfoSchemaAsIs(proc)
+	proc.flag |= inMViewSchemaInference
+}
+
 // TryAddExtraLimit trys to add an extra limit for SELECT or UNION statement when sql_select_limit is set.
 func TryAddExtraLimit(ctx sessionctx.Context, node ast.StmtNode) ast.StmtNode {
 	if ctx.GetSessionVars().SelectLimit == math.MaxUint64 || ctx.GetSessionVars().InRestrictedSQL {
@@ -189,6 +194,7 @@ const (
 	inImportInto
 	// inAnalyze is set when visiting an analyze statement.
 	inAnalyze
+	inMViewSchemaInference
 )
 
 // PreprocessorReturn is used to retain information obtained in the preprocessor.
@@ -579,8 +585,9 @@ func (p *preprocessor) extractSchema(in ast.Node) []ast.CIStr {
 		dbNames = append(dbNames, p.extractUpdateSchemas(node)...)
 	case *ast.SelectStmt:
 		if node.LockInfo != nil {
+			vars := p.sctx.GetSessionVars()
 			if logicalop.IsSelectForUpdateLockType(node.LockInfo.LockType) ||
-				(logicalop.IsSelectForShareLockType(node.LockInfo.LockType) && p.sctx.GetSessionVars().SharedLockPromotion) {
+				(node.LockInfo.IsForShare() && (vars.EnableSelectForShare || vars.SharedLockPromotion)) {
 				allTables := func(*ast.TableName, *resolve.TableNameW) bool { return true }
 				dbNames = append(dbNames, p.schemasForMatchingTables(node.LockInfo.Tables, allTables)...)
 				if len(dbNames) == 0 {
@@ -993,8 +1000,9 @@ func (p *preprocessor) tableByName(tn *ast.TableName) (table.Table, error) {
 	sName := ast.NewCIStr(currentDB)
 	is := p.ensureInfoSchema()
 
-	// for 'SHOW CREATE VIEW/SEQUENCE ...' statement, ignore local temporary tables.
-	if p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence || p.showTp == ast.ShowCreateMaterializedView || p.showTp == ast.ShowCreateMaterializedViewLog || p.showTp == ast.ShowMaterializedViewRemainLogs || p.showTp == ast.ShowMaterializedViewLogWaitPurge) {
+	// Cascades and some SHOW statements must resolve names without local temporary tables.
+	ignoreLocal := p.resolveCtx != nil && p.resolveCtx.IgnoreLocalTemporaryTables
+	if ignoreLocal || p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence || p.showTp == ast.ShowCreateMaterializedView || p.showTp == ast.ShowCreateMaterializedViewLog || p.showTp == ast.ShowMaterializedViewRemainLogs || p.showTp == ast.ShowMaterializedViewLogWaitPurge) {
 		is = temptable.DetachLocalTemporaryTableInfoSchema(is)
 	}
 
@@ -1457,7 +1465,8 @@ func (p *preprocessor) checkCreateTableGrammar(stmt *ast.CreateTableStmt) {
 			}
 		}
 	}
-	if p.err = checkUnsupportedTableOptions(stmt.Options); p.err != nil {
+	// ADMIN REPAIR TABLE keeps the old physical IDs, so it cannot create a member.
+	if p.err = checkUnsupportedTableOptions(stmt.Options, p.flag&inRepairTable == 0); p.err != nil {
 		return
 	}
 	if stmt.Select != nil {
@@ -1512,6 +1521,9 @@ func (p *preprocessor) checkCreateViewWithSelect(stmt ast.Node) {
 			return
 		}
 		if s.LockInfo != nil && s.LockInfo.LockType != ast.SelectLockNone {
+			if p.rejectSkipLocked(s.LockInfo) {
+				return
+			}
 			s.LockInfo.LockType = ast.SelectLockNone
 			return
 		}
@@ -1821,33 +1833,42 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 	p.err = checkIndexSpecs(stmt.Option, stmt.Keys)
 }
 
+func (p *preprocessor) rejectSkipLocked(lock *ast.SelectLockInfo) bool {
+	if lock != nil && (lock.LockType == ast.SelectLockForUpdateSkipLocked || lock.LockType == ast.SelectLockForShareSkipLocked) {
+		p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SKIP LOCKED")
+		return true
+	}
+	return false
+}
+
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
-	noopFuncsMode := p.sctx.GetSessionVars().NoopFuncsMode
-	if noopFuncsMode == variable.OnInt {
-		// Set `ForShareLockEnabledByNoop` properly before returning.
-		// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-		// executed as `for update` statements despite setting of noop functions.
-		if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-			stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
-			!p.sctx.GetSessionVars().SharedLockPromotion {
-			p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
-		}
+	if p.rejectSkipLocked(stmt.LockInfo) {
 		return
 	}
-	// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-	// executed as `for update` statements.
-	if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-		stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
-		!p.sctx.GetSessionVars().SharedLockPromotion {
-		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE")
-		if noopFuncsMode == variable.OffInt {
-			p.err = err
-			return
-		}
-		// NoopFuncsMode is Warn, append an error
-		p.sctx.GetSessionVars().StmtCtx.AppendWarning(err)
-		p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
+	if stmt.LockInfo.IsForShare() {
+		p.err = checkForShareMode(p.sctx.GetSessionVars())
 	}
+}
+
+// Prepared statements must check the current mode again at EXECUTE.
+func checkForShareMode(vars *variable.SessionVars) error {
+	if vars.EnableSelectForShare {
+		vars.StmtCtx.HasNativeSelectForShare = true
+		return nil
+	}
+	if vars.SharedLockPromotion {
+		return nil
+	}
+	if vars.NoopFuncsMode != variable.OnInt {
+		if vars.NoopFuncsMode == variable.OffInt {
+			return expression.ErrFunctionsNoopImpl.GenWithStack("FOR SHARE (LOCK IN SHARE MODE) is disabled; " +
+				"on TiDB Classic, set tidb_enable_select_for_share=ON in a pessimistic READ COMMITTED or REPEATABLE READ transaction " +
+				"(tidb_enable_noop_functions alone does not lock rows)")
+		}
+		vars.StmtCtx.AppendWarning(expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE"))
+	}
+	vars.StmtCtx.ForShareLockEnabledByNoop = true
+	return nil
 }
 
 func (p *preprocessor) checkGroupBy(stmt *ast.GroupByClause) {
@@ -1939,7 +1960,7 @@ func (p *preprocessor) checkAlterTableGrammar(stmt *ast.AlterTableStmt) {
 				return
 			}
 		}
-		if p.err = checkUnsupportedTableOptions(spec.Options); p.err != nil {
+		if p.err = checkUnsupportedTableOptions(spec.Options, false); p.err != nil {
 			return
 		}
 		switch spec.Tp {
@@ -2008,7 +2029,7 @@ func checkIndexInfo(indexName string, indexPartSpecifications []*ast.IndexPartSp
 }
 
 // checkUnsupportedTableOptions checks if there exists unsupported table options
-func checkUnsupportedTableOptions(options []*ast.TableOption) error {
+func checkUnsupportedTableOptions(options []*ast.TableOption, allowAffinityTableGroup bool) error {
 	var err error
 	for _, option := range options {
 		switch option.Tp {
@@ -2018,6 +2039,10 @@ func checkUnsupportedTableOptions(options []*ast.TableOption) error {
 			err = dbterror.ErrTableOptionInsertMethodUnsupported
 		case ast.TableOptionEngine:
 			err = checkTableEngine(option.StrValue)
+		case ast.TableOptionAffinityTableGroup:
+			if !allowAffinityTableGroup {
+				err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("AFFINITY TABLE GROUP")
+			}
 		}
 		if err != nil {
 			return err
@@ -2287,7 +2312,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		return
 	}
 
-	if p.stmtTp == TypeSelect {
+	if p.stmtTp == TypeSelect && p.flag&inMViewSchemaInference == 0 {
 		if p.err = p.staleReadProcessor.OnSelectTable(tn); p.err != nil {
 			return
 		}

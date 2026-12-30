@@ -412,15 +412,15 @@ func (s *Syncer) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 // Reload reloads InfoSchema.
 // It's public in order to do the test.
 func (s *Syncer) Reload() error {
+	// Serialize test failures too, so a failed reload waits for earlier loads.
+	s.m.Lock()
+	defer s.m.Unlock()
+
 	failpoint.Inject("ErrorMockReloadFailed", func(val failpoint.Value) {
 		if val.(bool) {
 			failpoint.Return(errors.New("mock reload failed"))
 		}
 	})
-
-	// Lock here for only once at the same time.
-	s.m.Lock()
-	defer s.m.Unlock()
 
 	startTime := time.Now()
 	ver, err := s.store.CurrentVersion(kv.GlobalTxnScope)
