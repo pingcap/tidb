@@ -328,6 +328,30 @@ func IsLocal(u *url.URL) bool {
 	return u.Scheme == "local" || u.Scheme == "file" || u.Scheme == ""
 }
 
+// UsesCredentialsFile reports whether parsing a GCS backend can read a server
+// file. Check all aliases before ExtractQueryParameters selects a value.
+func UsesCredentialsFile(u *url.URL) bool {
+	if u.Scheme != "gs" && u.Scheme != "gcs" {
+		return false
+	}
+	values, err := ParseQuery(u)
+	if err != nil {
+		// The backend rejects malformed queries before applying any options.
+		return false
+	}
+	for key, params := range values {
+		if NormalizeQueryParameterKey(key) != "credentials-file" {
+			continue
+		}
+		for _, param := range params {
+			if param != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // IsS3Like returns true if the URL is an S3 like store URL.
 func IsS3Like(u *url.URL) bool {
 	return u.Scheme == "s3" || u.Scheme == "oss"
