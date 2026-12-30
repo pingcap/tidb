@@ -62,6 +62,9 @@ type rollbackSymAction struct {
 
 type rollbackBranch struct {
 	label            string
+	cases            map[string]bool
+	isDefault        bool
+	fromSwitch       bool
 	callees          map[string]bool
 	setsRollbackDone bool
 	setsCancelled    bool
@@ -79,6 +82,7 @@ type rollbackSymFunc struct {
 	createsAffinityGroups   bool
 	deletesAffinityGroups   bool
 	rollbackBranches        []rollbackBranch
+	rollingbackVariants     map[string]bool
 }
 
 type cancelAffinityCase struct {
@@ -224,6 +228,15 @@ func isBareIsRollingbackCall(expr ast.Expr) bool {
 	return ok && sel.Sel.Name == "IsRollingback"
 }
 
+func isFailpointCall(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	ident, ok := sel.X.(*ast.Ident)
+	return ok && ident.Name == "failpoint"
+}
+
 func scanRollbackBranch(label string, stmts []ast.Stmt, workerVars map[string]bool) rollbackBranch {
 	b := rollbackBranch{
 		label:   label,
@@ -246,6 +259,9 @@ func scanRollbackBranch(label string, stmts []ast.Stmt, workerVars map[string]bo
 					}
 				}
 			case *ast.CallExpr:
+				if isFailpointCall(node) {
+					return false
+				}
 				switch fun := node.Fun.(type) {
 				case *ast.Ident:
 					b.callees["func:"+fun.Name] = true
@@ -284,18 +300,24 @@ func extractRollbackBranches(ifBody *ast.BlockStmt, workerVars map[string]bool) 
 				continue
 			}
 			label := "default"
+			cases := make(map[string]bool, len(cc.List))
 			if len(cc.List) > 0 {
 				names := make([]string, 0, len(cc.List))
 				for _, expr := range cc.List {
 					if selName, ok := modelSelectorName(expr); ok {
 						names = append(names, selName)
+						cases[selName] = true
 					} else {
 						names = append(names, fmt.Sprintf("%T", expr))
 					}
 				}
 				label = strings.Join(names, ",")
 			}
-			branches = append(branches, scanRollbackBranch(label, cc.Body, workerVars))
+			br := scanRollbackBranch(label, cc.Body, workerVars)
+			br.fromSwitch = true
+			br.isDefault = len(cc.List) == 0
+			br.cases = cases
+			branches = append(branches, br)
 		}
 		if len(branches) > 0 {
 			return branches
@@ -304,14 +326,51 @@ func extractRollbackBranches(ifBody *ast.BlockStmt, workerVars map[string]bool) 
 	return []rollbackBranch{scanRollbackBranch("rollback", ifBody.List, workerVars)}
 }
 
+func stmtsSetJobStateRollingback(stmts []ast.Stmt) bool {
+	found := false
+	for _, stmt := range stmts {
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			switch node := n.(type) {
+			case *ast.CallExpr:
+				if isFailpointCall(node) {
+					return false
+				}
+			case *ast.AssignStmt:
+				for _, rhs := range node.Rhs {
+					if selName, ok := modelSelectorName(rhs); ok && selName == "JobStateRollingback" {
+						found = true
+						return false
+					}
+				}
+			}
+			return true
+		})
+	}
+	return found
+}
+
 func analyzeFuncDecl(fn *ast.FuncDecl) *rollbackSymFunc {
-	s := &rollbackSymFunc{callees: make(map[string]bool)}
+	s := &rollbackSymFunc{
+		callees:             make(map[string]bool),
+		rollingbackVariants: make(map[string]bool),
+	}
 	workerVars := collectWorkerVarNames(fn)
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.IfStmt:
 			if isBareIsRollingbackCall(node.Cond) {
 				s.rollbackBranches = append(s.rollbackBranches, extractRollbackBranches(node.Body, workerVars)...)
+			}
+		case *ast.CaseClause:
+			if len(node.List) > 0 && stmtsSetJobStateRollingback(node.Body) {
+				for _, expr := range node.List {
+					if selName, ok := modelSelectorName(expr); ok && !intermediateSchemaStates[selName] && selName != "StateNone" && selName != "StatePublic" {
+						s.rollingbackVariants[selName] = true
+					}
+				}
 			}
 		case *ast.AssignStmt:
 			for i, rhs := range node.Rhs {
@@ -333,6 +392,9 @@ func analyzeFuncDecl(fn *ast.FuncDecl) *rollbackSymFunc {
 				}
 			}
 		case *ast.CallExpr:
+			if isFailpointCall(node) {
+				return false
+			}
 			switch fun := node.Fun.(type) {
 			case *ast.Ident:
 				s.callees["func:"+fun.Name] = true
@@ -593,7 +655,7 @@ func (m *rollbackSymModel) reachable(root string) map[string]*rollbackSymFunc {
 	return visited
 }
 
-func appendStaleAllowlistViolations[K comparable](violations []string, label string, allow map[K]string, used map[K]bool) []string {
+func appendStaleAllowlistViolations[K comparable, V any](violations []string, label string, allow map[K]V, used map[K]bool) []string {
 	for k := range allow {
 		if !used[k] {
 			violations = append(violations, fmt.Sprintf(
@@ -671,7 +733,19 @@ func checkRollbackSymmetry(m *rollbackSymModel, allow rollbackSymAllowlist) ([]s
 				))
 			} else {
 				_, allowCancelled := allow.rollbackEndsCancelled[a.name]
+				hasSwitch := false
+				hasDefault := false
+				handledSwitchVariants := make(map[string]bool)
 				for _, br := range branches {
+					if br.fromSwitch {
+						hasSwitch = true
+						if br.isDefault {
+							hasDefault = true
+						}
+						for v := range br.cases {
+							handledSwitchVariants[v] = true
+						}
+					}
 					reachesDone := m.branchReaches(br, func(fn *rollbackSymFunc) bool { return fn.setsRollbackDone }, br.setsRollbackDone)
 					if reachesDone {
 						continue
@@ -692,6 +766,27 @@ func checkRollbackSymmetry(m *rollbackSymModel, allow rollbackSymAllowlist) ([]s
 						"%s: sets model.JobStateRollingback but rollback branch %q in %s never reaches model.JobStateRollbackDone",
 						a.name, br.label, a.runFunc,
 					))
+				}
+				if hasSwitch && !hasDefault {
+					requiredVariants := make(map[string]bool)
+					for _, fn := range cancelReach {
+						for v := range fn.rollingbackVariants {
+							requiredVariants[v] = true
+						}
+					}
+					for _, fn := range runReach {
+						for v := range fn.rollingbackVariants {
+							requiredVariants[v] = true
+						}
+					}
+					for v := range requiredVariants {
+						if !handledSwitchVariants[v] {
+							violations = append(violations, fmt.Sprintf(
+								"%s: rollback switch in %s is missing case for variant %q (which enters JobStateRollingback)",
+								a.name, a.runFunc, v,
+							))
+						}
+					}
 				}
 			}
 		}
@@ -748,7 +843,7 @@ func checkRollbackSymmetry(m *rollbackSymModel, allow rollbackSymAllowlist) ([]s
 
 type runtimeRollbackSymAllowlist struct {
 	nonRollbackableCancelDirectly map[model.ActionType]string
-	stateLimitedCancelBroadTrait  map[model.ActionType]string
+	stateLimitedCancelBroadTrait  map[model.ActionType]model.SchemaState
 }
 
 func checkRuntimeRollbackSymmetry(specs *[256]actionSpec, allow runtimeRollbackSymAllowlist) ([]string, runtimeRollbackSymStats) {
@@ -846,7 +941,7 @@ func checkRuntimeRollbackSymmetry(specs *[256]actionSpec, allow runtimeRollbackS
 				}
 			}
 			if len(extraRollbackable) > 0 {
-				if _, ok := allow.stateLimitedCancelBroadTrait[tp]; ok {
+				if expectedState, ok := allow.stateLimitedCancelBroadTrait[tp]; ok && expectedState == allowedState {
 					usedStateLimitedAllow[tp] = true
 				} else {
 					violations = append(violations, fmt.Sprintf(
@@ -868,10 +963,12 @@ var defaultRuntimeRollbackSymAllowlist = runtimeRollbackSymAllowlist{
 	nonRollbackableCancelDirectly: map[model.ActionType]string{
 		model.ActionFlashbackCluster: "finishFlashbackCluster restores PD/GC/sysvars; pre-existing cancelDirectly policy",
 	},
-	stateLimitedCancelBroadTrait: map[model.ActionType]string{
-		model.ActionAlterIndexVisibility:         "single-step DDL; pre-existing rollbackAlways trait with cancelAtStateNone",
-		model.ActionCreateMaterializedViewShadow: "single-step DDL; pre-existing rollbackAlways trait with cancelAtStateNone",
-		model.ActionRecoverSchema:                "latent pre-existing mismatch: onRecoverSchema enters StateWriteOnly with rollbackAlways trait and cancelAtStateNone",
+	stateLimitedCancelBroadTrait: map[model.ActionType]model.SchemaState{
+		// Single-step DDLs with pre-existing rollbackAlways trait and cancelAtStateNone.
+		model.ActionAlterIndexVisibility:         model.StateNone,
+		model.ActionCreateMaterializedViewShadow: model.StateNone,
+		// Latent pre-existing mismatch: onRecoverSchema enters StateWriteOnly with rollbackAlways trait and cancelAtStateNone.
+		model.ActionRecoverSchema: model.StateNone,
 	},
 }
 
@@ -921,6 +1018,11 @@ func buildActionSpecs() *[256]actionSpec {
 			cancelStep: statelessStep(rollingbackVariant),
 			gc:         noActionGC,
 		},
+		model.ActionBrokenMissingCase: {
+			runStep:    (*worker).onBrokenMissingCase,
+			cancelStep: statelessStep(rollingbackMissingCase),
+			gc:         noActionGC,
+		},
 		model.ActionBrokenCancelledRollback: {
 			runStep:    (*worker).onBrokenCancelledRollback,
 			cancelStep: statelessStep(rollingbackCancelledNoop),
@@ -964,6 +1066,14 @@ func deleteAffinityGroupsOfCancelledJob() {
 func deleteAffinityGroupsReal() error { return affinity.DeleteGroupsWithRetry(ctx, nil) }
 func rollingbackBroken() { job.State = model.JobStateRollingback }
 func rollingbackVariant() { job.State = model.JobStateRollingback }
+func rollingbackMissingCase() {
+	switch args.ModifyColumnType {
+	case model.ModifyTypeNoReorg:
+		job.State = model.JobStateRollingback
+	case model.ModifyTypeReorg:
+		job.State = model.JobStateRollingback
+	}
+}
 func rollingbackCancelledNoop() { job.State = model.JobStateRollingback }
 func convertBroken2Rollback() {
 	updateVersionAndTableInfo()
@@ -983,6 +1093,14 @@ func (w *worker) onBrokenVariantRollback() {
 		}
 	}
 }
+func (w *worker) onBrokenMissingCase() {
+	if job.IsRollingback() {
+		switch args.ModifyColumnType {
+		case model.ModifyTypeNoReorg:
+			rollbackVariantGood()
+		}
+	}
+}
 func rollbackVariantGood() { job.FinishTableJob(model.JobStateRollbackDone, model.StateNone, 0, nil) }
 func rollbackVariantBad() { job.FinishTableJob(model.JobStateCancelled, model.StateNone, 0, nil) }
 func (w *worker) onBrokenCancelledRollback() {
@@ -995,7 +1113,15 @@ func (w *worker) onBrokenCancelledRollback() {
 		return
 	}
 }
-func convertCancelledMissingFinalCancel() { job.State = model.JobStateRollingback }
+func convertCancelledMissingFinalCancel() {
+	updateVersionWithFailpoint()
+	job.State = model.JobStateRollingback
+}
+func updateVersionWithFailpoint() {
+	failpoint.Inject("mockCancel", func() {
+		job.State = model.JobStateCancelled
+	})
+}
 func (w *worker) onBrokenConverter() {
 	if job.IsRollingback() {
 		job.State = model.JobStateRollbackDone
@@ -1020,6 +1146,7 @@ func onAlreadyClean() { job.SchemaState = model.StateDeleteOnly }
 		require.Contains(t, joined, "ActionBrokenRollback: sets model.JobStateRollingback")
 		require.Contains(t, joined, "never handles if job.IsRollingback()")
 		require.Contains(t, joined, `ActionBrokenVariantRollback: sets model.JobStateRollingback but rollback branch "ModifyTypeReorg" in worker.onBrokenVariantRollback never reaches model.JobStateRollbackDone`)
+		require.Contains(t, joined, `ActionBrokenMissingCase: rollback switch in worker.onBrokenMissingCase is missing case for variant "ModifyTypeReorg" (which enters JobStateRollingback)`)
 		require.Contains(t, joined, `ActionBrokenCancelledRollback: rollbackEndsCancelled exemption requires rollback branch "rollback" (worker.onBrokenCancelledRollback) to reach model.JobStateCancelled`)
 		require.Contains(t, joined, "func:convertBroken2Rollback in pkg/ddl/rollingback.go is reachable from a forward runStep")
 		require.Contains(t, joined, "keepRollbackTransition")
@@ -1040,6 +1167,7 @@ func onAlreadyClean() { job.SchemaState = model.StateDeleteOnly }
 		mutated[model.ActionDropTable].cancelStep = cancelDirectly
 		mutated[model.ActionAddColumn].cancelStep = cancelAtStateNone
 		mutated[model.ActionAddCheckConstraint].cancelStep = cancelAtStatePublic
+		mutated[model.ActionAlterIndexVisibility].cancelStep = cancelAtStatePublic
 		mutated[model.ActionFlashbackCluster].cancelStep = cancelAtStateNone
 
 		violations, _ := checkRuntimeRollbackSymmetry(&mutated, runtimeRollbackSymAllowlist{
@@ -1055,6 +1183,8 @@ func onAlreadyClean() { job.SchemaState = model.StateDeleteOnly }
 		require.Contains(t, joined, "drop table: ActionTrait.IsRollbackable rejects at least one SchemaState")
 		require.Contains(t, joined, "add column: cancelAtStateNone rejects cancellation outside none, contradicting ActionTrait.IsRollbackable == true")
 		require.Contains(t, joined, "add check constraint: cancelAtStatePublic rejects cancellation outside public, contradicting ActionTrait.IsRollbackable == true")
+		require.Contains(t, joined, "alter index visibility: cancelAtStatePublic rejects cancellation outside public, contradicting ActionTrait.IsRollbackable == true")
+		require.Contains(t, joined, "stale allowlist entry stateLimitedCancelBroadTrait[alter index visibility]")
 		require.Contains(t, joined, "stale allowlist entry nonRollbackableCancelDirectly[flashback cluster]")
 	})
 }
