@@ -93,6 +93,10 @@ func rewriteAstExprWithPlanCtx(sctx base.PlanContext, expr ast.ExprNode, schema 
 	}
 	b, savedBlockNames := NewPlanBuilder().Init(sctx, is, hint.NewQBHintHandler(nil))
 	b.allowBuildCastArray = allowCastArray
+	// No statement is collected here, so keep building every VirtualExpr. Without
+	// this, a view read by a subquery calls Build, which would collect the column
+	// names of the view definition only.
+	b.gcColumnRefsInited = true
 	fakePlan := logicalop.LogicalTableDual{}.Init(sctx, 0)
 	if schema != nil {
 		fakePlan.SetSchema(schema)
