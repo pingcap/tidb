@@ -192,6 +192,21 @@ func TestIssue73283(t *testing.T) {
 			tk.MustExec("drop table o")
 		}
 	})
+	t.Run("anti_join_json_type", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		// Use the same collation as the JSON key so the collation check alone
+		// cannot prevent the unsafe substitution.
+		tk.MustExec("set names binary")
+		tk.MustExec("create table o (k json not null)")
+		tk.MustExec("create table i like o")
+		tk.MustExec("insert into o values ('1')")
+		tk.MustExec("insert into i values ('1.0')")
+		tk.MustQuery("select json_type(o.k), json_type(i.k), o.k = i.k from o, i").Check(testkit.Rows("INTEGER DOUBLE 1"))
+		query := "select o.k from o where json_type(o.k) = 'INTEGER' and not exists (select 1 from i where i.k = o.k)"
+		tk.MustQuery(query).Check(testkit.Rows())
+		tk.MustQuery("explain format='brief' " + query).CheckNotContain("json_type(test.i.k)")
+	})
 	t.Run("nested_in_non_null_keys", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)

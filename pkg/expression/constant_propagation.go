@@ -139,17 +139,22 @@ func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
 // keys can have different representations: 1.0 and 1.00 have different lengths,
 // and PAD SPACE equality ignores trailing spaces that CONCAT preserves.
 func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
-	if src.RetType.EvalType() == types.ETString {
+	switch src.RetType.EvalType() {
+	case types.ETString:
 		collation := src.RetType.GetCollate()
 		if collation == tgt.RetType.GetCollate() && (collation == charset.CollationBin || collation == charset.CollationUTF8MB40900Bin) {
 			return true
 		}
-	} else if src.RetType.Equal(tgt.RetType) {
+	case types.ETInt, types.ETDecimal, types.ETDatetime, types.ETTimestamp, types.ETDuration:
 		// Casts can expose decimal scale, fractional seconds or the byte width
 		// of a BIT value even when the join compares the keys as equal.
-		return true
+		if src.RetType.Equal(tgt.RetType) {
+			return true
+		}
 	}
 
+	// For other types, matching metadata alone does not guarantee identical
+	// representations. For example, JSON_TYPE distinguishes 1 from 1.0.
 	// Direct comparisons and IN lists use value equality. A nested cast or
 	// function is checked at its own argument before it can be substituted.
 	args := sf.GetArgs()
