@@ -685,6 +685,10 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[impl AsRef<[u8]>],
         call: &tidb_gocontext::Context,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // An UPDATE of a row `SELECT ... FOR UPDATE` locked: nothing to send.
+        if self.kv_txn.inner_mut().lock_held_keys(lock_ctx, keys) {
+            return Ok(());
+        }
         self.calls.set(call);
         self.apply_statement_kv_context();
         if lock_ctx.for_update_ts > 0 && self.check_existence {

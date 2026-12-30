@@ -3190,6 +3190,31 @@ impl<PdC: PdClient> Transaction<PdC> {
         })
     }
 
+    /// client-go `KVTxn.LockKeys` of keys the transaction already holds: it
+    /// sends nothing, so it needs neither the statement's ctx nor a copy of
+    /// the keys. `false`: a key is not held, or the call has more to do than
+    /// to answer that; nothing was done.
+    pub fn lock_held_keys(&mut self, context: &LockContext, keys: &[impl AsRef<[u8]>]) -> bool {
+        if context.in_share_mode
+            || self.aggressive_locking.is_some()
+            || self.shared_lock_abort.is_some()
+            || self.check_allow_operation_blocking().is_err()
+            || !keys.iter().all(|key| self.buffer.holds_checked_lock(key.as_ref()))
+        {
+            return false;
+        }
+        let _timer = crate::stats::txn_command_timer("lock_keys", self.commit_settings.request_source.is_internal());
+        if context.return_values {
+            for key in keys {
+                context.insert_returned_value(
+                    key.as_ref().to_vec(),
+                    ReturnedValue { already_locked: true, ..Default::default() },
+                );
+            }
+        }
+        true
+    }
+
     /// Lock keys and invoke `callback` after the source aggressive-lock
     /// applicability preflight, including any later error.
     pub fn lock_keys_with_context_and_callback<'a, F: FnOnce() + 'a>(
@@ -21302,6 +21327,23 @@ mod tests {
             .unwrap();
         assert_eq!(dispatches.load(Ordering::SeqCst), 1);
         assert_eq!(duplicate.value_not_locked(b"key"), (None, false));
+
+        // The held key alone needs no request; with another key, in share
+        // mode or with its existence to be checked it takes the whole call.
+        let mut held = crate::LockContext::new(10, 0, std::time::SystemTime::now());
+        held.init_return_values(1);
+        assert!(!transaction.lock_held_keys(&held, &["key", "other"]));
+        assert_eq!(held.value_not_locked(b"key"), (None, true));
+        assert!(transaction.lock_held_keys(&held, &["key"]));
+        assert_eq!(held.value_not_locked(b"key"), (None, false));
+        held.in_share_mode = true;
+        assert!(!transaction.lock_held_keys(&held, &["key"]));
+        held.in_share_mode = false;
+        transaction.start_aggressive_locking();
+        assert!(!transaction.lock_held_keys(&held, &["key"]));
+        transaction.cancel_aggressive_locking().await.unwrap();
+        assert!(transaction.lock_held_keys(&held, &["key"]));
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 
         let mut no_values = crate::LockContext::new(10, 0, std::time::SystemTime::now());
         no_values.lock_only_if_exists = true;

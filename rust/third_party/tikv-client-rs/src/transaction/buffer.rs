@@ -427,6 +427,14 @@ impl Buffer {
             .unwrap_or_default()
     }
 
+    /// Whether the transaction holds the exclusive lock of `key` (without its
+    /// keyspace prefix) and has nothing left to check about it.
+    pub(crate) fn holds_checked_lock(&self, key: &[u8]) -> bool {
+        self.memdb.get_flags(key).is_ok_and(|flags| {
+            flags.has_locked() && !flags.has_locked_in_share_mode() && !flags.has_need_check_exists()
+        })
+    }
+
     pub(crate) fn presumes_key_not_exists(&self, key: &Key) -> bool {
         self.memdb_flags(key).has_presume_key_not_exists()
     }
