@@ -1150,7 +1150,7 @@ func (b *builtinIfNullJSONSig) Clone() builtinFunc {
 
 func (b *builtinIfNullJSONSig) evalJSON(ctx EvalContext, row chunk.Row) (types.BinaryJSON, bool, error) {
 	arg0, isNull, err := b.args[0].EvalJSON(ctx, row)
-	if !isNull {
+	if !isNull || err != nil {
 		return arg0, err != nil, err
 	}
 	arg1, isNull, err := b.args[1].EvalJSON(ctx, row)
