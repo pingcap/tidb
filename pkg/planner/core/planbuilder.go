@@ -3889,6 +3889,8 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 			return nil, err
 		}
 		b.ctx.GetSessionVars().StmtCtx.AppendNote(err)
+	case *ast.DropStatsStmt:
+		b.requireInsertAndSelectPriv(raw.Tables)
 	}
 	return p, nil
 }
