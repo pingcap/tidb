@@ -298,9 +298,10 @@ func (e *FastCheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	defer func() { e.done = true }()
 
 	// Here we need check all indexes, includes invisible index
+	originOptUseInvisibleIdx := e.Ctx().GetSessionVars().OptimizerUseInvisibleIndexes
 	e.Ctx().GetSessionVars().OptimizerUseInvisibleIndexes = true
 	defer func() {
-		e.Ctx().GetSessionVars().OptimizerUseInvisibleIndexes = false
+		e.Ctx().GetSessionVars().OptimizerUseInvisibleIndexes = originOptUseInvisibleIdx
 	}()
 
 	ch := make(chan checkIndexTask)
