@@ -555,6 +555,9 @@ func checkAffinityTableGroupMemberDefinition(ctx sessionctx.Context, dbInfo *mod
 	if int64(len(pi.Definitions)) != group.Partitions {
 		return invalid("the table has %d partitions, but the group has %d", len(pi.Definitions), group.Partitions)
 	}
+	if pi.Num != uint64(group.Partitions) {
+		return invalid("the HASH partition count is %d, but the group has %d", pi.Num, group.Partitions)
+	}
 	expr, err := expression.ParseSimpleExpr(ctx.GetExprCtx(), pi.Expr, expression.WithTableInfo("", tbInfo))
 	if err != nil {
 		return errors.Trace(err)

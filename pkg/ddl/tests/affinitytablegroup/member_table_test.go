@@ -435,6 +435,12 @@ func TestMemberTableOtherDDL(t *testing.T) {
 	require.ErrorContains(t, err, "[ddl:8287]")
 	require.ErrorContains(t, err, "TiFlash replica")
 
+	wrongNumMember := freshMember.Clone()
+	wrongNumMember.Partition.Num = 1
+	err = e.dom.DDLExecutor().CreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), wrongNumMember, nil)
+	require.ErrorContains(t, err, "[ddl:8287]")
+	require.ErrorContains(t, err, "HASH partition count is 1")
+
 	err = e.dom.DDLExecutor().BatchCreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{member.Clone()}, ddl.WithIDAllocated(true))
 	require.ErrorContains(t, err, "[ddl:8287]")
 	require.ErrorContains(t, err, "preallocated IDs")
