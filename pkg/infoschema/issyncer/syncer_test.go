@@ -207,14 +207,13 @@ func TestFilterJobsBlockedByUndeterminedCommit(t *testing.T) {
 	syncer.filterJobsBlockedByUndeterminedCommit(jobs, time.Now())
 	require.Len(t, jobs, 2)
 
-	// An expired record does not block and is reclaimed by prune.
+	// A record stops blocking and can be pruned exactly at expiry.
 	syncer = New(nil, nil, 0, nil, nil, nil)
+	now := time.Unix(1_700_000_000, 0)
+	syncer.nowFn = func() time.Time { return now }
 	syncer.RetainMDLForUndeterminedTxn(map[int64]int64{100: 10}, time.Hour)
-	syncer.undeterminedCommitMDL.mu.Lock()
-	syncer.undeterminedCommitMDL.records[0].expiresAt = time.Now().Add(-time.Millisecond)
-	syncer.undeterminedCommitMDL.mu.Unlock()
+	now = now.Add(time.Hour)
 	jobs = newJobs()
-	now := time.Now()
 	syncer.filterJobsBlockedByUndeterminedCommit(jobs, now)
 	require.Len(t, jobs, 2)
 	syncer.pruneUndeterminedCommitMDL(now)
@@ -289,6 +288,17 @@ func TestMDLCheckLoopRetainUndeterminedCommit(t *testing.T) {
 	defer waitCancel2()
 	_, err = versionSyncer.WaitVersionSynced(waitCtx2, retainedJobID, 10, true)
 	require.NoError(t, err)
+
+	if kerneltype.IsClassic() {
+		// Disabling MDL must not prevent previously retained records from expiring.
+		syncer.RetainMDLForUndeterminedTxn(map[int64]int64{100: 9}, time.Second)
+		vardef.SetEnableMDL(false)
+		syncer.checkMDLOnce(state)
+		require.Len(t, syncer.UndeterminedCommitMDLRecords(), 1)
+		now = now.Add(time.Second)
+		syncer.checkMDLOnce(state)
+		require.Empty(t, syncer.UndeterminedCommitMDLRecords())
+	}
 }
 
 // mdlTestSession supplies the persisted MDL rows without starting a SQL server.

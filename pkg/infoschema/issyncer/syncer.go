@@ -258,6 +258,7 @@ type undeterminedCommitMDLRecords struct {
 // window in which a delayed async-commit/1PC prewrite can still commit with the
 // old schema. The retention follows the same safe window convention as
 // delayForAsyncCommit in DDL.
+// The syncer takes ownership of tableVers. Callers must not modify it after this call.
 func (s *Syncer) RetainMDLForUndeterminedTxn(tableVers map[int64]int64, retention time.Duration) {
 	if len(tableVers) == 0 || retention <= 0 {
 		return
@@ -353,13 +354,13 @@ func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 // checkMDLOnce runs one MDL check round. Tests call it directly so assertions
 // can wait for a completed round instead of a real-time window.
 func (s *Syncer) checkMDLOnce(state *mdlCheckLoopState) {
+	// Reclaim expired records even if MDL was disabled after the handoff.
+	now := s.currentTime()
+	s.pruneUndeterminedCommitMDL(now)
+
 	if !vardef.IsMDLEnabled() {
 		return
 	}
-
-	// Reclaim expired records even when there is no DDL job to check.
-	now := s.currentTime()
-	s.pruneUndeterminedCommitMDL(now)
 
 	s.mdlCheckTableInfo.mu.Lock()
 	maxVer := s.mdlCheckTableInfo.newestVer

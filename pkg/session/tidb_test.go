@@ -549,19 +549,16 @@ func TestRetainMDLForUndeterminedCommit(t *testing.T) {
 	originalMDL := vardef.IsMDLEnabled()
 	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
 	vardef.SetEnableMDL(true)
-	// The package TestMain zeroes the async commit safe window; the retention
-	// follows that window, so give it a non-zero value for this test.
+	// Keep the record alive through the assertions even on a slow test runner.
+	// The syncer tests cover expiry with a controlled clock.
 	originalSafeWindow := config.GetGlobalConfig().TiKVClient.AsyncCommit.SafeWindow
-	originalClockDrift := config.GetGlobalConfig().TiKVClient.AsyncCommit.AllowedClockDrift
 	t.Cleanup(func() {
 		config.UpdateGlobal(func(conf *config.Config) {
 			conf.TiKVClient.AsyncCommit.SafeWindow = originalSafeWindow
-			conf.TiKVClient.AsyncCommit.AllowedClockDrift = originalClockDrift
 		})
 	})
 	config.UpdateGlobal(func(conf *config.Config) {
-		conf.TiKVClient.AsyncCommit.SafeWindow = 2 * time.Second
-		conf.TiKVClient.AsyncCommit.AllowedClockDrift = 500 * time.Millisecond
+		conf.TiKVClient.AsyncCommit.SafeWindow = time.Hour
 	})
 
 	store, dom := CreateStoreAndBootstrap(t)
