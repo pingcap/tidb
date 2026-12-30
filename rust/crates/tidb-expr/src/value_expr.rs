@@ -59,7 +59,7 @@ impl ValueExprDatum {
         let literal = match self.datum.restore_value_expr() {
             Ok(literal) => String::from_utf8_lossy(&literal).into_owned(),
             // Go's `ValueExpr` refuses these kinds.
-            Err(_) => tidb_datatype::wrap_str_in_single_quotes(&self.datum.text().unwrap_or_default()),
+            Err(_) => tidb_datatype::wrap_in_single_quotes(&self.datum.text().unwrap_or_default()),
         };
         format!("{introducer}{literal}")
     }

@@ -35,7 +35,7 @@ pub fn show_create_sequence(sequence: &SequenceDef, sql_mode: tidb_mysql::SqlMod
     let cycle = if info.cycle { "cycle" } else { "nocycle" };
     let mut text = format!(
         "CREATE SEQUENCE {} start with {} minvalue {} maxvalue {} increment by {} {} {} ENGINE=InnoDB",
-        String::from_utf8_lossy(&tidb_stringutil::escape(sequence.meta.read().name.original().as_bytes(), sql_mode)),
+        tidb_stringutil::escape(sequence.meta.read().name.original(), sql_mode),
         info.start, info.min_value, info.max_value, info.increment, cache, cycle
     );
     if !info.comment.is_empty() {

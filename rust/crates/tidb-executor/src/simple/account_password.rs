@@ -613,10 +613,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         };
         // Go: the account's user and host are escaped as identifiers.
         let sql_mode = self.session_vars().sql_mode();
-        let escape = |value: &str| {
-            String::from_utf8(tidb_stringutil::escape(value.as_bytes(), sql_mode))
-                .expect("quoting UTF-8 preserves UTF-8")
-        };
+        let escape = |value: &str| tidb_stringutil::escape(value, sql_mode);
         let account = format!("{}@{}", escape(&user), escape(&host));
         let show_str = format!(
             "CREATE USER {account} IDENTIFIED WITH '{plugin}'{auth_clause} REQUIRE {require_clause}{token_issuer}{max_user_connections} {expire_clause} ACCOUNT {account_clause} PASSWORD HISTORY {history} PASSWORD REUSE INTERVAL {reuse_interval}{failed_login_attempts}{password_lock_time}{attribute_clause}"

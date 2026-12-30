@@ -1720,10 +1720,7 @@ impl PrivilegeRegistry {
         }
         // Every identity whose rows fold into this output. Go reads the
         // account's own row and each effective role's, ORing the masks.
-        let quote = |value: &str| {
-            String::from_utf8(tidb_stringutil::escape(value.as_bytes(), sql_mode))
-                .expect("quoting UTF-8 preserves UTF-8")
-        };
+        let quote = |value: &str| tidb_stringutil::escape(value, sql_mode);
         // Go `formatAccountName`: user and host each escaped as an
         // identifier under the session's SQL mode, as roles are.
         let account = format!("{}@{}", quote(user), quote(host));

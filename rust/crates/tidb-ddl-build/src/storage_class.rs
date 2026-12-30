@@ -717,7 +717,7 @@ pub(crate) fn check_storage_class_less_than_value(tb_info: &TableInfo, less_than
         if !is_single_quoted_partition_value(&left)
             && !left.eq_ignore_ascii_case(tidb_table::partition_metadata::PARTITION_MAX_VALUE)
         {
-            left = tidb_datatype::wrap_str_in_single_quotes(&left);
+            left = tidb_datatype::wrap_in_single_quotes(&left);
         }
     }
     compare_range_partition_values(tb_info, &left, less_than).map(|_| ())
@@ -779,8 +779,7 @@ fn partition_value_equals(left: &str, right: &str) -> bool {
     if left_keyword || right_keyword {
         return left_keyword && right_keyword && left.eq_ignore_ascii_case(right);
     }
-    tidb_datatype::unwrap_from_single_quotes_ref(left.as_bytes())
-        == tidb_datatype::unwrap_from_single_quotes_ref(right.as_bytes())
+    tidb_datatype::unwrap_from_single_quotes(left) == tidb_datatype::unwrap_from_single_quotes(right)
 }
 
 /// Go `compareRangePartitionValues`: `MAXVALUE` is above everything else.
@@ -815,7 +814,7 @@ fn compare_range_columns_partition_values(
     let right = if is_single_quoted_partition_value(right) {
         right.to_owned()
     } else {
-        tidb_datatype::wrap_str_in_single_quotes(right)
+        tidb_datatype::wrap_in_single_quotes(right)
     };
     let column = column.read();
     parse_and_eval_bool_expr(&tidb_metabuild::Context::new([]), left, &right, &column.field_type)

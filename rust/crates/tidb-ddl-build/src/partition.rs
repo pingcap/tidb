@@ -1023,7 +1023,7 @@ fn format_list_partition_value(
                         key.extend_from_slice(&bytes);
                     }
                     EvalType::String => {
-                        key.extend_from_slice(&tidb_datatype::wrap_in_single_quotes(&tp.collation().key(&bytes)));
+                        key.extend_from_slice(&tidb_datatype::wrap_key_in_single_quotes(&tp.collation().key(&bytes)));
                     }
                     _ => key.extend_from_slice(&bytes),
                 }
@@ -1600,7 +1600,7 @@ pub fn hex_if_non_print(value: &str) -> String {
     }
     // Go unwraps the single quotes first, so the hex covers the VALUE and not
     // the quoting around it.
-    let unwrapped = unwrap_from_single_quotes(value);
+    let unwrapped = tidb_datatype::unwrap_from_single_quotes(value);
     // Go `hex.EncodeToString` emits LOWERCASE digits, so the literal reads
     // `0x7f` and not `0x7F`. Captured against a recorded TiDB catalog read.
     format!("0x{}", tidb_goruntime::go_hex::encode_to_string(unwrapped.as_bytes()))
@@ -1616,39 +1616,11 @@ pub fn partition_comment_text(comment: &str) -> String {
     format!(" COMMENT '{}'", tidb_parser_format::output_format(comment))
 }
 
-/// Go `driver.UnwrapFromSingleQuotes` (`types/parser_driver/value_expr.go:196`).
-///
-/// It is not a quote strip: inside the quotes it also collapses the doubled
-/// backslash and the doubled single quote that the stored spelling escaped
-/// with. Removing only the outer quotes hexed the escape characters as well
-/// as the value.
-///
-/// The guard is Go's own: a string shorter than two characters, or one that
-/// is not quoted at BOTH ends, is returned untouched.
-pub fn unwrap_from_single_quotes(value: &str) -> String {
-    String::from_utf8(tidb_datatype::unwrap_from_single_quotes(value.as_bytes()))
-        .expect("removing ASCII escape bytes preserves UTF-8")
-}
-
-/// Go `stringutil.Escape(def.Name.O, sqlMode)` (`ddl/partition.go:5201`):
-/// the partition name as an escaped identifier.
-///
-/// The doubling is what makes the output re-parseable -- a partition named
-/// ``p`0`` printed as ``` `p`0` ``` reads as three tokens, and reloading the
-/// dump fails. Go doubles the quote character it chose: a double quote under
-/// `ANSI_QUOTES`, a backtick otherwise.
-#[must_use]
-pub fn escape_identifier(name: &str, ansi_quotes: bool) -> String {
-    let quote = if ansi_quotes { '"' } else { '`' };
-    let doubled: String = [quote, quote].iter().collect();
-    format!("{quote}{}{quote}", name.replace(quote, &doubled))
-}
-
 /// Go `AppendPartitionInfo`: the `PARTITION BY ...` clause as SHOW CREATE TABLE
 /// prints it, starting with a newline. HASH and KEY print `PARTITIONS n` while
 /// every partition is still the one that generates.
 #[must_use]
-pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
+pub fn append_partition_info(pi: &PartitionInfo, sql_mode: tidb_mysql::SqlMode) -> String {
     let definitions = pi.definitions.snapshot();
     // Go `writeColumnListToBuffer`: nothing for KEY (), so that it reads back
     // as written and resolves the key again.
@@ -1659,7 +1631,7 @@ pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
         let names = pi.columns.snapshot();
         names
             .iter()
-            .map(|column| escape_identifier(column.original(), ansi_quotes))
+            .map(|column| tidb_stringutil::escape(column.original(), sql_mode))
             .collect::<Vec<_>>()
             .join(",")
     };
@@ -1680,7 +1652,7 @@ pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
     if generated {
         return format!("{head} PARTITIONS {}", pi.num);
     }
-    format!("{head}{}", append_partition_defs(&definitions, pi.partition_type, ansi_quotes))
+    format!("{head}{}", append_partition_defs(&definitions, pi.partition_type, sql_mode))
 }
 
 /// Go `AppendPartitionDefs` (`ddl/partition.go:5196`): the whole definition
@@ -1702,7 +1674,7 @@ pub fn append_partition_info(pi: &PartitionInfo, ansi_quotes: bool) -> String {
 pub fn append_partition_defs(
     definitions: &[StoredDefinition],
     partition_type: PartitionType,
-    ansi_quotes: bool,
+    sql_mode: tidb_mysql::SqlMode,
 ) -> String {
     let mut out = String::from("\n(");
     for (ordinal, definition) in definitions.iter().enumerate() {
@@ -1717,7 +1689,7 @@ pub fn append_partition_defs(
             .map(|tuple| tuple.snapshot())
             .collect::<Vec<_>>();
         out.push_str("PARTITION ");
-        out.push_str(&escape_identifier(definition.name.original(), ansi_quotes));
+        out.push_str(&tidb_stringutil::escape(definition.name.original(), sql_mode));
         match partition_type {
             PartitionType::RANGE => {
                 out.push_str(" VALUES LESS THAN (");
@@ -1769,7 +1741,7 @@ pub fn append_partition_defs(
             .placement_policy_ref
             .as_ref()
             .map(|reference| reference.read().clone());
-        out.push_str(&partition_placement_text(placement.as_ref(), ansi_quotes));
+        out.push_str(&partition_placement_text(placement.as_ref(), sql_mode));
     }
     out.push(')');
     out
@@ -1785,7 +1757,7 @@ pub fn append_partition_defs(
 #[must_use]
 pub fn partition_placement_text(
     reference: Option<&tidb_model::PolicyRefInfo>,
-    ansi_quotes: bool,
+    sql_mode: tidb_mysql::SqlMode,
 ) -> String {
     let Some(reference) = reference else {
         return String::new();
@@ -1794,7 +1766,7 @@ pub fn partition_placement_text(
     // round-trips.
     format!(
         " /*T![placement] PLACEMENT POLICY={} */",
-        escape_identifier(reference.name.original(), ansi_quotes)
+        tidb_stringutil::escape(reference.name.original(), sql_mode)
     )
 }
 
@@ -2091,7 +2063,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            append_partition_defs(&definitions, PartitionType::RANGE, false),
+            append_partition_defs(&definitions, PartitionType::RANGE, tidb_mysql::ModeNone),
             "\n(PARTITION `p0` VALUES LESS THAN (10),\n PARTITION `p1` VALUES LESS THAN (20),\n \
              PARTITION `pm` VALUES LESS THAN (MAXVALUE))"
         );

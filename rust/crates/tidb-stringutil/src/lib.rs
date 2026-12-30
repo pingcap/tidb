@@ -541,34 +541,19 @@ pub fn memoize_str<F: FnMut() -> String>(function: F) -> impl fmt::Display {
     }
 }
 
-/// Quotes arbitrary identifier bytes according to `ANSI_QUOTES` mode.
-pub fn escape(identifier: &[u8], sql_mode: SqlMode) -> Vec<u8> {
-    let quote = if sql_mode.has_ansi_quotes_mode() {
-        b'"'
-    } else {
-        b'`'
-    };
-    let quotes = memchr::memchr_iter(quote, identifier);
-    let count = quotes.clone().count();
-    let mut escaped = Vec::with_capacity(identifier.len() + count + 2);
+/// Go `stringutil.Escape`: `name` as a quoted identifier, in double quotes
+/// under `ANSI_QUOTES` and in back quotes otherwise, its own quotes doubled so
+/// that the text reads back as one name.
+#[must_use]
+pub fn escape(name: &str, sql_mode: SqlMode) -> String {
+    let quote = if sql_mode.has_ansi_quotes_mode() { '"' } else { '`' };
+    let mut escaped = String::with_capacity(name.len() + 2);
     escaped.push(quote);
-    if count == 0 {
-        escaped.extend_from_slice(identifier);
-    } else if count > identifier.len() / 8 {
-        for &byte in identifier {
-            escaped.push(byte);
-            if byte == quote {
-                escaped.push(quote);
-            }
+    for (index, part) in name.split(quote).enumerate() {
+        if index > 0 {
+            escaped.extend([quote, quote]);
         }
-    } else {
-        let mut start = 0;
-        for end in quotes {
-            escaped.extend_from_slice(&identifier[start..=end]);
-            escaped.push(quote);
-            start = end + 1;
-        }
-        escaped.extend_from_slice(&identifier[start..]);
+        escaped.push_str(part);
     }
     escaped.push(quote);
     escaped

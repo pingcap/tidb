@@ -504,7 +504,7 @@ pub(super) fn rollingback_exchange_table_partition(
 
 /// Go `driver.UnwrapFromSingleQuotes` as a parameter.
 fn unquoted(value: &str) -> SqlArg<'static> {
-    SqlArg::from(tidb_ddl_build::partition::unwrap_from_single_quotes(value))
+    SqlArg::from(tidb_datatype::unwrap_from_single_quotes(value).into_owned())
 }
 
 /// Go `TableCommon.WritableConstraint` over `table.LoadCheckConstraint`: the

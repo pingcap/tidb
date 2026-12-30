@@ -72,8 +72,8 @@ impl Catalog {
 }
 
 /// Go master `fetchShowCreateTable4MaterializedView`.
-fn show_create_materialized_view(table: &TableInfo, ansi_quotes: bool) -> String {
-    let escape = |name: &str| tidb_ddl_build::partition::escape_identifier(name, ansi_quotes);
+fn show_create_materialized_view(table: &TableInfo, sql_mode: tidb_mysql::SqlMode) -> String {
+    let escape = |name: &str| tidb_stringutil::escape(name, sql_mode);
     let Some(info) = table.materialized_view.as_ref().map(|info| info.read().clone()) else {
         return String::new();
     };
@@ -117,8 +117,8 @@ fn show_create_materialized_view(table: &TableInfo, ansi_quotes: bool) -> String
 }
 
 /// Go master `fetchShowCreateTable4MaterializedViewLog`.
-fn show_create_materialized_view_log(base: &TableInfo, mlog: &TableInfo, ansi_quotes: bool) -> String {
-    let escape = |name: &str| tidb_ddl_build::partition::escape_identifier(name, ansi_quotes);
+fn show_create_materialized_view_log(base: &TableInfo, mlog: &TableInfo, sql_mode: tidb_mysql::SqlMode) -> String {
+    let escape = |name: &str| tidb_stringutil::escape(name, sql_mode);
     let Some(info) = mlog.materialized_view_log.as_ref().map(|info| info.read().clone()) else {
         return String::new();
     };
@@ -210,7 +210,7 @@ pub trait MviewShowExec: MvSession {
         let catalog = Catalog(self.with_catalog_scope(false, |catalog| Ok(Arc::new(catalog.clone())))?);
         let schema = contents.db_name.clone();
         let name = contents.table_name.clone().unwrap_or_default();
-        let ansi_quotes = self.vars().sql_mode().has_ansi_quotes_mode();
+        let sql_mode = self.vars().sql_mode();
         match contents.tp {
             ShowStmtType::MaterializedViews | ShowStmtType::MaterializedViewLogs => {
                 self.show_materialized_views_or_logs(&catalog, contents.tp, &schema, extractor)
@@ -226,7 +226,7 @@ pub trait MviewShowExec: MvSession {
                 }
                 Ok(vec![vec![
                     string(table.name.original()),
-                    string(&show_create_materialized_view(&table, ansi_quotes)),
+                    string(&show_create_materialized_view(&table, sql_mode)),
                     string(&table.charset),
                     string(&table.collate),
                 ]])
@@ -236,7 +236,7 @@ pub trait MviewShowExec: MvSession {
                 let (base, mlog) = materialized_view_log_target(&catalog, &schema, &name, MissingLog::WrongObject)?;
                 Ok(vec![vec![
                     string(base.name.original()),
-                    string(&show_create_materialized_view_log(&base, &mlog, ansi_quotes)),
+                    string(&show_create_materialized_view_log(&base, &mlog, sql_mode)),
                 ]])
             }
             ShowStmtType::MaterializedViewRemainLogs => self.fetch_show_materialized_view_remain_logs(&catalog, &schema, &name),

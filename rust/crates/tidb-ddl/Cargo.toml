@@ -122,6 +122,7 @@ tidb-structure = { path = "../tidb-structure" }
 tidb-meta-masking = { path = "../tidb-meta-masking" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
+tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-owner = { path = "../tidb-owner" }
 tidb-pd-client = { path = "../tidb-pd-client" }

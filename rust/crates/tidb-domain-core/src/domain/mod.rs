@@ -35,7 +35,7 @@ pub mod stats_maintenance;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
-use tidb_datatype::{wrap_str_in_single_quotes, DatumRow as _};
+use tidb_datatype::{wrap_in_single_quotes, DatumRow as _};
 use tidb_variable::session_vars::PartitionPruneMode;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
@@ -3248,8 +3248,8 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = wrap_str_in_single_quotes(schema);
-        let table = wrap_str_in_single_quotes(table);
+        let schema = wrap_in_single_quotes(schema);
+        let table = wrap_in_single_quotes(table);
         let sql = if partitions.is_empty() {
             format!(
                 "SELECT TIMESTAMPDIFF(SECOND, start_time, CURRENT_TIMESTAMP) FROM mysql.analyze_jobs WHERE table_schema = {schema} AND table_name = {table} AND state = 'failed' AND partition_name = '' ORDER BY id DESC LIMIT 1"
@@ -3257,7 +3257,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| wrap_str_in_single_quotes(partition))
+                .map(|partition| wrap_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
@@ -3283,14 +3283,14 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         table: &str,
         partitions: &[String],
     ) -> Result<i64, String> {
-        let schema = wrap_str_in_single_quotes(schema);
-        let table = wrap_str_in_single_quotes(table);
+        let schema = wrap_in_single_quotes(schema);
+        let table = wrap_in_single_quotes(table);
         let predicate = if partitions.is_empty() {
             "partition_name = ''".to_owned()
         } else {
             let partitions = partitions
                 .iter()
-                .map(|partition| wrap_str_in_single_quotes(partition))
+                .map(|partition| wrap_in_single_quotes(partition))
                 .collect::<Vec<_>>()
                 .join(",");
             format!("partition_name IN ({partitions})")

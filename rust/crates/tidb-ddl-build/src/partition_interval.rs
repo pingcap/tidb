@@ -148,8 +148,7 @@ pub fn generate_part_defs_from_interval(
     mut definitions: Vec<PartitionDefinition>,
 ) -> Result<Vec<PartitionDefinition>, MysqlError> {
     let step_text = restore(&interval.expr);
-    let step_bytes = tidb_datatype::unwrap_from_single_quotes_ref(step_text.as_bytes());
-    let step_value = String::from_utf8_lossy(&step_bytes);
+    let step_value = tidb_datatype::unwrap_from_single_quotes(&step_text);
     if !step_value.starts_with(|first: char| ('1'..='9').contains(&first)) {
         return Err(unsupported("INTERVAL, should be a positive number"));
     }
@@ -200,7 +199,7 @@ pub fn generate_part_defs_from_interval(
             return Err(unsupported("INTERVAL partitioning: Error when generating partition values"));
         }
         let bound = if unit.is_some() {
-            parse(&tidb_datatype::wrap_str_in_single_quotes(&text))?
+            parse(&tidb_datatype::wrap_in_single_quotes(&text))?
         } else {
             parse(&text)?
         };
@@ -336,9 +335,9 @@ fn compare_partition_ast_and_model(
             (PartitionValue::Expr(expr), false) => expr,
             _ => return differs("MAXVALUE clause defined"),
         };
-        let text = crate::partition::unwrap_from_single_quotes(text);
+        let text = tidb_datatype::unwrap_from_single_quotes(text);
         let stored = if column.is_some() {
-            convert(eval(&parse(&tidb_datatype::wrap_str_in_single_quotes(&text))?, ctx)?, column, ctx)?
+            convert(eval(&parse(&tidb_datatype::wrap_in_single_quotes(&text))?, ctx)?, column, ctx)?
         } else {
             eval(&parse(&text)?, ctx)?
         };
@@ -441,7 +440,7 @@ pub fn get_partition_interval_from_table(
             .less_than
             .snapshot()
             .first()
-            .map(|text| crate::partition::unwrap_from_single_quotes(text))
+            .map(|text| tidb_datatype::unwrap_from_single_quotes(text).into_owned())
     };
     let mut start = 0;
     let mut end = definitions.len() - 1;

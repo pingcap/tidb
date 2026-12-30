@@ -26,13 +26,13 @@ pub fn rows(
     placement_policy: Option<&str>,
     read_only: bool,
     if_not_exists: bool,
-    ansi_quotes: bool,
+    sql_mode: tidb_mysql::SqlMode,
 ) -> Vec<Vec<Datum>> {
     let mut text = String::from("CREATE DATABASE ");
     if if_not_exists {
         text.push_str("IF NOT EXISTS ");
     }
-    text.push_str(&tidb_ddl_build::partition::escape_identifier(&database, ansi_quotes));
+    text.push_str(&tidb_stringutil::escape(&database, sql_mode));
     text.push_str(" /*!40100 DEFAULT CHARACTER SET ");
     text.push_str(charset.charset.name());
     if charset.collation != charset.charset.default_collation() {
@@ -43,7 +43,7 @@ pub fn rows(
     // Go appends the schema's placement reference.
     if let Some(policy) = placement_policy {
         text.push_str(" /*T![placement] PLACEMENT POLICY=");
-        text.push_str(&tidb_ddl_build::partition::escape_identifier(policy, ansi_quotes));
+        text.push_str(&tidb_stringutil::escape(policy, sql_mode));
         text.push_str(" */");
     }
     // Go (bf712cf67f6): a read-only database says so.

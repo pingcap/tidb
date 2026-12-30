@@ -387,7 +387,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             placement.as_deref(),
             read_only,
             contents.if_not_exists,
-            self.session_vars().sql_mode().has_ansi_quotes_mode(),
+            self.session_vars().sql_mode(),
         ))
     }
 
@@ -1188,7 +1188,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
 }
 
 fn create_view_row(view: &tidb_model::TableInfo, sql_mode: tidb_mysql::SqlMode) -> Vec<Datum> {
-    let text = crate::show::create::construct_result_of_show_create_view(view, sql_mode.has_ansi_quotes_mode());
+    let text = crate::show::create::construct_result_of_show_create_view(view, sql_mode);
     vec![
         Datum::new_string_datum(view.name.original()),
         Datum::new_string_datum(text),

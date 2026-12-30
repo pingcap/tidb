@@ -25,39 +25,33 @@ use tidb_goruntime::go_hex::{append_uppercase, encode_uppercase_to_string as enc
 
 use super::{Datum, DatumKind, DatumStringError, DatumValueError};
 
-/// Escapes backslashes and single quotes, then surrounds the bytes with
-/// single quotes. This is the byte-preserving form of parser driver's
-/// `WrapInSingleQuotes`.
-#[must_use]
-pub fn wrap_in_single_quotes(value: &[u8]) -> Vec<u8> {
-    quote_value_expr(value)
-}
-
 /// Go parser driver's `WrapInSingleQuotes`: `value` as a SQL string literal.
 #[must_use]
-pub fn wrap_str_in_single_quotes(value: &str) -> String {
-    String::from_utf8(wrap_in_single_quotes(value.as_bytes())).expect("only ASCII bytes are added")
+pub fn wrap_in_single_quotes(value: &str) -> String {
+    String::from_utf8(quote_value_expr(value.as_bytes())).expect("only ASCII bytes are added")
 }
 
-/// Reverses [`wrap_in_single_quotes`]. Bytes without surrounding single
-/// quotes are returned unchanged.
+/// [`wrap_in_single_quotes`] for a collation key, whose bytes need not be
+/// UTF-8.
 #[must_use]
-pub fn unwrap_from_single_quotes(value: &[u8]) -> Vec<u8> {
-    unwrap_from_single_quotes_ref(value).into_owned()
+pub fn wrap_key_in_single_quotes(key: &[u8]) -> Vec<u8> {
+    quote_value_expr(key)
 }
 
-/// Removes the outer quotes and collapses doubled backslashes and quotes.
-/// Borrows the original bytes when the remaining text has no doubled escapes.
+/// Go parser driver's `UnwrapFromSingleQuotes`: `value` without its outer
+/// quotes, its doubled backslashes and quotes collapsed. Text that is not
+/// quoted at both ends is returned unchanged.
 #[must_use]
 #[inline]
-pub fn unwrap_from_single_quotes_ref(value: &[u8]) -> Cow<'_, [u8]> {
-    let [b'\'', body @ .., b'\''] = value else {
+pub fn unwrap_from_single_quotes(value: &str) -> Cow<'_, str> {
+    let Some(body) = value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) else {
         return Cow::Borrowed(value);
     };
-    let Some(first) = memchr2(b'\'', b'\\', body) else {
-        return Cow::Borrowed(body);
-    };
-    unescape_single_quoted_body(body, first)
+    let unescaped = memchr2(b'\'', b'\\', body.as_bytes()).map(|first| unescape_single_quoted_body(body.as_bytes(), first));
+    match unescaped {
+        Some(Cow::Owned(text)) => Cow::Owned(String::from_utf8(text).expect("only ASCII bytes are removed")),
+        _ => Cow::Borrowed(body),
+    }
 }
 
 fn unescape_single_quoted_body(body: &[u8], first: usize) -> Cow<'_, [u8]> {

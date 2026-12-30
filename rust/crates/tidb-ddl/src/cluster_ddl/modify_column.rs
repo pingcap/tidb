@@ -626,7 +626,7 @@ fn check_partition_column_modifiable(
     // Build the definitions again, from the clause SHOW CREATE TABLE prints,
     // for the table with the new column.
     let unparsable = || unsupported_modify_column_text("cannot parse generated PartitionInfo");
-    let clause = tidb_ddl_build::partition::append_partition_info(partition, false);
+    let clause = tidb_ddl_build::partition::append_partition_info(partition, tidb_mysql::ModeNone);
     let statement = tidb_parser::parse(&format!("ALTER TABLE t {clause}")).map_err(|_| unparsable())?;
     let tidb_ast::Stmt::Ddl(ddl) = &statement else { return Err(unparsable()) };
     let tidb_ast::DdlStmt::AlterTable(alter) = ddl.as_ref() else { return Err(unparsable()) };
