@@ -3097,6 +3097,26 @@ func (s *SessionVars) WithdrawAllPreparedStmt() {
 // If it is a session only variable, use the default value defined in code.
 // Returns error if there is no such variable.
 func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name string) (string, error) {
+	return s.getSessionOrGlobalSystemVar(ctx, name, true)
+}
+
+// GetSessionOrGlobalSystemVarReadOnly gets a system variable like GetSessionOrGlobalSystemVar
+// without lazily writing missing entries into s.systems.
+//
+// Some session-scoped variables (IsNoop and legacy skipInit variables) are not preloaded into
+// s.systems on session init. Because s.systems is unsynchronized to avoid locking hot-path
+// reads (GetSystemVar/GetCharsetInfo), concurrent execution workers sharing a SessionVars must
+// use this read-only variant instead of GetSessionOrGlobalSystemVar to avoid concurrent map
+// read/write crashes.
+func (s *SessionVars) GetSessionOrGlobalSystemVarReadOnly(ctx context.Context, name string) (string, error) {
+	return s.getSessionOrGlobalSystemVar(ctx, name, false)
+}
+
+// getSessionOrGlobalSystemVar resolves a session or global system variable.
+// When populate is true, missing session-scoped variables (without a GetSession hook) are
+// lazily cached in s.systems so single-goroutine callers pin the resolved value on first read.
+// When populate is false, the resolved value is returned directly without mutating s.systems.
+func (s *SessionVars) getSessionOrGlobalSystemVar(ctx context.Context, name string, populate bool) (string, error) {
 	sv := GetSysVar(name)
 	if sv == nil {
 		return "", ErrUnknownSystemVar.GenWithStackByArgs(name)
@@ -3114,9 +3134,15 @@ func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name stri
 		if _, ok := s.systems[sv.Name]; !ok {
 			if sv.HasGlobalScope() {
 				if val, err := s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name); err == nil {
+					if !populate {
+						return val, nil
+					}
 					s.systems[sv.Name] = val
 				}
 			} else {
+				if !populate {
+					return sv.Value, nil
+				}
 				s.systems[sv.Name] = sv.Value // no global scope, use default
 			}
 		}
