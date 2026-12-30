@@ -5989,10 +5989,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 		// Verify the enclosing statement's privileges before swapping in the
 		// view-body visit slice, so a nested pre-evaluation in an INVOKER view
 		// body cannot run before outer FROM/DML target or the view's own SELECT
-		// privileges are checked. DEFINER view bodies disable subquery
-		// pre-evaluation below and verify their references against the definer,
-		// so they keep the existing invalid-view error semantics and must not
-		// run this caller-side pre-check.
+		// privileges are checked.
 		if err := b.checkSubQueryPrivilege(ctx); err != nil {
 			return nil, err
 		}
@@ -6075,19 +6072,25 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 		b.ignoreTruncateErrForViewPredicateFolding = originIgnoreTruncateErrForViewPredicateFolding
 	}()
 	nodeW := resolve.NewNodeWWithCtx(selectNode, b.resolveCtx)
-	// A DEFINER view's body is verified against the definer's privileges only
-	// after it is built (see below). Pre-evaluating non-correlated subqueries
-	// during the build would run them before that verification, and if the body
-	// turns out invalid or the caller is denied at statement level, their results
-	// could still be observed through error messages, warnings or timing. Defer
-	// them to execution time for DEFINER views. INVOKER views keep evaluating
-	// with the caller's privileges, checking each subquery before it runs.
-	originDisableSubQueryPreprocessing := b.disableSubQueryPreprocessing
+	// Keep subquery pre-evaluation and constant folding enabled inside DEFINER
+	// views so valid views keep their original plans. Instead, record the view
+	// context so checkSubQueryPrivilege verifies definer and caller privileges
+	// before any body subquery is pre-evaluated. Disabling preprocessing here
+	// turned uncorrelated subqueries into Apply operators and changed semantics
+	// of aggregates, DISTINCT ORDER BY and window functions (#75540).
 	if tableInfo.View.Security == ast.SecurityDefiner {
-		b.disableSubQueryPreprocessing = true
+		b.definerViewStack = append(b.definerViewStack, definerViewPrivilegeCtx{
+			definer:                       tableInfo.View.Definer,
+			outerVisitInfo:                originalVisitInfo,
+			outerAnyColumnSelectVisitInfo: originalAnyColumnSelectVisitInfo,
+			dbName:                        dbName.O,
+			tableName:                     tableInfo.Name.O,
+		})
+		defer func() {
+			b.definerViewStack = b.definerViewStack[:len(b.definerViewStack)-1]
+		}()
 	}
 	selectLogicalPlan, err := b.Build(ctx, nodeW)
-	b.disableSubQueryPreprocessing = originDisableSubQueryPreprocessing
 	if err != nil {
 		logutil.BgLogger().Warn("build plan for view failed", zap.Error(err))
 		if terror.ErrorNotEqual(err, plannererrors.ErrViewRecursive) &&
@@ -6099,8 +6102,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			terror.ErrorNotEqual(err, expression.ErrFunctionsNoopImpl) &&
 			terror.ErrorNotEqual(err, exeerrors.ErrDeadlock) &&
 			terror.ErrorNotEqual(err, kv.ErrSharedLockLost) &&
-			// A subquery denied by the pre-evaluation privilege check reports the
-			// same access-denied error the statement-level check would raise.
+			// A subquery denied by the pre-evaluation privilege check reports
+			// the caller's access-denied error; definer-side failures become
+			// the invalid-view error below.
 			terror.ErrorNotEqual(err, plannererrors.ErrTableaccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrColumnaccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrSpecificAccessDenied) &&
