@@ -2094,9 +2094,16 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 	if err != nil {
 		return errors.Trace(err)
 	}
+<<<<<<< HEAD
 	job.AddSessionVars(variable.TiDBEnableStatsUpdateDuringDDL, getEnableDDLAnalyze(ctx))
 	job.AddSessionVars(variable.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
 	err = checkMultiSchemaInfo(info, t)
+=======
+	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
+	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
+	err = checkMultiSchemaInfo(info, t, e.infoCache.GetLatest(), ctx, schema.Name)
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -3441,8 +3448,20 @@ func (e *executor) ChangeColumn(ctx context.Context, sctx sessionctx.Context, id
 		}
 		return errors.Trace(err)
 	}
+<<<<<<< HEAD
 	jobW.AddSessionVars(variable.TiDBEnableStatsUpdateDuringDDL, getEnableDDLAnalyze(sctx))
 	jobW.AddSessionVars(variable.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+=======
+
+	// Reject modify/change column to unsupported type if the column has a masking policy.
+	if err := checkMaskingPolicyOnModifyColumn(e.infoCache.GetLatest(), ident, spec.OldColumnName.Name, specNewColumn); err != nil {
+		return errors.Trace(err)
+	}
+
+	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
+	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = e.DoDDLJobWrapper(sctx, jobW)
@@ -3544,8 +3563,20 @@ func (e *executor) ModifyColumn(ctx context.Context, sctx sessionctx.Context, id
 		}
 		return errors.Trace(err)
 	}
+<<<<<<< HEAD
 	jobW.AddSessionVars(variable.TiDBEnableStatsUpdateDuringDDL, getEnableDDLAnalyze(sctx))
 	jobW.AddSessionVars(variable.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+=======
+
+	// Reject modify/change column to unsupported type if the column has a masking policy.
+	if err := checkMaskingPolicyOnModifyColumn(e.infoCache.GetLatest(), ident, originalColName, specNewColumn); err != nil {
+		return errors.Trace(err)
+	}
+
+	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
+	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = e.DoDDLJobWrapper(sctx, jobW)
@@ -5181,8 +5212,14 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	job.Version = model.GetJobVerInUse()
 	job.Type = model.ActionAddIndex
 	job.CDCWriteSource = ctx.GetSessionVars().CDCWriteSource
+<<<<<<< HEAD
 	job.AddSessionVars(variable.TiDBEnableStatsUpdateDuringDDL, getEnableDDLAnalyze(ctx))
 	job.AddSessionVars(variable.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+=======
+	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
+	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
 
 	err = initJobReorgMetaFromVariables(job, ctx)
 	if err != nil {

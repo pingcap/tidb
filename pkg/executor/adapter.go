@@ -574,7 +574,9 @@ func (a *ExecStmt) Exec(ctx context.Context) (_ sqlexec.RecordSet, err error) {
 		}
 		sVal, err2 := sctx.GetSessionVars().GetSessionOrGlobalSystemVar(ctx, variable.TiDBSysProcScanConcurrency)
 		terror.Log(err2)
-		if err2 == nil {
+		// A DDL waits for its ANALYZE, so the background scan concurrency does not
+		// apply to it. The DDL worker sets the scan concurrency of this session.
+		if err2 == nil && !sctx.GetSessionVars().EnableDDLAnalyzeExecOpt {
 			concurrency, err3 := strconv.ParseInt(sVal, 10, 64)
 			terror.Log(err3)
 			if err3 == nil {
