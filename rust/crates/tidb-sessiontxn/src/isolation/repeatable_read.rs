@@ -56,8 +56,8 @@ impl PessimisticRRTxnContextProvider {
         }
     }
 
-    fn retry_snapshot(&self, locking: bool) -> Option<Result<Box<dyn ClusterSnapshot>, MysqlError>> {
-        self.retry_ts.map(|ts| self.txn.snapshot_at_for(ts, locking).map_err(MysqlError::from))
+    fn retry_snapshot(&self) -> Option<Result<Box<dyn ClusterSnapshot>, MysqlError>> {
+        self.retry_ts.map(|ts| self.txn.snapshot_at(ts).map_err(MysqlError::from))
     }
 }
 
@@ -77,10 +77,10 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
 
     fn on_pessimistic_stmt_end(
         &mut self,
-        _cx: &mut dyn TxnContext,
+        cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), MysqlError> {
-        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
+        super::on_pessimistic_stmt_end(&*self.txn, cx, is_successful)
     }
 
     // Go `getStmtReadTS` is the start ts; `getForUpdateTs` a fresh one.
@@ -90,18 +90,17 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
 
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
-        cx: &mut dyn TxnContext,
+        _cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         // No retry moves Go's `getTxnStartTS`.
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::from)
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        let locking = cx.locking_read();
-        self.retry_snapshot(locking).unwrap_or_else(|| {
+        self.retry_snapshot().unwrap_or_else(|| {
             let source = super::for_update_ts_source(
                 Arc::clone(&self.optimize_for_not_fetching_latest_ts),
                 cx.oracle(),
@@ -109,7 +108,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
                 cx.for_update_ts().clone(),
             );
             self.txn
-                .deferred_statement_snapshot(locking, source)
+                .deferred_statement_snapshot(source)
                 .map_err(MysqlError::from)
         })
     }
@@ -143,8 +142,8 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     // With no lock error's timestamp, Go resets `forUpdateTS` to 0 and the
     // retry fetches a fresh one when it next reads (here, the deferred
     // snapshot's first read).
-    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        super::on_stmt_retry(&*self.txn);
+    fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
+        super::on_stmt_retry(cx);
         self.retry_ts = self.latest_for_update_ts;
         self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
         super::retry_fair_locking_if_needed(&*self.txn)
@@ -354,7 +353,6 @@ mod tests {
         }
         fn deferred_statement_snapshot(
             &self,
-            _locking: bool,
             source: tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource,
         ) -> Result<Box<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
             *self.source.lock().unwrap() = Some(source);
@@ -366,6 +364,8 @@ mod tests {
     struct Cx {
         /// Go `TxnCtx.forUpdateTS`.
         for_update_ts: tidb_variable::vars::CurrentTso,
+        /// Go `TxnCtx`'s pessimistic lock cache.
+        pessimistic_lock_cache: tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
         /// How long the statement has waited for locks.
         waited: std::time::Duration,
         /// PD answers no timestamp.
@@ -401,8 +401,8 @@ mod tests {
         fn need_set_rc_check_ts_flag(&self, _node: &tidb_ast::Stmt) -> bool {
             false
         }
-        fn locking_read(&self) -> bool {
-            false
+        fn pessimistic_lock_cache(&self) -> &tidb_kv::pessimistic_lock_cache::PessimisticLockCache {
+            &self.pessimistic_lock_cache
         }
         fn oracle(&self) -> crate::Oracle {
             Arc::new(|| Box::new(|| Ok(42)))

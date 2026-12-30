@@ -506,10 +506,6 @@ impl fmt::Debug for LazyClusterTransaction {
 }
 
 impl OpenClusterTransaction for LazyClusterTransaction {
-    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
-        self.shared.state().open.as_ref().and_then(|txn| txn.pessimistic_lock_cache())
-    }
-
     fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
         let mut state = self.shared.state();
         match state.open.as_ref() {
@@ -641,10 +637,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.lazy_snapshot(|transaction| transaction.snapshot())
     }
 
-    fn snapshot_for(&self, locking: bool) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.lazy_snapshot(move |transaction| transaction.snapshot_for(locking))
-    }
-
     fn commit(
         self: Box<Self>,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
@@ -727,22 +719,13 @@ impl OpenClusterTransaction for LazyClusterTransaction {
 
     fn deferred_statement_snapshot(
         &self,
-        locking: bool,
         source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking, source))
+        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(source))
     }
 
     fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         self.lazy_snapshot(move |transaction| transaction.snapshot_at(read_ts))
-    }
-
-    fn snapshot_at_for(
-        &self,
-        read_ts: u64,
-        locking: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.lazy_snapshot(move |transaction| transaction.snapshot_at_for(read_ts, locking))
     }
 
     fn lock_keys(

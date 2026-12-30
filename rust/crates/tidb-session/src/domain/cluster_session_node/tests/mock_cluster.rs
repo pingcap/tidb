@@ -632,7 +632,6 @@ impl OpenClusterTransaction for MockSessionTransaction {
     /// and its keys are locked by the statement's lock step.
     fn deferred_statement_snapshot(
         &self,
-        _locking: bool,
         source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         if !self.pessimistic {

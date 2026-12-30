@@ -85,17 +85,17 @@ pub(crate) fn on_pessimistic_stmt_start(
 /// (`FlushStmtPessimisticLockCache`) or goes.
 pub(crate) fn on_pessimistic_stmt_end(
     txn: &dyn OpenClusterTransaction,
+    cx: &dyn crate::TxnContext,
     is_successful: bool,
 ) -> Result<(), MysqlError> {
     if txn.is_in_fair_locking_mode() {
         if is_successful { txn.done_fair_locking() } else { txn.cancel_fair_locking() }.map_err(MysqlError::from)?;
     }
-    if let Some(cache) = txn.pessimistic_lock_cache() {
-        if is_successful {
-            cache.flush_stmt_pessimistic_lock_cache();
-        } else {
-            cache.clear_current_stmt_pessimistic_lock_cache();
-        }
+    let cache = cx.pessimistic_lock_cache();
+    if is_successful {
+        cache.flush_stmt_pessimistic_lock_cache();
+    } else {
+        cache.clear_current_stmt_pessimistic_lock_cache();
     }
     Ok(())
 }
@@ -118,10 +118,8 @@ pub(crate) fn cancel_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) ->
 
 /// Go `baseTxnContextProvider.OnStmtRetry`: the retried statement's lock
 /// cache goes (`TxnCtx.CurrentStmtPessimisticLockCache = nil`).
-pub(crate) fn on_stmt_retry(txn: &dyn OpenClusterTransaction) {
-    if let Some(cache) = txn.pessimistic_lock_cache() {
-        cache.clear_current_stmt_pessimistic_lock_cache();
-    }
+pub(crate) fn on_stmt_retry(cx: &dyn crate::TxnContext) {
+    cx.pessimistic_lock_cache().clear_current_stmt_pessimistic_lock_cache();
 }
 
 /// Go `baseTxnContextProvider.getTxnStartTS`: activates the transaction.

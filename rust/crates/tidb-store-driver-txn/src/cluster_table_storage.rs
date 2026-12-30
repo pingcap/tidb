@@ -109,7 +109,6 @@ pub fn stage_mutations(
 /// the statement's, for `handlePessimisticLockError` to act on.
 fn lock_keys<S: StoreClient>(
     transaction: &mut TikvTxn<S>,
-    lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
     keys: &[Key],
     duplicate_hints: &TableInfoCache,
@@ -121,15 +120,7 @@ fn lock_keys<S: StoreClient>(
     // of its own: each lock RPC is bounded by the client's request timeout.
     transaction
         .lock_keys_in_statement(lock_ctx, keys, &tidb_gocontext::Context::background())
-        .map_err(|error| StorageError::Sql(lock_error_to_sql_error(error.as_ref())))?;
-    // Go `PointGetExecutor.lockKeyBase` / `BatchPointGetExec`:
-    // `IterateValuesNotLocked` -> `TxnCtx.SetPessimisticLockCache`.
-    if lock_ctx.return_values {
-        for (key, value) in lock_ctx.take_values_not_locked() {
-            lock_cache.set_pessimistic_lock_cache(key, value);
-        }
-    }
-    Ok(())
+        .map_err(|error| StorageError::Sql(lock_error_to_sql_error(error.as_ref())))
 }
 
 /// Go `tikvSnapshot`'s reads under a context without a deadline.
@@ -344,14 +335,11 @@ where
 }
 
 /// What a session transaction shares with its statement handles, in one
-/// allocation (Go keeps these on the one `KVTxn` / `TxnCtx` object).
+/// allocation (Go keeps these on the one `KVTxn` object).
 struct TxnShared<S: StoreClient> {
     /// Go `tikvTxn`; `None` once it ended (Go `LazyTxn.changeToInvalid`). The
     /// commit takes the box out and readers find the transaction gone.
     txn: Mutex<Option<Box<TikvTxn<S>>>>,
-    /// Go `TxnCtx`'s pessimistic lock cache, shared with the statement
-    /// snapshots that read and fill it.
-    pessimistic_lock_cache: Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>,
     /// The executor buffer bound to this transaction, whose duplicate hints
     /// name a key a statement lock finds already present (Go builds the 1062
     /// text from the key and schema: `ExtractKeyExistsErrFromHandle`).
@@ -362,7 +350,6 @@ impl<S: StoreClient> TxnShared<S> {
     fn new(txn: Option<Box<TikvTxn<S>>>) -> Arc<Self> {
         Arc::new(Self {
             txn: Mutex::new(txn),
-            pessimistic_lock_cache: Arc::default(),
             bound_buffer: Mutex::new(None),
         })
     }
@@ -433,7 +420,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     fn session_snapshot(
         &self,
         read_ts: Option<u64>,
-        locking: bool,
         for_update_ts_source: Option<ForUpdateTsSource>,
     ) -> SessionSnapshot<S> {
         SessionSnapshot {
@@ -444,7 +430,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: for_update_ts_source.map(|source| Mutex::new(Some(source))),
             settings: Default::default(),
-            locking: std::sync::atomic::AtomicBool::new(locking),
         }
     }
 
@@ -524,11 +509,6 @@ fn leave_session_transaction<S: StoreClient>(txn: &mut Option<Box<TikvTxn<S>>>) 
 }
 
 impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
-    /// Go `TxnCtx`'s pessimistic lock cache of this transaction.
-    fn pessimistic_lock_cache(&self) -> Option<Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
-        Some(Arc::clone(&self.shared.pessimistic_lock_cache))
-    }
-
     /// Bind executor staging to the client's own transaction buffer.
     fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
         *self
@@ -614,14 +594,7 @@ impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
     /// Dropping it ends the statement, not the transaction: that is the
     /// re-entry the shape exists for.
     fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.snapshot_for(false)
-    }
-
-    /// [`Self::snapshot`] told whether the statement it serves takes LOCKS --
-    /// Go's `e.lock`, which is what admits the pessimistic lock cache
-    /// (`pkg/executor/point_get.go:677`).
-    fn snapshot_for(&self, locking: bool) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        Ok(Box::new(self.session_snapshot(None, locking, None)))
+        Ok(Box::new(self.session_snapshot(None, None)))
     }
 
     /// Publishes every staged write of the transaction at its own `start_ts`.
@@ -708,7 +681,6 @@ impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
     /// lock asks `source` (the provider's `getForUpdateTs`) and reads there.
     fn deferred_statement_snapshot(
         &self,
-        locking: bool,
         source: ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         if !self.pessimistic {
@@ -716,7 +688,7 @@ impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
                 "only a pessimistic transaction advances its locking snapshot".to_owned(),
             ));
         }
-        Ok(Box::new(self.session_snapshot(None, locking, Some(source))))
+        Ok(Box::new(self.session_snapshot(None, Some(source))))
     }
 
     /// A read handle whose reads happen at `read_ts` instead of `start_ts`:
@@ -727,25 +699,12 @@ impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
     /// retry may read past `start_ts`, and an optimistic caller reaching here
     /// would silently break snapshot isolation with mixed-timestamp reads.
     fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.snapshot_at_for(read_ts, false)
-    }
-
-    /// [`Self::snapshot_at`] told whether the statement takes locks.
-    fn snapshot_at_for(
-        &self,
-        read_ts: u64,
-        locking: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         if !self.pessimistic {
             return Err(StorageError::Backend(
                 "only a pessimistic transaction reads at a statement timestamp".to_owned(),
             ));
         }
-        Ok(Box::new(self.session_snapshot(
-            Some(read_ts),
-            locking,
-            None,
-        )))
+        Ok(Box::new(self.session_snapshot(Some(read_ts), None)))
     }
 
     /// Go `txn.LockKeys(ctx, lockCtx, keys)`: the statement's lock step
@@ -760,7 +719,7 @@ impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
     ) -> Result<(), StorageError> {
         self.shared
             .with_txn(|transaction| {
-                lock_keys(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &duplicate_hints)
+                lock_keys(transaction, lock_ctx, keys, &duplicate_hints)
             })
             .ok_or_else(invalid_txn)?
     }
@@ -797,8 +756,6 @@ struct SessionSnapshot<S: StoreClient> {
     /// Go's provider `getForUpdateTs`, asked once at the first read; `None`
     /// when the statement reads at a timestamp the transaction already has.
     for_update_ts_source: Option<Mutex<Option<ForUpdateTsSource>>>,
-    /// Whether this statement may use rows returned with pessimistic locks.
-    locking: std::sync::atomic::AtomicBool,
     /// The statement's snapshot settings (Go `SetOption` on the snapshot,
     /// under `KVSnapshot.mu`).
     settings: Mutex<StatementReadSettings>,
@@ -813,51 +770,23 @@ struct StatementReadSettings {
     check_ts_in_write_stmt: bool,
 }
 
-/// What a statement read finds under the transaction lock: the
-/// transaction's reads, and the rows its locks returned (Go's lock cache)
-/// when the statement may use them.
-struct StatementReader<S: StoreClient> {
-    snapshot: TikvSnapshot<S>,
-    /// A locking read's values from the pessimistic lock cache, by key:
-    /// foldhash, not SipHash.
-    lock_values: Option<std::collections::HashMap<Vec<u8>, Option<Vec<u8>>, foldhash::quality::RandomState>>,
-}
-
 impl<S: StoreClient> SessionSnapshot<S> {
     fn settings(&self) -> tidb_goruntime::sync::MutexGuard<'_, StatementReadSettings> {
         self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Installs the statement's options on the transaction's snapshot (Go
-    /// `SetOption`) and takes its reads, and the lock cache's rows for
-    /// `cached` keys, under the transaction lock; the read itself runs
-    /// without it, so the statement's readers read at once.
-    fn statement_reader(
-        &self,
-        cached: &[&[u8]],
-        read_ts: u64,
-    ) -> Result<StatementReader<S>, StorageError> {
+    /// `SetOption`) and takes its reads under the transaction lock; the read
+    /// itself runs without it, so the statement's readers read at once.
+    fn statement_reader(&self, read_ts: u64) -> Result<TikvSnapshot<S>, StorageError> {
         // The statement's settings are read in place under their own lock
         // (taken before the transaction's, never after it): no copy per read.
         let settings = self.settings();
-        let locking = self.locking.load(std::sync::atomic::Ordering::Acquire);
         self.shared
             .with_txn(|transaction| {
                 transaction.set_snapshot_read_options(&settings.read_options);
                 drop(settings);
-                // Go `GetKeyInPessimisticLockCache`, only `if e.lock`.
-                let lock_values = (transaction.is_pessimistic() && locking).then(|| {
-                    cached
-                        .iter()
-                        .filter_map(|key| {
-                            self.shared
-                                .pessimistic_lock_cache
-                                .get_key_in_pessimistic_lock_cache(key)
-                                .map(|value| (key.to_vec(), value))
-                        })
-                        .collect()
-                });
-                StatementReader { snapshot: transaction.snapshot_at(read_ts), lock_values }
+                transaction.snapshot_at(read_ts)
             })
             .ok_or_else(invalid_txn)
     }
@@ -955,12 +884,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let bytes = key.as_bytes();
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
-        let reader = self.statement_reader(&[bytes], read_ts)?;
-        if let Some(cached) = reader.lock_values.and_then(|mut values| values.remove(bytes)) {
-            return Ok(cached);
-        }
-        reader
-            .snapshot
+        self.statement_reader(read_ts)?
             .get(bytes, &call)
             .map(|result| result.value)
             .map_err(classify)
@@ -970,34 +894,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
-        let lookups = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let reader = self.statement_reader(&lookups, read_ts)?;
-        let Some(lock_values) = reader.lock_values else {
-            return reader
-                .snapshot
-                .batch_get(&keys, &call)
-                .map_err(classify);
-        };
-        let mut answered = Vec::new();
-        let mut uncached = Vec::with_capacity(keys.len());
-        for key in keys {
-            match lock_values.get(&key) {
-                Some(Some(value)) => answered.push((key, value.clone())),
-                Some(None) => {}
-                None => uncached.push(key),
-            }
-        }
-        if uncached.is_empty() {
-            return Ok(answered);
-        }
-        reader
-            .snapshot
-            .batch_get(&uncached, &call)
-            .map(|mut pairs| {
-                pairs.extend(answered);
-                pairs
-            })
-            .map_err(classify)
+        self.statement_reader(read_ts)?.batch_get(&keys, &call).map_err(classify)
     }
 
     fn scan(
@@ -1008,8 +905,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     ) -> Result<SnapshotPairs, StorageError> {
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
-        self.statement_reader(&[], read_ts)?
-            .snapshot
+        self.statement_reader(read_ts)?
             .scan(start.as_bytes(), end.as_bytes(), limit, &call)
             .map_err(classify)
     }
@@ -1054,9 +950,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         self.statement_read_ts().unwrap_or(0)
     }
 
-    /// Go `txn.LockKeys(ctx, lockCtx, keys)` from the statement's executors:
-    /// a locking point read's (`InitReturnValues`) answers its reads from
-    /// the values the locks return.
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)` from the statement's executors.
     fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
@@ -1064,11 +958,6 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     ) -> Result<(), StorageError> {
         if keys.is_empty() {
             return Ok(());
-        }
-        if lock_ctx.return_values {
-            // Go `PointGetExecutor.get`: a locking read answers from the lock
-            // cache (`e.lock`), whichever statement shape opened this handle.
-            self.locking.store(true, std::sync::atomic::Ordering::Release);
         }
         let hints = self
             .shared.bound_buffer
@@ -1083,7 +972,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         // after the transaction's start.
         self.shared
             .with_txn(|transaction| {
-                lock_keys(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &hints)
+                lock_keys(transaction, lock_ctx, keys, &hints)
             })
             .ok_or_else(invalid_txn)?
     }
@@ -1232,7 +1121,6 @@ mod tests {
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: None,
             settings: Default::default(),
-            locking: std::sync::atomic::AtomicBool::new(false),
         };
         assert_eq!(ClusterSnapshot::start_ts(&snapshot), 10);
         snapshot.read_ts = Some(20);
@@ -1307,7 +1195,6 @@ mod tests {
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: None,
             settings: Default::default(),
-            locking: std::sync::atomic::AtomicBool::new(false),
         };
         assert_eq!(
             at_transaction.start_ts(),
@@ -1323,7 +1210,6 @@ mod tests {
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: None,
             settings: Default::default(),
-            locking: std::sync::atomic::AtomicBool::new(false),
         };
         assert_eq!(
             retried.start_ts(),

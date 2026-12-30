@@ -1600,6 +1600,9 @@ struct ClusterTableStorageShared {
     /// Go `sctx.Txn()`: the transaction the statement is in now, which keys
     /// lock in, whatever snapshot a view of this storage reads.
     transaction: Arc<dyn ClusterSnapshot>,
+    /// Go `BufferBatchGetter`'s middle layer, a locking point read's lock
+    /// cache.
+    lock_cache: Option<Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>>,
     mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     client: Option<Arc<dyn tidb_kv::Client>>,
     kv_storage: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
@@ -1652,6 +1655,7 @@ impl ClusterTableStorage {
                 buffer,
                 transaction: Arc::clone(&snapshot),
                 snapshot,
+                lock_cache: None,
                 mpp_client: None,
                 client: None,
                 kv_storage: None,
@@ -1737,7 +1741,15 @@ impl ClusterTableStorage {
     }
 
     fn snapshot_get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.shared.snapshot.get(key)
+        match self.get_locked(key) {
+            Some(value) => Ok(value),
+            None => self.shared.snapshot.get(key),
+        }
+    }
+
+    /// Go `PessimisticLockCacheGetter.Get`.
+    fn get_locked(&self, key: &Key) -> Option<Option<Vec<u8>>> {
+        self.shared.lock_cache.as_ref()?.get_key_in_pessimistic_lock_cache(key.as_bytes())
     }
 }
 
@@ -1911,7 +1923,13 @@ impl TableStorage for ClusterTableStorage {
                     values.insert(key.clone(), value);
                 }
                 Some(None) => {}
-                None => missing.push(key.clone()),
+                None => match self.get_locked(key) {
+                    Some(Some(value)) => {
+                        values.insert(key.clone(), value);
+                    }
+                    Some(None) => {}
+                    None => missing.push(key.clone()),
+                },
             }
         }
         if !missing.is_empty() {
@@ -2068,6 +2086,15 @@ impl TableStorage for ClusterTableStorage {
         cache: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
     ) -> Option<Box<dyn TableStorage>> {
         Some(Box::new(ClusterTableStorage::with_cache_table_snapshot(self, cache)))
+    }
+
+    fn with_pessimistic_lock_cache(
+        &self,
+        cache: Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>,
+    ) -> Option<Box<dyn TableStorage>> {
+        let mut next = (*self.shared).clone();
+        next.lock_cache = Some(cache);
+        Some(Box::new(self.over(next)))
     }
 
     /// A truncated handle has no coprocessor: its reads fall to `iter`,

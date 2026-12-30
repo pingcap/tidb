@@ -54,10 +54,17 @@ impl PointLock {
         crate::select_lock::check_max_execution_time_exceeded(&self.ctx)?;
         // Go `lockKeyBase`: `newLockCtx`, `InitReturnValues`, read
         // committed's `LockOnlyIfExists`, then `doLockKeys`.
-        crate::select_lock::do_lock_keys(&self.ctx, store, self.lock_state.as_ref(), keys, self.wait, |lock_ctx, count| {
+        let locked = crate::select_lock::do_lock_keys(&self.ctx, store, self.lock_state.as_ref(), keys, self.wait, |lock_ctx, count| {
             lock_ctx.init_return_values(count);
             lock_ctx.lock_only_if_exists = only_if_exists;
-        })
+        })?;
+        // Go: `lockCtx.IterateValuesNotLocked(TxnCtx.SetPessimisticLockCache)`.
+        if let (Some(mut lock_ctx), Some(cache)) = (locked, self.ctx.pessimistic_lock_cache()) {
+            for (key, value) in lock_ctx.take_values_not_locked() {
+                cache.set_pessimistic_lock_cache(key, value);
+            }
+        }
+        Ok(())
     }
 }
 

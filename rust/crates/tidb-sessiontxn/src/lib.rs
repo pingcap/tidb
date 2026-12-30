@@ -153,9 +153,8 @@ pub trait TxnContext: isolation::ProviderSessionVars {
     fn pessimistic_fair_locking(&self) -> bool;
     /// Go `isolation.NeedSetRCCheckTSFlag(sctx, node)`.
     fn need_set_rc_check_ts_flag(&self, node: &tidb_ast::Stmt) -> bool;
-    /// Whether the statement is a locking read (`SELECT ... FOR UPDATE`):
-    /// the snapshot handle takes it to route reads that lock in execution.
-    fn locking_read(&self) -> bool;
+    /// Go `TxnCtx`'s pessimistic lock cache.
+    fn pessimistic_lock_cache(&self) -> &tidb_kv::pessimistic_lock_cache::PessimisticLockCache;
     /// Go `newOracleFuture(ctx, sctx, txnScope)`, which `getForUpdateTs`
     /// and read committed's `prepareStmtTS` make the statement's
     /// timestamp from.

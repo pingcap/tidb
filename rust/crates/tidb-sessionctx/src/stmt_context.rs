@@ -5671,6 +5671,12 @@ impl StmtContext {
         }
     }
 
+    /// Go `TxnCtx`'s pessimistic lock cache.
+    #[must_use]
+    pub fn pessimistic_lock_cache(&self) -> Option<&Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        self.txn_writes.as_ref().map(|writes| &writes.pessimistic_lock_cache)
+    }
+
     /// Go `TxnCtx.InsertTTLRowsCount++`.
     pub fn add_insert_ttl_row(&self) {
         if let Some(writes) = &self.txn_writes {

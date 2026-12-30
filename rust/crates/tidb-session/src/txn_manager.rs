@@ -302,8 +302,6 @@ pub(crate) struct SessionTxnContext<'a> {
     pub(crate) transactions: &'a Arc<dyn ClusterTransactions>,
     /// Go `InTxn()` at the moment of the call.
     pub(crate) in_txn: bool,
-    /// The statement is a `SELECT ... FOR UPDATE`.
-    pub(crate) locking_read: bool,
 }
 
 impl TxnContext for SessionTxnContext<'_> {
@@ -322,8 +320,8 @@ impl TxnContext for SessionTxnContext<'_> {
     fn need_set_rc_check_ts_flag(&self, node: &tidb_ast::Stmt) -> bool {
         self.session.need_set_rc_check_ts_flag(node)
     }
-    fn locking_read(&self) -> bool {
-        self.locking_read
+    fn pessimistic_lock_cache(&self) -> &tidb_kv::pessimistic_lock_cache::PessimisticLockCache {
+        &self.session.txn_writes.pessimistic_lock_cache
     }
     fn oracle(&self) -> tidb_sessiontxn::Oracle {
         let transactions = Arc::clone(self.transactions);
@@ -608,8 +606,10 @@ impl TxnManager {
         request: &EnterNewTxnRequest,
         inputs: EnterNewTxnInputs<'_>,
     ) -> Result<(), MysqlError> {
-        // The new `TxnCtx` has no for-update timestamp of its own yet.
+        // The new `TxnCtx` has no for-update timestamp and no locked values
+        // of its own yet.
         session.current_for_update_ts().clear();
+        session.txn_writes.pessimistic_lock_cache.reset();
         let pessimistic = match request.txn_mode {
             TxnMode::Pessimistic => true,
             TxnMode::Optimistic => false,

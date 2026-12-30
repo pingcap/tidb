@@ -97,11 +97,10 @@ impl PessimisticRCTxnContextProvider {
     /// Go `GetSnapshotWithStmtReadTS` and `GetSnapshotWithStmtForUpdateTS`
     /// both read at `getStmtTS`.
     fn stmt_snapshot(&self, cx: &dyn TxnContext) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        let locking = cx.locking_read();
         if let Some(ts) = self.retry_ts {
-            self.txn.snapshot_at_for(ts, locking)
+            self.txn.snapshot_at(ts)
         } else if cx.rc_check_ts() {
-            self.txn.snapshot_at_for(cx.for_update_ts().get().max(self.txn.start_ts()), locking)
+            self.txn.snapshot_at(cx.for_update_ts().get().max(self.txn.start_ts()))
         } else {
             // Go `getStmtTS`: `prepareStmtTS`, then the future's wait, whose
             // answer becomes the statement's (and for-update) timestamp.
@@ -129,7 +128,7 @@ impl PessimisticRCTxnContextProvider {
                 }
                 Ok(for_update_ts.get())
             });
-            self.txn.deferred_statement_snapshot(locking, source)
+            self.txn.deferred_statement_snapshot(source)
         }
         .map_err(MysqlError::from)
     }
@@ -151,10 +150,10 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
 
     fn on_pessimistic_stmt_end(
         &mut self,
-        _cx: &mut dyn TxnContext,
+        cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), MysqlError> {
-        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
+        super::on_pessimistic_stmt_end(&*self.txn, cx, is_successful)
     }
 
     fn get_snapshot_with_stmt_read_ts(
@@ -221,7 +220,7 @@ impl TxnContextProvider for PessimisticRCTxnContextProvider {
     // one a lock error's `updateForUpdateTS` fetched when there is one, and
     // fair locking retries.
     fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        super::on_stmt_retry(&*self.txn);
+        super::on_stmt_retry(cx);
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/CallOnStmtRetry").is_some() {
             cx.tso_counters().on_stmt_retry_count_inc();
         }

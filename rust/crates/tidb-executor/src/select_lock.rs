@@ -110,13 +110,14 @@ impl StatementLocker {
             self.ctx.update_delta_for_table(*table_id, 0, 0);
         }
         let keys = keys.iter().map(|key| tidb_kv::Key::from_bytes(key.clone())).collect::<Vec<_>>();
-        do_lock_keys(&self.ctx, self.store.as_ref(), self.lock_state.as_ref(), &keys, wait, |_, _| {})
+        do_lock_keys(&self.ctx, self.store.as_ref(), self.lock_state.as_ref(), &keys, wait, |_, _| {}).map(drop)
     }
 }
 
 /// Go `doLockKeys`: locks `keys`, the temporary tables' ones left out, in the
 /// statement's transaction, publishing the lock wait around the request.
-/// `options` completes Go's `newLockCtx` for the number of keys locked.
+/// `options` completes Go's `newLockCtx` for the number of keys locked; the
+/// answer is that `lockCtx`, when there were any.
 pub(crate) fn do_lock_keys(
     ctx: &crate::StmtContext,
     store: &dyn tidb_kv::storage::TableStorage,
@@ -124,14 +125,14 @@ pub(crate) fn do_lock_keys(
     keys: &[tidb_kv::Key],
     wait: LockWaitTime,
     options: impl FnOnce(&mut tidb_kv::LockCtx, usize),
-) -> Result<(), ExecError> {
+) -> Result<Option<tidb_kv::LockCtx>, ExecError> {
     if !matches!(ctx.statement_class(), StatementClass::Update | StatementClass::Delete) {
         ctx.set_for_update();
     }
     // "Skip the temporary table keys."
     let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(ctx.txn_temporary_tables(), keys);
     if keys.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(state) = lock_state {
         state.set(true);
@@ -142,7 +143,8 @@ pub(crate) fn do_lock_keys(
             let kv_context = ctx.statement_kv_context();
             let mut lock_ctx = new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
             options(&mut lock_ctx, keys.len());
-            store.lock_keys(&mut lock_ctx, &keys)
+            store.lock_keys(&mut lock_ctx, &keys)?;
+            Ok(Some(lock_ctx))
         })
         .map_err(tidb_table::tables::KvTableError::from);
     if let Some(state) = lock_state {

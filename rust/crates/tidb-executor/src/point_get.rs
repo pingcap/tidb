@@ -1089,14 +1089,20 @@ pub(crate) fn point_lock(
 }
 
 /// Go `buildPointGet` / `buildBatchPointGet`: a cached table read inside
-/// its lease reads through `cacheTableSnapshot`.
+/// its lease reads through `cacheTableSnapshot`, and a read that locks
+/// (`lock`) reads what its locks returned.
 pub(crate) fn point_store(
     table: &tidb_table::tables::TableCommon,
     ctx: &crate::StmtContext,
+    lock: bool,
 ) -> std::sync::Arc<dyn tidb_kv::storage::TableStorage> {
     let store = crate::statement_store(ctx);
-    match cached_table_data(table, ctx, false) {
+    let store = match cached_table_data(table, ctx, false) {
         Some(cache) => store.with_cache_table_snapshot(cache).map_or(store, std::sync::Arc::from),
+        None => store,
+    };
+    match ctx.pessimistic_lock_cache().filter(|_| lock) {
+        Some(cache) => store.with_pessimistic_lock_cache(cache.clone()).map_or(store, std::sync::Arc::from),
         None => store,
     }
 }
@@ -1257,7 +1263,7 @@ pub(crate) fn point_get_executor(
             PointGetExecutor::new_by_unique_index(
                 executor_meta,
                 std::sync::Arc::clone(&table),
-                point_store(&table, ctx),
+                point_store(&table, ctx, point.lock),
                 index_id,
                 index_values.into_iter().next().expect("checked one key"),
                 output.clone(),
@@ -1288,7 +1294,7 @@ pub(crate) fn point_get_executor(
         PointGetExecutor::new_by_handle(
             executor_meta,
             std::sync::Arc::clone(&table),
-            point_store(&table, ctx),
+            point_store(&table, ctx, point.lock),
             handles.into_iter().next().expect("checked one handle"),
             output.clone(),
             point_row_decode_context(&table, catalog, ctx),
@@ -1518,7 +1524,7 @@ fn recreate_point_get(
         registration: point_snapshot_registration(ctx, snapshot_stats.as_ref()),
         point: Some(crate::point_get::PointGetInit {
             alloc_pool: ctx.chunk_allocator(),
-            store: point_store(table, ctx),
+            store: point_store(table, ctx, point.lock),
             consistency_report: (point.index_id.is_some() && !ctx.weak_consistency())
                 .then(|| crate::admin_check::ReportContext::of(ctx)),
             table: Arc::as_ptr(table),

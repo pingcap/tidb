@@ -1578,7 +1578,7 @@ where
         let for_update_ts = lock_global_id_key(opener.as_ref(), &transaction)?;
         let mut snapshot = SnapshotMetaSnapshot::new(
             transaction
-                .snapshot_at_for(for_update_ts, true)
+                .snapshot_at(for_update_ts)
                 .map_err(ClusterDdlError::backfill_storage)?,
         );
         // The statement stages into the transaction that holds the lock: the

@@ -51,30 +51,30 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
 
     fn on_pessimistic_stmt_end(
         &mut self,
-        _cx: &mut dyn TxnContext,
+        cx: &mut dyn TxnContext,
         is_successful: bool,
     ) -> Result<(), MysqlError> {
-        super::on_pessimistic_stmt_end(&*self.txn, is_successful)
+        super::on_pessimistic_stmt_end(&*self.txn, cx, is_successful)
     }
 
-    fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
-        super::on_stmt_retry(&*self.txn);
+    fn on_stmt_retry(&mut self, cx: &mut dyn TxnContext) -> Result<(), MysqlError> {
+        super::on_stmt_retry(cx);
         Ok(())
     }
 
     // Go `getStmtReadTSFunc = getStmtForUpdateTSFunc = getTxnStartTS`.
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
-        cx: &mut dyn TxnContext,
+        _cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::from)
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
-        cx: &mut dyn TxnContext,
+        _cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::from)
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     /// "In oracle-like serializable isolation, we do not retry encountering

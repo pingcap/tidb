@@ -33,13 +33,6 @@ use crate::session_commit_protocol::SessionTransactionOptions;
 /// same timestamp -- which is what makes a racing writer a write conflict
 /// instead of a silent overwrite.
 pub trait OpenClusterTransaction: Send {
-    /// Go `TxnCtx`'s pessimistic lock cache (`GetKeyInPessimisticLockCache`,
-    /// `FlushStmtPessimisticLockCache`); `None` for a transaction without
-    /// one.
-    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
-        None
-    }
-
     /// Production stores expose the client MemDB to executor staging.
     fn bind_mutation_buffer(&self, _buffer: &MutationBuffer) {}
 
@@ -126,14 +119,6 @@ pub trait OpenClusterTransaction: Send {
     /// transaction.
     fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError>;
 
-    /// [`Self::snapshot`] told whether the statement it serves takes LOCKS --
-    /// Go's `e.lock`, the gate on the pessimistic lock cache
-    /// (`pkg/executor/point_get.go:677`). Defaults to the non-locking
-    /// snapshot so a tier that holds no lock cache is unaffected.
-    fn snapshot_for(&self, _locking: bool) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.snapshot()
-    }
-
     /// Publishes the staged writes at the transaction's own start timestamp and
     /// empties the buffer.
     ///
@@ -188,7 +173,6 @@ pub trait OpenClusterTransaction: Send {
     /// read or lock asks `source` for (the provider's `getForUpdateTs`).
     fn deferred_statement_snapshot(
         &self,
-        _locking: bool,
         _source: ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         Err(StorageError::Backend("only a pessimistic transaction reads at a statement timestamp".to_owned()))
@@ -199,15 +183,6 @@ pub trait OpenClusterTransaction: Send {
     /// serve one.
     fn snapshot_at(&self, _read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         Err(StorageError::Backend("only a pessimistic transaction reads at a statement timestamp".to_owned()))
-    }
-
-    /// [`Self::snapshot_at`] told whether the statement takes locks.
-    fn snapshot_at_for(
-        &self,
-        read_ts: u64,
-        _locking: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.snapshot_at(read_ts)
     }
 
     /// Go `txn.LockKeys(ctx, lockCtx, keys)` of the statement's lock step

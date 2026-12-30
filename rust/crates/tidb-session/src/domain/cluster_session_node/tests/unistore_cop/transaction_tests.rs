@@ -2687,7 +2687,7 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1331)).expect("session opens");
     rows(&mut session, "CREATE TABLE test.lockcache (id int primary key, v int)");
-    rows(&mut session, "INSERT INTO test.lockcache VALUES (1, 10), (2, 20)");
+    rows(&mut session, "INSERT INTO test.lockcache VALUES (1, 10), (2, 20), (3, 30)");
     let table_id: i64 = displayed(rows(
         &mut session,
         "SELECT TIDB_TABLE_ID FROM information_schema.tables \
@@ -2726,6 +2726,7 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
         (vec![vec!["1".to_owned(), "10".to_owned()]], 0),
         "a successful statement's locked value answers the next one"
     );
+    session.node_conn().control_transaction("SAVEPOINT s").expect("savepoint");
     // Locks row 2 with its value, then fails on the duplicate key.
     let error = session
         .node_conn()
@@ -2735,6 +2736,15 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
     let (result, read) = reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 2 FOR UPDATE");
     assert_eq!(result, vec![vec!["2".to_owned(), "20".to_owned()]]);
     assert!(read > 0, "a failed statement's locked value is not cached");
+    // Go `RestoreBySavepoint` gives the transaction its savepoint's cache
+    // back; the locks stay.
+    rows(&mut session, "SELECT * FROM test.lockcache WHERE id = 3 FOR UPDATE");
+    assert_eq!(reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 3 FOR UPDATE").1, 0);
+    session.node_conn().control_transaction("ROLLBACK TO s").expect("rollback to savepoint");
+    assert_eq!(reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE").1, 0);
+    let (result, read) = reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 3 FOR UPDATE");
+    assert_eq!(result, vec![vec!["3".to_owned(), "30".to_owned()]]);
+    assert!(read > 0, "a value locked after the savepoint is not cached");
     stack.rpc.set_send_hook(None);
     session.node_conn().control_transaction("ROLLBACK").expect("rollback");
 }

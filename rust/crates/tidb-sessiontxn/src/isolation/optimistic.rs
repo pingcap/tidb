@@ -49,17 +49,17 @@ impl TxnContextProvider for OptimisticTxnContextProvider {
     // Go `getStmtReadTSFunc = p.getTxnStartTS`.
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
-        cx: &mut dyn TxnContext,
+        _cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::from)
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     // Go `getStmtForUpdateTSFunc = p.getTxnStartTS`.
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
-        cx: &mut dyn TxnContext,
+        _cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::from)
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn plan_advisor(

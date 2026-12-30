@@ -608,7 +608,7 @@ pub(crate) fn batch_point_get_executor(
             BatchPointGetExec::new_by_unique_index(
                 executor_meta,
                 std::sync::Arc::clone(&table),
-                point_store(&table, ctx),
+                point_store(&table, ctx, batch.lock),
                 index_id,
                 index_values,
                 output,
@@ -660,7 +660,7 @@ pub(crate) fn batch_point_get_executor(
         BatchPointGetExec::new_by_handles(
             executor_meta,
             std::sync::Arc::clone(&table),
-            point_store(&table, ctx),
+            point_store(&table, ctx, batch.lock),
             handles,
             output,
             point_row_decode_context(&table, catalog, ctx),

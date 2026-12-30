@@ -506,6 +506,16 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         None
     }
 
+    /// Go `driver.NewBufferBatchGetter(memBuffer, &PessimisticLockCacheGetter{..},
+    /// snapshot)`: this view with the pessimistic lock cache read between its
+    /// MemBuffer and its snapshot. `None` for a backend that takes no locks.
+    fn with_pessimistic_lock_cache(
+        &self,
+        _cache: std::sync::Arc<crate::pessimistic_lock_cache::PessimisticLockCache>,
+    ) -> Option<Box<dyn TableStorage>> {
+        None
+    }
+
     /// Go `sctx.GetStore()`: the storage new transactions begin on. `None`
     /// for a backend that has none, which is the in-process engine.
     fn kv_storage(&self) -> Option<std::sync::Arc<dyn crate::kv_storage::Storage>> {
