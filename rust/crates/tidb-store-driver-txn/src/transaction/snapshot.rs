@@ -164,7 +164,9 @@ impl<S: PdClient> TikvSnapshot<S> {
         if !state.read_options.as_ref().is_some_and(|installed| installed.same_rules(options)) {
             apply_read_options(self.kv_snapshot(), options);
         }
-        self.kv_snapshot().set_task_id(options.task_id);
+        if state.read_options.as_ref().map(|installed| installed.task_id) != Some(options.task_id) {
+            self.kv_snapshot().set_task_id(options.task_id);
+        }
         self.set_reader_stats(&mut state, options.runtime_stats.as_ref().map(|stats| Arc::clone(&stats.0)));
         state.rpc_interceptor = Some(options.rpc_interceptor.clone());
         state.read_options = Some(options.clone());

@@ -573,10 +573,29 @@ def names_in(code):
     return free | {'.' + name for name in called - free} | {'::' + name for name in IN_PATH.findall(code)}
 
 
+def imported_from(line):
+    """(a name, the module right before it) of each name a `use` brings in."""
+    parents, word = [""], ""
+    for part in re.findall(r'\w+|::|[{},;]', re.sub(r'^.*?\buse\b', '', line, flags=re.S)):
+        if part == '::':
+            parents[-1], word = word, ""
+        elif part == '{':
+            parents.append(parents[-1])
+        elif part in '},;':
+            if word:
+                yield word, parents[-1]
+            word = ""
+            if part == '}':
+                parents.pop()
+            parents[-1] = parents[-2] if len(parents) > 1 and part == ',' else parents[-1]
+        elif part != "as" and not word:
+            word = part
+
+
 def items():
     """The functions and the types of the crates as Items, and what is reached
-    first: the items no one has to name, and crate -> the names in its constants,
-    macros and attributes."""
+    first: the items no one has to name, and (crate, file) -> the names in its
+    constants, macros and attributes."""
     functions, types, first, loose = [], [], [], collections.defaultdict(set)
     bodies = collections.defaultdict(list)
     for path, _, _, start, name, _, end in functions_of(CRATES):
@@ -611,9 +630,9 @@ def items():
             if m.group(1) == "trait":
                 first.append(item)
             rest = rest[:m.start()] + rest[end:]
-        loose[crate].update(names_in(IMPL.sub(' ', IMPORT.sub(' ', rest))))
+        loose[crate, path].update(names_in(IMPL.sub(' ', IMPORT.sub(' ', rest))))
         for m in SERDE.finditer(text):
-            loose[crate].update(WORD.findall(m.group(0)))
+            loose[crate, path].update(WORD.findall(m.group(0)))
     return functions, types, first, loose
 
 
@@ -628,7 +647,7 @@ def reached():
 @functools.lru_cache
 def reached_in(_):
     functions, types, first, loose = items()
-    crates, renamed = collections.defaultdict(set), collections.defaultdict(set)
+    crates, renamed, imported = (collections.defaultdict(set) for _ in range(3))
     known = {item.crate.replace('-', '_'): item.crate for item in functions + types}
     for path, _, code in sources(CRATES):
         crate = path.split(os.sep)[0]
@@ -636,6 +655,8 @@ def reached_in(_):
         for line in IMPORT.findall(code):
             for name, other in re.findall(r'(\w+)\s+as\s+(\w+)', line):
                 renamed[crate, other].add(name)
+            for name, parent in imported_from(line):
+                imported[path, name].add(parent)
     named, typed, methods = (collections.defaultdict(list) for _ in range(3))
     for which, item in enumerate(functions):
         named[item.name].append(which)
@@ -670,9 +691,15 @@ def reached_in(_):
                 if method in waiting:
                     reach(method)
 
+    def meant(which, of, name, place, elsewhere):
+        """Of the items of one name, those that the file means: its own, but not where
+        it imports that one under another name; else those of the module it imports."""
+        modules = imported.get((place, name), ())
+        module = lambda path: re.sub(r'(?:/src)?(?:/mod|/lib)?\.rs$', '', path).split('/')[-1].replace('-', '_')
+        return [one for one in which if file_of(of[one]) == place and not elsewhere] \
+            or [one for one in which if module(file_of(of[one])) in modules] or which
+
     def mention(word, crate, place):
-        """A file's own item is meant before one of the same name elsewhere, but
-        not where the file imports that one under another name."""
         word, on_value, in_path = word.lstrip('.:'), word[0] == '.', word[0] == ':'
         for name in (word, *renamed.get((crate, word), ())):
             elsewhere = in_path or name != word
@@ -683,10 +710,10 @@ def reached_in(_):
                     reach(which)
                 elif not on_value and (item.crate == crate or item.public and item.crate in crates[crate]):
                     free.append(which)
-            for which in [one for one in free if file_of(functions[one]) == place and not elsewhere] or free:
+            for which in meant(free, functions, name, place, elsewhere):
                 reach(which)
             seen = [which for which in typed.get(name, ()) if types[which].crate == crate or types[which].crate in crates[crate]]
-            for which in [one for one in seen if types[one].place == place and not elsewhere] or seen:
+            for which in meant(seen, types, name, place, elsewhere):
                 reach_type(which)
 
     starts = {id(item) for item in first}
@@ -703,9 +730,9 @@ def reached_in(_):
     for which, item in enumerate(functions):
         if id(item) in starts or item.trait and item.name not in asked[item.trait]:
             reach(which)
-    for crate, names in loose.items():
+    for (crate, place), names in loose.items():
         for word in names:
-            mention(word, crate, "")
+            mention(word, crate, place)
     while work:
         item = work.pop()
         for word in item.words:
