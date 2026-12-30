@@ -85,6 +85,12 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 		return tbInfo, errors.Trace(err)
 	}
 
+	if tbInfo.IsAffinityTableGroupMember() {
+		if err := checkAffinityTableGroupMemberInOwner(jobCtx, job, tbInfo); err != nil {
+			return tbInfo, errors.Trace(err)
+		}
+	}
+
 	retryable, err := checkTableForeignKeyValidInOwner(jobCtx, job, tbInfo, fkCheck)
 	if err != nil {
 		if !retryable {
@@ -976,6 +982,9 @@ func BuildTableInfoWithStmt(ctx *metabuild.Context, s *ast.CreateTableStmt, dbCh
 	if err = handleTableOptions(s.Options, tbInfo); err != nil {
 		return nil, errors.Trace(err)
 	}
+	if err = handleAffinityTableGroupOption(ctx, s, tbInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
 
 	if _, err = validateCommentLength(ctx.GetExprCtx().GetEvalCtx().ErrCtx(), ctx.GetSQLMode(), tbInfo.Name.L, &tbInfo.Comment, dbterror.ErrTooLongTableComment); err != nil {
 		return nil, errors.Trace(err)
@@ -1472,6 +1481,10 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	// Check the referred table is a real table object.
 	if referTblInfo.IsSequence() || referTblInfo.IsView() {
 		return nil, dbterror.ErrWrongObject.GenWithStackByArgs(ident.Schema, referTblInfo.Name, "BASE TABLE")
+	}
+	if referTblInfo.IsAffinityTableGroupMember() {
+		return nil, dbterror.ErrAffinityTableGroupMember.GenWithStackByArgs(
+			"CREATE TABLE ... LIKE is not supported; write out the table definition with the AFFINITY TABLE GROUP option instead")
 	}
 	tblInfo := *referTblInfo
 	if err := setTemporaryType(&tblInfo, s); err != nil {

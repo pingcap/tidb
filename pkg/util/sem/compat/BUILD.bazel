@@ -12,7 +12,6 @@ go_library(
         "//pkg/parser/mysql",
         "//pkg/util/intest",
         "//pkg/util/sem",
-        "//pkg/util/sem/endpoint",
         "//pkg/util/sem/v2:sem",
         "@com_github_stretchr_testify//require",
     ],

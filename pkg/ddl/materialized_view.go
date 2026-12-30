@@ -57,15 +57,19 @@ import (
 )
 
 const (
-	maxMaterializedViewNestingDepth                       = 16
-	mviewAttrAlertWarning                                 = "mview_alert_warning"
-	mviewAttrAlertOverdue                                 = "mview_alert_overdue"
-	mviewAttrAlertRefreshFailed                           = "mview_alert_refresh_failed"
-	alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec = int64(10)
-	mviewCutoverPurgeLockWaitTimeoutSec                   = int64(5)
-	mviewCutoverPurgeLockTimeout                          = time.Minute
-	mviewShadowTableRetention                             = 7 * 24 * time.Hour
+	maxMaterializedViewNestingDepth     = 16
+	mviewAttrAlertWarning               = "mview_alert_warning"
+	mviewAttrAlertOverdue               = "mview_alert_overdue"
+	mviewAttrAlertRefreshFailed         = "mview_alert_refresh_failed"
+	mviewCutoverPurgeLockWaitTimeoutSec = int64(5)
+	mviewCutoverPurgeLockTimeout        = time.Minute
+	mviewShadowTableRetention           = 7 * 24 * time.Hour
 )
+
+// InferMaterializedViewSchema derives SELECT output types against a private
+// candidate base-table definition. The session layer wires the planner implementation
+// without a dependency from DDL to planner/core. The caller applies the MV's definition settings.
+var InferMaterializedViewSchema func(context.Context, sessionctx.Context, infoschema.InfoSchema, *ast.SelectStmt, *model.TableInfo) ([]*types.FieldType, error)
 
 // This job-only authorization stays in a map preserved by pre-fix owner codecs.
 const mviewBuildReadOnlySchemaKey = "__tidb_mview_build_read_only_schema"
@@ -595,6 +599,10 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 	if err != nil {
 		return err
 	}
+	mlog := mlogTableInfo.MaterializedViewLog
+	if err := e.validateMVSchedule(mlog.PurgeStartWith, mlog.PurgeNext, mlog.PurgeScheduleSQLMode); err != nil {
+		return err
+	}
 
 	job := &model.Job{
 		Version:    model.GetJobVerInUse(),
@@ -626,6 +634,19 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 		scatterScope = val
 	}
 	return errors.Trace(e.createTableWithInfoPost(ctx, mlogTableInfo, jobW.SchemaID, scatterScope))
+}
+
+const (
+	mviewColumnKeyFlags    = mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	mviewSourceColumnFlags = mviewColumnKeyFlags | mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag |
+		mysql.PreventNullInsertFlag | mysql.GeneratedColumnFlag
+)
+
+// MV outputs have their own constraints and defaults, independent of the source columns.
+func materializedViewOutputColumnDef(name ast.CIStr, resultType *types.FieldType) *ast.ColumnDef {
+	ft := resultType.Clone()
+	ft.DelFlag(mviewSourceColumnFlags | mysql.NoDefaultValueFlag)
+	return &ast.ColumnDef{Name: &ast.ColumnName{Name: name}, Tp: ft}
 }
 
 func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateMaterializedViewStmt) error {
@@ -701,16 +722,6 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		return err
 	}
 
-	if sel.Where != nil {
-		// Current-time functions can be folded within one statement, but their
-		// results can change between refreshes without producing any MLog rows.
-		currentTimeChecker := &mviewCurrentTimeChecker{}
-		ast.Walk(sel.Where, currentTimeChecker)
-		if currentTimeChecker.hasCurrentTime {
-			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
-		}
-	}
-
 	// Validate Stage-1 query contract and ensure MV LOG columns cover query references.
 	queryAnalysis, err := validateCreateMaterializedViewQuery(
 		ctx,
@@ -784,12 +795,7 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 
 	colDefs := make([]*ast.ColumnDef, 0, len(resultFields))
 	for i, rf := range resultFields {
-		ft := rf.Column.FieldType
-		ft.DelFlag(mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag | mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag)
-		colDefs = append(colDefs, &ast.ColumnDef{
-			Name: &ast.ColumnName{Name: s.Cols[i]},
-			Tp:   &ft,
-		})
+		colDefs = append(colDefs, materializedViewOutputColumnDef(s.Cols[i], &rf.Column.FieldType))
 	}
 
 	// Build group-key index for one-row-per-group semantics (PK when all keys are NOT NULL, else UNIQUE).
@@ -835,6 +841,9 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	}
 	alertWarningSec, alertOverdueSec, alertRefreshFailed, err := parseMViewAttributes(s.Attributes)
 	if err != nil {
+		return err
+	}
+	if err := e.validateMVSchedule(refreshStartWith, refreshNext, sessionVars.SQLMode); err != nil {
 		return err
 	}
 	tzName, tzOffset := ddlutil.GetTimeZone(ctx)
@@ -1017,7 +1026,11 @@ func (e *executor) AlterMaterializedView(ctx sessionctx.Context, s *ast.AlterMat
 				return errors.Trace(err)
 			}
 		case ast.AlterMaterializedViewActionRefresh:
-			if _, _, _, err := buildMViewRefreshMeta(ctx, action.Refresh); err != nil {
+			_, start, next, err := buildMViewRefreshMeta(ctx, action.Refresh)
+			if err != nil {
+				return err
+			}
+			if err := e.validateMVSchedule(start, next, sessionVars.SQLMode); err != nil {
 				return err
 			}
 		case ast.AlterMaterializedViewActionAttributes:
@@ -1117,7 +1130,11 @@ func (e *executor) AlterMaterializedViewLog(ctx sessionctx.Context, s *ast.Alter
 	for _, action := range s.Actions {
 		switch action.Tp {
 		case ast.AlterMaterializedViewLogActionPurge:
-			if _, _, _, err := buildMLogPurgeMeta(ctx, action.Purge); err != nil {
+			_, start, next, err := buildMLogPurgeMeta(ctx, action.Purge)
+			if err != nil {
+				return err
+			}
+			if err := e.validateMVSchedule(start, next, sessionVars.SQLMode); err != nil {
 				return err
 			}
 		case ast.AlterMaterializedViewLogActionAddColumn:
@@ -1256,25 +1273,7 @@ func (e *executor) alterMaterializedViewLogPurge(ctx sessionctx.Context, schemaI
 		PurgeScheduleSQLMode: sessionVars.SQLMode,
 		UpdatePurgeSchedule:  updatePurgeSchedule,
 	}
-	if err := e.doDDLJob2(ctx, job, args); err != nil {
-		return errors.Trace(err)
-	}
-
-	// Keep the DDL metadata update and the runtime schedule-info update deliberately
-	// decoupled. Metadata is the source of truth and must not depend on schedule
-	// evaluation or acquiring an info-table row lock held by a running purge. Errors
-	// below therefore do not roll back the completed DDL job; lock contention becomes
-	// a warning.
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess := sess.NewSession(ctx)
-	nextPurgeUnixSeconds, shouldUpdateNextPurgeUnixSeconds, err := deriveMaterializedScheduleNextUnixSecondsForDDL(kctx, ddlSess, schemaName.O, mlogName.O, purgeStartWith, purgeNext, sessionVars.SQLMode, logAlterMaterializedViewLogPurgeNextUnixSecondsUpdateNull)
-	if err != nil {
-		return err
-	}
-	if !shouldUpdateNextPurgeUnixSeconds {
-		return nil
-	}
-	return errors.Trace(e.updateMaterializedViewLogPurgeInfoNextUnixSeconds(ctx, mlogID, nextPurgeUnixSeconds))
+	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
 func (e *executor) alterMaterializedViewRefresh(ctx sessionctx.Context, schemaID int64, schemaName, viewName ast.CIStr, mviewID int64, refresh *ast.MViewRefreshClause) error {
@@ -1303,34 +1302,7 @@ func (e *executor) alterMaterializedViewRefresh(ctx sessionctx.Context, schemaID
 		RefreshScheduleSQLMode: sessionVars.SQLMode,
 		UpdateRefreshSchedule:  updateRefreshSchedule,
 	}
-	if err := e.doDDLJob2(ctx, job, args); err != nil {
-		return errors.Trace(err)
-	}
-
-	// Keep the DDL metadata update and the runtime schedule-info update deliberately
-	// decoupled. Metadata is the source of truth and must not depend on schedule
-	// evaluation or acquiring an info-table row lock held by a running refresh. Errors
-	// below therefore do not roll back the completed DDL job; lock contention becomes
-	// a warning.
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess := sess.NewSession(ctx)
-	nextRefreshUnixSeconds, shouldUpdateNextRefreshUnixSeconds, err := deriveMaterializedScheduleNextUnixSecondsForDDL(kctx, ddlSess, schemaName.O, viewName.O, refreshStartWith, refreshNext, sessionVars.SQLMode, logAlterMaterializedViewRefreshNextUnixSecondsUpdateNull)
-	if err != nil {
-		return err
-	}
-	if !shouldUpdateNextRefreshUnixSeconds {
-		return nil
-	}
-	updated, err := e.updateMaterializedViewRefreshInfoNextUnixSeconds(ctx, mviewID, nextRefreshUnixSeconds)
-	if err != nil {
-		return err
-	}
-	if updated && nextRefreshUnixSeconds == nil {
-		if err := e.deleteMaterializedViewRefreshAlert(ctx, mviewID); err != nil {
-			logutil.DDLLogger().Warn("alter materialized view refresh: failed to delete refresh alert after disabling schedule", zap.String("schemaName", schemaName.O), zap.String("tableName", viewName.O), zap.Int64("mviewID", mviewID), zap.Error(err))
-		}
-	}
-	return nil
+	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
 func (e *executor) alterMaterializedViewAttributes(ctx sessionctx.Context, schemaID int64, schemaName, viewName ast.CIStr, mviewID int64, attrs string) error {
@@ -1355,8 +1327,9 @@ func (e *executor) alterMaterializedViewAttributes(ctx sessionctx.Context, schem
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
-func (e *executor) updateMaterializedViewRefreshInfoNextUnixSeconds(ctx sessionctx.Context, mviewID int64, nextRefreshUnixSeconds *int64) (bool, error) {
-	return e.bestEffortUpdateMaterializedScheduleInfoNextUnixSeconds(ctx, alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+func refreshScheduleSpec(mviewID int64) alterMaterializedScheduleInfoUnixSecondsUpdateSpec {
+	return alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+		objectType:                 pendingMV,
 		operation:                  "alter materialized view refresh",
 		infoTable:                  "mysql.tidb_mview_refresh_info",
 		idColumn:                   "MVIEW_ID",
@@ -1364,19 +1337,12 @@ func (e *executor) updateMaterializedViewRefreshInfoNextUnixSeconds(ctx sessionc
 		scheduleColumn:             "NEXT_REFRESH_UNIX_SECONDS",
 		rowMissingErr:              "alter materialized view refresh: refresh info row missing in mysql.tidb_mview_refresh_info",
 		tableNotExistsErrConverter: convertAlterMaterializedViewRefreshInfoTableNotExistsErr,
-	}, nextRefreshUnixSeconds)
+	}
 }
 
-func (e *executor) deleteMaterializedViewRefreshAlert(ctx sessionctx.Context, mviewID int64) error {
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess, releaseInternalSession, err := e.newInternalMaterializedScheduleInfoUpdateSession(ctx)
-	if err != nil {
-		return err
-	}
-	defer releaseInternalSession()
-
+func clearDisabledMVRefreshAlert(kctx context.Context, ddlSess *sess.Session, mviewID int64) error {
 	clearSQL := sqlescape.MustEscapeSQL("UPDATE mysql.tidb_mview_refresh_alert SET ALERT_LEVEL = NULL, UPDATE_TIME = NOW(6) WHERE MVIEW_ID = %? AND ALERT_LEVEL IS NOT NULL", mviewID)
-	_, err = ddlSess.Execute(kctx, clearSQL, "alter-materialized-view-refresh-clear-alert-level")
+	_, err := ddlSess.Execute(kctx, clearSQL, "alter-materialized-view-refresh-clear-alert-level")
 	failpoint.Inject("mockDeleteMaterializedViewRefreshAlertTableNotExists", func(val failpoint.Value) {
 		if val.(bool) {
 			err = infoschema.ErrTableNotExists.GenWithStackByArgs("mysql", "tidb_mview_refresh_alert")
@@ -1418,8 +1384,9 @@ func logAlterMaterializedViewRefreshNextUnixSecondsUpdateNull(mvSchemaName, mvTa
 	logutil.DDLLogger().Warn("alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL", zap.String("schemaName", mvSchemaName), zap.String("tableName", mvTableName), zap.String("nullExprClause", nullExprClause), zap.String("refreshStartWith", startExpr), zap.String("refreshNext", nextExpr))
 }
 
-func (e *executor) updateMaterializedViewLogPurgeInfoNextUnixSeconds(ctx sessionctx.Context, mlogID int64, nextPurgeUnixSeconds *int64) error {
-	_, err := e.bestEffortUpdateMaterializedScheduleInfoNextUnixSeconds(ctx, alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+func purgeScheduleSpec(mlogID int64) alterMaterializedScheduleInfoUnixSecondsUpdateSpec {
+	return alterMaterializedScheduleInfoUnixSecondsUpdateSpec{
+		objectType:                 pendingMLog,
 		operation:                  "alter materialized view log purge",
 		infoTable:                  "mysql.tidb_mlog_purge_info",
 		idColumn:                   "MLOG_ID",
@@ -1427,11 +1394,11 @@ func (e *executor) updateMaterializedViewLogPurgeInfoNextUnixSeconds(ctx session
 		scheduleColumn:             "NEXT_PURGE_UNIX_SECONDS",
 		rowMissingErr:              "alter materialized view log purge: purge info row missing in mysql.tidb_mlog_purge_info",
 		tableNotExistsErrConverter: convertAlterMaterializedViewLogPurgeInfoTableNotExistsErr,
-	}, nextPurgeUnixSeconds)
-	return errors.Trace(err)
+	}
 }
 
 type alterMaterializedScheduleInfoUnixSecondsUpdateSpec struct {
+	objectType                 string
 	operation                  string
 	infoTable                  string
 	idColumn                   string
@@ -1439,81 +1406,6 @@ type alterMaterializedScheduleInfoUnixSecondsUpdateSpec struct {
 	scheduleColumn             string
 	rowMissingErr              string
 	tableNotExistsErrConverter func(error) error
-}
-
-func (e *executor) newInternalMaterializedScheduleInfoUpdateSession(fallbackCtx sessionctx.Context) (*sess.Session, func(), error) {
-	if e.sessPool == nil {
-		return sess.NewSession(fallbackCtx), func() {}, nil
-	}
-	internalCtx, err := e.sessPool.Get()
-	if err != nil {
-		return nil, nil, errors.Trace(err)
-	}
-	return sess.NewSession(internalCtx), func() {
-		e.sessPool.Put(internalCtx)
-	}, nil
-}
-
-func (e *executor) bestEffortUpdateMaterializedScheduleInfoNextUnixSeconds(ctx sessionctx.Context, spec alterMaterializedScheduleInfoUnixSecondsUpdateSpec, nextUnixSeconds *int64) (bool, error) {
-	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess, releaseInternalSession, err := e.newInternalMaterializedScheduleInfoUpdateSession(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer releaseInternalSession()
-	if err := ddlSess.BeginPessimistic(kctx); err != nil {
-		return false, errors.Trace(err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			ddlSess.Rollback()
-		}
-	}()
-
-	lockSQL := fmt.Sprintf("SELECT 1 FROM %s WHERE %s = %%? LIMIT 1 FOR UPDATE WAIT %d", spec.infoTable, spec.idColumn, alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec)
-	rows, err := ddlSess.Execute(kctx, lockSQL, spec.operation+"-lock-info-row", spec.objectID)
-	if err != nil {
-		if isAlterMaterializedScheduleInfoUpdateLockContentionErr(err) {
-			appendAlterMaterializedScheduleInfoUpdateWarning(ctx, spec)
-			return false, nil
-		}
-		return false, errors.Trace(spec.tableNotExistsErrConverter(err))
-	}
-	if len(rows) == 0 {
-		return false, errors.New(spec.rowMissingErr)
-	}
-
-	var nextUnixSecondsArg any
-	if nextUnixSeconds != nil {
-		nextUnixSecondsArg = *nextUnixSeconds
-	}
-	updateSQL := fmt.Sprintf("UPDATE %s SET %s = %%? WHERE %s = %%?", spec.infoTable, spec.scheduleColumn, spec.idColumn)
-	if _, err := ddlSess.Execute(kctx, updateSQL, spec.operation+"-update-schedule-unix-seconds", nextUnixSecondsArg, spec.objectID); err != nil {
-		if isAlterMaterializedScheduleInfoUpdateLockContentionErr(err) {
-			appendAlterMaterializedScheduleInfoUpdateWarning(ctx, spec)
-			return false, nil
-		}
-		return false, errors.Trace(spec.tableNotExistsErrConverter(err))
-	}
-	if err := ddlSess.Commit(kctx); err != nil {
-		if isAlterMaterializedScheduleInfoUpdateLockContentionErr(err) {
-			appendAlterMaterializedScheduleInfoUpdateWarning(ctx, spec)
-			return false, nil
-		}
-		return false, errors.Trace(err)
-	}
-	committed = true
-	return true, nil
-}
-
-func isAlterMaterializedScheduleInfoUpdateLockContentionErr(err error) bool {
-	return storeerr.ErrLockWaitTimeout.Equal(err) || exeerrors.ErrDeadlock.Equal(err) || kv.ErrWriteConflict.Equal(err)
-}
-
-func appendAlterMaterializedScheduleInfoUpdateWarning(ctx sessionctx.Context, spec alterMaterializedScheduleInfoUnixSecondsUpdateSpec) {
-	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
-	sessionVars.StmtCtx.AppendWarning(errors.NewNoStackErrorf("%s: metadata updated but failed to update %s.%s within %ds due to row lock contention; please retry later if immediate reschedule is needed", spec.operation, spec.infoTable, spec.scheduleColumn, alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec))
 }
 
 func convertAlterMaterializedViewLogPurgeInfoTableNotExistsErr(err error) error {
@@ -1773,12 +1665,10 @@ func validateCreateMaterializedViewQuery(
 	}
 
 	if sel.Where != nil {
-		expr, err := buildMViewSingleTableExpr(sctx, baseTableName, fromAlias, baseTableInfo, sel.Where)
-		if err != nil {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause is not supported")
-		}
-		if expression.CheckNonDeterministic(expr) {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		ctx := sctx.GetExprCtx()
+		input := mviewExprInput(ctx, baseTableName, fromAlias, baseTableInfo)
+		if err := checkMViewExprDeterminism(ctx, sel.Where, "WHERE clause", input); err != nil {
+			return nil, err
 		}
 		for _, col := range collectColumnNamesInExpr(sel.Where) {
 			colName, err := resolveMViewColumnName(col, baseTableName, fromAlias, baseColMap)
@@ -1931,6 +1821,21 @@ func validateCreateMaterializedViewQuery(
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack(fmt.Sprintf("materialized view log does not contain column %s", colName))
 		}
 	}
+	var virtualInput expression.BuildOption
+	checkVirtualColumn := func(col *model.ColumnInfo, expr ast.ExprNode) error {
+		ctx := sctx.GetExprCtx()
+		if virtualInput == nil {
+			// Generated expressions resolve against the table's own name, even in aliased queries.
+			virtualInput = mviewExprInput(ctx, baseTableName, ast.CIStr{}, baseTableInfo)
+		}
+		// Reading a virtual column also casts the result to its declared type.
+		// For example, dt DATETIME AS (tm) depends on today's date if tm is TIME.
+		return checkMViewExprDeterminism(ctx, expr, "virtual generated column "+col.Name.O,
+			virtualInput, expression.WithCastExprTo(&col.FieldType))
+	}
+	if err := mviewutil.CheckVirtualColumns(baseColMap, usedCols, checkVirtualColumn); err != nil {
+		return nil, err
+	}
 
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
@@ -1960,20 +1865,45 @@ func extractSingleTableNameAndAliasFromSelect(sel *ast.SelectStmt) (*ast.TableNa
 	return tbl, ts.AsName, nil
 }
 
-func buildMViewSingleTableExpr(sctx sessionctx.Context, baseTableName *ast.TableName, fromAlias ast.CIStr, baseTableInfo *model.TableInfo, expr ast.ExprNode) (expression.Expression, error) {
+type mviewExprBuildContext struct {
+	expression.BuildContext
+	timeDependent bool
+}
+
+func (c *mviewExprBuildContext) MarkTimeDependent() {
+	c.timeDependent = true
+}
+
+// mviewExprInput resolves column types without expanding virtual expressions.
+// CheckVirtualColumns builds only those reachable from the view.
+func mviewExprInput(
+	ctx expression.BuildContext, baseTableName *ast.TableName, fromAlias ast.CIStr, baseTableInfo *model.TableInfo,
+) expression.BuildOption {
 	resolveTableName := baseTableName.Name
 	if fromAlias.L != "" {
 		resolveTableName = fromAlias
 	}
-	cols, names, err := expression.ColumnInfos2ColumnsAndNames(sctx.GetExprCtx(), baseTableName.Schema, resolveTableName, baseTableInfo.Cols(), baseTableInfo)
-	if err != nil {
-		return nil, err
+	cols, names := expression.ColumnInfos2ColumnsNoExpr(ctx, baseTableName.Schema, resolveTableName, baseTableInfo.Cols())
+	return expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo)
+}
+
+func checkMViewExprDeterminism(ctx expression.BuildContext, expr ast.ExprNode, subject string, opts ...expression.BuildOption) error {
+	// Check the AST before constant folding can hide dependencies on the
+	// current time or session settings missing from the MV definition.
+	checker := &mviewFuncChecker{subject: subject}
+	ast.Walk(expr, checker)
+	if checker.err != nil {
+		return checker.err
 	}
-	return expression.BuildSimpleExpr(
-		sctx.GetExprCtx(),
-		expr,
-		expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo),
-	)
+	buildCtx := &mviewExprBuildContext{BuildContext: ctx}
+	built, err := expression.BuildSimpleExpr(buildCtx, expr, opts...)
+	if err != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW %s is not supported", subject)
+	}
+	if buildCtx.timeDependent || expression.CheckNonDeterministic(built) {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW %s must be deterministic", subject)
+	}
+	return nil
 }
 
 func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, fromAlias ast.CIStr, baseColMap map[string]*model.ColumnInfo) (string, error) {
@@ -1995,27 +1925,36 @@ func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, f
 	return colName, nil
 }
 
-type mviewCurrentTimeChecker struct {
-	hasCurrentTime bool
+type mviewFuncChecker struct {
+	subject string
+	err     error
 }
 
-func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
+func (c *mviewFuncChecker) Enter(node ast.Node) bool {
 	if fn, ok := node.(*ast.FuncCallExpr); ok {
 		switch fn.FnName.L {
+		case ast.Week:
+			// WEEK(date) reads the executing session's default_week_format.
+			if len(fn.Args) == 1 {
+				c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack("WEEK() requires an explicit mode in the CREATE MATERIALIZED VIEW %s", c.subject)
+			}
+		case ast.UnixTimestamp:
+			if len(fn.Args) != 0 {
+				return false
+			}
+			fallthrough
 		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
 			ast.Curdate, ast.CurrentDate, ast.UTCDate,
 			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
-			ast.TiDBCurrentTso:
-			c.hasCurrentTime = true
-		case ast.UnixTimestamp:
-			c.hasCurrentTime = len(fn.Args) == 0
+			ast.TiDBCurrentTso, ast.TiDBBoundedStaleness:
+			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW %s must be deterministic", c.subject)
 		}
 	}
-	return c.hasCurrentTime
+	return c.err != nil
 }
 
-func (c *mviewCurrentTimeChecker) Leave(ast.Node) bool {
-	return !c.hasCurrentTime
+func (c *mviewFuncChecker) Leave(ast.Node) bool {
+	return c.err == nil
 }
 
 func collectColumnNamesInExpr(expr ast.ExprNode) []*ast.ColumnName {

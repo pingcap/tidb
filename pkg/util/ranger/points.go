@@ -45,9 +45,10 @@ const (
 
 // Point is the end point of range interval.
 type point struct {
-	value types.Datum
-	excl  bool // exclude
-	start bool
+	value     types.Datum
+	excl      bool // exclude
+	start     bool
+	unbounded bool // The sentinel was converted to an integer handle bound.
 }
 
 func (rp *point) String() string {
@@ -171,15 +172,19 @@ func getNotNullFullRange() []*point {
 func FullIntRange(isUnsigned bool) Ranges {
 	if isUnsigned {
 		return Ranges{{
-			LowVal:    []types.Datum{types.NewUintDatum(0)},
-			HighVal:   []types.Datum{types.NewUintDatum(math.MaxUint64)},
-			Collators: collate.GetBinaryCollatorSlice(1),
+			LowVal:        []types.Datum{types.NewUintDatum(0)},
+			HighVal:       []types.Datum{types.NewUintDatum(math.MaxUint64)},
+			Collators:     collate.GetBinaryCollatorSlice(1),
+			lowUnbounded:  true,
+			highUnbounded: true,
 		}}
 	}
 	return Ranges{{
-		LowVal:    []types.Datum{types.NewIntDatum(math.MinInt64)},
-		HighVal:   []types.Datum{types.NewIntDatum(math.MaxInt64)},
-		Collators: collate.GetBinaryCollatorSlice(1),
+		LowVal:        []types.Datum{types.NewIntDatum(math.MinInt64)},
+		HighVal:       []types.Datum{types.NewIntDatum(math.MaxInt64)},
+		Collators:     collate.GetBinaryCollatorSlice(1),
+		lowUnbounded:  true,
+		highUnbounded: true,
 	}}
 }
 

@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -93,6 +94,21 @@ func (s *JobSubmitter) addBatchDDLJobs(jobWs []*JobWrapper) {
 	if recalcJobWs, otherJobWs := splitStorageClassIntervalRecalcJobs(jobWs); len(recalcJobWs) > 0 && len(otherJobWs) > 0 {
 		s.addBatchDDLJobs(otherJobWs)
 		s.addBatchDDLJobs(recalcJobWs)
+		return
+	}
+	// A job creating an affinity table group fails if it would use up the global
+	// ID budget, and so does a job creating a member table if the group has no
+	// slot left. Submit it alone so that it does not fail other jobs. This also
+	// keeps a member out of the fast create table merge.
+	if i := slices.IndexFunc(jobWs, func(jobW *JobWrapper) bool {
+		return jobW.Type == model.ActionCreateAffinityTableGroup || (jobW.Type == model.ActionCreateTable &&
+			jobW.JobArgs.(*model.CreateTableArgs).TableInfo.IsAffinityTableGroupMember())
+	}); i >= 0 && len(jobWs) > 1 {
+		for _, part := range [][]*JobWrapper{jobWs[:i], jobWs[i : i+1], jobWs[i+1:]} {
+			if len(part) > 0 {
+				s.addBatchDDLJobs(part)
+			}
+		}
 		return
 	}
 	startTime := time.Now()

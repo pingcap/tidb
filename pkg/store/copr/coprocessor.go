@@ -37,7 +37,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	tidbmetrics "github.com/pingcap/tidb/pkg/metrics"
@@ -90,6 +90,18 @@ type CopClient struct {
 	kv.RequestTypeSupportedChecker
 	store           *Store
 	replicaReadSeed uint32
+	// The default getter knows only the servers of this process's keyspace, so a client for a store of
+	// another keyspace must replace it.
+	getTiDBServers tidbServersGetter
+}
+
+// tidbServersGetter returns the servers that get the requests of store type TiDB.
+type tidbServersGetter func(context.Context) (map[string]*serverinfo.ServerInfo, error)
+
+// SetTiDBServersGetter sets how the client finds the servers for requests of store type TiDB.
+// Call it before the first request, because it is not safe for concurrent use.
+func (c *CopClient) SetTiDBServersGetter(getter func(context.Context) (map[string]*serverinfo.ServerInfo, error)) {
+	c.getTiDBServers = getter
 }
 
 // Send builds the request and gets the coprocessor iterator response.
@@ -175,6 +187,8 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 		eventCb:  eventCb,
 		respChan: req.KeepOrder,
 		elapsed:  &elapsed,
+
+		getTiDBServers: c.getTiDBServers,
 	}
 	buildTaskFunc := func(ranges []kv.KeyRange, hints []int) error {
 		keyRanges := NewKeyRanges(ranges)
@@ -390,6 +404,8 @@ type buildCopTaskOpt struct {
 	skipBuckets bool
 	// exceedsBoundRetry propagates bounded retry attempts to generated tasks.
 	exceedsBoundRetry int
+	// getTiDBServers is necessary only for a request of store type TiDB.
+	getTiDBServers tidbServersGetter
 }
 
 const (
@@ -549,7 +565,7 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	reordered := ensureMonotonicKeyRanges(ctx, ranges)
 	cmdType := tikvrpc.CmdCop
 	if req.StoreType == kv.TiDB {
-		return buildTiDBMemCopTasks(ranges, req)
+		return buildTiDBMemCopTasks(ranges, req, opt.getTiDBServers)
 	}
 	rangesLen := ranges.Len()
 	// something went wrong, disable hints to avoid out of range index.
@@ -914,8 +930,8 @@ func (b *batchStoreTaskBuilder) build() []*copTask {
 	return b.tasks
 }
 
-func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request) ([]*copTask, error) {
-	servers, err := infosync.GetAllServerInfo(context.Background())
+func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request, getServers tidbServersGetter) ([]*copTask, error) {
+	servers, err := getServers(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -1065,9 +1081,8 @@ type copIterator struct {
 	keysRead    *atomic2.Uint64 // cumulative keys read by responses delivered to the statement; may be shared across copIterators in the same statement
 }
 
-// processedKeysOf returns the keys a coprocessor response read, for
-// tidb_max_keys_read. It reads the raw response, so it does not depend on
-// execution-info collection.
+// processedKeysOf reads the key count directly from the response, independently
+// of execution-info collection.
 func processedKeysOf(details *kvrpcpb.ExecDetailsV2) uint64 {
 	return details.GetScanDetailV2().GetProcessedVersions()
 }
@@ -2380,7 +2395,9 @@ func (worker *copIteratorWorker) handleCopOtherError(
 	// Handle "Request range exceeds bound" error from TiKV.
 	// This can happen when bucket metadata is stale and causes TiDB to send
 	// ranges outside the region boundary. Invalidate cache and retry.
-	if strings.Contains(otherErr, "Request range exceeds bound") {
+	// From a TiDB server, this text means that its own read from TiKV failed. Do not retry here, because
+	// the rebuilt tasks would go to all TiDB servers, not only to that one.
+	if task.storeType != kv.TiDB && strings.Contains(otherErr, "Request range exceeds bound") {
 		// If this task was already built without bucket splitting and still got this error,
 		// the problem isn't stale bucket metadata. We use bounded self-healing retries first,
 		// then fail when retry budget is exhausted.
@@ -2930,9 +2947,27 @@ func (worker *copIteratorWorker) getLockResolverDetails() *util.ResolveLockDetai
 }
 
 func (worker *copIteratorWorker) handleCollectExecutionInfo(bo *Backoffer, rpcCtx *tikv.RPCContext, resp *copResponse) error {
-	if worker.stats == nil {
+	if worker.stats != nil {
+		worker.collectCopRuntimeStats(bo, rpcCtx, resp)
+	} else if _, ok := worker.req.RunawayChecker.(resourcegroup.WriteRunawayChecker); !ok {
+		// Preserve the legacy read path when execution statistics are off.
 		return nil
 	}
+	if checker := worker.req.RunawayChecker; checker != nil {
+		// Charge each response once, even when execution statistics are disabled.
+		var keys int64
+		if details := resp.pbResp.ExecDetailsV2; details != nil {
+			keys = int64(processedKeysOf(details))
+		} else {
+			keys = resp.pbResp.GetExecDetails().GetScanDetail().GetWrite().GetProcessed()
+		}
+		ruDetail, _ := bo.GetCtx().Value(util.RUDetailsCtxKey).(*util.RUDetails)
+		return checker.CheckThresholds(ruDetail, keys, nil)
+	}
+	return nil
+}
+
+func (worker *copIteratorWorker) collectCopRuntimeStats(bo *Backoffer, rpcCtx *tikv.RPCContext, resp *copResponse) {
 	failpoint.Inject("disable-collect-execution", func(val failpoint.Value) {
 		if val.(bool) {
 			panic("shouldn't reachable")
@@ -2942,14 +2977,8 @@ func (worker *copIteratorWorker) handleCollectExecutionInfo(bo *Backoffer, rpcCt
 		resp.detail = new(CopRuntimeStats)
 		resp.detail.ScanDetail = &util.ScanDetail{}
 	}
-	return worker.collectCopRuntimeStats(resp.detail, bo, rpcCtx, resp)
-}
-
-func (worker *copIteratorWorker) collectCopRuntimeStats(copStats *CopRuntimeStats, bo *Backoffer, rpcCtx *tikv.RPCContext, resp *copResponse) error {
+	copStats := resp.detail
 	worker.collectKVClientRuntimeStats(copStats, bo, rpcCtx)
-	if resp == nil {
-		return nil
-	}
 	if pbDetails := resp.pbResp.ExecDetailsV2; pbDetails != nil {
 		// Take values in `ExecDetailsV2` first.
 		if pbDetails.TimeDetail != nil || pbDetails.TimeDetailV2 != nil {
@@ -2975,17 +3004,6 @@ func (worker *copIteratorWorker) collectCopRuntimeStats(copStats *CopRuntimeStat
 			}
 		}
 	}
-
-	if worker.req.RunawayChecker != nil {
-		var ruDetail *util.RUDetails
-		if ruDetailRaw := bo.GetCtx().Value(util.RUDetailsCtxKey); ruDetailRaw != nil {
-			ruDetail = ruDetailRaw.(*util.RUDetails)
-		}
-		if err := worker.req.RunawayChecker.CheckThresholds(ruDetail, copStats.ScanDetail.ProcessedKeys, nil); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (worker *copIteratorWorker) collectKVClientRuntimeStats(copStats *CopRuntimeStats, bo *Backoffer, rpcCtx *tikv.RPCContext) {

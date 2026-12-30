@@ -766,6 +766,8 @@ func TestRedactMaskingDiagnostics(t *testing.T) {
 		// Errors without data values.
 		{types.ErrDivByZero.GenWithStackByArgs(), "1365 Division by 0", ""},
 		{types.ErrDataTooLong.GenWithStackByArgs("c", 1), "1406 Data too long for column 'c' at row 1", ""},
+		{types.ErrDataTooLong.FastGen("Data Too Long, field len %d, data len %d", 5, 17), "1406 Data Too Long, field len 5, data len ?", ""},
+		{dbterror.ClassTiKV.Synthesize(mysql.ErrDataTooLong, "Data Too Long, field len 5, data len 17"), "1406 Data too long", ""},
 		// Nothing tells whether the arguments of another error are data values,
 		// so they are replaced in an execution error, and kept in a warning of
 		// the planner.

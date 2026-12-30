@@ -39,7 +39,13 @@ validation, storage/index classification, execution-time restrictions, and
 - Post-precheck resolution: `pkg/ddl/modify_column_change.go:resolveModifyColumnTypeAfterPrecheck`
 - Fast-path predicate: `pkg/ddl/modify_column_change.go:isMetaOnlyChange` (strong check: “no reorg no matter what data is”)
 
-Submission calls `analyzeModifyColumn` and initial execution calls
+`RENAME COLUMN` normally submits `ModifyTypeRenameOnly`. In `onModifyColumn`, the worker checks the column ID and applies the new name to a clone of the current column definition.
+
+Only standalone `RENAME COLUMN` jobs on system databases (`metadef.IsSystemRelatedDB`) check live cluster state with `GetGlobalState` because a non-owner's cache can be stale.
+During `StateUpgrading`, these jobs submit `ModifyTypeNone` so older DDL owners can resolve the modify type during execution. A failed state read stops submission.
+`RENAME COLUMN` on user databases and `RENAME COLUMN` subjobs in any multi-schema change keep `ModifyTypeRenameOnly`, including when an upgrade pauses a user job.
+
+For `MODIFY COLUMN` and `CHANGE COLUMN`, submission calls `analyzeModifyColumn` and initial execution calls
 `resolveModifyColumnType`, each using its own metadata snapshot. Conversion
 analysis is structured into three layers:
 
@@ -277,6 +283,7 @@ selecting ingest or transaction-merge backfill from those flags.
 
 Rollback handling depends on the modify type:
 
+- `ModifyTypeRenameOnly` finishes rollback in `onModifyColumn` with empty finished arguments, leaving temporary column flags and the schema version unchanged.
 - No-reorg rollback: `pkg/ddl/modify_column.go:rollbackModifyColumnJob`
 - Full reorg rollback: `pkg/ddl/modify_column.go:rollbackModifyColumnJobWithReorg`
 - Index-only rollback: `pkg/ddl/modify_column.go:rollbackModifyColumnJobWithIndexReorg`
