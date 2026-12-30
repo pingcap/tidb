@@ -139,17 +139,14 @@ func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
 // keys can have different representations: 1.0 and 1.00 have different lengths,
 // and PAD SPACE equality ignores trailing spaces that CONCAT preserves.
 func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
-	switch src.RetType.EvalType() {
-	case types.ETDecimal:
-		if src.RetType.GetFlen() == tgt.RetType.GetFlen() && src.RetType.GetDecimal() == tgt.RetType.GetDecimal() {
-			return true
-		}
-	case types.ETString:
+	if src.RetType.EvalType() == types.ETString {
 		collation := src.RetType.GetCollate()
 		if collation == tgt.RetType.GetCollate() && (collation == charset.CollationBin || collation == charset.CollationUTF8MB40900Bin) {
 			return true
 		}
-	default:
+	} else if src.RetType.Equal(tgt.RetType) {
+		// Casts can expose decimal scale, fractional seconds or the byte width
+		// of a BIT value even when the join compares the keys as equal.
 		return true
 	}
 

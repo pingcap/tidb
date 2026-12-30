@@ -162,6 +162,36 @@ func TestIssue73283(t *testing.T) {
 			tk.MustQuery("explain format='brief' " + query).CheckContain(tc.inner)
 		}
 	})
+	t.Run("anti_join_temporal_and_bit_casts", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		for _, tc := range []struct {
+			outer, inner, value, length string
+		}{
+			{"datetime(6)", "datetime(0)", "'2024-01-01 00:00:00'", "26"},
+			{"timestamp(6)", "timestamp(0)", "'2024-01-01 00:00:00'", "26"},
+			{"time(6)", "time(0)", "'12:00:00'", "15"},
+			{"bit(8)", "bit(16)", "1", "1"},
+		} {
+			tk.MustExec("create table o (k " + tc.outer + " not null)")
+			tk.MustExec("insert into o values (" + tc.value + ")")
+			for _, inner := range []string{tc.outer, tc.inner} {
+				tk.MustExec("create table i (k " + inner + " not null)")
+				tk.MustExec("insert into i values (" + tc.value + ")")
+				query := "select o.k from o where length(cast(o.k as char(30) character set binary)) = " + tc.length +
+					" and not exists (select 1 from i where i.k = o.k)"
+				tk.MustQuery(query).Check(testkit.Rows())
+				plan := tk.MustQuery("explain format='brief' " + query)
+				if inner == tc.outer {
+					plan.CheckContain("length(cast(test.i.k")
+				} else {
+					plan.CheckNotContain("length(cast(test.i.k")
+				}
+				tk.MustExec("drop table i")
+			}
+			tk.MustExec("drop table o")
+		}
+	})
 	t.Run("nested_in_non_null_keys", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
