@@ -16,6 +16,9 @@ workspace = true
 
 [dependencies]
 tidb-table = { path = "../tidb-table" }
+tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-hack = { path = "../tidb-hack" }

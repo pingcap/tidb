@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use tidb_timeutil::SessionTimeZone;
-use tidb_ttl_ttlworker::{InfoSchemaRef, SessionVars, Store, TtlSessionContext};
+use tidb_ttl_ttlworker::{SessionVars, Store, TtlSessionContext};
 
 use super::sessions::{ClusterStatsSessionContext, ClusterStatsSessionState, ClusterStatsSqlExecutor};
 use super::Domain;
@@ -114,58 +114,21 @@ struct TtlClusterSessionContext {
     sql_executor: ClusterStatsSqlExecutor,
 }
 
-/// Go `infoschema.InfoSchema` over one catalog image.
-struct CatalogInfoSchema(Arc<tidb_infoschema::SessionExtendedInfoSchema>);
-
-impl tidb_ttl_ttlworker::InfoSchema for CatalogInfoSchema {
-    fn schema_meta_version(&self) -> i64 {
-        self.0.schema_meta_version()
-    }
-
-    fn list_ttl_tables(&self) -> Vec<(tidb_ast::CiString, Vec<tidb_model::GoShared<tidb_model::TableInfo>>)> {
-        self.0.list_tables_with_special_attribute(|table| table.ttl_info.is_some())
-    }
-
-    fn table_info_by_name(
-        &self,
-        schema: &tidb_ast::CiString,
-        table: &tidb_ast::CiString,
-    ) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, String> {
-        self.0
-            .try_table_info_by_name(schema.original(), table.original()).map_err(|e| e.to_string())?
-            .map(|(_, table)| table)
-            .ok_or_else(|| {
-                // Go `infoschema.ErrTableNotExists.FastGenByArgs(schema, table)`.
-                format!(
-                    "[schema:1146]Table '{}.{}' doesn't exist",
-                    schema.original(),
-                    table.original()
-                )
-            })
-    }
-
-    fn table_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.0.table_by_id(id).map(|(_, table)| table.meta())
-    }
-}
-
 /// Go `%?` arguments as `ExecuteInternal` binds them.
 impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
-    type Store = Store;
-    type InfoSchema = InfoSchemaRef;
     type SessionVars = dyn SessionVars;
 
     fn get_store(&self) -> Store {
         self.domain.region_store.clone()
     }
 
-    fn get_latest_info_schema(&self) -> InfoSchemaRef {
-        InfoSchemaRef(Arc::new(CatalogInfoSchema(self.domain.catalog.get_latest())))
+    fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        self.domain.catalog.get_latest()
     }
 
     /// Go `SessionInfoSchema()`: the schema the session's statements run
     /// against.
-    fn get_txn_info_schema(&self) -> InfoSchemaRef {
+    fn get_txn_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         let catalog = self
             .state
             .with_session(|session| {
@@ -178,7 +141,7 @@ impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
             })
             .map(Arc::new)
             .unwrap_or_else(|_| self.domain.catalog.get_latest());
-        InfoSchemaRef(Arc::new(CatalogInfoSchema(catalog)))
+        catalog
     }
 
     fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {

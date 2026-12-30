@@ -393,8 +393,10 @@ pub fn eval_expire_time(ctx: &tidb_gocontext::Context, tbl: &PhysicalTable, se: 
 pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &PhysicalTable, expire: &GoTime) -> Result<()> {
     let new_tbl_info = s
         .session_info_schema()
-        .0
-        .table_info_by_name(&tbl.schema, &tbl.name())?;
+        .try_table_info_by_name(tbl.schema.original(), tbl.name().original())
+        .map_err(|err| err.to_string())?
+        .map(|(_, table)| table)
+        .ok_or_else(|| tidb_infoschema::err_table_not_exists(tbl.schema.original(), tbl.name().original()).to_string())?;
 
     if tbl.table_info_ptr_eq(&new_tbl_info) {
         return Ok(());
@@ -586,8 +588,6 @@ mod tests {
     }
 
     impl tidb_ttl::session::Session for MockSession {
-        type Store = crate::Store;
-        type InfoSchema = crate::InfoSchemaRef;
         type SessionVars = dyn SessionVars;
 
         fn get_store(&self) -> crate::Store {
@@ -596,10 +596,10 @@ mod tests {
         fn get_session_vars(&self) -> &(dyn SessionVars + 'static) {
             self
         }
-        fn get_latest_info_schema(&self) -> crate::InfoSchemaRef {
+        fn get_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
             unimplemented!()
         }
-        fn session_info_schema(&self) -> crate::InfoSchemaRef {
+        fn session_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
             unimplemented!()
         }
         fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {

@@ -643,9 +643,9 @@ impl JobManagerState {
         }
 
         let is = se.get_latest_info_schema();
-        if is.0.schema_meta_version() > last_sync_ver || since_last_sync > 2 * tidb_timer::go_time::MINUTE {
+        if is.schema_meta_version() > last_sync_ver || since_last_sync > 2 * tidb_timer::go_time::MINUTE {
             // only sync timer when information schema version upgraded, or it has not been synced for more than 2 minutes.
-            syncer.sync_timers(&self.ctx, is.0.as_ref());
+            syncer.sync_timers(&self.ctx, &is);
         }
     }
 
@@ -1563,7 +1563,7 @@ GROUP BY
 
     let is = se.get_latest_info_schema();
     let mut no_record_tables = Vec::new();
-    for (db_name, tables) in is.0.list_ttl_tables() {
+    for (db_name, tables) in is.list_tables_with_special_attribute(|table| table.ttl_info.is_some()) {
         for tbl_info in tables {
             let info = tbl_info.read();
             let interval = info
@@ -1647,7 +1647,7 @@ impl ManagerJobAdapter {
     /// Go `canSubmitJobWithSession`.
     fn can_submit_job_with_session(&self, table_id: i64, physical_id: i64, se: &Session) -> Result<bool> {
         let is = se.get_latest_info_schema();
-        let Some(tbl_info) = is.0.table_by_id(table_id) else {
+        let Some(tbl_info) = is.table_info_by_id(table_id) else {
             return Ok(false);
         };
 

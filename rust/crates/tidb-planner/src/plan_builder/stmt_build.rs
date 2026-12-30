@@ -1674,10 +1674,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             view_id: i64,
         }
         impl crate::mview::InfoSchema for StatementViewSchema<'_> {
-            fn table_info_by_id(&self, _id: i64) -> Option<tidb_model::TableInfo> {
+            fn table_info_by_id(&self, _id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
                 None
             }
-            fn table_item_db_name(&self, id: i64) -> Option<String> {
+            fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
                 (id == self.view_id).then(|| self.database.to_owned())
             }
         }

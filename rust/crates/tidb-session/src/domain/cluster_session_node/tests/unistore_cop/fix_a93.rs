@@ -26,20 +26,20 @@ fn sources_of(stack: &UnistoreClusterStack, table_id: i64, run: impl FnOnce()) -
     let prefix = tidb_tablecodec::table_key::gen_table_prefix(table_id);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
-        let (key, context) = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
-            (request.ranges.first().map(|range| range.start.to_vec()), request.context.as_ref())
+        let (keys, context): (Vec<Vec<u8>>, _) = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
+            (request.ranges.iter().map(|range| range.start.to_vec()).collect(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
-            (Some(request.key.clone()), request.context.as_ref())
+            (vec![request.key.clone()], request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            (request.keys.first().cloned(), request.context.as_ref())
+            (request.keys.clone(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
-            (request.mutations.first().map(|mutation| mutation.key.clone()), request.context.as_ref())
+            (request.mutations.iter().map(|mutation| mutation.key.clone()).collect(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
-            (request.mutations.first().map(|mutation| mutation.key.clone()), request.context.as_ref())
+            (request.mutations.iter().map(|mutation| mutation.key.clone()).collect(), request.context.as_ref())
         } else {
             return;
         };
-        if logical_rpc_key(&key.unwrap_or_default()).starts_with(&prefix) {
+        if keys.iter().any(|key| logical_rpc_key(key).starts_with(&prefix)) {
             let source = context.map(|context| context.request_source.clone()).unwrap_or_default();
             recorded.lock().unwrap().insert(source.trim_start_matches("leader_").to_owned());
         }

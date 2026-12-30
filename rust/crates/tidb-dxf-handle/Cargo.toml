@@ -35,7 +35,6 @@ tidb-logutil = { path = "../tidb-logutil" }
 tidb-meta-tidbvar = { path = "../tidb-meta-tidbvar" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
-tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stringutil = { path = "../tidb-stringutil" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-objstore = { path = "../tidb-objstore" }

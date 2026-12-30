@@ -36,7 +36,7 @@ use tidb_ttl::cache::ttlstatus::{row_to_table_status, select_from_ttl_table_stat
 use tidb_ttl_client::context::Context;
 
 use crate::session::{with_session, SessionPool};
-use crate::{InfoSchema, Result, Session};
+use crate::{Result, Session};
 
 /// Go `timerKeyPrefix`.
 pub const TIMER_KEY_PREFIX: &str = "/tidb/ttl/physical_table/";
@@ -198,7 +198,7 @@ impl TtlTimersSyncer {
 
     /// Go `SyncTimers`: one timer per TTL physical table, disabling and
     /// later deleting the timers of tables that went away.
-    pub fn sync_timers(&mut self, ctx: &Context, is: &dyn InfoSchema) {
+    pub fn sync_timers(&mut self, ctx: &Context, is: &tidb_infoschema::SessionExtendedInfoSchema) {
         self.last_sync_time = (self.now_func)();
         self.last_sync_ver = is.schema_meta_version();
         if since(&self.last_pull_timers) > FULL_REFRESH_TIMERS_CACHE_INTERVAL {
@@ -217,7 +217,7 @@ impl TtlTimersSyncer {
         let mut current_timer_keys = HashSet::new();
         let pool = Arc::clone(&self.pool);
         let result = with_session(pool.as_ref(), &mut |se| {
-            for (db_name, tables) in is.list_ttl_tables() {
+            for (db_name, tables) in is.list_tables_with_special_attribute(|table| table.ttl_info.is_some()) {
                 for tbl_info in tables {
                     for key in self.sync_timers_for_table(ctx, se, &db_name, &tbl_info) {
                         current_timer_keys.insert(key);

@@ -58,12 +58,9 @@ pub mod worker;
 
 use std::sync::Arc;
 
-use tidb_ast::CiString;
 use tidb_datatype::{CoreTime, Time, TimeType};
-use tidb_model::{GoShared, TableInfo};
 use tidb_timer::go_time::GoTime;
 use tidb_timeutil::SessionTimeZone;
-use tidb_ttl::cache::infoschema::TtlInfoSchema;
 
 pub use job_manager::JobManager;
 
@@ -99,45 +96,10 @@ pub trait SessionVars: Send + Sync {
     fn set_internal_sql_scan_user_table(&self, value: bool);
 }
 
-/// `// boundary:` Go `infoschema.InfoSchema` (behind
-/// `infoschemacontext.MetaOnlyInfoSchema`), restricted to what this package
-/// and `pkg/ttl/cache` call.
-pub trait InfoSchema: Send + Sync {
-    /// Go `SchemaMetaVersion()`.
-    fn schema_meta_version(&self) -> i64;
-    /// Go `ListTablesWithSpecialAttribute(TTLAttribute)`: every table with a
-    /// `TTLInfo`, grouped by schema name.
-    fn list_ttl_tables(&self) -> Vec<(CiString, Vec<GoShared<TableInfo>>)>;
-    /// Go `TableInfoByName(schema, table)`.
-    fn table_info_by_name(&self, schema: &CiString, table: &CiString) -> Result<GoShared<TableInfo>>;
-    /// Go `TableByID(ctx, id)`'s `Meta()`.
-    fn table_by_id(&self, id: i64) -> Option<GoShared<TableInfo>>;
-}
-
-/// The info schema a [`Session`] hands out.
-#[derive(Clone)]
-pub struct InfoSchemaRef(pub Arc<dyn InfoSchema>);
-
-impl TtlInfoSchema for InfoSchemaRef {
-    fn schema_meta_version(&self) -> i64 {
-        self.0.schema_meta_version()
-    }
-
-    fn list_ttl_tables(&self) -> Vec<(CiString, Vec<GoShared<TableInfo>>)> {
-        self.0.list_ttl_tables()
-    }
-}
-
-/// Go `kv.Storage` as this package uses it: the store's region access when
-/// it is a `tikv.Storage`, `None` when Go's type assertion would fail.
-pub type Store = Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
-
 /// Go's `sessionctx.Context` as `pkg/ttl/session` drives it, with this
-/// package's row, store, info-schema and session-variable types.
+/// package's session-variable type.
 pub trait TtlSessionContext:
     tidb_ttl::session::SessionContext<
-        Store = Store,
-        InfoSchema = InfoSchemaRef,
         SessionVars = dyn SessionVars,
     > + Send
     + Sync
@@ -146,18 +108,16 @@ pub trait TtlSessionContext:
 
 impl<T> TtlSessionContext for T where
     T: tidb_ttl::session::SessionContext<
-            Store = Store,
-            InfoSchema = InfoSchemaRef,
-                SessionVars = dyn SessionVars,
+                        SessionVars = dyn SessionVars,
         > + Send
         + Sync
 {
 }
 
-/// Go `pkg/ttl/session.Session` with this package's associated types.
+pub use tidb_ttl::session::Store;
+
+/// Go `pkg/ttl/session.Session` with this package's session variables.
 pub type Session = dyn tidb_ttl::session::Session<
-        Store = Store,
-        InfoSchema = InfoSchemaRef,
         SessionVars = dyn SessionVars,
     > + Send
     + Sync;

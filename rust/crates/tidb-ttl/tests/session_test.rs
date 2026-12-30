@@ -100,13 +100,17 @@ fn shanghai() -> SessionTimeZone {
 }
 
 impl SessionContext for MockContext {
-    type Store = ();
-    type InfoSchema = ();
     type SessionVars = SessionHandle;
 
-    fn get_store(&self) {}
-    fn get_latest_info_schema(&self) {}
-    fn get_txn_info_schema(&self) {}
+    fn get_store(&self) -> tidb_ttl::session::Store {
+        None
+    }
+    fn get_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        unimplemented!()
+    }
+    fn get_txn_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        unimplemented!()
+    }
     fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
         self
     }

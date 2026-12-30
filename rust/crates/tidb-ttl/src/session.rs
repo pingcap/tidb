@@ -33,10 +33,6 @@
 //! - [`ResultRow`] `// boundary:` `pkg/util/chunk.Row`, which `tidb-chunk`
 //!   holds but this crate may not add a dependency edge to (see the crate
 //!   header). Only the accessors TTL uses are declared.
-//! - [`SessionContext::Store`] `// boundary:` `kv.Storage`, and
-//!   [`SessionContext::InfoSchema`] `// boundary:`
-//!   `pkg/infoschema/context.MetaOnlyInfoSchema`. `session.go` only passes both
-//!   through, so both stay opaque associated types.
 //! - `pkg/ttl/metrics.PhaseTracer` is [`tidb_ttl_metrics::PhaseTracer`]. Go
 //!   reads the tracer out of the `context.Context`; with no context plumbing
 //!   here it is an explicit `run_in_txn` argument, `None` being the nil tracer
@@ -105,6 +101,10 @@ impl TxnMode {
     pub const PESSIMISTIC: TxnMode = TxnMode(1);
 }
 
+/// Go `kv.Storage` as TTL uses it: the store's region access when it is a
+/// `tikv.Storage`, `None` when Go's type assertion would fail.
+pub type Store = Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
+
 /// `// boundary:` `pkg/sessionctx.Context` and
 /// `pkg/sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()`.
 ///
@@ -113,21 +113,17 @@ impl TxnMode {
 /// SQL executor, two system-variable reads, the session time zone, the session
 /// location, and the SQL killer — so exactly those are declared.
 pub trait SessionContext {
-    /// `// boundary:` `kv.Storage`. `session.go` only passes it through.
-    type Store: Clone;
-    /// `// boundary:` `pkg/infoschema/context.MetaOnlyInfoSchema`. Passed through.
-    type InfoSchema: Clone;
     /// `// boundary:` `variable.SessionVars`, retained as an opaque handle.
     type SessionVars: ?Sized;
 
     /// Go `sessionctx.Context.GetStore`.
-    fn get_store(&self) -> Self::Store;
+    fn get_store(&self) -> Store;
 
     /// Go `sessionctx.Context.GetLatestInfoSchema`.
-    fn get_latest_info_schema(&self) -> Self::InfoSchema;
+    fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema>;
 
     /// Go `sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()`.
-    fn get_txn_info_schema(&self) -> Self::InfoSchema;
+    fn get_txn_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema>;
 
     /// Go `sessionctx.Context.GetSQLExecutor`.
     fn get_sql_executor(&self) -> &dyn SqlExecutor;
@@ -172,21 +168,17 @@ pub struct SessionNow {
 /// is unported, so the two members TTL actually reads off the session variables
 /// — the location and the SQL killer — are exposed directly instead.
 pub trait Session {
-    /// `// boundary:` `kv.Storage`.
-    type Store: Clone;
-    /// `// boundary:` `pkg/infoschema/context.MetaOnlyInfoSchema`.
-    type InfoSchema: Clone;
     /// `// boundary:` `variable.SessionVars`, retained as an opaque handle.
     type SessionVars: ?Sized;
 
     /// Go `Session.GetStore`.
-    fn get_store(&self) -> Self::Store;
+    fn get_store(&self) -> Store;
     /// Go `Session.GetSessionVars` (from the embedded provider).
     fn get_session_vars(&self) -> &Self::SessionVars;
     /// Go `Session.GetLatestInfoSchema`.
-    fn get_latest_info_schema(&self) -> Self::InfoSchema;
+    fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema>;
     /// Go `Session.SessionInfoSchema`.
-    fn session_info_schema(&self) -> Self::InfoSchema;
+    fn session_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema>;
     /// Go `Session.GetSQLExecutor`.
     fn get_sql_executor(&self) -> &dyn SqlExecutor;
     /// Go `Session.ExecuteSQL`.
@@ -258,11 +250,9 @@ impl<C: SessionContext + ?Sized> TtlSession<C> {
 }
 
 impl<C: SessionContext + ?Sized> Session for TtlSession<C> {
-    type Store = C::Store;
-    type InfoSchema = C::InfoSchema;
     type SessionVars = C::SessionVars;
 
-    fn get_store(&self) -> Self::Store {
+    fn get_store(&self) -> Store {
         self.sctx.get_store()
     }
 
@@ -270,11 +260,11 @@ impl<C: SessionContext + ?Sized> Session for TtlSession<C> {
         self.sctx.get_session_vars()
     }
 
-    fn get_latest_info_schema(&self) -> Self::InfoSchema {
+    fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         self.sctx.get_latest_info_schema()
     }
 
-    fn session_info_schema(&self) -> Self::InfoSchema {
+    fn session_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         self.sctx.get_txn_info_schema()
     }
 

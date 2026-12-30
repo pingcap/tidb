@@ -939,25 +939,6 @@ pub fn validate_refresh_materialized_view_stmt(
 
 /// Go master `mviewutil.ResolveRefreshSources`: the view's sources and their
 /// logs in `catalog`, sorted by table ID.
-/// Go `infoschema.InfoSchema` as `mviewutil.ResolveRefreshSources` and
-/// `checkMVRefreshLogBaseline` read it (`TableByID`, `TableItemByID`); a
-/// test substitutes tables by wrapping it, as Go's tests wrap the interface.
-pub trait RefreshSourceSchema: Send + Sync {
-    /// Go `TableByID(id).Meta()`.
-    fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
-    /// Go `TableItemByID(id).DBName`.
-    fn schema_name_by_table_id(&self, id: i64) -> Option<String>;
-}
-
-impl RefreshSourceSchema for tidb_infoschema::SessionExtendedInfoSchema {
-    fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        tidb_infoschema::SessionExtendedInfoSchema::table_info_by_id(self, id)
-    }
-    fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
-        tidb_infoschema::SessionExtendedInfoSchema::schema_name_by_table_id(self, id)
-    }
-}
-
 /// Go `failpoint.InjectCall("mvRefreshValidateInputSnapshot", readTSO, plan,
 /// &snapshotIS)`: the FAST refresh's computation read TSO, its planned log
 /// (`plan.MLogTableID`) and the computation snapshot, each replaceable.
@@ -967,7 +948,7 @@ pub struct MvRefreshValidateInputSnapshot {
     /// The planned log's table id (`plan.MLogTableID`).
     pub plan_mlog_table_id: i64,
     /// The computation snapshot.
-    pub snapshot: Box<dyn RefreshSourceSchema>,
+    pub snapshot: Box<dyn tidb_planner::mview::InfoSchema>,
 }
 
 /// Go `failpoint.InjectCall("mvRefreshResolveInputSnapshot", readTSO,
@@ -978,13 +959,13 @@ pub struct MvRefreshResolveInputSnapshot {
     /// The materialized view's id.
     pub mview_id: i64,
     /// The computation snapshot.
-    pub snapshot: Box<dyn RefreshSourceSchema>,
+    pub snapshot: Box<dyn tidb_planner::mview::InfoSchema>,
 }
 
 /// Go master `resolveRefreshSources`: each base table of materialized view
 /// `mview_id` with the log id the refresh reads it through.
 pub fn resolve_refresh_sources(
-    catalog: &dyn RefreshSourceSchema,
+    catalog: &dyn tidb_planner::mview::InfoSchema,
     mview_id: i64,
 ) -> Result<Vec<tidb_model::MViewRefreshSource>, DriverError> {
     let mview = catalog
@@ -1145,7 +1126,7 @@ fn check_mv_refresh_mdl(enabled: bool) -> Result<(), DriverError> {
 /// Go master `checkMVRefreshLogBaseline`. "Keep diagnostic name lookups on
 /// error paths: every FAST refresh runs this check."
 fn check_mv_refresh_log_baseline(
-    is: &dyn RefreshSourceSchema,
+    is: &dyn tidb_planner::mview::InfoSchema,
     mview_id: i64,
     sources: &[tidb_model::MViewRefreshSource],
     registered: &[i64],
