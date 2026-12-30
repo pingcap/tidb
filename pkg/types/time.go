@@ -2018,9 +2018,35 @@ func ParseTimeWithString(ctx Context, str String, tp byte, fsp int) (Time, error
 
 // ParseTimeFromFloatString is similar to ParseTime, except that it's used to parse a float converted string.
 func ParseTimeFromFloatString(ctx Context, str string, tp byte, fsp int) (Time, error) {
-	// MySQL compatibility: 0.0 should not be converted to null, see #11203
+	// MySQL compatibility: 0.0 should not be converted to null, see #11203.
+	// Only an all-zero fraction is the plain zero datetime; 0.09 keeps its
+	// 90000 microseconds on the zero date.
 	if len(str) >= 3 && str[:3] == "0.0" {
-		return NewTime(ZeroCoreTime, tp, DefaultFsp), nil
+		frac := str[2:]
+		allDigits := true
+		for i := 0; i < len(frac); i++ {
+			if frac[i] < '0' || frac[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			if strings.Trim(frac, "0") == "" {
+				return NewTime(ZeroCoreTime, tp, DefaultFsp), nil
+			}
+			if fsp, err := CheckFsp(fsp); err == nil {
+				micro, overflow, err := ParseFrac(frac, fsp)
+				if err == nil {
+					sec := 0
+					if overflow {
+						sec = 1
+					}
+					if core, ok := FromDateChecked(0, 0, 0, 0, 0, sec, micro); ok {
+						return NewTime(core, tp, fsp), nil
+					}
+				}
+			}
+		}
 	}
 	return parseTime(ctx, PlainStr(str), tp, fsp, true)
 }
