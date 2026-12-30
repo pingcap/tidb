@@ -8317,6 +8317,20 @@ func (b *PlanBuilder) buildCte(ctx context.Context, cte *ast.CommonTableExpressi
 	return nil, nil
 }
 
+// setOprHasOrderByOrLimit checks whether a parenthesized set operation, or another one nested in its operands, has its
+// own ORDER BY or LIMIT. It doesn't look into the operands that are a single SELECT, buildSelect checks them.
+func setOprHasOrderByOrLimit(setOpr *ast.SetOprSelectList) bool {
+	if setOpr.OrderBy != nil || setOpr.Limit != nil {
+		return true
+	}
+	for _, sel := range setOpr.Selects {
+		if nested, ok := sel.(*ast.SetOprSelectList); ok && setOprHasOrderByOrLimit(nested) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildRecursiveCTE handles the with clause `with recursive xxx as xx`.
 // It will push one entry into b.handleHelper.
 func (b *PlanBuilder) buildRecursiveCTE(ctx context.Context, cte ast.ResultSetNode) error {
@@ -8356,7 +8370,7 @@ func (b *PlanBuilder) buildRecursiveCTE(ctx context.Context, cte ast.ResultSetNo
 				p, err = b.buildSelect(ctx, y)
 				afterOpr = y.AfterSetOperator
 			case *ast.SetOprSelectList:
-				if !expectSeed && (y.OrderBy != nil || y.Limit != nil) {
+				if !expectSeed && setOprHasOrderByOrLimit(y) {
 					return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ORDER BY / LIMIT in recursive query block of Common Table Expression (except within LATERAL subqueries)")
 				}
 				p, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: y, With: y.With, Limit: y.Limit, OrderBy: y.OrderBy})
