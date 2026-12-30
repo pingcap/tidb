@@ -275,7 +275,7 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 		}
 		// Rebuild groupedRanges if it was originally set
 		if len(e.groupByColIdxs) != 0 {
-			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, e.groupByColIdxs)
+			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, e.groupByColIdxs, nil)
 			if err != nil {
 				return err
 			}
@@ -379,7 +379,12 @@ func (e *TableReaderExecutor) Next(ctx context.Context, req *chunk.Chunk) error 
 			tableName = meta.Name.L
 		}
 		return tableName
-	}), e.ranges)
+	}), stringutil.StringerFunc(func() string {
+		// The ranges may contain original values of masked columns, so they are
+		// redacted in the same way as in the plan.
+		redact := e.ectx.GetEvalCtx().GetTiDBRedactLog()
+		return ranger.Ranges(e.ranges).Redact(redact)
+	}))
 	if err := e.resultHandler.nextChunk(ctx, req); err != nil {
 		return err
 	}

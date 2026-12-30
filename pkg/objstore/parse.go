@@ -215,6 +215,17 @@ func parseBackend(u *url.URL, rawURL string, options *BackendOptions) (*backuppb
 	}
 }
 
+// ParseQuery decodes all storage options without exposing query values in errors.
+func ParseQuery(u *url.URL) (url.Values, error) {
+	// URL.Query silently drops options it cannot decode, such as sse-kms-context.
+	values, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		// The decoder error may quote part of the query.
+		return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "parse storage URL query failed: invalid format")
+	}
+	return values, nil
+}
+
 // ExtractQueryParameters moves the query parameters of the URL into the options
 // using reflection.
 //
@@ -226,12 +237,9 @@ func parseBackend(u *url.URL, rawURL string, options *BackendOptions) (*backuppb
 // It returns an error, leaving the options unchanged, if the query cannot be
 // decoded.
 func ExtractQueryParameters(u *url.URL, options any) error {
-	// URL.Query skips parameters it cannot decode, which would silently drop
-	// options such as sse-kms-context.
-	values, err := url.ParseQuery(u.RawQuery)
+	values, err := ParseQuery(u)
 	if err != nil {
-		// The decoder error may quote part of the query.
-		return errors.Annotate(berrors.ErrStorageInvalidConfig, "parse storage URL query failed: invalid format")
+		return err
 	}
 
 	type field struct {
@@ -331,6 +339,30 @@ func IsLocalPath(p string) (bool, error) {
 // IsLocal returns true if the URL is a local file path.
 func IsLocal(u *url.URL) bool {
 	return u.Scheme == "local" || u.Scheme == "file" || u.Scheme == ""
+}
+
+// UsesCredentialsFile reports whether parsing a GCS backend can read a server
+// file. Check all aliases before ExtractQueryParameters selects a value.
+func UsesCredentialsFile(u *url.URL) bool {
+	if u.Scheme != "gs" && u.Scheme != "gcs" {
+		return false
+	}
+	values, err := ParseQuery(u)
+	if err != nil {
+		// The backend rejects malformed queries before applying any options.
+		return false
+	}
+	for key, params := range values {
+		if NormalizeQueryParameterKey(key) != "credentials-file" {
+			continue
+		}
+		for _, param := range params {
+			if param != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsS3Like returns true if the URL is an S3 like store URL.

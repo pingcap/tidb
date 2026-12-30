@@ -277,6 +277,7 @@ type ddl struct {
 	minJobIDRefresher             *systable.MinJobIDRefresher
 	eventPublishStore             notifier.Store
 	storageClassTransitionManager *storageClassTransitionManager
+	affinityReconciler            *affinityReconciler
 
 	executor     *executor
 	jobSubmitter *JobSubmitter
@@ -738,6 +739,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		eventPublishStore: opt.EventPublishStore,
 	}
 	d.storageClassTransitionManager = newStorageClassTransitionManager(d)
+	d.affinityReconciler = newAffinityReconciler(d)
 
 	taskexecutor.RegisterTaskType(proto.Backfill,
 		func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {
@@ -772,14 +774,15 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	d.jobSubmitter = submitter
 
 	e := &executor{
-		ctx:             d.ctx,
-		uuid:            d.uuid,
-		store:           d.store,
-		autoidCli:       d.autoidCli,
-		infoCache:       d.infoCache,
-		limitJobCh:      limitJobCh,
-		lease:           d.lease,
-		ddlJobDoneChMap: &ddlJobDoneChMap,
+		serverStateSyncer: d.serverStateSyncer,
+		ctx:               d.ctx,
+		uuid:              d.uuid,
+		store:             d.store,
+		autoidCli:         d.autoidCli,
+		infoCache:         d.infoCache,
+		limitJobCh:        limitJobCh,
+		lease:             d.lease,
+		ddlJobDoneChMap:   &ddlJobDoneChMap,
 	}
 	d.executor = e
 

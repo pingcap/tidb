@@ -69,6 +69,12 @@ var (
 //		TID:1 -> int64
 //		TID:2 -> int64
 //	}
+//	AffinityTableGroups -> {
+//		ATG:1 -> affinity table group meta data []byte
+//	}
+//	AffinityTableGroupNextSlots -> {
+//		ATG:1 -> int64
+//	}
 //
 // DDL version 2
 // Names -> {
@@ -108,6 +114,12 @@ var (
 	mMetaDataLock     = []byte("metadataLock")
 	mSchemaCacheSize  = []byte("SchemaCacheSize")
 	mRequestUnitStats = []byte("RequestUnitStats")
+
+	mAffinityTableGroups      = []byte("AffinityTableGroups")
+	mAffinityTableGroupPrefix = "ATG"
+	// Each group has its own field, thus its own KV, so allocating member slots
+	// never rewrites the group meta.
+	mAffinityTableGroupNextSlots = []byte("AffinityTableGroupNextSlots")
 
 	mIngestMaxBatchSplitRangesKey  = []byte("IngestMaxBatchSplitRanges")
 	mIngestMaxSplitRangesPerSecKey = []byte("IngestMaxSplitRangesPerSec")
@@ -199,6 +211,8 @@ const (
 	MaterializedViewNextGenBootTableVersion NextGenBootTableVersion = 4
 	// MaterializedViewRefreshSourceNextGenBootTableVersion adds mysql.tidb_mview_fast_refresh_source_info.
 	MaterializedViewRefreshSourceNextGenBootTableVersion NextGenBootTableVersion = 5
+	// MVServiceScheduleSyncStateNextGenBootTableVersion adds mysql.tidb_mvservice_schedule_sync_state.
+	MVServiceScheduleSyncStateNextGenBootTableVersion NextGenBootTableVersion = 6
 )
 
 // DDLTableVersion is to display ddl related table versions
@@ -764,6 +778,83 @@ func (m *Mutator) DropResourceGroup(groupID int64) error {
 		return errors.Trace(err)
 	}
 	return nil
+}
+
+func affinityTableGroupKey(groupID int64) []byte {
+	return fmt.Appendf(nil, "%s:%d", mAffinityTableGroupPrefix, groupID)
+}
+
+func (m *Mutator) setAffinityTableGroup(group *model.AffinityTableGroupInfo) error {
+	data, err := json.Marshal(group)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(m.txn.HSet(mAffinityTableGroups, affinityTableGroupKey(group.ID), attachMagicByte(data)))
+}
+
+// CreateAffinityTableGroup creates an affinity table group whose next member
+// slot is 0.
+func (m *Mutator) CreateAffinityTableGroup(group *model.AffinityTableGroupInfo) error {
+	if group.ID == 0 {
+		return errors.New("group.ID is invalid")
+	}
+	old, err := m.GetAffinityTableGroup(group.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if old != nil {
+		return errors.Errorf("affinity table group id %d already exists", group.ID)
+	}
+	if err := m.setAffinityTableGroup(group); err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(m.txn.HSet(mAffinityTableGroupNextSlots, affinityTableGroupKey(group.ID), []byte("0")))
+}
+
+// UpdateAffinityTableGroup updates an existing affinity table group.
+func (m *Mutator) UpdateAffinityTableGroup(group *model.AffinityTableGroupInfo) error {
+	old, err := m.GetAffinityTableGroup(group.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if old == nil {
+		return errors.Errorf("affinity table group id %d doesn't exist", group.ID)
+	}
+	return m.setAffinityTableGroup(group)
+}
+
+// DropAffinityTableGroup drops an affinity table group and its next member slot.
+func (m *Mutator) DropAffinityTableGroup(groupID int64) error {
+	key := affinityTableGroupKey(groupID)
+	if err := m.txn.HDel(mAffinityTableGroups, key); err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(m.txn.HDel(mAffinityTableGroupNextSlots, key))
+}
+
+// GetAffinityTableGroupNextSlot gets the next unallocated member slot. It fails
+// if the group has no counter, as slot 0 may be in use then.
+func (m *Mutator) GetAffinityTableGroupNextSlot(groupID int64) (int64, error) {
+	value, err := m.txn.HGet(mAffinityTableGroupNextSlots, affinityTableGroupKey(groupID))
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	if value == nil {
+		return 0, errors.Errorf("affinity table group id %d has no member slot counter", groupID)
+	}
+	slot, err := strconv.ParseInt(string(value), 10, 64)
+	return slot, errors.Trace(err)
+}
+
+// AllocAffinityTableGroupSlot allocates the next member slot. The caller checks
+// that the group has a slot left.
+func (m *Mutator) AllocAffinityTableGroupSlot(groupID int64) (int64, error) {
+	slot, err := m.GetAffinityTableGroupNextSlot(groupID)
+	if err != nil {
+		return 0, err
+	}
+	_, err = m.txn.HInc(mAffinityTableGroupNextSlots, affinityTableGroupKey(groupID), 1)
+	return slot, errors.Trace(err)
 }
 
 // CreateDatabase creates a database with db info.
@@ -1746,6 +1837,42 @@ func (m *Mutator) GetResourceGroup(groupID int64) (*model.ResourceGroupInfo, err
 	group := &model.ResourceGroupInfo{}
 	err = json.Unmarshal(value, group)
 	return group, errors.Trace(err)
+}
+
+func decodeAffinityTableGroup(value []byte) (*model.AffinityTableGroupInfo, error) {
+	value, err := detachMagicByte(value)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	group := &model.AffinityTableGroupInfo{}
+	return group, errors.Trace(json.Unmarshal(value, group))
+}
+
+// GetAffinityTableGroup gets the affinity table group with ID. It returns nil
+// when the group doesn't exist.
+func (m *Mutator) GetAffinityTableGroup(groupID int64) (*model.AffinityTableGroupInfo, error) {
+	value, err := m.txn.HGet(mAffinityTableGroups, affinityTableGroupKey(groupID))
+	if err != nil || value == nil {
+		return nil, errors.Trace(err)
+	}
+	return decodeAffinityTableGroup(value)
+}
+
+// ListAffinityTableGroups lists all affinity table groups.
+func (m *Mutator) ListAffinityTableGroups() ([]*model.AffinityTableGroupInfo, error) {
+	res, err := m.txn.HGetAll(mAffinityTableGroups)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	groups := make([]*model.AffinityTableGroupInfo, 0, len(res))
+	for _, r := range res {
+		group, err := decodeAffinityTableGroup(r.Value)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		groups = append(groups, group)
+	}
+	return groups, nil
 }
 
 func attachMagicByte(data []byte) []byte {

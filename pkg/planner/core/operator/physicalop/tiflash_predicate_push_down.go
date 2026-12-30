@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/cost"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -336,6 +337,10 @@ func isPredicateSimpleCompare(cond expression.Expression) bool {
 func handleTiFlashPredicatePushDown(pctx base.PlanContext, ts *PhysicalTableScan, indexHints []*ast.IndexHint) {
 	// A forced late-materialization hint can bypass the small-table heuristic.
 	smallTable := ts.TblColHists.RealtimeCount <= tiflashDataPackSize
+	if smallTable && len(ts.ForcedLateMaterializationFilterColumnIDs) > 0 {
+		// The hint only bypasses the small-table heuristic when late materialization is enabled.
+		pctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableLateMaterialization)
+	}
 	forcedLateMaterialization := pctx.GetSessionVars().EnableLateMaterialization && len(ts.ForcedLateMaterializationFilterColumnIDs) > 0
 	if (smallTable && !forcedLateMaterialization) || ts.KeepOrder || len(ts.FilterCondition) == 0 {
 		return
@@ -450,6 +455,9 @@ func handleTiFlashPredicatePushDown(pctx base.PlanContext, ts *PhysicalTableScan
 	}
 
 	// if EnableLateMaterialization is set, try to push down some predicates to table scan
+	if len(ts.FilterCondition) > len(selectedConditions) {
+		pctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableLateMaterialization)
+	}
 	if len(ts.FilterCondition) > len(selectedConditions) && pctx.GetSessionVars().EnableLateMaterialization {
 		remaining := make([]expression.Expression, 0, len(ts.FilterCondition)-len(selectedConditions))
 		for _, cond := range ts.FilterCondition {

@@ -87,11 +87,9 @@ type StaticInfo struct {
 	// 'less_than' interval selectors. Older nodes omit it, and new interval rules
 	// are rejected until every node advertises it.
 	StorageClassInterval bool `json:"storage_class_interval,omitempty"`
-	// GCAffinityGroups advertises that this node's GC worker deletes retired PD
-	// affinity groups during delete-range GC. Older nodes omit it, causing DDL to
-	// delete retired groups post-commit while topology shows any serving TiDB
-	// node without support.
-	GCAffinityGroups bool `json:"gc_affinity_groups,omitempty"`
+	// AffinityTableGroup advertises that this node supports affinity table groups.
+	// They can only be used when every node advertises it.
+	AffinityTableGroup bool `json:"affinity_table_group,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.

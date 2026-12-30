@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -81,7 +82,13 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		job.SchemaState = model.StateWriteReorganization
 	case model.StateWriteReorganization:
-		tblInfo.ForeignKeys[len(tblInfo.ForeignKeys)-1].State = model.StatePublic
+		// Other foreign keys may have been staged since this one was added.
+		fk := model.FindFKInfoByName(tblInfo.ForeignKeys, fkInfo.Name.L)
+		if fk == nil {
+			job.State = model.JobStateCancelled
+			return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkInfo.Name)
+		}
+		fk.State = model.StatePublic
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
 			return ver, errors.Trace(err)
@@ -95,32 +102,44 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	return ver, nil
 }
 
-func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
-	schemaID := job.SchemaID
-	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, schemaID)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-
+func getDropForeignKeyInfo(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *model.DropForeignKeyArgs, error) {
 	args, err := model.GetDropForeignKeyArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
+		return nil, nil, err
+	}
+	tbl, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
+	return tbl, args, err
+}
+
+func precheckDropForeignKey(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	tbl, args, err := getDropForeignKeyInfo(jobCtx, job)
+	if err != nil {
+		return false, err
+	}
+	return false, checkForeignKeyExists(job, tbl, args.FkName)
+}
+
+func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	tblInfo, args, err := getDropForeignKeyInfo(jobCtx, job)
+	if err != nil {
 		return ver, errors.Trace(err)
 	}
 	return dropForeignKey(jobCtx, job, tblInfo, args.FkName)
 }
 
-func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
-	var fkInfo *model.FKInfo
-	for _, fk := range tblInfo.ForeignKeys {
-		if fk.Name.L == fkName.L {
-			fkInfo = fk
-			break
-		}
-	}
+func checkForeignKeyExists(job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) error {
+	fkInfo := model.FindFKInfoByName(tblInfo.ForeignKeys, fkName.L)
 	if fkInfo == nil {
 		job.State = model.JobStateCancelled
-		return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
+		return infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
+	}
+	return nil
+}
+
+func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
+	if err := checkForeignKeyExists(job, tblInfo, fkName); err != nil {
+		return ver, err
 	}
 	nfks := tblInfo.ForeignKeys[:0]
 	for _, fk := range tblInfo.ForeignKeys {
@@ -500,7 +519,7 @@ func checkTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, sch
 	return referredFK, nil
 }
 
-func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
+func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner) error {
 	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
 	if len(tbInfo.ForeignKeys) == 0 && len(referredFKs) == 0 {
 		return nil
@@ -539,7 +558,12 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 		}
 	}
 	for _, referredFK := range referredFKs {
-		err := checkFn(referredFK.Cols)
+		cols := referredFK.Cols
+		if planner != nil {
+			cols = slices.Clone(cols)
+			planner.projectForeignKeyColumns(cols)
+		}
+		err := checkFn(cols)
 		if err != nil {
 			return err
 		}
@@ -552,7 +576,7 @@ func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *m
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo)
+	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, nil)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return err

@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -1000,6 +1001,41 @@ func TestFieldList(t *testing.T) {
 func TestClientErrors(t *testing.T) {
 	ts := servertestkit.CreateTidbTestSuite(t)
 	ts.RunTestInfoschemaClientErrors(t)
+
+	// The errors before a successful login are counted for the empty user.
+	countErrors := func(user string, code uint16) int {
+		if summary, ok := errno.UserStats()[user][code]; ok {
+			return summary.ErrorCount
+		}
+		return 0
+	}
+	const failedLogins = 3
+	oldFailedLogins := countErrors("", errno.ErrAccessDenied)
+	for i := range failedLogins {
+		db, err := sql.Open("mysql", ts.GetDSN(func(config *mysql.Config) {
+			config.User = fmt.Sprintf("no_such_user_%d", i)
+		}))
+		require.NoError(t, err)
+		require.ErrorContains(t, db.Ping(), "Access denied")
+		require.NoError(t, db.Close())
+	}
+	// The statistics are updated after the error is sent to the client.
+	require.Eventually(t, func() bool {
+		return countErrors("", errno.ErrAccessDenied) == oldFailedLogins+failedLogins
+	}, 5*time.Second, 10*time.Millisecond)
+	for user := range errno.UserStats() {
+		require.NotContains(t, user, "no_such_user_")
+	}
+
+	// The errors are counted for the user after a successful login.
+	oldParseErrors := countErrors("root", errno.ErrParse)
+	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+		_, err := dbt.GetDB().Exec("gibberish")
+		require.Error(t, err)
+	})
+	require.Eventually(t, func() bool {
+		return countErrors("root", errno.ErrParse) == oldParseErrors+1
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestInitConnect(t *testing.T) {
