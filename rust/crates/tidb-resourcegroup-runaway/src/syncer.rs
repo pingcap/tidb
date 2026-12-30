@@ -326,8 +326,8 @@ impl SystemTableReader {
         (
             self.select_window_sql.clone(),
             vec![
-                Param::Time(self.check_point),
-                Param::Time(self.upper_bound),
+                Param::Time(self.check_point.naive_utc()),
+                Param::Time(self.upper_bound.naive_utc()),
                 Param::Int(WATCH_SYNC_BATCH_LIMIT as i64),
             ],
         )

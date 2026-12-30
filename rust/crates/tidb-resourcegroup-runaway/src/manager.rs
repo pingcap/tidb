@@ -487,7 +487,7 @@ impl Manager {
         let sample = &sample[..sample.floor_char_boundary(MAX_RUNAWAY_TEXT_BYTES)];
         let record = Record {
             resource_group_name: checker.resource_group_name().to_owned(),
-            start_time: now.with_timezone(&Utc),
+            start_time: now,
             match_type: match_type.to_owned(),
             action: action.to_owned(),
             sample_text: sample.to_owned(),

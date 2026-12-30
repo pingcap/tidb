@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
@@ -48,8 +48,9 @@ pub enum Param {
     UInt(u64),
     /// A string.
     Str(String),
-    /// A `time.Time`; [`null_time`] is Go's zero time.
-    Time(DateTime<Utc>),
+    /// A `time.Time`, which is written as its own zone's clock reads;
+    /// [`null_time`] is Go's zero time.
+    Time(NaiveDateTime),
 }
 
 impl Param {
@@ -60,8 +61,8 @@ impl Param {
             Self::Int(value) => SqlArg::Signed(*value),
             Self::UInt(value) => SqlArg::Unsigned(*value),
             Self::Str(value) => SqlArg::String(value.as_bytes()),
-            Self::Time(value) if *value == null_time() => SqlArg::Time(None),
-            Self::Time(value) => SqlArg::Time(Some(value.naive_utc())),
+            Self::Time(value) if *value == null_time().naive_utc() => SqlArg::Time(None),
+            Self::Time(value) => SqlArg::Time(Some(*value)),
         }
     }
 }
@@ -75,7 +76,8 @@ pub fn args(params: &[Param]) -> Vec<SqlArg<'_>> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub resource_group_name: String,
-    pub start_time: DateTime<Utc>,
+    /// In the server's zone, which the row's `TIMESTAMP` is read in.
+    pub start_time: DateTime<Local>,
     pub match_type: String,
     pub action: String,
     pub sample_text: String,
@@ -111,7 +113,7 @@ pub fn gen_runaway_queries_stmt<'a>(records: impl IntoIterator<Item = &'a Record
         builder.push_str("(%?, %?, %?, %?, %?, %?, %?, %?, %?, %?)");
         params.extend([
             Param::Str(r.resource_group_name.clone()),
-            Param::Time(r.start_time),
+            Param::Time(r.start_time.naive_local()),
             Param::Str(r.match_type.clone()),
             Param::Str(r.action.clone()),
             Param::Str(r.sample_text.clone()),
@@ -191,7 +193,7 @@ impl QuarantineRecord {
         if self.end_time == null_time() {
             Param::Null
         } else {
-            Param::Time(self.end_time)
+            Param::Time(self.end_time.naive_utc())
         }
     }
 
@@ -199,7 +201,7 @@ impl QuarantineRecord {
     fn watch_params(&self) -> [Param; 9] {
         [
             Param::Str(self.resource_group_name.clone()),
-            Param::Time(self.start_time),
+            Param::Time(self.start_time.naive_utc()),
             self.end_time_param(),
             Param::Int(self.watch as i64),
             Param::Str(self.watch_text.clone()),
@@ -225,7 +227,7 @@ impl QuarantineRecord {
         builder.push_str("(null, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?)");
         let mut params = vec![Param::Int(self.id)];
         params.extend(self.watch_params());
-        params.push(Param::Time(Utc::now()));
+        params.push(Param::Time(Utc::now().naive_utc()));
         (builder, params)
     }
 

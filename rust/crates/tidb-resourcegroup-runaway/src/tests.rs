@@ -179,10 +179,11 @@ fn settings(action: rmpb::RunawayAction, processed_keys: i64) -> rmpb::RunawaySe
 /// `genInsertionStmt`: the statement text and the escaped values.
 #[test]
 fn record_statements_follow_gos_text() {
+    // A record's time is the server's clock, a watch item's is UTC.
     let start = Utc.with_ymd_and_hms(2026, 11, 5, 1, 2, 3).unwrap();
     let record = Record {
         resource_group_name: "rg1".to_owned(),
-        start_time: start,
+        start_time: Local.with_ymd_and_hms(2026, 11, 5, 1, 2, 3).unwrap(),
         match_type: "identify".to_owned(),
         action: "kill".to_owned(),
         sample_text: "select 'x'".to_owned(),
@@ -220,7 +221,7 @@ fn record_statements_follow_gos_text() {
     );
     assert_eq!(watch.get_action_string(), "SwitchGroup(rg2)");
     assert_eq!(watch.get_record_key(), "rg1/sd");
-    assert!(matches!(Param::Time(null_time()).as_arg(), SqlArg::Time(None)));
+    assert!(matches!(Param::Time(null_time().naive_utc()).as_arg(), SqlArg::Time(None)));
 }
 
 /// Go `checkThresholds`: `return(true)` makes each response's processed keys
