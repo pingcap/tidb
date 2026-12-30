@@ -915,7 +915,7 @@ func TestGlobalMemArbitrator(t *testing.T) {
 		require.True(t, globalArbitrator.metrics.pools.small.Load() == 1)
 		require.True(t, globalArbitrator.metrics.pools.internal.Load() == 0)
 
-		t1.Consume(m.poolAllocStats.PoolAllocUnit)
+		t1.Consume(m.poolAllocStats.SmallPoolLimit + 1)
 		require.True(t, globalArbitrator.metrics.pools.big.Load() == 1)
 		require.True(t, globalArbitrator.metrics.pools.internal.Load() == 0)
 
@@ -961,8 +961,8 @@ func TestGlobalMemArbitrator(t *testing.T) {
 		require.Zero(t, tx.MemArbitrator.preMaxMem)
 		tx.Consume(7)
 		require.True(t, tx.MemArbitrator.smallBudgetUsed() == 7)
-		tx.Consume(newLimit/1000 + 1)
-		require.True(t, tx.BytesConsumed() == newLimit/1000+1+7)
+		tx.Consume(m.poolAllocStats.SmallPoolLimit + 1)
+		require.True(t, tx.BytesConsumed() == m.poolAllocStats.SmallPoolLimit+1+7)
 		require.True(t, tx.MemArbitrator.useBigBudget())
 		m.shrinkAwaitFreePool(0, defAwaitFreePoolShrinkDurMilli+nowUnixMilli())
 		require.True(t, m.awaitFreePoolCap() == 0)
@@ -977,6 +977,20 @@ func TestGlobalMemArbitrator(t *testing.T) {
 		tx.Detach()
 		require.True(t, RemovePoolFromGlobalMemArbitrator(tx.MemArbitrator.uid))
 		require.True(t, m.digestProfileCache.num.Load() == 2)
+
+		// A previously large query with a small nonzero peak updates its profile.
+		id := buildDigestIDForTest("large then small")
+		now := m.approxUnixTimeSec()
+		m.UpdateDigestProfileCache(id, m.poolAllocStats.SmallPoolLimit+1, now-3*defUpdateProfileTimeAlignSec)
+		tx = newRootTrackerWithStmt(723)
+		require.True(t, tx.InitMemArbitrator(m, tx.Killer, id, ArbitrationPriorityHigh, false, 0, false))
+		require.True(t, tx.MemArbitrator.useBigBudget())
+		tx.Consume(1)
+		tx.Detach()
+		value, found := m.GetDigestProfileCache(id, now)
+		require.True(t, found)
+		require.Equal(t, int64(1), value)
+		RemovePoolFromGlobalMemArbitrator(tx.MemArbitrator.uid)
 	}
 
 	{
