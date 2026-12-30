@@ -230,6 +230,14 @@ func TestDistributeTable(t *testing.T) {
 		"[planner:1210]Incorrect arguments to engine must be tikv or tiflash")
 	tk.MustGetErrMsg(fmt.Sprintf("distribute table %s rule='witness' engine='tikv'", table),
 		"[planner:1210]Incorrect arguments to rule must be leader-scatter, peer-scatter or learner-scatter")
+
+	jobsBefore := len(cli.jobs)
+	tk.MustExec("create table plain (id int primary key)")
+	tk.MustGetErrMsg("distribute table plain partition(p0) rule='leader-scatter' engine='tikv'",
+		"[planner:1747]PARTITION () clause on non partitioned table")
+	tk.MustContainErrMsg("distribute table t1 partition(missing) rule='leader-scatter' engine='tikv'",
+		"Unknown partition 'missing'")
+	require.Len(t, cli.jobs, jobsBefore)
 }
 
 func TestDistributeTableWithKeyspace(t *testing.T) {
