@@ -37,6 +37,7 @@ import (
 )
 
 func TestBootstrapSchemasDeploymentCheck(t *testing.T) {
+	const starterV1BootstrapVersion = 220
 	originalMode := deploymode.Get()
 	t.Cleanup(func() {
 		require.NoError(t, deploymode.Set(originalMode))
@@ -50,6 +51,8 @@ func TestBootstrapSchemasDeploymentCheck(t *testing.T) {
 				dbID       int64
 				legacyDBID int64
 				version    int64
+				restoreID  string
+				keyspace   string
 				errMsg     string
 			}{
 				{name: "fresh"},
@@ -58,12 +61,30 @@ func TestBootstrapSchemasDeploymentCheck(t *testing.T) {
 				{name: "interrupted classic bootstrap", dbID: 1, errMsg: "interrupted Classic bootstrap"},
 				{name: "interrupted classic bootstrap at scan boundary", dbID: 10, errMsg: "interrupted Classic bootstrap"},
 				{name: "bootstrapped classic", dbID: 1, version: currentBootstrapVersion},
+				{name: "starter v1 restored into premium", dbID: 1, version: starterV1BootstrapVersion, restoreID: "42"},
+				{name: "restore cannot authorize SYSTEM", dbID: 1, version: starterV1BootstrapVersion, restoreID: "42", keyspace: "SYSTEM", errMsg: "requires a Premium user keyspace"},
+				{name: "invalid restore ID", dbID: 1, version: starterV1BootstrapVersion, restoreID: "invalid", errMsg: "invalid Starter v1 restore task ID"},
+				{name: "restore missing legacy mysql", version: starterV1BootstrapVersion, restoreID: "42", errMsg: "requires a bootstrapped legacy mysql layout"},
+				{name: "restore has mixed mysql schemas", dbID: metadef.SystemDatabaseID, legacyDBID: 1, version: starterV1BootstrapVersion, restoreID: "42", errMsg: "legacy mysql layout"},
 				{name: "positive bootstrap version without mysql", version: currentBootstrapVersion},
 				{name: "mixed schemas before bootstrap", dbID: metadef.SystemDatabaseID, legacyDBID: 1, errMsg: "both reserved-ID and legacy-ID mysql databases"},
 				{name: "mixed schemas after bootstrap at scan boundary", dbID: metadef.SystemDatabaseID, legacyDBID: 10, version: currentBootstrapVersion, errMsg: "both reserved-ID and legacy-ID mysql databases"},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
-					store, err := mockstore.NewMockStore()
+					var options []mockstore.MockTiKVStoreOption
+					if tt.restoreID != "" {
+						name := tt.keyspace
+						if name == "" {
+							name = "premium-restore-target"
+						}
+						keyspace := &keyspacepb.KeyspaceMeta{
+							Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+							Name:     name,
+							Config:   map[string]string{premiumStarterRestoreIDKey: tt.restoreID},
+						}
+						options = append(options, mockstore.WithCurrentKeyspaceMeta(keyspace))
+					}
+					store, err := mockstore.NewMockStore(options...)
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, store.Close()) })
 					ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
@@ -87,7 +108,10 @@ func TestBootstrapSchemasDeploymentCheck(t *testing.T) {
 					}))
 
 					errMsg := tt.errMsg
-					if tt.dbID != metadef.SystemDatabaseID && tt.version > 0 && mode != deploymode.Starter {
+					if tt.restoreID != "" && mode != deploymode.Premium {
+						errMsg = "requires a Premium user keyspace"
+					}
+					if tt.dbID != metadef.SystemDatabaseID && tt.version > 0 && mode != deploymode.Starter && tt.restoreID == "" {
 						errMsg = `the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode="starter")`
 					}
 					err = bootstrapNextGenSchemas(store)
@@ -129,6 +153,44 @@ func TestBootstrapSchemasDeploymentCheck(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("target reconciliation is atomic", func(t *testing.T) {
+		require.NoError(t, deploymode.Set(deploymode.Premium))
+		store, dom := CreateStoreAndBootstrap(t)
+		t.Cleanup(func() {
+			dom.Close()
+			domap.Delete(store)
+			require.NoError(t, store.Close())
+		})
+		s, err := createSession(store)
+		require.NoError(t, err)
+		t.Cleanup(s.Close)
+		s.GetSessionVars().InRestrictedSQL = true
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
+		rs, err := s.ExecuteInternal(ctx, "CREATE TABLE test.restore_probe (id INT PRIMARY KEY)")
+		require.NoError(t, err)
+		require.Nil(t, rs)
+		currentState := func() (string, error) {
+			var state string
+			err := kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+				var err error
+				state, err = meta.NewMutator(txn).GetPremiumStarterRestore()
+				return err
+			})
+			return state, err
+		}
+		require.ErrorContains(t,
+			applyPremiumRestoreSQL(ctx, s, "INSERT INTO test.restore_probe VALUES (1); INSERT INTO test.missing VALUES (1)", "1/target/42"),
+			"statement 2 failed")
+		state, err := currentState()
+		require.NoError(t, err)
+		require.Empty(t, state)
+		// Inserting the same row again proves the failed transaction rolled it back.
+		require.NoError(t, applyPremiumRestoreSQL(ctx, s, "INSERT INTO test.restore_probe VALUES (1); UPDATE mysql.user SET Account_locked='Y' WHERE User='root' AND Host='%'", "1/target/42"))
+		state, err = currentState()
+		require.NoError(t, err)
+		require.Equal(t, "1/target/42", state)
+	})
 }
 
 func TestBootstrapDependentTablesNativeNextGen(t *testing.T) {

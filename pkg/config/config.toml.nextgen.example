@@ -16,6 +16,12 @@ store = "unistore"
 # startup and cannot be changed after it is set.
 deploy-mode = "premium"
 
+# Target reconciliation DML for a Starter v1 native restore into Premium.
+# Set only on the target. PD keyspace config starter-v1-to-premium-restore-id
+# must identify the completed native restore task. The file is applied
+# transactionally, before TiDB serves queries, once for each restore.
+# premium-starter-restore-sql-file = "/etc/tidb/premium-restore.sql"
+
 # Limits the local TiDB resources available to DXF tasks, [10, 100].
 # This can only be configured when deploy-mode is "premium_reserved".
 # dxf-resource-limit = 100
