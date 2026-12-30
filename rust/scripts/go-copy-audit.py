@@ -156,6 +156,8 @@ HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code 
     ("column_2_exprs", "tidb-expr/src/column.rs", "", r'\.cloned\(\)\s*\.map\(Expression::Column\)\s*\.collect'),
     ("SqlWarn::of_error", "tidb-context/src/warn.rs", "", r'from_error\(\s*[\w:]+,\s*(\w+)\.code,\s*\1\.message(?:\.clone\(\))?,\s*\1\.identity\s*\)'),
     ("specific_access_denied", "tidb-plannererrors/src/lib.rs", "", r'plannererrors::ERR_SPECIFIC_ACCESS_DENIED\s*\.gen_with_stack_by_args'),
+    ("static_type_or_bigint", "tidb-expr/src/", "",
+     r'\.(?:static_type\(\)|ret_type)\s*\.c(?:loned|lone)\(\)\s*\.unwrap_or_else\(\|\|\s*\{?\s*(?:\w+::)*FieldType::new\((?:\w+::)*LongLong\)'),
     ("unsupported_ddl", "tidb-dbterror/src/lib.rs", "", r'from_terror\(\s*&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL\s*\.gen_with_stack\('),
 )]
 # A table's row is mostly punctuation: a run of rows holds fewer names.

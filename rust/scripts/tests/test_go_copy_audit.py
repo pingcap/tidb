@@ -105,6 +105,13 @@ RIGHT = """fn {name}(it: &It) -> u64 {{
 # Other functions, so that a word of the planted ones is a rare one.
 CROWD = {"crowd/src/lib.rs": "".join(
     f"fn job{i}(it: &It) {{\n    it.make{i}();\n    it.take{i}();\n}}\n" for i in range(300))}
+# Part of a function, long enough to have a name of its own.
+PIECE = """    let mut job = Job::queued({schema}, it.table);
+    job.priority = it.priority.unwrap_or(LOWEST);
+    job.owner = it.session.user_name().to_owned();
+    job.deadline = it.clock.after(it.timeout);
+    job.labels.extend(it.labels.iter().cloned());
+"""
 STAGES = "Queued Planned Running Paused Draining Finished".split()
 ROWS = "".join(f'    ("{word}", {i}),\n' for i, word in enumerate("alter create drop index insert select show update".split()))
 
@@ -359,6 +366,71 @@ class GoCopyAudit(unittest.TestCase):
             self.assertEqual(kinds(changed), set())
         rust["b/src/lib.rs"] = rust["b/src/lib.rs"].replace("-> bool", "-> Vec<u64>")
         self.assertEqual(kinds(rust), set())
+
+    def test_a_piece_repeated_in_one_crate(self):
+        piece = PIECE.format(schema="it.schema")
+        own = lambda word: "".join(f"    it.{word}{i}({i}, it.{word}_of{i}.len());\n" for i in range(9))
+        rust = {"a/src/lib.rs": f"fn open(it: &It) -> Job {{\n{own('open')}{piece}    job.seal()\n}}\n"
+                                f"fn close(it: &It, end: u64) -> bool {{\n{piece}{own('shut')}    job.finish(end)\n}}\n"}
+        found = {key for kind, key in self.found(rust) if kind == "part"}
+        self.assertEqual(found, {"a::close a::open"})
+        # Go repeats it as well.
+        words = "".join(f"\tjob.Set{i}(it.Get{i}())\n" for i in range(9))
+        go = {"x/x.go": f"package x\n\nfunc OpenJob(it int) int {{\n{words}\treturn 1\n}}\n\n"
+                        f"func CloseJob(it int) int {{\n{words}\treturn 2\n}}\n"}
+        rust = {"a/src/lib.rs": rust["a/src/lib.rs"].replace("fn open(", "/// Go `OpenJob`.\nfn open_job(")
+                .replace("fn close(", "/// Go `CloseJob`.\nfn close_job(")}
+        self.assertEqual({key for kind, key in self.found(rust, go) if kind == "part"}, set())
+        apart = {"x/x.go": go["x/x.go"].split("func CloseJob")[0] + "func CloseJob(it int) int {\n\treturn 2\n}\n"}
+        self.assertEqual({key for kind, key in self.found(rust, apart) if kind == "part"}, {"a::close_job a::open_job"})
+
+    def test_a_piece_repeated_everywhere(self):
+        def kinds(count):
+            rust = {"a/src/lib.rs": "".join(
+                f"fn step{i}(it: &It) -> u64 {{\n    it.only{i}();\n    let zone = Zone::of(Session::here(Flags::strict(Depth::most(Some(Limit::none(Clock::now()))))));\n"
+                f"    zone.left{i}()\n}}\n" for i in range(count))}
+            return {kind for kind, _ in self.found(rust)}
+        self.assertIn("idiom", kinds(audit.IDIOM + 1))
+        self.assertNotIn("idiom", kinds(audit.IDIOM - 1))
+
+    def test_a_helper_written_by_hand(self):
+        by_hand = (
+            ("tidb-ast", "restore_list", "for (i, one) in all.iter().enumerate() { if i > 0 { out.push_str(\", \"); } one.restore(out); }"),
+            ("tidb-parser", "parse_comma_list", "while self.is_op(\",\") { self.advance(); all.push(self.parse_one()?); }"),
+            ("tidb-parser", "parse_string_literal", "if token.kind != TokenKind::Str { return Err(self.refuse(token)); }"),
+            ("a", "find_column_info", "table.columns.iter_deref().find(|it| it.read().name.lowercase() == wanted)"),
+            ("a", "find_index_by_name", "table.indices.iter().find(|it| it.name.lowercase() == wanted)"),
+            ("a", "find_index_by_id", "table.indices.iter().find(|it| it.id == wanted)"),
+            ("a", "root_cause", "while let Some(next) = error.source() { error = next; }"),
+            ("a", "error_chain", "std::iter::successors(Some(error), |it| it.source())"),
+            ("a", "schema_and_name", "match path { [name] => (current_db, name), [schema, name] => (schema, name), _ => never() }"),
+            ("a", "selected_database", "if session.current_db().is_empty() { return Err(coded(ERR_NO_DB)); }"),
+            ("a", "column_2_exprs", "columns.iter().cloned().map(Expression::Column).collect()"),
+            ("a", "SqlWarn::of_error", "SqlWarn::from_error(level, error.code, error.message, error.identity)"),
+            ("a", "specific_access_denied", "tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[name])"),
+            ("a", "static_type_or_bigint", "it.static_type().cloned().unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong))"),
+            ("a", "unsupported_ddl", "MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(text))"),
+        )
+        self.assertEqual([helper for _, helper, _ in by_hand], [helper for helper, *_ in audit.HAND])
+        for crate, helper, code in by_hand:
+            body = f"fn work(it: &It) {{\n    {code}\n}}\n"
+            with self.subTest(helper):
+                self.assertIn(("hand", f"{helper} {crate}::work@own.rs"), self.found({f"{crate}/src/own.rs": body}))
+                home = next(home for name, home, *_ in audit.HAND if name == helper)
+                home += "it.rs" if home.endswith("/") else ""
+                self.assertNotIn("hand", {kind for kind, _ in self.found({home: body})})
+
+    def test_a_wait_group_of_our_own(self):
+        source = "struct TaskWaitGroup {\n    left: Mutex<usize>,\n}\n"
+        self.assertIn(("std", "sync.WaitGroup a"), self.found({"a/src/lib.rs": source}))
+        self.assertEqual(self.found({"tidb-goruntime/src/wait.rs": source}), set())
+
+    def test_a_type_with_the_same_name_and_members(self):
+        rust = {f"{crate}/src/lib.rs": "pub struct ParsedRow {\n    pub id: i64,\n    pub row: Vec<Datum>,\n    pub length: usize,\n}\n"
+                for crate in "ab"}
+        self.assertIn("type", {kind for kind, _ in self.found(rust)})
+        go = {f"{package}/x.go": f"package {package}\n\ntype ParsedRow struct {{\n}}\n" for package in ("one", "two")}
+        self.assertNotIn("type", {kind for kind, _ in self.found(rust, go)})
 
     def test_different_code_is_no_copy(self):
         self.assertEqual(self.found({"a/src/lib.rs": ADD, "b/src/lib.rs": COMPARE.format(
