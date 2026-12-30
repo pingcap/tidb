@@ -12,22 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !intest
-
 package printexpression_test
 
 import (
 	"testing"
 
 	"github.com/pingcap/tidb/build/linter/printexpression"
+	"github.com/pingcap/tidb/build/linter/util/linttest"
 	"golang.org/x/tools/go/analysis/analysistest"
 )
-
-// TODO: investigate the CI environment and check how to run this test in CI.
-// The CI environment doesn't have `go` executable in $PATH.
 
 func Test(t *testing.T) {
 	testdata := analysistest.TestData()
 	pkgs := []string{"t", "github.com/pingcap/tidb/pkg/expression"}
-	analysistest.Run(t, testdata, printexpression.Analyzer, pkgs...)
+	linttest.Run(t, testdata, printexpression.Analyzer, pkgs...)
 }

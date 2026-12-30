@@ -1,5 +1,9 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
+# The testdata packages are loaded by analysistest with the go command, not
+# built by Bazel, so they are runfiles of the test rather than Bazel packages.
+# gazelle:exclude testdata
+
 go_library(
     name = "printexpression",
     srcs = ["analyzer.go"],
@@ -17,9 +21,16 @@ go_test(
     name = "printexpression_test",
     timeout = "short",
     srcs = ["analyzer_test.go"],
+    data = glob(["testdata/**"]) + [
+        "@io_bazel_rules_go//go",  # keep
+    ],
+    env = {
+        "GO_BIN_RLOCATIONPATH": "$(rlocationpath @io_bazel_rules_go//go)",
+    },
     flaky = True,
     deps = [
         ":printexpression",
+        "//build/linter/util/linttest",
         "@org_golang_x_tools//go/analysis/analysistest",
     ],
 )
