@@ -1251,7 +1251,7 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
 		}
 	}
-	killQuery(conn, maxExecutionTime, runaway)
+	killQuery(conn, query, maxExecutionTime, runaway)
 }
 
 // UpdateTLSConfig implements the SessionManager interface.
@@ -1264,16 +1264,29 @@ func (s *Server) GetTLSConfig() *tls.Config {
 	return (*tls.Config)(atomic.LoadPointer(&s.tlsConfig))
 }
 
-func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
+// killQuery kills the running command. query is false when the whole connection is killed.
+func killQuery(conn *clientConn, query, maxExecutionTime, runaway bool) {
 	sessVars := conn.ctx.GetSessionVars()
+	reason := sqlkiller.QueryInterrupted
 	if runaway {
-		sessVars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
+		reason = sqlkiller.RunawayQueryExceeded
 	} else if maxExecutionTime {
-		sessVars.SQLKiller.SendKillSignal(sqlkiller.MaxExecTimeExceeded)
-	} else {
-		sessVars.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+		reason = sqlkiller.MaxExecTimeExceeded
 	}
-	conn.cancelDispatch()
+	if query {
+		// Block the next command and other query kills until this kill is done, so that
+		// it can't hit the next command and the signal and the cause stay the same.
+		conn.mu.Lock()
+	}
+	sessVars.SQLKiller.SendKillSignal(reason)
+	if !query {
+		// The connection is going away, so also cancel a command that has just started.
+		conn.mu.Lock()
+	}
+	defer conn.mu.Unlock()
+	// ResetContextOfStmt can clear the signal of a kill that arrives while the
+	// statement is starting, so the canceled context also carries the reason.
+	conn.cancelDispatchLocked(sessVars.SQLKiller.KillError(reason))
 	sessVars.SQLKiller.FinishResultSet()
 }
 
@@ -1300,7 +1313,7 @@ func (s *Server) KillAllConnections() {
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
 		}
-		killQuery(conn, false, false)
+		killQuery(conn, false, false, false)
 	}
 
 	s.KillSysProcesses()

@@ -398,7 +398,8 @@ func (e *IndexLookUpJoin) getFinishedTask(ctx context.Context) (*lookUpJoinTask,
 		return nil, ctx.Err()
 	}
 	if task == nil {
-		return nil, nil
+		// Canceled workers also close resultCh, so don't report cancellation as EOF.
+		return nil, ctx.Err()
 	}
 
 	select {

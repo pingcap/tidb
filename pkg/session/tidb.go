@@ -279,7 +279,7 @@ func finishStmt(ctx context.Context, se *session, meetsErr error, sql sqlexec.St
 			}
 		}
 	}
-	err := executor.NormalizeStmtCancellationError(sessVars, autoCommitAfterStmt(ctx, se, meetsErr, sql))
+	err := executor.NormalizeStmtCancellationError(ctx, sessVars, autoCommitAfterStmt(ctx, se, meetsErr, sql))
 	if se.txn.pending() {
 		// After run statement finish, txn state is still pending means the
 		// statement never need a Txn(), such as:

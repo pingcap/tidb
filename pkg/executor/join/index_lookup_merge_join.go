@@ -284,7 +284,8 @@ func (e *IndexLookUpMergeJoin) Next(ctx context.Context, req *chunk.Chunk) error
 		}
 	}
 
-	return nil
+	// loadFinishedTask also clears the task on cancellation, so don't report it as EOF.
+	return ctx.Err()
 }
 
 // TODO: reuse the Finished task memory to build tasks.

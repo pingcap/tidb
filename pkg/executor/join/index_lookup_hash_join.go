@@ -264,7 +264,8 @@ func (e *IndexNestedLoopHashJoin) runInOrder(ctx context.Context, req *chunk.Chu
 			if e.panicErr.Load() {
 				return e.panicErr.error
 			}
-			return nil
+			// isDryUpTasks also returns true on cancellation, so don't report it as EOF.
+			return ctx.Err()
 		}
 		if e.curTask.err != nil {
 			return e.curTask.err
@@ -314,7 +315,13 @@ func (e *IndexNestedLoopHashJoin) getResultFromChannel(ctx context.Context, resu
 	select {
 	case result, ok = <-resultCh:
 		if !ok {
-			return nil, nil
+			// Canceled workers also close resultCh, so don't report cancellation as EOF.
+			err := ctx.Err()
+			// A panicking worker records its error before canceling ctx, so check panicErr after ctx.
+			if err != nil && e.panicErr.Load() {
+				err = e.panicErr.error
+			}
+			return nil, err
 		}
 		if result.err != nil {
 			return nil, result.err

@@ -156,6 +156,11 @@ func (killer *SQLKiller) GetKillSignal() killSignal {
 	return atomic.LoadUint32(&killer.Signal)
 }
 
+// KillError returns the error reported for the given kill signal.
+func (killer *SQLKiller) KillError(reason killSignal) error {
+	return killer.getKillError(reason, "")
+}
+
 // getKillError gets the error according to the kill signal.
 func (killer *SQLKiller) getKillError(status killSignal, desc string) error {
 	switch status {

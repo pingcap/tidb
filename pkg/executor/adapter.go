@@ -214,7 +214,7 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	err = a.stmt.next(ctx, e, req)
 	if err != nil {
 		// A kill can cancel an in-flight fetch after the SQLKiller check above.
-		err = NormalizeStmtCancellationError(a.stmt.Ctx.GetSessionVars(), err)
+		err = NormalizeStmtCancellationError(ctx, a.stmt.Ctx.GetSessionVars(), err)
 		if errors.Cause(err) == context.DeadlineExceeded {
 			if maxExecErr := checkMaxExecutionTimeExceeded(a.stmt.Ctx); maxExecErr != nil {
 				err = maxExecErr
@@ -678,7 +678,7 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 		// Run after panic recovery so cleanup sees the recovered error.
 		if rs == nil {
 			// Detaching the tracker resets SQLKiller, so preserve its error first.
-			err = NormalizeStmtCancellationError(sctx.GetSessionVars(), err)
+			err = NormalizeStmtCancellationError(ctx, sctx.GetSessionVars(), err)
 			sc.DetachMemDiskTracker()
 			if cteErr := resetCTEStorageMap(sctx); err == nil {
 				// Only overwrite err when it's nil.
@@ -875,14 +875,16 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 }
 
 // NormalizeStmtCancellationError maps context and gRPC cancellation errors to SQLKiller errors.
+// If the kill signal is already cleared, it uses the kill error that canceled ctx.
 // Success, undetermined outcomes, and non-cancellation errors are preserved.
-func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) error {
+func NormalizeStmtCancellationError(ctx context.Context, sessVars *variable.SessionVars, err error) error {
 	if err == nil || terror.ErrResultUndetermined.Equal(err) {
 		return err
 	}
 	hasSignal := sessVars.SQLKiller.GetKillSignal() != sqlkiller.UnspecifiedKillSignal
 	w, _ := sessVars.StmtCtx.RunawayChecker.(*runaway.WriteChecker)
-	if !hasSignal && w == nil {
+	killCause := killErrorFromContext(ctx)
+	if !hasSignal && w == nil && killCause == nil {
 		return err
 	}
 	cause := errors.Cause(err)
@@ -903,7 +905,22 @@ func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) e
 			return killErr
 		}
 	}
+	if killCause != nil {
+		return killCause
+	}
 	return err
+}
+
+// killErrorFromContext returns the kill error that canceled ctx, or nil if ctx is
+// active or was canceled for another reason, such as a canceled DDL job.
+func killErrorFromContext(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if exeerrors.ErrQueryInterrupted.Equal(cause) ||
+		exeerrors.ErrMaxExecTimeExceeded.Equal(cause) ||
+		exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(cause) {
+		return cause
+	}
+	return nil
 }
 
 func (a *ExecStmt) inheritContextFromExecuteStmt() {

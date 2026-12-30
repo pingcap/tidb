@@ -149,6 +149,89 @@ func (b *innerResultExecutorBuilder) BuildExecutorForIndexJoin(context.Context, 
 	return b.executor, nil
 }
 
+// TestIndexJoinCanceledIsNotEOF checks that a canceled join doesn't look like a finished one.
+// Canceled workers close the result channel, and they may drop their error before that.
+func TestIndexJoinCanceledIsNotEOF(t *testing.T) {
+	sctx := mock.NewContext()
+	schema := expression.NewSchema(&expression.Column{RetType: types.NewFieldType(mysql.TypeLonglong)})
+	newHashJoin := func(ctx context.Context, keepOuterOrder bool) exec.Executor {
+		resultCh, taskCh := make(chan *indexHashJoinResult), make(chan *indexHashJoinTask)
+		close(resultCh)
+		close(taskCh)
+		return &IndexNestedLoopHashJoin{
+			IndexLookUpJoin: IndexLookUpJoin{BaseExecutor: exec.NewBaseExecutor(sctx, schema, 0)},
+			prepared:        true,
+			resultCh:        resultCh,
+			taskCh:          taskCh,
+			KeepOuterOrder:  keepOuterOrder,
+			ctxWithCancel:   ctx,
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		join func(ctx context.Context) exec.Executor
+	}{
+		{name: "index join", join: func(context.Context) exec.Executor {
+			resultCh := make(chan *lookUpJoinTask)
+			close(resultCh)
+			return &IndexLookUpJoin{
+				BaseExecutor: exec.NewBaseExecutor(sctx, schema, 0),
+				JoinResult:   chunk.NewChunkWithCapacity(nil, 0),
+				resultCh:     resultCh,
+				prepared:     true,
+			}
+		}},
+		{name: "index merge join", join: func(context.Context) exec.Executor {
+			resultCh := make(chan *lookUpMergeJoinTask)
+			close(resultCh)
+			return &IndexLookUpMergeJoin{
+				BaseExecutor: exec.NewBaseExecutor(sctx, schema, 0),
+				resultCh:     resultCh,
+				prepared:     true,
+			}
+		}},
+		{name: "index hash join", join: func(ctx context.Context) exec.Executor { return newHashJoin(ctx, false) }},
+		{name: "ordered index hash join", join: func(ctx context.Context) exec.Executor { return newHashJoin(ctx, true) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := chunk.NewChunkWithCapacity(exec.RetTypes(tt.join(context.Background())), 1)
+			require.NoError(t, tt.join(context.Background()).Next(context.Background(), req))
+			require.Zero(t, req.NumRows())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			// Both the closed channel and the canceled context are ready, so select picks either.
+			for range 100 {
+				require.ErrorIs(t, tt.join(ctx).Next(ctx, req), context.Canceled)
+			}
+		})
+	}
+}
+
+func TestOrderedIndexHashJoinKeepsWorkerPanic(t *testing.T) {
+	resultCh, taskCh := make(chan *indexHashJoinResult), make(chan *indexHashJoinTask)
+	close(resultCh)
+	close(taskCh)
+	workerPanic := errors.New("worker panic")
+	// One worker finished the current task, then another one panicked and canceled the workers.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Both the closed channel and the canceled context are ready, so select picks either.
+	for range 100 {
+		e := &IndexNestedLoopHashJoin{
+			IndexLookUpJoin: IndexLookUpJoin{BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), nil, 0)},
+			prepared:        true,
+			taskCh:          taskCh,
+			curTask:         &indexHashJoinTask{resultCh: resultCh},
+			KeepOuterOrder:  true,
+			ctxWithCancel:   ctx,
+		}
+		e.panicErr.error = workerPanic
+		e.panicErr.Store(true)
+		require.ErrorIs(t, e.Next(ctx, chunk.NewChunkWithCapacity(nil, 1)), workerPanic)
+	}
+}
+
 func TestIndexJoinInnerResultCleanup(t *testing.T) {
 	for _, mode := range []string{"oom", "error", "canceled", "eof", "batch"} {
 		t.Run(mode, func(t *testing.T) {
