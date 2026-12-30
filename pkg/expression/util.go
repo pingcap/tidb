@@ -1440,10 +1440,7 @@ func IsMutableEffectsExpr(expr Expression) bool {
 func IsImmutableFunc(expr Expression) bool {
 	switch x := expr.(type) {
 	case *ScalarFunction:
-		if _, ok := unFoldableFunctions[x.FuncName.L]; ok || isSessionStateFunction(x.FuncName.L) {
-			return false
-		}
-		if _, ok := mutableEffectsFunctions[x.FuncName.L]; ok {
+		if !isImmutableFunction(x.FuncName.L) {
 			return false
 		}
 		for _, arg := range x.GetArgs() {

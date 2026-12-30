@@ -213,6 +213,22 @@ func TestIssue73283(t *testing.T) {
 			tk.MustExec("drop table o")
 		}
 	})
+	t.Run("anti_join_random_bytes", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("set names binary")
+		tk.MustExec("create table o (k bigint not null)")
+		tk.MustExec("create table i like o")
+		tk.MustExec("insert into o values (1)")
+		tk.MustExec("insert into i values (1)")
+		// Every outer row has a match regardless of the random draw.
+		// Check the plan so a lucky draw cannot hide a second evaluation.
+		query := "select o.k from o where ord(random_bytes(o.k)) < 128 and not exists (select 1 from i where i.k = o.k)"
+		plan := tk.MustQuery("explain format='brief' " + query)
+		plan.CheckContain("random_bytes(test.o.k)")
+		plan.CheckNotContain("random_bytes(test.i.k)")
+		tk.MustQuery(query).Check(testkit.Rows())
+	})
 	t.Run("anti_join_enum_zero", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")

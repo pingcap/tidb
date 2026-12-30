@@ -287,9 +287,12 @@ var booleanFunctions = map[string]struct{}{
 // within one statement before rewriting and constant folding. It classifies only
 // the function itself; callers must also check its arguments.
 func IsFunctionSafeToReuse(name string) bool {
-	if !IsFunctionSupported(name) {
-		return false
-	}
+	return IsFunctionSupported(name) && isImmutableFunction(name)
+}
+
+// Built expressions can contain internal functions such as CAST that are
+// absent from the SQL function registry. Check their effects by name.
+func isImmutableFunction(name string) bool {
 	if _, ok := mutableEffectsFunctions[name]; ok {
 		return false
 	}
