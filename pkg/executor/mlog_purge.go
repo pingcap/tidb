@@ -210,6 +210,9 @@ func (e *PurgeMaterializedViewLogExec) executePurgeMaterializedViewLog(
 ) (err error) {
 	purgeStart := time.Now()
 	vars := e.Ctx().GetSessionVars()
+	if err := checkWriteAllowed(vars); err != nil {
+		return err
+	}
 	isInternalSQL := vars.InRestrictedSQL
 	purgeMethod, err := validatePurgeMaterializedViewLogStmt(stmt, isInternalSQL)
 	if err != nil {
