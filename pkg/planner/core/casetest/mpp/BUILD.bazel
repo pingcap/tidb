@@ -9,12 +9,24 @@ go_test(
     ],
     data = glob(["testdata/**"]),
     flaky = True,
+<<<<<<< HEAD
     shard_count = 23,
+=======
+    shard_count = 29,
+>>>>>>> 90606ad7e57 (planner: validate MPP hash partition keys across Projection and Expand (#74365))
     deps = [
         "//pkg/config",
         "//pkg/domain",
         "//pkg/meta/model",
         "//pkg/parser/ast",
+<<<<<<< HEAD
+=======
+        "//pkg/planner/core",
+        "//pkg/planner/core/operator/physicalop",
+        "//pkg/planner/property",
+        "//pkg/store/mockstore",
+        "//pkg/store/mockstore/unistore",
+>>>>>>> 90606ad7e57 (planner: validate MPP hash partition keys across Projection and Expand (#74365))
         "//pkg/testkit",
         "//pkg/testkit/testdata",
         "//pkg/testkit/testmain",
