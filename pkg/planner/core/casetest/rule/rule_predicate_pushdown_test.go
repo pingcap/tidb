@@ -17,7 +17,6 @@ package rule
 import (
 	"fmt"
 	"strconv"
-
 	"strings"
 	"testing"
 
