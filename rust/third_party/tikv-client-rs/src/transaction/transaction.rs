@@ -7137,12 +7137,12 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .expect("non-empty locks checked above")
                 .0
         };
-        let existing_primary = self.buffer.get_primary_key();
-        let primary_lock = existing_primary
-            .clone()
-            .unwrap_or_else(|| locks[first_key_idx].0.clone());
         let assigned_primary =
-            existing_primary.is_none() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
+            !self.buffer.has_primary_key() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
+        let primary_lock = self
+            .buffer
+            .get_primary_key()
+            .unwrap_or_else(|| locks[first_key_idx].0.clone());
         let for_update_ts = match context.as_deref() {
             Some(context) => Timestamp::from_version(context.for_update_ts),
             // Cold (TiDB passes a lock context): behind a box, off the
