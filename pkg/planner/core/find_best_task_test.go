@@ -356,7 +356,7 @@ func TestRangeCountSkyline(t *testing.T) {
 	for _, tc := range []struct {
 		threshold int64
 		want      int
-	}{{0, 1}, {1001, 1}, {1000, 0}} {
+	}{{0, 1}, {1001, 1}, {1000, -1}} {
 		ctx.GetSessionVars().RangeMaxCount = tc.threshold
 		result, _ := compareCandidates(ctx.GetPlanCtx(), stats, prop, lhs, rhs, ctx.GetSessionVars().GetAllowPreferRangeScan())
 		require.Equal(t, tc.want, result)

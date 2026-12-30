@@ -608,6 +608,11 @@ func shouldTryCorrelateRound(sessVars *variable.SessionVars) bool {
 		sessVars.StmtCtx.AlternativeLogicalPlanPreferCorrelate
 }
 
+func shouldTryGreedyOutputRowsRound(sessVars *variable.SessionVars) bool {
+	return sessVars.EnableAlternativeLogicalPlans &&
+		sessVars.StmtCtx.AlternativeLogicalPlanGreedyOutputRows == stmtctx.AlternativeRoundEligible
+}
+
 // alternativeRound describes one alternative logical-plan round.
 // adjustFlag adjusts the optimization flags for the round.
 // enabled returns true when the round should be attempted.
@@ -626,6 +631,22 @@ type alternativeRound struct {
 var savedEnableCorrelateSubquery bool
 
 var alternativeRounds = [...]alternativeRound{
+	{
+		// greedy-output-rows: rebuild with greedy join reorder costing each join
+		// group input by its estimated output rows. By default an input also
+		// counts the rows below it, so a small aggregation over a large join is
+		// joined last even when it could drive index lookups into the other
+		// inputs. Round 1 arms this round when a greedy group of at least three
+		// inputs has an input costed above its output rows.
+		name:    "greedy-output-rows",
+		enabled: shouldTryGreedyOutputRowsRound,
+		setup: func(sv *variable.SessionVars) {
+			sv.StmtCtx.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundActive
+			// This round is enabled only when round 1 made it eligible.
+		}, cleanup: func(sv *variable.SessionVars) {
+			sv.StmtCtx.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundEligible
+		},
+	},
 	{
 		name:       "non-decorrelate",
 		adjustFlag: func(flag uint64) uint64 { return flag &^ rule.FlagDecorrelate },
@@ -733,7 +754,7 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	for _, round := range enabledRounds {
 		restoreLogicalPlanBuildCtx(sessVars, initialLogicalPlanCtx)
 		failpoint.Inject("failIfAlternativeLogicalPlanRoundTriggered", func(val failpoint.Value) {
-			if testSQL, ok := val.(string); ok && testSQL == node.Node.OriginalText() {
+			if testSQL, ok := val.(string); ok && (testSQL == node.Node.OriginalText() || testSQL == round.name+":"+node.Node.OriginalText()) {
 				failpoint.Return(nil, nil, 0, errors.New("unexpected alternative logical plan round"))
 			}
 		})
