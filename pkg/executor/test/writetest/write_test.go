@@ -195,6 +195,23 @@ func checkCases(
 	}
 }
 
+func TestInsertSelectEnumTruncatedMessage(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table enum_src (id int primary key, v varchar(10))")
+	tk.MustExec("create table enum_dst (id int primary key, e enum('z','a','m'))")
+	tk.MustExec("insert into enum_src values (1, 'a'), (2, 'x')")
+
+	// An invalid ENUM value reports the real column name and row number, as INSERT ... VALUES does.
+	tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+	err := tk.ExecToErr("insert into enum_dst values (3, 'x')")
+	require.EqualError(t, err, "[types:1265]Data truncated for column 'e' at row 1")
+	err = tk.ExecToErr("insert into enum_dst select id, v from enum_src")
+	require.EqualError(t, err, "[types:1265]Data truncated for column 'e' at row 2")
+	tk.MustQuery("select count(*) from enum_dst").Check(testkit.Rows("0"))
+}
+
 func TestLoadDataMissingColumn(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

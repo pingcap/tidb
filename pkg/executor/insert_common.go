@@ -371,7 +371,9 @@ func completeLoadErr(col *model.ColumnInfo, rowIdx int, err error) error {
 		colName = col.Name.String()
 	}
 
-	if types.ErrDataTooLong.Equal(err) {
+	// A truncated value, for example an invalid ENUM value, reaches here without the column name and
+	// row number, so complete it the way ErrDataTooLong is.
+	if types.ErrDataTooLong.Equal(err) || types.ErrTruncated.Equal(err) {
 		err = types.ErrTruncated.FastGen("Data truncated for column '%v' at row %v", colName, rowIdx)
 	}
 	return err
@@ -645,11 +647,14 @@ func (e *InsertValues) getRow(ctx context.Context, vals []types.Datum) ([]types.
 	for i := range e.rowLen {
 		col := e.insertColumns[i].ToInfo()
 		casted, err := table.CastValue(e.Ctx(), vals[i], col, false, false)
-		if newErr := e.handleErr(e.insertColumns[i], &vals[i], int(e.rowCount), err); newErr != nil {
-			if inLoadData {
-				return nil, newErr
-			}
-			return nil, err
+		// rowCount is already the 1-based number of this row. completeLoadErr expects that number,
+		// but completeInsertErr adds 1 to a 0-based index.
+		rowIdx := int(e.rowCount)
+		if !inLoadData {
+			rowIdx--
+		}
+		if newErr := e.handleErr(e.insertColumns[i], &vals[i], rowIdx, err); newErr != nil {
+			return nil, newErr
 		}
 
 		offset := e.insertColumns[i].Offset
