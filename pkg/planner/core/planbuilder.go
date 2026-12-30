@@ -314,6 +314,11 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+	// rootStmt is the outermost statement accepted by Build. It lets
+	// checkSubQueryPrivilege apply the same statement-specific visitInfo
+	// transformation as the statement-level CheckPrivilege.
+	rootStmt ast.Node
+
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -425,6 +430,40 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
+<<<<<<< HEAD
+=======
+// checkSubQueryPrivilege checks the privileges collected so far before a
+// non-correlated subquery is pre-evaluated during plan building. The
+// statement-level CheckPrivilege runs only after the whole plan is built, so
+// this check narrows the window where a statement that is finally denied could
+// still observe the subquery result through error messages, warnings or timing.
+//
+// It is not a complete replacement for the statement-level check: it only
+// covers visitInfo entries collected before this point. Privileges discovered
+// later (for example outer clauses built after a FROM-list view expansion) are
+// still unchecked when the subquery runs, so a residual timing/error oracle can
+// remain. Closing that gap requires moving pre-evaluation after the
+// statement-level check.
+// All accumulated entries are checked through VisitInfo4PrivCheck so outer
+// FROM/DML target privileges are verified too and local temporary table
+// exemptions stay identical to the statement-level check.
+func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context) error {
+	pm := privilege.GetPrivilegeManager(b.ctx)
+	if pm == nil {
+		return nil
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.visitInfo)
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+}
+
+// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
+// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
+// targets) that still need a table-mode check.
+func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
+	return b.tableModeCheckTables
+}
+
+>>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
 func (b *PlanBuilder) GetIsForUpdateRead() bool {
 	return b.isForUpdateRead
@@ -532,6 +571,12 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 
 	b.ctx = sctx
 	b.is = is
+<<<<<<< HEAD
+=======
+	b.rootStmt = nil
+	b.maskingPolicyTables = nil
+	b.tableModeCheckTables = nil
+>>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 	b.hintProcessor = processor
 	if processor != nil {
 		b.hintState = processor.NewBuildState()
@@ -586,8 +631,32 @@ func (b *PlanBuilder) HandleUnusedViewHints() {
 }
 
 // Build builds the ast node to a Plan.
+<<<<<<< HEAD
 func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (base.Plan, error) {
 	err := b.checkSEMStmt(node.Node)
+=======
+func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Plan, err error) {
+	if b.buildDepth == 0 {
+		b.rootStmt = node.Node
+	}
+	// Every masking projection of the statement is built when the outermost
+	// call returns: an outer query block substitutes into the expressions of
+	// its derived tables. Their sources must not stay in the plan after that.
+	b.buildDepth++
+	defer func() {
+		if b.buildDepth--; b.buildDepth <= 0 {
+			b.buildDepth = 0
+			// An expression that is invalid for its original column, and
+			// was not built for the value of a masking policy instead.
+			if pending := b.maskingSources.PendingError(); err == nil && pending != nil {
+				p, err = nil, pending
+			}
+			b.maskingSources.Release()
+			b.maskingSources = nil
+		}
+	}()
+	err = b.checkSEMStmt(node.Node)
+>>>>>>> 7ebd1262239 (planner: check privileges before subquery pre-evaluation (#75263))
 	if err != nil {
 		return nil, err
 	}
@@ -808,6 +877,9 @@ func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, 
 			}
 			// It's possible that the subquery of the SET_VAR is a complex one so we need to get the result by evaluating the plan.
 			if _, ok := possiblePlan.(*logicalop.LogicalTableDual); !ok {
+				if err := b.checkSubQueryPrivilege(ctx); err != nil {
+					return nil, err
+				}
 				physicalPlan, _, err := DoOptimize(ctx, b.ctx, b.optFlag, possiblePlan)
 				if err != nil {
 					return nil, err
