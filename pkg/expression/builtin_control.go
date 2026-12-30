@@ -67,7 +67,14 @@ func maxlen(lhsFlen, rhsFlen int) int {
 }
 
 func setFlenFromArgs(evalType types.EvalType, resultFieldType *types.FieldType, argTps ...*types.FieldType) {
-	if evalType == types.ETDecimal || evalType == types.ETInt {
+	if resultFieldType.GetType() == mysql.TypeBit {
+		// The flen of BIT is the number of bits. It has no sign and must not be extended, or the value gets extra bytes.
+		maxLen := 0
+		for i := range argTps {
+			maxLen = max(maxLen, argTps[i].GetFlen())
+		}
+		resultFieldType.SetFlen(maxLen)
+	} else if evalType == types.ETDecimal || evalType == types.ETInt {
 		maxArgFlen := 0
 		for i := range argTps {
 			flagLen := 0

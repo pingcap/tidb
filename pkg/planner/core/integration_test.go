@@ -56,6 +56,25 @@ func TestBinaryLiteralNumericAggregation(t *testing.T) {
 	tk.MustQuery("select a,sum('1'),avg('1') from bit_agg group by a order by a").Check(testkit.Rows("1 2 1", "2 1 1"))
 	tk.MustQuery("select hex(min(b'101010')),hex(max(b'101010')),count(b'101010') from bit_agg").Check(testkit.Rows("2A 2A 3"))
 	tk.MustQuery("select sum(b'101010'),avg(b'101010') from bit_agg where a=3").Check(testkit.Rows("<nil> <nil>"))
+
+	// Issue 75830: the BIT value of a control function must be kept, with the same number of bytes, when it is a group key.
+	tk.MustExec("create table bit_ctrl(id int primary key, x bit(8), y bit(12))")
+	tk.MustExec("insert into bit_ctrl values(1, b'1', b'1'), (7, b'101', b'100000101')")
+	one, five := "\x01", "\x05"
+	for _, expr := range []string{
+		"if(id > 2, x, null)",
+		"case when id > 2 then x end",
+	} {
+		tk.MustQuery("select " + expr + " from bit_ctrl").Sort().Check(testkit.Rows(five, "<nil>"))
+		tk.MustQuery("select distinct " + expr + " from bit_ctrl").Sort().Check(testkit.Rows(five, "<nil>"))
+		tk.MustQuery("select hex(v) from (select distinct " + expr + " v from bit_ctrl) d").Sort().Check(testkit.Rows("5", "<nil>"))
+		tk.MustQuery("select v, count(*) from (select id, max(" + expr + ") v from bit_ctrl group by id) q group by v").Sort().Check(testkit.Rows(five+" 1", "<nil> 1"))
+	}
+	for _, expr := range []string{"if(id > 2, x, x)", "ifnull(x, x)", "coalesce(x, x)", "case when id > 2 then x else x end"} {
+		tk.MustQuery("select " + expr + " from bit_ctrl").Sort().Check(testkit.Rows(one, five))
+		tk.MustQuery("select " + expr + " from bit_ctrl group by 1").Sort().Check(testkit.Rows(one, five))
+	}
+	tk.MustQuery("select distinct if(id > 2, y, x) from bit_ctrl").Sort().Check(testkit.Rows("\x00\x01", "\x01\x05"))
 }
 
 func TestReverseExpressionSortNullableColumn(t *testing.T) {
