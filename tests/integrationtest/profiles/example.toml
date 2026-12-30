@@ -1,0 +1,8 @@
+# Example system variable profile for ./run-tests.sh -p profiles/example.toml
+# Every setting is applied with SET GLOBAL before the tests start.
+# Use variables that should not change query results; see README.md.
+
+[sysvars]
+tidb_opt_prefer_range_scan = "OFF"
+tidb_executor_concurrency = 2
+tidb_enable_index_merge = "OFF"

@@ -69,6 +69,7 @@ tests/integrationtest/integration-test.out
 tests/integrationtest/integrationtest_tidb-server
 tests/integrationtest/s/
 tests/integrationtest/replayer/
+tests/integrationtest/profile-out/
 
 # Local dev artifacts
 bench_daily.json
