@@ -26,6 +26,7 @@ go_library(
         "//pkg/sessionctx",
         "//pkg/sessionctx/stmtctx",
         "//pkg/sessionctx/variable",
+        "//pkg/table/temptable",
         "//pkg/types",
         "//pkg/util",
         "//pkg/util/dbterror/plannererrors",

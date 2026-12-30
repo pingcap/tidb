@@ -8,10 +8,15 @@ go_test(
         "main_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 27,
+=======
+    shard_count = 35,
+>>>>>>> 4bc92ba0702 (planner, executor: ignore local temporary tables for foreign keys (#75751))
     deps = [
         "//pkg/config",
         "//pkg/executor",
+        "//pkg/infoschema",
         "//pkg/kv",
         "//pkg/meta/autoid",
         "//pkg/meta/model",
