@@ -164,8 +164,11 @@ func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
 		if collation == tgt.RetType.GetCollate() && (collation == charset.CollationBin || collation == charset.CollationUTF8MB40900Bin) {
 			return true
 		}
-	case types.ETInt, types.ETDecimal, types.ETDatetime, types.ETTimestamp, types.ETDuration:
-		// Casts can expose decimal scale, fractional seconds or the byte width
+	case types.ETDecimal:
+		// ROUND(n, d) can produce 1 and 1.0 with the same declared type.
+		// Only allow the value comparisons below, since a cast exposes the scale.
+	case types.ETInt, types.ETDatetime, types.ETTimestamp, types.ETDuration:
+		// Casts can expose fractional seconds or the byte width
 		// of a BIT value even when the join compares the keys as equal.
 		if src.RetType.Equal(tgt.RetType) {
 			return true

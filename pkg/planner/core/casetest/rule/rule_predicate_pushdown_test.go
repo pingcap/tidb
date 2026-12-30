@@ -129,6 +129,23 @@ func TestLikeColumnPropagation(t *testing.T) {
 }
 
 func TestIssue73283(t *testing.T) {
+	t.Run("anti_join_computed_decimal_scale", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table d1 (n decimal(6,2) not null, d int not null)")
+		tk.MustExec("create table d2 like d1")
+		tk.MustExec("insert into d1 values (1,0)")
+		tk.MustExec("insert into d2 values (1,1)")
+		const outer = "(select ifnull(round(n,d),0) k from d1) o"
+		const inner = "(select ifnull(round(n,d),0) k from d2) i"
+		for _, tp := range []string{"binary", "char(30) character set binary"} {
+			length := "length(cast(o.k as " + tp + "))"
+			tk.MustQuery("select o.k = i.k, " + length + ", length(cast(i.k as " + tp + ")) from " +
+				outer + ", " + inner).Check(testkit.Rows("1 1 3"))
+			tk.MustQuery("select o.k from " + outer + " where " + length + " = 1 " +
+				"and o.k not in (select i.k from " + inner + ")").Check(testkit.Rows())
+		}
+	})
 	t.Run("anti_join_key_representation", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")
