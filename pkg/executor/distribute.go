@@ -165,7 +165,13 @@ func (e *DistributeTableExec) getAlias() string {
 	if len(e.partitionNames) != 0 {
 		partitionStr = "partition("
 		for idx, partition := range e.partitionNames {
-			partitionStr += partition.String()
+			// Quote only names that could be confused with the list separator or quoting
+			// itself. Keep existing PD aliases for ordinary partition names.
+			name := partition.String()
+			if strings.ContainsAny(name, ",`") {
+				name = "`" + strings.ReplaceAll(name, "`", "``") + "`"
+			}
+			partitionStr += name
 			if idx != len(e.partitionNames)-1 {
 				partitionStr += ","
 			}
