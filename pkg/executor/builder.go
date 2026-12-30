@@ -1656,6 +1656,7 @@ func (b *executorBuilder) buildRevoke(revoke *ast.RevokeStmt) exec.Executor {
 		ObjectType:   revoke.ObjectType,
 		Level:        revoke.Level,
 		Users:        revoke.Users,
+		allScopes:    revoke.AllScopes,
 		is:           b.is,
 	}
 	return e

@@ -395,9 +395,18 @@ connection default;
 # TestRevokeSecondSyntax
 drop user if exists ss1;
 create user ss1;
+create table privilege__privileges.revoke_all_privs (a int);
+grant select on privilege__privileges.revoke_all_privs to ss1 with grant option;
 revoke all privileges, grant option from ss1;
 show grants for ss1;
-
+connect (ss1,localhost,ss1,,);
+connection ss1;
+--error ErrTableaccessDenied
+select a from privilege__privileges.revoke_all_privs;
+disconnect ss1;
+connection default;
+drop table privilege__privileges.revoke_all_privs;
+drop user ss1;
 
 
 --echo # TestCheckExchangePartitionDBPrivilege

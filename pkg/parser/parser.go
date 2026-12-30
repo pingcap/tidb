@@ -27867,6 +27867,7 @@ yynewstate:
 					ObjectType: ast.ObjectTypeNone,
 					Level:      &ast.GrantLevel{Level: ast.GrantLevelGlobal},
 					Users:      users,
+					AllScopes:  true,
 				}
 			} else {
 				r, err := convertToRole(yyS[yypt-2].item.([]*ast.RoleOrPriv))

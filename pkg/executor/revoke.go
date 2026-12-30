@@ -54,9 +54,10 @@ type RevokeExec struct {
 	Level      *ast.GrantLevel
 	Users      []*ast.UserSpec
 
-	ctx  sessionctx.Context
-	is   infoschema.InfoSchema
-	done bool
+	ctx       sessionctx.Context
+	is        infoschema.InfoSchema
+	done      bool
+	allScopes bool
 }
 
 // Next implements the Executor Next interface.
@@ -196,6 +197,16 @@ func (e *RevokeExec) revokeOneUser(ctx context.Context, internalSession sessionc
 		err := e.revokePriv(ctx, internalSession, priv, user, host)
 		if err != nil {
 			return err
+		}
+	}
+	if e.allScopes {
+		internalCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
+		for _, privilegeTable := range []string{mysql.DBTable, mysql.TablePrivTable, mysql.ColumnPrivTable} {
+			_, err := internalSession.GetSQLExecutor().ExecuteInternal(internalCtx,
+				"DELETE FROM %n.%n WHERE User = %? AND Host = %?", mysql.SystemDB, privilegeTable, user, host)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil

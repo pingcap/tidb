@@ -53,6 +53,26 @@ func TestRevokeGlobal(t *testing.T) {
 		sql = fmt.Sprintf(`SELECT %s FROM mysql.User WHERE User="testGlobalRevoke" and host="localhost"`, mysql.Priv2UserCol[v])
 		tk.MustQuery(sql).Check(testkit.Rows("N"))
 	}
+
+	t.Run("all scopes", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec(`CREATE TABLE test.revoke_all (a INT)`)
+		tk.MustExec(`CREATE USER 'revoke_all'@'localhost', 'revoke_all'@'%'`)
+		tk.MustExec(`GRANT SELECT ON *.* TO 'revoke_all'@'localhost' WITH GRANT OPTION`)
+		tk.MustExec(`GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'revoke_all'@'localhost'`)
+		tk.MustExec(`GRANT INSERT ON test.* TO 'revoke_all'@'localhost'`)
+		tk.MustExec(`GRANT SELECT ON test.revoke_all TO 'revoke_all'@'localhost' WITH GRANT OPTION`)
+		tk.MustExec(`GRANT UPDATE(a) ON test.revoke_all TO 'revoke_all'@'localhost'`)
+		tk.MustExec(`GRANT SELECT ON test.* TO 'revoke_all'@'%'`)
+
+		tk.MustExec(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'revoke_all'@'localhost'`)
+		tk.MustExec(`REVOKE ALL, GRANT OPTION ON *.* FROM 'revoke_all'@'%'`)
+		tk.MustQuery(`SELECT Host FROM mysql.db WHERE User = 'revoke_all' ORDER BY Host`).Check(testkit.Rows("%"))
+		tk.MustQuery(`SELECT Host FROM mysql.tables_priv WHERE User = 'revoke_all'`).Check(testkit.Rows())
+		tk.MustQuery(`SELECT Host FROM mysql.columns_priv WHERE User = 'revoke_all'`).Check(testkit.Rows())
+		tk.MustQuery(`SELECT Select_priv, Grant_priv FROM mysql.user WHERE User = 'revoke_all' AND Host = 'localhost'`).Check(testkit.Rows("N N"))
+		tk.MustQuery(`SELECT Priv FROM mysql.global_grants WHERE User = 'revoke_all'`).Check(testkit.Rows())
+	})
 }
 
 func TestRevokeDBScope(t *testing.T) {
