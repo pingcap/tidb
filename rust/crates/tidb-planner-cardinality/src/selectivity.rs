@@ -643,7 +643,7 @@ fn is_col_eq_cor_col(expr: &Expression) -> Option<&Column> {
 /// Go `colStats.IsHandle`: the table's single integer handle (`PKIsHandle`
 /// and the column's `PriKeyFlag`, as the loader and `PseudoTable` set it).
 pub(crate) fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
-    coll.column(column.unique_id).is_some_and(|stats| stats.is_handle)
+    coll.histogram(column.unique_id).is_some_and(|stats| stats.is_handle)
 }
 
 /// Go `getMaskAndRanges(..., ranger.ColumnRangeType, ...)`.
@@ -916,7 +916,7 @@ pub fn adjust_row_count_for_appended_handle_columns(
         let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_deref().map(|ft| ft.collation())) else {
             continue;
         };
-        let is_handle = coll.column(col.unique_id).is_some_and(|stats| stats.is_handle);
+        let is_handle = column_is_handle(coll, col);
         let stats = &*column_stats;
         let Ok(count) = get_row_count_by_column_ranges(
             Some(&stats),

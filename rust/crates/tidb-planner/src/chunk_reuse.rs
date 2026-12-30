@@ -148,12 +148,12 @@ fn has_usable_overlong_type_size_stats(
         return false;
     }
     overlong_columns.iter().all(|column| {
-        hist_coll.column(column.unique_id).is_some_and(|stats| {
+        hist_coll.histogram(column.unique_id).is_some_and(|stats| {
             // Keep the schema fallback where the column would still use
             // EstimateTypeWidth.
             stats.is_handle
-                || stats.total_column_size != 0
-                || stats.null_count == hist_coll.realtime_count()
+                || stats.histogram.tot_col_size != 0
+                || stats.histogram.null_count == hist_coll.realtime_count()
         })
     })
 }

@@ -79,16 +79,15 @@ fn has_tiflash_replica_for_mpp(plan: &LogicalPlan, ctx: &DispatchContext<'_>) ->
 /// Go `cardinality.GetAvgRowSize(p.SCtx(), s.HistColl, p.Schema().Columns,
 /// false, false)` of a join child, when its stats carry a `HistColl`.
 fn child_avg_row_size(child: &LogicalPlan, ctx: &DispatchContext<'_>) -> Option<f64> {
-    use tidb_planner_cardinality::row_size::{get_avg_row_size, RowSizeColumn};
-    use tidb_planner_property::stats_info::HistCollExt;
     let hist = child.stats_info()?.hist_coll()?;
-    let columns: Vec<_> = child
-        .schema()
-        .into_iter()
-        .flat_map(|schema| &schema.columns)
-        .map(|column| RowSizeColumn::of(column, Some(hist)))
-        .collect();
-    Some(get_avg_row_size(&columns, hist.pseudo(), hist.realtime_count(), false, false, ctx.session.enable_chunk_rpc))
+    let columns = child.schema().into_iter().flat_map(|schema| &schema.columns);
+    Some(tidb_planner_cardinality::row_size::get_avg_row_size(
+        Some(hist),
+        columns,
+        false,
+        false,
+        ctx.session.enable_chunk_rpc,
+    ))
 }
 
 /// Go `checkChildFitBC`: a side small enough to broadcast.

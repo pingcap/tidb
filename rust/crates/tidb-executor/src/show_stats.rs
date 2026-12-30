@@ -265,7 +265,7 @@ fn append_table_for_stats_histograms(rows: &mut Rows, name: RowName<'_>, statist
             continue;
         };
         let avg_col_size = tidb_planner_cardinality::row_size::avg_col_size(
-            &(&*column).into(),
+            &column,
             statistics.hist_coll.realtime_count,
             false,
         );

@@ -18,7 +18,6 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
-mod cardinality_avg_col_size_source;
 mod cardinality_exponential_backoff_source;
 mod cardinality_mock_stats_ranges_source;
 mod statistics_merge_global_source;

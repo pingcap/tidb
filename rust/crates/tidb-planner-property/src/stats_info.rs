@@ -20,7 +20,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tidb_datatype::FieldTypeCode;
 
 /// Go `statistics.HistColl`, the collection `GenerateHistCollFromColumnInfo`
 /// builds for a data source (`StatsInfo.HistColl`).
@@ -51,8 +50,6 @@ pub trait HistCollExt {
     fn column_is_full_load(&self, unique_id: i64) -> bool;
     /// Go `coll.GetCol(colID).Info`, as `pseudoSelectivity` reads it.
     fn column_info(&self, unique_id: i64) -> Option<PseudoColumn>;
-    /// Go `getAvgRowSize`'s reads of `coll.GetCol(uniqueID)`.
-    fn column(&self, unique_id: i64) -> Option<RowSizeColumnStats>;
     /// Go `coll.GetIdx(id)`.
     fn index_histogram(&self, index_id: i64) -> Option<tidb_stats::SharedIndex>;
     /// Go `coll.GetIdx(id).IsFullLoad()`.
@@ -170,10 +167,6 @@ impl HistCollExt for HistColl {
                 .field_type
                 .has_flag(tidb_datatype::FieldTypeFlags::UNIQUE_KEY),
         })
-    }
-
-    fn column(&self, unique_id: i64) -> Option<RowSizeColumnStats> {
-        self.get_column(unique_id).map(|column| (&*column).into())
     }
 
     fn index_histogram(&self, index_id: i64) -> Option<tidb_stats::SharedIndex> {
@@ -648,7 +641,7 @@ mod tests {
             let retained = derived.hist_coll().expect("Go retains HistColl");
             assert!(retained.pseudo);
             assert_eq!(retained.realtime_count, 100);
-            assert!(retained.column(7).is_some());
+            assert!(retained.histogram(7).is_some());
         }
     }
 
@@ -760,188 +753,6 @@ pub struct PseudoColumn {
     pub lower_name: String,
     /// Whether `mysql.HasUniKeyFlag(col.Info.GetFlag())` holds.
     pub unique_key_flag: bool,
-}
-
-/// The MySQL storage types whose row-size encoding has a fixed or special
-/// planner width in TiDB.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowSizeType {
-    /// 32-bit floating-point values.
-    Float,
-    /// 64-bit floating-point values.
-    Double,
-    /// Duration/time values.
-    Duration,
-    /// Date values.
-    Date,
-    /// Datetime values.
-    Datetime,
-    /// Timestamp values.
-    Timestamp,
-    /// TINYINT values.
-    Tiny,
-    /// SMALLINT values.
-    Short,
-    /// MEDIUMINT values.
-    Int24,
-    /// INT values.
-    Long,
-    /// BIGINT values.
-    LongLong,
-    /// YEAR values.
-    Year,
-    /// ENUM values.
-    Enum,
-    /// BIT values.
-    Bit,
-    /// SET values.
-    Set,
-    /// DECIMAL values.
-    Decimal,
-    /// Variable-length string/blob-like values.
-    Variable,
-}
-
-impl RowSizeType {
-    /// Maps Go `FieldType.GetType()` onto the branches in `GetFixedLen`,
-    /// `AvgColSize`, and `AvgColSizeDataInDiskByRows`.
-    #[must_use]
-    pub const fn from_field_type_code(code: FieldTypeCode) -> Self {
-        match code {
-            FieldTypeCode::Float => Self::Float,
-            FieldTypeCode::Double => Self::Double,
-            FieldTypeCode::Duration => Self::Duration,
-            FieldTypeCode::Date | FieldTypeCode::NewDate => Self::Date,
-            FieldTypeCode::Datetime => Self::Datetime,
-            FieldTypeCode::Timestamp => Self::Timestamp,
-            FieldTypeCode::Tiny => Self::Tiny,
-            FieldTypeCode::Short => Self::Short,
-            FieldTypeCode::Int24 => Self::Int24,
-            FieldTypeCode::Long => Self::Long,
-            FieldTypeCode::LongLong => Self::LongLong,
-            FieldTypeCode::Year => Self::Year,
-            FieldTypeCode::Enum => Self::Enum,
-            FieldTypeCode::Bit => Self::Bit,
-            FieldTypeCode::Set => Self::Set,
-            FieldTypeCode::NewDecimal => Self::Decimal,
-            FieldTypeCode::Unspecified
-            | FieldTypeCode::Varchar
-            | FieldTypeCode::Json
-            | FieldTypeCode::TinyBlob
-            | FieldTypeCode::MediumBlob
-            | FieldTypeCode::LongBlob
-            | FieldTypeCode::String
-            | FieldTypeCode::Geometry
-            | FieldTypeCode::VectorFloat32
-            | FieldTypeCode::Null
-            | FieldTypeCode::VarString
-            | FieldTypeCode::Blob
-            | FieldTypeCode::Unknown(_) => Self::Variable,
-        }
-    }
-
-    /// Returns the chunk-memory width used by `GetFixedLen`.
-    #[must_use]
-    pub const fn fixed_len(self) -> Option<f64> {
-        match self {
-            Self::Float => Some(4.0),
-            Self::Tiny
-            | Self::Short
-            | Self::Int24
-            | Self::Long
-            | Self::LongLong
-            | Self::Double
-            | Self::Year
-            | Self::Duration => Some(8.0),
-            // `unsafe.Sizeof(types.ZeroTime)` in the Go source is 8 bytes.
-            Self::Date | Self::Datetime | Self::Timestamp => Some(8.0),
-            // `types.MyDecimalStructSize` in the Go source is 40 bytes.
-            Self::Decimal => Some(40.0),
-            Self::Enum | Self::Bit | Self::Set | Self::Variable => None,
-        }
-    }
-
-    /// Returns whether `AvgColSize` uses the 8-byte encoded-key/value rule.
-    #[must_use]
-    pub const fn uses_eight_byte_encoding(self, is_key: bool) -> bool {
-        matches!(
-            self,
-            Self::Float
-                | Self::Double
-                | Self::Duration
-                | Self::Date
-                | Self::Datetime
-                | Self::Timestamp
-        ) || (is_key
-            && matches!(
-                self,
-                Self::Tiny
-                    | Self::Short
-                    | Self::Int24
-                    | Self::Long
-                    | Self::LongLong
-                    | Self::Year
-                    | Self::Enum
-                    | Self::Bit
-                    | Self::Set
-            ))
-    }
-}
-
-/// The statistics fields consumed by the row-size formulas.
-///
-/// `total_row_count` mirrors Go's `Column.TotalRowCount()` (`float64`, because
-/// histogram and TopN counts are summed as floating-point values). The
-/// histogram's source integer fields retain their integer widths; arithmetic
-/// conversion happens only where the Go implementation divides them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RowSizeColumnStats {
-    /// Source histogram type.
-    pub kind: RowSizeType,
-    /// Whether this column is the handle column.
-    pub is_handle: bool,
-    /// Source `Histogram.TotColSize`.
-    pub total_column_size: i64,
-    /// Source `Histogram.NullCount`.
-    pub null_count: i64,
-    /// Source `Column.TotalRowCount()`.
-    pub total_row_count: f64,
-}
-
-impl From<&tidb_stats::column::Column> for RowSizeColumnStats {
-    fn from(column: &tidb_stats::column::Column) -> Self {
-        let code = column
-            .info
-            .as_ref()
-            .map_or(FieldTypeCode::Unspecified, |info| info.read().field_type.code());
-        Self::new(
-            RowSizeType::from_field_type_code(code),
-            column.histogram.tot_col_size,
-            column.histogram.null_count,
-            column.total_row_count(),
-            column.is_handle,
-        )
-    }
-}
-
-impl RowSizeColumnStats {
-    /// Builds one source-shaped statistics record.
-    #[must_use]
-    pub const fn new(
-        kind: RowSizeType,
-        total_column_size: i64,
-        null_count: i64,
-        total_row_count: f64,
-        is_handle: bool,
-    ) -> Self {
-        Self {
-            kind,
-            is_handle,
-            total_column_size,
-            null_count,
-            total_row_count,
-        }
-    }
 }
 
 /// Table counts retained for column backoff alongside the possibly scaled

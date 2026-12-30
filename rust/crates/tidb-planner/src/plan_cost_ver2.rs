@@ -22,7 +22,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::ByItems;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_cardinality::row_size::{get_avg_row_size_data_in_disk_by_rows, RowSizeColumn};
+use tidb_planner_cardinality::row_size::{estimate_col_width, get_avg_row_size_data_in_disk_by_rows};
 use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::{
     BatchPointGetPlan, ExchangeType, PhysicalApply, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexJoin,
@@ -57,10 +57,9 @@ const MPP_ENFORCED_DISCOUNT: f64 = 1_000_000_000.0;
 #[must_use]
 pub fn get_avg_row_size<'a>(columns: impl Iterator<Item = &'a Column>, stats: Option<&StatsInfo>) -> f64 {
     let Some(hist_coll) = stats.and_then(StatsInfo::hist_coll) else {
-        return columns.map(|column| RowSizeColumn::of(column, None).estimated_width.max(0.0)).sum();
+        return columns.map(|column| estimate_col_width(column).max(0.0)).sum();
     };
-    let columns: smallvec::SmallVec<[_; 8]> = columns.map(|column| RowSizeColumn::of(column, Some(hist_coll))).collect();
-    get_avg_row_size_data_in_disk_by_rows(&columns, hist_coll.pseudo, hist_coll.realtime_count).max(0.0)
+    get_avg_row_size_data_in_disk_by_rows(Some(hist_coll), columns).max(0.0)
 }
 
 /// [`get_avg_row_size`] of the plan's own columns.

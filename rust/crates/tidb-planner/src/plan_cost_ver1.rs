@@ -27,7 +27,6 @@ use tidb_planner_core_operator_physicalop::{
     PhysicalSelection, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
     PhysicalUnionAll, PointGetPlan,
 };
-use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_property::{PhysicalProperty, TaskType};
 
 use crate::plan_cost_ver2::{is_temporary_table, schema_row_size};
@@ -810,21 +809,12 @@ fn collect_row_size_from_mpp_plan(plan: &PhysicalPlan, enable_chunk_rpc: bool) -
     let Some(hist) = plan.stats_info().and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll) else {
         return 1.0; // use 1 as lower-bound for safety
     };
-    let columns: Vec<_> = plan
+    let columns = plan
         .schema()
         .into_iter()
         .flat_map(|schema| &schema.columns)
-        .filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID)
-        .map(|column| tidb_planner_cardinality::row_size::RowSizeColumn::of(column, Some(hist)))
-        .collect();
-    tidb_planner_cardinality::row_size::get_avg_row_size(
-        &columns,
-        hist.pseudo(),
-        hist.realtime_count(),
-        false,
-        false,
-        enable_chunk_rpc,
-    )
+        .filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID);
+    tidb_planner_cardinality::row_size::get_avg_row_size(Some(hist), columns, false, false, enable_chunk_rpc)
 }
 
 /// Go `accumulateNetSeekCost4MPP`.
