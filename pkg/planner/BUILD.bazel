@@ -19,6 +19,7 @@ go_library(
         "//pkg/privilege",
         "//pkg/sessionctx",
         "//pkg/sessionctx/variable",
+        "//pkg/table/temptable",
         "//pkg/types",
         "//pkg/util/dbterror/plannererrors",
         "//pkg/util/hint",
