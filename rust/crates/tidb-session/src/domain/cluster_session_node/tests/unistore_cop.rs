@@ -169,6 +169,7 @@ mod fix_a91;
 mod fix_a92;
 mod fix_a93;
 mod fix_a94;
+mod split_policy;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

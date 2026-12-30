@@ -1,0 +1,15 @@
+## split_bounds_read_the_clock
+create table t (a int, b datetime, key kb(b)) split index kb between ('2020-01-01 00:00:00') and (now()) regions 4
+create table t2 (a int, b datetime, key kb(b)) split index kb between (from_unixtime(0)) and (sysdate()) regions 4
+create table t3 (a int, b date, key kb(b)) split index kb between ('2020-01-01') and (current_date()) regions 4
+create table t4 (a int, b varchar(20), key kb(b)) split index kb between ('a') and (concat('x', database())) regions 4
+create table t5 (a int, b bigint, key kb(b)) split index kb between (0) and (connection_id()) regions 4
+=> ERR 1105 optional property: 'OptPropSessionVars' not exists in EvalContext
+create table t6 (a int, b bigint unsigned, key kb(b)) split index kb between (0) and (unix_timestamp()) regions 4
+create table t7 (a int, b varchar(20), key kb(b)) split index kb between ('a') and (cast(utc_date() as char)) regions 4
+create table t8 (a int, b time, key kb(b)) split index kb between ('00:00:00') and (curtime()) regions 4
+create table t9 (a int, b varchar(80), key kb(b)) split index kb between ('a') and (user()) regions 4
+=> ERR 1105 optional property: 'OptPropCurrentUser' not exists in EvalContext
+set timestamp = 1000000000
+create table u1 (a int, b datetime, key kb(b)) split index kb between ('2020-01-01 00:00:00') and (now()) regions 4
+create table u2 (a int, b datetime, key kb(b)) split index kb between ('2020-01-01 00:00:00') and (now()) regions 4

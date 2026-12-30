@@ -986,6 +986,30 @@ mod tests {
         check_options_static_eval_ctx(&ctx3, &opt_state);
     }
 
+    /// The evaluator reads each value the context holds, not a default.
+    #[test]
+    fn the_evaluator_sees_what_the_context_holds() {
+        let time = DateTime::from_timestamp(1_000_000_000, 7).unwrap();
+        let ctx = EvalContext::new([
+            with_current_time(Arc::new(move || Ok(time))),
+            with_location(tz("Asia/Shanghai")),
+            with_param_list(&[Datum::Int(5)]),
+            with_enable_redact_log("MARKER"),
+            with_sql_mode(tidb_mysql::consts::ModeNoUnsignedSubtraction),
+            with_type_flags(STRICT_FLAGS.with_cast_time_to_year_through_concat(true)),
+            with_err_level_map(LevelMap::strict().with_err_group_level(tidb_errctx::ErrGroup::BadNull, tidb_exprctx::Level::Warn)),
+        ]);
+        let columns: &dyn tidb_exprctx::Columns = &ctx;
+        assert_eq!(columns.context_id(), ctx.ctx_id());
+        assert_eq!(columns.now(), Some((1_000_000_000, 7, 8 * 3600)));
+        assert_eq!(columns.get_param_value(0), Ok(Datum::Int(5)));
+        assert_eq!(columns.get_param_value(1), Err(tidb_exprctx::EvalError::ParamIndexExceedParamCounts));
+        assert_eq!((columns.tidb_redact_log().as_str(), &*columns.tidb_redact_log_ref()), ("MARKER", "MARKER"));
+        assert!(columns.no_unsigned_subtraction());
+        assert!(columns.cast_time_to_year_through_concat());
+        assert_eq!(columns.bad_null_level(), tidb_exprctx::Level::Warn);
+    }
+
     // Go `TestParamList`. Go's `variable.PlanCacheParamList` is the boundary
     // named in the module header; the datum slice it hands over is the input
     // here, and mutating the slice afterwards stands for `Reset`/`Append`.
@@ -1019,6 +1043,44 @@ mod tests {
 impl tidb_exprctx::Columns for EvalContext {
     fn get(&self, _path: &[tidb_exprctx::Name]) -> Option<Datum> {
         None
+    }
+
+    fn context_id(&self) -> u64 {
+        self.ctx_id()
+    }
+
+    fn now(&self) -> Option<(i64, u32, i32)> {
+        let now = self.current_time().ok()?;
+        let offset = chrono::Offset::fix(&chrono::TimeZone::offset_from_utc_datetime(self.location(), &now.naive_utc()));
+        Some((now.timestamp(), now.timestamp_subsec_nanos(), offset.local_minus_utc()))
+    }
+
+    fn get_param_value(&self, idx: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        self.state.param_list.get(idx).cloned().ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
+    }
+
+    fn tidb_redact_log(&self) -> String {
+        self.get_tidb_redact_log().to_owned()
+    }
+
+    fn tidb_redact_log_ref(&self) -> std::borrow::Cow<'_, str> {
+        self.get_tidb_redact_log().into()
+    }
+
+    fn no_unsigned_subtraction(&self) -> bool {
+        self.sql_mode().has_no_unsigned_subtraction_mode()
+    }
+
+    fn cast_time_to_year_through_concat(&self) -> bool {
+        self.type_flags().cast_time_to_year_through_concat()
+    }
+
+    fn get_optional_prop_provider(&self, key: OptionalEvalPropKey) -> Option<Arc<dyn DynOptionalEvalPropProvider>> {
+        EvalContext::get_optional_prop_provider(self, key)
+    }
+
+    fn bad_null_level(&self) -> tidb_exprctx::Level {
+        self.err_level_map().get(tidb_errctx::ErrGroup::BadNull)
     }
 
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
