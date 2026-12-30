@@ -30,7 +30,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use prost::Message;
 use tidb_proto::{
     CoprocessorKeyRange, CoprocessorPeer, CoprocessorRegionEpoch, CoprocessorVersionedKeyRange,
     StoreBatchTask,
@@ -43,36 +42,10 @@ use tidb_kv::PartitionedKeyRanges;
 use crate::key_ranges::KeyRanges;
 use crate::range_diagnostics::{compare_range_order, range_issues};
 
-/// Region epoch metadata copied from `metapb.RegionEpoch`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RegionTaskEpoch {
-    /// Conf-change version.
-    pub conf_ver: u64,
-    /// Split/merge version.
-    pub version: u64,
-}
-
-/// Peer metadata copied from `metapb.Peer`.
-///
-/// `role` is intentionally an integer rather than a closed Rust enum. The Go
-/// wire contract can acquire a new enum value, and preserving that value is
-/// safer than silently mapping it to a made-up role.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RegionTaskPeer {
-    /// Peer identifier.
-    pub id: u64,
-    /// TiKV store identifier.
-    pub store_id: u64,
-    /// `metapb.PeerRole` numeric value.
-    pub role: i32,
-    /// Whether this peer is a witness.
-    pub is_witness: bool,
-}
-
 /// One checked region snapshot and its raw bucket split keys.
 ///
 /// Region bounds belong to topology; request fragments belong to the built
-/// [`RegionTaskEnvelope`]. Bucket keys may extend beyond the region and are
+/// [`CopTask`]. Bucket keys may extend beyond the region and are
 /// normalized to these bounds before task construction, matching the region
 /// cache boundary used by Go.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,10 +53,10 @@ pub struct RegionTaskTopology<'a> {
     /// Region identifier.
     pub region_id: u64,
     /// Optional region epoch from the region cache.
-    pub region_epoch: Option<RegionTaskEpoch>,
+    pub region_epoch: Option<CoprocessorRegionEpoch>,
     /// Optional store-selected peer. Absence keeps store batching disabled for
     /// this region while ordinary region splitting remains available.
-    pub peer: Option<RegionTaskPeer>,
+    pub peer: Option<CoprocessorPeer>,
     /// Inclusive region boundary. Empty means the beginning of keyspace.
     pub start_key: Cow<'a, [u8]>,
     /// Exclusive region boundary. Empty means the end of keyspace.
@@ -123,20 +96,16 @@ pub struct VersionedRegionKeyRange {
     pub read_ts: u64,
 }
 
-/// One `coprocessor.StoreBatchTask` wire envelope.
-///
-/// The envelope is immutable metadata from the caller's perspective: its
-/// serializer does not split ranges, query a region cache, or attach a store
-/// endpoint. `None` keeps absent proto message fields absent instead of
-/// inventing zero-valued epoch or peer metadata.
+/// Go `copTask`: one region's part of a read, with the tasks batched behind
+/// it. `None` keeps an absent message field absent.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RegionTaskEnvelope {
+pub struct CopTask {
     /// Region identifier selected by the future region owner.
     pub region_id: u64,
     /// Optional region epoch from the region cache.
-    pub region_epoch: Option<RegionTaskEpoch>,
+    pub region_epoch: Option<CoprocessorRegionEpoch>,
     /// Optional target peer from the region cache.
-    pub peer: Option<RegionTaskPeer>,
+    pub peer: Option<CoprocessorPeer>,
     /// Ordered key ranges belonging to this child task.
     pub ranges: KeyRanges,
     /// Coprocessor task identifier used to match responses.
@@ -159,7 +128,7 @@ pub struct RegionTaskEnvelope {
     /// TiKV client read timeout copied into the task.
     pub tikv_client_read_timeout_ms: u64,
     /// Child region tasks grouped behind this task by store batching.
-    pub batch_task_list: Vec<RegionTaskEnvelope>,
+    pub batch_task_list: Vec<CopTask>,
     /// Whether this task's selected peer is eligible for TiKV store batching.
     pub store_batch_eligible: bool,
     /// Go `copTask.firstReadType`: the replica read of the task's first send,
@@ -183,7 +152,7 @@ pub struct RegionTaskEnvelope {
     pub build_location: Option<Box<(Vec<u8>, Vec<u8>)>>,
 }
 
-impl Default for RegionTaskEnvelope {
+impl Default for CopTask {
     fn default() -> Self {
         Self {
             region_id: 0,
@@ -212,49 +181,31 @@ impl Default for RegionTaskEnvelope {
     }
 }
 
-impl RegionTaskEnvelope {
-    /// Encodes the exact `StoreBatchTask` protobuf field numbers.
+impl CopTask {
+    /// Go `ToPBBatchTasks`: the tasks batched behind this one, in order.
     #[must_use]
-    pub fn encode_to_vec(&self) -> Vec<u8> {
-        self.to_proto().encode_to_vec()
-    }
-
-    pub(crate) fn to_proto(&self) -> StoreBatchTask {
-        StoreBatchTask {
-            region_id: self.region_id,
-            region_epoch: self.region_epoch.map(|epoch| CoprocessorRegionEpoch {
-                conf_ver: epoch.conf_ver,
-                version: epoch.version,
-            }),
-            peer: self.peer.map(|peer| CoprocessorPeer {
-                id: peer.id,
-                store_id: peer.store_id,
-                role: peer.role,
-                is_witness: peer.is_witness,
-            }),
-            ranges: self.ranges.to_pb_ranges(),
-            task_id: self.task_id,
-            versioned_ranges: self
-                .versioned_ranges
-                .iter()
-                .map(|range| CoprocessorVersionedKeyRange {
-                    range: Some(CoprocessorKeyRange {
-                        start: prost::bytes::Bytes::copy_from_slice(&range.range.start_key),
-                        end: prost::bytes::Bytes::copy_from_slice(&range.range.end_key),
-                    }),
-                    read_ts: range.read_ts,
-                })
-                .collect(),
-            buckets_version: self.buckets_version,
-        }
-    }
-
-    /// Encodes the source `ToPBBatchTasks` child list in order.
-    #[must_use]
-    pub fn encode_batch_tasks(&self) -> Vec<Vec<u8>> {
+    pub fn to_pb_batch_tasks(&self) -> Vec<StoreBatchTask> {
         self.batch_task_list
             .iter()
-            .map(Self::encode_to_vec)
+            .map(|task| StoreBatchTask {
+                region_id: task.region_id,
+                region_epoch: task.region_epoch,
+                peer: task.peer,
+                ranges: task.ranges.to_pb_ranges(),
+                task_id: task.task_id,
+                versioned_ranges: task
+                    .versioned_ranges
+                    .iter()
+                    .map(|range| CoprocessorVersionedKeyRange {
+                        range: Some(CoprocessorKeyRange {
+                            start: prost::bytes::Bytes::copy_from_slice(&range.range.start_key),
+                            end: prost::bytes::Bytes::copy_from_slice(&range.range.end_key),
+                        }),
+                        read_ts: range.read_ts,
+                    })
+                    .collect(),
+                buckets_version: task.buckets_version,
+            })
             .collect()
     }
 
@@ -291,7 +242,7 @@ const RANGES_PER_TASK: usize = 25000;
 pub fn build_region_tasks(
     metadata: &KvRequestMetadata,
     topology: &[RegionTaskTopology],
-) -> Option<Vec<RegionTaskEnvelope>> {
+) -> Option<Vec<CopTask>> {
     let key_ranges = metadata.key_ranges.as_ref()?;
     let partitions = key_ranges.partitions();
     let hint_groups = key_ranges.row_count_hints();
@@ -318,7 +269,7 @@ pub(crate) fn build_region_tasks_for_ranges(
     ranges: &[impl Borrow<KeyRange>],
     hints: Option<&[usize]>,
     shared: Option<&Arc<PartitionedKeyRanges>>,
-) -> Option<Vec<RegionTaskEnvelope>> {
+) -> Option<Vec<CopTask>> {
     if ranges.is_empty() {
         return Some(Vec::new());
     }
@@ -340,7 +291,7 @@ fn build_sorted_region_tasks(
     ranges: &[impl Borrow<KeyRange>],
     hints: Option<&[usize]>,
     shared: Option<&Arc<PartitionedKeyRanges>>,
-) -> Option<Vec<RegionTaskEnvelope>> {
+) -> Option<Vec<CopTask>> {
     // Keep the original keys borrowed through both splitting and coverage checking.
     let mut tasks = Vec::new();
     // Both the request ranges and the region/bucket boundaries are monotonic.
@@ -420,7 +371,7 @@ fn build_sorted_region_tasks(
                         paging_size = tidb_paging::grow_paging_size(paging_size, metadata.paging.max_size);
                     }
                 }
-                tasks.push(RegionTaskEnvelope {
+                tasks.push(CopTask {
                     region_id: region.region_id,
                     region_epoch: region.region_epoch,
                     peer: region.peer,
@@ -442,7 +393,7 @@ fn build_sorted_region_tasks(
                     tikv_client_read_timeout_ms: metadata.tikv_client_read_timeout_ms,
                     batch_task_list: Vec::new(),
                     store_batch_eligible: region.store_batch_eligible,
-                    ..RegionTaskEnvelope::default()
+                    ..CopTask::default()
                 });
                 i = next_i;
             }
@@ -646,7 +597,7 @@ fn row_count_hint(
 
 fn coverage_scan<'a>(
     ranges: impl IntoIterator<Item = &'a KeyRange>,
-    tasks: &[RegionTaskEnvelope],
+    tasks: &[CopTask],
 ) -> (bool, usize) {
     let mut fragments = tasks.iter().flat_map(|task| task.ranges.iter());
     let mut examined_fragments = 0;
@@ -715,9 +666,9 @@ mod tests {
             ranges.push(range.clone());
             fragments.push(range);
         }
-        let tasks = [RegionTaskEnvelope {
+        let tasks = [CopTask {
             ranges: fragments.into(),
-            ..RegionTaskEnvelope::default()
+            ..CopTask::default()
         }];
 
         let (covered, examined_fragments) = coverage_scan(&ranges, &tasks);
@@ -819,10 +770,10 @@ mod tests {
 }
 
 pub(crate) fn batch_tasks(
-    tasks: Vec<RegionTaskEnvelope>,
+    tasks: Vec<CopTask>,
     batch_size: u64,
     allow_unhinted_merge: bool,
-) -> Vec<RegionTaskEnvelope> {
+) -> Vec<CopTask> {
     let batch_size = usize::try_from(batch_size).unwrap_or(usize::MAX).max(1);
     let mut result = Vec::new();
     let mut store_parent = BTreeMap::<u64, usize>::new();

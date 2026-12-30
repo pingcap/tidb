@@ -26,7 +26,7 @@ use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::lock::LockRecoveryResult;
 use tikv_client::{RegionWithLeader, SendReqOptions, SentRequest};
 
-use crate::coprocessor_request::CoprocessorRequestEnvelope;
+use crate::coprocessor_request::CopRequest;
 
 /// One task's `Backoffer` (Go `bo`), shared with the store's sender and lock
 /// resolver.
@@ -56,7 +56,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
     fn send(
         &self,
         backoffer: &CopBackoffer,
-        request: &CoprocessorRequestEnvelope,
+        request: CopRequest,
         context: tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
@@ -218,14 +218,14 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     fn send(
         &self,
         backoffer: &CopBackoffer,
-        request: &CoprocessorRequestEnvelope,
+        request: CopRequest,
         context: tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
         kv_context: &tidb_kv::StatementKvContext,
         options: SendReqOptions,
     ) -> SentRequest<CoprocessorResponse> {
-        let mut request = request.to_proto_for_keyspace(self.store().keyspace());
+        let mut request = request.into_pb_for_keyspace(self.store().keyspace());
         request.context = Some(context);
         let region = tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2);
         let store = self.store();

@@ -94,7 +94,7 @@ pub(crate) trait CopWorkerSource: CopTaskSource + Sized {
     /// Go `kv.Request.RequestSource`.
     fn request_source(&self) -> &tidb_kv::RequestSource;
     fn into_tasks(self) -> Vec<Self>;
-    fn task(&self) -> &crate::region_task::RegionTaskEnvelope;
+    fn task(&self) -> &crate::region_task::CopTask;
     fn start_worker(&mut self);
 }
 
@@ -1266,7 +1266,7 @@ mod tests {
     struct PagedTasks {
         pages: Vec<usize>,
         progress: Arc<Progress>,
-        task: crate::region_task::RegionTaskEnvelope,
+        task: crate::region_task::CopTask,
         source: tidb_kv::RequestSource,
         worker: bool,
     }
@@ -1350,7 +1350,7 @@ mod tests {
                 })
                 .collect()
         }
-        fn task(&self) -> &crate::region_task::RegionTaskEnvelope {
+        fn task(&self) -> &crate::region_task::CopTask {
             &self.task
         }
         fn start_worker(&mut self) {

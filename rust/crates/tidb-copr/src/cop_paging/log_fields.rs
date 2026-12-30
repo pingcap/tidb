@@ -31,7 +31,7 @@ use crate::range_diagnostics::{
     first_out_of_bound_key_range_in_location, min_start_and_max_end_key_of_key_ranges,
     range_issues_for_key_ranges, RangeIssueStats,
 };
-use crate::region_task::RegionTaskEnvelope;
+use crate::region_task::CopTask;
 
 /// Go `maxExceedsBoundRetries`: rebuilds without buckets after a bucket-less
 /// task still met "Request range exceeds bound".
@@ -186,14 +186,14 @@ pub(super) fn lock_info_text(lock: &tidb_proto::KvrpcLockInfo) -> String {
 }
 
 /// The task's region as `(id, conf_ver, version)`.
-pub(super) fn region_of(task: &RegionTaskEnvelope) -> (u64, u64, u64) {
+pub(super) fn region_of(task: &CopTask) -> (u64, u64, u64) {
     let epoch = task.region_epoch.unwrap_or_default();
     (task.region_id, epoch.conf_ver, epoch.version)
 }
 
 /// Go's `region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s` of the
 /// backoff reasons and errors a task reports.
-pub(super) fn task_text(metadata: &KvRequestMetadata, task: &RegionTaskEnvelope) -> String {
+pub(super) fn task_text(metadata: &KvRequestMetadata, task: &CopTask) -> String {
     format!(
         "region_id:{}, region_ver:{}, store_type:{}, peer_addr:{}",
         task.region_id,
@@ -244,7 +244,7 @@ pub(super) fn build_exceeds_bound_diag_fields<S: NativeCopStore + ?Sized>(
     store: &S,
     metadata: &KvRequestMetadata,
     kv_context: &tidb_kv::StatementKvContext,
-    task: &RegionTaskEnvelope,
+    task: &CopTask,
     reached_store: bool,
     other_error: &str,
     latest_buckets_version: u64,
@@ -408,7 +408,7 @@ const MIN_LOG_KV_PROCESS_TIME_MS: u64 = 100;
 pub(super) fn time_cop_task_text(
     cost: Duration,
     start_ts: u64,
-    task: &RegionTaskEnvelope,
+    task: &CopTask,
     stats: Option<&tikv_client::RegionRequestRuntimeStats>,
     backoffer: &CopBackoffer,
     response: &CoprocessorResponse,

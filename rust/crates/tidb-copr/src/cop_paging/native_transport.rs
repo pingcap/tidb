@@ -43,11 +43,9 @@ use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 use tidb_kv::CancelHandle;
 use crate::copr_cache::CoprCache;
-use crate::region_task::RegionTaskEpoch;
-use crate::region_task::RegionTaskPeer;
 use crate::region_task::RegionTaskTopology;
 use crate::read_bytes_ema::ReadBytesEma;
-use crate::region_task::RegionTaskEnvelope;
+use crate::region_task::CopTask;
 use tidb_kv::TransportRequest;
 use crate::cop_store::{CopBackoffer, NativeCopStore};
 use tidb_kv::lock::SnapshotLockSet;
@@ -155,29 +153,15 @@ impl From<NativeCopError> for QueryResponseError {
 /// Go `buildCopTasks`' view of one located region: its epoch, bounds and the
 /// leader peer the first send goes to.
 pub(super) fn region_topology(region: &tikv_client::RegionWithLeader) -> RegionTaskTopology<'_> {
-    let epoch = region.region.region_epoch.clone().unwrap_or_default();
-    let peer = region
-        .leader
-        .as_ref()
-        .or_else(|| region.region.peers.first())
-        .map(|peer| RegionTaskPeer {
-            id: peer.id,
-            store_id: peer.store_id,
-            role: peer.role,
-            is_witness: peer.is_witness,
-        });
     // Go `SplitKeyRangesByBuckets` over the cached region's buckets
     // (`loc.Buckets`, whose keys include the region's own bounds).
     let bucket_keys = region.bucket_keys_inside().map(Into::into).collect();
     let buckets_version = region.buckets.as_ref().map_or(0, |buckets| buckets.version);
     RegionTaskTopology {
         region_id: region.region.id,
-        region_epoch: Some(RegionTaskEpoch {
-            conf_ver: epoch.conf_ver,
-            version: epoch.version,
-        }),
+        region_epoch: Some(region.region.region_epoch.unwrap_or_default()),
         store_batch_eligible: region.leader.is_some(),
-        peer,
+        peer: region.leader.or_else(|| region.region.peers.first().copied()),
         start_key: region.region.start_key.as_slice().into(),
         end_key: region.region.end_key.as_slice().into(),
         bucket_keys,
@@ -543,7 +527,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::ReadState for NativeCopSha
 pub struct NativeCopResponse<S: ?Sized> {
     pub(super) shared: Arc<NativeCopShared<S>>,
     /// Go `remainTasks`, or `copIterator.tasks` inline.
-    remain_tasks: VecDeque<RegionTaskEnvelope>,
+    remain_tasks: VecDeque<CopTask>,
     /// What the last send brought and the reader has not taken: Go's
     /// `result.resp`, then `result.batchRespList`.
     ready: VecDeque<CopResponse>,
@@ -568,7 +552,7 @@ pub struct NativeCopResponse<S: ?Sized> {
 }
 
 impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
-    pub(super) fn new(shared: Arc<NativeCopShared<S>>, remain_tasks: VecDeque<RegionTaskEnvelope>) -> Self {
+    pub(super) fn new(shared: Arc<NativeCopShared<S>>, remain_tasks: VecDeque<CopTask>) -> Self {
         Self {
             shared,
             remain_tasks,
@@ -584,7 +568,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     }
 
     #[cfg(test)]
-    pub(super) fn remain_tasks_for_test(&mut self) -> &mut VecDeque<RegionTaskEnvelope> {
+    pub(super) fn remain_tasks_for_test(&mut self) -> &mut VecDeque<CopTask> {
         &mut self.remain_tasks
     }
 
@@ -752,7 +736,7 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
         let tasks = self.remain_tasks.len();
         let use_row_hints = opt_row_hint(self.shared.metadata.request_source.internal);
         let (small, mut extra) = if use_row_hints {
-            crate::region_task::RegionTaskEnvelope::small_task_concurrency(&self.remain_tasks, tidb_kv::rpc::go_max_procs())
+            crate::region_task::CopTask::small_task_concurrency(&self.remain_tasks, tidb_kv::rpc::go_max_procs())
         } else {
             (0, 0)
         };
@@ -846,7 +830,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
         &self.shared.metadata.request_source
     }
 
-    fn task(&self) -> &crate::region_task::RegionTaskEnvelope {
+    fn task(&self) -> &crate::region_task::CopTask {
         self.remain_tasks.front().expect("a worker's source owns a task")
     }
 

@@ -24,9 +24,9 @@ use tidb_copr::copr_cache::CoprCacheRequestContext;
 use tidb_copr::copr_cache::CoprCacheResponseContext;
 use tidb_copr::copr_cache::CoprCacheResponseOutcome;
 use tidb_copr::copr_cache::CoprCacheValue;
-use tidb_copr::coprocessor_request::CoprocessorRequestEnvelope;
+use tidb_copr::coprocessor_request::CopRequest;
 use tidb_kv::KeyRange;
-use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
+use tidb_proto::{CoprocessorKeyRange, CoprocessorRequest, CoprocessorResponse};
 
 const MILLISECOND: i64 = 1_000_000;
 
@@ -101,10 +101,13 @@ fn test_build_cache_key() {
     const BYTE_PAGING_SIZE: u64 = 0x0102_0304_0506_0708;
     const ROW_PAGING_SIZE: u64 = 0x1112_1314_1516_1718;
 
-    let mut request = CoprocessorRequestEnvelope {
-        tp: 0xab,
-        start_ts: 0xaa_bb_cc,
-        data: vec![0x18, 0, 0x20, 0, 0x40, 0, 0x5a, 0].into(),
+    let mut request = CopRequest {
+        pb: CoprocessorRequest {
+            tp: 0xab,
+            start_ts: 0xaa_bb_cc,
+            data: vec![0x18, 0, 0x20, 0, 0x40, 0, 0x5a, 0].into(),
+            ..Default::default()
+        },
         ranges: vec![
             KeyRange {
                 start_key: vec![0x01].into(),
@@ -115,7 +118,6 @@ fn test_build_cache_key() {
                 end_key: vec![0x01, 0x01, 0x03].into(),
             },
         ].into(),
-        ..CoprocessorRequestEnvelope::default()
     };
 
     let expected = vec![
@@ -124,23 +126,26 @@ fn test_build_cache_key() {
     ];
     assert_eq!(build_copr_cache_key(&request).unwrap(), expected);
 
-    request.paging_size_bytes = BYTE_PAGING_SIZE;
+    request.pb.paging_size_bytes = BYTE_PAGING_SIZE;
     let mut paging_expected = expected.clone();
     paging_expected.push(1);
     assert_eq!(build_copr_cache_key(&request).unwrap(), paging_expected);
 
-    request.paging_size = ROW_PAGING_SIZE;
-    request.paging_size_bytes = 0;
+    request.pb.paging_size = ROW_PAGING_SIZE;
+    request.pb.paging_size_bytes = 0;
     assert_eq!(build_copr_cache_key(&request).unwrap(), paging_expected);
 
-    request.paging_size_bytes = BYTE_PAGING_SIZE;
+    request.pb.paging_size_bytes = BYTE_PAGING_SIZE;
     assert_eq!(build_copr_cache_key(&request).unwrap(), paging_expected);
 
-    request = CoprocessorRequestEnvelope {
-        tp: 0xabcc,
-        start_ts: 0xaa_bb_cc,
-        data: vec![0x18].into(),
-        ..CoprocessorRequestEnvelope::default()
+    request = CopRequest {
+        pb: CoprocessorRequest {
+            tp: 0xabcc,
+            start_ts: 0xaa_bb_cc,
+            data: vec![0x18].into(),
+            ..Default::default()
+        },
+        ranges: Default::default(),
     };
     assert_eq!(
         build_copr_cache_key(&request),
@@ -326,21 +331,23 @@ fn test_get_set_and_live_request_response_lifecycle() {
     );
     assert!(cache.get(&caller_key).is_none());
 
-    let mut request = CoprocessorRequestEnvelope {
-        tp: 0xab,
-        data: b"dag".to_vec().into(),
+    let mut request = CopRequest {
+        pb: CoprocessorRequest {
+            tp: 0xab,
+            data: b"dag".to_vec().into(),
+            paging_size_bytes: 1024,
+            ..Default::default()
+        },
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
         }].into(),
-        paging_size_bytes: 1024,
-        ..CoprocessorRequestEnvelope::default()
     };
     let lookup = cache
         .prepare_request(&mut request, request_context(7, 100))
         .unwrap();
-    assert!(request.is_cache_enabled);
-    assert_eq!(request.cache_if_match_version, 0);
+    assert!(request.pb.is_cache_enabled);
+    assert_eq!(request.pb.cache_if_match_version, 0);
     assert!(lookup.value().is_none());
 
     let mut miss = CoprocessorResponse {
@@ -364,7 +371,7 @@ fn test_get_set_and_live_request_response_lifecycle() {
     let lookup = cache
         .prepare_request(&mut request, request_context(7, 101))
         .unwrap();
-    assert_eq!(request.cache_if_match_version, 9);
+    assert_eq!(request.pb.cache_if_match_version, 9);
     assert_eq!(
         lookup.value().unwrap().page_start.as_deref(),
         Some(&b"m"[..])
@@ -392,13 +399,13 @@ fn test_get_set_and_live_request_response_lifecycle() {
     let stale_region = cache
         .prepare_request(&mut request, request_context(8, 101))
         .unwrap();
-    assert_eq!(request.cache_if_match_version, 0);
+    assert_eq!(request.pb.cache_if_match_version, 0);
     assert!(stale_region.value().is_none());
 
     let stale_timestamp = cache
         .prepare_request(&mut request, request_context(7, 99))
         .unwrap();
-    assert_eq!(request.cache_if_match_version, 0);
+    assert_eq!(request.pb.cache_if_match_version, 0);
     assert!(stale_timestamp.value().is_none());
 }
 
@@ -412,15 +419,17 @@ fn request_eligibility_and_bounded_storage_stay_inside_the_owner() {
     })
     .unwrap()
     .unwrap();
-    let mut request = CoprocessorRequestEnvelope {
-        tp: 1,
+    let mut request = CopRequest {
+        pb: CoprocessorRequest {
+            tp: 1,
+            ..Default::default()
+        },
         ranges: vec![KeyRange::default(), KeyRange::default()].into(),
-        ..CoprocessorRequestEnvelope::default()
     };
     assert!(cache
         .prepare_request(&mut request, request_context(1, 1))
         .is_none());
-    assert!(!request.is_cache_enabled);
+    assert!(!request.pb.is_cache_enabled);
 
     request.ranges = request.ranges.slice(0, 1);
     assert!(cache
@@ -432,7 +441,7 @@ fn request_eligibility_and_bounded_storage_stay_inside_the_owner() {
             },
         )
         .is_none());
-    assert!(!request.is_cache_enabled);
+    assert!(!request.pb.is_cache_enabled);
 
     let small_value = CoprCacheValue {
         data: vec![1; 100].into(),
@@ -499,15 +508,17 @@ fn hit_without_a_valid_local_value_is_rejected() {
 #[test]
 fn paging_hit_preserves_absent_present_empty_and_nonpaging_range_states() {
     let cache = cache();
-    let mut request = CoprocessorRequestEnvelope {
-        tp: 1,
-        data: b"range-presence".to_vec().into(),
+    let mut request = CopRequest {
+        pb: CoprocessorRequest {
+            tp: 1,
+            data: b"range-presence".to_vec().into(),
+            paging_size_bytes: 1,
+            ..Default::default()
+        },
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
         }].into(),
-        paging_size_bytes: 1,
-        ..CoprocessorRequestEnvelope::default()
     };
     let lookup = cache
         .prepare_request(&mut request, request_context(7, 100))
@@ -550,9 +561,12 @@ fn paging_hit_preserves_absent_present_empty_and_nonpaging_range_states() {
         .unwrap();
     assert_eq!(empty_range_hit.range, Some(CoprocessorKeyRange::default()));
 
-    let absent_key = build_copr_cache_key(&CoprocessorRequestEnvelope {
-        data: b"absent-range".to_vec().into(),
-        ..request.clone()
+    let absent_key = build_copr_cache_key(&CopRequest {
+        pb: CoprocessorRequest {
+            data: b"absent-range".to_vec().into(),
+            ..request.pb.clone()
+        },
+        ranges: request.ranges.clone(),
     })
     .unwrap();
     assert!(cache.set(
@@ -568,9 +582,12 @@ fn paging_hit_preserves_absent_present_empty_and_nonpaging_range_states() {
         },
     ));
     cache.wait();
-    let mut absent_request = CoprocessorRequestEnvelope {
-        data: b"absent-range".to_vec().into(),
-        ..request
+    let mut absent_request = CopRequest {
+        pb: CoprocessorRequest {
+            data: b"absent-range".to_vec().into(),
+            ..request.pb
+        },
+        ranges: request.ranges,
     };
     let absent_lookup = cache
         .prepare_request(&mut absent_request, request_context(7, 101))
@@ -617,13 +634,15 @@ fn cache_key_rejects_oversized_range_keys_in_source_order() {
     // Go's own `TestBuildCacheKey` exercises only the `Tp too big` branch, so
     // these two error paths are pinned here.
     let oversized = vec![0u8; usize::from(u16::MAX) + 1];
-    let mut request = CoprocessorRequestEnvelope {
-        tp: 1,
+    let mut request = CopRequest {
+        pb: CoprocessorRequest {
+            tp: 1,
+            ..Default::default()
+        },
         ranges: vec![KeyRange {
             start_key: oversized.clone().into(),
             end_key: b"z".to_vec().into(),
         }].into(),
-        ..CoprocessorRequestEnvelope::default()
     };
     assert_eq!(
         build_copr_cache_key(&request),
@@ -644,9 +663,12 @@ fn cache_key_rejects_oversized_range_keys_in_source_order() {
 fn negative_request_type_keeps_go_uint8_low_byte() {
     // Go only rejects `Tp > math.MaxUint8`, so a negative `kv.Request.Tp`
     // still reaches `key[0] = uint8(copReq.Tp)` and keeps its low byte.
-    let request = CoprocessorRequestEnvelope {
-        tp: -1,
-        ..CoprocessorRequestEnvelope::default()
+    let request = CopRequest {
+        pb: CoprocessorRequest {
+            tp: -1,
+            ..Default::default()
+        },
+        ranges: Default::default(),
     };
     let key = build_copr_cache_key(&request).expect("a negative Tp is not rejected");
     assert_eq!(key[0], 0xff);
@@ -726,10 +748,12 @@ fn cache_close_joins_shared_owner_and_retained_values_survive() {
 #[test]
 fn a_cached_response_does_not_keep_the_receive_buffer() {
     let cache = cache();
-    let mut request = CoprocessorRequestEnvelope {
-        data: b"dag".to_vec().into(),
+    let mut request = CopRequest {
+        pb: CoprocessorRequest {
+            data: b"dag".to_vec().into(),
+            ..Default::default()
+        },
         ranges: vec![KeyRange { start_key: b"a".to_vec().into(), end_key: b"z".to_vec().into() }].into(),
-        ..CoprocessorRequestEnvelope::default()
     };
     let lookup = cache.prepare_request(&mut request, request_context(7, 100)).unwrap();
     let receive_buffer = prost::bytes::Bytes::from(vec![7; 64 << 10]);

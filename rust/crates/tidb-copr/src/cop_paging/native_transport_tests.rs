@@ -38,8 +38,8 @@ use super::CopRuntimeConfig;
 use crate::cop_store::{CopBackoffer, NativeCopStore};
 use crate::copr_cache::CoprCache;
 use tidb_config::tikvcfg::CoprocessorCache;
-use crate::coprocessor_request::CoprocessorRequestEnvelope;
-use crate::region_task::RegionTaskEnvelope;
+use crate::coprocessor_request::CopRequest;
+use crate::region_task::CopTask;
 
 /// One coprocessor RPC a [`MockCopStore`] was asked for.
 struct SentCop {
@@ -165,14 +165,14 @@ impl NativeCopStore for MockCopStore {
     fn send(
         &self,
         _backoffer: &CopBackoffer,
-        request: &CoprocessorRequestEnvelope,
+        request: CopRequest,
         context: KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
         _kv_context: &tidb_kv::StatementKvContext,
         options: SendReqOptions,
     ) -> SentRequest<CoprocessorResponse> {
-        let mut request = request.to_proto();
+        let mut request = request.into_pb();
         request.context = Some(context);
         let sent = SentCop {
             request,
@@ -283,7 +283,7 @@ fn batching(ranges: &[(&str, &str)], size: isize) -> KvRequestMetadata {
 struct Worker {
     source: NativeCopResponse<MockCopStore>,
     /// Go `it.tasks`.
-    tasks: std::collections::VecDeque<RegionTaskEnvelope>,
+    tasks: std::collections::VecDeque<CopTask>,
     backoffer: CopBackoffer,
 }
 
@@ -309,12 +309,12 @@ impl Worker {
         }
     }
 
-    fn only_task(&mut self) -> RegionTaskEnvelope {
+    fn only_task(&mut self) -> CopTask {
         assert_eq!(self.tasks.len(), 1);
         self.tasks.pop_front().unwrap()
     }
 
-    fn handle(&mut self, task: RegionTaskEnvelope) -> Result<CopTaskResult, NativeCopError> {
+    fn handle(&mut self, task: CopTask) -> Result<CopTaskResult, NativeCopError> {
         let backoffer = Arc::clone(&self.backoffer);
         self.source.handle_task_once(&backoffer, task)
     }
@@ -367,7 +367,7 @@ fn epoch_not_match() -> Option<Box<errorpb::Error>> {
     Some(Box::new(errorpb::Error { epoch_not_match: Some(Default::default()), ..Default::default() }))
 }
 
-fn ranges_of(task: &RegionTaskEnvelope) -> Vec<KeyRange> {
+fn ranges_of(task: &CopTask) -> Vec<KeyRange> {
     task.ranges.to_ranges()
 }
 

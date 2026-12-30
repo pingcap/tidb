@@ -17,11 +17,10 @@
 
 use std::collections::BTreeMap;
 
-use prost::Message;
 use tidb_distsql::KvRequestBuilder;
-use tidb_copr::region_task::RegionTaskEnvelope;
+use tidb_copr::region_task::CopTask;
 use tidb_distsql::RegionTaskRequest;
-use tidb_copr::region_task::RegionTaskPeer;
+use tidb_proto::CoprocessorPeer;
 use tidb_copr::region_task::RegionTaskTopology;
 use tidb_kv::KeyRange;
 use tidb_kv::PartitionedKeyRanges;
@@ -35,7 +34,6 @@ fn transport_request(metadata: KvRequestMetadata) -> TransportRequest {
         std::sync::Arc::new(tidb_kv::CancelHandle::default()),
     )
 }
-use tidb_proto::StoreBatchTask;
 
 const COP_SMALL_TASK_ROW: usize = 32;
 
@@ -75,7 +73,7 @@ fn topology(boundaries: &[&str]) -> Vec<RegionTaskTopology<'static>> {
         .enumerate()
         .map(|(index, boundary)| RegionTaskTopology {
             region_id: u64::try_from(index + 1).unwrap(),
-            peer: Some(RegionTaskPeer {
+            peer: Some(CoprocessorPeer {
                 id: u64::try_from(index + 101).unwrap(),
                 store_id: 1,
                 ..Default::default()
@@ -107,7 +105,7 @@ fn bucket_region_with_raw(
 ) -> RegionTaskTopology<'static> {
     RegionTaskTopology {
         region_id,
-        peer: Some(RegionTaskPeer {
+        peer: Some(CoprocessorPeer {
             id: region_id + 100,
             store_id: 1,
             ..Default::default()
@@ -123,7 +121,7 @@ fn bucket_region_with_raw(
     }
 }
 
-fn task_ranges(task: &RegionTaskEnvelope) -> Vec<(String, String)> {
+fn task_ranges(task: &CopTask) -> Vec<(String, String)> {
     task.ranges
         .iter()
         .map(|range| {
@@ -135,7 +133,7 @@ fn task_ranges(task: &RegionTaskEnvelope) -> Vec<(String, String)> {
         .collect()
 }
 
-fn assert_tasks(tasks: &[RegionTaskEnvelope], expected: &[ExpectedRegionTask<'_>]) {
+fn assert_tasks(tasks: &[CopTask], expected: &[ExpectedRegionTask<'_>]) {
     assert_eq!(tasks.len(), expected.len());
     for (task, (region_id, expected_ranges)) in tasks.iter().zip(expected) {
         assert_eq!(task.region_id, *region_id);
@@ -529,7 +527,7 @@ fn row_count_hints_follow_every_original_split_and_concurrency_case() {
         vec![2, 3, 3, 35]
     );
     assert_eq!(
-        RegionTaskEnvelope::small_task_concurrency(&tasks, 16),
+        CopTask::small_task_concurrency(&tasks, 16),
         (3, 1)
     );
 
@@ -544,7 +542,7 @@ fn row_count_hints_follow_every_original_split_and_concurrency_case() {
         vec![2, 3, 3, 6]
     );
     assert_eq!(
-        RegionTaskEnvelope::small_task_concurrency(&tasks, 16),
+        CopTask::small_task_concurrency(&tasks, 16),
         (4, 2)
     );
 
@@ -563,52 +561,52 @@ fn row_count_hints_follow_every_original_split_and_concurrency_case() {
 #[test]
 fn small_task_predicate_and_per_core_limit_match_source() {
     for (hint, expected_count) in [(-1, 0), (0, 0), (1, 1), (6, 1), (32, 1), (33, 0)] {
-        let task = RegionTaskEnvelope {
+        let task = CopTask {
             row_count_hint: hint,
             ..Default::default()
         };
         assert_eq!(
-            RegionTaskEnvelope::small_task_concurrency(&[task], 16).0,
+            CopTask::small_task_concurrency(&[task], 16).0,
             expected_count
         );
     }
-    assert_eq!(RegionTaskEnvelope::small_task_concurrency(&[], 16), (0, 0));
+    assert_eq!(CopTask::small_task_concurrency(&[], 16), (0, 0));
     let tasks = (0..1000)
-        .map(|_| RegionTaskEnvelope {
+        .map(|_| CopTask {
             row_count_hint: 1,
             ..Default::default()
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        RegionTaskEnvelope::small_task_concurrency(&tasks, 1),
+        CopTask::small_task_concurrency(&tasks, 1),
         (1000, 20)
     );
     assert_eq!(
-        RegionTaskEnvelope::small_task_concurrency(&tasks, 0),
+        CopTask::small_task_concurrency(&tasks, 0),
         (1000, 20)
     );
 
     // Preserve Go's exact operator grouping:
     // (positive && no children && <= 32) || (has children && <= 64).
     for hint in [-1, 0, 64] {
-        let batched = RegionTaskEnvelope {
+        let batched = CopTask {
             row_count_hint: hint,
-            batch_task_list: vec![RegionTaskEnvelope::default()],
+            batch_task_list: vec![CopTask::default()],
             ..Default::default()
         };
         assert_eq!(
-            RegionTaskEnvelope::small_task_concurrency(&[batched], 16).0,
+            CopTask::small_task_concurrency(&[batched], 16).0,
             1,
             "batched hint {hint}"
         );
     }
-    let too_large = RegionTaskEnvelope {
+    let too_large = CopTask {
         row_count_hint: 65,
-        batch_task_list: vec![RegionTaskEnvelope::default()],
+        batch_task_list: vec![CopTask::default()],
         ..Default::default()
     };
     assert_eq!(
-        RegionTaskEnvelope::small_task_concurrency(&[too_large], 16).0,
+        CopTask::small_task_concurrency(&[too_large], 16).0,
         0
     );
 }
@@ -698,8 +696,7 @@ fn store_batch_children_preserve_each_region_bucket_version_on_wire() {
     assert_eq!(tasks[0].batch_task_list.len(), 2);
 
     let mut versions = BTreeMap::new();
-    for encoded in tasks[0].encode_batch_tasks() {
-        let task = StoreBatchTask::decode(encoded.as_slice()).unwrap();
+    for task in tasks[0].to_pb_batch_tasks() {
         versions.insert(task.region_id, task.buckets_version);
     }
     assert_eq!(versions, BTreeMap::from([(2, 202), (3, 303)]));
