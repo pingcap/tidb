@@ -6019,6 +6019,9 @@ func TestPrivilege(t *testing.T) {
 		{"REVOKE DROP MASKING POLICY ON *.* FROM 'security_admin'@'%'", true, "REVOKE DROP MASKING POLICY ON *.* FROM `security_admin`@`%`"},
 		{"revoke all privileges, grant option from u1", true, "REVOKE ALL, GRANT OPTION FROM `u1`@`%`"},                             // special case syntax
 		{"revoke all privileges, grant option from u1, u2, u3", true, "REVOKE ALL, GRANT OPTION FROM `u1`@`%`, `u2`@`%`, `u3`@`%`"}, // special case syntax
+		{"revoke all, grant option on *.* from u1", true, "REVOKE ALL, GRANT OPTION ON *.* FROM `u1`@`%`"},
+		{"revoke all privileges(c1), grant option from u1", false, ""},
+		{"revoke all privileges, grant option(c1) from u1", false, ""},
 	}
 	RunTest(t, table, false, false)
 }
