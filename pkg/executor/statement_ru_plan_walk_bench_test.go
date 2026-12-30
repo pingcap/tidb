@@ -18,8 +18,10 @@ import (
 	"testing"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/metrics"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
@@ -28,6 +30,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tipb/go-tipb"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -467,5 +471,56 @@ func BenchmarkStatementRUReportingModes(b *testing.B) {
 				statementRUFinalizedSink = finalized
 			}
 		})
+	}
+}
+
+// BenchmarkStatementRUTerminalReporting includes owner installation and
+// synchronous publication. The plan and execution evidence are reused.
+func BenchmarkStatementRUTerminalReporting(b *testing.B) {
+	for _, mode := range []string{config.RUReportModeResult, config.RUReportModeFull} {
+		for _, shape := range []string{"point", "reader", "forest"} {
+			b.Run(mode+"/"+shape, func(b *testing.B) {
+				defer config.RestoreFunc()()
+				config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = mode })
+				fixture := newStatementRUSimpleSelectFixture(b)
+				stmt := fixture.stmt
+				vars := stmt.Ctx.GetSessionVars()
+				sc := vars.StmtCtx
+				flat := sc.GetFlatPlan().(*plannercore.FlatPhysicalPlan)
+				switch shape {
+				case "point":
+					vars.FoundInPlanCache = true
+					vars.RUV2Metrics = execdetails.NewRUV2Metrics()
+					flat = plannercore.FlattenPhysicalPlan(newStatementRUPointLookupPlanForTest(fixture, false), false)
+				case "forest":
+					flat, sc.RuntimeStatsColl = newStatementRUForestBenchmark(b, 2, 2)
+				}
+				stmt.Plan = flat.Main[0].Origin
+				sc.SetPlan(stmt.Plan)
+				setup := statementRUCalculationSetup{frontendCompileBytes: statementRUFrontendCompileBytes(stmt), fullReport: true}
+				want, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, vars.RUV2Metrics, statementRUWriteSnapshot{}, setup, true)
+				require.True(b, ok)
+				require.Positive(b, want.result.TotalRU)
+				success := metrics.RUV2Statements.WithLabelValues("success", "incomplete")
+				before := testutil.ToFloat64(success)
+				b.ReportAllocs()
+				for b.Loop() {
+					sc.SetFlatPlan(nil)
+					installStatementRUOwner(stmt)
+					sc.SetFlatPlan(flat)
+					stmt.recordStatementRURootEOF()
+					stmt.RecordStatementRUFinalOutcome(true)
+					if got := stmt.finishStatementRU(nil); got != want.result.TotalRU {
+						b.Fatalf("got %g RU, want %g", got, want.result.TotalRU)
+					}
+				}
+				published := testutil.ToFloat64(success) - before
+				if mode == config.RUReportModeFull {
+					require.Equal(b, float64(b.N), published)
+				} else {
+					require.Zero(b, published)
+				}
+			})
+		}
 	}
 }

@@ -29,14 +29,16 @@ import (
 const DefaultReaderSize = 16 * 1024
 
 // BufferedReadConn owns a buffered transport and the lifetime of its protocol
-// reader. After StartReadLoop, only the callback may access Read, Peek, Buffered,
-// and Size; deadlines, interruption, liveness, and Close are concurrency-safe.
+// reader. After StartReadLoop, the callback must serialize access to Read,
+// Peek, Buffered, and Size, including any reads delegated to the handler.
+// Deadlines, interruption, liveness, and Close are concurrency-safe.
 type BufferedReadConn struct {
 	net.Conn
 	rb              *bufio.Reader
 	done            chan struct{} // Closed under mu; also records that Close has begun.
 	terminalReadErr error         // Only the reader accesses this retained terminal error.
-	deadline        time.Time     // Protected by mu.
+	deadline        time.Time     // Requested read deadline, protected by mu.
+	netDeadline     time.Time     // Read deadline set on the underlying net.Conn, protected by mu.
 	readLoopWG      tidbutil.WaitGroupWrapper
 	mu              sync.Mutex // Serializes Close, deadlines, and permanent interruption.
 	alive           atomic.Int32
@@ -67,7 +69,12 @@ func (conn *BufferedReadConn) Read(data []byte) (int, error) {
 		return 0, conn.terminalReadErr
 	}
 	n, err := conn.rb.Read(data)
-	if n == 0 && conn.shouldRetryReadTimeout(err) {
+	if err != nil && conn.shouldRetryReadTimeout(err) {
+		// Large reads can bypass bufio's buffer and return bytes together
+		// with an earlier packet's timeout. Let ReadFull keep those bytes.
+		if n > 0 {
+			return n, nil
+		}
 		n, err = conn.rb.Read(data)
 	}
 	conn.observeReadError(err)
@@ -102,8 +109,12 @@ func (conn *BufferedReadConn) shouldRetryReadTimeout(err error) bool {
 	}
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	return conn.readStopped() == nil &&
-		(conn.deadline.IsZero() || time.Now().Before(conn.deadline))
+	if conn.readStopped() != nil || (!conn.deadline.IsZero() && !time.Now().Before(conn.deadline)) {
+		return false
+	}
+	// An earlier packet's timer may have fired midway through a header.
+	// Install this read's original deadline without restarting its timeout.
+	return conn.applyReadDeadlineLocked(conn.deadline) == nil
 }
 
 // Buffered reports the number of bytes available without a transport read.
@@ -180,9 +191,59 @@ func (conn *BufferedReadConn) SetReadDeadline(deadline time.Time) error {
 	if err := conn.readStopped(); err != nil {
 		return err
 	}
+	return conn.setReadDeadlineLocked(deadline)
+}
+
+// SetPacketReadTimeout allows consecutive packet headers to share a transport
+// timer. A shorter timeout always takes effect immediately. An earlier timer
+// firing during Read is handled by shouldRetryReadTimeout.
+func (conn *BufferedReadConn) SetPacketReadTimeout(timeout time.Duration) error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if err := conn.readStopped(); err != nil {
+		return err
+	}
+	if timeout == 0 {
+		// There are no transport reads until the next packet or idle Peek.
+		conn.deadline = time.Time{}
+		return nil
+	}
+	now := time.Now()
+	deadline := now.Add(timeout)
+	if conn.netDeadline.After(now) && !conn.netDeadline.After(deadline) {
+		conn.deadline = deadline
+		return nil
+	}
+	return conn.applyReadDeadlineLocked(deadline)
+}
+
+// PrepareIdleRead applies a deferred deadline clear before prefetch. A racing
+// wakeup from the handler has already replaced both deadlines and must win.
+func (conn *BufferedReadConn) PrepareIdleRead() error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if err := conn.readStopped(); err != nil {
+		return err
+	}
+	// A peer may have closed during the idle delay. If clearing the timer
+	// fails, Peek won't run to record the transport error.
+	err := conn.applyReadDeadlineLocked(conn.deadline)
+	conn.observeReadError(err)
+	return err
+}
+
+func (conn *BufferedReadConn) applyReadDeadlineLocked(deadline time.Time) error {
+	if conn.netDeadline == deadline {
+		return nil
+	}
+	return conn.setReadDeadlineLocked(deadline)
+}
+
+func (conn *BufferedReadConn) setReadDeadlineLocked(deadline time.Time) error {
 	if err := conn.Conn.SetReadDeadline(deadline); err != nil {
 		return err
 	}
+	conn.netDeadline = deadline
 	conn.deadline = deadline
 	return nil
 }

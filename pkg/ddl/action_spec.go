@@ -26,6 +26,9 @@ import (
 
 type actionStepFunc func(w *worker, jobCtx *jobContext, job *model.Job) (int64, error)
 
+// A precheck may finish a no-op and set a warning on the proxy job.
+type mscPrecheckFunc func(w *worker, jobCtx *jobContext, job *model.Job) (done bool, err error)
+
 // actionGC bundles delete-range eligibility, range generation, and test sanity-check
 // counting so an action cannot opt into GC without implementing cleanup.
 type actionGC struct {
@@ -56,12 +59,13 @@ var (
 )
 
 // actionSpec declares the worker-side execution, cancellation, and delete-range GC
-// contract for an active model.ActionType. Every active action must populate all three fields
+// contract for an active model.ActionType. Every active action must declare runStep, cancelStep, and gc
 // (using noActionGC to opt out of delete-range GC).
 type actionSpec struct {
 	runStep    actionStepFunc
 	cancelStep actionStepFunc
 	gc         *actionGC
+	mscStep    actionStepFunc // nil means unsupported in multi-schema change
 }
 
 func statelessStep(fn func(jobCtx *jobContext, job *model.Job) (int64, error)) actionStepFunc {
@@ -199,11 +203,13 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         dropTableGC,
 		},
 		model.ActionAddColumn: {
+			mscStep:    stageToWriteReorg,
 			runStep:    (*worker).onAddColumn,
 			cancelStep: statelessStep(rollingbackAddColumn),
 			gc:         noActionGC,
 		},
 		model.ActionDropColumn: {
+			mscStep:    deferAfterCheck(precheckDropColumn),
 			runStep:    (*worker).onDropColumn,
 			cancelStep: statelessStep(rollingbackDropColumn),
 			gc: &actionGC{
@@ -213,11 +219,13 @@ func buildActionSpecs() *[256]actionSpec {
 			},
 		},
 		model.ActionAddIndex: {
+			mscStep:    runAddIndexStep,
 			runStep:    runAddIndexStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
 			gc:         addIndexGC,
 		},
 		model.ActionDropIndex: {
+			mscStep:    deferAfterCheck(precheckDropIndex),
 			runStep:    sessionCtxStep(onDropIndex),
 			cancelStep: sessionCtxStep(rollingbackDropIndex),
 			gc: &actionGC{
@@ -227,11 +235,13 @@ func buildActionSpecs() *[256]actionSpec {
 			},
 		},
 		model.ActionAddForeignKey: {
+			mscStep:    stageToWriteReorg,
 			runStep:    (*worker).onCreateForeignKey,
 			cancelStep: cancelAddForeignKey,
 			gc:         noActionGC,
 		},
 		model.ActionDropForeignKey: {
+			mscStep:    deferAfterCheck(precheckDropForeignKey),
 			runStep:    statelessStep(onDropForeignKey),
 			cancelStep: cancelAtStatePublic,
 			gc:         noActionGC,
@@ -246,6 +256,7 @@ func buildActionSpecs() *[256]actionSpec {
 			},
 		},
 		model.ActionModifyColumn: {
+			mscStep:    (*worker).onModifyColumn,
 			runStep:    (*worker).onModifyColumn,
 			cancelStep: statelessStep(rollingbackModifyColumn),
 			gc: &actionGC{
@@ -255,6 +266,7 @@ func buildActionSpecs() *[256]actionSpec {
 			},
 		},
 		model.ActionRebaseAutoID: {
+			mscStep:    deferToCommit,
 			runStep:    statelessStep(onRebaseAutoIncrementIDType),
 			cancelStep: cancelAtStateNone,
 			gc:         noActionGC,
@@ -265,6 +277,7 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionSetDefaultValue: {
+			mscStep:    deferToCommit,
 			runStep:    statelessStep(onSetDefaultValue),
 			cancelStep: cancelDirectly,
 			gc:         noActionGC,
@@ -275,11 +288,13 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionModifyTableComment: {
+			mscStep:    deferToCommit,
 			runStep:    statelessStep(onModifyTableComment),
 			cancelStep: cancelDirectly,
 			gc:         noActionGC,
 		},
 		model.ActionRenameIndex: {
+			mscStep:    deferAfterCheck(precheckRenameIndex),
 			runStep:    statelessStep(onRenameIndex),
 			cancelStep: statelessStep(rollingbackRenameIndex),
 			gc:         noActionGC,
@@ -304,6 +319,7 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionModifyTableCharsetAndCollate: {
+			mscStep:    deferAfterCheck(precheckModifyTableCharsetAndCollate),
 			runStep:    (*worker).onModifyTableCharsetAndCollate,
 			cancelStep: cancelAtStateNone,
 			gc:         noActionGC,
@@ -358,11 +374,13 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionAddPrimaryKey: {
+			mscStep:    runAddPrimaryKeyStep,
 			runStep:    runAddPrimaryKeyStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
 			gc:         addIndexGC,
 		},
 		model.ActionDropPrimaryKey: {
+			mscStep:    deferAfterCheck(precheckDropIndex),
 			runStep:    sessionCtxStep(onDropIndex),
 			cancelStep: sessionCtxStep(rollingbackDropIndex),
 			gc: &actionGC{
@@ -397,6 +415,7 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionAlterIndexVisibility: {
+			mscStep:    deferAfterCheck(precheckAlterIndexVisibility),
 			runStep:    sessionCtxStep(onAlterIndexVisibility),
 			cancelStep: cancelAtStateNone,
 			gc:         noActionGC,
@@ -556,6 +575,7 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         noActionGC,
 		},
 		model.ActionModifyEngineAttribute: {
+			mscStep:    deferAfterCheck(precheckModifyEngineAttribute),
 			runStep:    (*worker).onModifyTableEngineAttribute,
 			cancelStep: cancelDirectly,
 			gc:         noActionGC,
@@ -625,16 +645,19 @@ func buildActionSpecs() *[256]actionSpec {
 			gc:         dropTableGC,
 		},
 		model.ActionAlterMaterializedViewRefresh: {
+			mscStep:    deferToCommit,
 			runStep:    sessStep(onAlterMaterializedViewRefresh),
 			cancelStep: cancelDirectly,
 			gc:         noActionGC,
 		},
 		model.ActionAlterMaterializedViewLogPurge: {
+			mscStep:    deferToCommit,
 			runStep:    sessStep(onAlterMaterializedViewLogPurge),
 			cancelStep: cancelDirectly,
 			gc:         noActionGC,
 		},
 		model.ActionAlterMaterializedViewAttributes: {
+			mscStep:    deferToCommit,
 			runStep:    sessStep(onAlterMaterializedViewAttributes),
 			cancelStep: cancelDirectly,
 			gc:         noActionGC,
