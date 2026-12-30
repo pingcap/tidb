@@ -4955,10 +4955,6 @@ impl StmtContext {
     /// `INSERT IGNORE`'s `stmt.IgnoreErr` IS modelled: [`Self::for_dml`]
     /// resolves it into `strict`, so the tolerance it buys reaches the
     /// coprocessor through the same three bits a non-strict mode does.
-    ///
-    /// NOT MODELLED, and named rather than guessed:
-    /// `StatementContext.InRestrictedSQL` (bit 11), which only internal SQL
-    /// and auto-analyze set.
     #[must_use]
     pub fn push_down_flags(&self) -> u64 {
         // `push_down_flags` reads exactly three conversion bits, so a default
@@ -4980,7 +4976,7 @@ impl StmtContext {
                 StatementClass::Other | StatementClass::LoadData => StatementKind::None,
             },
             in_load_data_stmt: self.statement_class == StatementClass::LoadData,
-            in_restricted_sql: false,
+            in_restricted_sql: self.in_restricted_sql,
             enable_tikv_short_circuit_expression: self.vars.enable_tikv_short_circuit_expression,
         })
     }
