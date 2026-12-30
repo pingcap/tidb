@@ -3285,8 +3285,13 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_exists_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AND l.id = 1`)
 	// LATERAL JOIN ON subqueries inside DEFINER views pre-evaluate to constants
 	// and must keep the LATERAL ON condition valid.
+<<<<<<< HEAD
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on AS SELECT t1.id, t2.c FROM definer_secret.base t1 JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON t2.c = (SELECT MAX(c) + 1 FROM definer_secret.base)`)
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on_exists AS SELECT t1.id, t2.c FROM definer_secret.base t1 JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+=======
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON t2.c = (SELECT MAX(c) + 1 FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on_exists AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 	rootTk.MustExec(`CREATE TABLE definer_secret.leak_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
 	rootTk.MustExec(`INSERT INTO definer_secret.leak_base VALUES (1, 'topsecret')`)
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
@@ -3463,6 +3468,22 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	// run before the caller's view privilege is checked.
 	start = time.Now()
 	err = noviewTk.ExecToErr(`SELECT * FROM definer_secret.v_def_sleep`)
+<<<<<<< HEAD
+=======
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "DEFINER view body subquery should not run before caller view privilege check")
+
+	// The inner DEFINER view must be verified with its own definer (not the
+	// outer view's definer) before its SLEEP subquery is pre-evaluated.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.outer_of_partial_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "inner DEFINER view subquery should not run before inner definer body verification")
+
+	// An INVOKER view runs with the caller's privileges, so the missing base
+	// privilege is reported as access denied, not as an invalid view.
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv`)
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
 	require.Less(t, time.Since(start), 1500*time.Millisecond, "DEFINER view body subquery should not run before caller view privilege check")
 
@@ -3512,6 +3533,7 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_not_exists_ok`).Check(testkit.Rows("10 2 0"))
 	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_scalar_ok`).Check(testkit.Rows("10 2 1"))
 
+<<<<<<< HEAD
 	// A pre-evaluated view body returning 1242 must still finalize the view's
 	// visitInfo: lazy ON DUPLICATE KEY UPDATE planning continues after 1242 is
 	// saved, so the caller must keep the enclosing statement's privileges rather
@@ -3532,6 +3554,28 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	lazyTk.MustExec(`INSERT INTO definer_secret.lazy_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM definer_secret.v_lazy_def)`)
 	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy_dst`).Check(testkit.Rows("1 0"))
 	lazyTk.MustGetErrCode(`INSERT INTO definer_secret.lazy_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM definer_secret.v_lazy_def)`, mysql.ErrSubqueryNo1Row)
+=======
+	// A 1242 produced during view body expansion is reported as ErrViewInvalid
+	// immediately, as in pre-#75263 master, rather than deferred into lazy
+	// ON DUPLICATE KEY UPDATE handling that leaves names unresolved.
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy1242_src (a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_src VALUES (1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_def_lazy1242 AS SELECT (SELECT a FROM definer_secret.lazy1242_src) AS x`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_lazy1242 AS SELECT (SELECT a FROM definer_secret.lazy1242_src) AS x`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_src VALUES (2)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy1242_dst (id INT PRIMARY KEY, a INT)`)
+	for _, view := range []string{"v_def_lazy1242", "v_inv_lazy1242"} {
+		err = rootTk.ExecToErr(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT missing_col FROM definer_secret.` + view + `)`)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "view %s: unexpected error: %v", view, err)
+	}
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows())
+
+	// Lazy 1242 outside views keeps its pre-existing ResolveOnDuplicate behavior.
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.lazy1242_src)`)
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows("1 0"))
+	rootTk.MustGetErrCode(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.lazy1242_src)`, mysql.ErrSubqueryNo1Row)
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows("1 0"))
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 }
 
 func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {

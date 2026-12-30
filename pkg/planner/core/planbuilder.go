@@ -455,6 +455,13 @@ type definerViewPrivilegeCtx struct {
 	tableName      string
 }
 
+type definerViewPrivilegeCtx struct {
+	definer        *auth.UserIdentity
+	outerVisitInfo []visitInfo
+	dbName         string
+	tableName      string
+}
+
 // checkSubQueryPrivilege checks the privileges collected so far before a
 // non-correlated subquery is pre-evaluated during plan building. The
 // statement-level CheckPrivilege runs only after the whole plan is built, so
@@ -495,13 +502,27 @@ func (b *PlanBuilder) checkDefinerViewSubQueryPrivilege(ctx context.Context, pm 
 		}
 		frame := b.definerViewStack[i]
 		for _, v := range bodyVisitInfo {
+<<<<<<< HEAD
 			if !pm.RequestVerificationWithUser(v.db, v.table, v.column, v.privilege, frame.definer) {
+=======
+			if !pm.RequestVerificationWithUser(ctx, v.db, v.table, v.column, v.privilege, frame.definer) {
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 				return plannererrors.ErrViewInvalid.GenWithStackByArgs(frame.dbName, frame.tableName)
 			}
 		}
 	}
 	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.definerViewStack[0].outerVisitInfo)
 	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+<<<<<<< HEAD
+=======
+}
+
+// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
+// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
+// targets) that still need a table-mode check.
+func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
+	return b.tableModeCheckTables
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 }
 
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
