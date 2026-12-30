@@ -253,28 +253,14 @@ impl<V: serde::Serialize> serde::Serialize for GoIntMap<'_, V> {
     }
 }
 
-/// Reads a meta's external fields from `store`: Go
-/// `BaseExternalMeta.ReadJSONFromExternalStorage`.
-fn read_external<T: serde::de::DeserializeOwned>(
+/// The meta decoded from its external fields, `None` when it has none.
+fn read_external_fields<T: serde::de::DeserializeOwned>(
     ctx: &tidb_gocontext::Context,
     store: &dyn tidb_objstore::storeapi::Storage,
     path: &str,
-) -> Result<T, Error> {
-    let data = store.read_file(ctx, path).map_err(|e| plain(e.to_string()))?;
-    unmarshal(&data)
-}
-
-/// Go `BaseExternalMeta.WriteJSONToExternalStorage`.
-fn write_external(
-    ctx: &tidb_gocontext::Context,
-    store: &dyn tidb_objstore::storeapi::Storage,
-    path: &str,
-    data: &[u8],
-) -> Result<(), Error> {
-    if path.is_empty() {
-        return Ok(());
-    }
-    store.write_file(ctx, path, data).map_err(|e| plain(e.to_string()))
+) -> Result<Option<T>, Error> {
+    let data = tidb_ingestor_globalsort::read_json_from_external_storage(ctx, store, path).map_err(|e| plain(e.to_string()))?;
+    data.map(|data| unmarshal(&data)).transpose()
 }
 
 impl ImportStepMeta {
@@ -301,7 +287,8 @@ impl ImportStepMeta {
     /// # Errors
     /// The file could not be written.
     pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        write_external(ctx, store, &self.external_path, &self.fields().external())
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
+            .map_err(|e| plain(e.to_string()))
     }
 
     /// Go `ReadJSONFromExternalStorage`.
@@ -309,10 +296,9 @@ impl ImportStepMeta {
     /// # Errors
     /// The file could not be read.
     pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        if self.external_path.is_empty() {
+        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
             return Ok(());
-        }
-        let ext: Self = read_external(ctx, store, &self.external_path)?;
+        };
         self.chunks = ext.chunks;
         self.sorted_data_meta = ext.sorted_data_meta;
         self.sorted_index_metas = ext.sorted_index_metas;
@@ -375,7 +361,8 @@ impl MergeSortStepMeta {
     /// # Errors
     /// The file could not be written.
     pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        write_external(ctx, store, &self.external_path, &self.fields().external())
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
+            .map_err(|e| plain(e.to_string()))
     }
 
     /// Go `ReadJSONFromExternalStorage`.
@@ -383,10 +370,9 @@ impl MergeSortStepMeta {
     /// # Errors
     /// The file could not be read.
     pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        if self.external_path.is_empty() {
+        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
             return Ok(());
-        }
-        let ext: Self = read_external(ctx, store, &self.external_path)?;
+        };
         self.data_files = ext.data_files;
         self.sorted_kv_meta = ext.sorted_kv_meta;
         Ok(())
@@ -450,7 +436,8 @@ impl WriteIngestStepMeta {
     /// # Errors
     /// The file could not be written.
     pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        write_external(ctx, store, &self.external_path, &self.fields().external())
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
+            .map_err(|e| plain(e.to_string()))
     }
 
     /// Go `ReadJSONFromExternalStorage`.
@@ -458,10 +445,9 @@ impl WriteIngestStepMeta {
     /// # Errors
     /// The file could not be read.
     pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        if self.external_path.is_empty() {
+        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
             return Ok(());
-        }
-        let ext: Self = read_external(ctx, store, &self.external_path)?;
+        };
         self.sorted_kv_meta = ext.sorted_kv_meta;
         self.data_files = ext.data_files;
         self.stat_files = ext.stat_files;
@@ -560,7 +546,8 @@ impl CollectConflictsStepMeta {
     /// # Errors
     /// The file could not be written.
     pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        write_external(ctx, store, &self.external_path, &self.fields().external())
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
+            .map_err(|e| plain(e.to_string()))
     }
 
     /// Go `ReadJSONFromExternalStorage`.
@@ -568,10 +555,9 @@ impl CollectConflictsStepMeta {
     /// # Errors
     /// The file could not be read.
     pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        if self.external_path.is_empty() {
+        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
             return Ok(());
-        }
-        let ext: Self = read_external(ctx, store, &self.external_path)?;
+        };
         self.infos = ext.infos;
         Ok(())
     }
@@ -609,7 +595,8 @@ impl PreparedMeta {
     /// # Errors
     /// The file could not be written.
     pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        write_external(ctx, store, &self.external_path, &self.fields().external())
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
+            .map_err(|e| plain(e.to_string()))
     }
 
     /// Go `ReadJSONFromExternalStorage`.
@@ -654,7 +641,8 @@ impl ConflictResolutionStepMeta {
     /// # Errors
     /// The file could not be written.
     pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        write_external(ctx, store, &self.external_path, &self.fields().external())
+        tidb_ingestor_globalsort::write_json_to_external_storage(ctx, store, &self.external_path, || self.fields().external())
+            .map_err(|e| plain(e.to_string()))
     }
 
     /// Go `ReadJSONFromExternalStorage`.
@@ -662,10 +650,9 @@ impl ConflictResolutionStepMeta {
     /// # Errors
     /// The file could not be read.
     pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
-        if self.external_path.is_empty() {
+        let Some(ext) = read_external_fields::<Self>(ctx, store, &self.external_path)? else {
             return Ok(());
-        }
-        let ext: Self = read_external(ctx, store, &self.external_path)?;
+        };
         self.infos = ext.infos;
         Ok(())
     }

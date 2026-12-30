@@ -24,6 +24,8 @@ tidb-metrics = { path = "../tidb-metrics" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-pd-client = { path = "../tidb-pd-client" }
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-sqlexec = { path = "../tidb-sqlexec" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

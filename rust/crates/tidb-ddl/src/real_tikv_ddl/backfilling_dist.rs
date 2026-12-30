@@ -385,11 +385,8 @@ fn for_each_backfill_subtask_meta(
     mut f: impl FnMut(BackfillSubTaskMeta),
 ) -> Result<(), Error> {
     let metas = task_handle.get_previous_subtask_metas(task_id, step).map_err(|e| Arc::new(e) as Error)?;
-    let read = |path: &str| {
-        ext_store.read_file(ctx, path).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-    };
     for raw in metas {
-        let subtask = decode_backfill_sub_task_meta(&raw, Some(&read)).map_err(|error| {
+        let subtask = decode_backfill_sub_task_meta(ctx, Some(ext_store), &raw).map_err(|error| {
             tidb_ddl_logutil::ddl_logger()
                 .error("unmarshal error", &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))]);
             boxed(error)
@@ -819,14 +816,6 @@ fn task_indexes(table: &tidb_model::TableInfo, meta: &BackfillTaskMeta) -> Vec<t
         .collect()
 }
 
-fn read_external_with<'a>(
-    ctx: &Context,
-    store: &'a dyn tidb_objstore::storeapi::Storage,
-) -> impl Fn(&str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> + 'a {
-    let ctx = ctx.clone();
-    move |path| store.read_file(&ctx, path).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-}
-
 /// Go `mergeSortExecutor`.
 struct MergeSortStepExecutor<S: StoreClient> {
     info: FrameworkInfoSlot,
@@ -857,8 +846,7 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
         let _ = &self.ddl;
         let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, self.get_meter_recorder()).map_err(plain)?;
         let obj_store = Arc::clone(&recorded.store);
-        let read = read_external_with(ctx, obj_store.as_ref());
-        let mut sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
+        let mut sm = decode_backfill_sub_task_meta(ctx, Some(obj_store.as_ref()), &subtask.meta)?;
         let sorted = Arc::new(Mutex::new(tidb_ingestor_globalsort::SortedKVMeta::default()));
         let on_writer_close: tidb_ingestor_simplesst::OnWriterCloseFunc = {
             let sorted = Arc::clone(&sorted);
@@ -991,8 +979,7 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
         let meter_rec = self.get_meter_recorder();
         let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, Arc::clone(&meter_rec)).map_err(plain)?;
         let obj_store = Arc::clone(&recorded.store);
-        let read = read_external_with(ctx, obj_store.as_ref());
-        let sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
+        let sm = decode_backfill_sub_task_meta(ctx, Some(obj_store.as_ref()), &subtask.meta)?;
         let ingestor =
             self.ingestor.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("ingestor not found"))?;
         // Go `ingestCollector`: since the region job might be retried, this
@@ -1280,7 +1267,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         tidb_logutil::bg_logger().info("merge temp index executor run subtask", &[]);
         self.summary.reset();
         let meta = self.meta.read().unwrap().clone();
-        let sm = decode_backfill_sub_task_meta(&subtask.meta, None)?;
+        let sm = decode_backfill_sub_task_meta(ctx, None, &subtask.meta)?;
         // Go `initializeByMeta`: the index and physical table from the key.
         let start = sm.sorted_kv_meta.start_key.clone();
         let end = sm.sorted_kv_meta.end_key.clone();
@@ -1795,13 +1782,8 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         } else {
             None
         };
-        let mut sm = match &recorded {
-            Some(recorded) => {
-                let read = read_external_with(ctx, recorded.store.as_ref());
-                decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?
-            }
-            None => decode_backfill_sub_task_meta(&subtask.meta, None)?,
-        };
+        let ext_store = recorded.as_ref().map(|recorded| recorded.store.as_ref());
+        let mut sm = decode_backfill_sub_task_meta(ctx, ext_store, &subtask.meta)?;
         let mut reorg = reorg_for_task(&meta, self.table.clone_like_go());
         reorg.concurrency = self.get_resource().cpu.capacity() as usize;
         if let Some(recorded) = &recorded {

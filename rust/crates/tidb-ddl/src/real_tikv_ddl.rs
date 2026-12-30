@@ -267,7 +267,7 @@ impl ClusterDdlError {
             Self::Plan(error) | Self::Backfill(error) => is_txn_retryable_job_error(error),
             Self::Transaction(error) => tidb_kv::is_txn_retryable_error(Some(&**error)),
             Self::ConcurrentSchemaChange { error, .. } | Self::Commit(error) | Self::IndexBackfill(error) => {
-                is_txn_retryable_identity(error.identity)
+                tidb_kv::is_txn_retryable_identity(error.identity)
             }
             Self::NotCommitted(_) | Self::Undetermined(_) | Self::SchemaSync(_) => false,
         }
@@ -781,20 +781,9 @@ pub(crate) fn is_retryable_job_error(error: &DdlPlanError, error_count: i64, lim
     error_count.wrapping_add(1) < limit && crate::index::is_retryable_error(error, true)
 }
 
-/// Go `kv.IsTxnRetryableError` of an error's identity.
-fn is_txn_retryable_identity(identity: Option<tidb_terror::TerrorIdentity>) -> bool {
-    [
-        &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
-        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT,
-        &tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB,
-    ]
-    .iter()
-    .any(|retryable| identity == Some(retryable.identity()))
-}
-
 /// Go `kv.IsTxnRetryableError` of a job's error.
 pub(crate) fn is_txn_retryable_job_error(error: &DdlPlanError) -> bool {
-    is_txn_retryable_identity(error.identity())
+    tidb_kv::is_txn_retryable_identity(error.identity())
 }
 
 // Go worker.loadGlobalVars uses an independent session: a SET GLOBAL committed
@@ -1893,7 +1882,7 @@ pub fn classify_session_ddl_commit_error(
     // Every catalog change writes `SchemaVersionKey` from a value it read, so
     // a write conflict here means the same thing it means on the meta-only
     // path: something else committed over this transaction's snapshot.
-    if is_txn_retryable_identity(error.identity) {
+    if tidb_kv::is_txn_retryable_identity(error.identity) {
         ClusterDdlError::ConcurrentSchemaChange { planned_version, error }
     } else {
         ClusterDdlError::Commit(error)

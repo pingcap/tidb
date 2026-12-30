@@ -213,9 +213,6 @@ impl NodeGcSession<'_> {
     }
 }
 
-/// Go `getRaftKvVersionSQL`.
-const GET_RAFT_KV_VERSION_SQL: &str = "select `value` from information_schema.cluster_config where type = 'tikv' and `key` = 'storage.engine'";
-
 impl GcSession for NodeGcSession<'_> {
     fn begin(&mut self) -> GcResult<()> {
         self.control("BEGIN")
@@ -276,13 +273,9 @@ impl GcSession for NodeGcSession<'_> {
         tidb_ddl::ddl_delete_range::delete_done_record(self.get_sql_executor()?, range).map_err(mysql_error)
     }
 
-    /// Go `util.IsRaftKv2`: every TiKV runs the same engine.
     fn is_raft_kv2(&mut self) -> GcResult<bool> {
-        let rows = self.query(GET_RAFT_KV_VERSION_SQL)?;
-        match rows.first().and_then(|row| row.first()) {
-            None => Ok(false),
-            Some(value) => Ok(datum_string(value)? == "raft-kv2"),
-        }
+        tidb_ddl_util::is_raft_kv2(&gc_context(), self.get_sql_executor()?)
+            .map_err(|error| mysql_error(tidb_terror::MysqlError::of_cause(&*error)))
     }
 
     /// Go `ddl.GetHistoryJobByID`.

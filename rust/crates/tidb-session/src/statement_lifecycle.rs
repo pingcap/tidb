@@ -1299,14 +1299,8 @@ fn finish_stmt_error(session: &Session) -> Option<MysqlError> {
 /// Go `isTxnRetryableError`: `kv.IsTxnRetryableError`, or a schema that
 /// changed under the statement.
 fn is_txn_retryable_error(error: &MysqlError) -> bool {
-    [
-        &tidb_kv::ERR_TXN_RETRYABLE,
-        &tidb_kv::ERR_WRITE_CONFLICT,
-        &tidb_kv::ERR_WRITE_CONFLICT_IN_TIDB,
-        &tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED,
-    ]
-    .iter()
-    .any(|retryable| retryable.code().value() == error.code as isize)
+    tidb_kv::is_txn_retryable_identity(error.identity)
+        || error.identity == Some(tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED.identity())
 }
 
 /// Go `shouldRollbackTxnOnError` (`pkg/session/tidb.go`): `ErrSharedLockLost`,

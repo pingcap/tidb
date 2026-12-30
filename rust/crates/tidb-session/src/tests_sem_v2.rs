@@ -227,7 +227,7 @@ fn restricted_hints_are_ignored_with_one_warning_child() {
     let (rows, warnings) = run("explain format = 'plan_tree' select a from t where a = 1");
     assert!(rows.contains("idx_a"), "{rows}");
     assert_eq!(warnings, [ignored("IGNORE_INDEX")]);
-    let (rows, warnings) = run("explain format = 'plan_tree' select /*+ ignore_index(t, idx_a) */ b from t where a = 1");
+    let (rows, warnings) = run("explain format = 'plan_tree' select /*+ ignore_index(t, idx_a) */ a + 1 from t where a = 1");
     assert!(rows.contains("idx_a"), "{rows}");
     assert_eq!(warnings, [ignored("IGNORE_INDEX")]);
 }

@@ -453,7 +453,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
             }
             // Go `InitTiKVConfigs`.
             controller.plan.is_raft_kv2 =
-                tidb_dxf_importinto::job::is_raft_kv2(ctx, se).map_err(|e| import_error(&e))?;
+                tidb_ddl_util::is_raft_kv2(ctx, conn.as_ref()).map_err(other)?;
             Ok(())
         })?;
         let (job_id, task) = self.submit_task(ctx, plan, controller, enable_dist_task)?;
@@ -493,7 +493,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
             let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
             controller.check_requirements(ctx, &pre)?;
             controller.plan.is_raft_kv2 =
-                tidb_dxf_importinto::job::is_raft_kv2(ctx, se).map_err(|e| import_error(&e))?;
+                tidb_ddl_util::is_raft_kv2(ctx, conn.as_ref()).map_err(other)?;
             Ok(())
         })?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockImportFromSelectSetupErr").is_some() {

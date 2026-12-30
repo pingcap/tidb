@@ -44,6 +44,28 @@ pub const SERVER_GLOBAL_STATE: &str = "/tidb/server/global_state";
 /// Go `SessionTTL`: the etcd session's TTL in seconds.
 pub const SESSION_TTL: i64 = 90;
 
+/// Go `getRaftKvVersionSQL`.
+const GET_RAFT_KV_VERSION_SQL: &str = "select `value` from information_schema.cluster_config where type = 'tikv' and `key` = 'storage.engine'";
+/// Go `raftKv2`.
+const RAFT_KV2: &str = "raft-kv2";
+
+/// Go `IsRaftKv2`: whether raft-kv2 is enabled. All nodes should have the
+/// same type of engine.
+///
+/// # Errors
+///
+/// The cluster's configuration cannot be read.
+pub fn is_raft_kv2(
+    context: &dyn tidb_sqlexec::ExecutionContext,
+    executor: &dyn tidb_sqlexec::SqlExecutor,
+) -> tidb_sqlexec::Result<bool> {
+    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/util/IsRaftKv2") {
+        return Ok(value.as_bool().unwrap_or(false));
+    }
+    let rows = tidb_sqlexec::exec_sql(context, executor, GET_RAFT_KV_VERSION_SQL, &[])?;
+    Ok(rows.first().is_some_and(|row| row[0].as_raw_bytes() == Some(RAFT_KV2.as_bytes())))
+}
+
 /// Go `emulatorGCEnable`: whether the delete-range emulator works off the
 /// recorded ranges. The default is enabled; some unit tests stop it.
 static EMULATOR_GC_ENABLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);

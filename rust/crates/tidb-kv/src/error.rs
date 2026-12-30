@@ -36,10 +36,18 @@ pub fn is_txn_retryable_error(error: Option<&(dyn Error + 'static)>) -> bool {
     let Some(cause) = error.map(tidb_terror::root_cause) else {
         return false;
     };
-    let mysql_error = cause.downcast_ref::<tidb_terror::MysqlError>();
+    is_txn_retryable_identity(match cause.downcast_ref::<tidb_terror::MysqlError>() {
+        Some(error) => error.identity,
+        None => cause.downcast_ref::<tidb_terror::TerrorError>().map(tidb_terror::TerrorError::identity),
+    })
+}
+
+/// Go `kv.IsTxnRetryableError` of an error's identity.
+#[must_use]
+pub fn is_txn_retryable_identity(identity: Option<tidb_terror::TerrorIdentity>) -> bool {
     [&ERR_TXN_RETRYABLE, &ERR_WRITE_CONFLICT, &ERR_WRITE_CONFLICT_IN_TIDB]
         .into_iter()
-        .any(|proto| mysql_error.map_or_else(|| proto.equal(Some(cause)), |error| error.equal(proto)))
+        .any(|proto| identity == Some(proto.identity()))
 }
 
 /// Go `kv.IsErrNotFound`.
