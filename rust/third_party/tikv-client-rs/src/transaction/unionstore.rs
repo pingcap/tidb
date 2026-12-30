@@ -43,51 +43,47 @@ pub trait KvIterator {
     fn close(&mut self) {}
 }
 
-struct ArtBufferIterator(ArtIterator);
-
-impl KvIterator for ArtBufferIterator {
+impl KvIterator for ArtIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        ArtIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        ArtIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value().unwrap_or_default()
+        ArtIterator::value(self).unwrap_or_default()
     }
 
     fn has_value(&self) -> bool {
-        self.0.has_value()
+        ArtIterator::has_value(self)
     }
 
     fn flags(&self) -> KeyFlags {
-        self.0.flags()
+        ArtIterator::flags(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        self.0.next()
+        ArtIterator::next(self)
     }
 }
 
-struct ArtSnapshotBufferIterator(SnapshotIterator);
-
-impl KvIterator for ArtSnapshotBufferIterator {
+impl KvIterator for SnapshotIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        SnapshotIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        SnapshotIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value()
+        SnapshotIterator::value(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        self.0.next()
+        SnapshotIterator::next(self)
     }
 }
 
@@ -549,7 +545,7 @@ impl MemDb {
                 error: "pipelined memdb does not support Iter",
             });
         }
-        Box::new(ArtBufferIterator(self.art.iter(lower, upper)))
+        Box::new(self.art.iter(lower, upper))
     }
 
     /// Iterates both value-bearing and flags-only entries, matching
@@ -559,7 +555,7 @@ impl MemDb {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Box<dyn KvIterator> {
-        Box::new(ArtBufferIterator(self.art.iter_with_flags(lower, upper)))
+        Box::new(self.art.iter_with_flags(lower, upper))
     }
 
     /// Visits every entry of [`Self::iter_with_flags`] in place: a flags-only
@@ -572,7 +568,7 @@ impl MemDb {
     }
 
     pub fn iter_reverse_with_flags(&self, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(ArtBufferIterator(self.art.iter_reverse_with_flags(upper)))
+        Box::new(self.art.iter_reverse_with_flags(upper))
     }
 
     pub fn iter_reverse(&self, upper: Option<&[u8]>, lower: Option<&[u8]>) -> Box<dyn KvIterator> {
@@ -581,7 +577,7 @@ impl MemDb {
                 error: "pipelined memdb does not support IterReverse",
             });
         }
-        Box::new(ArtBufferIterator(self.art.iter_reverse(upper, lower)))
+        Box::new(self.art.iter_reverse(upper, lower))
     }
 
     pub fn staging(&self) -> usize {
@@ -1004,9 +1000,7 @@ impl MemDbSnapshot {
         upper: Option<&[u8]>,
         reverse: bool,
     ) -> Box<dyn KvIterator> {
-        Box::new(ArtSnapshotBufferIterator(
-            self.snapshot.iter(lower, upper, reverse),
-        ))
+        Box::new(self.snapshot.iter(lower, upper, reverse))
     }
 
     pub fn batched_iter(
@@ -1049,55 +1043,51 @@ impl MemDbSnapshot {
     pub fn close(self) {}
 }
 
-struct RbtBufferIterator(RbtIterator);
-
-impl KvIterator for RbtBufferIterator {
+impl KvIterator for RbtIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        RbtIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        RbtIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value().unwrap_or_default()
+        RbtIterator::value(self).unwrap_or_default()
     }
 
     fn has_value(&self) -> bool {
-        self.0.has_value()
+        RbtIterator::has_value(self)
     }
 
     fn flags(&self) -> KeyFlags {
-        self.0.flags()
+        RbtIterator::flags(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        if !self.0.valid() {
+        if !RbtIterator::valid(self) {
             return Err("iterator is finished");
         }
-        self.0.next();
+        RbtIterator::next(self);
         Ok(())
     }
 }
 
-struct RbtSnapshotBufferIterator(RbtSnapshotIterator);
-
-impl KvIterator for RbtSnapshotBufferIterator {
+impl KvIterator for RbtSnapshotIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        RbtSnapshotIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        RbtSnapshotIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value()
+        RbtSnapshotIterator::value(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        self.0.next()
+        RbtSnapshotIterator::next(self)
     }
 }
 
@@ -1195,19 +1185,19 @@ impl RbtMemDb {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter_with_flags(lower, upper)))
+        Box::new(self.rbt.iter_with_flags(lower, upper))
     }
 
     pub fn iter_reverse_with_flags(&self, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter_reverse_with_flags(upper)))
+        Box::new(self.rbt.iter_reverse_with_flags(upper))
     }
 
     pub fn iter(&self, lower: Option<&[u8]>, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter(lower, upper)))
+        Box::new(self.rbt.iter(lower, upper))
     }
 
     pub fn iter_reverse(&self, upper: Option<&[u8]>, lower: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter_reverse(upper, lower)))
+        Box::new(self.rbt.iter_reverse(upper, lower))
     }
 
     pub fn staging(&mut self) -> usize {
@@ -1399,7 +1389,7 @@ impl RbtMemDbSnapshot {
         } else {
             self.snapshot.iter(lower, upper)
         };
-        Box::new(RbtSnapshotBufferIterator(iterator))
+        Box::new(iterator)
     }
 
     pub fn close(self) {}

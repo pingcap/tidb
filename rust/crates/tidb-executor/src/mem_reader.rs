@@ -646,11 +646,10 @@ impl MemIndexReader {
         if !self.meta.global {
             return Ok(true);
         }
-        let segments = tidb_tablecodec::split_index_value(value).map_err(decode_error)?;
-        let Some(encoded) = segments.partition_id else {
+        let Some(encoded) = tidb_tablecodec::split_index_value(value).partition_id else {
             return Ok(true);
         };
-        let (_, partition_id) = tidb_codec::decode_int(&encoded).map_err(decode_error)?;
+        let (_, partition_id) = tidb_codec::decode_int(encoded).map_err(decode_error)?;
         Ok(self.partition_id_map.contains(&partition_id))
     }
 

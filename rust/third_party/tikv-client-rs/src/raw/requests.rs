@@ -18,16 +18,14 @@ use crate::request::Process;
 use crate::request::RangeRequest;
 use crate::request::Shardable;
 use crate::request::SingleKey;
-use crate::request::{key_batches, Batchable, Collect};
+use crate::request::{key_batches, region_batches, shard_stream, Batchable, Collect};
 use crate::shardable_key;
 use crate::shardable_range;
-use crate::store::region_stream_for_keys;
 use crate::store::region_stream_for_range;
 use crate::store::region_stream_for_ranges;
 use crate::store::RegionStore;
 use crate::store::Request;
 use crate::transaction::HasLocks;
-use crate::util::iter::FlatMapOkIterExt;
 use crate::ColumnFamily;
 use crate::Key;
 use crate::KvPair;
@@ -36,7 +34,6 @@ use crate::Result;
 use crate::Value;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use futures::{stream, StreamExt};
 use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
@@ -190,16 +187,9 @@ fn raw_key_shards(
     pd_client: &Arc<impl PdClient>,
 ) -> BoxStream<'_, Result<(Vec<Vec<u8>>, RegionWithLeader)>> {
     keys.sort();
-    region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
-        .flat_map(|result| match result {
-            Ok((keys, region)) => {
-                stream::iter(key_batches(keys, RAW_KV_REQUEST_KEY_BATCH_LIMIT))
-                    .map(move |batch| Ok((batch, region.clone())))
-                    .boxed()
-            }
-            Err(error) => stream::iter([Err(error)]).boxed(),
-        })
-        .boxed()
+    shard_stream(keys, pd_client, |keys, region| {
+        region_batches(key_batches(keys, RAW_KV_REQUEST_KEY_BATCH_LIMIT), region, |batch| batch)
+    })
 }
 
 impl Shardable for kvrpcpb::RawBatchGetRequest {
@@ -225,10 +215,7 @@ impl Merge<kvrpcpb::RawBatchGetResponse> for Collect {
     type Out = Vec<KvPair>;
 
     fn merge(&self, input: Vec<Result<kvrpcpb::RawBatchGetResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|resp| resp.pairs.into_iter().map(Into::into))
-            .collect()
+        Collect::pairs(input, |response| response.pairs)
     }
 }
 
@@ -366,17 +353,11 @@ impl Shardable for kvrpcpb::RawBatchPutRequest {
             .map(|(kv, ttl)| KvPairTTL(kv, ttl))
             .collect();
         kv_ttl.sort_by(|a, b| a.0.key.cmp(&b.0.key));
-        region_stream_for_keys(kv_ttl.into_iter(), pd_client.as_ref())
-            .flat_map(|result| match result {
-                Ok((keys, region)) => stream::iter(kvrpcpb::RawBatchPutRequest::batches(
-                    keys,
-                    RAW_KV_REQUEST_BATCH_SIZE,
-                ))
-                .map(move |batch| Ok((batch, region.clone())))
-                .boxed(),
-                Err(e) => stream::iter([Err(e)]).boxed(),
-            })
-            .boxed()
+        shard_stream(kv_ttl, pd_client, |pairs, region| {
+            let pairs = pairs.into_iter().map(Into::into).collect();
+            let batches = kvrpcpb::RawBatchPutRequest::batches(pairs, RAW_KV_REQUEST_BATCH_SIZE);
+            region_batches(batches, region, |batch| batch)
+        })
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -629,10 +610,7 @@ impl Merge<kvrpcpb::RawScanResponse> for Collect {
     type Out = Vec<KvPair>;
 
     fn merge(&self, input: Vec<Result<kvrpcpb::RawScanResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|resp| resp.kvs.into_iter().map(Into::into))
-            .collect()
+        Collect::pairs(input, |response| response.kvs)
     }
 }
 
@@ -685,10 +663,7 @@ impl Merge<kvrpcpb::RawBatchScanResponse> for Collect {
     type Out = Vec<KvPair>;
 
     fn merge(&self, input: Vec<Result<kvrpcpb::RawBatchScanResponse>>) -> Result<Self::Out> {
-        input
-            .into_iter()
-            .flat_map_ok(|resp| resp.kvs.into_iter().map(Into::into))
-            .collect()
+        Collect::pairs(input, |response| response.kvs)
     }
 }
 

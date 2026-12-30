@@ -75,13 +75,8 @@ fn tls_connector(mut config: rustls::ClientConfig) -> TlsConnector {
 /// A pool slot owns exactly one connection. Redial only when the previous
 /// connection has ended, never replay an RPC that might have reached the store.
 struct Dialer {
-    origin: Uri,
+    settings: Settings,
     tls: Option<TlsConnector>,
-    stream_window: Option<u32>,
-    connection_window: Option<u32>,
-    keepalive: Duration,
-    keepalive_timeout: Duration,
-    timeout: Duration,
 }
 
 /// One HTTP/2 connection: its request half, and whether it has ended.
@@ -92,21 +87,28 @@ struct Connection {
 }
 
 impl Dialer {
+    fn new(mut settings: Settings) -> Self {
+        let tls = settings.tls.take().map(tls_connector);
+        Self { settings, tls }
+    }
+
     async fn dial(&self) -> Result<Connection, Status> {
         tokio::select! {
             biased;
             result = self.handshake() => result,
-            () = WorkerSleep::new(self.timeout) => Err(Status::deadline_exceeded("dial timed out")),
+            () = WorkerSleep::new(self.settings.dial_timeout) => Err(Status::deadline_exceeded("dial timed out")),
         }
     }
 
     async fn handshake(&self) -> Result<Connection, Status> {
         let host = self
+            .settings
             .origin
             .host()
             .ok_or_else(|| Status::invalid_argument("missing host"))?
             .trim_matches(['[', ']']);
         let port = self
+            .settings
             .origin
             .port_u16()
             .unwrap_or(if self.tls.is_some() { 443 } else { 80 });
@@ -133,17 +135,17 @@ impl Dialer {
     ) -> Result<Connection, Status> {
         let mut builder = h2::client::Builder::new();
         builder.enable_push(false);
-        if let Some(window) = self.stream_window {
+        if let Some(window) = self.settings.stream_window {
             builder.initial_window_size(window);
         }
-        if let Some(window) = self.connection_window {
+        if let Some(window) = self.settings.connection_window {
             builder.initial_connection_window_size(window);
         }
         let (sender, mut connection) = builder.handshake::<_, Bytes>(io).await.map_err(unavailable)?;
         let ping_pong = connection.ping_pong();
         let ended = Arc::new(AtomicBool::new(false));
         let ended_by_task = Arc::clone(&ended);
-        let (keepalive, keepalive_timeout) = (self.keepalive, self.keepalive_timeout);
+        let (keepalive, keepalive_timeout) = (self.settings.keepalive, self.settings.keepalive_timeout);
         proc::spawn_io(async move {
             // Driver errors reach the open streams through their halves.
             tokio::select! {
@@ -302,8 +304,8 @@ impl Slot {
     /// user agent.
     fn address<B>(&self, req: &mut Request<B>) -> Result<(), Status> {
         let mut uri = req.uri().clone().into_parts();
-        uri.scheme = self.dialer.origin.scheme().cloned();
-        uri.authority = self.dialer.origin.authority().cloned();
+        uri.scheme = self.dialer.settings.origin.scheme().cloned();
+        uri.authority = self.dialer.settings.origin.authority().cloned();
         *req.uri_mut() = Uri::from_parts(uri).map_err(unavailable)?;
         req.headers_mut()
             .entry(header::USER_AGENT)
@@ -375,36 +377,15 @@ fn grpc_timeout(req: &Request<Body>) -> Option<Duration> {
 
 /// A connection dialed now: TiKV's (client-go `NewRPCClient`).
 pub async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
-    let dialer = dialer(settings)?;
+    let dialer = Dialer::new(settings);
     let (_, dialed) = watch::channel(Some(Ok(dialer.dial().await?)));
     Ok(channel(Slot { dialer: Arc::new(dialer), dial: Mutex::new(Some(dialed)) }))
 }
 
 /// A connection its first call dials (grpc-go's non-blocking dial): the PD
-/// client's. Bad TLS material fails each call, as a dial would.
+/// client's.
 pub fn connect_lazy(settings: Settings) -> Channel {
-    match dialer(settings) {
-        Ok(dialer) => channel(Slot { dialer: Arc::new(dialer), dial: Mutex::new(None) }),
-        Err(error) => {
-            let status = Status::unavailable(error.to_string());
-            Channel::Shared(Arc::new(move |_| {
-                let status = status.clone();
-                Box::pin(async move { Err(status.into()) })
-            }))
-        }
-    }
-}
-
-fn dialer(settings: Settings) -> Result<Dialer, Status> {
-    Ok(Dialer {
-        origin: settings.origin,
-        tls: settings.tls.map(tls_connector),
-        stream_window: settings.stream_window,
-        connection_window: settings.connection_window,
-        keepalive: settings.keepalive,
-        keepalive_timeout: settings.keepalive_timeout,
-        timeout: settings.dial_timeout,
-    })
+    channel(Slot { dialer: Arc::new(Dialer::new(settings)), dial: Mutex::new(None) })
 }
 
 fn channel(slot: Slot) -> Channel {

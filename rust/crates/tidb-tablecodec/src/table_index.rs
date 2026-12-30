@@ -373,25 +373,17 @@ fn decode_single_int_index_handle(suffix: &[u8]) -> Result<Option<i64>, TableInd
     Ok(None)
 }
 
-/// Self-describing segments of an extensible index value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct IndexValueSegments {
+/// Go `IndexValueSegments`: the parts of an index value, lent from it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IndexValueSegments<'a> {
     /// Encoded common handle.
-    pub common_handle: Option<Vec<u8>>,
+    pub common_handle: Option<&'a [u8]>,
     /// Encoded memcomparable partition ID.
-    pub partition_id: Option<Vec<u8>>,
+    pub partition_id: Option<&'a [u8]>,
     /// Rowcodec restored values.
-    pub restored_values: Option<Vec<u8>>,
+    pub restored_values: Option<&'a [u8]>,
     /// Legacy raw eight-byte integer handle.
-    pub int_handle: Option<Vec<u8>>,
-}
-
-#[derive(Default)]
-struct IndexValueSegmentsRef<'a> {
-    common_handle: Option<&'a [u8]>,
-    partition_id: Option<&'a [u8]>,
-    restored_values: Option<&'a [u8]>,
-    int_handle: Option<&'a [u8]>,
+    pub int_handle: Option<&'a [u8]>,
 }
 
 /// Half-open key range accepted by tablecodec's partition verifier.
@@ -450,22 +442,13 @@ pub fn index_value_version(value: &[u8]) -> u8 {
     }
 }
 
-/// Splits any supported index-value layout into its semantic segments.
-pub fn split_index_value(value: &[u8]) -> Result<IndexValueSegments, TableIndexError> {
-    let segments = split_index_value_ref(value);
-    Ok(IndexValueSegments {
-        common_handle: segments.common_handle.map(<[u8]>::to_vec),
-        partition_id: segments.partition_id.map(<[u8]>::to_vec),
-        restored_values: segments.restored_values.map(<[u8]>::to_vec),
-        int_handle: segments.int_handle.map(<[u8]>::to_vec),
-    })
-}
-
-fn split_index_value_ref(value: &[u8]) -> IndexValueSegmentsRef<'_> {
+/// Go `SplitIndexValue`: the segments of any index value layout.
+#[must_use]
+pub fn split_index_value(value: &[u8]) -> IndexValueSegments<'_> {
     if value.len() <= MAX_OLD_ENCODE_VALUE_LEN {
-        return IndexValueSegmentsRef {
+        return IndexValueSegments {
             int_handle: Some(value),
-            ..IndexValueSegmentsRef::default()
+            ..IndexValueSegments::default()
         };
     }
 
@@ -473,11 +456,11 @@ fn split_index_value_ref(value: &[u8]) -> IndexValueSegmentsRef<'_> {
     split_extensible_index_value(value, header_len)
 }
 
-fn split_extensible_index_value(value: &[u8], header_len: usize) -> IndexValueSegmentsRef<'_> {
+fn split_extensible_index_value(value: &[u8], header_len: usize) -> IndexValueSegments<'_> {
     let tail_len = usize::from(value[0]);
     let tail = &value[value.len() - tail_len..];
     let mut options = &value[header_len..value.len() - tail_len];
-    let mut segments = IndexValueSegmentsRef::default();
+    let mut segments = IndexValueSegments::default();
     if tail.len() >= ID_LEN {
         segments.int_handle = Some(&tail[..ID_LEN]);
     }
@@ -502,7 +485,7 @@ pub fn decode_handle_in_index_value(value: &[u8]) -> Result<Option<Handle>, Tabl
     if value.len() <= MAX_OLD_ENCODE_VALUE_LEN {
         return decode_int_handle_in_index_value(value).map(Some);
     }
-    let segments = split_index_value_ref(value);
+    let segments = split_index_value(value);
     let mut handle = segments
         .int_handle
         .map(decode_int_handle_in_index_value)
@@ -530,7 +513,7 @@ pub fn decode_index_handle(
     if !suffix.is_empty() {
         let mut handle = decode_handle_in_index_key(suffix)?;
         if value.len() > MAX_OLD_ENCODE_VALUE_LEN {
-            if let Some(encoded) = split_index_value_ref(value).partition_id {
+            if let Some(encoded) = split_index_value(value).partition_id {
                 let (_, partition_id) = decode_int(encoded)?;
                 handle = partition_handle(partition_id, inner_handle(&handle).clone());
             }
@@ -1219,7 +1202,7 @@ pub fn decode_index_kv<'a>(
     }
 
     let version_one = index_value_version(value) == 1;
-    let segments = split_index_value_ref(value);
+    let segments = split_index_value(value);
     if let Some(restored) = segments.restored_values {
         if version_one {
             decode_restored_values_v5(

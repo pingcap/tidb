@@ -478,7 +478,7 @@ pub fn run_mview_delta_merge(
     exec.target_handle_cols = Some(build.mv_table_pk_cols.clone());
 
     let collect_runtime_stats = ctx.executor_runtime_stats_source().is_some();
-    let mut writer = tidb_executor_mviewdeltamergeagg::MergeWriterStats::default();
+    let mut writer = MergeWriterStats::default();
     let result = dml.next(|| -> Result<(), DriverError> {
         exec.open(ctx.executor_concurrency() as i64)?;
         writer = exec.next(collect_runtime_stats)?;
@@ -492,14 +492,7 @@ pub fn run_mview_delta_merge(
     }
     result?;
     closed?;
-    Ok(MergeWriterStats {
-        chunks: writer.chunks,
-        row_ops: writer.row_ops,
-        noop_rows: writer.noop_rows,
-        insert_rows: writer.insert_rows,
-        update_rows: writer.update_rows,
-        delete_rows: writer.delete_rows,
-    })
+    Ok(writer)
 }
 
 #[cfg(test)]

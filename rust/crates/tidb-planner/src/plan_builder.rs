@@ -742,16 +742,13 @@ fn field_is_column(field: &ProjectionField, source: &FieldName) -> bool {
     let Expr::Column(path) = &field.expr else {
         return false;
     };
-    let (database, table, column) = match path.as_slice() {
-        [column] => (None, None, column),
-        [table, column] => (None, Some(table), column),
-        [database, table, column] => (Some(database), Some(table), column),
-        _ => return false,
-    };
-    lower_name_matches(&source.names.column.lower, column)
-        && table.is_none_or(|table| lower_name_matches(&source.names.table.lower, table))
-        && database
-            .is_none_or(|database| lower_name_matches(&source.names.database.lower, database))
+    let names = &source.names;
+    path.len() <= 3
+        && path
+            .iter()
+            .rev()
+            .zip([&names.column.lower, &names.table.lower, &names.database.lower])
+            .all(|(written, lower)| lower_name_matches(lower, written))
 }
 
 /// Go `ast.PositionExpr` of a by-item: the 1-based position it names and the

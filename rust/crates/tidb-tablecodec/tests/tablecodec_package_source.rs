@@ -1013,7 +1013,7 @@ fn test_unique_global_index_key_with_null_values() {
     )
     .unwrap();
     assert!(value.contains(&PARTITION_ID_FLAG));
-    let partition_id = split_index_value(&value).unwrap().partition_id.unwrap();
+    let partition_id = split_index_value(&value).partition_id.unwrap();
     assert_eq!(decode_int(&partition_id).unwrap(), (&[][..], 42));
 
     let (table, legacy) = global_index_metadata(0);
@@ -1219,7 +1219,7 @@ fn restored_values_use_exact_collation_spelling() {
             &[],
         )
         .unwrap();
-        let restored = split_index_value(&value).unwrap().restored_values.unwrap();
+        let restored = split_index_value(&value).restored_values.unwrap();
         let decoded =
             decode_table_row_to_map(&restored, &BTreeMap::from([(7, field_type)]), Some(&UTC))
                 .unwrap();
@@ -1395,7 +1395,7 @@ fn clustered_v1_uses_changing_index_field_type() {
         &[],
     )
     .unwrap();
-    let restored = split_index_value(&value).unwrap().restored_values.unwrap();
+    let restored = split_index_value(&value).restored_values.unwrap();
     assert_eq!(
         decode_table_row_to_map(
             &restored,
@@ -1426,7 +1426,7 @@ fn clustered_v1_uses_changing_index_field_type() {
         &[],
     )
     .unwrap();
-    assert!(split_index_value(&value).unwrap().restored_values.is_none());
+    assert!(split_index_value(&value).restored_values.is_none());
 }
 
 /// Source support: temporary-index untouched suffix.
