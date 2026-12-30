@@ -24,7 +24,6 @@ use std::fmt::Display;
 use std::fmt::{self};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::OnceLock;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime};
@@ -253,7 +252,7 @@ where
         options: Vec<Box<dyn PoolOption<T, R, E>>>,
     ) -> Arc<Self> {
         let workers = workers.max(1);
-        new_worker_pool_failpoint(workers);
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool/NewWorkerPool", &mut { workers });
         let workers = workers as i32;
         let pool = Arc::new(Self {
             name,
@@ -667,33 +666,6 @@ fn go_zero_time() -> SystemTime {
     SystemTime::UNIX_EPOCH
         .checked_sub(Duration::from_secs(62_135_596_800))
         .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-fn new_worker_pool_failpoint(workers: isize) {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool/NewWorkerPool", |_| {
-        let hook = new_worker_pool_failpoint_hook()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = hook {
-            hook(workers);
-        }
-    });
-}
-
-type NewWorkerPoolFailpointHook = Arc<dyn Fn(isize) + Send + Sync>;
-
-fn new_worker_pool_failpoint_hook() -> &'static Mutex<Option<NewWorkerPoolFailpointHook>> {
-    static HOOK: OnceLock<Mutex<Option<NewWorkerPoolFailpointHook>>> = OnceLock::new();
-    HOOK.get_or_init(|| Mutex::new(None))
-}
-
-/// Installs the native callback used by Go `failpoint.InjectCall("NewWorkerPool", numWorkers)`.
-#[doc(hidden)]
-pub fn set_new_worker_pool_failpoint_hook(hook: Option<NewWorkerPoolFailpointHook>) {
-    *new_worker_pool_failpoint_hook()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
 }
 
 #[cfg(test)]

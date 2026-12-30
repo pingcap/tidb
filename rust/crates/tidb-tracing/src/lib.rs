@@ -588,16 +588,6 @@ impl Span {
             .insert(key.to_owned(), value.to_owned());
     }
 
-    /// Go `Span.BaggageItem`.
-    pub fn baggage_item(&self, key: &str) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .baggage
-            .get(key)
-            .cloned()
-    }
-
     /// Go `Span.SetTag(key, value)`, the value in its `%+v` form.
     pub fn set_tag(&self, key: &str, value: &str) {
         self.state

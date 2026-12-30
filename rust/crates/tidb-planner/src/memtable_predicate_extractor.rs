@@ -43,7 +43,6 @@ use tidb_exprctx::Columns;
 use tidb_hack::{go_to_lower, go_to_upper};
 
 pub use crate::memtable_infoschema_extractor::{InfoSchemaBaseExtractor, InfoSchemaExtractorKind};
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
 /// Go `set.StringSet`, ordered so every rendering is deterministic.
 pub type StringSet = BTreeSet<String>;
@@ -2383,39 +2382,6 @@ impl ClusterTableFilter {
     }
 }
 
-/// Every memory-table scan of `table` in `plan`, with its extractor.
-/// Every scan of the memory table `table` in `plan`, CTE bodies included.
-fn mem_table_scans<'a>(
-    plan: &'a PhysicalPlan,
-    table: &str,
-    out: &mut Vec<&'a tidb_planner_core_operator_physicalop::PhysicalMemTable>,
-) {
-    if let PhysicalPlan::MemTable(scan) = plan {
-        if scan.table.read().name.original().eq_ignore_ascii_case(table) {
-            out.push(scan);
-        }
-    }
-    if let PhysicalPlan::CTE(cte) = plan {
-        mem_table_scans(&cte.seed_plan, table, out);
-        if let Some(recursive) = &cte.recur_plan {
-            mem_table_scans(recursive, table, out);
-        }
-    }
-    for child in plan.children() {
-        mem_table_scans(child, table, out);
-    }
-}
-
-fn mem_table_extractors<'a>(
-    plan: &'a PhysicalPlan,
-    table: &str,
-    out: &mut Vec<Option<&'a MemTableExtractor>>,
-) {
-    let mut scans = Vec::new();
-    mem_table_scans(plan, table, &mut scans);
-    out.extend(scans.into_iter().map(extractor_of));
-}
-
 /// The concrete extractor behind a memory-table scan's Go
 /// `base.MemTablePredicateExtractor` (Go's type assertion).
 #[must_use]
@@ -2424,18 +2390,6 @@ pub fn extractor_of(scan: &tidb_planner_core_operator_physicalop::PhysicalMemTab
         .as_deref()?
         .as_any()
         .downcast_ref::<MemTableExtractor>()
-}
-
-/// Each `table` scan's routing needs, from its `ClusterTableExtractor`. A
-/// shared materialization must satisfy their union, self joins included.
-#[must_use]
-pub fn cluster_table_filters(plan: &PhysicalPlan, table: &str) -> Vec<ClusterTableFilter> {
-    let mut extractors = Vec::new();
-    mem_table_extractors(plan, table, &mut extractors);
-    extractors
-        .into_iter()
-        .map(ClusterTableFilter::of)
-        .collect()
 }
 
 /// Go `likeEscapeConst`: the ESCAPE byte of a LIKE/ILIKE function when it is

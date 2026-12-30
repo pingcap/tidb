@@ -50,17 +50,6 @@ pub struct ClusterStatsLockStatement {
     pub targets: Vec<StatsLockTarget>,
 }
 
-/// Parses a cluster-routed statistics lock statement.
-pub fn prepare_cluster_stats_lock(
-    sql: &str,
-    default_schema: &str,
-) -> Result<Option<ClusterStatsLockStatement>, ClusterStatsLockError> {
-    let Ok(statement) = tidb_parser::parse(sql) else {
-        return Ok(None);
-    };
-    prepare_cluster_stats_lock_parsed(&statement, default_schema)
-}
-
 /// [`prepare_cluster_stats_lock`] over a statement the caller already parsed.
 pub fn prepare_cluster_stats_lock_parsed(
     statement: &tidb_ast::Stmt,

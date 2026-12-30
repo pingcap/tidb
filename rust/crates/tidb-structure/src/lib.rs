@@ -526,15 +526,6 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
         self.new_hash_reverse_iter(key, None)
     }
 
-    /// Go `structure.NewHashReverseIterBeginWithField`.
-    pub fn new_hash_reverse_iter_begin_with_field(
-        &mut self,
-        key: &[u8],
-        field: &[u8],
-    ) -> Result<ReverseHashIterator<T::Error>, T::Error> {
-        self.new_hash_reverse_iter(key, Some(field))
-    }
-
     fn new_hash_reverse_iter(
         &mut self,
         key: &[u8],

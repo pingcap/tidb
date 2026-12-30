@@ -777,18 +777,6 @@ pub fn collation_of_node(expr: &Expression) -> Collation {
     Collation::from_name(ret_type_of(expr).collation_name()).unwrap_or(Collation::Utf8Mb4Bin)
 }
 
-/// Go `Expression.CharsetAndCollation()`'s collation: a function's own
-/// derivation (its `collationInfo`), which a non-string result does not
-/// carry on its type, and the result type's collation for any other node --
-/// what the ranger checks a comparison's compatibility with.
-#[must_use]
-pub fn derived_collation_of(expr: &Expression) -> Collation {
-    match expr {
-        Expression::ScalarFunction(function) => function.derived_collation(),
-        _ => collation_of_node(expr),
-    }
-}
-
 /// Go `FoldConstant`'s epilogue (`constant_fold.go:40`): whatever folding
 /// replaced `original` with -- its value, or the branch a constant IF, IFNULL
 /// or CASE condition picked -- keeps the original's coercibility, charset,

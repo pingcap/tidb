@@ -17,14 +17,4 @@
 //! reads by name.
 
 pub use tidb_planner::privilege_check::*;
-use tidb_ast::Stmt;
 
-/// Every `TableRef` reachable from `node`, in traversal order -- the row
-/// sources Go's `buildDataSource` visits, and therefore the tables it
-/// demands `SELECT` on.
-pub fn read_tables(stmt: &Stmt, current_db: &str) -> Vec<(String, String)> {
-    tidb_planner::preprocess::collect_physical_table_refs(stmt)
-        .iter()
-        .filter_map(|path| split_path(path, current_db))
-        .collect()
-}

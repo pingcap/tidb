@@ -112,6 +112,7 @@ pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, En
 
 pub use char_length::{produce_char_value, DataTooLongError};
 pub use collation::{
+    go_rune_count,
     CollationCollator,
     binary_collation_name, binary_collator, collation_id_to_name, collation_name_to_id,
     collation_to_proto, compatible_collate, get_binary_collator, get_binary_collator_slice,

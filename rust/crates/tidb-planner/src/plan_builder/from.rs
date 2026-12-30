@@ -380,17 +380,6 @@ pub fn is_immediate_lateral_table_source(node: &JoinNode) -> bool {
     }
 }
 
-/// Go `getTableRefsAlias(tableRefs)` (`preprocess.go:2389`), the READ half of
-/// `aliasChecker`; the DELETE-tagging half is a boundary above.
-#[must_use]
-pub fn table_refs_alias(node: &JoinNode) -> Option<&str> {
-    match node {
-        JoinNode::Join(join) => table_refs_alias(&join.left),
-        JoinNode::Table(table_ref) => table_ref.alias.as_deref(),
-        JoinNode::Derived { alias, .. } => alias.as_deref(),
-    }
-}
-
 /// Go `tableAliasKey` (`preprocess.go`): a bare alias, or the qualified name a
 /// schema-carrying `TableName` with no alias falls back to.
 type TableAliasKey = (String, String);

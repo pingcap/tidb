@@ -321,24 +321,6 @@ impl TaskManager {
         Ok(rows.iter().map(|row| row2_task(row)).collect())
     }
 
-    /// Go `GetTasksInStates`.
-    ///
-    /// # Errors
-    /// The session or the statement failed.
-    pub fn get_tasks_in_states(&self, ctx: &tidb_gocontext::Context, states: &[TaskState]) -> Result<Vec<Task>> {
-        if states.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = self.execute_sql_with_new_session(ctx, 
-            &format!(
-                "select {TASK_COLUMNS} from mysql.tidb_global_task t where state in ({}) order by priority asc, create_time asc, id asc",
-                holders(states.len())
-            ),
-            &sql_args(&state_args(states)),
-        )?;
-        Ok(rows.iter().map(|row| row2_task(row)).collect())
-    }
-
     /// Go `GetTaskBasesInStates`.
     ///
     /// # Errors

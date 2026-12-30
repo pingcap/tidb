@@ -79,6 +79,17 @@ pub struct Column {
     pub correlated_col_unique_id: i64,
 }
 
+/// Go `Column.String`, but for a hidden column's virtual expression.
+impl std::fmt::Display for Column {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.orig_name.is_empty() {
+            write!(f, "Column#{}", self.unique_id)
+        } else {
+            f.write_str(&self.orig_name)
+        }
+    }
+}
+
 impl Column {
     /// Go `cap(col.hashcode)`, for `MemoryUsage`.
     pub(crate) fn hashcode_capacity(&self) -> usize {

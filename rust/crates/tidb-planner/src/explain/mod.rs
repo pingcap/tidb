@@ -204,13 +204,6 @@ impl ExplainOperator {
         self
     }
 
-    /// Sets runtime information collected while executing this operator.
-    #[must_use]
-    pub fn with_execution_info(mut self, info: impl Into<String>) -> Self {
-        self.execution_info = Some(info.into());
-        self
-    }
-
     /// Sets the operator's execution task.
     #[must_use]
     pub fn with_task(mut self, task: ExplainTask) -> Self {

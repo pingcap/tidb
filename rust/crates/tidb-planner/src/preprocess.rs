@@ -1465,37 +1465,6 @@ pub fn pin_current_database(
     })
 }
 
-/// Physical read sources in traversal order. Qualified names always name a
-/// table, even when a visible CTE has the same name. Binding matching keeps its
-/// separate, deliberately unfiltered syntactic table-name collection.
-#[must_use]
-pub fn collect_physical_table_refs(stmt: &tidb_ast::Stmt) -> Vec<tidb_ast::NamePath> {
-    #[derive(Default)]
-    struct Collector {
-        refs: Vec<tidb_ast::NamePath>,
-        scope: CteScope,
-    }
-    impl tidb_ast::VisitorRef for Collector {
-        fn enter(&mut self, node: &dyn Any) -> bool {
-            self.scope.enter(node);
-            if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
-                if !self.scope.contains(&table_ref.name) {
-                    self.refs.push(table_ref.name.clone());
-                }
-            }
-            false
-        }
-
-        fn leave(&mut self, node: &dyn Any) -> bool {
-            self.scope.leave(node);
-            true
-        }
-    }
-    let mut collector = Collector::default();
-    stmt.accept_ref(&mut collector);
-    collector.refs
-}
-
 /// Go `preprocessor.handleTableName` (`pkg/planner/core/preprocess.go:1758`):
 /// every unqualified table name that does not name a CTE takes the current
 /// database. PREPARE runs it on the statement it retains, so the stored

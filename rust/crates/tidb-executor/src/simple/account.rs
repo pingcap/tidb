@@ -30,7 +30,6 @@ use crate::DriverError;
 use tidb_privilege::PrivilegeTypeExt;
 use tidb_hack::GoCaseCompare;
 use tidb_password_validation::{self as password_validation, GlobalVarAccessor, PasswordUser, PwdError};
-use tidb_expr::ToTerror;
 
 struct SessionPasswordGlobals<'a>(&'a SessionVars);
 
@@ -410,15 +409,6 @@ pub fn max_user_connections_option(
         .rev()
         .find(|option| option.kind == tidb_ast::AlterUserResourceKind::MaxUserConnections)
         .map(|option| option.count.min(i64::from(i16::MAX)))
-}
-
-/// Go folds the ATTRIBUTE text into `{"metadata": <text>}` and stores the whole
-/// document in the `User_attributes` JSON column, so a malformed text is that
-/// column's `Invalid JSON text` (3140).
-pub fn invalid_user_attribute_json() -> DriverError {
-    DriverError::Mysql(crate::MysqlError::from_terror(
-        &tidb_exprctx::JsonError::InvalidText.to_terror(),
-    ))
 }
 
 /// Go `containsNonDynamicPriv`.

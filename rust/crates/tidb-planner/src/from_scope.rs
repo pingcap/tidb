@@ -97,33 +97,6 @@ impl FromScope {
             .and_then(|t| t.columns.get(offset - t.offset))
     }
 
-    /// Every column an unqualified `*` expands to, in display order (Go's
-    /// `unfoldWildStar` over the join's own output names).
-    pub fn star_columns(&self) -> impl Iterator<Item = (usize, &String, &FieldType)> + '_ {
-        let ordered = self.star.is_empty().then(|| 0..self.width());
-        ordered
-            .into_iter()
-            .flatten()
-            .chain(self.star.iter().copied())
-            .filter_map(|offset| self.column_at(offset).map(|(name, field_type)| (offset, name, field_type)))
-    }
-}
-
-/// The scope exposed by one base table.
-pub fn single_table_scope(
-    visible: &str,
-    database: Option<String>,
-    columns: std::sync::Arc<[(String, FieldType)]>,
-) -> FromScope {
-    FromScope {
-        tables: vec![FromTable {
-            name: visible.to_owned(),
-            database,
-            columns,
-            offset: 0,
-        }],
-        ..FromScope::default()
-    }
 }
 
 /// Resolves a column reference against the joined `FROM` scope.

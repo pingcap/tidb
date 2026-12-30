@@ -159,35 +159,6 @@ pub fn vec_eval_bool<C: Columns>(
     filter_physical_rows(ctx, vec_enabled, filters, input, selected, nulls, false)
 }
 
-/// Go `VecEvalBool` on a uniquely held chunk without cloning input columns.
-pub fn vec_eval_bool_in_place<C: Columns>(
-    ctx: &C,
-    vec_enabled: bool,
-    filters: &[Expression],
-    input: &mut Chunk,
-    selected: Vec<bool>,
-    nulls: Vec<bool>,
-) -> Result<(Vec<bool>, Vec<bool>), EvalError> {
-    filter_physical_rows_in_place_with_eval(
-        ctx,
-        vec_enabled,
-        filters,
-        input,
-        selected,
-        nulls,
-        false,
-        |filter, field, ctx, chunk, result| {
-            crate::scalar_function::vec_eval::eval_into(
-                filter,
-                field.eval_type(),
-                ctx,
-                chunk,
-                result,
-            )
-        },
-    )
-}
-
 /// Restores the caller's original selection vector on every exit path
 /// (normal return, error, or panic), mirroring Go `VecEvalBool`'s
 /// `defer input.SetSel(oldSel)`.

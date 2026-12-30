@@ -1575,12 +1575,6 @@ impl TempIndexValue {
         self.elements.last()
     }
 
-    /// Removes older operations overwritten by the same distinct handle.
-    pub fn filter_overwritten(self) -> Self {
-        Self {
-            elements: filter_overwritten_temp_index_values(self.elements),
-        }
-    }
 }
 
 impl<B: AsRef<[u8]>> TempIndexValueElem<B> {

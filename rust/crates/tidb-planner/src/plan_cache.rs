@@ -1204,42 +1204,6 @@ pub fn statement_key(database: &str, sql: &str) -> String {
 }
 
 // Go cacheable_checker.checkTable: both cache tiers refuse temporary tables.
-/// The statement's tables this transaction has written, sorted, as the logical
-/// table ids Go's `NewPlanCacheKey` appends (`TblInfo2UnionScan`).
-pub fn dirty_statement_tables(
-    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-    keys: &[tidb_infoschema::CatalogTableKey],
-    dirty: &[i64],
-) -> Vec<i64> {
-    if dirty.is_empty() {
-        return Vec::new();
-    }
-    let mut ids = Vec::new();
-    for key in keys {
-        let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) else {
-            continue;
-        };
-        // Go `tableHasDirtyContent`: a partitioned table is dirty when any
-        // partition is; this engine's `StagedWrites` also records partition
-        // writes under the logical table id (mirroring `build_data_source`).
-        let table_id = table.table_id();
-        let is_dirty = dirty.contains(&table_id)
-            || table.read_meta().get_partition_info().is_some_and(|pi| {
-                pi.read()
-                    .definitions
-                    .map_visible(|definition| definition.id)
-                    .iter()
-                    .any(|id| dirty.contains(id))
-            });
-        if is_dirty {
-            ids.push(table.table_id());
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
 /// Go `PlanCacheStmt.tbls` with what `planCachePreprocess` and
 /// `NewPlanCacheKey` read off them: a function of the statement's names and
 /// one catalog image, so an execution that finds the image unchanged computes

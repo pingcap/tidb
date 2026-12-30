@@ -258,15 +258,6 @@ impl SessionTransactionOptions {
         self
     }
 
-    /// Go `txn.SetOption(kv.BackgroundGoroutineLifecycleHooks, ...)` over the
-    /// session's commit wait group (`GetCommitWaitGroup`).
-    #[must_use]
-    pub fn with_commit_wait_group(mut self, group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>) -> Self {
-        self.background_goroutine_lifecycle_hooks =
-            Some(Self::lifecycle_hooks_for_wait_group(group));
-        self
-    }
-
     /// Go `txn.SetOption(kv.CommitHook, hook)` (`isolation/base.go`).
     #[must_use]
     pub fn with_commit_hook(mut self, hook: CommitHook) -> Self {

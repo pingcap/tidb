@@ -2061,14 +2061,6 @@ impl BinaryJSON {
         }))
     }
 
-    /// Checks the complete layout, including strings and object key order.
-    #[doc(hidden)]
-    pub fn encoded_is_canonical(cell: &[u8]) -> bool {
-        cell.split_first().is_some_and(|(&type_code, value)| {
-            BinaryJSONRef { type_code, value }.is_canonical_layout()
-        })
-    }
-
     /// Decodes an opaque value without changing its bytes.
     pub fn opaque(&self) -> Result<Opaque, BinaryJSONError> {
         if self.type_code != JSON_TYPE_CODE_OPAQUE {

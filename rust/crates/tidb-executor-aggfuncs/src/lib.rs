@@ -55,25 +55,6 @@ pub mod spill_serialize_helper;
 use tidb_datatype::CollationCollator;
 use tidb_datatype::Datum;
 use tidb_charset::Collation;
-use tidb_expr::expression::Expression;
-
-/// The collation a MIN/MAX partial orders under: its ARGUMENT expression's
-/// derived one.
-///
-/// Go builds `collate.GetCollator(RetTp.GetCollate())` for every MIN/MAX
-/// signature (`aggfuncs/builder.go:460-468`), and `RetTp` is the aggregate
-/// ARGUMENT's type -- so a `utf8mb4_general_ci` column orders
-/// case-insensitively and a computed argument such as `UPPER(s)` orders under
-/// whatever IT derived. A partial aggregate computed at the scan has to use
-/// the same collation as the root one or the two disagree: over 'a', 'B', 'A'
-/// in `utf8mb4_general_ci`, a binary comparison answers max='a' min='A' where
-/// TiDB answers max='B' min='a'.
-#[must_use]
-pub fn extreme_collation(input: Option<&Expression>) -> Collation {
-    input.map_or(Collation::DEFAULT, |expression| {
-        tidb_expr::collation_derive::collation_of_node(expression)
-    })
-}
 
 /// The MIN/MAX ordering of `candidate` against `current`. An ENUM or SET
 /// orders by its NAME under the collator -- Go `maxMin4Enum`/`maxMin4Set`,

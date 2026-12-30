@@ -433,11 +433,6 @@ impl SubTable {
         )
     }
 
-    /// Drops the rows and the buckets, as `clearPartitionSegments` does.
-    pub fn clear_segments(&mut self) {
-        self.row_data.clear_segments();
-        self.hash_table = Arc::default();
-    }
 }
 
 /// The whole build side: one [`SubTable`] per partition.

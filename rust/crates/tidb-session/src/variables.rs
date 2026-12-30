@@ -392,14 +392,6 @@ impl Session {
         }
     }
 
-    /// Parses one text-protocol statement and resolves its statement-scoped
-    /// resource group before any snapshot or transaction is opened.
-    #[inline(never)] // seldom run: kept out of its hot caller
-    pub fn statement_resource_group_sql(&self, sql: &str) -> Result<String, DriverError> {
-        let stmt = self.parse(sql)?;
-        Ok(self.statement_resource_group(&stmt).into_owned())
-    }
-
     /// Go `Compile` of one `SET` statement: `buildSet` (its values rewritten,
     /// subqueries evaluated) and `CheckPrivilege` over the visit infos --
     /// SYSTEM_VARIABLES_ADMIN for GLOBAL/INSTANCE, RESTRICTED_VARIABLES_ADMIN

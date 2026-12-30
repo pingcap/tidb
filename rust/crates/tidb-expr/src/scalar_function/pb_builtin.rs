@@ -199,7 +199,7 @@ fn string_length(bytes: &[u8], binary: bool) -> Datum {
     let length = if binary {
         bytes.len()
     } else {
-        crate::build::go_utf8_rune_count(bytes)
+        tidb_datatype::go_rune_count(bytes)
     };
     Datum::Int(length as i64)
 }

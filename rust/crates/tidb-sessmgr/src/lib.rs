@@ -994,17 +994,6 @@ impl ProcessRegistry {
         });
     }
 
-    /// Go `SetProcessInfo`'s `State` for the connection's running statement,
-    /// which `ExecStmt.Exec` republishes once the executor is built.
-    pub fn statement_state(&self, id: u64, state: &str) {
-        self.with_entry(id, |entry| {
-            if entry.state != state {
-                entry.state.clear();
-                entry.state.push_str(state);
-            }
-        });
-    }
-
     /// Go `ProcessInfo`'s affected-row count for the connection's statement.
     pub fn statement_affected_rows(&self, id: u64, affected_rows: u64) {
         self.with_entry(id, |entry| {
@@ -1772,18 +1761,6 @@ impl ProcessGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry.affected_rows = affected_rows;
-    }
-
-    /// Direct per-entry variant of [`ProcessRegistry::statement_state`].
-    pub fn statement_state(&self, state: &str) {
-        let mut entry = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if entry.state != state {
-            entry.state.clear();
-            entry.state.push_str(state);
-        }
     }
 
     /// Direct per-entry callback for statement-state updates without touching the global registry map.

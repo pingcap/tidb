@@ -539,20 +539,6 @@ impl SubJob {
         self.args = args;
     }
 
-    /// Compatibility adapter for callers that have already erased argument
-    /// dynamic types into JSON values. Source-shaped callers should install a
-    /// Go interface slice with [`Self::set_v1_decoded_args`] instead.
-    pub fn fill_raw_args(&mut self, args: Vec<serde_json::Value>) {
-        self.args = GoSharedSlice::from_vec(
-            args.into_iter()
-                .map(|value| {
-                    serde_json::from_value(value)
-                        .expect("a serde_json::Value is always valid interface JSON")
-                })
-                .collect(),
-        );
-    }
-
     /// Go version-2 `SubJob.FillArgs`: the typed JobArgs interface is the one
     /// private argument element.
     pub fn fill_v2_args(&mut self) {

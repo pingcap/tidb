@@ -1560,15 +1560,6 @@ impl PhysicalTableScan {
         })
     }
 
-    /// Installs Go `CountAfterAccess` as this physical operator's statistics.
-    pub fn try_with_source_estimated_rows(mut self, rows: f64) -> Option<Self> {
-        if !rows.is_finite() || rows < 0.0 {
-            return None;
-        }
-        self.base.base.set_stats(Some(StatsInfo::new(rows, [])));
-        Some(self)
-    }
-
     /// Returns source `CountAfterAccess` attached by task construction.
     #[must_use]
     pub fn estimated_rows(&self) -> Option<f64> {
@@ -4636,15 +4627,6 @@ impl PhysicalPlan {
         match self {
             Self::IndexJoin(join) => Some(join),
             Self::IndexHashJoin(join) => Some(&join.physical_index_join),
-            _ => None,
-        }
-    }
-
-    /// [`Self::as_index_join`], mutably.
-    pub fn as_index_join_mut(&mut self) -> Option<&mut PhysicalIndexJoin> {
-        match self {
-            Self::IndexJoin(join) => Some(join),
-            Self::IndexHashJoin(join) => Some(&mut join.physical_index_join),
             _ => None,
         }
     }

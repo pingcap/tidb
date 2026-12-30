@@ -143,25 +143,6 @@ pub trait NativeCopStore: Send + Sync + 'static {
     fn check_visibility(&self, start_ts: u64) -> Result<(), tikv_client::Error>;
 }
 
-/// Runs `future` under Go's `context.WithValue(ctx, util.RUDetailsCtxKey,
-/// ruDetails)`: client-rust's dispatch charges the trace context's
-/// `RuDetails`, as client-go's resource-control interceptor charges the ctx's.
-pub async fn with_ru_details<F: std::future::Future>(
-    ru_details: Option<&Arc<tikv_client::RuDetails>>,
-    future: F,
-) -> F::Output {
-    match ru_details {
-        Some(ru_details) => {
-            let context = tikv_client::util::context_with_ru_details(
-                &tikv_client::trace::TraceContext::new(),
-                Arc::clone(ru_details),
-            );
-            tikv_client::trace::with_trace_context(context, future).await
-        }
-        None => future.await,
-    }
-}
-
 /// Runs `future` under Go's statement ctx ([`tidb_kv::StatementKvContext::trace_context`]):
 /// client-rust charges the trace context's `RuDetails` (Go
 /// `util.RUDetailsCtxKey`) on every RPC, and its `ExecDetails` (Go

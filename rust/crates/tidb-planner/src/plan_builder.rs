@@ -2660,40 +2660,6 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
         }
     }
 
-    /// Go `getInsertColExpr`'s default arm (`planbuilder.go:4307`): an
-    /// INSERT value rewritten over Go's `mockTablePlan`, a dual carrying the
-    /// target table's `schema` and `names` -- or over a fresh, column-less
-    /// dual when the value IS a subquery ("subquery in insert values should
-    /// not reference upper scope").
-    ///
-    /// The rewrite evaluates every uncorrelated scalar subquery here, while
-    /// the INSERT is planned (`handleScalarSubquery`'s
-    /// `EvalSubqueryFirstRow`), and leaves a `#const#N` marker over
-    /// [`Self::subquery_constants`] in its place. Answers `false` when the
-    /// rewrite built an Apply instead -- a correlated subquery, or an
-    /// IN/ANY/EXISTS lowered to a semi join -- which is Go's
-    /// `np.(*LogicalTableDual)` check failing.
-    pub fn lower_insert_value_subqueries(
-        &mut self,
-        expr: &mut Expr,
-        mock: Option<(Schema, Vec<FieldName>)>,
-    ) -> Result<bool, PlanError> {
-        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
-        let (schema, names) = mock.unwrap_or_default();
-        dual.base.base.set_schema(Some(schema));
-        dual.base.base.set_output_names(names);
-        let saved_clause = self.cur_clause;
-        self.cur_clause = ClauseCode::FieldList;
-        let mut scratch = Self::clause_scratch(expr);
-        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch, &BTreeMap::new());
-        if let Cow::Owned(rewritten) = scratch {
-            *expr = rewritten;
-        }
-        self.cur_clause = saved_clause;
-        let (plan, _) = lowered?;
-        Ok(matches!(plan, LogicalPlan::TableDual(_)))
-    }
-
     /// Go `rewriteAstExprWithPlanCtx(sctx, expr, nil, nil, false)`: `expr`
     /// rewritten in `expressionClause` over a fake, column-less
     /// `LogicalTableDual`, so an uncorrelated subquery in it is planned and

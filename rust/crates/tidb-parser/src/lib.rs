@@ -238,16 +238,6 @@ pub fn parse_with_warnings(sql: &str) -> PResult<ParseOutput> {
     })
 }
 
-/// [`parse_with_warnings`] under the SESSION's SQL mode.
-pub fn parse_with_sql_mode_and_warnings(sql: &str, sql_mode: SqlMode) -> PResult<ParseOutput> {
-    let mut parser = Parser::new_with_configuration(sql, false, sql_mode);
-    let statement = parse_one_with_parser(sql, &mut parser)?;
-    Ok(ParseOutput {
-        statement,
-        warnings: std::mem::take(&mut parser.warnings),
-    })
-}
-
 /// [`parse_with_sql_mode_and_warnings`] under a session's [`ParserConfig`].
 pub fn parse_with_sql_mode_config_and_warnings(
     sql: &str,
@@ -255,22 +245,6 @@ pub fn parse_with_sql_mode_config_and_warnings(
     config: ParserConfig,
 ) -> PResult<ParseOutput> {
     let mut parser = Parser::new_with_parser_config(sql, sql_mode, config);
-    let statement = parse_one_with_parser(sql, &mut parser)?;
-    Ok(ParseOutput {
-        statement,
-        warnings: std::mem::take(&mut parser.warnings),
-    })
-}
-
-/// Parses one statement with connection charset/collation metadata without
-/// discarding recoverable parser warnings.
-pub fn parse_with_connection_and_warnings(
-    sql: &str,
-    charset: &str,
-    collation: &str,
-) -> PResult<ParseOutput> {
-    let mut parser =
-        Parser::new_with_full_configuration(sql, false, SqlMode::default(), charset, collation);
     let statement = parse_one_with_parser(sql, &mut parser)?;
     Ok(ParseOutput {
         statement,

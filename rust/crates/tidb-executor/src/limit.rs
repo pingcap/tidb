@@ -50,27 +50,6 @@ enum InlineProjection {
 }
 
 impl InlineProjection {
-    fn from_physical(output: &Schema, child: &Schema) -> Self {
-        // Go markChildrenUsedCols consumes resolved indexes, not UniqueID.
-        let mut marked = std::collections::BTreeMap::new();
-        for (original, column) in output.columns.iter().enumerate() {
-            let Ok(index) = usize::try_from(column.index) else {
-                return Self::Invalid;
-            };
-            if index >= child.len() {
-                return Self::Invalid;
-            }
-            marked.insert(index, original);
-        }
-        let mut used: Vec<_> = marked.into_iter().collect();
-        used.sort_by_key(|(_, original)| *original);
-        if used.len() == child.len() {
-            Self::Identity
-        } else {
-            Self::projected(used.into_iter().map(|(index, _)| index).collect())
-        }
-    }
-
     fn derive(output: &Schema, child: &Schema) -> Self {
         let Some(column_indexes) = child.columns_indices(&output.columns) else {
             return InlineProjection::Invalid;
@@ -136,18 +115,6 @@ impl LimitExec {
     #[must_use]
     pub fn new(meta: ExecutorMeta, offset: u64, count: u64, child: Box<dyn Executor>) -> Self {
         let inline_projection = InlineProjection::derive(meta.schema(), child.schema());
-        Self::with_projection(meta, offset, count, child, inline_projection)
-    }
-
-    /// Go `buildLimit`: use indexes resolved by the physical planner.
-    #[must_use]
-    pub fn from_physical(
-        meta: ExecutorMeta,
-        offset: u64,
-        count: u64,
-        child: Box<dyn Executor>,
-    ) -> Self {
-        let inline_projection = InlineProjection::from_physical(meta.schema(), child.schema());
         Self::with_projection(meta, offset, count, child, inline_projection)
     }
 

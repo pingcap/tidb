@@ -600,27 +600,6 @@ impl SelectResponseIter {
         self.next_row_with_required_rows(1)
     }
 
-    /// Returns the immutable field metadata owner for a decoded response
-    /// channel. Go's `selectResult` retains this metadata across result
-    /// batches; callers that keep a chunk-backed batch can therefore clone
-    /// the `Arc` instead of materializing another `Vec<FieldType>`.
-    #[must_use]
-    pub fn field_types_shared_for_channel(&self, channel_index: usize) -> Option<Arc<[FieldType]>> {
-        self.channels
-            .iter()
-            .find(|channel| channel.channel_index == channel_index)
-            .map(|channel| Arc::clone(&channel.field_types))
-            .or_else(|| {
-                if channel_index == self.intermediate_output_types.len() {
-                    Some(Arc::clone(&self.final_field_types))
-                } else {
-                    self.intermediate_output_types
-                        .get(channel_index)
-                        .map(Arc::clone)
-                }
-            })
-    }
-
     /// Returns the next decoded row while forwarding the caller's remaining
     /// row budget to the raw response owner when another response must be
     /// pulled. A zero budget consumes nothing.

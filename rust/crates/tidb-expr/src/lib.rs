@@ -32,7 +32,6 @@ pub mod expression_errors;
 pub mod explain;
 pub mod wrap_cast;
 mod arg_eval_type;
-mod build;
 pub mod builtin;
 pub mod builtin_arithmetic;
 #[cfg(test)]
@@ -132,7 +131,6 @@ pub use field_name::{
     NonUniqueFieldName,
 };
 
-pub use build::{BuildContext, BuiltStringLength, StringLengthFunction, StringLengthSignature};
 pub use coerce::{truthy_in, truthy_of};
 pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, Level, EvalError, JsonError, NoColumns, SequenceEvalError};
 #[cfg(test)]

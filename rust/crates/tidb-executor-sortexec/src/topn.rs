@@ -382,14 +382,6 @@ where
         }
     }
 
-    /// Resolves Go `TopNExec.Concurrency` for this statement. It affects only
-    /// the post-spill worker phase, matching Go's activation boundary.
-    #[must_use]
-    pub fn with_cop_heap(mut self, cop_heap: bool) -> Self {
-        self.cop_heap = cop_heap;
-        self
-    }
-
     /// The spill workers' parallelism (at least one).
     pub fn with_parallelism(mut self, parallelism: usize) -> Self {
         self.parallelism = parallelism.max(1);

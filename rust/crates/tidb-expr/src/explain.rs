@@ -176,12 +176,10 @@ fn append_column_text(
     column: &crate::column::Column,
     output: &mut String,
 ) {
-    if !column.orig_name.is_empty() {
-        output.push_str(&column.orig_name);
-    } else if ctx.remove_column_numbers() {
+    if column.orig_name.is_empty() && ctx.remove_column_numbers() {
         output.push_str("Column");
     } else {
-        write!(output, "Column#{}", column.unique_id).expect("String writes are infallible");
+        write!(output, "{column}").expect("String writes are infallible");
     }
 }
 

@@ -1068,16 +1068,6 @@ impl SnapClient {
         self.databases.values().map(|d| (d.info.id, d)).collect()
     }
 
-    /// Go `GetTableMap`: by table ID.
-    #[must_use]
-    pub fn get_table_map(&self) -> HashMap<i64, &metautil::Table> {
-        self.databases
-            .values()
-            .flat_map(|d| d.tables.iter())
-            .filter_map(|t| t.info.as_ref().map(|i| (i.id, t)))
-            .collect()
-    }
-
     /// Go `HasBackedUpSysDB`: backups since BR 5.1.0 hold the system tables.
     #[must_use]
     pub fn has_backed_up_sys_db(&self) -> bool {

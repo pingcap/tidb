@@ -935,14 +935,6 @@ impl AutoIdAllocator {
             AllocatorBackend::Service(_) | AllocatorBackend::InMemory(_) => self.clone(),
         }
     }
-    /// Whether every ID comes from one point (the service or a step of 1).
-    pub fn is_single_point(&self) -> bool {
-        match &self.backend {
-            AllocatorBackend::Cached(c) => c.is_single_point(),
-            AllocatorBackend::Service(_) => true,
-            AllocatorBackend::InMemory(_) => false,
-        }
-    }
     /// Go `Allocator.Alloc(ctx, 1, increment, offset)`: the next ID.
     pub fn alloc(&self, increment: u64, offset: u64) -> Result<u64, AutoIdError> {
         self.alloc_batch(1, increment, offset).map(|(_, max)| max)
@@ -1023,13 +1015,6 @@ impl AutoIdAllocator {
                 .alloc(&AutoIdCall::background(), 0, 1, 1)
                 .map(|(_, max)| max.wrapping_add(1)),
             AllocatorBackend::InMemory(m) => Ok(m.next()),
-        }
-    }
-    /// Reserves one ID from the shared counter.
-    pub fn advance_global_one(&self) -> Result<u64, AutoIdError> {
-        match &self.backend {
-            AllocatorBackend::Cached(c) => c.advance_global_one(),
-            AllocatorBackend::Service(_) | AllocatorBackend::InMemory(_) => self.alloc(1, 1),
         }
     }
     /// Go `Rebase(ctx, value, true)`: rebases, reserving from the counter.
@@ -1154,24 +1139,6 @@ impl PreparedAutoIdRebase {
     /// `NextGlobalAutoID` without FORCE.
     pub const fn next(&self) -> u64 {
         self.next
-    }
-
-    /// Go `onRebaseAutoID`'s own `adjustNewBaseToNextGlobalID`, run when the
-    /// job executes rather than when the statement admitted it: without FORCE
-    /// the base rises to the CURRENT `NextGlobalAutoID`, which an earlier
-    /// sub-job of the same multi-schema change may have moved. Returns the
-    /// `(requested, used)` pair Go words its job warning with when it moved.
-    pub fn readjust_to_current_global(&mut self) -> Result<Option<(u64, u64)>, AutoIdError> {
-        if self.force {
-            return Ok(None);
-        }
-        let global = self.allocator.next_global().map_err(AutoIdError::Store)?;
-        if !exceeds(global, self.next, self.allocator.unsigned) {
-            return Ok(None);
-        }
-        let requested = self.next;
-        self.next = global;
-        Ok(Some((requested, global)))
     }
 
     /// Go `onRebaseAutoID` then the schema reload: the shared counter moves
@@ -1425,27 +1392,6 @@ impl CachedAutoIdAllocator {
     /// The next id beyond all ranges reserved in the shared store.
     pub fn next_global(&self) -> Result<u64, AutoIdStoreError> {
         self.store().next_global()
-    }
-
-    /// Advances the shared counter by one for a DDL validation and discards
-    /// this node's old reservation. Go performs this directly through the
-    /// meta accessor before changing AUTO_RANDOM bits; the next table object
-    /// therefore starts above the new shared high-water mark.
-    pub fn advance_global_one(&self) -> Result<u64, AutoIdError> {
-        let (base, end) = self
-            .store()
-            .reserve(1, self.unsigned)
-            .map_err(AutoIdError::Store)?;
-        if end == base {
-            return Err(AutoIdError::Exhausted);
-        }
-        *self.state.cache.lock().expect("auto id cache poisoned") = AutoIdRange {
-            base: end,
-            end: 0,
-            step: self.initial_step,
-            last_reserve_at: Instant::now(),
-        };
-        Ok(end)
     }
 
     /// Go `Allocator.Rebase` with `allocIDs == true`: the arm every DML write

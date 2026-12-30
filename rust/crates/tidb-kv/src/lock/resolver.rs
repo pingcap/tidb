@@ -125,47 +125,6 @@ pub struct SnapshotLockSet {
 }
 
 impl SnapshotLockSet {
-    /// Go's per-`KVSnapshot` scoping: entering a read at a DIFFERENT
-    /// timestamp discards every earlier classification, because ignore/access
-    /// verdicts are relative to the version they were decided at. A lock
-    /// bypassed as "committed after my snapshot" at `start_ts` may be exactly
-    /// the committed value a `for_update_ts` retry exists to observe; a stale
-    /// stamp would make TiKV skip that lock forever, a sticky stale read.
-    pub fn rescope(&mut self, read_ts: u64) {
-        if self.classified_at != Some(read_ts) {
-            // Go `KVSnapshot.SetSnapshotTS`
-            // (`txnkv/txnsnapshot/snapshot.go:189-202`) clears exactly ONE of
-            // the two sets -- `s.resolvedLocks = util.TSSet{}`, "remove the
-            // minCommitTS pushed information" -- and deliberately leaves
-            // `committedLocks` standing. That asymmetry is right: `ignore`
-            // carries this reader's pushed-min-commit-ts decisions, which are
-            // relative to the version they were made at, while `access`
-            // records that a transaction COMMITTED at or before the reader --
-            // and that fact stays true at any LATER version.
-            //
-            // It does not stay true at an EARLIER one, and this reader does
-            // move backwards: `for_update_ts` is statement-local, so the
-            // statement after a retried one reads at the transaction's
-            // `start_ts` again. Go never has to answer this because it does
-            // not reuse the object across the drop -- once
-            // `forUpdateTS != startTS`, `base.go:459-467` hands every
-            // statement a brand-new `KVSnapshot` whose `resolvedLocks` and
-            // `committedLocks` are both empty, and `SetSnapshotTS`
-            // (`snapshot.go:187-201`) only ever moves a reused one FORWARD.
-            // Carrying `access` down would tell TiKV to read THROUGH a lock
-            // whose commit is in the future of the new read -- surfacing a
-            // later commit to an earlier reader.
-            if self
-                .classified_at
-                .is_some_and(|previous| read_ts < previous)
-            {
-                self.access.clear();
-            }
-            self.ignore.clear();
-            self.classified_at = Some(read_ts);
-        }
-    }
-
     /// Go `ClientHelper.ResolveLocks`: whatever the resolver classified is put
     /// into the reader's sets and stays there for the SNAPSHOT's life (see
     /// [`Self::rescope`] for the version boundary).

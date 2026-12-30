@@ -73,14 +73,6 @@ impl<PdC: PdClient> TikvStoreClient<PdC> {
         }
     }
 
-    /// The worker's halves with `resolver` resolving locks, as Go's tests and
-    /// `RunGCJob` hand the worker their own `regionLockResolver`.
-    #[must_use]
-    pub fn with_region_lock_resolver(mut self, resolver: Arc<dyn RegionLockResolver>) -> Self {
-        self.region_lock_resolver = resolver;
-        self
-    }
-
     /// The store beneath.
     #[must_use]
     pub fn store(&self) -> &KvStore<PdC> {

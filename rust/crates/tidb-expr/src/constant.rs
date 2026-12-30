@@ -139,17 +139,6 @@ impl Constant {
             .ok_or(EvalError::Unsupported("constant has no result type"))
     }
 
-    /// Evaluates Go's typed Constant entrypoint in its current result domain.
-    /// Typed evaluation reads the raw deferred value; generic Eval's ConvertTo
-    /// would incorrectly fit decimal shape and alter conversion diagnostics.
-    pub fn eval_typed_on_row(
-        &self,
-        ctx: &dyn crate::Columns,
-        row: tidb_chunk::row::Row<'_>,
-    ) -> Result<Datum, EvalError> {
-        self.eval_typed_as_on_row(ctx, row, self.get_type(ctx)?.eval_type())
-    }
-
     /// Calls the requested typed entrypoint, which can differ from this
     /// constant's own type when a deferred parent forwards vector evaluation.
     pub fn eval_typed_as_on_row(

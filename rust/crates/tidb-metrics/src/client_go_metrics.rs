@@ -263,39 +263,6 @@ pub fn is_internal_request(request_source: &str) -> bool {
 }
 
 
-/// Go `storeMetrics.updateRPCMetrics` (`client.go:894-928`): charges one RPC
-/// attempt's wall time to `tidb_tikvclient_request_seconds` (histogram) and
-/// `tidb_tikvclient_source_request_seconds` (summary). The store label is the
-/// peer store id; `scope` is `FormatBool(internal)`; the summary's `source`
-/// label carries the raw request source ("" for user traffic).
-pub fn observe_send_request_seconds(
-    cmd_type: &str,
-    store_id: u64,
-    stale_read: bool,
-    request_source: &str,
-    seconds: f64,
-) {
-    let store = store_id.to_string();
-    let stale = if stale_read { "true" } else { "false" };
-    let scope = if is_internal_request(request_source) {
-        "true"
-    } else {
-        "false"
-    };
-    let metrics = tikv_client::metrics::global_metrics();
-    if let Some(hist) = metrics.histogram_vec("TiKVSendReqHistogram") {
-        hist.with_label_values(&[cmd_type, &store, stale, scope])
-            .observe(seconds);
-    }
-    if let Some(summary) = metrics.summary_vec("TiKVSendReqBySourceSummary") {
-        if let Ok(observer) =
-            summary.with_label_values(&[cmd_type, &store, stale, scope, request_source])
-        {
-            observer.observe(seconds);
-        }
-    }
-}
-
 /// Every client-go family under the `tidb`/`tikvclient` namespace as
 /// (fq name, help, kind), for the exposition header shim: Go's registry
 /// emits HELP/TYPE for registered-but-childless histogram vecs, and this

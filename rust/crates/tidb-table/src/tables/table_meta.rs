@@ -344,27 +344,6 @@ impl Index {
             .any(|length| *length != UNSPECIFIED_LENGTH)
     }
 
-    /// The leading key parts whose order is the COLUMN's order, which is the
-    /// only order an index scan can hand to an `ORDER BY`.
-    ///
-    /// Go reaches the same answer from the other side: `matchIndicesProp`
-    /// (`pkg/planner/core/operator/logicalop/logical_index_scan.go`) rejects
-    /// the property as soon as one sort item lands on a key part with a
-    /// declared length. Cutting the list here rather than testing each item
-    /// makes that unrepresentable: entries beyond the cut never reach a
-    /// comparison at all. Captured from real TiDB: `select a from t order by
-    /// a` over `key idx(a(3))` plans `Sort` over `TableFullScan`, not an
-    /// ordered index read.
-    #[must_use]
-    pub fn ordered_column_offsets(&self) -> &[usize] {
-        let ordered = self
-            .prefix_lengths()
-            .iter()
-            .take_while(|length| **length == UNSPECIFIED_LENGTH)
-            .count();
-        &self.column_offsets[..ordered]
-    }
-
     /// Whether this index stores enough of the column at `offset` to ANSWER a
     /// read of it, which is Go's `isIndexColsCoveringCol`
     /// (`pkg/planner/core/operator/logicalop/logical_datasource.go`): the key
@@ -495,59 +474,6 @@ impl crate::column::Column {
         }
     }
 
-    /// The column as Go's infoschema holds it once the DDL that built it
-    /// returns: the job carries the `ColumnInfo` through `encoding/json`, the
-    /// owner writes it to meta the same way, and `infoschema.Builder` reads
-    /// it back, so every Go string of the column -- the `FieldType`'s
-    /// `Elems`, `DefaultValue`, `OriginDefaultValue`, `Comment` -- has each
-    /// byte that is not UTF-8 replaced by U+FFFD (`encodeState.string`). The
-    /// DDL validates against the raw bytes first (a latin1 client's
-    /// `ENUM('d\xE9') DEFAULT 'd\xE9'` is admitted), and what it stores is
-    /// the replaced form. A BIT default is the exception: Go keeps it in the
-    /// base64 `DefaultValueBit`/`OriginDefaultValueBit`, which round-trip
-    /// exactly. A LOCAL temporary table never reaches meta and must not be
-    /// passed through here.
-    pub fn reload_from_meta_json(&mut self) {
-        let mut info = self.info.write();
-        info.field_type = FieldType::from_json(
-            &info
-                .field_type
-                .to_json()
-                .expect("a column FieldType always encodes as Go JSON"),
-        )
-        .expect("Go JSON a FieldType encoded decodes back");
-        let bit = info.field_type.code() == tidb_datatype::FieldTypeCode::Bit;
-        if !bit {
-            if let Some(crate::column_default::ColumnDefault::Value(value)) =
-                &mut self.default_value
-            {
-                *value = go_json_string_round_trip(std::mem::take(value));
-            }
-            if let Some(value) = &mut self.origin_default {
-                *value = go_json_string_round_trip(std::mem::take(value));
-            }
-        }
-        go_json_text_round_trip(&mut info.comment);
-        // `Name` and the expression strings are Go strings of the
-        // `ColumnInfo` too. The generated expression's dependency names are
-        // this table's column names, replaced alike.
-        let mut name = info.name.original().to_owned();
-        go_json_text_round_trip(&mut name);
-        info.name = tidb_ast::CiString::new(name);
-        drop(info);
-        if let Some(generated) = &mut self.generated {
-            go_json_text_round_trip(&mut generated.expr_text);
-            generated
-                .dependencies
-                .iter_mut()
-                .for_each(go_json_text_round_trip);
-        }
-        if let Some(crate::column_default::ColumnDefault::Computed(computed)) =
-            &mut self.default_value
-        {
-            go_json_text_round_trip(&mut computed.text);
-        }
-    }
 }
 
 /// A Go string after `encoding/json`: each byte that is not UTF-8 (carried
@@ -556,28 +482,6 @@ pub fn go_json_text_round_trip(text: &mut String) {
     if tidb_hack::raw_bytes::contains_escapes(text) {
         *text =
             tidb_goruntime::decode_go_utf8_lossy(tidb_hack::raw_bytes::str_to_bytes(text).as_ref());
-    }
-}
-
-/// A stored default after `encoding/json`: Go keeps a column default as a
-/// Go string, so its bytes come back with each byte that is not UTF-8 read
-/// as U+FFFD; a value of any other kind has no string to replace.
-fn go_json_string_round_trip(value: Datum) -> Datum {
-    let replaced = |bytes: &[u8]| tidb_goruntime::decode_go_utf8_lossy(bytes).into_bytes();
-    match value {
-        Datum::String(string) => {
-            Datum::new_collation_string_datum(replaced(string.bytes()), string.collation())
-        }
-        Datum::Bytes(bytes) => Datum::Bytes(replaced(&bytes)),
-        Datum::Enum(member, collation) => Datum::Enum(
-            tidb_datatype::MysqlEnum::new(replaced(member.name_bytes()), member.value()),
-            collation,
-        ),
-        Datum::Set(members, collation) => Datum::Set(
-            tidb_datatype::MysqlSet::new(replaced(members.name_bytes()), members.value()),
-            collation,
-        ),
-        other => other,
     }
 }
 

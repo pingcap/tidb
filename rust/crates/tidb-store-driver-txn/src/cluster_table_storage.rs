@@ -71,21 +71,6 @@ use tidb_store_driver_error::pessimistic_lock_error::{
     go_error_to_sql_error, lock_error_to_sql_error, write_conflict_sql_error,
 };
 
-/// Converts a direct system-table mutation plan into the session transaction
-/// buffer used by the ordinary pessimistic statement path.
-///
-/// Statistics restricted SQL and user SQL produce the same TiKV mutation
-/// kinds. Keeping this conversion here makes both paths apply the same lazy
-/// INSERT assertions and lock-key classifier.
-#[must_use]
-pub fn mutation_buffer_from_mutations(
-    mutations: Vec<BufferMutation>,
-) -> Result<MutationBuffer, StorageError> {
-    let buffer = MutationBuffer::new();
-    stage_mutations(&buffer, mutations)?;
-    Ok(buffer)
-}
-
 /// Stages direct mutation-plan output into an existing transaction buffer.
 pub fn stage_mutations(
     buffer: &MutationBuffer,

@@ -253,16 +253,9 @@ pub(crate) struct UniquePointRead {
 }
 
 impl UniquePointRead {
-    pub fn get(
-        self,
-        store: &dyn TableStorage,
-    ) -> Result<Option<TableHandle>, KvTableError> {
-        Ok(self.get_with_partition(store)?.map(|(handle, _)| handle))
-    }
-
-    /// [`Self::get`] plus the partition a GLOBAL index entry records for its
-    /// row (Go `tablecodec.SplitIndexValue(value).PartitionID`).
-    pub(crate) fn get_with_partition(
+    /// The entry's handle and the partition a GLOBAL index entry records for
+    /// its row (Go `tablecodec.SplitIndexValue(value).PartitionID`).
+    pub(crate) fn get(
         self,
         store: &dyn TableStorage,
     ) -> Result<Option<(TableHandle, Option<i64>)>, KvTableError> {
@@ -1748,21 +1741,6 @@ impl TableCommon {
             .map_err(KvTableError::from)
     }
 
-    /// Looks a row handle up through a unique index, the point-get Go plans as
-    /// `PointGetPlan` on a unique key. `None` when no entry matches.
-    pub fn lookup_unique(
-        &self,
-        store: &dyn TableStorage,
-        index_id: i64,
-        values: &[Datum],
-        zone: &SessionTimeZone,
-    ) -> Result<Option<TableHandle>, KvTableError> {
-        match self.unique_point_read(index_id, values, zone)? {
-            Some(read) => read.get(store),
-            None => Ok(None),
-        }
-    }
-
     /// [`Self::lookup_unique`] plus the partition a global index entry
     /// records for its row.
     pub fn lookup_unique_with_partition(
@@ -1773,7 +1751,7 @@ impl TableCommon {
         zone: &SessionTimeZone,
     ) -> Result<Option<(TableHandle, Option<i64>)>, KvTableError> {
         match self.unique_point_read(index_id, values, zone)? {
-            Some(read) => read.get_with_partition(store),
+            Some(read) => read.get(store),
             None => Ok(None),
         }
     }

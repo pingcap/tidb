@@ -140,8 +140,8 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select id, c1, c2, c3 from t use index(k2) where c2 in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[1, 2, 3, 4, 5, 6, 0, 1, 2, 3])],
         cost: [
-            cost(210, 43716, 162, 35648, "Cop 2, TSO 1"),
-            cost(221, 44169, 176, 35648, "Cop 2, TSO 1"),
+            cost(215, 45556, 162, 35648, "Cop 2, TSO 1"),
+            cost(226, 46009, 176, 35648, "Cop 2, TSO 1"),
         ],
     },
     // `select_random_ranges`: a count over index ranges.

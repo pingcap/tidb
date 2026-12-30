@@ -254,7 +254,7 @@ fn string_integer_result(
                 value.map(|bytes| i64::from(bytes.first().copied().unwrap_or(0)))
             })),
             CharLengthUtf8 => result.write_int64_rows(values.map(|value| {
-                value.map(|bytes| crate::build::go_utf8_rune_count(bytes) as i64)
+                value.map(|bytes| tidb_datatype::go_rune_count(bytes) as i64)
             })),
             Ord => {
                 let charset = argument
@@ -1206,7 +1206,7 @@ fn index_short_tail<const N: usize>(hay: &[u8], needle: &[u8; N]) -> Option<usiz
 
 fn search_length<const BINARY: bool>(bytes: &[u8], has_start: bool) -> usize {
     if !BINARY && has_start && !bytes.is_ascii() {
-        crate::build::go_utf8_rune_count(bytes)
+        tidb_datatype::go_rune_count(bytes)
     } else {
         bytes.len()
     }
@@ -1271,7 +1271,7 @@ fn search_position<const BINARY: bool, const CI: bool>(
         let offset = if BINARY || offset == 0 || hay[..offset].is_ascii() {
             offset
         } else {
-            crate::build::go_utf8_rune_count(&hay[..offset])
+            tidb_datatype::go_rune_count(&hay[..offset])
         };
         start + offset as i64 + 1
     })
@@ -2306,9 +2306,9 @@ fn pad_malformed_text(
     left: bool,
     output: &mut ByteRow<'_>,
 ) -> Result<(), EvalError> {
-    use crate::build::go_utf8_rune_count;
+    use tidb_datatype::go_rune_count;
     use tidb_goruntime::go_utf8_text;
-    let units = go_utf8_rune_count(source);
+    let units = go_rune_count(source);
     if width <= units {
         let text = go_utf8_text(source);
         let prefix = text_prefix(&text, width);
@@ -2316,7 +2316,7 @@ fn pad_malformed_text(
         output.append(prefix);
     } else if !pattern.is_empty() {
         let needed = width - units;
-        let copies = needed / go_utf8_rune_count(pattern) + 1;
+        let copies = needed / go_rune_count(pattern) + 1;
         let pattern = pattern.repeat(copies);
         if left {
             let pattern = go_utf8_text(&pattern);

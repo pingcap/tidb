@@ -693,17 +693,6 @@ pub fn push_down_exprs(
     })
 }
 
-/// [`push_down_exprs`] that reports each refusal as Go's `PushDownContext`
-/// does (`canScalarFuncPushDown`'s warning).
-pub fn push_down_exprs_reporting(
-    filters: Vec<Expression>,
-    store: crate::infer_pushdown::StoreType,
-    blacklist: &crate::infer_pushdown::ExprPushDownBlacklist,
-    report: &dyn Fn(String),
-) -> (Vec<Expression>, Vec<Expression>) {
-    push_down_exprs_with_extra_info(filters, store, blacklist, false, report)
-}
-
 /// Go `PushDownExprsWithExtraInfo`: `can_enum_push` lets an enum-typed
 /// expression itself reach TiFlash (`canExprPushDown`).
 pub fn push_down_exprs_with_extra_info(

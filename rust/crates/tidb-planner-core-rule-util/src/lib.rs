@@ -124,15 +124,6 @@ fn replace_column_of_expr_inner(
     }
 }
 
-/// Go `IsColsAllFromOuterTable`.
-#[must_use]
-pub fn is_cols_all_from_outer_table(columns: &[Column], outer_ids: &BTreeSet<i64>) -> bool {
-    !columns.is_empty()
-        && columns
-            .iter()
-            .all(|column| outer_ids.contains(&column.unique_id))
-}
-
 /// Go `IsColFromInnerTable`.
 #[must_use]
 pub fn is_col_from_inner_table(columns: &[Column], inner_ids: &BTreeSet<i64>) -> bool {

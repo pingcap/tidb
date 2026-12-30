@@ -593,24 +593,6 @@ impl std::fmt::Display for StatsInfo {
     }
 }
 
-/// Go `ToString`, used by statistics tests.
-pub fn group_ndvs_to_string(groups: &[GroupNdv]) -> String {
-    let values = groups
-        .iter()
-        .map(|group| {
-            let cols = group
-                .columns
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("{{[{cols}] {}}}", group.ndv)
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!("[{values}]")
-}
-
 /// Go `DeriveLimitStats`.
 pub fn derive_limit_stats(child: &StatsInfo, limit_count: f64) -> StatsInfo {
     child.derive_limit_stats(limit_count)

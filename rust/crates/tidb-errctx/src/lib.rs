@@ -239,14 +239,6 @@ impl Context {
         }
     }
 
-    /// Source `WithErrGroupLevel`: a copy with one group's level replaced.
-    pub fn with_err_group_level(&self, err_group: ErrGroup, level: Level) -> Self {
-        Self {
-            level_map: self.level_map.with_level(err_group, level),
-            warn_handler: Arc::clone(&self.warn_handler),
-        }
-    }
-
     /// Source `WithErrGroupLevels`: a copy with the whole map replaced.
     pub fn with_err_group_levels(&self, levels: LevelMap) -> Self {
         Self {

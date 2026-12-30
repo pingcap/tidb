@@ -656,21 +656,9 @@ impl FieldType {
         self
     }
 
-    /// Adds flags across the complete Go `uint` word.
-    pub const fn with_added_raw_flags(mut self, flags: u64) -> Self {
-        self.flags |= flags;
-        self
-    }
-
     /// Keeps only source flags selected by the mask with bitwise AND.
     pub const fn with_and_flags(mut self, flags: u32) -> Self {
         self.flags &= flags as u64;
-        self
-    }
-
-    /// Keeps only flags selected by a complete Go `uint` mask.
-    pub const fn with_and_raw_flags(mut self, flags: u64) -> Self {
-        self.flags &= flags;
         self
     }
 
@@ -680,21 +668,9 @@ impl FieldType {
         self
     }
 
-    /// Toggles flags across the complete Go `uint` word.
-    pub const fn with_toggled_raw_flags(mut self, flags: u64) -> Self {
-        self.flags ^= flags;
-        self
-    }
-
     /// Removes source flags with bitwise AND-NOT.
     pub const fn with_removed_flags(mut self, flags: u32) -> Self {
         self.flags &= !(flags as u64);
-        self
-    }
-
-    /// Removes flags across the complete Go `uint` word.
-    pub const fn with_removed_raw_flags(mut self, flags: u64) -> Self {
-        self.flags &= !flags;
         self
     }
 

@@ -239,31 +239,6 @@ impl TableCommon {
         self.update_meta(|meta| meta.auto_id_cache = i64::try_from(cache).unwrap_or(i64::MAX));
     }
 
-    /// Go's `AUTO_INCREMENT=n` table option: the first id the table hands out.
-    ///
-    /// Go seeds the allocator so the next id is `n`, so `AUTO_INCREMENT=100`
-    /// at CREATE makes the first row land on 100. On an existing table
-    /// (`ALTER TABLE ... AUTO_INCREMENT=n`) it is a Rebase, which only ever
-    /// moves the counter UP -- naming a smaller number leaves it alone.
-    ///
-    /// `next_id` carries the option's 64-bit PATTERN (Go's
-    /// `int64(opt.UintValue)`), and `rebase_to_next` reads it in the auto
-    /// column's own domain -- Go's `adjustNewBaseToNextGlobalID`, which is
-    /// why `ALTER TABLE ... AUTO_INCREMENT = 18446744073709551615` really does
-    /// move a `BIGINT UNSIGNED` counter to the top of its range while the same
-    /// number on a signed column is a negative base and moves nothing.
-    /// CREATE does NOT share that domain-aware read; see
-    /// `auto_increment_option`'s caller.
-    ///
-    /// Go's CREATE stores the base in meta (`CreateTableAndSetAutoID`) and the
-    /// table's allocator is loaded empty, so the first draw reserves the
-    /// default step from that base rather than an adapted one.
-    pub fn rebase_auto_increment(&mut self, next_id: i64) -> Result<(), AutoIdStoreError> {
-        self.auto_id.rebase_to_next(next_id as u64)?;
-        self.auto_id.forget_reservation();
-        Ok(())
-    }
-
     /// Go `t.Allocators(ctx).Get(autoid.AutoIncrementType).Rebase(ctx, id,
     /// true)`: a written id moves the counter past it, and the store crossing
     /// reserves a window, so an ascending run of written ids pays the

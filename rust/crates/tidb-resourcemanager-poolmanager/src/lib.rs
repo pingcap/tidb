@@ -181,18 +181,6 @@ impl<T> Channel<T> {
         }
     }
 
-    /// Sends unless a cancellation channel becomes ready.
-    #[doc(hidden)]
-    pub fn send_or_cancel(&self, value: T, cancelled: &tidb_goruntime::chan::Receiver<()>) -> bool {
-        let Some(sender) = self.sender() else {
-            return false;
-        };
-        tidb_goruntime::select! {
-            send(sender, value) -> result => result.is_ok(),
-            recv(self.inner.closed) -> _ => false,
-            recv(cancelled) -> _ => false,
-        }
-    }
 }
 
 /// A source task channel.

@@ -553,15 +553,6 @@ impl RowDecoder {
         self.decoded_offsets.iter().copied().collect()
     }
 
-    /// The stored columns the decoder reads: its offsets less the generated ones.
-    pub fn physical_offsets(&self) -> Vec<usize> {
-        self.decoded_offsets
-            .iter()
-            .copied()
-            .filter(|offset| !self.generated_offsets.contains(offset))
-            .collect()
-    }
-
     /// The handle a record `key` encodes.
     pub fn record_handle(&self, key: &[u8]) -> Result<TableHandle, KvTableError> {
         if self.common_handle_offsets.is_empty() {

@@ -815,26 +815,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         Ok(resolved)
     }
 
-    /// Go `rewriteGbyExprs(ctx, p, gby, items)`
-    /// (`logical_plan_builder.go:4066`): build each resolved item against the
-    /// child plan.
-    ///
-    /// # Errors
-    ///
-    /// The expression build error for any item.
-    pub fn rewrite_gby_exprs(
-        &mut self,
-        items: &[Expr],
-        schema: &Schema,
-        names: &[FieldName],
-        markers: &BTreeMap<MarkerKind, Vec<Column>>,
-    ) -> Result<Vec<Expression>, PlanError> {
-        items
-            .iter()
-            .map(|item| self.rewrite_scalar(item, schema, names, markers))
-            .collect()
-    }
-
     /// Plan-aware GROUP BY rewriting, retaining qualified columns hidden by a
     /// coalesced `USING`/`NATURAL` join in its `FullSchema` lookup.
     ///
