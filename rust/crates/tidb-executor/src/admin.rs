@@ -1382,14 +1382,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         for row in rows {
             let Some(name) = row
                 .first()
-                .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                .and_then(Datum::text)
             else {
                 continue;
             };
             let name = crate::blacklist_name(&name);
             let store_types = row
                 .get(1)
-                .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                .and_then(Datum::text)
                 .unwrap_or_default();
             let value =
                 loaded.get(&name).copied().unwrap_or(0) | crate::blacklist_store_mask(&store_types);
@@ -1410,7 +1410,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         for row in rows {
             if let Some(name) = row
                 .first()
-                .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                .and_then(Datum::text)
             {
                 loaded.insert(name);
             }

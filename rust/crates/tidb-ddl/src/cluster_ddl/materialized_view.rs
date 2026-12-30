@@ -2350,7 +2350,7 @@ pub fn build_create_materialized_view_data(
                     &[],
                 )?;
                 let option = |index: usize| {
-                    options.first().and_then(|row| row.get(index)).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default()
+                    options.first().and_then(|row| row.get(index)).and_then(tidb_datatype::Datum::text).unwrap_or_default()
                 };
                 build_create_materialized_view_import_sql(
                     &build.schema_name,

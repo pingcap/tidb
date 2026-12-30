@@ -958,7 +958,7 @@ fn prepared_statement_parameters() {
         .unwrap();
     match output {
         StmtOutput::Rows { rows, .. } => {
-            assert_eq!(datum_text(&rows[0][0]).unwrap(), "two");
+            assert_eq!(rows[0][0].text().unwrap(), "two");
         }
         other => panic!("expected rows, got {other:?}"),
     }
@@ -1178,7 +1178,7 @@ fn session_migration_exports_and_restores_variables_and_prepared_statements() {
         panic!("migration must return state and token columns")
     };
     assert_eq!(rows[0].len(), 2);
-    let state = crate::datum_text(&rows[0][0]).unwrap();
+    let state = rows[0][0].text().unwrap();
     let mut target = Session::with_catalog(source.catalog.clone());
     target
         .run(&format!(
@@ -1214,7 +1214,7 @@ fn session_migration_carries_hypothetical_indexes() {
     else {
         panic!("migration must return state and token columns")
     };
-    let state = crate::datum_text(&rows[0][0]).unwrap();
+    let state = rows[0][0].text().unwrap();
     assert!(state.contains("hypo-indexes"), "{state}");
     let mut target = Session::with_catalog(source.catalog.clone());
     target
@@ -1228,7 +1228,7 @@ fn session_migration_carries_hypothetical_indexes() {
     else {
         panic!("rows expected")
     };
-    let create = crate::datum_text(&rows[0][1]).unwrap();
+    let create = rows[0][1].text().unwrap();
     assert!(
         create.contains("KEY `hypo_bc` (`b`,`c`) /* HYPO INDEX */"),
         "{create}"
@@ -1732,7 +1732,7 @@ fn show_session_states_signs_a_token_for_the_logged_in_user_like_go() {
     else {
         panic!("SHOW SESSION_STATES returns rows")
     };
-    let token = crate::datum_text(&rows[0][1]).expect("a token for the logged-in user");
+    let token = rows[0][1].text().expect("a token for the logged-in user");
     tidb_sessionstates::validate_session_token(token.as_bytes(), "migrated", "%").unwrap();
     let error =
         tidb_sessionstates::validate_session_token(token.as_bytes(), "another_user", "%").unwrap_err();

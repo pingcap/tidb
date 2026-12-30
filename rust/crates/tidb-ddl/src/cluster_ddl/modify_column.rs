@@ -3595,7 +3595,7 @@ pub fn check_modify_column_data(
         ));
     }
     // Go `datumToStringNoErr`.
-    let shown = value.sql_bytes().unwrap_or_default();
+    let shown = value.to_bytes().unwrap_or_default();
     Err((
         true,
         tidb_terror::MysqlError::from_terror(

@@ -564,7 +564,7 @@ fn get_uncommitted_txn_ids(
         let txn_id = row.get(1).map_or(0, tidb_datatype::Datum::get_int64);
         let related_table_ids = row
             .first()
-            .map(|datum| String::from_utf8_lossy(datum.go_bytes()).into_owned())
+            .map(|datum| datum.get_string().into_owned())
             .unwrap_or_default();
         if related_table_ids.is_empty() {
             continue;

@@ -341,7 +341,7 @@ fn run_routes_session_statements() {
                 ["Variable_name", "Value"]
             );
             assert_eq!(rows.len(), 1);
-            assert_eq!(datum_text(&rows[0][0]).unwrap(), "autocommit");
+            assert_eq!(rows[0][0].text().unwrap(), "autocommit");
         }
         other => panic!("expected rows, got {other:?}"),
     }

@@ -315,11 +315,7 @@ fn provision_accounts_on_worker(
             .map_err(|error| error.to_string())?
             .map_err(|error| error.message)
     };
-    let text = |datum: &Datum| match datum {
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        other => format!("{other:?}"),
-    };
+    let text = |datum: &Datum| datum.text().unwrap_or_default();
     let existing: Vec<(String, String, String, String)> =
         run("SELECT user, host, authentication_string, plugin FROM mysql.user")?
             .iter()

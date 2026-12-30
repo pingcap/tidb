@@ -159,6 +159,12 @@ HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code 
     ("static_type_or_bigint", "tidb-expr/src/", "",
      r'\.(?:static_type\(\)|ret_type)\s*\.c(?:loned|lone)\(\)\s*\.unwrap_or_else\(\|\|\s*\{?\s*(?:(?:\w+::)*SharedFieldType::new\()?(?:\w+::)*FieldType::new\((?:\w+::)*LongLong\)'),
     ("unsupported_ddl", "tidb-dbterror/src/lib.rs", "", r'from_terror\(\s*&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL\s*\.gen_with_stack\('),
+    ("Datum::get_string", "tidb-datatype/src/", "",
+     r'Datum::(?:String|Bytes)\((\w+)\)\)?\s*=>\s*(?:Some\()?String::from_utf8_lossy\(\1(?:\.bytes\(\))?\)'),
+    ("Datum::to_bytes_ref", "tidb-datatype/src/", "",
+     r'Datum::Int\((\w+)\)\s*=>\s*(?:\w+\()*\1\.to_string\(\)(?:\.into_bytes\(\))?\)*,\s*(?:\w+::)*Datum::UInt\((\w+)\)\s*=>\s*(?:\w+\()*\2\.to_string\(\)'),
+    ("with_truncate_level", "tidb-exprctx/src/", "",
+     r'\.with_ignore_truncate_err\([^;]{0,60}?Level::Ignore\)\s*\.with_truncate_as_warning\([^;]{0,60}?Level::Warn\)'),
 )]
 # A table's row is mostly punctuation: a run of rows holds fewer names.
 TABLE_NAMES = 4

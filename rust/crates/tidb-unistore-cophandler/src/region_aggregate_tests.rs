@@ -85,7 +85,7 @@ fn region_aggregate_matches_go_wire_fixture() {
                     .map(|v| match v {
                         Datum::Null => "null".to_owned(),
                         Datum::Real(v) | Datum::Float32(v) => format!("real:{:016x}", v.to_bits()),
-                        v => format!("value:{}", hex(&v.sql_bytes().unwrap())),
+                        v => format!("value:{}", hex(&v.to_bytes().unwrap())),
                     })
                     .collect::<Vec<_>>()
                     .join(";"))

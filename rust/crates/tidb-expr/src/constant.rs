@@ -225,7 +225,7 @@ impl Constant {
                 _ => Err(EvalError::Unsupported("constant is not in its real domain")),
             },
             EvalType::String => Ok(Datum::String(tidb_datatype::StringDatum::new(
-                value.sql_bytes().map_err(|_| {
+                value.to_bytes().map_err(|_| {
                     EvalError::Unsupported("constant cannot be converted to string")
                 })?,
                 field

@@ -209,10 +209,10 @@ impl AccountState {
                 if row.len() != 3 || can_read_all {
                     return row.len() == 3;
                 }
-                let Some(user) = tidb_datatype::datum_text::sysvar_datum_text(&row[0]) else {
+                let Some(user) = row[0].text() else {
                     return false;
                 };
-                let Some(host) = tidb_datatype::datum_text::sysvar_datum_text(&row[1]) else {
+                let Some(host) = row[1].text() else {
                     return false;
                 };
                 let is_self = registry

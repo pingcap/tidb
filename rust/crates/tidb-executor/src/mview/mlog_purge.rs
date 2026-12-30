@@ -323,7 +323,7 @@ fn set_var<S: MvSession>(session: &mut S, name: &str, value: &str) -> Result<(),
 fn read_vars<S: MvSession>(session: &mut S, names: &[&str]) -> Result<Vec<String>, DriverError> {
     let select = format!("SELECT {}", names.iter().map(|name| format!("@@SESSION.{name}")).collect::<Vec<_>>().join(", "));
     let rows = sys_sql(session, &select, &[])?;
-    Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
+    Ok(rows.first().map(|row| row.iter().map(|datum| datum.text().unwrap_or_default()).collect()).unwrap_or_default())
 }
 
 /// A session variable's value before the purge changed it.

@@ -416,7 +416,7 @@ fn get_plan_exec_info(pool: &dyn PlanExploreSessionPool, plan_digest: &str) -> R
         total_time: int(3),
         plan: row
             .get(4)
-            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .and_then(Datum::text)
             .unwrap_or_default(),
     }))
 }

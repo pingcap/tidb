@@ -1122,8 +1122,7 @@ fn year_zero_string(value: &Datum, source: Option<&tidb_datatype::FieldType>) ->
 /// decoding it as U+FFFD stops them where Go stops.
 fn string_text(value: &Datum) -> Option<std::borrow::Cow<'_, str>> {
     match value {
-        Datum::String(value) => Some(String::from_utf8_lossy(value.bytes())),
-        Datum::Bytes(value) => Some(String::from_utf8_lossy(value)),
+        Datum::String(_) | Datum::Bytes(_) => Some(value.get_string()),
         _ => None,
     }
 }

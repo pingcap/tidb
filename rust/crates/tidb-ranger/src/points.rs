@@ -1173,7 +1173,7 @@ impl<'a> Builder<'a> {
                 return get_full_range();
             }
         };
-        let Ok(pattern) = pattern_value.sql_bytes() else {
+        let Ok(pattern) = pattern_value.to_bytes() else {
             self.err = Some(PointBuilderError::Unsupported(
                 "pattern is not printable".to_owned(),
             ));

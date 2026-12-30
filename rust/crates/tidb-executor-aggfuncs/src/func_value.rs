@@ -144,7 +144,7 @@ impl ValueEvaluator {
             (ValueKind::String, value @ (Datum::String(_) | Datum::Bytes(_))) => value,
             // Go `Column.EvalString`'s hybrid case.
             (ValueKind::String, hybrid @ (Datum::Enum(..) | Datum::Set(..) | Datum::Bit(_) | Datum::BinaryLiteral(_))) => {
-                Datum::Bytes(hybrid.sql_bytes().map_err(|error| ExecError::internal(error.to_string()))?)
+                Datum::Bytes(hybrid.to_bytes().map_err(|error| ExecError::internal(error.to_string()))?)
             }
             (ValueKind::JSON, value @ Datum::Json(_)) => value,
             (ValueKind::VectorFloat32, value @ Datum::VectorFloat32(_)) => value,

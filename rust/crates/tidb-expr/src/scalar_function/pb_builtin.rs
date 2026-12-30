@@ -2514,7 +2514,7 @@ mod tests {
         assert!(swept.len() > 40, "{swept:?}");
 
         use ScalarFuncSig::{Concat, ConcatWs};
-        let bytes = |value: Datum| value.sql_bytes().unwrap();
+        let bytes = |value: Datum| value.to_bytes().unwrap();
         assert_eq!(
             eval(Concat, vec![text("a"), null.clone(), text("b")]),
             Datum::Null

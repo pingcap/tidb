@@ -293,7 +293,7 @@ pub fn read_hist_cancel_request<S: MvSession>(
     if row.first().is_none_or(tidb_datatype::Datum::is_null) {
         return Ok((false, String::new()));
     }
-    Ok((true, row.get(1).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default()))
+    Ok((true, row.get(1).and_then(tidb_datatype::Datum::text).unwrap_or_default()))
 }
 
 

@@ -463,7 +463,7 @@ pub trait MviewShowExec: MvSession {
         let original = sys_sql(&mut sys, "SELECT @@SESSION.tidb_mview_enable", &[])?
             .first()
             .and_then(|row| row.first())
-            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .and_then(Datum::text)
             .unwrap_or_default();
         sys_sql(&mut sys, "SET @@SESSION.tidb_mview_enable = ON", &[])?;
         sys.vars_mut().in_mview_maintenance = true;

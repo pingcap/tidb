@@ -14,7 +14,7 @@ fn last_insert_id() {
         .run("CREATE TABLE a (id BIGINT AUTO_INCREMENT PRIMARY KEY, v BIGINT)")
         .unwrap();
     let read = |session: &mut Session| match session.run("SELECT LAST_INSERT_ID()").unwrap() {
-        StmtResult::Rows(rows) => datum_text(&rows[0][0]).unwrap(),
+        StmtResult::Rows(rows) => rows[0][0].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     };
 
@@ -61,7 +61,7 @@ fn last_insert_id() {
 /// Reads one scalar as text through the ordinary statement path.
 fn session_scalar(session: &mut Session, sql: &str) -> String {
     match session.run(sql).unwrap() {
-        StmtResult::Rows(rows) => datum_text(&rows[0][0]).unwrap(),
+        StmtResult::Rows(rows) => rows[0][0].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     }
 }

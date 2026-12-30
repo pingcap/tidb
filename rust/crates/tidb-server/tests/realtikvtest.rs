@@ -32,7 +32,7 @@ fn go_string(datum: &tidb_datatype::Datum) -> String {
         return "<nil>".to_owned();
     }
     let bytes = datum
-        .sql_bytes()
+        .to_bytes()
         .unwrap_or_else(|error| panic!("Datum.ToString of {datum:?}: {error:?}"));
     String::from_utf8_lossy(&bytes).into_owned()
 }

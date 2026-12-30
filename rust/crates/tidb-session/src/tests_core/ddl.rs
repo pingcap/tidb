@@ -268,7 +268,7 @@ fn drop_table() {
     let tables = |session: &mut Session| match session.run_with_columns("SHOW TABLES").unwrap() {
         StmtOutput::Rows { rows, .. } => rows
             .into_iter()
-            .map(|row| datum_text(&row[0]).unwrap())
+            .map(|row| row[0].text().unwrap())
             .collect::<Vec<_>>(),
         other => panic!("expected rows, got {other:?}"),
     };
@@ -347,7 +347,7 @@ fn alter_table_columns() {
     let columns = |session: &mut Session| match session.run_with_columns("DESCRIBE a").unwrap() {
         StmtOutput::Rows { rows, .. } => rows
             .into_iter()
-            .map(|row| datum_text(&row[0]).unwrap())
+            .map(|row| row[0].text().unwrap())
             .collect::<Vec<_>>(),
         other => panic!("expected rows, got {other:?}"),
     };
@@ -405,7 +405,7 @@ fn alter_table_columns() {
     session.run("INSERT INTO ix VALUES (1, 2)").unwrap();
     session.run("ALTER TABLE ix DROP COLUMN b").unwrap();
     let create_ix = match session.run_with_columns("SHOW CREATE TABLE ix").unwrap() {
-        StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+        StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     };
     assert!(!create_ix.contains("kb"), "the index went with the column");
@@ -430,7 +430,7 @@ fn alter_table_columns() {
         "can't drop column a with composite index covered or Primary Key covered now",
     );
     let create_comp = match session.run_with_columns("SHOW CREATE TABLE comp").unwrap() {
-        StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+        StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     };
     assert!(create_comp.contains("KEY `kab` (`a`,`b`)"));
@@ -696,7 +696,7 @@ fn index_ddl() {
     // SHOW CREATE TABLE reports it, captured as KEY `ia` (`a`).
     let create =
         |session: &mut Session| match session.run_with_columns("SHOW CREATE TABLE i1").unwrap() {
-            StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+            StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
             other => panic!("expected rows, got {other:?}"),
         };
     assert!(create(&mut session).contains("KEY `ia` (`a`)"));
@@ -778,7 +778,7 @@ fn truncate_table() {
     );
     // Captured: the definition, including the index, survives.
     let create = match session.run_with_columns("SHOW CREATE TABLE t1").unwrap() {
-        StmtOutput::Rows { rows, .. } => datum_text(&rows[0][1]).unwrap(),
+        StmtOutput::Rows { rows, .. } => rows[0][1].text().unwrap(),
         other => panic!("expected rows, got {other:?}"),
     };
     assert!(create.contains("AUTO_INCREMENT"));
@@ -842,7 +842,7 @@ fn rename_table() {
     match session.run_with_columns("SHOW TABLES").unwrap() {
         StmtOutput::Rows { rows, .. } => assert_eq!(
             rows.into_iter()
-                .map(|row| datum_text(&row[0]).unwrap())
+                .map(|row| row[0].text().unwrap())
                 .collect::<Vec<_>>(),
             vec!["t3".to_owned(), "t4".to_owned()]
         ),

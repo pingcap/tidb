@@ -96,7 +96,7 @@ fn int_func(
 fn custom_func1() -> FunctionDef {
     string_func("custom_func1", vec![EvalType::Int, EvalType::String], |ctx, row| {
         let args = ctx.eval_args(row)?;
-        let text = String::from_utf8_lossy(&args[1].sql_bytes().unwrap()).into_owned();
+        let text = String::from_utf8_lossy(&args[1].to_bytes().unwrap()).into_owned();
         if text == "error" {
             return Err(EvalError::Raw("custom error".to_owned()));
         }

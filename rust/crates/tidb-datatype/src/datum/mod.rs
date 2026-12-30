@@ -811,6 +811,12 @@ impl Datum {
         }
     }
 
+    /// Go `Datum.GetString`: [`Self::go_bytes`] as text, a byte that is not
+    /// UTF-8 as U+FFFD.
+    pub fn get_string(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(self.go_bytes())
+    }
+
     /// Go `Datum.GetBytes` of every kind: a JSON or vector datum holds its
     /// value typed here, and answers the bytes Go keeps in `b`.
     pub fn get_bytes(&self) -> std::borrow::Cow<'_, [u8]> {

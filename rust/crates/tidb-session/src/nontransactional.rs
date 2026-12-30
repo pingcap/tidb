@@ -1314,6 +1314,20 @@ fn do_one_job(
     restored
 }
 
+/// Go `driver.ValueExpr.Restore` of a job bound; `None` is its "Not
+/// implemented". `RestoreStringWithoutCharset` leaves the charset out.
+fn restore_value_expr(datum: &Datum, field_type: &FieldType) -> Option<String> {
+    Some(match datum {
+        Datum::Int(value) if field_type.has_flag(tidb_datatype::FieldTypeFlags::IS_BOOLEAN) => {
+            if *value > 0 { "TRUE" } else { "FALSE" }.to_owned()
+        }
+        Datum::BinaryLiteral(value) if field_type.is_unsigned() => {
+            format!("x'{}'", tidb_goruntime::go_hex::encode_to_string(value.as_bytes()))
+        }
+        _ => String::from_utf8_lossy(&datum.restore_value_expr().ok()?).into_owned(),
+    })
+}
+
 /// Go's `driver.ValueExpr` of a job bound: the shard value itself, typed as
 /// the shard column, and its text.
 fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
@@ -1323,50 +1337,8 @@ fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
             field_type: field_type.clone(),
             system_variable: false,
         }),
-        restored: value_literal(datum, field_type)?.restore_with_flags(restore_flags()),
+        restored: restore_value_expr(datum, field_type)?,
     }))
-}
-
-/// The literal Go `driver.ValueExpr.Restore` writes for a job bound. `None`
-/// is Go's "Not implemented" for the kinds it cannot restore.
-fn value_literal(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
-    Some(match datum {
-        Datum::Null => Expr::Null,
-        Datum::Int(value) => {
-            if field_type.has_flag(tidb_datatype::FieldTypeFlags::IS_BOOLEAN) {
-                Expr::Bool(*value > 0)
-            } else {
-                Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value))
-            }
-        }
-        Datum::UInt(value) => Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&value)),
-        Datum::Real(value) => Expr::Float(*value),
-        // Go `strconv.FormatFloat(n.GetFloat64(), 'e', -1, 32)`: the shortest
-        // text of the 32-bit value, which that text's 64-bit value prints as.
-        Datum::Float32(value) => Expr::Float((*value as f32).to_string().parse().ok()?),
-        Datum::String(value) => {
-            Expr::RawString(String::from_utf8_lossy(value.bytes()).into_owned())
-        }
-        Datum::Bytes(value) => Expr::RawString(String::from_utf8_lossy(value).into_owned()),
-        Datum::Decimal(value) => Expr::Decimal(tidb_ast::ToSmolStr::to_smolstr(&value)),
-        Datum::BinaryLiteral(value) => {
-            if field_type.is_unsigned() {
-                Expr::Hex(tidb_goruntime::go_hex::encode_to_string(value.as_bytes()).into())
-            } else {
-                Expr::Decimal(value.to_bit_literal_string(true).into())
-            }
-        }
-        Datum::Duration(value) => Expr::RawString(value.to_string()),
-        Datum::Time(value) => Expr::RawString(value.to_string()),
-        Datum::Enum(..)
-        | Datum::Bit(_)
-        | Datum::Set(..)
-        | Datum::Json(_)
-        | Datum::Raw(_)
-        | Datum::MinNotNull
-        | Datum::MaxValue
-        | Datum::VectorFloat32(_) => return None,
-    })
 }
 
 

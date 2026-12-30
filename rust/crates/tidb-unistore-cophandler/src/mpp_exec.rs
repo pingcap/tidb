@@ -2046,7 +2046,7 @@ impl JoinExec<'_> {
         if let Some(err) = converted.error {
             return Err(CopExecError::from(err).into());
         }
-        converted.value.sql_bytes().map_err(|err| MppExecError::Other(err.to_string()))
+        converted.value.to_bytes().map_err(|err| MppExecError::Other(err.to_string()))
     }
 
     /// Go `buildHashTable`.

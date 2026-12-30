@@ -130,11 +130,7 @@ pub fn metrics_summary_rows(
         for row in rows {
             // Go `Row.GetString`, and `Row.GetFloat64`, which reads a NULL
             // cell as zero.
-            let string_at = |index: usize| match row.get(index) {
-                Some(Datum::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-                Some(Datum::String(text)) => String::from_utf8_lossy(text.bytes()).into_owned(),
-                _ => String::new(),
-            };
+            let string_at = |index: usize| row.get(index).map(|datum| datum.get_string().into_owned()).unwrap_or_default();
             let float_at = |index: usize| match row.get(index) {
                 Some(Datum::Real(value)) => Datum::Real(*value),
                 _ => Datum::Real(0.0),

@@ -171,7 +171,7 @@ pub fn render_index_values_from_columns(
 ) -> Result<Vec<Vec<u8>>, TableIndexError> {
     map_index_values(use_new_collation, columns, key, value, |encoded, field_type| {
         let datum = decode_column_value(encoded, field_type, timezone)?;
-        let mut rendered = datum.sql_bytes().unwrap_or_else(|_| encoded.to_vec());
+        let mut rendered = datum.to_bytes().unwrap_or_else(|_| encoded.to_vec());
         if field_type.is_binary_string() || field_type.code() == FieldTypeCode::Bit {
             rendered = tidb_stringutil::fmt_non_ascii_printable_char_to_hex(&rendered, rendered.len(), true).into_bytes();
         }

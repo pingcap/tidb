@@ -404,7 +404,7 @@ pub fn extract_key_exists_err_from_handle(key: &[u8], value: &[u8], tbl_info: &T
         let Some(d) = row.get(&column.id) else {
             return gen_key_exists_error(&name, hex(key), Some(&"missing handle column"));
         };
-        let mut str = match d.sql_bytes() {
+        let mut str = match d.to_bytes() {
             Ok(str) => str,
             Err(error) => return gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
         };

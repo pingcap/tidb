@@ -234,10 +234,7 @@ pub trait DdlSessionPool: Send + Sync {
             .into_iter()
             .map(|row| {
                 let text = |datum: Option<&tidb_datatype::Datum>| {
-                    datum
-                        .and_then(tidb_datatype::Datum::as_string)
-                        .map(|text| String::from_utf8_lossy(text.bytes()).into_owned())
-                        .unwrap_or_default()
+                    datum.map(|datum| datum.get_string().into_owned()).unwrap_or_default()
                 };
                 (text(row.first()), text(row.get(1)))
             })

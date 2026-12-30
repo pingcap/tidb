@@ -2587,7 +2587,7 @@ fn persist_column_default(
             let stored = if settled.stored.is_null() {
                 GoAny::nil()
             } else {
-                ColumnDefaultValue::string_bytes(settled.stored.sql_bytes().map_err(|_| {
+                ColumnDefaultValue::string_bytes(settled.stored.to_bytes().map_err(|_| {
                     MysqlError::unknown(format!(
                         "column `{name}` has an invalid default value"
                     ))

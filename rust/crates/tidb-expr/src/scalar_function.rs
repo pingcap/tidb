@@ -1270,14 +1270,14 @@ impl ScalarFunction {
             return Ok(Datum::Null);
         }
         let text = value
-            .sql_bytes()
+            .to_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE operand scalar domain"))?;
         let pattern = self.args[1].eval_arg(ctx, row)?;
         if pattern.is_null() {
             return Ok(Datum::Null);
         }
         let pattern = pattern
-            .sql_bytes()
+            .to_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE pattern scalar domain"))?;
         let raw_escape = self.args[2].eval_arg(ctx, row)?;
         let int_escape =
@@ -1385,7 +1385,7 @@ impl ScalarFunction {
                 return Ok(None);
             }
             let bytes = value
-                .sql_bytes()
+                .to_bytes()
                 .map_err(|_| EvalError::Unsupported("invalid REGEXP_LIKE argument"))?;
             if index == 0 {
                 Ok(Some(
@@ -1708,7 +1708,7 @@ fn cast_json_argument_value(function: &ScalarFunction, value: Datum) -> Result<D
         value @ (Datum::Enum(..) | Datum::Set(..)) if field.eval_type() == EvalType::String => {
             Datum::new_bytes_datum(
                 value
-                    .sql_bytes()
+                    .to_bytes()
                     .map_err(|_| EvalError::Unsupported("hybrid JSON string conversion"))?,
             )
         }

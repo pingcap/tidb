@@ -410,6 +410,9 @@ class GoCopyAudit(unittest.TestCase):
             ("a", "specific_access_denied", "tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[name])"),
             ("a", "static_type_or_bigint", "it.static_type().cloned().unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong))"),
             ("a", "unsupported_ddl", "MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(text))"),
+            ("a", "Datum::get_string", "match row.get(0) { Some(Datum::String(it)) => String::from_utf8_lossy(it.bytes()).into_owned(), _ => none() }"),
+            ("a", "Datum::to_bytes_ref", "match it { Datum::Int(it) => it.to_string(), Datum::UInt(it) => it.to_string(), _ => none() }"),
+            ("a", "with_truncate_level", "flags.with_ignore_truncate_err(level == Level::Ignore).with_truncate_as_warning(level == Level::Warn)"),
         )
         self.assertEqual([helper for _, helper, _ in by_hand], [helper for helper, *_ in audit.HAND])
         for crate, helper, code in by_hand:

@@ -326,7 +326,7 @@ fn check_and_set_flashback_cluster_info(
     let rows = pool
         .exec_restricted_sql(&format!(
             "select 1 from mysql.tidb where VARIABLE_NAME='tidb_server_version' and VARIABLE_VALUE={}",
-            String::from_utf8_lossy(version.go_bytes())
+            version.get_string()
         ))
         .map_err(DdlPlanError::from_mysql_error)?;
     if rows.is_empty() {

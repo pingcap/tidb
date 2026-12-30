@@ -115,15 +115,6 @@ fn datum_to_string(datum: &Datum) -> Option<String> {
     datum.sql_string().ok()
 }
 
-/// Go `Datum.GetString`: the payload of a string datum, empty otherwise.
-fn datum_get_string(datum: &Datum) -> String {
-    match datum {
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        _ => String::new(),
-    }
-}
-
 /// Go `regexp.QuoteMeta`.
 fn quote_meta(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len());
@@ -507,7 +498,7 @@ impl ExtractHelper {
         if col_name != extract_col_name {
             return None;
         }
-        let value = datum_get_string(&datums[0]);
+        let value = datums[0].get_string().into_owned();
         match name {
             "eq" => Some((format!("^{}$", quote_meta(&value)), false)),
             "like" | "ilike" => {

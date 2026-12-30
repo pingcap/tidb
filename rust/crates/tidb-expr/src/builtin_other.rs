@@ -442,7 +442,7 @@ fn convert_readonly_var_to_const(
 ) -> Expression {
     let var_name = match get_var.args.first() {
         Some(Expression::Constant(arg0)) if arg0.deferred_expr.is_none() => {
-            String::from_utf8_lossy(arg0.value.go_bytes()).into_owned()
+            arg0.value.get_string().into_owned()
         }
         _ => return Expression::ScalarFunction(get_var.into()),
     };

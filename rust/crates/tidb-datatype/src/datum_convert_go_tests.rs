@@ -833,7 +833,7 @@ fn test_convert_to_string() {
     ];
     assert_eq!(rows.len(), 16, "one entry per Go source value row");
     for (datum, expected) in rows {
-        assert_eq!(datum.sql_bytes().unwrap(), expected, "{datum:?}");
+        assert_eq!(datum.to_bytes().unwrap(), expected, "{datum:?}");
     }
 
     let text = "你好，世界";

@@ -47,7 +47,7 @@ use tidb_ast::{
     AlterTableStmt, CreateIndexStmt, CreateTableStmt, DatabaseOption,
     IndexConstraintDefinition, IndexConstraintKind,
 };
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_ddl_notifier::SchemaChangeEvent;
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
@@ -589,11 +589,7 @@ impl MdlInfoUpdate {
                 "can't find ddl job {ddl_job_id}"
             ))));
         };
-        let ids = match ids {
-            Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-            _ => String::new(),
-        };
+        let ids = ids.get_string();
         let sql = if self.omit_owner_id {
             format!(
                 "replace into mysql.tidb_mdl_info (job_id, version, table_ids) values ({ddl_job_id}, {schema_version}, '{ids}')"

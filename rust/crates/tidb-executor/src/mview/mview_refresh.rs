@@ -751,7 +751,7 @@ fn get_refresh_read_tso_for_success<S: MvSession>(refresh: &S) -> Result<u64, Dr
 /// The last statement's answer of `@@tidb_last_query_info` / `@@tidb_last_txn_info`.
 fn session_json_u64<S: MvSession>(session: &mut S, variable: &str, key: &str) -> Option<u64> {
     let rows = sys_sql(session, &format!("SELECT @@{variable}"), &[]).ok()?;
-    let text = rows.first().and_then(|row| row.first()).and_then(tidb_datatype::datum_text::sysvar_datum_text)?;
+    let text = rows.first().and_then(|row| row.first()).and_then(Datum::text)?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value.get(key).and_then(serde_json::Value::as_u64).filter(|&ts| ts != 0)
 }

@@ -889,7 +889,7 @@ fn current_ts(session: &mut Session) -> String {
         panic!("expected rows");
     };
     session.run("COMMIT").unwrap();
-    String::from_utf8(rows[0][0].sql_bytes().unwrap()).unwrap()
+    String::from_utf8(rows[0][0].to_bytes().unwrap()).unwrap()
 }
 
 /// Go `ExecuteStmt` runs `validateStatementReadOnlyInStaleness`

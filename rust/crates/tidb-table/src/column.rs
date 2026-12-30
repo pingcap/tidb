@@ -549,7 +549,7 @@ fn cast_contextual_value(
             raw = tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
                 .gen_with_stack_by_args(&[
                     field.compact_str(false).into(),
-                    datum_error_text(source).into(),
+                    source.text().unwrap_or_default().into(),
                 ])
                 .to_sql_error();
         }
@@ -665,7 +665,7 @@ pub fn truncate_trailing_spaces(value: Datum, field_type: &FieldType) -> Datum {
 fn conversion_failure(source: &Datum, field_type: &FieldType) -> tidb_terror::TerrorError {
     use tidb_datatype::{EvalType, FieldTypeCode};
 
-    let text = datum_error_text(source);
+    let text = source.text().unwrap_or_default();
     let temporal = matches!(
         field_type.code(),
         FieldTypeCode::Timestamp
@@ -709,7 +709,7 @@ fn dst_transition_error(source: &Datum, column: &str, row: usize) -> MysqlError 
         &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
             .gen_with_stack_by_args(&[
                 "timestamp".into(),
-                datum_error_text(source).into(),
+                source.text().unwrap_or_default().into(),
                 column.into(),
                 (row + 1).into(),
             ]),
@@ -761,7 +761,7 @@ fn apply_zero_date(
         tidb_datatype::types_errors::ERR_WRONG_VALUE
             .gen_with_stack_by_args(&[
                 tidb_datatype::type_str(field_type.code()).into(),
-                datum_error_text(value).into(),
+                value.text().unwrap_or_default().into(),
             ])
             .to_sql_error()
     };
@@ -836,9 +836,3 @@ pub fn json_write_error(error: &tidb_datatype::DatumValueError) -> Option<tidb_e
     }
 }
 
-/// A value as MySQL prints it inside a conversion error message.
-pub fn datum_error_text(value: &Datum) -> String {
-    // completeInsertErr calls Datum.ToString; keep the shared scalar/enum/set
-    // spelling and the existing UTF-8 projection at this protocol boundary.
-    String::from_utf8_lossy(&value.sql_bytes().unwrap_or_default()).into_owned()
-}

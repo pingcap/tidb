@@ -392,7 +392,7 @@ fn read_consistency_session_distinguishes_stale_and_snapshot_modes() {
         panic!("expected rows");
     };
     session.run("COMMIT").unwrap();
-    let ts = String::from_utf8(rows[0][0].sql_bytes().unwrap()).unwrap();
+    let ts = String::from_utf8(rows[0][0].to_bytes().unwrap()).unwrap();
     assert!(
         !session
             .statement_context(false)

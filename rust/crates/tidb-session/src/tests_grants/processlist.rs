@@ -318,7 +318,7 @@ fn show_processlist_lists_this_session() {
         .iter()
         .map(|row| {
             row.iter()
-                .map(|v| datum_text(v).unwrap_or_else(|| "NULL".to_owned()))
+                .map(|v| v.text().unwrap_or_else(|| "NULL".to_owned()))
                 .collect()
         })
         .collect();

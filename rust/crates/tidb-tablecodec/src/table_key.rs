@@ -570,7 +570,7 @@ fn decode_index_values<'a, T>(
             _ => {
                 let (remain, datum) =
                     decode_one(values).map_err(|_| TableKeyError::InvalidIndexKey)?;
-                let bytes = datum.sql_bytes().map_err(|_| TableKeyError::InvalidIndexKey)?;
+                let bytes = datum.to_bytes().map_err(|_| TableKeyError::InvalidIndexKey)?;
                 (remain, Cow::Owned(bytes))
             }
         };

@@ -1302,7 +1302,7 @@ fn query_output_types_on(
         };
         let rows = tidb_sqlexec::drain_record_set(&exec_context, record_set.as_mut(), 1)
             .map_err(|error| tidb_terror::MysqlError::of_cause(error.as_ref()))?;
-        Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
+        Ok(rows.first().map(|row| row.iter().map(|datum| datum.text().unwrap_or_default()).collect()).unwrap_or_default())
     };
     // Go's `ExecOptionWithSessionVarsSetup`: the definition's settings for
     // this statement, the session's own restored afterwards.

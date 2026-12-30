@@ -315,7 +315,7 @@ pub trait SqlBindExec:
                             "can't find specified user variable: {name}"
                         )));
                     };
-                    tidb_datatype::datum_text::sysvar_datum_text(&found).unwrap_or_default()
+                    found.text().unwrap_or_default()
                 }
             };
             digests.extend(
@@ -351,7 +351,7 @@ pub trait SqlBindExec:
         for row in rows {
             let text = |index: usize| {
                 row.get(index)
-                    .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                    .and_then(Datum::text)
                     .unwrap_or_default()
             };
             let stmt_type = text(0);
@@ -364,7 +364,7 @@ pub trait SqlBindExec:
                 let mut query = text(5);
                 // A prepared statement's sample carries its arguments.
                 let prepared = row.get(4).is_some_and(|value| {
-                    tidb_datatype::datum_text::sysvar_datum_text(value).is_some_and(|flag| flag == "1")
+                    value.text().is_some_and(|flag| flag == "1")
                 });
                 if prepared {
                     if let Some(index) = query.rfind("[arguments:") {

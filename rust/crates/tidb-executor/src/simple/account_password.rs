@@ -608,7 +608,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             ),
         )?;
         let require_clause = match require_rows.as_slice() {
-            [row] => tidb_privilege::global_priv_require_str(&super::account_tables::datum_text(&row[0])),
+            [row] => tidb_privilege::global_priv_require_str(&row[0].text().unwrap_or_default()),
             _ => "NONE".to_owned(),
         };
         // Go: the account's user and host are escaped as identifiers.

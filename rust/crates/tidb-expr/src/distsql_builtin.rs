@@ -353,7 +353,7 @@ mod tests {
             assert_eq!(
                 expr.eval(&crate::NoColumns, row)
                     .unwrap()
-                    .sql_bytes()
+                    .to_bytes()
                     .unwrap(),
                 expected.as_bytes()
             );

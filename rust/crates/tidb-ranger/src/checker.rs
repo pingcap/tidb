@@ -223,7 +223,7 @@ impl ConditionChecker<'_> {
         if matches!(pattern.value, tidb_datatype::Datum::Null) {
             return (false, true);
         }
-        let Ok(pattern_bytes) = pattern.value.sql_bytes() else {
+        let Ok(pattern_bytes) = pattern.value.to_bytes() else {
             return (false, true);
         };
         let mut like_func_reserve = !self.is_full_length_column();

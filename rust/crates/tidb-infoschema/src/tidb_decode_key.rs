@@ -352,7 +352,7 @@ fn datum_json(datum: &Datum) -> Result<Value, String> {
     if datum.is_null() {
         return Ok(Value::Null);
     }
-    let bytes = datum.sql_bytes().map_err(|error| error.to_string())?;
+    let bytes = datum.to_bytes().map_err(|error| error.to_string())?;
     Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
 }
 

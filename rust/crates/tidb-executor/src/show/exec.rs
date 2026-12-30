@@ -131,7 +131,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             &[tidb_sqlescape::SqlArg::from(go_to_lower(database).as_str())],
         )?;
         rows.retain(|row| {
-            let name = go_to_lower(tidb_datatype::datum_text::sysvar_datum_text(&row[0]).unwrap_or_default());
+            let name = go_to_lower(row[0].text().unwrap_or_default());
             crate::show::extractor_admits(extractor, &name, &name)
         });
         Ok(rows)

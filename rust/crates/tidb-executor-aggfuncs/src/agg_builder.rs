@@ -403,7 +403,7 @@ fn build_group_concat(ctx: &dyn Columns, agg_func_desc: &AggFuncDesc, ordinal: u
     let Some(Expression::Constant(c)) = args.last() else {
         panic!("Error happened when buildGroupConcat: the separator is not a constant");
     };
-    let sep = c.value.sql_bytes().expect("Error happened when buildGroupConcat");
+    let sep = c.value.to_bytes().expect("Error happened when buildGroupConcat");
     let base = BaseGroupConcat4String {
         base: BaseAggFunc {
             args: args[..args.len() - 1].to_vec().into(),

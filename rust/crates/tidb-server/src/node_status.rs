@@ -372,7 +372,7 @@ pub(crate) mod tests {
         assert_eq!(status, 200, "{body}");
         let edges: Vec<Vec<String>> = query(&stack.factory, "SELECT FROM_USER, TO_USER FROM mysql.role_edges")
             .iter()
-            .map(|row| row.iter().map(|datum| String::from_utf8_lossy(datum.go_bytes()).into_owned()).collect())
+            .map(|row| row.iter().map(|datum| datum.get_string().into_owned()).collect())
             .collect();
         assert_eq!(edges, [["diagnoser_role", "testuser"]]);
         assert_eq!(call("POST", "/internal/v1/users/testuser", ""), (405, "only DELETE is supported".to_owned()));

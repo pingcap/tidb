@@ -716,7 +716,7 @@ fn match_against_to_like(
         ));
     }
     let search_text = resolver.eval_constant(&against)?;
-    let search_text = match search_text {
+    let search_text = match &search_text {
         // NULL search yields NULL, which keeps three-valued logic under NOT.
         Datum::Null => {
             return Ok(Expression::Constant(Constant::new(
@@ -724,7 +724,7 @@ fn match_against_to_like(
                 FieldType::new(FieldTypeCode::Tiny),
             )));
         }
-        Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
+        Datum::String(_) => search_text.get_string().into_owned(),
         _ => {
             return Err(EvalError::NotImplemented(
                 "MATCH...AGAINST with non-string search expression".into(),
@@ -1683,7 +1683,7 @@ fn exact_match_pattern(
     if !expr.static_type().is_some_and(|field_type| field_type.eval_type().is_string_kind()) {
         return Ok(None);
     }
-    let text = value.sql_bytes().map_err(|_| EvalError::Unsupported("a LIKE pattern without a string form"))?;
+    let text = value.to_bytes().map_err(|_| EvalError::Unsupported("a LIKE pattern without a string form"))?;
     let (weights, types) = tidb_stringutil::compile_pattern(&text, escape);
     Ok(tidb_stringutil::is_exact_match(&types)
         .then(|| weights.into_iter().collect::<String>().into_bytes()))

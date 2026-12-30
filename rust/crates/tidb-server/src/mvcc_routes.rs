@@ -457,7 +457,7 @@ fn decode_mvcc_data(
         if let Some(c) = rs.get(&col.id) {
             let mut data = "nil".to_owned();
             if !c.is_null() {
-                (data, err) = match c.sql_bytes() {
+                (data, err) = match c.to_bytes() {
                     Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), None),
                     Err(error) => (String::new(), Some(error.to_string())),
                 };

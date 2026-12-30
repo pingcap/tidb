@@ -258,11 +258,7 @@ impl TaskManager {
             let mut max_subtask_con: HashMap<i64, isize> = HashMap::with_capacity(rows.len());
             let mut task_ids = Vec::with_capacity(rows.len());
             for row in &rows {
-                let task_id_str = match row.first() {
-                    Some(Datum::String(value)) => String::from_utf8_lossy(value.bytes()).into_owned(),
-                    Some(Datum::Bytes(value)) => String::from_utf8_lossy(value).into_owned(),
-                    _ => String::new(),
-                };
+                let task_id_str = row.first().map(|datum| datum.get_string().into_owned()).unwrap_or_default();
                 let task_id = task_id_str
                     .parse::<i64>()
                     .map_err(|error| StorageError::Other(error.to_string()))?;

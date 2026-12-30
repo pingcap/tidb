@@ -51,7 +51,7 @@ fn test_show_via_sql() {
                 "Time_range_end"
             ]
         );
-        rows.sort_by_key(|r| tidb_datatype::datum_text::sysvar_datum_text(&r[1]).unwrap());
+        rows.sort_by_key(|r| Datum::text(&r[1]).unwrap());
         let tables = [
             "customer",
             "district",
@@ -152,7 +152,7 @@ fn test_cancel() {
     };
     assert_eq!(rows.len(), 1);
     assert_eq!(
-        tidb_datatype::datum_text::sysvar_datum_text(&rows[0][2]).unwrap(),
+        Datum::text(&rows[0][2]).unwrap(),
         "Job ID 1844674407370955161 doesn't exist"
     );
 }

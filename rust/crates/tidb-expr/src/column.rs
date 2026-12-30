@@ -630,7 +630,7 @@ impl CorrelatedColumn {
             (EvalType::Int, Datum::UInt(value)) => Ok(Datum::Int(value as i64)),
             (EvalType::Real, Datum::Real(value) | Datum::Float32(value)) => Ok(Datum::Real(value)),
             (EvalType::String, value) => Ok(Datum::String(StringDatum::new(
-                value.sql_bytes().map_err(|_| {
+                value.to_bytes().map_err(|_| {
                     EvalError::Unsupported("correlated value cannot be converted to string")
                 })?,
                 field

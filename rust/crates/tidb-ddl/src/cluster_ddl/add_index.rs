@@ -1605,7 +1605,7 @@ fn check_columnar_index_process_once(
     for row in &rows {
         not_added_index_cnt += row[0].get_int64();
         added_index_cnt += row[1].get_int64();
-        let err_msg = String::from_utf8_lossy(row[2].go_bytes()).into_owned();
+        let err_msg = row[2].get_string().into_owned();
         if !err_msg.is_empty() {
             return Err(DdlPlanError::from(
                 tidb_dbterror::ERR_TI_FLASH_BACKFILL_INDEX.fast_gen_by_args(&[err_msg.into()]),

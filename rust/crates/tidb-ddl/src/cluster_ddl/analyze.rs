@@ -314,7 +314,7 @@ fn query_analyze_status_since(
     }
 
     for r in &rows {
-        let state = String::from_utf8_lossy(r[0].go_bytes()).into_owned();
+        let state = r[0].get_string().into_owned();
         if state.eq_ignore_ascii_case("running") {
             return Ok(AnalyzeStatus::Running);
         } else if state.eq_ignore_ascii_case("failed") {

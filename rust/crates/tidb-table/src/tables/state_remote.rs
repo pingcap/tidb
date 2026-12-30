@@ -220,12 +220,7 @@ impl StateRemoteHandle {
         self.begin_txn(pessimistic)?;
         self.exec_sql("set @@session.tidb_retry_limit = 0", &[])?;
         let rows = self.exec_sql("select @@tidb_current_ts", &[])?;
-        let result = match rows.first().and_then(|row| row.first()) {
-            Some(Datum::String(text)) => String::from_utf8_lossy(text.bytes()).into_owned(),
-            Some(Datum::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-            Some(other) => format!("{other:?}"),
-            None => String::new(),
-        };
+        let result = rows.first().and_then(|row| row.first()).and_then(Datum::text).unwrap_or_default();
         let txn_ts: u64 = result.parse()?;
         if let Err(error) = f(self, txn_ts) {
             if let Err(rollback) = self.rollback_txn() {

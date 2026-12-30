@@ -136,7 +136,7 @@ fn histogram_to_json(
         let bound = |value: &Datum| {
             if column_bounds {
                 value
-                    .sql_bytes()
+                    .to_bytes()
                     .map(|bytes| encode_to_string(&bytes))
                     .map_err(|error| LoadStatsError::Convert(error.to_string()))
             } else {

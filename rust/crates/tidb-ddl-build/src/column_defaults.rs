@@ -104,7 +104,7 @@ pub fn check_column_default_value(
         }
     }
     if !value.is_null() && field_type.code() == FieldTypeCode::Bit {
-        let bits = tidb_datatype::BinaryLiteral::from(value.sql_bytes().unwrap_or_default());
+        let bits = tidb_datatype::BinaryLiteral::from(value.to_bytes().unwrap_or_default());
         let number = bits.to_int();
         let width = field_type.flen();
         if number.is_truncated() || (width < 64 && number.value() >= 1 << width) {
@@ -357,7 +357,7 @@ pub fn get_default_value(
         tidb_datatype::FieldTypeCode::Bit => bit_column_default(&value, field_type, column)?,
         _ => value.clone(),
     };
-    let bytes = normalized.sql_bytes().map_err(|_| invalid())?;
+    let bytes = normalized.to_bytes().map_err(|_| invalid())?;
     Ok(Datum::new_collation_string_datum(bytes, field_type.collation()))
 }
 
@@ -394,7 +394,7 @@ pub fn convert_timestamp_default_val_to_utc(
     }
     time.convert_time_zone(zone, tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|_| invalid())?;
-    let bytes = Datum::new_time(time).sql_bytes().map_err(|_| invalid())?;
+    let bytes = Datum::new_time(time).to_bytes().map_err(|_| invalid())?;
     Ok(Datum::new_collation_string_datum(bytes, field_type.collation()))
 }
 
@@ -543,7 +543,7 @@ pub fn enum_set_column_default(value: &Datum, field_type: &FieldType) -> Option<
             }
         }
         _ => {
-            let mut text = value.sql_bytes().ok()?;
+            let mut text = value.to_bytes().ok()?;
             if is_set {
                 field_type.with_elems_visible(|elements| {
                     tidb_datatype::parse_set_name(elements, text.as_slice(), collator)
@@ -602,7 +602,7 @@ use tidb_goruntime::GoString;
             SessionTimeZone::utc_ref(),
         )
         .expect("the raw ENUM member passes final strict validation");
-        assert_eq!(value.stored.sql_bytes().unwrap(), [0xff]);
+        assert_eq!(value.stored.to_bytes().unwrap(), [0xff]);
 
         let mut set_type = FieldType::new(FieldTypeCode::Set);
         set_type.set_elems(vec![GoString::from([0xfe])]);
@@ -620,7 +620,7 @@ use tidb_goruntime::GoString;
             SessionTimeZone::utc_ref(),
         )
         .expect("the raw SET member passes final strict validation");
-        assert_eq!(value.stored.sql_bytes().unwrap(), [0xfe]);
+        assert_eq!(value.stored.to_bytes().unwrap(), [0xfe]);
     }
 
     #[test]

@@ -135,7 +135,7 @@ impl tidb_gcutil::Context for WorkerGcContext<'_> {
         Ok(rows
             .first()
             .and_then(|row| row.first())
-            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .and_then(tidb_datatype::Datum::text)
             .unwrap_or_default())
     }
 

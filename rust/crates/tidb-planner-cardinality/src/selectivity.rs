@@ -1172,7 +1172,7 @@ fn const_like_pattern(ctx: &SelectivityContext<'_>, like: &ScalarFunction) -> Op
         return None;
     }
     let escape = escape.to_i64().ok()?.value;
-    Some((String::from_utf8_lossy(pattern.go_bytes()).into_owned(), escape as u8))
+    Some((pattern.get_string().into_owned(), escape as u8))
 }
 
 /// Go `likeExtraCharSelectivity`: applied for every literal character after

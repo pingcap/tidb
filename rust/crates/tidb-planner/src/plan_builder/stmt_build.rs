@@ -1938,7 +1938,7 @@ pub fn get_max_write_speed_from_expression(opt: &AlterDdlJobOpt) -> Result<i64, 
     let v = alter_ddl_job_constant(opt);
     match constant_eval_type(v) {
         tidb_parser_types::EvalType::String => {
-            let speed_str = String::from_utf8_lossy(v.value.go_bytes());
+            let speed_str = v.value.get_string();
             tidb_config_configtypes::ram_in_bytes(&speed_str)
                 .map_err(|error| format!("parse max_write_speed value error: {error}"))
         }

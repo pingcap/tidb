@@ -142,7 +142,7 @@ impl BaseGroupConcat4String {
             Datum::Bytes(bytes) => Some(bytes),
             Datum::BinaryLiteral(literal) => Some(literal.as_bytes().to_vec()),
             hybrid @ (Datum::Enum(..) | Datum::Set(..) | Datum::Bit(_)) => {
-                Some(hybrid.sql_bytes().map_err(|error| ExecError::internal(error.to_string()))?)
+                Some(hybrid.to_bytes().map_err(|error| ExecError::internal(error.to_string()))?)
             }
             _ => return Err(ExecError::internal("GROUP_CONCAT read a non-string argument")),
         })

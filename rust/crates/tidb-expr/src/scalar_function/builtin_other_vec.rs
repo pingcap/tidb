@@ -87,7 +87,7 @@ fn get_param_string(
             .map_err(|_| EvalError::ParamIndexExceedParamCounts)?;
         let value = ctx.get_param_value(index)?;
         // Go: a value `ToString` cannot render is NULL.
-        match value.sql_bytes() {
+        match value.to_bytes() {
             Ok(text) => result.append_bytes(&text),
             Err(_) => result.append_null(),
         }

@@ -367,7 +367,7 @@ pub trait PrepareExec: super::CompilerSession {
         // A value with no text form reads as `NULL`, the same text an unset
         // variable parses -- which is a syntax error unless the whole prepared
         // text is literally `NULL`, so nothing is silently accepted here.
-        tidb_datatype::datum_text::sysvar_datum_text(&value).unwrap_or_else(|| "NULL".to_owned())
+        value.text().unwrap_or_else(|| "NULL".to_owned())
     }
 
     /// Go `DeallocateExec.Next`: drops the name, or reports

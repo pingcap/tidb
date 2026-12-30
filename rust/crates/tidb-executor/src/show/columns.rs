@@ -18,7 +18,6 @@
 
 use tidb_datatype::{Datum, strict_integer_display_width};
 
-use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 use tidb_table::origin_default::CURRENT_TIMESTAMP;
 use crate::DriverError;
 
@@ -58,10 +57,10 @@ pub fn column_default_text(
             ),
             // Anything else never settled into the column's own domain;
             // rendering it as bits would invent a value it does not hold.
-            other => datum_text(other),
+            other => other.text(),
         };
     }
-    datum_text(value)
+    value.text()
 }
 
 /// The SQL-visible text of one LITERAL column default.
@@ -186,7 +185,7 @@ pub fn timestamp_default_text(
     }
     if column.default_is_expr {
         return tidb_table::table_from_meta::default_value_from_meta(table_name, column, zone)
-            .map(|value| datum_text(&value))
+            .map(|value| value.text())
             .map_err(|error| DriverError::Exec(crate::ExecError::Eval(error)));
     }
     literal_column_default_text(&Datum::Bytes(stored.to_vec()), column, flags, zone).map_err(|_| {

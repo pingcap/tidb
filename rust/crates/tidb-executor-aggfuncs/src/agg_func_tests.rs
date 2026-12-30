@@ -1664,7 +1664,7 @@ fn test_json_objectagg() {
             let mut entries = std::collections::BTreeMap::new();
             for i in 0..5 {
                 let key = data_gen(&FieldType::new(key_tp), i as usize);
-                let key_text = String::from_utf8(key.sql_bytes().expect("a key")).expect("utf8");
+                let key_text = String::from_utf8(key.to_bytes().expect("a key")).expect("utf8");
                 let fresh = !entries.contains_key(&key_text);
                 let value_bytes = match value_tp {
                     FieldTypeCode::String => chk.get_row(i as usize).get_bytes(1).len() as i64,
@@ -2082,7 +2082,7 @@ fn test_mem_value() {
     use FieldTypeCode as T;
     let value_bytes = |tp: T, row: usize| -> i64 {
         match tp {
-            T::String => data_gen(&FieldType::new(tp), row).sql_bytes().expect("bytes").len() as i64,
+            T::String => data_gen(&FieldType::new(tp), row).to_bytes().expect("bytes").len() as i64,
             T::Json => 8,
             _ => 0,
         }

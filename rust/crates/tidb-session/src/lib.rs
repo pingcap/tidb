@@ -1600,8 +1600,6 @@ pub(crate) use classify::{
 };
 pub use classify::StmtKind;
 pub use prepared_ast::PreparedAst;
-#[cfg(test)]
-pub(crate) use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 use tidb_context::SqlWarn;
 use tidb_context::WarningLevel;
 // The crate's unit-test modules, one sorted list (`test_modules.rs`).

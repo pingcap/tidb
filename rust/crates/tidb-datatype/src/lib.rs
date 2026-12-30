@@ -37,7 +37,6 @@ mod compare;
 pub mod conversion_context;
 mod datum_row;
 pub use datum_row::DatumRow;
-pub mod datum_text;
 mod convert;
 mod core_time;
 mod datum;

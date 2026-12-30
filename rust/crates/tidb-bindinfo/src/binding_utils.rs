@@ -44,7 +44,7 @@
 //!   returns `(rows, fields, err)` and no caller in this file reads `fields`,
 //!   so the field list is dropped.
 //! * `// boundary:` `pkg/util/chunk.Row` -- a storage row becomes
-//!   `&[tidb_datatype::Datum]`, read through [`tidb_datatype::datum_text::sysvar_datum_text`], which is
+//!   `&[tidb_datatype::Datum]`, read through [`tidb_datatype::Datum::text`], which is
 //!   what [`crate::Session`]'s own `mysql.bind_info` reader already uses.
 //! * `// boundary:` `pkg/util.DestroyableSessionPool` -- `callWithSCtx`
 //!   (line 41) borrows a session, optionally wraps it in a pessimistic
@@ -386,7 +386,7 @@ where
         let rows = exec_rows(runner, &sql, args)?;
         let mut bindings = Vec::with_capacity(rows.len());
         for row in &rows {
-            if row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).as_deref()
+            if row.first().and_then(Datum::text).as_deref()
                 == Some(BUILTIN_PSEUDO_SQL_4_BIND_LOCK)
             {
                 continue;
@@ -418,7 +418,7 @@ where
 /// rest. `None` is a missing column or an unrepresentable status.
 #[must_use]
 pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
-    let text = |index: usize| row.get(index).and_then(tidb_datatype::datum_text::sysvar_datum_text);
+    let text = |index: usize| row.get(index).and_then(Datum::text);
     // "For compatibility, the 'Using' status binding will be converted to the
     // 'Enabled' status binding."
     let status = match text(3)?.as_str() {

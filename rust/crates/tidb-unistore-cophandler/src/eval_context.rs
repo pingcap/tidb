@@ -544,7 +544,7 @@ mod next_boundary_audit {
                         (format!("real:{:016x}", value.to_bits()), String::new())
                     }
                     Ok(value) => (
-                        format!("value:{}", hex(&value.sql_bytes().unwrap())),
+                        format!("value:{}", hex(&value.to_bytes().unwrap())),
                         String::new(),
                     ),
                 }
@@ -620,7 +620,7 @@ mod next_boundary_audit {
                         (format!("real:{:016x}", value.to_bits()), String::new())
                     }
                     Ok(value) => (
-                        format!("value:{}", hex(&value.sql_bytes().unwrap())),
+                        format!("value:{}", hex(&value.to_bytes().unwrap())),
                         String::new(),
                     ),
                 }
@@ -655,7 +655,7 @@ mod next_boundary_audit {
             assert_eq!(
                 expr.eval(ctx().as_ref(), tidb_chunk::row::Row::empty())
                     .unwrap()
-                    .sql_bytes()
+                    .to_bytes()
                     .unwrap(),
                 b"yes"
             );
@@ -951,7 +951,7 @@ mod next_boundary_audit {
         let result = expr
             .eval(&tidb_exprctx::NoColumns, tidb_chunk::row::Row::empty())
             .unwrap();
-        assert_eq!(result.sql_bytes().unwrap(), b"ab");
+        assert_eq!(result.to_bytes().unwrap(), b"ab");
     }
     #[test]
     fn audit_decoded_string_function_derives_coercibility() {
@@ -1074,7 +1074,7 @@ mod next_boundary_audit {
                 if warned && flags == 0 {
                     assert!(result.is_err());
                 } else {
-                    assert_eq!(result.unwrap().sql_bytes().unwrap(), expected);
+                    assert_eq!(result.unwrap().to_bytes().unwrap(), expected);
                 }
                 let warnings = context.take_warnings();
                 assert_eq!(

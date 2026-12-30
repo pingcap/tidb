@@ -44,7 +44,7 @@ pub fn execute_set(
                 continue;
             }
             let dt = eval(v, stmt_ctx)?;
-            let cs = datum_string(&dt)?;
+            let cs = dt.text().unwrap_or_default();
             set_charset(ctx, &cs, v.extend_value.as_deref(), is_set_names)?;
             continue;
         }
@@ -211,10 +211,7 @@ fn get_var_value(
             .global_value_for_session_default(&v.name)?);
     }
     let native_val = eval(v, stmt_ctx)?;
-    if native_val.is_null() {
-        return Ok(String::new());
-    }
-    datum_string(&native_val)
+    Ok(native_val.text().unwrap_or_default())
 }
 
 /// Go `v.Expr.Eval(evalCtx, chunk.Row{})`.
@@ -225,14 +222,6 @@ fn eval(v: &VarAssignment, stmt_ctx: &StmtContext) -> Result<tidb_datatype::Datu
         .ok_or_else(|| DriverError::unsupported("a SET value without an expression"))?;
     expr.eval_datum(stmt_ctx, tidb_chunk::row::Row::empty())
         .map_err(|error| DriverError::Exec(ExecError::Eval(error)))
-}
-
-/// Go `Datum.ToString`.
-fn datum_string(datum: &tidb_datatype::Datum) -> Result<String, DriverError> {
-    let bytes = datum
-        .sql_bytes()
-        .map_err(|error| DriverError::unsupported(error.to_string()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Go `SetExecutor.setCharset`.

@@ -19,7 +19,7 @@
 use tidb_datatype::Datum;
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
-use tidb_table::tables::{datum_text, Index, KvTableError, TableCommon, TableHandle};
+use tidb_table::tables::{Index, KvTableError, TableCommon, TableHandle};
 
 use crate::driver::{handle_partition_write_error, kv_write_error, DriverError};
 
@@ -43,7 +43,7 @@ impl KeyValueWithDupInfo<'_> {
             ),
             None => {
                 let text = match table.pk_handle_offset() {
-                    Some(offset) => datum_text(&row[offset]),
+                    Some(offset) => row[offset].text().unwrap_or_default(),
                     // The row's values: only the handle's copies are cut.
                     None => data_to_strings(table.common_handle_offsets().iter().map(|offset| &row[*offset])),
                 };
@@ -208,7 +208,7 @@ fn data_to_strings(values: impl Iterator<Item = impl std::borrow::Borrow<Datum>>
                 _ => None,
             };
             let Some((mut bytes, trim_zeros)) = bytes else {
-                return datum_text(value);
+                return value.text().unwrap_or_default();
             };
             if trim_zeros {
                 let kept = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);

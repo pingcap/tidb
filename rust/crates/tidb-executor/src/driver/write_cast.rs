@@ -637,7 +637,7 @@ fn complete_typed_cast(
                 &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
                     .gen_with_stack_by_args(&[
                         tidb_datatype::type_str(field.code()).into(),
-                        datum_error_text(source).into(),
+                        source.text().unwrap_or_default().into(),
                         column.into(),
                         row.into(),
                     ]),
@@ -647,7 +647,7 @@ fn complete_typed_cast(
             &tidb_table::table_errors::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD
                 .gen_with_stack_by_args(&[
                     tidb_datatype::type_str(field.code()).into(),
-                    datum_error_text(source).into(),
+                    source.text().unwrap_or_default().into(),
                     column.into(),
                     row.into(),
                 ]),
@@ -936,7 +936,7 @@ use tidb_charset::Collation;
         let ctx = crate::StmtContext::for_dml(false, true, false);
         let field = FieldType::new(FieldTypeCode::Varchar).with_flen(2);
         let value = cast_value(Datum::new_string_datum("ab  "), &field, "a", &ctx, false).unwrap();
-        assert_eq!(datum_error_text(&value), "ab");
+        assert_eq!(value.text().unwrap_or_default(), "ab");
         let warnings = ctx.take_warnings();
         assert_eq!(warnings.len(), 1);
         assert_eq!(
@@ -971,7 +971,7 @@ use tidb_charset::Collation;
                 false,
             )
             .unwrap();
-            assert_eq!(datum_error_text(&result), "ab?");
+            assert_eq!(result.text().unwrap_or_default(), "ab?");
             let warnings = ctx.take_warnings();
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert_eq!(warnings[0].code(), 1366);
@@ -982,7 +982,7 @@ use tidb_charset::Collation;
         }
         let ctx = crate::StmtContext::for_dml(false, true, false);
         let result = cast_value(Datum::new_string_datum("ab中"), &field, "a", &ctx, true).unwrap();
-        assert_eq!(datum_error_text(&result), "ab?");
+        assert_eq!(result.text().unwrap_or_default(), "ab?");
         assert!(ctx.take_warnings().is_empty());
     }
 
@@ -1122,7 +1122,7 @@ use tidb_charset::Collation;
         let lenient = crate::StmtContext::for_dml(false, false, false).with_time_zone(zone.clone());
         let stored = cast_value_shaped(input.clone(), &field_type, "ts", 0, &lenient, CastShape::InsertRow, false)
             .expect("non-strict writes store Go's adjusted timestamp");
-        assert_eq!(datum_error_text(&stored), "2018-03-11 03:00:00");
+        assert_eq!(stored.text().unwrap_or_default(), "2018-03-11 03:00:00");
         let warnings = lenient.take_warnings();
         assert_eq!(warnings.len(), 1);
         // `HandleTruncate` does not absorb the DST error, so INSERT's
@@ -1207,7 +1207,7 @@ use tidb_charset::Collation;
             .with_flen(5)
             .with_decimal(1);
         let value = cast_value(Datum::new_string_datum("1.25"), &decimal, "b", &ctx, true).unwrap();
-        assert_eq!(datum_error_text(&value), "1.3");
+        assert_eq!(value.text().unwrap_or_default(), "1.3");
         let warnings = ctx.take_warnings();
         assert_eq!(
             (warnings[0].code(), warnings[0].message()),

@@ -131,11 +131,7 @@ pub fn inspection_summary_rows(
             const SKIP_COLS: usize = 3;
             for row in rows {
                 // Go `Row.GetString` over the label columns, all strings.
-                let string_at = |index: usize| match row.get(index) {
-                    Some(Datum::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-                    Some(Datum::String(text)) => String::from_utf8_lossy(text.bytes()).into_owned(),
-                    _ => String::new(),
-                };
+                let string_at = |index: usize| row.get(index).map(|datum| datum.get_string().into_owned()).unwrap_or_default();
                 // Go `Row.GetFloat64`, which reads a NULL cell as zero.
                 let float_at = |index: usize| match row.get(index) {
                     Some(Datum::Real(value)) => Datum::Real(*value),

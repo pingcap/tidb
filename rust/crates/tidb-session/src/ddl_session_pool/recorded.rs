@@ -221,7 +221,7 @@ impl RecordedDdlSession {
         };
         let mut job = tidb_model::Job::default();
         job.decode(row[0].go_bytes()).map_err(error)?;
-        let text = |datum: &tidb_datatype::Datum| String::from_utf8_lossy(datum.go_bytes()).into_owned();
+        let text = |datum: &tidb_datatype::Datum| datum.get_string().into_owned();
         let mut active = tidb_ddl_systable::ddl_job_table::ActiveDdlJob::from_job(job);
         active.reorg = row[1].get_int64() != 0;
         active.schema_ids = text(&row[2]);

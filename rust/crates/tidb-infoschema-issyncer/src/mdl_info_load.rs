@@ -76,7 +76,7 @@ pub fn refresh_mdl_check_table_info(
             // Go `util.Str2Int64Map(rows[i].GetString(2))`: an empty string
             // yields `{0}` (ParseInt("") errors into 0), and table id 0
             // matches no real table.
-            table_ids: str_to_int64s(&String::from_utf8_lossy(row[2].go_bytes())),
+            table_ids: str_to_int64s(&row[2].get_string()),
         })
         .collect())
 }

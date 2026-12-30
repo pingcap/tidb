@@ -901,35 +901,10 @@ pub fn range_single_col_to_string(
     }))
 }
 
+/// Go `driver.ValueExpr{Datum: value}.Restore`.
 fn restore_range_literal(value: &Datum) -> Result<String, String> {
-    match value {
-        Datum::Null => Ok("NULL".to_owned()),
-        Datum::Int(value) => Ok(value.to_string()),
-        Datum::UInt(value) => Ok(value.to_string()),
-        Datum::Decimal(value) => Ok(value.to_string()),
-        Datum::Real(value) => Ok(tidb_go_strconv::format_float(*value, b'e', -1, 64)),
-        Datum::Float32(value) => Ok(tidb_go_strconv::format_float(*value, b'e', -1, 32)),
-        Datum::String(value) => quote_range_bytes(value.bytes()),
-        Datum::Bytes(value) => quote_range_bytes(value),
-        Datum::BinaryLiteral(value) => Ok(value.to_bit_literal_string(true)),
-        Datum::Duration(value) => Ok(format!("'{value}'")),
-        Datum::Time(value) => Ok(format!("'{value}'")),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err("Not implemented: range sentinel cannot be restored".to_owned())
-        }
-        Datum::Enum(_, _)
-        | Datum::Bit(_)
-        | Datum::Set(_, _)
-        | Datum::Json(_)
-        | Datum::Raw(_)
-        | Datum::VectorFloat32(_) => Err("Not implemented".to_owned()),
-    }
-}
-
-fn quote_range_bytes(bytes: &[u8]) -> Result<String, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| format!("invalid UTF-8 string literal: {error}"))?;
-    Ok(tidb_datatype::wrap_str_in_single_quotes(text))
+    let text = value.restore_value_expr().map_err(|_| "Not implemented".to_owned())?;
+    String::from_utf8(text).map_err(|error| format!("invalid UTF-8 string literal: {error}"))
 }
 
 #[cfg(test)]

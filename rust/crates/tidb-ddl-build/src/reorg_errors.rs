@@ -72,7 +72,7 @@ pub fn reformat_errors(
         // Go prints the datum's bytes; one that is not UTF-8 reaches the
         // client as U+FFFD.
         old_value
-            .sql_bytes()
+            .to_bytes()
             .map(|bytes| tidb_goruntime::decode_go_utf8_lossy(bytes.as_slice()))
             .unwrap_or_default()
     };

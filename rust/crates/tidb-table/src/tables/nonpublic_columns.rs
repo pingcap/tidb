@@ -181,7 +181,7 @@ impl TableCommon {
             };
             // Even strict casts can trim trailing spaces without an error, but
             // the row encoder stores the original value.
-            if changing.code().is_type_char() && datum_text(&value) != datum_text(data) {
+            if changing.code().is_type_char() && value.to_bytes_ref().ok() != data.to_bytes_ref().ok() {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::unknown(
                     "data truncation error during modify column",
                 )));
@@ -405,11 +405,3 @@ fn dependency_column_offset(column: &crate::column::Column) -> Option<usize> {
     usize::try_from(offset).ok()
 }
 
-/// A value's text for the VARCHAR -> CHAR comparison (Go `GetString`).
-fn datum_text(value: &Datum) -> Vec<u8> {
-    match value {
-        Datum::String(text) => text.bytes().to_vec(),
-        Datum::Bytes(bytes) => bytes.clone(),
-        other => other.to_bytes().unwrap_or_default(),
-    }
-}

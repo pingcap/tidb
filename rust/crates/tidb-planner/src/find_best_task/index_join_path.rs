@@ -1171,7 +1171,7 @@ mod tests {
             Expression::Constant(constant) => match &constant.value {
                 tidb_datatype::Datum::Int(value) => value.to_string(),
                 tidb_datatype::Datum::UInt(value) => value.to_string(),
-                other => String::from_utf8_lossy(&other.go_bytes()).into_owned(),
+                other => other.get_string().into_owned(),
             },
             Expression::ScalarFunction(function) => format!(
                 "{}({})",

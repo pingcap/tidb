@@ -47,7 +47,7 @@ use tidb_kv::storage::{StorageError, TableStorage};
 use super::index_states::{encode_temp_value, gen_temp_idx_key_by_state, txn_handle, with_states};
 use super::table_meta::IndexState;
 use super::{
-    datum_text, CreateIdxOpt, DupKeyCheckMode, Index, KvTableError, TableCommon, TableHandle, UpdateRecordOpt,
+    CreateIdxOpt, DupKeyCheckMode, Index, KvTableError, TableCommon, TableHandle, UpdateRecordOpt,
 };
 
 /// Go `tables.NewIndex(physicalID, tblInfo, idxInfo)`'s `GenIndexKey`: the
@@ -1988,7 +1988,7 @@ pub fn duplicate_value_text(values: impl Iterator<Item = impl Borrow<Datum>>) ->
             Datum::String(text) if text.collation() == tidb_charset::Collation::Binary => {
                 tidb_stringutil::fmt_non_ascii_printable_char_to_hex(text.bytes(), text.bytes().len(), true)
             }
-            value => datum_text(value),
+            value => value.text().unwrap_or_default(),
         })
         .collect::<Vec<_>>()
         .join("-")

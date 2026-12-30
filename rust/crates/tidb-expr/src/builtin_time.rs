@@ -49,7 +49,7 @@ fn eval_string(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<String
     match ctx.eval_constant(arg)? {
         Datum::Null => Ok(None),
         value => value
-            .sql_bytes()
+            .to_bytes()
             .map(|text| Some(tidb_goruntime::go_utf8_text(&text).into_owned()))
             .map_err(|_| EvalError::Unsupported("the constant has no string form")),
     }
@@ -63,7 +63,7 @@ fn get_expression_fsp(ctx: &dyn BuildContext, expression: &Expression) -> Result
             return Ok(0);
         }
         let text = value
-            .sql_bytes()
+            .to_bytes()
             .map_err(|_| EvalError::Unsupported("the constant has no string form"))?;
         return Ok(i64::from(get_fsp(&text)));
     }

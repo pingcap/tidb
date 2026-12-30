@@ -93,7 +93,7 @@ pub(crate) fn get_real_json_value(value: &Datum, ft: &FieldType) -> Result<RealJ
         Datum::Json(v) => Some(InterfaceValue::BinaryJSON(v.clone())),
         other => {
             // Go: `ErrUnsupportedSecondArgumentType.GenWithStackByArgs(x)`.
-            let text = String::from_utf8_lossy(&other.sql_bytes().unwrap_or_default()).into_owned();
+            let text = String::from_utf8_lossy(&other.to_bytes().unwrap_or_default()).into_owned();
             return Err(ExecError::Mysql(tidb_terror::MysqlError::from_terror(
                 &tidb_datatype::types_errors::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE.gen_with_stack_by_args(&[text.into()]),
             )));
@@ -198,7 +198,7 @@ impl AggFunc for JsonObjectAgg {
                     ));
                 }
                 // Go `EvalString`.
-                key => GoString::from(key.sql_bytes().map_err(|error| ExecError::internal(error.to_string()))?),
+                key => GoString::from(key.to_bytes().map_err(|error| ExecError::internal(error.to_string()))?),
             };
             if key_type.charset_name() == "binary" {
                 return Err(ExecError::Mysql(tidb_terror::MysqlError::from_terror(

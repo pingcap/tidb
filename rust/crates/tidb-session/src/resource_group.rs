@@ -443,7 +443,7 @@ impl Session {
             if let Some(row) = rows.first() {
                 let user = row
                     .first()
-                    .map(crate::user_table::datum_text)
+                    .map(|datum| datum.text().unwrap_or_default())
                     .unwrap_or_default();
                 return Err(plain_error(&format!(
                     "user [{user}] depends on the resource group to drop"

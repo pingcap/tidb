@@ -1958,7 +1958,7 @@ mod tests {
             (Datum::Duration(duration), "11:11:11.999999"),
             (Datum::Decimal(Decimal::from_literal("3.14159")), "3.14159"),
         ] {
-            assert_eq!(value.sql_bytes().unwrap(), expected.as_bytes(), "{value:?}");
+            assert_eq!(value.to_bytes().unwrap(), expected.as_bytes(), "{value:?}");
         }
     }
 }

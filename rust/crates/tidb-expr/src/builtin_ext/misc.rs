@@ -68,7 +68,7 @@ pub(crate) fn tidb_decode_key(value: &Datum, ctx: &dyn crate::Columns) -> Result
         return Ok(Datum::Null);
     }
     let input = value
-        .sql_bytes()
+        .to_bytes()
         .map_err(|_| EvalError::IncorrectArguments("tidb_decode_key".to_owned()))?;
     let is = tidb_expropt::InfoSchemaPropReader.get_latest_info_schema(ctx).map_err(opt_prop_error)?;
     let Some(decode) = DECODE_KEY_FROM_STRING.get() else {

@@ -187,7 +187,7 @@ unary_values! {
             _ => return Err(EvalError::Unsupported("GETPARAM index is not an integer")),
         };
         let value = ctx.get_param_value(index)?;
-        Ok(value.sql_bytes().map_or(Datum::Null, Datum::new_string_datum))
+        Ok(value.to_bytes().map_or(Datum::Null, Datum::new_string_datum))
     };
 }
 

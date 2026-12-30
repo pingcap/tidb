@@ -808,7 +808,7 @@ fn test_quote() {
         )
         .unwrap();
         assert_eq!(
-            got.sql_bytes().unwrap(),
+            got.to_bytes().unwrap(),
             expect(&payload),
             "payload {payload:?}"
         );

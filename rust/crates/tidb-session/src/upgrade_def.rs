@@ -921,7 +921,7 @@ fn update_bind_info(rows: &[Vec<Datum>], bind_map: &mut Vec<(String, BindInfo)>)
         }
         let create_time = match &row[3] {
             Datum::Time(time) => time.to_string(),
-            other => String::from_utf8_lossy(other.go_bytes()).into_owned(),
+            other => other.get_string().into_owned(),
         };
         bind_map.push((
             origin_with_db,

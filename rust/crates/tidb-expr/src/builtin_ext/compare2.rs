@@ -325,17 +325,8 @@ pub(crate) fn inet_ntoa(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum
 /// input.  Port of `builtinInet6AtonSig.evalString` in
 /// `pkg/expression/builtin_miscellaneous.go`.
 pub(crate) fn inet6_aton(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    let text = match value {
-        Datum::Null => return Ok(Datum::Null),
-        // `EvalString` in the Go signature preserves raw bytes.  IP syntax is
-        // ASCII, so invalid UTF-8 is simply the same parse failure rather than
-        // a lossy replacement conversion.
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        _ => match coerce_str(value)? {
-            Some(text) => text,
-            None => return Ok(Datum::Null),
-        },
+    let Some(text) = coerce_str(value)? else {
+        return Ok(Datum::Null);
     };
     match inet6_aton_text(&text) {
         Some(bytes) => Ok(bytes),
