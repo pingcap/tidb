@@ -2327,12 +2327,7 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 				if *x.AfterSetOperator != ast.Intersect && *x.AfterSetOperator != ast.IntersectAll {
 					breakIteration = true
 				}
-				if x.Limit != nil || x.OrderBy != nil {
-					// when SetOprSelectList's limit and order-by is not nil, it means itself is converted from
-					// an independent ast.SetOprStmt in parser, its data should be evaluated first, and ordered
-					// by given items and conduct a limit on it, then it can only be integrated with other brothers.
-					breakIteration = true
-				}
+				// x may have its own ORDER BY and LIMIT. buildIntersect applies them to x before the intersection.
 			}
 			if breakIteration {
 				break

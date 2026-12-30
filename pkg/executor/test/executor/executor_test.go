@@ -2360,6 +2360,15 @@ func TestIssues49377(t *testing.T) {
 		"(select * from employee where dept_id = 1 order by employee_id) " +
 		"limit 1" +
 		");").Sort().Check(testkit.Rows("1 Furina 1", "1 Furina 1", "1 Furina 1", "2 Klee 1", "2 Klee 1", "3 Eula 1", "3 Eula 1"))
+
+	// issue 75632: the right operand of INTERSECT may have its own ORDER BY and LIMIT.
+	tk.MustQuery("select 1 intersect (select 2 union select 3 limit 1)").Check(testkit.Rows())
+	tk.MustQuery("select 1 intersect (select 2 union select 3 order by 1)").Check(testkit.Rows())
+	tk.MustQuery("select 1 union select 2 intersect (select 3 union select 4 limit 1)").Check(testkit.Rows("1"))
+	tk.MustQuery("select 2 intersect (select 1 union select 2 order by 1 limit 1)").Check(testkit.Rows())
+	tk.MustQuery("select 2 intersect (select 1 union select 2 order by 1 desc limit 1)").Check(testkit.Rows("2"))
+	tk.MustQuery("select 2 intersect (select 1 union select 2 order by 1 desc limit 1) intersect select 2").Check(testkit.Rows("2"))
+	tk.MustContainErrMsg("select 1 intersect all (select 2 union select 3 limit 1)", "TiDB do not support intersect all")
 }
 
 func TestIssues40463(t *testing.T) {
