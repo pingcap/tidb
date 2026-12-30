@@ -104,8 +104,7 @@ impl<'sql> Parser<'sql> {
     /// functions.
     pub(super) fn parse_window_func(&mut self) -> PResult<Expr> {
         let keyword = self.peek().keyword;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let args = match keyword {
             kw::NTILE => vec![self.parse_expression(prec::UNARY)?],
             kw::FIRST_VALUE | kw::LAST_VALUE => vec![self.parse_expression(prec::NONE)?],

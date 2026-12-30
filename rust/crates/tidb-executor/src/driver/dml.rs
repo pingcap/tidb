@@ -448,7 +448,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
     let (mlog_id, partitioned, table_id) = {
         let meta = kv.read_meta();
         (
-            meta.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
+            meta.mlog_id(),
             meta.get_partition_info().is_some(),
             meta.id,
         )

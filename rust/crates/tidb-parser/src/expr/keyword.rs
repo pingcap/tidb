@@ -203,8 +203,7 @@ impl<'sql> Parser<'sql> {
     /// `VALUES '(' SimpleIdent ')'`.
     fn parse_values_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let column = self.parse_simple_ident()?;
         self.expect_op(")")?;
         Ok(Expr::Func {
@@ -239,8 +238,7 @@ impl<'sql> Parser<'sql> {
     /// `TRANSLATE '(' Expression ',' Expression ',' Expression ')'`.
     fn parse_translate(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let mut args = vec![self.parse_expression(prec::NONE)?];
         for _ in 0..2 {
             self.expect_op(",")?;
@@ -259,8 +257,7 @@ impl<'sql> Parser<'sql> {
     fn parse_sequence_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
         let sets = self.is_kw(kw::SETVAL);
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let mut args = vec![Expr::TableName(self.parse_table_name()?)];
         if sets {
             self.expect_op(",")?;

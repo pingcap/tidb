@@ -336,7 +336,7 @@ pub(crate) fn validate_materialized_view_source_mlog(
     source: &TableInfo,
     mlog: &TableInfo,
 ) -> Result<(), tidb_terror::MysqlError> {
-    let mlog_id = source.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = source.mlog_id();
     if mlog_id == 0 {
         return Err(tidb_terror::MysqlError::unknown(format!(
             "materialized view log does not exist for source object {schema_name}.{}",
@@ -1141,7 +1141,7 @@ fn check_alter_table_base_table_mlog_column_constraints(
     actions: &[AlterTableAction],
     op: &str,
 ) -> Result<(), tidb_terror::MysqlError> {
-    let mlog_id = table.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = table.mlog_id();
     if mlog_id == 0 {
         return Ok(());
     }
@@ -1413,7 +1413,7 @@ pub(super) fn on_create_materialized_view_log(
             ))),
         ));
     }
-    if base.materialized_view_base.as_ref().is_some_and(|info| info.read().mlog_id != 0) {
+    if base.mlog_id() != 0 {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
@@ -2429,7 +2429,7 @@ fn on_create_materialized_view_base_check(
         &mut |table_id| get_table_info(txn, table_id, schema_id),
         &|| DdlPlanError::from_mysql_error(materialized_view_nesting_depth_exceeded()),
     )?;
-    let mlog_id = base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+    let mlog_id = base.mlog_id();
     if mlog_id == 0 {
         return Err(DdlPlanError::from_mysql_error(invalid_ddl_job(
             "create materialized view: base table has no materialized view log",
@@ -3076,7 +3076,7 @@ pub(super) fn on_create_materialized_view(
                         return Err(error);
                     }
                 };
-                source_mlogs.push(base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id));
+                source_mlogs.push(base.mlog_id());
                 finished.push(base);
             }
             if let Err(error) = upsert_create_materialized_view_refresh_info(txn, &schema_name, &mview, read_ts) {
@@ -3624,7 +3624,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
         if let Err(error) = rewrite_materialized_view_base_for_out_of_place_cutover(&mut base, args.old_mview_id, args.shadow_table_id) {
             return Err(cancel_ddl_job(active, error));
         }
-        let log_id = base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+        let log_id = base.mlog_id();
         infos.push(base);
         if log_id != 0 {
             let mut mlog = cutover_table(txn, active, log_id)?;

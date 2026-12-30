@@ -411,7 +411,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
                 tidb_plannererrors::ERR_NON_UPDATABLE_TABLE.gen_with_stack_by_args(&[table.name.original().to_owned().into(), "IMPORT".into()]),
             ));
         }
-        if table.materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0) {
+        if table.mlog_id() != 0 {
             return Err(DriverError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[
                 "IMPORT INTO on tables with materialized view log".into(),
             ])));

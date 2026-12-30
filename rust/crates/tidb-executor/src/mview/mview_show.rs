@@ -178,7 +178,7 @@ fn materialized_view_log_target(
         MissingLog::WrongObject => wrong_object(schema, &base_name, "BASE TABLE WITH MATERIALIZED VIEW LOG"),
         MissingLog::Errorf => plain(format!("materialized view log does not exist for base table {schema}.{base_name}")),
     };
-    let mlog_id = base.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = base.mlog_id();
     if mlog_id == 0 {
         return Err(no_log());
     }
@@ -328,7 +328,7 @@ pub trait MviewShowExec: MvSession {
             let Some(base) = catalog.table_by_id(base_id) else {
                 return Err(plain(format!("base table does not exist for materialized view {db_name}.{view_name}")));
             };
-            let mlog_id = base.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+            let mlog_id = base.mlog_id();
             let missing = || plain(format!("materialized view log does not exist for base table {}", base.name.original()));
             if mlog_id == 0 {
                 return Err(missing());

@@ -1581,7 +1581,7 @@ impl Session {
         };
         let (base_name, base_id, mlog_id) = {
             let info = base.read_meta();
-            let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+            let mlog_id = info.mlog_id();
             if info.state != tidb_model::SchemaState::PUBLIC || mlog_id == 0 {
                 return Ok(None);
             }

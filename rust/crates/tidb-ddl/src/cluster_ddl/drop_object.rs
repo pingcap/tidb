@@ -336,7 +336,7 @@ pub(crate) fn build_drop_table_involving_schema_info(
             };
             let base_tbl = base_tbl.read();
             involving_schemas.push(involving_of(base_tbl.name.lowercase()));
-            let mlog_id = base_tbl.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+            let mlog_id = base_tbl.mlog_id();
             if mlog_id == 0 {
                 continue;
             }

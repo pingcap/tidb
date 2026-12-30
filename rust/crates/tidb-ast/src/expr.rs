@@ -1386,12 +1386,7 @@ pub(crate) fn restore_keyword(out: &mut String, keyword: &str, context: &Restore
 }
 
 fn format_expr_list(exprs: &[Expr], out: &mut String, separator: &str) {
-    for (index, expr) in exprs.iter().enumerate() {
-        if index > 0 {
-            out.push_str(separator);
-        }
-        expr.format_into(out);
-    }
+    crate::util::restore_list(out, exprs, separator, |out, expr| expr.format_into(out));
 }
 
 fn format_double_quoted_string(value: &str, out: &mut String) {

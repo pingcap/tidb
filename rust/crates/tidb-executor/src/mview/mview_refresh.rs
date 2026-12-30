@@ -1017,7 +1017,7 @@ pub fn resolve_refresh_sources(
         let source = source.read();
         sources.push(tidb_model::MViewRefreshSource {
             table_id: source.id,
-            mlog_id: source.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
+            mlog_id: source.mlog_id(),
         });
     }
     sources.sort_by_key(|source| source.table_id);
@@ -1102,7 +1102,7 @@ fn check_mv_refresh_out_of_place_mlog_schema<S: MvSession>(
         ))
     };
     let current = get_table(mview.id)?.ok_or_else(|| not_exists(mview.name.original()))?;
-    let mlog_id = current.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = current.mlog_id();
     if mlog_id == 0 {
         return Ok(());
     }
@@ -1142,7 +1142,7 @@ fn check_mv_refresh_complete_in_place_target<S: MvSession>(
                 &tidb_infoschema::err_table_not_exists(schema, name),
             )));
         };
-        if current.read().materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0) {
+        if current.read().mlog_id() != 0 {
             return Err(plain(format!(
                 "refresh materialized view complete IN PLACE is not supported for materialized view {schema}.{name} with a materialized view log"
             )));

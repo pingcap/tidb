@@ -743,7 +743,7 @@ impl InfoSchemaBaseExtractor {
         let mut listed = Vec::new();
         let mut seen = HashSet::new();
         for (base_schema, base) in base_extractor.list_schemas_and_tables(is)? {
-            let mlog_id = base.read().materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+            let mlog_id = base.read().mlog_id();
             if mlog_id == 0 || seen.contains(&mlog_id) {
                 continue;
             }

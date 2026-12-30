@@ -2759,7 +2759,7 @@ fn dependent_mview_ids(mlog: &tidb_model::TableInfo) -> Vec<i64> {
 }
 
 fn mlog_id(table: &tidb_model::TableInfo) -> i64 {
-    table.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id)
+    table.mlog_id()
 }
 
 fn must_exec_all(session: &mut Session, statements: &[&str]) {

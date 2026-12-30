@@ -72,8 +72,7 @@ impl<'sql> Parser<'sql> {
 
     /// `EXTRACT '(' TimeUnit "FROM" Expression ')'`.
     pub(super) fn parse_extract(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let unit = self.parse_time_unit()?;
         self.expect_kw(kw::FROM)?;
         let value = self.parse_expression(prec::NONE)?;
@@ -126,8 +125,7 @@ impl<'sql> Parser<'sql> {
     /// `tidb_ast::Expr::TimestampAdd`'s own doc for why `unit` is a
     /// dedicated field, not an ordinary parsed argument expression.
     pub(crate) fn parse_timestamp_add(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
         let interval = self.parse_expression(prec::NONE)?;
@@ -145,8 +143,7 @@ impl<'sql> Parser<'sql> {
     /// `TIMESTAMPDIFF(unit, expr1, expr2)` — see
     /// `tidb_ast::Expr::TimestampDiff`'s own doc.
     pub(crate) fn parse_timestamp_diff(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
         let expr1 = self.parse_expression(prec::NONE)?;
@@ -164,8 +161,7 @@ impl<'sql> Parser<'sql> {
     /// `DATE_ADD`/`DATE_SUB '(' Expression ',' "INTERVAL" Expression TimeUnit ')'`.
     pub(super) fn parse_date_arith(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let date = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
         let interval = self.parse_interval_value()?;
@@ -180,8 +176,7 @@ impl<'sql> Parser<'sql> {
     /// `ADDDATE`/`SUBDATE`, whose second argument is an `INTERVAL` or a number
     /// of days, which Go reads as `INTERVAL n DAY`.
     pub(super) fn parse_adddate_or_subdate(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let date = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
         let interval = if self.is_kw(kw::INTERVAL) {
@@ -208,8 +203,7 @@ impl<'sql> Parser<'sql> {
     /// `tidb_ast::Expr::GetFormat`'s own doc for why `TIMESTAMP` collapses
     /// into the SAME selector as `DATETIME`.
     pub(crate) fn parse_get_format(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let selector = if self.is_kw(kw::DATE) {
             self.advance();
             GetFormatSelector::Date
@@ -343,8 +337,7 @@ impl<'sql> Parser<'sql> {
     /// (real TiDB's own grammar only accepts `LengthNum = intLit`, no
     /// general expression here).
     pub(crate) fn parse_weight_string(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let expr = self.parse_expression(prec::NONE)?;
         let as_type = if self.is_kw(kw::AS) {
             self.advance();
@@ -386,8 +379,7 @@ impl<'sql> Parser<'sql> {
     /// predicate operator while parsing `substr` itself — see
     /// `tidb_ast::Expr::Position`'s own doc.
     pub(crate) fn parse_position_func(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let substr = self.parse_expression(prec::PREDICATE + 1)?;
         self.expect_kw(kw::IN)?;
         let str = self.parse_expression(prec::NONE)?;
@@ -403,8 +395,7 @@ impl<'sql> Parser<'sql> {
     /// `(str FROM pos [FOR len])`, which are one call in Go.
     pub(super) fn parse_substring_func(&mut self) -> PResult<Expr> {
         let origin_position = self.peek().offset;
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let mut args = vec![self.parse_expression(prec::NONE)?];
         let from = self.is_kw(kw::FROM);
         if from {
@@ -436,8 +427,7 @@ impl<'sql> Parser<'sql> {
     /// as `` TRIM(BOTH _UTF8MB4' ' FROM x) ``), so a plain
     /// [`Expr::String`], not [`Expr::RawString`].
     pub(crate) fn parse_trim(&mut self) -> PResult<Expr> {
-        let name = tidb_ast::Name::new(&*self.bump().text);
-        self.expect_op("(")?;
+        let name = self.parse_call_name()?;
         let direction = if self.is_kw(kw::BOTH) {
             self.advance();
             Some(TrimDirection::Both)

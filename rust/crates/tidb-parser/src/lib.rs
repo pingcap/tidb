@@ -1522,6 +1522,13 @@ impl<'sql> Parser<'sql> {
         self.parse_expr_list()
     }
 
+    /// The function name as written, and its `(`.
+    pub(crate) fn parse_call_name(&mut self) -> PResult<tidb_ast::Name> {
+        let name = tidb_ast::Name::new(&*self.bump().text);
+        self.expect_op("(")?;
+        Ok(name)
+    }
+
     /// Shared string-literal primitive. Source-owned callers choose the
     /// diagnostic; this helper owns no authentication or DDL policy.
     fn parse_string_literal(&mut self, message: &str) -> PResult<String> {

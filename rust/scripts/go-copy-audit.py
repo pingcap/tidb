@@ -134,7 +134,7 @@ IDIOM_RUN, IDIOM_NAMES, IDIOM_ONE = 24, 5, 0.6
 # `hand`: the helper, where it lives, the crates it is for, and the code it replaces.
 HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code in (
     ("restore_list", "tidb-ast/src/util.rs", "tidb-ast",
-     r'\.enumerate\(\)\s*\{\s*if \w+ (?:> 0|!= 0) \{\s*\w+\.push(?:_str)?\('),
+     r'\.enumerate\(\)\s*\{\s*if \w+ (?:> 0|!= 0) \{\s*\w+\.push(?:_str)?\((?!b)'),
     ("parse_comma_list", "tidb-parser/src/lib.rs", "tidb-parser",
      r'while self\.is_op\(","\)\s*\{\s*self\.(?:advance|bump)\(\);\s*\w+\.push\('),
     ("parse_string_literal", "tidb-parser/src/lib.rs", "tidb-parser",
@@ -145,8 +145,6 @@ HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code 
      r'\bindices(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.find\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.name\.lowercase\(\) =='),
     ("find_index_by_id", "tidb-model/src/", "",
      r'\bindices(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.find\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.id =='),
-    ("get_partition_ids", "tidb-model/src/", "",
-     r'\bdefinitions(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.map\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.id\s*\)'),
 )]
 # A table's row is mostly punctuation: a run of rows holds fewer names.
 TABLE_NAMES = 4

@@ -81,7 +81,7 @@ fn check_drop_column_with_mlog_base_constraint(
     info: &TableInfo,
     column: &str,
 ) -> Result<(), DdlPlanError> {
-    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = info.mlog_id();
     if mlog_id == 0 {
         return Ok(());
     }

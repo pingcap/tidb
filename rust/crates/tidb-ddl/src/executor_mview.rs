@@ -1126,7 +1126,7 @@ pub(crate) fn create_materialized_view_plan(
         },
         &crate::cluster_ddl::materialized_view::materialized_view_nesting_depth_exceeded,
     )?;
-    let mlog_id = base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+    let mlog_id = base.mlog_id();
     if mlog_id == 0 {
         return Err(MysqlError::unknown(format!(
             "materialized view log does not exist for source object {base_schema}.{base_table}"
@@ -1691,7 +1691,7 @@ fn build_mview_refresh_out_of_place_cutover_involving_schema_info(
     let mut input_mlog_ids = Vec::new();
     for &id in old_mview.base_table_ids.iter() {
         let base = add_table(id, &mut involving)?;
-        let mlog_id = base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+        let mlog_id = base.mlog_id();
         if mlog_id != 0 {
             input_mlog_ids.push(mlog_id);
         }

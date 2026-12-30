@@ -442,7 +442,7 @@ pub fn resolve_fast_refresh_source(is: &dyn InfoSchema, mv: &TableInfo) -> Resul
     }) {
         return Err(format!("source materialized view {} is not ready", base_table.name.original()));
     }
-    let mlog_table_id = base_table.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_table_id = base_table.mlog_id();
     if mlog_table_id == 0 {
         return Err(format!("base table {} has no materialized view log", base_table.name.original()));
     }
