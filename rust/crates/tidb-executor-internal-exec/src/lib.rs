@@ -55,20 +55,35 @@ pub trait Executor: Send {
     /// Go `Close`: release resources.
     fn close(&mut self) -> Result<(), ExecError>;
 
+    /// Go's embedded `BaseExecutor`: the schema, result types and chunk
+    /// sizes the methods below answer with. A wrapper with no Go executor of
+    /// its own hands out the one of the executor it wraps.
+    fn base(&self) -> &ExecutorMeta;
+
     /// Go `Schema`: the operator's output schema.
-    fn schema(&self) -> &Schema;
+    fn schema(&self) -> &Schema {
+        self.base().schema()
+    }
 
     /// Go `RetFieldTypes`: the output column types.
-    fn ret_field_types(&self) -> &[FieldType];
+    fn ret_field_types(&self) -> &[FieldType] {
+        self.base().ret_field_types()
+    }
 
     /// Go `InitCap`: the initial per-chunk row capacity.
-    fn init_cap(&self) -> usize;
+    fn init_cap(&self) -> usize {
+        self.base().init_cap()
+    }
 
     /// Go `MaxChunkSize`: the maximum per-chunk row count.
-    fn max_chunk_size(&self) -> usize;
+    fn max_chunk_size(&self) -> usize {
+        self.base().max_chunk_size()
+    }
 
     /// Go `NewChunk`: allocate a result chunk sized for this operator's output.
-    fn new_chunk(&self) -> Chunk;
+    fn new_chunk(&self) -> Chunk {
+        self.base().new_chunk()
+    }
 
     /// Go `exec.NewFirstChunk(e)`: `chunk.New(e.RetFieldTypes(), e.InitCap(),
     /// e.MaxChunkSize())`, never from the executor's `AllocPool`.

@@ -20,11 +20,9 @@
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::{PhysicalIndexReader, PhysicalPlan};
 
 use crate::range_group_merge::ReaderResult;
@@ -505,23 +503,7 @@ impl Executor for IndexReaderExecutor {
         }
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }

@@ -26,10 +26,8 @@ use tidb_goruntime::select_biased;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
 use tidb_expr::evaluator::{EvaluatorError, EvaluatorProgram, EvaluatorSuite};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
 /// Marks an evaluation context [`ProjectionExec`] accepts.
@@ -689,29 +687,14 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
         self.child().close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
     use super::*;
     use crate::table_dual::TableDualExec;
     use std::sync::Arc;
@@ -756,20 +739,8 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 
@@ -1068,20 +1039,8 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 
@@ -1301,20 +1260,8 @@ mod tests {
             self.record_retirement();
             Err(ExecError::internal("child close error"))
         }
-        fn schema(&self) -> &Schema {
-            self.inner.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.inner.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.inner.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.inner.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.inner.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            self.inner.base()
         }
     }
 
@@ -1440,20 +1387,8 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 self.0.close()
             }
-            fn schema(&self) -> &Schema {
-                self.0.schema()
-            }
-            fn ret_field_types(&self) -> &[FieldType] {
-                self.0.ret_field_types()
-            }
-            fn init_cap(&self) -> usize {
-                self.0.init_cap()
-            }
-            fn max_chunk_size(&self) -> usize {
-                self.0.max_chunk_size()
-            }
-            fn new_chunk(&self) -> Chunk {
-                self.0.new_chunk()
+            fn base(&self) -> &ExecutorMeta {
+                self.0.base()
             }
         }
         let (source, _) = NumberSource::new(3, 1);

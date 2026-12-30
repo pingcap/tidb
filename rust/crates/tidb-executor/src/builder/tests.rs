@@ -56,20 +56,14 @@ fn a_slow_limit_close_records_its_span() {
             tidb_goruntime::proc::sleep(self.close_for);
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
         fn init_cap(&self) -> usize {
             1
         }
         fn max_chunk_size(&self) -> usize {
             1
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
         }
     }
     let spans = Arc::new(Mutex::new(Vec::new()));
@@ -425,24 +419,8 @@ impl Executor for KillOnNextExec {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
@@ -512,24 +490,8 @@ impl Executor for PanickingExec {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 

@@ -479,20 +479,8 @@ mod close_on_every_exit_tests {
             self.closes.fetch_add(1, Ordering::SeqCst);
             if self.fail_close { Err(ExecError::internal("close failed")) } else { Ok(()) }
         }
-        fn schema(&self) -> &tidb_expr::schema::Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 

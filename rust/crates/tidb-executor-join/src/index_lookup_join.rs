@@ -37,7 +37,6 @@ use tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitControl
 use tidb_executor_internal_exec::fast_bytes_map::FastBytesMap;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;
@@ -1243,24 +1242,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         Some(self)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 

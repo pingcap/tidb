@@ -19,10 +19,8 @@ use tidb_driver_error::ExecError;
 use crate::StatementMemory;
 use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
 use tidb_expr::evaluator::{EvaluatorError, EvaluatorSuite};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_memory::Tracker;
 
@@ -115,20 +113,8 @@ impl<C: Columns + Send> Executor for ExpandExec<C> {
         self.tracker.replace_bytes_used(0)?;
         self.child.close()
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
@@ -140,6 +126,8 @@ impl<C: Columns> Drop for ExpandExec<C> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_datatype::FieldType;
+    use tidb_expr::schema::Schema;
     use super::*;
     use tidb_datatype::{Datum, FieldTypeCode};
     use tidb_expr::{column::Column, constant::Constant};
@@ -217,20 +205,14 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
         fn init_cap(&self) -> usize {
             2
         }
         fn max_chunk_size(&self) -> usize {
             2
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
         }
     }
 

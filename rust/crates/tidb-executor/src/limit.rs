@@ -30,7 +30,6 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::ColumnSwapHelper;
-use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
 
 const INVALID_INLINE_PROJECTION: &str =
@@ -308,24 +307,8 @@ impl Executor for LimitExec {
         closed
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
@@ -362,20 +345,8 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 
@@ -422,24 +393,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 

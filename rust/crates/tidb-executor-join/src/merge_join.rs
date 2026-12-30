@@ -21,14 +21,12 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::iterator::{ChunkIterator, Iterator4Chunk, LendingIterator, LendingMultiIterator};
 use tidb_chunk::row::Row;
 use tidb_chunk::row_container::{Iterator4RowContainer, RowContainer};
-use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::builtin_compare::CompareFunc;
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker, LABEL_FOR_INNER_TABLE, LABEL_FOR_OUTER_TABLE};
 use tidb_variable::mem_quota::StatementMemory;
@@ -559,24 +557,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for MergeJoinExec<C> {
         closed
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 

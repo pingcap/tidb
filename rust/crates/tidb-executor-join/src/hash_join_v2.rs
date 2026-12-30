@@ -32,7 +32,7 @@ use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::{ExecutorRuntimeStatsSource, HashStateRuntimeStats, JoinedRowsRuntimeStats};
 use tidb_execdetails::RuntimeStats;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_expr::{expression::Expression, schema::Schema};
+use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
 use tidb_goruntime::goroutine::GiveBack;
@@ -2219,24 +2219,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV2Exec<C> 
         self.close_owned()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 

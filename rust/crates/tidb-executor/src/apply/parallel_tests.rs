@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_expr::schema::Schema;
+use tidb_datatype::FieldType;
 use super::*;
 use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}};
 use tidb_goruntime::sync::Condvar;
@@ -45,20 +47,8 @@ impl Executor for WorkerOuter {
         lock(&self.feed).0 = None;
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
@@ -134,20 +124,14 @@ impl Executor for Inner {
         self.closes.fetch_add(1, SeqCst);
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
     fn init_cap(&self) -> usize {
         1
     }
     fn max_chunk_size(&self) -> usize {
         1
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
     }
 }
 fn fixture(

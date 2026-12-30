@@ -28,8 +28,7 @@ use tidb_chunk::{
     iterator::{Iterator4List, LendingIterator, ListIteratorPosition},
     list::List,
 };
-use tidb_datatype::FieldType;
-use tidb_expr::{column::CorrelatedColumn, expression::Expression, schema::Schema};
+use tidb_expr::{column::CorrelatedColumn, expression::Expression};
 use tidb_memory::Tracker;
 
 /// Go joinRuntimeStats cache counters, published by NestedLoopApplyExec.Close.
@@ -405,19 +404,7 @@ impl Executor for NestedLoopApplyExec {
         self.tracker.replace_bytes_used(0)?;
         self.outer.close()
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }

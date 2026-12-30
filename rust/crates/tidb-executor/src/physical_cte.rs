@@ -24,7 +24,6 @@ use tidb_goruntime::sync::Mutex;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, FieldType};
-use tidb_expr::schema::Schema;
 
 use tidb_chunk::list::RowPtr;
 use tidb_cteutil::CteStorage;
@@ -114,24 +113,8 @@ impl Executor for CteTableReaderExec {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
@@ -723,29 +706,14 @@ impl Executor for CteExec {
         self.producer.lock().unwrap().close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
     use super::*;
     use tidb_executor_internal_exec::RowCount;
 
@@ -769,20 +737,8 @@ mod tests {
             req.set_num_virtual_rows(usize::from(self.calls.get() == 1));
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 

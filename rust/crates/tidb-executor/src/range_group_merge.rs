@@ -31,8 +31,7 @@ use crate::ExecError;
 use crate::Executor;
 use crate::ExecutorMeta;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType};
-use tidb_expr::schema::Schema;
+use tidb_datatype::Datum;
 use tidb_exprctx::Columns;
 
 /// Go `sortedSelectResults.heap` element: `chunk.RowPtr` plus the evaluated
@@ -269,24 +268,8 @@ where
         first_error.map_or(Ok(()), Err)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 

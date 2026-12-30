@@ -164,24 +164,8 @@ impl Executor for ChunkedSource {
         self.inner.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.inner.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.inner.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.inner.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.inner.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.inner.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        self.inner.base()
     }
 }
 

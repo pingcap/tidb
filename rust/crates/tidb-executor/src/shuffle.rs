@@ -33,9 +33,7 @@ use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::select_biased;
 
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
@@ -240,24 +238,8 @@ impl Executor for ShuffleReceiver {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
@@ -290,25 +272,8 @@ impl Executor for SharedShuffleReceiver {
     fn close(&mut self) -> Result<(), ExecError> {
         self.receiver.lock().unwrap().close()
     }
-    /// Go `exec.BaseExecutor.Schema`.
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    /// Go `exec.BaseExecutor.RetFieldTypes`.
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    /// Go `exec.BaseExecutor.InitCap`.
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    /// Go `exec.BaseExecutor.MaxChunkSize`.
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    /// Go `exec.BaseExecutor.NewChunk`.
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
@@ -931,29 +896,15 @@ impl<C: Columns + Send + Sync + 'static> Executor for ShuffleExec<C> {
         }
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
+    use tidb_datatype::FieldType;
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tidb_datatype::FieldTypeCode;
@@ -1049,20 +1000,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 
@@ -1107,20 +1046,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 

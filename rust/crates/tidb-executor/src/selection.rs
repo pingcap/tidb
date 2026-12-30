@@ -31,10 +31,9 @@ use std::sync::Arc;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_expr::evaluator::{vectorizable, vectorized_filter_consider_null_in_place};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_expr::truthy_in;
 use tidb_exprctx::Columns;
 use tidb_memory::Tracker;
@@ -392,24 +391,8 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 
     /// Go `UnionScanExec.open`: "If the push-downed condition contains
@@ -428,6 +411,7 @@ impl<C: Columns> Drop for SelectionExec<C> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
 
     use super::*;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -519,20 +503,8 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 
@@ -563,20 +535,8 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 self.inner.close()
             }
-            fn schema(&self) -> &Schema {
-                self.inner.schema()
-            }
-            fn ret_field_types(&self) -> &[FieldType] {
-                self.inner.ret_field_types()
-            }
-            fn init_cap(&self) -> usize {
-                self.inner.init_cap()
-            }
-            fn max_chunk_size(&self) -> usize {
-                self.inner.max_chunk_size()
-            }
-            fn new_chunk(&self) -> Chunk {
-                self.inner.new_chunk()
+            fn base(&self) -> &ExecutorMeta {
+                self.inner.base()
             }
         }
         let not_null = tidb_expr::new_function_base(
@@ -977,20 +937,8 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 
@@ -1084,20 +1032,8 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 Ok(())
             }
-            fn schema(&self) -> &Schema {
-                self.meta.schema()
-            }
-            fn ret_field_types(&self) -> &[FieldType] {
-                self.meta.ret_field_types()
-            }
-            fn init_cap(&self) -> usize {
-                self.meta.init_cap()
-            }
-            fn max_chunk_size(&self) -> usize {
-                self.meta.max_chunk_size()
-            }
-            fn new_chunk(&self) -> Chunk {
-                self.meta.new_chunk()
+            fn base(&self) -> &ExecutorMeta {
+                &self.meta
             }
         }
 

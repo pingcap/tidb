@@ -26,8 +26,6 @@ use tidb_goruntime::select_biased;
 
 use crate::{ExecError, Executor, ExecutorMeta};
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
-use tidb_expr::schema::Schema;
 
 /// Go `UnionExec`: pulls all its children's output. Its `resultPuller`
 /// workers take children from `childIDChan` one at a time, each filling its
@@ -313,23 +311,7 @@ impl Executor for UnionExec {
         first_err.map_or(Ok(()), Err)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }

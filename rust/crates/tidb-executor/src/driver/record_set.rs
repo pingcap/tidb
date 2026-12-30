@@ -275,6 +275,7 @@ impl Drop for RecordSet {
 
 #[cfg(test)]
 mod tests {
+    use tidb_executor_internal_exec::ExecutorMeta;
     use super::*;
 
     fn opened_record_set() -> RecordSet {
@@ -317,11 +318,9 @@ mod tests {
             fn open(&mut self) -> Result<(), crate::ExecError> { self.0.open() }
             fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> { self.0.next(req) }
             fn close(&mut self) -> Result<(), crate::ExecError> { self.0.close() }
-            fn schema(&self) -> &tidb_expr::schema::Schema { self.0.schema() }
-            fn ret_field_types(&self) -> &[FieldType] { self.0.ret_field_types() }
-            fn init_cap(&self) -> usize { self.0.init_cap() }
-            fn max_chunk_size(&self) -> usize { self.0.max_chunk_size() }
-            fn new_chunk(&self) -> Chunk { self.0.new_chunk() }
+            fn base(&self) -> &ExecutorMeta {
+                self.0.base()
+            }
         }
         let mut rs = opened_record_set();
         let dropped = Arc::new(AtomicBool::new(false));

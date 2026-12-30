@@ -797,20 +797,14 @@ impl Executor for Sequence {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
     fn ret_field_types(&self) -> &[FieldType] {
         &self.types
     }
     fn new_chunk(&self) -> Chunk {
         Chunk::new_chunk_with_capacity(&self.types, CHUNK)
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
     }
 }
 

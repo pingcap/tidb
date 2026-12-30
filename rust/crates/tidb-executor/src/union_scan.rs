@@ -109,10 +109,9 @@ use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::MutRow;
-use tidb_datatype::{Datum, FieldType, FieldTypeFlags};
+use tidb_datatype::{Datum, FieldTypeFlags};
 use tidb_charset::Collation;
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_tablecodec::table_key::encode_row_key_with_handle;
 use tidb_kv::mem_buffer::MemBufferSnapshot;
@@ -525,29 +524,15 @@ impl<C: Columns + Send> Executor for UnionScanExec<C> {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
+    use tidb_datatype::FieldType;
 
     use super::*;
     use tidb_datatype::FieldTypeCode;
@@ -573,7 +558,7 @@ mod tests {
     /// A child that hands out one prebuilt BATCH per `next` call, then empty
     /// chunks -- the shape `getSnapshotRow`'s refill loop (:253) reacts to.
     struct BatchSource {
-        types: Vec<FieldType>,
+        meta: ExecutorMeta,
         batches: Vec<Vec<Vec<Datum>>>,
         cursor: usize,
         closed: bool,
@@ -582,7 +567,7 @@ mod tests {
     impl BatchSource {
         fn new(batches: Vec<Vec<Vec<Datum>>>) -> Self {
             BatchSource {
-                types: vec![long(), long()],
+                meta: meta(),
                 batches,
                 cursor: 0,
                 closed: false,
@@ -611,24 +596,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            unreachable!("union scan never asks its child for a schema")
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            &self.types
-        }
-
-        fn init_cap(&self) -> usize {
-            4
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            32
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            Chunk::new(&self.types, 4, 32)
+        fn base(&self) -> &ExecutorMeta {
+            &self.meta
         }
     }
 

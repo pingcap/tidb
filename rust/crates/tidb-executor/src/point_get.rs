@@ -34,7 +34,7 @@ use crate::batch_point_get::{batch_partition_routes, partition_ids_named};
 use crate::builder::{cached_table_data, get_snapshot_ts, meta, plan_schema, table_output_columns, table_with_plan_index, validate_cached_table_schema};
 use crate::adapter::exec_stmt::build;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
@@ -547,24 +547,8 @@ impl Executor for PointGetExecutor {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 
     /// Go `PointGetExecutor.Recreated` -> `Init(p)`: the rebound plan's

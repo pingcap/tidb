@@ -30,10 +30,10 @@ use tidb_chunk::{
     iterator::{ChunkIterator, Iterator4List, LendingIterator, ListIteratorPosition},
     list::List,
 };
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_executor_internal_applycache::ApplyCache;
 use tidb_executor_join::joiner::{Joiner, NAAJType};
-use tidb_expr::{column::CorrelatedColumn, expression::Expression, schema::Schema};
+use tidb_expr::{column::CorrelatedColumn, expression::Expression};
 use tidb_memory::Tracker;
 
 /// Go `outerRow`: the row (`chunk.Row`) and the accounting of its chunk
@@ -880,25 +880,8 @@ impl Executor for ParallelNestedLoopApplyExec {
             Ok(())
         }
     }
-    /// Go `BaseExecutor.Schema`.
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    /// Go `BaseExecutor.RetFieldTypes`.
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    /// Go `BaseExecutor.InitCap`.
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    /// Go `BaseExecutor.MaxChunkSize`.
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    /// Go `BaseExecutor.NewChunk`.
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        &self.meta
     }
 }
 impl Drop for ParallelNestedLoopApplyExec {

@@ -12,6 +12,7 @@
 //! The executor stats Go hands `RuntimeStatsColl.RegisterStats` from an
 //! executor's `Close`, as groups of the plan's `RootRuntimeStats`.
 
+use tidb_executor_internal_exec::ExecutorMeta;
 use tidb_execdetails::RuntimeStats;
 use tidb_executor_internal_exec::Executor;
 
@@ -251,24 +252,8 @@ impl<F: StatsOnClose> Executor for RegisterStatsOnClose<F> {
         self.child.kept_for_reuse()
     }
 
-    fn schema(&self) -> &tidb_expr::schema::Schema {
-        self.child.schema()
-    }
-
-    fn ret_field_types(&self) -> &[tidb_datatype::FieldType] {
-        self.child.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.child.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.child.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
-        self.child.new_chunk()
+    fn base(&self) -> &ExecutorMeta {
+        self.child.base()
     }
 
     fn new_first_chunk(&self) -> tidb_chunk::chunk::Chunk {
