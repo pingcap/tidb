@@ -221,10 +221,20 @@ func TestFilterJobsBlockedByUndeterminedCommit(t *testing.T) {
 	require.Empty(t, syncer.UndeterminedCommitMDLRecords())
 }
 
-// TestMDLCheckLoopRetainUndeterminedCommit verifies that one completed MDL
-// check round does not report a DDL job while a transaction with an
-// undetermined commit result retains a metadata lock on one of the job's
-// tables, and that the next round reports the job after the retention expires
+type mdlHandoffCoordinator struct {
+	sessmgr.InfoSchemaCoordinator
+	handoff func()
+}
+
+func (c *mdlHandoffCoordinator) CheckOldRunningTxn(_ map[int64]*mdldef.JobMDL) {
+	if c.handoff != nil {
+		c.handoff()
+		c.handoff = nil
+	}
+}
+
+// TestMDLCheckLoopRetainUndeterminedCommit verifies that an MDL handoff during
+// the active transaction scan blocks the job until the retention expires,
 // even without a new schema version.
 func TestMDLCheckLoopRetainUndeterminedCommit(t *testing.T) {
 	originalMDL := vardef.IsMDLEnabled()
@@ -236,7 +246,8 @@ func TestMDLCheckLoopRetainUndeterminedCommit(t *testing.T) {
 	syncer.nowFn = func() time.Time { return now }
 	versionSyncer := schemaver.NewMemSyncer()
 	require.NoError(t, versionSyncer.Init(context.Background()))
-	syncer.InitRequiredFields(func() sessmgr.InfoSchemaCoordinator { return nil }, versionSyncer, nil, nil)
+	coordinator := &mdlHandoffCoordinator{}
+	syncer.InitRequiredFields(func() sessmgr.InfoSchemaCoordinator { return coordinator }, versionSyncer, nil, nil)
 	state := &mdlCheckLoopState{jobCache: make(map[int64]int64, 1000)}
 
 	const baselineJobID, retainedJobID = int64(1), int64(2)
@@ -252,7 +263,11 @@ func TestMDLCheckLoopRetainUndeterminedCommit(t *testing.T) {
 	_, err := versionSyncer.WaitVersionSynced(waitCtx, baselineJobID, 10, true)
 	require.NoError(t, err)
 
-	syncer.RetainMDLForUndeterminedTxn(map[int64]int64{100: 9}, 500*time.Millisecond)
+	// Simulate a transaction that hands off its MDL and cleans up before the
+	// active scan reaches it. Only a subsequent retained MDL scan can block the job.
+	coordinator.handoff = func() {
+		syncer.RetainMDLForUndeterminedTxn(map[int64]int64{100: 9}, 500*time.Millisecond)
+	}
 	syncer.mdlCheckTableInfo.mu.Lock()
 	syncer.mdlCheckTableInfo.newestVer = 11
 	syncer.mdlCheckTableInfo.jobs[retainedJobID] = &mdldef.JobMDL{Ver: 10, TableIDs: map[int64]struct{}{100: {}}}
