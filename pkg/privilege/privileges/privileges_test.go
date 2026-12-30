@@ -1353,8 +1353,44 @@ func TestAdminCommand(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
 
-	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-	tk.MustExec("ADMIN SHOW DDL JOBS")
+	reloadStmts := []string{
+		"ADMIN FLUSH BINDINGS",
+		"ADMIN RELOAD BINDINGS",
+		"ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
+		"ADMIN RELOAD OPT_RULE_BLACKLIST",
+		"ADMIN FLUSH INSTANCE PLAN_CACHE",
+	}
+	for _, sql := range reloadStmts {
+		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrSpecificAccessDenied, sql)
+	}
+	// Do not run it with the privilege, because it waits 40 seconds for TiDB nodes that do not exist.
+	require.ErrorIs(t, tk.ExecToErr("ADMIN RELOAD CLUSTER BINDINGS"), plannererrors.ErrSpecificAccessDenied)
+
+	pluginStmts := []string{
+		"ADMIN PLUGINS ENABLE audit",
+		"ADMIN PLUGINS DISABLE audit",
+	}
+	for _, sql := range pluginStmts {
+		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail, sql)
+	}
+
+	// It clears only the plan cache of the own session.
+	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
+
+	root := testkit.NewTestKit(t, store)
+	require.NoError(t, root.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	root.MustExec("ADMIN SHOW DDL JOBS")
+	for _, sql := range pluginStmts {
+		// The test loads no plugin, so this error shows that the privilege check passed.
+		require.ErrorContains(t, root.ExecToErr(sql), "plugin 'audit' not found", sql)
+	}
+	for _, priv := range []string{"RELOAD", "SUPER"} {
+		root.MustExec("GRANT " + priv + " ON *.* TO 'test_admin'@'localhost'")
+		for _, sql := range reloadStmts {
+			tk.MustExec(sql)
+		}
+		root.MustExec("REVOKE " + priv + " ON *.* FROM 'test_admin'@'localhost'")
+	}
 }
 
 func TestLoadDataPrivilege(t *testing.T) {
@@ -2255,6 +2291,22 @@ func TestCreateTmpTablesPriv(t *testing.T) {
 			errcode: mysql.ErrTableaccessDenied,
 		},
 		{
+			sql:     "lock stats tmp",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "unlock stats tmp",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "flush stats_delta tmp cluster",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "refresh stats tmp cluster",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
 			sql: "show create table tmp",
 		},
 		{
@@ -2313,6 +2365,19 @@ func TestCreateTmpTablesPriv(t *testing.T) {
 				tk.MustGetErrCode(executeStmt, test.errcode)
 			}
 		}
+	}
+
+	// A local temporary table with the name of a statistics table does not give access to the statistics.
+	tk.Session().Auth(&auth.UserIdentity{Username: "vcreate_tmp_all", Hostname: "localhost"}, nil, nil, nil)
+	for table, sql := range map[string]string{
+		"stats_meta":         "SHOW STATS_META",
+		"stats_histograms":   "SHOW STATS_HISTOGRAMS",
+		"stats_buckets":      "SHOW STATS_BUCKETS",
+		"stats_table_locked": "SHOW STATS_LOCKED",
+	} {
+		tk.MustExec("CREATE TEMPORARY TABLE mysql." + table + "(id int)")
+		tk.MustGetErrCode(sql, mysql.ErrTableaccessDenied)
+		tk.MustQuery("SELECT * FROM mysql." + table).Check(testkit.Rows())
 	}
 }
 
@@ -3230,4 +3295,55 @@ func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
 	rootTk.MustExec(`GRANT SELECT ON sem_view_db.v_inv_cluster TO 'sem_low'@'%'`)
 	err = tk.ExecToErr(`SELECT * FROM sem_view_db.v_inv_cluster`)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrSpecificAccessDenied), "unexpected error: %v", err)
+}
+
+func TestAlterRangePrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE PLACEMENT POLICY p_range_priv FOLLOWERS=2`)
+	t.Cleanup(func() {
+		rootTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+		rootTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+		rootTk.MustExec(`DROP PLACEMENT POLICY IF EXISTS p_range_priv`)
+	})
+
+	rootTk.MustExec(`CREATE USER 'range_no_priv'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`GRANT PLACEMENT_ADMIN ON *.* TO 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_super'@'%'`)
+	rootTk.MustExec(`GRANT SUPER ON *.* TO 'range_super'@'%'`)
+
+	noPrivTk := testkit.NewTestKit(t, store)
+	require.NoError(t, noPrivTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_no_priv", Hostname: "%", AuthUsername: "range_no_priv", AuthHostname: "%",
+	}, nil, nil, nil))
+	for _, sql := range []string{
+		`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE global PLACEMENT POLICY = default`,
+		`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE meta PLACEMENT POLICY = default`,
+	} {
+		err := noPrivTk.ExecToErr(sql)
+		require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+	}
+
+	adminTk := testkit.NewTestKit(t, store)
+	require.NoError(t, adminTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_placement_admin", Hostname: "%", AuthUsername: "range_placement_admin", AuthHostname: "%",
+	}, nil, nil, nil))
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+
+	rootTk.MustExec(`REVOKE PLACEMENT_ADMIN ON *.* FROM 'range_placement_admin'@'%'`)
+	err := adminTk.ExecToErr(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+
+	superTk := testkit.NewTestKit(t, store)
+	require.NoError(t, superTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_super", Hostname: "%", AuthUsername: "range_super", AuthHostname: "%",
+	}, nil, nil, nil))
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
 }

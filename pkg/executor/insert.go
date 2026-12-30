@@ -357,13 +357,10 @@ func optimizeDupKeyCheckForNormalInsert(vars *variable.SessionVars, txn kv.Trans
 // The returned `PessimisticLazyDupKeyCheckMode` only takes effect for pessimistic txn with `DupKeyCheckLazy`;
 // otherwise, this option will be ignored.
 func getPessimisticLazyCheckMode(vars *variable.SessionVars) table.PessimisticLazyDupKeyCheckMode {
-	if !vars.ConstraintCheckInPlacePessimistic && vars.InTxn() && !vars.InRestrictedSQL && vars.ConnectionID > 0 {
-		// We can postpone the duplicated key check to the prewrite stage when both of the following conditions are met:
-		// - `tidb_constraint_check_in_place_pessimistic='OFF'`.
-		// - The current transaction should be an explicit transaction because an autocommit txn cannot get
-		//   any benefits from checking the duplicated key in the prewrite stage.
-		// - The current connection is a user connection, and we always check duplicated key in place for
-		//   internal connections.
+	// Only explicit user transactions benefit from deferring checks to prewrite.
+	// Doing so skips the exclusive lock needed to upgrade a shared lock.
+	if !vars.ConstraintCheckInPlacePessimistic && vars.InTxn() && !vars.InRestrictedSQL && vars.ConnectionID > 0 &&
+		!vars.EnableSelectForShare && !vars.TxnCtx.UsedSelectForShare.Load() {
 		return table.DupKeyCheckInPrewrite
 	}
 	return table.DupKeyCheckInAcquireLock
@@ -519,7 +516,10 @@ func (e *InsertExec) doDupRowUpdate(
 	e.evalBuffer4Dup.SetDatums(e.row4Update...)
 	sctx := e.Ctx()
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
-	for _, assign := range nonGenerated {
+	numNonGenerated := len(nonGenerated)
+	// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+	for i := range numNonGenerated {
+		assign := nonGenerated[i]
 		var val types.Datum
 		if assign.LazyErr != nil {
 			return assign.LazyErr

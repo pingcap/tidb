@@ -383,16 +383,18 @@ func TestBuildFullTextInfoColumnTypeCompatibility(t *testing.T) {
 			newColumn(columnTypeCase{name: "text", tp: mysql.TypeBlob, character: true}),
 			ast.FullTextParserTypeStandardV1,
 			ast.FullTextParserTypeMultilingualV1,
+			ast.FullTextParserTypeJapaneseV1,
 			ast.FullTextParserTypeNgramV1,
 			ast.FullTextParserTypePathHierarchyV1,
 		)
 		require.NoError(t, err)
-		require.Len(t, info.IndexFields, 4)
+		require.Len(t, info.IndexFields, 5)
 	})
 
 	for _, parserType := range []ast.FullTextParserType{
 		ast.FullTextParserTypeStandardV1,
 		ast.FullTextParserTypeMultilingualV1,
+		ast.FullTextParserTypeJapaneseV1,
 		ast.FullTextParserTypeNgramV1,
 		ast.FullTextParserTypePathHierarchyV1,
 	} {
@@ -428,9 +430,9 @@ func TestBuildFullTextInfoColumnTypeCompatibility(t *testing.T) {
 		}
 	}
 
-	// Parsers introduced together with column-level definitions keep the
-	// stricter non-binary requirement.
+	// Newer text parsers require non-binary strings.
 	for _, parserType := range []ast.FullTextParserType{
+		ast.FullTextParserTypeJapaneseV1,
 		ast.FullTextParserTypeNgramV1,
 		ast.FullTextParserTypePathHierarchyV1,
 	} {

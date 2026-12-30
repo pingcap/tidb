@@ -74,13 +74,12 @@ Binding proceeds in three ordered passes aligned with MySQL semantics:
 
 ### Stage 2: Dependency Graph and Conflict Detection (`buildGraph`)
 
-From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives five kinds of directed edges:
+From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives four kinds of directed edges:
 
 - **`mscEdgeCreateBeforeUse` (`producer -> consumer`)**: A newly added column must run before any `AFTER`, secondary index, or nonclustered primary key that consumes it.
 - **`mscEdgeUseBeforeRename` (`consumer -> renamer`)**: Because the DDL owner backfills indexes before the atomic commit batch publishes a column rename, any index or `AFTER` referencing a renamed column must execute before `RENAME COLUMN`.
 - **`mscEdgeReleaseBeforeClaim` (`releaser -> claimer`)**: Captures reuse of a released name slot. Currently rejected in `checkCapabilities` and reserved for future atomic replacement primitives (such as nonclustered primary key or same-name secondary index replacement).
 - **`mscEdgeDropForeignKeyBeforeIndex` (`DROP FOREIGN KEY -> DROP INDEX`)** orders each foreign key drop before every index or primary key drop so the owner checks only the remaining constraints.
-- **`mscEdgeCharsetOrder`** chains charset and collation clauses in statement order so the last clause determines the table default. Every `RENAME COLUMN` also precedes each `CONVERT TO CHARACTER SET` because a rename publishes a definition built with the old charset.
 
 ### Stage 3: Capability Gating (`checkCapabilities`)
 
@@ -102,7 +101,7 @@ Capability checks are split into two granularities so unrelated clauses are not 
 The owner executes the ordered sub-jobs in three stages without changing the persisted job format.
 
 - **Revertible staging** advances new columns to `StateWriteReorganization`, then dependent indexes/PKs backfill using pre-rename column names. `checkPKColumns` accepts `StateWriteReorganization` columns that are explicitly declared `NOT NULL`. `moveAndUpdateHiddenColumnsToPublic` only transitions non-public hidden expression columns to `StatePublic`, preventing an added ordinary column in a mixed expression index from becoming `StatePublic` early. `onCreateForeignKey` stages foreign keys at `StateWriteReorganization` and identifies each by name at publication. On cancellation, `cancelAddForeignKey` lets reverse-order rollback remove a staged foreign key before its supporting index. `discardRevertibleSubJobFailure` discards failed step writes while preserving rollback decisions and the snapshot reset needed to retry a missing reorganization handle.
-- **The atomic commit batch** transitions all new columns, indexes, and `RENAME COLUMN` sub-jobs to `StatePublic` in a single KV transaction. `adjustTableInfoAfterModifyColumn` copies the latest key flags, including `NotNullFlag` for primary keys, and refreshes index column names. `dropForeignKey` defers removal until this batch. When an index drop starts, `checkDropIndex` verifies that remaining foreign keys still have supporting indexes.
+- **The atomic commit batch** transitions all new columns, indexes, and `RENAME COLUMN` sub-jobs to `StatePublic` in a single KV transaction. For `ModifyTypeRenameOnly`, the owner checks the column ID and clones the current column before applying the new name. This preserves key flags, including `NotNullFlag` for primary keys. `adjustTableInfoAfterModifyColumn` refreshes index column names. `dropForeignKey` defers removal until this batch. When an index drop starts, `checkDropIndex` verifies that remaining foreign keys still have supporting indexes.
 - **Post-commit cleanup** advances `DROP` sub-jobs to `StateNone`. `onDropIndex` records each dropped index’s `IsGlobal` flag so delete-range GC targets the correct key space.
 
 ## Supported Scope and Boundaries
@@ -113,7 +112,7 @@ The owner executes the ordered sub-jobs in three stages without changing the per
 - **Mixed expression index + new ordinary column**, e.g. `ADD COLUMN c INT DEFAULT 1, ADD INDEX imix((a + 1), c)`, where the expression references only existing unchanged columns.
 - **New `NOT NULL` column + nonclustered `PRIMARY KEY` / `GLOBAL PRIMARY KEY`** (either clause order); nullable new key columns return error 1171.
 - **Chained `ADD COLUMN ... AFTER`** in statement order (forward `AFTER` references return `ErrBadField`, matching MySQL).
-- **`RENAME COLUMN` + local secondary index / `AFTER`** (either clause order).
+- **`RENAME COLUMN` + local secondary index, local nonclustered primary key, or `AFTER`** (either clause order).
 - **`DROP FOREIGN KEY` + `DROP INDEX`** on its supporting index in either clause order.
 - **Foreign key supporting-index replacement** with `DROP INDEX` + `ADD INDEX` under a different name, provided the replacement covers the foreign key.
 - **Coexistence with unrelated clauses**, e.g. `MODIFY COLUMN` on an unrelated column in the same statement.
@@ -121,7 +120,7 @@ The owner executes the ordered sub-jobs in three stages without changing the per
 ### Unsupported Dependencies and Future Extensions
 
 - **New generated columns (both `VIRTUAL` and `STORED`) as dependency producers or consumers**: Rejected with `dependent generated column`. Allowing an index on a newly added `VIRTUAL` column is unsafe under concurrent online `INSERT`/`UPDATE` because `resolveGeneratedColumns` (`pkg/planner/core/planbuilder.go`) only evaluates `StatePublic` columns, causing `AddRecord` (`pkg/table/tables/tables.go`) to write `OriginDefaultValue` (`NULL`) into writable indexes. Marked with `TODO(joechenrh)` in `checkDependentColumn`.
-- **Dependent `CHANGE COLUMN`, renamed generated columns, dependent partial indexes, dependent primary keys or global indexes on renamed columns**: Rejected at edge-level capability gating.
+- **Dependent `CHANGE COLUMN`, renamed generated columns, dependent partial indexes, clustered primary keys or global indexes on renamed columns**: Rejected at edge-level capability gating.
 - **Same-name index / nonclustered primary key replacement (`mscEdgeReleaseBeforeClaim`)**: Reserved in the dependency graph for a dedicated follow-up PR that adds owner-side temporary-name backfill and atomic swap semantics.
 
 ### Compatibility with MySQL and Previous TiDB Versions
@@ -138,8 +137,11 @@ Additionally, combining `READ WRITE` / `READ ONLY` with other clauses when table
 
 ### Rolling Upgrade Compatibility
 
-- **Old submitter -> New owner**: 100% compatible (no persisted job format changes).
-- **New submitter -> Old owner**: Plain `ADD COLUMN + secondary index` and chained `AFTER` work on an old owner; new-column nonclustered `PRIMARY KEY` fails closed on an old owner; `RENAME COLUMN + index` relies on `adjustTableInfoAfterModifyColumn` preserving `UNI`/`MUL` flags, and mixed expression indexes on a new column rely on `moveAndUpdateHiddenColumnsToPublic` keeping the added column non-public until the atomic commit batch—both should only be used after all DDL owners are upgraded. The same restriction applies to `DROP FOREIGN KEY` with `DROP INDEX` on its supporting index. The new owner defers FK removal until the atomic commit batch, so a failed backfill leaves both objects intact.
+Standard upgrades pause DDL. V2 JSON and V1 positional arguments both store `ModifyTypeRenameOnly` in the existing modify-column type field. V1 keeps the type at index 3 of the five-element array.
+
+Older submitters send `ModifyTypeNone`, which the new owner still resolves using the existing modify-column path. Older owners cannot execute `ModifyTypeRenameOnly`, so resume renames after all DDL owners are upgraded.
+
+Older owners support plain `ADD COLUMN + secondary index` and chained `AFTER`. They reject a nonclustered `PRIMARY KEY` on a new column. Mixed expression indexes on a new column rely on `moveAndUpdateHiddenColumnsToPublic` keeping the added column non-public until the atomic commit batch. Use these features only after all DDL owners are upgraded. The same restriction applies to `DROP FOREIGN KEY` with `DROP INDEX` on its supporting index. The new owner defers FK removal until the atomic commit batch, so a failed backfill leaves both objects intact.
 
 ## Test Design
 

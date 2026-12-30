@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/join/joinversion"
@@ -32,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
@@ -80,6 +82,34 @@ func testDecimalConvert(t *testing.T, lDec, lLen, rDec, rLen int, lConvert, rCon
 	require.Equal(t, cLen, cType.GetFlen())
 	require.Equal(t, lConvert, lCon)
 	require.Equal(t, rConvert, rCon)
+}
+
+type failingLogicalRule struct{ err error }
+
+func (r failingLogicalRule) Optimize(context.Context, base.LogicalPlan) (base.LogicalPlan, bool, error) {
+	return nil, false, r.err
+}
+
+func (failingLogicalRule) Name() string { return "failing_rule" }
+
+// TestLogicalOptimizeReturnsRuleError is the regression test for issue #75524: an error
+// from a logical rule was replaced by a nil pointer dereference.
+func TestLogicalOptimizeReturnsRuleError(t *testing.T) {
+	ruleErr := errors.New("the rule failed")
+	oldList, oldFlags := logicalRuleList, logicalRuleFlags
+	logicalRuleList, logicalRuleFlags = []base.LogicalOptRule{failingLogicalRule{err: ruleErr}}, []uint64{1}
+	defer func() { logicalRuleList, logicalRuleFlags = oldList, oldFlags }()
+
+	ctx := coretestsdk.MockContext()
+	defer domain.GetDomain(ctx).StatsHandle().Close()
+	dual := logicalop.LogicalTableDual{}.Init(ctx, 0)
+	var (
+		plan base.LogicalPlan
+		err  error
+	)
+	require.NotPanics(t, func() { plan, err = logicalOptimize(context.Background(), 1, dual) })
+	require.ErrorIs(t, err, ruleErr)
+	require.Nil(t, plan)
 }
 
 func TestMPPDecimalConvert(t *testing.T) {
