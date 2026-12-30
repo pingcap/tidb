@@ -99,6 +99,12 @@ go_test(
     flaky = True,
     shard_count = 34,
     deps = [
+<<<<<<< HEAD
+=======
+        "//pkg/autoid_service",
+        "//pkg/config",
+        "//pkg/config/kerneltype",
+>>>>>>> 61d03cb10a9 (infoschema, autoid: reconcile cached allocators from TableInfo on incremental updates (#75075))
         "//pkg/ddl/placement",
         "//pkg/domain",
         "//pkg/infoschema/context",
