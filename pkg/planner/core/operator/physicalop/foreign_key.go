@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
@@ -161,12 +162,73 @@ func (f *FKCascade) MemoryUsage() (sum int64) {
 	return
 }
 
+// ignoreFKOnTable returns true if modifying the table never triggers a foreign key.
+// Foreign keys are defined between normal tables and refer to each other by name. A local
+// temporary table with the same name as one of them is a different table.
+func ignoreFKOnTable(tblInfo *model.TableInfo) bool {
+	return tblInfo.TempTableType == model.TempTableLocal
+}
+
+// fkTableByName finds the parent or child table of a foreign key. The local temporary tables
+// are ignored because they are never a part of a foreign key.
+func fkTableByName(is infoschema.InfoSchema, schema, tbl ast.CIStr) (table.Table, error) {
+	return temptable.DetachLocalTemporaryTableInfoSchema(is).TableByName(context.Background(), schema, tbl)
+}
+
+// fkParentTable finds the parent table of a foreign key defined on the table with ID childID.
+//
+// The definition of the child table is refreshed when the statement locks it. If the parent table was renamed after
+// the transaction started, the foreign key refers to its new name, which is unknown to the schema of the transaction
+// or belongs to another table there. So find the parent table in the latest schema, and then use its ID, which isn't
+// changed by the rename, to find it in the schema of the transaction.
+func fkParentTable(ctx base.PlanContext, is infoschema.InfoSchema, childID int64, fk *model.FKInfo) (table.Table, error) {
+	parent, err := fkTableByName(is, fk.RefSchema, fk.RefTable)
+	if err != nil && !isTableNotExistsErr(err) {
+		return nil, err
+	}
+	latestIS := ctx.GetLatestISWithoutSessExt()
+	if latestIS == nil || latestIS.SchemaMetaVersion() == is.SchemaMetaVersion() {
+		return parent, err
+	}
+	refSchema, refTable := fk.RefSchema, fk.RefTable
+	if latestChild, ok := latestIS.TableInfoByID(childID); ok && latestChild != nil {
+		// The parent table may be renamed again after the child table is locked.
+		if latestFK := model.FindFKInfoByName(latestChild.ForeignKeys, fk.Name.L); latestFK != nil {
+			refSchema, refTable = latestFK.RefSchema, latestFK.RefTable
+		}
+	}
+	latestParent, latestErr := latestIS.TableInfoByName(refSchema, refTable)
+	if latestErr != nil {
+		if isTableNotExistsErr(latestErr) {
+			return parent, err
+		}
+		return nil, latestErr
+	}
+	if tbl, ok := is.TableByID(context.Background(), latestParent.ID); ok {
+		return tbl, nil
+	}
+	if parent != nil {
+		if _, ok := latestIS.TableInfoByID(parent.Meta().ID); !ok {
+			// The parent table was replaced by a table with the same name, for example, by TRUNCATE TABLE.
+			return parent, nil
+		}
+	}
+	return nil, plannererrors.ErrSchemaChanged.GenWithStack("foreign key table %s.%s was created after the transaction started", refSchema.L, refTable.L)
+}
+
+func isTableNotExistsErr(err error) bool {
+	return infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err)
+}
+
 // BuildOnInsertFKTriggers builds the foreign key triggers for insert statement.
 func (p *Insert) BuildOnInsertFKTriggers(ctx base.PlanContext, is infoschema.InfoSchema, dbName string) error {
 	if !ctx.GetSessionVars().ForeignKeyChecks {
 		return nil
 	}
 	tblInfo := p.Table.Meta()
+	if ignoreFKOnTable(tblInfo) {
+		return nil
+	}
 	fkChecks := make([]*FKCheck, 0, len(tblInfo.ForeignKeys))
 	fkCascades := make([]*FKCascade, 0, len(tblInfo.ForeignKeys))
 	updateCols := p.buildOnDuplicateUpdateColumns()
@@ -198,7 +260,7 @@ func (p *Insert) BuildOnInsertFKTriggers(ctx base.PlanContext, is infoschema.Inf
 			continue
 		}
 		failedErr := plannererrors.ErrNoReferencedRow2.FastGenByArgs(fk.String(dbName, tblInfo.Name.L))
-		fkCheck, err := buildFKCheckOnModifyChildTable(ctx, is, fk, failedErr)
+		fkCheck, err := buildFKCheckOnModifyChildTable(ctx, is, tblInfo.ID, fk, failedErr)
 		if err != nil {
 			return err
 		}
@@ -250,6 +312,9 @@ func (updt *Update) BuildOnUpdateFKTriggers(ctx base.PlanContext, is infoschema.
 	fkCascades := make(map[int64][]*FKCascade)
 	for tid, tbl := range tblID2table {
 		tblInfo := tbl.Meta()
+		if ignoreFKOnTable(tblInfo) {
+			continue
+		}
 		dbInfo, exist := infoschema.SchemaByTable(is, tblInfo)
 		if !exist {
 			// Normally, it should never happen. Just check here to avoid panic here.
@@ -293,6 +358,9 @@ func (del *Delete) BuildOnDeleteFKTriggers(ctx base.PlanContext, is infoschema.I
 	fkCascades := make(map[int64][]*FKCascade)
 	for tid, tbl := range tblID2table {
 		tblInfo := tbl.Meta()
+		if ignoreFKOnTable(tblInfo) {
+			continue
+		}
 		dbInfo, exist := infoschema.SchemaByTable(is, tblInfo)
 		if !exist {
 			return infoschema.ErrDatabaseNotExists
@@ -350,7 +418,7 @@ func buildOnUpdateChildFKChecks(ctx base.PlanContext, is infoschema.InfoSchema, 
 			continue
 		}
 		failedErr := plannererrors.ErrNoReferencedRow2.FastGenByArgs(fk.String(dbName, tblInfo.Name.L))
-		fkCheck, err := buildFKCheckOnModifyChildTable(ctx, is, fk, failedErr)
+		fkCheck, err := buildFKCheckOnModifyChildTable(ctx, is, tblInfo.ID, fk, failedErr)
 		if err != nil {
 			return nil, err
 		}
@@ -407,18 +475,68 @@ func (updt *Update) buildTbl2UpdateColumns() map[int64]map[string]struct{} {
 	return tblID2UpdateColumns
 }
 
+<<<<<<< HEAD
 func buildOnDeleteOrUpdateFKTrigger(ctx base.PlanContext, is infoschema.InfoSchema, referredFK *model.ReferredFKInfo, tp FKCascadeType) (*FKCheck, *FKCascade, error) {
 	childTable, err := is.TableByName(context.Background(), referredFK.ChildSchema, referredFK.ChildTable)
+=======
+// TryLockMDLAndUpdateSchemaIfNecessary refreshes unnamed table metadata and
+// registers MDL dependencies for foreign-key checks/cascades; wired by core.
+var TryLockMDLAndUpdateSchemaIfNecessary func(
+	ctx context.Context,
+	sctx base.PlanContext,
+	dbName ast.CIStr,
+	tbl table.Table,
+	is infoschema.InfoSchema,
+) (table.Table, error)
+
+func buildOnDeleteOrUpdateFKTrigger(
+	ctx base.PlanContext,
+	is infoschema.InfoSchema,
+	parentSchema, parentTable string,
+	updateCols map[string]struct{},
+	referredFK *model.ReferredFKInfo,
+	tp FKCascadeType,
+) (*FKCheck, *FKCascade, error) {
+	childTable, err := fkTableByName(is, referredFK.ChildSchema, referredFK.ChildTable)
+>>>>>>> 4bc92ba0702 (planner, executor: ignore local temporary tables for foreign keys (#75751))
 	if err != nil {
-		return nil, nil, nil
+		if isTableNotExistsErr(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
 	}
 	fk := model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
 	if fk == nil || fk.Version < 1 {
 		return nil, nil, nil
 	}
+<<<<<<< HEAD
 	if err := dbutil.CheckTableModeIsNormal(childTable.Meta().Name, childTable.Meta().Mode); err != nil {
 		return nil, nil, err
 	}
+=======
+	childTable, undoMDL, err := pinAndCheckFKTable(context.Background(), ctx, referredFK.ChildSchema, childTable, is)
+	if err != nil {
+		if isTableNotExistsErr(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	fk = model.FindFKInfoByName(childTable.Meta().ForeignKeys, referredFK.ChildFKName.L)
+	if !fkMatchesReferredParent(fk, parentSchema, parentTable, updateCols, tp) {
+		undoMDL.restore(ctx.GetSessionVars().GetRelatedTableForMDL())
+		return nil, nil, nil
+	}
+	refreshedReferredFK := *referredFK
+	refreshedReferredFK.Cols = fk.RefCols
+	// The local temporary tables keep the database info from when they were created, so ignore it.
+	childDB, childDBExists := schemaByTableOrLatest(ctx, temptable.DetachLocalTemporaryTableInfoSchema(is), childTable.Meta())
+	if childDBExists {
+		refreshedReferredFK.ChildSchema = childDB.Name
+	}
+	refreshedReferredFK.ChildTable = childTable.Meta().Name
+	refreshedReferredFK.ChildFKName = fk.Name
+	referredFK = &refreshedReferredFK
+>>>>>>> 4bc92ba0702 (planner, executor: ignore local temporary tables for foreign keys (#75751))
 	var fkReferOption ast.ReferOptionType
 	if fk.State != model.StatePublic {
 		fkReferOption = ast.ReferOptionRestrict
@@ -433,7 +551,17 @@ func buildOnDeleteOrUpdateFKTrigger(ctx base.PlanContext, is infoschema.InfoSche
 	switch fkReferOption {
 	case ast.ReferOptionCascade, ast.ReferOptionSetNull:
 		fkCascade, err := buildFKCascade(ctx, tp, referredFK, childTable, fk)
+<<<<<<< HEAD
 		return nil, fkCascade, err
+=======
+		if err != nil {
+			return nil, nil, err
+		}
+		if childDBExists && childDB.ReadOnly && !privilege.CanWriteReadOnlySchema(ctx, childDB.Name.L) {
+			return nil, nil, errors.Trace(infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(childDB.Name.O))
+		}
+		return nil, fkCascade, nil
+>>>>>>> 4bc92ba0702 (planner, executor: ignore local temporary tables for foreign keys (#75751))
 	default:
 		fkCheck, err := buildFKCheckForReferredFK(ctx, childTable, fk, referredFK)
 		return fkCheck, nil, err
@@ -450,11 +578,24 @@ func isMapContainAnyCols(colsMap map[string]struct{}, cols ...ast.CIStr) bool {
 	return false
 }
 
-func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSchema, fk *model.FKInfo, failedErr error) (*FKCheck, error) {
-	referTable, err := is.TableByName(context.Background(), fk.RefSchema, fk.RefTable)
+func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSchema, childID int64, fk *model.FKInfo, failedErr error) (*FKCheck, error) {
+	referTable, err := fkParentTable(ctx, is, childID, fk)
 	if err != nil {
-		return nil, nil
+		if isTableNotExistsErr(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
+<<<<<<< HEAD
+=======
+	referTable, _, err = pinAndCheckFKTable(context.Background(), ctx, fk.RefSchema, referTable, is)
+	if err != nil {
+		if isTableNotExistsErr(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+>>>>>>> 4bc92ba0702 (planner, executor: ignore local temporary tables for foreign keys (#75751))
 	fkCheck, err := buildFKCheck(ctx, referTable, fk.RefCols, failedErr)
 	if err != nil {
 		return nil, err
