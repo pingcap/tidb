@@ -142,7 +142,7 @@ impl expr_to_pb::PushDownContext for PushDownCtx<'_, '_> {
     fn expr_string(&self, expr: &Expression) -> String {
         expression_string(self.ctx, expr)
     }
-    fn group_concat_max_len(&self) -> u64 {
+    fn get_group_concat_max_len(&self) -> u64 {
         self.ctx.group_concat_max_len
     }
 }

@@ -229,7 +229,7 @@ fn test_create_materialized_view_log_rollback_update_schema_version_failure_retr
     let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
     let mut meta = domain.get_snapshot_meta(ts);
     let diff = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
-        let version = reader.schema_version()?;
+        let version = reader.get_schema_version()?;
         reader.schema_diff(version)
     })
     .unwrap()

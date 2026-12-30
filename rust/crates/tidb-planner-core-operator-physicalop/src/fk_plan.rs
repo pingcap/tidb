@@ -43,7 +43,7 @@ pub trait ForeignKeyCatalog {
     /// Go `is.GetTableReferredForeignKeys`: the constraints of other tables
     /// that reference `table`, as `(child schema, child table, constraint)`,
     /// in schema/table then declaration order.
-    fn referring(&self, database: &str, table: &str) -> Vec<(String, String, GoShared<FKInfo>)>;
+    fn get_table_referred_foreign_keys(&self, database: &str, table: &str) -> Vec<(String, String, GoShared<FKInfo>)>;
     /// Go `buildOnDeleteOrUpdateFKTrigger`'s read-only check (bf712cf67f6):
     /// the child database's stored name when it is read-only and the
     /// session may not write it (`privilege.CanWriteReadOnlySchema`).
@@ -114,7 +114,7 @@ pub fn build_fk_triggers(
     let own_table = catalog.table(&spec.database, &spec.table);
     let mut nodes = Vec::new();
     if let Some((on_delete, updated)) = parent_change(operator, spec) {
-        for (child_db, child_table, fk) in catalog.referring(&spec.database, &spec.table) {
+        for (child_db, child_table, fk) in catalog.get_table_referred_foreign_keys(&spec.database, &spec.table) {
             let fk = fk.read();
             if !on_delete && !touches(updated, &fk.ref_cols.snapshot()) {
                 continue;
@@ -443,7 +443,7 @@ mod tests {
                 .cloned()
         }
 
-        fn referring(&self, database: &str, table: &str) -> Vec<(String, String, GoShared<FKInfo>)> {
+        fn get_table_referred_foreign_keys(&self, database: &str, table: &str) -> Vec<(String, String, GoShared<FKInfo>)> {
             if (database, table) == ("test", "parent") {
                 let fk = fk(self.action);
                 fk.write().state = self.state;

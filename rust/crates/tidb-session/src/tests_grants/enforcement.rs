@@ -355,18 +355,18 @@ fn set_default_role_for_another_account_needs_create_user() {
         specific("CREATE USER")
     );
     assert!(privs
-        .default_roles(&("victim".to_owned(), "%".to_owned()))
+        .get_default_roles(&("victim".to_owned(), "%".to_owned()))
         .is_empty());
 
     // POSITIVE CONTROL: bob's own default roles, and an admin's reach over
     // everyone's.
     bob.run("SET DEFAULT ROLE ALL TO 'bob'@'%'").unwrap();
     assert!(!privs
-        .default_roles(&("bob".to_owned(), "%".to_owned()))
+        .get_default_roles(&("bob".to_owned(), "%".to_owned()))
         .is_empty());
     let mut admin = authenticated_session(&privs, "admin", "%");
     admin.run("SET DEFAULT ROLE ALL TO 'victim'@'%'").unwrap();
     assert!(!privs
-        .default_roles(&("victim".to_owned(), "%".to_owned()))
+        .get_default_roles(&("victim".to_owned(), "%".to_owned()))
         .is_empty());
 }

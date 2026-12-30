@@ -44,7 +44,7 @@ impl<C> SavepointStack<C> {
     /// Go `TransactionContext.AddSavepoint`: delete any savepoint of the same name, then
     /// append this one. The redefinition moves the name to the END, so the
     /// savepoints taken after the original are no longer after it.
-    pub fn add(&mut self, name: &str, checkpoint: C) {
+    pub fn add_savepoint(&mut self, name: &str, checkpoint: C) {
         let name = go_to_lower(name);
         self.entries.retain(|(existing, _)| *existing != name);
         self.entries.push((name, checkpoint));
@@ -61,7 +61,7 @@ impl<C> SavepointStack<C> {
 
     /// Go `TransactionContext.ReleaseSavepoint`: drops the named savepoint and every one
     /// taken after it. Whether the name existed.
-    pub fn release(&mut self, name: &str) -> bool {
+    pub fn release_savepoint(&mut self, name: &str) -> bool {
         match self.position(name) {
             Some(index) => {
                 self.entries.truncate(index);
@@ -103,9 +103,9 @@ mod tests {
     #[test]
     fn names_match_case_insensitively_and_redefinition_moves_to_the_end() {
         let mut stack = SavepointStack::default();
-        stack.add("A", 1);
-        stack.add("b", 2);
-        stack.add("a", 3);
+        stack.add_savepoint("A", 1);
+        stack.add_savepoint("b", 2);
+        stack.add_savepoint("a", 3);
         assert_eq!(stack.rollback_to_savepoint("B"), Some(&2));
         // `a` was redefined after `b`, so it is gone with the truncation.
         assert!(!stack.contains("a"));
@@ -115,15 +115,15 @@ mod tests {
     #[test]
     fn rollback_keeps_the_named_savepoint_and_release_drops_it() {
         let mut stack = SavepointStack::default();
-        stack.add("a", 1);
-        stack.add("b", 2);
-        stack.add("c", 3);
+        stack.add_savepoint("a", 1);
+        stack.add_savepoint("b", 2);
+        stack.add_savepoint("c", 3);
         assert_eq!(stack.rollback_to_savepoint("b"), Some(&2));
         assert!(stack.contains("b") && !stack.contains("c"));
         assert_eq!(stack.rollback_to_savepoint("b"), Some(&2));
-        assert!(stack.release("b"));
+        assert!(stack.release_savepoint("b"));
         assert!(!stack.contains("b") && stack.contains("a"));
-        assert!(!stack.release("b"));
+        assert!(!stack.release_savepoint("b"));
         assert_eq!(stack.rollback_to_savepoint("zz"), None);
     }
 }

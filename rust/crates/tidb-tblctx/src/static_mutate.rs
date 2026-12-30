@@ -413,7 +413,7 @@ impl Columns for StaticMutateContext {
         self.import.as_ref().map_or(0, |import| import.default_week_format)
     }
 
-    fn get_uservar(&self, name: &str) -> Option<Datum> {
+    fn get_user_var_val(&self, name: &str) -> Option<Datum> {
         let import = self.import.as_ref()?;
         import
             .user_vars

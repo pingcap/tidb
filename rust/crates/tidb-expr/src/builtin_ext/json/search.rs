@@ -17,7 +17,7 @@
 //! `Walk` (an array leg selects only an array, and a full path is reported
 //! once across the whole walk).
 
-use super::modify::{binary_json_error, json_document, parse_json_path};
+use super::modify::{binary_json_error, json_document, parse_json_path_expr};
 use crate::coerce::coerce_str;
 use crate::{Datum, EvalError, JsonError};
 use tidb_datatype::{FieldType, JSONSearchMode};
@@ -67,7 +67,7 @@ pub(super) fn json_search(
         let Some(path) = coerce_str(path)? else {
             return Ok(Datum::Null);
         };
-        paths.push(parse_json_path(&path)?);
+        paths.push(parse_json_path_expr(&path)?);
     }
     Ok(document
         .search(mode, &pattern, escape, &paths)

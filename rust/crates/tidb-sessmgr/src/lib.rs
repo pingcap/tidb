@@ -410,7 +410,7 @@ impl ProcessEntry {
 }
 
 /// Go `session.TxnInfo`: the live transaction of the process `id`.
-fn transaction_row(id: u64, entry: &SharedProcessEntry) -> Option<TransactionRow> {
+fn txn_info(id: u64, entry: &SharedProcessEntry) -> Option<TransactionRow> {
     let entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let transaction = entry.transaction.as_ref()?;
     Some(TransactionRow {
@@ -1060,7 +1060,7 @@ impl ProcessRegistry {
         let mut rows = self
             .client_entry_snapshot()
             .into_iter()
-            .filter_map(|(id, entry)| transaction_row(id, &entry))
+            .filter_map(|(id, entry)| txn_info(id, &entry))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| row.session_id);
         rows
@@ -1079,7 +1079,7 @@ impl ProcessRegistry {
             .collect();
         entries
             .iter()
-            .filter_map(|entry| transaction_row(0, entry))
+            .filter_map(|entry| txn_info(0, entry))
             .map(|row| TransactionRow { user: String::new(), db: String::new(), ..row })
             .collect()
     }

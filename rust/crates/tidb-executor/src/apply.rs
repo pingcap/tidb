@@ -295,7 +295,7 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, _: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+            fn get_param_value(&self, _: usize) -> Result<Datum, tidb_exprctx::EvalError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(Datum::Int(1))
             }

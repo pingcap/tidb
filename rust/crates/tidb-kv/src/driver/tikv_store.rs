@@ -778,7 +778,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
 
     /// Go `domain.setLowResolutionTSOUpdateInterval`:
     /// `store.GetOracle().SetLowResolutionTimestampUpdateInterval`.
-    pub fn set_low_resolution_timestamp_update_interval(
+    pub fn set_low_resolution_tso_update_interval(
         &self,
         interval: std::time::Duration,
     ) -> Result<(), String> {

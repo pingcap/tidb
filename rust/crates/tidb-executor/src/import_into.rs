@@ -46,7 +46,7 @@ fn with_task_manager_session<T>(
 }
 
 /// Go `convertToMySQLTime`: a DATETIME at second precision in `zone`.
-fn to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype::SessionTimeZone) -> Datum {
+fn convert_to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype::SessionTimeZone) -> Datum {
     tidb_datatype::truncate_frac(t, 0)
         .and_then(|t| {
             let core = tidb_datatype::from_go_time(t.with_timezone(zone));
@@ -107,7 +107,7 @@ pub fn fill_one_import_job_info(
         return row;
     };
     row.push(match ri.update_time {
-        Some(t) => to_mysql_time(t, zone),
+        Some(t) => convert_to_mysql_time(t, zone),
         None => time_or_null(info.update_time.as_ref()),
     });
     row.push(s(&tidb_dxf::step_2_str(&tidb_dxf::IMPORT_INTO, ri.step)));
@@ -456,9 +456,9 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
                 tidb_dxf_importinto::job::is_raft_kv2(ctx, se).map_err(|e| import_error(&e))?;
             Ok(())
         })?;
-        let (job_id, task) = self.submit_import_task(ctx, plan, controller, enable_dist_task)?;
+        let (job_id, task) = self.submit_task(ctx, plan, controller, enable_dist_task)?;
         if !controller.plan.detached {
-            self.wait_import_task(job_id, &task)?;
+            self.wait_task(job_id, &task)?;
         }
         if from_query {
             return self.fill_query_info(ctx, job_id, task.id);
@@ -610,7 +610,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
     }
 
     /// Go `ImportIntoExec.submitTask`.
-    fn submit_import_task(
+    fn submit_task(
         &self,
         ctx: &Context,
         plan: &tidb_planner::common_plans::ImportInto,
@@ -636,7 +636,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
 
     /// Go `ImportIntoExec.waitTask`: a killed statement cancels the job and
     /// waits for it.
-    fn wait_import_task(&self, job_id: i64, task: &tidb_dxf::TaskBase) -> Result<(), DriverError> {
+    fn wait_task(&self, job_id: i64, task: &tidb_dxf::TaskBase) -> Result<(), DriverError> {
         let (wait_ctx, cancel) = Context::with_cancel(&Context::background());
         let kill = self.sql_killer().get_kill_event_chan();
         let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
@@ -678,7 +678,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
     }
 
     /// Go `ShowExec.fetchShowImportJobs`.
-    fn show_import_jobs_rows(&self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_jobs(&self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
         let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
         let (user, has_super) = (self.import_user(), self.import_has_super_priv());
         let zone = self.import_session_vars().session_time_zone();
@@ -693,7 +693,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
     }
 
     /// Go `ShowExec.fetchShowImportGroups`.
-    fn show_import_groups_rows(&self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_groups(&self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
         let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
         let (user, has_super) = (self.import_user(), self.import_has_super_priv());
         let zone = self.import_session_vars().session_time_zone();
@@ -717,7 +717,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
                 let ri = tidb_dxf_importinto::runtime_info::get_runtime_info_for_job(&ctx, info.id)
                     .map_err(|e| import_error(&e))?;
                 update_time = match ri.update_time {
-                    Some(t) => match to_mysql_time(t, &zone) {
+                    Some(t) => match convert_to_mysql_time(t, &zone) {
                         Datum::Time(t) => Some(t),
                         _ => None,
                     },

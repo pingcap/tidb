@@ -195,7 +195,7 @@ fn append_string_constant(
     let value = if let Some(marker) = constant.param_marker {
         let Some(value) = usize::try_from(marker.order)
             .ok()
-            .and_then(|order| ctx.param_value(order).ok())
+            .and_then(|order| ctx.get_param_value(order).ok())
         else {
             output.push('?');
             return Some(());

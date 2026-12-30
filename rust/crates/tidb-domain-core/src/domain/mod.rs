@@ -958,7 +958,7 @@ fn batch_fail_analyze_jobs(
 
 /// Go `setStatsCacheCapacity`: the `tidb_stats_cache_mem_quota` setter reaches
 /// the domain's statistics cache.
-fn install_stats_cache_capacity(stats: &Arc<SharedStats>) {
+fn set_stats_cache_capacity(stats: &Arc<SharedStats>) {
     tidb_variable::domain_slots::set_stats_cache_capacity_func(Arc::new({
         let stats = Arc::downgrade(stats);
         move |capacity| {
@@ -1138,7 +1138,7 @@ impl Domain {
         // Go `initDomainSysVars`: `variable.SetExternalTimestamp` /
         // `GetExternalTimestamp`.
         tidb_variable::domain_slots::set_external_timestamp_funcs(Arc::new(ClusterExternalTimestamp(transactions.kv_storage())));
-        install_stats_cache_capacity(&stats);
+        set_stats_cache_capacity(&stats);
         let boot_skipped =
             cluster_session_catalog(&catalog.get_latest(), &stats.load(), auto_ids.as_ref())
                 .skipped;

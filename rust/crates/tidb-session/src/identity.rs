@@ -1505,7 +1505,7 @@ impl Session {
                 // Go `GetDefaultRoles`' `ensureActiveUser`.
                 registry.log_ensure_active_user(user);
                 self.vars.active_roles =
-                    Arc::new(registry.default_roles(&(user.to_owned(), host.to_owned())));
+                    Arc::new(registry.get_default_roles(&(user.to_owned(), host.to_owned())));
                 // Go `Auth`: with resource control on, the account's
                 // `User_attributes->$.resource_group` (the privilege
                 // cache's `ResourceGroup`) becomes the session's group.
@@ -1945,7 +1945,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         }
     }
 
-    fn read_only_schema(&self, db: &str) -> Option<String> {
+    fn schema_by_name(&self, db: &str) -> Option<String> {
         let shared = self.lock_catalog().ok()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         let database = catalog.schema_by_name(db)?;

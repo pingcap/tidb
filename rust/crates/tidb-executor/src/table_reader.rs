@@ -578,7 +578,7 @@ impl TableReaderExecutor {
         let client = match client {
             Some(client) => client,
             None => store
-                .client()
+                .get_client()
                 .ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))?,
         };
         let (virtual_column_index, virtual_column_ret_field_types) =

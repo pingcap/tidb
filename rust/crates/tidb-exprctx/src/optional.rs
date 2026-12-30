@@ -316,7 +316,7 @@ pub trait PlanColumnIdAllocator {
     /// Go `AllocPlanColumnID`.
     fn alloc_plan_column_id(&self) -> i64;
     /// Go `GetLastPlanColumnID`.
-    fn last_plan_column_id(&self) -> i64;
+    fn get_last_plan_column_id(&self) -> i64;
 }
 
 /// Go `SimplePlanColumnIDAllocator`: an atomic counter handing out plan
@@ -341,7 +341,7 @@ impl PlanColumnIdAllocator for SimplePlanColumnIdAllocator {
         self.id.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn last_plan_column_id(&self) -> i64 {
+    fn get_last_plan_column_id(&self) -> i64 {
         self.id.load(Ordering::SeqCst)
     }
 }
@@ -464,10 +464,10 @@ mod tests {
     #[test]
     fn plan_column_ids_are_allocated_after_the_offset() {
         let allocator = SimplePlanColumnIdAllocator::new(10);
-        assert_eq!(allocator.last_plan_column_id(), 10);
+        assert_eq!(allocator.get_last_plan_column_id(), 10);
         assert_eq!(allocator.alloc_plan_column_id(), 11);
         assert_eq!(allocator.alloc_plan_column_id(), 12);
-        assert_eq!(allocator.last_plan_column_id(), 12);
+        assert_eq!(allocator.get_last_plan_column_id(), 12);
     }
 
     #[test]

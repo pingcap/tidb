@@ -377,7 +377,7 @@ impl ExprContext {
     /// Go `GetLastPlanColumnID`, implementing `StaticConvertibleExprContext`.
     #[must_use]
     pub fn get_last_plan_column_id(&self) -> i64 {
-        self.state.column_id_allocator.last_plan_column_id()
+        self.state.column_id_allocator.get_last_plan_column_id()
     }
 
     /// Go `GetPlanCacheTracker`, implementing `StaticConvertibleExprContext`.

@@ -291,7 +291,7 @@ impl ExecutorStore for FixtureDdl<'_> {
         1
     }
 
-    fn tiflash_store_count(&self) -> Result<u64, String> {
+    fn get_tiflash_store_count(&self) -> Result<u64, String> {
         Ok(self.tiflash_stores)
     }
 

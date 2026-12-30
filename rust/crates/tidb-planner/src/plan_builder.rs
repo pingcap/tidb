@@ -1611,10 +1611,10 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         expand::roll_expand_grouping(expand, args)
     }
 
-    fn param_value(&self, order: usize) -> Result<tidb_datatype::Datum, EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<tidb_datatype::Datum, EvalError> {
         self.warning_context
-            .ok_or(EvalError::Unsupported("unbound prepared parameter"))?
-            .param_value(order)
+            .ok_or(EvalError::ParamIndexExceedParamCounts)?
+            .get_param_value(order)
     }
 
     fn clause_message(&self) -> &'static str {

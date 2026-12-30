@@ -128,9 +128,9 @@ impl Constant {
     ) -> Result<std::borrow::Cow<'_, FieldType>, EvalError> {
         if let Some(marker) = self.param_marker {
             let order = usize::try_from(marker.order)
-                .map_err(|_| EvalError::Unsupported("unbound prepared parameter"))?;
+                .map_err(|_| EvalError::ParamIndexExceedParamCounts)?;
             return Ok(std::borrow::Cow::Owned(
-                tidb_datatype::infer_param_type_from_datum(&ctx.param_value(order)?),
+                tidb_datatype::infer_param_type_from_datum(&ctx.get_param_value(order)?),
             ));
         }
         self.ret_type
@@ -152,8 +152,8 @@ impl Constant {
         // `GetType` over `ParamMarker.GetUserVar`), so it is read once.
         let (field, value) = if let Some(marker) = self.param_marker {
             let order = usize::try_from(marker.order)
-                .map_err(|_| EvalError::Unsupported("unbound prepared parameter"))?;
-            let value = ctx.param_value(order)?;
+                .map_err(|_| EvalError::ParamIndexExceedParamCounts)?;
+            let value = ctx.get_param_value(order)?;
             // A number's inferred type is its own: neither NULL nor hybrid,
             // so its value is its `EvalInt` or `EvalReal`.
             match (target, &value) {
@@ -347,10 +347,10 @@ impl Constant {
             let order = usize::try_from(marker.order).map_err(|_| {
                 (
                     self.value.clone(),
-                    EvalError::Unsupported("unbound prepared parameter"),
+                    EvalError::ParamIndexExceedParamCounts,
                 )
             })?;
-            ctx.param_value(order)
+            ctx.get_param_value(order)
                 .map_err(|error| (self.value.clone(), error))?
         } else if let Some(deferred) = self.deferred_expr.as_deref() {
             evaluate_deferred(deferred).map_err(|error| (self.value.clone(), error))?
@@ -550,11 +550,11 @@ mod tests {
             None
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             self.0
                 .get(order)
                 .cloned()
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 

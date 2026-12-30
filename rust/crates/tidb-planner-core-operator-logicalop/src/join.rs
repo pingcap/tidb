@@ -181,15 +181,6 @@ pub struct JoinPredicatePushDown {
     pub right_cond: Vec<Expression>,
 }
 
-/// Go `expression.ScalarFuncs2Exprs(funcs)`.
-fn scalar_funcs_to_exprs(funcs: &[tidb_expr::expression::SharedScalarFunction]) -> Vec<Expression> {
-    funcs
-        .iter()
-        .cloned()
-        .map(Expression::ScalarFunction)
-        .collect()
-}
-
 /// The four condition buckets `ExtractOnCondition` sorts an `ON` clause into,
 /// in Go's return order.
 #[derive(Clone, Debug, Default)]
@@ -942,7 +933,7 @@ impl LogicalJoin {
                 result.left_cond = split.left;
                 result.right_cond = std::mem::take(&mut self.right_conditions);
                 result.right_cond.extend(derived_right);
-                result.ret = scalar_funcs_to_exprs(&split.equal);
+                result.ret = scalar_funcs_2_exprs(split.equal.iter().cloned());
                 result.ret.extend(split.other);
                 result.ret.extend(split.right);
             }
@@ -960,7 +951,7 @@ impl LogicalJoin {
                 result.right_cond = split.right;
                 result.left_cond = std::mem::take(&mut self.left_conditions);
                 result.left_cond.extend(derived_left);
-                result.ret = scalar_funcs_to_exprs(&split.equal);
+                result.ret = scalar_funcs_2_exprs(split.equal.iter().cloned());
                 result.ret.extend(split.other);
                 result.ret.extend(split.left);
             }
@@ -981,7 +972,7 @@ impl LogicalJoin {
                 );
                 temp_cond.extend(self.left_conditions.iter().cloned());
                 temp_cond.extend(self.right_conditions.iter().cloned());
-                temp_cond.extend(scalar_funcs_to_exprs(&self.equal_conditions));
+                temp_cond.extend(scalar_funcs_2_exprs(self.equal_conditions.iter().cloned()));
                 temp_cond.extend(self.other_conditions.iter().cloned());
                 temp_cond.extend(predicates);
                 let temp_cond = simplify(
@@ -1075,7 +1066,7 @@ impl LogicalJoin {
                 + self.right_conditions.len()
                 + self.other_conditions.len(),
         );
-        join_conds.extend(scalar_funcs_to_exprs(&std::mem::take(&mut self.equal_conditions)));
+        join_conds.extend(scalar_funcs_2_exprs(std::mem::take(&mut self.equal_conditions)));
         join_conds.append(&mut self.left_conditions);
         join_conds.append(&mut self.right_conditions);
         join_conds.append(&mut self.other_conditions);
@@ -1680,7 +1671,7 @@ impl LogicalJoin {
     /// Go `append(ScalarFuncs2Exprs(p.EqualConditions), p.OtherConditions...)`:
     /// "some join eq conditions are stored in the OtherConditions."
     fn equal_and_other_conditions(&self) -> Vec<Expression> {
-        let mut conditions = scalar_funcs_2_exprs(self.equal_conditions.clone());
+        let mut conditions = scalar_funcs_2_exprs(self.equal_conditions.iter().cloned());
         conditions.extend_from_slice(&self.other_conditions);
         conditions
     }

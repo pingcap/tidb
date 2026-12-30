@@ -336,7 +336,7 @@ impl FunctionClass for ArithmeticMinusFunctionClass {
             &[EvalType::Int, EvalType::Int],
         )?;
         if (has_unsigned_flag(&bf.args[0]) || has_unsigned_flag(&bf.args[1]))
-            && !ctx.no_unsigned_subtraction()
+            && !ctx.has_no_unsigned_subtraction_mode()
         {
             bf.tp.add_flags(FieldTypeFlags::UNSIGNED);
         }
@@ -446,7 +446,7 @@ impl FunctionClass for ArithmeticDivideFunctionClass {
         )?;
         // The types of the arguments after their casts.
         let (lhs_tp, rhs_tp) = (type_of(&bf.args[0]), type_of(&bf.args[1]));
-        set_type4_div_decimal(&mut bf.tp, &lhs_tp, &rhs_tp, ctx.div_precision_increment());
+        set_type4_div_decimal(&mut bf.tp, &lhs_tp, &rhs_tp, ctx.get_div_precision_increment());
         bf.pb_code = ScalarFuncSig::DivideDecimal;
         Ok(bf)
     }

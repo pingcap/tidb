@@ -1343,7 +1343,7 @@ impl SessionVars {
     /// Go `SessionVars.GetEnableSkipScan`: whether skip index scan is
     /// enabled, recorded as relevant to the plan.
     #[must_use]
-    pub fn enable_skip_scan(&self) -> bool {
+    pub fn get_enable_skip_scan(&self) -> bool {
         crate::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
         self.enable_skip_scan
     }

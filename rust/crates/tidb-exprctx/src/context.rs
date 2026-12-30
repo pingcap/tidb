@@ -588,16 +588,9 @@ pub trait Columns {
         true
     }
 
-    /// Go `ParamValues.GetParamValue`: this execution's typed prepared value.
-    /// Absence is an invalid/unbound marker, never SQL NULL or a cached value.
-    fn param_value(&self, _order: usize) -> Result<Datum, EvalError> {
-        Err(EvalError::Unsupported("unbound prepared parameter"))
-    }
-
-    /// Go `exprctx.ParamValues.GetParamValue`, used by the internal
-    /// `GETPARAM()` builtin. A resolver with no plan-cache parameter list
-    /// exposes Go's empty-list error by default; statement/session owners
-    /// carrying prepared parameters override this method.
+    /// Go `exprctx.ParamValues.GetParamValue`: this execution's typed prepared
+    /// value, which a parameter marker and `GETPARAM()` read. A context
+    /// without parameters answers Go's error for every index.
     fn get_param_value(&self, _idx: usize) -> Result<Datum, EvalError> {
         Err(EvalError::ParamIndexExceedParamCounts)
     }
@@ -895,7 +888,7 @@ pub trait Columns {
     }
 
     /// Reads a case-insensitive user variable.
-    fn get_uservar(&self, name: &str) -> Option<Datum> {
+    fn get_user_var_val(&self, name: &str) -> Option<Datum> {
         let _ = name;
         None
     }
@@ -927,7 +920,7 @@ pub trait Columns {
 
     /// Go `AggFuncBuildContext.GetWindowingUseHighPrecision`: floating-point
     /// window SUM/AVG refold frames when enabled instead of inverse updates.
-    fn windowing_use_high_precision(&self) -> bool {
+    fn get_windowing_use_high_precision(&self) -> bool {
         true
     }
 
@@ -980,11 +973,11 @@ impl Columns for PlanCacheParams<'_> {
         true
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
         self.0
             .get(order)
             .cloned()
-            .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+            .ok_or(EvalError::ParamIndexExceedParamCounts)
     }
 }
 

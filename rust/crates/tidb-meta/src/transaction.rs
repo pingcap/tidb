@@ -937,7 +937,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetSchemaVersion`.
-    pub fn schema_version(&self) -> Result<i64> {
+    pub fn get_schema_version(&self) -> Result<i64> {
         let mut transaction = self.lock()?;
         meta_structure(&mut *transaction).get_int64(key::SCHEMA_VERSION)
     }
@@ -955,7 +955,7 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetSchemaVersionWithNonEmptyDiff`.
     pub fn get_schema_version_with_non_empty_diff(&self) -> Result<i64> {
-        let version = self.schema_version()?;
+        let version = self.get_schema_version()?;
         if version > 0 && self.schema_diff(version)?.is_none() {
             return Ok(version - 1);
         }
@@ -1131,7 +1131,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetPolicy`.
-    pub fn policy(&self, policy_id: i64) -> Result<PolicyInfo> {
+    pub fn get_policy(&self, policy_id: i64) -> Result<PolicyInfo> {
         self.hash_entry(key::POLICIES, &key::policy_key(policy_id), value::parse_policy_info)?
             .ok_or(MetaError::PolicyIdNotExists(policy_id))
     }
@@ -1251,7 +1251,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetResourceGroup`.
-    pub fn resource_group(&self, group_id: i64) -> Result<Arc<ResourceGroupInfo>> {
+    pub fn get_resource_group(&self, group_id: i64) -> Result<Arc<ResourceGroupInfo>> {
         match self.hash_entry(key::RESOURCE_GROUPS, &key::resource_group_key(group_id), value::decode_object)? {
             Some(group) => Ok(Arc::new(group)),
             None if group_id == DEFAULT_RESOURCE_GROUP_ID => Ok(default_group_meta_4_test()),

@@ -106,7 +106,7 @@ impl RealClusterAccountWriter {
 
 impl ClusterAccountWriter for RealClusterAccountWriter {
     fn notify_all_privileges_changed(&self) -> Result<(), tidb_terror::MysqlError> {
-        self.notify_update(&PrivilegeEvent {
+        self.notify_update_privilege(&PrivilegeEvent {
             all: true,
             ..PrivilegeEvent::default()
         })
@@ -119,7 +119,7 @@ impl ClusterAccountWriter for RealClusterAccountWriter {
     }
 
     fn notify_update_privilege(&self, users: &[String]) -> Result<(), tidb_terror::MysqlError> {
-        self.notify_update(&PrivilegeEvent {
+        self.notify_update_privilege(&PrivilegeEvent {
             user_list: users.to_vec(),
             ..PrivilegeEvent::default()
         })
@@ -129,7 +129,7 @@ impl ClusterAccountWriter for RealClusterAccountWriter {
 impl RealClusterAccountWriter {
     /// Go `Domain.notifyUpdatePrivilege`: the etcd announcement, stamped
     /// with this server's ID, then `privReloadEvent` on this node's handle.
-    fn notify_update(&self, event: &PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> {
+    fn notify_update_privilege(&self, event: &PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> {
         let event = PrivilegeEvent {
             server_id: (self.server_id)(),
             ..event.clone()

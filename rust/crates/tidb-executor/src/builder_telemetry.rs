@@ -20,11 +20,11 @@
 use tidb_ast::{AlterPartitionAction, AlterTableAction, CreateUserPasswordOption, DdlStmt, PartitionType, Stmt};
 use tidb_sessionctx::telemetry_info::TelemetryInfo;
 
-/// Go `setTelemetryInfo` for a DDL and the account-lock count for
+/// `setTelemetryInfo` for a DDL and the account-lock count for
 /// CREATE/ALTER USER: what building `stmt`'s executor records.
-pub fn set_telemetry_info(ti: &mut TelemetryInfo, stmt: &Stmt) {
+pub fn record_statement_telemetry(ti: &mut TelemetryInfo, stmt: &Stmt) {
     match stmt {
-        Stmt::Ddl(ddl) => set_ddl_telemetry_info(ti, ddl),
+        Stmt::Ddl(ddl) => set_telemetry_info(ti, ddl),
         Stmt::Admin(admin) => {
             let lock_options = match &**admin {
                 tidb_ast::AdminStmt::CreateUser { password_options, .. } => password_options,
@@ -54,7 +54,7 @@ pub fn set_telemetry_info(ti: &mut TelemetryInfo, stmt: &Stmt) {
 }
 
 /// Go `executorBuilder.setTelemetryInfo`.
-fn set_ddl_telemetry_info(ti: &mut TelemetryInfo, ddl: &DdlStmt) {
+fn set_telemetry_info(ti: &mut TelemetryInfo, ddl: &DdlStmt) {
     match ddl {
         DdlStmt::AlterTable(s) => {
             if s.actions.len() > 1 {

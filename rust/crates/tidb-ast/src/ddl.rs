@@ -131,13 +131,13 @@ impl IndexOption {
     /// Go `IndexOption.FillLegacyFullTextParserName`: names the parser for an
     /// older owner of the job, which knows STANDARD and MULTILINGUAL only.
     pub fn fill_legacy_full_text_parser_name(&mut self) {
-        use crate::index_full_text::{full_text_parser_sql_name, full_text_parser_type};
+        use crate::index_full_text::{sql_name, full_text_parser_type};
         let Some(parser) = &self.full_text_parser else {
             return;
         };
         self.parser_name = match parser.parser_type.as_str() {
             known @ (full_text_parser_type::STANDARD_V1 | full_text_parser_type::MULTILINGUAL_V1) => {
-                CiString::from(full_text_parser_sql_name(known))
+                CiString::from(sql_name(known))
             }
             _ => CiString::default(),
         };

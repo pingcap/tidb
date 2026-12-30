@@ -1877,7 +1877,7 @@ fn builtin_other_type_conversion_source_scalars() {
             None
         }
 
-        fn get_uservar(&self, name: &str) -> Option<Datum> {
+        fn get_user_var_val(&self, name: &str) -> Option<Datum> {
             (name.eq_ignore_ascii_case("a")).then(|| self.0.clone())
         }
     }
@@ -2182,7 +2182,7 @@ fn out_of_domain_is_unsupported() {
     // `gorun`: an unset/session-less `@x` reads as `NULL`, unlike
     // `@@sysvar`'s deliberately narrower, error-on-unknown-name
     // domain) — `eval`'s stateless `NoColumns` resolver has no
-    // session at all, which `Columns::get_uservar`'s own default
+    // session at all, which `Columns::get_user_var_val`'s own default
     // collapses to the SAME `NULL` a real session's genuinely-unset
     // variable would give, not an error.
     assert_eq!(

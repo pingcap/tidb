@@ -2202,7 +2202,7 @@ fn wrap_cast_as_time_fsp(v: &Datum, source: Option<&tidb_datatype::FieldType>) -
 /// `b'00000011'`: `make_set(e,'p','q','r')` is `q` (ordinal 2),
 /// `make_set(s,'p','q','r')` is `p,r` (bits 5) and `make_set(b,'p','q','r')`
 /// is `p,q` (bits 3).
-pub(crate) fn cast_arg_as_int(
+pub(crate) fn wrap_with_cast_as_int(
     v: &Datum,
     source: Option<&tidb_datatype::FieldType>,
     ctx: &dyn crate::Columns,
@@ -2266,7 +2266,7 @@ pub(crate) fn cast_arg_as_int(
 /// `source` is unused: unlike [`cast_arg_as_datetime`]'s `YEAR` and
 /// [`cast_arg_as_int`]'s `UNSIGNED`, nothing this cast produces depends on a
 /// fact the datum does not already carry.
-pub(crate) fn cast_arg_as_string(
+pub(crate) fn wrap_with_cast_as_string(
     v: &Datum,
     _source: Option<&tidb_datatype::FieldType>,
     _ctx: &dyn crate::Columns,

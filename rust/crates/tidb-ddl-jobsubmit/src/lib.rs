@@ -84,13 +84,13 @@ impl GlobalIdAllocator {
     }
 
     /// Go `GenGlobalIDs(count)`.
-    pub fn allocate(&mut self, count: i64) -> Result<Vec<i64>, JobSubmitError> {
-        let orig_id = self.advance(count)?;
+    pub fn gen_global_ids(&mut self, count: i64) -> Result<Vec<i64>, JobSubmitError> {
+        let orig_id = self.advance_global_ids(count)?;
         Ok((orig_id + 1..=self.current).collect())
     }
 
     /// Go `AdvanceGlobalIDs(n)`: the global ID before the advance.
-    pub fn advance(&mut self, count: i64) -> Result<i64, JobSubmitError> {
+    pub fn advance_global_ids(&mut self, count: i64) -> Result<i64, JobSubmitError> {
         let new_max = self
             .current
             .checked_add(count)
@@ -790,7 +790,7 @@ pub fn plan_assign_global_ids<S: MetaSnapshot>(
         .map_err(|_| JobSubmitError::GlobalIdExhausted { wanted: i64::MAX })?;
     let mut allocator = GlobalIdAllocator::load(snapshot)?;
     check_affinity_table_group_id_budgets(&allocator, specs, count)?;
-    let ids = allocator.allocate(count)?;
+    let ids = allocator.gen_global_ids(count)?;
     assign_g_ids_for_jobs(specs, &ids);
     reserve_affinity_table_group_ids(&mut allocator, specs)?;
 
@@ -852,7 +852,7 @@ fn reserve_affinity_table_group_ids(
 ) -> Result<(), JobSubmitError> {
     for group in created_affinity_table_groups(specs) {
         let mut group = group.write();
-        group.start_id = allocator.advance(group.partitions * group.member_slots)? + 1;
+        group.start_id = allocator.advance_global_ids(group.partitions * group.member_slots)? + 1;
     }
     Ok(())
 }

@@ -672,9 +672,9 @@ fn unknown(message: String) -> DdlPlanError {
 /// on the metadata at the flashback timestamp and on the current one.
 pub(crate) trait FlashbackMetaReader {
     /// Go `IterDatabases`.
-    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError>;
+    fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError>;
     /// Go `IterTables(dbID)`.
-    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError>;
+    fn iter_tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError>;
     /// Go `GetDatabase(dbID)`.
     fn database(&self, schema_id: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError>;
 }
@@ -685,17 +685,17 @@ pub(crate) trait FlashbackCurrentMeta: FlashbackMetaReader {
     /// Go `GetSchemaDiff`.
     fn schema_diff(&self, version: i64) -> Result<Option<tidb_model::SchemaDiff>, DdlPlanError>;
     /// Go `GetHistoryDDLJob`.
-    fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError>;
+    fn get_history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError>;
     /// Go `currentMeta.(*meta.Mutator).StartTS`.
     fn start_ts(&self) -> u64;
 }
 
 impl FlashbackMetaReader for SnapshotMeta {
-    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+    fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
         self.read(|meta| meta.databases())
     }
 
-    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+    fn iter_tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
         self.read(|meta| meta.tables(schema_id))
     }
 
@@ -705,11 +705,11 @@ impl FlashbackMetaReader for SnapshotMeta {
 }
 
 impl FlashbackMetaReader for crate::job_txn::JobMeta<'_, '_> {
-    fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+    fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
         self.databases().map_err(|error| crate::job_txn::job_meta_error(self, error))
     }
 
-    fn tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+    fn iter_tables(&self, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
         let mut tables = Vec::new();
         self.iter_tables(schema_id, |table| {
             tables.push(table.clone());
@@ -729,7 +729,7 @@ impl FlashbackCurrentMeta for crate::job_txn::JobMeta<'_, '_> {
         self.schema_diff(version).map_err(|error| crate::job_txn::job_meta_error(self, error))
     }
 
-    fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
+    fn get_history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
         self.get_history_ddl_job::<tidb_model::Job>(job_id)
             .map_err(|error| crate::job_txn::job_meta_error(self, error))
     }
@@ -767,7 +767,7 @@ fn collect_database_affinity_groups(
     db_name: &str,
     groups: &mut BTreeMap<String, String>,
 ) -> Result<(), DdlPlanError> {
-    for table in meta.tables(db_id)? {
+    for table in meta.iter_tables(db_id)? {
         if table.affinity.is_none() {
             continue;
         }
@@ -786,7 +786,7 @@ fn collect_database_affinity_groups(
 /// each group.
 fn expected_affinity_groups(meta: &dyn FlashbackMetaReader) -> Result<BTreeMap<String, String>, DdlPlanError> {
     let mut groups = BTreeMap::new();
-    for db in meta.databases()? {
+    for db in meta.iter_databases()? {
         collect_database_affinity_groups(meta, db.id, db.name.original(), &mut groups)?;
     }
     Ok(groups)
@@ -898,7 +898,7 @@ fn drop_schema_requires_strict_pd(
         return Ok(has_affinity_tables);
     }
     let (snap_meta, _) = dropped_schema_before_commit_meta(store, current_meta, job)?;
-    Ok(snap_meta.tables(job.schema_id)?.iter().any(|table| table.affinity.is_some()))
+    Ok(snap_meta.iter_tables(job.schema_id)?.iter().any(|table| table.affinity.is_some()))
 }
 
 /// Go `expectedRecoveredRecycleBinGroups`: the exact affinity group IDs and
@@ -1021,7 +1021,7 @@ fn reconcile_flashback_delete_range_affinity_groups(
             continue;
         }
         // GC cannot clean up the groups of a job without history either.
-        let Some(mut job) = current_meta.history_ddl_job(*id)? else {
+        let Some(mut job) = current_meta.get_history_ddl_job(*id)? else {
             continue;
         };
         let (ids, dropped_schema_ids) = inspect_retired_affinity_targets(&codec, &mut job).map_err(unknown)?;
@@ -1070,7 +1070,7 @@ fn reconcile_flashback_delete_range_affinity_groups(
             continue;
         }
         // A job without history retires no affinity target.
-        let Some(mut job) = current_meta.history_ddl_job(*id)? else {
+        let Some(mut job) = current_meta.get_history_ddl_job(*id)? else {
             continue;
         };
         let (ids, dropped_schema_ids) = inspect_retired_affinity_targets(&codec, &mut job).map_err(unknown)?;
@@ -1523,14 +1523,14 @@ mod tests {
     }
 
     impl FlashbackMetaReader for StubFlashbackMetaReader {
-        fn databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+        fn iter_databases(&self) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
             match &self.iter_err {
                 Some(error) => Err(unknown(error.clone())),
                 None => Ok(self.dbs.clone()),
             }
         }
 
-        fn tables(&self, _: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
+        fn iter_tables(&self, _: i64) -> Result<Vec<TableInfo>, DdlPlanError> {
             Ok(Vec::new())
         }
 
@@ -1544,7 +1544,7 @@ mod tests {
             Ok(self.schema_diffs.get(&version).cloned().flatten())
         }
 
-        fn history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
+        fn get_history_ddl_job(&self, job_id: i64) -> Result<Option<tidb_model::Job>, DdlPlanError> {
             match self.history_errs.get(&job_id) {
                 Some(error) => Err(unknown(error.clone())),
                 None => Ok(self.history_jobs.get(&job_id).cloned()),

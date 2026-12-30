@@ -85,7 +85,7 @@ impl Session {
     /// The statement-level half of Go's executor build: `setTelemetryInfo`
     /// for a DDL and the account-lock count of CREATE/ALTER USER.
     pub(crate) fn set_statement_telemetry_info(&self, stmt: &tidb_ast::Stmt) {
-        tidb_executor::builder_telemetry::set_telemetry_info(
+        tidb_executor::builder_telemetry::record_statement_telemetry(
             &mut self.telemetry_info.write(),
             stmt,
         );

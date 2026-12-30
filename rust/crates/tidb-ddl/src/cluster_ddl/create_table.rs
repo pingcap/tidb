@@ -196,7 +196,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 _ => return Err(exists.into()),
             }
         }
-        check_table_info_valid_extra(self.context, &|| self.store.tiflash_store_count(), db_name, &mut info)?;
+        check_table_info_valid_extra(self.context, &|| self.store.get_tiflash_store_count(), db_name, &mut info)?;
         alter_table::check_columnar_storage_enabled_for_new_table(&info, &|name| self.context.get_global_var(name))?;
         let mut job = session_job(
             self.context,

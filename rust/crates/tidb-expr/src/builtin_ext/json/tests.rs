@@ -16,7 +16,7 @@
 //! doc comment is unchanged from its prior home inside `mod tests` there.
 
 use crate::ToTerror;
-use super::modify::parse_json_path as parse_path;
+use super::modify::parse_json_path_expr as parse_path;
 use crate::Datum;
 use serde_json::json;
 

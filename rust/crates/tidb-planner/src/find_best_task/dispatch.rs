@@ -2316,7 +2316,7 @@ fn apply_logical_join_hint(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physic
 
 #[cfg(test)]
 mod tests {
-    use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, index_path_is_single_scan};
+    use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, is_single_scan};
     use super::super::match_property::match_property;
     // Go's coverage for this loop is planner-integration bound (casetest
     // plans); these pin the transcreated control flow over a fixture coster.
@@ -3108,9 +3108,9 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+            fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
                 std::slice::from_ref(&self.0).get(order).cloned().ok_or(
-                    tidb_exprctx::EvalError::Unsupported("unbound prepared parameter"),
+                    tidb_exprctx::EvalError::ParamIndexExceedParamCounts,
                 )
             }
         }
@@ -3439,12 +3439,12 @@ mod tests {
         };
         let null = call("isnull", vec![Expression::Column(a.clone())]);
         assert!(
-            !index_path_is_single_scan(&ds, &index, true),
+            !is_single_scan(&ds, &index, true),
             "an unpruned nil list requires full schema coverage"
         );
         ds.cols_requiring_full_len = Some(Vec::new());
-        assert!(index_path_is_single_scan(&ds, &index, true));
-        assert!(!index_path_is_single_scan(&ds, &index, false));
+        assert!(is_single_scan(&ds, &index, true));
+        assert!(!is_single_scan(&ds, &index, false));
         ds.cols_requiring_full_len = Some(vec![b.clone()]);
         for (condition, covered) in [
             (null.clone(), true),
@@ -3468,12 +3468,12 @@ mod tests {
             );
             assert!(!index_covers_condition(&ds, &index, &condition, false));
             ds.all_conds = vec![condition].into();
-            assert_eq!(index_path_is_single_scan(&ds, &index, true), covered);
+            assert_eq!(is_single_scan(&ds, &index, true), covered);
         }
         ds.all_conds = vec![null].into();
         ds.cols_requiring_full_len = Some(vec![a]);
         assert!(
-            !index_path_is_single_scan(&ds, &index, true),
+            !is_single_scan(&ds, &index, true),
             "full parent output cannot use a prefix"
         );
 
@@ -3706,9 +3706,9 @@ mod tests {
         common.set_is_common_handle(true);
         common.common_handle_cols = vec![common.base.base.schema().unwrap().columns[0].clone()];
         common.common_handle_lens = vec![-1];
-        assert!(index_path_is_single_scan(&common, &common.table_indices()[0], true));
+        assert!(is_single_scan(&common, &common.table_indices()[0], true));
         common.common_handle_lens = vec![1];
-        assert!(!index_path_is_single_scan(
+        assert!(!is_single_scan(
             &common,
             &common.table_indices()[0],
             true

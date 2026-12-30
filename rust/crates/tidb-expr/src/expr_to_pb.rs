@@ -491,5 +491,5 @@ pub trait PushDownContext {
     /// Go `expr.StringWithCtx(ctx.EvalCtx(), errors.RedactLogDisable)`.
     fn expr_string(&self, expr: &Expression) -> String;
     /// Go `GetGroupConcatMaxLen`.
-    fn group_concat_max_len(&self) -> u64;
+    fn get_group_concat_max_len(&self) -> u64;
 }

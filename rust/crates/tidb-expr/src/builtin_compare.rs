@@ -1474,11 +1474,11 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+            fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
                 if order == 0 {
                     Ok(self.0.clone())
                 } else {
-                    Err(EvalError::Unsupported("unbound prepared parameter"))
+                    Err(EvalError::ParamIndexExceedParamCounts)
                 }
             }
         }

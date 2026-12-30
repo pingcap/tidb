@@ -1390,9 +1390,9 @@ pub fn check_full_text_parser_column_type(
     col: &tidb_model::ColumnInfo,
     parser_type: &str,
 ) -> Result<(), MysqlError> {
-    use tidb_model::index::{full_text_parser_sql_name, full_text_parser_type};
+    use tidb_model::index::{sql_name, full_text_parser_type};
     let field_type = &col.field_type;
-    let sql_name = full_text_parser_sql_name(parser_type);
+    let sql_name = sql_name(parser_type);
     match parser_type {
         full_text_parser_type::EXACT_VALUE_V1 => {
             if is_full_text_text_column_type(field_type)

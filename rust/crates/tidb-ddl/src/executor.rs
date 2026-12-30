@@ -515,7 +515,7 @@ pub trait ExecutorStore {
     }
 
     /// Go `infoschema.GetTiFlashStoreCount`.
-    fn tiflash_store_count(&self) -> Result<u64, String>;
+    fn get_tiflash_store_count(&self) -> Result<u64, String>;
 
     /// Go `checkForNullValue` over the executor's session pool: whether the
     /// column holds a NULL.
@@ -618,7 +618,7 @@ impl<'a, S: MetaSnapshot> ExecutorStore for JobCapture<'a, S> {
         0
     }
 
-    fn tiflash_store_count(&self) -> Result<u64, String> {
+    fn get_tiflash_store_count(&self) -> Result<u64, String> {
         Ok(0)
     }
 
@@ -731,7 +731,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
             .map_or(0, |stores| stores.len())
     }
 
-    fn tiflash_store_count(&self) -> Result<u64, String> {
+    fn get_tiflash_store_count(&self) -> Result<u64, String> {
         self.opener.store().get_tiflash_store_count()
     }
 
@@ -1331,7 +1331,7 @@ mod concurrent_if_not_exists_tests {
             1
         }
 
-        fn tiflash_store_count(&self) -> Result<u64, String> {
+        fn get_tiflash_store_count(&self) -> Result<u64, String> {
             Ok(0)
         }
 

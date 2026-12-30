@@ -492,7 +492,7 @@ fn last_insert_id_with_id_method(function: &ScalarFunction, values: &[Datum], ct
     if values[0].is_null() {
         return Ok(Datum::Null);
     }
-    let cast = crate::cast::cast_arg_as_int(&values[0], function.args[0].static_type(), ctx)?;
+    let cast = crate::cast::wrap_with_cast_as_int(&values[0], function.args[0].static_type(), ctx)?;
     let recorded = match cast {
         Datum::Int(i) => i as u64,
         Datum::UInt(u) => u,

@@ -99,7 +99,7 @@ pub trait SessionVars: Any + Send + Sync {
         None
     }
     /// Go `SessionVars.SequenceState.UpdateState(sequenceID, value)`.
-    fn update_sequence_state(&self, sequence_id: i64, value: i64) {
+    fn update_state(&self, sequence_id: i64, value: i64) {
         let _ = (sequence_id, value);
     }
     /// Go `SessionVars.SequenceState.GetLastValue(sequenceID)`: the value

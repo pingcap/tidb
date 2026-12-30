@@ -207,7 +207,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // Go `GetClient()` and `getSnapshotTS()`: the session transaction's
         // coprocessor client and snapshot.
         let store = crate::statement_store(&ctx);
-        let (client, start_ts) = match store.client() {
+        let (client, start_ts) = match store.get_client() {
             Some(client) => (Some(client), store.start_ts()),
             None => (None, 0),
         };
@@ -548,7 +548,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             .txn_store()
             .ok_or_else(|| DriverError::unsupported("ADMIN CHECK INDEX reads through the statement's store"))?;
         let client = store
-            .client()
+            .get_client()
             .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
         let start_ts = store.start_ts();
         let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
@@ -591,7 +591,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let ctx = self.statement_context(true);
         let store = crate::statement_store(&ctx);
         let client = store
-            .client()
+            .get_client()
             .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
         let kv_storage = store
             .kv_storage()

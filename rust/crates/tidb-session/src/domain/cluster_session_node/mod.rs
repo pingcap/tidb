@@ -2188,7 +2188,7 @@ impl<'s> ClusterServerSession<'s> {
     /// Go `QueryCtx.SetCurrentDB` (`COM_INIT_DB`).
     pub fn select_database(&mut self, name: &str) -> Result<(), MysqlError> {
         self.rebuild_catalog_if_stale();
-        self.session.select_database(name).map_err(MysqlError::from)
+        self.session.use_db(name).map_err(MysqlError::from)
     }
 
     /// The result set of a statement that answered its rows whole.

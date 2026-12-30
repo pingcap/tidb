@@ -137,7 +137,7 @@ fn every_hybrid_etint_argument_reads_as_its_ordinal() {
         (Datum::BinaryLiteral(BinaryLiteral::from_uint(3, None)), 3),
     ];
     for (value, want) in cases {
-        let out = crate::cast::cast_arg_as_int(&value, None, &NoColumns).unwrap();
+        let out = crate::cast::wrap_with_cast_as_int(&value, None, &NoColumns).unwrap();
         assert_eq!(out, Datum::Int(want), "{value:?}");
     }
 }
@@ -170,7 +170,7 @@ fn the_int_cast_raises_the_cast_s_own_1292() {
         ("INSERT", "2x", "1292 Truncated incorrect INTEGER value: '2x'"),
     ] {
         let sink = Sink::default();
-        crate::cast::cast_arg_as_int(&Datum::new_string_datum(value.to_string()), None, &sink)
+        crate::cast::wrap_with_cast_as_int(&Datum::new_string_datum(value.to_string()), None, &sink)
             .unwrap();
         assert_eq!(sink.warnings.into_inner(), vec![want.to_string()], "{name}");
     }
@@ -178,7 +178,7 @@ fn the_int_cast_raises_the_cast_s_own_1292() {
     // An argument the cast consumes WHOLE raises nothing, which is the half
     // that makes the warning above evidence rather than noise.
     let sink = Sink::default();
-    crate::cast::cast_arg_as_int(&Datum::new_string_datum("2".to_string()), None, &sink).unwrap();
+    crate::cast::wrap_with_cast_as_int(&Datum::new_string_datum("2".to_string()), None, &sink).unwrap();
     assert!(sink.warnings.into_inner().is_empty());
 }
 

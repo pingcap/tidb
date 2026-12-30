@@ -74,7 +74,7 @@ impl tidb_exprctx::context::Columns for VarStore {
     fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
         None
     }
-    fn get_uservar(&self, name: &str) -> Option<Datum> {
+    fn get_user_var_val(&self, name: &str) -> Option<Datum> {
         self.get(name)
     }
     fn get_optional_prop_provider(

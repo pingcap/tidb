@@ -187,17 +187,6 @@ pub(super) fn finish_cop_task(prop: &PhysicalProperty, cop: CopTask, ctx: &Dispa
     Ok(task)
 }
 
-/// Go `applySkipScanToCopTask`: whether the task can be a Skip Scan, when
-/// `candidate` is one.
-fn apply_skip_scan(candidate: &CandidatePath<'_>, cop: &mut CopTask) -> bool {
-    apply_skip_scan_to_cop_task(
-        candidate.skip_scan_prefix_column_count,
-        candidate.metrics.skip_scan_ndv.unwrap_or(0.0),
-        candidate.skip_scan_hinted,
-        cop,
-    )
-}
-
 /// Go `convertToIndexScan`: an `IndexReader`, or an `IndexLookUp` when
 /// `candidate`'s index does not cover what the DataSource reads.
 pub(super) fn convert_to_index_scan(
@@ -301,7 +290,7 @@ pub(super) fn convert_to_index_scan(
     };
     add_pushed_down_selection_4_physical_index_scan(is, &mut cop, ds, filters, filtered_stats(ds, prop, ctx), ctx);
     cop.stats_context = ctx.task_stats_context(ds, &cop.root_task_conds);
-    if !apply_skip_scan(candidate, &mut cop) {
+    if !apply_skip_scan_to_cop_task(candidate, &mut cop) {
         return Ok(Task::invalid_task());
     }
     finish_cop_task(prop, cop, ctx)
@@ -398,7 +387,7 @@ pub(super) fn convert_to_table_scan(
         return Ok(Task::invalid_task());
     }
     cop.stats_context = ctx.task_stats_context(ds, &cop.root_task_conds);
-    if !apply_skip_scan(candidate, &mut cop) {
+    if !apply_skip_scan_to_cop_task(candidate, &mut cop) {
         return Ok(Task::invalid_task());
     }
     finish_cop_task(prop, cop, ctx)

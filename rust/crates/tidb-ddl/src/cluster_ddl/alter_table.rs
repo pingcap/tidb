@@ -722,7 +722,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     );
                     return Ok(());
                 }
-                check_tiflash_replica_count(count, &|| self.store.tiflash_store_count())?;
+                check_tiflash_replica_count(count, &|| self.store.get_tiflash_store_count())?;
                 if count > 0 {
                     check_columnar_storage_enabled(&|name| self.context.get_global_var(name))?;
                 }

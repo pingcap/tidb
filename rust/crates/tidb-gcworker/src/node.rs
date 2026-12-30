@@ -192,13 +192,13 @@ fn datum_string(value: &tidb_datatype::Datum) -> GcResult<String> {
 
 impl NodeGcSession<'_> {
     /// Go `se.GetSQLExecutor()`.
-    fn sql_executor(&self) -> GcResult<&SystemSqlExecutor> {
+    fn get_sql_executor(&self) -> GcResult<&SystemSqlExecutor> {
         self.session.as_ref().map_err(Clone::clone)
     }
 
     /// Go `ExecuteInternal` of a read: every row.
     fn query(&mut self, sql: &str) -> GcResult<Vec<Vec<tidb_datatype::Datum>>> {
-        tidb_sqlexec::exec_sql(&gc_context(), self.sql_executor()?, sql, &[])
+        tidb_sqlexec::exec_sql(&gc_context(), self.get_sql_executor()?, sql, &[])
             .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
             .map_err(mysql_error)
     }
@@ -262,18 +262,18 @@ impl GcSession for NodeGcSession<'_> {
         } else {
             tidb_ddl::ddl_delete_range::load_delete_ranges
         };
-        load(&gc_context(), self.sql_executor()?, safe_point).map_err(mysql_error)
+        load(&gc_context(), self.get_sql_executor()?, safe_point).map_err(mysql_error)
     }
 
     /// Go `util.CompleteDeleteRange`.
     fn complete_delete_range(&mut self, range: &DelRangeTask, record_done: bool) -> GcResult<()> {
-        tidb_ddl::ddl_delete_range::complete_delete_range(self.sql_executor()?, range, record_done)
+        tidb_ddl::ddl_delete_range::complete_delete_range(self.get_sql_executor()?, range, record_done)
             .map_err(mysql_error)
     }
 
     /// Go `util.DeleteDoneRecord`.
     fn delete_done_record(&mut self, range: &DelRangeTask) -> GcResult<()> {
-        tidb_ddl::ddl_delete_range::delete_done_record(self.sql_executor()?, range).map_err(mysql_error)
+        tidb_ddl::ddl_delete_range::delete_done_record(self.get_sql_executor()?, range).map_err(mysql_error)
     }
 
     /// Go `util.IsRaftKv2`: every TiKV runs the same engine.

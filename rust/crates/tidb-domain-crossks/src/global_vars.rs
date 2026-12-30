@@ -267,7 +267,7 @@ impl<C: SessionContext + ?Sized + 'static> GlobalVarAccessor for GlobalVarCache<
         Err(self.err_read_only(name))
     }
 
-    fn set_instance(&self, name: &str, _value: String) -> Result<(), VarError> {
+    fn set_instance_sys_var(&self, name: &str, _value: String) -> Result<(), VarError> {
         Err(self.err_read_only(name))
     }
 

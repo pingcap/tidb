@@ -1709,7 +1709,7 @@ twin	tidb-mysql::is_integer_type tidb-parser-types::is_type_integer	1	not judged
 twin	tidb-parser-types::is_integer_type tidb-parser-types::is_type_integer	1	not judged
 twin	tidb-parser::parse_builtin_func tidb-parser::parse_builtin_function	1	not judged
 twin	tidb-planner-core-operator-logicalop::covers_a_key tidb-planner::covers_key	1	not judged
-twin	tidb-planner-core-operator-physicalop::get_enable_skip_scan tidb-variable::enable_skip_scan	1	not judged
+twin	tidb-planner-core-operator-physicalop::get_enable_skip_scan tidb-variable::get_enable_skip_scan	1	not judged
 twin	tidb-planner-indexadvisor::prefix_contain tidb-table::has_prefix	1	not judged
 twin	tidb-planner::bind_expression tidb-planner::bind_exprs	1	not judged
 twin	tidb-planner::build_values_list_of_insert tidb-planner::build_values_list_of_insert_values	1	not judged
@@ -1859,7 +1859,7 @@ words	tidb-codec::encode_comparable_uvarint tikv-client-rs::encode_comparable_uv
 words	tidb-config::cluster_security tidb-store-driver-txn::global_cluster_security	6	reads the first
 words	tidb-config::go_field_name tikv-client-rs::go_field_name	7	the client is a library of its own
 words	tidb-config::valid tikv-client-rs::validate	10	the client is a library of its own
-words	tidb-copr::backoff_tiflash_rpc@batch_cop_tasks.rs tidb-copr::backoff_tiflash_rpc@mpp_client.rs	2	different answers over one backoff
+words	tidb-copr::backoff_tiflash_rpc@batch_cop_tasks.rs tidb-copr::backoff_tiflash_rpc@get_mpp_client.rs	2	different answers over one backoff
 words	tidb-copr::coprocessor_response_process_time_nanos tikv-client-rs::kv_cpu	8	the client is a library of its own
 words	tidb-copr::decode_region tikv-client-rs::decode_region	8	the client is a library of its own
 words	tidb-copr::is_empty tidb-copr::range_issues_field	6	a question and a text

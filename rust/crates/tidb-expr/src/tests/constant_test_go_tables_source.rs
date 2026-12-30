@@ -724,7 +724,7 @@ fn test_get_type_thread_safe() {
             None
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, crate::EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, crate::EvalError> {
             assert_eq!(order, 0);
             Ok(Datum::Int(1))
         }

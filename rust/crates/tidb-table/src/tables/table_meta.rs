@@ -338,7 +338,7 @@ impl Index {
     /// declines such an index (`pkg/planner/core/point_get_plan.go`), because
     /// an entry found by a prefix does not prove the row matches.
     #[must_use]
-    pub fn has_prefix(&self) -> bool {
+    pub fn has_prefix_index(&self) -> bool {
         self.prefix_lengths()
             .iter()
             .any(|length| *length != UNSPECIFIED_LENGTH)

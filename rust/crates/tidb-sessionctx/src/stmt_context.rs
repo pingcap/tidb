@@ -2085,7 +2085,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
         Some((values.len(), values.get(offset).cloned()))
     }
 
-    fn update_sequence_state(&self, sequence_id: i64, value: i64) {
+    fn update_state(&self, sequence_id: i64, value: i64) {
         self.sequence_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sequence_id, value);
     }
 
@@ -2130,7 +2130,7 @@ impl std::fmt::Debug for StmtSequenceTable {
 
 impl StmtSequenceTable {
     fn table(&self) -> Result<&dyn SequenceTable, tidb_terror::TerrorError> {
-        self.ctx.resolve_sequence(&self.path).map_err(|error| match error {
+        self.ctx.get_sequence_by_name(&self.path).map_err(|error| match error {
             tidb_exprctx::EvalError::Sequence(tidb_exprctx::SequenceEvalError::Raised(error)) => error,
             other => tidb_util::misc::syntax_error(format!("{other:?}")),
         })
@@ -2221,7 +2221,7 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
         let path: [tidb_ast::Name; 2] = [db.into(), name.into()];
         // Go `GetSequenceByName`: a missing sequence, or another kind of
         // object, fails here.
-        self.resolve_sequence(&path).map_err(tidb_expropt::ExprOptError::from_eval)?;
+        self.get_sequence_by_name(&path).map_err(tidb_expropt::ExprOptError::from_eval)?;
         Ok(Arc::new(StmtSequenceTable { ctx: self.clone(), path }))
     }
 
@@ -3988,7 +3988,7 @@ context_configuration! {
 
     /// Go `SessionVars.ConnectionInfo`.
     #[must_use]
-    pub fn with_connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>) -> Self {
+    pub fn connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>) -> Self {
         keep_or_set(&mut self.connection_info, info);
         self
     }
@@ -6102,12 +6102,12 @@ impl StmtContext {
     /// allocator. Go resolves sequence builtins while building the expression
     /// tree, before an executor can evaluate an earlier projection item.
     pub fn validate_sequence_path(&self, path: &[tidb_ast::Name]) -> Result<(), tidb_exprctx::EvalError> {
-        self.resolve_sequence(path).map(|_| ())
+        self.get_sequence_by_name(path).map(|_| ())
     }
 
     /// Go `infoschema.GetSequenceByName`: the sequence `path` names, or the
     /// error Go reports for a missing sequence or another kind of object.
-    fn resolve_sequence(&self, path: &[tidb_ast::Name]) -> Result<&dyn SequenceTable, tidb_exprctx::EvalError> {
+    fn get_sequence_by_name(&self, path: &[tidb_ast::Name]) -> Result<&dyn SequenceTable, tidb_exprctx::EvalError> {
         let sequences = self.sequences();
         let (database, name) = sequences.key(path);
         // Only a one- or two-part name reaches the lookup; any other names
@@ -7162,19 +7162,19 @@ impl StmtContext {
 
     /// Go `metabuild.Context.GetShardRowIDBits`.
     #[must_use]
-    pub fn shard_row_id_bits(&self) -> u64 {
+    pub fn get_shard_row_id_bits(&self) -> u64 {
         self.shard_row_id_bits
     }
 
     /// Go `metabuild.Context.GetPreSplitRegions`.
     #[must_use]
-    pub fn pre_split_regions(&self) -> u64 {
+    pub fn get_pre_split_regions(&self) -> u64 {
         self.pre_split_regions
     }
 
     /// Go `metabuild.Context.GetClusteredIndexDefMode`.
     #[must_use]
-    pub fn clustered_index_def_mode(&self) -> tidb_vardef::modes::ClusteredIndexDefMode {
+    pub fn get_clustered_index_def_mode(&self) -> tidb_vardef::modes::ClusteredIndexDefMode {
         self.clustered_index_def_mode
     }
 
@@ -8892,15 +8892,13 @@ impl Columns for StmtContext {
         None
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
         self.prepared_params
             .as_deref()
             .unwrap_or_default()
             .get(order)
             .cloned()
-            .ok_or(tidb_exprctx::EvalError::Unsupported(
-                "unbound prepared parameter",
-            ))
+            .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
     }
 
     fn connection_charset_info(&self) -> (&str, &str) {
@@ -8985,7 +8983,7 @@ impl Columns for StmtContext {
 
     /// Go `SessionVars.GetUserVarVal`: names are case-insensitive, and an
     /// unset one is NULL rather than an error.
-    fn get_uservar(&self, name: &str) -> Option<Datum> {
+    fn get_user_var_val(&self, name: &str) -> Option<Datum> {
         let vars = self.user_vars.as_ref()?;
         tidb_variable::user_vars::UserVarsReader::get_user_var_val(vars, &tidb_hack::go_to_lower(name))
     }
@@ -9076,7 +9074,7 @@ impl Columns for StmtContext {
         self.vars.div_precision_increment
     }
 
-    fn windowing_use_high_precision(&self) -> bool {
+    fn get_windowing_use_high_precision(&self) -> bool {
         self.vars.windowing_use_high_precision
     }
 

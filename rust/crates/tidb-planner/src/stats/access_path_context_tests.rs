@@ -30,14 +30,12 @@ impl tidb_exprctx::Columns for Parameters {
         None
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
         self.0
             .get(order)
             .copied()
             .map(Datum::Int)
-            .ok_or(tidb_exprctx::EvalError::Unsupported(
-                "unbound prepared parameter",
-            ))
+            .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
     }
 }
 

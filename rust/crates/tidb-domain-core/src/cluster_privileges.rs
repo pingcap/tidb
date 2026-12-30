@@ -705,7 +705,7 @@ mod tests {
         };
         let built = registry_from_cluster(&loaded);
         let account = ("bridge".to_owned(), "%".to_owned());
-        assert_eq!(built.registry.default_roles(&account).len(), 2);
+        assert_eq!(built.registry.get_default_roles(&account).len(), 2);
         assert_eq!(built.registry.granted_roles(&account).len(), 2);
     }
 

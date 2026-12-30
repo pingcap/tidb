@@ -512,7 +512,7 @@ fn get_uint64_from_constant_resolves_bound_param_marker() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
             self.0
                 .get(order)
                 .cloned()

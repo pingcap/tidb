@@ -896,7 +896,7 @@ impl TableCommon {
 
     /// Go `tables.NeedRestoredData`: whether ANY of `index`'s key parts stores
     /// a column whose new-collation sort key loses the original bytes.
-    pub(crate) fn index_needs_restored_data(&self, index: &Index) -> bool {
+    pub(crate) fn need_restored_data(&self, index: &Index) -> bool {
         if !self.use_new_collation {
             return false;
         }
@@ -1028,7 +1028,7 @@ impl TableCommon {
                 IndexValueHandle::Common(&common_bytes)
             }
         };
-        let need_restored_data = self.index_needs_restored_data(index);
+        let need_restored_data = self.need_restored_data(index);
         let common_handle_version = if self.common_handle_offsets().is_empty() {
             0
         } else {
@@ -1762,7 +1762,7 @@ impl TableCommon {
         // (`point_get_plan.go`'s `idxInfo.HasPrefixIndex()`); declining the
         // LOOKUP as well means no caller can reach a wrong row through this
         // door even if a future planner forgets the rule.
-        if index.has_prefix() {
+        if index.has_prefix_index() {
             return Ok(None);
         }
         let encoded = Encoder::new(self.use_new_collation)
@@ -1823,7 +1823,7 @@ impl TableCommon {
         else {
             return Err(KvTableError::Decode("no such index".to_owned()));
         };
-        if !index.read().unique || index.has_prefix() {
+        if !index.read().unique || index.has_prefix_index() {
             return Err(KvTableError::Decode(
                 "batch point lookup requires a non-prefix unique index".to_owned(),
             ));

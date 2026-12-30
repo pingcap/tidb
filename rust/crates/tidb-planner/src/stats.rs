@@ -64,7 +64,7 @@ pub(crate) fn analyzed_filter_selectivity_with_options(
 /// always reads once, an index path when it covers what `source` reads.
 fn is_single_scan(source: &DataSource, position: usize, opt_prefix_index_single_scan: bool) -> bool {
     source.all_possible_access_paths[position].index_info().is_none_or(|index| {
-        tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+        tidb_planner_core_operator_logicalop::data_source::is_single_scan(
             source,
             index,
             opt_prefix_index_single_scan,
@@ -381,7 +381,7 @@ fn derive_path_stats_and_try_heuristics(
             })?;
             let path = &ds.all_possible_access_paths[position];
             path.is_single_scan.unwrap_or_else(|| {
-                tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+                tidb_planner_core_operator_logicalop::data_source::is_single_scan(
                     ds,
                     path.index.as_ref().expect("an index path reads its index"),
                     env.opt_prefix_index_single_scan,

@@ -23,7 +23,7 @@ pub(crate) fn benchmark_loop_count(
     source: Option<&tidb_datatype::FieldType>,
     ctx: &dyn Columns,
 ) -> Result<Option<i64>, EvalError> {
-    match crate::cast::cast_arg_as_int(&value, source, ctx)? {
+    match crate::cast::wrap_with_cast_as_int(&value, source, ctx)? {
         Datum::Null => Ok(None),
         Datum::Int(value) => Ok(Some(value)),
         Datum::UInt(value) => Ok(Some(value as i64)),

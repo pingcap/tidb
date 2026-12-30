@@ -5395,7 +5395,7 @@ mod reorg_context_tests {
             format!("{:?}", ctx.max_allowed_packet()),
             format!("{:?}", ctx.div_precision_increment()),
             format!("{:?}", ctx.default_week_format()),
-            format!("{:?}", ctx.windowing_use_high_precision()),
+            format!("{:?}", ctx.get_windowing_use_high_precision()),
             format!("{:?}", ctx.current_database()),
             format!("{:?}", ctx.connection_id()),
             // The clock's offset in the job's zone; its instant is "now".

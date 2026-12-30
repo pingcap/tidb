@@ -2824,8 +2824,8 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn start_ts(&self) -> u64 {
             self.inner.start_ts()
         }
-        fn client(&self) -> Option<std::sync::Arc<dyn tidb_kv::Client>> {
-            self.inner.client()
+        fn get_client(&self) -> Option<std::sync::Arc<dyn tidb_kv::Client>> {
+            self.inner.get_client()
         }
         fn get_mpp_client(&self) -> Option<std::sync::Arc<dyn tidb_kv::MppClient>> {
             self.inner.get_mpp_client()

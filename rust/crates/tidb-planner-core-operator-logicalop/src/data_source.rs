@@ -1704,7 +1704,7 @@ impl crate::DataSource {
             if !path.partial_index_paths.is_empty() || !path.partial_alternative_index_paths.is_empty() {
                 continue;
             }
-            let single_scan = index_path_is_single_scan(self, &index, opt_prefix_index_single_scan);
+            let single_scan = is_single_scan(self, &index, opt_prefix_index_single_scan);
             self.all_possible_access_paths[position].is_single_scan = Some(single_scan);
         }
     }
@@ -1712,7 +1712,7 @@ impl crate::DataSource {
 
 /// Go `DataSource.IsSingleScan`: parent outputs require complete values;
 /// a direct IS NULL argument can use a prefix when the session allows it.
-pub fn index_path_is_single_scan(
+pub fn is_single_scan(
     ds: &crate::DataSource,
     source_index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     opt_prefix_index_single_scan: bool,

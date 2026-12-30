@@ -413,7 +413,7 @@ function_class!(
 );
 
 /// Go `strToDateFunctionClass.getRetTp`.
-fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCode, i64) {
+fn get_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCode, i64) {
     let tp = FieldTypeCode::Datetime;
     if !matches!(arg, Expression::Constant(_)) {
         return (tp, MAX_FSP);
@@ -439,7 +439,7 @@ fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCod
 string_class!(
     /// Go `strToDateFunctionClass`.
     StrToDateFunctionClass, |func_name, ctx, args| {
-        let (ret_tp, fsp) = str_to_date_ret_tp(ctx, &args[1]);
+        let (ret_tp, fsp) = get_ret_tp(ctx, &args[1]);
         let arg_tps = [EvalType::String, EvalType::String];
         if ret_tp == FieldTypeCode::Duration {
             let mut bf =

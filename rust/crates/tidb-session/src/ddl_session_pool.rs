@@ -355,7 +355,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
 
     /// Go `session.GetAdvisoryLock`: each lock is an internal session of
     /// the node's domain, as a user session's are.
-    fn advisory_lock_service(
+    fn get_advisory_lock(
         &self,
     ) -> Option<Arc<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockService>> {
         let domain = self.domain.get()?.clone();

@@ -1197,7 +1197,7 @@ use tidb_exprctx::Level;
             fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, _: usize) -> Result<Datum, EvalError> {
+            fn get_param_value(&self, _: usize) -> Result<Datum, EvalError> {
                 Ok(self.parameter.clone())
             }
             fn append_warning(&self, code: u16, message: &str) {

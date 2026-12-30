@@ -162,14 +162,14 @@ fn set_default_role_replaces_the_whole_default_set() {
     let role = |name: &str| (name.to_owned(), "%".to_owned());
 
     session.run("SET DEFAULT ROLE r1 TO 'u1'@'%'").unwrap();
-    assert_eq!(registry.default_roles(&u1), [role("r1")]);
+    assert_eq!(registry.get_default_roles(&u1), [role("r1")]);
     session.run("SET DEFAULT ROLE ALL TO 'u1'@'%'").unwrap();
-    assert_eq!(registry.default_roles(&u1), [role("r1"), role("r3")]);
+    assert_eq!(registry.get_default_roles(&u1), [role("r1"), role("r3")]);
     // A replace, not a merge: r3 disappears.
     session.run("SET DEFAULT ROLE r1 TO 'u1'@'%'").unwrap();
-    assert_eq!(registry.default_roles(&u1), [role("r1")]);
+    assert_eq!(registry.get_default_roles(&u1), [role("r1")]);
     session.run("SET DEFAULT ROLE NONE TO 'u1'@'%'").unwrap();
-    assert!(registry.default_roles(&u1).is_empty());
+    assert!(registry.get_default_roles(&u1).is_empty());
 
     crate::tests_support::assert_err(
         session.run("SET DEFAULT ROLE r2 TO 'u1'@'%'"),
@@ -200,7 +200,7 @@ fn skip_unknown_current_user_is_not_the_explicit_self_shortcut() {
         )
         .unwrap();
     session.run("FLUSH PRIVILEGES").unwrap();
-    assert_eq!(registry.default_roles(&actual), [sentinel.clone()]);
+    assert_eq!(registry.get_default_roles(&actual), [sentinel.clone()]);
 
     crate::tests_support::assert_err(
         session.run("SET DEFAULT ROLE no_such_role TO CURRENT_USER"),
@@ -216,7 +216,7 @@ fn skip_unknown_current_user_is_not_the_explicit_self_shortcut() {
         .run("SET DEFAULT ROLE NONE TO CURRENT_USER")
         .expect("NONE is a storage-only delete of the raw AST identity");
     assert_eq!(
-        registry.default_roles(&actual),
+        registry.get_default_roles(&actual),
         [sentinel],
         "CURRENT_USER remains raw `@`, so NONE must not clear the actual account"
     );
@@ -237,10 +237,10 @@ fn set_default_role_multi_target_failure_publishes_nothing() {
         "`r1`@`%` is not granted to u2@%",
     );
     assert!(registry
-        .default_roles(&("u1".to_owned(), "%".to_owned()))
+        .get_default_roles(&("u1".to_owned(), "%".to_owned()))
         .is_empty());
     assert!(registry
-        .default_roles(&("u2".to_owned(), "%".to_owned()))
+        .get_default_roles(&("u2".to_owned(), "%".to_owned()))
         .is_empty());
 }
 
@@ -377,7 +377,7 @@ fn revoking_and_dropping_a_role_clean_up_every_edge() {
 
     session.run("REVOKE r1 FROM 'u1'@'%'").unwrap();
     assert_eq!(registry.granted_roles(&u1), std::slice::from_ref(&r3));
-    assert_eq!(registry.default_roles(&u1), std::slice::from_ref(&r3));
+    assert_eq!(registry.get_default_roles(&u1), std::slice::from_ref(&r3));
     // A repeat revoke is a silent no-op.
     session.run("REVOKE r1 FROM 'u1'@'%'").unwrap();
     crate::tests_support::assert_err(
@@ -393,7 +393,7 @@ fn revoking_and_dropping_a_role_clean_up_every_edge() {
     // The account row, both edge directions and the default row are gone.
     assert!(!registry.user_exists("r1", "%"));
     assert_eq!(registry.granted_roles(&u1), [r3]);
-    assert!(registry.default_roles(&u1).is_empty());
+    assert!(registry.get_default_roles(&u1).is_empty());
     assert_eq!(
         row_text(session.run("SHOW GRANTS FOR 'u1'@'%'")),
         [

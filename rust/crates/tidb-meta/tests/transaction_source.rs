@@ -212,7 +212,7 @@ fn global_id_zero_limit_error_and_signed_wrap_match_go_mutation_order() {
 #[test]
 fn database_and_table_lifecycle_preserves_go_order_and_partial_mutation() {
     let meta = Mutator::new(MemoryTransaction::default());
-    assert_eq!(meta.schema_version().unwrap(), 0);
+    assert_eq!(meta.get_schema_version().unwrap(), 0);
     assert_eq!(meta.gen_schema_version().unwrap(), 1);
     assert_eq!(meta.gen_schema_versions(2).unwrap(), 3);
 
@@ -476,7 +476,7 @@ fn raw_storage_failures_propagate_and_keep_go_partial_mutation_order() {
         Err(MetaError::Storage("policy write".to_owned()))
     );
     assert!(matches!(
-        policy_write.policy(2),
+        policy_write.get_policy(2),
         Err(MetaError::PolicyIdNotExists(2))
     ));
 
@@ -499,7 +499,7 @@ fn raw_storage_failures_propagate_and_keep_go_partial_mutation_order() {
         policy_delete.drop_policy(1),
         Err(MetaError::Storage("policy delete".to_owned()))
     );
-    assert_eq!(policy_delete.policy(1).unwrap().id, 1);
+    assert_eq!(policy_delete.get_policy(1).unwrap().id, 1);
 
     let database_delete = Mutator::new(base.with_delete_error(0, "database clear"));
     assert_eq!(
@@ -722,7 +722,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     };
     meta.create_policy(&policy).unwrap();
     assert_eq!(meta.create_policy(&policy), Err(MetaError::PolicyExists));
-    let read_policy = meta.policy(7).unwrap();
+    let read_policy = meta.get_policy(7).unwrap();
     assert_eq!(read_policy.name.original(), "p");
     assert_eq!(
         read_policy
@@ -775,7 +775,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     let reopened = Mutator::new(meta.inspect(Clone::clone).unwrap());
     assert_eq!(
         reopened
-            .policy(7)
+            .get_policy(7)
             .unwrap()
             .placement_settings
             .unwrap()
@@ -793,7 +793,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     meta.drop_policy(7).unwrap();
     meta.drop_policy(7).unwrap();
     assert!(matches!(
-        meta.policy(7),
+        meta.get_policy(7),
         Err(MetaError::PolicyIdNotExists(7))
     ));
 
@@ -839,7 +839,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     meta.drop_masking_policy(9).unwrap();
 
     let default = default_group_meta_4_test();
-    let default_read = meta.resource_group(1).unwrap();
+    let default_read = meta.get_resource_group(1).unwrap();
     assert!(Arc::ptr_eq(&default, &default_read));
     assert_eq!(default.settings.as_ref().unwrap().ru_rate, i32::MAX as u64);
     assert_eq!(default.settings.as_ref().unwrap().burst_limit, -1);
@@ -858,7 +858,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
         Err(MetaError::ResourceGroupExists)
     );
     assert_eq!(
-        meta.resource_group(2)
+        meta.get_resource_group(2)
             .unwrap()
             .settings
             .as_ref()
@@ -883,7 +883,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     group.settings.as_mut().unwrap().ru_rate = 200;
     meta.update_resource_group(&group).unwrap();
     assert_eq!(
-        meta.resource_group(2)
+        meta.get_resource_group(2)
             .unwrap()
             .settings
             .as_ref()
@@ -894,7 +894,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     let reopened = Mutator::new(meta.inspect(Clone::clone).unwrap());
     assert_eq!(
         reopened
-            .resource_group(2)
+            .get_resource_group(2)
             .unwrap()
             .settings
             .as_ref()
@@ -917,7 +917,7 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     meta.drop_resource_group(2).unwrap();
     meta.drop_resource_group(2).unwrap();
     assert_eq!(
-        meta.resource_group(2),
+        meta.get_resource_group(2),
         Err(MetaError::ResourceGroupIdNotExists(2))
     );
 }
@@ -964,7 +964,7 @@ fn policy_masking_and_resource_reads_preserve_magic_json_and_empty_panics() {
     };
 
     assert!(matches!(
-        with_hash_value(key::POLICIES, &key::policy_key(7), b"\x01{}").policy(7),
+        with_hash_value(key::POLICIES, &key::policy_key(7), b"\x01{}").get_policy(7),
         Err(MetaError::IncompatibleMagicType)
     ));
     assert!(matches!(
@@ -972,7 +972,7 @@ fn policy_masking_and_resource_reads_preserve_magic_json_and_empty_panics() {
         Err(MetaError::InvalidJson(_))
     ));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = with_hash_value(key::POLICIES, &key::policy_key(7), b"").policy(7);
+        let _ = with_hash_value(key::POLICIES, &key::policy_key(7), b"").get_policy(7);
     }))
     .is_err());
 
@@ -993,7 +993,7 @@ fn policy_masking_and_resource_reads_preserve_magic_json_and_empty_panics() {
 
     assert_eq!(
         with_hash_value(key::RESOURCE_GROUPS, &key::resource_group_key(9), b"\x3f{}")
-            .resource_group(9),
+            .get_resource_group(9),
         Err(MetaError::IncompatibleMagicType)
     );
     assert!(matches!(
@@ -1366,7 +1366,7 @@ fn malformed_scalar_storage_returns_the_source_parse_error_class() {
         ),
         (key::POLICY_GLOBAL_ID, Mutator::get_policy_id),
         (key::MASKING_POLICY_GLOBAL_ID, Mutator::get_masking_policy_id),
-        (key::SCHEMA_VERSION, Mutator::schema_version),
+        (key::SCHEMA_VERSION, Mutator::get_schema_version),
         (key::BOOTSTRAP, Mutator::get_bootstrap_version),
         (
             key::STARTER_BOOTSTRAP,

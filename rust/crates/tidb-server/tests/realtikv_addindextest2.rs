@@ -52,7 +52,7 @@ fn test_alter_job_on_dxf() {
             let pipe = pipe.downcast_ref::<Pipe>().unwrap();
             let (reader, writer) = pipe.get_reader_and_writer();
             *pipe_sizes.lock().unwrap() =
-                Some((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()));
+                Some((reader.unwrap().get_worker_pool_size(), writer.unwrap().get_worker_pool_size()));
         })
     };
     let finished_subtasks = Arc::new(Mutex::new(Vec::<i64>::new()));
@@ -704,7 +704,7 @@ fn test_alter_job_on_dxf_with_global_sort() {
             let pipe = pipe.downcast_ref::<Pipe>().unwrap();
             let (reader, writer) = pipe.get_reader_and_writer();
             *pipe_sizes.lock().unwrap() =
-                Some((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()));
+                Some((reader.unwrap().get_worker_pool_size(), writer.unwrap().get_worker_pool_size()));
         })
     };
     // Change the batch size and concurrency during table scanning.

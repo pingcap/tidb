@@ -283,7 +283,7 @@ pub fn get_uint64_from_constant(expr: &Expression, ctx: &dyn Columns) -> Option<
     };
     let value = if let Some(marker) = constant.param_marker {
         let order = usize::try_from(marker.order).ok()?;
-        ctx.param_value(order).ok()?
+        ctx.get_param_value(order).ok()?
     } else if let Some(deferred) = constant.deferred_expr.as_deref() {
         crate::eval_expression_once(deferred, ctx).ok()?
     } else {

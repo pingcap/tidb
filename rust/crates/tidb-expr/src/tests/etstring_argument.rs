@@ -103,7 +103,7 @@ fn the_string_typed_hybrids_take_the_early_return_and_bit_does_not() {
         Datum::new_bytes_datum(vec![0xFF]),
         Datum::Null,
     ] {
-        let out = crate::cast::cast_arg_as_string(&value, None, &NoColumns).unwrap();
+        let out = crate::cast::wrap_with_cast_as_string(&value, None, &NoColumns).unwrap();
         assert_eq!(out, value, "{value:?} must survive the cast verbatim");
     }
     // The NAME, never the ordinal.
@@ -117,7 +117,7 @@ fn the_string_typed_hybrids_take_the_early_return_and_bit_does_not() {
 
     // BIT alone is rewritten, and to its bytes.
     let bit = Datum::Bit(BinaryLiteral::from_uint(3, None));
-    let out = crate::cast::cast_arg_as_string(&bit, None, &NoColumns).unwrap();
+    let out = crate::cast::wrap_with_cast_as_string(&bit, None, &NoColumns).unwrap();
     assert_eq!(out, Datum::new_bytes_datum(vec![3]));
 }
 
@@ -136,7 +136,7 @@ fn an_etstring_argument_is_read_as_bytes_not_as_utf8() {
     let binary = Datum::new_bytes_datum(vec![0xFF]);
     let bit = Datum::Bit(BinaryLiteral::from_uint(0xFF, None));
     for value in [binary, bit] {
-        let cast = crate::cast::cast_arg_as_string(&value, None, &NoColumns).unwrap();
+        let cast = crate::cast::wrap_with_cast_as_string(&value, None, &NoColumns).unwrap();
         let quoted = vec![cast.clone()];
         assert_eq!(
             crate::string_fn::quote(&quoted).unwrap(),

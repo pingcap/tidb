@@ -78,7 +78,7 @@ impl SortedHistogramBuilder {
             .wrapping_sub(self.last_number)
             <= self.values_per_bucket
         {
-            self.update_last(value);
+            self.update_last_bucket(value);
             self.histogram.ndv = self.histogram.ndv.wrapping_add(1);
         } else {
             if self.bucket_index.wrapping_add(1) == self.num_buckets {
@@ -98,7 +98,7 @@ impl SortedHistogramBuilder {
                 .wrapping_sub(self.last_number)
                 <= self.values_per_bucket
             {
-                self.update_last(value);
+                self.update_last_bucket(value);
             } else {
                 self.last_number = self.histogram.buckets[index].count;
                 self.bucket_index = self.bucket_index.wrapping_add(1);
@@ -123,7 +123,7 @@ impl SortedHistogramBuilder {
 
     /// Go `updateLastBucket(&data, Buckets[bucketIdx].Count+1, 1,
     /// needBucketNDV)`.
-    fn update_last(&mut self, value: Datum) {
+    fn update_last_bucket(&mut self, value: Datum) {
         let count = self.histogram.buckets[self.bucket_index as usize]
             .count
             .wrapping_add(1);

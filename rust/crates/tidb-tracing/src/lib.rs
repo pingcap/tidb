@@ -97,7 +97,7 @@ impl TraceCategory {
 
     /// Go `ParseTraceCategory`: the category with this name, or the invalid
     /// zero category.
-    pub fn parse(name: &str) -> Self {
+    pub fn parse_trace_category(name: &str) -> Self {
         let mut bit = 1_u64;
         while bit < Self::SENTINEL {
             let category = Self(bit);
@@ -155,7 +155,7 @@ pub fn set_categories(categories: TraceCategory) {
 }
 
 /// Go `GetEnabledCategories`.
-pub fn enabled_categories() -> TraceCategory {
+pub fn get_enabled_categories() -> TraceCategory {
     TraceCategory(ENABLED_CATEGORIES.load(Ordering::SeqCst))
 }
 
@@ -165,7 +165,7 @@ pub fn is_enabled(category: TraceCategory) -> bool {
     if tidb_config_kerneltype::is_classic() && !in_test() {
         return false;
     }
-    enabled_categories().0 & category.0 != 0
+    get_enabled_categories().0 & category.0 != 0
 }
 
 /// Go `Phase`: an event's position in its interval.

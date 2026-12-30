@@ -197,7 +197,7 @@ impl Backend {
             }
             ts = allocated;
         }
-        engine.set_ts(ts)
+        engine.set_ts_before_import_engine(ts)
     }
     /// Go `Backend.ResetEngineSkipAllocTS`.
     pub fn reset_engine_skip_alloc_ts(&self, id: [u8; 16], generation: Option<u64>) -> Result<()> {

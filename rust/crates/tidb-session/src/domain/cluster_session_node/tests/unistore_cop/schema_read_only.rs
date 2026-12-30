@@ -213,7 +213,7 @@ fn test_schema_read_only_rollback_retries() {
                 tidb_kv::run_in_new_txn(&tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL), &**factory.store.get().unwrap(), false, |_, txn| {
                         let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
                         let db = meta.database(schema_id)?;
-                        let version = meta.schema_version()?;
+                        let version = meta.get_schema_version()?;
                         let diff = meta.schema_diff(version)?;
                         observed = Some((db, version, diff));
                         Ok(())

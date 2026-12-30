@@ -961,7 +961,7 @@ fn build_full_text_info_with_check(
     shared_parser: Option<&tidb_ast::FullTextParserSpec>,
     table: &TableInfo,
 ) -> Refusal<tidb_model::index::FullTextIndexInfo> {
-    use tidb_model::index::{full_text_parser_sql_name, full_text_parser_type};
+    use tidb_model::index::{sql_name, full_text_parser_type};
     let refusal = |message: String| {
         Err(DdlAdmissionError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[message.into()]),
@@ -1035,7 +1035,7 @@ fn build_full_text_info_with_check(
             if parsers[..index].iter().any(|seen| seen.parser_type == parser.parser_type) {
                 return refusal(format!(
                     "duplicate fulltext parser {} for column {}",
-                    full_text_parser_sql_name(&parser.parser_type),
+                    sql_name(&parser.parser_type),
                     column.name.original()
                 ));
             }

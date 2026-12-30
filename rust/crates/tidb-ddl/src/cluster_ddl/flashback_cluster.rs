@@ -299,14 +299,14 @@ fn check_and_set_flashback_cluster_info(
 
     let meta = txn.meta();
     let meta_error = |error| job_meta_error(&meta, error);
-    let now_schema_version = meta.schema_version().map_err(meta_error)?;
+    let now_schema_version = meta.get_schema_version().map_err(meta_error)?;
 
     let store = sessions
         .store
         .as_deref()
         .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))?;
     let snap_meta = get_snapshot_meta(store, flashback_ts);
-    let flashback_schema_version = snap_meta.read(|meta| meta.schema_version())?;
+    let flashback_schema_version = snap_meta.read(|meta| meta.get_schema_version())?;
 
     let flashback_ts_string = flashback_ts_string(flashback_ts);
 

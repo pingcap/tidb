@@ -96,13 +96,11 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
             self.params
                 .get(order)
                 .cloned()
-                .ok_or(tidb_exprctx::EvalError::Unsupported(
-                    "unbound prepared parameter",
-                ))
+                .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
         }
         fn append_warning(&self, code: u16, _message: &str) {
             // ER_DIVISION_BY_ZERO, which Go's `handleDivisionByZeroError`
@@ -119,8 +117,8 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
         fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
             self.table.resolve(path)
         }
-        fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
-            tidb_exprctx::Columns::param_value(self, order)
+        fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+            tidb_exprctx::Columns::get_param_value(self, order)
         }
         fn fold_constant(&self, expression: &mut Expression, mode: tidb_expr::ConstantFoldMode) {
             tidb_expr::fold_constant_in_mode(expression, self, mode);

@@ -1729,7 +1729,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     // The session's identity.
                     .with_current_db(current_db)
                     .with_user(vars.user.as_ref())
-                    .with_connection_info(vars.connection_info.as_ref())
+                    .connection_info(vars.connection_info.as_ref())
                     .with_active_roles(vars.user.as_ref().map(|_| &vars.active_roles))
                     .with_connection_id(vars.connection_id)
                     .with_user_vars(self.user_vars())

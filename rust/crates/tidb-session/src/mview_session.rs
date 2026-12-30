@@ -191,7 +191,7 @@ impl tidb_executor::mview::MvSession for Session {
         crate::domain::cluster_session_node::execute_internal_under(self, context, sql)
     }
 
-    fn store_current_version(&mut self) -> Result<u64, String> {
+    fn current_version(&mut self) -> Result<u64, String> {
         self.node_conn().store_current_version()
     }
 
@@ -238,7 +238,7 @@ impl tidb_executor::mview::MvSession for Session {
         domain.transactions.store().get_oracle().get_timestamp()
     }
 
-    fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {
+    fn get_snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {
         let domain = self.domain_handle().ok_or("the session has no domain")?;
         Ok(domain.get_snapshot_meta(ts))
     }

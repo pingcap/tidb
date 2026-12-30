@@ -156,7 +156,7 @@ pub trait PreprocessContext {
     /// Go `p.ensureInfoSchema().SchemaByName(db)` (bf712cf67f6): the
     /// database's stored name when it exists and is read-only in the
     /// statement's schema.
-    fn read_only_schema(&self, _db: &str) -> Option<String> {
+    fn schema_by_name(&self, _db: &str) -> Option<String> {
         None
     }
     /// Go `GetLatestISWithoutSessExt().SchemaByName(db).ReadOnly`
@@ -1249,7 +1249,7 @@ impl Preprocessor<'_> {
         if self.err.is_some() {
             return;
         }
-        if self.ctx.read_only_schema(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(&db)) {
+        if self.ctx.schema_by_name(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(&db)) {
             self.err = Some(PlanError::from(
                 tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[db.into()]),
             ));

@@ -154,7 +154,7 @@ pub trait TunableOperator: Send + Sync {
     /// Go `TuneWorkerPoolSize`.
     fn tune_worker_pool_size(&self, worker_num: i32, wait: bool);
     /// Go `GetWorkerPoolSize`.
-    fn worker_pool_size(&self) -> i32;
+    fn get_worker_pool_size(&self) -> i32;
 }
 
 /// Go `AsyncOperator` backed by the shared workerpool package.
@@ -257,7 +257,7 @@ where
         self.pool.tune(worker_num, wait);
     }
 
-    fn worker_pool_size(&self) -> i32 {
+    fn get_worker_pool_size(&self) -> i32 {
         self.pool.cap()
     }
 }

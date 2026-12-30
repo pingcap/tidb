@@ -455,7 +455,7 @@ fn convert_readonly_var_to_const(
     let Ok(mut v) = ctx.eval_constant(&get_var) else {
         return get_var;
     };
-    if matches!(eval_ctx.get_uservar(&var_name), Some(Datum::BinaryLiteral(_))) {
+    if matches!(eval_ctx.get_user_var_val(&var_name), Some(Datum::BinaryLiteral(_))) {
         v = Datum::BinaryLiteral(v.go_bytes().to_vec().into());
     }
     let mut constant = crate::constant::Constant::default();

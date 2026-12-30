@@ -135,7 +135,7 @@ fn score_index_path(
             .is_single_scan
             .unwrap_or_else(|| {
                 declared.is_some()
-                    && tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, metadata, false)
+                    && tidb_planner_core_operator_logicalop::data_source::is_single_scan(source, metadata, false)
             }),
         columns: declared.map_or(0, Vec::len),
         index_id: metadata.read().id,
@@ -411,7 +411,7 @@ pub fn prune_data_source_with_options(
             continue;
         };
         let single =
-            tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, &index, prefix_single_scan);
+            tidb_planner_core_operator_logicalop::data_source::is_single_scan(source, &index, prefix_single_scan);
         source.all_possible_access_paths[position].is_single_scan = Some(single);
     }
     let effective_threshold = if threshold == 0 {

@@ -739,7 +739,7 @@ impl PqHeapImpl {
 
     /// Go `getByKey`.
     #[must_use]
-    pub fn get(&self, table_id: i64) -> Option<&AnalysisJob> {
+    pub fn get_by_key(&self, table_id: i64) -> Option<&AnalysisJob> {
         self.index
             .get(&table_id)
             .map(|&slot| &self.heap_job(slot).job)
@@ -1112,7 +1112,7 @@ impl AnalysisPriorityQueue {
         let physical_id = stats.hist_coll.physical_id;
         // The changes of a dynamic partitioned table's partitions always take
         // the first branch, which makes the whole table's job again.
-        let job = match state.heap.get(physical_id).cloned() {
+        let job = match state.heap.get_by_key(physical_id).cloned() {
             None => self.try_create_job(session, factory, stats),
             Some(_) if session.locked_tables.contains(&physical_id) => {
                 let _ = state.heap.delete(physical_id);
@@ -1485,7 +1485,7 @@ impl AnalysisPriorityQueue {
     pub fn delete(&self, table_id: i64) -> Result<(), QueueError> {
         let mut state = self.lock_state();
         Self::require_initialized(&state)?;
-        if state.heap.get(table_id).is_some() {
+        if state.heap.get_by_key(table_id).is_some() {
             state.heap.delete(table_id)?;
         }
         Ok(())

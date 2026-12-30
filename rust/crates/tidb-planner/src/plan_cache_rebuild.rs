@@ -316,13 +316,11 @@ impl tidb_exprctx::Columns for CachedPlanRebuildContext<'_> {
         None
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+    fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
         self.parameters
             .get(order)
             .cloned()
-            .ok_or(tidb_exprctx::EvalError::Unsupported(
-                "unbound prepared parameter",
-            ))
+            .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
     }
 }
 

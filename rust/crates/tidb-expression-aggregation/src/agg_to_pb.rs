@@ -148,7 +148,7 @@ pub fn agg_func_to_pb_expr(
         }
         // encode GroupConcatMaxLen
         let mut val = Vec::new();
-        tidb_codec::encode_uint(&mut val, ctx.group_concat_max_len());
+        tidb_codec::encode_uint(&mut val, ctx.get_group_concat_max_len());
         expr.val = Some(val);
         expr.order_by = order_by;
     }

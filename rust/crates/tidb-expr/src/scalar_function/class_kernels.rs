@@ -162,7 +162,7 @@ unary_values! {
             return Ok(Datum::Null);
         };
         let next_val = sequence.get_sequence_next_val().map_err(crate::builtin_ext::misc::opt_prop_error)?;
-        vars.update_sequence_state(sequence.get_sequence_id(), next_val);
+        vars.update_state(sequence.get_sequence_id(), next_val);
         Ok(Datum::Int(next_val))
     };
     /// Go `builtinLastValSig.evalInt`: NULL until this session's `NEXTVAL`
@@ -187,7 +187,7 @@ unary_values! {
             _ => return Err(EvalError::Unsupported("GETPARAM index is not an integer")),
         };
         let value = ctx.get_param_value(index)?;
-        Ok(value.sql_string().map_or(Datum::Null, Datum::new_string_datum))
+        Ok(value.sql_bytes().map_or(Datum::Null, Datum::new_string_datum))
     };
 }
 
@@ -465,7 +465,7 @@ pub(crate) fn sleep(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
 /// The lock name the advisory-lock signatures read from their first
 /// argument.
 fn lock_name(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<String, EvalError> {
-    let name = crate::cast::cast_arg_as_string(&values[0], function.args[0].static_type(), ctx)?;
+    let name = crate::cast::wrap_with_cast_as_string(&values[0], function.args[0].static_type(), ctx)?;
     advisory_lock_name(name)
 }
 
@@ -481,7 +481,7 @@ pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Co
     use tidb_expropt::AdvisoryLockContext as _;
     let lock_ctx = advisory_lock_ctx(ctx)?;
     let lock_name = lock_name(function, values, ctx)?;
-    let timeout = crate::cast::cast_arg_as_int(&values[1], function.args[1].static_type(), ctx)?;
+    let timeout = crate::cast::wrap_with_cast_as_int(&values[1], function.args[1].static_type(), ctx)?;
     let mut timeout = crate::arg_eval_type::eval_int(&timeout)?.unwrap_or(0);
     if !(0..=MAX_ADVISORY_LOCK_TIMEOUT_SECS).contains(&timeout) {
         ctx.append_go_warning(
@@ -540,7 +540,7 @@ pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>)
     let Some(var) = uservar_name_at(function, ctx, row)? else {
         return Ok(Datum::Null);
     };
-    user_var_value(ret_type, ctx.get_uservar(&var).unwrap_or(Datum::Null), ctx)
+    user_var_value(ret_type, ctx.get_user_var_val(&var).unwrap_or(Datum::Null), ctx)
 }
 
 /// What `@v` reads as: Go `BuildGetVarFunction` selects the signature by the
@@ -750,7 +750,7 @@ pub(crate) fn last_day(function: &ScalarFunction, values: &[Datum], ctx: &dyn Co
 /// `soundexModeOf` selects from its type.
 pub(crate) fn soundex(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
     let arg_type = function.args[0].static_type();
-    let value = crate::cast::cast_arg_as_string(&values[0], arg_type, ctx)?;
+    let value = crate::cast::wrap_with_cast_as_string(&values[0], arg_type, ctx)?;
     let Some(bytes) = crate::arg_eval_type::eval_string_bytes(&value)? else {
         return Ok(Datum::Null);
     };

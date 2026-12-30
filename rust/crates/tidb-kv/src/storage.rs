@@ -492,7 +492,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// Go `kv.Storage.GetClient()`: the coprocessor client this backend's
     /// requests are sent through. `None` for a backend with no coprocessor,
     /// which is the in-process engine.
-    fn client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
+    fn get_client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
         None
     }
 

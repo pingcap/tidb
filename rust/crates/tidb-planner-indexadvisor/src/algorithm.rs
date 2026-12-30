@@ -310,8 +310,8 @@ impl AutoAdmin<'_> {
             else {
                 continue;
             };
-            let table_columns = ColumnSet::from_items(columns);
-            let index_columns = ColumnSet::from_items(index.columns.iter().cloned());
+            let table_columns = ColumnSet::list_to_set(columns);
+            let index_columns = ColumnSet::list_to_set(index.columns.iter().cloned());
             let extra = ColumnSet::difference(
                 &ColumnSet::intersection(&table_columns, indexable_columns),
                 &index_columns,
@@ -378,7 +378,7 @@ impl AutoAdmin<'_> {
         let mut candidates = IndexSet::new();
         for query in query_set.to_list() {
             // Each query as a workload of its own.
-            let single = QuerySet::from_items([query.clone()]);
+            let single = QuerySet::list_to_set([query.clone()]);
             let mut indexes = self.potential_indexes_for_query(&query, potential)?;
 
             // Keep the 3 best indexes of each single query.
@@ -448,7 +448,7 @@ impl AutoAdmin<'_> {
             let mut combinations = Vec::new();
             for index in candidates.to_list() {
                 let new_combination =
-                    IndexSet::union(&[&current_indexes, &IndexSet::from_items([index])]);
+                    IndexSet::union(&[&current_indexes, &IndexSet::list_to_set([index])]);
                 if new_combination.size() != current_indexes.size() + 1 {
                     // A duplicated index.
                     continue;

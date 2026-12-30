@@ -1030,7 +1030,7 @@ pub fn resolve_refresh_sources(
 /// Go master `allocJobID`: the store's current version, read as a fresh
 /// transaction's start TS.
 pub fn session_current_tso<S: MvSession>(session: &mut S) -> Result<u64, DriverError> {
-    let version = session.store_current_version().map_err(plain)?;
+    let version = session.current_version().map_err(plain)?;
     if version == 0 {
         return Err(plain("invalid job id"));
     }
@@ -1091,7 +1091,7 @@ fn check_mv_refresh_out_of_place_mlog_schema<S: MvSession>(
     // under that lock so a lagging InfoSchema cannot hide intermediate columns
     // before refresh submits DDL behind the existing MLog job."
     let ver = session.fresh_timestamp().map_err(plain)?;
-    let mut m = session.snapshot_meta(ver).map_err(plain)?;
+    let mut m = session.get_snapshot_meta(ver).map_err(plain)?;
     let mut get_table = |id: i64| {
         tidb_infoschema::cluster_catalog::with_meta_reader(&mut m, |reader| reader.table(mview.db_id, id))
             .map_err(|error| plain(error.to_string()))

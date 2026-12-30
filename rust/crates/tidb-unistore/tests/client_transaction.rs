@@ -1045,7 +1045,7 @@ fn a_statements_own_statistics_leave_the_read_rules_in_force() {
     txn.set_snapshot_read_options(&options("one", &stats[1]));
     assert_eq!(read(&mut txn, b"b").as_deref(), Some("one"));
     assert_eq!(gets(), [1, 1, 0]);
-    txn.set_snapshot_runtime_stats(None);
+    txn.set_runtime_stats(None);
     assert_eq!(read(&mut txn, b"c").as_deref(), Some("one"));
     assert_eq!(gets(), [1, 1, 0]);
     txn.set_snapshot_read_options(&options("two", &stats[2]));

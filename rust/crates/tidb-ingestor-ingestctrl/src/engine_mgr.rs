@@ -50,7 +50,7 @@ impl EngineManager {
         )?
         .with_tikv_codec(self.store_helper.get_tikv_codec()));
         if engine.get_ts() == 0 {
-            engine.set_ts(if ts > 0 { ts } else { self.store_helper.get_ts()? })?;
+            engine.set_ts_before_import_engine(if ts > 0 { ts } else { self.store_helper.get_ts()? })?;
         }
         self.engines.lock().unwrap().insert(id, engine.clone());
         Ok(engine)
@@ -140,7 +140,7 @@ impl EngineManager {
         let Some(engine) = self.engine_to_clean(id) else { return Ok(()) };
         let _closing = engine.lock(ImportMutexState::Close);
         self.engines.lock().unwrap().remove(&id);
-        engine.cleanup()
+        engine.cleanup_engine()
     }
     /// Go `engineManager.cleanupAllLocalEngines`: best effort; the failures
     /// are only logged.

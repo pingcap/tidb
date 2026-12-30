@@ -404,7 +404,7 @@ impl IndexLookUpExecutor {
             return Err(internal("the lookup's table plans start with no table scan"));
         };
         let store = ctx.txn_store().ok_or_else(|| internal("the index lookup has no store"))?;
-        let client = store.client().ok_or_else(|| internal("the store has no coprocessor client"))?;
+        let client = store.get_client().ok_or_else(|| internal("the store has no coprocessor client"))?;
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;

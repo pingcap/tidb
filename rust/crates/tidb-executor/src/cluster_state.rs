@@ -952,7 +952,7 @@ use tidb_charset::Collation;
         // warnings.
         let mut warnings: Vec<String> = Vec::new();
         let pd_servers = match &self.cluster_topology {
-            Some(topology) => topology.pd_servers(&mut warnings),
+            Some(topology) => topology.get_pd_server_info(&mut warnings),
             None => Ok(Vec::new()),
         };
         for warning in &warnings {

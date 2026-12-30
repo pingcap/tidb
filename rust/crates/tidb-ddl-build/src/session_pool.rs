@@ -142,7 +142,7 @@ pub trait DdlSessionPool: Send + Sync {
     /// Go `sessionctx.Context.GetAdvisoryLock`'s backend for the DDL
     /// worker's session (`w.sess`): each lock is an internal session of the
     /// domain. `None` where no node is bound.
-    fn advisory_lock_service(
+    fn get_advisory_lock(
         &self,
     ) -> Option<std::sync::Arc<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockService>> {
         None

@@ -1281,7 +1281,7 @@ impl ScalarFunction {
             .map_err(|_| EvalError::Unsupported("invalid LIKE pattern scalar domain"))?;
         let raw_escape = self.args[2].eval_arg(ctx, row)?;
         let int_escape =
-            crate::cast::cast_arg_as_int(&raw_escape, self.args[2].static_type(), ctx)?;
+            crate::cast::wrap_with_cast_as_int(&raw_escape, self.args[2].static_type(), ctx)?;
         let Some(escape) = crate::arg_eval_type::eval_int(&int_escape)? else {
             return Ok(Datum::Null);
         };
@@ -1380,7 +1380,7 @@ impl ScalarFunction {
         let string_arg = |index: usize| -> Result<Option<String>, EvalError> {
             let value = self.args[index].eval_arg(ctx, row)?;
             let value =
-                crate::cast::cast_arg_as_string(&value, self.args[index].static_type(), ctx)?;
+                crate::cast::wrap_with_cast_as_string(&value, self.args[index].static_type(), ctx)?;
             if value.is_null() {
                 return Ok(None);
             }

@@ -697,7 +697,7 @@ fn flashback_cluster_with_affinity_table_groups_like_go() {
             let schema_version = |test: &AffinityFlashbackTest| {
                 let version = std::cell::Cell::new(0);
                 test.in_meta_txn(|meta| {
-                    version.set(meta.schema_version()?);
+                    version.set(meta.get_schema_version()?);
                     Ok(())
                 });
                 version.get()

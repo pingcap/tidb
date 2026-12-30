@@ -535,7 +535,7 @@ fn apply_diff<S: MetaSnapshot>(
             Ok(Vec::new())
         }
         ActionType::ACTION_CREATE_RESOURCE_GROUP | ActionType::ACTION_ALTER_RESOURCE_GROUP => {
-            let group = with_meta_reader(snapshot, |meta| meta.resource_group(diff.schema_id))?;
+            let group = with_meta_reader(snapshot, |meta| meta.get_resource_group(diff.schema_id))?;
             catalog.set_resource_group((*group).clone());
             Ok(Vec::new())
         }
@@ -620,7 +620,7 @@ fn apply_create_policy<S: MetaSnapshot>(
     catalog: &mut SessionExtendedInfoSchema,
     diff: &SchemaDiff,
 ) -> AppliedDiff {
-    let policy = with_meta_reader(snapshot, |meta| match meta.policy(diff.schema_id) {
+    let policy = with_meta_reader(snapshot, |meta| match meta.get_policy(diff.schema_id) {
         Ok(policy) => Ok(Some(policy)),
         Err(tidb_meta::MetaError::PolicyIdNotExists(_)) => Ok(None),
         Err(error) => Err(error),

@@ -104,7 +104,7 @@ fn modify_column_clears_a_prefix_the_new_type_cannot_carry() {
             panic!("{create}: the table is not storage-backed");
         };
         assert!(
-            !table.indexes()[0].has_prefix(),
+            !table.indexes()[0].has_prefix_index(),
             "{create} -> {modify}: the key part still declares a prefix"
         );
         // The entries were rebuilt under the new (absent) length, so the

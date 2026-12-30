@@ -507,7 +507,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// The statement's warnings as the slow log prints them.
     fn slow_log_warnings(&self) -> Vec<tidb_variable::slow_log::JSONSQLWarnForSlowLog>;
     /// Go `StatementContext.WarningCount()`.
-    fn statement_warning_count(&self) -> usize;
+    fn warning_count(&self) -> usize;
     /// Go `SQLCPUUsages.GetCPUUsages().TikvCPUTime` of the point readers.
     fn sql_tikv_cpu_time(&self) -> i64;
     /// Go `StmtCtx.PlanCacheUnqualified()`.
@@ -1189,7 +1189,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             user: &self.summary_user_str(),
             is_internal,
             succeed: succeeded,
-            warning_count: i64::from(u32::try_from(self.statement_warning_count()).unwrap_or(u32::MAX)),
+            warning_count: i64::from(u32::try_from(self.warning_count()).unwrap_or(u32::MAX)),
             affected_rows,
             total_latency: elapsed,
             parse_latency: phases.parse,
@@ -1442,7 +1442,7 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
     /// Go `GetPlanReplayerHandle().GetTasks()`; `None` without a handle.
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>>;
     /// Go `GetPlanReplayerHandle().SendTask(dumpTask)`.
-    fn send_plan_replayer_task(&self, task: tidb_domain::plan_replayer::PlanReplayerDumpTask);
+    fn send_task(&self, task: tidb_domain::plan_replayer::PlanReplayerDumpTask);
     /// Go `sessionBindHandle.GetAllSessionBindings()` as the nine fields
     /// `dumpSessionBindRecords` writes per binding.
     fn session_binding_records(&self) -> Vec<Vec<String>>;
@@ -1518,7 +1518,7 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         start_ts: u64,
         is_continues_capture: bool,
     ) {
-        self.send_plan_replayer_task(tidb_domain::plan_replayer::PlanReplayerDumpTask {
+        self.send_task(tidb_domain::plan_replayer::PlanReplayerDumpTask {
             key,
             start_ts,
             session_bindings: self.session_binding_records(),

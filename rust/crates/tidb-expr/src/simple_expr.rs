@@ -438,8 +438,8 @@ impl ColumnResolver for SchemaNameResolver<'_> {
         self.base.user_vars()
     }
 
-    fn param_value(&self, order: usize) -> Result<tidb_datatype::Datum, crate::EvalError> {
-        self.base.param_value(order)
+    fn get_param_value(&self, order: usize) -> Result<tidb_datatype::Datum, crate::EvalError> {
+        self.base.get_param_value(order)
     }
 
     fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {

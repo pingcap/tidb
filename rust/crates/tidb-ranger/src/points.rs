@@ -2045,13 +2045,11 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+            fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
                 self.0
                     .get(order)
                     .cloned()
-                    .ok_or(tidb_exprctx::EvalError::Unsupported(
-                        "unbound prepared parameter",
-                    ))
+                    .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
             }
         }
         let parameter = |order, value| {

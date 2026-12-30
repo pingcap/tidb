@@ -516,7 +516,7 @@ fn auth_plugin_decision(
     if client_plugin == AuthTiDBSessionToken {
         return Ok(AuthPluginDecision::Keep);
     }
-    let Some(mut user_plugin) = users.match_identity(user, &peer.peer_host()) else {
+    let Some(mut user_plugin) = users.auth_plugin_for_user(user, &peer.peer_host()) else {
         return Err(AuthPluginRefusal::AccessDenied);
     };
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/FakeUser") {
@@ -566,7 +566,7 @@ fn match_identity_with_variants(
 ) -> Result<(), MysqlError> {
     let log = |name: &str, value: &str| tidb_log::Field::new(name, tidb_log::Value::Str(value.to_owned()));
     for variant in policy.get_username_variants(user) {
-        if users.match_identity_account(&variant, host).is_some() {
+        if users.match_identity(&variant, host).is_some() {
             tidb_logutil::bg_logger().info(
                 "found user identity with variants",
                 &[log("user", user), log("matched-user", &variant), log("host", host)],

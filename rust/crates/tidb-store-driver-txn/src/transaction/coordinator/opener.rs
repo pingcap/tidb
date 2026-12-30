@@ -324,7 +324,7 @@ where
         start_ts: u64,
     ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
         tidb_kv::tikv_region_store::TikvRegionStore::new(TikvStore::clone(&self.store), Vec::new())
-            .mvcc_get_by_key_with_ts(encoded_key, start_ts)
+            .get_mvcc_by_encoded_key_with_ts(encoded_key, start_ts)
     }
 
     fn resolving(&self) -> Vec<tikv_client::transaction::ResolvingLock> {
@@ -445,7 +445,7 @@ where
     }
 
     fn set_snapshot_runtime_stats(&mut self, stats: tidb_kv::SnapshotRuntimeStatsHandle) {
-        TikvTxn::set_snapshot_runtime_stats(self, Some(stats.0));
+        TikvTxn::set_runtime_stats(self, Some(stats.0));
     }
 
     fn set_commit_details(&mut self, slot: tikv_client::util::SharedCommitDetails) {

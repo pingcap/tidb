@@ -157,6 +157,7 @@ mod fix_a79;
 mod fix_a80;
 mod fix_a81;
 mod fix_a82;
+mod fix_a83;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;
@@ -6601,7 +6602,7 @@ fn accelerate_user_creation_update_loads_users_as_they_log_in_like_go() {
     rows(&mut tk, "grant select on test.* to bbb");
     assert!(!select("bbb"));
     // bbb logs in: everything works as expected.
-    assert!(users.match_identity("bbb", "localhost").is_some());
+    assert!(users.auth_plugin_for_user("bbb", "localhost").is_some());
     assert!(select("bbb"));
 
     // 3. change the variable and check again

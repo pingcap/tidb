@@ -80,7 +80,7 @@ pub trait TtlJobAdapter: Send + Sync {
 
 /// Go `timeutil.WithinDayTimePeriod(TTLJobScheduleWindowStartTime,
 /// TTLJobScheduleWindowEndTime, now)`.
-pub fn within_ttl_job_schedule_window(now: &GoTime) -> bool {
+pub fn within_day_time_period(now: &GoTime) -> bool {
     let read = |time: &tidb_goruntime::sync::RwLock<tidb_vardef::DayTime>| {
         *time.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     };
@@ -146,7 +146,7 @@ impl Hook for TtlTimerHook {
 
         let now = self.adapter.now().map_err(TimerError::message)?;
 
-        if !within_ttl_job_schedule_window(&now) {
+        if !within_day_time_period(&now) {
             r.delay = MINUTE;
             return Ok(r);
         }

@@ -58,7 +58,7 @@ impl ForeignKeyCatalog for CatalogForeignKeys<'_> {
         (!self.0.gone_foreign_key_tables().contains(&table.table_id())).then(|| table.meta())
     }
 
-    fn referring(
+    fn get_table_referred_foreign_keys(
         &self,
         database: &str,
         table: &str,

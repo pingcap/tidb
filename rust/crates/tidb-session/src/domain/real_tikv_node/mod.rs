@@ -374,7 +374,7 @@ mod tests {
         config.skip_grant_table = true;
         let users = node_accounts(&config, GlobalSysvars::new());
         assert_eq!(
-            users.match_identity("no-row", "127.0.0.1").as_deref(),
+            users.auth_plugin_for_user("no-row", "127.0.0.1").as_deref(),
             Some("mysql_native_password")
         );
         let identity = users

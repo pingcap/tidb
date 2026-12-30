@@ -261,7 +261,7 @@ fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bo
 }
 
 /// Go `LogicalJoin.GetPotentialPartitionKeys`.
-fn potential_partition_keys(op: &LogicalJoin) -> (Vec<MppPartitionColumn>, Vec<MppPartitionColumn>) {
+fn get_potential_partition_keys(op: &LogicalJoin) -> (Vec<MppPartitionColumn>, Vec<MppPartitionColumn>) {
     let mut left = Vec::with_capacity(op.equal_conditions.len());
     let mut right = Vec::with_capacity(op.equal_conditions.len());
     for condition in &op.equal_conditions {
@@ -454,7 +454,7 @@ pub(super) fn try_to_get_mpp_hash_join(
         ..PhysicalProperty::default()
     };
     let mut children_props: [PhysicalProperty; 2] = Default::default();
-    let (mut left_keys, mut right_keys) = potential_partition_keys(op);
+    let (mut left_keys, mut right_keys) = get_potential_partition_keys(op);
     if use_bcj {
         children_props[preferred_build_index] =
             mpp_prop(MppPartitionType::Broadcast, Vec::new(), f64::MAX, true);

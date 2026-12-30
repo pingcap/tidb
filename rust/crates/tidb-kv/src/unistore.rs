@@ -98,7 +98,7 @@ mod mock_pd {
 
         /// Go `ServiceDiscovery.GetAllServiceClients`.
         #[must_use]
-        pub fn all_service_clients(&self) -> &[MockPdServiceClient] {
+        pub fn get_all_service_clients(&self) -> &[MockPdServiceClient] {
             &self.clients
         }
     }
@@ -196,7 +196,7 @@ mod mock_pd {
         }
 
         /// Go `LoadKeyspaceByID`.
-        pub fn load_by_id(&self, id: u32) -> Result<&PdKeyspace, MockKeyspaceError> {
+        pub fn load_keyspace_by_id(&self, id: u32) -> Result<&PdKeyspace, MockKeyspaceError> {
             self.keyspaces
                 .binary_search_by_key(&id, |keyspace| keyspace.id)
                 .map(|index| &self.keyspaces[index])
@@ -206,7 +206,7 @@ mod mock_pd {
         /// Go `GetAllKeyspaces`: starts at the first ID greater than or equal to
         /// `start_id`; a zero limit returns the complete remaining suffix.
         #[must_use]
-        pub fn all(&self, start_id: u32, limit: u32) -> &[PdKeyspace] {
+        pub fn get_all_keyspaces(&self, start_id: u32, limit: u32) -> &[PdKeyspace] {
             let start = self
                 .keyspaces
                 .partition_point(|keyspace| keyspace.id < start_id);
@@ -269,7 +269,7 @@ mod mock_pd {
             limit: u32,
             expected: &[(u32, &str)],
         ) {
-            assert_entries(manager.all(start_id, limit), expected);
+            assert_entries(manager.get_all_keyspaces(start_id, limit), expected);
         }
 
         /// Source: `pkg/store/mockstore/unistore/pd_test.go::TestMockPDServiceDiscovery`.
@@ -280,7 +280,7 @@ mod mock_pd {
                 "127.0.0.1:2379",
                 "http://172.32.21.32:2379",
             ]);
-            let clients = discovery.all_service_clients();
+            let clients = discovery.get_all_service_clients();
             assert_eq!(clients.len(), 2);
             assert_eq!(clients[0].url(), "http://127.0.0.1:2379");
             assert_eq!(clients[1].url(), "http://172.32.21.32:2379");
@@ -309,7 +309,7 @@ mod mock_pd {
                     "unix:///tmp/etcd.sock",
                 ]
             );
-            let clients = discovery.all_service_clients();
+            let clients = discovery.get_all_service_clients();
             assert_eq!(clients.len(), 3);
             assert_eq!(clients[1].url(), "unix://localhost:m0");
             assert_eq!(clients[2].url(), "unix:///tmp/etcd.sock");
@@ -344,9 +344,9 @@ mod mock_pd {
                 assert_load(&manager, name, Ok(*id));
             }
             assert_load(&manager, "ks6", Err(MockKeyspaceError::EntryNotFound));
-            assert_eq!(manager.load_by_id(3).unwrap().name, "ks3");
+            assert_eq!(manager.load_keyspace_by_id(3).unwrap().name, "ks3");
             assert_eq!(
-                manager.load_by_id(6).unwrap_err(),
+                manager.load_keyspace_by_id(6).unwrap_err(),
                 MockKeyspaceError::EntryNotFound
             );
             assert_list(&manager, 0, 0, first_five);

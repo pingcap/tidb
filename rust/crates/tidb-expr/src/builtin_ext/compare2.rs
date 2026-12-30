@@ -147,7 +147,7 @@ pub(crate) fn interval_lazy(
                     eval: &mut dyn FnMut(usize) -> Result<Datum, EvalError>|
          -> Result<Option<crate::coerce::Integer>, EvalError> {
             let value = eval(index)?;
-            let value = crate::cast::cast_arg_as_int(&value, arg_types[index].as_ref(), ctx)?;
+            let value = crate::cast::wrap_with_cast_as_int(&value, arg_types[index].as_ref(), ctx)?;
             integer_of(&value)
         };
         let Some(target) = read(0, &mut eval)? else {

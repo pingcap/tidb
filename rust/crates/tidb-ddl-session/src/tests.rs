@@ -249,7 +249,7 @@ impl SessionContext for MockContext {
         }
     }
 
-    fn unregister_internal_session(&self) {
+    fn delete_internal_session(&self) {
         self.registered.store(false, Ordering::SeqCst);
         if let Some(txn) = self.txn.lock().unwrap().as_ref() {
             self.internal_start_ts.lock().unwrap().remove(&txn.start_ts);

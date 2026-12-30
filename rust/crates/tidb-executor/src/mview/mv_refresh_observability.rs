@@ -557,7 +557,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         // Go's builder activates the internal session's transaction
         // (`b.ctx.Txn(true)`); with no statement provider its start TS bounds
         // the retained mlog window.
-        let start_ts = sys.store_current_version().map_err(plain)?;
+        let start_ts = sys.current_version().map_err(plain)?;
         sys.optimize_refresh_implement(&mut plan, &ctx, &|| Ok(start_ts))?;
 
         // Go renders `Explain{Format: brief}` outside an EXPLAIN statement:

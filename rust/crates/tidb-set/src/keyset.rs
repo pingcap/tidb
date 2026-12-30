@@ -44,7 +44,7 @@ impl<T: Keyed + Clone> KeySet<T> {
     }
 
     /// Go `ListToSet`.
-    pub fn from_items(items: impl IntoIterator<Item = T>) -> Self {
+    pub fn list_to_set(items: impl IntoIterator<Item = T>) -> Self {
         let mut set = Self::new();
         for item in items {
             set.add(item);
@@ -166,12 +166,12 @@ mod tests {
     /// {ab, ac, bc}.
     #[test]
     fn sets_list_in_key_order_and_combine_like_go() {
-        let set = KeySet::from_items([Item("c"), Item("a"), Item("b"), Item("a")]);
+        let set = KeySet::list_to_set([Item("c"), Item("a"), Item("b"), Item("a")]);
         assert_eq!(keys(&set), vec!["a", "b", "c"]);
         let combos: Vec<_> = set.comb_set(2).iter().map(keys).collect();
         assert_eq!(combos, vec![vec!["a", "b"], vec!["a", "c"], vec!["b", "c"]]);
         assert_eq!(set.comb_set(0).len(), 1);
-        let other = KeySet::from_items([Item("b")]);
+        let other = KeySet::list_to_set([Item("b")]);
         assert_eq!(keys(&KeySet::difference(&set, &other)), vec!["a", "c"]);
         assert_eq!(keys(&KeySet::intersection(&set, &other)), vec!["b"]);
         assert_eq!(keys(&KeySet::union(&[&set, &other])), vec!["a", "b", "c"]);
@@ -199,8 +199,8 @@ mod tests {
             tag,
             calls: calls.clone(),
         };
-        let left = KeySet::from_items([item("b", 2), item("a", 1), item("c", 3)]);
-        let right = KeySet::from_items([item("d", 5), item("b", 4)]);
+        let left = KeySet::list_to_set([item("b", 2), item("a", 1), item("c", 3)]);
+        let right = KeySet::list_to_set([item("d", 5), item("b", 4)]);
         let tags = |set: &KeySet<Counted>| {
             set.to_list()
                 .into_iter()

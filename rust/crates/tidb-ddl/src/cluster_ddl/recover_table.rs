@@ -89,7 +89,7 @@ impl DdlStepWorker {
         if locks.contains_key(name) {
             return Ok(());
         }
-        let service = self.sess_pool.advisory_lock_service().ok_or_else(|| {
+        let service = self.sess_pool.get_advisory_lock().ok_or_else(|| {
             tidb_sessionctx::advisory_lock_state::AdvisoryLockError::Internal(
                 "the DDL session pool has no advisory lock service".to_owned(),
             )

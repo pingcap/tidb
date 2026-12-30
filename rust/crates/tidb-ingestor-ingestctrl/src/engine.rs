@@ -272,7 +272,7 @@ impl Engine {
         self.ts.load(Ordering::SeqCst)
     }
     /// Go `Backend.SetTSBeforeImportEngine`.
-    pub fn set_ts(&self, ts: u64) -> Result<()> {
+    pub fn set_ts_before_import_engine(&self, ts: u64) -> Result<()> {
         let pending = self.path.join("import-ts.tmp");
         let mut file = std::fs::File::create(&pending)?;
         use std::io::Write;
@@ -374,7 +374,7 @@ impl Engine {
         state.writers.clear();
         state.region_split_keys = None;
         state.buffered_bytes = 0;
-        self.set_ts(ts)
+        self.set_ts_before_import_engine(ts)
     }
     /// Go `Engine.Close`; cleanup is owned by the backend.
     pub fn close(&self) -> Result<()> {
@@ -387,7 +387,7 @@ impl Engine {
         Ok(())
     }
     /// Go `Backend.CleanupEngine`.
-    pub fn cleanup(&self) -> Result<()> {
+    pub fn cleanup_engine(&self) -> Result<()> {
         self.close()?;
         match std::fs::remove_dir_all(&self.path) {
             Ok(()) => Ok(()),

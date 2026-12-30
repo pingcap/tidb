@@ -1530,10 +1530,10 @@ fn json_schema_valid_cache_replaces_context_only_schema() {
             self.context_id
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             (order == 0)
                 .then(|| self.schema.clone())
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 
@@ -1603,10 +1603,10 @@ fn json_modify_path_cache_replaces_context_only_paths() {
             self.context_id
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             (order == 0)
                 .then(|| self.path.clone())
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 

@@ -87,8 +87,8 @@ fn get_param_string(
             .map_err(|_| EvalError::ParamIndexExceedParamCounts)?;
         let value = ctx.get_param_value(index)?;
         // Go: a value `ToString` cannot render is NULL.
-        match value.sql_string() {
-            Ok(text) => result.append_bytes(text.as_bytes()),
+        match value.sql_bytes() {
+            Ok(text) => result.append_bytes(&text),
             Err(_) => result.append_null(),
         }
     }
@@ -157,7 +157,7 @@ fn get_var(
         let var_name = variable_name(&buf0, i);
         // Go `GetUserVarVal`, then `ToString` / `GetInt64` / `ToFloat64` /
         // `ToDecimal`; an unset variable is NULL.
-        let value = match ctx.get_uservar(&var_name) {
+        let value = match ctx.get_user_var_val(&var_name) {
             Some(value) => super::uservar_as_kind(kind, value, ctx)?,
             None => Datum::Null,
         };

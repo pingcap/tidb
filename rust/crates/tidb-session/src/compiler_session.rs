@@ -239,13 +239,13 @@ impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
     fn pushdown_blacklist_generation(&self) -> u64 {
         tidb_executor::stmt_ctx_build::StmtCtxSession::pushdown_blacklists(self).generation()
     }
-    fn is_autocommit_txn(&self) -> bool {
+    fn is_autocommit(&self) -> bool {
         tidb_executor::stmt_ctx_build::StmtCtxSession::is_autocommit(self)
     }
     fn txn_is_pessimistic(&self) -> bool {
         tidb_executor::stmt_ctx_build::StmtCtxSession::statement_is_pessimistic(self)
     }
-    fn domain_stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle> {
+    fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle> {
         tidb_executor::stmt_ctx_build::StmtCtxSession::stats_handle(self)
     }
     fn fk_checks_enabled(&self) -> bool {

@@ -1222,7 +1222,7 @@ mod tests {
             None
         }
 
-        fn param_value(&self, _order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        fn get_param_value(&self, _order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
             let call = {
                 let mut state = self.gate.state.lock().unwrap();
                 state.0 += 1;

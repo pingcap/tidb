@@ -2673,7 +2673,7 @@ impl SessionVars {
     /// `SET INSTANCE name = value`: writes the node-local tier, never this
     /// session's own copy (an instance-scoped variable has none).
     pub fn set_instance(&mut self, name: &str, value: String) -> Result<(), VarError> {
-        self.globals().set_instance(name, value)
+        self.globals().set_instance_sys_var(name, value)
     }
 
     /// Points this session at a different shared GLOBAL table for one

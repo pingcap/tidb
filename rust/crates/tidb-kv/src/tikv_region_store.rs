@@ -537,7 +537,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
     }
 
     fn mvcc_get_by_key(&self, encoded_key: &[u8]) -> Result<kvrpcpb::MvccGetByKeyResponse, String> {
-        self.mvcc_get_by_key_with_ts(encoded_key, 0)
+        self.get_mvcc_by_encoded_key_with_ts(encoded_key, 0)
     }
 
     fn mvcc_get_by_start_ts(
@@ -690,7 +690,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
 impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
     /// Go `Helper.GetMvccByEncodedKeyWithTS`: resolve pending locks before
     /// interpreting schema-diff commit timestamps.
-    pub fn mvcc_get_by_key_with_ts(
+    pub fn get_mvcc_by_encoded_key_with_ts(
         &self,
         encoded_key: &[u8],
         start_ts: u64,

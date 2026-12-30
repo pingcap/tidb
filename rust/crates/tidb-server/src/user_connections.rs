@@ -116,7 +116,7 @@ impl UserResource {
     ) -> Result<(), MysqlError> {
         // Go `session.MatchIdentity`'s error: the identity it failed to
         // match is the empty one.
-        let Some((auth_user, auth_host)) = users.match_identity_account(user, host) else {
+        let Some((auth_user, auth_host)) = users.match_identity(user, host) else {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_privilege::privileges_errors::ERR_ACCESS_DENIED.fast_gen_by_args(&[
                     tidb_mysql::errors::FormatArg::from(""),

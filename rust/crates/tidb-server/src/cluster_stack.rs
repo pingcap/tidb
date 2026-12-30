@@ -714,7 +714,7 @@ impl tidb_variable::vars::PdRegionPolicy for ProcessPdRegionPolicy {
     }
     fn set_low_resolution_tso_update_interval(&self, interval: Duration) {
         self.1
-            .set_low_resolution_timestamp_update_interval(interval)
+            .set_low_resolution_tso_update_interval(interval)
             .expect("validated low-resolution TSO update interval");
     }
     fn set_enable_router_client(&self, enabled: bool) {

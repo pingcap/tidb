@@ -77,7 +77,7 @@ impl MVServiceSessionContext for ClusterStatsSessionContext {
         .flatten()
     }
 
-    fn global_system_var(&self, name: &str) -> Result<String, MvsError> {
+    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError> {
         tidb_stats_handle_util::StatsSessionContext::global_system_var(self, name).map_err(mvs_error)
     }
 

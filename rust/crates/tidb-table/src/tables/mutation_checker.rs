@@ -197,7 +197,7 @@ impl TableCommon {
                 m.value.as_slice()
             };
             // When the key alone cannot give back the original value.
-            if value.is_empty() && self.index_needs_restored_data(index) {
+            if value.is_empty() && self.need_restored_data(index) {
                 continue;
             }
             let row_col_infos = super::index_entries::build_rowcodec_col_info_for_index_columns(&index.read(), &self.read_meta());

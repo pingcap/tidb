@@ -75,7 +75,7 @@ pub trait SessionPlanContext {
     fn user_identity(&self) -> Option<(String, String)>;
     /// Go `GetSessionManager().GetProcessInfo(id)`: the connection's user
     /// and host.
-    fn process_info(&self, connection_id: u64) -> Option<(String, String)>;
+    fn get_process_info(&self, connection_id: u64) -> Option<(String, String)>;
     /// Go `handleutil.GlobalAutoAnalyzeProcessList.Contains(id)`.
     fn is_auto_analyze_process(&self, connection_id: u64) -> bool;
 
@@ -570,7 +570,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let Some(session) = self.session_ctx else {
             return;
         };
-        if let Some((user, host)) = session.process_info(connection_id) {
+        if let Some((user, host)) = session.get_process_info(connection_id) {
             if session.login_user().as_deref() != Some(user.as_str()) {
                 self.append_dynamic_visit_info(
                     &["CONNECTION_ADMIN"],

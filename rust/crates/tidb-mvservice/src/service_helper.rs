@@ -72,7 +72,7 @@ pub trait MVServiceSessionContext: Send + Sync {
     /// Go `GetLatestISWithoutSessExt().SchemaByID(id).Name.L`.
     fn schema_name_by_id(&self, id: i64) -> Option<String>;
     /// Go `GetSessionVars().GetGlobalSystemVar(ctx, name)`.
-    fn global_system_var(&self, name: &str) -> Result<String, MvsError>;
+    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError>;
     /// Go `GetSessionVars().GetSystemVar(name)`.
     fn system_var(&self, name: &str) -> Option<String>;
     /// Go `GetSessionVars().SetSystemVar(name, value)`.
@@ -423,7 +423,7 @@ pub fn resolve_mv_log_identity_by_id(
 
 /// Go `getGlobalSystemVarBestEffort`.
 pub(crate) fn get_global_system_var_best_effort(sctx: &dyn MVServiceSessionContext, name: &str) -> Option<String> {
-    match sctx.global_system_var(name) {
+    match sctx.get_global_system_var(name) {
         Ok(value) => Some(value),
         Err(err) => {
             bg_logger().warn(

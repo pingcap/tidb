@@ -370,7 +370,7 @@ impl PrivilegeRegistry {
             .then(|| self.match_exact_user(name, host).or_else(|| self.matching_account(name, host)))
             .flatten()
             .unwrap_or_else(|| (name.to_owned(), host.to_owned()));
-        let roles = self.default_roles(&account);
+        let roles = self.get_default_roles(&account);
         (account, roles)
     }
 
@@ -1070,7 +1070,7 @@ impl PrivilegeRegistry {
     /// `mysql.default_roles` rows, sorted -- the roles a fresh session
     /// activates and the ones `SET ROLE DEFAULT` restores.
     #[must_use]
-    pub fn default_roles(&self, account: &Account) -> Vec<Account> {
+    pub fn get_default_roles(&self, account: &Account) -> Vec<Account> {
         let rows = self.lock_default_roles();
         let roles: BTreeSet<&Account> = rows
             .iter()

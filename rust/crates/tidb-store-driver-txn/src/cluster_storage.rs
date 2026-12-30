@@ -2044,7 +2044,7 @@ impl TableStorage for ClusterTableStorage {
 
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
-    fn client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
+    fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
         self.shared.client.clone().filter(|_| !self.is_truncated())
     }
 

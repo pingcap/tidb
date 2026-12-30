@@ -193,7 +193,7 @@ impl MVServiceSessionContext for RecordingSessionContext {
         Some("test".to_owned())
     }
 
-    fn global_system_var(&self, name: &str) -> Result<String, MvsError> {
+    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError> {
         self.0.lock().unwrap().global_system_var(name)
     }
 

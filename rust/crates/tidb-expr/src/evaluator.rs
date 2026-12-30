@@ -815,7 +815,7 @@ mod tests {
             None
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             assert_eq!(order, 0);
             self.reads.set(self.reads.get() + 1);
             self.value.clone()
@@ -939,7 +939,7 @@ mod tests {
     fn constant_batch_error_preserves_input_owners_and_skips_empty_input() {
         let suite = EvaluatorSuite::new(vec![input_column(0), parameter(long())], false);
         for rows in [0, 3] {
-            let error = EvalError::Unsupported("unbound prepared parameter");
+            let error = EvalError::ParamIndexExceedParamCounts;
             let ctx = CountedParameter {
                 value: Err(error.clone()),
                 reads: Cell::new(0),
@@ -1017,7 +1017,7 @@ mod tests {
             }
         }
         let ctx = CountedParameter {
-            value: Err(EvalError::Unsupported("unbound prepared parameter")),
+            value: Err(EvalError::ParamIndexExceedParamCounts),
             reads: Cell::new(0),
         };
         let mut input = Chunk::new_chunk_with_capacity(&[long()], 1);
@@ -1179,7 +1179,7 @@ mod tests {
             None
         }
 
-        fn get_uservar(&self, name: &str) -> Option<Datum> {
+        fn get_user_var_val(&self, name: &str) -> Option<Datum> {
             self.0.get(&name.to_ascii_lowercase())
         }
 

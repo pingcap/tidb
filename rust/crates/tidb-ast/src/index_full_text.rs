@@ -69,7 +69,7 @@ pub fn get_full_text_ngram_granularity_by_sql_name(name: &str) -> Option<&'stati
 
 /// Go `FullTextParserType.SQLName`: the SQL keyword for a parser type,
 /// without any version or internal suffix.
-pub fn full_text_parser_sql_name(parser_type: &str) -> &'static str {
+pub fn sql_name(parser_type: &str) -> &'static str {
     match parser_type {
         full_text_parser_type::STANDARD_V1 => "STANDARD",
         full_text_parser_type::MULTILINGUAL_V1 => "MULTILINGUAL",
@@ -207,7 +207,7 @@ impl FullTextParserSpec {
             {
                 Err(format!(
                     "fulltext parser {} does not support parameters",
-                    full_text_parser_sql_name(&self.parser_type)
+                    sql_name(&self.parser_type)
                 ))
             }
             _ => Ok(()),
@@ -219,7 +219,7 @@ impl FullTextParserSpec {
         if self.parser_type == full_text_parser_type::INVALID && !self.parser_name.original().is_empty() {
             out.push_str(&back_quote(self.parser_name.original()));
         } else {
-            out.push_str(full_text_parser_sql_name(&self.parser_type));
+            out.push_str(sql_name(&self.parser_type));
         }
         match self.parser_type.as_str() {
             full_text_parser_type::NGRAM_V1 => {

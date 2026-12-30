@@ -308,10 +308,10 @@ pub(super) fn tune_pipeline(
         return Err("failed to get local ingest mode reader or writer".to_owned());
     };
     let (target_reader_cnt, target_writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, global_sort);
-    if target_reader_cnt as i32 != reader.worker_pool_size() {
+    if target_reader_cnt as i32 != reader.get_worker_pool_size() {
         reader.tune_worker_pool_size(target_reader_cnt as i32, wait);
     }
-    if target_writer_cnt as i32 != writer.worker_pool_size() {
+    if target_writer_cnt as i32 != writer.get_worker_pool_size() {
         writer.tune_worker_pool_size(target_writer_cnt as i32, wait);
     }
     Ok(())
@@ -417,15 +417,15 @@ fn adjust_worker_cnt_and_max_write_speed(
             return;
         };
         let (target_reader_cnt, target_writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);
-        if reader.worker_pool_size() != target_reader_cnt as i32 || writer.worker_pool_size() != target_writer_cnt as i32 {
+        if reader.get_worker_pool_size() != target_reader_cnt as i32 || writer.get_worker_pool_size() != target_writer_cnt as i32 {
             reader.tune_worker_pool_size(target_reader_cnt as i32, false);
             writer.tune_worker_pool_size(target_writer_cnt as i32, false);
             tidb_ddl_logutil::ddl_ingest_logger().info(
                 "adjust ddl job config success",
                 &[
                     tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                    tidb_log::Field::new("table scan operator count", tidb_log::Value::I64(i64::from(reader.worker_pool_size()))),
-                    tidb_log::Field::new("index ingest operator count", tidb_log::Value::I64(i64::from(writer.worker_pool_size()))),
+                    tidb_log::Field::new("table scan operator count", tidb_log::Value::I64(i64::from(reader.get_worker_pool_size()))),
+                    tidb_log::Field::new("index ingest operator count", tidb_log::Value::I64(i64::from(writer.get_worker_pool_size()))),
                 ],
             );
         }
@@ -454,10 +454,10 @@ mod tests {
         let pipe = AsyncPipeline::new(vec![source, reader, writer, sink]);
         tune_pipeline(&pipe, 8, 0, false, true).unwrap();
         let (reader, writer) = pipe.get_reader_and_writer();
-        assert_eq!((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()), (4, 6));
+        assert_eq!((reader.unwrap().get_worker_pool_size(), writer.unwrap().get_worker_pool_size()), (4, 6));
         tune_pipeline(&pipe, 1, 0, false, true).unwrap();
         let (reader, writer) = pipe.get_reader_and_writer();
-        assert_eq!((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()), (1, 2));
+        assert_eq!((reader.unwrap().get_worker_pool_size(), writer.unwrap().get_worker_pool_size()), (1, 2));
         assert!(tune_pipeline(&AsyncPipeline::new(Vec::new()), 8, 0, false, true).is_err());
     }
     struct Task;

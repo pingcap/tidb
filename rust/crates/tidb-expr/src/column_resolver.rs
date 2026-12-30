@@ -146,8 +146,8 @@ pub trait ColumnResolver {
 
     /// The current typed value of a prepared marker. Its absolute order is
     /// retained in the compiled expression, independently of this snapshot.
-    fn param_value(&self, _order: usize) -> Result<Datum, EvalError> {
-        Err(EvalError::Unsupported("unbound prepared parameter"))
+    fn get_param_value(&self, _order: usize) -> Result<Datum, EvalError> {
+        Err(EvalError::ParamIndexExceedParamCounts)
     }
 
     /// Resolves `path` to a COMPLETE output column rather than the three
@@ -439,8 +439,8 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
         (**self).unknown_column_name(path)
     }
-    fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
-        (**self).param_value(order)
+    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        (**self).get_param_value(order)
     }
     fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
         (**self).orig_name(path)
@@ -568,8 +568,8 @@ impl ColumnResolver for ContextResolver<'_> {
         self.0.user_vars()
     }
 
-    fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
-        self.0.param_value(order)
+    fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        self.0.get_param_value(order)
     }
 
     fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {

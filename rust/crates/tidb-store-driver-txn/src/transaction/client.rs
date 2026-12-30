@@ -419,7 +419,7 @@ impl<S: PdClient> TikvTxn<S> {
         self.commit_details = Some(slot);
     }
     /// Go `KVSnapshot.SetRuntimeStats` (`kv.CollectRuntimeStats`).
-    pub fn set_snapshot_runtime_stats(&mut self, stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>) {
+    pub fn set_runtime_stats(&mut self, stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>) {
         self.snapshot.set_snapshot_runtime_stats(stats);
     }
     /// Physical Get and BatchGet counts reported by the native snapshot.

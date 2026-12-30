@@ -1868,7 +1868,7 @@ impl<'a> ExecutorBuilder<'a> {
         // keeping their relative order inside each wave.
         let mut built: Vec<(bool, i64, Box<dyn PartialHandleSource>)> = Vec::new();
         let client = crate::statement_store(ctx)
-            .client()
+            .get_client()
             .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
         let table_info = table.read_meta();
         // Go `v.HandleCols`.

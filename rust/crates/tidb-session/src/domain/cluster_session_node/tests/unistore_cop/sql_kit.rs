@@ -251,7 +251,7 @@ impl SchemaDiffs {
         let mut meta = domain.get_snapshot_meta(ts);
         let from = self.version + 1;
         let stored = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
-            let versions = from..=reader.schema_version()?;
+            let versions = from..=reader.get_schema_version()?;
             versions.map(|version| reader.schema_diff(version)).collect::<Result<Vec<_>, _>>()
         })
         .unwrap();

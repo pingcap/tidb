@@ -5754,7 +5754,7 @@ fn a_storage_sessions_tables_carry_the_nodes_coprocessor_client() {
     // table read goes through.
     let has_client = opened
         .transaction_store()
-        .is_some_and(|store| store.client().is_some());
+        .is_some_and(|store| store.get_client().is_some());
     assert!(has_client);
 }
 

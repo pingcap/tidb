@@ -97,7 +97,7 @@ fn table_info_schema(
     // `table` also fails if the database does not exist.
     let table = m.table(db_id, table_id)?;
     let db = m.database(db_id)?;
-    let schema_version = m.schema_version()?;
+    let schema_version = m.get_schema_version()?;
     let (Some(db), Some(table)) = (db, table) else {
         return Err(format!("table {table_id} of database {db_id} doesn't exist").into());
     };

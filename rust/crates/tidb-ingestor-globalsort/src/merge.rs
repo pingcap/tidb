@@ -135,7 +135,7 @@ impl MergeOperator {
     /// Go `GetWorkerPoolSize`.
     #[must_use]
     pub fn get_worker_pool_size(&self) -> i32 {
-        self.op.worker_pool_size()
+        self.op.get_worker_pool_size()
     }
 
     /// Go `TuneWorkerPoolSize`.

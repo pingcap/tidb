@@ -1718,7 +1718,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
             .collect()
     }
 
-    fn statement_warning_count(&self) -> usize {
+    fn warning_count(&self) -> usize {
         self.warnings.len()
     }
 

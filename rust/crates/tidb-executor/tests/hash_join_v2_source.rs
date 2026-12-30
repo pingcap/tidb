@@ -877,7 +877,7 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
             None
         }
-        fn param_value(&self, _: usize) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+        fn get_param_value(&self, _: usize) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
             assert_ne!(self.mode, 2, "build worker panic");
             if self.mode == 3 {
                 self.memory

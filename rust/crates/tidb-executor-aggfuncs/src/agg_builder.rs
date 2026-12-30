@@ -226,7 +226,7 @@ fn build_sum(ctx: &dyn Columns, agg_func_desc: &AggFuncDesc, ordinal: usize) -> 
     match agg_func_desc.mode {
         AggFunctionMode::Dedup => None,
         _ if decimal => Some(Box::new(Sum4Decimal { base })),
-        _ if ctx.windowing_use_high_precision() => {
+        _ if ctx.get_windowing_use_high_precision() => {
             Some(Box::new(Sum4Float64HighPrecision(BaseSum4Float64 { base })))
         }
         _ => Some(Box::new(Sum4Float64(BaseSum4Float64 { base }))),
@@ -265,7 +265,7 @@ fn build_avg(ctx: &dyn Columns, agg_func_desc: &AggFuncDesc, ordinal: usize) -> 
                 EvalType::Decimal if distinct => Box::new(AvgOriginal4DistinctDecimal(BaseAvgDistinct4Decimal { base })),
                 EvalType::Decimal => Box::new(AvgOriginal4Decimal(BaseAvgDecimal { base })),
                 _ if distinct => Box::new(AvgOriginal4DistinctFloat64(BaseAvgDistinct4Float64 { base })),
-                _ if ctx.windowing_use_high_precision() => {
+                _ if ctx.get_windowing_use_high_precision() => {
                     Box::new(AvgOriginal4Float64HighPrecision(BaseAvgFloat64 { base }))
                 }
                 _ => Box::new(AvgOriginal4Float64(BaseAvgFloat64 { base })),

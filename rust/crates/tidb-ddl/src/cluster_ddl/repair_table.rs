@@ -241,7 +241,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             create,
             false,
         )?;
-        check_table_info_valid_extra(self.context, &|| self.store.tiflash_store_count(), schema, &mut info)?;
+        check_table_info_valid_extra(self.context, &|| self.store.get_tiflash_store_count(), schema, &mut info)?;
         Ok(info)
     }
 }

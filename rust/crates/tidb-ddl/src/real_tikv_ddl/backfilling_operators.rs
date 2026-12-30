@@ -426,7 +426,7 @@ impl TableScanOperator {
     /// Go `TunableOperator.GetWorkerPoolSize`.
     #[must_use]
     pub fn get_worker_pool_size(&self) -> i32 {
-        self.inner.worker_pool_size()
+        self.inner.get_worker_pool_size()
     }
 
     /// Go `TunableOperator.TuneWorkerPoolSize`.
@@ -762,7 +762,7 @@ impl IndexIngestOperator {
     /// Go `TunableOperator.GetWorkerPoolSize`.
     #[must_use]
     pub fn get_worker_pool_size(&self) -> i32 {
-        self.inner.worker_pool_size()
+        self.inner.get_worker_pool_size()
     }
 
     /// Go `TunableOperator.TuneWorkerPoolSize`.

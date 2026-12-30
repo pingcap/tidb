@@ -1188,7 +1188,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     err = Some(error);
                     continue;
                 }
-                handle_global_stats_map(need_global_stats, global_stats_map, &results);
+                handle_global_stats(need_global_stats, global_stats_map, &results);
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", &mut ());
                 if let Err(tidb_goruntime::chan::SendError(results)) = save_tx.send(results) {
                     self.finish(results.task, Some(&interrupted().to_string()));
@@ -1343,7 +1343,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
 /// Go `handleGlobalStats` (analyze.go): the global merges a dynamically
 /// pruned partition's results call for, keyed by `(tableID, indexID)` with
 /// `-1` for the columns.
-fn handle_global_stats_map(
+fn handle_global_stats(
     need_global_stats: bool,
     global_stats_map: &mut std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>,
     results: &AnalyzeResults,

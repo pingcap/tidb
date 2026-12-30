@@ -529,7 +529,7 @@ pkg/domain/optimize_trace.go	full	e237fcccf765	106d96c931c3
 pkg/domain/plan_replayer.go	full	e237fcccf765	106d96c931c3
 pkg/domain/plan_replayer_dump.go	full	e237fcccf765	106d96c931c3
 pkg/domain/resource_group_controller_options.go	full	e237fcccf765	106d96c931c3
-pkg/domain/ru_stats.go	full	e237fcccf765	106d96c931c3
+pkg/domain/get_ru_stats.go	full	e237fcccf765	106d96c931c3
 pkg/domain/runaway.go	full	e237fcccf765	106d96c931c3
 pkg/domain/schema_checker.go	full	e237fcccf765	106d96c931c3
 pkg/domain/serverinfo/info.go	full	e237fcccf765	106d96c931c3
@@ -1683,7 +1683,7 @@ pkg/server/internal/handshake/handshake.go	full	e237fcccf765	106d96c931c3
 pkg/server/internal/packetio/packetio.go	full	e237fcccf765	e042c79e0362
 pkg/server/internal/packetio/reader.go	full	e237fcccf765	106d96c931c3
 pkg/server/internal/parse/parse.go	full	e237fcccf765	106d96c931c3
-pkg/server/internal/resultset/cursor.go	full	e237fcccf765	e042c79e0362
+pkg/server/internal/resultset/get_cursor.go	full	e237fcccf765	e042c79e0362
 pkg/server/internal/resultset/resultset.go	full	e237fcccf765	e042c79e0362
 pkg/server/internal/util/buffered_read_conn.go	full	e237fcccf765	106d96c931c3
 pkg/server/internal/util/util.go	full	e237fcccf765	106d96c931c3
@@ -1698,8 +1698,8 @@ pkg/server/user_connections.go	full	e237fcccf765	106d96c931c3
 pkg/session/advisory_locks.go	full	e237fcccf765	106d96c931c3
 pkg/session/bootstrap.go	full	e237fcccf765	106d96c931c3
 pkg/session/contextimpl.go	full	e237fcccf765	106d96c931c3
-pkg/session/cursor/state.go	full	e237fcccf765	106d96c931c3
-pkg/session/cursor/tracker.go	full	e237fcccf765	106d96c931c3
+pkg/session/get_cursor/state.go	full	e237fcccf765	106d96c931c3
+pkg/session/get_cursor/tracker.go	full	e237fcccf765	106d96c931c3
 pkg/session/diagnostic.go	skimmed	e237fcccf765	e042c79e0362
 pkg/session/diagnostic_sql.go	skimmed	e237fcccf765	e042c79e0362
 pkg/session/global_init.go	full	e237fcccf765	106d96c931c3

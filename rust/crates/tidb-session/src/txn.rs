@@ -1428,7 +1428,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         let Some(ctx) = &mut self.txn_ctx else {
             return Ok(());
         };
-        ctx.savepoints.add(name, Savepoint { buffer, txn_writes });
+        ctx.savepoints.add_savepoint(name, Savepoint { buffer, txn_writes });
         Ok(())
     }
 
@@ -1452,7 +1452,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
     }
 
     fn release_savepoint(&mut self, name: &str) -> bool {
-        self.txn_ctx.as_mut().is_some_and(|ctx| ctx.savepoints.release(name))
+        self.txn_ctx.as_mut().is_some_and(|ctx| ctx.savepoints.release_savepoint(name))
     }
 }
 

@@ -91,7 +91,7 @@ impl PerfSchemaContext for StatementPerfSchema<'_> {
     fn get_pd_server_info(&self) -> Result<Vec<ClusterServer>, String> {
         let mut warnings = Vec::new();
         let servers = match &self.retriever.topology {
-            Some(topology) => topology.pd_servers(&mut warnings),
+            Some(topology) => topology.get_pd_server_info(&mut warnings),
             None => Ok(Vec::new()),
         };
         for warning in warnings {

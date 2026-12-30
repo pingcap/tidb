@@ -171,7 +171,7 @@ pub trait SessionContext: Send + Sync + 'static {
     /// Go `infosync.StoreInternalSession`.
     fn register_internal_session(&self);
     /// Go `infosync.DeleteInternalSession`.
-    fn unregister_internal_session(&self);
+    fn delete_internal_session(&self);
     /// Go `pools.Resource.Close`.
     fn close(&self);
 }
@@ -484,7 +484,7 @@ impl<C: SessionContext + ?Sized, P: ResourcePool<C>> Pool<C, P> {
         context.rollback_txn(&tidb_sqlexec::BackgroundContext);
         context.clear_disk_full_option();
         self.resource_pool.put(Some(Arc::clone(&context)));
-        context.unregister_internal_session();
+        context.delete_internal_session();
     }
 
     /// Go `Destroy`.
@@ -494,7 +494,7 @@ impl<C: SessionContext + ?Sized, P: ResourcePool<C>> Pool<C, P> {
             .is_ok_and(|txn| txn.is_some_and(|txn| txn.valid())));
         context.rollback_txn(&tidb_sqlexec::BackgroundContext);
         context.clear_disk_full_option();
-        context.unregister_internal_session();
+        context.delete_internal_session();
         match self.resource_pool.destroy_mode() {
             DestroyMode::Destroyable => self.resource_pool.destroy(context),
             DestroyMode::ResourcePool => {

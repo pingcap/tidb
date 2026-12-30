@@ -1313,7 +1313,7 @@ fn rewrite_param_marker(order: &usize, state: &tidb_ast::ParamSlot, resolver: &i
     });
     let datum = match installed {
         Some(value) => value,
-        None => resolver.param_value(*order)?,
+        None => resolver.get_param_value(*order)?,
     };
     let value = tidb_expr::expr_util::ParamMarkerValue {
         datum,
@@ -2503,11 +2503,11 @@ mod tests {
             None
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
             self.0
                 .get(order)
                 .cloned()
-                .ok_or(EvalError::Unsupported("unbound prepared parameter"))
+                .ok_or(EvalError::ParamIndexExceedParamCounts)
         }
     }
 
@@ -2520,8 +2520,8 @@ mod tests {
             tidb_datatype::SessionTimeZone::utc()
         }
 
-        fn param_value(&self, order: usize) -> Result<Datum, EvalError> {
-            tidb_exprctx::Columns::param_value(self, order)
+        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
+            tidb_exprctx::Columns::get_param_value(self, order)
         }
 
         fn fold_constant(&self, expression: &mut Expression, mode: ConstantFoldMode) {

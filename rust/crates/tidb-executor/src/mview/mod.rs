@@ -184,7 +184,7 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// # Errors
     ///
     /// The store's failure.
-    fn store_current_version(&mut self) -> Result<u64, String>;
+    fn current_version(&mut self) -> Result<u64, String>;
     /// Go `Txn(true).StartTS()` of an activated explicit transaction.
     fn explicit_start_ts(&mut self) -> Option<u64>;
     /// One ordinary write statement (already planned as `stmt`).
@@ -222,7 +222,7 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// # Errors
     ///
     /// The snapshot's failure.
-    fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String>;
+    fn get_snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String>;
     /// Go's DDL executor.
     fn ddl_service(&self) -> Option<std::sync::Arc<dyn crate::ddl_exec::DdlService + Send + Sync>>;
     /// Go `newDataReaderBuilderWithSnapshot`'s reader: `ctx` reading at a

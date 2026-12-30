@@ -83,7 +83,7 @@ pub(crate) fn eval_int(v: &Datum) -> Result<Option<i64>, EvalError> {
 /// The cast an ETInt argument's build wraps a test's raw value in.
 #[cfg(test)]
 pub(crate) fn int_argument(value: Datum) -> Datum {
-    crate::cast::cast_arg_as_int(&value, None, &crate::NoColumns).unwrap()
+    crate::cast::wrap_with_cast_as_int(&value, None, &crate::NoColumns).unwrap()
 }
 
 /// The `EvalReal` of an argument already cast to `types.ETReal`. A binary

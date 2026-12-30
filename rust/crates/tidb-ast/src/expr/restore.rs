@@ -422,32 +422,32 @@ impl Expr {
             }
             // Go `PatternInExpr.Restore`.
             Expr::In { expr, list, not } => {
-                restore_operand(expr, RestoreParentOp::In, RestoreParentSide::Left, out, context);
+                restore_expr_with_binary_op_parent(expr, RestoreParentOp::In, RestoreParentSide::Left, out, context);
                 restore_keyword(out, if *not { " NOT IN (" } else { " IN (" }, context);
                 restore_list(list, ",", out, context);
                 out.push(')');
             }
             Expr::InSubquery { expr, subquery, not } => {
-                restore_operand(expr, RestoreParentOp::In, RestoreParentSide::Left, out, context);
+                restore_expr_with_binary_op_parent(expr, RestoreParentOp::In, RestoreParentSide::Left, out, context);
                 restore_keyword(out, if *not { " NOT IN " } else { " IN " }, context);
                 restore_subquery_expr(subquery, out, context);
             }
             // Go `BetweenExpr.Restore`.
             Expr::Between { expr, low, high, not } => {
-                restore_operand(expr, RestoreParentOp::Between, RestoreParentSide::Left, out, context);
+                restore_expr_with_binary_op_parent(expr, RestoreParentOp::Between, RestoreParentSide::Left, out, context);
                 restore_keyword(out, if *not { " NOT BETWEEN " } else { " BETWEEN " }, context);
-                restore_operand(low, RestoreParentOp::Between, RestoreParentSide::Right, out, context);
+                restore_expr_with_binary_op_parent(low, RestoreParentOp::Between, RestoreParentSide::Right, out, context);
                 restore_keyword(out, " AND ", context);
-                restore_operand(high, RestoreParentOp::Between, RestoreParentSide::Right, out, context);
+                restore_expr_with_binary_op_parent(high, RestoreParentOp::Between, RestoreParentSide::Right, out, context);
             }
             Expr::Like { expr, pattern, not, ilike, escape } => {
                 restore_pattern_like_or_ilike_expr((expr, pattern), *not, *ilike, *escape, out, context);
             }
             // Go `PatternRegexpExpr.Restore`.
             Expr::Regexp { expr, pattern, not } => {
-                restore_operand(expr, RestoreParentOp::Regexp, RestoreParentSide::Left, out, context);
+                restore_expr_with_binary_op_parent(expr, RestoreParentOp::Regexp, RestoreParentSide::Left, out, context);
                 restore_keyword(out, if *not { " NOT REGEXP " } else { " REGEXP " }, context);
-                restore_operand(pattern, RestoreParentOp::Regexp, RestoreParentSide::Right, out, context);
+                restore_expr_with_binary_op_parent(pattern, RestoreParentOp::Regexp, RestoreParentSide::Right, out, context);
             }
             Expr::Is { expr, target, not } => restore_is_expr(expr, *target, *not, out, context),
             Expr::Subquery(query) => restore_subquery_expr(query, out, context),
@@ -458,7 +458,7 @@ impl Expr {
             }
             // Go `CompareSubqueryExpr.Restore`.
             Expr::CompareSubquery { op, left, all, subquery } => {
-                restore_operand(left, RestoreParentOp::Binary(*op), RestoreParentSide::Left, out, context);
+                restore_expr_with_binary_op_parent(left, RestoreParentOp::Binary(*op), RestoreParentSide::Left, out, context);
                 restore_binary_op_with_spaces_around(out, *op, context);
                 restore_keyword(out, if *all { "ALL " } else { "ANY " }, context);
                 restore_subquery_expr(subquery, out, context);
@@ -469,7 +469,7 @@ impl Expr {
             Expr::Cast(cast) => restore_func_cast_expr(cast, out, context),
             // Go `SetCollationExpr.Restore`.
             Expr::Collate { expr, collation } => {
-                restore_operand(expr, RestoreParentOp::Collate, RestoreParentSide::Left, out, context);
+                restore_expr_with_binary_op_parent(expr, RestoreParentOp::Collate, RestoreParentSide::Left, out, context);
                 restore_keyword(out, " COLLATE ", context);
                 out.push_str(collation);
             }
@@ -497,7 +497,7 @@ fn restore_list(exprs: &[Expr], separator: &str, out: &mut String, context: &Res
 }
 
 /// Go `restoreExprWithBinaryOpParent`.
-fn restore_operand(
+fn restore_expr_with_binary_op_parent(
     expr: &Expr,
     parent: RestoreParentOp,
     side: RestoreParentSide,
@@ -658,9 +658,9 @@ fn restore_trim_args(
 
 /// Go `FuncCallExpr.customRestore`'s `x MEMBER OF (y)`.
 fn restore_member_of(expr: &Expr, array: &Expr, out: &mut String, context: &RestoreContext) {
-    restore_operand(expr, RestoreParentOp::MemberOf, RestoreParentSide::Left, out, context);
+    restore_expr_with_binary_op_parent(expr, RestoreParentOp::MemberOf, RestoreParentSide::Left, out, context);
     restore_keyword(out, " MEMBER OF (", context);
-    restore_operand(array, RestoreParentOp::MemberOf, RestoreParentSide::Right, out, context);
+    restore_expr_with_binary_op_parent(array, RestoreParentOp::MemberOf, RestoreParentSide::Right, out, context);
     out.push(')');
 }
 
@@ -810,10 +810,10 @@ fn restore_pattern_like_or_ilike_expr(
     out: &mut String,
     context: &RestoreContext,
 ) {
-    restore_operand(expr, RestoreParentOp::Like, RestoreParentSide::Left, out, context);
+    restore_expr_with_binary_op_parent(expr, RestoreParentOp::Like, RestoreParentSide::Left, out, context);
     restore_keyword(out, if not { " NOT" } else { "" }, context);
     restore_keyword(out, if ilike { " ILIKE " } else { " LIKE " }, context);
-    restore_operand(pattern, RestoreParentOp::Like, RestoreParentSide::Right, out, context);
+    restore_expr_with_binary_op_parent(pattern, RestoreParentOp::Like, RestoreParentSide::Right, out, context);
     // Go restores an explicit `ESCAPE '\'` as if it were
     // omitted -- see this variant's own doc.
     if let Some(esc) = escape.filter(|esc| *esc != b'\\') {
@@ -825,7 +825,7 @@ fn restore_pattern_like_or_ilike_expr(
 
 /// Go `IsNullExpr.Restore` and `IsTruthExpr.Restore`.
 fn restore_is_expr(expr: &Expr, target: IsTarget, not: bool, out: &mut String, context: &RestoreContext) {
-    restore_operand(expr, is_parent_op(target), RestoreParentSide::Left, out, context);
+    restore_expr_with_binary_op_parent(expr, is_parent_op(target), RestoreParentSide::Left, out, context);
     restore_keyword(out, if not { " IS NOT " } else { " IS " }, context);
     let target = match target {
         IsTarget::Null => "NULL",

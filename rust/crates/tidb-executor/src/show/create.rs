@@ -94,7 +94,7 @@ fn format_full_text_index_field(
 ) -> String {
     use tidb_model::index::{full_text_parser_type, FullTextNgramOption};
     let option = &field.index_field_option;
-    let parser_name = tidb_model::index::full_text_parser_sql_name(&option.analyzer_type);
+    let parser_name = tidb_model::index::sql_name(&option.analyzer_type);
     match option.analyzer_type.as_str() {
         full_text_parser_type::NGRAM_V1 => {
             let default = FullTextNgramOption {

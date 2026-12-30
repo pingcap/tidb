@@ -345,7 +345,7 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
         GlobalSysvars::set_with_time_zone(self, name, value, zone)
     }
 
-    fn set_instance(&self, name: &str, value: String) -> Result<(), VarError> {
+    fn set_instance_sys_var(&self, name: &str, value: String) -> Result<(), VarError> {
         GlobalSysvars::set_instance(self, name, value)
     }
 

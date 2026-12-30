@@ -2348,7 +2348,7 @@ impl Session {
     /// The `use test` the ported Go tests begin with (Go's `CurrentDB` starts
     /// empty): this harness's sessions select the bootstrapped `test` schema.
     fn use_test_database(&mut self) {
-        self.select_database("test")
+        self.use_db("test")
             .unwrap_or_else(|error| panic!("use test: {error:?}"));
     }
 
@@ -2373,7 +2373,7 @@ impl Session {
     /// The process-list row is refreshed for the same reason a statement
     /// refreshes it: a peer's `SHOW PROCESSLIST` reports the schema now
     /// selected.
-    pub fn select_database(&mut self, name: &str) -> Result<(), DriverError> {
+    pub fn use_db(&mut self, name: &str) -> Result<(), DriverError> {
         self.use_database(name)?;
         if let Some(guard) = &self.process {
             guard
@@ -3930,7 +3930,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             .map(|(user, host)| (user.to_owned(), host.to_owned()))
     }
 
-    fn process_info(&self, connection_id: u64) -> Option<(String, String)> {
+    fn get_process_info(&self, connection_id: u64) -> Option<(String, String)> {
         let row = self.process.as_ref().and_then(|guard| {
             guard
                 .registry()
@@ -4058,7 +4058,7 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
     fn get_default_roles(&self, user: &str, host: &str) -> Vec<(String, String)> {
         self.privileges.as_ref().map_or_else(Vec::new, |registry| {
             registry.log_ensure_active_user(user);
-            registry.default_roles(&(user.to_owned(), host.to_owned()))
+            registry.get_default_roles(&(user.to_owned(), host.to_owned()))
         })
     }
 

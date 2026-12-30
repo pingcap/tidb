@@ -207,7 +207,7 @@ impl IndexReaderExecutor {
             .txn_store()
             .ok_or_else(|| ExecError::Internal("the index reader has no store".into()))?;
         let client = store
-            .client()
+            .get_client()
             .ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))?;
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)

@@ -33,7 +33,7 @@ use tidb_datatype::{
 
 /// Go `types.ParseJSONPathExpr`: a malformed path is `ErrInvalidJSONPath`
 /// (3143) at Go's character position.
-pub(crate) fn parse_json_path(text: &str) -> Result<JSONPathExpression, EvalError> {
+pub(crate) fn parse_json_path_expr(text: &str) -> Result<JSONPathExpression, EvalError> {
     tidb_datatype::parse_json_path_expr(text)
         .map_err(|error| EvalError::Json(JsonError::InvalidPath(error.position)))
 }
@@ -109,7 +109,7 @@ pub(super) fn json_remove(
         let Some(path) = coerce_str(path_value)? else {
             return Ok(Datum::Null);
         };
-        paths.push(parse_json_path(&path)?);
+        paths.push(parse_json_path_expr(&path)?);
     }
     for path in &paths {
         if path.legs().is_empty() {
@@ -150,7 +150,7 @@ pub(super) fn json_array_append(
             return Ok(Datum::Null);
         };
         let value = json_value(&pair[1], types[1].as_ref())?;
-        let path = parse_json_path(&path)?;
+        let path = parse_json_path_expr(&path)?;
         if path.could_match_multiple_values() {
             return Err(EvalError::Json(JsonError::InvalidPathMultipleSelection));
         }
@@ -204,7 +204,7 @@ pub(super) fn json_array_insert(
         let Some(path) = coerce_str(&pair[0])? else {
             return Ok(Datum::Null);
         };
-        let path = parse_json_path(&path)?;
+        let path = parse_json_path_expr(&path)?;
         if path.could_match_multiple_values() {
             return Err(EvalError::Json(JsonError::InvalidPathMultipleSelection));
         }
@@ -255,7 +255,7 @@ pub(crate) fn parse_json_modify_paths(
         let Some(path) = coerce_str(path_value)? else {
             return Ok(None);
         };
-        paths.push(parse_json_path(&path)?);
+        paths.push(parse_json_path_expr(&path)?);
     }
     Ok(Some(paths))
 }
