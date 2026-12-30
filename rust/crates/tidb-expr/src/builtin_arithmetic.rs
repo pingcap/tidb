@@ -153,28 +153,6 @@ fn set_flen_decimal4_real_or_decimal(
     }
 }
 
-/// Go `types.DecimalLength2Precision`.
-fn decimal_length2_precision(mut length: i64, scale: i64, has_unsigned_flag: bool) -> i64 {
-    if scale > 0 {
-        length -= 1;
-    }
-    if has_unsigned_flag || length > 0 {
-        length -= 1;
-    }
-    length
-}
-
-/// Go `types.Precision2LengthNoTruncation`.
-fn precision2_length_no_truncation(mut length: i64, scale: i64, has_unsigned_flag: bool) -> i64 {
-    if scale > 0 {
-        length += 1;
-    }
-    if has_unsigned_flag || length > 0 {
-        length += 1;
-    }
-    length
-}
-
 /// Go `arithmeticDivideFunctionClass.setType4DivReal`.
 fn set_type4_div_real(ret: &mut FieldType) {
     ret.set_decimal(UNSPECIFIED_LENGTH);
@@ -199,9 +177,9 @@ fn set_type4_div_decimal(ret: &mut FieldType, a: &FieldType, b: &FieldType, div_
         ret.set_flen(MaxDecimalWidth);
         return;
     }
-    let a_prec = decimal_length2_precision(a.flen(), a.decimal(), a.is_unsigned());
+    let a_prec = tidb_datatype::decimal_length2_precision(a.flen(), a.decimal(), a.is_unsigned());
     ret.set_flen_under_limit(a_prec + decb + div_prec_inc);
-    let no_trunc = precision2_length_no_truncation(ret.flen(), ret.decimal(), ret.is_unsigned());
+    let no_trunc = tidb_datatype::precision2_length_no_truncation(ret.flen(), ret.decimal(), ret.is_unsigned());
     ret.set_flen_under_limit(no_trunc);
 }
 

@@ -80,18 +80,6 @@ pub fn insert_encoded_value(sketch: &mut FmSketch, encoded: &[u8]) {
     sketch.insert_hash(sum64(encoded));
 }
 
-/// Hashes encoded row values in order, equivalent to Go's streaming writes.
-pub fn insert_encoded_row<'a>(
-    sketch: &mut FmSketch,
-    encoded_values: impl IntoIterator<Item = &'a [u8]>,
-) {
-    let mut row = Vec::new();
-    for encoded in encoded_values {
-        row.extend_from_slice(encoded);
-    }
-    insert_encoded_value(sketch, &row);
-}
-
 /// Go `hashDatum`: encode one typed datum with the statement time zone, then
 /// hash the exact `codec.EncodeValue` bytes.
 pub fn hash_datum<TZ: TimeZone + 'static>(

@@ -267,21 +267,6 @@ pub fn print_long_time_internal_txn(
     Some(observation)
 }
 
-/// Returns long-running observations for every currently tracked transaction.
-#[must_use]
-pub fn long_running_inner_txns(
-    timestamps: &InnerTxnStartTsBox,
-    now: SystemTime,
-) -> Vec<LongRunningInnerTxn> {
-    timestamps
-        .timestamps
-        .lock()
-        .expect("inner transaction timestamp mutex poisoned")
-        .iter()
-        .filter_map(|start_ts| long_running_inner_txn(now, *start_ts, true))
-        .collect()
-}
-
 /// Source-shaped `GetMinInnerTxnStartTS` with the registry made explicit.
 #[must_use]
 pub fn get_min_inner_txn_start_ts(

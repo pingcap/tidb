@@ -29,11 +29,9 @@
 //! failure's rendering).
 
 mod hypo_index;
-mod indexes;
 #[cfg(test)]
 mod tests_modify_column_type;
 pub use hypo_index::set_advisor_hypo_index;
-pub use indexes::{index_backfill_error};
 
 
 use crate::driver::DriverError;

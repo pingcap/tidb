@@ -653,18 +653,8 @@ impl MutationBuffer {
     }
     /// Consumes current absence checks while preserving staged values.
     pub fn take_presume_not_exists(&self) -> BTreeSet<Key> {
+        let keys: BTreeSet<Key> = self.presume_not_exists_keys().into_iter().map(Key::from_bytes).collect();
         let state = self.state();
-        let keys: BTreeSet<Key> = {
-            let mut iter = state.memdb.iter_with_flags(None, None);
-            let mut keys = BTreeSet::new();
-            while iter.valid() {
-                if iter.flags().has_presume_key_not_exists() {
-                    keys.insert(Key::from_bytes(iter.key().to_vec()));
-                }
-                iter.next().expect("MemDB iteration is local");
-            }
-            keys
-        };
         for key in &keys {
             state.memdb.update_flags(
                 key.as_bytes(),

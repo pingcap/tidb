@@ -126,23 +126,3 @@ pub fn new_auth_salt() -> [u8; HANDSHAKE_SALT_LEN] {
     salt
 }
 
-/// Verifies a candidate account without revealing whether it existed.
-///
-/// Unknown users execute the same SHA-1 verifier with a fixed dummy hash. The
-/// bitwise conjunction deliberately avoids a short-circuit after verification.
-#[must_use]
-pub fn verify_candidate(
-    candidate: Option<&NativePasswordHash>,
-    salt: &[u8],
-    response: &[u8],
-) -> bool {
-    const DUMMY_STAGE_TWO: [u8; NATIVE_PASSWORD_HASH_LEN] = [
-        0x5c, 0x19, 0xf3, 0x71, 0x1e, 0xd0, 0xb5, 0xc7, 0x95, 0xf0, 0x10, 0xc3, 0xf7, 0x58, 0xa4,
-        0x96, 0x1d, 0x49, 0x3f, 0x86,
-    ];
-    let dummy = NativePasswordHash(DUMMY_STAGE_TWO);
-    let matched = candidate.is_some();
-    let verified = candidate.unwrap_or(&dummy).verify(salt, response);
-    matched & verified
-}
-

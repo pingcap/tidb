@@ -1154,9 +1154,7 @@ fn agg_function_mode_strings_and_ordinals_round_trip() {
     for (mode, ordinal, text) in all {
         assert_eq!(mode.ordinal(), ordinal);
         assert_eq!(mode.as_str(), text);
-        assert_eq!(AggFunctionMode::from_ordinal(ordinal), Some(mode));
     }
-    assert_eq!(AggFunctionMode::from_ordinal(5), None);
     assert_eq!(AggFunctionMode::default(), AggFunctionMode::Complete);
 }
 

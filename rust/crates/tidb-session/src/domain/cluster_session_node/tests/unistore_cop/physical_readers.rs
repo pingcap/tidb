@@ -630,7 +630,8 @@ fn the_first_page_holds_the_sessions_minimum() {
                 }
             }
         })));
-        assert_eq!(q(&mut tk, "select id from t_page where v > 1 limit 1"), [["2"]]);
+        // A LIMIT below the first page asks for no page at all.
+        assert_eq!(q(&mut tk, "select id from t_page where v > 1 limit 200"), [["2"], ["3"]]);
         stack.rpc.set_send_hook(None);
         assert_eq!(pages.lock().unwrap().first(), Some(&minimum.unwrap_or(128)));
     }

@@ -462,42 +462,6 @@ impl<'a> SearchPattern<'a> {
     }
 }
 
-/// Returns the byte length of one `type code + payload` binary JSON value.
-pub fn peek_binary_json_len(bytes: &[u8]) -> Result<usize, BinaryJSONError> {
-    let (&type_code, payload) = bytes.split_first().ok_or(BinaryJSONError::InvalidBinary)?;
-    let payload_len = match type_code {
-        crate::JSON_TYPE_CODE_OBJECT | crate::JSON_TYPE_CODE_ARRAY => {
-            let header = payload.get(..8).ok_or(BinaryJSONError::InvalidBinary)?;
-            u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize
-        }
-        crate::JSON_TYPE_CODE_STRING => {
-            let (length, prefix) = crate::binary_json::decode_uvarint(payload)?;
-            prefix + length
-        }
-        crate::JSON_TYPE_CODE_INT64
-        | crate::JSON_TYPE_CODE_UINT64
-        | crate::JSON_TYPE_CODE_FLOAT64
-        | crate::JSON_TYPE_CODE_DATE
-        | crate::JSON_TYPE_CODE_DATETIME
-        | crate::JSON_TYPE_CODE_TIMESTAMP => 8,
-        crate::JSON_TYPE_CODE_LITERAL => 1,
-        crate::JSON_TYPE_CODE_OPAQUE => {
-            let payload = payload.get(1..).ok_or(BinaryJSONError::InvalidBinary)?;
-            let (length, prefix) = crate::binary_json::decode_uvarint(payload)?;
-            1 + prefix + length
-        }
-        crate::JSON_TYPE_CODE_DURATION => 12,
-        _ => return Err(BinaryJSONError::InvalidBinary),
-    };
-    let total = 1_usize
-        .checked_add(payload_len)
-        .ok_or(BinaryJSONError::InvalidBinary)?;
-    if total > bytes.len() {
-        return Err(BinaryJSONError::InvalidBinary);
-    }
-    Ok(total)
-}
-
 /// Implements MySQL JSON_CONTAINS structural containment.
 pub fn contains_binary_json(
     object: &BinaryJSON,
@@ -2275,26 +2239,7 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_json_peek_and_numeric_hash_contract() {
-        for document in [
-            "null",
-            "true",
-            "1",
-            "1.5",
-            r#""hello""#,
-            "[1,2]",
-            r#"{"a":1}"#,
-        ] {
-            let value = json(document);
-            let encoded = value.encoded();
-            assert_eq!(peek_binary_json_len(&encoded).unwrap(), encoded.len());
-            let mut with_suffix = encoded.clone();
-            with_suffix.extend_from_slice(b"suffix");
-            assert_eq!(peek_binary_json_len(&with_suffix).unwrap(), encoded.len());
-        }
-        assert!(peek_binary_json_len(&[]).is_err());
-        assert!(peek_binary_json_len(b"\\bfnrtuz0").is_err());
-
+    fn test_binary_json_numeric_hash_contract() {
         assert_eq!(
             json("3").hash_value().unwrap(),
             json("3.0").hash_value().unwrap()
@@ -2381,16 +2326,14 @@ mod tests {
         ));
     }
 
-    /// Complete translation of `pkg/types/json_binary_test.go::TestFunctions`.
+    /// Go `pkg/types/json_binary_test.go::TestFunctions`; its
+    /// `PeekBytesAsJSON` cases are in `tidb-codec/tests/json_source.rs`.
     #[test]
     fn test_functions() {
-        let source = b"\\bfnrtuz0";
         assert_eq!(
             crate::unquote_json_string("\\bfnrtuz0").unwrap(),
             "\u{8}fnrtuz0"
         );
-        assert!(peek_binary_json_len(source).is_err());
-        assert!(peek_binary_json_len(b"").is_err());
     }
 
     #[test]

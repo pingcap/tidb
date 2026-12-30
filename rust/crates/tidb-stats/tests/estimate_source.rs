@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use tidb_datatype::Datum;
 use tidb_murmur3::sum64;
-use tidb_stats::cmsketch::encode_integer_datum_value;
+use tidb_codec::encode_value;
 use tidb_stats::estimate::set_internal_check_enabled;
 use tidb_stats::{estimate_global_singleton_by_sketches, estimate_ndv_by_gee, FmSketch};
 
@@ -39,7 +39,7 @@ fn sketches_from_integer_samples(
     for &sample in samples {
         *counts.entry(sample).or_insert(0_usize) += 1;
         let encoded =
-            encode_integer_datum_value(&Datum::new_int(sample)).expect("integer EncodeValue");
+            encode_value(&[Datum::new_int(sample)]).expect("integer EncodeValue");
         ndv.insert_hash(sum64(&encoded));
     }
     for &sample in samples {
@@ -47,7 +47,7 @@ fn sketches_from_integer_samples(
             continue;
         }
         let encoded =
-            encode_integer_datum_value(&Datum::new_int(sample)).expect("integer EncodeValue");
+            encode_value(&[Datum::new_int(sample)]).expect("integer EncodeValue");
         singletons.insert_hash(sum64(&encoded));
         counts.remove(&sample);
     }

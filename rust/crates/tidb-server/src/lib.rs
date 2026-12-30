@@ -117,11 +117,7 @@ mod stat;
 mod status_transport;
 mod user_connections;
 pub use auth_exchange::{
-    decode_client_packet, AuthClientResponse, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
-    AUTH_MORE_DATA_PREFIX, 
-};
-pub use auth_plugin_registry::{
-    AuthPluginAdmission, AuthPluginDescriptor, AuthPluginRegistry, AuthPluginRegistryError,
+    AuthExchangeError, AuthSwitchRequest, 
 };
 use cluster_boot::run_cluster_session_node_with_spill;
 pub use cluster_session_node::ClusterServerSession;
@@ -142,7 +138,7 @@ pub use conn::{
 };
 pub use mysql_tls::{resolve_server_tls, ClientStream, MysqlServerTls, MysqlTlsError};
 pub use native_password::{
-    new_auth_salt, verify_candidate, NativePasswordHash, NativePasswordHashError,
+    new_auth_salt, NativePasswordHash, NativePasswordHashError,
     HANDSHAKE_SALT_LEN, NATIVE_PASSWORD_HASH_LEN,
 };
 pub use node_config::{NodeConfig, NodeConfigError, NodeOptions};

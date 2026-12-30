@@ -32,8 +32,6 @@
 
 use tidb_terror::MysqlError;
 use tidb_kv::driver::transaction_error::WriteConflictArgs;
-use crate::driver_error::to_tidb_err;
-use crate::driver_error::ConvertedDriverError;
 
 
 /// Go `ExecStmt.retryCount` and `handlePessimisticLockError`'s retry gate.
@@ -140,31 +138,10 @@ fn write_conflict_error(detail: &str) -> MysqlError {
     )
 }
 
-/// The SQL error of a backoff that ran out: the class's sentinel (client-go
-/// `longestSleepCfg.err`, what `bo.Backoff` returns), through `ToTiDBErr`;
-/// one `ToTiDBErr` does not convert stands as it is.
-#[must_use]
-pub fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTerminal, detail: &str) -> MysqlError {
-    use tikv_client::retry::RetryTerminal;
-    let sentinel = match terminal {
-        RetryTerminal::Static(error) => tikv_client::Error::Static(error),
-        RetryTerminal::PdServerTimeout => {
-            tikv_client::Error::PdServerTimeout(tikv_client::error::new_pd_server_timeout(detail))
-        }
-    };
-    match to_tidb_err(&sentinel) {
-        ConvertedDriverError::Terror(converted) => {
-            tidb_terror::MysqlError::from_terror(&converted)
-        }
-        // Go returns the sentinel itself.
-        ConvertedDriverError::Passthrough => tidb_terror::MysqlError::unknown(sentinel.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        assertion_failed_sql_error, backoff_exhausted_to_sql_error, go_error_to_sql_error,
+        assertion_failed_sql_error, go_error_to_sql_error,
         lock_error_to_sql_error, write_conflict_sql_error,
     };
     use tidb_errno::errcode::ErrLockAcquireFailAndNoWaitSet;
@@ -180,6 +157,23 @@ mod tests {
     /// `PessimisticTxn.MaxRetryCount`; past it the statement fails with
     /// `pessimistic lock retry limit reached`, a limit lowered between
     /// retries applying at once.
+    /// The error of a backoff whose time `kind` spent, as a statement answers
+    /// it: client-go's `longestSleepCfg.err` through `ToTiDBErr`.
+    fn exhausted(kind: tikv_client::retry::RetryConfig) -> tidb_terror::MysqlError {
+        use crate::driver_error::{to_tidb_err, ConvertedDriverError};
+        let error: tikv_client::Error = tikv_client::retry::RetryError::Exhausted {
+            max_sleep_ms: 0,
+            terminal: Some(kind.terminal_error),
+            reason: String::new(),
+            recent_errors: Vec::new(),
+        }
+        .into();
+        match to_tidb_err(&error) {
+            ConvertedDriverError::Terror(converted) => tidb_terror::MysqlError::from_terror(&converted),
+            ConvertedDriverError::Passthrough => tidb_terror::MysqlError::unknown(error.to_string()),
+        }
+    }
+
     #[test]
     fn statement_retries_obey_the_live_max_retry_count() {
         use tidb_config::config_tree::config::update_global;
@@ -283,10 +277,7 @@ mod tests {
         let region = go_error_to_sql_error(&tikv_client::Error::StringError("epoch not match".to_owned()));
         assert_eq!(region.code, 1105);
         assert_eq!(region.message, "epoch not match");
-        let scheduling = backoff_exhausted_to_sql_error(
-            tikv_client::retry::BO_REGION_SCHEDULING.terminal_error,
-            "region scheduling exhausted",
-        );
+        let scheduling = exhausted(tikv_client::retry::BO_REGION_SCHEDULING);
         assert_eq!(scheduling.code, ErrRegionUnavailable);
     }
 
@@ -366,8 +357,7 @@ mod tests {
         ];
 
         for (kind, expected_code, expected_passthrough) in cases {
-            let detail = format!("{} backoffer exhausted", kind.name);
-            let error = backoff_exhausted_to_sql_error(kind.terminal_error, &detail);
+            let error = exhausted(kind);
             match expected_code {
                 Some(code) => assert_eq!(error.code, code, "{kind:?}: {}", error.message),
                 None => {

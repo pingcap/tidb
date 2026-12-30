@@ -148,7 +148,7 @@ mod tests {
         assert!(reloaded.admits_account_tls_peer("cert", "127.0.0.1", true, true, Some(&peer)));
         assert!(!reloaded.admits_account_tls_peer("cert", "127.0.0.1", true, false, Some(&peer)));
         assert!(!reloaded.admits_account_tls_peer("cert", "127.0.0.1", false, true, Some(&peer)));
-        assert!(!reloaded.admits_account_tls("cert", "127.0.0.1", true, true));
+        assert!(!reloaded.admits_account_tls_peer("cert", "127.0.0.1", true, true, None));
         assert!(reloaded.rename_user("cert", "%", "renamed", "%"));
         assert_eq!(reloaded.global_priv_rows()[0].priv_json, raw);
         assert!(reloaded.admits_account_tls_peer("renamed", "127.0.0.1", true, true, Some(&peer)));

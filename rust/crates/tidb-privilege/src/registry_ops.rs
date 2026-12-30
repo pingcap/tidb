@@ -1520,18 +1520,6 @@ impl PrivilegeRegistry {
         self.global_priv.lock().unwrap().clone()
     }
 
-    /// Checks the independently matched global_priv host pattern, as Go does.
-    pub fn admits_account_tls(
-        &self,
-        user: &str,
-        host: &str,
-        is_tls: bool,
-        verified_client: bool,
-    ) -> bool {
-        let _view = self.read_view();
-        self.admits_account_tls_peer(user, host, is_tls, verified_client, None)
-    }
-
     /// Compares specified properties only with evidence from a verified socket.
     pub fn admits_account_tls_peer(
         &self,

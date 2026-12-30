@@ -16,8 +16,7 @@
 
 use tidb_mysql::consts::AuthSwitchRequest;
 use tidb_server::{
-    decode_client_packet, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
-    AUTH_MORE_DATA_PREFIX, 
+    AuthExchangeError, AuthSwitchRequest,
 };
 
 #[test]
@@ -64,39 +63,6 @@ fn auth_switch_request_preserves_go_plugin_and_challenge_field_order() {
         AuthSwitchRequest::parse_payload(&request.encode_payload()),
         Ok(request)
     );
-}
-
-#[test]
-fn auth_more_data_adds_only_the_protocol_prefix() {
-    // Source: pkg/privilege/conn/conn.go:19-30 and pkg/server/conn.go:2901-2907.
-    let more = AuthMoreData::new([0x10_u8, 0x00, 0xff]);
-    assert_eq!(
-        more.encode_payload(),
-        [AUTH_MORE_DATA_PREFIX, 0x10, 0x00, 0xff]
-    );
-    let framed = more.encode_packet(4).expect("frame");
-    assert_eq!(&framed[..4], &[4, 0, 0, 4]);
-    assert_eq!(
-        AuthMoreData::parse_payload(&more.encode_payload()),
-        Ok(more)
-    );
-    assert_eq!(
-        AuthMoreData::parse_payload(&[AuthSwitchRequest]),
-        Err(AuthExchangeError::UnexpectedHeader {
-            expected: AUTH_MORE_DATA_PREFIX,
-            received: Some(AuthSwitchRequest),
-        })
-    );
-}
-
-#[test]
-fn client_auth_response_is_opaque_and_framed_without_verification() {
-    // Source: pkg/privilege/conn/conn.go:19-30. ReadPacket returns the
-    // plugin response bytes; password comparison belongs to AuthenticateUser
-    // and is intentionally not implemented by this transport leaf.
-    let framed = [3_u8, 0, 0, 9, 0xde, 0xad, 0xbe];
-    let response = decode_client_packet(&framed, 9).expect("client packet");
-    assert_eq!(response.bytes, [0xde, 0xad, 0xbe]);
 }
 
 #[test]

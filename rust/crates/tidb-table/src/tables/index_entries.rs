@@ -33,7 +33,7 @@ use tidb_tablecodec::table_key::encode_index_seek_key;
 use tidb_codec::Encoder;
 use tidb_datatype::{is_bin_collation, Datum, SessionTimeZone};
 use tidb_tablecodec::{
-    datum_with_prefix_len, decode_handle_in_index_value, decode_index_values_from_columns, TempIndexValueElem,
+    datum_with_prefix_len, decode_handle_in_index_value, TempIndexValueElem,
     encode_truncated_index_key, generate_index_value, render_index_values_from_columns,
     skip_index_key_columns,
     index_kv_is_unique, IndexColumn as CodecIndexColumn, IndexInfo as CodecIndexInfo,
@@ -424,19 +424,6 @@ impl TableCommon {
             iterator.close();
         }
         Ok(entries)
-    }
-
-    /// The values an index entry `key`/`value` holds.
-    pub fn index_entry_values_for_check(
-        &self,
-        index: &Index,
-        key: &[u8],
-        value: &[u8],
-        zone: &SessionTimeZone,
-    ) -> Result<Vec<Datum>, KvTableError> {
-        let columns = build_rowcodec_col_info_for_index_columns(&index.read(), &self.read_meta());
-        decode_index_values_from_columns(self.use_new_collation, Some(zone), &columns, key, value)
-            .map_err(|error| KvTableError::Decode(format!("{error:?}")))
     }
 
     /// Go `index.Exist(ec, loc, txn, indexedValues, h)`: every entry key the
@@ -2236,15 +2223,6 @@ mod tests {
         let value_key = Encoder::new(false).encode_key(&[Datum::Bytes(vec![0xc3])]).unwrap();
         let expected = encode_index_seek_key(1, 2, &value_key);
         let value = 7_i64.to_be_bytes();
-        assert_eq!(
-            table
-                .index_entry_values_for_check(&index, &entry.key, &value, &zone)
-                .unwrap(),
-            vec![Datum::new_collation_string_datum(
-                vec![0xc3],
-                Collation::Utf8Mb4Bin,
-            )],
-        );
         assert_eq!(
             table
                 .gen_index_value_from_index(&index, &entry.key, &value)

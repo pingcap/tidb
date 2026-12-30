@@ -18,7 +18,7 @@ use std::fmt;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, TimeZone, Timelike, Utc};
 
 use crate::{
-    check_fsp, get_last_day, CoreTime, Decimal, FspError, MySqlDuration, PackedTime,
+    check_fsp, get_last_day, CoreTime, Decimal, FspError, MySqlDuration,
     TimeConversionError,
 };
 
@@ -161,8 +161,8 @@ pub fn from_go_time<TZ: TimeZone>(value: DateTime<TZ>) -> CoreTime {
     )
 }
 
-/// Rounds a timezone-aware datetime to TiDB's fractional precision.
-pub fn round_datetime_fraction<TZ: TimeZone>(
+/// Go `types.RoundFrac`: `value` rounded half up to `fsp` fractional digits.
+pub fn round_frac<TZ: TimeZone>(
     value: DateTime<TZ>,
     fsp: i64,
 ) -> Result<DateTime<TZ>, TimeError> {
@@ -175,8 +175,8 @@ pub fn round_datetime_fraction<TZ: TimeZone>(
         .ok_or(TimeError::OutOfRange("rounded value"))
 }
 
-/// Truncates a timezone-aware datetime to TiDB's fractional precision.
-pub fn truncate_datetime_fraction<TZ: TimeZone>(
+/// Go `types.TruncateFrac`: `value` cut to `fsp` fractional digits.
+pub fn truncate_frac<TZ: TimeZone>(
     value: DateTime<TZ>,
     fsp: i64,
 ) -> Result<DateTime<TZ>, TimeError> {
@@ -803,15 +803,18 @@ impl Time {
     /// # Errors
     /// An invalid `fsp`.
     pub fn from_packed_uint(packed: u64, kind: TimeType, fsp: i64) -> Result<Self, TimeError> {
-        let parts = PackedTime::from_raw(packed).parts();
+        let ymdhms = packed >> 24;
+        let ymd = ymdhms >> 17;
+        let ym = ymd >> 5;
+        let hms = ymdhms & 0x1ffff;
         let core = CoreTime::from_date(
-            parts.year,
-            parts.month,
-            parts.day,
-            parts.hour,
-            parts.minute,
-            parts.second,
-            parts.microsecond,
+            (ym / 13) as u16,
+            (ym % 13) as u8,
+            (ymd & 0x1f) as u8,
+            (hms >> 12) as u8,
+            ((hms >> 6) & 0x3f) as u8,
+            (hms & 0x3f) as u8,
+            (packed & 0x00ff_ffff) as u32,
         );
         Self::new(core, kind, fsp)
     }
@@ -1760,7 +1763,7 @@ mod tests {
                 .with_nanosecond(nanosecond)
                 .unwrap();
             assert_eq!(
-                round_datetime_fraction(value, 0).unwrap().second(),
+                round_frac(value, 0).unwrap().second(),
                 expected_second
             );
         }
@@ -1778,10 +1781,10 @@ mod tests {
             .unwrap()
             .with_nanosecond(111_111)
             .unwrap();
-        assert_eq!(round_datetime_fraction(first, 0).unwrap().second(), 10);
-        assert_eq!(round_datetime_fraction(second, 0).unwrap().second(), 10);
-        assert_eq!(truncate_datetime_fraction(first, 0).unwrap().second(), 10);
-        assert_eq!(truncate_datetime_fraction(second, 0).unwrap().second(), 10);
+        assert_eq!(round_frac(first, 0).unwrap().second(), 10);
+        assert_eq!(round_frac(second, 0).unwrap().second(), 10);
+        assert_eq!(truncate_frac(first, 0).unwrap().second(), 10);
+        assert_eq!(truncate_frac(second, 0).unwrap().second(), 10);
         assert_eq!(date_fsp("2004-01-01 12:00:00.1111111"), 7);
     }
 
@@ -1795,7 +1798,7 @@ mod tests {
                 .with_nanosecond(nanosecond)
                 .unwrap();
             assert_eq!(
-                truncate_datetime_fraction(value, 0).unwrap().second(),
+                truncate_frac(value, 0).unwrap().second(),
                 expected_second
             );
         }
@@ -1962,6 +1965,20 @@ mod tests {
         let expected_hms = (24_u64 << 12) | (60_u64 << 6) | 60;
         let expected = ((expected_ymd << 17 | expected_hms) << 24) | 1_000_000;
         assert_eq!(time.to_packed_uint(), Ok(expected));
+    }
+
+    /// Go `Time.FromPackedUint` undoes `Time.ToPackedUint`.
+    #[test]
+    fn a_packed_time_unpacks_to_its_fields() {
+        for (core, packed) in [
+            (CoreTime::from_date(0, 0, 0, 0, 0, 0, 0), 0),
+            (CoreTime::from_date(2011, 1, 1, 0, 0, 0, 0), 0x1988_0200_0000_0000),
+            (CoreTime::from_date(2000, 6, 1, 10, 11, 12, 999_999), 0x1965_82a2_cc0f_423f),
+        ] {
+            let time = Time::new(core, TimeType::DateTime, 6).unwrap();
+            assert_eq!(time.to_packed_uint(), Ok(packed));
+            assert_eq!(Time::from_packed_uint(packed, TimeType::DateTime, 6), Ok(time));
+        }
     }
 
     /// Complete translation of `pkg/types/time_test.go::TestCheckTimestamp`.

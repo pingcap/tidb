@@ -506,14 +506,6 @@ fn id_before(next: u64, unsigned: bool) -> Option<u64> {
     }
 }
 
-/// The counter that makes `next` the next id, for a forced rebase.
-fn checked_force_rebase_base(next: u64, unsigned: bool) -> Result<u64, AutoIdError> {
-    if next == 0 {
-        return Err(AutoIdError::Exhausted);
-    }
-    id_before(next, unsigned).ok_or(AutoIdError::Exhausted)
-}
-
 /// True when `value` ranks after `other` in the column's domain.
 #[must_use]
 pub const fn exceeds(value: u64, other: u64, unsigned: bool) -> bool {
@@ -1055,49 +1047,6 @@ impl AutoIdAllocator {
     pub fn rebase_to_next(&self, next: u64) -> Result<(), AutoIdStoreError> {
         id_before(next, self.unsigned).map_or(Ok(()), |base| self.rebase(base))
     }
-    /// Go `onRebaseAutoID`'s preparation: without FORCE the requested next id
-    /// is raised to `NextGlobalAutoID` (`adjustNewBaseToNextGlobalID`).
-    pub fn prepare_rebase_to_next(
-        &self,
-        next: u64,
-        force: bool,
-    ) -> Result<PreparedAutoIdRebase, AutoIdError> {
-        let adjusted = if force {
-            checked_force_rebase_base(next, self.unsigned)?;
-            next
-        } else {
-            let global = self.next_global().map_err(AutoIdError::Store)?;
-            if exceeds(global, next, self.unsigned) {
-                global
-            } else {
-                next
-            }
-        };
-        Ok(PreparedAutoIdRebase {
-            allocator: self.clone(),
-            requested: next,
-            next: adjusted,
-            force,
-        })
-    }
-    /// Go `ForceRebase`: the next ID is `next`, even below the current one.
-    pub fn force_rebase_to_next(&self, next: u64) -> Result<(), AutoIdError> {
-        let base = checked_force_rebase_base(next, self.unsigned)?;
-        match &self.backend {
-            AllocatorBackend::Cached(c) => c.force_rebase_to_next(next),
-            AllocatorBackend::Service(s) => s
-                .rebase(
-                    &AutoIdCall::with_timeout(Duration::from_secs(30)),
-                    base,
-                    true,
-                )
-                .map_err(AutoIdError::Store),
-            AllocatorBackend::InMemory(m) => {
-                m.force_rebase(base);
-                Ok(())
-            }
-        }
-    }
     /// Drops the cached range, so the next ID reads the counter.
     pub fn forget_reservation(&self) {
         if let AllocatorBackend::Cached(c) = &self.backend {
@@ -1116,45 +1065,6 @@ impl AutoIdAllocator {
                 Ok(())
             }
         }
-    }
-}
-
-/// A validated DDL rebase that retains the live allocator without changing it.
-/// The statement owner executes it only after all ALTER actions are prepared.
-#[derive(Debug)]
-pub struct PreparedAutoIdRebase {
-    allocator: AutoIdAllocator,
-    requested: u64,
-    next: u64,
-    force: bool,
-}
-
-impl PreparedAutoIdRebase {
-    /// The next id the statement asked for.
-    pub const fn requested(&self) -> u64 {
-        self.requested
-    }
-
-    /// The next id the rebase establishes: the request, raised to
-    /// `NextGlobalAutoID` without FORCE.
-    pub const fn next(&self) -> u64 {
-        self.next
-    }
-
-    /// Go `onRebaseAutoID` then the schema reload: the shared counter moves
-    /// (`Rebase(newBase-1, false)` or `ForceRebase`), and `filterAllocators`
-    /// drops the table's allocator of that type, so the next draw starts a
-    /// fresh reservation at the default step.
-    pub fn execute(self) -> Result<(), AutoIdError> {
-        if self.force {
-            self.allocator.force_rebase_to_next(self.next)?;
-        } else {
-            self.allocator
-                .rebase_to_next(self.next)
-                .map_err(AutoIdError::Store)?;
-        }
-        self.allocator.forget_reservation();
-        Ok(())
     }
 }
 
@@ -1463,28 +1373,6 @@ impl CachedAutoIdAllocator {
     /// the domain has no predecessor and leaves the counter alone.
     pub fn rebase_to_next(&self, next: u64) -> Result<(), AutoIdStoreError> {
         id_before(next, self.unsigned).map_or(Ok(()), |base| self.rebase(base))
-    }
-
-    /// Go `ALTER TABLE ... FORCE AUTO_INCREMENT = n`: discard any local
-    /// reservation and replace the global base so the next allocation is
-    /// exactly `n`, even when that moves the counter backwards.
-    pub fn force_rebase_to_next(&self, next: u64) -> Result<(), AutoIdError> {
-        let base = checked_force_rebase_base(next, self.unsigned)?;
-        let mut cache = self.state.cache.lock().expect("auto id cache poisoned");
-        self.store()
-            .force_rebase(base, self.unsigned)
-            .map_err(AutoIdError::Store)?;
-        *cache = AutoIdRange {
-            base,
-            // An empty reservation is deliberately encoded with end == 0,
-            // even when `base` is nonzero: the next allocation must take the
-            // normal initial-size reservation from the forced global base,
-            // not adapt a fresh cache as though it had just consumed a range.
-            end: 0,
-            step: self.initial_step,
-            last_reserve_at: Instant::now(),
-        };
-        Ok(())
     }
 
     /// Drops any range this allocator still holds, so the next allocation
@@ -1925,75 +1813,6 @@ mod tests {
             Err(AutoIdStoreError::new("injected"))
         );
         let cache = allocator.state.cache.lock().unwrap();
-        assert_eq!((cache.base, cache.end), (0, 0));
-    }
-
-    #[test]
-    fn force_rebase_discards_the_reserved_range() {
-        let (store, allocator) = allocator(false);
-        assert_eq!(allocator.alloc(1, 1), Ok(1));
-        assert_eq!(allocator.alloc(1, 1), Ok(2));
-        // The dynamic allocator has already reserved a range past 2. FORCE
-        // must replace both that cache and the shared home, or a later insert
-        // would keep handing out the stale reserved ids instead of 2.
-        allocator.force_rebase_to_next(2).unwrap();
-        assert_eq!(allocator.alloc(1, 1), Ok(2));
-        assert_eq!(store.last.load(Ordering::SeqCst), DEFAULT_AUTO_ID_STEP + 1);
-        assert_eq!(
-            allocator.force_rebase_to_next(0),
-            Err(AutoIdError::Exhausted)
-        );
-    }
-
-    #[test]
-    fn prepared_rebase_retains_the_live_allocator() {
-        let (store, cached) = allocator(false);
-        let allocator = AutoIdAllocator {
-            backend: AllocatorBackend::Cached(cached),
-            unsigned: false,
-        };
-        let rebase = allocator.prepare_rebase_to_next(2, false).unwrap();
-        assert_eq!(global_next(&store), 1, "preparation does not reserve IDs");
-        // Interleave another holder's allocations while the DDL is prepared.
-        let writer = allocator.clone();
-        assert_eq!(writer.alloc(1, 1), Ok(1));
-        assert_eq!(writer.alloc(1, 1), Ok(2));
-        rebase.execute().unwrap();
-        // Go's schema reload drops the allocator: the next draw reserves past
-        // the range the writer held.
-        let next = DEFAULT_AUTO_ID_STEP + 1;
-        assert_eq!(writer.alloc(1, 1), Ok(next));
-        assert_eq!(allocator.alloc(1, 1), Ok(next + 1));
-
-        let force = allocator.prepare_rebase_to_next(2, true).unwrap();
-        assert_eq!(writer.alloc(1, 1), Ok(next + 2), "FORCE is deferred too");
-        force.execute().unwrap();
-        assert_eq!(writer.alloc(1, 1), Ok(2), "execution keeps FORCE semantics");
-    }
-
-    #[test]
-    fn prepared_rebase_preserves_store_errors_and_validates_without_writes() {
-        let allocator = AutoIdAllocator::over(Arc::new(FailingStore), 1);
-        let injected = AutoIdError::Store(AutoIdStoreError::new("injected"));
-        // Without FORCE, Go reads `NextGlobalAutoID` before rebasing.
-        assert_eq!(
-            allocator.prepare_rebase_to_next(100, false).unwrap_err(),
-            injected
-        );
-        let rebase = allocator.prepare_rebase_to_next(100, true).unwrap();
-        assert_eq!(rebase.execute(), Err(injected));
-        assert!(matches!(
-            allocator.prepare_rebase_to_next(0, true),
-            Err(AutoIdError::Exhausted)
-        ));
-        assert!(matches!(
-            allocator.prepare_rebase_to_next(i64::MIN as u64, true),
-            Err(AutoIdError::Exhausted)
-        ));
-        let AllocatorBackend::Cached(cached) = &allocator.backend else {
-            panic!("cached allocator")
-        };
-        let cache = cached.state.cache.lock().unwrap();
         assert_eq!((cache.base, cache.end), (0, 0));
     }
 

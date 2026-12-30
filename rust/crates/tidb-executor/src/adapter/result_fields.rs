@@ -18,10 +18,7 @@
 
 use tidb_datatype::FieldTypeCode;
 use tidb_charset::Collation;
-use tidb_datatype::{FieldNameMetadata, IdentifierMetadata};
-use tidb_mysql::consts::MaxAliasIdentifierLen;
-
-
+use tidb_datatype::FieldNameMetadata;
 
 
 /// Source metadata required by `ConvertColumnInfo`.
@@ -60,93 +57,10 @@ pub struct ResultFieldMetadata {
     pub field_type: ResultFieldTypeMetadata,
 }
 
-/// Output shape produced by Go's `colNames2ResultFields` adapter helper.
-///
-/// This keeps the two CIStr spellings and the source `ColumnInfo` name/type
-/// separate from [`ResultFieldMetadata`], whose string fields are the wire
-/// conversion view. Use [`AdaptedResultField::as_result_field`] when the
-/// caller intentionally projects this shape into that view.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AdaptedResultField {
-    /// Source `ColumnInfo.Name` after expression fallback.
-    pub column_name: IdentifierMetadata,
-    /// Source `ResultField.ColumnAsName`, truncated to the compatibility
-    /// limit independently for `O` and `L`.
-    pub column_as_name: IdentifierMetadata,
-    /// Whether the source expression had no original column name.
-    pub empty_org_name: bool,
-    /// Source `TableInfo.Name` (`OrigTblName`).
-    pub original_table: IdentifierMetadata,
-    /// Source `ResultField.TableAsName`.
-    pub table: IdentifierMetadata,
-    /// Source `ResultField.DBName`, including default database fallback.
-    pub database: IdentifierMetadata,
-    /// Return field type copied from the matching schema column.
-    pub field_type: ResultFieldTypeMetadata,
-}
-
-
-impl AdaptedResultField {
-    /// Projects the adapter output into the metadata view consumed by the
-    /// protocol column conversion leaf.
-    pub fn as_result_field(&self) -> ResultFieldMetadata {
-        ResultFieldMetadata {
-            schema: self.database.original.clone(),
-            table: self.table.original.clone(),
-            org_table: self.original_table.original.clone(),
-            name: self.column_as_name.original.clone(),
-            org_name: self.column_name.original.clone(),
-            empty_org_name: self.empty_org_name,
-            field_type: self.field_type.clone(),
-        }
-    }
-}
-
-/// Ports `pkg/executor/adapter.go::colNames2ResultFields` for source-shaped
-/// names and return types.
-///
-/// Go's helper assumes that the schema and output-name slices have identical
-/// lengths; this function preserves that contract with an assertion rather
-/// than introducing a new recoverable error path.
-pub fn col_names_to_result_fields(
-    schema: &[ResultFieldTypeMetadata],
-    names: &[FieldNameMetadata],
-    default_db: &str,
-) -> Vec<AdaptedResultField> {
-    assert_eq!(schema.len(), names.len());
-    let default_database = IdentifierMetadata::new(default_db);
-    schema
-        .iter()
-        .zip(names)
-        .map(|(field_type, name)| {
-            let database = if name.database.lower.is_empty() && !name.table.lower.is_empty() {
-                default_database.clone()
-            } else {
-                name.database.clone()
-            };
-            let (column_name, empty_org_name) = if name.original_column.lower.is_empty() {
-                (name.column.clone(), true)
-            } else {
-                (name.original_column.clone(), false)
-            };
-            AdaptedResultField {
-                column_name,
-                column_as_name: truncate_alias(&name.column),
-                empty_org_name,
-                original_table: name.original_table.clone(),
-                table: name.table.clone(),
-                database,
-                field_type: field_type.clone(),
-            }
-        })
-        .collect()
-}
-
-/// [`col_names_to_result_fields`] then [`AdaptedResultField::as_result_field`]
-/// with each field renamed to its `display_names` entry, built directly: a
-/// result set sends these with every execute, and the intermediate fields
-/// copied each name in both cases and the alias it then replaced.
-pub fn col_names_to_result_field_metadata<'a, 'n>(
+/// Go `colNames2ResultFields`. The column's display name comes from
+/// `display_names`: the executor resolved it, already cut to Go's
+/// `MaxAliasIdentifierLen` bytes.
+pub fn col_names_2_result_fields<'a, 'n>(
     schema: &[ResultFieldTypeMetadata],
     names: impl IntoIterator<Item = &'n FieldNameMetadata, IntoIter: ExactSizeIterator>,
     default_db: &str,
@@ -182,53 +96,37 @@ pub fn col_names_to_result_field_metadata<'a, 'n>(
         .collect()
 }
 
-fn truncate_alias(identifier: &IdentifierMetadata) -> IdentifierMetadata {
-    IdentifierMetadata {
-        original: tidb_ast::Name::from(truncate_alias_part(&identifier.original)),
-        lower: tidb_ast::Name::from(truncate_alias_part(&identifier.lower)),
-    }
-}
-
-fn truncate_alias_part(value: &str) -> String {
-    tidb_hack::raw_bytes::byte_prefix(value, MaxAliasIdentifierLen).0.into_owned()
-}
-
 #[cfg(test)]
-mod direct_metadata_tests {
+mod tests {
     use super::*;
+    use tidb_datatype::IdentifierMetadata;
 
-    /// The direct builder answers what the adapted fields renamed to their
-    /// display names do: default database filled for a table column only, the
-    /// original column or (for a computed one) the column as the org name.
+    /// The default database fills in for a table's column only, and a
+    /// computed column is its own original name.
     #[test]
-    fn direct_metadata_equals_the_adapted_fields_renamed() {
+    fn a_result_field_names_its_column_as_go() {
         let id = IdentifierMetadata::new;
-        let names = vec![
+        let names = [
             FieldNameMetadata { database: id(""), table: id("T"), original_table: id("t"), column: id("C"), original_column: id("c") },
             FieldNameMetadata { database: id("Db"), table: id("t"), original_table: id("t"), column: id("x"), original_column: id("") },
             FieldNameMetadata { database: id(""), table: id(""), original_table: id(""), column: id("1+1"), original_column: id("") },
         ];
-        let field_type = tidb_datatype::FieldType::new(FieldTypeCode::VarString);
-        let schema = vec![
-            ResultFieldTypeMetadata {
-                code: field_type.code(),
-                flags: 0,
-                flen: None,
-                decimal: None,
-                collation: field_type.collation(),
-            };
-            names.len()
-        ];
-        let display = ["c_shown", "x", "1+1"];
-        let expected: Vec<ResultFieldMetadata> = col_names_to_result_fields(&schema, &names, "test")
-            .iter()
-            .zip(display)
-            .map(|(field, name)| {
-                let mut field = field.as_result_field();
-                field.name = name.into();
-                field
-            })
-            .collect();
-        assert_eq!(col_names_to_result_field_metadata(&schema, &names, "test", display), expected);
+        let field_type = ResultFieldTypeMetadata {
+            code: FieldTypeCode::VarString,
+            flags: 0,
+            flen: Some(4),
+            decimal: None,
+            collation: Collation::Utf8Mb4Bin,
+        };
+        let fields = col_names_2_result_fields(&vec![field_type; 3], &names, "Test", ["d1", "d2", "d3"]);
+        let text = |field: &ResultFieldMetadata| {
+            [&field.schema, &field.table, &field.org_table, &field.name, &field.org_name].map(|name| name.to_string())
+        };
+        assert_eq!(fields.iter().map(text).collect::<Vec<_>>(), [
+            ["Test", "T", "t", "d1", "c"],
+            ["Db", "t", "t", "d2", "x"],
+            ["", "", "", "d3", "1+1"],
+        ]);
+        assert_eq!(fields.iter().map(|field| field.empty_org_name).collect::<Vec<_>>(), [false, true, true]);
     }
 }

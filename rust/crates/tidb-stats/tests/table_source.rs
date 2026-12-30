@@ -440,7 +440,7 @@ fn source_index_start_lookup_panics_for_empty_column_metadata() {
         table_info_update_ts: 0,
         is_pk_handle: false,
     };
-    let _ = table.index_starting_with_column("x");
+    let _ = table.index_start_with_column("x");
 }
 
 #[test]
@@ -543,7 +543,7 @@ fn source_health_outdated_analysis_and_mv_scaling_match() {
 
     assert_eq!(
         table
-            .index_starting_with_column("c3")
+            .index_start_with_column("c3")
             .unwrap()
             .item_id(),
         3

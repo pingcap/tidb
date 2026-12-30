@@ -22,7 +22,7 @@ use chrono::Utc;
 use tidb_datatype::Datum;
 use tidb_stats::{
     copy_fm_sketch, decode_fm_sketch, encode_fm_sketch, fm_sketch_from_proto, fm_sketch_ndv,
-    fm_sketch_to_proto, hash_datum, hash_row, hash_row_with_error_policy, insert_encoded_row,
+    fm_sketch_to_proto, hash_datum, hash_row, hash_row_with_error_policy,
     insert_encoded_value, insert_row_value, insert_value, merge_fm_sketch, FmSketch,
     FmSketchCodecError, FmSketchProto, MAX_SKETCH_SIZE,
 };
@@ -247,16 +247,6 @@ fn unknown_sketch_fields_are_passed_as_in_go() {
     for short in [&[0x23][..], &[0x25, 0, 0]] {
         assert_eq!(decode(short), Err(Truncated), "{short:x?}");
     }
-}
-
-#[test]
-fn source_encoded_value_and_row_hash_the_same_stream() {
-    let mut value = FmSketch::new(8);
-    insert_encoded_value(&mut value, b"abc");
-    let mut row = FmSketch::new(8);
-    insert_encoded_row(&mut row, [b"a".as_slice(), b"bc".as_slice()]);
-    assert_eq!(value, row);
-    assert_eq!(value.len(), 1);
 }
 
 #[test]

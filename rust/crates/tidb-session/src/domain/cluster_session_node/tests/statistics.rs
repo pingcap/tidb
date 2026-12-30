@@ -103,18 +103,6 @@ fn failed_later_column_usage_batch_requeues_every_entry() {
 }
 
 #[test]
-fn column_usage_timestamp_matches_go_time_format_precision() {
-    let stored = system_time_timestamp(
-        std::time::SystemTime::UNIX_EPOCH
-            + std::time::Duration::from_secs(1_000_000)
-            + std::time::Duration::from_micros(654_321),
-    )
-    .expect("timestamp is representable");
-    assert_eq!(stored.core_time().microsecond(), 0);
-    assert_eq!(stored.fsp(), 6);
-}
-
-#[test]
 fn usage_workers_stop_before_the_shutdown_delta_flush() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(UsageWorkerStop {

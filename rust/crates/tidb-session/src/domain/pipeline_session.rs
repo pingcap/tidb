@@ -184,7 +184,7 @@ pub fn result_set_fields(
         .collect::<Vec<_>>();
     // The display name is the one the executor resolved for the result,
     // which the integration results pin.
-    tidb_executor::adapter::col_names_to_result_field_metadata(
+    tidb_executor::adapter::col_names_2_result_fields(
         &schema,
         output_names.iter(),
         current_db,

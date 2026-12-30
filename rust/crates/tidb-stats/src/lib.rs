@@ -72,10 +72,9 @@ pub use analyze_jobs::{
 };
 pub use analyze_version_policy::analyze_version_matches;
 pub use builder::{
-    build_column, build_column_hist, build_hist_and_topn, try_build_column_histogram,
-    try_build_column_histogram_in_place, try_build_hist_and_topn, build_hist_and_top_n,
-    try_build_hist_and_topn_tracked, BuilderMemoryBuffer, ComparedBytesResult,
-    HistogramAndTopN, HistogramBuildError, SampleCollector, SampleItem, SequentialRangeChecker,
+    build_column, build_column_hist, build_hist_and_top_n, try_build_column_histogram,
+    try_build_column_histogram_in_place, HistogramAndTopN, SampleCollector, SampleItem,
+    SequentialRangeChecker,
 };
 pub use cmsketch::{
     check_empty_topns, cm_sketch_and_top_n_from_proto, decode_cmsketch,
@@ -100,8 +99,7 @@ pub use fmsketch::{copy_fm_sketch, fm_sketch_ndv, merge_fm_sketch, FmSketch, Ndv
 pub use partition_ndv::PartitionNdvMerger;
 pub use fmsketch_codec::{
     decode_fm_sketch, encode_fm_sketch, fm_sketch_from_proto, fm_sketch_to_proto, hash_datum,
-    hash_datum_with_error_policy, hash_row, hash_row_with_error_policy, insert_encoded_row,
-    insert_encoded_value, insert_row_value, insert_row_value_with_error_policy, insert_value,
+    hash_datum_with_error_policy, hash_row, hash_row_with_error_policy, insert_encoded_value, insert_row_value, insert_row_value_with_error_policy, insert_value,
     insert_value_with_error_policy, FmSketchCodecError, FmSketchProto,
 };
 pub use histogram::{Bucket, Histogram, HistogramAllocation};

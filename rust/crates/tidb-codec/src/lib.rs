@@ -24,7 +24,6 @@ use tidb_jemalloc as _;
 mod bytes;
 mod datum;
 mod decimal;
-mod duration;
 mod error;
 mod float;
 mod hash_chunk_row;
@@ -32,15 +31,13 @@ mod join_keys;
 mod json;
 mod number;
 mod package;
-mod temporal;
-mod value;
 
 pub use bytes::{
     decode_bytes, decode_bytes_desc, decode_compact_bytes, encode_bytes, encode_bytes_desc,
     encode_bytes_ext, encode_compact_bytes, encoded_bytes_len, skip_bytes, split_cut_bytes,
 };
 pub use datum::{
-    append_value_in_timezone, append_value_refs_in_timezone, cut_one, decode, decode_one,
+    append_value_in_timezone, cut_one, decode, decode_one,
     decode_range, encode_key, encode_key_in_timezone, encode_value,
     encode_value_as_bytes_in_timezone, encode_value_in_timezone, encode_value_in_timezone_with_error,
     encode_value_refs_in_timezone,
@@ -52,16 +49,13 @@ pub use datum::{
 };
 pub(crate) use decimal::decimal_encoded_len;
 pub use decimal::{decode_decimal, encode_decimal_fixed};
-pub use duration::{
-    decode_duration, encode_duration, RawDuration, RawDurationParts, MAX_DURATION_FSP,
-};
 pub use error::CodecError;
 pub use float::{decode_float, decode_float_desc, encode_float, encode_float_desc};
 pub use hash_chunk_row::{
     encode_hash_chunk_row_idx, equal_chunk_row, hash_chunk_columns, hash_chunk_row, hash_chunk_selected, Fnv64,
 };
 pub use join_keys::{FNV64_OFFSET_BASIS, FNV64_PRIME, JoinKeyColumns, SerializedJoinKeys};
-pub use json::{decode_json, peek_json_len, RawJson, RawJsonTemporal, RawJsonTemporalKind};
+pub use json::peek_json_len;
 pub use number::{
     decode_cmp_uint_to_int, decode_comparable_uvarint, decode_comparable_varint, decode_int,
     decode_int_desc, decode_uint, decode_uint_desc, decode_uvarint, decode_varint,
@@ -76,13 +70,6 @@ pub use package::{
     SerializeMode,
 };
 pub(crate) use package::{value_size_of_signed_int, value_size_of_unsigned_int};
-pub use temporal::{decode_packed_time, encode_packed_time};
-pub use value::{
-    decode_value, RawValue, VALUE_BYTES_FLAG,
-    VALUE_COMPACT_BYTES_FLAG, VALUE_DECIMAL_FLAG, VALUE_DURATION_FLAG, VALUE_FLOAT_FLAG,
-    VALUE_INT_FLAG, VALUE_JSON_FLAG, VALUE_MAX_FLAG, VALUE_NIL_FLAG, VALUE_UINT_FLAG,
-    VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG, VALUE_VECTOR_FLOAT32_FLAG,
-};
 
 #[cfg(test)]
 mod tests;

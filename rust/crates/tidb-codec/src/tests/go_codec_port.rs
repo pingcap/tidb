@@ -549,7 +549,7 @@ fn test_duration_codec_key_round_trip_and_order() {
         let decoded = decode(&key, 1).unwrap();
         // Source sets Fsp=MaxFsp before comparing because decoding recovers
         // max-fractional-precision durations.
-        let expected = MySqlDuration::from_nanoseconds(nanos, i64::from(MAX_DURATION_FSP)).unwrap();
+        let expected = MySqlDuration::from_nanoseconds(nanos, tidb_datatype::MAX_FSP).unwrap();
         assert_eq!(decoded, vec![Datum::new_duration(expected)], "{s}");
     }
 

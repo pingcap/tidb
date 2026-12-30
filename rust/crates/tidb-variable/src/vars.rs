@@ -267,17 +267,6 @@ enum TxnIsolationLevelOneShotState {
 enum LastTxnInfoValue {
     Ready(String),
     Started(u64),
-    Committed {
-        txn_scope: std::borrow::Cow<'static, str>,
-        start_ts: u64,
-        commit_ts: u64,
-        txn_commit_mode: &'static str,
-        async_commit_fallback: bool,
-        one_pc_fallback: bool,
-        err_msg: Option<String>,
-        pipelined: bool,
-        flush_wait_ms: i64,
-    },
 }
 
 impl Default for LastTxnInfoValue {
@@ -300,66 +289,6 @@ impl LastTxnInfo {
             LastTxnInfoValue::Started(start_ts) => format!(
                 r#"{{"txn_scope":"global","start_ts":{start_ts},"commit_ts":0,"txn_commit_mode":"","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}}"#
             ),
-            LastTxnInfoValue::Committed {
-                txn_scope,
-                start_ts,
-                commit_ts,
-                txn_commit_mode,
-                async_commit_fallback,
-                one_pc_fallback,
-                err_msg,
-                pipelined,
-                flush_wait_ms,
-            } => {
-                if err_msg.as_deref().is_none_or(str::is_empty)
-                    && !txn_scope.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
-                    && !txn_commit_mode.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
-                {
-                    use std::fmt::Write as _;
-                    let mut out = String::with_capacity(192);
-                    let _ = write!(
-                        out,
-                        r#"{{"txn_scope":"{}","start_ts":{},"commit_ts":{},"txn_commit_mode":"{}","async_commit_fallback":{},"one_pc_fallback":{},"pipelined":{},"flush_wait_ms":{}}}"#,
-                        txn_scope,
-                        start_ts,
-                        commit_ts,
-                        txn_commit_mode,
-                        async_commit_fallback,
-                        one_pc_fallback,
-                        pipelined,
-                        flush_wait_ms,
-                    );
-                    out
-                } else {
-                    use std::fmt::Write as _;
-                    let scope_json = serde_json::to_string(txn_scope.as_ref())
-                        .expect("LastTxnInfo txn_scope marshals");
-                    let mode_json = serde_json::to_string(*txn_commit_mode)
-                        .expect("LastTxnInfo txn_commit_mode marshals");
-                    let mut out = String::with_capacity(224);
-                    let _ = write!(
-                        out,
-                        r#"{{"txn_scope":{},"start_ts":{},"commit_ts":{},"txn_commit_mode":{},"async_commit_fallback":{},"one_pc_fallback":{}"#,
-                        scope_json,
-                        start_ts,
-                        commit_ts,
-                        mode_json,
-                        async_commit_fallback,
-                        one_pc_fallback,
-                    );
-                    if let Some(err) = err_msg.as_deref().filter(|s| !s.is_empty()) {
-                        let err_json =
-                            serde_json::to_string(err).expect("LastTxnInfo error marshals");
-                        let _ = write!(out, r#","error":{}"#, err_json);
-                    }
-                    let _ = write!(
-                        out,
-                        r#","pipelined":{},"flush_wait_ms":{}}}"#,
-                        pipelined, flush_wait_ms,
-                    );
-                    out
-                }
-            }
         }
     }
 
@@ -375,33 +304,6 @@ impl LastTxnInfo {
             LastTxnInfoValue::Started(start_ts);
     }
 
-    /// Lazily records a committed transaction's `TxnInfo` without eager JSON formatting.
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_committed(
-        &self,
-        txn_scope: std::borrow::Cow<'static, str>,
-        start_ts: u64,
-        commit_ts: u64,
-        txn_commit_mode: &'static str,
-        async_commit_fallback: bool,
-        one_pc_fallback: bool,
-        err_msg: Option<String>,
-        pipelined: bool,
-        flush_wait_ms: i64,
-    ) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            LastTxnInfoValue::Committed {
-                txn_scope,
-                start_ts,
-                commit_ts,
-                txn_commit_mode,
-                async_commit_fallback,
-                one_pc_fallback,
-                err_msg,
-                pipelined,
-                flush_wait_ms,
-            };
-    }
 }
 
 /// A statement's log text, rendered when first read (Go's `fmt.Stringer`
@@ -3695,47 +3597,5 @@ mod typed_session_field_tests {
         assert!(!vars.foreign_key_check_in_shared_lock());
         assert_eq!(vars.assertion_level(), default_assertion);
         assert_eq!(vars.idle_transaction_timeout(), 0);
-    }
-}
-
-#[cfg(test)]
-mod last_txn_info_lazy_tests {
-    use super::LastTxnInfo;
-    use std::borrow::Cow;
-
-    #[test]
-    fn test_last_txn_info_lazy_committed_json_parity() {
-        let info = LastTxnInfo::default();
-        info.set_committed(
-            Cow::Borrowed("global"),
-            100,
-            105,
-            "1pc",
-            false,
-            false,
-            None,
-            false,
-            0,
-        );
-        assert_eq!(
-            info.get(),
-            r#"{"txn_scope":"global","start_ts":100,"commit_ts":105,"txn_commit_mode":"1pc","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}"#
-        );
-
-        info.set_committed(
-            Cow::Owned(r#"dc"1\a"#.to_owned()),
-            200,
-            0,
-            "async_commit",
-            true,
-            false,
-            Some(r#"write "conflict""#.to_owned()),
-            true,
-            12,
-        );
-        assert_eq!(
-            info.get(),
-            r#"{"txn_scope":"dc\"1\\a","start_ts":200,"commit_ts":0,"txn_commit_mode":"async_commit","async_commit_fallback":true,"one_pc_fallback":false,"error":"write \"conflict\"","pipelined":true,"flush_wait_ms":12}"#
-        );
     }
 }

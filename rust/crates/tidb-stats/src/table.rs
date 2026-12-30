@@ -919,8 +919,10 @@ impl Table {
         }))))
     }
 
+    /// Go `Table.IndexStartWithColumn`: the first index whose first column is
+    /// `name`.
     #[must_use]
-    pub fn index_starting_with_column(&self, name: &str) -> Option<SharedIndex> {
+    pub fn index_start_with_column(&self, name: &str) -> Option<SharedIndex> {
         read(&self.hist_coll.indices).values().find_map(|shared| {
             let index: &Index = shared;
             let info = index.info.as_ref().expect("index has no metadata").read();

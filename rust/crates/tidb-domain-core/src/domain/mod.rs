@@ -40,7 +40,7 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{Datelike, Timelike, Utc};
+use chrono::Utc;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
@@ -3023,23 +3023,6 @@ pub fn persist_column_stats_usage_batches(
     }
     pending.mark_persisted(entries.iter().map(|(item, _)| *item));
     Ok(())
-}
-
-/// `value` as a TIMESTAMP in UTC.
-pub fn system_time_timestamp(value: SystemTime) -> Result<tidb_datatype::Time, String> {
-    let value: chrono::DateTime<chrono::Utc> = value.into();
-    tidb_datatype::Time::from_date_checked(
-        value.year(),
-        i32::try_from(value.month()).expect("month fits in i32"),
-        i32::try_from(value.day()).expect("day fits in i32"),
-        i32::try_from(value.hour()).expect("hour fits in i32"),
-        i32::try_from(value.minute()).expect("minute fits in i32"),
-        i32::try_from(value.second()).expect("second fits in i32"),
-        0,
-        tidb_datatype::TimeType::Timestamp,
-        6,
-    )
-    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn stats_delta_table(catalog: &SessionExtendedInfoSchema, physical_id: i64) -> Option<(String, Option<i64>)> {

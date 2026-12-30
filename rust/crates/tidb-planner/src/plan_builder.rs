@@ -955,6 +955,22 @@ pub fn constant_is_always_false(
     Ok(Some(truth != Some(true)))
 }
 
+/// A constant's value under `context`, its warnings kept for the statement
+/// that runs; without a statement, under `zone` alone.
+fn eval_constant_in(
+    context: Option<&dyn tidb_exprctx::Columns>,
+    zone: tidb_datatype::SessionTimeZone,
+    expression: &Expression,
+) -> Result<tidb_datatype::Datum, EvalError> {
+    let Some(context) = context else {
+        return tidb_expr::eval_expression_once(expression, &tidb_expr::constant_fold::FoldWarningContext::new(zone));
+    };
+    let bookmark = context.warning_count();
+    let value = tidb_expr::eval_expression_once(expression, context);
+    tidb_expr::constant_fold::move_live_warnings_to_stash(context, bookmark);
+    value
+}
+
 /// Resolves a column path against one plan's schema and output names, and
 /// decodes the markers a previous pass substituted in.
 ///
@@ -1650,7 +1666,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     /// A constant of this execution (a prepared parameter) is only
     /// readable in the live statement context.
     fn eval_constant(&self, expression: &Expression) -> Result<tidb_datatype::Datum, EvalError> {
-        crate::from_scope::eval_constant_in(self.warning_context, self.time_zone(), expression)
+        eval_constant_in(self.warning_context, self.time_zone(), expression)
     }
 
     /// Evaluates materialized constants in the LIVE statement context when

@@ -547,35 +547,6 @@ impl<W: Write> PacketIoWriter<W> {
         result.map_err(PacketError::from)
     }
 
-    /// Writes several logical payloads as one uncompressed transport write.
-    ///
-    /// The server result path commonly has a metadata packet, one row packet,
-    /// and a terminal EOF to emit together.  Coalescing their headers and
-    /// bodies here keeps the packet sequence unchanged while avoiding one
-    /// `Write::write_all` (and, for the connection stream, one mutex lock) per
-    /// frame.  Compressed connections retain the incremental writer because
-    /// compression envelopes are themselves a transport boundary.
-    pub fn write_packets(&mut self, payloads: &[&[u8]]) -> Result<(), PacketError> {
-        if !matches!(self.output, PacketOutput::Uncompressed(_)) {
-            for payload in payloads {
-                self.write_logical_payload(payload)?;
-            }
-            return Ok(());
-        }
-
-        self.flush_pending_frames()?;
-        let sequence = self.sequence;
-        for payload in payloads {
-            self.buffer_packet(payload)?;
-        }
-        let result = self.flush_pending_frames();
-        if result.is_err() {
-            // Preserve write_packets' all-or-error sequence contract.
-            self.sequence = sequence;
-        }
-        result
-    }
-
     /// Writes Go `PacketIO.WritePacket`'s source-shaped buffer.
     ///
     /// The first four bytes are reserved for the packet header and are not

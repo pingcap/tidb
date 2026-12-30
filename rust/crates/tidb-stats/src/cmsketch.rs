@@ -26,7 +26,6 @@ use std::{
     hash::BuildHasher,
     sync::{Arc, OnceLock},
 };
-use tidb_codec::{VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG};
 use tidb_goruntime::sync::RwLock;
 
 use crate::protobuf_varint::{
@@ -37,44 +36,6 @@ use tidb_goruntime::go_pdqsort::go_sort_func_by;
 use tidb_datatype::Datum;
 use tidb_murmur3::{sum128, Hash128};
 
-
-/// An unsupported Datum at the dependency-closed statistics value boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DatumEncodingError;
-
-impl fmt::Display for DatumEncodingError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("CMSketch integer query requires Int or UInt Datum")
-    }
-}
-
-impl std::error::Error for DatumEncodingError {}
-
-/// Encodes an integer Datum exactly like Go `codec.EncodeValue`.
-///
-/// This is deliberately the non-comparable value encoding used by
-/// `statistics.QueryValue`: a signed integer has the varint tag and Go's
-/// zig-zag LEB128 payload; an unsigned integer has the uvarint tag. Other
-/// Datum domains still require their timezone/type-aware codec owners.
-pub fn encode_integer_datum_value(value: &Datum) -> Result<Vec<u8>, DatumEncodingError> {
-    let mut encoded = Vec::with_capacity(11);
-    match value {
-        Datum::Int(value) => {
-            encoded.push(VALUE_VARINT_FLAG);
-            let mut zigzag = (*value as u64) << 1;
-            if *value < 0 {
-                zigzag = !zigzag;
-            }
-            encode_varint(zigzag, &mut encoded);
-        }
-        Datum::UInt(value) => {
-            encoded.push(VALUE_UVARINT_FLAG);
-            encode_varint(*value, &mut encoded);
-        }
-        _ => return Err(DatumEncodingError),
-    }
-    Ok(encoded)
-}
 
 /// Errors returned when a sketch's dimensions cannot represent the source
 /// query geometry.
@@ -336,17 +297,6 @@ impl CmsSketch {
     pub fn query_with_topn(&self, topn: Option<&TopN>, bytes: &[u8]) -> u64 {
         topn.and_then(|topn| topn.query_bytes(bytes))
             .unwrap_or_else(|| self.query_bytes(bytes))
-    }
-
-    /// Runs Go `QueryValue` for the currently dependency-closed integer Datum
-    /// domain: EncodeValue, TopN lookup, then CMSketch fallback.
-    pub fn query_integer_datum(
-        &self,
-        topn: Option<&TopN>,
-        value: &Datum,
-    ) -> Result<u64, DatumEncodingError> {
-        let encoded = encode_integer_datum_value(value)?;
-        Ok(self.query_with_topn(topn, &encoded))
     }
 
     fn consider_default(&self, count: u64) -> bool {

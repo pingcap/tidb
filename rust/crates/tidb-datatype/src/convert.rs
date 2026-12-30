@@ -1270,6 +1270,24 @@ mod tests {
     use super::*;
     use crate::{BinaryLiteral, Datum};
 
+    /// Go `TestStrToInt`: the bounds of BIGINT, and the bound beside the
+    /// overflow past them.
+    #[test]
+    fn test_str_to_int() {
+        for (input, output, overflows) in [
+            ("9223372036854775806", 9_223_372_036_854_775_806, false),
+            ("9223372036854775807", i64::MAX, false),
+            ("9223372036854775808", i64::MAX, true),
+            ("-9223372036854775807", -9_223_372_036_854_775_807, false),
+            ("-9223372036854775808", i64::MIN, false),
+            ("-9223372036854775809", i64::MIN, true),
+        ] {
+            let actual = str_to_int(input, false);
+            assert_eq!(actual.value, output, "{input}");
+            assert_eq!(matches!(actual.event, Some(ScalarConversionEvent::Overflow(_))), overflows, "{input}");
+        }
+    }
+
     #[test]
     fn source_integer_bounds_and_conversions() {
         assert_eq!(integer_unsigned_upper_bound(FieldTypeCode::Tiny), 255);

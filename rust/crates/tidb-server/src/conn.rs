@@ -2801,7 +2801,7 @@ mod check_auth_plugin_tests {
     };
 
     use super::{auth_plugin_decision, AuthPluginDecision, AuthPluginRefusal};
-    use crate::auth_plugin_registry::AuthPluginRegistry;
+    use crate::auth_plugin_registry::client_plugin_name;
     use crate::configured_user_store::ConfiguredUserStore;
 
     fn tcp() -> PeerAddress {
@@ -2926,13 +2926,13 @@ mod check_auth_plugin_tests {
             matches!(&decision, Ok(AuthPluginDecision::Switch(p)) if p == "authentication_ldap_simple")
         );
         assert_eq!(plugin, "authentication_ldap_simple");
-        let extensions = AuthPluginRegistry::default();
+        let extensions = tidb_extension::SessionExtensions::default();
         assert_eq!(
-            extensions.client_plugin_name(&plugin),
+            client_plugin_name(&extensions, &plugin),
             "mysql_clear_password"
         );
         assert_eq!(
-            extensions.client_plugin_name("authentication_ldap_sasl"),
+            client_plugin_name(&extensions, "authentication_ldap_sasl"),
             "authentication_ldap_sasl_client"
         );
     }

@@ -62,7 +62,7 @@ use tidb_autoid::{
 
 use tidb_autoid::AutoIdCall;
 pub use auto_increment::TableAutoId;
-pub use auto_random::{AutoRandomError, AutoRandomSpec};
+pub use auto_random::AutoRandomSpec;
 
 pub use row_decoder::{
     DecodedRow, GeneratedColumnSelection, RowDecoder,
@@ -2098,20 +2098,8 @@ impl TableCommon {
         expression: &tidb_ast::Expr,
         zone: &tidb_datatype::SessionTimeZone,
     ) -> Result<(), KvTableError> {
-        self.add_check_constraint_with_like_default_escape(name, expression, zone, b'\\')
-    }
-
-    /// Statement-aware form of [`Self::add_check_constraint`].
-    pub(crate) fn add_check_constraint_with_like_default_escape(
-        &mut self,
-        name: impl Into<String>,
-        expression: &tidb_ast::Expr,
-        zone: &tidb_datatype::SessionTimeZone,
-        like_default_escape: u8,
-    ) -> Result<(), KvTableError> {
         let name = name.into();
-        let compiled =
-            self.compile_check_constraint(&name, expression, zone, like_default_escape)?;
+        let compiled = self.compile_check_constraint(&name, expression, zone, b'\\')?;
         Arc::make_mut(&mut self.check_constraints).push(compiled);
         Ok(())
     }

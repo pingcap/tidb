@@ -35,7 +35,7 @@ use tidb_tablecodec::table_key::gen_table_prefix;
 use tidb_tablecodec::table_key::gen_table_index_prefix;
 use tidb_tablecodec::table_key::encode_table_prefix;
 use tidb_tablecodec::table_key::encode_table_index_prefix;
-use tidb_tablecodec::table_key::{encode_common_row_key_into, encode_row_key_with_handle};
+use tidb_tablecodec::table_key::encode_row_key_with_handle;
 use tidb_tablecodec::table_key::encode_record_key;
 use tidb_tablecodec::table_key::encode_meta_key_prefix;
 use tidb_tablecodec::table_key::encode_index_seek_key;
@@ -1774,7 +1774,6 @@ fn encode_flat_byte_values_preserves_non_utf8_payload() {
 fn non_unique_int_index_key_matches_go_gen_index_key() {
     use tidb_tablecodec::table_key::non_unique_index_value;
     use tidb_tablecodec::table_key::hex;
-    use tidb_tablecodec::table_key::encode_non_unique_index_key;
 
     // Byte fixtures from Go `tablecodec.GenIndexKey`'s non-unique int-handle
     // composition (`EncodeIndexSeekKey(tableID, idxID, EncodeKey(values...) +
@@ -1811,8 +1810,25 @@ fn non_unique_int_index_key_matches_go_gen_index_key() {
         ),
     ];
     for &(table_id, index_id, k, handle, expected) in cases {
-        let key = encode_non_unique_index_key(table_id, index_id, &[Datum::new_int(k)], handle)
-            .expect("integer index key encodes");
+        let index = IndexInfo {
+            id: index_id,
+            columns: vec![],
+            unique: false,
+            global: false,
+            global_index_version: 0,
+            primary: false,
+        };
+        let (key, distinct) = tidb_tablecodec::encode_truncated_index_key(
+            Encoder::new(true),
+            None,
+            true,
+            &index,
+            table_id,
+            [Datum::new_int(k)].iter(),
+            Some(&IntHandle::new(handle).into()),
+        )
+        .expect("integer index key encodes");
+        assert!(!distinct);
         assert_eq!(
             hex(&key),
             expected,
@@ -1826,19 +1842,3 @@ fn non_unique_int_index_key_matches_go_gen_index_key() {
     assert_eq!(non_unique_index_value(), vec![0x30]);
 }
 
-#[test]
-fn common_row_key_in_caller_buffer_matches_owned_encoding() {
-    let mut scratch = [0xcc; 384];
-    for length in [0, 1, 8, 9, 96, 373] {
-        let handle = vec![0xff; length];
-        let expected = encode_row_key_with_handle(-42, &RecordHandle::Common(handle.clone()));
-        let key = encode_common_row_key_into(-42, &handle, &mut scratch).unwrap();
-        assert_eq!(key, expected);
-        assert_eq!(gen_table_record_prefix(-42), expected[..11]);
-        assert_eq!(&expected[11..11 + length], handle);
-        assert!(expected[11 + length..].iter().all(|byte| *byte == 0));
-    }
-    let before = scratch;
-    assert!(encode_common_row_key_into(-42, &[0xff; 374], &mut scratch).is_none());
-    assert_eq!(scratch, before);
-}

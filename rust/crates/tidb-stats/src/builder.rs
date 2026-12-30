@@ -20,13 +20,8 @@
 //! histogram somebody else built and estimates row counts from it, this one
 //! builds the histogram `ANALYZE TABLE` stores.
 //!
-//! # Why the exact entrypoint owns a codec callback
-//!
-//! Go's builder holds a `getComparedBytes` closure that is `codec.EncodeKey`
-//! for a column and the identity for an index, because an index sample's
-//! value already *is* an index key. [`build_hist_and_top_n`] keeps
-//! that boundary caller-owned and fallible; [`build_hist_and_topn`] is only a
-//! convenience adapter for samples that already carry their encoding.
+//! Go's builder encodes a column's sample whenever it compares one
+//! (`getComparedBytes`); the samples here carry their encoding already.
 //!
 //! # What this owns, and what it does not
 //!
@@ -37,13 +32,11 @@
 //! cumulative, exactly as Go's in-memory `Bucket.Count` is.
 
 use std::borrow::{Borrow, Cow};
-use std::sync::Arc;
 
 use tidb_chunk::column::VAR_ELEM_LEN;
 use tidb_datatype::{Datum, DatumValueError};
 use tidb_charset::Collation;
 use tidb_generic::BoundedMinHeap;
-use tidb_memory::Tracker;
 
 use crate::analyze::HistogramOptions;
 use crate::cmsketch::TopN;
@@ -109,123 +102,12 @@ pub struct HistogramAndTopN {
     pub topn: Option<TopN>,
 }
 
-/// Errors returned by Go-shaped fallible histogram entrypoints.
-#[derive(Debug)]
-pub enum HistogramBuildError<E> {
-    /// `Datum.Compare` failed while sorting samples or extending a bucket.
-    Compare(DatumValueError),
-    /// The caller-owned column key encoder failed.
-    Encode(E),
-}
-
-impl<E: std::fmt::Display> std::fmt::Display for HistogramBuildError<E> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Compare(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Encode(error) => std::fmt::Display::fmt(error, formatter),
-        }
-    }
-}
-
-impl<E> std::error::Error for HistogramBuildError<E> where E: std::error::Error + 'static {}
-
-/// Go's two-result `getComparedBytes`: an encoder can return allocated bytes
-/// together with an error, and the builder accounts that allocation before
-/// returning the error.
-#[derive(Debug)]
-pub struct ComparedBytesResult<E> {
-    /// The encoded comparison key, including any partial result on failure.
-    pub encoded: Vec<u8>,
-    /// The codec or statement-context error, if one survived `HandleError`.
-    pub error: Option<E>,
-}
-
-impl<E> ComparedBytesResult<E> {
-    /// A successful encoding.
-    #[must_use]
-    pub fn success(encoded: Vec<u8>) -> Self {
-        Self {
-            encoded,
-            error: None,
-        }
-    }
-
-    /// A failed encoding that preserves Go's simultaneously returned bytes.
-    #[must_use]
-    pub fn failure(encoded: Vec<u8>, error: E) -> Self {
-        Self {
-            encoded,
-            error: Some(error),
-        }
-    }
-}
-
-/// The two independent buffers used by `BuildHistAndTopN` and `buildHist`.
-///
-/// Keeping this as a public native primitive makes the Go threshold contract
-/// testable without allocating a 100 MiB vector just to manufacture a
-/// capacity. Dropping or explicitly flushing it performs Go's deferred final
-/// `Consume(bufferedMemSize)` followed by `Release(bufferedReleaseSize)`.
-pub struct BuilderMemoryBuffer {
-    tracker: Option<Arc<Tracker>>,
-    buffered_mem_size: i64,
-    buffered_release_size: i64,
-}
-
-impl BuilderMemoryBuffer {
-    /// Starts one Go-shaped pair of temporary-memory buffers.
-    #[must_use]
-    pub fn new(tracker: Option<Arc<Tracker>>) -> Self {
-        Self {
-            tracker,
-            buffered_mem_size: 0,
-            buffered_release_size: 0,
-        }
-    }
-
-    /// Accounts one temporary allocation in both buffers.
-    pub fn account_temporary(&mut self, bytes: i64) {
-        if let Some(tracker) = &self.tracker {
-            let _ = tracker.buffered_consume(&mut self.buffered_mem_size, bytes);
-            tracker.buffered_release(&mut self.buffered_release_size, bytes);
-        }
-    }
-
-    /// Bytes waiting for the next consume flush.
-    #[must_use]
-    pub const fn pending_consume(&self) -> i64 {
-        self.buffered_mem_size
-    }
-
-    /// Bytes waiting for the next release flush.
-    #[must_use]
-    pub const fn pending_release(&self) -> i64 {
-        self.buffered_release_size
-    }
-
-    /// Runs the deferred final flush now.
-    pub fn flush(&mut self) {
-        if let Some(tracker) = &self.tracker {
-            let _ = tracker.consume(self.buffered_mem_size);
-            self.buffered_mem_size = 0;
-            tracker.release(self.buffered_release_size);
-            self.buffered_release_size = 0;
-        }
-    }
-}
-
-impl Drop for BuilderMemoryBuffer {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
-
 /// Go `TopNWithRange`: a TopN candidate plus the run of the sorted sample
 /// array it occupies, so the histogram pass can skip exactly those rows
 /// without searching for them.
 #[derive(Clone, Debug)]
 struct TopNWithRange<'a> {
-    encoded: Cow<'a, [u8]>,
+    encoded: &'a [u8],
     count: u64,
     start_idx: i64,
     end_idx: i64,
@@ -369,93 +251,6 @@ fn prune_topn_item(
     topns
 }
 
-/// Builds one column's or one index's histogram and TopN, Go
-/// `BuildHistAndTopN`.
-///
-/// `is_column` is Go's `isColumn`: here it decides only whether the
-/// physical/logical correlation is computed, because the value encoding the
-/// caller already performed is the other half of that flag.
-pub fn build_hist_and_topn(
-    id: i64,
-    collector: &SampleCollector,
-    options: HistogramOptions,
-    is_column: bool,
-) -> HistogramAndTopN {
-    let mut samples: Vec<_> = collector.samples.iter().collect();
-    build_hist_and_topn_from_samples(
-        new_histogram_from_collector(id, collector),
-        &mut samples,
-        collector.count,
-        options,
-        is_column,
-        None,
-        |sample, _| (Cow::Borrowed(&sample.encoded), None::<std::convert::Infallible>),
-    )
-    .expect("pre-encoded samples must remain comparable")
-}
-
-/// Value-oriented convenience around [`build_hist_and_top_n`].
-///
-/// Go sorts `collector.Samples` itself. This adapter deliberately clones for
-/// callers that only need the value; use the in-place entrypoint when the Go
-/// receiver mutation is observable.
-pub fn try_build_hist_and_topn<E>(
-    id: i64,
-    collector: &SampleCollector,
-    options: HistogramOptions,
-    is_column: bool,
-    mut compared_bytes: impl FnMut(&SampleItem, bool) -> Result<Vec<u8>, E>,
-) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
-    let mut collector = collector.clone();
-    build_hist_and_top_n(
-        id,
-        &mut collector,
-        options,
-        is_column,
-        move |sample, is_column| match compared_bytes(sample, is_column) {
-            Ok(encoded) => ComparedBytesResult::success(encoded),
-            Err(error) => ComparedBytesResult::failure(Vec::new(), error),
-        },
-    )
-}
-
-/// Go `BuildHistAndTopN`, including its in-place stable sort, fallible datum
-/// comparisons, fallible codec boundary, and optional temporary-memory
-/// tracker.
-pub fn build_hist_and_top_n<E>(
-    id: i64,
-    collector: &mut SampleCollector,
-    options: HistogramOptions,
-    is_column: bool,
-    compared_bytes: impl FnMut(&SampleItem, bool) -> ComparedBytesResult<E>,
-) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
-    try_build_hist_and_topn_tracked(id, collector, options, is_column, None, compared_bytes)
-}
-
-/// Tracker-bearing form of [`build_hist_and_top_n`].
-pub fn try_build_hist_and_topn_tracked<E>(
-    id: i64,
-    collector: &mut SampleCollector,
-    options: HistogramOptions,
-    is_column: bool,
-    tracker: Option<Arc<Tracker>>,
-    mut compared_bytes: impl FnMut(&SampleItem, bool) -> ComparedBytesResult<E>,
-) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
-    let histogram = new_histogram_from_collector(id, collector);
-    build_hist_and_topn_from_samples(
-        histogram,
-        &mut collector.samples,
-        collector.count,
-        options,
-        is_column,
-        tracker,
-        |sample, is_column| {
-            let result = compared_bytes(sample, is_column);
-            (Cow::Owned(result.encoded), result.error)
-        },
-    )
-}
-
 fn new_histogram_from_collector(id: i64, collector: &SampleCollector) -> Histogram {
     let ndv = if collector.unique {
         collector.count
@@ -471,36 +266,20 @@ fn new_histogram_from_collector(id: i64, collector: &SampleCollector) -> Histogr
     }
 }
 
-type SampleEncoding<'a, E> = (Cow<'a, [u8]>, Option<E>);
-
-fn encode_sample<'a, E>(
-    sample: &'a SampleItem,
-    is_column: bool,
-    memory: &mut BuilderMemoryBuffer,
-    compared_bytes: &mut impl FnMut(&'a SampleItem, bool) -> SampleEncoding<'a, E>,
-) -> Result<Cow<'a, [u8]>, HistogramBuildError<E>> {
-    let (encoded, error) = compared_bytes(sample, is_column);
-    if is_column {
-        if let Cow::Owned(bytes) = &encoded {
-            memory.account_temporary(i64::try_from(bytes.capacity()).unwrap_or(i64::MAX));
-        }
-    }
-    match error {
-        Some(error) => Err(HistogramBuildError::Encode(error)),
-        None => Ok(encoded),
-    }
-}
-
-fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
-    mut histogram: Histogram,
-    samples: &mut [S],
-    count: i64,
+/// Go `BuildHistAndTopN`: one column's or one index's histogram and TopN.
+///
+/// # Errors
+/// Two samples that do not compare.
+pub fn build_hist_and_top_n(
+    id: i64,
+    collector: &SampleCollector,
     options: HistogramOptions,
     is_column: bool,
-    tracker: Option<Arc<Tracker>>,
-    mut compared_bytes: impl for<'a> FnMut(&'a SampleItem, bool) -> SampleEncoding<'a, E>,
-) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
-    let mut outer_memory = BuilderMemoryBuffer::new(tracker.clone());
+) -> Result<HistogramAndTopN, DatumValueError> {
+    let mut histogram = new_histogram_from_collector(id, collector);
+    let count = collector.count;
+    let mut samples: Vec<&SampleItem> = collector.samples.iter().collect();
+    let samples = samples.as_mut_slice();
     let ndv = histogram.ndv;
     let null_count = histogram.null_count;
     if count == 0 || samples.is_empty() || ndv == 0 {
@@ -515,7 +294,7 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     // constructor allocates both the bounds chunk and `Buckets` with
     // `numBuckets`, so a negative value cannot reach Go's later `<= 0`
     // return. Only zero reaches that branch.
-    sort_builder_samples(samples).map_err(HistogramBuildError::Compare)?;
+    sort_builder_samples(samples)?;
     // Go `numBuckets, numTopN := int(opts.NumBuckets), int(opts.NumTopN)`.
     let (num_buckets, num_topn) = (options.num_buckets as isize, options.num_top_n as isize);
     assert!(num_buckets >= 0, "histogram bucket count cannot be negative");
@@ -532,26 +311,21 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
 
     // Step 1: the TopN candidates, and the sorted-sample run each occupies.
     let mut heap = BoundedMinHeap::new(num_topn, Some(compare_topn as _));
-    let mut cur = encode_sample(
-        samples[0].borrow(),
-        is_column,
-        &mut outer_memory,
-        &mut compared_bytes,
-    )?;
+    let mut cur: &[u8] = &samples[0].encoded;
     let mut cur_cnt = 0_f64;
     let mut cur_start_idx = 0_i64;
     let mut sample_ndv = 1_i64;
     let mut corr_xy_sum = 0_f64;
 
     for i in 0..sample_num {
-        let sample = samples[i as usize].borrow();
+        let sample = samples[i as usize];
         if is_column {
             corr_xy_sum += i as f64 * sample.ordinal as f64;
         }
         if num_topn == 0 {
             continue;
         }
-        let sample_bytes = encode_sample(sample, is_column, &mut outer_memory, &mut compared_bytes)?;
+        let sample_bytes = sample.encoded.as_slice();
         if cur == sample_bytes {
             cur_cnt += 1.0;
             continue;
@@ -616,11 +390,11 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     let mut topn_total_count = 0_u64;
     let mut topn_sample_count = 0_i64;
     let mut topn = TopN::new(pruned.len());
-    for item in &mut pruned {
+    for item in &pruned {
         topn_sample_count += item.count as i64;
         let scaled = (item.count as f64 * sample_factor) as u64;
         topn_total_count += scaled;
-        topn.append_owned(std::mem::take(&mut item.encoded).into_owned(), scaled);
+        topn.append_owned(item.encoded.to_vec(), scaled);
     }
 
     if have_all_ndv || num_buckets == 0 {
@@ -650,9 +424,7 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
             num_buckets,
             samples_excluding_topn,
             &mut checker,
-            tracker,
-        )
-        .map_err(HistogramBuildError::Compare)?;
+        )?;
     }
 
     Ok(HistogramAndTopN {
@@ -730,7 +502,6 @@ pub fn try_build_column_histogram_in_place(
         num_buckets,
         samples.len() as i64,
         &mut checker,
-        None,
     )?;
     let corr_xy_sum = samples
         .iter()
@@ -797,7 +568,6 @@ fn build_hist<S: Borrow<SampleItem>>(
     num_buckets: i64,
     sample_count_exclude_topn: i64,
     checker: &mut SequentialRangeChecker,
-    tracker: Option<Arc<Tracker>>,
 ) -> Result<(), DatumValueError> {
     let sample_num = samples.len() as i64;
     let sample_factor = count as f64 / sample_count_exclude_topn as f64;
@@ -831,7 +601,6 @@ fn build_hist<S: Borrow<SampleItem>>(
         sample_factor as i64,
         ndv_factor as i64,
     );
-    let mut memory = BuilderMemoryBuffer::new(tracker);
     let mut bucket_idx = 0_usize;
     let mut last_count = 0_i64;
     let mut processed_count = 1_i64;
@@ -842,7 +611,6 @@ fn build_hist<S: Borrow<SampleItem>>(
         }
         processed_count += 1;
         let sample = samples[i as usize].borrow();
-        memory.account_temporary(histogram.buckets[bucket_idx].upper_bound.mem_usage());
         let total_count = processed_count as f64 * sample_factor;
         if compare_sample_values(&histogram.buckets[bucket_idx].upper_bound, &sample.value)?
             == std::cmp::Ordering::Equal
@@ -929,7 +697,7 @@ mod tests {
 
     fn topn(count: u64, value: u8) -> TopNWithRange<'static> {
         TopNWithRange {
-            encoded: vec![value].into(),
+            encoded: vec![value].leak(),
             count,
             start_idx: 0,
             end_idx: 0,

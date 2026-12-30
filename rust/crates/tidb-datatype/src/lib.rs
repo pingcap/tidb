@@ -58,7 +58,6 @@ mod mydecimal;
 mod mysql_time;
 mod numeric_helper;
 mod overflow;
-mod packed_time;
 mod session_time_zone;
 mod source_string;
 mod str_to_date;
@@ -97,7 +96,7 @@ pub use binary_json::{
 };
 pub use binary_json_ops::{
     contains_binary_json, like_matches, merge_binary_json, merge_patch_binary_json,
-    overlaps_binary_json, peek_binary_json_len, EncodedJSONSelection, JSONModifyType, JSONSearchMode,
+    overlaps_binary_json, EncodedJSONSelection, JSONModifyType, JSONSearchMode,
 };
 pub use binary_literal::{
     parse_bit_str, parse_hex_str, BinaryLiteral, BinaryLiteralIntOutcome, BinaryLiteralParseError,
@@ -204,19 +203,17 @@ pub use mydecimal::{
 };
 pub use mysql_time::{
     from_go_time, date_fsp, format_int_width, get_frac_index, get_fsp, get_timezone,
-    round_datetime_fraction, truncate_datetime_fraction, Time, TimeError, TimeType, TimezoneSuffix,
+    round_frac, truncate_frac, Time, TimeError, TimeType, TimezoneSuffix,
 };
 pub use numeric_helper::{
-    decimal_length_to_precision, get_max_float, precision_to_length_no_truncation, round,
-    round_float, string_to_int, truncate, truncate_float, truncate_float_to_string, FloatOverflow,
-    StringToIntError,
+    decimal_length2_precision, get_max_float, precision2_length_no_truncation, round,
+    round_float, truncate, truncate_float, truncate_float_to_string, FloatOverflow,
 };
 pub use overflow::{
     add_duration, add_int64, add_integer, add_uint64, div_int64, div_int_with_uint,
     div_uint_with_int, mul_int64, mul_integer, mul_uint64, sub_duration, sub_int64,
     sub_int_with_uint, sub_uint64, sub_uint_with_int, OverflowError,
 };
-pub use packed_time::{PackedTime, PackedTimeError, PackedTimeParts};
 pub use session_time_zone::{SessionTimeZone, SessionTimeZoneOffset};
 pub use source_string::{HackedStr, PlainStr, SourceString};
 pub use str_to_date::{get_format_type, is_go_punctuation};

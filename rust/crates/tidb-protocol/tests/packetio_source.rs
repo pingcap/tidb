@@ -68,7 +68,9 @@ fn test_packet_io_write_packets_preserves_each_logical_frame() {
     let payloads = [b"columns".as_slice(), b"row-1", b"eof"];
     let mut writer =
         PacketIoWriter::new(Cursor::new(Vec::new()), CompressionAlgorithm::None).unwrap();
-    writer.write_packets(&payloads).unwrap();
+    for payload in payloads {
+        writer.buffer_packet(payload).unwrap();
+    }
     writer.flush().unwrap();
 
     let encoded = writer.into_inner().into_inner();
@@ -117,7 +119,8 @@ fn buffered_and_immediate_writes_keep_order_without_replaying_prior_batches() {
     writer.buffer_packet(b"c").unwrap();
     writer.write_packet(b"d").unwrap();
     writer.buffer_packet(b"e").unwrap();
-    writer.write_packets(&[b"f", b""]).unwrap();
+    writer.buffer_packet(b"f").unwrap();
+    writer.buffer_packet(b"").unwrap();
     writer.flush().unwrap();
     let mut reader = PacketReader::new(Cursor::new(writer.into_inner().bytes));
     for expected in [b"a".as_slice(), b"b", b"c", b"d", b"e", b"f", b""] {

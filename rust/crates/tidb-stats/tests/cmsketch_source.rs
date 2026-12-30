@@ -25,7 +25,7 @@ use tidb_goruntime::sync::RwLock;
 use chrono::Utc;
 use tidb_datatype::Datum;
 use tidb_murmur3::{sum128, Hash128};
-use tidb_stats::cmsketch::encode_integer_datum_value;
+use tidb_codec::encode_value;
 use tidb_stats::{
     cm_sketch_and_top_n_from_proto, decode_cmsketch,
     decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, encode_cmsketch_and_topn,
@@ -101,7 +101,7 @@ fn build_seeded_zipf_sketch(
     for _ in 0..total {
         let value = zipf.next() as i64;
         let datum = Datum::new_int(value);
-        let encoded = encode_integer_datum_value(&datum).expect("integer EncodeValue");
+        let encoded = encode_value(&[datum]).expect("integer EncodeValue");
         sketch.insert_bytes(&encoded);
         *counts.entry(value).or_insert(0) += 1;
     }
@@ -114,8 +114,7 @@ fn average_absolute_integer_error(
     counts: &HashMap<i64, u32>,
 ) -> u64 {
     let total = counts.iter().fold(0_u64, |total, (&value, &count)| {
-        let estimate = sketch
-            .query_integer_datum(topn, &Datum::new_int(value))
+        let estimate = query_value(Some(sketch), topn, &Datum::new_int(value), None)
             .expect("integer QueryValue");
         total.wrapping_add(u64::from(count).abs_diff(estimate))
     });
@@ -1254,41 +1253,39 @@ fn source_topn_precedes_sketch_and_falls_back_to_sketch() {
 #[test]
 fn integer_datum_encode_and_query_match_codec_encode_value() {
     assert_eq!(
-        encode_integer_datum_value(&Datum::new_int(0)).unwrap(),
+        encode_value(&[Datum::new_int(0)]).unwrap(),
         [8, 0]
     );
     assert_eq!(
-        encode_integer_datum_value(&Datum::new_int(-1)).unwrap(),
+        encode_value(&[Datum::new_int(-1)]).unwrap(),
         [8, 1]
     );
     assert_eq!(
-        encode_integer_datum_value(&Datum::new_int(1)).unwrap(),
+        encode_value(&[Datum::new_int(1)]).unwrap(),
         [8, 2]
     );
     assert_eq!(
-        encode_integer_datum_value(&Datum::new_uint(300)).unwrap(),
+        encode_value(&[Datum::new_uint(300)]).unwrap(),
         [9, 0xac, 0x02]
     );
     assert_eq!(
-        encode_integer_datum_value(&Datum::new_int(i64::MIN)).unwrap(),
+        encode_value(&[Datum::new_int(i64::MIN)]).unwrap(),
         [8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
     );
     assert_eq!(
-        encode_integer_datum_value(&Datum::new_int(i64::MAX)).unwrap(),
+        encode_value(&[Datum::new_int(i64::MAX)]).unwrap(),
         [8, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
     );
     assert_eq!(
-        encode_integer_datum_value(&Datum::new_uint(u64::MAX)).unwrap(),
+        encode_value(&[Datum::new_uint(u64::MAX)]).unwrap(),
         [9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
     );
-    assert!(encode_integer_datum_value(&Datum::Null).is_err());
 
-    let encoded = encode_integer_datum_value(&Datum::new_int(-7)).unwrap();
+    let encoded = encode_value(&[Datum::new_int(-7)]).unwrap();
     let mut sketch = CmsSketch::new(5, 2_048);
     sketch.insert_bytes_by_count(&encoded, 3);
     assert_eq!(
-        sketch
-            .query_integer_datum(None, &Datum::new_int(-7))
+        query_value(Some(&sketch), None, &Datum::new_int(-7), None)
             .unwrap(),
         3
     );
@@ -1296,8 +1293,7 @@ fn integer_datum_encode_and_query_match_codec_encode_value() {
     topn.append(&encoded, 11);
     topn.sort();
     assert_eq!(
-        sketch
-            .query_integer_datum(Some(&topn), &Datum::new_int(-7))
+        query_value(Some(&sketch), Some(&topn), &Datum::new_int(-7), None)
             .unwrap(),
         11
     );
@@ -1583,7 +1579,7 @@ fn test_cmsketch_topn() {
             *counts.entry(value).or_insert(0) += 1;
             if index < 1_000 {
                 sample.push(
-                    encode_integer_datum_value(&Datum::new_int(value))
+                    encode_value(&[Datum::new_int(value)])
                         .expect("integer EncodeValue"),
                 );
             }
@@ -1599,7 +1595,7 @@ fn test_cmsketch_topn() {
 fn test_cmsketch_topn_unique_data() {
     let sample: Vec<Vec<u8>> = (0..1_000_i64)
         .map(|value| {
-            encode_integer_datum_value(&Datum::new_int(value)).expect("integer EncodeValue")
+            encode_value(&[Datum::new_int(value)]).expect("integer EncodeValue")
         })
         .collect();
     let (sketch, topn, ndv, scale) =
@@ -1610,8 +1606,7 @@ fn test_cmsketch_topn_unique_data() {
     assert!(topn.is_none());
     let mut absolute_error = 0_u64;
     for value in 0..1_000_000_i64 {
-        let estimate = sketch
-            .query_integer_datum(None, &Datum::new_int(value))
+        let estimate = query_value(Some(&sketch), None, &Datum::new_int(value), None)
             .unwrap();
         absolute_error = absolute_error.wrapping_add(estimate.abs_diff(1));
     }

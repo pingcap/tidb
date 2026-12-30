@@ -17,13 +17,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use tidb_datatype::Datum;
-
 use tidb_codec::{decode_bytes, decode_compact_bytes, BYTES_FLAG, COMPACT_BYTES_FLAG};
-use tidb_codec::{decode_one, encode_key, INT_FLAG};
+use tidb_codec::{decode_one, INT_FLAG};
 use tidb_codec::{decode_int, decode_uint, encode_int, encode_int_to_cmp_uint};
-use tidb_codec::CodecError;
-
 
 /// Leading byte of every encoded table record or index key.
 pub const TABLE_PREFIX: &[u8] = b"t";
@@ -348,23 +344,6 @@ pub fn encode_int_row_key(table_id: i64, handle: i64) -> [u8; RECORD_ROW_KEY_LEN
     key
 }
 
-/// Writes a common-handle row key into a caller-provided buffer.
-/// Returns `None` if the buffer cannot hold the key.
-#[inline]
-pub fn encode_common_row_key_into<'a>(
-    table_id: i64,
-    handle: &[u8],
-    buffer: &'a mut [u8],
-) -> Option<&'a [u8]> {
-    let key = buffer.get_mut(..PREFIX_LEN + handle.len().max(MIN_COMMON_HANDLE_LEN))?;
-    let (prefix, encoded) = key.split_at_mut(PREFIX_LEN);
-    prefix.copy_from_slice(&record_key_prefix(table_id));
-    let (value, padding) = encoded.split_at_mut(handle.len());
-    value.copy_from_slice(handle);
-    padding.fill(0);
-    Some(key)
-}
-
 /// Encodes a row key from common-handle bytes, padding a short handle.
 pub fn encode_row_key_with_common_handle(table_id: i64, encoded: &[u8]) -> Vec<u8> {
     if encoded.len() >= MIN_COMMON_HANDLE_LEN {
@@ -435,28 +414,6 @@ pub fn decode_index_id(key: &[u8]) -> Result<i64, TableKeyError> {
     decode_int(bytes)
         .map(|(_, index_id)| index_id)
         .map_err(|_| TableKeyError::InvalidIndexKey)
-}
-
-/// Encodes one entry key of a non-unique secondary index over an integer handle.
-///
-/// Ported from Go `tablecodec.GenIndexKey`: the index prefix and id, then the
-/// memcomparable key encoding of the indexed column values, then — because a
-/// non-unique index must keep colliding values distinct — the row handle. Go
-/// appends `codec.IntHandleFlag` (which is exactly the memcomparable int key
-/// flag, [`INT_FLAG`]) followed by the memcomparable handle, so the suffix is
-/// the key encoding of the handle datum. A unique index (whose handle lives in
-/// the value, not the key) and a non-integer clustered handle are deliberately
-/// not represented here.
-pub fn encode_non_unique_index_key(
-    table_id: i64,
-    index_id: i64,
-    indexed_values: &[Datum],
-    handle: i64,
-) -> Result<Vec<u8>, CodecError> {
-    let mut encoded = encode_key(indexed_values)?;
-    encoded.push(INT_FLAG);
-    encode_int(&mut encoded, handle);
-    Ok(encode_index_seek_key(table_id, index_id, &encoded))
 }
 
 /// The value byte of a non-unique secondary index entry over an integer handle.

@@ -20,11 +20,21 @@
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_stats::analyze::HistogramOptions;
 use tidb_stats::analyze_version_matches;
-use tidb_stats::builder::{build_hist_and_topn, SampleCollector, SampleItem};
+use tidb_stats::builder::{SampleCollector, SampleItem};
 use tidb_stats::histogram::Histogram;
 use tidb_stats::row_sampler::{RowSampleBuilder, RowSampleCollector, RowSampleRng, SamplePolicy};
 use tidb_stats::topn_decoded_string;
 use tidb_kv::{Handle, IntHandle};
+
+/// Go `BuildHistAndTopN` over samples that compare.
+fn build_hist_and_topn(
+    id: i64,
+    collector: &SampleCollector,
+    options: HistogramOptions,
+    is_column: bool,
+) -> tidb_stats::HistogramAndTopN {
+    tidb_stats::build_hist_and_top_n(id, collector, options, is_column).unwrap()
+}
 
 /// Go `analyzeSettings.resolve`'s histogram options under the registry
 /// defaults of 256 buckets and 100 TopN values.
@@ -131,7 +141,7 @@ fn collect_ints(rows: std::ops::Range<i64>, sample_num: usize, rng: StepRng) -> 
 
 /// Decodes the BIGINT of a sample, which is also its handle.
 fn decode_int(columns: &mut Vec<Datum>) -> Result<Handle, std::convert::Infallible> {
-    let value = tidb_codec::decode_value(columns[0].go_bytes()).unwrap().1.decode_datum().unwrap();
+    let value = tidb_codec::decode_one(columns[0].go_bytes()).unwrap().1;
     let Datum::Int(handle) = value else {
         panic!("fixture stores ints");
     };

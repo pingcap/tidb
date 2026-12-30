@@ -153,72 +153,11 @@ pub struct TableInfo {
 }
 
 impl TableInfo {
-    fn index_columns(&self, index: &IndexInfo) -> Result<Vec<ColumnInfo>, TableIndexError> {
-        index
-            .columns
-            .iter()
-            .map(|index_column| {
-                let column = self
-                    .columns
-                    .get(index_column.offset)
-                    .ok_or(TableIndexError::Metadata("invalid index column offset"))?;
-                let field_type = if index_column.use_changing_type {
-                    column
-                        .changing_field_type
-                        .as_ref()
-                        .unwrap_or(&column.field_type)
-                } else {
-                    &column.field_type
-                };
-                Ok(ColumnInfo {
-                    id: column.id,
-                    is_pk_handle: self.pk_is_handle && column.primary_key,
-                    virtual_generated: false,
-                    field_type: field_type.clone(),
-                })
-            })
-            .collect()
-    }
-
     /// Mirrors `TableInfo.HasClusteredIndex`.
     pub const fn has_clustered_index(&self) -> bool {
         self.pk_is_handle || self.is_common_handle
     }
 
-    /// Decodes and renders the indexed columns from one index entry.
-    ///
-    /// This is the byte-preserving counterpart of Go
-    /// `tables.GenIndexValueFromIndex`. Binary strings and bit values escape
-    /// every non-printable ASCII byte as an uppercase `\\xNN` sequence.
-    pub fn generate_index_values_from_index(
-        &self,
-        use_new_collation: bool,
-        timezone: Option<&SessionTimeZone>,
-        index: &IndexInfo,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<Vec<Vec<u8>>, TableIndexError> {
-        render_index_values_from_columns(
-            use_new_collation,
-            timezone,
-            &self.index_columns(index)?,
-            key,
-            value,
-        )
-    }
-}
-
-/// Decodes an index entry using column metadata in index key order.
-pub fn decode_index_values_from_columns(
-    use_new_collation: bool,
-    timezone: Option<&SessionTimeZone>,
-    columns: &[ColumnInfo],
-    key: &[u8],
-    value: &[u8],
-) -> Result<Vec<Datum>, TableIndexError> {
-    map_index_values(use_new_collation, columns, key, value, |encoded, field_type| {
-        Ok(decode_column_value(encoded, field_type, timezone)?)
-    })
 }
 
 /// Renders an index entry using column metadata in index key order.
@@ -372,18 +311,6 @@ pub fn cut_index_key_by_ids<'a>(
 ) -> Result<CutIndexValues<'a>, TableIndexError> {
     let (values, remaining) = cut_index_key(key, column_ids.len(), column_ids.len(), <[u8]>::to_vec)?;
     Ok((column_ids.iter().copied().zip(values).collect(), remaining))
-}
-
-/// Reuses an index-key buffer by clearing it, or allocates the requested
-/// default capacity.
-pub fn get_index_key_buffer(buffer: Option<Vec<u8>>, default_capacity: usize) -> Vec<u8> {
-    match buffer {
-        Some(mut buffer) => {
-            buffer.clear();
-            buffer
-        }
-        None => Vec::with_capacity(default_capacity),
-    }
 }
 
 /// Cuts an encoded common handle after its table-record prefix.
@@ -2160,10 +2087,14 @@ mod source_tests {
         )
         .unwrap();
 
+        let indexed = ColumnInfo {
+            id: 2,
+            is_pk_handle: false,
+            virtual_generated: false,
+            field_type: FieldType::new(FieldTypeCode::LongLong),
+        };
         assert_eq!(
-            table
-                .generate_index_values_from_index(true, None, &index, &key, &value)
-                .unwrap(),
+            render_index_values_from_columns(true, None, &[indexed], &key, &value).unwrap(),
             vec![b"23".to_vec()]
         );
     }

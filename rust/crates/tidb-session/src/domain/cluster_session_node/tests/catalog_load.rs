@@ -282,11 +282,14 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
     };
     let mut hist_coll = tidb_stats::HistColl::new(table.id, 3_000_065, 0, 3, 0);
     hist_coll.stats_version = 2;
+    let mut analyzed = tidb_stats::ColAndIdxExistenceMap::new(3, 0);
     for item in [item(1, 3_000_065), item(2, 10), item(3, 3_000_065)] {
+        analyzed.insert_column(item.id, true);
         hist_coll.set_column(item.id, item.to_column(table.id, &table).expect("a column of the table"));
     }
     let loaded_stats = Arc::new(tidb_stats::Table {
         hist_coll,
+        existence_map: Some(Arc::new(tidb_goruntime::sync::RwLock::new(analyzed))),
         version,
         last_analyze_version: version,
         last_stats_hist_version: version,

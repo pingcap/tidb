@@ -541,60 +541,6 @@ fn projected_row_decoder_keeps_common_handle_component_positions() {
 }
 
 #[test]
-fn split_phase_defers_changing_and_generated_columns() {
-    let zone = SessionTimeZone::utc();
-    let mut columns = vec![
-        column(1, "a", FieldType::new(FieldTypeCode::LongLong)),
-        column(2, "a_changing", FieldType::new(FieldTypeCode::LongLong)),
-    ];
-    let mut generated = column(3, "c", FieldType::new(FieldTypeCode::LongLong));
-    generated.generated = Some(generated_column("a_changing + 1", false, &columns, &zone));
-    columns.push(generated);
-    let mut ordinary_default = column(4, "d", FieldType::new(FieldTypeCode::LongLong));
-    ordinary_default.origin_default = Some(Datum::Int(7));
-    columns.push(ordinary_default);
-    let decoder = RowDecoder::new(
-        columns,
-        None,
-        Vec::new(),
-        GeneratedColumnSelection::All,
-        RowDecodeContext::for_ddl(&StmtContext::for_query().with_time_zone(zone.clone())),
-    )
-    .unwrap()
-    .with_changing_column(1, 0)
-    .unwrap();
-    let bytes = encode(&[1], &[Datum::Int(5)], true, &zone);
-
-    let full = decoder
-        .decode_and_eval(&TableHandle::Int(9), &bytes)
-        .unwrap();
-    assert_eq!(
-        full.values(),
-        &[Datum::Int(5), Datum::Int(5), Datum::Int(6), Datum::Int(7)]
-    );
-    assert!(!full.by_id().contains_key(&2));
-    assert_eq!(full.by_id().get(&3), Some(&Datum::Int(6)));
-    assert!(!full.by_id().contains_key(&4));
-
-    let mut split = decoder
-        .decode_existing(&TableHandle::Int(9), &bytes, true)
-        .unwrap();
-    assert_eq!(
-        split.values(),
-        &[Datum::Int(5), Datum::Null, Datum::Null, Datum::Int(7)]
-    );
-    assert!(!split.by_id().contains_key(&2));
-    assert!(!split.by_id().contains_key(&3));
-    assert_eq!(split.by_id().get(&4), Some(&Datum::Int(7)));
-    decoder
-        .set_column_value(&mut split, 1, Datum::Int(5))
-        .unwrap();
-    decoder.eval_remaining(&mut split).unwrap();
-    assert_eq!(split.values()[2], Datum::Int(6));
-    assert_eq!(split.by_id().get(&3), Some(&Datum::Int(6)));
-}
-
-#[test]
 fn full_decode_recomputes_stored_values_and_retains_cast_warnings() {
     let zone = SessionTimeZone::utc();
     let mut columns = vec![column(1, "a", FieldType::new(FieldTypeCode::Varchar))];
@@ -634,53 +580,6 @@ fn full_decode_recomputes_stored_values_and_retains_cast_warnings() {
     .decode_and_eval(&TableHandle::Int(1), &bytes)
     .unwrap();
     assert_eq!(stored.values()[1], Datum::Int(999));
-}
-
-#[test]
-fn changing_column_cast_uses_the_statement_error_level() {
-    let zone = SessionTimeZone::utc();
-    let columns = vec![
-        column(1, "a", FieldType::new(FieldTypeCode::LongLong)),
-        column(2, "a_changing", FieldType::new(FieldTypeCode::Tiny)),
-    ];
-    let bytes = encode(&[1], &[Datum::Int(300)], true, &zone);
-
-    let permissive = StmtContext::for_dml(true, false, false).with_time_zone(zone.clone());
-    let decoded = RowDecoder::new(
-        columns.clone(),
-        None,
-        Vec::new(),
-        GeneratedColumnSelection::None,
-        RowDecodeContext::for_write(&permissive),
-    )
-    .unwrap()
-    .with_changing_column(1, 0)
-    .unwrap()
-    .decode_and_eval(&TableHandle::Int(1), &bytes)
-    .unwrap();
-    assert_eq!(decoded.values()[1], Datum::Int(127));
-    assert_eq!(permissive.warning_count(), 1);
-
-    let strict = StmtContext::for_dml(true, true, false).with_time_zone(zone.clone());
-    let error = RowDecoder::new(
-        columns,
-        None,
-        Vec::new(),
-        GeneratedColumnSelection::None,
-        RowDecodeContext::for_write(&strict),
-    )
-    .unwrap()
-    .with_changing_column(1, 0)
-    .unwrap()
-    .decode_and_eval(&TableHandle::Int(1), &bytes)
-    .unwrap_err();
-    let error =
-        tidb_driver_error::DriverError::from(tidb_driver_error::ExecError::from(error)).to_mysql_error();
-    // Go `GetChangingColVal` casts with `CastColumnValue(..., false, false)`:
-    // the strict statement's `HandleTruncate` returns `ConvertTo`'s overflow
-    // as is. Only an INSERT's own column cast rewrites it to 1264.
-    assert_eq!(error.code, 1690);
-    assert_eq!(error.message, "constant 300 overflows tinyint");
 }
 
 #[test]

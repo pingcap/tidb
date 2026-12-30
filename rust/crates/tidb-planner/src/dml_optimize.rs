@@ -33,7 +33,6 @@ use tidb_planner_core_rule::flags;
 use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::statement_catalog;
-use crate::from_scope::single_table_name;
 use crate::optimize::{
     driver_error_to_plan, planner_error_to_driver, BuildVisits, BuilderParts, PlanState, PlanningHooks,
 };
@@ -574,7 +573,7 @@ fn whole_row_of(
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
 ) -> Option<WrittenTable> {
-    let (database, name) = single_table_name(table_ref, current_db).ok()?;
+    let (database, name) = tidb_infoschema::split_table_path(&table_ref.name, current_db).ok()?;
     let Some(TableEntry::Kv(table)) = catalog.get_in(database, name) else {
         return None;
     };

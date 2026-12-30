@@ -5117,10 +5117,10 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
     let domain = &stack.factory;
-    let options = || tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars);
+    let options = tidb_domain_core::session_transaction::set_options_on_txn_active(session.vars());
     // Go's step transaction: begun first, its MemDB the step session's.
     let step_txn = || {
-        let mut txn = begin(domain, options());
+        let mut txn = begin(domain, options.clone());
         let buffer = MutationBuffer::new();
         bind_mutation_buffer(&mut *txn, &buffer);
         (txn.start_ts(), txn, buffer)
@@ -5220,7 +5220,7 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
     let pool = Arc::new(crate::ddl_session_pool::NodeDdlSessionPool::default());
     pool.bind(&stack.factory);
     let domain = &stack.factory;
-    let mut txn = begin(domain, tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars));
+    let mut txn = begin(domain, tidb_domain_core::session_transaction::set_options_on_txn_active(session.vars()));
     let start_ts = txn.start_ts();
     let buffer = MutationBuffer::new();
     bind_mutation_buffer(&mut *txn, &buffer);

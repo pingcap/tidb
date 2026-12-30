@@ -341,20 +341,6 @@ pub fn encode_value_refs_in_timezone<TZ: TimeZone + 'static>(
     result.map(|()| output)
 }
 
-/// Appends compact values to a caller-owned buffer, preserving partial bytes on error.
-pub fn append_value_refs_in_timezone<TZ: TimeZone + 'static>(
-    timezone: &TZ,
-    output: &mut Vec<u8>,
-    values: &[impl Borrow<Datum>],
-) -> Result<(), CodecError> {
-    let values = values.iter().map(Borrow::borrow);
-    let size = pre_realloc_size_for_refs(values.clone(), false).unwrap_or(0);
-    if output.capacity() - output.len() < size {
-        output.reserve(size);
-    }
-    append_value_iter(timezone, output, values)
-}
-
 fn encode_value_refs_with_error<TZ: TimeZone + 'static>(
     timezone: &TZ,
     values: &[impl Borrow<Datum>],

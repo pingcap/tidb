@@ -81,7 +81,6 @@ pub struct RowDecoder {
     column_types: BTreeMap<i64, FieldType>,
     decoded_offsets: BTreeSet<usize>,
     generated_offsets: BTreeSet<usize>,
-    changing_dependencies: BTreeMap<usize, usize>,
     pk_handle_offset: Option<usize>,
     common_handle_offsets: Vec<usize>,
     common_handle_prefix_lengths: Vec<i64>,
@@ -500,7 +499,6 @@ impl RowDecoder {
             column_types,
             decoded_offsets,
             generated_offsets,
-            changing_dependencies: BTreeMap::new(),
             pk_handle_offset,
             common_handle_offsets,
             common_handle_prefix_lengths,
@@ -512,32 +510,6 @@ impl RowDecoder {
             v2_handle_column_ids,
             v2_fast_path,
         })
-    }
-
-    /// Marks `target_offset` as the changing form of `dependency_offset`.
-    /// Missing target bytes are cast from the dependency during full decode;
-    /// split-phase decode leaves the target for the DDL worker to set.
-    pub fn with_changing_column(
-        mut self,
-        target_offset: usize,
-        dependency_offset: usize,
-    ) -> Result<Self, KvTableError> {
-        if target_offset >= self.columns.len() || dependency_offset >= self.columns.len() {
-            return Err(KvTableError::Decode(
-                "changing-column dependency is outside the table schema".to_owned(),
-            ));
-        }
-        for offset in [target_offset, dependency_offset] {
-            self.decoded_offsets.insert(offset);
-            self.column_types.insert(
-                self.columns[offset].read().id,
-                self.columns[offset].read().field_type.clone(),
-            );
-        }
-        self.changing_dependencies
-            .insert(target_offset, dependency_offset);
-        self.v2_fast_path = false;
-        Ok(self)
     }
 
     /// The ids of the columns the decoder decodes.
@@ -624,16 +596,10 @@ impl RowDecoder {
             if by_id.contains_key(&column.read().id) {
                 continue;
             }
-            if self.generated_offsets.contains(offset)
-                || (split_phase && self.changing_dependencies.contains_key(offset))
-            {
+            if self.generated_offsets.contains(offset) {
                 continue;
             }
-            let value = if let Some(dependency) = self.changing_dependencies.get(offset) {
-                self.changing_value(*offset, *dependency, &by_id)?
-            } else {
-                self.origin_default(*offset)?
-            };
+            let value = self.origin_default(*offset)?;
             values[*offset] = value.clone();
             if split_phase {
                 by_id.insert(column.read().id, value);
@@ -655,27 +621,6 @@ impl RowDecoder {
         }
         column
             .origin_default_value(self.context.type_flags(), self.context.zone(), self.context.expression())
-    }
-
-    fn changing_value(
-        &self,
-        target_offset: usize,
-        dependency_offset: usize,
-        row: &BTreeMap<i64, Datum>,
-    ) -> Result<Datum, KvTableError> {
-        let dependency_id = self.columns[dependency_offset].read().id;
-        let Some(source) = row.get(&dependency_id) else {
-            return self.origin_default(target_offset);
-        };
-        crate::column::cast_table_value_with_flags(
-            source.clone(),
-            &self.columns[target_offset].read().field_type,
-            self.columns[target_offset].read().name.original(),
-            self.context.expression(),
-            self.context.type_flags(),
-            false,
-        )
-        .map_err(|error| KvTableError::Mysql(error.to_mysql_error()))
     }
 
     /// Updates both row representations before [`Self::eval_remaining`].
