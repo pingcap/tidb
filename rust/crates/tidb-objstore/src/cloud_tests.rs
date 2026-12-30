@@ -195,8 +195,11 @@ fn broken_s3_body_is_read_again() {
         if request.line.starts_with("HEAD") {
             return Answer { len: Some(4), ..answer("200 OK", "", "") };
         }
-        let headers = if request.header("range").is_some() { "Content-Range: bytes 1-3/4\r\n" } else { "" };
-        let (status, body) = if headers.is_empty() { ("200 OK", "data") } else { ("206 Partial Content", "ata") };
+        let (status, headers, body) = match request.header("range") {
+            None => ("200 OK", "", "data"),
+            Some("bytes=1-3") => ("206 Partial Content", "Content-Range: bytes 1-3/4\r\n", "ata"),
+            Some(_) => ("206 Partial Content", "Content-Range: bytes 2-3/4\r\n", "ta"),
+        };
         match n {
             0 | 3 => Answer { len: Some(body.len()), ..answer(status, headers, "a") },
             _ => answer(status, headers, body),
@@ -212,7 +215,80 @@ fn broken_s3_body_is_read_again() {
     assert_eq!(rest, b"ata");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 5, "{seen:?}");
-    assert_eq!(seen[3].header("range"), seen[4].header("range"));
+    assert_eq!((seen[3].header("range"), seen[4].header("range")), (Some("bytes=1-3"), Some("bytes=2-3")));
+}
+
+/// Serves `data` as the object of every key, whole or by range.
+fn serve_object(data: String) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    serve(move |_, request| {
+        if request.line.starts_with("HEAD") {
+            return Answer { len: Some(data.len()), ..answer("200 OK", "", "") };
+        }
+        let Some(range) = request.header("range") else { return answer("200 OK", "", &data) };
+        let (start, end) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+        let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap_or(data.len() - 1));
+        let headers = format!("Content-Range: bytes {start}-{end}/{}\r\n", data.len());
+        answer("206 Partial Content", &headers, &data[start..=end])
+    })
+}
+
+/// Go `s3ObjectReader`: one request streams the whole range, a seek ahead by
+/// up to 64 KiB reads on, and any other seek asks for the rest of the object.
+#[test]
+fn an_s3_object_is_streamed_by_one_request() {
+    use std::io::{Seek, SeekFrom};
+    let data: String = (0..700_000).map(|i| format!("{i:07}\n")).collect();
+    let (endpoint, seen) = serve_object(data.clone());
+    let ctx = Context::background();
+    let storage = open(s3_backend(&endpoint), &Options::default()).0.unwrap();
+    for prefetch_size in [0, 100_000] {
+        seen.lock().unwrap().clear();
+        let ranges = || -> Vec<String> {
+            seen.lock().unwrap().iter().filter_map(|s| s.header("range").map(str::to_owned)).collect()
+        };
+        let option = crate::storeapi::ReaderOption { start_offset: Some(8), prefetch_size, ..Default::default() };
+        let mut reader = storage.open(&ctx, "f", Some(&option)).unwrap();
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert!(rest == data[8..], "prefetch {prefetch_size}");
+        assert_eq!(ranges(), ["bytes=8-5599999"], "prefetch {prefetch_size}");
+
+        let mut line = [0; 8];
+        let mut line_at = |reader: &mut dyn crate::objectio::Reader, pos| {
+            assert_eq!(reader.seek(SeekFrom::Start(pos)).unwrap(), pos);
+            reader.read_exact(&mut line).unwrap();
+            assert_eq!(std::str::from_utf8(&line).unwrap(), &data[pos as usize..][..8]);
+        };
+        line_at(&mut *reader, 80);
+        line_at(&mut *reader, 88 + 65_536);
+        assert_eq!(ranges().len(), 2, "prefetch {prefetch_size}");
+        line_at(&mut *reader, 800_000);
+        assert_eq!(ranges()[1..], ["bytes=80-5599999", "bytes=800000-5599999"], "prefetch {prefetch_size}");
+
+        assert_eq!(reader.seek(SeekFrom::End(5)).unwrap(), data.len() as u64);
+        assert_eq!(reader.read(&mut [0; 8]).unwrap(), 0);
+        let error = reader.seek(SeekFrom::Current(-6_000_000)).unwrap_err().to_string();
+        assert!(error.contains("Seek in 'f': invalid offset to seek '-400000'."), "{error}");
+    }
+}
+
+/// Go `prefetch.NewReader`: with a prefetch size the object is read before
+/// the caller asks for it.
+#[test]
+fn an_object_is_read_ahead() {
+    let (endpoint, seen) = serve_object("0123456789".to_owned());
+    let ctx = Context::background();
+    let storage = open(s3_backend(&endpoint), &Options::default()).0.unwrap();
+    let option = crate::storeapi::ReaderOption { prefetch_size: 4, ..Default::default() };
+    let mut reader = storage.open(&ctx, "f", Some(&option)).unwrap();
+    let start = std::time::Instant::now();
+    while !seen.lock().unwrap().iter().any(|request| request.line.starts_with("GET")) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "nothing is read ahead");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut all = String::new();
+    reader.read_to_string(&mut all).unwrap();
+    assert_eq!(all, "0123456789");
 }
 
 /// Go `s3Client.buildPutObjectInput` and `MultipartWriter`:
