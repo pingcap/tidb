@@ -240,7 +240,6 @@ go_test(
         "find_best_task_test.go",
         "fts_resolve_index_test.go",
         "fulltext_to_like_test.go",
-        "generated_column_refs_test.go",
         "hint_test.go",
         "integration_test.go",
         "lateral_join_test.go",
