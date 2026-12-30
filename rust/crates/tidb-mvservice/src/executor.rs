@@ -20,6 +20,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
+use tidb_goruntime::wait_group::WaitGroup;
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_log::{Field, Value};
@@ -126,34 +127,6 @@ impl TaskQueue {
         }
         self.buf = new_buf;
         self.head = 0;
-    }
-}
-
-/// Go's `sync.WaitGroup`.
-#[derive(Default)]
-struct WaitGroup {
-    count: Mutex<i64>,
-    zero: Condvar,
-}
-
-impl WaitGroup {
-    fn add(&self, delta: i64) {
-        let mut count = self.count.lock().unwrap();
-        *count += delta;
-        if *count <= 0 {
-            self.zero.notify_all();
-        }
-    }
-
-    fn done(&self) {
-        self.add(-1);
-    }
-
-    fn wait(&self) {
-        let mut count = self.count.lock().unwrap();
-        while *count > 0 {
-            count = self.zero.wait(count).unwrap();
-        }
     }
 }
 
@@ -276,7 +249,7 @@ impl TaskExecutor {
         };
         if pending > 0 {
             self.metrics.gauges.waiting_count.fetch_sub(pending, Ordering::SeqCst);
-            self.tasks_wg.add(-pending);
+            (0..pending).for_each(|_| self.tasks_wg.done());
         }
         self.tasks_wg.wait();
         self.workers_wg.wait();

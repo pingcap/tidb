@@ -97,10 +97,7 @@ fn set_sys_variable(
                 } else {
                     format!("SUPER or {privilege}")
                 };
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                        .gen_with_stack_by_args(&[msg.into()]),
-                ));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied(msg)));
             }
         }
     }
@@ -113,10 +110,7 @@ fn set_sys_variable(
             .privilege_manager()
             .request_dynamic_verification("RESTRICTED_VARIABLES_ADMIN", false)
     {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&["RESTRICTED_VARIABLES_ADMIN".into()]),
-        ));
+        return Err(DriverError::from(tidb_plannererrors::specific_access_denied("RESTRICTED_VARIABLES_ADMIN")));
     }
     if sys_var.is_noop() && !ctx.session_vars().enable_noop_variables() {
         // The variable is a noop. For compatibility we allow it to still be
@@ -133,10 +127,7 @@ fn set_sys_variable(
         // The planner checks explicit SET INSTANCE, but the implicit instance
         // write is only known here.
         if !v.is_instance && !ctx.privilege_manager().request_dynamic_verification("SYSTEM_VARIABLES_ADMIN", false) {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["SUPER or SYSTEM_VARIABLES_ADMIN".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("SUPER or SYSTEM_VARIABLES_ADMIN")));
         }
         // For backward compatibility we change the assignment to INSTANCE
         // and warn that this will not be supported in future

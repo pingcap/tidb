@@ -363,10 +363,7 @@ impl Session {
 
     pub(crate) fn require_sem_visible_sysvar(&self, name: &str) -> Result<(), DriverError> {
         if self.sem_hides_sysvar(name) {
-            Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["RESTRICTED_VARIABLES_ADMIN".into()]),
-            ))
+            Err(DriverError::from(tidb_plannererrors::specific_access_denied("RESTRICTED_VARIABLES_ADMIN")))
         } else {
             Ok(())
         }
@@ -1255,10 +1252,7 @@ fn check_privilege_requests(
                 continue;
             }
             if let Some(denial) = request.specific_denial {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                        .gen_with_stack_by_args(&[denial.to_owned().into()]),
-                ));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied(denial.to_owned())));
             }
             if !request.dynamic_privileges.is_empty() {
                 // Go `ErrPrivilegeCheckFail.GenWithStackByArgs(v.dynamicPrivs)`

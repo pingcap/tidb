@@ -66,10 +66,7 @@ fn require_masking_policy_dynamic_privilege(
 ) -> Result<(), MysqlError> {
     match context.request_dynamic_verification(dynamic_priv) {
         None | Some(true) => Ok(()),
-        Some(false) => Err(MysqlError::from_terror(
-            &tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&[format!("SUPER or {dynamic_priv}").into()]),
-        )),
+        Some(false) => Err(MysqlError::from_terror(&tidb_plannererrors::specific_access_denied(format!("SUPER or {dynamic_priv}")))),
     }
 }
 

@@ -39,7 +39,7 @@ use tidb_timer_runtime::worker::{
     new_hook_worker, new_hook_worker_with_retry, new_rendezvous_resp_channel, HookFn, HookWorker,
     TriggerEventRequest, TriggerEventResponse, WORKER_EVENT_DEFAULT_RETRY_INTERVAL,
 };
-use tidb_timer_runtime::WaitGroup;
+use tidb_util::wait_group_wrapper::WaitGroupWrapper;
 use tidb_timer::store::{Context, OptionalVal, TimerStore, TimerUpdate};
 use tidb_timer::timer::{
     EventExtra, ManualRequest, SchedEventStatus, SchedPolicyType, TimerRecord, TimerSpec,
@@ -239,7 +239,7 @@ fn check_worker_counters(worker: &HookWorker, expected: [u64; 6]) {
 
 #[test]
 fn test_worker_start_stop() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
 
     let hook = MockHook::new();
@@ -263,7 +263,7 @@ fn test_worker_start_stop() {
 
 #[test]
 fn test_worker_cancel_blocked_response() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
     let worker = new_hook_worker(&ctx, &wait_group, "g1", "h1", None, None);
     let (response_tx, response_rx) = new_rendezvous_resp_channel();
@@ -291,7 +291,7 @@ fn test_worker_cancel_blocked_response() {
 
 #[test]
 fn test_worker_process_idle_timer_success() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
 
     let store = new_memory_timer_store();
@@ -355,7 +355,7 @@ fn test_worker_process_idle_timer_success() {
 
 #[test]
 fn test_worker_process_triggered_timer_success() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
 
     let store = new_memory_timer_store();
@@ -422,7 +422,7 @@ fn test_worker_process_triggered_timer_success() {
 
 #[test]
 fn test_worker_process_delay_or_err() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
 
     let store = new_memory_timer_store();
@@ -729,7 +729,7 @@ fn test_worker_process_delay_or_err() {
 
 #[test]
 fn test_worker_process_manual_request() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
 
     let store = new_memory_timer_store();
@@ -885,7 +885,7 @@ fn test_worker_process_manual_request() {
 
 #[test]
 fn test_hook_worker_loop_panic_recover() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
 
     let hook_fn = MockHookFn::new();
@@ -974,7 +974,7 @@ fn test_hook_worker_loop_panic_recover() {
     wait_group.wait();
 
     // continues to panic will not affect worker stop immediately
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
     let hook_fn = MockHookFn::new();
     hook_fn.always_panic("hook func panic");
@@ -997,7 +997,7 @@ fn test_hook_worker_loop_panic_recover() {
 
 #[test]
 fn test_hook_worker_loop_handle_request_panic_recover() {
-    let wait_group = Arc::new(WaitGroup::new());
+    let wait_group = WaitGroupWrapper::default();
     let (ctx, cancel) = Context::with_cancel();
 
     // we set the request retry wait with a long delay to check the fail message

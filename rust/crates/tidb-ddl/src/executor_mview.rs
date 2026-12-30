@@ -30,14 +30,14 @@ use tidb_terror::MysqlError;
 /// `tidb_mview_enable` or the metadata lock is off.
 pub(crate) fn check_materialized_view_enabled(context: &dyn DdlSessionContext) -> Result<(), MysqlError> {
     if !context.enable_mview() {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
+        return Err(tidb_dbterror::unsupported_ddl(
             "Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
-        )));
+        ));
     }
     if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
+        return Err(tidb_dbterror::unsupported_ddl(
             "Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
-        )));
+        ));
     }
     Ok(())
 }
@@ -608,16 +608,10 @@ impl tidb_ast::Visitor for MviewCurrentTimeChecker {
     }
 }
 
-/// Go `dbterror.ErrGeneralUnsupportedDDL.GenWithStack(message)`: `message`
-/// in place of the template.
-pub(crate) fn general_unsupported(message: impl Into<String>) -> MysqlError {
-    MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message.into()))
-}
-
 /// The refusal of an aggregate a materialized view cannot hold, by Go
 /// `AggregateFuncExpr.F`.
 fn unsupported_aggregate(name: &str) -> MysqlError {
-    general_unsupported(format!("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {name}"))
+    tidb_dbterror::unsupported_ddl(format!("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {name}"))
 }
 
 /// Go master `validateCreateMaterializedViewQuery`'s check of an AVG
@@ -628,7 +622,7 @@ fn check_mview_avg_column(field_type: &tidb_datatype::FieldType) -> Result<(), M
         Code::Tiny | Code::Short | Code::Int24 | Code::Long | Code::LongLong | Code::NewDecimal => Ok(()),
         // A fixed-scale floating-point SUM is rounded before the next FAST refresh.
         Code::Float | Code::Double if field_type.decimal() != tidb_datatype::UNSPECIFIED_LENGTH => {
-            Err(general_unsupported("CREATE MATERIALIZED VIEW AVG does not support FLOAT(M,D) or DOUBLE(M,D)"))
+            Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW AVG does not support FLOAT(M,D) or DOUBLE(M,D)"))
         }
         Code::Float | Code::Double => Ok(()),
         code => Err(general_unsupported_ddl(format!(
@@ -643,7 +637,7 @@ fn check_mview_avg_column(field_type: &tidb_datatype::FieldType) -> Result<(), M
 pub(crate) fn extract_single_table_name_and_alias_from_select(
     select: &tidb_ast::SelectStmt,
 ) -> Result<(Vec<String>, Option<String>), MysqlError> {
-    let single = || general_unsupported("CREATE MATERIALIZED VIEW only supports a single base table");
+    let single = || tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports a single base table");
     let Some(from) = &select.from else {
         return Err(single());
     };
@@ -678,7 +672,7 @@ fn resolve_mview_column_name(
         [column] => ("", "", column.as_str()),
         [table, column] => ("", table.as_str(), column.as_str()),
         [schema, table, column] => (schema.as_str(), table.as_str(), column.as_str()),
-        _ => return Err(general_unsupported("column reference is nil in CREATE MATERIALIZED VIEW")),
+        _ => return Err(tidb_dbterror::unsupported_ddl("column reference is nil in CREATE MATERIALIZED VIEW")),
     };
     let not_exists = || {
         MysqlError::from_terror(
@@ -806,7 +800,7 @@ pub(crate) fn validate_create_materialized_view_query(
     select: &tidb_ast::QueryStmt,
 ) -> Result<MViewQueryAnalysis, MysqlError> {
     let tidb_ast::QueryStmt::Select(select) = select else {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW only supports SELECT statement"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports SELECT statement"));
     };
     let (from_path, from_alias) = extract_single_table_name_and_alias_from_select(select)?;
     let (mut from_schema, from_table) = split_table_path(&from_path);
@@ -815,26 +809,26 @@ pub(crate) fn validate_create_materialized_view_query(
     }
     let lower = |name: &str| tidb_hack::go_to_lower(name);
     if lower(&from_schema) != lower(base_schema) || lower(&from_table) != lower(base_table) {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW only supports a single base table"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports a single base table"));
     }
     tidb_mviewutil::check_materialized_view_select(&tidb_ast::QueryStmt::Select(select.clone()))?;
     if select.group_by.is_empty() {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW requires GROUP BY clause"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW requires GROUP BY clause"));
     }
     if select.rollup {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support GROUP BY WITH ROLLUP"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support GROUP BY WITH ROLLUP"));
     }
     if select.having.is_some() {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support HAVING clause"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support HAVING clause"));
     }
     if !select.order_by.is_empty() {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support ORDER BY clause"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support ORDER BY clause"));
     }
     if select.limit.is_some() {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support LIMIT clause"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support LIMIT clause"));
     }
     if select.distinct {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support SELECT DISTINCT"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support SELECT DISTINCT"));
     }
     let base_columns: Vec<tidb_model::ColumnInfo> =
         base.columns.iter_deref().map(|column| column.read().clone_like_go()).collect();
@@ -856,11 +850,11 @@ pub(crate) fn validate_create_materialized_view_query(
     };
     for item in &select.group_by {
         let tidb_ast::Expr::Column(path) = &item.expr else {
-            return Err(general_unsupported("GROUP BY expression is not supported in CREATE MATERIALIZED VIEW"));
+            return Err(tidb_dbterror::unsupported_ddl("GROUP BY expression is not supported in CREATE MATERIALIZED VIEW"));
         };
         let name = resolve(path)?;
         if group_by_cols.contains(&name) {
-            return Err(general_unsupported("duplicate GROUP BY column is not supported in CREATE MATERIALIZED VIEW"));
+            return Err(tidb_dbterror::unsupported_ddl("duplicate GROUP BY column is not supported in CREATE MATERIALIZED VIEW"));
         }
         group_by_not_null.push(base_column(&name).field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL));
         use_col(&mut used_cols, &name);
@@ -869,9 +863,9 @@ pub(crate) fn validate_create_materialized_view_query(
 
     if let Some(condition) = &select.where_clause {
         let built = build_mview_single_table_expr(build_ctx, base_schema, base_table, alias, base, condition, false)
-            .map_err(|_| general_unsupported("CREATE MATERIALIZED VIEW WHERE clause is not supported"))?;
+            .map_err(|_| tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW WHERE clause is not supported"))?;
         if tidb_expr::expr_util::predicates::check_non_deterministic(&built) {
-            return Err(general_unsupported("CREATE MATERIALIZED VIEW WHERE clause must be deterministic"));
+            return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW WHERE clause must be deterministic"));
         }
         for path in collect_column_names_in_expr(condition) {
             let name = resolve(&path)?;
@@ -886,7 +880,7 @@ pub(crate) fn validate_create_materialized_view_query(
     for (offset, field) in select.fields.fields().iter().enumerate() {
         let expr = match field {
             tidb_ast::SelectField::Wildcard(_) => {
-                return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support wildcard select field"));
+                return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support wildcard select field"));
             }
             tidb_ast::SelectField::Expr { expr, .. } => expr,
         };
@@ -894,10 +888,10 @@ pub(crate) fn validate_create_materialized_view_query(
             tidb_ast::Expr::Column(path) => {
                 let name = resolve(path)?;
                 if !group_by_cols.contains(&name) {
-                    return Err(general_unsupported("non-aggregated column must appear in GROUP BY clause"));
+                    return Err(tidb_dbterror::unsupported_ddl("non-aggregated column must appear in GROUP BY clause"));
                 }
                 if select_col_idx.iter().any(|(seen, _)| *seen == name) {
-                    return Err(general_unsupported(
+                    return Err(tidb_dbterror::unsupported_ddl(
                         "duplicate GROUP BY column in SELECT list is not supported in CREATE MATERIALIZED VIEW",
                     ));
                 }
@@ -905,7 +899,7 @@ pub(crate) fn validate_create_materialized_view_query(
                 select_col_idx.push((name, offset));
             }
             tidb_ast::Expr::Aggregate { distinct, .. } | tidb_ast::Expr::GroupConcat { distinct, .. } if *distinct => {
-                return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"));
+                return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"));
             }
             tidb_ast::Expr::GroupConcat { written, .. } => {
                 return Err(unsupported_aggregate(written.as_deref().unwrap_or("group_concat")));
@@ -917,7 +911,7 @@ pub(crate) fn validate_create_materialized_view_query(
                 }
                 if agg == "count" {
                     let [arg] = args.as_slice() else {
-                        return Err(general_unsupported(
+                        return Err(tidb_dbterror::unsupported_ddl(
                             "count(*)/count(1) must have exactly one argument in CREATE MATERIALIZED VIEW",
                         ));
                     };
@@ -928,18 +922,18 @@ pub(crate) fn validate_create_materialized_view_query(
                         continue;
                     }
                     if !is_count_star_or_one(arg) {
-                        return Err(general_unsupported("CREATE MATERIALIZED VIEW only supports count(*)/count(1)"));
+                        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports count(*)/count(1)"));
                     }
                     has_count_star_or_one = true;
                     continue;
                 }
                 let [arg] = args.as_slice() else {
-                    return Err(general_unsupported(
+                    return Err(tidb_dbterror::unsupported_ddl(
                         "aggregate function must have exactly one argument in CREATE MATERIALIZED VIEW",
                     ));
                 };
                 let tidb_ast::Expr::Column(path) = arg else {
-                    return Err(general_unsupported(
+                    return Err(tidb_dbterror::unsupported_ddl(
                         "aggregate function only supports column argument in CREATE MATERIALIZED VIEW",
                     ));
                 };
@@ -950,7 +944,7 @@ pub(crate) fn validate_create_materialized_view_query(
                     has_sum = true;
                     use_col(&mut sum_expr_cols, &name);
                     if code.is_type_time() || code == tidb_datatype::FieldTypeCode::Duration {
-                        return Err(general_unsupported(
+                        return Err(tidb_dbterror::unsupported_ddl(
                             "CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column",
                         ));
                     }
@@ -965,16 +959,16 @@ pub(crate) fn validate_create_materialized_view_query(
                 }
                 use_col(&mut used_cols, &name);
             }
-            _ => return Err(general_unsupported("unsupported SELECT expression in CREATE MATERIALIZED VIEW")),
+            _ => return Err(tidb_dbterror::unsupported_ddl("unsupported SELECT expression in CREATE MATERIALIZED VIEW")),
         }
     }
     if !has_count_star_or_one {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW must contain count(*)/count(1)"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW must contain count(*)/count(1)"));
     }
     // Go walks a map here, so with several such columns which one it names
     // is unspecified; this names the first in SELECT order.
     if let Some(column) = nullable_sum_cols.iter().find(|column| !count_expr_cols.contains(column)) {
-        return Err(general_unsupported(format!(
+        return Err(tidb_dbterror::unsupported_ddl(format!(
             "CREATE MATERIALIZED VIEW SUM on nullable column {column} requires matching COUNT({column}) in SELECT list"
         )));
     }
@@ -995,14 +989,14 @@ pub(crate) fn validate_create_materialized_view_query(
         group_by_infos.push(MViewGroupByInfo { select_idx: *select_idx, not_null: *not_null });
     }
     if has_min_or_max && !tidb_mviewutil::has_index_with_prefix_covering_columns(base, &group_by_cols, "", true) {
-        return Err(general_unsupported(
+        return Err(tidb_dbterror::unsupported_ddl(
             "CREATE MATERIALIZED VIEW with MIN/MAX requires base table index whose leading columns cover all GROUP BY columns",
         ));
     }
     // Go walks a map here too; this names the first in reference order.
     let mlog_columns: Vec<String> = mlog_columns.iter().map(|column| tidb_hack::go_to_lower(column)).collect();
     if let Some(column) = used_cols.iter().find(|column| !mlog_columns.contains(column)) {
-        return Err(general_unsupported(format!("materialized view log does not contain column {column}")));
+        return Err(tidb_dbterror::unsupported_ddl(format!("materialized view log does not contain column {column}")));
     }
     tidb_mviewutil::check_virtual_column_defaults(&base_columns, &used_cols)?;
     Ok(MViewQueryAnalysis { group_by_infos, group_by_cols, has_sum, has_min_or_max })
@@ -1086,7 +1080,7 @@ pub(crate) fn create_materialized_view_plan(
     )?;
     let mut select = (*stmt.select).clone();
     let tidb_ast::QueryStmt::Select(select_stmt) = &mut select else {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW only supports SELECT statement"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports SELECT statement"));
     };
     let (base_path, _) = extract_single_table_name_and_alias_from_select(select_stmt)?;
     let (mut base_schema, base_table) = split_table_path(&base_path);
@@ -1105,7 +1099,7 @@ pub(crate) fn create_materialized_view_plan(
     }
     let lower = |name: &str| tidb_hack::go_to_lower(name);
     if lower(&base_schema) != lower(&schema_name) {
-        return Err(general_unsupported("CREATE MATERIALIZED VIEW only supports base table in the same schema"));
+        return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW only supports base table in the same schema"));
     }
     let (_, base) = catalog
         .table_info_by_name(&base_schema, &base_table)
@@ -1142,7 +1136,7 @@ pub(crate) fn create_materialized_view_plan(
         let mut checker = MviewCurrentTimeChecker::default();
         tidb_ast::Visitable::accept(&mut where_clause, &mut checker);
         if checker.has_current_time {
-            return Err(general_unsupported("CREATE MATERIALIZED VIEW WHERE clause must be deterministic"));
+            return Err(tidb_dbterror::unsupported_ddl("CREATE MATERIALIZED VIEW WHERE clause must be deterministic"));
         }
     }
     let log = mlog.materialized_view_log.as_ref().expect("validate_materialized_view_source_mlog checked the log");
@@ -1152,7 +1146,7 @@ pub(crate) fn create_materialized_view_plan(
     // FAST refresh starts from the stored SUM. Clipping it on overflow would
     // lose information later refreshes need.
     if analysis.has_sum && !tidb_mysql::SqlMode(context.ddl_sql_mode()).has_strict_mode() {
-        return Err(general_unsupported(
+        return Err(tidb_dbterror::unsupported_ddl(
             "CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)",
         ));
     }

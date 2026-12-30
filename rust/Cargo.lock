@@ -17179,6 +17179,7 @@ dependencies = [
  "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-util",
 ]
 
 [[package]]
@@ -17650,6 +17651,7 @@ dependencies = [
  "tidb-ttl",
  "tidb-ttl-client",
  "tidb-ttl-metrics",
+ "tidb-util",
  "tidb-vardef",
 ]
 

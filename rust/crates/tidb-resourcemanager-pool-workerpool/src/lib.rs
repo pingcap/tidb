@@ -25,7 +25,8 @@ use std::fmt::{self};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::sync::{Condvar, Mutex};
+use tidb_goruntime::sync::Mutex;
+use tidb_goruntime::wait_group::WaitGroup;
 use std::time::{Duration, SystemTime};
 
 use tidb_resourcemanager_poolmanager::Channel;
@@ -169,56 +170,8 @@ impl<E> Clone for Runtime<E> {
     }
 }
 
-struct ActiveWorkers {
-    count: AtomicI32,
-    mutex: Mutex<()>,
-    done: Condvar,
-}
-
 struct TuneConfig {
-    wait: Arc<TuneWait>,
-}
-
-struct TuneWait {
-    count: AtomicI32,
-    mutex: Mutex<()>,
-    done: Condvar,
-}
-
-impl TuneWait {
-    fn new() -> Self {
-        Self {
-            count: AtomicI32::new(0),
-            mutex: Mutex::new(()),
-            done: Condvar::new(),
-        }
-    }
-
-    fn add(&self) {
-        self.count.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn finish(&self) {
-        let _guard = self
-            .mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.count.fetch_sub(1, Ordering::SeqCst);
-        self.done.notify_all();
-    }
-
-    fn wait(&self) {
-        let mut guard = self
-            .mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while self.count.load(Ordering::SeqCst) != 0 {
-            guard = self
-                .done
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
+    wait: Arc<WaitGroup>,
 }
 
 /// A reusable generic worker pool.
@@ -230,7 +183,7 @@ pub struct WorkerPool<T, R, E> {
     task_channel: Mutex<Option<Channel<T>>>,
     result_channel: Mutex<Option<Channel<R>>>,
     quit_channel: Channel<TuneConfig>,
-    active: Arc<ActiveWorkers>,
+    active: Arc<WaitGroup>,
     create_worker: Arc<WorkerFactory<T, R, E>>,
     last_tune_ts: Mutex<SystemTime>,
     started: AtomicBool,
@@ -262,11 +215,7 @@ where
             task_channel: Mutex::new(None),
             result_channel: Mutex::new(None),
             quit_channel: Channel::bounded(0),
-            active: Arc::new(ActiveWorkers {
-                count: AtomicI32::new(0),
-                mutex: Mutex::new(()),
-                done: Condvar::new(),
-            }),
+            active: Arc::new(WaitGroup::new()),
             create_worker: Arc::new(create_worker),
             last_tune_ts: Mutex::new(go_zero_time()),
             started: AtomicBool::new(false),
@@ -376,31 +325,31 @@ where
                 self.run_worker();
             }
         } else if difference < 0 {
-            let tune_wait = Arc::new(TuneWait::new());
+            let tune_wait = Arc::new(WaitGroup::new());
             let runtime = self.current_runtime();
             let quit_sender = self
                 .quit_channel
                 .sender()
                 .unwrap_or_else(|| panic!("send on closed channel"));
             for _ in 0..difference.wrapping_neg() {
-                tune_wait.add();
+                tune_wait.add(1);
                 let config = TuneConfig {
                     wait: Arc::clone(&tune_wait),
                 };
                 let mut config = Some(config);
                 tidb_goruntime::select! {
                     recv(runtime.local.receiver()) -> _ => {
-                        tune_wait.finish();
+                        tune_wait.done();
                         break;
                     },
                     recv(runtime.pipeline.cancelled()) -> _ => {
                         tracing::info!(from = *current, to = workers, "context done when tuning worker pool");
-                        tune_wait.finish();
+                        tune_wait.done();
                         break;
                     },
                     recv(runtime.pipeline.parent_cancelled()) -> _ => {
                         tracing::info!(from = *current, to = workers, "context done when tuning worker pool");
-                        tune_wait.finish();
+                        tune_wait.done();
                         break;
                     },
                     send(quit_sender, config.take().unwrap()) -> result => {
@@ -457,19 +406,7 @@ where
 
     /// Waits for workers, cancels tuners, and closes the result channel.
     pub fn release(&self) {
-        let mut guard = self
-            .active
-            .mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while self.active.count.load(Ordering::SeqCst) != 0 {
-            guard = self
-                .active
-                .done
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        drop(guard);
+        self.active.wait();
         if let Some(runtime) = self
             .runtime
             .lock()
@@ -512,7 +449,7 @@ where
         let runtime = self.current_runtime();
         let active = Arc::clone(&self.active);
         let running = Arc::clone(&self.running_tasks);
-        active.count.fetch_add(1, Ordering::SeqCst);
+        active.add(1);
         tidb_goruntime::go::spawn_os_thread(move || {
             let _active = ActiveGuard(active);
             let task_receiver = task_channel.receiver();
@@ -570,7 +507,7 @@ where
             }
             let close_result = worker.close();
             if let Some(tune_wait) = tune_wait {
-                tune_wait.finish();
+                tune_wait.done();
             }
             if let Err(error) = close_result {
                 runtime.pipeline.on_error(error);
@@ -606,17 +543,11 @@ where
     }
 }
 
-struct ActiveGuard(Arc<ActiveWorkers>);
+struct ActiveGuard(Arc<WaitGroup>);
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        let _guard = self
-            .0
-            .mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.0.count.fetch_sub(1, Ordering::SeqCst);
-        self.0.done.notify_all();
+        self.0.done();
     }
 }
 
@@ -701,52 +632,9 @@ mod tests {
         }
     }
 
-    struct TaskWait {
-        remaining: Mutex<i32>,
-        done: Condvar,
-    }
-
-    impl TaskWait {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                remaining: Mutex::new(0),
-                done: Condvar::new(),
-            })
-        }
-
-        fn add(&self, count: i32) {
-            *self
-                .remaining
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) += count;
-        }
-
-        fn finish(&self) {
-            let mut remaining = self
-                .remaining
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *remaining -= 1;
-            self.done.notify_all();
-        }
-
-        fn wait(&self) {
-            let mut remaining = self
-                .remaining
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while *remaining != 0 {
-                remaining = self
-                    .done
-                    .wait(remaining)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        }
-    }
-
     struct MyWorker {
         count: Arc<AtomicI64>,
-        wait: Arc<TaskWait>,
+        wait: Arc<WaitGroup>,
     }
 
     impl Worker<Int64Task, (), TestError> for MyWorker {
@@ -756,7 +644,7 @@ mod tests {
             _send: &mut dyn FnMut(()),
         ) -> Result<(), TestError> {
             self.count.fetch_add(task.0, Ordering::SeqCst);
-            self.wait.finish();
+            self.wait.done();
             Ok(())
         }
 
@@ -768,7 +656,7 @@ mod tests {
     fn my_pool(
         workers: isize,
         count: Arc<AtomicI64>,
-        wait: Arc<TaskWait>,
+        wait: Arc<WaitGroup>,
     ) -> Arc<WorkerPool<Int64Task, (), TestError>> {
         WorkerPool::new(
             "test".to_owned(),
@@ -787,7 +675,7 @@ mod tests {
     #[test]
     fn test_worker_pool() {
         let count = Arc::new(AtomicI64::new(0));
-        let wait = TaskWait::new();
+        let wait = Arc::new(WaitGroup::new());
         let pool = my_pool(3, Arc::clone(&count), Arc::clone(&wait));
         pool.start(Context::new(Option::None));
         let results = pool.result_channel().unwrap();
@@ -824,7 +712,7 @@ mod tests {
 
     fn tune_pool_size_random() {
         let count = Arc::new(AtomicI64::new(0));
-        let wait = TaskWait::new();
+        let wait = Arc::new(WaitGroup::new());
         let pool = my_pool(3, count, wait);
         pool.start(Context::new(Option::None));
         let seed = SystemTime::now()
@@ -845,7 +733,7 @@ mod tests {
     }
 
     fn tune_pool_size_before_start() {
-        let pool = my_pool(10, Arc::new(AtomicI64::new(0)), TaskWait::new());
+        let pool = my_pool(10, Arc::new(AtomicI64::new(0)), Arc::new(WaitGroup::new()));
         pool.tune(5, true);
         pool.start(Context::new(Option::None));
         pool.close_and_wait();
@@ -853,7 +741,7 @@ mod tests {
     }
 
     fn tune_pool_size_context_done_when_reduce_and_wait() {
-        let pool = my_pool(10, Arc::new(AtomicI64::new(0)), TaskWait::new());
+        let pool = my_pool(10, Arc::new(AtomicI64::new(0)), Arc::new(WaitGroup::new()));
         let context = Context::new(Option::None);
         pool.start(Arc::clone(&context));
         context.cancel();

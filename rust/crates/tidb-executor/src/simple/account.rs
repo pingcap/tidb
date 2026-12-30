@@ -486,10 +486,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             return Ok(());
         }
         let denied = role.map_or(user_text, |(_, text)| text);
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&[denied.to_owned().into()]),
-        ))
+        Err(DriverError::from(tidb_plannererrors::specific_access_denied(denied.to_owned())))
     }
 
     /// Go's shared `SYSTEM_USER` guard on `DROP USER`/`ALTER USER`
@@ -507,10 +504,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         if self.enforces_account_privileges()
             && !(privileges.0 || privileges.1)
             && self.target_has_dynamic_privilege(user, host, "SYSTEM_USER") {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["SYSTEM_USER or SUPER".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("SYSTEM_USER or SUPER")));
         }
         Ok(())
     }
@@ -525,10 +519,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             && tidb_sem_compat::is_enabled()
             && self.target_has_dynamic_privilege(user, host, "RESTRICTED_USER_ADMIN")
         {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["RESTRICTED_USER_ADMIN".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("RESTRICTED_USER_ADMIN")));
         }
         Ok(())
     }
@@ -935,10 +926,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             )
             && !self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
         {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["CREATE USER".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("CREATE USER")));
         }
         // Only after the authorization gate does Go disclose whether a
         // non-current target or explicit role exists.

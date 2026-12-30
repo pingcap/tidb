@@ -160,7 +160,7 @@ impl std::fmt::Display for CsvError {
             Self::UnexpectedQuoteField => {
                 "syntax error: cannot have consecutive fields without separator"
             }
-            Self::RowTooLarge => "size of row cannot exceed the max value of txn-entry-size-limit",
+            Self::RowTooLarge => tidb_dumpformat_parquetfile::ERR_ROW_TOO_LARGE,
             Self::Other(message) => message,
         })
     }

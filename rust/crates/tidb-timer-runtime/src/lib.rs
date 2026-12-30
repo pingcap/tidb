@@ -26,8 +26,6 @@
 //!
 //! Concurrency. Go's runtime is one goroutine per loop plus buffered channels
 //! and a `select` across channel and timer events:
-//! - goroutines run on native workers tracked by [`WaitGroup`], the stand-in
-//!   for `pkg/util.WaitGroupWrapper`;
 //! - hook workers select on their request or response channel and
 //!   [`tidb_timer::store::Context::done`];
 //! - the group loop selects on cancellation, worker responses and store
@@ -53,13 +51,12 @@
 use tidb_jemalloc as _;
 
 pub mod cache;
-mod callback_workers;
 pub mod worker;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
-use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use prometheus::Counter;
@@ -78,6 +75,7 @@ use tidb_timer::store::{
 };
 use tidb_timer::timer::{SchedEventStatus, TimerRecord};
 use tidb_timer::uuid::new_uuid_hex;
+use tidb_util::wait_group_wrapper::WaitGroupWrapper;
 
 use cache::{RuntimeProcStatus, TimersCache};
 use worker::{
@@ -165,102 +163,6 @@ tunable!(
 pub fn set_in_test_intervals() {
     set_min_trigger_event_interval(1_000_000);
     set_batch_process_watch_resp_interval(1_000_000);
-}
-
-/// `boundary:` Go `pkg/util.WaitGroupWrapper`, restricted to `Run` and `Wait`.
-#[derive(Default)]
-pub struct WaitGroup {
-    state: Arc<WaitGroupState>,
-}
-
-#[derive(Default)]
-struct WaitGroupState {
-    // Keep callbacks in the high bits and parked waiters in the low bits.
-    // Completion and waiter registration must observe each other.
-    active: AtomicU64,
-    waited: AtomicBool,
-    dispatch_pending: AtomicBool,
-    park: Mutex<()>,
-    completed: Condvar,
-}
-
-const CALLBACK: u64 = 1 << 32;
-
-struct CallbackDone(Arc<WaitGroupState>);
-
-impl CallbackDone {
-    fn set_dispatch_pending(&self, pending: bool) {
-        // A group that previously parked already spins on subsequent waits.
-        // The dispatch flag only helps the initial wait of a fresh group.
-        if !self.0.waited.load(Ordering::Relaxed) {
-            self.0.dispatch_pending.store(pending, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for CallbackDone {
-    fn drop(&mut self) {
-        let previous = self.0.active.fetch_sub(CALLBACK, Ordering::AcqRel);
-        if previous > CALLBACK && previous < 2 * CALLBACK {
-            // A registered waiter either sees the zero count or has released
-            // this mutex in the condvar wait before we notify.
-            let _park = self.0.park.lock().unwrap_or_else(PoisonError::into_inner);
-            self.0.completed.notify_all();
-        }
-    }
-}
-
-impl WaitGroup {
-    /// A fresh group.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Go `wg.Run(fn)`.
-    pub fn run(&self, body: impl FnOnce() + Send + 'static) {
-        let state = Arc::clone(&self.state);
-        state.active.fetch_add(CALLBACK, Ordering::Relaxed);
-        callback_workers::dispatch(body, CallbackDone(state));
-    }
-
-    /// Go `wg.Wait()`.
-    #[inline]
-    pub fn wait(&self) {
-        let pending = self.state.active.load(Ordering::Acquire);
-        if pending < CALLBACK {
-            return;
-        }
-        // Reused groups and callbacks just sent to an idle worker can finish
-        // before a pair of wakeups. An already-running callback in a fresh
-        // group may be a long-lived timer loop, so park immediately for it.
-        if pending % CALLBACK == 0
-            && (self.state.waited.load(Ordering::Relaxed)
-                || self.state.dispatch_pending.load(Ordering::Relaxed))
-        {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_micros(4) {
-                if self.state.active.load(Ordering::Acquire) < CALLBACK {
-                    return;
-                }
-                std::hint::spin_loop();
-            }
-        }
-        self.wait_parked();
-    }
-
-    #[cold]
-    fn wait_parked(&self) {
-        let park = self.state.park.lock().unwrap_or_else(PoisonError::into_inner);
-        self.state.active.fetch_add(1, Ordering::Relaxed);
-        let park = self
-            .state
-            .completed
-            .wait_while(park, |_| self.state.active.load(Ordering::Acquire) >= CALLBACK)
-            .unwrap_or_else(PoisonError::into_inner);
-        self.state.active.fetch_sub(1, Ordering::Relaxed);
-        self.state.waited.store(true, Ordering::Relaxed);
-        drop(park);
-    }
 }
 
 /// Go `sleep(ctx, d)`.
@@ -353,7 +255,7 @@ struct RuntimeShared {
     partial_refresh_timer_counter: Counter,
     retry_loop_wait: AtomicI64,
     ctx_state: Mutex<CtxState>,
-    wait_group: Arc<WaitGroup>,
+    wait_group: WaitGroupWrapper,
 }
 
 /// Go `TimerGroupRuntime`.
@@ -390,7 +292,7 @@ impl TimerGroupRuntime {
                     ctx: None,
                     cancel: None,
                 }),
-                wait_group: Arc::new(WaitGroup::new()),
+                wait_group: WaitGroupWrapper::default(),
             }),
         }
     }

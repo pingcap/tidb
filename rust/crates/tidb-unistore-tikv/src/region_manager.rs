@@ -35,6 +35,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
+use tidb_goruntime::wait_group::WaitGroup;
 
 use tidb_proto::{errorpb, kvrpcpb, metapb};
 use tidb_unistore_cophandler::mpp_task::MppTaskHandler;
@@ -54,32 +55,7 @@ pub const BOOTSTRAP_PEER_ID: u64 = tidb_kv::region_map::BOOTSTRAP_PEER_ID;
 /// reads and writes from its first read to its batch's write, so requests on
 /// distinct keys run concurrently and those sharing a key run one at a time.
 pub struct Latches {
-    slots: [Mutex<HashMap<u64, Arc<LatchWaitGroup>>>; 256],
-}
-
-/// Go's `*sync.WaitGroup` one acquisition publishes on its hashes: done
-/// when the holder releases them.
-#[derive(Default)]
-struct LatchWaitGroup {
-    done: Mutex<bool>,
-    released: tidb_goruntime::sync::Condvar,
-}
-
-impl LatchWaitGroup {
-    fn wait(&self) {
-        let mut done = self.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*done {
-            done = self
-                .released
-                .wait(done)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    fn done(&self) {
-        *self.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.released.notify_all();
-    }
+    slots: [Mutex<HashMap<u64, Arc<WaitGroup>>>; 256],
 }
 
 impl std::fmt::Debug for Latches {
@@ -103,7 +79,9 @@ impl Latches {
     /// their common hashes in the same order. The guard is Go's deferred
     /// `ReleaseLatches`.
     pub fn acquire(&self, hash_vals: &[u64]) -> LatchGuard<'_> {
-        let wait_group = Arc::new(LatchWaitGroup::default());
+        // Done when the holder releases the hashes it is published on.
+        let wait_group = Arc::new(WaitGroup::new());
+        wait_group.add(1);
         for &hash in hash_vals {
             self.acquire_one(hash, &wait_group);
         }
@@ -115,7 +93,7 @@ impl Latches {
     }
 
     /// Go `latches.acquireOne`.
-    fn acquire_one(&self, hash: u64, wait_group: &Arc<LatchWaitGroup>) {
+    fn acquire_one(&self, hash: u64, wait_group: &Arc<WaitGroup>) {
         let slot = &self.slots[(hash >> 56) as usize];
         loop {
             let holder = {
@@ -133,7 +111,7 @@ impl Latches {
     }
 
     /// Go `latches.release`.
-    fn release(&self, hash_vals: &[u64], wait_group: &LatchWaitGroup) {
+    fn release(&self, hash_vals: &[u64], wait_group: &WaitGroup) {
         for hash in hash_vals {
             self.slots[(hash >> 56) as usize]
                 .lock()
@@ -149,7 +127,7 @@ impl Latches {
 pub struct LatchGuard<'a> {
     latches: &'a Latches,
     hash_vals: Vec<u64>,
-    wait_group: Arc<LatchWaitGroup>,
+    wait_group: Arc<WaitGroup>,
 }
 
 impl Drop for LatchGuard<'_> {

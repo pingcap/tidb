@@ -18,7 +18,6 @@
 use tidb_ddl_build::ddl_executor::general_unsupported_ddl as unsupported;
 use super::table::job_args;
 use super::*;
-use crate::worker::executor_mview::general_unsupported;
 use tidb_ast::AlterTableAction;
 use tidb_sqlescape::SqlArg;
 
@@ -289,9 +288,9 @@ pub(crate) fn validate_materialized_view_nesting_depth<E>(
 
 /// Go master's nesting-depth error.
 pub(crate) fn materialized_view_nesting_depth_exceeded() -> tidb_terror::MysqlError {
-    tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(format!(
+    tidb_dbterror::unsupported_ddl(format!(
         "materialized view nesting depth exceeds maximum of {MAX_MATERIALIZED_VIEW_NESTING_DEPTH}"
-    )))
+    ))
 }
 
 /// Go master `validateMaterializedViewSourceState`: "Public physical tables
@@ -519,7 +518,7 @@ impl RelatedTables<'_> {
                     new,
                 )?;
                 if tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new) {
-                    return Err(general_unsupported(format!(
+                    return Err(tidb_dbterror::unsupported_ddl(format!(
                         "{op} on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL"
                     )));
                 }
@@ -635,7 +634,7 @@ fn update_dependent_materialized_view_columns(
         if !tidb_ddl_build::modify_column_change::is_meta_only_change(mview, old, new)
             || tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new)
         {
-            return Err(general_unsupported(format!(
+            return Err(tidb_dbterror::unsupported_ddl(format!(
                 "{op} on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns"
             )));
         }
@@ -764,13 +763,13 @@ impl<'a> MvExprChangeChecker<'a> {
         let comparison_changed = old.field_type.charset_name() != new.field_type.charset_name()
             || old.field_type.collation_name() != new.field_type.collation_name();
         if group_key && (comparison_changed || change.nullability_changed()) {
-            return Err(general_unsupported(format!(
+            return Err(tidb_dbterror::unsupported_ddl(format!(
                 "{} on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys",
                 self.op
             )));
         }
         if comparison_changed {
-            return Err(general_unsupported(format!(
+            return Err(tidb_dbterror::unsupported_ddl(format!(
                 "{} on base table with materialized view dependencies does not support changing charset/collation of referenced columns",
                 self.op
             )));
@@ -833,7 +832,7 @@ impl<'a> MvExprChangeChecker<'a> {
 
     /// Go `unsupportedChange`.
     fn unsupported_change(&self, column: &str) -> tidb_terror::MysqlError {
-        general_unsupported(format!(
+        tidb_dbterror::unsupported_ddl(format!(
             "{} on column {column} may change the result of a materialized view expression in {}",
             self.op, self.view_name
         ))

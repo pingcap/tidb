@@ -249,12 +249,7 @@ fn cast_raw_value(
     // with the error of `handleZeroDatetime`.
     let drops_error = force_ignore_truncate
         && !return_err
-        && !matches!(
-            field_type.code(),
-            tidb_datatype::FieldTypeCode::Date
-                | tidb_datatype::FieldTypeCode::Datetime
-                | tidb_datatype::FieldTypeCode::Timestamp
-        );
+        && !field_type.code().is_type_time();
     let mut cast = match cast {
         // Go `forceIgnoreTruncate`: `err = nil` whatever the error is, and the
         // value the conversion left is the column's.

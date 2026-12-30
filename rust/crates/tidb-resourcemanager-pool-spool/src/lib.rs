@@ -22,7 +22,8 @@ use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
-use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
+use tidb_goruntime::sync::RwLock;
+use tidb_goruntime::wait_group::WaitGroup;
 use std::time::{Duration, SystemTime};
 
 use prometheus::{Gauge, GaugeVec, Opts};
@@ -74,8 +75,7 @@ impl std::error::Error for NewPoolError {}
 
 struct WorkerState {
     running: AtomicI32,
-    mutex: Mutex<()>,
-    done: Condvar,
+    done: WaitGroup,
 }
 
 /// A pool where every accepted function runs on a newly spawned thread.
@@ -84,10 +84,8 @@ pub struct Pool {
     origin_capacity: i32,
     capacity: RwLock<i32>,
     workers: Arc<WorkerState>,
-    waiting: AtomicI32,
+    waiting: WaitGroup,
     stopped: AtomicBool,
-    pending_mutex: Mutex<()>,
-    pending_done: Condvar,
     concurrency_metric: Gauge,
     task_manager: TaskManager,
     base: BasePool,
@@ -119,13 +117,10 @@ impl Pool {
             capacity: RwLock::new(size),
             workers: Arc::new(WorkerState {
                 running: AtomicI32::new(0),
-                mutex: Mutex::new(()),
-                done: Condvar::new(),
+                done: WaitGroup::new(),
             }),
-            waiting: AtomicI32::new(0),
+            waiting: WaitGroup::new(),
             stopped: AtomicBool::new(false),
-            pending_mutex: Mutex::new(()),
-            pending_done: Condvar::new(),
             concurrency_metric: metric,
             task_manager: TaskManager::new(size),
             base,
@@ -158,6 +153,7 @@ impl Pool {
             let (_, task) = self.task_manager.overclock();
             if let Some(task) = task {
                 self.workers.running.fetch_add(1, Ordering::SeqCst);
+                self.workers.done.add(1);
                 self.spawn(Box::new(move || run_task(task)));
             }
             return;
@@ -229,29 +225,8 @@ impl Pool {
     /// Stops submissions, waits for submitters and workers, and unregisters.
     pub fn release_and_wait(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let mut pending = self
-            .pending_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while self.waiting.load(Ordering::SeqCst) > 0 {
-            pending = self
-                .pending_done
-                .wait(pending)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        drop(pending);
-        let mut workers = self
-            .workers
-            .mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while self.workers.running.load(Ordering::SeqCst) > 0 {
-            workers = self
-                .workers
-                .done
-                .wait(workers)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
+        self.waiting.wait();
+        self.workers.done.wait();
         tidb_resourcemanager::instance_resource_manager().unregister(&self.base.name());
     }
 
@@ -268,6 +243,7 @@ impl Pool {
             if available > 0 {
                 let admitted = available.min(concurrency as i32);
                 self.workers.running.fetch_add(admitted, Ordering::SeqCst);
+                self.workers.done.add(admitted as usize);
                 return (admitted, true);
             }
             if !self.options.blocking {
@@ -284,12 +260,8 @@ impl Pool {
             if let Err(panic) = catch_unwind(AssertUnwindSafe(function)) {
                 tracing::error!(?panic, "recover panic");
             }
-            let _done = workers
-                .mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             workers.running.fetch_sub(1, Ordering::SeqCst);
-            workers.done.notify_all();
+            workers.done.done();
         });
     }
 }
@@ -330,20 +302,14 @@ struct PendingSubmission<'a> {
 
 impl<'a> PendingSubmission<'a> {
     fn new(pool: &'a Pool) -> Self {
-        pool.waiting.fetch_add(1, Ordering::SeqCst);
+        pool.waiting.add(1);
         Self { pool }
     }
 }
 
 impl Drop for PendingSubmission<'_> {
     fn drop(&mut self) {
-        let _pending = self
-            .pool
-            .pending_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.pool.waiting.fetch_sub(1, Ordering::SeqCst);
-        self.pool.pending_done.notify_one();
+        self.pool.waiting.done();
     }
 }
 

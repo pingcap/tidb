@@ -614,10 +614,7 @@ pub fn require_brie_privilege(
             .privilege_manager()
             .request_dynamic_verification(privilege, false)
     {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&[format!("SUPER or {privilege}").into()]),
-        ));
+        return Err(DriverError::from(tidb_plannererrors::specific_access_denied(format!("SUPER or {privilege}"))));
     }
     Ok(())
 }

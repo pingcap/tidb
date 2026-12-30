@@ -271,18 +271,15 @@ pub trait DdlExec {
         stmt: &Stmt,
         flashback: &tidb_ast::FlashbackToTimestampStmt,
     ) -> Result<(), MysqlError> {
-        let unsupported = |message: &str| {
-            MysqlError::from(DriverError::from(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message)))
-        };
         // Go's preprocessor resolves the named tables first.
         for table in &flashback.tables {
             self.require_table_exists(table).map_err(MysqlError::from)?;
         }
         if !flashback.tables.is_empty() {
-            return Err(unsupported("Unsupported FLASHBACK table TO TIMESTAMP"));
+            return Err(tidb_dbterror::unsupported_ddl("Unsupported FLASHBACK table TO TIMESTAMP"));
         }
         if !flashback.database_name.is_empty() {
-            return Err(unsupported("Unsupported FLASHBACK database TO TIMESTAMP"));
+            return Err(tidb_dbterror::unsupported_ddl("Unsupported FLASHBACK database TO TIMESTAMP"));
         }
         let job = self.flashback_cluster_job(flashback, sql)?;
         self.run_ddl_job_wrapper(sql, stmt, job).map_err(MysqlError::from)

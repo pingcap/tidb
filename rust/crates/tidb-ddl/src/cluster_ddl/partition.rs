@@ -60,17 +60,17 @@ impl<E: ExecutorStore> Executor<'_, E> {
             // Add partition for hash/key is actually a reorganize partition
             // operation and not a metadata only change!
             if let PartitionSpecType::AddLastPartition(_) = spec.tp {
-                return Err(general_unsupported("LAST PARTITION of HASH/KEY partitioned table"));
+                return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl("LAST PARTITION of HASH/KEY partitioned table").into());
             }
             return self.hash_partition_management(ident, spec, &partition);
         }
         let ctx = self.context.metabuild_context();
         let mut part_info = build_added_partition_info(&ctx, &meta, spec)?;
         if partition.partition_type == tidb_ast::PartitionType::LIST && partition.get_default_list_partition() != -1 {
-            return Err(general_unsupported(
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl(
                 "ADD List partition, already contains DEFAULT partition. \
                  Please use REORGANIZE PARTITION instead",
-            ));
+            ).into());
         }
         if let Err(error) = tidb_ddl_build::partition::check_and_update_added_partition_definitions(
             &ctx,
@@ -155,7 +155,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
     fn first_partition_names(&self, meta: &TableInfo, bound: &tidb_ast::NodeBox<tidb_ast::Expr>) -> ExecutorResult<Vec<String>> {
         let ctx = self.context.metabuild_context();
         let Some(interval) = get_partition_interval_from_table(&ctx, meta) else {
-            return Err(general_unsupported("FIRST PARTITION, does not seem like an INTERVAL partitioned table"));
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl("FIRST PARTITION, does not seem like an INTERVAL partitioned table").into());
         };
         let generated =
             generate_part_defs_from_interval(&ctx, IntervalStatement::DropFirst(bound), meta, &interval, Vec::new())?;
@@ -167,12 +167,12 @@ impl<E: ExecutorStore> Executor<'_, E> {
             .snapshot();
         let null_offset = usize::from(interval.null_partition);
         if generated.is_empty() || generated.len() >= definitions.len() - null_offset {
-            return Err(general_unsupported("FIRST PARTITION, number of partitions does not match"));
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl("FIRST PARTITION, number of partitions does not match").into());
         }
         if generated.len() <= 1 {
-            return Err(general_unsupported(
+            return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl(
                 "FIRST PARTITION, given value does not generate a list of partition names to be dropped",
-            ));
+            ).into());
         }
         // Use the last generated partition as First, i.e. do not drop it.
         let dropped = &definitions[null_offset..null_offset + generated.len() - 1];
@@ -241,15 +241,10 @@ impl<E: ExecutorStore> Executor<'_, E> {
     }
 }
 
-/// `ErrGeneralUnsupportedDDL` (8200) with its message.
-fn general_unsupported(message: &str) -> ExecutorError {
-    DdlPlanError::from_mysql_error(tidb_ddl_build::ddl_executor::general_unsupported_ddl(message)).into()
-}
-
 /// Go's refusal of a partition statement on a table with AFFINITY.
 pub(super) fn refuse_affinity(meta: &TableInfo, operation: &str) -> ExecutorResult {
     if meta.affinity.is_some() {
-        return Err(general_unsupported(&format!("{operation} of a table with AFFINITY option")));
+        return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl(format!("{operation} of a table with AFFINITY option")).into());
     }
     Ok(())
 }

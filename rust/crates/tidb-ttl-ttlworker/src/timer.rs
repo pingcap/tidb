@@ -28,7 +28,8 @@ use tidb_timer::error::TimerError;
 use tidb_timer::go_time::{GoTime, MINUTE};
 use tidb_timer::hook::{Hook, PreSchedEventResult, TimerShedEvent};
 use tidb_timer::store::{OptionalVal, TimerCond, TimerStore};
-use tidb_timer_runtime::{TimerGroupRuntime, TimerRuntimeBuilder, WaitGroup};
+use tidb_timer_runtime::{TimerGroupRuntime, TimerRuntimeBuilder};
+use tidb_util::wait_group_wrapper::WaitGroupWrapper;
 use tidb_ttl_client::context::{CancelFunc, Context};
 
 use crate::config::get_check_job_interval;
@@ -100,7 +101,7 @@ pub struct TtlTimerHook {
     cli: Arc<dyn TimerClient>,
     ctx: Context,
     cancel: CancelFunc,
-    wg: Arc<WaitGroup>,
+    wg: WaitGroupWrapper,
     /// Go `checkTTLJobInterval`.
     pub check_ttl_job_interval: Mutex<Duration>,
     /// Go `waitJobLoopCounter`, only used for test.
@@ -115,7 +116,7 @@ pub fn new_ttl_timer_hook(adapter: Arc<dyn TtlJobAdapter>, cli: Arc<dyn TimerCli
         cli,
         ctx,
         cancel,
-        wg: Arc::new(WaitGroup::new()),
+        wg: WaitGroupWrapper::default(),
         check_ttl_job_interval: Mutex::new(get_check_job_interval()),
         wait_job_loop_counter: AtomicI64::new(0),
     })

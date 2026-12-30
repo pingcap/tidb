@@ -75,9 +75,9 @@ pub fn check_storage_class_admission(
         }
     }
     if has_storage_class {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
+        return Err(tidb_dbterror::unsupported_ddl(
             "Storage class is disabled; set enable-storage-class = true in the TiDB configuration",
-        )));
+        ));
     }
     Ok(())
 }

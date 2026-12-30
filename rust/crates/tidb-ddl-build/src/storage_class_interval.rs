@@ -423,16 +423,13 @@ pub fn check_storage_class_interval_compatibility(engine_attribute: &str) -> Res
     }
     let servers = tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
         .map_err(MysqlError::unknown)?;
-    let unsupported = |message: &str| {
-        MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message))
-    };
     if servers.is_empty() {
-        return Err(unsupported(
+        return Err(tidb_dbterror::unsupported_ddl(
             "cannot determine whether all TiDB nodes support storage class interval selectors",
         ));
     }
     if servers.values().any(|server| !server.static_info.storage_class_interval) {
-        return Err(unsupported(
+        return Err(tidb_dbterror::unsupported_ddl(
             "some TiDB nodes do not support storage class interval selectors; finish upgrading all nodes before using them",
         ));
     }

@@ -376,41 +376,6 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
 }
 
 
-/// Go's `sync.WaitGroup`.
-#[derive(Default)]
-pub(crate) struct WaitGroup {
-    count: tidb_goruntime::sync::Mutex<usize>,
-    done: tidb_goruntime::sync::Condvar,
-}
-
-impl WaitGroup {
-    pub(crate) fn new(count: usize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { count: tidb_goruntime::sync::Mutex::new(count), done: tidb_goruntime::sync::Condvar::new() })
-    }
-
-    /// Go `Add(1)`.
-    pub(crate) fn add(&self) {
-        *self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-    }
-
-    /// Go `Done`.
-    pub(crate) fn done(&self) {
-        let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *count -= 1;
-        if *count == 0 {
-            self.done.notify_all();
-        }
-    }
-
-    /// Go `Wait`.
-    pub(crate) fn wait(&self) {
-        let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *count > 0 {
-            count = self.done.wait(count).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
 /// What follows a stage of workers: every worker of the stage holds it, and
 /// the last one to let go of it runs it. Go parks a goroutine on the stage's
 /// `sync.WaitGroup` for that.

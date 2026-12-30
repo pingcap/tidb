@@ -535,10 +535,7 @@ impl MemTableRetriever for InstanceStateRetriever {
         if table.go_lower_eq("METRICS_SUMMARY") || table.go_lower_eq("METRICS_SUMMARY_BY_LABEL") {
             // Go checks PROCESS before it looks at the extractor.
             if !self.viewer.process_scoped {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                        .gen_with_stack_by_args(&["PROCESS".into()]),
-                ));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
             }
             let Some(Extractor::MetricSummaryTable(extractor)) = &read.extractor else {
                 return Ok(Vec::new());
@@ -703,10 +700,7 @@ pub fn statement_summary_rows(
 
     if table_name.go_lower_eq("STATEMENTS_SUMMARY_EVICTED") {
         if !has_process {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                    .gen_with_stack_by_args(&["PROCESS".into()]),
-            ));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
         }
         let full: Vec<Vec<tidb_datatype::Datum>> = if tidb_config::config_tree::config::get_global_config()
             .instance
@@ -872,10 +866,7 @@ pub fn set_data_for_client_errors_summary(
         && (table_name.go_lower_eq("CLIENT_ERRORS_SUMMARY_GLOBAL")
             || table_name.go_lower_eq("CLIENT_ERRORS_SUMMARY_BY_HOST"))
     {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
-                .gen_with_stack_by_args(&["PROCESS".into()]),
-        ));
+        return Err(DriverError::from(tidb_plannererrors::specific_access_denied("PROCESS")));
     }
 
     let mut rows = Vec::new();

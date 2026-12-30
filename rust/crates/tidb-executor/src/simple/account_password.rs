@@ -96,10 +96,6 @@ fn build_additional_password_entry(old_pwd: &str, user: &str, host: &str) -> Res
     Ok(format!("\"additional_password\": {}", tidb_goruntime::go_json_literal(old_pwd)))
 }
 
-fn specific_access_denied(privilege: &'static str) -> DriverError {
-    DriverError::from(tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&[privilege.into()]))
-}
-
 fn dual_password_unsupported(plugin: &str) -> DriverError {
     DriverError::from(tidb_terror::MysqlError::unknown(format!(
         "Dual password is not supported for users authenticating with plugin '{plugin}'"
@@ -228,13 +224,13 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             let need_admin_priv_check = !(alter_current_user && alter_password) && !self_service_dual_pwd;
             let may_alter_users = has_create_user_priv || has_system_schema_priv;
             if need_admin_priv_check && !may_alter_users {
-                return Err(specific_access_denied("CREATE USER"));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied("CREATE USER")));
             }
             if self_service_dual_pwd
                 && !may_alter_users
                 && !self.has_dynamic_privilege("APPLICATION_PASSWORD_ADMIN", false)
             {
-                return Err(specific_access_denied("APPLICATION_PASSWORD_ADMIN"));
+                return Err(DriverError::from(tidb_plannererrors::specific_access_denied("APPLICATION_PASSWORD_ADMIN")));
             }
             if !exists {
                 failed_users.push(format!("'{user}'@'{host}'"));
@@ -378,7 +374,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             if let Some(count) = max_user_connections {
                 // need `CREATE USER` privilege for the operation of modifying max_user_connections.
                 if !has_create_user_priv {
-                    return Err(specific_access_denied("CREATE USER"));
+                    return Err(DriverError::from(tidb_plannererrors::specific_access_denied("CREATE USER")));
                 }
                 fields.push(format!("max_user_connections={count}"));
             }
@@ -714,7 +710,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     tidb_mysql::UpdatePriv,
                 ))
         {
-            return Err(specific_access_denied("APPLICATION_PASSWORD_ADMIN"));
+            return Err(DriverError::from(tidb_plannererrors::specific_access_denied("APPLICATION_PASSWORD_ADMIN")));
         }
         let Some((auth_plugin, current_auth_string)) = self.user_exists_internal(&user, &host)? else {
             return Err(DriverError::from(tidb_exeerrors::ERR_PASSWORD_NO_MATCH.gen_with_stack_by_args(&[])));

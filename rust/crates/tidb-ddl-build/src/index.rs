@@ -309,10 +309,7 @@ fn check_index_condition(
                         }
                         return Ok(());
                     }
-                    if matches!(
-                        column_tp,
-                        Tp::Timestamp | Tp::Date | Tp::Duration | Tp::NewDate | Tp::Datetime
-                    ) || matches!(column_tp, Tp::Enum | Tp::Set)
+                    if column_tp.is_type_temporal() || matches!(column_tp, Tp::Enum | Tp::Set)
                     {
                         return Ok(());
                     }

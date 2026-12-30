@@ -36,7 +36,8 @@ use tidb_memory::Tracker;
 
 use crate::agg_hash_base_worker::BaseHashAggWorker;
 use crate::agg_spill::{ParallelHashAggSpillHelper, SPILLED_PARTITION_NUM};
-use crate::agg_util::{get_group_key, get_group_key_mem_usage, recover_hash_agg, GroupKeys, ShuffledMappers, WaitGroup};
+use crate::agg_util::{get_group_key, get_group_key_mem_usage, recover_hash_agg, GroupKeys, ShuffledMappers};
+use tidb_goruntime::wait_group::WaitGroup;
 
 /// Go `HashAggInput`: a chunk for the data fetcher to fill, and the partial
 /// worker it is bound to (Go's `giveBackCh`).

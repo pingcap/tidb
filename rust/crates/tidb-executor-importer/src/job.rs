@@ -243,9 +243,7 @@ pub fn get_job(
     }
     let info = convert_2_job_info(&rows[0])?;
     if !has_super_priv && info.created_by != user {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&["SUPER".into()]),
-        ));
+        return Err(DriverError::from(tidb_plannererrors::specific_access_denied("SUPER")));
     }
     Ok(info)
 }

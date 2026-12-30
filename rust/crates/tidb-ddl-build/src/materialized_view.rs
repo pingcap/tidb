@@ -33,10 +33,6 @@ use crate::create_table::build_table_info_with_stmt;
 /// Go `blobMaxLength`.
 const BLOB_MAX_LENGTH: i64 = 65535;
 
-fn unsupported(message: String) -> MysqlError {
-    MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message))
-}
-
 /// Go `FieldTypeForMaterializedViewLogColumn`: the base column's type
 /// without its key, auto-increment and on-update flags, a maximal BLOB
 /// length left unspecified.
@@ -161,10 +157,10 @@ fn is_mlog_meta_column_name(name: &str) -> bool {
 pub fn check_materialized_view_log_column_supported_for_op(operation: &str, col: &ColumnInfo) -> Result<(), MysqlError> {
     let code = col.field_type.code();
     if code == FieldTypeCode::Json {
-        return Err(unsupported(format!("{operation} does not support JSON column {}", col.name.original())));
+        return Err(tidb_dbterror::unsupported_ddl(format!("{operation} does not support JSON column {}", col.name.original())));
     }
     if code.is_type_blob() && col.field_type.charset_name() == "binary" {
-        return Err(unsupported(format!("{operation} does not support BLOB column {}", col.name.original())));
+        return Err(tidb_dbterror::unsupported_ddl(format!("{operation} does not support BLOB column {}", col.name.original())));
     }
     Ok(())
 }
@@ -207,7 +203,7 @@ pub fn build_and_validate_mview_schedule_expr(
     };
     let code = field_type.code();
     if !code.is_type_time() {
-        return Err(unsupported(format!(
+        return Err(tidb_dbterror::unsupported_ddl(format!(
             "{clause} expression must return DATE/DATETIME/TIMESTAMP, but got {}",
             tidb_datatype::type_str(code)
         )));
@@ -244,7 +240,7 @@ pub fn build_mlog_purge_meta(
         return Ok(Default::default());
     };
     if purge.immediate {
-        return Err(unsupported("PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG".to_owned()));
+        return Err(tidb_dbterror::unsupported_ddl("PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG".to_owned()));
     }
     let start_with = match &purge.start_with {
         Some(expr) => build_and_validate_mview_schedule_expr(ctx, expr, "PURGE START WITH")?,
@@ -473,7 +469,7 @@ pub fn build_materialized_view_log_table_info(
     let (mut purge_method, mut purge_start_with, mut purge_next) = Default::default();
     if let Some(purge) = &stmt.purge {
         if purge.immediate {
-            return Err(unsupported(
+            return Err(tidb_dbterror::unsupported_ddl(
                 "PURGE IMMEDIATE is not supported for CREATE MATERIALIZED VIEW LOG".to_owned(),
             ));
         }
@@ -482,7 +478,7 @@ pub fn build_materialized_view_log_table_info(
             purge_start_with = build_and_validate_mview_schedule_expr(expr_ctx, start_with, "PURGE START WITH")?;
         }
         let Some(next) = &purge.next else {
-            return Err(unsupported(
+            return Err(tidb_dbterror::unsupported_ddl(
                 "PURGE NEXT is required for CREATE MATERIALIZED VIEW LOG".to_owned(),
             ));
         };

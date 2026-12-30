@@ -508,9 +508,9 @@ fn is_acceptable_foreign_key_column_change(
     original_col: &tidb_model::ColumnInfo,
     related_col: &tidb_model::ColumnInfo,
 ) -> bool {
-    use tidb_datatype::FieldTypeCode::{Int24, Long, LongLong, NewDecimal, Short, Tiny};
+    use tidb_datatype::FieldTypeCode::NewDecimal;
     let (new, original) = (&new_col.field_type, &original_col.field_type);
-    if matches!(new.code(), Tiny | Short | Int24 | Long | LongLong) {
+    if new.code().is_integer_type() {
         return true;
     }
     if new.flen() < related_col.field_type.flen() {

@@ -39,6 +39,13 @@ mod ddl_errors;
 
 pub use ddl_errors::*;
 
+/// Go `dbterror.ErrGeneralUnsupportedDDL.GenWithStack(message)`: `message` is
+/// the whole text, without the class's "Unsupported " prefix.
+#[must_use]
+pub fn unsupported_ddl(message: impl Into<String>) -> tidb_terror::MysqlError {
+    tidb_terror::MysqlError::from_terror(&ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message.into()))
+}
+
 use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
 use tidb_mysql::errors::ErrMessage;
 
