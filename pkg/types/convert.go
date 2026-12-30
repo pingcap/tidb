@@ -410,7 +410,7 @@ func getValidIntPrefix(ctx Context, str string, isFuncCast bool) (string, error)
 		valid = "0"
 	}
 	if validLen == 0 || validLen != len(str) {
-		return valid, errors.Trace(ctx.HandleTruncate(ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", str)))
+		return valid, errors.Trace(ctx.HandleTruncate(errTruncatedWrongValOfStr("INTEGER", str)))
 	}
 	return valid, nil
 }
@@ -551,6 +551,13 @@ func floatStrToIntStr(validFloat string, oriStr string) (intStr string, _ error)
 	return intStr, nil
 }
 
+// errTruncatedWrongValOfStr builds the "Truncated incorrect <tp> value" error for a string being converted.
+// The message is formatted when the warning is read, not when it is created. val can be a view into memory
+// that is reused by then, such as a column of a pooled chunk (see chunk.Column.GetString), so the error keeps a copy.
+func errTruncatedWrongValOfStr(tp, val string) error {
+	return ErrTruncatedWrongVal.GenWithStackByArgs(tp, strings.Clone(val))
+}
+
 // StrToFloat converts a string to a float64 at the best-effort.
 func StrToFloat(ctx Context, str string, isFuncCast bool) (float64, error) {
 	str = strings.TrimSpace(str)
@@ -560,7 +567,7 @@ func StrToFloat(ctx Context, str string, isFuncCast bool) (float64, error) {
 		if err2, ok := err1.(*strconv.NumError); ok {
 			// value will truncate to MAX/MIN if out of range.
 			if err2.Err == strconv.ErrRange {
-				err1 = ctx.HandleTruncate(ErrTruncatedWrongVal.GenWithStackByArgs("DOUBLE", str))
+				err1 = ctx.HandleTruncate(errTruncatedWrongValOfStr("DOUBLE", str))
 				if math.IsInf(f, 1) {
 					f = math.MaxFloat64
 				} else if math.IsInf(f, -1) {
@@ -752,7 +759,7 @@ func getValidFloatPrefix(ctx Context, s string, isFuncCast bool) (valid string, 
 		valid = "0"
 	}
 	if validLen == 0 || validLen != len(s) {
-		err = errors.Trace(ctx.HandleTruncate(ErrTruncatedWrongVal.GenWithStackByArgs("DOUBLE", s)))
+		err = errors.Trace(ctx.HandleTruncate(errTruncatedWrongValOfStr("DOUBLE", s)))
 	}
 	return valid, err
 }
