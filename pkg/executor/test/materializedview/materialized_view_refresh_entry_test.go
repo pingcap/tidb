@@ -90,6 +90,8 @@ func TestMaterializedViewRefreshSQLEntry(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshEntryValidation(t *testing.T) {
+	t.Run("session_write_restrictions", testMaterializedViewSessionWriteRestrictions)
+
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
@@ -130,7 +132,7 @@ func TestMaterializedViewRefreshEntryValidation(t *testing.T) {
 	tk.MustExec("set autocommit=1")
 }
 
-func TestMaterializedViewSessionWriteRestrictions(t *testing.T) {
+func testMaterializedViewSessionWriteRestrictions(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
