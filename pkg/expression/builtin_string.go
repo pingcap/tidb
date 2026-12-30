@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/size"
+	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tipb/go-tipb"
 	"go.uber.org/zap"
 )
@@ -134,6 +135,7 @@ var (
 	_ builtinFunc = &builtinCharSig{}
 	_ builtinFunc = &builtinCharLengthUTF8Sig{}
 	_ builtinFunc = &builtinFindInSetSig{}
+	_ builtinFunc = &builtinFindInSetOnSetSig{}
 	_ builtinFunc = &builtinMakeSetSig{}
 	_ builtinFunc = &builtinOctIntSig{}
 	_ builtinFunc = &builtinOctStringSig{}
@@ -2807,14 +2809,65 @@ func (c *findInSetFunctionClass) getFunction(ctx BuildContext, args []Expression
 	if err := c.verifyArgs(args); err != nil {
 		return nil, err
 	}
+	list := args[1]
 	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETInt, types.ETString, types.ETString)
 	if err != nil {
 		return nil, err
 	}
 	bf.tp.SetFlen(3)
+	// Only direct SET fields use definition ordinals. CAST(set_col AS CHAR)
+	// and other string expressions still use positions in the rendered list.
+	switch list.(type) {
+	case *Column, *CorrelatedColumn:
+		if list.GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeSet {
+			// Keep the raw bitmask and leave the string-only pushdown signature unset.
+			bf.args[1] = list
+			return &builtinFindInSetOnSetSig{baseBuiltinFunc: bf}, nil
+		}
+	}
 	sig := &builtinFindInSetSig{baseBuiltinFunc: bf}
 	sig.setPbCode(tipb.ScalarFuncSig_FindInSet)
 	return sig, nil
+}
+
+type builtinFindInSetOnSetSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinFindInSetOnSetSig) Clone() builtinFunc {
+	newSig := &builtinFindInSetOnSetSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// MySQL's find_type compares SET member names bytewise with ASCII case folding,
+// even for a column with a binary collation.
+func findSetMemberIndex(elems []string, name string) int64 {
+	for i, elem := range elems {
+		if stringutil.EqualFoldASCII(elem, name) {
+			return int64(i + 1)
+		}
+	}
+	return 0
+}
+
+func (b *builtinFindInSetOnSetSig) evalMember(ctx EvalContext, row chunk.Row, pos int64) (int64, bool, error) {
+	set, err := b.args[1].Eval(ctx, row)
+	if err != nil || set.IsNull() {
+		return 0, true, err
+	}
+	if pos != 0 && set.GetMysqlSet().Value&(uint64(1)<<(pos-1)) != 0 {
+		return pos, false, nil
+	}
+	return 0, false, nil
+}
+
+func (b *builtinFindInSetOnSetSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	name, isNull, err := b.args[0].EvalString(ctx, row)
+	if err != nil || isNull {
+		return 0, isNull, err
+	}
+	return b.evalMember(ctx, row, findSetMemberIndex(b.args[1].GetType(ctx).GetElems(), name))
 }
 
 type findInSetCachedLookup struct {
@@ -2906,8 +2959,6 @@ func (b *builtinFindInSetSig) MemoryUsage() (sum int64) {
 
 // evalInt evals FIND_IN_SET(str,strlist).
 // See https://dev.mysql.com/doc/refman/5.7/en/string-functions.html#function_find-in-set
-// TODO: This function can be optimized by using bit arithmetic when the first argument is
-// a constant string and the second is a column of type SET.
 func (b *builtinFindInSetSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
 	str, isNull, err := b.args[0].EvalString(ctx, row)
 	if isNull || err != nil {

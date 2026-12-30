@@ -1806,6 +1806,71 @@ func TestFindInSet(t *testing.T) {
 	}
 }
 
+func TestFindInSetSetColumn(t *testing.T) {
+	ctx := createContext(t)
+	elems := []string{"a", "b", "c", "2", "", "é"}
+	for len(elems) < 64 {
+		elems = append(elems, strconv.Itoa(len(elems)+1))
+	}
+	setTp := types.NewFieldType(mysql.TypeSet)
+	setTp.SetElems(elems)
+	setTp.SetCharset(charset.CharsetUTF8MB4)
+	setTp.SetCollate("utf8mb4_bin")
+	strTp := types.NewFieldType(mysql.TypeVarString)
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{strTp, setTp}, 12)
+	for _, row := range []struct {
+		needle string
+		mask   uint64
+	}{
+		{"c", 4}, {"C", 5}, {"c", 3}, {"c ", 4}, {"2", 8},
+		{"", 0}, {"", 16}, {"É", 32}, {"64", 1<<63 | 1},
+	} {
+		input.AppendString(0, row.needle)
+		set, err := types.ParseSetValue(elems, row.mask)
+		require.NoError(t, err)
+		input.AppendSet(1, set)
+	}
+	input.AppendNull(0)
+	input.AppendSet(1, types.Set{Name: "c", Value: 4})
+	input.AppendString(0, "c")
+	input.AppendNull(1)
+
+	setCol := &Column{Index: 1, RetType: setTp}
+	check := func(needle Expression, want []any) {
+		t.Helper()
+		fn, err := funcs[ast.FindInSet].getFunction(ctx, []Expression{needle, setCol})
+		require.NoError(t, err)
+		require.True(t, fn.isChildrenVectorized())
+		result := chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), input.NumRows())
+		require.NoError(t, vecEvalType(ctx, fn, types.ETInt, input, result))
+		for i, expected := range want {
+			got, err := evalBuiltinFunc(fn, ctx, input.GetRow(i))
+			require.NoError(t, err)
+			require.EqualValuesf(t, expected, got.GetValue(), "scalar row %d", i)
+			require.Equal(t, expected == nil, result.IsNull(i))
+			if expected != nil {
+				require.EqualValuesf(t, expected, result.GetInt64(i), "vectorized row %d", i)
+			}
+		}
+		// The string-only coprocessor signature cannot evaluate a SET column.
+		require.Zero(t, fn.PbCode())
+	}
+	check(&Column{Index: 0, RetType: strTp}, []any{3, 3, 0, 0, 4, 0, 5, 0, 64, nil, nil})
+	input.SetSel([]int{4, 1, 10})
+	check(primitiveValsToConstants(ctx, []any{2})[0], []any{4, 0, nil})
+	c := primitiveValsToConstants(ctx, []any{"c"})[0]
+	check(c, []any{0, 3, nil})
+	check(primitiveValsToConstants(ctx, []any{"missing"})[0], []any{0, 0, nil})
+
+	// CAST(st AS CHAR) searches the rendered list "a,c" instead.
+	cast := BuildCastFunction(ctx, setCol, strTp)
+	fn, err := funcs[ast.FindInSet].getFunction(ctx, []Expression{c, cast})
+	require.NoError(t, err)
+	got, err := evalBuiltinFunc(fn, ctx, input.GetRow(1))
+	require.NoError(t, err)
+	require.Equal(t, int64(2), got.GetInt64())
+}
+
 func TestField(t *testing.T) {
 	ctx := createContext(t)
 	stmtCtx := ctx.GetSessionVars().StmtCtx
