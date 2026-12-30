@@ -3907,8 +3907,12 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	}, nil, nil, nil))
 	for _, sql := range []string{
 		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = 1 AND 1 = (SELECT x FROM definer_secret.v_def_sleep)`,
-		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = 1 AND 1 = (SELECT SLEEP(3))`,
-		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = 1 AND EXISTS(SELECT SLEEP(3))`,
+		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = (SELECT x FROM definer_secret.v_def_sleep)`,
+		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = (SELECT SLEEP(3))`,
+		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = (SELECT (SELECT SLEEP(3)))`,
+		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = 1 OR EXISTS(SELECT SLEEP(3))`,
+		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret IN (SELECT (SELECT SLEEP(3)))`,
+		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = ANY (SELECT (SELECT SLEEP(3)))`,
 	} {
 		start = time.Now()
 		err = colTk.ExecToErr(sql)

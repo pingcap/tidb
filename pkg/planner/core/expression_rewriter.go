@@ -524,6 +524,10 @@ func (er *expressionRewriter) constructBinaryOpFunction(l expression.Expression,
 // Subquery related hints are returned through hintFlags. Please see comments around HintFlagSemiJoinRewrite and PlanBuilder.subQueryHintFlags for details.
 func (er *expressionRewriter) buildSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, subq *ast.SubqueryExpr, subqueryCtx subQueryCtx) (np base.LogicalPlan, hintFlags uint64, err error) {
 	intest.AssertNotNil(planCtx)
+	// Flush outer column references collected earlier in the current expression
+	// before entering the subquery so pre-evaluation checks and DEFINER view
+	// snapshots see them.
+	planCtx.flushLazilyPrivilegeCheck()
 	b := planCtx.builder
 	if er.schema != nil {
 		outerSchema := er.schema.Clone()
@@ -1254,7 +1258,6 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		}
 		er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 	} else {
-		planCtx.flushLazilyPrivilegeCheck()
 		if err := b.checkSubQueryPrivilege(ctx); err != nil {
 			er.err = err
 			return true
@@ -1649,7 +1652,6 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		}
 		return true
 	}
-	planCtx.flushLazilyPrivilegeCheck()
 	if err := planCtx.builder.checkSubQueryPrivilege(ctx); err != nil {
 		er.err = err
 		return true
