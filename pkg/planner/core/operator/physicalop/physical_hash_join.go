@@ -334,8 +334,12 @@ func (p *PhysicalHashJoin) CanReuseHashTableUnderApply() bool {
 		}
 	}
 	// Correlated columns exist only below an Apply.
-	return len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) == 0 &&
-		len(coreusage.ExtractCorrelatedCols4PhysicalPlan(probe)) > 0
+	if len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) > 0 ||
+		len(coreusage.ExtractCorrelatedCols4PhysicalPlan(probe)) == 0 {
+		return false
+	}
+	// The join conditions on the build side are evaluated while the hash table is built.
+	return isRepeatable(p.LeftConditions) && isRepeatable(p.RightConditions) && returnsSameRowsEveryTime(build)
 }
 
 // CanShareHashTableInIndexJoin returns true if this join is on the inner side of an index join and the
@@ -350,7 +354,11 @@ func (p *PhysicalHashJoin) CanShareHashTableInIndexJoin(buildIdx int) bool {
 		return false
 	}
 	build, _ := p.BuildAndProbeChildren()
-	return build == p.Children()[buildIdx] && len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) == 0
+	if build != p.Children()[buildIdx] || len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) > 0 {
+		return false
+	}
+	// The join conditions on the build side are evaluated while the hash table is built.
+	return isRepeatable(p.LeftConditions) && isRepeatable(p.RightConditions) && returnsSameRowsEveryTime(build)
 }
 
 // BuildsOnceInIndexJoin returns true if this join is on the inner side of an index join, probes with
