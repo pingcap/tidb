@@ -6578,18 +6578,15 @@ impl StmtContext {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Go `SetProcessInfo`: a statement without a plan (a binary
             // protocol EXECUTE's `currentPlan` is nil) keeps the last valid
-            // plan, its brief binary plan and its `RuntimeStatsColl`, so
-            // `EXPLAIN FOR CONNECTION` can still query it.
-            if plan.plan.is_none()
-                && !plan.explain_marker
-                && cell.previous_plan.is_some()
-                && !cell.previous_brief_binary_plan.is_empty()
+            // plan and what renders it, so `EXPLAIN FOR CONNECTION` can still
+            // query it.
+            let last = &cell.previous;
+            if plan.published.plan.is_none()
+                && !plan.published.explain_marker
+                && last.plan.is_some()
+                && (!last.brief_binary_plan.is_empty() || last.plan_explain_rows.as_ref().is_some_and(|rows| !rows.is_empty()))
             {
-                plan.plan = cell.previous_plan.clone();
-                plan.brief_binary_plan = cell.previous_brief_binary_plan.clone();
-                plan.runtime_stats_coll = cell.previous_runtime_stats_coll.clone();
-                plan.stats_info = cell.previous_stats_info.clone();
-                plan.in_execute = cell.previous_in_execute;
+                plan.published = last.clone();
                 plan.plan_retained = true;
             }
             *cell = plan;

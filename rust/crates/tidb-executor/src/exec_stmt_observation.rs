@@ -985,10 +985,11 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             return;
         }
         let plan = cell
+            .published
             .plan
             .as_ref()
             .and_then(|plan| plan.get::<tidb_planner_core_operator_physicalop::PhysicalPlan>());
-        let coll = cell.runtime_stats_coll.as_ref().and_then(|coll| {
+        let coll = cell.published.runtime_stats_coll.as_ref().and_then(|coll| {
             coll.get::<tidb_execdetails::runtime_stats::RuntimeStatsColl>()
         });
         if let (Some(plan), Some(coll)) = (plan, coll) {

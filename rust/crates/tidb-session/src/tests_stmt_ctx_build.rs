@@ -593,7 +593,7 @@ fn a_text_statements_kept_brief_plan_holds_no_statement_observation() {
     for sql in ["SELECT c1 FROM kept_brief WHERE c1 = 1", "SELECT * FROM kept_brief WHERE id = 1"] {
         session.run(sql).unwrap();
         assert!(
-            !session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty(),
+            !session.process_plan_info.lock().unwrap().published.brief_binary_plan.is_empty(),
             "{sql}: the process row keeps its brief plan"
         );
         let spent = session.statement_handles.spent_observation.as_ref().unwrap();

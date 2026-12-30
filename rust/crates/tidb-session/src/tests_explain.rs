@@ -338,7 +338,7 @@ fn process_stats_info_reports_the_get_stats_table_version() {
             .process_plan_info
             .lock()
             .unwrap()
-            .stats_info
+            .published.stats_info
             .get("stats_info_src")
             .copied()
     };
@@ -368,7 +368,7 @@ fn a_binary_execute_row_reports_the_stats_of_the_plan_it_keeps() {
     session.run("CREATE TABLE stats_binary (a BIGINT PRIMARY KEY)").unwrap();
     let prepared = session.prepare_stmt("SELECT a FROM stats_binary WHERE a > ?").unwrap();
     let values = [tidb_param::PreparedValue::SignedLongLong(1)];
-    let row = |session: &Session| session.process_plan_info.lock().unwrap().stats_info.clone();
+    let row = |session: &Session| session.process_plan_info.lock().unwrap().published.stats_info.clone();
     session.execute_prepared_stmt(&prepared, &values).unwrap();
     assert!(row(&session).is_empty(), "a binary EXECUTE's row has no plan: {:?}", row(&session));
     session.run("SELECT * FROM stats_kept").unwrap();
@@ -392,7 +392,7 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     let counter = Arc::clone(&encodings);
     {
         let mut locked = cell.lock().unwrap();
-        locked.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::text("start".to_owned());
+        locked.published.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::text("start".to_owned());
         locked.brief_plan_source = Some(tidb_stmtctx::BriefPlanSource::from_fn(move || {
             assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -402,8 +402,8 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     session.materialize_brief_binary_plan_if_pending();
     // Go `SetProcessInfo`'s retention check asks for emptiness under the
     // lock: it must not encode.
-    assert!(!cell.lock().unwrap().brief_binary_plan.is_empty());
-    let published = cell.lock().unwrap().brief_binary_plan.clone();
+    assert!(!cell.lock().unwrap().published.brief_binary_plan.is_empty());
+    let published = cell.lock().unwrap().published.brief_binary_plan.clone();
     assert_eq!(&*published.get(), "plan");
     assert_eq!(&*published.get(), "plan");
     assert_eq!(encodings.load(std::sync::atomic::Ordering::Relaxed), 1, "encoded once, by the first reader");
@@ -413,7 +413,7 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     session.process_plan_info.lock().unwrap().brief_plan_source =
         Some(tidb_stmtctx::BriefPlanSource::from_fn(|| panic!("an empty brief plan must not re-encode")));
     session.materialize_brief_binary_plan_if_pending();
-    assert!(session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty());
+    assert!(session.process_plan_info.lock().unwrap().published.brief_binary_plan.is_empty());
 }
 
 #[test]

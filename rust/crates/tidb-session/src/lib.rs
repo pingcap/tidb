@@ -2431,8 +2431,8 @@ impl Session {
             .process_plan_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cell.plan.is_none() {
-            cell.explain_marker = true;
+        if cell.published.plan.is_none() {
+            cell.published.explain_marker = true;
         }
     }
 
@@ -2455,7 +2455,7 @@ impl Session {
                 .process_plan_info
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cell.brief_binary_plan = cell.brief_binary_plan.re_encoded(source);
+            cell.published.brief_binary_plan = cell.published.brief_binary_plan.re_encoded(source);
         }
     }
 

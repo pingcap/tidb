@@ -355,16 +355,25 @@ impl CachedPlanFacts {
     }
 }
 
-/// The plan facts a statement publishes for its process-list row and its
-/// statement-summary entry.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProcessPlanInfo {
+/// The plan of a process row and what Go renders it with: the fields of
+/// Go's `ProcessInfo` that `SetProcessInfo` keeps together from the last
+/// valid plan when a statement has none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PublishedPlan {
+    /// Go `ProcessInfo.Plan`: the plan, for `EXPLAIN FOR CONNECTION`.
+    pub plan: Option<StoredPlan>,
+    /// Go's process plan is one `EXPLAIN FOR CONNECTION` renders as no rows:
+    /// an `Explain` plan, or the plan of a statement this port runs without a
+    /// physical one (SET, USE, DDL, transaction control).
+    pub explain_marker: bool,
     /// Go `ProcessInfo.BriefBinaryPlan`.
     pub brief_binary_plan: BriefPlan,
-    /// Re-encodes [`Self::brief_binary_plan`] when the statement ends.
-    pub brief_plan_source: Option<BriefPlanSource>,
-    /// [`Self::brief_binary_plan`] of the previous statement.
-    pub previous_brief_binary_plan: BriefPlan,
+    /// Go `ProcessInfo.RuntimeStatsColl`: the statement's runtime stats
+    /// collector, which `EXPLAIN FOR CONNECTION` renders [`Self::plan`] with.
+    pub runtime_stats_coll: Option<StoredPlan>,
+    /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`: empty for a row
+    /// without a plan (a binary EXECUTE's is nil).
+    pub stats_info: std::collections::HashMap<String, u64>,
     /// Go `ProcessInfo.RedactPlanValues`: the plan reads a masked column, so
     /// it holds original values; `EXPLAIN FOR CONNECTION` shows
     /// [`Self::plan_explain_rows`] instead of rendering it.
@@ -372,16 +381,39 @@ pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.PlanExplainRows`: the row-format rows the owning
     /// session rendered without those values.
     pub plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
-    /// [`Self::redact_plan_values`] of the previous statement.
-    pub previous_redact_plan_values: bool,
-    /// [`Self::plan_explain_rows`] of the previous statement.
-    pub previous_plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
     /// Go's `ProcessInfo.Plan` is an `Execute` plan: the statement is a text
     /// `EXECUTE`.
     pub in_execute: bool,
-    /// [`Self::in_execute`] of the previous statement.
-    pub previous_in_execute: bool,
-    /// [`Self::plan`] is the last valid plan a statement without one kept
+}
+
+impl PublishedPlan {
+    /// Moves what the row held into `evicted` and leaves the row empty; the
+    /// statistics' table keeps its allocation.
+    fn evict(&mut self, evicted: &mut EvictedPlans) {
+        let mut stats_info = std::mem::take(&mut self.stats_info);
+        stats_info.clear();
+        let held = std::mem::replace(self, Self { stats_info, ..Self::default() });
+        evicted.push(held.plan);
+        evicted.push(held.runtime_stats_coll);
+        evicted.push_brief(held.brief_binary_plan);
+        evicted.explain_rows.extend(held.plan_explain_rows);
+    }
+}
+
+/// The plan facts a statement publishes for its process-list row and its
+/// statement-summary entry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessPlanInfo {
+    /// The statement's own plan, or the last valid one a statement without a
+    /// plan kept ([`Self::plan_retained`]).
+    pub published: PublishedPlan,
+    /// The plan the connection's previous statement published; Go keeps it
+    /// on the process info until the next statement replaces it.
+    pub previous: PublishedPlan,
+    /// Re-encodes [`PublishedPlan::brief_binary_plan`] when the statement
+    /// ends.
+    pub brief_plan_source: Option<BriefPlanSource>,
+    /// [`Self::published`] is the last valid plan a statement without one kept
     /// (Go `SetProcessInfo` while `currentPlan` is nil).
     pub plan_retained: bool,
 
@@ -397,12 +429,6 @@ pub struct ProcessPlanInfo {
     /// Go `StmtCtx.GetPlan()` is a `*core.DDL` over an
     /// `*ast.FlashBackToTimestampStmt`: the statement is FLASHBACK CLUSTER.
     pub is_flashback_cluster: bool,
-    /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`: empty for a row
-    /// without a plan (a binary EXECUTE's is nil).
-    pub stats_info: std::collections::HashMap<String, u64>,
-    /// [`Self::stats_info`] of the last valid plan, which a row without a
-    /// plan of its own keeps ([`Self::previous_plan`]).
-    pub previous_stats_info: std::collections::HashMap<String, u64>,
     /// Go `ProcessInfo.MaxExecutionTime` as `ExecStmt.Exec` publishes it:
     /// the statement's `max_execution_time` in milliseconds, zero outside a
     /// SELECT.
@@ -411,21 +437,10 @@ pub struct ProcessPlanInfo {
     /// execution began, after planning, which `max_execution_time` counts
     /// from.
     pub execution_started: Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)>,
-    /// Go `ProcessInfo.Plan`: the plan, for `EXPLAIN FOR CONNECTION`.
-    pub plan: Option<StoredPlan>,
     /// Go `StatementContext.GetPlan()` unwrapped to its physical plan
     /// (`getActualPhysicalPlan`): the plan this statement runs, whichever
     /// protocol it arrived by.
     pub stmt_plan: Option<StoredPlan>,
-    /// The plan the connection's previous statement published; Go keeps it
-    /// on the process info until the next statement replaces it.
-    pub previous_plan: Option<StoredPlan>,
-    /// Go `ProcessInfo.RuntimeStatsColl`: the statement's runtime stats
-    /// collector, which `EXPLAIN FOR CONNECTION` renders [`Self::plan`] with.
-    pub runtime_stats_coll: Option<StoredPlan>,
-    /// [`Self::runtime_stats_coll`] of the previous statement, kept with
-    /// [`Self::previous_plan`].
-    pub previous_runtime_stats_coll: Option<StoredPlan>,
     /// Go `StmtCtx.RuntimeStatsColl` of the statement running
     /// [`Self::stmt_plan`], whichever protocol it arrived by: the evidence
     /// statement RU reads when the statement finishes.
@@ -433,15 +448,9 @@ pub struct ProcessPlanInfo {
     /// The statement's memory, whose trackers Go's plan reads through its
     /// `SCtx()` (`getRuntimeInfo`'s `StmtCtx.MemTracker` / `DiskTracker`).
     pub statement_memory: Option<StoredPlan>,
-    /// Go's process plan is one `EXPLAIN FOR CONNECTION` renders as no rows:
-    /// an `Explain` plan, or the plan of a statement this port runs without a
-    /// physical one (SET, USE, DDL, transaction control).
-    pub explain_marker: bool,
     /// The statement's own plan is Go's `Explain`, whose target the
     /// published one is.
     pub in_explain: bool,
-    /// [`Self::explain_marker`] of the previous statement.
-    pub previous_explain: bool,
     /// Go `StatementContext.GetUsedStatsInfo(false)`: the statistics planning used,
     /// keyed by physical table id, for the slow log's `Stats`.
     pub used_stats: UsedStatsSource,
@@ -514,60 +523,33 @@ impl ProcessPlanInfo {
     pub fn begin_statement(&mut self, evicted: &mut EvictedPlans) {
         // Destructured so a new field cannot be left out of the reset.
         let Self {
-            brief_binary_plan,
+            published,
+            previous,
             brief_plan_source,
-            previous_brief_binary_plan,
-            redact_plan_values,
-            plan_explain_rows,
-            previous_redact_plan_values,
-            previous_plan_explain_rows,
-            in_execute,
-            previous_in_execute,
             plan_retained,
             plan_facts,
             is_fast_plan,
             is_ddl_job_in_queue,
             is_flashback_cluster,
-            stats_info,
-            previous_stats_info,
             max_execution_time,
             execution_started,
-            plan,
             stmt_plan,
-            previous_plan,
-            runtime_stats_coll,
-            previous_runtime_stats_coll,
             stmt_runtime_stats_coll,
             statement_memory,
-            explain_marker,
             in_explain,
-            previous_explain,
             used_stats,
             is_sync_stats_failed,
             plan_source,
             runaway_rule_kill_action,
         } = self;
-        if plan.is_some() || *explain_marker {
-            evicted.push(std::mem::replace(previous_plan, plan.take()));
-            evicted.push(std::mem::replace(previous_runtime_stats_coll, runtime_stats_coll.take()));
-            *previous_explain = *explain_marker;
-            evicted.push_brief(std::mem::replace(previous_brief_binary_plan, std::mem::take(brief_binary_plan)));
-            *previous_in_execute = *in_execute;
-            *previous_redact_plan_values = *redact_plan_values;
-            evicted.explain_rows.extend(std::mem::replace(previous_plan_explain_rows, plan_explain_rows.take()));
-            std::mem::swap(previous_stats_info, stats_info);
+        if published.plan.is_some() || published.explain_marker {
+            std::mem::swap(previous, published);
         }
-        evicted.push(plan.take());
-        evicted.push(runtime_stats_coll.take());
+        published.evict(evicted);
         evicted.push(stmt_plan.take());
         evicted.push(stmt_runtime_stats_coll.take());
         evicted.push(statement_memory.take());
-        evicted.push_brief(std::mem::take(brief_binary_plan));
-        evicted.explain_rows.extend(plan_explain_rows.take());
-        stats_info.clear();
         *brief_plan_source = None;
-        *redact_plan_values = false;
-        *in_execute = false;
         *plan_retained = false;
         *plan_facts = None;
         *is_fast_plan = false;
@@ -575,51 +557,11 @@ impl ProcessPlanInfo {
         *is_flashback_cluster = false;
         *max_execution_time = 0;
         *execution_started = None;
-        *explain_marker = false;
         *in_explain = false;
         *used_stats = Default::default();
         *is_sync_stats_failed = false;
         *plan_source = None;
         *runaway_rule_kill_action = None;
-    }
-}
-
-impl Default for ProcessPlanInfo {
-    fn default() -> Self {
-        Self {
-            brief_binary_plan: Default::default(),
-            brief_plan_source: Default::default(),
-            previous_brief_binary_plan: Default::default(),
-            redact_plan_values: Default::default(),
-            plan_explain_rows: Default::default(),
-            previous_redact_plan_values: Default::default(),
-            previous_plan_explain_rows: Default::default(),
-            in_execute: Default::default(),
-            previous_in_execute: Default::default(),
-            plan_retained: Default::default(),
-            plan_facts: Default::default(),
-            is_fast_plan: Default::default(),
-            is_ddl_job_in_queue: Default::default(),
-            is_flashback_cluster: Default::default(),
-            stats_info: Default::default(),
-            previous_stats_info: Default::default(),
-            max_execution_time: Default::default(),
-            execution_started: Default::default(),
-            plan: Default::default(),
-            stmt_plan: Default::default(),
-            previous_plan: Default::default(),
-            runtime_stats_coll: Default::default(),
-            previous_runtime_stats_coll: Default::default(),
-            stmt_runtime_stats_coll: Default::default(),
-            statement_memory: Default::default(),
-            explain_marker: Default::default(),
-            in_explain: Default::default(),
-            previous_explain: Default::default(),
-            used_stats: Default::default(),
-            is_sync_stats_failed: Default::default(),
-            plan_source: Default::default(),
-            runaway_rule_kill_action: Default::default(),
-        }
     }
 }
 
@@ -660,15 +602,15 @@ mod begin_statement_tests {
         let (current, current_watch) = stored(1);
         let (older, older_watch) = stored(2);
         let (own, own_watch) = stored(3);
-        info.plan = Some(current);
-        info.previous_plan = Some(older);
+        info.published.plan = Some(current);
+        info.previous.plan = Some(older);
         info.stmt_plan = Some(own);
-        info.brief_binary_plan = BriefPlan::text("brief".to_owned());
-        info.in_execute = true;
-        info.redact_plan_values = true;
-        info.plan_explain_rows = Some(Arc::new(vec![vec!["row".to_owned()]]));
-        info.stats_info.insert("t".to_owned(), 7);
-        info.previous_stats_info.insert("old".to_owned(), 1);
+        info.published.brief_binary_plan = BriefPlan::text("brief".to_owned());
+        info.published.in_execute = true;
+        info.published.redact_plan_values = true;
+        info.published.plan_explain_rows = Some(Arc::new(vec![vec!["row".to_owned()]]));
+        info.published.stats_info.insert("t".to_owned(), 7);
+        info.previous.stats_info.insert("old".to_owned(), 1);
         info.plan_facts = Some(Arc::new(CachedPlanFacts {
             normalized_plan: "plan".into(),
             plan_digest: "digest".into(),
@@ -681,15 +623,15 @@ mod begin_statement_tests {
         let mut evicted = EvictedPlans::default();
         info.begin_statement(&mut evicted);
 
-        assert_eq!(info.previous_plan.as_ref().and_then(StoredPlan::get::<u64>).as_deref(), Some(&1));
-        assert!(info.plan.is_none() && info.stmt_plan.is_none());
-        assert!(info.brief_binary_plan.is_empty() && !info.previous_brief_binary_plan.is_empty());
-        assert!(info.previous_in_execute && info.previous_redact_plan_values);
-        assert!(!info.in_execute && !info.redact_plan_values);
-        assert_eq!(info.previous_plan_explain_rows.as_deref(), Some(&vec![vec!["row".to_owned()]]));
-        assert!(info.plan_explain_rows.is_none());
-        assert_eq!(info.previous_stats_info.get("t"), Some(&7));
-        assert!(info.stats_info.is_empty());
+        assert_eq!(info.previous.plan.as_ref().and_then(StoredPlan::get::<u64>).as_deref(), Some(&1));
+        assert!(info.published.plan.is_none() && info.stmt_plan.is_none());
+        assert!(info.published.brief_binary_plan.is_empty() && !info.previous.brief_binary_plan.is_empty());
+        assert!(info.previous.in_execute && info.previous.redact_plan_values);
+        assert!(!info.published.in_execute && !info.published.redact_plan_values);
+        assert_eq!(info.previous.plan_explain_rows.as_deref(), Some(&vec![vec!["row".to_owned()]]));
+        assert!(info.published.plan_explain_rows.is_none());
+        assert_eq!(info.previous.stats_info.get("t"), Some(&7));
+        assert!(info.published.stats_info.is_empty());
         assert!(*info.facts() == CachedPlanFacts::default());
         assert!(info.execution_started.is_none() && info.max_execution_time == 0);
         assert!(current_watch.upgrade().is_some());
@@ -705,16 +647,16 @@ mod begin_statement_tests {
     fn a_planless_statement_keeps_the_last_valid_plan() {
         let mut info = ProcessPlanInfo::default();
         let (older, older_watch) = stored(2);
-        info.previous_plan = Some(older);
-        info.previous_stats_info.insert("old".to_owned(), 1);
-        info.previous_in_execute = true;
-        info.stats_info.insert("t".to_owned(), 7);
+        info.previous.plan = Some(older);
+        info.previous.stats_info.insert("old".to_owned(), 1);
+        info.previous.in_execute = true;
+        info.published.stats_info.insert("t".to_owned(), 7);
         let mut evicted = EvictedPlans::default();
         info.begin_statement(&mut evicted);
         evicted.clear();
         assert!(older_watch.upgrade().is_some());
-        assert_eq!(info.previous_stats_info.get("old"), Some(&1));
-        assert!(info.previous_in_execute);
-        assert!(info.stats_info.is_empty());
+        assert_eq!(info.previous.stats_info.get("old"), Some(&1));
+        assert!(info.previous.in_execute);
+        assert!(info.published.stats_info.is_empty());
     }
 }

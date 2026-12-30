@@ -1264,7 +1264,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // that session rendered without them, as a snapshot; the formats
         // that need the plan itself are not available (checked before the
         // format is, as Go builds the plan before it renders it).
-        if let tidb_sessmgr::ProcessPlan::Plan(published) = &plan {
+        if let tidb_sessmgr::ProcessPlan::Plan { published, .. } = &plan {
             if published.redact_plan_values {
                 let rows = published
                     .plan_explain_rows
@@ -1293,15 +1293,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ))));
             }
         };
-        let tidb_sessmgr::PublishedPlan {
-            plan,
-            runtime_stats_coll,
-            statement_memory,
-            brief_binary_plan,
-            in_execute,
-            ..
-        } = match plan {
-            tidb_sessmgr::ProcessPlan::Plan(published) => published,
+        let (plan, runtime_stats_coll, brief_binary_plan, in_execute, statement_memory) = match plan {
+            tidb_sessmgr::ProcessPlan::Plan {
+                published:
+                    tidb_stmtctx::process_plan::PublishedPlan {
+                        plan: Some(plan), runtime_stats_coll, brief_binary_plan, in_execute, ..
+                    },
+                statement_memory,
+            } => (plan, runtime_stats_coll, brief_binary_plan, in_execute, statement_memory),
             // An `Explain` plan renders nothing, under the analyze
             // header of the format.
             _ => {

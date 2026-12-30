@@ -706,7 +706,7 @@ fn the_start_brief_plan_has_no_runtime_stats_whenever_it_is_read() {
         .record(Duration::from_millis(3), 1);
     let with_stats = tidb_planner::flat_plan::get_brief_binary_plan(&ctx, &plan, &catalog, &[], false);
     assert_ne!(start, with_stats, "the recorded statistics change an encoding made now");
-    assert_eq!(&*info.brief_binary_plan.get(), start.as_str());
+    assert_eq!(&*info.published.brief_binary_plan.get(), start.as_str());
 }
 
 fn dual(id: i32, rows: usize) -> PhysicalPlan {

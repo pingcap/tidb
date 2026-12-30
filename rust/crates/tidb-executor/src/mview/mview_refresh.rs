@@ -2532,7 +2532,7 @@ pub trait MviewRefreshExec: MvSession {
         let (plan, runtime) = {
             let info = self.process_plan_info();
             let cell = info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (cell.plan.clone()?, cell.runtime_stats_coll.clone()?)
+            (cell.published.plan.clone()?, cell.published.runtime_stats_coll.clone()?)
         };
         let physical = plan.get::<tidb_planner_core_operator_physicalop::PhysicalPlan>()?;
         let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = &*physical else {

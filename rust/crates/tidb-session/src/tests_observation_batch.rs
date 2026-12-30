@@ -877,7 +877,7 @@ fn observation_plan_batch_binary_prepared_keeps_summary_plan() {
             .process_plan_info
             .lock()
             .unwrap()
-            .brief_binary_plan
+            .published.brief_binary_plan
             .is_empty(),
         "binary EXECUTE process-list policy must be preserved"
     );
