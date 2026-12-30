@@ -468,8 +468,8 @@ TableReader	2.00	root		data:Selection
   └─TableFullScan	4.00	cop[tikv]	table:tdatetime	keep order:false
 explain format = 'brief' select * from ct1 where pk>='1' and pk <='4';
 id	estRows	task	access object	operator info
-TableReader	5.00	root		data:TableRangeScan
-└─TableRangeScan	5.00	cop[tikv]	table:ct1	range:["1","4"], keep order:false
+TableReader	3.00	root		data:TableRangeScan
+└─TableRangeScan	3.00	cop[tikv]	table:ct1	range:["1","4"], keep order:false
 explain format = 'brief' select * from ct1 where pk>='4' and pk <='6';
 id	estRows	task	access object	operator info
 TableReader	3.00	root		data:TableRangeScan
