@@ -2993,6 +2993,8 @@ pub struct StmtContextData {
     /// keeping `TableIDs`/`IndexNames`/stats.
     publish_brief_binary_plan: bool,
     in_execute: bool,
+    /// Go `StmtCtx.TaskID`.
+    task_id: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`: a cached plan's
     /// normalized form and digest, computed once for the cache entry and
     /// copied onto each hit (`stmtCtx.SetPlanDigest`).
@@ -3717,6 +3719,14 @@ context_configuration! {
     #[must_use]
     pub fn with_brief_binary_plan(mut self, publish: bool) -> Self {
         self.publish_brief_binary_plan = publish;
+        self
+    }
+
+    /// Go `StmtCtx.TaskID`: the unique ID of the statement's execution, by
+    /// which TiKV schedules its reads.
+    #[must_use]
+    pub fn with_task_id(mut self, task_id: u64) -> Self {
+        self.task_id = task_id;
         self
     }
 
@@ -4489,6 +4499,7 @@ statement_context_fields! {
             straight_join_order: false,
             publish_brief_binary_plan: true,
             in_execute: false,
+            task_id: 0,
             cached_plan_digest: None,
             rpc_interceptor: Default::default(),
             sequences: session.sequences,
@@ -6701,6 +6712,12 @@ impl StmtContext {
         self.publish_brief_binary_plan
     }
 
+    /// See [`Self::with_task_id`].
+    #[must_use]
+    pub fn task_id(&self) -> u64 {
+        self.task_id
+    }
+
     /// Whether this statement is a text `EXECUTE` (see [`Self::with_in_execute`]).
     #[must_use]
     pub fn in_execute(&self) -> bool {
@@ -7637,6 +7654,7 @@ impl StmtContext {
     pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
         tidb_kv::SnapshotReadOptions {
             rpc_interceptor: self.rpc_interceptor(),
+            task_id: self.task_id,
             is_staleness: self.is_staleness,
             rc_check_ts: self.rc_check_ts,
             weak_consistency: self.weak_consistency,

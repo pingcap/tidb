@@ -126,6 +126,7 @@ impl<S: PdClient> TikvSnapshot<S> {
             let state = self.read_state();
             if let Some(options) = &state.read_options {
                 apply_read_options(&snapshot, options);
+                snapshot.set_task_id(options.task_id);
             }
         }
         snapshot.set_snapshot_runtime_stats(Some(self.active_stats()));
@@ -163,6 +164,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         if !state.read_options.as_ref().is_some_and(|installed| installed.same_rules(options)) {
             apply_read_options(self.kv_snapshot(), options);
         }
+        self.kv_snapshot().set_task_id(options.task_id);
         self.set_reader_stats(&mut state, options.runtime_stats.as_ref().map(|stats| Arc::clone(&stats.0)));
         state.rpc_interceptor = Some(options.rpc_interceptor.clone());
         state.read_options = Some(options.clone());
@@ -410,6 +412,7 @@ pub(crate) fn max_ts_point_get<S: PdClient>(
     let calls = CallSlot::default();
     let snapshot = kv_snapshot(store, u64::MAX, &calls);
     apply_read_options(&snapshot, options);
+    snapshot.set_task_id(options.task_id);
     let stats = options
         .runtime_stats
         .as_ref()

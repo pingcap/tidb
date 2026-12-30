@@ -367,6 +367,60 @@ fn on_before_send_req_ctx_sees_every_coprocessor_request() {
     assert!(!seen.is_empty(), "no coprocessor request reached the hook");
 }
 
+/// Go `TestPerStmtTaskID`: every execution of a statement has a task ID of
+/// its own, by which TiKV schedules its reads: `SetFromSessionVars` gives it
+/// to the coprocessor requests, `InitSnapshotWithSessCtx` to the point reads.
+#[test]
+fn test_per_stmt_task_id() {
+    use tikv_client::proto::{coprocessor, kvrpcpb};
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 2285);
+    let mut other = session(&stack, 2286);
+    exec_all(&mut tk, &[
+        "create table task_id (id int primary key, v int)",
+        "insert into task_id values (1, 11), (2, 12), (3, 3)",
+    ]);
+    let table = tidb_tablecodec::table_key::gen_table_record_prefix(table_id_of(&mut tk, "task_id"));
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<(&'static str, u64)>>> = Arc::default();
+    let recorded = Arc::clone(&sent);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        let any = request.as_any();
+        let (kind, key, context) = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
+            ("cop", request.ranges.first().map(|range| &range.start[..]), &request.context)
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+            ("get", Some(request.key.as_slice()), &request.context)
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            ("batch get", request.keys.first().map(Vec::as_slice), &request.context)
+        } else {
+            return;
+        };
+        if key.is_some_and(|key| logical_rpc_key(key).starts_with(&table)) {
+            recorded.lock().unwrap().push((kind, context.as_ref().map_or(0, |context| context.task_id)));
+        }
+    })));
+    let task_id_of = |tk: &mut Session, kind: &str, sql: &str| {
+        sent.lock().unwrap().clear();
+        q(tk, sql);
+        let id = tk.stmt_ctx_task_id();
+        let sent = sent.lock().unwrap().clone();
+        assert!(!sent.is_empty() && sent.iter().all(|request| *request == (kind, id)), "{sql}: {id}, {sent:?}");
+        id
+    };
+    q(&mut tk, "begin");
+    let ids = [
+        task_id_of(&mut tk, "cop", "select * from task_id where v > 10"),
+        task_id_of(&mut tk, "cop", "select * from task_id where v < 5"),
+        task_id_of(&mut other, "cop", "select * from task_id where v < 5"),
+        task_id_of(&mut tk, "get", "select * from task_id where id = 1"),
+        task_id_of(&mut tk, "batch get", "select * from task_id where id in (2, 3)"),
+        task_id_of(&mut other, "get", "select * from task_id where id = 1"),
+    ];
+    q(&mut tk, "commit");
+    stack.rpc.set_send_hook(None);
+    let distinct = ids.iter().collect::<std::collections::BTreeSet<_>>();
+    assert!(distinct.len() == ids.len() && !distinct.contains(&0), "{ids:?}");
+}
+
 /// Go's `workerPool` with `tidb_index_lookup_concurrency = 1` never starts a
 /// table worker beside the running index worker (`needSpawn` wants
 /// `workers < 1`), so once the 50-slot result channel fills, the index worker

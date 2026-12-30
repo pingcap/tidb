@@ -30,6 +30,13 @@ pub const DEFAULT_STMT_ERR_LEVELS: tidb_errctx::LevelMap =
 
 pub use process_plan::{BriefPlanSource, PlanRenderer, PlanSource, ProcessPlanInfo, RunawayRuleKillAction, StoredPlan};
 
+/// Go `AllocateTaskID`: a new unique ID for a statement execution.
+#[must_use]
+pub fn allocate_task_id() -> u64 {
+    static TASK_ID_ALLOC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    TASK_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// Go `stmtctx.ReservedRowIDAlloc`: the row ids a statement reserved as one
 /// batch (`AddRecord` with `WithReserveAutoIDHint`), handed out in order.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

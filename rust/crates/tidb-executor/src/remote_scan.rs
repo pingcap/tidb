@@ -61,7 +61,7 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         query_cop_store_limiter: ctx.query_cop_store_limiter(),
         runaway_checker: ctx.runaway_checker(),
         enable_chunk_rpc: false,
-        task_id: 0,
+        task_id: ctx.task_id(),
     }
 }
 

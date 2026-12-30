@@ -3187,13 +3187,13 @@ impl Session {
     /// keeps its own because it is being retried.
     fn new_stmt_ctx(&mut self, sql: &str) -> bool {
         self.reset_for_retry();
+        self.vars.stmt_ctx_task_id = tidb_stmtctx::allocate_task_id();
         if std::mem::take(&mut self.retrying_statement) {
             self.statement_message.clear();
             self.statement_affected_rows = 0;
             return false;
         }
         self.mdl_tables_recorded_by_plan_cache = false;
-        self.vars.stmt_ctx_task_id += 1;
         // The new `StmtCtx` below starts with no warnings: any the stash
         // still holds belong to an earlier statement, maybe another session's.
         drop(tidb_context::fold_warnings::take_fold_warnings());
@@ -3237,7 +3237,8 @@ impl Session {
         self.begin_text_statement_boundary(stmt);
     }
 
-    /// Go `StmtCtx.TaskID`: another one once a statement has begun.
+    /// Go `StmtCtx.TaskID`: another one once a statement has begun or is
+    /// executed again.
     #[must_use]
     pub const fn stmt_ctx_task_id(&self) -> u64 {
         self.vars.stmt_ctx_task_id

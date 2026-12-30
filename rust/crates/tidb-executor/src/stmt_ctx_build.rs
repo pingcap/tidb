@@ -1729,6 +1729,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     ))
                     .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                     .with_in_execute(*self.in_execute_ref())
+                    .with_task_id(vars.stmt_ctx_task_id)
                     .with_primary_key_required(!vars.restricted_sql && snapshot.primary_key_required)
                     // The session's identity.
                     .with_current_db(current_db)

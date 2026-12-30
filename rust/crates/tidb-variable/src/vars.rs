@@ -638,7 +638,7 @@ pub struct SessionVars {
     /// (`GetTextToLog(false)`), which a slow `COMMIT` prints as `Prev_stmt`.
     /// (Go `SessionVars.PrevStmt`.)
     pub prev_stmt_text: PrevStmtText,
-    /// Go `StmtCtx.TaskID`: counts the statement contexts.
+    /// Go `StmtCtx.TaskID`: the unique ID of the statement's execution.
     pub stmt_ctx_task_id: u64,
     /// Go `SessionVars.FoundInPlanCache`: whether the statement RUNNING now
     /// found its plan in the cache. Reset for every statement.
