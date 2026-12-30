@@ -482,6 +482,21 @@ func TestIssue73346(t *testing.T) {
 	tk.MustQuery(large).Sort().Check(testkit.Rows(children...))
 	require.Contains(t, plan(query(parents[:2], children[:2])), "Batch_Point_Get root table:i")
 
+	t.Run("range threshold in plan cache", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("prepare range_stmt from 'select count(*) from i where p_id in (?,?) and excluded in (?,?)'")
+		tk.MustExec("set @p1=100, @p2=107, @x1=0, @x2=1")
+		for _, threshold := range []string{"3", "0", "4"} {
+			tk.MustExec("set tidb_opt_range_max_count=" + threshold)
+			for _, hit := range []string{"0", "1"} {
+				tk.MustQuery("execute range_stmt using @p1,@p2,@x1,@x2").Check(testkit.Rows("12"))
+				tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(hit))
+			}
+		}
+		tk.MustExec("deallocate prepare range_stmt")
+	})
+
 	// Swap the list widths so the single-table scans have 50 prefixes for the same 5,000 keys.
 	where := " where p_id in (" + strings.Join(parents[:50], ",") + ") and e_id in (" + strings.Join(allChildren, ",") + ")"
 	for _, tc := range []struct{ columns, reader string }{

@@ -353,6 +353,8 @@ func NewPlanCacheKey(sctx sessionctx.Context, stmt *PlanCacheStmt) (key, binding
 	hash = append(hash, bool2Byte(vars.ForeignKeyChecks))
 	// alternative logical plan rounds can replace the plan
 	hash = append(hash, bool2Byte(vars.EnableAlternativeLogicalPlans))
+	// The range threshold affects the choice between point lookups and shorter index prefixes.
+	hash = codec.EncodeInt(hash, vars.RangeMaxCount)
 
 	// "limit ?" can affect the cached plan: "limit 1" and "limit 10000" should use different plans.
 	if len(stmt.limits) > 0 {
