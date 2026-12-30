@@ -24,6 +24,11 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/metrics"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
+	tidbsession "github.com/pingcap/tidb/pkg/session"
+>>>>>>> d2ee89f32e2 (executor: account for nested expressions in statement RU (#74527))
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/ttl/session"
@@ -79,13 +84,12 @@ func TestSessionTTLJobRU(t *testing.T) {
 	var committedKeys, committedBytes float64
 	var publications int
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/observeStatementRUCalibrationUnitsForTest", func(
-		connectionID uint64, _ string, _, _, _, _, _, _ float64,
-		_ float64, _ float64, keys, bytes float64, _ float64,
+		connectionID uint64, _ string, units ruv2.StmtUnits,
 	) {
 		if connectionID == vars.ConnectionID {
 			publications++
-			committedKeys += keys
-			committedBytes += bytes
+			committedKeys += units.WriteKeys
+			committedBytes += units.WriteBytes
 		}
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/observeStatementRUOwnerInstallForTest", func(stmt *executor.ExecStmt) {

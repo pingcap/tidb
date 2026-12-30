@@ -38,6 +38,11 @@ go_test(
         "//pkg/config/kerneltype",
         "//pkg/executor",
         "//pkg/metrics",
+<<<<<<< HEAD
+=======
+        "//pkg/resourcegroup/ruv2",
+        "//pkg/session",
+>>>>>>> d2ee89f32e2 (executor: account for nested expressions in statement RU (#74527))
         "//pkg/sessionctx/vardef",
         "//pkg/testkit",
         "//pkg/testkit/testfailpoint",

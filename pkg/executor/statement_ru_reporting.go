@@ -39,6 +39,7 @@ const statementRUTiFlashMultiplier = 10
 // Operator work follows its execution engine. A TiDB Reader additionally owns
 // remote scan evidence, which is attributed to the corresponding storage engine.
 type statementRUComputeUnits struct {
+	ruv2.ExprUnits
 	cpuWork         float64
 	hashStateRows   float64
 	operatorNum     float64
@@ -170,6 +171,7 @@ func (report *statementRUFullReport) addOperator(engine statementRUEngine, opera
 func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) statementRUEngineResult {
 	tidb, tikv, tiflash := calculator.compute[statementRUTiDB], calculator.compute[statementRUTiKV], calculator.compute[statementRUTiFlash]
 	units := calculator.units
+<<<<<<< HEAD
 	return statementRUEngineResult{
 		TiDB: weights.CPUWork*tidb.cpuWork + weights.HashStateRow*tidb.hashStateRows +
 			weights.OperatorNum*tidb.operatorNum + weights.JoinOutputRow*(units.JoinOutputRows-tiflash.joinOutputRows) +
@@ -178,6 +180,27 @@ func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) s
 			weights.OperatorNum*tikv.operatorNum + weights.ScanByte*(units.ScanBytes-tiflash.scanBytes) +
 			weights.NetByte*(units.NetBytes-tiflash.netBytes) + weights.WriteKey*units.WriteKeys + weights.WriteByte*units.WriteBytes,
 		TiFlash: calculator.tiFlashRU(weights),
+=======
+	return StatementUnits{
+		TiDB: ruv2.StmtUnits{
+			ExprUnits: tidb.ExprUnits,
+			CPUWork:   tidb.cpuWork, HashStateRows: tidb.hashStateRows, OperatorNum: tidb.operatorNum,
+			JoinOutputRows:       units.JoinOutputRows - tiflash.joinOutputRows,
+			FrontendCompileBytes: units.FrontendCompileBytes, WriteStatement: units.WriteStatement,
+		},
+		TiKV: ruv2.StmtUnits{
+			ExprUnits: tikv.ExprUnits,
+			CPUWork:   tikv.cpuWork, HashStateRows: tikv.hashStateRows, OperatorNum: tikv.operatorNum,
+			ScanBytes: units.ScanBytes - tiflash.scanBytes, NetBytes: units.NetBytes - tiflash.netBytes,
+			WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes,
+		},
+		TiFlash: ruv2.StmtUnits{
+			ExprUnits: tiflash.ExprUnits,
+			CPUWork:   tiflash.cpuWork, HashStateRows: tiflash.hashStateRows, OperatorNum: tiflash.operatorNum,
+			JoinOutputRows: tiflash.joinOutputRows, ScanBytes: tiflash.scanBytes,
+			NetBytes: tiflash.netBytes, CrossAZNetBytes: tiflash.crossAZNetBytes,
+		},
+>>>>>>> d2ee89f32e2 (executor: account for nested expressions in statement RU (#74527))
 	}
 }
 
@@ -197,6 +220,51 @@ func (report *statementRUFullReport) addStatementUnits(units ruv2.StmtUnits) {
 	if units.WriteKeys != 0 || units.WriteBytes != 0 {
 		report.add(statementRUTiKV, statementRUKVWrite, ruv2.StmtUnits{WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes})
 	}
+<<<<<<< HEAD
+=======
+	return &report
+}
+
+type statementRUUnitCounter struct {
+	once    sync.Once
+	counter prometheus.Counter
+}
+
+// Counter handles belong to the vector that created them. Metrics initialization
+// can replace the vector, in which case its old handles must be discarded together.
+type statementRUUnitCounters struct {
+	vector   *prometheus.CounterVec
+	counters [statementRUEngineCount][statementRUOperatorCount][statementRUUnitCount]statementRUUnitCounter
+}
+
+var currentStatementRUUnitCounters atomic.Pointer[statementRUUnitCounters]
+
+const statementRUUnitCount = 15
+
+type statementRUUnitValue struct {
+	name  string
+	value float64
+}
+
+func statementRUUnitValues(units *ruv2.StmtUnits) [statementRUUnitCount]statementRUUnitValue {
+	return [...]statementRUUnitValue{
+		{metrics.LblRUV2UnitCPUWork, units.CPUWork},
+		{metrics.LblRUV2UnitExprHash, units.ExprHash},
+		{metrics.LblRUV2UnitExprRegexp, units.ExprRegexp},
+		{metrics.LblRUV2UnitExprJSON, units.ExprJSON},
+		{metrics.LblRUV2UnitExprLike, units.ExprLike},
+		{metrics.LblRUV2UnitScanBytes, units.ScanBytes},
+		{metrics.LblRUV2UnitNetBytes, units.NetBytes},
+		{metrics.LblRUV2UnitCrossAZNetBytes, units.CrossAZNetBytes},
+		{metrics.LblRUV2UnitFrontendCompileBytes, units.FrontendCompileBytes},
+		{metrics.LblRUV2UnitHashStateRows, units.HashStateRows},
+		{metrics.LblRUV2UnitJoinOutputRows, units.JoinOutputRows},
+		{metrics.LblRUV2UnitWriteStatement, units.WriteStatement},
+		{metrics.LblRUV2UnitOperatorNum, units.OperatorNum},
+		{metrics.LblRUV2UnitWriteKeys, units.WriteKeys},
+		{metrics.LblRUV2UnitWriteBytes, units.WriteBytes},
+	}
+>>>>>>> d2ee89f32e2 (executor: account for nested expressions in statement RU (#74527))
 }
 
 func publishStatementRUFullMetrics(finalized statementRUFinalizedSnapshot) {
