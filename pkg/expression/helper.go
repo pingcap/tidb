@@ -133,7 +133,12 @@ func EvalMaterializedScheduleExpr(
 	if evalSctx == nil {
 		return nil, errors.New("materialized schedule eval session is unavailable")
 	}
-	exprNode, err := generatedexpr.ParseExpressionWithSQLMode(exprSQL, scheduleSQLMode)
+	// Persisted schedule expressions are restored with canonical single-quoted
+	// strings and backslash escaping, so strip NO_BACKSLASH_ESCAPES before parsing.
+	// ANSI_QUOTES only affects double-quoted tokens and does not interfere with
+	// backtick identifiers or single-quoted strings.
+	parseSQLMode := scheduleSQLMode &^ mysql.ModeNoBackslashEscapes
+	exprNode, err := generatedexpr.ParseExpressionWithSQLMode(exprSQL, parseSQLMode)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

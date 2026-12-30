@@ -624,7 +624,10 @@ func prepareColumnProjection(tctx *tcontext.Context, conf *Config, conn *BaseCon
 		if err != nil {
 			return errors.Annotate(err, "failed to parse session sql_mode")
 		}
-		schemaParser.SetSQLMode(sqlMode)
+		// SHOW CREATE TABLE always emits canonically backslash-escaped strings
+		// regardless of NO_BACKSLASH_ESCAPES, while ANSI_QUOTES still controls
+		// identifier quoting.
+		schemaParser.SetSQLMode(sqlMode &^ parsermysql.ModeNoBackslashEscapes)
 	}
 	schemas := make(projectedTableSchemas, calculateTableCount(conf.Tables))
 	for dbName, tables := range conf.Tables {
@@ -650,9 +653,9 @@ func prepareColumnProjection(tctx *tcontext.Context, conf *Config, conn *BaseCon
 			if err != nil {
 				return errors.Annotatef(
 					err,
-					"failed to analyze schema projection for table `%s`.`%s`",
-					escapeString(dbName),
-					escapeString(table.Name),
+					"failed to analyze schema projection for table %s.%s",
+					format.QuoteIdent(dbName),
+					format.QuoteIdent(table.Name),
 				)
 			}
 			projection.schemaSQL = createTableSQL
@@ -661,9 +664,9 @@ func prepareColumnProjection(tctx *tcontext.Context, conf *Config, conn *BaseCon
 				if err != nil {
 					return errors.Annotatef(
 						err,
-						"failed to restore schema projection for table `%s`.`%s`",
-						escapeString(dbName),
-						escapeString(table.Name),
+						"failed to restore schema projection for table %s.%s",
+						format.QuoteIdent(dbName),
+						format.QuoteIdent(table.Name),
 					)
 				}
 			}
@@ -681,9 +684,9 @@ func prepareColumnProjection(tctx *tcontext.Context, conf *Config, conn *BaseCon
 			if err := validateForeignKeyParents(dbName, schemas[key], schemas); err != nil {
 				return errors.Annotatef(
 					err,
-					"failed to validate schema projection for table `%s`.`%s`",
-					escapeString(dbName),
-					escapeString(table.Name),
+					"failed to validate schema projection for table %s.%s",
+					format.QuoteIdent(dbName),
+					format.QuoteIdent(table.Name),
 				)
 			}
 		}
@@ -740,7 +743,7 @@ func buildColumnProjection(
 func columnNamesToSelectFields(columns []string) []string {
 	fields := make([]string, 0, len(columns))
 	for _, column := range columns {
-		fields = append(fields, wrapBackTicks(escapeString(column)))
+		fields = append(fields, format.QuoteIdent(column))
 	}
 	return fields
 }
@@ -1108,11 +1111,11 @@ func (d *Dumper) concurrentDumpTable(tctx *tcontext.Context, conn *BaseConn, met
 	chunkIndex := 0
 	nullValueCondition := ""
 	if conf.Where == "" {
-		nullValueCondition = fmt.Sprintf("`%s` IS NULL OR ", escapeString(field))
+		nullValueCondition = fmt.Sprintf("%s IS NULL OR ", format.QuoteIdent(field))
 	}
 	for maxv.Cmp(cutoff) >= 0 {
 		nextCutOff := new(big.Int).Add(cutoff, bigEstimatedStep)
-		where := fmt.Sprintf("%s(`%s` >= %d AND `%s` < %d)", nullValueCondition, escapeString(field), cutoff, escapeString(field), nextCutOff)
+		where := fmt.Sprintf("%s(%s >= %d AND %s < %d)", nullValueCondition, format.QuoteIdent(field), cutoff, format.QuoteIdent(field), nextCutOff)
 		query := buildSelectQuery(db, tbl, selectField, "", buildWhereCondition(conf, where), orderByClause)
 		if len(nullValueCondition) > 0 {
 			nullValueCondition = ""
@@ -1142,8 +1145,8 @@ func (d *Dumper) sendTaskToChan(tctx *tcontext.Context, task Task, taskChan chan
 
 func (d *Dumper) selectMinAndMaxIntValue(tctx *tcontext.Context, conn *BaseConn, db, tbl, field string) (minv, maxv *big.Int, err error) {
 	conf, zero := d.conf, &big.Int{}
-	query := fmt.Sprintf("SELECT MIN(`%s`),MAX(`%s`) FROM `%s`.`%s`",
-		escapeString(field), escapeString(field), escapeString(db), escapeString(tbl))
+	query := fmt.Sprintf("SELECT MIN(%s),MAX(%s) FROM %s.%s",
+		format.QuoteIdent(field), format.QuoteIdent(field), format.QuoteIdent(db), format.QuoteIdent(tbl))
 	if conf.Where != "" {
 		query = fmt.Sprintf("%s WHERE %s", query, conf.Where)
 	}
@@ -1281,7 +1284,7 @@ func (d *Dumper) sendConcurrentDumpTiDBTasks(tctx *tcontext.Context,
 	if len(handleVals) == 0 {
 		if partition == "" {
 			// return error to make outside function try using rows method to dump data
-			return errors.Annotatef(errEmptyHandleVals, "table: `%s`.`%s`", escapeString(db), escapeString(tbl))
+			return errors.Annotatef(errEmptyHandleVals, "table: %s.%s", format.QuoteIdent(db), format.QuoteIdent(tbl))
 		}
 		return d.dumpWholeTableDirectly(tctx, meta, taskChan, partition, buildOrderByClauseString(handleColNames), startChunkIdx, totalChunk)
 	}
@@ -1402,21 +1405,21 @@ func selectTiDBTableSampleForPartition(tctx *tcontext.Context, conn *BaseConn, m
 }
 
 func buildTiDBTableSampleQuery(pkFields []string, dbName, tblName string, partitions ...string) string {
-	template := "SELECT %s FROM `%s`.`%s` TABLESAMPLE REGIONS() ORDER BY %s"
+	template := "SELECT %s FROM %s.%s TABLESAMPLE REGIONS() ORDER BY %s"
 	quotaPk := make([]string, len(pkFields))
 	for i, s := range pkFields {
-		quotaPk[i] = fmt.Sprintf("`%s`", escapeString(s))
+		quotaPk[i] = format.QuoteIdent(s)
 	}
 	pks := strings.Join(quotaPk, ",")
 	if len(partitions) > 0 {
-		template = "SELECT %s FROM `%s`.`%s` PARTITION(%s) TABLESAMPLE REGIONS() ORDER BY %s"
+		template = "SELECT %s FROM %s.%s PARTITION(%s) TABLESAMPLE REGIONS() ORDER BY %s"
 		quotedPartitions := make([]string, len(partitions))
 		for i, partition := range partitions {
-			quotedPartitions[i] = fmt.Sprintf("`%s`", escapeString(partition))
+			quotedPartitions[i] = format.QuoteIdent(partition)
 		}
-		return fmt.Sprintf(template, pks, escapeString(dbName), escapeString(tblName), strings.Join(quotedPartitions, ","), pks)
+		return fmt.Sprintf(template, pks, format.QuoteIdent(dbName), format.QuoteIdent(tblName), strings.Join(quotedPartitions, ","), pks)
 	}
-	return fmt.Sprintf(template, pks, escapeString(dbName), escapeString(tblName), pks)
+	return fmt.Sprintf(template, pks, format.QuoteIdent(dbName), format.QuoteIdent(tblName), pks)
 }
 
 func selectTiDBRowKeyFields(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, checkPkFields func([]string, []string) error) (pkFields, pkColTypes []string, err error) {
@@ -1497,11 +1500,11 @@ func selectTiDBTableRegion(tctx *tcontext.Context, conn *BaseConn, meta TableMet
 func selectTiDBPartitionRegion(tctx *tcontext.Context, conn *BaseConn, dbName, tableName, partition string) (pkVals [][]string, err error) {
 	var startKeys [][]string
 	const (
-		partitionRegionSQL = "SHOW TABLE `%s`.`%s` PARTITION(`%s`) REGIONS"
+		partitionRegionSQL = "SHOW TABLE %s.%s PARTITION(%s) REGIONS"
 		regionRowKey       = "r_"
 	)
 	logger := tctx.L().With(zap.String("database", dbName), zap.String("table", tableName), zap.String("partition", partition))
-	startKeys, err = conn.QuerySQLWithColumns(tctx, []string{"START_KEY"}, fmt.Sprintf(partitionRegionSQL, escapeString(dbName), escapeString(tableName), escapeString(partition)))
+	startKeys, err = conn.QuerySQLWithColumns(tctx, []string{"START_KEY"}, fmt.Sprintf(partitionRegionSQL, format.QuoteIdent(dbName), format.QuoteIdent(tableName), format.QuoteIdent(partition)))
 	if err != nil {
 		return
 	}
@@ -1596,9 +1599,9 @@ func dumpTableMeta(tctx *tcontext.Context, conf *Config, conn *BaseConn, db stri
 	if !ok {
 		if len(conf.columnFilter.Filters) > 0 {
 			return nil, errors.Errorf(
-				"missing column projection for table `%s`.`%s`",
-				escapeString(db),
-				escapeString(tbl),
+				"missing column projection for table %s.%s",
+				format.QuoteIdent(db),
+				format.QuoteIdent(tbl),
 			)
 		}
 		projection, err = buildColumnProjection(tctx, conf, conn, db, table)
@@ -2224,7 +2227,7 @@ func (d *Dumper) renewSelectTableRegionFuncForLowerTiDB(tctx *tcontext.Context) 
 	// To avoid this function continuously returning errors and confusing users because we fail to init this function at first,
 	// selectTiDBTableRegionFunc is set to always return an ignorable error at first.
 	d.selectTiDBTableRegionFunc = func(_ *tcontext.Context, _ *BaseConn, meta TableMeta) (pkFields []string, pkVals [][]string, err error) {
-		return nil, nil, errors.Annotatef(errEmptyHandleVals, "table: `%s`.`%s`", escapeString(meta.DatabaseName()), escapeString(meta.TableName()))
+		return nil, nil, errors.Annotatef(errEmptyHandleVals, "table: %s.%s", format.QuoteIdent(meta.DatabaseName()), format.QuoteIdent(meta.TableName()))
 	}
 	dbHandle, err := openDBFunc(conf.GetDriverConfig(""))
 	if err != nil {

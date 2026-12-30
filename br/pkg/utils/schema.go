@@ -8,6 +8,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
@@ -21,11 +22,6 @@ func NeedAutoID(tblInfo *model.TableInfo) bool {
 	return hasRowID || hasAutoIncID
 }
 
-// EncloseName formats name in sql.
-func EncloseName(name string) string {
-	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
-}
-
 // UnquoteName removes the backticks from a name.
 func UnquoteName(name string) string {
 	if len(name) >= 2 && name[0] == '`' && name[len(name)-1] == '`' {
@@ -36,7 +32,7 @@ func UnquoteName(name string) string {
 
 // EncloseDBAndTable formats the database and table name in sql.
 func EncloseDBAndTable(database, table string) string {
-	return fmt.Sprintf("%s.%s", EncloseName(database), EncloseName(table))
+	return fmt.Sprintf("%s.%s", format.QuoteIdent(database), format.QuoteIdent(table))
 }
 
 // IsTemplateSysDB checks wheterh the dbname is temporary system database(__TiDB_BR_Temporary_mysql or __TiDB_BR_Temporary_sys).

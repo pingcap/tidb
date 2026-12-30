@@ -134,6 +134,7 @@ go_test(
         "//pkg/objstore/storeapi",
         "//pkg/parser",
         "//pkg/parser/ast",
+        "//pkg/parser/format",
         "//pkg/server",
         "//pkg/server/tests/servertestkit",
         "//pkg/testkit",

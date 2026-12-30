@@ -36,13 +36,13 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 )
@@ -689,6 +689,7 @@ func verifyRootUser(s sessionapi.Session) error {
 }
 
 func renderStarterBootstrapSQL(sql string) string {
-	keyspaceName := sqlescape.EscapeString(config.GetGlobalKeyspaceName())
+	quoted := format.QuoteString(config.GetGlobalKeyspaceName())
+	keyspaceName := quoted[1 : len(quoted)-1]
 	return strings.ReplaceAll(sql, starterBootstrapKeyspacePlaceholder, keyspaceName)
 }

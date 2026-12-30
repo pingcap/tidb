@@ -688,3 +688,30 @@ func TestCompareMaterializedViewStmtRestore(t *testing.T) {
 	require.NoError(t, stmt.Restore(rctx))
 	require.Equal(t, "COMPARE MATERIALIZED VIEW `test`.`mv` AS OF TIMESTAMP _UTF8MB4'2026-05-21 10:00:00' OUTPUT INTO TABLE `test`.`mv_diff`", sb.String())
 }
+
+func TestCloudStorageURIVariableAssignmentRestore(t *testing.T) {
+	p := parser.New()
+	for _, tc := range []struct {
+		sql    string
+		expect string
+	}{
+		{
+			sql:    "SET GLOBAL tidb_cloud_storage_uri = CONCAT('noop', '://')",
+			expect: "SET @@GLOBAL.`tidb_cloud_storage_uri`=CONCAT(_UTF8MB4'noop', _UTF8MB4'://')",
+		},
+		{
+			sql:    "SET GLOBAL tidb_cloud_storage_uri = 'noop://'",
+			expect: "SET @@GLOBAL.`tidb_cloud_storage_uri`='noop:'",
+		},
+		{
+			sql:    "SET GLOBAL tidb_cloud_storage_uri = 's3://user:secret@bucket/path?access-key=ak&secret-access-key=sk'",
+			expect: "SET @@GLOBAL.`tidb_cloud_storage_uri`='s3://bucket/path?access-key=xxxxxx&secret-access-key=xxxxxx'",
+		},
+	} {
+		stmt, err := p.ParseOneStmt(tc.sql, "", "")
+		require.NoError(t, err)
+		var sb strings.Builder
+		require.NoError(t, stmt.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)))
+		require.Equal(t, tc.expect, sb.String())
+	}
+}

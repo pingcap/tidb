@@ -33,7 +33,6 @@ import (
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/dbutil/dbutiltest"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -153,12 +152,6 @@ func TestSQLWithRetry(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Nil(t, mock.ExpectationsWereMet())
-}
-
-func TestInterpolateMySQLString(t *testing.T) {
-	assert.Equal(t, "'123'", common.InterpolateMySQLString("123"))
-	assert.Equal(t, "'1''23'", common.InterpolateMySQLString("1'23"))
-	assert.Equal(t, "'1''2''''3'", common.InterpolateMySQLString("1'2''3"))
 }
 
 func TestGetAutoRandomColumn(t *testing.T) {

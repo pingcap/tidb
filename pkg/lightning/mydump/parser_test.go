@@ -931,3 +931,11 @@ func TestReadRowLongRowAcrossBlocks(t *testing.T) {
 
 	require.ErrorIs(t, errors.Cause(parser.ReadRow()), io.EOF)
 }
+
+func TestReadRowDoubleQuotedColumnWithBackslash(t *testing.T) {
+	content := "INSERT INTO \"t_cp\" (\"a\\b\") VALUES (42);"
+	p := mydump.NewChunkParser(context.Background(), mysql.ModeANSIQuotes, mydump.NewStringReader(content), 1024, ioWorkersForCSV)
+	require.NoError(t, p.ReadRow())
+	require.Equal(t, []string{`a\b`}, p.Columns())
+	require.Equal(t, []types.Datum{types.NewUintDatum(42)}, p.LastRow().Row)
+}

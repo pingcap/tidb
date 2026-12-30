@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/compressedio"
 	"github.com/pingcap/tidb/pkg/objstore/objectio"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"go.uber.org/zap"
 )
 
@@ -65,10 +66,10 @@ func WriteInsert(
 	var insertStatementPrefix string
 	if selectedField != "" && selectedField != "*" {
 		insertStatementPrefix = fmt.Sprintf("INSERT INTO %s (%s) VALUES\n",
-			wrapBackTicks(escapeString(meta.TableName())), selectedField)
+			format.QuoteIdent(meta.TableName()), selectedField)
 	} else {
 		insertStatementPrefix = fmt.Sprintf("INSERT INTO %s VALUES\n",
-			wrapBackTicks(escapeString(meta.TableName())))
+			format.QuoteIdent(meta.TableName()))
 	}
 	var kinds []dumpformat.FieldKind
 	if selectedField != "" {
@@ -487,17 +488,6 @@ func (w *InterceptFileWriter) Write(ctx context.Context, p []byte) (int, error) 
 // Close closes the InterceptFileWriter
 func (w *InterceptFileWriter) Close(ctx context.Context) error {
 	return w.Writer.Close(ctx)
-}
-
-func wrapBackTicks(identifier string) string {
-	if !strings.HasPrefix(identifier, "`") && !strings.HasSuffix(identifier, "`") {
-		return wrapStringWith(identifier, "`")
-	}
-	return identifier
-}
-
-func wrapStringWith(str string, wrapper string) string {
-	return fmt.Sprintf("%s%s%s", wrapper, str, wrapper)
 }
 
 // WriteInsertInParquet writes table rows to parquet format.

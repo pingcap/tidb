@@ -182,3 +182,18 @@ func TestCurrentTimestampTimeZone(t *testing.T) {
 		mysql.TypeTimestamp, types.DefaultFsp),
 		v.GetMysqlTime())
 }
+
+func TestEvalMaterializedScheduleExprNoBackslashEscapes(t *testing.T) {
+	ctx := mock.NewContext()
+	// Persisted expression uses canonical backslash escaping: 'a\\b' represents a\b (length 3).
+	exprSQL := `IF(LENGTH('a\\b') = 3, CAST('2099-01-01 00:00:00' AS DATETIME), CAST('2030-01-01 00:00:00' AS DATETIME))`
+	got, err := EvalMaterializedScheduleExpr(ctx, exprSQL, mysql.ModeNoBackslashEscapes)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "2099-01-01 00:00:00", got.String())
+
+	got, err = EvalMaterializedScheduleExpr(ctx, exprSQL, mysql.ModeNoBackslashEscapes|mysql.ModeANSIQuotes)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "2099-01-01 00:00:00", got.String())
+}

@@ -50,7 +50,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/charset"
-	parserformat "github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/parser/tidb"
@@ -76,7 +76,6 @@ import (
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
-	"github.com/pingcap/tidb/pkg/util/format"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -1176,7 +1175,7 @@ func formatFullTextIndexField(field ast.FullTextIndexFieldInfo, sqlMode mysql.SQ
 		if field.IndexFieldOption.PathHierarchy != nil {
 			delimiter = field.IndexFieldOption.PathHierarchy.Delimiter
 		}
-		return fmt.Sprintf("%s(DELIMITER = '%s')", parserName, formatFullTextDelimiter(delimiter, sqlMode))
+		return fmt.Sprintf("%s(DELIMITER = %s)", parserName, formatFullTextDelimiter(delimiter, sqlMode))
 	default:
 		return parserName
 	}
@@ -1185,10 +1184,7 @@ func formatFullTextIndexField(field ast.FullTextIndexFieldInfo, sqlMode mysql.SQ
 // formatFullTextDelimiter escapes a PATH_HIERARCHY delimiter according to the
 // session SQL mode so that the SHOW CREATE output can be replayed.
 func formatFullTextDelimiter(delimiter string, sqlMode mysql.SQLMode) string {
-	if sqlMode.HasNoBackslashEscapesMode() {
-		return strings.ReplaceAll(delimiter, "'", "''")
-	}
-	return format.OutputFormat(delimiter)
+	return string(format.AppendQuotedString(nil, []byte(delimiter), !sqlMode.HasNoBackslashEscapesMode()))
 }
 
 // ConstructResultOfShowCreateTable renders SHOW CREATE TABLE in the named database,
@@ -1231,7 +1227,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	}
 
 	sqlMode := ctx.GetSessionVars().SQLMode
-	tableName := stringutil.Escape(tableInfo.Name.O, sqlMode)
+	tableName := format.QuoteIdentWithANSIQuotes(tableInfo.Name.O, sqlMode.HasANSIQuotesMode())
 	switch tableInfo.TempTableType {
 	case model.TempTableGlobal:
 		fmt.Fprintf(buf, "CREATE GLOBAL TEMPORARY TABLE %s (\n", tableName)
@@ -1250,7 +1246,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		if needAddComma {
 			buf.WriteString(",\n")
 		}
-		fmt.Fprintf(buf, "  %s %s", stringutil.Escape(col.Name.O, sqlMode), col.GetTypeDesc())
+		fmt.Fprintf(buf, "  %s %s", format.QuoteIdentWithANSIQuotes(col.Name.O, sqlMode.HasANSIQuotesMode()), col.GetTypeDesc())
 		if field_types.HasCharset(&col.FieldType) {
 			if col.GetCharset() != tblCharset {
 				fmt.Fprintf(buf, " CHARACTER SET %s", col.GetCharset())
@@ -1327,7 +1323,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 							defaultValBinaryLiteral := types.BinaryLiteral(defaultValStr)
 							fmt.Fprintf(buf, " DEFAULT %s", defaultValBinaryLiteral.ToBitLiteralString(true))
 						} else {
-							fmt.Fprintf(buf, " DEFAULT '%s'", format.OutputFormat(defaultValStr))
+							fmt.Fprintf(buf, " DEFAULT %s", format.QuoteString(defaultValStr))
 						}
 					}
 				}
@@ -1346,11 +1342,11 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			}
 		}
 		if len(col.Comment) > 0 {
-			fmt.Fprintf(buf, " COMMENT '%s'", format.OutputFormat(col.Comment))
+			fmt.Fprintf(buf, " COMMENT %s", format.QuoteString(col.Comment))
 		}
 		if maskingPolicies != nil {
 			if policy := maskingPolicies[col.ID]; policy != nil {
-				fmt.Fprintf(buf, " /* MASKING POLICY %s %s */", stringutil.Escape(policy.Name.O, sqlMode), policy.Status.String())
+				fmt.Fprintf(buf, " /* MASKING POLICY %s %s */", format.QuoteIdentWithANSIQuotes(policy.Name.O, sqlMode.HasANSIQuotesMode()), policy.Status.String())
 			}
 		}
 		if i != len(tableInfo.Cols())-1 {
@@ -1364,7 +1360,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	if pkCol != nil {
 		// If PKIsHandle, pk info is not in tb.Indices(). We should handle it here.
 		buf.WriteString(",\n")
-		fmt.Fprintf(buf, "  PRIMARY KEY (%s)", stringutil.Escape(pkCol.Name.O, sqlMode))
+		fmt.Fprintf(buf, "  PRIMARY KEY (%s)", format.QuoteIdentWithANSIQuotes(pkCol.Name.O, sqlMode.HasANSIQuotesMode()))
 		buf.WriteString(" /*T![clustered_index] CLUSTERED */")
 	}
 
@@ -1384,15 +1380,15 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		if idxInfo.Primary {
 			buf.WriteString("  PRIMARY KEY ")
 		} else if idxInfo.Unique {
-			fmt.Fprintf(buf, "  UNIQUE KEY %s ", stringutil.Escape(idxInfo.Name.O, sqlMode))
+			fmt.Fprintf(buf, "  UNIQUE KEY %s ", format.QuoteIdentWithANSIQuotes(idxInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 		} else if idxInfo.VectorInfo != nil {
-			fmt.Fprintf(buf, "  VECTOR INDEX %s", stringutil.Escape(idxInfo.Name.O, sqlMode))
+			fmt.Fprintf(buf, "  VECTOR INDEX %s", format.QuoteIdentWithANSIQuotes(idxInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 		} else if idxInfo.FullTextInfo != nil {
-			fmt.Fprintf(buf, "  FULLTEXT INDEX %s", stringutil.Escape(idxInfo.Name.O, sqlMode))
+			fmt.Fprintf(buf, "  FULLTEXT INDEX %s", format.QuoteIdentWithANSIQuotes(idxInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 		} else if idxInfo.InvertedInfo != nil {
-			fmt.Fprintf(buf, "  COLUMNAR INDEX %s", stringutil.Escape(idxInfo.Name.O, sqlMode))
+			fmt.Fprintf(buf, "  COLUMNAR INDEX %s", format.QuoteIdentWithANSIQuotes(idxInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 		} else {
-			fmt.Fprintf(buf, "  KEY %s ", stringutil.Escape(idxInfo.Name.O, sqlMode))
+			fmt.Fprintf(buf, "  KEY %s ", format.QuoteIdentWithANSIQuotes(idxInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 		}
 
 		fullTextColumnSyntax := idxInfo.FullTextInfo != nil && idxInfo.FullTextInfo.ParserType == "" && len(idxInfo.FullTextInfo.IndexFields) > 0
@@ -1402,7 +1398,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			if tableInfo.Columns[c.Offset].Hidden {
 				colInfo = fmt.Sprintf("(%s)", tableInfo.Columns[c.Offset].GeneratedExprString)
 			} else {
-				colInfo = stringutil.Escape(c.Name.O, sqlMode)
+				colInfo = format.QuoteIdentWithANSIQuotes(c.Name.O, sqlMode.HasANSIQuotesMode())
 				if c.Length != types.UnspecifiedLength {
 					colInfo = fmt.Sprintf("%s(%s)", colInfo, strconv.Itoa(c.Length))
 				}
@@ -1445,7 +1441,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			fmt.Fprintf(buf, ` /*!80000 INVISIBLE */`)
 		}
 		if idxInfo.Comment != "" {
-			fmt.Fprintf(buf, ` COMMENT '%s'`, format.OutputFormat(idxInfo.Comment))
+			fmt.Fprintf(buf, ` COMMENT %s`, format.QuoteString(idxInfo.Comment))
 		}
 		if idxInfo.Tp == ast.IndexTypeHypo {
 			fmt.Fprintf(buf, ` /* HYPO INDEX */`)
@@ -1468,20 +1464,20 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	// Foreign Keys are supported by data dictionary even though
 	// they are not enforced by DDL. This is still helpful to applications.
 	for _, fk := range tableInfo.ForeignKeys {
-		fmt.Fprintf(buf, ",\n  CONSTRAINT %s FOREIGN KEY ", stringutil.Escape(fk.Name.O, sqlMode))
+		fmt.Fprintf(buf, ",\n  CONSTRAINT %s FOREIGN KEY ", format.QuoteIdentWithANSIQuotes(fk.Name.O, sqlMode.HasANSIQuotesMode()))
 		colNames := make([]string, 0, len(fk.Cols))
 		for _, col := range fk.Cols {
-			colNames = append(colNames, stringutil.Escape(col.O, sqlMode))
+			colNames = append(colNames, format.QuoteIdentWithANSIQuotes(col.O, sqlMode.HasANSIQuotesMode()))
 		}
 		fmt.Fprintf(buf, "(%s)", strings.Join(colNames, ","))
 		if fk.RefSchema.L != "" && fk.RefSchema.L != dbName.L {
-			fmt.Fprintf(buf, " REFERENCES %s.%s ", stringutil.Escape(fk.RefSchema.O, sqlMode), stringutil.Escape(fk.RefTable.O, sqlMode))
+			fmt.Fprintf(buf, " REFERENCES %s.%s ", format.QuoteIdentWithANSIQuotes(fk.RefSchema.O, sqlMode.HasANSIQuotesMode()), format.QuoteIdentWithANSIQuotes(fk.RefTable.O, sqlMode.HasANSIQuotesMode()))
 		} else {
-			fmt.Fprintf(buf, " REFERENCES %s ", stringutil.Escape(fk.RefTable.O, sqlMode))
+			fmt.Fprintf(buf, " REFERENCES %s ", format.QuoteIdentWithANSIQuotes(fk.RefTable.O, sqlMode.HasANSIQuotesMode()))
 		}
 		refColNames := make([]string, 0, len(fk.Cols))
 		for _, refCol := range fk.RefCols {
-			refColNames = append(refColNames, stringutil.Escape(refCol.O, sqlMode))
+			refColNames = append(refColNames, format.QuoteIdentWithANSIQuotes(refCol.O, sqlMode.HasANSIQuotesMode()))
 		}
 		fmt.Fprintf(buf, "(%s)", strings.Join(refColNames, ","))
 		if ast.ReferOptionType(fk.OnDelete) != 0 {
@@ -1505,7 +1501,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		buf.WriteString(",\n")
 	}
 	for i, constrInfo := range publicConstraints {
-		fmt.Fprintf(buf, "  CONSTRAINT %s CHECK ((%s))", stringutil.Escape(constrInfo.Name.O, sqlMode), constrInfo.ExprString)
+		fmt.Fprintf(buf, "  CONSTRAINT %s CHECK ((%s))", format.QuoteIdentWithANSIQuotes(constrInfo.Name.O, sqlMode.HasANSIQuotesMode()), constrInfo.ExprString)
 		if !constrInfo.Enforced {
 			buf.WriteString(" /*!80016 NOT ENFORCED */")
 		}
@@ -1526,7 +1522,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		if ok {
 			fmt.Fprintf(buf, " STORAGE_CLASS='%s'", tier)
 		} else {
-			fmt.Fprintf(buf, " ENGINE_ATTRIBUTE='%s'", format.OutputFormat(tableInfo.EngineAttribute))
+			fmt.Fprintf(buf, " ENGINE_ATTRIBUTE=%s", format.QuoteString(tableInfo.EngineAttribute))
 		}
 	}
 
@@ -1588,7 +1584,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	}
 
 	if len(tableInfo.Comment) > 0 {
-		fmt.Fprintf(buf, " COMMENT='%s'", format.OutputFormat(tableInfo.Comment))
+		fmt.Fprintf(buf, " COMMENT=%s", format.QuoteString(tableInfo.Comment))
 	}
 
 	if tableInfo.TempTableType == model.TempTableGlobal {
@@ -1596,7 +1592,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	}
 
 	if tableInfo.PlacementPolicyRef != nil {
-		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", stringutil.Escape(tableInfo.PlacementPolicyRef.Name.String(), sqlMode))
+		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", format.QuoteIdentWithANSIQuotes(tableInfo.PlacementPolicyRef.Name.String(), sqlMode.HasANSIQuotesMode()))
 	}
 
 	if tableInfo.TableCacheStatusType == model.TableCacheStatusEnable {
@@ -1606,8 +1602,8 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	}
 
 	if tableInfo.TTLInfo != nil {
-		restoreFlags := parserformat.RestoreStringSingleQuotes | parserformat.RestoreNameBackQuotes | parserformat.RestoreTiDBSpecialComment
-		restoreCtx := parserformat.NewRestoreCtx(restoreFlags, buf)
+		restoreFlags := format.RestoreStringSingleQuotes | format.RestoreNameBackQuotes | format.RestoreTiDBSpecialComment
+		restoreCtx := format.NewRestoreCtx(restoreFlags, buf)
 
 		restoreCtx.WritePlain(" ")
 		err = restoreCtx.WriteWithSpecialComments(tidb.FeatureIDTTL, func() error {
@@ -1615,7 +1611,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			timeUnit := ast.TimeUnitExpr{Unit: ast.TimeUnitType(tableInfo.TTLInfo.IntervalTimeUnit)}
 			restoreCtx.WriteKeyWord("TTL")
 			restoreCtx.WritePlain("=")
-			restoreCtx.WriteName(columnName.String())
+			restoreCtx.WritePlain(format.QuoteIdent(columnName.String()))
 			restoreCtx.WritePlainf(" + INTERVAL %s ", tableInfo.TTLInfo.IntervalExprStr)
 			return timeUnit.Restore(restoreCtx)
 		})
@@ -1629,9 +1625,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			restoreCtx.WriteKeyWord("TTL_ENABLE")
 			restoreCtx.WritePlain("=")
 			if tableInfo.TTLInfo.Enable {
-				restoreCtx.WriteString("ON")
+				restoreCtx.WritePlain(format.QuoteString("ON"))
 			} else {
-				restoreCtx.WriteString("OFF")
+				restoreCtx.WritePlain(format.QuoteString("OFF"))
 			}
 			return nil
 		})
@@ -1648,9 +1644,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 				// This only happens when the table is created from 6.5 in which the `tidb_job_interval` is not introduced yet.
 				// We use `OldDefaultTTLJobInterval` as the return value to ensure a consistent behavior for the
 				// upgrades: v6.5 -> v8.5(or previous version) -> newer version than v8.5.
-				restoreCtx.WriteString(model.OldDefaultTTLJobInterval)
+				restoreCtx.WritePlain(format.QuoteString(model.OldDefaultTTLJobInterval))
 			} else {
-				restoreCtx.WriteString(tableInfo.TTLInfo.JobInterval)
+				restoreCtx.WritePlain(format.QuoteString(tableInfo.TTLInfo.JobInterval))
 			}
 			return nil
 		})
@@ -1729,7 +1725,7 @@ func appendRegionSplitPolicies(buf *bytes.Buffer, tableInfo *model.TableInfo, sq
 		if indexInfo.Name.O == mysql.PrimaryKeyName {
 			buf.WriteString("SPLIT PRIMARY KEY BETWEEN (")
 		} else {
-			fmt.Fprintf(buf, "SPLIT INDEX %s BETWEEN (", stringutil.Escape(indexInfo.Name.O, sqlMode))
+			fmt.Fprintf(buf, "SPLIT INDEX %s BETWEEN (", format.QuoteIdentWithANSIQuotes(indexInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 		}
 
 		for i, val := range policy.Lower {
@@ -1761,7 +1757,7 @@ func appendRegionSplitPolicies(buf *bytes.Buffer, tableInfo *model.TableInfo, sq
 // ConstructResultOfShowCreateSequence constructs the result for show create sequence.
 func ConstructResultOfShowCreateSequence(ctx sessionctx.Context, tableInfo *model.TableInfo, buf *bytes.Buffer) {
 	sqlMode := ctx.GetSessionVars().SQLMode
-	fmt.Fprintf(buf, "CREATE SEQUENCE %s ", stringutil.Escape(tableInfo.Name.O, sqlMode))
+	fmt.Fprintf(buf, "CREATE SEQUENCE %s ", format.QuoteIdentWithANSIQuotes(tableInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 	sequenceInfo := tableInfo.Sequence
 	fmt.Fprintf(buf, "start with %d ", sequenceInfo.Start)
 	fmt.Fprintf(buf, "minvalue %d ", sequenceInfo.MinValue)
@@ -1779,7 +1775,7 @@ func ConstructResultOfShowCreateSequence(ctx sessionctx.Context, tableInfo *mode
 	}
 	buf.WriteString("ENGINE=InnoDB")
 	if len(sequenceInfo.Comment) > 0 {
-		fmt.Fprintf(buf, " COMMENT='%s'", format.OutputFormat(sequenceInfo.Comment))
+		fmt.Fprintf(buf, " COMMENT=%s", format.QuoteString(sequenceInfo.Comment))
 	}
 }
 
@@ -1872,14 +1868,14 @@ func fetchShowCreateTable4View(ctx sessionctx.Context, tb *model.TableInfo, buf 
 	sqlMode := ctx.GetSessionVars().SQLMode
 	fmt.Fprintf(buf, "CREATE ALGORITHM=%s ", tb.View.Algorithm.String())
 	if tb.View.Definer.AuthUsername == "" || tb.View.Definer.AuthHostname == "" {
-		fmt.Fprintf(buf, "DEFINER=%s@%s ", stringutil.Escape(tb.View.Definer.Username, sqlMode), stringutil.Escape(tb.View.Definer.Hostname, sqlMode))
+		fmt.Fprintf(buf, "DEFINER=%s@%s ", format.QuoteIdentWithANSIQuotes(tb.View.Definer.Username, sqlMode.HasANSIQuotesMode()), format.QuoteIdentWithANSIQuotes(tb.View.Definer.Hostname, sqlMode.HasANSIQuotesMode()))
 	} else {
-		fmt.Fprintf(buf, "DEFINER=%s@%s ", stringutil.Escape(tb.View.Definer.AuthUsername, sqlMode), stringutil.Escape(tb.View.Definer.AuthHostname, sqlMode))
+		fmt.Fprintf(buf, "DEFINER=%s@%s ", format.QuoteIdentWithANSIQuotes(tb.View.Definer.AuthUsername, sqlMode.HasANSIQuotesMode()), format.QuoteIdentWithANSIQuotes(tb.View.Definer.AuthHostname, sqlMode.HasANSIQuotesMode()))
 	}
 	fmt.Fprintf(buf, "SQL SECURITY %s ", tb.View.Security.String())
-	fmt.Fprintf(buf, "VIEW %s (", stringutil.Escape(tb.Name.O, sqlMode))
+	fmt.Fprintf(buf, "VIEW %s (", format.QuoteIdentWithANSIQuotes(tb.Name.O, sqlMode.HasANSIQuotesMode()))
 	for i, col := range tb.Columns {
-		fmt.Fprintf(buf, "%s", stringutil.Escape(col.Name.O, sqlMode))
+		fmt.Fprintf(buf, "%s", format.QuoteIdentWithANSIQuotes(col.Name.O, sqlMode.HasANSIQuotesMode()))
 		if i < len(tb.Columns)-1 {
 			fmt.Fprintf(buf, ", ")
 		}
@@ -1894,7 +1890,7 @@ func ConstructResultOfShowCreateDatabase(ctx sessionctx.Context, dbInfo *model.D
 	if ifNotExists {
 		ifNotExistsStr = "IF NOT EXISTS "
 	}
-	fmt.Fprintf(buf, "CREATE DATABASE %s%s", ifNotExistsStr, stringutil.Escape(dbInfo.Name.O, sqlMode))
+	fmt.Fprintf(buf, "CREATE DATABASE %s%s", ifNotExistsStr, format.QuoteIdentWithANSIQuotes(dbInfo.Name.O, sqlMode.HasANSIQuotesMode()))
 	if dbInfo.Charset != "" {
 		fmt.Fprintf(buf, " /*!40100 DEFAULT CHARACTER SET %s ", dbInfo.Charset)
 		defaultCollate, err := charset.GetDefaultCollation(dbInfo.Charset)
@@ -1920,7 +1916,7 @@ func ConstructResultOfShowCreateDatabase(ctx sessionctx.Context, dbInfo *model.D
 	// behavior unchanged because it is trivial enough.
 	if dbInfo.PlacementPolicyRef != nil {
 		// add placement ref info here
-		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", stringutil.Escape(dbInfo.PlacementPolicyRef.Name.O, sqlMode))
+		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", format.QuoteIdentWithANSIQuotes(dbInfo.PlacementPolicyRef.Name.O, sqlMode.HasANSIQuotesMode()))
 	}
 
 	if dbInfo.ReadOnly {
@@ -1935,8 +1931,8 @@ func ConstructResultOfShowCreatePlacementPolicy(policyInfo *model.PolicyInfo) st
 }
 
 // constructResultOfShowCreateResourceGroup constructs the result for show create resource group.
-func constructResultOfShowCreateResourceGroup(resourceGroup *model.ResourceGroupInfo) string {
-	return fmt.Sprintf("CREATE RESOURCE GROUP `%s` %s", resourceGroup.Name.O, resourceGroup.ResourceGroupSettings.String())
+func constructResultOfShowCreateResourceGroup(resourceGroup *model.ResourceGroupInfo, sqlMode mysql.SQLMode) string {
+	return fmt.Sprintf("CREATE RESOURCE GROUP %s %s", format.QuoteIdentWithANSIQuotes(resourceGroup.Name.O, sqlMode.HasANSIQuotesMode()), resourceGroup.ResourceGroupSettings.String())
 }
 
 // fetchShowCreateDatabase composes show create database result.
@@ -1978,7 +1974,7 @@ func (e *ShowExec) fetchShowCreateResourceGroup() error {
 	if !found {
 		return infoschema.ErrResourceGroupNotExists.GenWithStackByArgs(e.ResourceGroupName.O)
 	}
-	showCreate := constructResultOfShowCreateResourceGroup(group)
+	showCreate := constructResultOfShowCreateResourceGroup(group, e.Ctx().GetSessionVars().SQLMode)
 	e.appendRow([]any{e.ResourceGroupName.O, showCreate})
 	return nil
 }
@@ -2097,13 +2093,10 @@ func (e *ShowExec) fetchShowCreateUser(ctx context.Context) error {
 
 	userAttributes := rows[0].GetString(2)
 	if len(userAttributes) > 0 {
-		userAttributes = fmt.Sprintf(" ATTRIBUTE '%s'", userAttributes)
+		userAttributes = " ATTRIBUTE " + format.QuoteString(userAttributes)
 	}
 
 	tokenIssuer := rows[0].GetString(3)
-	if len(tokenIssuer) > 0 {
-		tokenIssuer = " token_issuer " + tokenIssuer
-	}
 
 	var passwordHistory string
 	if rows[0].IsNull(4) {
@@ -2170,16 +2163,23 @@ func (e *ShowExec) fetchShowCreateUser(ctx context.Context) error {
 		require = privValue.RequireStr()
 	}
 
-	authStr := ""
-	if !(authPlugin == mysql.AuthSocket && authData == "") {
-		authStr = fmt.Sprintf(" AS '%s'", authData)
+	if len(tokenIssuer) > 0 {
+		if require == "NONE" {
+			require = "TOKEN_ISSUER " + format.QuoteString(tokenIssuer)
+		} else {
+			require += " TOKEN_ISSUER " + format.QuoteString(tokenIssuer)
+		}
 	}
 
-	// FIXME: authPlugin, authData, tokenIssuer, and userAttributes are not escaped safely.
-	account := stringutil.Escape(userName, sessVars.SQLMode) + "@" +
-		stringutil.Escape(hostName, sessVars.SQLMode)
-	showStr := fmt.Sprintf("CREATE USER %s IDENTIFIED WITH '%s'%s REQUIRE %s%s%s %s ACCOUNT %s PASSWORD HISTORY %s PASSWORD REUSE INTERVAL %s%s%s%s",
-		account, authPlugin, authStr, require, tokenIssuer, maxUserConnectionsStr, passwordExpiredStr, accountLocked, passwordHistory, passwordReuseInterval, failedLoginAttempts, passwordLockTimeDays, userAttributes)
+	authStr := ""
+	if !(authPlugin == mysql.AuthSocket && authData == "") {
+		authStr = " AS " + format.QuoteString(authData)
+	}
+
+	account := format.QuoteIdentWithANSIQuotes(userName, sessVars.SQLMode.HasANSIQuotesMode()) + "@" +
+		format.QuoteIdentWithANSIQuotes(hostName, sessVars.SQLMode.HasANSIQuotesMode())
+	showStr := fmt.Sprintf("CREATE USER %s IDENTIFIED WITH %s%s REQUIRE %s%s %s ACCOUNT %s PASSWORD HISTORY %s PASSWORD REUSE INTERVAL %s%s%s%s",
+		account, format.QuoteString(authPlugin), authStr, require, maxUserConnectionsStr, passwordExpiredStr, accountLocked, passwordHistory, passwordReuseInterval, failedLoginAttempts, passwordLockTimeDays, userAttributes)
 	e.appendRow([]any{showStr})
 	return nil
 }
@@ -3844,7 +3844,7 @@ func fetchShowCreateTable4MaterializedView(ctx sessionctx.Context, tb *model.Tab
 		return
 	}
 
-	fmt.Fprintf(buf, "CREATE MATERIALIZED VIEW %s (", stringutil.Escape(tb.Name.O, sqlMode))
+	fmt.Fprintf(buf, "CREATE MATERIALIZED VIEW %s (", format.QuoteIdentWithANSIQuotes(tb.Name.O, sqlMode.HasANSIQuotesMode()))
 	needComma := false
 	for _, col := range tb.Cols() {
 		if col == nil || col.Hidden {
@@ -3853,12 +3853,12 @@ func fetchShowCreateTable4MaterializedView(ctx sessionctx.Context, tb *model.Tab
 		if needComma {
 			buf.WriteString(", ")
 		}
-		buf.WriteString(stringutil.Escape(col.Name.O, sqlMode))
+		buf.WriteString(format.QuoteIdentWithANSIQuotes(col.Name.O, sqlMode.HasANSIQuotesMode()))
 		needComma = true
 	}
 	buf.WriteString(")")
 	if len(tb.Comment) > 0 {
-		fmt.Fprintf(buf, " COMMENT = '%s'", format.OutputFormat(tb.Comment))
+		fmt.Fprintf(buf, " COMMENT = %s", format.QuoteString(tb.Comment))
 	}
 
 	if tb.ShardRowIDBits > 0 {
@@ -3909,12 +3909,12 @@ func fetchShowCreateTable4MaterializedViewLog(
 
 	sqlMode := ctx.GetSessionVars().SQLMode
 	mlogInfo := mlogTable.MaterializedViewLog
-	fmt.Fprintf(buf, "CREATE MATERIALIZED VIEW LOG ON %s (", stringutil.Escape(baseTable.Name.O, sqlMode))
+	fmt.Fprintf(buf, "CREATE MATERIALIZED VIEW LOG ON %s (", format.QuoteIdentWithANSIQuotes(baseTable.Name.O, sqlMode.HasANSIQuotesMode()))
 	for i, col := range mlogInfo.Columns {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
-		buf.WriteString(stringutil.Escape(col.O, sqlMode))
+		buf.WriteString(format.QuoteIdentWithANSIQuotes(col.O, sqlMode.HasANSIQuotesMode()))
 	}
 	buf.WriteString(")")
 

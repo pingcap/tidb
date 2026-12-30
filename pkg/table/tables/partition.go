@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
@@ -50,7 +51,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/ranger"
-	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"go.uber.org/zap"
 )
 
@@ -741,7 +741,7 @@ func rangePartitionExprStrings(cols []ast.CIStr, expr string) []string {
 	if len(cols) > 0 {
 		s = make([]string, 0, len(cols))
 		for _, col := range cols {
-			s = append(s, stringutil.Escape(col.O, mysql.ModeNone))
+			s = append(s, format.QuoteIdent(col.O))
 		}
 	} else {
 		s = []string{expr}

@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	poolutil "github.com/pingcap/tidb/pkg/resourcemanager/util"
@@ -459,8 +460,8 @@ func (w *checkIndexWorker) quickPassGlobalChecksum(ctx context.Context, se sessi
 		"select /*+ read_from_storage(tikv[%s]), AGG_TO_COP() */ bit_xor(%s), count(*) from %s use index() where %s(0 = 0)",
 		tblName, rowChecksumExpr, tblName, idxCondition)
 	indexGlobalQuery := fmt.Sprintf(
-		"select /*+ AGG_TO_COP() */ bit_xor(%s), count(*) from %s use index(`%s`) where %s(0 = 0)",
-		rowChecksumExpr, tblName, idxInfo.Name, idxCondition)
+		"select /*+ AGG_TO_COP() */ bit_xor(%s), count(*) from %s use index(%s) where %s(0 = 0)",
+		rowChecksumExpr, tblName, format.QuoteIdent(idxInfo.Name.O), idxCondition)
 
 	tableGlobalChecksum, tableGlobalCnt, err := getGlobalCheckSum(w.e.contextCtx, se, tableGlobalQuery)
 	if err != nil {
@@ -607,8 +608,8 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 			"select /*+ read_from_storage(tikv[%s]), AGG_TO_COP() */ bit_xor(%s), %s, count(*) from %s use index() where %s(%s = 0) group by %s",
 			tblName, md5HandleAndIndexCol, groupByKey, tblName, idxCondition, whereKey, groupByKey)
 		idxQuery := fmt.Sprintf(
-			"select /*+ AGG_TO_COP() */ bit_xor(%s), %s, count(*) from %s use index(`%s`) where %s (%s = 0) group by%s",
-			md5HandleAndIndexCol, groupByKey, tblName, idxInfo.Name, idxCondition, whereKey, groupByKey)
+			"select /*+ AGG_TO_COP() */ bit_xor(%s), %s, count(*) from %s use index(%s) where %s (%s = 0) group by%s",
+			md5HandleAndIndexCol, groupByKey, tblName, format.QuoteIdent(idxInfo.Name.O), idxCondition, whereKey, groupByKey)
 
 		logger := logutil.BgLogger().With(
 			zap.String("table name", tblMeta.Name.String()),
@@ -720,8 +721,8 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	if meetError {
 		groupByKey := fmt.Sprintf("((cast(%s as signed) - %d) %% %d)", md5Handle, offset, mod)
 		indexSQL := fmt.Sprintf(
-			"select /*+ AGG_TO_COP() */ %s, %s, %s from %s use index(`%s`) where %s(%s = 0) order by %s",
-			handleColumns, indexColumns, md5HandleAndIndexCol, tblName, idxInfo.Name, idxCondition, groupByKey, handleColumns)
+			"select /*+ AGG_TO_COP() */ %s, %s, %s from %s use index(%s) where %s(%s = 0) order by %s",
+			handleColumns, indexColumns, md5HandleAndIndexCol, tblName, format.QuoteIdent(idxInfo.Name.O), idxCondition, groupByKey, handleColumns)
 		tableSQL := fmt.Sprintf(
 			"select /*+ read_from_storage(tikv[%s]), AGG_TO_COP() */ %s, %s, %s from %s use index() where %s(%s = 0) order by %s",
 			tblName, handleColumns, indexColumns, md5HandleAndIndexCol, tblName, idxCondition, groupByKey, handleColumns)
@@ -946,14 +947,10 @@ func getGlobalCheckSum(ctx context.Context, se sessionctx.Context, sql string) (
 
 // TableName returns `schema`.`table`
 func TableName(schema, table string) string {
-	return fmt.Sprintf("`%s`.`%s`", escapeName(schema), escapeName(table))
+	return format.QuoteIdent(schema) + "." + format.QuoteIdent(table)
 }
 
 // ColumnName returns `column`
 func ColumnName(column string) string {
-	return fmt.Sprintf("`%s`", escapeName(column))
-}
-
-func escapeName(name string) string {
-	return strings.ReplaceAll(name, "`", "``")
+	return format.QuoteIdent(column)
 }

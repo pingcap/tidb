@@ -31,6 +31,7 @@ import (
 	brutils "github.com/pingcap/tidb/br/pkg/utils"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"go.uber.org/zap"
 )
@@ -446,7 +447,7 @@ func formatRouteObject(object nameroute.ObjectName) string {
 	if object.IsTable() {
 		return brutils.EncloseDBAndTable(object.Schema.O, object.Table.O)
 	}
-	return brutils.EncloseName(object.Schema.O)
+	return format.QuoteIdent(object.Schema.O)
 }
 
 // pitrTargetTablesForExistenceCheck collects log tables for the snapshot

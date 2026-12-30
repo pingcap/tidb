@@ -572,3 +572,33 @@ func createTableConstraintNames(stmt *ast.CreateTableStmt) []string {
 	}
 	return names
 }
+
+func TestPrepareColumnProjectionNoBackslashEscapes(t *testing.T) {
+	tctx, mock, baseConn := newMockDumpConn(t)
+	conf := DefaultConfig()
+	conf.Tables = NewDatabaseTables().AppendTables(database, []string{table}, []uint64{0})
+	conf.columnFilter = newColumnFilterConfigForTest(t,
+		columnFilterRule{Matcher: []string{database + "." + table}, Columns: []string{"*", "!dropme"}},
+	)
+	conf.SessionParams["sql_mode"] = "NO_BACKSLASH_ESCAPES"
+
+	mock.ExpectQuery("SHOW COLUMNS FROM").
+		WillReturnRows(sqlmock.NewRows([]string{"Field", "Type", "Null", "Key", "Default", "Extra"}).
+			AddRow("a", "varchar(10)", "YES", "", `a\b`, "").
+			AddRow("dropme", "int(11)", "YES", "", nil, ""))
+	mock.ExpectQuery(regexp.QuoteMeta(fmt.Sprintf(
+		"SELECT `a`,`dropme` FROM `%s`.`%s` LIMIT 1", database, table,
+	))).WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+		sqlmock.NewColumn("a").OfType("VARCHAR", ""),
+		sqlmock.NewColumn("dropme").OfType("INT", int64(0)),
+	).AddRow("x", 1))
+	mock.ExpectQuery("SHOW CREATE TABLE").
+		WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).
+			AddRow(table, "CREATE TABLE `test_table` (`a` VARCHAR(10) DEFAULT 'a\\\\b', `dropme` INT)"))
+
+	require.NoError(t, prepareColumnProjection(tctx, conf, baseConn))
+	proj := conf.columnProjection[tableName{db: database, table: table}]
+	require.Contains(t, proj.schemaSQL, `'a\\b'`)
+	require.NotContains(t, proj.schemaSQL, `'a\\\\b'`)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

@@ -23,86 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReserveBuffer(t *testing.T) {
-	res0 := reserveBuffer(nil, 0)
-	require.Len(t, res0, 0)
-
-	res1 := reserveBuffer(res0, 3)
-	require.Len(t, res1, 3)
-	res1[1] = 3
-
-	res2 := reserveBuffer(res1, 9)
-	require.Len(t, res2, 12)
-	require.Equal(t, 15, cap(res2))
-	require.Equal(t, res1, res2[:3])
-}
-
-func TestEscapeBackslash(t *testing.T) {
-	type TestCase struct {
-		name   string
-		input  []byte
-		output []byte
-	}
-	tests := []TestCase{
-		{
-			name:   "normal",
-			input:  []byte("hello"),
-			output: []byte("hello"),
-		},
-		{
-			name:   "0",
-			input:  []byte("he\x00lo"),
-			output: []byte("he\\0lo"),
-		},
-		{
-			name:   "break line",
-			input:  []byte("he\nlo"),
-			output: []byte("he\\nlo"),
-		},
-		{
-			name:   "carry",
-			input:  []byte("he\rlo"),
-			output: []byte("he\\rlo"),
-		},
-		{
-			name:   "substitute",
-			input:  []byte("he\x1alo"),
-			output: []byte("he\\Zlo"),
-		},
-		{
-			name:   "single quote",
-			input:  []byte("he'lo"),
-			output: []byte("he\\'lo"),
-		},
-		{
-			name:   "double quote",
-			input:  []byte("he\"lo"),
-			output: []byte("he\\\"lo"),
-		},
-		{
-			name:   "back slash",
-			input:  []byte("he\\lo"),
-			output: []byte("he\\\\lo"),
-		},
-		{
-			name:   "double escape",
-			input:  []byte("he\x00lo\""),
-			output: []byte("he\\0lo\\\""),
-		},
-		{
-			name:   "chinese",
-			input:  []byte("中文?"),
-			output: []byte("中文?"),
-		},
-	}
-	for _, v := range tests {
-		t.Run(v.name, func(t *testing.T) {
-			require.Equal(t, v.output, escapeBytesBackslash(nil, v.input))
-			require.Equal(t, v.output, escapeStringBackslash(nil, string(v.input)))
-		})
-	}
-}
-
 type myInt int
 type myStr string
 
@@ -314,7 +234,7 @@ func TestEscapeSQL(t *testing.T) {
 			name:   "raw json",
 			input:  "select %?",
 			params: []any{json.RawMessage(`{"h": "hello"}`)},
-			output: "select '{\\\"h\\\": \\\"hello\\\"}'",
+			output: `select '{"h": "hello"}'`,
 		},
 		{
 			name:   "unsupported args",
@@ -437,36 +357,6 @@ func TestMustUtils(t *testing.T) {
 	sql := new(strings.Builder)
 	MustFormatSQL(sql, "t")
 	MustEscapeSQL("tt")
-}
-
-func TestEscapeString(t *testing.T) {
-	type testCase struct {
-		input  string
-		output string
-	}
-	tests := []testCase{
-		{
-			input:  "testData",
-			output: "testData",
-		},
-		{
-			input:  `it's all good`,
-			output: `it\'s all good`,
-		},
-		{
-			input:  `+ -><()~*:""&|`,
-			output: `+ -><()~*:\"\"&|`,
-		},
-	}
-	for _, v := range tests {
-		require.Equal(t, v.output, EscapeString(v.input))
-	}
-}
-
-func BenchmarkEscapeString(b *testing.B) {
-	for range b.N {
-		escapeSQL("select %?", "3")
-	}
 }
 
 func BenchmarkUnderlyingString(b *testing.B) {

@@ -26,7 +26,18 @@ import (
 // Node is the basic element of the AST.
 // Interfaces embed Node should have 'Node' name suffix.
 type Node interface {
-	// Restore returns the sql text from ast tree
+	// Restore writes the SQL text for this AST node into ctx.
+	//
+	// Use node.Restore(ctx) whenever starting from an AST node, such as
+	// persisting generated column, CHECK, partition, view, materialized view,
+	// or TTL expressions, normalizing SQL for binding or comparison, or
+	// rewriting DDL in Dumpling, Lightning, or TiCDC.
+	//
+	// Restored string literals always use canonical backslash escaping when
+	// quoted, so callers that re-parse or execute the output must not enable
+	// NO_BACKSLASH_ESCAPES. To format raw strings or byte slices as a single
+	// SQL token, use pkg/parser/format; to build internal SQL from a template
+	// and typed arguments, use pkg/util/sqlescape.
 	Restore(ctx *format.RestoreCtx) error
 	// Accept accepts Visitor to visit itself.
 	// The returned node should replace original node.

@@ -15,10 +15,10 @@
 package sqlfile
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/pingcap/tidb/pkg/dumpformat"
+	"github.com/pingcap/tidb/pkg/parser/format"
 )
 
 // nullToken is the SQL NULL literal written for NULL fields.
@@ -39,56 +39,6 @@ func AppendValue(dst, val []byte, isNull bool, kind dumpformat.FieldKind, escape
 	case dumpformat.KindBytes:
 		return fmt.Appendf(dst, "x'%x'", val)
 	default: // dumpformat.KindString
-		dst = append(dst, '\'')
-		dst = appendEscaped(dst, val, escapeBackslash)
-		return append(dst, '\'')
+		return format.AppendQuotedString(dst, val, escapeBackslash)
 	}
-}
-
-// appendEscaped writes s to dst, escaping per escapeBackslash.
-func appendEscaped(dst, s []byte, escapeBackslash bool) []byte {
-	if escapeBackslash {
-		return appendEscapedBackslash(dst, s)
-	}
-	// Double each single quote (' -> ''), writing straight into dst to avoid the
-	// intermediate copy that bytes.ReplaceAll would make.
-	for {
-		i := bytes.IndexByte(s, '\'')
-		if i < 0 {
-			return append(dst, s...)
-		}
-		dst = append(dst, s[:i]...)
-		dst = append(dst, '\'', '\'')
-		s = s[i+1:]
-	}
-}
-
-// appendEscapedBackslash writes s to dst with backslash escaping.
-func appendEscapedBackslash(dst, s []byte) []byte {
-	last := 0
-	for i := range s {
-		var escape byte
-		switch s[i] {
-		case 0: // Must be escaped for 'mysql'
-			escape = '0'
-		case '\n': // Must be escaped for logs
-			escape = 'n'
-		case '\r':
-			escape = 'r'
-		case '\\':
-			escape = '\\'
-		case '\'':
-			escape = '\''
-		case '"': // Better safe than sorry
-			escape = '"'
-		case '\032': // This gives problems on Win32
-			escape = 'Z'
-		}
-		if escape != 0 {
-			dst = append(dst, s[last:i]...)
-			dst = append(dst, '\\', escape)
-			last = i + 1
-		}
-	}
-	return append(dst, s[last:]...)
 }

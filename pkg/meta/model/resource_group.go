@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 )
 
 const unlimitedRURate = uint64(math.MaxInt32)
@@ -125,7 +126,7 @@ func (p *ResourceGroupSettings) String() string {
 		}
 		// action settings
 		if p.Runaway.Action == ast.RunawayActionSwitchGroup {
-			writeSettingItemToBuilder(sb, fmt.Sprintf("ACTION=%s(%s)", p.Runaway.Action.String(), p.Runaway.SwitchGroupName))
+			writeSettingItemToBuilder(sb, fmt.Sprintf("ACTION=%s(%s)", p.Runaway.Action.String(), format.QuoteIdent(p.Runaway.SwitchGroupName)))
 		} else {
 			writeSettingItemToBuilder(sb, "ACTION="+p.Runaway.Action.String())
 		}

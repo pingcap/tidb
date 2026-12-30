@@ -2980,6 +2980,44 @@ func TestFastAdminCheckPropagateSessionVarsToSysSession(t *testing.T) {
 	}
 }
 
+func TestFastAdminCheckBacktickIndexName(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_fast_table_check = 1")
+	tk.MustExec("create table t (id int primary key, k int, key ```idx`(k))")
+	tk.MustExec("insert into t values (1, 10), (2, 20)")
+
+	// Consistent fast path (exercises quickPassGlobalChecksum).
+	tk.MustExec("admin check table t")
+	tk.MustExec("admin check index t ```idx`")
+	tk.MustExec("set sql_mode = 'ANSI_QUOTES'")
+	tk.MustExec("admin check table t")
+	tk.MustExec("set sql_mode = ''")
+
+	// Inconsistent path (exercises grouped checksum and row comparison).
+	sctx := mock.NewContext()
+	sctx.Store = store
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	tblInfo := tbl.Meta()
+	idxInfo := tblInfo.FindIndexByName("`idx")
+	require.NotNil(t, idxInfo)
+	indexOpr, err := tables.NewIndex(tblInfo.ID, tblInfo, idxInfo)
+	require.NoError(t, err)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, indexOpr.Delete(sctx.GetTableCtx(), txn, types.MakeDatums(10), kv.IntHandle(1)))
+	require.NoError(t, txn.Commit(context.Background()))
+
+	err = tk.ExecToErr("admin check table t")
+	require.Error(t, err)
+	require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err.Error())
+
+	tk.MustQuery("admin recover index t ```idx`").Check(testkit.Rows("1 2"))
+	tk.MustExec("admin check table t")
+}
+
 func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
