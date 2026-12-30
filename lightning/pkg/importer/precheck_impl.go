@@ -17,6 +17,7 @@ package importer
 import (
 	"cmp"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -783,7 +784,7 @@ func dialEtcdWithCfg(
 	}
 	tlsConfig := cfg2.TLSConfig()
 
-	return clientv3.New(clientv3.Config{
+	dialCfg := clientv3.Config{
 		TLS:              tlsConfig,
 		Endpoints:        addrs,
 		AutoSyncInterval: 30 * time.Second,
@@ -791,10 +792,30 @@ func dialEtcdWithCfg(
 		DialOptions: []grpc.DialOption{
 			config.DefaultGrpcKeepaliveParams,
 			grpc.WithBlock(),
-			grpc.WithReturnConnectionError(),
 		},
 		Context: ctx,
-	})
+	}
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// WithReturnConnectionError can turn a deadline into an unwrapped
+		// string. Only request connection details on the final attempt.
+		if attempt == maxAttempts {
+			dialCfg.DialOptions = append(dialCfg.DialOptions, grpc.WithReturnConnectionError())
+		}
+		cli, err := clientv3.New(dialCfg)
+		if err == nil || attempt >= maxAttempts || ctx.Err() != nil || !stderrors.Is(err, context.DeadlineExceeded) {
+			return cli, err
+		}
+		log.FromContext(ctx).Warn("retrying etcd connection after dial timeout", zap.Int("attempt", attempt), zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt) * time.Second):
+		}
+	}
 }
 
 // Check implements Checker interface.
