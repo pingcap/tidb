@@ -62,6 +62,7 @@ func wr(start, end uint64, minBegin uint64) *backuppb.DataFileInfo {
 		MaxTs:                 end,
 		MinBeginTsInDefaultCf: minBegin,
 		Cf:                    consts.WriteCF,
+		Type:                  backuppb.FileType_Put,
 	}
 }
 
@@ -73,6 +74,7 @@ func dr(start, end uint64) *backuppb.DataFileInfo {
 		MinTs: start,
 		MaxTs: end,
 		Cf:    consts.DefaultCF,
+		Type:  backuppb.FileType_Put,
 	}
 }
 
@@ -271,9 +273,124 @@ func testReadMetaBetweenTSWithVersion(t *testing.T, m metaMaker) {
 func TestReadMetaBetweenTS(t *testing.T) {
 	t.Run("MetaV1", func(t *testing.T) { testReadMetaBetweenTSWithVersion(t, m) })
 	t.Run("MetaV2", func(t *testing.T) { testReadMetaBetweenTSWithVersion(t, m2) })
+	t.Run("restore window/MetaV1", func(t *testing.T) {
+		testRestoreShiftTSWindow(t, m)
+	})
+	t.Run("restore window/MetaV2", func(t *testing.T) {
+		testRestoreShiftTSWindow(t, m2)
+	})
+}
+
+func testRestoreShiftTSWindow(t *testing.T, maker metaMaker) {
+	ctx := context.Background()
+	const (
+		start, restore       = uint64(100), uint64(200)
+		deleteMin, deleteMax = uint64(50), uint64(110)
+		putCommit, putStart  = uint64(180), uint64(150)
+		valueStart           = uint64(90)
+	)
+	del := wr(deleteMin, deleteMax, deleteMin)
+	del.Type = backuppb.FileType_Delete
+	put := wr(putCommit, putCommit, putStart)
+	value := dr(valueStart, valueStart)
+	commitAtRestore := wr(restore, restore, valueStart)
+	startValue, putAtStart := dr(start, start), wr(putCommit, putCommit, start)
+	for _, tc := range []struct {
+		name  string
+		metas []*backuppb.Metadata
+		shift uint64
+		files []*backuppb.DataFileInfo
+	}{
+		{"no candidate", pack(maker(startValue)), start, pack(startValue)},
+		{"90 with commit at restore and value on another store",
+			pack(maker(commitAtRestore), maker(value)),
+			valueStart, pack(commitAtRestore, value)},
+		{"100", pack(maker(putAtStart)), start, pack(putAtStart)},
+		{"150", pack(maker(put)), start, pack(put)},
+		{"Delete only", pack(maker(del)), start, pack(del)},
+		{"Delete and Put in separate metas",
+			pack(maker(del), maker(put)), start, pack(del, put)},
+		{"Delete and Put in the same meta",
+			pack(maker(del, put)), start, pack(del, put)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, err := (&mockMetaBuilder{metas: tc.metas}).build(t.TempDir())
+			require.NoError(t, err)
+			builder := logclient.NewMigrationBuilder(1, start, restore)
+			init := logclient.LogFileManagerInit{
+				StartTS: start, RestoreTS: restore, Storage: loc,
+				MigrationsBuilder: builder, Migrations: emptyMigrations(),
+				MetadataDownloadBatchSize: 2,
+			}
+			fm, err := logclient.CreateLogFileManager(ctx, init)
+			require.NoError(t, err)
+			require.Equal(t, tc.shift, fm.ShiftTS())
+			before := &backuppb.LogFileCompaction{
+				InputMinTs: 1, InputMaxTs: tc.shift - 1, Artifacts: "before",
+			}
+			atBoundary := &backuppb.LogFileCompaction{
+				InputMinTs: 1, InputMaxTs: tc.shift, Artifacts: "at-boundary",
+			}
+			migration := builder.Build([]*backuppb.Migration{
+				{Compactions: pack(before)}, {Compactions: pack(atBoundary)},
+			})
+			require.Equal(t, pack("at-boundary"), migration.CompactionDirs())
+			files, err := fm.LoadDMLFiles(ctx)
+			require.NoError(t, err)
+			unwrap := func(
+				file *logclient.LogDataFileInfo,
+			) *backuppb.DataFileInfo {
+				return file.DataFileInfo
+			}
+			got := iter.CollectAll(ctx, iter.Map(files, unwrap))
+			require.NoError(t, got.Err)
+			want := restoreWindowFiles(tc.metas, tc.files)
+			require.ElementsMatch(t, want, got.Item)
+		})
+	}
+}
+
+// restoreWindowFiles substitutes the physical path for V2 logical segments.
+//
+// revive:disable-next-line:cyclomatic,cognitive-complexity,function-length
+func restoreWindowFiles(
+	metas []*backuppb.Metadata,
+	files []*backuppb.DataFileInfo,
+) []*backuppb.DataFileInfo {
+	paths := make(map[*backuppb.DataFileInfo]string, len(files))
+	for _, metadata := range metas {
+		for _, group := range metadata.FileGroups {
+			for _, file := range group.DataFilesInfo {
+				paths[file] = group.Path
+			}
+		}
+	}
+	want := make([]*backuppb.DataFileInfo, 0, len(files))
+	for _, file := range files {
+		copyFile := *file
+		if groupPath, ok := paths[file]; ok {
+			copyFile.Path = groupPath
+		}
+		want = append(want, &copyFile)
+	}
+	return want
+}
+
+type readCountingStorage struct {
+	*objstore.LocalStorage
+	reads atomic.Int64
+}
+
+func (s *readCountingStorage) ReadFile(
+	ctx context.Context, name string,
+) ([]byte, error) {
+	s.reads.Add(1)
+	return s.LocalStorage.ReadFile(ctx, name)
 }
 
 func TestLogFileManagerSkipsEmptyMetaByName(t *testing.T) {
+	t.Run("shift from tagged meta", testShiftTSFromTaggedMeta)
+
 	ctx := context.Background()
 	loc, err := objstore.NewLocalStorage(t.TempDir())
 	require.NoError(t, err)
@@ -307,6 +424,112 @@ func TestLogFileManagerSkipsEmptyMetaByName(t *testing.T) {
 	require.Len(t, metas, 1)
 	require.Equal(t, normalMeta.StoreId, metas[0].Meta().StoreId)
 	require.NotEmpty(t, emptyPath)
+}
+
+func testShiftTSFromTaggedMeta(t *testing.T) {
+	ctx := context.Background()
+	const (
+		start, restore       = uint64(100), uint64(200)
+		deleteMin, deleteMax = uint64(50), uint64(110)
+		oldMin, oldMax       = uint64(60), uint64(80)
+		putCommit, putStart  = uint64(180), uint64(150)
+		crossStart           = uint64(90)
+		futureMin, futureMax = uint64(210), uint64(220)
+	)
+	del := wr(deleteMin, deleteMax, deleteMin)
+	del.Type = backuppb.FileType_Delete
+	old := wr(oldMin, oldMax, deleteMin)
+	put := wr(putCommit, putCommit, putStart)
+	for _, tc := range []struct {
+		name    string
+		meta    *backuppb.Metadata
+		tag     uint64
+		shift   uint64
+		reads   int64
+		rewrite bool
+	}{
+		{"tag above start", m2(put), putStart, start, 0, false},
+		{"tag at start",
+			m2(wr(putCommit, putCommit, start)), start, start, 0, false},
+		{"outside the window", m2(old), deleteMin, start, 0, false},
+		{"tag in window but commits after restore",
+			m2(wr(futureMin, futureMax, putStart)), putStart, start, 0, false},
+		{"invalid tag with cross-boundary Put",
+			m2(wr(putStart, putCommit, crossStart)), 0, crossStart, 1, false},
+		{"physical Delete", m2(del, put), deleteMin, start, 1, false},
+		{"older Put outside the window",
+			m2(old, put), deleteMin, start, 1, false},
+		{"stale tag after truncation", m2(put), deleteMin, start, 1, true},
+		{"cross-boundary Put", m2(wr(putCommit, putCommit, crossStart)),
+			crossStart, crossStart, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, err := objstore.NewLocalStorage(t.TempDir())
+			require.NoError(t, err)
+			var history *backuppb.DataFileGroup
+			if tc.rewrite {
+				history = m2(old).FileGroups[0]
+			}
+			writeTaggedShiftMeta(t, loc, tc.meta, tc.tag, start, history)
+
+			storage := &readCountingStorage{LocalStorage: loc}
+			builder := logclient.NewMigrationBuilder(0, start, restore)
+			init := logclient.LogFileManagerInit{
+				StartTS: start, RestoreTS: restore, Storage: storage,
+				MigrationsBuilder:         builder,
+				MetadataDownloadBatchSize: 2,
+			}
+			fm, err := logclient.CreateLogFileManager(ctx, init)
+			require.NoError(t, err)
+			require.Equal(t, tc.reads, storage.reads.Load())
+			require.Equal(t, tc.shift, fm.ShiftTS())
+		})
+	}
+}
+
+// The same fixture is used to write and verify the rewritten data.
+// revive:disable-next-line:function-length,argument-limit
+func writeTaggedShiftMeta(
+	t *testing.T,
+	loc *objstore.LocalStorage,
+	metadata *backuppb.Metadata,
+	tag, start uint64,
+	history *backuppb.DataFileGroup,
+) {
+	t.Helper()
+	ctx := context.Background()
+	if history != nil {
+		stream.ReplaceMetadata(metadata, append(metadata.FileGroups, history))
+		require.NoError(t, loc.WriteFile(ctx, history.Path, []byte("history")))
+	}
+	const (
+		format  = "%s/%016X%016X-d%016Xl%016Xu%016Xp%016X.meta"
+		flushTS = uint64(250)
+	)
+	filename := fmt.Sprintf(format,
+		stream.GetStreamBackupMetaPrefix(), flushTS, uint64(metadata.StoreId),
+		tag, metadata.MinTs, metadata.MaxTs, uint64(1))
+	data, err := metadata.Marshal()
+	require.NoError(t, err)
+	require.NoError(t, loc.WriteFile(ctx, filename, data))
+	if history == nil {
+		return
+	}
+	metaSet := stream.StreamMetadataSet{
+		Helper: stream.NewMetadataHelper(), MetadataDownloadBatchSize: 2,
+	}
+	_, err = metaSet.LoadUntilAndCalculateShiftTS(ctx, loc, start)
+	require.NoError(t, err)
+	notDeleted, err := metaSet.RemoveDataFilesAndUpdateMetadataInBatch(
+		ctx, start, loc, func(int64) {},
+	)
+	require.NoError(t, err)
+	require.Empty(t, notDeleted)
+	body, err := loc.ReadFile(ctx, filename)
+	require.NoError(t, err)
+	rewritten, err := metaSet.Helper.ParseToMetadata(body)
+	require.NoError(t, err)
+	require.Equal(t, metadata.FileGroups[:1], rewritten.FileGroups)
 }
 
 func testReadFromMetadataWithVersion(t *testing.T, m metaMaker) {

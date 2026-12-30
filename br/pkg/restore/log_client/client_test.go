@@ -1404,6 +1404,8 @@ func TestApplyKVFilesWithBatchMethod4(t *testing.T) {
 }
 
 func TestApplyKVFilesWithBatchMethod5(t *testing.T) {
+	t.Run("retain every Delete", testBatchRetainsDeleteFiles)
+
 	var lock sync.Mutex
 	types := make([]backuppb.FileType, 0)
 	ds := []*backuppb.DataFileInfo{
@@ -1487,6 +1489,166 @@ func TestApplyKVFilesWithBatchMethod5(t *testing.T) {
 
 	applyWg.Wait()
 	require.Equal(t, backuppb.FileType_Delete, types[len(types)-1])
+}
+
+// Both modes share the same input and expected applied files.
+// revive:disable-next-line:function-length,cognitive-complexity
+func testBatchRetainsDeleteFiles(t *testing.T) {
+	ctx := context.Background()
+	const (
+		tableID, regionID = int64(42), int64(7)
+		sizeLimit         = uint64(100)
+		countLimit        = 3
+		checkpointCase    = "checkpoint skip"
+	)
+	makeFile := func(file backuppb.DataFileInfo) *backuppb.DataFileInfo {
+		file.TableId, file.RegionId = tableID, regionID
+		return &file
+	}
+	const deleteFile, putFile = backuppb.FileType_Delete, backuppb.FileType_Put
+	del1 := makeFile(backuppb.DataFileInfo{
+		Path: "delete1.log", Cf: consts.WriteCF, Type: deleteFile,
+		NumberOfEntries: 3, Length: 13,
+	})
+	del2 := makeFile(backuppb.DataFileInfo{
+		Path: "delete2.log", Cf: consts.WriteCF, Type: deleteFile,
+		NumberOfEntries: 5, Length: 17,
+	})
+	del3 := makeFile(backuppb.DataFileInfo{
+		Path: "delete3.log", Cf: consts.WriteCF, Type: deleteFile,
+		NumberOfEntries: 7, Length: 23,
+	})
+	restored := makeFile(backuppb.DataFileInfo{
+		Path: "already-restored.log", Cf: consts.WriteCF, Type: deleteFile,
+		NumberOfEntries: 7, Length: 21,
+	})
+	default1 := makeFile(backuppb.DataFileInfo{
+		Path: "default1.log", Cf: consts.DefaultCF, Type: putFile,
+		NumberOfEntries: 1, Length: 60,
+	})
+	default2 := makeFile(backuppb.DataFileInfo{
+		Path: "default2.log", Cf: consts.DefaultCF, Type: putFile,
+		NumberOfEntries: 2, Length: 40,
+	})
+	largePut := makeFile(backuppb.DataFileInfo{
+		Path: "large.log", Cf: consts.WriteCF, Type: putFile,
+		NumberOfEntries: 10, Length: sizeLimit,
+	})
+	flushInput := pack(del1, default1, default2, del2)
+	flushWant := pack(default1, default2, del1, del2)
+	allDeletes := pack(del1, del2, del3)
+	for _, tc := range []struct {
+		name         string
+		input, want  []*backuppb.DataFileInfo
+		batchCount   int
+		batchSize    uint64
+		batchLengths []int
+	}{
+		{"no default files", pack(del1, del2), pack(del1, del2),
+			countLimit, sizeLimit, []int{2}},
+		{"pending default batch", pack(default1, del1, del2),
+			pack(default1, del1, del2), countLimit, sizeLimit, []int{1, 2}},
+		{"default batch flushed by count",
+			flushInput, flushWant, 2, sizeLimit + 1, []int{2, 2}},
+		{"default batch flushed by size",
+			flushInput, flushWant, countLimit, sizeLimit, []int{2, 2}},
+		{"multiple Delete batches in one region",
+			allDeletes, allDeletes, 2, sizeLimit, []int{2, 1}},
+		{"large Put bypass", pack(del1, largePut, del2),
+			pack(largePut, del1, del2), countLimit, sizeLimit, []int{1, 2}},
+		{checkpointCase, pack(del1, restored, del2), pack(del1, del2),
+			countLimit, sizeLimit, []int{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newIter := func() logclient.LogIter {
+				return toLogDataFileInfoIter(iter.FromSlice(tc.input))
+			}
+			if tc.name == checkpointCase {
+				newIter = checkpointFilteredDeleteIter(t, tableID, tc.input)
+			}
+			t.Run("single", func(t *testing.T) {
+				var wg sync.WaitGroup
+				applied := appliedLogFiles{t: t}
+				err := logclient.ApplyKVFilesWithSingleMethod(
+					ctx, newIter(), applied.record, &wg,
+				)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, applied.files)
+			})
+			t.Run("batch", func(t *testing.T) {
+				var wg sync.WaitGroup
+				applied := appliedLogFiles{t: t}
+				err := logclient.ApplyKVFilesWithBatchMethod(
+					ctx, newIter(), tc.batchCount, tc.batchSize,
+					applied.record, &wg,
+				)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, applied.files)
+				require.Equal(t, tc.batchLengths, applied.lengths)
+			})
+		})
+	}
+}
+
+// The iterator reuses the checkpoint state across both apply modes.
+// revive:disable-next-line:function-length
+func checkpointFilteredDeleteIter(
+	t *testing.T, tableID int64, files []*backuppb.DataFileInfo,
+) func() logclient.LogIter {
+	t.Helper()
+	ctx := context.Background()
+	const groupName = "test-group"
+	manager := checkpoint.NewLogStorageMetaManager(tmp(t), nil, 1, "log", 1)
+	t.Cleanup(manager.Close)
+	runner, err := checkpoint.StartCheckpointRunnerForLogRestore(ctx, manager)
+	require.NoError(t, err)
+	err = checkpoint.AppendRangeForLogRestore(
+		ctx, runner, groupName, tableID, 0, 1,
+	)
+	runner.WaitForFinish(ctx, true)
+	require.NoError(t, err)
+
+	client := &logclient.LogClient{}
+	client.SetUseCheckpoint()
+	rules := map[int64]*utils.RewriteRules{tableID: {NewTableID: tableID}}
+	return func() logclient.LogIter {
+		wrap := func(
+			file iter.Indexed[*backuppb.DataFileInfo],
+		) *logclient.LogDataFileInfo {
+			return &logclient.LogDataFileInfo{
+				DataFileInfo: file.Item, MetaDataGroupName: groupName,
+				OffsetInMergedGroup: file.Index,
+			}
+		}
+		source := iter.Map(iter.Enumerate(iter.FromSlice(files)), wrap)
+		result, err := client.WrapLogFilesIterWithCheckpointFilter(
+			ctx, source, manager, rules, func(uint64, uint64) {},
+		)
+		require.NoError(t, err)
+		return result
+	}
+}
+
+type appliedLogFiles struct {
+	t       *testing.T
+	files   []*backuppb.DataFileInfo
+	lengths []int
+}
+
+func (a *appliedLogFiles) record(
+	files []*logclient.LogDataFileInfo, count int64, size uint64,
+) {
+	a.t.Helper()
+	var wantCount int64
+	var wantSize uint64
+	for _, file := range files {
+		wantCount += file.NumberOfEntries
+		wantSize += file.Length
+		a.files = append(a.files, file.DataFileInfo)
+	}
+	require.Equal(a.t, wantCount, count)
+	require.Equal(a.t, wantSize, size)
+	a.lengths = append(a.lengths, len(files))
 }
 
 type mockLogIter struct {

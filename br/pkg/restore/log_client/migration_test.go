@@ -363,6 +363,8 @@ func pack[T any](ts ...T) []T {
 }
 
 func TestFilterOut(t *testing.T) {
+	t.Run("merged BASE", testFilterMergedCompactions)
+
 	type Case struct {
 		ShiftedStartTs uint64
 		RestoredTs     uint64
@@ -442,6 +444,97 @@ func TestFilterOut(t *testing.T) {
 			b := logclient.NewMigrationBuilder(c.ShiftedStartTs, c.ShiftedStartTs, c.RestoredTs)
 			i := b.Build(c.Migs)
 			require.ElementsMatch(t, i.CompactionDirs(), c.ExceptedCompactionsArtificateDir)
+		})
+	}
+}
+
+// All cases share the same migration entries and expected metadata paths.
+// revive:disable-next-line:function-length
+func testFilterMergedCompactions(t *testing.T) {
+	ctx := context.Background()
+	storage := tmp(t)
+	const (
+		externalPrefix                  = "external"
+		externalTS                      = 150
+		outsideMin, outsideMax          = 50, 80
+		insideMin, insideMax, futureMin = 105, 110, 210
+	)
+	externalBackup := extFullBkup(
+		makeID(), prefix(externalPrefix), asIfTS(externalTS), finished(),
+	)
+	external := pef(t, externalBackup, 1, storage)
+	outside := &backuppb.LogFileCompaction{
+		InputMinTs: outsideMin, InputMaxTs: outsideMax, Artifacts: "old",
+	}
+	inside := &backuppb.LogFileCompaction{
+		InputMinTs: insideMin, InputMaxTs: insideMax, Artifacts: "keep",
+	}
+	edit := &backuppb.MetaEdit{Path: "compacted.meta", DestructSelf: true}
+	const untouchedPath = "untouched.meta"
+	allMetas := pack(edit.Path, untouchedPath)
+	untouched := pack(untouchedPath)
+	const editedStoreID, untouchedStoreID = int64(1), int64(2)
+
+	for _, tc := range []struct {
+		name       string
+		migrations []*backuppb.Migration
+		dirs       []string
+		metaPaths  []string
+		external   []string
+	}{
+		{"separate migrations", []*backuppb.Migration{
+			{Compactions: pack(outside), IngestedSstPaths: pack(external)},
+			{Compactions: pack(inside), EditMeta: pack(edit)},
+		}, pack(inside.Artifacts), untouched, pack(externalPrefix)},
+		{"merged compactions", []*backuppb.Migration{
+			{Compactions: pack(outside, inside)},
+		}, pack(inside.Artifacts), allMetas, nil},
+		{"unknown min or max", []*backuppb.Migration{
+			{Compactions: []*backuppb.LogFileCompaction{
+				outside,
+				{InputMaxTs: outsideMax, Artifacts: "unknown min"},
+				{InputMinTs: futureMin, Artifacts: "unknown max"},
+			}},
+		}, pack("unknown min", "unknown max"), allMetas, nil},
+		{"all out of range", []*backuppb.Migration{{
+			Compactions: pack(outside), EditMeta: pack(edit),
+			IngestedSstPaths: pack(external),
+		}}, nil, allMetas, pack(externalPrefix)},
+		{"without compactions", []*backuppb.Migration{{
+			EditMeta: pack(edit), IngestedSstPaths: pack(external),
+		}}, nil, untouched, pack(externalPrefix)},
+		{"merged compactions with edit", []*backuppb.Migration{{
+			Compactions: pack(outside, inside), EditMeta: pack(edit),
+			IngestedSstPaths: pack(external),
+		}}, pack(inside.Artifacts), untouched, pack(externalPrefix)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := logclient.NewMigrationBuilder(100, 100, 200)
+			result := builder.Build(tc.migrations)
+			require.ElementsMatch(t, tc.dirs, result.CompactionDirs())
+			metas := pack(
+				logclient.NewMetaName(
+					&backuppb.Metadata{StoreId: editedStoreID}, edit.Path,
+				),
+				logclient.NewMetaName(
+					&backuppb.Metadata{StoreId: untouchedStoreID},
+					untouchedPath,
+				),
+			)
+			names := map[int64]string{
+				editedStoreID: edit.Path, untouchedStoreID: untouchedPath,
+			}
+			retained := iter.CollectAll(ctx, iter.Map(
+				result.Metas(iter.FromSlice(metas)),
+				func(meta *logclient.MetaWithMigrations) string {
+					return names[meta.StoreId()]
+				},
+			))
+			require.NoError(t, retained.Err)
+			require.Equal(t, tc.metaPaths, retained.Item)
+			assertFullBackupPfxs(t,
+				result.IngestedSSTs(ctx, storage), tc.external...,
+			)
 		})
 	}
 }

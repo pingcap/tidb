@@ -200,19 +200,16 @@ func (lm *LogFileManager) loadShiftTS(ctx context.Context) error {
 			}
 			ts, status := parsedName.CalculateShiftTS(lm.startTS, lm.restoreTS)
 			switch status {
-			case backupmetas.ShiftTSFound:
 			case backupmetas.ShiftTSNotFound:
 				return true
+			case backupmetas.ShiftTSFound:
+				// The filename lower bound can include Deletes, out-of-window
+				// segments, or groups removed by an in-place rewrite. Read the
+				// body if that bound could lower shiftStartTS.
+				return ts >= lm.startTS
 			default:
 				return false
 			}
-			shiftTS.Lock()
-			if !shiftTS.exists || shiftTS.value > ts {
-				shiftTS.value = ts
-				shiftTS.exists = true
-			}
-			shiftTS.Unlock()
-			return true
 		},
 		func(filename string, raw []byte) error {
 			m, err := lm.helper.ParseToMetadata(raw)
