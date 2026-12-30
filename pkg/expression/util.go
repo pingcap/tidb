@@ -1440,7 +1440,7 @@ func IsMutableEffectsExpr(expr Expression) bool {
 func IsImmutableFunc(expr Expression) bool {
 	switch x := expr.(type) {
 	case *ScalarFunction:
-		if !isImmutableFunction(x.FuncName.L) {
+		if !x.hasImmutableSignature() {
 			return false
 		}
 		for _, arg := range x.GetArgs() {

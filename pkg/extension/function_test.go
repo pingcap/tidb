@@ -458,6 +458,35 @@ func TestExtensionFuncPrivilege(t *testing.T) {
 	delete(tk1.Session().GetSessionVars().OptimizerFixControl, fixcontrol.Fix49736)
 }
 
+func TestExtensionFuncAntiJoin(t *testing.T) {
+	extension.Reset()
+	defer extension.Reset()
+	var calls atomic.Int64
+	require.NoError(t, extension.Register("test", extension.WithCustomFunctions([]*extension.FunctionDef{
+		{
+			Name:   "custom_flip",
+			EvalTp: types.ETInt,
+			ArgTps: []types.EvalType{types.ETInt},
+			EvalIntFunc: func(_ extension.FunctionContext, _ chunk.Row) (int64, bool, error) {
+				return calls.Add(1) % 2, false, nil
+			},
+		},
+	})))
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set names binary")
+	tk.MustExec("create table o (k bigint not null)")
+	tk.MustExec("create table i like o")
+	tk.MustExec("insert into o values (1)")
+	tk.MustExec("insert into i values (1)")
+	// The callback can change its result even for identical keys. An extra
+	// evaluation on the inner side could remove the only matching row.
+	query := "select o.k from o where custom_flip(o.k) = 1 and not exists (select 1 from i where i.k = o.k)"
+	tk.MustQuery(query).Check(testkit.Rows())
+	require.Equal(t, int64(1), calls.Load())
+	tk.MustQuery("explain format='brief' " + query).CheckNotContain("custom_flip(test.i.k)")
+}
+
 func TestShouldNotOptimizeExtensionFunc(t *testing.T) {
 	defer func() {
 		extension.Reset()

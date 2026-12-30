@@ -290,8 +290,14 @@ func IsFunctionSafeToReuse(name string) bool {
 	return IsFunctionSupported(name) && isImmutableFunction(name)
 }
 
-// Built expressions can contain internal functions such as CAST that are
-// absent from the SQL function registry. Check their effects by name.
+// hasImmutableSignature checks the function itself. Callers check its arguments.
+// Extension callbacks can have side effects. Check the signature directly so
+// internal functions such as CAST need not appear in the SQL function registry.
+func (sf *ScalarFunction) hasImmutableSignature() bool {
+	_, extension := sf.Function.(*extensionFuncSig)
+	return !extension && isImmutableFunction(sf.FuncName.L)
+}
+
 func isImmutableFunction(name string) bool {
 	if _, ok := mutableEffectsFunctions[name]; ok {
 		return false

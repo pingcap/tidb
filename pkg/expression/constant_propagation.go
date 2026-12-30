@@ -210,7 +210,7 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 	}
 	replaced := false
 	var args []Expression
-	if !isImmutableFunction(sf.FuncName.L) {
+	if !sf.hasImmutableSignature() {
 		return false, true, cond
 	}
 	if _, ok := inequalFunctions[sf.FuncName.L]; ok {
