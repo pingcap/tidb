@@ -17,6 +17,7 @@ package snapclient
 import (
 	"cmp"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -36,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/slices"
 )
 
 var (

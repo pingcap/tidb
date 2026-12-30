@@ -4054,10 +4054,12 @@ func (er *expressionRewriter) collectPrivsForCount() {
 	}
 
 	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+	ignoreLocalTempTable := len(b.buildingViewStack) > 0
 	for db, tables := range tableNames {
 		for table := range tables {
 			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, db, table, privilege.AnyColumn,
 				plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", user, host, table))
+			b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = ignoreLocalTempTable
 		}
 	}
 }
@@ -4450,6 +4452,7 @@ func maskPredicateSubqueryResult(ctx context.Context, planCtx *exprRewriterPlanC
 
 func (b *PlanBuilder) appendColNamesToVisitInfo(columnVisited []*ast.ColumnName) {
 	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+	ignoreLocalTempTable := len(b.buildingViewStack) > 0
 	views := b.SavedViews
 	switch {
 	case len(views) > 0:
@@ -4462,6 +4465,7 @@ func (b *PlanBuilder) appendColNamesToVisitInfo(columnVisited []*ast.ColumnName)
 				colName.Name.L,
 				plannererrors.ErrViewInvalid.GenWithStackByArgs(view.Schema.O, view.Name.O),
 			)
+			b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = ignoreLocalTempTable
 		}
 	case b.checkColPriv == reportTableErrOption:
 		for _, colName := range columnVisited {
@@ -4472,6 +4476,7 @@ func (b *PlanBuilder) appendColNamesToVisitInfo(columnVisited []*ast.ColumnName)
 				colName.Name.L,
 				plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", user, host, colName.Table.L),
 			)
+			b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = ignoreLocalTempTable
 		}
 	default:
 		for _, colName := range columnVisited {
@@ -4482,6 +4487,7 @@ func (b *PlanBuilder) appendColNamesToVisitInfo(columnVisited []*ast.ColumnName)
 				colName.Name.L,
 				plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", user, host, colName.Name.L, colName.Table.L),
 			)
+			b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = ignoreLocalTempTable
 		}
 	}
 }

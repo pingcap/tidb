@@ -3605,6 +3605,163 @@ func TestAlterRangePrivilege(t *testing.T) {
 	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
 }
 
+func TestNormalObjectNameUsedByTemporaryTable(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("create database tmp_name")
+	rootTk.MustExec("create database tmp_name_src")
+	rootTk.MustExec("use tmp_name")
+	rootTk.MustExec("create table t (id int, v int)")
+	rootTk.MustExec("insert into t values (1, 1)")
+	rootTk.MustExec("create view v as select 1 as a")
+	rootTk.MustExec("create sql security invoker view v_invoker as select * from t")
+	rootTk.MustExec("create definer = 'root'@'%' view v_definer as select * from t")
+	rootTk.MustExec("create sequence s")
+	rootTk.MustExec("set tidb_mview_enable = on")
+	rootTk.MustExec("create table base (id int, v int)")
+	rootTk.MustExec("create materialized view log on base (id)")
+	rootTk.MustExec("create table tmp_name_src.src (id int)")
+	rootTk.MustExec("create user u_tmp_name, u_tmp_name_other")
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name_other")
+	rootTk.MustExec("grant create temporary tables on tmp_name.* to u_tmp_name")
+	rootTk.MustExec("grant select, show view on tmp_name.v_invoker to u_tmp_name")
+	rootTk.MustExec("grant select on tmp_name.v_definer to u_tmp_name")
+	rootTk.MustExec("grant alter, create, drop, insert on tmp_name_src.* to u_tmp_name")
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "u_tmp_name", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("use tmp_name")
+
+	// The privileges are checked again when the prepared statement is executed.
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name")
+	tk.MustExec("prepare stmt_invoker from 'select * from v_invoker'")
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	rootTk.MustExec("revoke select on tmp_name.t from u_tmp_name")
+
+	// These statements work on normal tables, views and sequences. The results don't depend on whether there are
+	// temporary tables with the same names.
+	checkNormalObjects := func() {
+		for _, sql := range []string{
+			"revoke select on t from u_tmp_name_other",
+			"grant select on t to u_tmp_name_other",
+			"create view new_obj as select 1 as a",
+			"create or replace view v as select 2 as a",
+			"drop view v",
+			"show create view v",
+			"create sequence new_obj",
+			"alter sequence s restart with 100",
+			"drop sequence s",
+			"show create sequence s",
+			"create table new_obj (id int)",
+			"recover table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj to new_obj1",
+			"rename table tmp_name_src.src to new_obj",
+			"rename table tmp_name_src.src to t, t to tmp_name_src.dst",
+			"alter table tmp_name_src.src rename to new_obj",
+			"alter table tmp_name_src.src add column c int, rename to new_obj",
+			"show table t next_row_id",
+			"show create materialized view log on base",
+			"show materialized view log on base wait_purge",
+			"execute stmt_invoker",
+			"select * from v_invoker",
+			"select (select count(*) from v_invoker)",
+			"insert into t_tmp select * from v_invoker",
+			"explain select * from v_invoker",
+		} {
+			err := tk.ExecToErr(sql)
+			require.Error(t, err, sql)
+			require.True(t, plannererrors.ErrTableaccessDenied.Equal(err) || plannererrors.ErrPrivilegeCheckFail.Equal(err) || plannererrors.ErrViewInvalid.Equal(err), "%s: %v", sql, err)
+		}
+		tk.MustQuery("select * from v_definer").Check(testkit.Rows("1 1"))
+	}
+	checkRenameTarget := func() {
+		// Only the last new name is not in tmp_name_src.
+		err := tk.ExecToErr("rename table tmp_name_src.src to tmp_name_src.src1, tmp_name_src.src1 to new_obj")
+		require.ErrorContains(t, err, "CREATE command denied to user 'u_tmp_name'@'%' for table 'new_obj'")
+	}
+	tk.MustExec("create temporary table t_tmp (id int, v int)")
+	checkNormalObjects()
+	checkRenameTarget()
+	for _, name := range []string{"t", "v", "s", "new_obj", "`$mlog$base`"} {
+		tk.MustExec("create temporary table " + name + " (id int, v int)")
+	}
+	checkNormalObjects()
+	checkRenameTarget()
+	rootTk.MustQuery("select table_name, table_priv from mysql.tables_priv where user = 'u_tmp_name_other'").Check(testkit.Rows("t Select"))
+	rootTk.MustQuery("select * from v").Check(testkit.Rows("1"))
+	rootTk.MustQuery("select nextval(s)").Check(testkit.Rows("1"))
+
+	// These statements work on the temporary tables.
+	for _, sql := range []string{
+		"insert into t values (2, 2)",
+		"replace into t values (3, 3)",
+		"update t set v = 20 where id = 2",
+		"delete from t where id = 3",
+		"with cte as (select * from t) select * from cte",
+		"(select * from t) union all (select * from v)",
+		"select * from t for update",
+		"select (select v from t)",
+		"set @a = (select v from t)",
+		"do (select v from t)",
+		"explain select * from t",
+		"explain analyze select * from t",
+		"trace select * from t",
+		"show create table t",
+		"show placement for table t",
+		"show tables where 1 in (select id from t)",
+		"show index from t where 1 in (select id from t)",
+		"analyze table t",
+		"prepare stmt from 'select * from t where id = ?'",
+		"set @id = 2",
+		"execute stmt using @id",
+		"truncate table t",
+		"drop table t",
+	} {
+		rs, err := tk.Exec(sql)
+		require.NoError(t, err, sql)
+		if rs != nil {
+			tk.ResultSetToResult(rs, sql)
+		}
+	}
+	// DDL statements don't support temporary tables.
+	for _, sql := range []string{
+		"alter table v add column c int",
+		"create index idx on v(id)",
+		"drop index idx on v",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+	}
+
+	// The temporary table can't be exchanged, but the statement still commits the transaction as other DDL statements.
+	rootTk.MustExec("create table tmp_name_src.p (id int, v int) partition by range (id) (partition p0 values less than (10))")
+	rootTk.MustExec("create table tmp_name_src.log (id int)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tmp_name_src.log values (1)")
+	tk.MustGetErrCode("alter table tmp_name_src.p exchange partition p0 with table v", errno.ErrPartitionExchangeTempTable)
+	tk.MustExec("rollback")
+	rootTk.MustQuery("select * from tmp_name_src.log").Check(testkit.Rows("1"))
+
+	// The expressions in the administration statements can read the temporary tables.
+	rootTk.MustExec("grant super, config on *.* to u_tmp_name")
+	tk.MustExec("admin show ddl jobs where job_id = (select max(id) from v)")
+	err := tk.ExecToErr("admin show ddl jobs where job_id = (select max(id) from tmp_name_src.p)")
+	require.True(t, plannererrors.ErrColumnaccessDenied.Equal(err), "%v", err)
+	// The privileges are checked before the type of the component.
+	require.ErrorContains(t, tk.ExecToErr("set config tidb `log.level` = (select max(id) from v)"), "TiDB doesn't support to change configs online")
+	err = tk.ExecToErr("set config tidb `log.level` = (select max(id) from tmp_name_src.p)")
+	require.True(t, plannererrors.ErrColumnaccessDenied.Equal(err), "%v", err)
+
+	// The sequence is shown even if there is a temporary table with the same name.
+	rootTk.MustExec("create temporary table s (id int)")
+	rs, err := rootTk.Exec("show create sequence s")
+	require.NoError(t, err)
+	require.Equal(t, "Sequence", rs.Fields()[0].ColumnAsName.O)
+	require.Equal(t, "Create Sequence", rs.Fields()[1].ColumnAsName.O)
+	require.NoError(t, rs.Close())
+}
+
 func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
 	rootTk := testkit.NewTestKit(t, store)
