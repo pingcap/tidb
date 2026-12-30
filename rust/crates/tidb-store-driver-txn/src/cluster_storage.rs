@@ -277,7 +277,7 @@ impl NativeMemBuffer {
 /// same handles on the transaction's MemDB `native`. A pipelined transaction
 /// takes no statement staging.
 pub fn init_stmt_buf(native: &tikv_client::transaction::unionstore::MemDb, stages: usize) {
-    if stages == 0 || native.is_managed_pipelined() {
+    if stages == 0 || native.is_pipelined() {
         return;
     }
     assert!(
@@ -711,7 +711,7 @@ impl MutationBuffer {
         let state = self.state();
         // Go `LazyTxn.initStmtBuf`: no statement staging on a pipelined
         // transaction.
-        let native = if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
+        let native = if state.memdb.read(|buffer| buffer.is_pipelined()) {
             0
         } else {
             state.memdb.staging()
@@ -722,7 +722,7 @@ impl MutationBuffer {
     /// Go `LazyTxn.IsPipelined`: the buffer is bound to a pipelined
     /// transaction's MemDB.
     pub fn is_pipelined(&self) -> bool {
-        self.read_state().memdb.read(|buffer| buffer.is_managed_pipelined())
+        self.read_state().memdb.read(|buffer| buffer.is_pipelined())
     }
 
     /// Go `tikvTxn.MayFlush`: a pipelined transaction's MemDB flushes when
@@ -733,7 +733,7 @@ impl MutationBuffer {
     /// The flush's failure (a key error the flush met is the statement's).
     pub fn may_flush(&self) -> Result<(), StorageError> {
         let state = self.owned_state();
-        if !state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
+        if !state.memdb.read(|buffer| buffer.is_pipelined()) {
             return Ok(());
         }
         match state.memdb.write(|buffer| buffer.flush(false)) {
@@ -942,7 +942,7 @@ impl MutationBuffer {
         // Go `LazyTxn.cleanupStmtBuf` skips a pipelined transaction: what it
         // flushed is the transaction's, which the statement's failure rolls
         // back as a whole.
-        if state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
+        if state.memdb.read(|buffer| buffer.is_pipelined()) {
             return;
         }
         // Go `cleanupStmtBuf`: the flag holds while the cleanup reports its

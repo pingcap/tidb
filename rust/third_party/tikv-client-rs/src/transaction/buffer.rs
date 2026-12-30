@@ -324,7 +324,7 @@ impl Buffer {
     pub fn get_primary_key(&self) -> Option<Key> {
         self.primary_key.clone().or_else(|| {
             self.memdb
-                .managed_pipelined_metadata()
+                .flush_metadata()
                 .primary_key
                 .map(Key::from)
         })
@@ -332,7 +332,7 @@ impl Buffer {
 
     /// Whether [`Self::get_primary_key`] names one, without copying it.
     pub(crate) fn has_primary_key(&self) -> bool {
-        self.primary_key.is_some() || self.memdb.managed_pipelined_metadata().primary_key.is_some()
+        self.primary_key.is_some() || self.memdb.flush_metadata().primary_key.is_some()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -814,7 +814,7 @@ where
     F: FnOnce(BoundRange, u32) -> Fut,
     Fut: Future<Output = Result<Vec<KvPair>>>,
 {
-    if memdb.is_some_and(MemDb::is_managed_pipelined) {
+    if memdb.is_some_and(MemDb::is_pipelined) {
         return Err(crate::Error::StringError(
             "pipelined memdb does not support Iter".to_owned(),
         ));

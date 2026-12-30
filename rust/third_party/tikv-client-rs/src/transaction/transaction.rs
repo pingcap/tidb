@@ -77,7 +77,7 @@ use crate::transaction::txn_file::{
 };
 use crate::transaction::txn_request::{TxnRequest, TxnResponse, TxnShard};
 use crate::transaction::unionstore::{
-    ManagedPipelinedFlushMetadata, ManagedPipelinedFlushOutcome, MemDb, PipelinedError,
+    FlushMetadata, FlushOutcome, MemDb, PipelinedError,
 };
 use crate::region::RegionWithLeader;
 use crate::transaction::LockResolver;
@@ -3156,11 +3156,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         let flushes = Arc::clone(self.pipelined_state.flushes.as_ref().expect("just made"));
         let start_instant = self.start_instant;
         let is_pessimistic = self.is_pessimistic();
-        self.buffer.mem_buffer().configure_managed_pipelined_flush(
+        self.buffer.mem_buffer().set_flush_func(
             move |generation, memdb, managed_primary| {
                 if flushes.ttl_manager.is_closed() {
-                    return ManagedPipelinedFlushOutcome {
-                        metadata: ManagedPipelinedFlushMetadata { generation, ..Default::default() },
+                    return FlushOutcome {
+                        metadata: FlushMetadata { generation, ..Default::default() },
                         result: Err(PipelinedError::message("ttl manager is closed")),
                     };
                 }
@@ -3190,7 +3190,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                             .map(|mutation| Key::from(mutation.key.clone()))
                     });
                 let (range_start, range_end) = logical_bounds.unzip();
-                let metadata = ManagedPipelinedFlushMetadata {
+                let metadata = FlushMetadata {
                     generation,
                     primary_key: primary.as_ref().map(|key| <&[u8]>::from(key).to_vec()),
                     range_start,
@@ -3287,7 +3287,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     "take time":% = crate::logutil::go_duration(flush_started.elapsed());
                     "[pipelined dml] flushed memdb to kv store"
                 );
-                ManagedPipelinedFlushOutcome { metadata, result }
+                FlushOutcome { metadata, result }
             },
         );
         let remote_rpc = self.store.rpc.clone();
@@ -3323,7 +3323,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let remote_enable_async_batch_get = remote.enable_async_batch_get;
         self.buffer
             .mem_buffer()
-            .configure_managed_remote_batch_get(move |logical_keys| {
+            .set_buffer_batch_getter(move |logical_keys| {
                 let logical_keys = logical_keys.to_vec();
                 let rpc = remote_rpc.clone();
                 let timestamp = remote_timestamp.clone();
@@ -3427,7 +3427,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     fn sync_pipelined_state_from_memdb(&mut self) {
-        let metadata = self.buffer.mem_buffer().managed_pipelined_metadata();
+        let metadata = self.buffer.mem_buffer().flush_metadata();
         self.pipelined_state.generation = metadata.generation;
         self.pipelined_state.range_start = metadata.range_start;
         self.pipelined_state.range_end = metadata.range_end;
@@ -23707,7 +23707,7 @@ mod tests {
             assert_eq!(memdb.get_readonly(b"a").unwrap(), b"one");
             memdb.flush_wait().unwrap();
 
-            memdb.set_managed_flush_thresholds(1, 0, u64::MAX);
+            memdb.set_flush_option(1, 0, u64::MAX);
             memdb.set(b"b", b"two").unwrap();
             assert!(memdb.flush(false).unwrap());
             assert_eq!(memdb.get_readonly(b"b").unwrap(), b"two");
