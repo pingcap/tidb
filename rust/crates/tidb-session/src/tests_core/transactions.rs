@@ -998,8 +998,7 @@ fn snapshot_provider_batch_result_close_preserves_outer_transaction_and_cursor_p
         panic!("query")
     };
     assert!(tidb_kv::ACTIVE_START_TS.snapshot().contains(&987654321));
-    let mut authority = session.result_materialization_authority();
-    let cursor_pin = authority.take_start_ts_guard();
+    let cursor_pin = session.result_materialization_authority().start_ts_guard;
     result.close(&mut session).unwrap();
     result.close(&mut session).unwrap();
     assert!(session.in_transaction());

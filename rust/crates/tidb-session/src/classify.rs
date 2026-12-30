@@ -165,7 +165,6 @@ fn admin_plan_has_result_schema(admin: &tidb_ast::AdminStmt) -> bool {
         | AdminStmt::DropBinding(_)
         | AdminStmt::SetBinding(_)
         | AdminStmt::AnalyzeTable(_)
-        | AdminStmt::AnalyzeIncremental(_)
         | AdminStmt::RefreshStats(_)
         | AdminStmt::LockStats(_)
         | AdminStmt::UnlockStats(_)

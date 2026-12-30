@@ -41,7 +41,8 @@ use tikv_client::{
     Timestamp,
 };
 
-use tidb_unistore_tikv::mock_pd::{GcState, GcStatesError, MockPd};
+use tidb_kv::driver::gc::GcState;
+use tidb_unistore_tikv::mock_pd::{GcStatesError, MockPd};
 use tikv_client::request::MAX_KEYSPACE_ID;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -408,8 +409,7 @@ impl RetryClientTrait for PdClient {
                         state.keyspace_id,
                     )),
                 }),
-                // The simulator's `NewGCStateWithGCBarriers` never sets it.
-                is_keyspace_level_gc: false,
+                is_keyspace_level_gc: state.is_keyspace_level_gc,
                 txn_safe_point: state.txn_safe_point,
                 gc_safe_point: state.gc_safe_point,
                 gc_barriers: state

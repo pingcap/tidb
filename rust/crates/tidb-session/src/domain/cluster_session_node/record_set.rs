@@ -157,7 +157,7 @@ impl<'s> ClusterServerSession<'s> {
             }
             StmtOutput::Done(_) => crate::domain::pipeline_session::affected_rows_source(0),
         };
-        Ok(QueryResult::new(Box::new(source)).with_statement_output(&StatementStatus::of(&self.session)))
+        Ok(QueryResult::new(Box::new(source)).with_statement_status(StatementStatus::of(&self.session)))
     }
 
     pub(super) fn open_statement_result(

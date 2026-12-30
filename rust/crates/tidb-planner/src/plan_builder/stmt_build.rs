@@ -264,11 +264,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             AdminStmt::PlanReplayer(replayer) => Plan::PlanReplayer(replayer.clone()),
             AdminStmt::Traffic(traffic) => self.build_traffic(traffic),
             AdminStmt::RefreshStats(refresh) => return self.build_refresh_stats(stmt, refresh),
-            AdminStmt::AnalyzeTable(analyze) => {
-                // Go `buildAnalyze`.
-                Plan::Analyze(Box::new(self.build_analyze(analyze)?))
-            }
-            AdminStmt::AnalyzeIncremental(analyze) => {
+            AdminStmt::AnalyzeTable(analyze) if analyze.incremental => {
                 // Go's preprocessor resolves the tables before the build.
                 for path in &analyze.tables {
                     self.require_table_exists(path)?;
@@ -276,6 +272,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 return Err(PlanError::internal(
                     "the incremental analyze feature has already been removed in TiDB v7.5.0, so this will have no effect",
                 ));
+            }
+            AdminStmt::AnalyzeTable(analyze) => {
+                // Go `buildAnalyze`.
+                Plan::Analyze(Box::new(self.build_analyze(analyze)?))
             }
             AdminStmt::CreateBinding(_) | AdminStmt::DropBinding(_) | AdminStmt::SetBinding(_) => {
                 // Go `buildCreateBindPlan` / `buildDropBindPlan` /

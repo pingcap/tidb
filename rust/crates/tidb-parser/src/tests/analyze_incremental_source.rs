@@ -45,9 +45,10 @@ fn analyze_incremental_preserves_partition_target_and_index_payload() {
     let Stmt::Admin(admin) = statement else {
         panic!("expected administrative statement");
     };
-    let AdminStmt::AnalyzeIncremental(analyze) = admin.as_ref() else {
-        panic!("expected typed incremental ANALYZE statement");
+    let AdminStmt::AnalyzeTable(analyze) = admin.as_ref() else {
+        panic!("expected typed ANALYZE statement");
     };
+    assert!(analyze.incremental);
     assert_eq!(
         analyze.target,
         AnalyzeTarget::Index(vec!["idx".to_string()])

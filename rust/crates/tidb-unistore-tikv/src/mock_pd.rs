@@ -35,6 +35,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
+use tidb_kv::driver::gc::{AdvanceGcSafePointResult, AdvanceTxnSafePointResult, GcBarrierInfo, GcState};
 use tidb_proto::metapb;
 
 use crate::region_manager::MockRegionManager;
@@ -121,53 +122,6 @@ impl std::fmt::Display for GcStatesError {
 }
 
 impl std::error::Error for GcStatesError {}
-
-/// pd-client `gc.AdvanceTxnSafePointResult`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdvanceTxnSafePointResult {
-    /// `OldTxnSafePoint`.
-    pub old_txn_safe_point: u64,
-    /// `Target`.
-    pub target: u64,
-    /// `NewTxnSafePoint`.
-    pub new_txn_safe_point: u64,
-    /// `BlockerDescription`.
-    pub blocker_description: String,
-}
-
-/// pd-client `gc.AdvanceGCSafePointResult`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdvanceGcSafePointResult {
-    /// `OldGCSafePoint`.
-    pub old_gc_safe_point: u64,
-    /// `Target`.
-    pub target: u64,
-    /// `NewGCSafePoint`.
-    pub new_gc_safe_point: u64,
-}
-
-/// pd-client `gc.GCBarrierInfo`, the TTL never expiring.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GcBarrierInfo {
-    /// `BarrierID`.
-    pub barrier_id: String,
-    /// `BarrierTS`.
-    pub barrier_ts: u64,
-}
-
-/// pd-client `gc.GCState`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GcState {
-    /// `KeyspaceID`.
-    pub keyspace_id: u32,
-    /// `TxnSafePoint`.
-    pub txn_safe_point: u64,
-    /// `GCSafePoint`.
-    pub gc_safe_point: u64,
-    /// The barriers, `None` when the call excluded them (Go
-    /// `HasGCBarriers() == false`).
-    pub gc_barriers: Option<Vec<GcBarrierInfo>>,
-}
 
 /// Go `gcState`.
 #[derive(Debug, Default)]
@@ -451,6 +405,8 @@ impl GcStatesClient<'_> {
         let state = get_gc_state(&mut states, self.keyspace_id);
         GcState {
             keyspace_id: self.keyspace_id,
+            // The simulator's `NewGCStateWithGCBarriers` never sets it.
+            is_keyspace_level_gc: false,
             txn_safe_point: state.txn_safe_point,
             gc_safe_point: state.gc_safe_point,
             gc_barriers: (!exclude_gc_barriers).then(|| {

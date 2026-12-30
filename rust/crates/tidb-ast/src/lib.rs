@@ -309,7 +309,7 @@ pub use admin::{
     ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantRoleStmt, GrantStmt, LoadStatsStmt,
     PlanReplayerStmt, PlanReplayerTarget, RevokeRoleStmt, RevokeStmt, };
 pub use analyze::{
-    AnalyzeIncrementalStmt, AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget,
+    AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget,
     HistogramOperation,
 };
 pub use base::{IntoSourceBytes, NodeBox, NodeText};

@@ -249,7 +249,7 @@ pub trait HelperStorage: Storage + crate::tiflash_client::TiFlashClient {
     fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client>;
 
     /// Go `GetPDClient().GetGCStatesClient(keyspaceID).GetGCState`.
-    fn get_gc_state(&self) -> Result<crate::driver::tikv_store::GcState, String>;
+    fn get_gc_state(&self) -> Result<crate::driver::gc::GcState, String>;
 
     /// Go `Helper.GetMvccByEncodedKeyWithTS`: the key's MVCC info at
     /// `start_ts`, resolving a lock it meets.

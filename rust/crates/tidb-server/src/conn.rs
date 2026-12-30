@@ -2117,14 +2117,9 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let ctx = self.ctx.as_mut().expect("an open session");
         let executed = match ctx.execute_stmt(sql, stmt) {
             Ok(Some(mut result)) => {
-                let options = framing.result_set_with_output(
-                    result.wire_status().with(more_results),
-                    result.warning_count(),
-                    result.affected_rows(),
-                    result.last_insert_id(),
-                    result.info().to_vec(),
-                    encoder,
-                );
+                let mut status = result.statement_status();
+                status.status = status.status.with(more_results);
+                let options = framing.result_set_with_status(status, encoder);
                 Ok(Some(write_result_set(result.source(), &mut self.pkt.output, options, false)))
             }
             Ok(None) => Ok(None),

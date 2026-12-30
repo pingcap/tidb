@@ -2202,7 +2202,7 @@ impl<'s> ClusterServerSession<'s> {
                 columns.iter().map(|(_, field)| field.clone()).collect::<std::sync::Arc<[_]>>(),
                 self.session.result_materialization_authority(),
             )
-            .with_statement_output(&crate::domain::resultset_source::StatementStatus::of(&self.session))
+            .with_statement_status(crate::domain::resultset_source::StatementStatus::of(&self.session))
     }
 }
 

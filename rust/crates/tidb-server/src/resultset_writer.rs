@@ -310,5 +310,5 @@ fn apply_statement_status(status: &StatementStatus<'_>, options: &mut ResultSetO
     options.affected_rows = status.affected_rows;
     options.last_insert_id = status.last_insert_id;
     options.info.clear();
-    options.info.extend_from_slice(status.info);
+    options.info.extend_from_slice(&status.info);
 }

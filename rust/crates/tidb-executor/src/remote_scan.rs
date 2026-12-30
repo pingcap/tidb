@@ -16,7 +16,7 @@
 //! context (Go `session.GetDistSQLCtx`).
 
 use tidb_distsql::remote_scan::PushdownStatementContext;
-use tidb_distsql::{DistSQLContext, PagingConfig, SessionContext};
+use tidb_distsql::{DistSQLContext, SessionContext};
 
 /// Go `DistSQLContext.EnablePaging`: the session's `tidb_enable_paging`.
 pub(crate) fn statement_paging(ctx: &crate::StmtContext) -> bool {
@@ -46,7 +46,7 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
         not_fill_cache: ctx.not_fill_cache(),
         dist_sql_concurrency: ctx.dist_sql_scan_concurrency(),
         priority: ctx.statement_priority(),
-        paging: PagingConfig {
+        paging: tidb_kv::Paging {
             enabled: session.enable_paging,
             min_size: session.min_paging_size,
             max_size: session.max_paging_size,

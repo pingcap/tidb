@@ -650,7 +650,7 @@ impl QuerySession for PreparedSession {
                     lifecycle: Arc::clone(&self.lifecycle),
                 },
             }))
-            .with_statement_status(0, self.wire_status())
+            .with_statement_status(tidb_session::domain::resultset_source::StatementStatus::new(0, self.wire_status()))
             .with_cursor_materialization(vec![FieldType::new(FieldTypeCode::LongLong)], authority),
         ))
     }

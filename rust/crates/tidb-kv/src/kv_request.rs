@@ -21,7 +21,6 @@
 use std::ops::{Deref, DerefMut};
 use std::{sync::Arc, time::Instant};
 
-use tidb_paging::{MIN_ALLOWED_MAX_PAGING_SIZE, MIN_PAGING_SIZE};
 
 use crate::{CancelHandle, Paging, Request, RequestSource, StatementKvContext};
 use tidb_tiflash::ReplicaRead;
@@ -41,14 +40,7 @@ pub struct KvRequestMetadata {
 impl Default for KvRequestMetadata {
     fn default() -> Self {
         let mut request = Request::default();
-        // Go `DefTiDBEnablePaging` and `pkg/util/paging`'s bounds, the
-        // defaults of DistSQL's `PagingConfig`.
-        request.paging = Paging {
-            enabled: true,
-            min_size: MIN_PAGING_SIZE,
-            max_size: MIN_ALLOWED_MAX_PAGING_SIZE,
-            size_bytes: 0,
-        };
+        request.paging = Paging::session_defaults();
         Self {
             request,
             tiflash_replica_read: ReplicaRead::default(),

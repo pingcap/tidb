@@ -16,68 +16,11 @@
 
 use crate::{ExecutionState, ReplicaRead, Warning, WarningCollector};
 use tidb_kv::ReplicaReadType;
-use tidb_paging::{MIN_ALLOWED_MAX_PAGING_SIZE, MIN_PAGING_SIZE};
 
 /// TiDB's default `tidb_distsql_scan_concurrency` used by the Go test helper.
 pub const DEFAULT_DIST_SQL_CONCURRENCY: u64 = 15;
 /// Go `DistSQLContext.Priority`: the statement's `mysql.PriorityEnum`.
 use tidb_mysql::Priority;
-
-/// Paging controls copied from `kv.Request.Paging`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PagingConfig {
-    /// Whether row paging is enabled.
-    pub enabled: bool,
-    /// Minimum row-page size.
-    pub min_size: u64,
-    /// Maximum row-page size.
-    pub max_size: u64,
-    /// Byte-page size.
-    pub size_bytes: u64,
-}
-
-impl Default for PagingConfig {
-    fn default() -> Self {
-        Self::source_defaults()
-    }
-}
-
-impl From<PagingConfig> for tidb_kv::Paging {
-    fn from(paging: PagingConfig) -> Self {
-        let PagingConfig { enabled, min_size, max_size, size_bytes } = paging;
-        Self { enabled, min_size, max_size, size_bytes }
-    }
-}
-
-impl PagingConfig {
-    /// Returns the defaults from `pkg/distsql/context_test.go` and
-    /// `pkg/util/paging/paging.go`.
-    #[must_use]
-    pub const fn source_defaults() -> Self {
-        Self {
-            // Go's `DefTiDBEnablePaging` is true for normal sessions; this
-            // controls the coprocessor response protocol, not SQL ordering.
-            enabled: true,
-            min_size: MIN_PAGING_SIZE,
-            max_size: MIN_ALLOWED_MAX_PAGING_SIZE,
-            size_bytes: 0,
-        }
-    }
-
-    /// These settings for an index worker that hands on `batch_size` handles
-    /// at first: the first page holds a whole batch, so the batch takes one
-    /// request (<https://github.com/pingcap/tidb/issues/53827>).
-    #[must_use]
-    pub const fn holding_first_batch(mut self, batch_size: u64) -> Self {
-        if self.enabled && self.min_size < batch_size {
-            self.min_size = batch_size;
-            if self.max_size < batch_size {
-                self.max_size = batch_size;
-            }
-        }
-        self
-    }
-}
 
 /// Session identity needed by a read-only request builder.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -128,7 +71,7 @@ pub struct DistSQLContext {
     /// MySQL statement priority.
     pub priority: Priority,
     /// Paging controls.
-    pub paging: PagingConfig,
+    pub paging: tidb_kv::Paging,
     /// Internal request source type.
     pub request_source_type: std::borrow::Cow<'static, str>,
     /// Explicit request source type, if supplied by the client.
@@ -173,7 +116,7 @@ impl Default for DistSQLContext {
             task_id: 0,
             dist_sql_concurrency: DEFAULT_DIST_SQL_CONCURRENCY,
             priority: Priority::default(),
-            paging: PagingConfig::source_defaults(),
+            paging: tidb_kv::Paging::session_defaults(),
             request_source_type: std::borrow::Cow::Borrowed(""),
             explicit_request_source_type: String::new(),
             store_batch_size: 0,

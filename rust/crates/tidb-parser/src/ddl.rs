@@ -680,6 +680,7 @@ impl<'sql> Parser<'sql> {
                 tables: vec![table],
                 partitions,
                 no_write_to_binlog: false,
+                incremental: false,
                 target,
                 options,
             })),

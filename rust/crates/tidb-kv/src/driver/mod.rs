@@ -15,6 +15,7 @@
 //! Go `pkg/store/driver`'s store (`tikv_store`) and the write-conflict
 //! arguments its errors carry (`transaction_error`).
 
+pub mod gc;
 pub mod tikv_store;
 pub mod transaction_error;
 

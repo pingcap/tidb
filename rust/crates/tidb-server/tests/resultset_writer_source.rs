@@ -91,7 +91,7 @@ impl ResultSetSource for Source {
             status: tidb_variable::wire_status::WireStatus::AUTOCOMMIT,
             affected_rows: 0,
             last_insert_id: 0,
-            info: &[],
+            info: Default::default(),
         })
     }
 

@@ -791,7 +791,7 @@ impl TableReaderExecutor {
                 schema_version: self.schema_version,
                 keep_order: self.keep_order,
                 desc: self.desc,
-                paging: tidb_distsql::PagingConfig { enabled: self.paging, ..statement.request.paging },
+                paging: tidb_kv::Paging { enabled: self.paging, ..statement.request.paging },
                 net_data_size: self.net_data_size,
                 cop_plan_ids: self.plan_ids.clone(),
                 root_plan_id: isize::try_from(self.meta.id()).unwrap_or(0),

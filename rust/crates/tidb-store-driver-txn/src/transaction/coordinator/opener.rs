@@ -335,7 +335,7 @@ where
         self.store.pd_http_client()
     }
 
-    fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
+    fn get_gc_state(&self) -> Result<tidb_kv::driver::gc::GcState, String> {
         self.store.get_gc_state()
     }
 }

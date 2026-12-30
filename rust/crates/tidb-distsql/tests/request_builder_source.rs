@@ -20,7 +20,7 @@ use prost::Message;
 use tidb_codec::{encode_int, encode_key};
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
-use tidb_distsql::{build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, ExecutorKind, ExecutorShape, PagingConfig, RequestBuilder, RequestEnvelope, TableRangeSpec, DEFAULT_DIST_SQL_CONCURRENCY};
+use tidb_distsql::{build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, ExecutorKind, ExecutorShape, RequestBuilder, RequestEnvelope, TableRangeSpec, DEFAULT_DIST_SQL_CONCURRENCY};
 use tidb_kv::GLOBAL_REPLICA_SCOPE;
 use tidb_placement::DC_LABEL_KEY;
 use tidb_kv::KeyRange;
@@ -287,10 +287,10 @@ fn batch_request_options_round_trip_from_context_and_builder() {
 #[test]
 fn test_request_builder_keeps_paging_size_bytes_when_paging_disabled() {
     let mut context = DistSqlContext::new();
-    context.request.paging = PagingConfig {
+    context.request.paging = tidb_kv::Paging {
         enabled: false,
         size_bytes: 4 * 1024 * 1024,
-        ..PagingConfig::source_defaults()
+        ..tidb_kv::Paging::session_defaults()
     };
     let mut builder = RequestBuilder::from_context(&context);
     let request = builder.build().expect("session projection");

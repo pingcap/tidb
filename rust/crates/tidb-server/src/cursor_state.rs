@@ -31,6 +31,7 @@ use crate::resultset_writer::{ResultSetSink, RowDumper};
 use tidb_session::domain::resultset_source::ResultSetSource;
 use tidb_server_internal_column::ColumnInfo;
 use crate::sql_node::{CursorMaterializationAuthority, QueryResult};
+use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 use tidb_terror::MysqlError;
 
 pub(crate) struct CursorState {
@@ -202,12 +203,8 @@ impl CursorState {
         authority: CursorMaterializationAuthority,
     ) -> Result<Self, MysqlError> {
         let CursorMaterializationAuthority {
-            current_tso,
-            start_ts_guard,
             field_types,
-            max_chunk_size,
-            memory,
-            ..
+            statement: ResultMaterializationAuthority { current_tso, start_ts_guard, memory, max_chunk_size, .. },
         } = authority;
         let rows =
             RowContainer::new(&field_types, max_chunk_size.max(1), memory.spill_storage());
@@ -484,12 +481,14 @@ mod tests {
         let cursor = CursorState::materialize(
             &mut result,
             CursorMaterializationAuthority {
-                current_tso: Some(current_tso),
-                start_ts_guard: None,
                 field_types: fields.into(),
-                init_chunk_size: 8,
-                max_chunk_size: 8,
-                memory,
+                statement: ResultMaterializationAuthority {
+                    current_tso: Some(current_tso),
+                    start_ts_guard: None,
+                    init_chunk_size: 8,
+                    max_chunk_size: 8,
+                    memory,
+                },
             },
         )
         .expect("cursor spill releases memory before CANCEL");

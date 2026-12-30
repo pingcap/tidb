@@ -68,19 +68,19 @@ pub struct Time {
     fsp: u8,
 }
 
-/// Parsed trailing timezone fields from a temporal literal.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TimezoneSuffix {
+/// What Go `GetTimezone` answers: the zone a temporal literal ends with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimezoneSuffix<'a> {
     /// Byte index at which the suffix begins.
     pub index: usize,
     /// `+` or `-`, absent for `Z`.
     pub sign: Option<char>,
     /// Two-digit hour, absent for `Z`.
-    pub hour: Option<String>,
+    pub hour: Option<&'a str>,
     /// Whether the source used `:`.
     pub has_colon: bool,
     /// Two-digit minute when present.
-    pub minute: Option<String>,
+    pub minute: Option<&'a str>,
 }
 
 /// Temporal construction or conversion failure.
@@ -892,7 +892,7 @@ pub fn get_fsp(value: impl AsRef<[u8]>) -> u8 {
 /// Returns the byte index of the fraction dot, or `-1`.
 pub fn get_frac_index(value: impl AsRef<[u8]>) -> isize {
     let bytes = value.as_ref();
-    let end = get_timezone_parts(bytes).map_or(bytes.len(), |timezone| timezone.index);
+    let end = get_timezone(bytes).map_or(bytes.len(), |timezone| timezone.index);
     for index in (0..end).rev() {
         let byte = bytes[index];
         if byte != b'+' && byte != b'-' && is_ascii_punctuation(byte) {
@@ -902,28 +902,9 @@ pub fn get_frac_index(value: impl AsRef<[u8]>) -> isize {
     -1
 }
 
-/// Parses TiDB's supported trailing `Z`, `+HH`, `+HHMM`, and `+HH:MM` forms.
-pub fn get_timezone(value: impl AsRef<[u8]>) -> Option<TimezoneSuffix> {
-    get_timezone_parts(value.as_ref()).map(|suffix| TimezoneSuffix {
-        index: suffix.index,
-        sign: suffix.sign,
-        hour: suffix.hour.map(str::to_owned),
-        has_colon: suffix.has_colon,
-        minute: suffix.minute.map(str::to_owned),
-    })
-}
-
-pub(crate) struct TimezoneParts<'a> {
-    pub(crate) index: usize,
-    pub(crate) sign: Option<char>,
-    pub(crate) hour: Option<&'a str>,
-    pub(crate) has_colon: bool,
-    pub(crate) minute: Option<&'a str>,
-}
-
 /// Go `GetTimezone`: the zone a literal ends with. A `Z` may be followed by
 /// an offset (`10:11:12Z+08:00`), which then is the zone.
-pub(crate) fn get_timezone_parts(bytes: &[u8]) -> Option<TimezoneParts<'_>> {
+pub fn get_timezone(bytes: &[u8]) -> Option<TimezoneSuffix<'_>> {
     let length = bytes.len();
     // Distances from the end, of the last `Z` and, after it, of the last
     // sign and the last colon.
@@ -957,7 +938,7 @@ pub(crate) fn get_timezone_parts(bytes: &[u8]) -> Option<TimezoneParts<'_>> {
     };
     let hour = hour.map(digits).map_or(Some(None), |field| field.map(Some))?;
     let minute = minute.map(digits).map_or(Some(None), |field| field.map(Some))?;
-    Some(TimezoneParts {
+    Some(TimezoneSuffix {
         index: length - z.or(sign)?,
         sign: sign.map(|from_end| bytes[length - from_end] as char),
         hour,
@@ -1452,16 +1433,8 @@ mod tests {
             ),
             ("2020-09-06T05:49:13.293", None),
         ] {
-            let actual = get_timezone(input);
-            let actual = actual.as_ref().map(|timezone| {
-                (
-                    timezone.index,
-                    timezone.sign,
-                    timezone.hour.as_deref(),
-                    timezone.has_colon,
-                    timezone.minute.as_deref(),
-                )
-            });
+            let actual = get_timezone(input.as_bytes())
+                .map(|zone| (zone.index, zone.sign, zone.hour, zone.has_colon, zone.minute));
             assert_eq!(actual, expected, "{input}");
         }
     }

@@ -1021,7 +1021,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             // and the domain's cache: the session's node runs them
             // (`StatementRoute::Analyze` / `LoadStats` / `DropStats`).
             tidb_ast::AdminStmt::AnalyzeTable(_)
-            | tidb_ast::AdminStmt::AnalyzeIncremental(_)
             | tidb_ast::AdminStmt::LoadStats(_)
             | tidb_ast::AdminStmt::DropStats(_)
             | tidb_ast::AdminStmt::LockStats(_)

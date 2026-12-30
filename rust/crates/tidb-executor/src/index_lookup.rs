@@ -1268,7 +1268,7 @@ impl IndexWorker {
         kv_range.sort_by(|a, b| a.start_key.cmp(&b.start_key));
         // Paging and Cop-cache is not supported in index lookup push down.
         let paging = if self.index_look_up_push_down {
-            tidb_distsql::PagingConfig { enabled: false, size_bytes: 0, ..self.statement.request.paging }
+            tidb_kv::Paging { enabled: false, size_bytes: 0, ..self.statement.request.paging }
         } else {
             self.statement.request.paging.holding_first_batch(self.batch_size as u64)
         };

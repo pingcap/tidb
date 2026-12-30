@@ -228,8 +228,7 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
             },
             tidb_ast::Stmt::Admin(admin) => Err(advisor_error(match &**admin {
                 tidb_ast::AdminStmt::Explain(_) => "plan is not a physical plan: *core.Explain",
-                tidb_ast::AdminStmt::AnalyzeTable(_)
-                | tidb_ast::AdminStmt::AnalyzeIncremental(_) => {
+                tidb_ast::AdminStmt::AnalyzeTable(_) => {
                     "runtime error: invalid memory address or nil pointer dereference"
                 }
                 _ => "plan is not a physical plan: *core.Simple",

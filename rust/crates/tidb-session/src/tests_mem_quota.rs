@@ -89,9 +89,9 @@ fn cursor_authority_is_captured_before_set_var_restoration() {
     let authority = result
         .take_cursor_materialization()
         .expect("a row result carries cursor authority");
-    assert_eq!(authority.memory.quota(), 197);
-    assert_eq!(authority.init_chunk_size, 8);
-    assert_eq!(authority.max_chunk_size, 64);
+    assert_eq!(authority.statement.memory.quota(), 197);
+    assert_eq!(authority.statement.init_chunk_size, 8);
+    assert_eq!(authority.statement.max_chunk_size, 64);
     result.source().close().unwrap();
     drop(result);
 
@@ -141,8 +141,8 @@ fn prepared_server_result_retains_the_executing_statement_authority() {
     // The cluster server asks for the authority after the session call has
     // returned. It must receive the tracker and chunk policy that executed
     // the statement, not rebuild them from the now-restored session vars.
-    let (memory, init_chunk_size, max_chunk_size) =
-        session.result_materialization_authority().into_parts();
+    let crate::ResultMaterializationAuthority { memory, init_chunk_size, max_chunk_size, .. } =
+        session.result_materialization_authority();
     assert_eq!(memory.quota(), 197);
     assert_eq!(init_chunk_size, 8);
     assert_eq!(max_chunk_size, 64);

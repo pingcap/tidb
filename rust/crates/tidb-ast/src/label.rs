@@ -111,7 +111,7 @@ impl AdminStmt {
             Self::CreateBinding(_) => "CreateBinding",
             Self::DropBinding(_) => "DropBinding",
             Self::CompactTable(_) => "CompactTable",
-            Self::AnalyzeTable(_) | Self::AnalyzeIncremental(_) => "AnalyzeTable",
+            Self::AnalyzeTable(_) => "AnalyzeTable",
             Self::Explain(explain) if explain.statement().is_some_and(Stmt::is_show_statement) => {
                 "DescTable"
             }

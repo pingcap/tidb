@@ -350,7 +350,7 @@ fn result_materialization_retains_the_statement_context_tracker() {
     let session = Session::new();
     let context = session.statement_context(false);
     let executing_memory = context.statement_memory();
-    let (retained_memory, _, _) = session.result_materialization_authority().into_parts();
+    let retained_memory = session.result_materialization_authority().memory;
 
     assert!(Arc::ptr_eq(
         executing_memory.stmt_tracker(),

@@ -1582,7 +1582,6 @@ fn statement_table_names(node: &mut dyn Any, visit: &mut dyn FnMut(&mut tidb_ast
             AdminStmt::RefreshMaterializedView(refresh) => visit(&mut refresh.view_name),
             AdminStmt::PurgeMaterializedViewLog(purge) => visit(&mut purge.table),
             AdminStmt::AnalyzeTable(analyze) => analyze.tables.iter_mut().for_each(visit),
-            AdminStmt::AnalyzeIncremental(analyze) => analyze.tables.iter_mut().for_each(visit),
             AdminStmt::AdminCheck(check) => match &mut **check {
                 AdminCheckStmt::Table { tables } => tables.iter_mut().for_each(visit),
                 AdminCheckStmt::Index { table, .. } => visit(table),

@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 
 use tidb_goruntime::go_unicode::trim_space;
 
-use crate::mysql_time::{get_timezone_parts, TimezoneParts};
+use crate::mysql_time::{get_timezone, TimezoneSuffix};
 use crate::{
     check_fsp, from_go_time, get_frac_index, parse_frac, Converted,
     CoreTime, FieldTypeCode, ScalarConversionError, ScalarConversionEvent, Time,
@@ -831,7 +831,7 @@ pub fn parse_datetime<TZ: TimeZone>(
 struct DatetimeFields<'a> {
     core: CoreTime,
     carry: bool,
-    timezone_suffix: Option<TimezoneParts<'a>>,
+    timezone_suffix: Option<TimezoneSuffix<'a>>,
     hhmmss: bool,
     truncated: bool,
 }
@@ -1008,7 +1008,7 @@ type DateParts<'a> = SmallVec<[&'a [u8]; 7]>;
 fn datetime_parts(
     input: &[u8],
     is_float: bool,
-) -> (DateParts<'_>, &[u8], Option<TimezoneParts<'_>>, bool) {
+) -> (DateParts<'_>, &[u8], Option<TimezoneSuffix<'_>>, bool) {
     let (mut parts, mut fraction, mut timezone_suffix, truncated) = split_datetime(input);
     let no_absorb = |parts: &[&[u8]]| parts.len() > 5 || (parts.len() == 1 && parts[0].len() > 4);
 
@@ -1032,9 +1032,9 @@ fn datetime_parts(
     (parts, fraction, timezone_suffix, truncated)
 }
 
-fn split_datetime(input: &[u8]) -> (DateParts<'_>, &[u8], Option<TimezoneParts<'_>>, bool) {
+fn split_datetime(input: &[u8]) -> (DateParts<'_>, &[u8], Option<TimezoneSuffix<'_>>, bool) {
     let mut value = input;
-    let mut suffix = get_timezone_parts(value);
+    let mut suffix = get_timezone(value);
     if let Some(timezone) = &suffix {
         if timezone.index > 0 {
             let mut index = timezone.index;

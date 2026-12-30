@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
 use tidb_unistore::cluster::{bootstrap_with_multi_stores, Cluster};
 use tidb_unistore::mock::StorePdClient;
-use tidb_unistore_tikv::mock_pd::{AdvanceTxnSafePointResult as PdAdvanceTxnSafePointResult, GcState};
+use tidb_kv::driver::gc::GcState;
 use tikv_client::oracle::oracles::MockOracle;
 use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta};
 use tikv_client::proto::{kvrpcpb, metapb};
@@ -424,7 +424,7 @@ impl Suite {
     }
 
     /// Go `s.pdClient.GetGCInternalController(keyspace).AdvanceTxnSafePoint`.
-    fn advance_txn_safe_point(&self, target: u64) -> PdAdvanceTxnSafePointResult {
+    fn advance_txn_safe_point(&self, target: u64) -> AdvanceTxnSafePointResult {
         let keyspace = self
             .tikv
             .keyspace_meta()

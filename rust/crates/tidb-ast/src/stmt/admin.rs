@@ -8,7 +8,7 @@ use crate::{
     CreateProcedureStmt, CreateUserSpec, DropProcedureStmt, RenameUserPair, RoleIdentity,
 };
 use crate::{
-    AddQueryWatchStmt, AnalyzeIncrementalStmt, AnalyzeTableStmt, BinlogStmt, BrieStmt,
+    AddQueryWatchStmt, AnalyzeTableStmt, BinlogStmt, BrieStmt,
     CalibrateResourceStmt, CreateBindingStmt, CreateStatisticsStmt, DropBindingStmt, DropQueryWatchStmt, ExplainForStmt, ExplainStmt, Expr, FlushStmt, KillStmt,
     RecommendIndexStmt, RefreshStatsStmt, ServerControlStmt, SetBindingStmt, SetConfigStmt,
     SplitRegionStmt,
@@ -173,8 +173,6 @@ pub enum AdminStmt {
     SetBinding(Box<SetBindingStmt>),
     /// `ANALYZE TABLE`.
     AnalyzeTable(Box<AnalyzeTableStmt>),
-    /// `ANALYZE INCREMENTAL TABLE`.
-    AnalyzeIncremental(Box<AnalyzeIncrementalStmt>),
     /// Traffic capture, replay, and job inspection/control.
     Traffic(Box<TrafficStmt>),
     /// `REFRESH STATS` for table, database, or global targets.
@@ -359,7 +357,6 @@ impl AdminStmt {
             Self::DropBinding(binding) => binding.restore_into(out, context),
             Self::SetBinding(binding) => binding.restore_into(out, context),
             Self::AnalyzeTable(analyze) => analyze.restore_into(out, context),
-            Self::AnalyzeIncremental(analyze) => analyze.restore_into(out, context),
             Self::Traffic(traffic) => traffic.restore_into(out),
             Self::RefreshStats(refresh) => refresh.restore_into(out),
             Self::PurgeMaterializedViewLog(statement) => statement.restore_into(out, context),
@@ -535,7 +532,6 @@ crate::visitable!(enum AdminStmt {
     DropBinding(child),
     SetBinding(child),
     AnalyzeTable(child),
-    AnalyzeIncremental(child),
     Traffic(child),
     PurgeMaterializedViewLog(child),
     CancelMaterializedViewJob(child),

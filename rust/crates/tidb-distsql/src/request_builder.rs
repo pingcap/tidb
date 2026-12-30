@@ -457,8 +457,8 @@ impl RequestBuilder {
 
     /// The request's whole `Paging`, for a reader that changes more of its
     /// session's than whether it pages.
-    pub fn set_paging_config(&mut self, paging: crate::PagingConfig) -> &mut Self {
-        self.request.paging = paging.into();
+    pub fn set_paging_config(&mut self, paging: tidb_kv::Paging) -> &mut Self {
+        self.request.paging = paging;
         self
     }
 

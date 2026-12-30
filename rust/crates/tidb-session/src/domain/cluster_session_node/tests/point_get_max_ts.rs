@@ -161,8 +161,8 @@ fn prepared_cursor_retains_its_statement_overlay() {
         "Go point executor uses one-row chunks"
     );
     let authority = result.take_cursor_materialization().unwrap();
-    assert_eq!(authority.init_chunk_size, 8);
-    assert_eq!(authority.max_chunk_size, 128);
+    assert_eq!(authority.statement.init_chunk_size, 8);
+    assert_eq!(authority.statement.max_chunk_size, 128);
     assert_eq!(
         result.source().next_batch(8).unwrap(),
         vec![vec![Datum::Int(10)]]

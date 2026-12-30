@@ -26,7 +26,7 @@ use tidb_ast::Stmt;
 use tidb_executor::adapter::ResultFieldMetadata;
 
 use crate::domain::configured_user_store::AuthenticatedIdentity;
-use crate::domain::resultset_source::ResultSetSource;
+use crate::domain::resultset_source::{ResultSetSource, StatementStatus};
 use tidb_variable::wire_status::WireStatus;
 use tidb_sessmgr::ProcessKillTarget;
 
@@ -296,33 +296,18 @@ impl Drop for QueryCancellationLease {
 pub struct QueryResult<'a> {
     source: BoxedResultSetSource<'a>,
     cursor_materialization: Option<CursorMaterializationAuthority>,
-    /// Fallback values for eager sources. Lazy sources supply live statement
-    /// state at each metadata/terminal boundary through ResultSetSource.
-    warnings: u16,
-    status: WireStatus,
-    /// Statement affected-row value carried by a deprecated-EOF OK packet.
-    affected_rows: u64,
-    /// Statement last-insert-id value carried by a deprecated-EOF OK packet.
-    last_insert_id: u64,
-    /// Statement informational text carried by a deprecated-EOF OK packet.
-    info: Vec<u8>,
+    /// An eager source's status. A lazy source answers the live one at each
+    /// metadata/terminal boundary ([`ResultSetSource::statement_status`]).
+    status: StatementStatus<'static>,
 }
 
 /// Typed statement policy retained only when a prepared cursor materializes
 /// this result after execution.
 pub struct CursorMaterializationAuthority {
-    /// The TSO the statement read at.
-    pub current_tso: Option<tidb_exprctx::CurrentTso>,
-    /// Keeps the statement's start TS from GC while the cursor reads.
-    pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
     /// The result's column types.
     pub field_types: Arc<[tidb_datatype::FieldType]>,
-    /// Go `SessionVars.InitChunkSize`.
-    pub init_chunk_size: usize,
-    /// Go `SessionVars.MaxChunkSize`.
-    pub max_chunk_size: usize,
-    /// The statement's memory tracker.
-    pub memory: tidb_executor::StatementMemory,
+    /// The statement's own policy.
+    pub statement: crate::ResultMaterializationAuthority,
 }
 
 #[derive(Clone, Debug)]
@@ -472,11 +457,7 @@ impl<'a> QueryResult<'a> {
         Self {
             source: BoxedResultSetSource { inner: source },
             cursor_materialization: None,
-            warnings: 0,
-            status: WireStatus::AUTOCOMMIT,
-            affected_rows: 0,
-            last_insert_id: 0,
-            info: Vec::new(),
+            status: StatementStatus::new(0, WireStatus::AUTOCOMMIT),
         }
     }
 
@@ -486,19 +467,9 @@ impl<'a> QueryResult<'a> {
     pub fn with_cursor_materialization(
         mut self,
         field_types: impl Into<Arc<[tidb_datatype::FieldType]>>,
-        mut authority: crate::ResultMaterializationAuthority,
+        statement: crate::ResultMaterializationAuthority,
     ) -> Self {
-        let current_tso = authority.take_current_tso();
-        let start_ts_guard = authority.take_start_ts_guard();
-        let (memory, init_chunk_size, max_chunk_size) = authority.into_parts();
-        self.cursor_materialization = Some(CursorMaterializationAuthority {
-            current_tso,
-            start_ts_guard,
-            field_types: field_types.into(),
-            init_chunk_size,
-            max_chunk_size,
-            memory,
-        });
+        self.cursor_materialization = Some(CursorMaterializationAuthority { field_types: field_types.into(), statement });
         self
     }
 
@@ -518,61 +489,15 @@ impl<'a> QueryResult<'a> {
     /// open. A session that never calls this has no transaction concept at all,
     /// which is what [`WireStatus::AUTOCOMMIT`] states.
     #[must_use]
-    pub fn with_statement_status(mut self, warnings: u16, status: WireStatus) -> Self {
-        self.warnings = warnings;
-        self.status = status;
+    pub fn with_statement_status(mut self, status: StatementStatus<'_>) -> Self {
+        self.status = status.into_owned();
         self
     }
 
-    /// [`Self::with_statement_status`], and the statement values Go's
-    /// `writeEOF` forwards to its deprecated-EOF OK packet. Legacy EOF clients
-    /// ignore those.
+    /// The status for the packets that frame this result set.
     #[must_use]
-    pub fn with_statement_output(mut self, output: &crate::domain::resultset_source::StatementStatus<'_>) -> Self {
-        self.affected_rows = output.affected_rows;
-        self.last_insert_id = output.last_insert_id;
-        self.info = output.info.to_vec();
-        self.with_statement_status(output.warnings, output.status)
-    }
-
-    /// The status word for the EOF packets that frame this result set.
-    #[must_use]
-    pub fn wire_status(&self) -> WireStatus {
-        self.source
-            .statement_status()
-            .map_or(self.status, |state| state.status)
-    }
-
-    /// The warning count for the EOF packets that frame this result set.
-    #[must_use]
-    pub fn warning_count(&self) -> u16 {
-        self.source
-            .statement_status()
-            .map_or(self.warnings, |state| state.warnings)
-    }
-
-    /// Statement affected rows preserved for deprecated-EOF framing.
-    #[must_use]
-    pub fn affected_rows(&self) -> u64 {
-        self.source
-            .statement_status()
-            .map_or(self.affected_rows, |state| state.affected_rows)
-    }
-
-    /// Statement last insert id preserved for deprecated-EOF framing.
-    #[must_use]
-    pub fn last_insert_id(&self) -> u64 {
-        self.source
-            .statement_status()
-            .map_or(self.last_insert_id, |state| state.last_insert_id)
-    }
-
-    /// Statement info preserved for deprecated-EOF framing.
-    #[must_use]
-    pub fn info(&self) -> &[u8] {
-        self.source
-            .statement_status()
-            .map_or(&self.info, |state| state.info)
+    pub fn statement_status(&self) -> StatementStatus<'_> {
+        self.source.statement_status().unwrap_or_else(|| self.status.as_ref())
     }
 
     /// Go `ResultSet.TryDetach`: see [`ResultSetSource::try_detach`].
@@ -591,28 +516,14 @@ impl<'a> QueryResult<'a> {
         self,
         statement: tidb_sessmgr::ProcessStatementGuard,
     ) -> Self {
-        let Self {
-            source,
-            cursor_materialization,
-            warnings,
-            status,
-            affected_rows,
-            last_insert_id,
-            info,
-        } = self;
         Self {
             source: BoxedResultSetSource {
                 inner: Box::new(ProcessTrackedResultSet {
-                    inner: source.inner,
+                    inner: self.source.inner,
                     statement: Some(statement),
                 }),
             },
-            cursor_materialization,
-            warnings,
-            status,
-            affected_rows,
-            last_insert_id,
-            info,
+            ..self
         }
     }
 }
@@ -623,7 +534,7 @@ struct ProcessTrackedResultSet<'a> {
 }
 
 impl ResultSetSource for ProcessTrackedResultSet<'_> {
-    fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
+    fn statement_status(&self) -> Option<StatementStatus<'_>> {
         self.inner.statement_status()
     }
     fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
@@ -683,7 +594,7 @@ pub struct BoxedResultSetSource<'a> {
 }
 
 impl ResultSetSource for BoxedResultSetSource<'_> {
-    fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
+    fn statement_status(&self) -> Option<StatementStatus<'_>> {
         self.inner.statement_status()
     }
     fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {

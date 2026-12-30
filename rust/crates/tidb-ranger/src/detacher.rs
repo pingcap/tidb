@@ -654,19 +654,16 @@ fn points_2_eq_or_in_cond(
 
 /// Go `ExtractEqAndInCondition`'s product.
 ///
-/// `new_conditions` carries borrowed conditions from the input slice wherever
-/// the extraction kept them verbatim (Go's `newConditions` shares the same
-/// expression pointers), and owns the ones it rebuilt. This runs once per
-/// cached-plan EXECUTE, so keeping the verbatim conditions borrowed avoids a
-/// full condition-tree deep clone on the hot path.
+/// A condition the extraction kept verbatim is still the caller's (Go shares
+/// the same expression pointers); only the rebuilt ones are new trees.
 #[derive(Debug, Default)]
 pub struct EqAndInExtraction<'a> {
     /// Go `accesses`: the leading equality chain, one per pinned column.
-    pub accesses: Vec<Expression>,
+    pub accesses: Vec<Condition<'a>>,
     /// Go `filters`: prefix-index access conditions that must ALSO filter.
-    pub filters: Vec<Expression>,
+    pub filters: Vec<Condition<'a>>,
     /// Go `newConditions`: the simplified condition set.
-    pub new_conditions: Vec<Cow<'a, Expression>>,
+    pub new_conditions: Vec<Condition<'a>>,
     /// Go `columnValues`.
     pub column_values: Vec<Option<ValueInfo>>,
     /// Go's trailing bool: an EMPTY merged range was proven.
@@ -691,50 +688,12 @@ fn contains_mutable_const(conditions: &[Condition<'_>]) -> bool {
 /// `eval_expression` evaluates constants for the current statement.
 #[must_use]
 pub fn extract_eq_and_in_condition<'a>(
-    conditions: &'a [Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    regard_null_as_point: bool,
-    eval_expression: &ExpressionEvaluator<'_>,
-) -> EqAndInExtraction<'a> {
-    let conditions: Vec<_> = conditions.iter().map(Condition::Borrowed).collect();
-    let extraction = extract_eq_and_in(&conditions, cols, lengths, regard_null_as_point, eval_expression);
-    let owned = |conditions: Vec<Condition<'_>>| conditions.iter().map(Condition::to_expression).collect();
-    EqAndInExtraction {
-        accesses: owned(extraction.accesses),
-        filters: owned(extraction.filters),
-        new_conditions: extraction
-            .new_conditions
-            .into_iter()
-            .map(|condition| match condition {
-                Condition::Borrowed(expr) => Cow::Borrowed(expr),
-                rebuilt => Cow::Owned(rebuilt.to_expression()),
-            })
-            .collect(),
-        column_values: extraction.column_values,
-        empty_range: extraction.empty_range,
-        parameters_overwritten: extraction.parameters_overwritten,
-    }
-}
-
-/// [`EqAndInExtraction`] as the detacher reads it.
-#[derive(Default)]
-struct EqAndIn<'a> {
-    accesses: Vec<Condition<'a>>,
-    filters: Vec<Condition<'a>>,
-    new_conditions: Vec<Condition<'a>>,
-    column_values: Vec<Option<ValueInfo>>,
-    empty_range: bool,
-    parameters_overwritten: bool,
-}
-
-fn extract_eq_and_in<'a>(
     conditions: &[Condition<'a>],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
     regard_null_as_point: bool,
     eval_expression: &ExpressionEvaluator<'_>,
-) -> EqAndIn<'a> {
+) -> EqAndInExtraction<'a> {
     let mut builder = Builder::new(eval_expression);
     // Per-call scratch, inline for the few columns and conditions an index
     // detach sees.
@@ -786,15 +745,15 @@ fn extract_eq_and_in<'a>(
         let built = builder.build(&cond.expr(), &new_tp, UNSPECIFIED_LENGTH, false);
         points[offset] = match super::points::intersection(&points[offset], &built, collator) {
             Ok(intersected) => intersected,
-            Err(_) => return EqAndIn::default(),
+            Err(_) => return EqAndInExtraction::default(),
         };
         if points[offset].is_empty() {
             // A provably false conjunction: the whole range is empty
             // (`a>@x and a<@y` is invalid only while @x >= @y).
-            return EqAndIn {
+            return EqAndInExtraction {
                 empty_range: true,
                 parameters_overwritten: contains_mutable_const(conditions),
-                ..EqAndIn::default()
+                ..EqAndInExtraction::default()
             };
         }
     }
@@ -831,10 +790,10 @@ fn extract_eq_and_in<'a>(
                 accesses[i] = None;
             }
             Some(single) if single.is_empty() => {
-                return EqAndIn {
+                return EqAndInExtraction {
                     empty_range: true,
                     parameters_overwritten: contains_mutable_const(conditions),
-                    ..EqAndIn::default()
+                    ..EqAndInExtraction::default()
                 };
             }
             Some(single) => {
@@ -881,7 +840,7 @@ fn extract_eq_and_in<'a>(
         new_conditions = without(new_conditions, &chain);
     }
     let _ = range_point_cmp;
-    EqAndIn {
+    EqAndInExtraction {
         accesses: chain,
         filters,
         new_conditions,
@@ -1131,7 +1090,7 @@ impl RangeDetacher<'_> {
         consider_dnf: bool,
     ) -> Result<DetachRangeResult<Condition<'c>>, super::points::PointBuilderError> {
         let mut res = DetachRangeResult::default();
-        let mut extraction = extract_eq_and_in(
+        let mut extraction = extract_eq_and_in_condition(
             conditions,
             self.cols,
             self.lengths,
@@ -2445,7 +2404,7 @@ mod tests {
             func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
             func("eq", vec![Expression::Column(b.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true, &crate::points::evaluate_static);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 2);
         assert!(
@@ -2461,19 +2420,23 @@ mod tests {
             "eq",
             vec![Expression::Column(b.clone()), int_const(2)],
         )];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true, &crate::points::evaluate_static);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(result.accesses.is_empty());
         assert_eq!(result.new_conditions.len(), 1);
 
-        assert!(std::ptr::eq(result.new_conditions[0].as_ref(), &conds[0]));
+        assert!(matches!(result.new_conditions[0], Condition::Borrowed(kept) if std::ptr::eq(kept, &conds[0])));
 
         // a = 1 AND a = 2: provably empty.
         let conds = vec![
             func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
             func("eq", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true, &crate::points::evaluate_static);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(result.empty_range);
+    }
+
+    fn borrowed(conditions: &[Expression]) -> Vec<Condition<'_>> {
+        conditions.iter().map(Condition::Borrowed).collect()
     }
 
     /// Go's worked example: `a IN (1,2,3) AND a IN (2,3,4)` merges to
@@ -2502,10 +2465,11 @@ mod tests {
                 ],
             ),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 1);
-        let Expression::ScalarFunction(rebuilt) = &result.accesses[0] else {
+        let access = result.accesses[0].to_expression();
+        let Expression::ScalarFunction(rebuilt) = &access else {
             panic!("a rebuilt IN, got {:?}", result.accesses[0]);
         };
         assert_eq!(rebuilt.func_name.lowercase(), "in");
@@ -2525,10 +2489,11 @@ mod tests {
             func("ge", vec![Expression::Column(a.clone()), int_const(2)]),
             func("le", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 1, "{:?}", result.new_conditions);
-        let Expression::ScalarFunction(rebuilt) = &result.accesses[0] else {
+        let access = result.accesses[0].to_expression();
+        let Expression::ScalarFunction(rebuilt) = &access else {
             panic!("a rebuilt EQ");
         };
         assert_eq!(rebuilt.func_name.lowercase(), "eq");
@@ -2538,7 +2503,7 @@ mod tests {
             func("gt", vec![Expression::Column(a.clone()), int_const(1)]),
             func("lt", vec![Expression::Column(a.clone()), int_const(3)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
+        let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert_eq!(result.accesses.len(), 1);
     }
 

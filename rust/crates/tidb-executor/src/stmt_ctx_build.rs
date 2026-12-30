@@ -1953,11 +1953,16 @@ impl From<&StmtOutput> for StatementCompletion {
 /// chunk bound as the statement that produced its rows.
 #[derive(Clone)]
 pub struct ResultMaterializationAuthority {
-    current_tso: Option<crate::CurrentTso>,
-    start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
-    memory: crate::StatementMemory,
-    init_chunk_size: usize,
-    max_chunk_size: usize,
+    /// The TSO the statement read at.
+    pub current_tso: Option<crate::CurrentTso>,
+    /// Keeps the statement's start TS from GC while the cursor reads.
+    pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    /// The statement's memory tracker.
+    pub memory: crate::StatementMemory,
+    /// Go `SessionVars.InitChunkSize`.
+    pub init_chunk_size: usize,
+    /// Go `SessionVars.MaxChunkSize`.
+    pub max_chunk_size: usize,
 }
 
 impl ResultMaterializationAuthority {
@@ -2005,22 +2010,6 @@ impl ResultMaterializationAuthority {
         let mut authority = self.with_start_ts(current.value() as u64);
         authority.current_tso = Some(current);
         authority
-    }
-
-    /// Transfers the lazy activation handle to the cursor materializer.
-    pub fn take_current_tso(&mut self) -> Option<crate::CurrentTso> {
-        self.current_tso.take()
-    }
-
-    /// Transfers the pin to the connection-owned cursor without releasing it.
-    pub fn take_start_ts_guard(&mut self) -> Option<Arc<tidb_kv::StartTsGuard>> {
-        self.start_ts_guard.take()
-    }
-
-    /// Consumes the authority into its retained memory policy and chunk bounds.
-    #[must_use]
-    pub fn into_parts(self) -> (crate::StatementMemory, usize, usize) {
-        (self.memory, self.init_chunk_size, self.max_chunk_size)
     }
 
     /// The statement tracker retained by this authority.

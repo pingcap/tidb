@@ -386,6 +386,34 @@ pub struct Paging {
     pub size_bytes: u64,
 }
 
+impl Paging {
+    /// A session's paging until it is set: Go `DefTiDBEnablePaging` and the
+    /// bounds of `pkg/util/paging`.
+    #[must_use]
+    pub const fn session_defaults() -> Self {
+        Self {
+            enabled: true,
+            min_size: tidb_paging::MIN_PAGING_SIZE,
+            max_size: tidb_paging::MIN_ALLOWED_MAX_PAGING_SIZE,
+            size_bytes: 0,
+        }
+    }
+
+    /// These settings for an index worker that hands on `batch_size` handles
+    /// at first: the first page holds a whole batch, so the batch takes one
+    /// request (<https://github.com/pingcap/tidb/issues/53827>).
+    #[must_use]
+    pub const fn holding_first_batch(mut self, batch_size: u64) -> Self {
+        if self.enabled && self.min_size < batch_size {
+            self.min_size = batch_size;
+            if self.max_size < batch_size {
+                self.max_size = batch_size;
+            }
+        }
+        self
+    }
+}
+
 /// Store label required by a request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StoreLabel {

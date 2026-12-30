@@ -21,6 +21,7 @@
 //! `KVStore.GetPDHTTPClient`), which every PD HTTP API user reaches through
 //! it.
 
+use super::gc::GcState;
 use tidb_goruntime::proc::GoBlockOn as _;
 use tikv_client::request::NULL_KEYSPACE_ID;
 use std::sync::{Arc, OnceLock};
@@ -46,23 +47,10 @@ pub fn pb_to_gc_state(pb: &tikv_client::proto::pdpb::GcState) -> GcState {
         is_keyspace_level_gc: pb.is_keyspace_level_gc,
         txn_safe_point: pb.txn_safe_point,
         gc_safe_point: pb.gc_safe_point,
+        gc_barriers: None,
     }
 }
 
-
-/// Go PD client `gc.GCState` without its GC barriers (which Go keeps
-/// unexported, so `json.Marshal` shows only these fields).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GcState {
-    /// Go `KeyspaceID`.
-    pub keyspace_id: u32,
-    /// Go `IsKeyspaceLevelGC`: whether the keyspace collects garbage by itself.
-    pub is_keyspace_level_gc: bool,
-    /// Go `TxnSafePoint`.
-    pub txn_safe_point: u64,
-    /// Go `GCSafePoint`.
-    pub gc_safe_point: u64,
-}
 
 /// Go `tikvStore`'s `*tikv.KVStore`, over any client-rust PD client: a real
 /// cluster's, or the embedded store's.
@@ -1019,7 +1007,7 @@ mod gc_state_tests {
         let mut pb = pdpb::GcState { txn_safe_point: 7, gc_safe_point: 5, ..Default::default() };
         assert_eq!(
             pb_to_gc_state(&pb),
-            GcState { keyspace_id: NULL_KEYSPACE_ID, is_keyspace_level_gc: false, txn_safe_point: 7, gc_safe_point: 5 }
+            GcState { keyspace_id: NULL_KEYSPACE_ID, is_keyspace_level_gc: false, txn_safe_point: 7, gc_safe_point: 5, gc_barriers: None }
         );
         pb.keyspace_scope = Some(pdpb::KeyspaceScope { keyspace: Some(pdpb::keyspace_scope::Keyspace::KeyspaceId(3)) });
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 3);

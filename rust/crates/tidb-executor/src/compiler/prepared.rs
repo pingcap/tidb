@@ -266,7 +266,6 @@ pub trait PrepareExec: super::CompilerSession {
             }
             Stmt::Admin(admin) => match admin.as_ref() {
                 tidb_ast::AdminStmt::AnalyzeTable(_)
-                | tidb_ast::AdminStmt::AnalyzeIncremental(_)
                 | tidb_ast::AdminStmt::LoadStats(_)
                 | tidb_ast::AdminStmt::DropStats(_)
                 | tidb_ast::AdminStmt::LockStats(_)

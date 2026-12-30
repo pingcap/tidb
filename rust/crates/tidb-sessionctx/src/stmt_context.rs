@@ -8502,15 +8502,15 @@ impl StmtContext {
 
 /// Go `StmtCtx.StatsLoad`: the synchronous statistics loads one statement
 /// waits for.
-pub struct PendingStatisticsLoad {
+pub struct PendingStatisticsLoad<R = Box<dyn std::any::Any + Send>> {
     /// Go `StatsLoad.ResultCh`, whose results are `singleflight.Result`
-    /// values (`any`); the executor's `StatsStmtCtx` reads them.
-    pub receivers: Box<dyn std::any::Any + Send>,
-    /// The items requested.
+    /// values (`any`); `tidb-stats-handle`'s `StatsStmtCtx` types them.
+    pub receivers: R,
+    /// Go `StatsLoad.NeededItems`.
     pub items: Vec<tidb_model::StatsLoadItem>,
     /// Go `StatsLoad.Timeout`.
     pub timeout: std::time::Duration,
-    /// When the load was requested.
+    /// Go `StatsLoad.LoadStartTime`.
     pub started: std::time::Instant,
 }
 

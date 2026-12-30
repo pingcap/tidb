@@ -228,14 +228,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         let executed = match ctx.execute_general(general, args) {
             Ok(GeneralExecuteOutcome::Rows(mut result)) if use_cursor => execute_with_cursor(&mut result, lazy),
             Ok(GeneralExecuteOutcome::Rows(mut result)) => {
-                let options = framing.result_set_with_output(
-                    result.wire_status(),
-                    result.warning_count(),
-                    result.affected_rows(),
-                    result.last_insert_id(),
-                    result.info().to_vec(),
-                    encoder,
-                );
+                let options = framing.result_set_with_status(result.statement_status(), encoder);
                 Executed::Rows(write_result_set(result.source(), &mut self.pkt.output, options, true))
             }
             Ok(GeneralExecuteOutcome::Write(_)) => Executed::Ok,
@@ -425,7 +418,7 @@ fn execute_with_cursor(result: &mut crate::sql_node::QueryResult<'_>, lazy: bool
                     tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE as usize,
                     tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE as usize,
                 ),
-                |authority| (authority.init_chunk_size, authority.max_chunk_size),
+                |authority| (authority.statement.init_chunk_size, authority.statement.max_chunk_size),
             );
             return Executed::Detached(source, sizes);
         }

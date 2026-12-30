@@ -452,12 +452,7 @@ impl<'sql> Parser<'sql> {
         Ok(admin(AdminStmt::LoadStats(Box::new(LoadStatsStmt { path: self.parse_string_literal("expected LOAD STATS path string")? }))))
     }
 
-    /// Go `parseAnalyzeTableStmt`.
     fn parse_analyze_stmt(&mut self) -> PResult<Stmt> {
-        let options = usize::from(self.is_kw_at(1, kw::NO_WRITE_TO_BINLOG) || self.is_kw_at(1, kw::LOCAL));
-        if self.is_kw_at(1 + options, kw::INCREMENTAL) {
-            return Ok(admin(AdminStmt::AnalyzeIncremental(Box::new(self.parse_analyze_incremental()?))));
-        }
         Ok(admin(AdminStmt::AnalyzeTable(Box::new(self.parse_analyze_table_stmt()?))))
     }
 

@@ -45,7 +45,6 @@ use std::sync::Arc;
 use prost::{Message, bytes::Bytes};
 
 use tidb_datatype::FieldType;
-use tidb_distsql::PagingConfig;
 use tidb_distsql::QueryResultContext;
 use tidb_distsql::RequestBuilder;
 use tidb_distsql::RequestEnvelope;
@@ -109,7 +108,7 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     pub keep_order: bool,
     pub desc: bool,
     /// Go `kv.Request.Paging`: the statement's, as this reader changes it.
-    pub paging: PagingConfig,
+    pub paging: tidb_kv::Paging,
     /// Go `kv.Request.Cacheable`, on for every DAG but a pushed index
     /// lookup's.
     pub cacheable: bool,

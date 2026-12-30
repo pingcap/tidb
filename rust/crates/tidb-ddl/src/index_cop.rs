@@ -13,7 +13,7 @@ use tidb_ddl_copr::{new_cop_context, CopContext, CopContextBase, ExprContext};
 use tidb_ddl_session::DdlSession;
 use tidb_distsql::select_response::{select_response_error, SelectResponseIter};
 use tidb_distsql::select_result_stats::DistSqlStats;
-use tidb_distsql::{DistSQLContext, PagingConfig, QueryResultContext, RequestBuilder, RequestEnvelope, SelectInput};
+use tidb_distsql::{DistSQLContext, QueryResultContext, RequestBuilder, RequestEnvelope, SelectInput};
 use tidb_errctx::{ErrGroup, LevelMap};
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_expr::expr_to_pb::{expressions_to_pb_list, PbConverter};
@@ -111,7 +111,7 @@ pub(crate) fn new_reorg_dist_sql_ctx(client: Arc<dyn Client>, resource_group_nam
             resource_group_name,
             // Go leaves these at their zero values.
             dist_sql_concurrency: 0,
-            paging: PagingConfig { enabled: false, min_size: 0, max_size: 0, size_bytes: 0 },
+            paging: tidb_kv::Paging { enabled: false, min_size: 0, max_size: 0, size_bytes: 0 },
             ..DistSQLContext::default()
         },
         runtime_stats_coll: Arc::new(RuntimeStatsColl::new(None)),

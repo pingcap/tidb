@@ -30,6 +30,7 @@ use tidb_planner_core_operator_physicalop::ColWithCmpFuncManager;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::IndexJoinRuntimeProp;
 use tidb_planner_util::path::AccessPath;
+use tidb_ranger::detacher::{extract_eq_and_in_condition, Condition};
 use tidb_ranger::points::ExpressionEvaluator;
 use tidb_ranger::types::{Range, Ranges};
 
@@ -254,8 +255,9 @@ pub(crate) fn index_join_path_build(
         return Ok(IndexJoinPathOutcome::NotApplicable);
     }
     let mut tmp = index_join_path_tmp_init(info, idx_cols, idx_col_lens);
-    let extraction = tidb_ranger::detacher::extract_eq_and_in_condition(
-        info.inner_pushed_conditions,
+    let conditions = info.inner_pushed_conditions.iter().map(Condition::Borrowed).collect::<Vec<_>>();
+    let extraction = extract_eq_and_in_condition(
+        &conditions,
         &tmp.cur_not_used_index_cols,
         &tmp.cur_not_used_col_lens,
         true,
@@ -267,13 +269,10 @@ pub(crate) fn index_join_path_build(
     if extraction.empty_range {
         return Ok(IndexJoinPathOutcome::EmptyRange);
     }
-    let not_key_eq_and_in = extraction.accesses;
-    let mut remained = extraction.filters;
-    let range_filter_candidates = extraction
-        .new_conditions
-        .into_iter()
-        .map(std::borrow::Cow::into_owned)
-        .collect::<Vec<_>>();
+    let trees = |conditions: &[Condition<'_>]| conditions.iter().map(Condition::to_expression).collect::<Vec<_>>();
+    let not_key_eq_and_in = trees(&extraction.accesses);
+    let mut remained = trees(&extraction.filters);
+    let range_filter_candidates = trees(&extraction.new_conditions);
     let (not_key_eq_and_in, remained_eq_and_in) =
         index_join_path_remove_useless_eq_in(&mut tmp, idx_cols, not_key_eq_and_in);
     let matched_key_cnt = tmp.cur_possible_used_keys.len();

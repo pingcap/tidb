@@ -17,11 +17,6 @@
 
 use crate::util::{back_quote, restore_list};
 
-#[path = "analyze/incremental.rs"]
-mod incremental;
-
-pub use incremental::AnalyzeIncrementalStmt;
-
 /// Go's `ANALYZE TABLE` AST payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyzeTableStmt {
@@ -31,6 +26,8 @@ pub struct AnalyzeTableStmt {
     pub partitions: Vec<String>,
     /// Whether `NO_WRITE_TO_BINLOG` or its `LOCAL` alias was specified.
     pub no_write_to_binlog: bool,
+    /// `ANALYZE INCREMENTAL TABLE`.
+    pub incremental: bool,
     /// The one optional analysis target selector.
     pub target: AnalyzeTarget,
     /// Ordered `WITH` options.
@@ -119,64 +116,47 @@ impl AnalyzeTableStmt {
         if self.no_write_to_binlog {
             out.push_str("NO_WRITE_TO_BINLOG ");
         }
+        if self.incremental {
+            out.push_str("INCREMENTAL ");
+        }
         out.push_str("TABLE ");
-        restore_analyze_body(
-            out,
-            context,
-            &self.tables,
-            &self.partitions,
-            &self.target,
-            &self.options,
-        );
-    }
-}
-
-pub(crate) fn restore_analyze_body(
-    out: &mut String,
-    context: &crate::RestoreContext,
-    tables: &[crate::NamePath],
-    partitions: &[String],
-    target: &AnalyzeTarget,
-    options: &[AnalyzeOption],
-) {
-    restore_list(out, tables.iter(), ",", |out, table| crate::select::restore_table_name(table, out, context));
-    if !partitions.is_empty() {
-        out.push_str(" PARTITION ");
-        restore_list(out, partitions.iter(), ",", |out, partition| out.push_str(&back_quote(partition)));
-    }
-    match target {
-        AnalyzeTarget::Default => {}
-        AnalyzeTarget::Index(indexes) => {
-            out.push_str(" INDEX");
-            if !indexes.is_empty() {
-                out.push(' ');
-                restore_list(out, indexes.iter(), ",", |out, index| out.push_str(&back_quote(index)));
+        restore_list(out, self.tables.iter(), ",", |out, table| crate::select::restore_table_name(table, out, context));
+        if !self.partitions.is_empty() {
+            out.push_str(" PARTITION ");
+            restore_list(out, self.partitions.iter(), ",", |out, partition| out.push_str(&back_quote(partition)));
+        }
+        match &self.target {
+            AnalyzeTarget::Default => {}
+            AnalyzeTarget::Index(indexes) => {
+                out.push_str(" INDEX");
+                if !indexes.is_empty() {
+                    out.push(' ');
+                    restore_list(out, indexes.iter(), ",", |out, index| out.push_str(&back_quote(index)));
+                }
+            }
+            AnalyzeTarget::AllColumns => out.push_str(" ALL COLUMNS"),
+            AnalyzeTarget::PredicateColumns => out.push_str(" PREDICATE COLUMNS"),
+            AnalyzeTarget::Columns(columns) => {
+                out.push_str(" COLUMNS ");
+                restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
+            }
+            AnalyzeTarget::Histogram { operation, columns } => {
+                out.push_str(match operation {
+                    HistogramOperation::Update => " UPDATE HISTOGRAM ON ",
+                    HistogramOperation::Drop => " DROP HISTOGRAM ON ",
+                });
+                restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
             }
         }
-        AnalyzeTarget::AllColumns => out.push_str(" ALL COLUMNS"),
-        AnalyzeTarget::PredicateColumns => out.push_str(" PREDICATE COLUMNS"),
-        AnalyzeTarget::Columns(columns) => {
-            out.push_str(" COLUMNS ");
-            restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
+        if !self.options.is_empty() {
+            out.push_str(" WITH ");
+            restore_list(out, self.options.iter(), ", ", |out, option| option.restore_into(out));
         }
-        AnalyzeTarget::Histogram { operation, columns } => {
-            out.push_str(match operation {
-                HistogramOperation::Update => " UPDATE HISTOGRAM ON ",
-                HistogramOperation::Drop => " DROP HISTOGRAM ON ",
-            });
-            restore_list(out, columns.iter(), ",", |out, column| out.push_str(&back_quote(column)));
-        }
-    }
-    if !options.is_empty() {
-        out.push_str(" WITH ");
-        restore_list(out, options.iter(), ", ", |out, option| option.restore_into(out));
     }
 }
 
-// BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
 crate::visitable!(struct AnalyzeTableStmt {
-    tables: _, partitions: _, no_write_to_binlog: _, target, options,
+    tables: _, partitions: _, no_write_to_binlog: _, incremental: _, target, options,
 });
 
 crate::visitable!(enum AnalyzeTarget {
@@ -191,4 +171,3 @@ crate::visitable!(enum AnalyzeTarget {
 crate::visitable!(leaf HistogramOperation);
 crate::visitable!(struct AnalyzeOption { value: _, kind });
 crate::visitable!(leaf AnalyzeOptionKind);
-// END GENERATED AST VISITOR IMPLEMENTATIONS

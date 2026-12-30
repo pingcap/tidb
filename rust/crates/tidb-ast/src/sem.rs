@@ -278,7 +278,7 @@ impl AdminStmt {
             Self::CreateBinding(_) => "CREATE BINDING",
             Self::DropBinding(_) => "DROP BINDING",
             Self::SetBinding(_) => "SET BINDING",
-            Self::AnalyzeTable(_) | Self::AnalyzeIncremental(_) => "ANALYZE TABLE",
+            Self::AnalyzeTable(_) => "ANALYZE TABLE",
             Self::Traffic(_) => "TRAFFIC",
             Self::RefreshStats(_) => "REFRESH STATS",
             Self::AdminCheck(check) => match check.as_ref() {

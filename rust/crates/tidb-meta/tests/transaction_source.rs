@@ -2293,7 +2293,7 @@ impl tidb_kv::kv_storage::HelperStorage for RecordedMvcc {
         unreachable!()
     }
 
-    fn get_gc_state(&self) -> std::result::Result<tidb_kv::driver::tikv_store::GcState, String> {
+    fn get_gc_state(&self) -> std::result::Result<tidb_kv::driver::gc::GcState, String> {
         unreachable!()
     }
 

@@ -21,26 +21,19 @@ use tidb_ast::{
 use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
 
-#[path = "analyze/incremental.rs"]
-mod incremental;
-
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    /// Parses Go's complete `AnalyzeTableStmt` grammar.
+    /// Go `parseAnalyzeTableStmt`. `ANALYZE INCREMENTAL TABLE` only takes
+    /// indexes.
     pub(crate) fn parse_analyze_table_stmt(&mut self) -> PResult<AnalyzeTableStmt> {
         self.expect_kw(kw::ANALYZE)?;
         let no_write_to_binlog = self.accept_no_write_to_binlog();
+        let incremental = self.is_kw(kw::INCREMENTAL);
+        if incremental {
+            self.advance();
+        }
         self.expect_kw(kw::TABLE)?;
-
-        self.parse_analyze_table_body(no_write_to_binlog, false)
-    }
-
-    pub(crate) fn parse_analyze_table_body(
-        &mut self,
-        no_write_to_binlog: bool,
-        incremental: bool,
-    ) -> PResult<AnalyzeTableStmt> {
         let mut tables = vec![self.parse_table_name()?];
         while !incremental && self.is_op(",") {
             self.advance();
@@ -102,6 +95,7 @@ impl<'sql> Parser<'sql> {
             tables,
             partitions,
             no_write_to_binlog,
+            incremental,
             target,
             options,
         })

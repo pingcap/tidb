@@ -41,7 +41,7 @@ fn test_context_detach_preserves_handles_and_copies_owned_state() {
             },
             replica_read: ReplicaReadType::Follower,
             priority: Priority::High,
-            paging: PagingConfig {
+            paging: tidb_kv::Paging {
                 enabled: true,
                 min_size: 4,
                 max_size: 64,
@@ -187,7 +187,7 @@ fn test_request_builder_maps_session_settings_without_transport() {
     context.request.replica_read = ReplicaReadType::Follower;
     context.request.task_id = 19;
     context.request.priority = Priority::Low;
-    context.request.paging = PagingConfig {
+    context.request.paging = tidb_kv::Paging {
         enabled: false,
         min_size: 128,
         max_size: 50_000,

@@ -228,6 +228,7 @@ fn misc_visitor_cover() {
             tables: vec![tidb_ast::name_path(["t"])],
             partitions: Vec::new(),
             no_write_to_binlog: false,
+            incremental: false,
             target: tidb_ast::AnalyzeTarget::Default,
             options: Vec::new(),
         }))),

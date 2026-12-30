@@ -383,12 +383,12 @@ fn an_index_request_pages_by_the_session_and_holds_the_first_batch() {
         let sent = client.0.lock().unwrap().pop().unwrap();
         sent
     };
-    let session = tidb_distsql::PagingConfig { size_bytes: 7, ..tidb_distsql::PagingConfig::source_defaults() };
-    assert_eq!(sent(2, false, true), (session.into(), true));
-    let held = tidb_distsql::PagingConfig { min_size: 60_000, max_size: 60_000, ..session };
-    assert_eq!(sent(60_000, false, true), (held.into(), true));
-    let off = tidb_distsql::PagingConfig { enabled: false, ..session };
-    assert_eq!(sent(60_000, false, false), (off.into(), true));
-    let pushed = tidb_distsql::PagingConfig { size_bytes: 0, ..off };
-    assert_eq!(sent(60_000, true, true), (pushed.into(), false));
+    let session = tidb_kv::Paging { size_bytes: 7, ..tidb_kv::Paging::session_defaults() };
+    assert_eq!(sent(2, false, true), (session, true));
+    let held = tidb_kv::Paging { min_size: 60_000, max_size: 60_000, ..session };
+    assert_eq!(sent(60_000, false, true), (held, true));
+    let off = tidb_kv::Paging { enabled: false, ..session };
+    assert_eq!(sent(60_000, false, false), (off, true));
+    let pushed = tidb_kv::Paging { size_bytes: 0, ..off };
+    assert_eq!(sent(60_000, true, true), (pushed, false));
 }
