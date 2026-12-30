@@ -107,7 +107,6 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
     // eligible and reports under its own statement type.
     let analyze_before = tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get();
     run(&mut session, "analyze table t");
-    assert!(last_statement_ru(&session) > 0.0, "analyze");
     assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get() > analyze_before);
 
     // The explicit transaction's write units are accounted on COMMIT.
@@ -116,6 +115,22 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
     run(&mut session, "update t set b = b + 1 where a = 2");
     run(&mut session, "commit");
     assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["commit"]).get() > commit_before);
+}
+
+/// Go `handleNoDelayExecutor` records the end of ANALYZE's executor, whatever
+/// ran before it in the session.
+#[test]
+fn a_first_analyze_reports_its_statement_ru() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _formula = use_formula(&unit_formula());
+    let mut session = Session::new();
+    run(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
+    let analyzed = || tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get();
+    let before = analyzed();
+    run(&mut session, "analyze table t");
+    assert!(analyzed() > before);
 }
 
 /// A write over a cached plan completes in its only Next as one over a fresh

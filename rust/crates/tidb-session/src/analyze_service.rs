@@ -49,6 +49,13 @@ impl tidb_executor::analyze::exec::AnalyzeExec for crate::Session {
         crate::Session::append_routed_note(self, code, message);
     }
 
+    fn table_info_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        match self.local_temporary_table(schema, table) {
+            Some(local) => Some(local.meta()),
+            None => self.catalog_ignoring_poison().table_info_by_name(schema, table).map(|(_, info)| info),
+        }
+    }
+
     fn catalog_ignoring_poison(&self) -> tidb_goruntime::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema> {
         self.catalog
             .lock()

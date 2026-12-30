@@ -43,6 +43,10 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
     /// Moves the statement context's warnings onto the session.
     fn drain_context_warnings(&mut self, ctx: &crate::StmtContext);
 
+    /// Go `GetTxnInfoSchema().TableInfoByName`: the session's local temporary
+    /// table of the name, else the stored one.
+    fn table_info_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
+
     /// Go `AnalyzeExec.Next`'s `FLUSH STATS_DELTA` of this session's own
     /// pending deltas before sampling.
     fn publish_table_delta(&self);
@@ -143,6 +147,8 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         if let Some(physical_ids) = report.table_and_partition_ids {
             service.update_stats_cache(&physical_ids, &local_temporary_tables)?;
         }
+        // Go `handleNoDelayExecutor`.
+        statement_context.record_statement_ru_root_eof();
         Ok(())
     }
 
@@ -302,8 +308,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
                 }
                 tidb_ast::StatsObject::Table { database, table } => {
                     let database = database.as_deref().unwrap_or(&current_database);
-                    let info = self.catalog_ignoring_poison().table_info_by_name(database, table);
-                    if let Some((_, info)) = info {
+                    if let Some(info) = self.table_info_by_name(database, table) {
                         found.push(info);
                         continue;
                     }
