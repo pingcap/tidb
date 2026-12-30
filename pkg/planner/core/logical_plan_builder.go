@@ -69,6 +69,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	h "github.com/pingcap/tidb/pkg/util/hint"
@@ -252,8 +253,40 @@ func (b *PlanBuilder) buildExpand(p base.LogicalPlan, gbyItems []expression.Expr
 	return expand, newGbyItems, nil
 }
 
+// skewDistinctAggApplicable reports whether the skew distinct rewrite can apply to these aggregate
+// functions, on any store. It mirrors the checks in SkewDistinctAggRewriter: exactly one DISTINCT
+// aggregate, and every aggregate is a supported function over at most one column or constant.
+func skewDistinctAggApplicable(aggFuncList []*ast.AggregateFuncExpr) bool {
+	nDistinct := 0
+	for _, f := range aggFuncList {
+		if f.Distinct {
+			nDistinct++
+		}
+		if f.Order != nil || len(f.Args) > 1 {
+			return false
+		}
+		for _, arg := range f.Args {
+			switch arg.(type) {
+			case *ast.ColumnNameExpr, ast.ValueExpr:
+			default:
+				return false
+			}
+		}
+		switch strings.ToLower(f.F) {
+		case ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMax, ast.AggFuncMin:
+		case ast.AggFuncAvg:
+			if !f.Distinct {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return nDistinct == 1
+}
+
 func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, aggFuncList []*ast.AggregateFuncExpr, gbyItems []expression.Expression,
-	correlatedAggMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[int]int, error) {
+	correlatedAggMap, havingMap, orderMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[int]int, error) {
 	b.optFlag |= rule.FlagBuildKeyInfo
 	b.optFlag |= rule.FlagPushDownAgg
 	// We may apply aggregation eliminate optimization.
@@ -265,6 +298,9 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 	b.optFlag |= rule.FlagEliminateAgg
 	b.optFlag |= rule.FlagEliminateProjection
 
+	if len(gbyItems) > 0 && skewDistinctAggApplicable(aggFuncList) {
+		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptSkewDistinctAgg)
+	}
 	if b.ctx.GetSessionVars().EnableSkewDistinctAgg {
 		b.optFlag |= rule.FlagSkewDistinctAgg
 	}
@@ -290,8 +326,19 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 	allAggsFirstRow := true
 	for i, aggFunc := range aggFuncList {
 		newArgList := make([]expression.Expression, 0, len(aggFunc.Args))
+		// curClause is left over from an earlier clause here. An aggregate only
+		// used by HAVING or ORDER BY takes the arguments as that clause does; the
+		// output of any other aggregate is a result of the query block.
+		argClause := fieldList
+		if _, ok := havingMap[aggFunc]; ok {
+			argClause = havingClause
+		} else if _, ok := orderMap[aggFunc]; ok {
+			argClause = orderByClause
+		}
 		for _, arg := range aggFunc.Args {
+			restoreClause := b.enterScalarSubqueryClause(argClause)
 			newArg, np, err := b.rewrite(ctx, arg, p, nil, true)
+			restoreClause()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -318,7 +365,9 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 				if resolver.err != nil {
 					return nil, nil, errors.Trace(resolver.err)
 				}
+				restoreClause := b.enterScalarSubqueryClause(orderByClause)
 				newByItem, np, err := b.rewrite(ctx, retExpr.(ast.ExprNode), p, nil, true)
+				restoreClause()
 				if err != nil {
 					return nil, nil, err
 				}
@@ -434,6 +483,11 @@ func (b *PlanBuilder) buildTableRefs(ctx context.Context, from *ast.TableRefsCla
 func (b *PlanBuilder) buildResultSetNode(ctx context.Context, node ast.ResultSetNode, isCTE bool) (p base.LogicalPlan, err error) {
 	//If it is building the CTE queries, we will mark them.
 	b.isCTE = isCTE
+	// Mark that we are inside a result-set node so that derived-table subqueries
+	// do not apply AT RESULT masking (the outer query needs original values).
+	oldBuildingResultSetNode := b.buildingResultSetNode
+	b.buildingResultSetNode = true
+	defer func() { b.buildingResultSetNode = oldBuildingResultSetNode }()
 	switch x := node.(type) {
 	case *ast.Join:
 		return b.buildJoin(ctx, x)
@@ -493,6 +547,24 @@ func (b *PlanBuilder) buildResultSetNode(ctx context.Context, node ast.ResultSet
 		}
 		if err != nil {
 			return nil, err
+		}
+
+		// Derived tables, views and CTEs are SELECT sources of write statements.
+		// Plain target-table reads keep their ordinary write semantics.
+		// A table that is dirty in the transaction, or a cached table, is read
+		// through a LogicalUnionScan over its DataSource: still a base table.
+		source := p
+		if us, ok := source.(*logicalop.LogicalUnionScan); ok && len(us.Children()) == 1 {
+			source = us.Children()[0]
+		}
+		if _, baseTable := source.(*logicalop.DataSource); (b.inUpdateStmt || b.inDeleteStmt) && (!isTableName || !baseTable) {
+			op := ast.MaskingPolicyRestrictOpUpdateSelect
+			if b.inDeleteStmt {
+				op = ast.MaskingPolicyRestrictOpDeleteSelect
+			}
+			if err := b.checkMaskingPolicyRestrictOnSelectPlan(ctx, p, op); err != nil {
+				return nil, err
+			}
 		}
 
 		if x.AsName.L != "" {
@@ -850,6 +922,9 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 		}
 		b.outerSchemas = append(b.outerSchemas, outerSchema)
 		b.outerNames = append(b.outerNames, outerNames)
+		// The left side is also the source of the right side's correlated
+		// columns for masking, like the outer plan of a subquery.
+		b.maskingOuterPlans = append(b.maskingOuterPlans, leftPlan)
 		b.lateralOuterCount++
 		// Use a single defer to ensure consistent cleanup in all paths (success and error).
 		// Note: buildingLateralSubquery is NOT set here — it is set per-TableSource in
@@ -858,6 +933,7 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 		defer func() {
 			b.outerSchemas = b.outerSchemas[:len(b.outerSchemas)-1]
 			b.outerNames = b.outerNames[:len(b.outerNames)-1]
+			b.maskingOuterPlans = b.maskingOuterPlans[:len(b.maskingOuterPlans)-1]
 			b.lateralOuterCount--
 		}()
 	}
@@ -1623,6 +1699,28 @@ func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression
 	return newName
 }
 
+func (b *PlanBuilder) findMaskingPolicy(ctx context.Context, ds *logicalop.DataSource, col *expression.Column) (*model.MaskingPolicyInfo, *model.TableInfo, *model.ColumnInfo, error) {
+	if b.is == nil || ds == nil || col == nil {
+		return nil, nil, nil, nil
+	}
+	tblInfo := ds.TableInfo
+	if tblInfo == nil || tblInfo.TempTableType != model.TempTableNone {
+		return nil, nil, nil, nil
+	}
+	colInfo := model.FindColumnInfoByID(tblInfo.Columns, col.ID)
+	if colInfo == nil || colInfo.State != model.StatePublic {
+		return nil, nil, nil, nil
+	}
+	policy, ok, err := b.is.MaskingPolicyByTableColumn(ctx, tblInfo.ID, colInfo.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !ok || policy == nil {
+		return nil, nil, nil, nil
+	}
+	return policy, tblInfo, colInfo, nil
+}
+
 // buildProjectionField builds the field object according to SelectField in projection.
 func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPlan, field *ast.SelectField, expr expression.Expression) (*expression.Column, *types.FieldName, error) {
 	var origTblName, tblName, origColName, colName, dbName ast.CIStr
@@ -1779,53 +1877,31 @@ func findColFromNaturalUsingJoin(p base.LogicalPlan, col *expression.Column) (na
 	return nil
 }
 
-type resolveGroupingTraverseAction struct {
-	CurrentBlockExpand *logicalop.LogicalExpand
-}
-
-func (r resolveGroupingTraverseAction) Transform(expr expression.Expression) (res expression.Expression) {
-	switch x := expr.(type) {
-	case *expression.Column:
-		// when meeting a column, judge whether it's a relate grouping set col.
-		// eg: select a, b from t group by a, c with rollup, here a is, while b is not.
-		// in underlying Expand schema (a,b,c,a',c'), a select list should be resolved to a'.
-		res, _ = r.CurrentBlockExpand.TrySubstituteExprWithGroupingSetCol(x)
-	case *expression.CorrelatedColumn:
-		// select 1 in (select t2.a from t group by t2.a, b with rollup) from t2;
-		// in this case: group by item has correlated column t2.a, and it's select list contains t2.a as well.
-		res, _ = r.CurrentBlockExpand.TrySubstituteExprWithGroupingSetCol(x)
-	case *expression.Constant:
-		// constant just keep it real: select 1 from t group by a, b with rollup.
-		res = x
-	case *expression.ScalarFunction:
-		// scalar function just try to resolve itself first, then if not changed, trying resolve its children.
-		var substituted bool
-		res, substituted = r.CurrentBlockExpand.TrySubstituteExprWithGroupingSetCol(x)
-		if !substituted {
-			// if not changed, try to resolve it children.
-			// select a+1, grouping(b) from t group by a+1 (projected as c), b with rollup: in this case, a+1 is resolved as c as a whole.
-			// select a+1, grouping(b) from t group by a(projected as a'), b with rollup  : in this case, a+1 is resolved as a'+ 1.
-			newArgs := x.GetArgs()
-			for i, arg := range newArgs {
-				newArgs[i] = r.Transform(arg)
-			}
-			res = x
-		}
-	default:
-		res = expr
-	}
-	return res
-}
-
 func (b *PlanBuilder) replaceGroupingFunc(expr expression.Expression) expression.Expression {
 	// current block doesn't have an expand OP, just return it.
 	// expr can be nil when rewrite eliminates a predicate in non-scalar contexts.
-	if b.currentBlockExpand == nil || expr == nil {
+	expand := b.currentBlockExpand
+	if expand == nil || expr == nil {
 		return expr
 	}
 	// curExpand can supply the DistinctGbyExprs and gid col.
-	traverseAction := resolveGroupingTraverseAction{CurrentBlockExpand: b.currentBlockExpand}
-	return expr.Traverse(traverseAction)
+	return expression.NewInPlaceTransformer(func(expr expression.Expression) (expression.Expression, bool) {
+		switch expr.(type) {
+		case *expression.Column, *expression.CorrelatedColumn, *expression.ScalarFunction:
+			// A column is resolved to its grouping set col when it is one:
+			// select a, b from t group by a, c with rollup, here a is, while b is not.
+			// in underlying Expand schema (a,b,c,a',c'), a select list should be resolved to a'.
+			// A correlated column can be a group by item as well:
+			// select 1 in (select t2.a from t group by t2.a, b with rollup) from t2;
+			// A scalar function tries to resolve itself first. When it is not
+			// changed, its children are resolved:
+			// select a+1, grouping(b) from t group by a+1 (projected as c), b with rollup: in this case, a+1 is resolved as c as a whole.
+			// select a+1, grouping(b) from t group by a(projected as a'), b with rollup  : in this case, a+1 is resolved as a'+ 1.
+			return expand.TrySubstituteExprWithGroupingSetCol(expr)
+		}
+		// constant just keep it real: select 1 from t group by a, b with rollup.
+		return expr, false
+	}).Transform(expr)
 }
 
 func (b *PlanBuilder) implicitProjectGroupingSetCols(projSchema *expression.Schema, projNames []*types.FieldName, projExprs []expression.Expression) (*expression.Schema, []*types.FieldName, []expression.Expression) {
@@ -2074,34 +2150,25 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 }
 
 func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logicalop.LogicalAggregation, error) {
+	return b.buildDistinctForSchema(child, child.Schema(), child.OutputNames(), child.Schema().Columns[:length])
+}
+
+// buildDistinctForSchema returns one output row per group of keys. The keys can
+// include internal columns that do not belong in the result of a filtering IN.
+func (b *PlanBuilder) buildDistinctForSchema(child base.LogicalPlan, output *expression.Schema, names types.NameSlice, keys []*expression.Column) (*logicalop.LogicalAggregation, error) {
 	b.optFlag = b.optFlag | rule.FlagBuildKeyInfo
 	b.optFlag = b.optFlag | rule.FlagPushDownAgg
 	// flag it if cte contain distinct
 	if b.buildingCTE {
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 	}
-	plan4Agg := logicalop.LogicalAggregation{
-		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, child.Schema().Len()),
-		GroupByItems: expression.Column2Exprs(child.Schema().Clone().Columns[:length]),
-	}.Init(b.ctx, child.QueryBlockOffset())
+	plan4Agg, err := logicalop.BuildDistinctForSchema(child, output, names, keys)
+	if err != nil {
+		return nil, err
+	}
 	if hintinfo := b.TableHints(); hintinfo != nil {
 		plan4Agg.PreferAggType = hintinfo.PreferAggType
 		plan4Agg.PreferAggToCop = hintinfo.PreferAggToCop
-	}
-	for _, col := range child.Schema().Columns {
-		aggDesc, err := aggregation.NewAggFuncDesc(b.ctx.GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{col}, false)
-		if err != nil {
-			return nil, err
-		}
-		plan4Agg.AggFuncs = append(plan4Agg.AggFuncs, aggDesc)
-	}
-	plan4Agg.SetChildren(child)
-	plan4Agg.SetSchema(child.Schema().Clone())
-	plan4Agg.SetOutputNames(child.OutputNames())
-	// Distinct will be rewritten as first_row, we reset the type here since the return type
-	// of first_row is not always the same as the column arg of first_row.
-	for i, col := range plan4Agg.Schema().Columns {
-		col.RetType = plan4Agg.AggFuncs[i].RetTp
 	}
 	return plan4Agg, nil
 }
@@ -2109,11 +2176,16 @@ func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logica
 // unionJoinFieldType finds the type which can carry the given types in Union.
 // Note that unionJoinFieldType doesn't handle charset and collation, caller need to handle it by itself.
 func unionJoinFieldType(a, b *types.FieldType) *types.FieldType {
-	// We ignore the pure NULL type.
-	if a.GetType() == mysql.TypeNull {
-		return b
-	} else if b.GetType() == mysql.TypeNull {
-		return a
+	// A pure NULL branch does not change the value type, but makes the union
+	// nullable. Do not rely on branch CASTs mutating the shared result type.
+	if a.GetType() == mysql.TypeNull || b.GetType() == mysql.TypeNull {
+		resultTp := a
+		if a.GetType() == mysql.TypeNull {
+			resultTp = b
+		}
+		resultTp = resultTp.Clone()
+		resultTp.DelFlag(mysql.NotNullFlag)
+		return resultTp
 	}
 	resultTp := types.AggFieldType([]*types.FieldType{a, b})
 	// This logic will be intelligible when it is associated with the buildProjection4Union logic.
@@ -2181,10 +2253,13 @@ func (b *PlanBuilder) buildProjection4Union(_ context.Context, u *logicalop.Logi
 		resultTp.SetCharset(collation.Charset)
 		resultTp.SetCollate(collation.Collation)
 		b.setUnionFlen(resultTp, tmpExprs)
+		// UNION outputs have no single source table. Masking resolves policy
+		// provenance through each branch instead of the output field names.
 		names = append(names, &types.FieldName{ColName: u.Children()[0].OutputNames()[i].ColName})
 		unionCols = append(unionCols, &expression.Column{
 			RetType:  resultTp,
 			UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
+			ID:       col.ID,
 		})
 	}
 	u.SetSchema(expression.NewSchema(unionCols...))
@@ -2197,7 +2272,9 @@ func (b *PlanBuilder) buildProjection4Union(_ context.Context, u *logicalop.Logi
 			dstType := unionCols[i].RetType
 			srcType := srcCol.RetType
 			if !srcType.Equal(dstType) {
-				exprs[i] = expression.BuildCastFunction4Union(b.ctx.GetExprCtx(), srcCol, dstType)
+				// CAST can infer an unspecified string length from this branch.
+				// Do not narrow the shared UNION type or other branches' casts.
+				exprs[i] = expression.BuildCastFunction4Union(b.ctx.GetExprCtx(), srcCol, dstType.Clone())
 			} else {
 				exprs[i] = srcCol
 			}
@@ -2228,6 +2305,10 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 			return nil, err
 		}
 	}
+
+	// Track nesting depth so masking is applied only on the outermost set-operator result.
+	b.buildingSetOprOperands++
+	defer func() { b.buildingSetOprOperands-- }()
 
 	// Because INTERSECT has higher precedence than UNION and EXCEPT. We build it first.
 	selectPlans := make([]base.LogicalPlan, 0, len(setOpr.SelectList.Selects))
@@ -2303,8 +2384,20 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 		}
 		proj.SetOutputNames(setOprPlan.OutputNames()[:oldLen])
 		proj.SetSchema(schema)
-		return b.tryToBuildSequence(currentLayerCTEs, proj), nil
+		setOprPlan = proj
 	}
+
+	if b.buildingSetOprOperands == 1 && !b.isCTE && !b.buildingCTE && !b.buildingResultSetNode {
+		// Apply masking at the final result stage (AT RESULT semantics).
+		// This ensures set operators (UNION/INTERSECT/EXCEPT) use original values.
+		// For CTEs and derived tables, we skip masking here because they should
+		// preserve original values for correct outer filtering/joining.
+		setOprPlan, err = b.buildFinalProjectionWithMasking(ctx, setOprPlan, oldLen)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return b.tryToBuildSequence(currentLayerCTEs, setOprPlan), nil
 }
 
@@ -3058,7 +3151,9 @@ func (b *PlanBuilder) resolveHavingAndOrderBy(ctx context.Context, sel *ast.Sele
 		for _, byItem := range sel.OrderBy.Items {
 			if _, ok := byItem.Expr.(*ast.SubqueryExpr); ok {
 				// correlated agg will be extracted completely latter.
+				restoreClause := b.enterScalarSubqueryClause(orderByClause)
 				_, np, err := b.rewrite(ctx, byItem.Expr, p, nil, true)
+				restoreClause()
 				if err != nil {
 					return nil, nil, errors.Trace(err)
 				}
@@ -4332,6 +4427,7 @@ func (b *PlanBuilder) pushTableHints(hints []*ast.TableOptimizerHint, currentLev
 	if err != nil {
 		return
 	}
+	sessionVars.StmtCtx.DisableSkipScan = sessionVars.StmtCtx.DisableSkipScan || planHints.DisableSkipScan
 	b.tableHintInfo = append(b.tableHintInfo, planHints)
 	b.subQueryHintFlags |= subQueryHintFlags
 }
@@ -4349,6 +4445,77 @@ func (b *PlanBuilder) popTableHints() {
 		b.ctx.GetSessionVars().StmtCtx.SetHintWarning(warning)
 	}
 	b.tableHintInfo = b.tableHintInfo[:len(b.tableHintInfo)-1]
+}
+
+// bindSkipScanHints binds the current query block's Skip Scan hints to ds,
+// using ds.DBName and tblName (the table alias, if present, or the table name).
+// It updates the following state:
+//
+//   - NO_SKIP_SCAN(t) sets ds.NoSkipScan to disable Skip Scan for the table.
+//     NO_SKIP_SCAN(t, idx, ...) appends the excluded indexes to ds.NoSkipScanIndexes.
+//   - SKIP_SCAN(t, idx) stores the lowercase index name in ds.SkipScanHint.
+//     When table-level Skip Scan is allowed and the named TiKV access path is
+//     available, it sets that path's ForceSkipScan flag to prefer it if eligible.
+//     An unavailable index clears ds.SkipScanHint unless partition pruning may
+//     rebuild the access paths with that index.
+//   - Matching hints are marked as Matched. Invalid or unavailable directives
+//     add warnings to the statement context.
+//
+// Statement-wide NO_SKIP_SCAN() sets StmtCtx.DisableSkipScan in pushTableHints.
+func (b *PlanBuilder) bindSkipScanHints(ds *logicalop.DataSource, tblName ast.CIStr) {
+	hints := b.TableHints()
+	if hints == nil {
+		return
+	}
+	warn := b.ctx.GetSessionVars().StmtCtx.SetHintWarning
+	for i := range hints.NoSkipScan {
+		hint := &hints.NoSkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("no_skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		if len(hint.IndexHint.IndexNames) == 0 {
+			ds.NoSkipScan = true
+		}
+		ds.NoSkipScanIndexes = append(ds.NoSkipScanIndexes, hint.IndexHint.IndexNames...)
+	}
+	var forced *h.HintedIndex
+	for i := range hints.SkipScan {
+		hint := &hints.SkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.IndexHint.IndexNames) != 1 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable, specify exactly one index", hint.IndexString()))
+			continue
+		}
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		forced = hint
+	}
+	if forced == nil {
+		return
+	}
+	ds.SkipScanHint = forced.IndexHint.IndexNames[0].L
+	if ds.MarkSkipScanHintPath(ds.AllPossibleAccessPaths) {
+		return
+	}
+
+	// Static pruning can rebuild the paths with different index hints per partition.
+	// An index excluded by visibility or schema state cannot appear in those paths.
+	rebuildPartitionPaths := ds.TableInfo.GetPartitionInfo() != nil && b.optFlag&rule.FlagPartitionProcessor != 0
+	idx := ds.TableInfo.FindIndexByName(ds.SkipScanHint)
+	if !rebuildPartitionPaths || idx == nil || idx.State != model.StatePublic ||
+		(idx.Invisible && !b.ctx.GetSessionVars().OptimizerUseInvisibleIndexes) {
+		ds.WarnUnavailableSkipScanHint()
+	}
 }
 
 // TableHints returns the *TableHintInfo of PlanBuilder.
@@ -4405,7 +4572,7 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	)
 
 	// set for update read to true before building result set node
-	if isForUpdateReadSelectLock(sel.LockInfo) {
+	if isForUpdateReadSelectLock(b.ctx, sel.LockInfo) {
 		b.isForUpdateRead = true
 	}
 
@@ -4584,7 +4751,11 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 			if user := b.ctx.GetSessionVars().User; user != nil {
 				authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT with locking clause", user.AuthUsername, user.AuthHostname, tNameW.TableInfo.Name.L)
 			}
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			if l.IsForShare() {
+				b.forShareLockVisitInfo = appendVisitInfo(b.forShareLockVisitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			} else {
+				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv, dbName, tNameW.TableInfo.Name.L, "", authErr)
+			}
 		}
 		p, err = b.buildSelectLock(p, l)
 		if err != nil {
@@ -4618,7 +4789,7 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 			}
 		}
 		var aggIndexMap map[int]int
-		p, aggIndexMap, err = b.buildAggregation(ctx, p, aggFuncs, gbyCols, correlatedAggMap)
+		p, aggIndexMap, err = b.buildAggregation(ctx, p, aggFuncs, gbyCols, correlatedAggMap, havingMap, orderMap)
 		if err != nil {
 			return nil, err
 		}
@@ -4720,13 +4891,28 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 		}
 		proj.SetOutputNames(p.OutputNames()[:oldLen])
 		proj.SetSchema(schema)
-		return b.tryToBuildSequence(currentLayerCTEs, proj), nil
+		p = proj
+	}
+
+	// Apply masking at the final result stage (AT RESULT semantics).
+	// This ensures HAVING, ORDER BY, set operators, etc. all used original values.
+	// For CTEs, we skip masking here because:
+	// 1. CTE definitions should preserve original values for correct filtering/joining
+	// 2. Masking is applied when CTE results are materialized to the final output
+	if b.buildingSetOprOperands == 0 && !b.isCTE && !b.buildingCTE && !b.buildingResultSetNode {
+		p, err = b.buildFinalProjectionWithMasking(ctx, p, oldLen)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return b.tryToBuildSequence(currentLayerCTEs, p), nil
 }
 
 func (b *PlanBuilder) tryToBuildSequence(ctes []*cteInfo, p base.LogicalPlan) base.LogicalPlan {
+	if len(ctes) > 0 {
+		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableMPPSharedCTEExecution)
+	}
 	if !b.ctx.GetSessionVars().EnableMPPSharedCTEExecution {
 		return p
 	}
@@ -5006,6 +5192,16 @@ func (b *PlanBuilder) computeCTEInlineFlag(cte *cteInfo) {
 }
 
 func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.CommonTableExpression) (base.LogicalPlan, error) {
+	// Set b.isCTE to true to ensure masking is skipped during CTE definition building.
+	// This preserves original values in CTE for correct WHERE/HAVING/GROUP BY behavior.
+	// Note: we do NOT set b.buildingCTE here — that flag has a specific meaning for
+	// recursive CTE tracking and requires b.outerCTEs to be non-empty.
+	oldIsCTE := b.isCTE
+	b.isCTE = true
+	defer func() {
+		b.isCTE = oldIsCTE
+	}()
+
 	p, err := b.buildResultSetNode(ctx, cte.Query.Query, true)
 	if err != nil {
 		return nil, err
@@ -5013,6 +5209,14 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 	b.handleHelper.popMap()
 	outPutNames := p.OutputNames()
 	for _, name := range outPutNames {
+		// Preserve OrigTblName and OrigColName for masking policy lookup.
+		// If they are not set, copy from TblName and ColName before overwriting.
+		if name.OrigTblName.L == "" {
+			name.OrigTblName = name.TblName
+		}
+		if name.OrigColName.L == "" {
+			name.OrigColName = name.ColName
+		}
 		name.TblName = cte.Name
 		name.DBName = ast.NewCIStr(b.ctx.GetSessionVars().CurrentDB)
 	}
@@ -5022,6 +5226,10 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 			return nil, errors.New("CTE columns length is not consistent")
 		}
 		for i, n := range cte.ColNameList {
+			// Preserve original column name before overwriting.
+			if outPutNames[i].OrigColName.L == "" {
+				outPutNames[i].OrigColName = outPutNames[i].ColName
+			}
 			outPutNames[i].ColName = n
 		}
 	}
@@ -5044,7 +5252,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	}
 
 	is := b.is
-	if len(b.buildingViewStack) > 0 {
+	if len(b.buildingViewStack) > 0 || (b.resolveCtx != nil && b.resolveCtx.IgnoreLocalTemporaryTables) {
 		// For tables in view, always ignore local temporary table, considering the below case:
 		// If a user created a normal table `t1` and a view `v1` referring `t1`, and then a local temporary table with a same name `t1` is created.
 		// At this time, executing 'select * from v1' should still return all records from normal table `t1` instead of temporary table `t1`.
@@ -5063,9 +5271,22 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		}
 	}
 	tableInfo := tbl.Meta()
+	if sessionVars.StmtCtx.InExplainStmt {
+		hypoTblInfo, _ := sessionVars.GetHypoIndexTableInfo(dbName.L, tableInfo)
+		if hypoTblInfo != tableInfo {
+			tbl, err = table.TableFromMeta(tbl.Allocators(nil), hypoTblInfo)
+			if err != nil {
+				return nil, err
+			}
+			tableInfo = hypoTblInfo
+		}
+	}
 
 	if b.isCreateView && tableInfo.TempTableType == model.TempTableLocal {
 		return nil, plannererrors.ErrViewSelectTemporaryTable.GenWithStackByArgs(tn.Name)
+	}
+	if len(b.buildingViewStack) > 0 && !b.isCreateView {
+		b.tableModeCheckTables = append(b.tableModeCheckTables, tableInfo)
 	}
 
 	var authErr error
@@ -5073,6 +5294,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		authErr = plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", sessionVars.User.AuthUsername, sessionVars.User.AuthHostname, tableInfo.Name.L)
 	}
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)
+	b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = len(b.buildingViewStack) > 0
 
 	if tbl.Type().IsVirtualTable() {
 		if tn.TableSample != nil {
@@ -5099,12 +5321,20 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 			if !b.ctx.GetSessionVars().StmtCtx.UseDynamicPruneMode {
 				b.optFlag = b.optFlag | rule.FlagPartitionProcessor
 			} else {
-				h := domain.GetDomain(b.ctx).StatsHandle()
-				tblStats := h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
+				// A session without a domain, such as a cross keyspace session, has no stats cache. Static
+				// pruning cannot give it better stats, so it keeps dynamic pruning.
+				globalStatsReady := true
+				if do := domain.GetDomain(b.ctx); do != nil {
+					globalStatsReady = do.StatsHandle().GetPhysicalTableStats(tableInfo.ID, tableInfo).IsAnalyzed()
+				}
 				isDynamicEnabled := b.ctx.GetSessionVars().IsDynamicPartitionPruneEnabled()
-				globalStatsReady := tblStats.IsAnalyzed()
 				skipMissingPartition := b.ctx.GetSessionVars().SkipMissingPartitionStats
 				// If we already enabled the tidb_skip_missing_partition_stats, the global stats can be treated as exist.
+				b.ctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44262, variable.BoolToOnOff(skipMissingPartition))
+				if _, set := b.ctx.GetSessionVars().GetOptimizerFixControlMap()[fixcontrol.Fix44262]; !set {
+					// The variable supplies the value while the fix control is unset.
+					b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBSkipMissingPartitionStats)
+				}
 				allowDynamicWithoutStats := fixcontrol.GetBoolWithDefault(b.ctx.GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44262, skipMissingPartition)
 
 				// If dynamic partition prune isn't enabled or global stats is not ready, we won't enable dynamic prune mode in query
@@ -5154,6 +5384,13 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	possiblePaths, err := getPossibleAccessPaths(b.ctx, b.TableHints(), tn.IndexHints, tbl, dbName, tblName, b.isForUpdateRead, b.optFlag&rule.FlagPartitionProcessor > 0)
 	if err != nil {
 		return nil, err
+	}
+
+	if tn.TableSample != nil {
+		// A table sample reads table rows, so partial-index membership cannot satisfy its filters.
+		possiblePaths = slices.DeleteFunc(possiblePaths, func(path *util.AccessPath) bool {
+			return path.Index != nil && path.Index.HasCondition()
+		})
 	}
 
 	if tableInfo.IsView() {
@@ -5227,8 +5464,9 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	}
 
 	// Try to substitute generate column only if there is an index on generate column.
-	for _, index := range tableInfo.Indices {
-		if index.State != model.StatePublic {
+	for _, path := range possiblePaths {
+		index := path.Index
+		if index == nil || index.State != model.StatePublic {
 			continue
 		}
 		for _, indexCol := range index.Columns {
@@ -5318,6 +5556,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		IS:                     b.is,
 		IsForUpdateRead:        b.isForUpdateRead,
 	}.Init(b.ctx, b.getSelectOffset())
+	b.bindSkipScanHints(ds, tblName)
 	var handleCols util.HandleCols
 	schema := expression.NewSchema(make([]*expression.Column, 0, countCnt)...)
 	names := make([]*types.FieldName, 0, countCnt)
@@ -5445,7 +5684,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	}
 
 	var result base.LogicalPlan = ds
-	dirty := tableHasDirtyContent(b.ctx, tableInfo)
+	dirty := util.TableHasDirtyContent(b.ctx, tableInfo)
 	if dirty || tableInfo.TempTableType == model.TempTableLocal || tableInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		us := logicalop.LogicalUnionScan{HandleCols: handleCols}.Init(b.ctx, b.getSelectOffset())
 		us.SetChildren(ds)
@@ -5662,11 +5901,18 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 	}
 	if b.buildingFoundRows {
 		// View definitions are expanded after preprocessing. Check them as inner queries,
-		// preserving legacy modifiers as noops and rejecting non-repeatable expressions.
-		checker := &foundRowsChecker{inView: true}
-		ast.Walk(selectNode, checker)
-		if checker.err != nil {
-			return nil, checker.err
+		// preserving legacy modifiers as noops and rejecting or falling back on non-repeatable expressions.
+		if err := b.checkViewForFoundRows(selectNode); err != nil {
+			return nil, err
+		}
+	}
+	if !b.disableSubQueryPreprocessing && tableInfo.View.Security != ast.SecurityDefiner {
+		// Verify the enclosing statement's privileges before swapping in the
+		// view-body visit slice, so a nested pre-evaluation in an INVOKER view
+		// body cannot run before outer FROM/DML target or the view's own SELECT
+		// privileges are checked.
+		if err := b.checkSubQueryPrivilege(ctx); err != nil {
+			return nil, err
 		}
 	}
 	// The view definition is not part of the statement's AST, so add the column
@@ -5748,6 +5994,23 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 		b.ignoreTruncateErrForViewPredicateFolding = originIgnoreTruncateErrForViewPredicateFolding
 	}()
 	nodeW := resolve.NewNodeWWithCtx(selectNode, b.resolveCtx)
+	// Keep subquery pre-evaluation and constant folding enabled inside DEFINER
+	// views so valid views keep their original plans. Instead, record the view
+	// context so checkSubQueryPrivilege verifies definer and caller privileges
+	// before any body subquery is pre-evaluated. Disabling preprocessing here
+	// turned uncorrelated subqueries into Apply operators and changed semantics
+	// of aggregates, DISTINCT ORDER BY and window functions (#75540).
+	if tableInfo.View.Security == ast.SecurityDefiner {
+		b.definerViewStack = append(b.definerViewStack, definerViewPrivilegeCtx{
+			definer:        tableInfo.View.Definer,
+			outerVisitInfo: originalVisitInfo,
+			dbName:         dbName.O,
+			tableName:      tableInfo.Name.O,
+		})
+		defer func() {
+			b.definerViewStack = b.definerViewStack[:len(b.definerViewStack)-1]
+		}()
+	}
 	selectLogicalPlan, err := b.Build(ctx, nodeW)
 	if err != nil {
 		logutil.BgLogger().Warn("build plan for view failed", zap.Error(err))
@@ -5757,6 +6020,16 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			terror.ErrorNotEqual(err, plannererrors.ErrFieldNotInGroupBy) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
+			terror.ErrorNotEqual(err, expression.ErrFunctionsNoopImpl) &&
+			terror.ErrorNotEqual(err, exeerrors.ErrDeadlock) &&
+			terror.ErrorNotEqual(err, kv.ErrSharedLockLost) &&
+			// A subquery denied by the pre-evaluation privilege check reports
+			// the caller's access-denied error; definer-side failures become
+			// the invalid-view error below.
+			terror.ErrorNotEqual(err, plannererrors.ErrTableaccessDenied) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrSpecificAccessDenied) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrPrivilegeCheckFail) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrDBaccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
@@ -5783,7 +6056,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 	b.visitInfo = append(originalVisitInfo, b.visitInfo...)
 
 	if b.ctx.GetSessionVars().StmtCtx.InExplainStmt {
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, plannererrors.ErrViewNoExplain)
 	}
 
 	if len(tableInfo.Columns) != selectLogicalPlan.Schema().Len() {
@@ -5840,6 +6113,107 @@ func (b *PlanBuilder) buildProjUponView(_ context.Context, dbName ast.CIStr, tab
 	projUponView.SetChildren(selectLogicalPlan.(base.LogicalPlan))
 	projUponView.SetSchema(projSchema)
 	return projUponView, nil
+}
+
+// attachSubqueryToJoinRight attaches a plan built from an uncorrelated
+// subquery to the right child of joinPlan, exposing the appended columns at the
+// end of the join output as hidden columns. It is used when subquery
+// preprocessing is disabled (for example inside a DEFINER view body): the
+// subquery cannot be folded to a constant while building the ON condition, and
+// attaching it to the right child preserves the join semantics for every join
+// type because the subquery only appends columns without changing right rows.
+func attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.LogicalPlan, origRightLen int) []*expression.Column {
+	hiddenCols := make([]*expression.Column, 0, newRight.Schema().Len()-origRightLen)
+	for i := origRightLen; i < newRight.Schema().Len(); i++ {
+		col := newRight.Schema().Columns[i].Clone().(*expression.Column)
+		col.IsHidden = true
+		newRight.Schema().Columns[i] = col
+		hiddenCols = append(hiddenCols, col)
+	}
+	leftPlan := joinPlan.Children()[0]
+	joinPlan.SetChildren(leftPlan, newRight)
+	// Append the hidden columns to the existing join schema instead of rebuilding
+	// it from the children: the outer-join nullability reset already applied to
+	// the join schema (inner side columns made nullable for LEFT/RIGHT/FULL)
+	// must be preserved, and rebuilding from children would restore their
+	// original NotNull flags. The appended columns belong to the inner side for
+	// LEFT/FULL joins, so clear their NotNull flag as well.
+	schema := joinPlan.Schema()
+	origSchemaLen := schema.Len()
+	schema.Append(hiddenCols...)
+	if joinPlan.JoinType == base.LeftOuterJoin || joinPlan.JoinType == base.FullOuterJoin {
+		util.ResetNotNullFlag(schema, origSchemaLen, schema.Len())
+	}
+	oldNames := joinPlan.OutputNames()
+	names := make(types.NameSlice, len(oldNames)+len(hiddenCols))
+	copy(names, oldNames)
+	for i := range hiddenCols {
+		names[len(oldNames)+i] = types.EmptyName
+	}
+	joinPlan.SetOutputNames(names)
+	if joinPlan.FullSchema != nil && len(joinPlan.FullNames) == joinPlan.FullSchema.Len() {
+		insertPos := joinPlan.FullSchema.Len()
+		if joinPlan.JoinType == base.RightOuterJoin {
+			// The FullSchema of a RIGHT JOIN is ordered as (right, left), so the
+			// new right-side columns go after the existing right-side columns.
+			leftFullLen := leftPlan.Schema().Len()
+			switch left := leftPlan.(type) {
+			case *logicalop.LogicalJoin:
+				if left.FullSchema != nil {
+					leftFullLen = left.FullSchema.Len()
+				}
+			case *logicalop.LogicalApply:
+				if left.FullSchema != nil {
+					leftFullLen = left.FullSchema.Len()
+				}
+			}
+			insertPos = joinPlan.FullSchema.Len() - leftFullLen
+		}
+		fullCols := make([]*expression.Column, 0, len(hiddenCols))
+		for _, col := range hiddenCols {
+			fullCols = append(fullCols, col.Clone().(*expression.Column))
+		}
+		cols := make([]*expression.Column, 0, len(joinPlan.FullSchema.Columns)+len(fullCols))
+		cols = append(cols, joinPlan.FullSchema.Columns[:insertPos]...)
+		cols = append(cols, fullCols...)
+		cols = append(cols, joinPlan.FullSchema.Columns[insertPos:]...)
+		joinPlan.FullSchema.Columns = cols
+		fullNames := make(types.NameSlice, 0, len(joinPlan.FullNames)+len(fullCols))
+		fullNames = append(fullNames, joinPlan.FullNames[:insertPos]...)
+		for range fullCols {
+			fullNames = append(fullNames, types.EmptyName)
+		}
+		fullNames = append(fullNames, joinPlan.FullNames[insertPos:]...)
+		joinPlan.FullNames = fullNames
+		if joinPlan.JoinType == base.LeftOuterJoin || joinPlan.JoinType == base.FullOuterJoin {
+			util.ResetNotNullFlag(joinPlan.FullSchema, insertPos, insertPos+len(fullCols))
+		}
+	}
+	return hiddenCols
+}
+
+// attachScalarSubqueryToJoinRight wraps the right child of joinPlan with an
+// Apply that evaluates an uncorrelated scalar subquery and returns its hidden
+// output columns.
+func (b *PlanBuilder) attachScalarSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, np base.LogicalPlan, noDecorrelate bool) []*expression.Column {
+	rightPlan := joinPlan.Children()[1]
+	origRightLen := rightPlan.Schema().Len()
+	newRight := b.buildApplyWithJoinType(rightPlan, np, base.LeftOuterJoin, noDecorrelate)
+	return attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
+}
+
+// attachExistsSubqueryToJoinRight wraps the right child of joinPlan with a
+// LeftOuterSemiJoin Apply that evaluates an uncorrelated EXISTS subquery and
+// returns the hidden boolean column.
+func (b *PlanBuilder) attachExistsSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, np base.LogicalPlan, not, semiJoinRewrite, noDecorrelate bool) (*expression.Column, error) {
+	rightPlan := joinPlan.Children()[1]
+	origRightLen := rightPlan.Schema().Len()
+	newRight, err := b.buildSemiApply(rightPlan, np, nil, true, not, semiJoinRewrite, noDecorrelate)
+	if err != nil {
+		return nil, err
+	}
+	cols := attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
+	return cols[len(cols)-1], nil
 }
 
 // buildApplyWithJoinType builds apply plan with outerPlan and innerPlan, which apply join with particular join type for
@@ -6275,13 +6649,6 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	proj.SetOutputNames(make(types.NameSlice, len(p.OutputNames())))
 	copy(proj.OutputNames(), p.OutputNames())
 	copy(proj.Schema().Columns, p.Schema().Columns[:oldSchemaLen])
-	for i := len(proj.OutputNames()) - 1; i >= 0; i-- {
-		if proj.OutputNames()[i].ColName.L == model.ExtraCommitTSName.L {
-			proj.SetOutputNames(slices.Delete(proj.OutputNames(), i, i+1))
-			proj.Schema().Columns = slices.Delete(proj.Schema().Columns, i, i+1)
-			proj.Exprs = slices.Delete(proj.Exprs, i, i+1)
-		}
-	}
 	proj.SetChildren(p)
 	p = proj
 
@@ -6326,7 +6693,9 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	used := bitset.New(uint(p.Schema().Len()))
 	colRef := b.ctx.GetSessionVars().StmtCtx.ColRefFromUpdatePlan
 	for i, col := range p.Schema().Columns {
-		if _, ok := updatedAliases[p.OutputNames()[i].TblName.L]; ok || colRef.Has(int(col.UniqueID)) {
+		// The commit timestamp is outside the writable row, but assignments may read it.
+		_, updated := updatedAliases[p.OutputNames()[i].TblName.L]
+		if colRef.Has(int(col.UniqueID)) || (updated && col.ID != model.ExtraCommitTSID) {
 			used.Set(uint(i))
 		}
 	}
@@ -6454,6 +6823,7 @@ func isCTE(tlW *resolve.TableNameW) bool {
 }
 
 func (b *PlanBuilder) buildUpdateLists(ctx context.Context, tableList []*ast.TableName, list []*ast.Assignment, p base.LogicalPlan) (newList []*expression.Assignment, po base.LogicalPlan, allAssignmentsAreConstant bool, e error) {
+	defer b.enterMaskedValueContext()()
 	b.curClause = fieldList
 	// modifyColumns indicates which columns are in set list,
 	// and if it is set to `DEFAULT`
@@ -6580,6 +6950,9 @@ func (b *PlanBuilder) buildUpdateLists(ctx context.Context, tableList []*ast.Tab
 			}
 			newExpr, np, err = b.rewrite(ctx, assign.Expr, p, nil, true)
 			if err != nil {
+				return nil, nil, false, err
+			}
+			if err = b.checkMaskingPolicyRestrictOnAssignment(ctx, np, col, newExpr); err != nil {
 				return nil, nil, false, err
 			}
 			dependentColumnsModified[col.UniqueID] = true
@@ -6732,10 +7105,14 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		updatableList := make(map[string]bool)
 		tableNameByKey := make(map[string]*ast.TableName)
 		collectTableName(ds.TableRefs.TableRefs, &updatableList, &tableNameByKey)
+		defaultDB := sessionVars.CurrentDB
+		if stmtDB, ok := ctx.Value(preparedMultiDeleteDBKey{}).(string); ok {
+			defaultDB = stmtDB
+		}
 		for _, tn := range ds.Tables.Tables {
 			tb, canUpdate, foundMatch := resolveMultiDeleteTarget(
 				tn,
-				b.ctx.GetSessionVars().CurrentDB,
+				defaultDB,
 				updatableList,
 				tableNameByKey,
 			)
@@ -6883,6 +7260,8 @@ func getWindowName(name string) string {
 // so after the projection, window functions only needs to deal with columns.
 func (b *PlanBuilder) buildProjectionForWindow(ctx context.Context, p base.LogicalPlan, spec *ast.WindowSpec, args []ast.ExprNode, aggMap map[*ast.AggregateFuncExpr]int) (
 	_ base.LogicalPlan, _, _ []property.SortItem, newArgList []expression.Expression, err error) {
+	savedWindowKey := b.rewritingWindowKey
+	b.rewritingWindowKey = true
 	b.optFlag |= rule.FlagEliminateProjection
 
 	var partitionItems, orderItems []*ast.ByItem
@@ -6906,17 +7285,22 @@ func (b *PlanBuilder) buildProjectionForWindow(ctx context.Context, p base.Logic
 	propertyItems := make([]property.SortItem, 0, len(partitionItems)+len(orderItems))
 	p, propertyItems, err = b.buildByItemsForWindow(ctx, p, proj, partitionItems, propertyItems, aggMap)
 	if err != nil {
+		b.rewritingWindowKey = savedWindowKey
 		return nil, nil, nil, nil, err
 	}
 	lenPartition := len(propertyItems)
 	p, propertyItems, err = b.buildByItemsForWindow(ctx, p, proj, orderItems, propertyItems, aggMap)
+	b.rewritingWindowKey = savedWindowKey
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 
 	newArgList = make([]expression.Expression, 0, len(args))
 	for _, arg := range args {
+		// curClause may be HAVING here, but a window function is a result.
+		restoreClause := b.enterScalarSubqueryClause(fieldList)
 		newArg, np, err := b.rewrite(ctx, arg, p, aggMap, true)
+		restoreClause()
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -6959,7 +7343,9 @@ func (b *PlanBuilder) buildArgs4WindowFunc(ctx context.Context, p base.LogicalPl
 	// it's okay here because we only want to return the args used in window function
 	newColIndex := 0
 	for _, arg := range args {
+		restoreClause := b.enterScalarSubqueryClause(fieldList)
 		newArg, np, err := b.rewrite(ctx, arg, p, aggMap, true)
+		restoreClause()
 		if err != nil {
 			return nil, err
 		}
@@ -7220,6 +7606,15 @@ func sortWindowSpecs(groupedFuncs map[*ast.WindowSpec][]*ast.WindowFuncExpr, ord
 func (b *PlanBuilder) buildWindowFunctions(ctx context.Context, p base.LogicalPlan, groupedFuncs map[*ast.WindowSpec][]*ast.WindowFuncExpr, orderedSpec []*ast.WindowSpec, aggMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[*ast.WindowFuncExpr]int, error) {
 	if b.buildingCTE {
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
+	}
+	// Deriving a TopN needs a window function; the rule itself only visits the plan when the
+	// variable is on, so record it here to cover the default OFF case as well. A WINDOW clause
+	// that no function refers to builds no window operator.
+	for _, funcs := range groupedFuncs {
+		if len(funcs) > 0 {
+			b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDeriveTopN)
+			break
+		}
 	}
 	args := make([]ast.ExprNode, 0, 4)
 	windowMap := make(map[*ast.WindowFuncExpr]int)
@@ -7864,6 +8259,18 @@ func appendVisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl, col stri
 	})
 }
 
+// appendNormalTableVisitInfo is used when the name always refers to a normal table, view or sequence, even if there is
+// a local temporary table with the same name.
+func appendNormalTableVisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl string, err error) []visitInfo {
+	return append(vi, visitInfo{
+		privilege:            priv,
+		db:                   db,
+		table:                tbl,
+		err:                  err,
+		ignoreLocalTempTable: true,
+	})
+}
+
 func getInnerFromParenthesesAndUnaryPlus(expr ast.ExprNode) ast.ExprNode {
 	if pexpr, ok := expr.(*ast.ParenthesesExpr); ok {
 		return getInnerFromParenthesesAndUnaryPlus(pexpr.Expr)
@@ -7895,8 +8302,12 @@ func isJoinHintSupportedInMPPMode(preferJoinType uint) bool {
 func (b *PlanBuilder) buildCte(ctx context.Context, cte *ast.CommonTableExpression, isRecursive bool) (p base.LogicalPlan, err error) {
 	saveBuildingCTE := b.buildingCTE
 	b.buildingCTE = true
+	// Building the CTE body marks b.isCTE. A body without a FROM clause never
+	// resets it, so the enclosing query would skip AT RESULT masking.
+	saveIsCTE := b.isCTE
 	defer func() {
 		b.buildingCTE = saveBuildingCTE
+		b.isCTE = saveIsCTE
 	}()
 
 	if isRecursive {
@@ -8133,7 +8544,12 @@ func (b *PlanBuilder) adjustCTEPlanOutputName(p base.LogicalPlan, def *ast.Commo
 		}
 		for i, n := range def.ColNameList {
 			clonedNames[i].ColName = n
-			clonedNames[i].OrigColName = n
+			// Preserve OrigColName for masking policy lookup — it points to the
+			// real source column name, which is needed for policy resolution.
+			// Only set OrigColName when it wasn't already set by the CTE merge path.
+			if clonedNames[i].OrigColName.L == "" {
+				clonedNames[i].OrigColName = n
+			}
 		}
 	}
 	p.SetOutputNames(clonedNames)

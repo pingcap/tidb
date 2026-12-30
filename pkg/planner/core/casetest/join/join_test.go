@@ -25,6 +25,29 @@ import (
 )
 
 func TestSemiJoinOrder(t *testing.T) {
+	t.Run("prefix index inner aggregation", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		for _, tc := range []struct{ columnType, indexColumn string }{
+			{"blob(54)", "c0(58)"},
+			{"blob(54)", "c0(11)"},
+			{"varbinary(54)", "c0"},
+		} {
+			tk.MustExec("create table t0(c0 " + tc.columnType + " not null)")
+			tk.MustExec("create table t1(c0 " + tc.columnType + " not null)")
+			tk.MustExec("insert into t0 values (unhex('')),(unhex('')),(unhex('302E36313136373338343339313134343736')),(unhex('2D5E097B69')),(unhex('2D31353234393434393733')),(unhex('3147')),(unhex('')),(unhex('534A4959EC92A54F5075'))")
+			tk.MustExec("insert into t1 values " + strings.Repeat("(''),", 32) + "('-1524944973')")
+			tk.MustExec("create index i0 on t0(" + tc.indexColumn + ")")
+			tk.MustExec("analyze table t0,t1")
+			tk.MustExec("drop stats t0")
+			tk.MustExec("drop stats t1")
+			rows := make([]string, 33)
+			rows[32] = "-1524944973"
+			tk.MustQuery("select t1.c0 from t1 where t1.c0 in (select t0.c0 from t0)").Sort().Check(testkit.Rows(rows...))
+			tk.MustQuery("select ref0 from (select t1.c0 as ref0,t1.c0 in (select t0.c0 from t0) as ref1 from t1) s where ref1").Sort().Check(testkit.Rows(rows...))
+			tk.MustExec("drop table t0,t1")
+		}
+	})
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		tk.MustExec("use test;")
 		tk.MustExec("create table t1 (col0 int, col1 int);")
@@ -140,6 +163,68 @@ func TestJoinWithNullEQ(t *testing.T) {
          LEFT JOIN (SELECT (0) AS col_0
                           FROM tt0) as subQuery1 ON ((subQuery1.col_0) = (tt1.c0))
          INNER JOIN tt0 ON (subQuery1.col_0 <=> tt0.c0);`).Check(testkit.Rows())
+
+		// https://github.com/pingcap/tidb/issues/75523
+		// Merge join cannot run a join on a null-safe key, so with hash join disabled the
+		// join had no physical plan. The hash join must stay available for it.
+		tk.MustExec("create table n1(a int, b int);")
+		tk.MustExec("create table n2(a int, b int);")
+		tk.MustExec("insert into n1 values (1, 1), (2, null), (null, 3);")
+		tk.MustExec("insert into n2 values (1, 1), (null, 3), (4, 4);")
+		check := func() {
+			tk.MustQuery("select a from n1 intersect select a from n2").Sort().Check(testkit.Rows("1", "<nil>"))
+			tk.MustQuery("select a from n1 except select a from n2").Check(testkit.Rows("2"))
+			tk.MustQuery("select n1.a, n2.b from n1 join n2 on n1.a <=> n2.a").Sort().Check(testkit.Rows("1 1", "<nil> 3"))
+			tk.MustQuery("select n1.a, n2.b from n1 left join n2 on n1.a <=> n2.a and n1.b = n2.b").Sort().Check(
+				testkit.Rows("1 1", "2 <nil>", "<nil> 3"))
+			tk.MustQuery("select a from n1 where exists (select 1 from n2 where n1.a <=> n2.a)").Sort().Check(testkit.Rows("1", "<nil>"))
+			tk.MustQuery("select a from n1 where not exists (select 1 from n2 where n1.a <=> n2.a)").Check(testkit.Rows("2"))
+			// A CTE that is used twice is optimized inside a logical rule.
+			tk.MustQuery("with c as (select a from n1 intersect select a from n2) select count(*) from c x, c y").Check(testkit.Rows("4"))
+		}
+		check()
+		tk.MustExec("set tidb_opt_enable_hash_join = off")
+		check()
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustQuery("explain format = 'plan_tree' select n1.a from n1 join n2 on n1.a <=> n2.a").Check(testkit.Rows(
+			"HashJoin root  inner join, equal:[nulleq(test.n1.a, test.n2.a)]",
+			"├─TableReader(Build) root  data:TableFullScan",
+			"│ └─TableFullScan cop[tikv] table:n2 keep order:false, stats:pseudo",
+			"└─TableReader(Probe) root  data:TableFullScan",
+			"  └─TableFullScan cop[tikv] table:n1 keep order:false, stats:pseudo"))
+		// Joins that merge join can run still avoid the hash join.
+		tk.MustQuery("explain format = 'plan_tree' select n1.a from n1 join n2 on n1.a = n2.a").CheckNotContain("HashJoin")
+		tk.MustQuery("explain format = 'plan_tree' select n1.a from n1 join n2 on n1.a > n2.a").CheckNotContain("HashJoin")
+		tk.MustExec("set tidb_opt_enable_hash_join = on")
+
+		tk.MustQuery("select /*+ no_hash_join(n1, n2) */ n1.a, n2.b from n1 join n2 on n1.a <=> n2.a").Sort().Check(testkit.Rows("1 1", "<nil> 3"))
+		tk.MustQuery("show warnings").Check(testkit.Rows(
+			"Warning 1815 The NO_HASH_JOIN hint does not apply to a join that merge join cannot execute"))
+		tk.MustQuery("select /*+ no_hash_join(n1, n2) */ n1.a from n1 join n2 on n1.a = n2.a").Check(testkit.Rows("1"))
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		// A join that merge join can run does not get the hash join back when the
+		// hints remove both.
+		tk.MustContainErrMsg("select /*+ no_hash_join(n1, n2), no_merge_join(n1, n2) */ n1.a from n1 join n2 on n1.a = n2.a",
+			"Can't find a proper physical plan for this query")
+
+		// Only the hash join runs a full outer join, with any join key.
+		tk.MustExec("set tidb_enable_full_outer_join = on")
+		checkFull := func() {
+			tk.MustQuery("select n1.a, n2.a from n1 full outer join n2 on n1.a <=> n2.a").Sort().Check(
+				testkit.Rows("1 1", "2 <nil>", "<nil> 4", "<nil> <nil>"))
+			tk.MustQuery("select n1.a, n2.a from n1 full outer join n2 on n1.a = n2.a").Sort().Check(
+				testkit.Rows("1 1", "2 <nil>", "<nil> 4", "<nil> <nil>", "<nil> <nil>"))
+		}
+		checkFull()
+		tk.MustExec("set tidb_opt_enable_hash_join = off")
+		checkFull()
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustExec("set tidb_opt_enable_hash_join = on")
+		tk.MustQuery("select /*+ no_hash_join(n1, n2) */ n1.a, n2.a from n1 full outer join n2 on n1.a <=> n2.a").Sort().Check(
+			testkit.Rows("1 1", "2 <nil>", "<nil> 4", "<nil> <nil>"))
+		tk.MustQuery("show warnings").Check(testkit.Rows(
+			"Warning 1815 The NO_HASH_JOIN hint does not apply to a join that merge join cannot execute"))
+		tk.MustExec("set tidb_enable_full_outer_join = default")
 	})
 }
 

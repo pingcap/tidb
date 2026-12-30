@@ -187,6 +187,7 @@ var unRecoverableTable = map[string]map[string]struct{}{
 		// cannot be meaningfully restored into another cluster.
 		"tidb_mview_refresh_info":             {},
 		"tidb_mview_fast_refresh_source_info": {},
+		"tidb_mvservice_schedule_sync_state":  {},
 		"tidb_mlog_purge_info":                {},
 		"tidb_mview_refresh_hist":             {},
 		"tidb_mview_refresh_alert":            {},
@@ -208,8 +209,8 @@ var unRecoverableTable = map[string]map[string]struct{}{
 		"tidb_restore_registry": {},
 		// tidb_masking_policy contains table_id and column_id that reference other tables.
 		// Since BR may rewrite table IDs during restore, directly restoring this table's data
-		// would result in mismatched IDs. The table structure should be restored via DDL
-		// instead, similar to other DDL-related system tables.
+		// would result in mismatched IDs. BR backs it up with the other system tables but
+		// does not restore it; masking policies are recreated on the target cluster.
 		"tidb_masking_policy": {},
 	},
 	"sys": {

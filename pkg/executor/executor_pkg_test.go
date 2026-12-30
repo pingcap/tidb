@@ -18,9 +18,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -37,10 +39,13 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -50,8 +55,11 @@ import (
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/ranger"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/tableutil"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
 )
 
 // Note: it's a tricky way to export the `inspectionSummaryRules` and `inspectionRules` for unit test but invisible for normal code
@@ -59,6 +67,174 @@ var (
 	InspectionSummaryRules = inspectionSummaryRules
 	InspectionRules        = inspectionRules
 )
+
+func TestLastQueryInfoRedactsMaskedErrors(t *testing.T) {
+	const fixtureValue = "private-fixture"
+	const redactedConversion = "Truncated incorrect INTEGER value: '?'"
+	ctx := context.Background()
+	conversionErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", fixtureValue)
+	annotatedErr := errors.Annotate(table.ErrColumnCantNull.GenWithStackByArgs("c"), fixtureValue)
+	lengthErr := types.ErrDataTooLong.FastGen("Data Too Long, field len %d, data len %d", 5, 17)
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantMsg string
+		masked  bool
+	}{
+		{name: "ordinary statement", err: conversionErr, wantMsg: conversionErr.Error()},
+		{name: "protected statement", err: conversionErr, wantMsg: redactedConversion, masked: true},
+		{
+			name:    "protected statement with joined errors",
+			err:     errors.Join(errors.Join(conversionErr), annotatedErr, fmt.Errorf("another %s", fixtureValue), lengthErr),
+			wantMsg: redactedConversion,
+			masked:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContextDeprecated()
+			vars := sctx.GetSessionVars()
+			stmt := &ExecStmt{Ctx: sctx, GoCtx: ctx, StmtNode: &ast.SelectStmt{}}
+			if tc.masked {
+				vars.StmtCtx.SetRedactDiagnostics()
+			}
+			stmt.recordLastQueryInfo(tc.err, 0)
+			info, err := vars.GetSessionOrGlobalSystemVar(ctx, vardef.TiDBLastQueryInfo)
+			require.NoError(t, err)
+			require.Contains(t, info, `"error":`)
+			require.Contains(t, vars.LastQueryInfo.ErrMsg, tc.wantMsg)
+			if tc.masked {
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1292]")
+				require.NotContains(t, info, fixtureValue)
+			}
+			if tc.name == "protected statement with joined errors" {
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1048]")
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, "the error message is hidden because the statement reads a column masked by a masking policy")
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1406]")
+				require.NotContains(t, vars.LastQueryInfo.ErrMsg, "data len 17")
+			}
+		})
+	}
+}
+
+type traceStatementObserver struct {
+	*mock.Context
+	onExecute func()
+}
+
+func (s *traceStatementObserver) ExecuteStmt(context.Context, ast.StmtNode) (sqlexec.RecordSet, error) {
+	s.onExecute()
+	return nil, fmt.Errorf("synthetic statement error")
+}
+
+func TestTraceChildMaskingAndAuditClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		internal           bool
+		restrictedAtFetch  bool
+		inTraceStmtAtFetch bool
+	}{
+		{name: "user TRACE"},
+		{name: "internal TRACE", internal: true, restrictedAtFetch: true},
+		{name: "internal TRACE drained after session flags were restored", internal: true},
+		{name: "internal TRACE drained in another TRACE", internal: true, restrictedAtFetch: true, inTraceStmtAtFetch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContextDeprecated()
+			vars := sctx.GetSessionVars()
+			vars.InRestrictedSQL = tc.internal
+			b := &executorBuilder{sctx: sctx}
+			trace := b.buildTrace(&plannercore.Trace{StmtNode: &ast.SelectStmt{}}).(*TraceExec)
+			vars.InRestrictedSQL = tc.restrictedAtFetch
+			vars.InTraceStmt = tc.inTraceStmtAtFetch
+			called := false
+			se := &traceStatementObserver{
+				Context: sctx,
+				onExecute: func() {
+					called = true
+					require.True(t, vars.InRestrictedSQL, "the TRACE child should not emit a separate audit entry")
+					require.Equal(t, tc.internal, vars.SkipMaskingPolicy())
+				},
+			}
+			trace.executeChild(context.Background(), se)
+			require.True(t, called)
+			require.Equal(t, tc.restrictedAtFetch, vars.InRestrictedSQL)
+			require.Equal(t, tc.inTraceStmtAtFetch, vars.InTraceStmt)
+		})
+	}
+}
+
+func TestPrefetchUniqueIndicesWithRetainedTempPuts(t *testing.T) {
+	ctx := context.Background()
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	txn, err := store.Begin()
+	require.NoError(t, err)
+
+	const rowCount = 4
+	rows := make([]toBeCheckedRow, rowCount)
+	normalKeys := make([]kv.Key, rowCount)
+	tempKeys := make([]kv.Key, rowCount)
+	for i := range rows {
+		normalKeys[i] = tablecodec.EncodeIndexSeekKey(1, 1, []byte{byte(i)})
+		tempKeys[i] = normalKeys[i].Clone()
+		tablecodec.IndexKey2TempIndexKey(tempKeys[i])
+		value := tablecodec.EncodeHandleInUniqueIndexValue(kv.IntHandle(i+1), false)
+		tempValue := tablecodec.TempIndexValueElem{
+			Value: value, KeyVer: tablecodec.TempIndexKeyTypeMerge, Distinct: true,
+		}
+		require.NoError(t, txn.Set(normalKeys[i], value))
+		require.NoError(t, txn.Set(tempKeys[i], tempValue.Encode(nil)))
+		rows[i].uniqueKeys = []*keyValueWithDupInfo{{
+			newKey: tempKeys[i].Clone(), dupErr: kv.ErrKeyExists, tempKeyVer: tablecodec.TempIndexKeyTypeMerge,
+		}}
+	}
+	require.NoError(t, txn.Commit(ctx))
+
+	// Start with a cold snapshot and count RPCs below its cache.
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, txn.Rollback()) })
+	var gets, batchGets atomic.Int64
+	txn.SetOption(kv.RPCInterceptor, interceptor.NewRPCInterceptor(t.Name(), func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+		return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+			switch req.Type {
+			case tikvrpc.CmdGet:
+				gets.Add(1)
+			case tikvrpc.CmdBatchGet:
+				batchGets.Add(1)
+			}
+			return next(target, req)
+		}
+	}))
+	_, err = prefetchUniqueIndices(ctx, txn, rows)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, batchGets.Load())
+
+	sctx := mock.NewContext()
+	e := &InsertValues{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0)}
+	for i, row := range rows {
+		require.Equal(t, tempKeys[i], row.uniqueKeys[0].newKey)
+		ignored, err := e.handleDuplicateKey(ctx, txn, row.uniqueKeys[0], false, row)
+		require.NoError(t, err)
+		require.True(t, ignored)
+	}
+	require.Len(t, sctx.GetSessionVars().StmtCtx.GetWarnings(), rowCount)
+	require.Zero(t, gets.Load(), "retained temporary puts must not cause per-row normal-key RPCs")
+
+	// Same-statement changes must override the normal keys warmed by prefetch.
+	require.NoError(t, txn.GetMemBuffer().Delete(normalKeys[0]))
+	ignored, err := e.handleDuplicateKey(ctx, txn, rows[0].uniqueKeys[0], false, rows[0])
+	require.NoError(t, err)
+	require.False(t, ignored)
+	newOwner := kv.IntHandle(100)
+	require.NoError(t, txn.GetMemBuffer().Set(normalKeys[1], tablecodec.EncodeHandleInUniqueIndexValue(newOwner, false)))
+	owner, err := tables.FetchDuplicatedHandle(ctx, tempKeys[1], txn, tablecodec.TempIndexKeyTypeMerge)
+	require.NoError(t, err)
+	require.Equal(t, newOwner, owner)
+	require.Zero(t, gets.Load())
+	require.EqualValues(t, 1, batchGets.Load())
+}
 
 func TestDecodeOldRowValToChunkWithExtraCommitTS(t *testing.T) {
 	sctx := mock.NewContext()
@@ -600,7 +776,7 @@ func TestBuildKvRangesForIndexJoinWithoutCwc(t *testing.T) {
 
 	keyOff2IdxOff := []int{1, 3}
 	ctx := mock.NewContext()
-	kvRanges, err := buildKvRangesForIndexJoin(ctx.GetDistSQLCtx(), ctx.GetRangerCtx(), 0, 0, joinKeyRows, indexRanges, keyOff2IdxOff, nil, nil, nil)
+	kvRanges, err := (&dataReaderBuilder{}).buildKvRangesForIndexJoin(ctx.GetDistSQLCtx(), ctx.GetRangerCtx(), 0, 0, joinKeyRows, indexRanges, keyOff2IdxOff, nil, nil, nil)
 	require.NoError(t, err)
 	// Check the kvRanges is in order.
 	for i, kvRange := range kvRanges {
@@ -630,7 +806,7 @@ func TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker(t *testing.T) {
 		keyOff2IdxOff := []int{1, 3}
 		ctx := mock.NewContext()
 		memTracker := memory.NewTracker(memory.LabelForIndexWorker, -1)
-		kvRanges, err := buildKvRangesForIndexJoin(ctx.GetDistSQLCtx(), ctx.GetRangerCtx(), 0, 0, joinKeyRows, indexRanges, keyOff2IdxOff, nil, memTracker, nil)
+		kvRanges, err := (&dataReaderBuilder{}).buildKvRangesForIndexJoin(ctx.GetDistSQLCtx(), ctx.GetRangerCtx(), 0, 0, joinKeyRows, indexRanges, keyOff2IdxOff, nil, memTracker, nil)
 		require.NoError(t, err)
 		// Check the kvRanges is in order.
 		for i, kvRange := range kvRanges {
@@ -652,7 +828,7 @@ func TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker(t *testing.T) {
 		keyOff2IdxOff := []int{1, 3}
 		ctx := mock.NewContext()
 		memTracker := memory.NewTracker(memory.LabelForIndexWorker, -1)
-		kvRanges, err := buildKvRangesForIndexJoin(ctx.GetDistSQLCtx(), ctx.GetRangerCtx(), 0, 0, joinKeyRows, indexRanges, keyOff2IdxOff, nil, memTracker, nil)
+		kvRanges, err := (&dataReaderBuilder{}).buildKvRangesForIndexJoin(ctx.GetDistSQLCtx(), ctx.GetRangerCtx(), 0, 0, joinKeyRows, indexRanges, keyOff2IdxOff, nil, memTracker, nil)
 		require.NoError(t, err)
 		// Check the kvRanges is in order.
 		for i, kvRange := range kvRanges {
@@ -769,7 +945,7 @@ func TestErrLevelsForResetStmtContext(t *testing.T) {
 		{
 			name:    "strict,write",
 			sqlMode: mysql.ModeStrictAllTables | mysql.ModeErrorForDivisionByZero,
-			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}},
+			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}, &ast.RefreshMaterializedViewImplementStmt{}},
 			levels: func() (l errctx.LevelMap) {
 				l[errctx.ErrGroupTruncate] = errctx.LevelError
 				l[errctx.ErrGroupDupKey] = errctx.LevelError
@@ -784,7 +960,7 @@ func TestErrLevelsForResetStmtContext(t *testing.T) {
 		{
 			name:    "non-strict,write",
 			sqlMode: mysql.ModeErrorForDivisionByZero,
-			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}},
+			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}, &ast.RefreshMaterializedViewImplementStmt{}},
 			levels: func() (l errctx.LevelMap) {
 				l[errctx.ErrGroupTruncate] = errctx.LevelWarn
 				l[errctx.ErrGroupDupKey] = errctx.LevelError
@@ -844,7 +1020,7 @@ func TestErrLevelsForResetStmtContext(t *testing.T) {
 		{
 			name:    "strict without error_for_division_by_zero,write",
 			sqlMode: mysql.ModeStrictAllTables,
-			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}},
+			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}, &ast.RefreshMaterializedViewImplementStmt{}},
 			levels: func() (l errctx.LevelMap) {
 				l[errctx.ErrGroupTruncate] = errctx.LevelError
 				l[errctx.ErrGroupDupKey] = errctx.LevelError
@@ -1038,6 +1214,17 @@ func TestAddUnchangedKeysForLockByRow_GlobalIndexNewTableID(t *testing.T) {
 	gotKeys := sctx.GetSessionVars().TxnCtx.CollectUnchangedKeysForXLock(nil)
 	require.Len(t, gotKeys, 1)
 	require.Equal(t, expectedKey, []byte(gotKeys[0]))
+
+	// REPLACE passes the already selected physical partition to the lock helper.
+	for _, lockTable := range []table.Table{tbl, physicalTbl} {
+		sctx.GetSessionVars().TxnCtx.ResetUnchangedKeysForLock()
+		count, err = addUnchangedKeysForLockByRow(sctx, lockTable, h, row, lockRowKey)
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		gotKeys = sctx.GetSessionVars().TxnCtx.CollectUnchangedKeysForXLock(nil)
+		require.Len(t, gotKeys, 1)
+		require.Equal(t, []byte(tablecodec.EncodeRowKeyWithHandle(physicalID, h)), []byte(gotKeys[0]))
+	}
 }
 
 func TestStrictNotNullCheckForInsert(t *testing.T) {

@@ -31,10 +31,12 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/executor/join/joinversion"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/objstore/endpoint"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -180,6 +182,24 @@ func getForeignKeyCheckInSharedLockSession(s *SessionVars) (string, error) {
 		return s.GlobalVarsAccessor.GetGlobalSysVar(vardef.TiDBForeignKeyCheckInSharedLock)
 	}
 	return BoolToOnOff(vardef.DefTiDBForeignKeyCheckInSharedLock), nil
+}
+
+func classicTaskConcurrencyVars() []*SysVar {
+	if kerneltype.IsNextGen() {
+		return nil
+	}
+	return []*SysVar{
+		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDDLReorgTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: vardef.MaxDDLReorgTaskConcurrency,
+			SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+				vardef.DDLReorgTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
+				return nil
+			}},
+		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDXFTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: proto.MaxConcurrentTaskUpperBound,
+			SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+				vardef.DXFTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
+				return nil
+			}},
+	}
 }
 
 // All system variables declared here are ordered by their scopes, which follow the order of scopes below:
@@ -1014,6 +1034,32 @@ var defaultSysVars = []*SysVar{
 			return stmtsummaryv2.SetHistorySize(TidbOptInt(val, vardef.DefTiDBStmtSummaryHistorySize))
 		}},
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBStorageClassTransitionHistorySize, Value: strconv.Itoa(vardef.DefTiDBStorageClassTransitionHistorySize), Type: vardef.TypeInt, MinValue: 100, MaxValue: 100000},
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBStorageClassIntervalRecalcPeriod, Value: vardef.DefTiDBStorageClassIntervalRecalcPeriod.String(), Type: vardef.TypeDuration, MinValue: 0, MaxValue: uint64(time.Hour * 24 * 365),
+		Validation: func(vars *SessionVars, normalizedValue string, originalValue string, _ vardef.ScopeFlag) (string, error) {
+			// 0 disables the recalculation; other values are at least 10m. A negative
+			// value is rejected instead of silently disabling the recalculation.
+			if original, err := time.ParseDuration(originalValue); err == nil && original < 0 {
+				return normalizedValue, ErrWrongValueForVar.GenWithStackByArgs(vardef.TiDBStorageClassIntervalRecalcPeriod, originalValue)
+			}
+			const minPeriod = 10 * time.Minute
+			period, err := time.ParseDuration(normalizedValue)
+			if err != nil {
+				return normalizedValue, err
+			}
+			if period > 0 && period < minPeriod {
+				vars.StmtCtx.AppendWarning(ErrTruncatedWrongValue.FastGenByArgs(vardef.TiDBStorageClassIntervalRecalcPeriod, originalValue))
+				return minPeriod.String(), nil
+			}
+			return normalizedValue, nil
+		},
+		SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+			period, err := time.ParseDuration(val)
+			if err != nil {
+				return err
+			}
+			vardef.StorageClassIntervalRecalcPeriod.Store(int64(period))
+			return nil
+		}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeInstance, Name: vardef.TiDBStmtSummaryMaxStmtCount, Value: strconv.Itoa(vardef.DefTiDBStmtSummaryMaxStmtCount), Type: vardef.TypeInt, MinValue: 1, MaxValue: math.MaxInt16, AllowEmpty: true,
 		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
 			return stmtsummaryv2.SetMaxStmtCount(TidbOptInt(val, vardef.DefTiDBStmtSummaryMaxStmtCount))
@@ -1322,12 +1368,10 @@ var defaultSysVars = []*SysVar{
 		Name:  vardef.TiDBEnableAutoAnalyzePriorityQueue,
 		Value: BoolToOnOff(vardef.DefTiDBEnableAutoAnalyzePriorityQueue),
 		Type:  vardef.TypeBool,
-		GetGlobal: func(_ context.Context, s *SessionVars) (string, error) {
-			return BoolToOnOff(vardef.EnableAutoAnalyzePriorityQueue.Load()), nil
-		},
-		SetGlobal: func(_ context.Context, s *SessionVars, val string) error {
-			vardef.EnableAutoAnalyzePriorityQueue.Store(TiDBOptOn(val))
-			return nil
+		// An older version may have persisted OFF, but auto analyze always uses
+		// the priority queue now.
+		GetGlobal: func(context.Context, *SessionVars) (string, error) {
+			return vardef.On, nil
 		},
 		Validation: func(s *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
 			if !TiDBOptOn(normalizedValue) {
@@ -1803,23 +1847,22 @@ var defaultSysVars = []*SysVar{
 			return err
 		},
 		Validation: func(vars *SessionVars, normalizedValue string, originalValue string, scope vardef.ScopeFlag) (string, error) {
-			// Check if auto-analyze and auto-analyze priority queue are enabled
-			enableAutoAnalyze := vardef.RunAutoAnalyze.Load()
-			enableAutoAnalyzePriorityQueue := vardef.EnableAutoAnalyzePriorityQueue.Load()
-
-			// Validate that both required settings are enabled
-			if !enableAutoAnalyze || !enableAutoAnalyzePriorityQueue {
+			if !vardef.RunAutoAnalyze.Load() {
 				return originalValue, errors.Errorf(
-					"cannot set %s: requires both tidb_enable_auto_analyze and tidb_enable_auto_analyze_priority_queue to be true. Current values: tidb_enable_auto_analyze=%v, tidb_enable_auto_analyze_priority_queue=%v",
+					"cannot set %s: requires tidb_enable_auto_analyze to be true",
 					vardef.TiDBAutoAnalyzeConcurrency,
-					enableAutoAnalyze,
-					enableAutoAnalyzePriorityQueue,
 				)
 			}
 
 			return normalizedValue, nil
 		},
 	},
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableDistTaskAutoAnalyze, Value: BoolToOnOff(vardef.DefTiDBEnableDistTaskAutoAnalyze), Type: vardef.TypeBool, SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+		vardef.EnableDistTaskAutoAnalyze.Store(TiDBOptOn(val))
+		return nil
+	}, GetGlobal: func(_ context.Context, _ *SessionVars) (string, error) {
+		return BoolToOnOff(vardef.EnableDistTaskAutoAnalyze.Load()), nil
+	}},
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableMDL, Value: BoolToOnOff(vardef.DefTiDBEnableMDL), Type: vardef.TypeBool, SetGlobal: func(_ context.Context, vars *SessionVars, val string) error {
 		if vardef.IsMDLEnabled() != TiDBOptOn(val) {
 			err := SwitchMDL(TiDBOptOn(val))
@@ -2067,6 +2110,13 @@ var defaultSysVars = []*SysVar{
 		MinValue:                0,
 		MaxValue:                math.MaxUint64,
 		IsHintUpdatableVerified: true,
+		Validation: func(_ *SessionVars, normalizedValue string, _ string, _ vardef.ScopeFlag) (string, error) {
+			// The NextGen storage engine does not enforce the pushed-down budget.
+			if kerneltype.IsNextGen() && TidbOptUint64(normalizedValue, 0) > 0 {
+				return "0", ErrNotSupportedInNextGen.FastGenByArgs(vardef.TiDBMaxKeysRead)
+			}
+			return normalizedValue, nil
+		},
 		SetSession: func(s *SessionVars, val string) error {
 			s.MaxKeysRead = TidbOptUint64(val, 0)
 			return nil
@@ -2403,6 +2453,10 @@ var defaultSysVars = []*SysVar{
 			s.SetAllowPreferRangeScan(TiDBOptOn(val))
 			return nil
 		}},
+	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBOptEnableSkipScan, Value: BoolToOnOff(vardef.DefOptEnableSkipScan), Type: vardef.TypeBool, SetSession: func(s *SessionVars, val string) error {
+		s.SetEnableSkipScan(TiDBOptOn(val))
+		return nil
+	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBOptLimitPushDownThreshold, Value: strconv.Itoa(vardef.DefOptLimitPushDownThreshold), Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: math.MaxInt32, SetSession: func(s *SessionVars, val string) error {
 		s.LimitPushDownThreshold = TidbOptInt64(val, vardef.DefOptLimitPushDownThreshold)
 		return nil
@@ -2848,6 +2902,10 @@ var defaultSysVars = []*SysVar{
 	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBEnableVectorizedExpression, Value: BoolToOnOff(vardef.DefEnableVectorizedExpression), Type: vardef.TypeBool, SetSession: func(s *SessionVars, val string) error {
 		s.EnableVectorizedExpression = TiDBOptOn(val)
+		return nil
+	}},
+	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBEnableOnDuplicateExpressionReuse, Value: BoolToOnOff(vardef.DefTiDBEnableOnDuplicateExpressionReuse), Type: vardef.TypeBool, SetSession: func(s *SessionVars, val string) error {
+		s.EnableOnDuplicateExprReuse = TiDBOptOn(val)
 		return nil
 	}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBEnableTiKVShortCircuitExpression, Value: BoolToOnOff(vardef.DefTiDBEnableTiKVShortCircuitExpression), Type: vardef.TypeBool, SetSession: func(s *SessionVars, val string) error {
@@ -3393,6 +3451,15 @@ var defaultSysVars = []*SysVar{
 		vardef.DDLDiskQuota.Store(TidbOptUint64(val, vardef.DefTiDBDDLDiskQuota))
 		return nil
 	}},
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBCloudStorageAllowedEndpoints, Value: "", Type: vardef.TypeStr,
+		Validation: func(_ *SessionVars, value, _ string, _ vardef.ScopeFlag) (string, error) {
+			normalized, ok := endpoint.Normalize(value)
+			if !ok {
+				// Invalid entries may be URLs containing credentials.
+				return "", ErrWrongValueForVar.GenWithStackByArgs(vardef.TiDBCloudStorageAllowedEndpoints, "expected comma-separated hosts, wildcard domains like *.example.com, or *")
+			}
+			return normalized, nil
+		}},
 	// can't assign validate function here. Because validation function will run after GetGlobal function
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBCloudStorageURI, Value: "", Type: vardef.TypeStr, GetGlobal: func(ctx context.Context, sv *SessionVars) (string, error) {
 		cloudStorageURI := vardef.CloudStorageURI.Load()
@@ -3547,6 +3614,23 @@ var defaultSysVars = []*SysVar{
 		return nil
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
 		return BoolToOnOff(vardef.IgnoreInlistPlanDigest.Load()), nil
+	}},
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableAffinityTableGroup, Value: BoolToOnOff(vardef.DefTiDBEnableAffinityTableGroup), Type: vardef.TypeBool, SetGlobal: func(_ context.Context, _ *SessionVars, s string) error {
+		// The session checks the cluster capability on the explicit SET GLOBAL path.
+		vardef.EnableAffinityTableGroup.Store(TiDBOptOn(s))
+		return nil
+	}, GetGlobal: func(context.Context, *SessionVars) (string, error) {
+		return BoolToOnOff(vardef.EnableAffinityTableGroup.Load()), nil
+	}},
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBAffinityTableGroupMaxGlobalID, Value: strconv.FormatInt(vardef.DefTiDBAffinityTableGroupMaxGlobalID, 10), Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: vardef.MaxTiDBAffinityTableGroupMaxGlobalID, SetGlobal: func(_ context.Context, _ *SessionVars, s string) error {
+		val, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		vardef.AffinityTableGroupMaxGlobalID.Store(val)
+		return nil
+	}, GetGlobal: func(context.Context, *SessionVars) (string, error) {
+		return strconv.FormatInt(vardef.AffinityTableGroupMaxGlobalID.Load(), 10), nil
 	}},
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobEnable, Value: BoolToOnOff(vardef.DefTiDBTTLJobEnable), Type: vardef.TypeBool, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 		vardef.EnableTTLJob.Store(TiDBOptOn(s))
@@ -4203,6 +4287,18 @@ var defaultSysVars = []*SysVar{
 		s.EnableLazyCursorFetch = TiDBOptOn(val)
 		return nil
 	}},
+	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBEnableSelectForShare, Value: BoolToOnOff(vardef.DefTiDBEnableSelectForShare), Type: vardef.TypeBool,
+		Validation: func(_ *SessionVars, normalizedValue, originalValue string, _ vardef.ScopeFlag) (string, error) {
+			// Classic upgrades TiKV first. NextGen needs a storage capability check.
+			if kerneltype.IsNextGen() && TiDBOptOn(normalizedValue) {
+				// Relaxed session initialization keeps the normalized value even on error.
+				return vardef.Off, ErrWrongValueForVar.GenWithStackByArgs(vardef.TiDBEnableSelectForShare, originalValue)
+			}
+			return normalizedValue, nil
+		}, SetSession: func(s *SessionVars, val string) error {
+			s.EnableSelectForShare = TiDBOptOn(val)
+			return nil
+		}},
 	{Scope: vardef.ScopeGlobal | vardef.ScopeSession, Name: vardef.TiDBEnableSharedLockPromotion, Value: BoolToOnOff(vardef.DefTiDBEnableSharedLockPromotion), Type: vardef.TypeBool, SetSession: func(s *SessionVars, val string) error {
 		if s.NoopFuncsMode != OffInt && TiDBOptOn(val) {
 			logutil.BgLogger().Warn("tidb_enable_shared_lock_promotion set to on would override tidb_enable_noop_functions on")

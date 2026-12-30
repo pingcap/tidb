@@ -287,6 +287,7 @@ func (t *TableInfo) Clone() *TableInfo {
 	nt := *t
 	nt.Columns = make([]*ColumnInfo, len(t.Columns))
 	nt.Indices = make([]*IndexInfo, len(t.Indices))
+	nt.Constraints = nil
 	nt.ForeignKeys = nil
 
 	for i := range t.Columns {
@@ -295,6 +296,13 @@ func (t *TableInfo) Clone() *TableInfo {
 
 	for i := range t.Indices {
 		nt.Indices[i] = t.Indices[i].Clone()
+	}
+
+	if len(t.Constraints) > 0 {
+		nt.Constraints = make([]*ConstraintInfo, len(t.Constraints))
+		for i := range t.Constraints {
+			nt.Constraints[i] = t.Constraints[i].Clone()
+		}
 	}
 
 	if len(t.ForeignKeys) > 0 {
@@ -1366,6 +1374,17 @@ func (pi *PartitionInfo) IDsInDDLToIgnore() []int64 {
 			}
 			return ids
 		}
+	case ActionReorganizePartition, ActionRemovePartitioning, ActionAlterTablePartitioning:
+		// Reorganize-family DDLs populate DroppingDefinitions before backfill;
+		// Definitions still includes them during StateDeleteOnly/WriteOnly/WriteReorganization.
+		// Only ignore them once backfill swaps Definitions (StateDeleteReorganization/StatePublic).
+		if (pi.DDLState == StateDeleteReorganization || pi.DDLState == StatePublic) && len(pi.DroppingDefinitions) > 0 {
+			ids := make([]int64, 0, len(pi.DroppingDefinitions))
+			for _, def := range pi.DroppingDefinitions {
+				ids = append(ids, def.ID)
+			}
+			return ids
+		}
 	case ActionAddTablePartition:
 		// TODO: Add tests for ADD PARTITION multi-domain with Global Index!
 		if len(pi.AddingDefinitions) > 0 {
@@ -1451,6 +1470,9 @@ type ConstraintInfo struct {
 
 // Clone clones ConstraintInfo.
 func (ci *ConstraintInfo) Clone() *ConstraintInfo {
+	if ci == nil {
+		return nil
+	}
 	nci := *ci
 
 	nci.ConstraintCols = slices.Clone(ci.ConstraintCols)
@@ -1687,6 +1709,16 @@ func (t *SoftdeleteInfo) Clone() *SoftdeleteInfo {
 type TableAffinityInfo struct {
 	// Level indicates the affinity level of the table.
 	Level string `json:"level"`
+	// GroupID and GroupName refer to the affinity table group of a member table.
+	// The ID identifies the group, and the name is only for display.
+	GroupID   int64  `json:"group_id,omitempty"`
+	GroupName string `json:"group_name,omitempty"`
+}
+
+// IsAffinityTableGroupMember returns whether the table is a member of an
+// affinity table group. A member has no PD affinity groups of its own.
+func (t *TableInfo) IsAffinityTableGroupMember() bool {
+	return t.Affinity != nil && t.Affinity.Level == ast.TableAffinityLevelPartitionGroup
 }
 
 // NewTableAffinityInfoWithLevel creates a new TableAffinityInfo with level

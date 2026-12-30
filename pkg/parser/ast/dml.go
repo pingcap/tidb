@@ -681,6 +681,11 @@ type SelectLockInfo struct {
 	Tables   []*TableName
 }
 
+// IsForShare reports whether the statement requests a shared locking read.
+func (n *SelectLockInfo) IsForShare() bool {
+	return n != nil && (n.LockType == SelectLockForShare || n.LockType == SelectLockForShareNoWait || n.LockType == SelectLockForShareSkipLocked)
+}
+
 // Hash64 implements the cascades/base.Hasher.<0th> interface.
 func (n *SelectLockInfo) Hash64(h util.IHasher) {
 	h.HashInt(int(n.LockType))
@@ -3241,6 +3246,9 @@ const (
 	ShowDistributionJobs
 	ShowAffinity
 	ShowStorageClassTransitions
+	ShowAffinityTableGroups
+	ShowAffinityTableGroupStatus
+	ShowCreateAffinityTableGroup
 	// showTpCount is the count of all kinds of `SHOW` statements.
 	showTpCount
 )
@@ -3294,9 +3302,11 @@ type ShowStmt struct {
 	ShowGroupKey string // Used for `SHOW IMPORT GROUP <GROUP_KEY>` syntax
 
 	ImportJobID  *int64 // Used for `SHOW IMPORT JOB <ID>` syntax
-	ImportJobRaw bool   // Used for `SHOW RAW IMPORT JOB(S)` syntax
+	RawImportJob bool   // Used for `SHOW RAW IMPORT JOB(S)` syntax
 
 	DistributionJobID *int64 // Used for `SHOW DISTRIBUTION JOB <ID>` syntax
+
+	AffinityTableGroupName string // Used for `SHOW AFFINITY TABLE GROUP STATUS <name>` and `SHOW CREATE AFFINITY TABLE GROUP <name>` syntax
 }
 
 // Restore implements Node interface.
@@ -3393,6 +3403,18 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 	case ShowCreateResourceGroup:
 		ctx.WriteKeyWord("CREATE RESOURCE GROUP ")
 		ctx.WriteName(n.ResourceGroupName)
+	case ShowCreateAffinityTableGroup:
+		ctx.WriteKeyWord("CREATE AFFINITY TABLE GROUP ")
+		ctx.WriteName(n.AffinityTableGroupName)
+	case ShowAffinityTableGroupStatus:
+		ctx.WriteKeyWord("AFFINITY TABLE GROUP STATUS ")
+		ctx.WriteName(n.AffinityTableGroupName)
+		if n.Where != nil {
+			ctx.WriteKeyWord(" WHERE ")
+			if err := n.Where.Restore(ctx); err != nil {
+				return errors.Annotate(err, "An error occurred while restore ShowStmt.Where")
+			}
+		}
 	case ShowCreateUser:
 		ctx.WriteKeyWord("CREATE USER ")
 		if err := n.User.Restore(ctx); err != nil {
@@ -3541,7 +3563,7 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord(" PARTITION ")
 		ctx.WriteName(n.Partition.String())
 	case ShowImportJobs:
-		if n.ImportJobRaw {
+		if n.RawImportJob {
 			ctx.WriteKeyWord("RAW ")
 		}
 		if n.ImportJobID != nil {
@@ -3697,6 +3719,8 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 			ctx.WriteKeyWord("REPLICA STATUS")
 		case ShowStorageClassTransitions:
 			ctx.WriteKeyWord("STORAGE_CLASS TRANSITIONS")
+		case ShowAffinityTableGroups:
+			ctx.WriteKeyWord("AFFINITY TABLE GROUPS")
 		default:
 			return errors.New("Unknown ShowStmt type")
 		}

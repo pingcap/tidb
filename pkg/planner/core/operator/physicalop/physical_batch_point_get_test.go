@@ -17,12 +17,46 @@ package physicalop
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBatchPointGetOperatorInfoRedaction(t *testing.T) {
+	for _, testCase := range []struct {
+		name              string
+		redactMode        string
+		readsMaskedColumn bool
+		expectedHandles   string
+	}{
+		{name: "off", redactMode: "OFF", expectedHandles: "[12 13]"},
+		{name: "on", redactMode: "ON", expectedHandles: "[? ?]"},
+		{name: "marker", redactMode: "MARKER", expectedHandles: "[‹12› ‹13›]"},
+		{name: "masked column with off", redactMode: "OFF", readsMaskedColumn: true, expectedHandles: "[? ?]"},
+		{name: "masked column with on", redactMode: "ON", readsMaskedColumn: true, expectedHandles: "[? ?]"},
+		{name: "masked column with marker", redactMode: "MARKER", readsMaskedColumn: true, expectedHandles: "[? ?]"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := mock.NewContext()
+			vars := ctx.GetSessionVars()
+			vars.EnableRedactLog = testCase.redactMode
+			vars.StmtCtx.ReadsMaskedColumn = testCase.readsMaskedColumn
+			plan := &BatchPointGetPlan{
+				TblInfo: &model.TableInfo{},
+				Handles: []kv.Handle{kv.IntHandle(12), kv.IntHandle(13)},
+			}
+			plan.Init(ctx.GetPlanCtx(), nil, expression.NewSchema(), nil, 0)
+
+			require.Equal(t, "handle:"+testCase.expectedHandles+", keep order:false, desc:false", plan.OperatorInfo(false))
+			require.Equal(t, "handle:?, keep order:false, desc:false", plan.OperatorInfo(true))
+			require.Equal(t, testCase.redactMode, vars.EnableRedactLog)
+		})
+	}
+}
 
 func TestPruneCommonHandleDuplicateValues(t *testing.T) {
 	fieldType := types.NewFieldType(mysql.TypeVarchar)

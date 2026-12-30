@@ -510,6 +510,31 @@ func TestParallelApplyCorrectness(t *testing.T) {
 
 	tk.MustExec("set tidb_enable_parallel_apply=false")
 	tk.MustQuery(sql).Sort().Check(testkit.Rows("1", "3"))
+
+	// Closing a correlated reader must still allow it to rebuild ranges for the
+	// next outer row, including variable-width common handles.
+	tk.MustExec("set tidb_enable_parallel_apply=true")
+	tk.MustExec("set tidb_executor_concurrency=2")
+	tk.MustExec("set tidb_mem_quota_apply_cache=0")
+	tk.MustExec("create table apply_outer(k varbinary(32))")
+	tk.MustExec("insert into apply_outer values ('a'), ('b'), ('c'), ('missing'), ('a'), ('b')")
+	for _, clustered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("correlated reader clustered=%v", clustered), func(t *testing.T) {
+			key, index, scan := "key idx(k)", "idx", "IndexLookUp"
+			if clustered {
+				key, index, scan = "primary key(k) clustered", "primary", "TableRangeScan"
+			}
+			tk.MustExec("create table apply_inner(k varbinary(32), v int, " + key + ")")
+			tk.MustExec("insert into apply_inner values ('a', 11), ('b', 22), ('c', 33)")
+			query := "select o.k, (select /*+ NO_DECORRELATE() */ sum(v) from apply_inner i use index(" +
+				index + ") where i.k=o.k) from apply_outer o"
+			plan := fmt.Sprint(tk.MustQuery("explain " + query).Rows())
+			require.Contains(t, plan, "Apply")
+			require.Contains(t, plan, scan)
+			tk.MustQuery(query).Sort().Check(testkit.Rows("a 11", "a 11", "b 22", "b 22", "c 33", "missing <nil>"))
+			tk.MustExec("drop table apply_inner")
+		})
+	}
 }
 
 func TestParallelApplyCancelInflight(t *testing.T) {

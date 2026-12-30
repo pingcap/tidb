@@ -685,7 +685,7 @@ v1	CREATE TEMPORARY TABLE `v1` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 create temporary table s1 (cs1 int);
 show create sequence s1;
-Table	Create Table
+Sequence	Create Sequence
 s1	CREATE SEQUENCE `s1` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
 show create table s1;
 Table	Create Table

@@ -33,7 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
-	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	basic "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -180,7 +180,11 @@ func (s *recordingSessionContext) GetRestrictedSQLExecutor() sqlexec.RestrictedS
 	return s
 }
 
-func (s *recordingSessionContext) ExecuteInternal(_ context.Context, sql string, _ ...any) (sqlexec.RecordSet, error) {
+func (s *recordingSessionContext) ExecuteInternal(ctx context.Context, sql string, _ ...any) (sqlexec.RecordSet, error) {
+	// Match session.ExecuteStmt, which rejects canceled contexts before executing SQL.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.executedSQL = append(s.executedSQL, sql)
 	if err, ok := s.execErrs[sql]; ok {
 		return nil, err
@@ -427,6 +431,10 @@ func (m *mockMVServiceHelper) TryBackoffPurgeManualCancel(_ context.Context, _ b
 	return m.purgeManualCancelBackoffApplied, m.purgeManualCancelBackoffNext, m.purgeManualCancelBackoffErr
 }
 
+func (*mockMVServiceHelper) RepairPendingMVSchedules(context.Context, basic.SessionPool) error {
+	return nil
+}
+
 func (m *mockMVServiceHelper) LoadAllTiDBMVLogPurge(context.Context, basic.SessionPool) (map[int64]*mlogPurgeTask, error) {
 	m.fetchLogsCalls.Add(1)
 	if m.fetchLogsErr != nil {
@@ -435,7 +443,7 @@ func (m *mockMVServiceHelper) LoadAllTiDBMVLogPurge(context.Context, basic.Sessi
 	return m.fetchLogs, nil
 }
 
-func (m *mockMVServiceHelper) LoadAllTiDBMVRefresh(context.Context, basic.SessionPool) (map[int64]*mviewTask, error) {
+func (m *mockMVServiceHelper) LoadAllTiDBMVRefresh(context.Context, basic.SessionPool, bool) (map[int64]*mviewTask, error) {
 	m.fetchViewCalls.Add(1)
 	if m.fetchViewsErr != nil {
 		return nil, m.fetchViewsErr
@@ -728,7 +736,6 @@ func setThreeNodeRefreshAlertOwnersForTest(svc *MVService, selfID string) {
 }
 
 type recordingStatsHandle struct {
-	statstypes.StatsHandle
 	stats map[int64]*statistics.Table
 }
 
@@ -740,6 +747,8 @@ func (h *recordingStatsHandle) GetNonPseudoPhysicalTableStats(physicalTableID in
 	statsTbl, ok := h.stats[physicalTableID]
 	return statsTbl, ok
 }
+
+func (h *recordingStatsHandle) ProcIDs() statsutil.AutoAnalyzeProcIDGenerator { return h }
 
 func (*recordingStatsHandle) AutoAnalyzeProcID() uint64 { return 1 }
 

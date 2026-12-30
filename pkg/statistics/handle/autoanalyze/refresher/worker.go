@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
+	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/priorityqueue"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
-	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
 	"go.uber.org/zap"
 )
@@ -31,9 +31,9 @@ import (
 //
 //nolint:fieldalignment
 type worker struct {
-	statsHandle    statstypes.StatsHandle
-	sysProcTracker sysproctrack.Tracker
-	wg             util.WaitGroupWrapper
+	pool   statsutil.SessionPool
+	runner *exec.Runner
+	wg     util.WaitGroupWrapper
 
 	mu sync.Mutex
 	// mu is used to protect the following fields.
@@ -41,11 +41,16 @@ type worker struct {
 	maxConcurrency int
 }
 
-// NewWorker creates a new worker.
-func NewWorker(statsHandle statstypes.StatsHandle, sysProcTracker sysproctrack.Tracker, maxConcurrency int) *worker {
+// NewWorker creates a new worker that runs the jobs in the sessions of pool, and runs their
+// statements through runner.
+func NewWorker(
+	pool statsutil.SessionPool,
+	runner *exec.Runner,
+	maxConcurrency int,
+) *worker {
 	w := &worker{
-		statsHandle:    statsHandle,
-		sysProcTracker: sysProcTracker,
+		pool:           pool,
+		runner:         runner,
 		runningJobs:    make(map[int64]struct{}),
 		maxConcurrency: maxConcurrency,
 	}
@@ -99,7 +104,7 @@ func (w *worker) processJob(job priorityqueue.AnalysisJob) {
 		delete(w.runningJobs, job.GetTableID())
 	}()
 
-	if err := job.Analyze(w.statsHandle, w.sysProcTracker); err != nil {
+	if err := job.Analyze(w.pool, w.runner); err != nil {
 		statslogutil.StatsErrVerboseSampleLogger().Error(
 			"Auto analyze job execution failed",
 			zap.Stringer("job", job),

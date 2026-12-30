@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -115,6 +116,8 @@ func TestPreprocessRefreshMaterializedViewTargetResolution(t *testing.T) {
 }
 
 func TestValidator(t *testing.T) {
+	t.Run("SelectLockModes", testSelectLockModes)
+
 	tests := []struct {
 		sql       string
 		inPrepare bool
@@ -355,6 +358,15 @@ func TestValidator(t *testing.T) {
 		{"SELECT CAST(1 AS DATETIME(31));", true, types.ErrTooBigPrecision.GenWithStackByArgs(31, "CAST", types.MaxFsp)},
 
 		// TABLESAMPLE
+		{"select * from t tablesample regions();", false, nil},
+		{"select * from t tablesample regions(0 rows);", false, expression.ErrInvalidTableSample},
+		{"select * from t tablesample regions(0 percent);", false, expression.ErrInvalidTableSample},
+		{"select * from t tablesample regions(100 percent);", false, expression.ErrInvalidTableSample},
+		{"select * from t tablesample regions(1);", false, expression.ErrInvalidTableSample},
+		{"select * from t tablesample regions() repeatable (0);", false, expression.ErrInvalidTableSample},
+		{"select * from t tablesample regions(1 rows) repeatable (1);", false, expression.ErrInvalidTableSample},
+		{"select * from t tablesample regions(? rows);", true, expression.ErrInvalidTableSample},
+		{"select * from t tablesample regions() repeatable (?);", true, expression.ErrInvalidTableSample},
 		{"select * from t tablesample bernoulli();", false, expression.ErrInvalidTableSample},
 		{"select * from t tablesample bernoulli(10 rows);", false, expression.ErrInvalidTableSample},
 		{"select * from t tablesample bernoulli(23 percent) repeatable (23);", false, expression.ErrInvalidTableSample},
@@ -412,6 +424,14 @@ func TestValidator(t *testing.T) {
 		// {"CREATE TABLE t(a int, COLUMNAR INDEX(b) USING VECTOR)", false, errors.New(`[ddl:8200]VECTOR INDEX must specify an expression like ((VEC_XX_DISTANCE(<COLUMN>)))`)},
 		{"CREATE TABLE t(c TEXT, FULLTEXT INDEX (t) WITH PARSER foo)", false, errors.New(`[ddl:8200]Unsupported parser 'foo'`)},
 		{"CREATE TABLE t(c TEXT, FULLTEXT INDEX (t) USING HNSW)", false, errors.New(`[ddl:8200]'USING HNSW' is not supported for FULLTEXT INDEX`)},
+		{"CREATE TABLE t(g POINT NOT NULL SRID 4326, SPATIAL KEY sk (g))", false, errors.New(`[ddl:8200]SPATIAL index is not supported`)},
+		{"CREATE TABLE t(g GEOMETRY NOT NULL, SPATIAL INDEX (g))", false, errors.New(`[ddl:8200]SPATIAL index is not supported`)},
+		{"CREATE TABLE t(g GEOMETRY NOT NULL, SPATIAL (g))", false, errors.New(`[ddl:8200]SPATIAL index is not supported`)},
+		{"ALTER TABLE t ADD SPATIAL INDEX ai (g)", false, errors.New(`[ddl:8200]SPATIAL index is not supported`)},
+		{"SELECT CAST(0x00000000010100000000000000000000000000000000000000 AS POINT)", false, errors.New(`[planner:1235]This version of TiDB doesn't yet support 'spatial type casts'`)},
+		{"SELECT CONVERT(0x00, MULTIPOLYGON)", false, errors.New(`[planner:1235]This version of TiDB doesn't yet support 'spatial type casts'`)},
+		{"SELECT CAST('[]' AS POINT ARRAY)", false, errors.New(`[planner:1235]This version of TiDB doesn't yet support 'spatial type casts'`)},
+		{"SELECT JSON_SUM_CRC32('[]' AS POINT ARRAY)", false, errors.New(`[planner:1235]This version of TiDB doesn't yet support 'spatial type casts'`)},
 
 		// The following columnar index usages are valid, they only fail due to table not found.
 		{"CREATE VECTOR INDEX ident USING HNSW ON d_n.t_n ((VEC_L2_DISTANCE(ident)))", false, errors.New(`[schema:1146]Table 'd_n.t_n' doesn't exist`)},
@@ -422,6 +442,25 @@ func TestValidator(t *testing.T) {
 		// LATERAL derived tables pass preprocessing; validation happens in the planner.
 		{"SELECT * FROM t, LATERAL (SELECT t.a) AS dt", false, nil},
 		{"SELECT * FROM t LEFT JOIN LATERAL (SELECT t.a) AS dt ON true", false, nil},
+
+		// _tidb_commit_ts reads do not depend on tidb_mview_enable.
+		{"SELECT _tidb_commit_ts FROM t WHERE a = 1", false, nil},
+		{"SELECT a FROM t WHERE _tidb_commit_ts > 0", false, nil},
+		{"SELECT _tidb_commit_ts FROM t UNION ALL SELECT _tidb_commit_ts FROM t", false, nil},
+		{"UPDATE t SET a = a + 1 WHERE _tidb_commit_ts > 0", false, nil},
+		{"UPDATE t SET a = (_tidb_commit_ts > 0)", false, nil},
+		{"INSERT INTO t (a) SELECT _tidb_commit_ts FROM t", false, nil},
+		{"UPDATE t SET t._tidb_commit_ts = 1", false,
+			plannererrors.ErrInternal.GenWithStack("Usage of column name '_tidb_commit_ts' is not supported for now")},
+		{"INSERT INTO t (_TIDB_COMMIT_TS) VALUES (1)", false,
+			plannererrors.ErrInternal.GenWithStack("Usage of column name '_tidb_commit_ts' is not supported for now")},
+		{"INSERT INTO t (_tidb_commit_ts) SELECT a FROM t", false,
+			plannererrors.ErrInternal.GenWithStack("Usage of column name '_tidb_commit_ts' is not supported for now")},
+		{"INSERT INTO t SET _tidb_commit_ts = 1", false,
+			plannererrors.ErrInternal.GenWithStack("Usage of column name '_tidb_commit_ts' is not supported for now")},
+		{"INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE _tidb_commit_ts = 1", false,
+			plannererrors.ErrInternal.GenWithStack("Usage of column name '_tidb_commit_ts' is not supported for now")},
+		{"DELETE FROM t WHERE _tidb_commit_ts > 0", false, nil},
 	}
 
 	store := testkit.CreateMockStore(t)
@@ -431,6 +470,25 @@ func TestValidator(t *testing.T) {
 	is := infoschema.MockInfoSchema([]*model.TableInfo{coretestsdk.MockSignedTable()})
 	for _, tt := range tests {
 		runSQL(t, tk.Session(), is, tt.sql, tt.inPrepare, tt.err)
+	}
+
+	// The same access boundary applies when materialized view DDL is enabled.
+	tk.MustExec("set tidb_mview_enable = on")
+	for _, sql := range []string{
+		"SELECT _tidb_commit_ts FROM t WHERE a = 1",
+		"SELECT a FROM t WHERE _tidb_commit_ts > 0",
+		"SELECT _tidb_commit_ts FROM t UNION ALL SELECT _tidb_commit_ts FROM t",
+		"UPDATE t SET a = a + 1 WHERE _tidb_commit_ts > 0",
+		"DELETE FROM t WHERE _tidb_commit_ts > 0",
+		"DELETE FROM t WHERE _tidb_commit_ts > 0 AND _tidb_commit_ts <= 1 LIMIT 1",
+	} {
+		runSQL(t, tk.Session(), is, sql, false, nil)
+	}
+	for _, sql := range []string{
+		"UPDATE t SET _tidb_commit_ts = 1",
+	} {
+		runSQL(t, tk.Session(), is, sql, false,
+			plannererrors.ErrInternal.GenWithStack("Usage of column name '_tidb_commit_ts' is not supported for now"))
 	}
 }
 
@@ -606,4 +664,43 @@ func TestPreprocessDeleteFromWithAlias(t *testing.T) {
 	tk.MustExec(" create table t2(id int);")
 	tk.MustExec("delete tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id;")
 	tk.MustExec("create global binding for delete tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id using delete /*+ MAX_EXECUTION_TIME(10)*/ tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id;")
+}
+
+func testSelectLockModes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t (id int primary key)")
+	defer tk.MustExec("drop table t")
+	for _, noop := range []string{"OFF", "ON", "WARN"} {
+		tk.MustExec("set session tidb_enable_noop_functions = " + noop)
+		for _, suffix := range []string{"for update skip locked", "for share skip locked"} {
+			tk.MustGetErrCode("select * from t where id = 7 "+suffix, mysql.ErrNotSupportedYet)
+			tk.MustGetErrCode("select * from t "+suffix, mysql.ErrNotSupportedYet)
+			tk.MustGetErrCode("prepare s from 'select * from t "+suffix+"'", mysql.ErrNotSupportedYet)
+			tk.MustGetErrCode("create view v as select * from t "+suffix, mysql.ErrNotSupportedYet)
+		}
+	}
+	tk.MustExec("set tidb_enable_noop_functions=off")
+	tk.MustExec("insert into t values (1)")
+	tk.MustContainErrMsg("select * from t for share", "tidb_enable_noop_functions alone does not lock rows")
+	if kerneltype.IsNextGen() {
+		tk.MustGetErrCode("set tidb_enable_select_for_share = ON", mysql.ErrWrongValueForVar)
+		return
+	}
+	tk.MustQuery("select @@tidb_enable_select_for_share").Check(testkit.Rows("0"))
+	tk.MustExec("set tidb_enable_select_for_share = ON")
+
+	// Prepare under the native mode; each execution must use the current mode.
+	tk.MustExec("prepare s from 'select id from t where id = 1 for share'")
+	tk.MustQuery("execute s").Check(testkit.Rows("1"))
+	tk.MustExec("set tidb_enable_select_for_share = OFF")
+	tk.MustContainErrMsg("execute s", "LOCK IN SHARE MODE")
+	tk.MustExec("set tidb_enable_noop_functions = ON")
+	tk.MustQuery("execute s").Check(testkit.Rows("1"))
+	tk.MustExec("set tidb_enable_select_for_share = ON")
+	tk.MustExec("begin optimistic")
+	tk.MustGetErrCode("execute s", mysql.ErrNotSupportedYet)
+	tk.MustExec("rollback")
 }

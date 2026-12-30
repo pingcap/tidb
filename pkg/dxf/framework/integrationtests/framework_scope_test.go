@@ -17,6 +17,7 @@ package integrationtests
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -32,7 +33,6 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
-	"golang.org/x/exp/rand"
 )
 
 func getMockBasicSchedulerExtForScope(ctrl *gomock.Controller, subtaskCnt int) scheduler.Extension {
@@ -142,12 +142,12 @@ type targetScopeCase struct {
 
 func generateScopeCase(nodeCnt int, scopeCnt int) targetScopeCase {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
-	scope := fmt.Sprintf("scope-%d", rand.Intn(100))
+	rng := rand.New(rand.NewSource(seed))
+	scope := fmt.Sprintf("scope-%d", rng.Intn(100))
 
 	nodeScopes := make([]string, nodeCnt)
 	for i := range nodeCnt - scopeCnt {
-		nodeScopes[i] = fmt.Sprintf("scope-%d", rand.Intn(100))
+		nodeScopes[i] = fmt.Sprintf("scope-%d", rng.Intn(100))
 	}
 	for i := range scopeCnt {
 		nodeScopes[nodeCnt-scopeCnt+i] = scope

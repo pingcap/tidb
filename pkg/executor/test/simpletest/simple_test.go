@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -722,14 +723,14 @@ func TestDropStats(t *testing.T) {
 	require.NoError(t, err)
 	tableInfo := tbl.Meta()
 	h := dom.StatsHandle()
-	h.Clear()
+	h.ClearForTest()
 	testKit.MustExec("analyze table t")
 	statsTbl := h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 	require.Equal(t, statsTbl.StatsVer, statistics.Version2)
 
 	testKit.MustExec("drop stats t")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 	require.Equal(t, statsTbl.StatsVer, statistics.Version0)
@@ -748,9 +749,9 @@ func TestDropStats(t *testing.T) {
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 
-	h.SetLease(1)
+	h.SetLeaseForTest(1)
 	testKit.MustExec("drop stats t")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 	require.Equal(t, statsTbl.StatsVer, statistics.Version0)
@@ -764,7 +765,7 @@ func TestDropStats(t *testing.T) {
 		require.False(t, idx.IsStatsInitialized())
 		return false
 	})
-	h.SetLease(0)
+	h.SetLeaseForTest(0)
 }
 
 func TestDropStatsForMultipleTable(t *testing.T) {
@@ -784,7 +785,7 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 	tableInfo2 := tbl2.Meta()
 
 	h := dom.StatsHandle()
-	h.Clear()
+	h.ClearForTest()
 	testKit.MustExec("analyze table t1, t2")
 	statsTbl1 := h.GetPhysicalTableStats(tableInfo1.ID, tableInfo1)
 	require.False(t, statsTbl1.Pseudo)
@@ -794,7 +795,7 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 	require.Equal(t, statsTbl2.StatsVer, statistics.Version2)
 
 	testKit.MustExec("drop stats t1, t2")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl1 = h.GetPhysicalTableStats(tableInfo1.ID, tableInfo1)
 	require.False(t, statsTbl1.Pseudo)
 	require.Equal(t, statsTbl1.StatsVer, statistics.Version0)
@@ -820,9 +821,9 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 	require.False(t, statsTbl2.Pseudo)
 	require.Equal(t, statsTbl2.StatsVer, statistics.Version2)
 
-	h.SetLease(1)
+	h.SetLeaseForTest(1)
 	testKit.MustExec("drop stats t1, t2")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl1 = h.GetPhysicalTableStats(tableInfo1.ID, tableInfo1)
 	require.False(t, statsTbl1.Pseudo)
 	require.Equal(t, statsTbl1.StatsVer, statistics.Version0)
@@ -839,7 +840,7 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 		require.False(t, col.StatsLoadedStatus.IsStatsInitialized())
 		return false
 	})
-	h.SetLease(0)
+	h.SetLeaseForTest(0)
 }
 
 func TestKillStmt(t *testing.T) {
@@ -935,4 +936,59 @@ func TestSelectWhereInvalidDSTTime(t *testing.T) {
 	tk.MustQuery(`show warnings`).Check(testkit.Rows("Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'",
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'",
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'"))
+}
+
+func TestHashingPasswordFormatValidation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	validSalt := "01234567890123456789"
+	validDigest := strings.Repeat("a", 43)
+	validPayload := validSalt + validDigest
+	validHashes := []string{
+		"",
+		"$A$001$" + validPayload,
+		"$A$005$" + validPayload,
+		"$A$00A$" + validPayload,
+		"$A$FFF$" + validPayload,
+	}
+	invalidHashes := []string{
+		strings.Repeat("0", 70),
+		strings.Repeat("x", 58) + "$A$005$12345",
+		"$B$005$" + validPayload,
+		"$A$000$" + validPayload,
+		"$A$-01$" + validPayload,
+		"$A$+05$" + validPayload,
+		"$A$05$" + validSalt + strings.Repeat("a", 44),
+		"$A$0005$" + validSalt + strings.Repeat("a", 42),
+		"$A$005$" + strings.Repeat("s", 10) + "$" + strings.Repeat("d", 52),
+		"$A$005$short",
+		"$A$005$" + validPayload + "x",
+	}
+
+	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
+		user := fmt.Sprintf("hash_val_%s", plugin)
+		for i, h := range validHashes {
+			if i == 0 {
+				tk.MustExec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, h))
+			} else {
+				tk.MustExec(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, h))
+			}
+			tk.MustQuery(fmt.Sprintf("SELECT authentication_string FROM mysql.user WHERE user = '%s'", user)).Check(testkit.Rows(h))
+		}
+
+		// Reset to a known valid hash and ensure malformed hashes do not overwrite it.
+		keepHash := "$A$005$" + validPayload
+		tk.MustExec(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, keepHash))
+		for i, h := range invalidHashes {
+			badUser := fmt.Sprintf("bad_%s_%d", plugin, i)
+			err := tk.ExecToErr(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", badUser, plugin, h))
+			require.Truef(t, terror.ErrorEqual(err, exeerrors.ErrPasswordFormat), "CREATE USER plugin=%s hash=%q err=%v", plugin, h, err)
+			tk.MustQuery(fmt.Sprintf("SELECT user FROM mysql.user WHERE user = '%s'", badUser)).Check(testkit.Rows())
+
+			err = tk.ExecToErr(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, h))
+			require.Truef(t, terror.ErrorEqual(err, exeerrors.ErrPasswordFormat), "ALTER USER plugin=%s hash=%q err=%v", plugin, h, err)
+			tk.MustQuery(fmt.Sprintf("SELECT authentication_string FROM mysql.user WHERE user = '%s'", user)).Check(testkit.Rows(keepHash))
+		}
+	}
 }

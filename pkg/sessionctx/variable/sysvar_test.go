@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,6 +52,19 @@ func TestSQLSelectLimit(t *testing.T) {
 
 	require.Nil(t, sv.SetSessionFromHook(vars, "9999")) // sets
 	require.Equal(t, uint64(9999), vars.SelectLimit)
+}
+
+func TestTiDBOptEnableSkipScan(t *testing.T) {
+	sv := GetSysVar(vardef.TiDBOptEnableSkipScan)
+	vars := NewSessionVars(nil)
+
+	require.Equal(t, vardef.ScopeGlobal|vardef.ScopeSession, sv.Scope)
+	require.Equal(t, vardef.Off, sv.Value)
+	require.True(t, sv.IsHintUpdatableVerified)
+	require.NoError(t, sv.SetSessionFromHook(vars, vardef.On))
+	require.True(t, vars.GetEnableSkipScan())
+	require.NoError(t, sv.SetSessionFromHook(vars, vardef.Off))
+	require.False(t, vars.GetEnableSkipScan())
 }
 
 func TestPagingSizeBytesGlobal(t *testing.T) {
@@ -112,6 +126,38 @@ func TestSQLModeVar(t *testing.T) {
 	sqlMode, err = mysql.GetSQLMode(val)
 	require.NoError(t, err)
 	require.Equal(t, sqlMode, vars.SQLMode)
+}
+
+func TestCloudStorageAllowedEndpoints(t *testing.T) {
+	vars := NewSessionVars(nil)
+	sv := GetSysVar(vardef.TiDBCloudStorageAllowedEndpoints)
+	require.Equal(t, vardef.ScopeGlobal, sv.Scope)
+	require.Empty(t, sv.Value)
+	_, err := sv.Validate(vars, "*.example.com", vardef.ScopeSession)
+	require.ErrorIs(t, err, errGlobalVariable)
+
+	for _, tc := range []struct{ value, want string }{
+		{"", ""},
+		{"*", "*"},
+		{" DB-TC ", "db-tc"},
+		{"db-tc, *.Svc.Cluster.Local", "db-tc,*.svc.cluster.local"},
+		{"example.com, * ,foo.example", "example.com,*,foo.example"},
+		{"Storage.Example.COM, *.Private.Example,127.0.0.1,::1", "storage.example.com,*.private.example,127.0.0.1,::1"},
+	} {
+		value, err := sv.Validate(vars, tc.value, vardef.ScopeGlobal)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, value)
+	}
+	for _, value := range []string{
+		"**", "*.com", "*.local", "*.db-tc", "*.*.example.com", "*.bad..com", "*.127.0.0.1", "*.example.com:443",
+		"-db", "db-", "db_tc", "123", "db-tc:9000",
+		"*.example.com/path", "example.com,", ",example.com", "*,bad..example",
+		"https://user:secret-value@example.com", "fe80::1%en0",
+	} {
+		_, err := sv.Validate(vars, value, vardef.ScopeGlobal)
+		require.ErrorIs(t, err, ErrWrongValueForVar, value)
+		require.NotContains(t, err.Error(), "secret-value")
+	}
 }
 
 func TestTiDBTraceEventSysVar(t *testing.T) {
@@ -183,6 +229,9 @@ func TestDMLMaxExecutionTime(t *testing.T) {
 }
 
 func TestTiDBMaxKeysRead(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("tidb_max_keys_read is not supported in NextGen, see TestTiDBMaxKeysReadInNextGen")
+	}
 	sv := GetSysVar(vardef.TiDBMaxKeysRead)
 	require.NotNil(t, sv)
 	vars := NewSessionVars(nil)
@@ -1894,6 +1943,18 @@ func TestTiDBForeignKeyCheckInSharedLockGate(t *testing.T) {
 	require.Equal(t, vardef.On, sessionVal)
 }
 
+func TestSelectForSharePersistedMode(t *testing.T) {
+	vars := NewSessionVars(nil)
+	err := vars.SetSystemVar(vardef.TiDBEnableSelectForShare, vardef.On)
+	if kerneltype.IsNextGen() {
+		require.True(t, ErrWrongValueForVar.Equal(err), err)
+	} else {
+		require.NoError(t, err)
+	}
+	require.NoError(t, vars.SetSystemVarWithRelaxedValidation(vardef.TiDBEnableSelectForShare, vardef.On))
+	require.Equal(t, !kerneltype.IsNextGen(), vars.EnableSelectForShare)
+}
+
 func TestTiDBEnableSharedLockUpgradeGate(t *testing.T) {
 	ctx := context.Background()
 	restore := config.RestoreFunc()
@@ -2210,47 +2271,29 @@ func TestTiDBAutoAnalyzeConcurrencyValidation(t *testing.T) {
 	require.Equal(t, "3", sysVar.Value)
 
 	tests := []struct {
-		name                string
-		autoAnalyze         bool
-		autoAnalyzePriority bool
-		input               string
-		expectError         bool
+		name        string
+		autoAnalyze bool
+		input       string
+		expectError bool
 	}{
 		{
-			name:                "Auto analyze disabled",
-			autoAnalyze:         false,
-			autoAnalyzePriority: true,
-			input:               "10",
-			expectError:         true,
-		},
-		{
-			name:                "Auto analyze priority queue disabled",
-			autoAnalyze:         true,
-			autoAnalyzePriority: false,
-			input:               "10",
-			expectError:         true,
-		},
-		{
-			name:                "Both disabled",
-			autoAnalyze:         false,
-			autoAnalyzePriority: false,
-			input:               "10",
-			expectError:         true,
+			name:        "Auto analyze disabled",
+			autoAnalyze: false,
+			input:       "10",
+			expectError: true,
 		},
 		// Last so it ends as its defaults
 		{
-			name:                "Both enabled, valid input",
-			autoAnalyze:         true,
-			autoAnalyzePriority: true,
-			input:               "10",
-			expectError:         false,
+			name:        "Auto analyze enabled, valid input",
+			autoAnalyze: true,
+			input:       "10",
+			expectError: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			vardef.RunAutoAnalyze.Store(tt.autoAnalyze)
-			vardef.EnableAutoAnalyzePriorityQueue.Store(tt.autoAnalyzePriority)
 
 			_, err := sysVar.Validate(vars, tt.input, vardef.ScopeGlobal)
 			if tt.expectError {
@@ -2715,4 +2758,116 @@ func TestRemovedFeatureVarsWarn(t *testing.T) {
 	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBEnableAsyncMergeGlobalStats)
 	require.NoError(t, err)
 	require.Equal(t, "ON", val)
+}
+
+type failingGlobalVarAccessor struct {
+	*MockGlobalAccessor
+	failName string
+	failErr  error
+}
+
+func (f *failingGlobalVarAccessor) GetGlobalSysVar(name string) (string, error) {
+	if name == f.failName {
+		return "", f.failErr
+	}
+	return f.MockGlobalAccessor.GetGlobalSysVar(name)
+}
+
+func TestGetSessionOrGlobalSystemVarReadOnlyConcurrent(t *testing.T) {
+	const (
+		globalSessionVar = vardef.TiDBOptSeekFactor
+		sessionOnlyVar   = vardef.TiDBDDLReorgPriority
+	)
+	expectedVars := NewSessionVars(nil)
+	expectedVars.GlobalVarsAccessor = NewMockGlobalAccessor()
+	expected := make(map[string]string)
+	var names []string
+	for _, sv := range GetSysVars() {
+		if sv.HasSessionScope() && sv.GetSession == nil {
+			names = append(names, sv.Name)
+			val, err := expectedVars.GetSessionOrGlobalSystemVar(context.Background(), sv.Name)
+			require.NoError(t, err)
+			expected[sv.Name] = val
+		}
+	}
+	require.NotEmpty(t, names)
+	require.Contains(t, expected, globalSessionVar)
+	require.Contains(t, expected, sessionOnlyVar)
+
+	const branches = 8
+	for range 10 {
+		vars := NewSessionVars(nil)
+		vars.GlobalVarsAccessor = NewMockGlobalAccessor()
+
+		errCh := make(chan error, branches)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for b := range branches {
+			wg.Add(1)
+			go func(reverse bool) {
+				defer wg.Done()
+				<-start
+				for i := range names {
+					idx := i
+					if reverse {
+						idx = len(names) - 1 - i
+					}
+					name := names[idx]
+					val, err := vars.GetSessionOrGlobalSystemVarReadOnly(context.Background(), name)
+					if err != nil {
+						errCh <- fmt.Errorf("var %s: %w", name, err)
+						return
+					}
+					if val != expected[name] {
+						errCh <- fmt.Errorf("var %s: got %q, want %q", name, val, expected[name])
+						return
+					}
+					_, _ = vars.GetSystemVar(name)
+					_, _ = vars.GetCharsetInfo()
+				}
+			}(b%2 == 1)
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+
+		_, ok := vars.GetSystemVar(globalSessionVar)
+		require.False(t, ok)
+		_, ok = vars.GetSystemVar(sessionOnlyVar)
+		require.False(t, ok)
+	}
+
+	t.Run("GetSessionOrGlobalSystemVarStillPopulates", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		vars.GlobalVarsAccessor = NewMockGlobalAccessor()
+		val, err := vars.GetSessionOrGlobalSystemVar(context.Background(), globalSessionVar)
+		require.NoError(t, err)
+		require.Equal(t, expected[globalSessionVar], val)
+		got, ok := vars.GetSystemVar(globalSessionVar)
+		require.True(t, ok)
+		require.Equal(t, val, got)
+
+		val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), sessionOnlyVar)
+		require.NoError(t, err)
+		require.Equal(t, expected[sessionOnlyVar], val)
+		got, ok = vars.GetSystemVar(sessionOnlyVar)
+		require.True(t, ok)
+		require.Equal(t, val, got)
+	})
+
+	t.Run("GlobalSysVarErrorFallback", func(t *testing.T) {
+		vars := NewSessionVars(nil)
+		vars.GlobalVarsAccessor = &failingGlobalVarAccessor{
+			MockGlobalAccessor: NewMockGlobalAccessor(),
+			failName:           globalSessionVar,
+			failErr:            fmt.Errorf("mock global error"),
+		}
+		_, err := vars.GetSessionOrGlobalSystemVar(context.Background(), globalSessionVar)
+		require.EqualError(t, err, "sysvar has not yet loaded")
+		_, err = vars.GetSessionOrGlobalSystemVarReadOnly(context.Background(), globalSessionVar)
+		require.EqualError(t, err, "sysvar has not yet loaded")
+	})
 }

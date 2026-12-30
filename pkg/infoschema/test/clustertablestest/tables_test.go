@@ -126,6 +126,8 @@ func TestInfoSchemaFieldValue(t *testing.T) {
 	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 's'").Check(
 		testkit.Rows("s 13"))
 	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 'S'").Check(
+		testkit.Rows())
+	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 'S' collate utf8mb4_general_ci").Check(
 		testkit.Rows("s 13"))
 	tk.MustQuery("select column_name, character_maximum_length from information_schema.columns where table_schema=Database() and table_name = 't' and column_name = 's2'").Check(
 		testkit.Rows("s2 30"))
@@ -663,7 +665,7 @@ INSERT INTO ...;
 
 	// check schema
 	tk.MustQuery(`select COUNT(*) from information_schema.columns
-WHERE table_name = 'slow_query' and column_name = '` + columnName + `'`).
+WHERE table_name = 'SLOW_QUERY' and column_name = '` + columnName + `'`).
 		Check(testkit.Rows("1"))
 
 	// check select
@@ -1057,6 +1059,7 @@ func TestStmtSummaryTablePrivilege(t *testing.T) {
 	defer tk.MustExec("drop user if exists 'test_user'@'localhost'")
 	tk.MustExec("grant select on test.t to 'test_user'@'localhost'")
 	tk.MustExec("select * from t where a=1")
+	_, planDigest := tk.Session().GetSessionVars().StmtCtx.GetPlanDigest()
 	result := tk.MustQuery("select * from information_schema.statements_summary where digest_text like 'select * from `t`%'")
 	require.Equal(t, 1, len(result.Rows()))
 	result = tk.MustQuery("select *	from information_schema.statements_summary_history	where digest_text like 'select * from `t`%'")
@@ -1076,7 +1079,11 @@ func TestStmtSummaryTablePrivilege(t *testing.T) {
 	require.Equal(t, 0, len(result.Rows()))
 	result = tk1.MustQuery("select *	from information_schema.statements_summary_history where digest_text like 'select * from `t`%'")
 	require.Equal(t, 0, len(result.Rows()))
+	explain := fmt.Sprintf("explain '%s'", planDigest)
+	tk1.MustContainErrMsg(explain, "can't find any plans")
 	tk1.MustExec("select * from t where b=1")
+	_, ownPlanDigest := tk1.Session().GetSessionVars().StmtCtx.GetPlanDigest()
+	tk1.MustQuery(fmt.Sprintf("explain '%s'", ownPlanDigest)).CheckContain("TableFullScan")
 	result = tk1.MustQuery("select *	from information_schema.statements_summary	where digest_text like 'select * from `t`%'")
 	// Ordinary users can see his own records
 	require.Equal(t, 1, len(result.Rows()))
@@ -1089,6 +1096,7 @@ func TestStmtSummaryTablePrivilege(t *testing.T) {
 	require.Equal(t, 2, len(result.Rows()))
 	result = tk1.MustQuery("select *	from information_schema.statements_summary_history	where digest_text like 'select * from `t`%'")
 	require.Equal(t, 2, len(result.Rows()))
+	tk1.MustQuery(explain).CheckContain("IndexRangeScan")
 }
 
 // TestStmtSummaryInternalQuery Test statements_summary_history.

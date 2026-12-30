@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/dbutil/dbutiltest"
 	"github.com/stretchr/testify/assert"
@@ -38,6 +40,38 @@ import (
 func TestDirNotExist(t *testing.T) {
 	require.True(t, common.IsDirExists("."))
 	require.False(t, common.IsDirExists("not-exists"))
+}
+
+func TestMySQLConnectParamCharset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	srv := server.CreateMockServer(t, store)
+	ready := make(chan struct{})
+	prevReady := server.RunInGoTestChan
+	server.RunInGoTestChan = ready
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(nil) }()
+	select {
+	case <-ready:
+		t.Cleanup(func() {
+			srv.Close()
+			require.NoError(t, <-done)
+			server.RunInGoTestChan = prevReady
+		})
+	case err := <-done:
+		srv.Close()
+		server.RunInGoTestChan = prevReady
+		t.Fatalf("TiDB test server exited before becoming ready: %v", err)
+	}
+
+	addr := srv.ListenAddr().(*net.TCPAddr)
+	param := common.MySQLConnectParam{Host: addr.IP.String(), Port: addr.Port, User: "root"}
+	db, err := param.Connect()
+	require.NoError(t, err)
+	defer db.Close()
+
+	var charset string
+	require.NoError(t, db.QueryRow("SELECT @@character_set_connection").Scan(&charset))
+	require.Equal(t, "utf8mb4", charset)
 }
 
 func TestConnect(t *testing.T) {
