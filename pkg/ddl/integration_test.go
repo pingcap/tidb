@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -425,10 +426,14 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 		tk.MustExec("admin check table t")
 
 		// Constant-folded partial predicates on NOT NULL columns still keep column dependencies.
-		tk.MustExec("drop table if exists t_folded")
-		t.Cleanup(func() { tk.MustExec("drop table if exists t_folded") })
-		for _, cond := range []string{"a is not null", "a is null"} {
+		dropFoldedTable := func() {
+			_, _ = tk.Exec("alter table t_folded drop index idx_partial")
 			tk.MustExec("drop table if exists t_folded")
+		}
+		dropFoldedTable()
+		t.Cleanup(dropFoldedTable)
+		for _, cond := range []string{"a is not null", "a is null"} {
+			dropFoldedTable()
 			tk.MustExec("create table t_folded (id int primary key, a int not null, v int, index idx_partial(v) where " + cond + ")")
 			for _, sql := range []string{
 				"alter table t_folded rename column a to b",
@@ -438,6 +443,7 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 			} {
 				tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
 			}
+			tk.MustExec("alter table t_folded drop index idx_partial")
 		}
 	})
 
@@ -527,10 +533,16 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 				other := testkit.NewTestKit(t, store)
 				tk.MustExec("use test")
 				other.MustExec("use test")
+				if tc.skipAdminCheck {
+					_, _ = tk.Exec("alter table t drop index idx_partial")
+				}
 				tk.MustExec("drop table if exists t")
 				t.Cleanup(func() {
 					cleanupTK := testkit.NewTestKit(t, store)
 					cleanupTK.MustExec("use test")
+					if tc.skipAdminCheck {
+						_, _ = cleanupTK.Exec("alter table t drop index idx_partial")
+					}
 					cleanupTK.MustExec("drop table if exists t")
 				})
 				tk.MustExec(tc.createSQL)
@@ -625,6 +637,50 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 		tk.MustExec("set tidb_enable_fast_table_check = on")
 		tk.MustExec("admin check table t")
 		tk.MustQuery("select id, a, v, pad2 from t").Check(testkit.Rows("1 1 10 5"))
+	})
+
+	t.Run("legacy empty affect column", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		dropLegacyTable := func() {
+			_, _ = tk.Exec("alter table t_legacy drop index p")
+			tk.MustExec("drop table if exists t_legacy")
+		}
+		dropLegacyTable()
+		t.Cleanup(dropLegacyTable)
+
+		tk.MustExec("create table t_legacy (id int primary key, a int not null, v int, unique index p(v) where a is not null)")
+		tk.MustExec("insert into t_legacy values (1, 1, 10)")
+
+		// Simulate legacy metadata where constant folding persisted an empty AffectColumn.
+		dom := domain.GetDomain(tk.Session())
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_legacy"))
+		require.NoError(t, err)
+		info := tbl.Meta().Clone()
+		idx := info.FindIndexByName("p")
+		require.NotNil(t, idx)
+		idx.AffectColumn = nil
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).UpdateTable(info.DBID, info)
+		}))
+		tk.MustExec("alter table t_legacy comment = 'reload'")
+		tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_legacy"))
+		require.NoError(t, err)
+		idx = tbl.Meta().FindIndexByName("p")
+		require.NotNil(t, idx)
+		require.Empty(t, idx.AffectColumn)
+		require.NotEmpty(t, idx.ConditionExprString)
+
+		for _, sql := range []string{
+			"alter table t_legacy modify column a int null",
+			"alter table t_legacy change column a b varchar(20)",
+			"alter table t_legacy rename column a to b",
+			"alter table t_legacy drop column a",
+		} {
+			tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
+		}
 	})
 }
 

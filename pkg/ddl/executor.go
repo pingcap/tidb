@@ -8871,6 +8871,17 @@ func checkColumnReferencedByPartialCondition(t *model.TableInfo, colName ast.CIS
 		if ic != nil {
 			return dbterror.ErrModifyColumnReferencedByPartialCondition.GenWithStackByArgs(colName.O, idx.Name.O)
 		}
+		if idx.HasCondition() && len(idx.AffectColumn) == 0 {
+			expr, err := idx.ConditionExpr()
+			if err != nil {
+				return errors.Trace(err)
+			}
+			for _, col := range FindColumnNamesInExpr(expr) {
+				if col.Name.L == colName.L {
+					return dbterror.ErrModifyColumnReferencedByPartialCondition.GenWithStackByArgs(colName.O, idx.Name.O)
+				}
+			}
+		}
 	}
 
 	return nil
