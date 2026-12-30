@@ -29,15 +29,18 @@ impl Session {
     pub(crate) fn domain_handle(&self) -> Option<Arc<tidb_domain_core::domain::Domain>> {
         self.domain_services().and_then(|services| services.domain.upgrade())
     }
+
+    /// The domain whose pool Go's `BaseExecutor.GetSysSession` takes from.
+    pub(crate) fn system_session_domain(&self) -> Result<Arc<tidb_domain_core::domain::Domain>, DriverError> {
+        self.domain_handle()
+            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))
+    }
 }
 
 impl tidb_executor::mview::MvSession for Session {
     fn open_refresh_system_session(&self) -> Result<Self, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
-        let domain = self
-            .domain_handle()
-            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
-        domain.open_system_session().map_err(tidb_driver_error::DriverError::from)
+        self.system_session_domain()?.open_system_session().map_err(tidb_driver_error::DriverError::from)
     }
 
     fn can_write_read_only_schema(&self, database: &str) -> bool {

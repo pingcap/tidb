@@ -14,53 +14,16 @@
 
 //! Vector SQL functions from `pkg/expression/builtin_vec.go`.
 
-use tidb_datatype::{DatumValueError, FieldType, FieldTypeCode, VectorFloat32};
+use tidb_datatype::{FieldType, FieldTypeCode, VectorFloat32};
 
 use crate::{Datum, EvalError};
-
-/// Go `castAsVectorFloat32FunctionClass`: text and vectors become a vector of
-/// `dimensions`, any other `source` type is refused. A binary literal is text
-/// here (`EvalString`), though a column refuses one (`Datum.ConvertTo`).
-pub(crate) fn cast_as_vector_float32(
-    value: &Datum,
-    source: Option<&FieldType>,
-    dimensions: Option<i64>,
-) -> Result<Datum, EvalError> {
-    let mut target = FieldType::new(FieldTypeCode::VectorFloat32);
-    if let Some(dimensions) = dimensions {
-        target.set_flen(dimensions);
-    }
-    let text;
-    let value = if let Datum::BinaryLiteral(literal) = value {
-        text = Datum::Bytes(literal.as_bytes().to_vec());
-        &text
-    } else {
-        value
-    };
-    let converted = value
-        .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
-        .map_err(|error| match error {
-            DatumValueError::Unsupported(_, _) => EvalError::Vector(format!(
-                "cannot cast from {} to vector",
-                source.map_or_else(
-                    || tidb_datatype::type_str(tidb_datatype::infer_param_type_from_datum(value).code()),
-                    |source| tidb_datatype::type_str(source.code()),
-                )
-            )),
-            error => EvalError::Vector(error.to_string()),
-        })?;
-    match converted.error {
-        None => Ok(converted.value),
-        Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-    }
-}
 
 /// Go `WrapWithCastAsVectorFloat32` of an argument.
 pub(super) fn vector(value: &Datum) -> Result<Option<VectorFloat32>, EvalError> {
     if matches!(value, Datum::Null) {
         return Ok(None);
     }
-    match cast_as_vector_float32(value, None, None)? {
+    match crate::cast::cast_as_vector_float32(value, None, &FieldType::new(FieldTypeCode::VectorFloat32))? {
         Datum::VectorFloat32(value) => Ok(Some(value)),
         _ => unreachable!("a VectorFloat32 conversion returns a vector datum"),
     }
@@ -220,6 +183,7 @@ mod tests {
     fn a_binary_literal_is_vector_text() {
         let literal = Datum::BinaryLiteral(b"[1,2]".to_vec().into());
         assert_eq!(eval_builtin_func("VEC_DIMS", &[literal.clone()]), Some(Ok(Datum::Int(2))));
-        assert_eq!(super::cast_as_vector_float32(&literal, None, Some(2)), Ok(vector(vec![1.0, 2.0])));
+        let target = FieldType::new(FieldTypeCode::VectorFloat32);
+        assert_eq!(crate::cast::cast_as_vector_float32(&literal, None, &target), Ok(vector(vec![1.0, 2.0])));
     }
 }

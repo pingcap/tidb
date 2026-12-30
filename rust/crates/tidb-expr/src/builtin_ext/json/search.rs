@@ -17,8 +17,9 @@
 //! `Walk` (an array leg selects only an array, and a full path is reported
 //! once across the whole walk).
 
-use super::modify::{binary_json_error, json_document, parse_json_path};
-use crate::coerce::coerce_str;
+use super::document::document_path;
+use super::modify::{binary_json_error, json_document};
+use crate::coerce::{coerce_str, coerce_str_bytes};
 use crate::{Datum, EvalError, JsonError};
 use tidb_datatype::{FieldType, JSONSearchMode};
 
@@ -52,10 +53,10 @@ pub(super) fn json_search(
         return Ok(Datum::Null);
     };
     // A NULL or empty escape is the default backslash; longer is an error.
-    let escape = match vals.get(3).map(coerce_str).transpose()?.flatten() {
+    let escape = match vals.get(3).map(coerce_str_bytes).transpose()?.flatten() {
         None => '\\',
         Some(escape) if escape.is_empty() => '\\',
-        Some(escape) if escape.len() == 1 => char::from(escape.as_bytes()[0]),
+        Some(escape) if escape.len() == 1 => char::from(escape[0]),
         Some(_) => {
             return Err(EvalError::IncorrectArguments(
                 "Incorrect arguments to ESCAPE".to_owned(),
@@ -64,10 +65,10 @@ pub(super) fn json_search(
     };
     let mut paths = Vec::with_capacity(vals.len().saturating_sub(4));
     for path in vals.iter().skip(4) {
-        let Some(path) = coerce_str(path)? else {
+        let Some(path) = document_path(path)? else {
             return Ok(Datum::Null);
         };
-        paths.push(parse_json_path(&path)?);
+        paths.push(path);
     }
     Ok(document
         .search(mode, &pattern, escape, &paths)

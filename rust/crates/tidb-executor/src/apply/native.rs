@@ -64,6 +64,35 @@ impl Drop for InnerRows {
     }
 }
 
+/// Go's loop over `outerSchema`/`corCols`: gives every correlated column its
+/// value in `row` and, under a cache, appends each to the cache's `key`.
+pub(super) fn bind_outer_row(
+    columns: &[CorrelatedColumn],
+    row: tidb_chunk::row::Row<'_>,
+    context: &StmtContext,
+    mut key: Option<&mut Vec<u8>>,
+) -> Result<(), ExecError> {
+    for col in columns {
+        let ty = col
+            .column
+            .ret_type
+            .as_deref()
+            .ok_or_else(|| ExecError::internal("Apply correlation has no type"))?;
+        let index = usize::try_from(col.column.index)
+            .ok()
+            .filter(|&index| index < row.len())
+            .ok_or_else(|| ExecError::internal("Apply correlated column is outside the outer row"))?;
+        let value = row.get_datum(index, ty);
+        if let Some(key) = key.as_deref_mut() {
+            tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
+                .append_key_in_timezone(&context.session_zone(), key, std::slice::from_ref(&value))
+                .map_err(|e| ExecError::internal(format!("cannot encode Apply cache key: {e}")))?;
+        }
+        col.bind(value);
+    }
+    Ok(())
+}
+
 /// The serial source executor. It owns only execution-local bindings and rows.
 pub struct NestedLoopApplyExec {
     meta: ExecutorMeta,
@@ -161,34 +190,7 @@ impl NestedLoopApplyExec {
     fn load_inner(&mut self, index: usize) -> Result<(), ExecError> {
         let row = self.outer_chunk.get_row(index);
         let mut key = self.cache.as_ref().map(|_| Vec::new());
-        for col in &self.outer_schema {
-            let ty = col
-                .column
-                .ret_type
-                .as_deref()
-                .ok_or_else(|| ExecError::internal("Apply correlation has no type"))?;
-            let index = usize::try_from(col.column.index)
-                .ok()
-                .filter(|&index| index < row.len())
-                .ok_or_else(|| {
-                    ExecError::internal("Apply correlated column is outside the outer row")
-                })?;
-            let value = row.get_datum(index, ty);
-            if let Some(key) = key.as_mut() {
-                col.bind(value.clone());
-                tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
-                    .append_key_in_timezone(
-                        &self.context.session_zone(),
-                        key,
-                        std::slice::from_ref(&value),
-                    )
-                    .map_err(|e| {
-                        ExecError::internal(format!("cannot encode Apply cache key: {e}"))
-                    })?;
-            } else {
-                col.bind(value);
-            }
-        }
+        bind_outer_row(&self.outer_schema, row, &self.context, key.as_mut())?;
         if let (Some(cache), Some(key)) = (&self.cache, &key) {
             self.cache_accesses += 1;
             if let Some(rows) = cache.get(key) {

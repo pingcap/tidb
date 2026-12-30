@@ -1447,10 +1447,7 @@ impl PbBuiltin {
             // builtin_string.go
             Left => Kernel::Values(|values, _| crate::string_fn::str_take(values, true, true)),
             LeftUtf8 => Kernel::Values(|values, _| crate::string_fn::str_take(values, true, false)),
-            Lpad => Kernel::Values(|values, ctx| crate::string_packet::pad(values, true, true, ctx)),
-            LpadUtf8 => Kernel::Values(|values, ctx| crate::string_packet::pad(values, true, false, ctx)),
-            Rpad => Kernel::Values(|values, ctx| crate::string_packet::pad(values, false, true, ctx)),
-            RpadUtf8 => Kernel::Values(|values, ctx| crate::string_packet::pad(values, false, false, ctx)),
+            Lpad | LpadUtf8 | Rpad | RpadUtf8 => Kernel::Method(class_kernels::pad),
             Locate2Args | Locate2ArgsUtf8 => Kernel::Method(locate_2_args_method),
             Locate3Args | Locate3ArgsUtf8 => Kernel::Method(locate_3_args_method),
             Instr | InstrUtf8 => Kernel::Method(instr_method),
@@ -1700,7 +1697,7 @@ impl PbBuiltin {
                     EvalType::Duration => {
                         crate::cast::cast_to_duration_in(&value, args[0].static_type(), ctx, fsp, vectorized)
                     }
-                    EvalType::VectorFloat32 => crate::cast::cast_as_vector_float32(value, field),
+                    EvalType::VectorFloat32 => crate::cast::cast_as_vector_float32(&value, args[0].static_type(), field),
                     _ => Err(EvalError::Unsupported("protobuf cast target")),
                 }
     }

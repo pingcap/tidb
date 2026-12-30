@@ -301,10 +301,7 @@ impl tidb_executor::admin::AdminExec for Session {
     /// `FastCheckTableExec`, whose SQL runs under `kv.InternalTxnAdmin`.
     fn get_sys_session(&self) -> Result<tidb_executor::fast_check_table::GetSysSession, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
-        let domain = self
-            .domain_services()
-            .and_then(|services| services.domain.upgrade())
-            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
+        let domain = self.system_session_domain()?;
         Ok(std::sync::Arc::new(move || {
             let session = domain.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
             Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)) as _)

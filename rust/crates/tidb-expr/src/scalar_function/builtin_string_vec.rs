@@ -2078,17 +2078,10 @@ fn pad<const UTF8: bool>(
             return Ok(false);
         };
         let width = i64::from_ne_bytes(width);
-        if (width as u64).wrapping_mul(unit as u64) > packet {
-            crate::expression_errors::handle_allowed_packet_overflowed(
-                ctx,
-                if left { "lpad" } else { "rpad" },
-            )?;
-            return Ok(false);
-        }
-        let Some(pattern) = patterns.bytes(row).filter(|_| width >= 0 && width <= limit) else {
+        let width = crate::string_packet::pad_output_len(width, !UTF8, flen, left, ctx)?;
+        let (Some(width), Some(pattern)) = (width, patterns.bytes(row)) else {
             return Ok(false);
         };
-        let width = width as usize;
         if width != 0 {
             if UTF8 {
                 pad_text(source, width, pattern, left, output)?;

@@ -16,7 +16,7 @@
 //! outer rows; ordered workers send per-row results through a paced reorder
 //! worker. Only outerList, innerList and the shared ApplyCache charge memory.
 
-use super::native::{ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
+use super::native::{bind_outer_row, ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
 use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
 use tidb_goruntime::goroutine::GiveBack;
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
@@ -141,26 +141,7 @@ impl ApplyWorker {
         {
             let outer_row = self.outer_row.as_ref().expect("selected outer row");
             let row = outer_row.row();
-            for col in &self.cor_cols {
-                let ty = col
-                    .column
-                    .ret_type
-                    .as_deref()
-                    .expect("correlated column type");
-                let value = row.get_datum(col.column.index as usize, ty);
-                col.bind(value.clone());
-                if e.cache.is_some() {
-                    tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
-                        .append_key_in_timezone(
-                            &e.context.session_zone(),
-                            &mut key,
-                            std::slice::from_ref(&value),
-                        )
-                        .map_err(|error| {
-                            ExecError::internal(format!("cannot encode Apply cache key: {error}"))
-                        })?;
-                }
-            }
+            bind_outer_row(&self.cor_cols, row, &e.context, e.cache.is_some().then_some(&mut key))?;
         }
         if let Some(cache) = &e.cache {
             e.cache_access_counter.fetch_add(1, Ordering::Relaxed);

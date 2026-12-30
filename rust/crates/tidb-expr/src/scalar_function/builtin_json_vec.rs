@@ -295,7 +295,7 @@ fn cached_path<'cache, 'input>(
     }
     Ok(match parsed.entry(bytes) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => entry.insert(parse_json_path(&String::from_utf8_lossy(bytes))?),
+        Entry::Vacant(entry) => entry.insert(parse_json_path(bytes)?),
     })
 }
 
@@ -515,7 +515,7 @@ fn contains_path(
                 let path = match arg {
                     PredicateStringCells::Literal(_) => {
                         if constant_path.is_none() {
-                            *constant_path = Some(parse_json_path(&String::from_utf8_lossy(bytes))?);
+                            *constant_path = Some(parse_json_path(bytes)?);
                         }
                         constant_path.as_ref().expect("parsed literal path")
                     }

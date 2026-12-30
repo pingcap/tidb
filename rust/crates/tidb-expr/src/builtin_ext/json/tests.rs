@@ -505,12 +505,12 @@ fn containers_paths_and_binary_json_format_match_go() {
             .to_string(),
         "{\"a\": 1, \"b\": 2}"
     );
-    assert!(parse_path("$**").is_err());
+    assert!(parse_path(b"$**").is_err());
     // Go master e86b42ec9cf: a bare key's letters follow MySQL's
     // lowest-byte rule, so U+5BBD (0xBD) is a letter and U+4F60 (0x60) not.
-    assert!(parse_path("$.宽").is_ok());
-    assert!(parse_path("$.你").is_err());
-    assert!(parse_path("$.\"宽\"").is_ok());
+    assert!(parse_path("$.宽".as_bytes()).is_ok());
+    assert!(parse_path("$.你".as_bytes()).is_err());
+    assert!(parse_path("$.\"宽\"".as_bytes()).is_ok());
 }
 
 /// Complete representable table from `TestJSONExtract` in
@@ -1899,22 +1899,22 @@ fn json_object_duplicate_key_keeps_last() {
 fn path_errors_carry_go_code_and_position() {
     use crate::{EvalError, JsonError};
     assert_eq!(
-        parse_path("xx").unwrap_err(),
+        parse_path(b"xx").unwrap_err(),
         EvalError::Json(JsonError::InvalidPath(1))
     );
     assert_eq!(
-        parse_path("$.").unwrap_err(),
+        parse_path(b"$.").unwrap_err(),
         EvalError::Json(JsonError::InvalidPath(2))
     );
     // A trailing `**` is rejected after the whole stream is consumed.
     assert!(matches!(
-        parse_path("$**").unwrap_err(),
+        parse_path(b"$**").unwrap_err(),
         EvalError::Json(JsonError::InvalidPath(_))
     ));
-    assert!(parse_path("$.a").is_ok());
-    assert!(parse_path(r#"$."a b""#).is_ok());
-    assert!(parse_path("$[*]").is_ok());
-    assert!(parse_path("$**.b").is_ok());
+    assert!(parse_path(b"$.a").is_ok());
+    assert!(parse_path(r#"$."a b""#.as_bytes()).is_ok());
+    assert!(parse_path(b"$[*]").is_ok());
+    assert!(parse_path(b"$**.b").is_ok());
 }
 
 /// The `json` error class each in-scope signature raises, with the code

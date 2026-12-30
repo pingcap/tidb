@@ -160,46 +160,13 @@ pub fn truthy_in(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<bool>
     truthy_of(value)
 }
 
-/// Coerces a scalar to text, preserving NULL. Go strings are byte strings:
-/// an invalid UTF-8 value reaches the parsing builtins unchanged and simply
-/// fails to parse, so invalid bytes become U+FFFD here (which no parser
-/// accepts) instead of aborting the statement.
+/// [`coerce_str_bytes`] as text, for the builtins that parse ASCII forms: an
+/// invalid byte becomes U+FFFD, which none of their parsers accepts. A builtin
+/// that keeps, compares or reports its argument takes the bytes instead.
 pub(crate) fn coerce_str(value: &Datum) -> Result<Option<String>, EvalError> {
-    match value {
-        Datum::String(value) => Ok(Some(
-            String::from_utf8_lossy(value.bytes()).into_owned(),
-        )),
-        Datum::Bytes(value) => Ok(Some(String::from_utf8_lossy(value).into_owned())),
-        Datum::Int(value) => Ok(Some(value.to_string())),
-        Datum::UInt(value) => Ok(Some(value.to_string())),
-        Datum::Decimal(value) => Ok(Some(value.to_string())),
-        Datum::Real(value) => Ok(Some(value.to_string())),
-        Datum::Float32(value) => Ok(Some((*value as f32).to_string())),
-        Datum::BinaryLiteral(value) | Datum::Bit(value) => Ok(Some(
-            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-        )),
-        Datum::Duration(value) => Ok(Some(value.to_string())),
-        Datum::Enum(value, _) => value
-            .name()
-            .as_utf8()
-            .map(|text| Some(text.to_owned()))
-            .map_err(|_| EvalError::Unsupported("invalid UTF-8 ENUM name")),
-        Datum::Set(value, _) => value
-            .name()
-            .as_utf8()
-            .map(|text| Some(text.to_owned()))
-            .map_err(|_| EvalError::Unsupported("invalid UTF-8 SET name")),
-        Datum::Time(value) => Ok(Some(value.to_string())),
-        Datum::Json(value) => Ok(Some(value.to_string())),
-        Datum::Raw(value) => std::str::from_utf8(value)
-            .map(|text| Some(text.to_owned()))
-            .map_err(|_| EvalError::Unsupported("invalid UTF-8 raw datum")),
-        Datum::VectorFloat32(value) => Ok(Some(value.to_string())),
-        Datum::Null => Ok(None),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel string coercion"))
-        }
-    }
+    Ok(coerce_str_bytes(value)?.map(|bytes| {
+        String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }))
 }
 
 /// Coerces a scalar through Go TiDB's `EvalString` byte boundary.

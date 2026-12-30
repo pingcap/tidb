@@ -1304,9 +1304,9 @@ impl Datum {
     ) -> Result<Converted<Self>, DatumValueError> {
         let value = match self {
             Self::VectorFloat32(value) => value.clone(),
-            Self::String(value) => VectorFloat32::parse(value.as_utf8()?)
+            Self::String(value) => VectorFloat32::parse(&String::from_utf8_lossy(value.bytes()))
                 .map_err(|error| DatumValueError::Comparison(error.to_string()))?,
-            Self::Bytes(value) => VectorFloat32::parse(std::str::from_utf8(value)?)
+            Self::Bytes(value) => VectorFloat32::parse(&String::from_utf8_lossy(value))
                 .map_err(|error| DatumValueError::Comparison(error.to_string()))?,
             _ => {
                 if !diagnostics.enabled() {

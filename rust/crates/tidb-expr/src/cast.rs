@@ -672,16 +672,36 @@ fn json_eval_error(_: tidb_datatype::BinaryJSONError) -> EvalError {
 }
 
 /// Go `builtinCastStringAsVectorFloat32Sig.evalVectorFloat32`
-/// (`ParseVectorFloat32`) and `builtinCastVectorFloat32AsVectorFloat32Sig`:
-/// the vector, then `CheckDimsFitColumn` of the target's length.
-pub(crate) fn cast_as_vector_float32(v: Datum, target: &FieldType) -> Result<Datum, EvalError> {
+/// (`ParseVectorFloat32`), `builtinCastVectorFloat32AsVectorFloat32Sig` and,
+/// for any other type, `builtinCastUnsupportedAsVectorFloat32Sig`: the vector,
+/// then `CheckDimsFitColumn` of the target's length. A binary literal is text
+/// here (`EvalString`), though a column refuses one (`Datum.ConvertTo`).
+/// `source` is the operand's static type where the caller knows it.
+pub(crate) fn cast_as_vector_float32(
+    v: &Datum,
+    source: Option<&FieldType>,
+    target: &FieldType,
+) -> Result<Datum, EvalError> {
+    let text;
+    let v = if let Datum::BinaryLiteral(literal) = v {
+        text = Datum::Bytes(literal.as_bytes().to_vec());
+        &text
+    } else {
+        v
+    };
     let converted = v
         .convert_to_in_context(
             target,
             &tidb_datatype::ConversionContext::strict(),
             tidb_datatype::SessionTimeZone::utc_ref(),
         )
-        .map_err(|error| EvalError::Vector(error.to_string()))?;
+        .map_err(|error| match error {
+            DatumValueError::Unsupported(_, _) => {
+                let code = source.map_or_else(|| tidb_datatype::infer_param_type_from_datum(v).code(), FieldType::code);
+                EvalError::Vector(format!("cannot cast from {} to vector", tidb_datatype::type_str(code)))
+            }
+            error => EvalError::Vector(error.to_string()),
+        })?;
     match converted.error {
         None => Ok(converted.value),
         Some(error) => Err(EvalError::Vector(error.message().to_owned())),
@@ -844,7 +864,11 @@ fn eval_cast_value(
         ),
         CastType::Year => cast_to_year(&v, ctx),
         CastType::Vector { dimensions } => {
-            crate::builtin_ext::vec::cast_as_vector_float32(&v, source, *dimensions)
+            let mut target = FieldType::new(FieldTypeCode::VectorFloat32);
+            if let Some(dimensions) = dimensions {
+                target.set_flen(*dimensions);
+            }
+            cast_as_vector_float32(&v, source, &target)
         }
         CastType::Time { fsp } => cast_to_duration(&v, source, ctx, fsp.unwrap_or(0)),
         CastType::Json => crate::builtin_ext::cast_as_json(&v),

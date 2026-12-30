@@ -20,7 +20,8 @@
 //! is `CompareBinaryJSON`'s type precedence (`1`, `1.0` and `1e0` are one
 //! value; a boolean, string and number never are).
 
-use super::modify::{binary_json_error, json_document, parse_json_path};
+use super::document::document_path;
+use super::modify::{binary_json_error, json_document};
 use super::value::cast_as_json_value_typed;
 use crate::coerce::coerce_str;
 use crate::{Datum, EvalError, JsonError};
@@ -85,10 +86,9 @@ pub(super) fn json_contains(
         return Ok(Datum::Null);
     };
     if let Some(path) = vals.get(2) {
-        let Some(path) = coerce_str(path)? else {
+        let Some(path) = document_path(path)? else {
             return Ok(Datum::Null);
         };
-        let path = parse_json_path(&path)?;
         if path.could_match_multiple_values() {
             return Err(EvalError::Json(JsonError::InvalidPathMultipleSelection));
         }
@@ -135,10 +135,9 @@ pub(super) fn json_contains_path(
     };
     let mut contains = 1;
     for path in &vals[2..] {
-        let Some(path) = coerce_str(path)? else {
+        let Some(path) = document_path(path)? else {
             return Ok(Datum::Null);
         };
-        let path = parse_json_path(&path)?;
         let exists = document.path_exists_for_sql(&path).map_err(binary_json_error)?;
         match (exists, one) {
             (true, true) => return Ok(Datum::Int(1)),

@@ -24,7 +24,8 @@
 //! `ParseToJSONFlag` disabled, and SQL NULL is JSON `null`.
 
 use super::value::{cast_as_json_typed, cast_as_json_value_typed};
-use crate::coerce::coerce_str;
+use super::document::document_path;
+use crate::coerce::coerce_str_bytes;
 use crate::{Datum, EvalError, JsonError};
 use tidb_datatype::{
     BinaryJSON, BinaryJSONError, BinaryJSONValue, FieldType, JSONModifyType,
@@ -32,10 +33,16 @@ use tidb_datatype::{
 };
 
 /// Go `types.ParseJSONPathExpr`: a malformed path is `ErrInvalidJSONPath`
-/// (3143) at Go's character position.
-pub(crate) fn parse_json_path(text: &str) -> Result<JSONPathExpression, EvalError> {
-    tidb_datatype::parse_json_path_expr(text)
-        .map_err(|error| EvalError::Json(JsonError::InvalidPath(error.position)))
+/// (3143) at Go's character position, which is 0 for invalid UTF-8.
+pub(crate) fn parse_json_path(text: &[u8]) -> Result<JSONPathExpression, EvalError> {
+    let position = match std::str::from_utf8(text) {
+        Ok(text) => match tidb_datatype::parse_json_path_expr(text) {
+            Ok(path) => return Ok(path),
+            Err(error) => error.position,
+        },
+        Err(_) => 0,
+    };
+    Err(EvalError::Json(JsonError::InvalidPath(position)))
 }
 
 /// The Go error a `BinaryJSON` refusal stands for.
@@ -104,10 +111,10 @@ pub(super) fn json_remove(
     };
     let mut paths = Vec::with_capacity(vals.len() - 1);
     for path_value in &vals[1..] {
-        let Some(path) = coerce_str(path_value)? else {
+        let Some(path) = document_path(path_value)? else {
             return Ok(Datum::Null);
         };
-        paths.push(parse_json_path(&path)?);
+        paths.push(path);
     }
     for path in &paths {
         if path.legs().is_empty() {
@@ -144,7 +151,7 @@ pub(super) fn json_array_append(
         .iter()
         .zip(arg_types[1..].as_chunks::<2>().0)
     {
-        let Some(path) = coerce_str(&pair[0])? else {
+        let Some(path) = coerce_str_bytes(&pair[0])? else {
             return Ok(Datum::Null);
         };
         let value = json_value(&pair[1], types[1].as_ref())?;
@@ -199,7 +206,7 @@ pub(super) fn json_array_insert(
         .iter()
         .zip(arg_types[1..].as_chunks::<2>().0)
     {
-        let Some(path) = coerce_str(&pair[0])? else {
+        let Some(path) = coerce_str_bytes(&pair[0])? else {
             return Ok(Datum::Null);
         };
         let path = parse_json_path(&path)?;
@@ -250,10 +257,10 @@ pub(crate) fn parse_json_modify_paths(
     }
     let mut paths = Vec::with_capacity((vals.len() - 1) / 2);
     for path_value in vals[1..].iter().step_by(2) {
-        let Some(path) = coerce_str(path_value)? else {
+        let Some(path) = document_path(path_value)? else {
             return Ok(None);
         };
-        paths.push(parse_json_path(&path)?);
+        paths.push(path);
     }
     Ok(Some(paths))
 }

@@ -700,7 +700,7 @@ pub(crate) fn cast_string_as_vector_float32(function: &ScalarFunction, ctx: &dyn
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    crate::cast::cast_as_vector_float32(value, ret_type)
+    crate::cast::cast_as_vector_float32(&value, None, ret_type)
 }
 
 fn cast_ret_type(function: &ScalarFunction) -> Result<&FieldType, EvalError> {
@@ -727,6 +727,15 @@ pub(crate) fn quote(_: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Re
 /// Go `builtinOrdSig`, which reads the argument's charset.
 pub(crate) fn ord(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
     crate::string_fn::ord_with_type(values, function.args.first().and_then(|arg| arg.static_type()))
+}
+
+/// Go `builtinLpadSig`, `builtinLpadUTF8Sig`, `builtinRpadSig` and
+/// `builtinRpadUTF8Sig`, which read the return type's flen.
+pub(crate) fn pad(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    use tidb_proto::tipb::ScalarFuncSig::{Lpad, LpadUtf8, Rpad};
+    let signature = function.pb_code();
+    let flen = cast_ret_type(function)?.flen();
+    crate::string_packet::pad(values, matches!(signature, Lpad | LpadUtf8), matches!(signature, Lpad | Rpad), flen, ctx)
 }
 
 /// Go `builtinRepeatSig`: `vecEvalString` bounds the result by the return
