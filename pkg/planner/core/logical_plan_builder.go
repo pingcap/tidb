@@ -4993,6 +4993,9 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	if b.isCreateView && tableInfo.TempTableType == model.TempTableLocal {
 		return nil, plannererrors.ErrViewSelectTemporaryTable.GenWithStackByArgs(tn.Name)
 	}
+	if len(b.buildingViewStack) > 0 && !b.isCreateView {
+		b.tableModeCheckTables = append(b.tableModeCheckTables, tableInfo)
+	}
 
 	var authErr error
 	if sessionVars.User != nil {
