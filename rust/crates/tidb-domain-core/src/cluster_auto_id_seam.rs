@@ -37,7 +37,7 @@ use tidb_autoid::cluster_sequence::ClusterSequenceCounter;
 use tidb_table::sequence::SequenceDef;
 use tidb_table::tables::TableAutoId;
 use tidb_table::sequence::SequenceAllocator;
-use tidb_model::TableInfo;
+use tidb_model::{GoShared, TableInfo};
 use tidb_store_driver_txn::transaction::TikvStorage;
 
 use tidb_table::table_from_meta::{AutoIdKind, TableAutoIds};
@@ -60,7 +60,7 @@ where
     /// id and published `TableInfo` (its `update_ts`), so a reserved cache
     /// batch is never abandoned by a catalog rebuild, and is abandoned by an
     /// `ALTER SEQUENCE`.
-    sequences: Mutex<HashMap<i64, (u64, SequenceDef)>>,
+    sequences: Mutex<HashMap<i64, SequenceDef>>,
 }
 
 impl<S> std::fmt::Debug for ClusterTableAutoIds<S>
@@ -109,38 +109,32 @@ where
     /// cycle round -- is read inside each reservation transaction, which is
     /// what keeps this node consistent with its peers even though the
     /// allocator object itself never re-reads between reservations.
-    fn sequence(&self, db_id: i64, table: &TableInfo) -> SequenceDef {
+    fn sequence(&self, db_id: i64, meta: &GoShared<TableInfo>) -> SequenceDef {
+        let table = meta.read();
         let mut sequences = self.sequences.lock().expect("sequence registry poisoned");
         // Go builds a new table object -- and with it an empty sequence
         // cache -- for every published `TableInfo`: an `ALTER SEQUENCE` that
         // changes the options or `RESTART`s the counter must not keep issuing
         // from the batch reserved before it, and a renamed sequence answers
         // under its new name.
-        if let Some((update_ts, held)) = sequences.get(&table.id) {
-            if *update_ts == table.update_ts && held.name == table.name.original() {
-                return held.clone();
+        if let Some(held) = sequences.get(&table.id) {
+            let built = held.meta.read();
+            if built.update_ts == table.update_ts && built.name.original() == table.name.original() {
+                return SequenceDef { meta: meta.clone(), allocator: held.allocator.clone() };
             }
         }
-        let stored_sequence = table
-            .sequence
-            .as_ref()
-            .map(|shared| shared.read().clone())
-            .unwrap_or_default();
-        let info = stored_sequence.clone();
+        let info = table.sequence.as_ref().map(|shared| shared.read().clone()).unwrap_or_default();
         let counter =
             ClusterSequenceCounter::new(
                 Arc::new(self.opener.clone()),
-                tidb_autoid::cluster_auto_id::auto_id_schema(db_id, table),
+                tidb_autoid::cluster_auto_id::auto_id_schema(db_id, &table),
                 table.id,
             );
         let def = SequenceDef {
-            id: table.id,
-            name: table.name.original().to_owned(),
-            comment: stored_sequence.comment,
+            meta: meta.clone(),
             allocator: SequenceAllocator::over_counter(info, counter.shared()),
-            update_ts: table.update_ts,
         };
-        sequences.insert(table.id, (table.update_ts, def.clone()));
+        sequences.insert(table.id, def.clone());
         def
     }
 }
@@ -169,7 +163,7 @@ where
         self.allocator(db_id, table, AutoIdKind::AutoRandom)
     }
 
-    fn sequence_allocator_for(&self, db_id: i64, table: &TableInfo) -> Option<SequenceDef> {
+    fn sequence_allocator_for(&self, db_id: i64, table: &GoShared<TableInfo>) -> Option<SequenceDef> {
         Some(self.sequence(db_id, table))
     }
 

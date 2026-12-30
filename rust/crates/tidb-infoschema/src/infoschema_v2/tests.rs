@@ -1075,10 +1075,7 @@ fn v2_sequence_snapshot_loads_sequences_lazily() {
             info: GoShared::new(info.clone()),
             size: 100,
             table: Arc::new(TableEntry::Sequence(tidb_table::sequence::SequenceDef {
-                id: 10,
-                name: "seq".into(),
-                comment: String::new(),
-                update_ts: 0,
+                meta: GoShared::new(info.clone()),
                 allocator: tidb_table::sequence::SequenceAllocator::new(spec),
             })),
         },

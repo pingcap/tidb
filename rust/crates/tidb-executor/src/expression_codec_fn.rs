@@ -145,7 +145,7 @@ fn find_common_or_partitioned_table(
             return Ok((entry, id));
         }
         TableEntry::Sequence(sequence) => {
-            let id = sequence.id;
+            let id = sequence.meta.read().id;
             return Ok((entry, id));
         }
     };

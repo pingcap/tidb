@@ -85,13 +85,7 @@ fn show_restored_create_table(
     }
     if table.is_sequence() {
         let sequence = tidb_table::sequence::SequenceDef {
-            id: table.id,
-            name: table.name.original().to_owned(),
-            comment: table
-                .sequence
-                .as_ref()
-                .map(|s| s.read().comment.clone())
-                .unwrap_or_default(),
+            meta: tidb_model::GoShared::new(table.clone()),
             allocator: tidb_table::sequence::SequenceAllocator::new(
                 table
                     .sequence
@@ -99,7 +93,6 @@ fn show_restored_create_table(
                     .map(|s| s.read().clone())
                     .unwrap_or_default(),
             ),
-            update_ts: table.update_ts,
         };
         return Ok(format!(
             "{br_comment}{}",

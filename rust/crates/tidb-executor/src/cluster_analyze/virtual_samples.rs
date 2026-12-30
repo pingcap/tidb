@@ -66,11 +66,6 @@ impl VirtualSamples {
                 has_virtual: false,
             });
         }
-        let names: Vec<_> = plan
-            .columns()
-            .iter()
-            .map(|column| column.name.clone())
-            .collect();
         let types: Vec<_> = plan
             .columns()
             .iter()
@@ -89,6 +84,7 @@ impl VirtualSamples {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let names: Vec<_> = infos.iter().map(|info| info.read().name.lowercase().to_owned()).collect();
         let defaults = |offset: usize, zone: &tidb_datatype::SessionTimeZone| {
             tidb_table::table_from_meta::default_value_from_meta(
                 table.name.original(),
@@ -118,7 +114,7 @@ impl VirtualSamples {
                     .map_err(|error| {
                         AnalyzeError::unsupported(format!(
                             "ANALYZE virtual column {}: {error:?}",
-                            column.name
+                            metadata.name.lowercase()
                         ))
                     })?,
                 )
@@ -126,7 +122,7 @@ impl VirtualSamples {
                 None
             };
             columns.push(SampleColumn {
-                name: column.name.clone(),
+                name: metadata.name.lowercase().to_owned(),
                 field_type: column.field_type.clone(),
                 generated,
                 table_name: table.name.original().to_owned(),

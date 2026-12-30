@@ -88,33 +88,7 @@ pub struct ExpandedSelect {
 /// refuses the view.
 #[must_use]
 pub fn check_for_user_variables(query: &QueryStmt) -> bool {
-    struct UserVariableChecker {
-        has_user_variables: bool,
-    }
-    impl tidb_ast::Visitor for UserVariableChecker {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if let Some(expr) = node.downcast_mut::<Expr>() {
-                if matches!(
-                    expr,
-                    Expr::UserVar(_) | Expr::SysVar { .. } | Expr::Assign { .. }
-                ) {
-                    self.has_user_variables = true;
-                    return true;
-                }
-            }
-            false
-        }
-
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            true
-        }
-    }
-    let mut query = query.clone();
-    let mut checker = UserVariableChecker {
-        has_user_variables: false,
-    };
-    tidb_ast::Visitable::accept(&mut query, &mut checker);
-    checker.has_user_variables
+    tidb_ast::any_expr(query, |expr| matches!(expr, Expr::UserVar(_) | Expr::SysVar { .. } | Expr::Assign { .. }))
 }
 
 /// Go `findStmtAsViewSchema`: the first `SelectStmt`, through the first term

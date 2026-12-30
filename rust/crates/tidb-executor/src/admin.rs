@@ -123,7 +123,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     &built
                 }
                 Some(crate::TableEntry::Sequence(sequence)) => {
-                    built = without_rows(sequence.id, &sequence.name);
+                    built = without_rows(sequence.meta.read().id, sequence.meta.read().name.original());
                     &built
                 }
                 None => {
@@ -180,7 +180,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     }
                     Some(crate::TableEntry::Sequence(sequence)) => {
                         contexts.push(crate::checksum::ChecksumContext::without_rows(
-                            database, &sequence.name, sequence.id,
+                            database, sequence.meta.read().name.original(), sequence.meta.read().id,
                         ));
                     }
                     None => {
@@ -1546,7 +1546,7 @@ pub(crate) fn admin_index_table_mut<'a>(
         // A view and a sequence have no index.
         Some(crate::TableEntry::View(view)) => Err(secondary_index_not_found(index, view.read().name.original())),
         Some(crate::TableEntry::Sequence(sequence)) => {
-            Err(secondary_index_not_found(index, &sequence.name))
+            Err(secondary_index_not_found(index, sequence.meta.read().name.original()))
         }
         None => Err(DriverError::from(
             tidb_infoschema::err_table_not_exists(&tidb_hack::go_to_lower(&database), &name),

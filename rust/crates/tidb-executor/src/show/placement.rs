@@ -65,7 +65,7 @@ fn fetch_table_schedule_state(
     let (id, partition_info) = match entry {
         TableEntry::Kv(table) => (table.table_id(), table.read_meta().get_partition_info()),
         TableEntry::View(view) => (view.read().id, None),
-        TableEntry::Sequence(sequence) => (sequence.id, None),
+        TableEntry::Sequence(sequence) => (sequence.meta.read().id, None),
     };
     let mut state = fetch_schedule_state(schedule_state, id)?;
     let definitions = partition_info.map(|pi| pi.read().definitions.snapshot());

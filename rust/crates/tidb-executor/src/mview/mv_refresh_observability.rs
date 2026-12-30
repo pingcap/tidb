@@ -26,7 +26,7 @@ use tidb_sqlescape::SqlArg;
 
 use super::mview_refresh::{
     annotate, apply_refresh_execution_session_vars, capture_refresh_execution_session_vars, plain, set_session_vars, sys_sql,
-    validate_refresh_materialized_view_stmt,
+    validate_refresh_materialized_view_stmt, RefreshImplementOptions,
 };
 use super::MvSession;
 
@@ -261,14 +261,6 @@ fn refresh_steps_output<S: MvSession>(session: &mut S, rows: Vec<String>) -> Stm
 }
 
 
-/// Go master `refreshImplementOptions`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ImplementWindow {
-    last_successful_refresh_read_tso: u64,
-    target_refresh_read_tso: u64,
-    mlog_retained_lower_tso: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,7 +411,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
             }
             // Go `buildCompleteDeltaRefreshPlanRows`.
             RefreshMaterializedViewMode::CompleteDeltaApply => {
-                delta_rows = self.render_mv_refresh_plan_rows_for_implement(s, ImplementWindow::default(), false)?;
+                delta_rows = self.render_mv_refresh_plan_rows_for_implement(s, RefreshImplementOptions::default(), false)?;
             }
             // Go `buildFastMergePlanRows`.
             RefreshMaterializedViewMode::Fast => {
@@ -504,7 +496,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         let Some(last) = row.first().and_then(Datum::uint_bits) else {
             return Err(plain("refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL"));
         };
-        let mut window = ImplementWindow { last_successful_refresh_read_tso: last, ..ImplementWindow::default() };
+        let mut window = RefreshImplementOptions { last_successful_refresh_read_tso: last, ..RefreshImplementOptions::default() };
         if target > 0 && target == last {
             return Ok(Vec::new());
         }
@@ -529,7 +521,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
     fn render_mv_refresh_plan_rows_for_implement(
         &self,
         s: &RefreshMaterializedViewStmt,
-        window: ImplementWindow,
+        window: RefreshImplementOptions,
         scan_user_table: bool,
     ) -> Result<Vec<Vec<String>>, DriverError> {
         let mut sys = self.open_mv_refresh_observe_internal_session()?;

@@ -67,7 +67,7 @@ fn resolve<'a>(
         },
         TableEntry::Sequence(sequence) => Target {
             name: table_name.to_owned(),
-            id: sequence.id,
+            id: sequence.meta.read().id,
             table: None,
         },
     };

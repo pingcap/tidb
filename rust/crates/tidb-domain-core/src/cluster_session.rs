@@ -242,7 +242,7 @@ fn build_cluster_session_catalog(
                 // (`infoschema.loadSequence`); SHOW TABLES lists it and
                 // NEXTVAL/LASTVAL/SETVAL resolve against it. Skipping it here
                 // is what made `SELECT nextval(...)` answer 1146 on this tier.
-                return match auto_ids.sequence_allocator_for(db_id, &table) {
+                return match auto_ids.sequence_allocator_for(db_id, source) {
                     Some(sequence) => Some(TableEntry::Sequence(sequence)),
                     None => {
                         skipped.push(SkippedTable {
@@ -1240,13 +1240,14 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
             let info = tidb_model::GoShared::new(info);
             (info.clone(), TableEntry::View(info))
         } else if info.is_sequence() {
+            let info = tidb_model::GoShared::new(info);
             let sequence = self
                 .auto_ids
                 .sequence_allocator_for(db_id, &info)
                 .ok_or_else(|| {
                     ClusterCatalogError::Decode("sequence allocator unavailable".into())
                 })?;
-            (tidb_model::GoShared::new(info), TableEntry::Sequence(sequence))
+            (info, TableEntry::Sequence(sequence))
         } else {
             let table = tidb_table::table_from_meta::table_from_owned_meta(
                 info,

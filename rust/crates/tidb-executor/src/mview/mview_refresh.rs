@@ -43,10 +43,10 @@ const MV_REFRESH_ADVISORY_LOCK_TIMEOUT_SEC: i64 = 1;
 /// Go `refreshImplementOptions`: the window of logs a FAST refresh merges.
 #[derive(Default)]
 pub struct RefreshImplementOptions {
-    last_successful_refresh_read_tso: u64,
-    target_refresh_read_tso: u64,
-    mlog_retained_lower_tso: u64,
-    registered_mlog_ids: Vec<i64>,
+    pub(super) last_successful_refresh_read_tso: u64,
+    pub(super) target_refresh_read_tso: u64,
+    pub(super) mlog_retained_lower_tso: u64,
+    pub(super) registered_mlog_ids: Vec<i64>,
 }
 
 /// What the refresh session answers for once the data changes ran, read before

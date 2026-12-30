@@ -257,6 +257,20 @@ class GoCopyAudit(unittest.TestCase):
               for package in ("one", "two")}
         self.assertNotIn(("type", "a::Pause b::PauseInfo"), self.found(rust, go))
 
+    def test_a_struct_of_the_model_written_again(self):
+        struct = lambda name, fields: f"pub struct {name} {{\n" + "".join(f"    pub {field}: u8,\n" for field in fields.split()) + "}\n"
+        model = {"tidb-model/src/lib.rs": struct("ColumnInfo", "id name offset field_type comment state")}
+        found = lambda name, fields, go=None: {key for kind, key in self.found({**model, "a/src/lib.rs": struct(name, fields)}, go)
+                                               if kind == "mirror"}
+        key = "a::DecodeColumn tidb-model::ColumnInfo"
+        self.assertEqual(found("DecodeColumn", "id name field_type is_pk_handle"), {key})
+        # Most of it is its own.
+        self.assertEqual(found("DecodeColumn", "id name field_type seen kept width"), set())
+        # Go declares it; but the model's own name is no excuse.
+        go = {"x/x.go": "package x\n\ntype DecodeColumn struct {\n}\n\ntype ColumnInfo struct {\n}\n"}
+        self.assertEqual(found("DecodeColumn", "id name field_type is_pk_handle", go), set())
+        self.assertEqual(found("ColumnInfo", "id name field_type is_pk_handle", go), {"a::ColumnInfo tidb-model::ColumnInfo"})
+
     def test_a_message_and_a_name_written_twice(self):
         rust = {f"{crate}/src/lib.rs": f'fn read_row_count(it: &Row) -> Result<u64, E> {{\n    it.count().ok_or_else(|| '
                 f'E::{crate.upper()}("the row has no count of its own", it.id()))\n}}\n' for crate in "ab"}

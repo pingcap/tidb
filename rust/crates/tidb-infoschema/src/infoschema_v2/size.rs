@@ -175,9 +175,6 @@ pub(super) fn table_size(info: &TableInfo, table: &crate::TableEntry) -> u64 {
             bytes += index.info.heap(&mut s);
         }
     }
-    if let crate::TableEntry::Sequence(sequence) = table {
-        bytes += sequence.name.capacity() + sequence.comment.capacity();
-    }
     bytes as u64
 }
 impl<A: Heap, B: Heap> Heap for (A, B) {

@@ -1147,7 +1147,7 @@ impl TableEntry {
         match self {
             TableEntry::Kv(table) => table.name(),
             TableEntry::View(view) => view.read().name.original().to_owned(),
-            TableEntry::Sequence(sequence) => sequence.name.clone(),
+            TableEntry::Sequence(sequence) => sequence.meta.read().name.original().to_owned(),
         }
     }
 
@@ -1328,7 +1328,7 @@ impl SessionExtendedInfoSchema {
             .filter_map(|entry| match entry.as_ref() {
                 TableEntry::Kv(table) => Some(table.name()),
                 TableEntry::View(view) => Some(view.read().name.original().to_owned()),
-                TableEntry::Sequence(sequence) => Some(sequence.name.clone()),
+                TableEntry::Sequence(sequence) => Some(sequence.meta.read().name.original().to_owned()),
             })
             .collect();
         names.sort();

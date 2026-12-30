@@ -481,7 +481,8 @@ impl LazyPlannerSchema {
             }
             TableEntry::View(view) => LazySource::View(source_view(db.clone(), view)),
             TableEntry::Sequence(sequence) => {
-                LazySource::Sequence(sequence.name.clone(), sequence.id)
+                let info = sequence.meta.read();
+                LazySource::Sequence(info.name.original().to_owned(), info.id)
             }
         };
         self.converted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -917,7 +918,8 @@ impl SessionExtendedInfoSchema {
                         );
                     }
                     TableEntry::Sequence(sequence) => {
-                        sequences.insert(key(), (sequence.name.clone(), sequence.id));
+                        let info = sequence.meta.read();
+                        sequences.insert(key(), (info.name.original().to_owned(), info.id));
                     }
                 }
             }

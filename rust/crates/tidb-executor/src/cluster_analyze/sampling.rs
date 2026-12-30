@@ -1044,7 +1044,6 @@ mod tests {
         let plan = AnalyzePlan::new(
             vec![crate::analyze::AnalyzedColumn {
                 id: 7,
-                name: "a".to_owned(),
                 field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 collation: None,
             }],

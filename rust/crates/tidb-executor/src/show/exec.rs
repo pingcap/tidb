@@ -1204,7 +1204,7 @@ fn create_view_row(view: &tidb_model::TableInfo, sql_mode: tidb_mysql::SqlMode) 
 
 fn create_sequence_row(sequence: &tidb_table::sequence::SequenceDef, sql_mode: tidb_mysql::SqlMode) -> Vec<Datum> {
     vec![
-        Datum::new_string_datum(sequence.name.as_str()),
+        Datum::new_string_datum(sequence.meta.read().name.original()),
         Datum::new_string_datum(crate::show_create_sequence(sequence, sql_mode)),
     ]
 }

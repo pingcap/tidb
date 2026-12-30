@@ -261,7 +261,6 @@ fn cluster_analyze_plan(
         by_offset.insert(column.offset, columns.len());
         columns.push(AnalyzedColumn {
             id: column.id,
-            name: column.name.lowercase().to_owned(),
             field_type: column.field_type.clone(),
             collation,
         });

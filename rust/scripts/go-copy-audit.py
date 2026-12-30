@@ -38,6 +38,11 @@ list    a table and a function, or two tables, hold the same texts: 8 or more,
 type    two structs, enums or traits have 80% of their members in common,
         weighed as in `words`; 50% if they have one name; or two structs have
         the same five or more fields, or one name and the same fields. Go's own repeated type names are allowed.
+mirror  a struct repeats a struct of the model or the syntax tree (`MIRRORED`):
+        three or more of its fields, and 60% of them, are fields of that one.
+        Go hands the model's own type around, so a private one is a copy that
+        is filled in at every call. A name that Go declares too is Go's own
+        type, unless it is the name of the one it repeats.
 name    more crates define a free function of this name (two words or more)
         than Go packages do: helpers such as `datum_u64`.
 text    more crates contain this message (four words or more, or 40
@@ -93,7 +98,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "name", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "name", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -123,6 +128,10 @@ LIST_TEXTS, LIST_SHARE = 8, 0.8
 # and for any two; and the fewest members.
 TYPE_NAMED, TYPE_MEMBERS = (10, 0.5), (25, 0.8)
 TYPE_FIELDS = 3
+# The crates whose structs are not to be restated, and how much of one is a copy.
+MIRRORED, MIRROR_FIELDS, MIRROR_SHARE = ("tidb-model", "tidb-ast"), 3, 0.6
+# What was once accepted, and was a copy every time.
+NO_REASON = re.compile(r'inside (?:its|the|their) callers?\b', re.I)
 # Two Go functions this alike are copies in Go.
 GO_COPY = 0.6
 LONG_TEXT = 40
@@ -917,6 +926,22 @@ def twin_types(types, declared):
             yield left, right, len(sets[left].keys() & sets[right].keys())
 
 
+def mirrors(types, declared):
+    """(struct, the one it repeats, fields shared, place, place)."""
+    structs = [(name, place, {member.replace('_', '').lower() for member in members})
+               for name, place, kind, members in types if kind == "struct" and not FOR_TESTS.search(place)]
+    originals = [each for each in structs if each[0].split("::")[0] in MIRRORED]
+    for name, place, fields in structs:
+        crate, short = name.split("::")
+        if crate in (*MIRRORED, os.path.basename(CLIENT)) or not originals:
+            continue
+        original, home, others = max(originals, key=lambda each: (len(each[2] & fields), -len(each[2]), each[0]))
+        shared = len(others & fields)
+        ours = short.lower() in declared and short != original.split("::")[1]
+        if shared >= max(MIRROR_FIELDS, MIRROR_SHARE * len(fields)) and not ours:
+            yield name, original, shared, place, home
+
+
 def pair(one, two, here="", there=""):
     """The key of two copies; same-named ones of a crate add their files."""
     if one == two and here:
@@ -1024,10 +1049,16 @@ def copies(tree):
                 found[key] = max(found.get(key, (0, "")), (size, f"{one.place} {two.place}"))
 
     # One type declared twice.
-    for left, right, size in twin_types(types, go_types(tree)):
+    declared = go_types(tree)
+    for left, right, size in twin_types(types, declared):
         (one, here, *_), (two, there, *_) = types[left], types[right]
         key = "type", pair(one, two, here, there)
         found[key] = max(found.get(key, (0, "")), (size, f"{here} {there}"))
+
+    # A struct of the model written again.
+    for one, two, size, here, there in mirrors(types, declared):
+        if ("type", pair(one, two, here, there)) not in found:
+            found["mirror", f"{one} {two}"] = size, f"{here} {there}"
 
     # A piece of two functions of one crate.
     for (left, right), size in shared_runs(functions, PART_RUN, PART_NAMES).items():
@@ -1073,7 +1104,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]
@@ -1123,6 +1154,8 @@ def main():
     if option == "--accept":
         if len(rest) != 4 or (rest[1], rest[2]) not in found or not rest[3].strip():
             sys.exit("go-copy-audit: --accept KIND KEY REASON, of a copy the audit reports")
+        if NO_REASON.search(rest[3]):
+            sys.exit("go-copy-audit: code that stands inside its caller is a copy too: call the function there")
         baseline[rest[1], rest[2]] = found[rest[1], rest[2]][0], rest[3].replace('\t', ' ')
         return store(baseline)
     if option == "--adopt":

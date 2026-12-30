@@ -241,9 +241,6 @@ impl AnalyzeStatement {
 pub struct AnalyzedColumn {
     /// Go `ColumnInfo.ID`, the `hist_id` the built histogram is stored under.
     pub id: i64,
-    /// The column's lowercase name, for a row source that addresses columns
-    /// by name.
-    pub name: String,
     /// The declared type, used by Go's prefix-index truncation rule.
     pub field_type: FieldType,
     /// The collation whose sort key replaces the value, when the column has
@@ -892,7 +889,6 @@ pub(crate) mod tests {
         AnalyzePlan::new(
             vec![AnalyzedColumn {
                 id: 1,
-                name: "a".to_owned(),
                 field_type: FieldType::new(FieldTypeCode::LongLong),
                 collation: None,
             }],

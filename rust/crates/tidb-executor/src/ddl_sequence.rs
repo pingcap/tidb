@@ -35,12 +35,12 @@ pub fn show_create_sequence(sequence: &SequenceDef, sql_mode: tidb_mysql::SqlMod
     let cycle = if info.cycle { "cycle" } else { "nocycle" };
     let mut text = format!(
         "CREATE SEQUENCE {} start with {} minvalue {} maxvalue {} increment by {} {} {} ENGINE=InnoDB",
-        String::from_utf8_lossy(&tidb_stringutil::escape(sequence.name.as_bytes(), sql_mode)),
+        String::from_utf8_lossy(&tidb_stringutil::escape(sequence.meta.read().name.original().as_bytes(), sql_mode)),
         info.start, info.min_value, info.max_value, info.increment, cache, cycle
     );
-    if !sequence.comment.is_empty() {
-        let mut escaped = String::with_capacity(sequence.comment.len());
-        for character in sequence.comment.chars() {
+    if !info.comment.is_empty() {
+        let mut escaped = String::with_capacity(info.comment.len());
+        for character in info.comment.chars() {
             match character {
                 '\0' => escaped.push_str("\\0"),
                 '\'' => escaped.push_str("''"),

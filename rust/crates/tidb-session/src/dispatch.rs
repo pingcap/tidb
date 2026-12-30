@@ -642,7 +642,7 @@ fn update_schema(
                     new.id != old.id || new.update_ts != old.update_ts
                 }
             }
-            (Sequence(new), Some(Sequence(old))) => new.id != old.id,
+            (Sequence(new), Some(Sequence(old))) => new.meta.read().id != old.meta.read().id,
             _ => true,
         };
         let new_id = match entry.as_ref() {

@@ -65,7 +65,7 @@ pub trait TableAutoIds: std::fmt::Debug + Send + Sync {
     /// sequence counter at all.
     ///
     /// `table` is a stored `TableInfo` whose `sequence` field is set.
-    fn sequence_allocator_for(&self, _db_id: i64, _table: &TableInfo) -> Option<SequenceDef> {
+    fn sequence_allocator_for(&self, _db_id: i64, _table: &GoShared<TableInfo>) -> Option<SequenceDef> {
         None
     }
 

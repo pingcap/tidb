@@ -108,7 +108,7 @@ fn create_sequence_accepts_a_comment_option() {
     let mut tk = TestKit::new();
     tk.must_exec("create sequence seq comment=\"test\"");
     assert_eq!(
-        tk.info_schema().sequence_in("test", "seq").expect("sequence").comment,
+        tk.info_schema().sequence_in("test", "seq").expect("sequence").allocator.info().comment,
         "test"
     );
     tk.must_query("show create sequence seq").check_at(
