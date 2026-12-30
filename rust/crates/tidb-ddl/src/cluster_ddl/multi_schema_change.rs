@@ -490,12 +490,7 @@ pub(super) fn on_multi_schema_change(
             DdlPlanError::Encode("multi-schema change has no MultiSchemaInfo".to_owned()),
         ));
     };
-    let sub_jobs: Vec<GoShared<SubJob>> = info
-        .read()
-        .sub_jobs
-        .iter_handles()
-        .map(|sub| sub.expect("nil SubJob in MultiSchemaInfo.SubJobs"))
-        .collect();
+    let sub_jobs = sub_jobs_of(&active.job);
     let revertible = info.read().revertible;
     if revertible {
         if active.job.is_rollingback() {
@@ -889,12 +884,7 @@ pub(super) fn rolling_back_multi_schema_change(
         active.job.state = JobState::RUNNING;
         return Ok(super::job_control_step(&active.job));
     }
-    let sub_jobs: Vec<GoShared<SubJob>> = info
-        .read()
-        .sub_jobs
-        .iter_handles()
-        .map(|sub| sub.expect("nil SubJob in MultiSchemaInfo.SubJobs"))
-        .collect();
+    let sub_jobs = sub_jobs_of(&active.job);
     flush_cancelling(&sub_jobs);
     active.job.state = JobState::ROLLINGBACK;
     Err(DdlPlanError::from(

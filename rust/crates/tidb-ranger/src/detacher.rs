@@ -2867,9 +2867,7 @@ fn eval_virtual_expr_at(
         match expression {
             Expression::Column(column) => Expression::Constant(tidb_expr::constant::Constant::new(
                 value.clone(),
-                (column.ret_type.clone().unwrap_or_else(|| {
-                    tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
-                })).into_inner(),
+                column.ret_type_or_bigint().into_inner(),
             )),
             Expression::ScalarFunction(function) => {
                 let mut rewritten = function.clone();

@@ -2637,9 +2637,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
                 {
                     let mut constant = Constant::new(
                         value,
-                        (column.ret_type.clone().unwrap_or_else(|| {
-                            tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
-                        })).into_inner(),
+                        column.ret_type_or_bigint().into_inner(),
                     );
                     constant.subquery_ref_id = id;
                     // Go `constant.SetCoercibility(np.Schema().Columns[i].Coercibility())`:
@@ -2652,21 +2650,22 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
                     );
                     constants.push(Expression::Constant(constant));
                 }
-                if constants.len() == 1 {
-                    return Ok(constants.pop().expect("one scalar constant"));
-                }
-                let ret_type = constants
-                    .first()
-                    .and_then(|constant| constant.static_type().cloned())
-                    .unwrap_or_else(|| {
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny)
-                    });
-                let rewriter = self.expression_rewriter();
-                rewriter
-                    .new_function("row", ret_type, constants)
-                    .map_err(Into::into)
+                self.row_of(constants)
             }
         }
+    }
+
+    /// A scalar subquery's value: its one column, or Go's `ast.RowFunc` over
+    /// several, typed as the first.
+    fn row_of(&self, mut values: Vec<Expression>) -> Result<Expression, PlanError> {
+        if values.len() == 1 {
+            return Ok(values.remove(0));
+        }
+        let ret_type = values
+            .first()
+            .and_then(|value| value.static_type().cloned())
+            .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny));
+        self.expression_rewriter().new_function("row", ret_type, values).map_err(Into::into)
     }
 
     /// Go's non-eval tails of `handleExistSubquery` / `handleScalarSubquery`:
@@ -2685,9 +2684,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             let subquery = tidb_expr::expression::ScalarSubQueryExpr::new(
                 id,
                 std::sync::Arc::clone(&evaluated.eval_ctx),
-                (column.ret_type.clone().unwrap_or_else(|| {
-                    tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
-                })).into_inner(),
+                column.ret_type_or_bigint().into_inner(),
             );
             subquery.constant.collation.set_coercibility(
                 tidb_expr::collation_derive::coercibility_of(&Expression::Column(column.clone())),
@@ -2723,24 +2720,13 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
                         "uncorrelated subquery allocated the wrong number of output columns",
                     ));
                 }
-                let mut placeholders = evaluated
+                let placeholders = evaluated
                     .column_ids
                     .iter()
                     .zip(schema.columns.iter())
                     .map(|(id, column)| placeholder(*id, column))
                     .collect::<Vec<_>>();
-                if placeholders.len() == 1 {
-                    return Ok(placeholders.pop().expect("one placeholder"));
-                }
-                let ret_type = placeholders
-                    .first()
-                    .and_then(|placeholder| placeholder.static_type().cloned())
-                    .unwrap_or_else(|| {
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny)
-                    });
-                self.expression_rewriter()
-                    .new_function("row", ret_type, placeholders)
-                    .map_err(Into::into)
+                self.row_of(placeholders)
             }
         }
     }

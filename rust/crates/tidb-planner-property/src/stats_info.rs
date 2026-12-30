@@ -256,7 +256,7 @@ impl HistCollExt for HistColl {
         let mut ndvs = BTreeMap::new();
         self.for_each_index(|id, index| {
             let columns = self.index_columns(id);
-            let declared = index.info.as_ref().map_or(0, |info| info.read().columns.len());
+            let declared = index.column_count();
             // `Idx2ColUniqueIDs` may hold only a prefix of the index columns,
             // or more: the appended handle columns -- one for an int handle,
             // possibly several for a common handle (Go master f994e8da277)
@@ -296,7 +296,7 @@ impl HistCollExt for HistColl {
                 continue;
             }
             let mut index_columns = self.index_columns(id).to_vec();
-            let declared = index.info.as_ref().map_or(0, |info| info.read().columns.len());
+            let declared = index.column_count();
             if index_columns.len() != declared || index_columns.len() != columns.len() {
                 continue;
             }

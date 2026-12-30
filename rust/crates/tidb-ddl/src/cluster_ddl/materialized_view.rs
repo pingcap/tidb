@@ -2807,6 +2807,22 @@ pub(crate) fn delete_create_materialized_view_refresh_alert(txn: &JobTxn<'_>, mv
     }
 }
 
+/// [`delete_create_materialized_view_refresh_alert`] of the job's view, whose
+/// error only `warns`.
+pub(super) fn delete_refresh_alert_or_warn(txn: &JobTxn<'_>, job: &tidb_model::Job, mview: &TableInfo, warning: &str) {
+    if let Err(error) = delete_create_materialized_view_refresh_alert(txn, job.table_id) {
+        tidb_ddl_logutil::ddl_logger().warn(
+            warning,
+            &[
+                tidb_log::Field::string("schemaName", job.schema_name.to_string()),
+                tidb_log::Field::string("tableName", mview.name.original()),
+                tidb_log::Field::new("mviewID", tidb_log::Value::I64(job.table_id)),
+                tidb_log::Field::string("error", error.to_string()),
+            ],
+        );
+    }
+}
+
 /// Go master `execCreateMaterializedViewRefreshInfoUpsert`'s
 /// `mockUpsertCreateMaterializedViewRefreshInfoTableNotExists`, then
 /// `convertCreateMaterializedViewRefreshInfoTableNotExistsErr`.
@@ -3219,17 +3235,12 @@ fn rollback_create_materialized_view(
         meta.auto_ids(schema_id, table_id).delete().map_err(|error| job_meta_error(&meta, error))?;
     }
     delete_create_materialized_view_refresh_info(txn, table_id)?;
-    if let Err(error) = delete_create_materialized_view_refresh_alert(txn, table_id) {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "create materialized view rollback: failed to delete refresh alert",
-            &[
-                tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
-                tidb_log::Field::new("tableName", tidb_log::Value::Str(mview.name.original().to_owned())),
-                tidb_log::Field::new("mviewID", tidb_log::Value::I64(table_id)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-            ],
-        );
-    }
+    delete_refresh_alert_or_warn(
+        txn,
+        &active.job,
+        mview,
+        "create materialized view rollback: failed to delete refresh alert",
+    );
     let (prev_state, prev_schema_state) = (active.job.state, active.job.schema_state);
     active.job.state = JobState::ROLLBACK_DONE;
     active.job.schema_state = SchemaState::NONE;

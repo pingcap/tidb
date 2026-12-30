@@ -1047,17 +1047,12 @@ fn drop_table_meta(txn: &mut JobTxn<'_>, active: &ActiveDdlJob, info: &TableInfo
     }
     if info.materialized_view.is_some() {
         materialized_view::delete_create_materialized_view_refresh_info(txn, table_id)?;
-        if let Err(error) = materialized_view::delete_create_materialized_view_refresh_alert(txn, table_id) {
-            tidb_ddl_logutil::ddl_logger().warn(
-                "drop table/view: failed to delete materialized view refresh alert",
-                &[
-                    tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
-                    tidb_log::Field::new("tableName", tidb_log::Value::Str(info.name.original().to_owned())),
-                    tidb_log::Field::new("mviewID", tidb_log::Value::I64(table_id)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                ],
-            );
-        }
+        materialized_view::delete_refresh_alert_or_warn(
+            txn,
+            &active.job,
+            info,
+            "drop table/view: failed to delete materialized view refresh alert",
+        );
     }
     if info.materialized_view_log.is_some() {
         materialized_view::delete_materialized_view_log_purge_infos(txn, table_id)?;

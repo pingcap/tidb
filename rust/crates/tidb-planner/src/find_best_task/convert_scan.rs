@@ -401,10 +401,7 @@ fn use_vector_index(
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     ts: &mut PhysicalTableScan,
 ) {
-    let column_name = index.read().columns.get(0).and_then(|column| {
-        let offset = usize::try_from(column.read().offset).ok()?;
-        ds.table_info.as_ref()?.read().columns.get(offset).map(|column| column.read().name.lowercase().to_owned())
-    });
+    let column_name = super::match_property::first_indexed_column(ds, &index.read(), |column| column.name.lowercase().to_owned());
     if let Some(extra) = column_name.and_then(|name| build_vector_index_extra(index, &prop.vector_prop, &name)) {
         ts.used_columnar_indexes.push(extra);
         let stats = ts
