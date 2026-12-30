@@ -497,10 +497,14 @@ func TestHasAffinityTables(t *testing.T) {
 			{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{}},
 		},
 	}))
+	member := &model.TableInfo{ID: 2, Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelPartitionGroup, GroupID: 3}}
+	require.False(t, hasAffinityTables(stubAttributeInfoSchema{
+		results: []infoschemacontext.TableInfoResult{{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{member}}},
+	}))
 	require.True(t, hasAffinityTables(stubAttributeInfoSchema{
 		results: []infoschemacontext.TableInfoResult{
 			{DBName: ast.NewCIStr("mysql")},
-			{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{{ID: 1}}},
+			{DBName: ast.NewCIStr("test"), TableInfos: []*model.TableInfo{member, {ID: 1}}},
 		},
 	}))
 }

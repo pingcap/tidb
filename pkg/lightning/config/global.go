@@ -19,10 +19,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/carlmjohnson/flagext"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/br/pkg/version/build"
 	"github.com/pingcap/tidb/pkg/lightning/common"
@@ -141,6 +142,20 @@ func timestampLogFileName() string {
 	return filepath.Join(os.TempDir(), time.Now().Format("lightning.log.2006-01-02T15.04.05Z0700"))
 }
 
+// choiceFlag defines a string flag which only accepts the given choices.
+// The default value is the empty string.
+func choiceFlag(fs *flag.FlagSet, name, usage string, choices ...string) *string {
+	var selection string
+	fs.Func(name, usage, func(val string) error {
+		if !slices.Contains(choices, val) {
+			return fmt.Errorf("%q not in %s", val, strings.Join(choices, ", "))
+		}
+		selection = val
+		return nil
+	})
+	return &selection
+}
+
 // LoadGlobalConfig reads the arguments and fills in the GlobalConfig.
 func LoadGlobalConfig(args []string, extraFlags func(*flag.FlagSet)) (*GlobalConfig, error) {
 	cfg := NewGlobalConfig()
@@ -154,7 +169,7 @@ func LoadGlobalConfig(args []string, extraFlags func(*flag.FlagSet)) (*GlobalCon
 	fs.StringVar(&configFilePath, "config", "", "tidb-lightning configuration file")
 	printVersion := fs.Bool("V", false, "print version of lightning")
 
-	logLevel := flagext.ChoiceVar(fs, "L", "", `log level: info, debug, warn, error, fatal (default info)`, "", "info", "debug", "warn", "warning", "error", "fatal")
+	logLevel := choiceFlag(fs, "L", `log level: info, debug, warn, error, fatal (default info)`, "", "info", "debug", "warn", "warning", "error", "fatal")
 	logFilePath := fs.String("log-file", "", "log file path")
 	tidbHost := fs.String("tidb-host", "", "TiDB server host")
 	tidbPort := fs.Int("tidb-port", 0, "TiDB server port (default 4000)")
@@ -163,12 +178,12 @@ func LoadGlobalConfig(args []string, extraFlags func(*flag.FlagSet)) (*GlobalCon
 	tidbStatusPort := fs.Int("tidb-status", 0, "TiDB server status port (default 10080)")
 	pdAddr := fs.String("pd-urls", "", "PD endpoint address")
 	dataSrcPath := fs.String("d", "", "Directory of the dump to import")
-	backend := flagext.ChoiceVar(fs, "backend", "", `delivery backend: local, tidb, import-into`, "", "local", "tidb", "import-into")
+	backend := choiceFlag(fs, "backend", `delivery backend: local, tidb, import-into`, "", "local", "tidb", "import-into")
 	sortedKVDir := fs.String("sorted-kv-dir", "", "path for KV pairs when local backend enabled")
 	enableCheckpoint := fs.Bool("enable-checkpoint", true, "whether to enable checkpoints")
 	noSchema := fs.Bool("no-schema", false, "ignore schema files, get schema directly from TiDB instead")
-	checksum := flagext.ChoiceVar(fs, "checksum", "", "compare checksum after importing.", "", "required", "optional", "off", "true", "false")
-	analyze := flagext.ChoiceVar(fs, "analyze", "", "analyze table after importing", "", "required", "optional", "off", "true", "false")
+	checksum := choiceFlag(fs, "checksum", "compare checksum after importing.", "", "required", "optional", "off", "true", "false")
+	analyze := choiceFlag(fs, "analyze", "analyze table after importing", "", "required", "optional", "off", "true", "false")
 	checkRequirements := fs.Bool("check-requirements", true, "check cluster version before starting")
 	tlsCAPath := fs.String("ca", "", "CA certificate path for TLS connection")
 	tlsCertPath := fs.String("cert", "", "certificate path for TLS connection")
@@ -179,7 +194,10 @@ func LoadGlobalConfig(args []string, extraFlags func(*flag.FlagSet)) (*GlobalCon
 	serverMode := fs.Bool("server-mode", false, "start Lightning in server mode, wait for multiple tasks instead of starting immediately")
 
 	var filter []string
-	flagext.StringsVar(fs, &filter, "f", "select tables to import")
+	fs.Func("f", "select tables to import", func(val string) error {
+		filter = append(filter, val)
+		return nil
+	})
 
 	if extraFlags != nil {
 		extraFlags(fs)

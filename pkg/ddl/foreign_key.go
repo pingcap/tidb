@@ -82,10 +82,6 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		job.SchemaState = model.StateWriteReorganization
 	case model.StateWriteReorganization:
-		if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-			job.MarkNonRevertible()
-			return ver, nil
-		}
 		// Other foreign keys may have been staged since this one was added.
 		fk := model.FindFKInfoByName(tblInfo.ForeignKeys, fkInfo.Name.L)
 		if fk == nil {
@@ -106,30 +102,44 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	return ver, nil
 }
 
-func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
-	schemaID := job.SchemaID
-	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, schemaID)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-
+func getDropForeignKeyInfo(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *model.DropForeignKeyArgs, error) {
 	args, err := model.GetDropForeignKeyArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
+		return nil, nil, err
+	}
+	tbl, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
+	return tbl, args, err
+}
+
+func precheckDropForeignKey(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	tbl, args, err := getDropForeignKeyInfo(jobCtx, job)
+	if err != nil {
+		return false, err
+	}
+	return false, checkForeignKeyExists(job, tbl, args.FkName)
+}
+
+func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	tblInfo, args, err := getDropForeignKeyInfo(jobCtx, job)
+	if err != nil {
 		return ver, errors.Trace(err)
 	}
 	return dropForeignKey(jobCtx, job, tblInfo, args.FkName)
 }
 
-func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
+func checkForeignKeyExists(job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) error {
 	fkInfo := model.FindFKInfoByName(tblInfo.ForeignKeys, fkName.L)
 	if fkInfo == nil {
 		job.State = model.JobStateCancelled
-		return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
+		return infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
 	}
-	if job.MultiSchemaInfo != nil && !job.IsRollingback() && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
+	return nil
+}
+
+func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
+	if err := checkForeignKeyExists(job, tblInfo, fkName); err != nil {
+		return ver, err
 	}
 	nfks := tblInfo.ForeignKeys[:0]
 	for _, fk := range tblInfo.ForeignKeys {

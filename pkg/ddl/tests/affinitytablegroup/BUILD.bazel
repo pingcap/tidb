@@ -6,9 +6,10 @@ go_test(
     srcs = [
         "affinity_table_group_test.go",
         "main_test.go",
+        "member_table_test.go",
     ],
     flaky = True,
-    shard_count = 8,
+    shard_count = 14,
     deps = [
         "//pkg/config",
         "//pkg/ddl",

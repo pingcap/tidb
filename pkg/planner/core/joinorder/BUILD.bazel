@@ -38,9 +38,10 @@ go_test(
     ],
     embed = [":joinorder"],
     flaky = True,
-    shard_count = 3,
+    shard_count = 5,
     deps = [
         "//pkg/domain",
+        "//pkg/planner/core/base",
         "//pkg/planner/core/operator/logicalop",
         "//pkg/planner/property",
         "//pkg/planner/util/coretestsdk",

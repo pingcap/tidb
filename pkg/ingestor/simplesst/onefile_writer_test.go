@@ -19,6 +19,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"strconv"
 	"testing"
 	"time"
@@ -29,12 +30,11 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 )
 
 func TestOnefileWriterBasic(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
@@ -54,13 +54,13 @@ func TestOnefileWriterBasic(t *testing.T) {
 	kvCnt := 100
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
-		randLen := rand.Intn(10) + 1
+		randLen := rng.Intn(10) + 1
 		kvs[i].Key = make([]byte, randLen)
-		_, err := rand.Read(kvs[i].Key)
+		_, err := rng.Read(kvs[i].Key)
 		require.NoError(t, err)
-		randLen = rand.Intn(10) + 1
+		randLen = rng.Intn(10) + 1
 		kvs[i].Val = make([]byte, randLen)
-		_, err = rand.Read(kvs[i].Val)
+		_, err = rng.Read(kvs[i].Val)
 		require.NoError(t, err)
 	}
 
@@ -70,7 +70,7 @@ func TestOnefileWriterBasic(t *testing.T) {
 
 	require.NoError(t, writer.Close(ctx))
 
-	bufSize := rand.Intn(100) + 1
+	bufSize := rng.Intn(100) + 1
 	kvReader, err := NewKVReader(ctx, kvAndStat[0], memStore, 0, bufSize)
 	require.NoError(t, err)
 	for i := range kvCnt {
@@ -115,6 +115,9 @@ func TestOnefileWriterStat(t *testing.T) {
 }
 
 func checkOneFileWriterStatWithDistance(t *testing.T, kvCnt int, keysDistance uint64, memSizeLimit uint64, prefix string) {
+	seed := time.Now().Unix()
+	rng := rand.New(rand.NewSource(seed))
+	t.Logf("seed: %d", seed)
 	var kvAndStat [2]string
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
@@ -137,7 +140,7 @@ func checkOneFileWriterStatWithDistance(t *testing.T, kvCnt int, keysDistance ui
 	}
 	require.NoError(t, writer.Close(ctx))
 
-	bufSize := rand.Intn(100) + 1
+	bufSize := rng.Intn(100) + 1
 	kvReader, err := NewKVReader(ctx, kvAndStat[0], memStore, 0, bufSize)
 	require.NoError(t, err)
 	for i := range kvCnt {
@@ -176,11 +179,11 @@ func checkOneFileWriterStatWithDistance(t *testing.T, kvCnt int, keysDistance ui
 
 func TestOnefilePropOffset(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
-	memSizeLimit := (rand.Intn(10) + 1) * 200
+	memSizeLimit := (rng.Intn(10) + 1) * 200
 
 	// 1. write into one file.
 	// 2. read stat file and check offset ascending.
@@ -198,13 +201,13 @@ func TestOnefilePropOffset(t *testing.T) {
 	kvCnt := 10000
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
-		randLen := rand.Intn(10) + 1
+		randLen := rng.Intn(10) + 1
 		kvs[i].Key = make([]byte, randLen)
-		_, err := rand.Read(kvs[i].Key)
+		_, err := rng.Read(kvs[i].Key)
 		require.NoError(t, err)
-		randLen = rand.Intn(10) + 1
+		randLen = rng.Intn(10) + 1
 		kvs[i].Val = make([]byte, randLen)
-		_, err = rand.Read(kvs[i].Val)
+		_, err = rng.Read(kvs[i].Val)
 		require.NoError(t, err)
 	}
 
