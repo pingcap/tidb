@@ -379,7 +379,12 @@ func (e *TableReaderExecutor) Next(ctx context.Context, req *chunk.Chunk) error 
 			tableName = meta.Name.L
 		}
 		return tableName
-	}), e.ranges)
+	}), stringutil.StringerFunc(func() string {
+		// The ranges may contain original values of masked columns, so they are
+		// redacted in the same way as in the plan.
+		redact := e.ectx.GetEvalCtx().GetTiDBRedactLog()
+		return ranger.Ranges(e.ranges).Redact(redact)
+	}))
 	if err := e.resultHandler.nextChunk(ctx, req); err != nil {
 		return err
 	}
