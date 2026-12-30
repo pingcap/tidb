@@ -288,10 +288,12 @@ impl InfoCache {
         self.data.recent_min_ts.swap(now, Ordering::AcqRel)
     }
 
-    /// Go Loader.LoadWithTS cache hit: refresh the V2 reader timestamp even
-    /// when no DDL changed its schema version.
+    /// Go `Loader.LoadWithTS`'s cache hit: the schema in force is valid at
+    /// `ts`, though no DDL changed its version, so its V2 reader and its
+    /// policy loads read there from now on.
     pub fn refresh_snapshot_ts(&self, ts: u64) {
         self.advance_v2_schema_ts(ts);
+        self.get_latest().update_masking_policy_snapshot_ts(ts);
         // Go `Syncer.Reload`: `if hitCache { preloadMaskingPolicies(is) }`,
         // which retries a warm-up that failed.
         self.warm_latest();
@@ -1157,6 +1159,21 @@ mod tests {
         let historic = cache.get_by_snapshot_ts(70).unwrap();
         assert_eq!(historic.schema_ts(), 70);
         assert_eq!(cache.get_latest().schema_ts(), newer);
+    }
+
+    /// Go `Loader.LoadWithTS`'s cache hit calls `UpdateMaskingPolicySnapshotTS`
+    /// for either kind of schema: a policy load long after the last DDL must
+    /// not read at a timestamp GC has passed.
+    #[test]
+    fn a_reload_of_a_v1_schema_advances_its_masking_policy_ts() {
+        let cache = InfoCache::new(catalog_at(7));
+        assert!(!cache.get_latest().is_v2());
+        let held = cache.get_latest();
+        cache.refresh_snapshot_ts(90);
+        assert_eq!(cache.get_latest().masking_policy_snapshot_ts(), 90);
+        assert_eq!(held.masking_policy_snapshot_ts(), 90);
+        cache.refresh_snapshot_ts(80);
+        assert_eq!(cache.get_latest().masking_policy_snapshot_ts(), 90);
     }
 
     /// Go `Loader.LoadWithTS` preloads the masking policies before

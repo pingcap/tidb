@@ -955,14 +955,9 @@ pub fn get_merged_topn_from_sorted_slice(
     (Some(top_n), remainder)
 }
 
-/// Returns true when every input TopN is empty (including a missing TopN).
-pub fn check_empty_topns(topns: &[Option<&TopN>]) -> bool {
-    topns
-        .iter()
-        .all(|topn| topn.is_none_or(|topn| topn.total_count() == 0))
-}
-
-/// Merges equal encoded values from multiple TopN lists and keeps the top `n`.
+/// Go `MergeTopN`: merges equal encoded values from multiple TopN lists and
+/// keeps the top `n`; no list at all when every input is empty (Go
+/// `CheckEmptyTopNs`).
 pub fn merge_topn(topns: &[Option<&TopN>], n: u32) -> (Option<TopN>, Vec<TopNEntry>) {
     let nonempty = || topns.iter().copied().flatten().filter(|topn| topn.total_count() != 0);
     let Some(first) = nonempty().next() else {
