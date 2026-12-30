@@ -1276,7 +1276,8 @@ func (pi *PartitionInfo) ReplaceWithOverlappingPartitionIdx(idx int, err error) 
 // GetOverlappingDroppingPartitionIdx takes the index of Definitions
 // and returns possible overlapping partition to use instead.
 // Only used during DROP PARTITION!
-// For RANGE, DROP PARTITION must be a consecutive range of partitions.
+// For RANGE, it is the next partition that is not being dropped.
+// The dropped partitions do not need to be consecutive.
 // For LIST, it only takes effect if there is default partition.
 // returns same idx if no overlapping partition
 // return -1 if the partition is being dropped, with no overlapping partition,
