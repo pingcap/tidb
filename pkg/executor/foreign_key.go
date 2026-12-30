@@ -755,8 +755,16 @@ func (fkc *FKCascadeExec) buildFKCascadePlan(ctx context.Context) (plannercore.P
 	if stmtNode == nil {
 		return nil, errors.Errorf("generate foreign key cascade ast failed, %v", fkc.tp)
 	}
+<<<<<<< HEAD
 	sctx := fkc.b.ctx
 	err := plannercore.Preprocess(ctx, sctx, stmtNode)
+=======
+	sctx := fkc.b.sctx
+	nodeW := resolve.NewNodeW(stmtNode)
+	// The child table is always a normal table, even if there is a local temporary table with the same name.
+	nodeW.GetResolveContext().IgnoreLocalTemporaryTables = true
+	err := plannercore.Preprocess(ctx, sctx, nodeW)
+>>>>>>> 4bc92ba0702 (planner, executor: ignore local temporary tables for foreign keys (#75751))
 	if err != nil {
 		return nil, err
 	}
