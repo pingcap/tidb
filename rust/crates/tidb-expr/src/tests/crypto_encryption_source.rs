@@ -36,8 +36,6 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::{BlockEncryptionMode, Columns};
-use tidb_ast::{QueryStmt, SelectField, Stmt};
-use tidb_datatype::{FieldType, SessionTimeZone};
 
 /// The AES mode snapshot plus warning sink.
 struct ModeContext {
@@ -1021,48 +1019,7 @@ fn gsk_one_two_three_bytes() -> Vec<u8> {
 /// unrepresentable-character error can be asserted through the live SQL path.
 #[test]
 fn encoding_error_rows_follow_session_charset_conversion() {
-    struct GbkSession;
-
-    impl crate::column_resolver::ColumnResolver for GbkSession {
-        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
-            None
-        }
-
-        fn time_zone(&self) -> SessionTimeZone {
-            SessionTimeZone::utc()
-        }
-
-        fn connection_charset_info(&self) -> (&str, &str) {
-            ("gbk", "gbk_bin")
-        }
-    }
-
-    impl Columns for GbkSession {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn connection_charset_info(&self) -> (&str, &str) {
-            ("gbk", "gbk_bin")
-        }
-    }
-
-    let eval = |sql: &str| {
-        let statement = tidb_parser::parse(&format!("SELECT {sql}")).expect("parse");
-        let Stmt::Query(query) = statement else {
-            panic!("expected query")
-        };
-        let QueryStmt::Select(select) = query.into_inner() else {
-            panic!("expected SELECT")
-        };
-        let SelectField::Expr { expr, .. } = &select.fields[0] else {
-            panic!("expected expression")
-        };
-        let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
-        let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
-        chunk.set_num_virtual_rows(1);
-        rewritten.eval(&GbkSession, chunk.get_row(0))
-    };
+    let eval = eval_in_gbk;
 
     // Go's valid GBK rows are encoded before MD5/PASSWORD see the bytes.
     assert_eq!(

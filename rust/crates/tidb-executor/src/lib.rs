@@ -364,8 +364,6 @@ pub use view::{resolve_view_definition, try_fill_view_column_type};
 
 /// Explicit isolated spill authorities for executor tests.
 #[cfg(test)]
-mod tests_executor_internal_source;
-#[cfg(test)]
 mod tests_executor_part22_source;
 #[cfg(test)]
 mod tests_executor_suite_statements_source;

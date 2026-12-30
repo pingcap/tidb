@@ -73,6 +73,50 @@ mod util_filter_condition_source;
 mod vectorizable_and_chunk_eval_source;
 mod vector_float32_class_kernels_source;
 
+/// `SELECT sql` of a session whose `character_set_connection` is gbk, as Go's
+/// `ctx.GetSessionVars().SetSystemVar(vardef.CharacterSetConnection, "gbk")`.
+pub(crate) fn eval_in_gbk(sql: &str) -> Result<Datum, EvalError> {
+    struct GbkSession;
+
+    impl crate::column_resolver::ColumnResolver for GbkSession {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+            None
+        }
+
+        fn time_zone(&self) -> tidb_timeutil::SessionTimeZone {
+            tidb_timeutil::SessionTimeZone::utc()
+        }
+
+        fn connection_charset_info(&self) -> (&str, &str) {
+            ("gbk", "gbk_bin")
+        }
+    }
+
+    impl Columns for GbkSession {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
+            None
+        }
+
+        fn connection_charset_info(&self) -> (&str, &str) {
+            ("gbk", "gbk_bin")
+        }
+    }
+
+    let Stmt::Query(query) = tidb_parser::parse(&format!("SELECT {sql}")).expect("parse") else {
+        panic!("expected query")
+    };
+    let QueryStmt::Select(select) = query.into_inner() else {
+        panic!("expected SELECT")
+    };
+    let SelectField::Expr { expr, .. } = &select.fields[0] else {
+        panic!("expected expression")
+    };
+    let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
+    let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
+    chunk.set_num_virtual_rows(1);
+    rewritten.eval(&GbkSession, chunk.get_row(0))
+}
+
 /// The type Go `datumsToConstants` (`evaluator_test.go:79`) gives a datum
 /// through `kindToFieldType` (`:33`). It starts as Go's zero `FieldType` --
 /// no charset, no collation -- takes the datum's collation when it is a

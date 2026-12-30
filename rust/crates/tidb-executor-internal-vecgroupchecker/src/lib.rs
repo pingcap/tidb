@@ -1927,112 +1927,6 @@ use tidb_exprctx::Level;
     }
 
     #[test]
-    fn source_group_count_matrix() {
-        let cases = [
-            (&[1024, 1][..], 1, 1025, &[false, false][..]),
-            (&[1024, 1][..], 1025, 1, &[false, true][..]),
-            (&[1, 1][..], 2, 1, &[false, true][..]),
-            (&[1, 1][..], 1, 2, &[false, false][..]),
-            (&[2, 2][..], 2, 2, &[false, false][..]),
-            (&[2, 2][..], 4, 1, &[false, true][..]),
-        ];
-        let field = FieldType::new(FieldTypeCode::LongLong);
-
-        for (chunk_rows, same_rows, expected_groups, expected_flags) in cases {
-            let mut checker = VecGroupChecker::new(vec![column(0, field.clone())]);
-            let mut global_row = 0usize;
-            let mut groups = 0usize;
-            for (chunk_index, rows) in chunk_rows.iter().copied().enumerate() {
-                let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), rows);
-                for _ in 0..rows {
-                    chunk.append_int64(0, (global_row / same_rows) as i64);
-                    global_row += 1;
-                }
-                let continues = checker.split_into_groups(&NoColumns, &chunk).unwrap();
-                assert_eq!(continues, expected_flags[chunk_index]);
-                groups += checker.group_count() - usize::from(continues);
-            }
-            assert_eq!(groups, expected_groups);
-        }
-    }
-
-    #[test]
-    fn collation_and_padding_define_string_groups() {
-        let keys = ["aaa", "AAA", "😜", "😃", "À", "A"]
-            .into_iter()
-            .map(|value| vec![Datum::new_string_datum(value)])
-            .collect::<Vec<_>>();
-        let mut checker = VecGroupChecker::new(Vec::new());
-
-        checker
-            .split_evaluated(&keys, &[Collation::Binary])
-            .unwrap();
-        assert_eq!(ranges(&mut checker).len(), 6);
-
-        checker = VecGroupChecker::new(Vec::new());
-        checker
-            .split_evaluated(&keys, &[Collation::Utf8Mb4GeneralCi])
-            .unwrap();
-        assert_eq!(ranges(&mut checker), [(0, 2), (2, 4), (4, 6)]);
-
-        checker = VecGroupChecker::new(Vec::new());
-        checker
-            .split_evaluated(&keys, &[Collation::Utf8Mb4UnicodeCi])
-            .unwrap();
-        assert_eq!(ranges(&mut checker), [(0, 2), (2, 4), (4, 6)]);
-
-        let padded = ["a", "a  ", "a    "]
-            .into_iter()
-            .map(|value| vec![Datum::new_string_datum(value)])
-            .collect::<Vec<_>>();
-        checker = VecGroupChecker::new(Vec::new());
-        checker
-            .split_evaluated(&padded, &[Collation::Utf8Mb4Bin])
-            .unwrap();
-        assert_eq!(ranges(&mut checker), [(0, 3)]);
-    }
-
-    #[test]
-    fn previous_key_owns_variable_length_values() {
-        let field = FieldType::new(FieldTypeCode::VarString);
-        let mut checker = VecGroupChecker::new(vec![column(0, field.clone())]);
-        let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
-        chunk.append_string(0, "abc");
-        checker.split_into_groups(&NoColumns, &chunk).unwrap();
-
-        chunk.reset();
-        chunk.append_string(0, "replacement that grows the source buffer");
-
-        let mut next = Chunk::new_chunk_with_capacity(&[field], 1);
-        next.append_string(0, "abc");
-        assert!(checker.split_into_groups(&NoColumns, &next).unwrap());
-    }
-
-    #[test]
-    fn previous_key_deep_clones_decimal_and_json_values() {
-        let originals = [
-            Datum::Decimal(Decimal::from_int(123)),
-            Datum::Json(BinaryJSON::parse(r#"{"123":123}"#).unwrap()),
-        ];
-        let replacements = [
-            Datum::Decimal(Decimal::from_int(456)),
-            Datum::Json(BinaryJSON::parse(r#"{"456":456}"#).unwrap()),
-        ];
-
-        for (original, replacement) in originals.into_iter().zip(replacements) {
-            let mut checker = VecGroupChecker::new(Vec::new());
-            let mut first = vec![vec![original.clone()]];
-            checker
-                .split_evaluated(&first, &[Collation::Binary])
-                .unwrap();
-            first[0][0] = replacement;
-            assert!(checker
-                .split_evaluated(&[vec![original]], &[Collation::Binary])
-                .unwrap());
-        }
-    }
-
-    #[test]
     fn nulls_are_equal_only_to_adjacent_nulls() {
         let keys = vec![
             vec![Datum::Int(1), Datum::Null],
@@ -2256,5 +2150,142 @@ use tidb_exprctx::Level;
         assert!(!checker.split_into_groups(&warnings, &chunk).unwrap());
         assert_eq!(ranges(&mut checker), [(0, 1), (1, 3)]);
         assert_eq!(*warnings.0.borrow(), [1265, 1265]);
+    }
+
+    /// Go `TestVecGroupCheckerDATARACE`:
+    /// the Go checker copies first/last evaluated datums before the temporary
+    /// vector column is reused.
+    /// Rust stores an owned encoded boundary key, so replacing the caller's
+    /// variable-length, decimal, or JSON value cannot change the remembered key.
+    #[test]
+    fn test_vec_group_checker_datarace() {
+        let cases = [
+            (
+                Datum::new_string_datum("abc"),
+                Datum::new_string_datum("replacement that grows the source"),
+            ),
+            (
+                Datum::Decimal(Decimal::from_int(123)),
+                Datum::Decimal(Decimal::from_int(456)),
+            ),
+            (
+                Datum::Json(BinaryJSON::parse(r#"{"123":123}"#).expect("JSON")),
+                Datum::Json(BinaryJSON::parse(r#"{"456":456}"#).expect("JSON")),
+            ),
+        ];
+
+        for (original, replacement) in cases {
+            let field = tidb_datatype::infer_param_type_from_datum(&original);
+            let mut checker = VecGroupChecker::new(vec![column(0, field.clone())]);
+            let mut source = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
+            source.append_datum(0, &original);
+            checker
+                .split_into_groups(&NoColumns, &source)
+                .expect("first key evaluates");
+            source.reset();
+            source.append_datum(0, &replacement);
+            let mut next = Chunk::new_chunk_with_capacity(&[field], 1);
+            next.append_datum(0, &original);
+            assert!(checker
+                .split_into_groups(&NoColumns, &next)
+                .expect("second key evaluates"));
+        }
+    }
+
+    /// Go `TestVecGroupChecker4GroupCount`:
+    /// `SplitIntoGroups`
+    /// reports the expected group count and whether the first group continues the
+    /// previous chunk for each chunk-size/same-value matrix.
+    #[test]
+    fn test_vec_group_checker_4_group_count() {
+        let cases = [
+            (&[1024, 1][..], 1, 1025, &[false, false][..]),
+            (&[1024, 1][..], 1025, 1, &[false, true][..]),
+            (&[1, 1][..], 2, 1, &[false, true][..]),
+            (&[1, 1][..], 1, 2, &[false, false][..]),
+            (&[2, 2][..], 2, 2, &[false, false][..]),
+            (&[2, 2][..], 4, 1, &[false, true][..]),
+        ];
+        let field = FieldType::new(FieldTypeCode::LongLong);
+
+        for (chunk_rows, same_rows, expected_groups, expected_flags) in cases {
+            let mut checker = VecGroupChecker::new(vec![column(0, field.clone())]);
+            let mut global_row = 0usize;
+            let mut group_count = 0usize;
+            for (chunk_index, rows) in chunk_rows.iter().copied().enumerate() {
+                let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), rows);
+                for _ in 0..rows {
+                    chunk.append_int64(0, (global_row / same_rows) as i64);
+                    global_row += 1;
+                }
+                let continues = checker
+                    .split_into_groups(&NoColumns, &chunk)
+                    .expect("grouping succeeds");
+                assert_eq!(continues, expected_flags[chunk_index]);
+                group_count += checker.group_count() - usize::from(continues);
+            }
+            assert_eq!(group_count, expected_groups);
+        }
+    }
+
+    /// Go `TestVecGroupChecker`:
+    /// adjacent equality uses the field collation and CHAR/VARCHAR padding rules
+    ///,
+    /// producing six binary groups, three case-insensitive groups, and one padded
+    /// UTF-8 binary group.
+    #[test]
+    fn test_vec_group_checker() {
+        for (collation, expected) in [
+            (
+                Collation::Binary,
+                vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)],
+            ),
+            (Collation::Utf8Mb4GeneralCi, vec![(0, 2), (2, 4), (4, 6)]),
+            (Collation::Utf8Mb4UnicodeCi, vec![(0, 2), (2, 4), (4, 6)]),
+        ] {
+            let field = FieldType::new(FieldTypeCode::Varchar).with_collation(collation);
+            let mut checker = VecGroupChecker::new(vec![column(0, field.clone())]);
+            let mut input = Chunk::new_chunk_with_capacity(&[field], 6);
+            for value in ["aaa", "AAA", "😜", "😃", "À", "A"] {
+                input.append_string(0, value);
+            }
+            checker
+                .split_into_groups(&NoColumns, &input)
+                .expect("grouping succeeds");
+            assert_eq!(ranges(&mut checker), expected);
+        }
+        let field = FieldType::new(FieldTypeCode::Varchar)
+            .with_collation(Collation::Utf8Mb4Bin)
+            .with_flen(6);
+        let mut checker = VecGroupChecker::new(vec![column(0, field.clone())]);
+        let mut input = Chunk::new_chunk_with_capacity(&[field], 3);
+        for value in ["a", "a  ", "a    "] {
+            input.append_string(0, value);
+        }
+        checker
+            .split_into_groups(&NoColumns, &input)
+            .expect("padded grouping");
+        assert_eq!(ranges(&mut checker), [(0, 3)]);
+    }
+
+    /// Go `TestIssue53867`:
+    /// `Reset` clears the group offsets and consumption cursor
+    ///, so a
+    /// partially consumed checker is exhausted after reset.
+    #[test]
+    fn test_issue_53867() {
+        let field = FieldType::new(FieldTypeCode::LongLong);
+        let mut checker = VecGroupChecker::new(vec![column(0, field.clone())]);
+        let mut input = Chunk::new_chunk_with_capacity(&[field], 2);
+        input.append_int64(0, 1);
+        input.append_int64(0, 2);
+        checker
+            .split_into_groups(&NoColumns, &input)
+            .expect("grouping succeeds");
+        assert!(!checker.is_exhausted());
+        assert_eq!(checker.get_next_group(), (0, 1));
+        assert!(!checker.is_exhausted());
+        checker.reset();
+        assert!(checker.is_exhausted());
     }
 }

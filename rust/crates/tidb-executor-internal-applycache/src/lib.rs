@@ -22,8 +22,7 @@
 //! file-private `get` / `put` / `removeOldest`, each of which takes the
 //! cache's lock alone, as Go's do. `applyCacheKey` and its `Hash()` are not a
 //! distinct type: they exist in Go only to satisfy `kvcache.Key`, whose
-//! `Hash()` returns the key bytes unchanged. Both upstream tests are ported in
-//! `tidb_executor::tests_executor_internal_source`.
+//! `Hash()` returns the key bytes unchanged.
 //!
 //! Narrowed dependencies:
 //!
@@ -184,5 +183,76 @@ mod tests {
         assert_eq!(cache.get_mem_tracker().bytes_consumed(), 2 * small_mem);
         assert!(Arc::ptr_eq(&get("a").unwrap(), &small));
         assert!(Arc::ptr_eq(&get("b").unwrap(), &small));
+    }
+
+    /// Go `TestApplyCache`:
+    /// `applyCacheKVMem` charges
+    /// key bytes plus value memory, and `ApplyCache.Set` evicts the
+    /// oldest entries until a new item fits the configured quota.
+    #[test]
+    fn test_apply_cache() {
+        let cache = ApplyCache::<Vec<i64>>::new(100);
+        let keys = [vec![b'0'; 100], vec![b'1'; 100], vec![b'2'; 100]];
+        let values = [vec![0], vec![1], vec![2]];
+
+        for key in &keys {
+            assert_eq!(apply_cache_kv_mem(key, 0), 100);
+        }
+
+        assert!(cache.set(keys[0].clone(), values[0].clone(), 0).unwrap());
+        assert_eq!(cache.get(&keys[0]).as_deref(), Some(&values[0]));
+        assert!(cache.set(keys[1].clone(), values[1].clone(), 0).unwrap());
+        assert_eq!(cache.get(&keys[1]).as_deref(), Some(&values[1]));
+        assert!(cache.set(keys[2].clone(), values[2].clone(), 0).unwrap());
+        assert_eq!(cache.get(&keys[2]).as_deref(), Some(&values[2]));
+
+        assert!(cache.get(&keys[0]).is_none());
+        assert!(cache.get(&keys[1]).is_none());
+    }
+
+    /// Go `TestApplyCacheConcurrent`:
+    /// the Go cache protects `get`/`put`/`removeOldest` with its mutex
+    ///; alternating two
+    /// quota-sized entries from concurrent goroutines must not race or corrupt the
+    /// cache.
+    #[test]
+    fn test_apply_cache_concurrent() {
+        let cache = Arc::new(ApplyCache::<Vec<i64>>::new(100));
+        let key0 = vec![b'0'; 100];
+        let key1 = vec![b'1'; 100];
+        assert!(cache.set(key0.clone(), vec![0], 0).unwrap());
+
+        let first_cache = Arc::clone(&cache);
+        let first_key = key0.clone();
+        let second_key = key1.clone();
+        let first = std::thread::spawn(move || {
+            for _ in 0..100 {
+                loop {
+                    if first_cache.get(&first_key).is_some() {
+                        assert!(first_cache.set(second_key.clone(), vec![1], 0).unwrap());
+                        break;
+                    }
+                }
+            }
+        });
+
+        let second_cache = Arc::clone(&cache);
+        let first_key = key0.clone();
+        let second_key = key1.clone();
+        let second = std::thread::spawn(move || {
+            for _ in 0..100 {
+                loop {
+                    if second_cache.get(&second_key).is_some() {
+                        assert!(second_cache.set(first_key.clone(), vec![0], 0).unwrap());
+                        break;
+                    }
+                }
+            }
+        });
+
+        first.join().expect("first cache worker");
+        second.join().expect("second cache worker");
+        assert!(cache.set(key0.clone(), vec![0], 0).unwrap());
+        assert_eq!(cache.get(&key0).as_deref(), Some(&vec![0]));
     }
 }

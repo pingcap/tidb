@@ -495,7 +495,7 @@ dead	tidb-unistore-tikv::with_clock	6	a library port: only its tests and unporte
 dead	tidb-unistore::set_response_hook	12	a library port: only its tests and unported callers use it
 dead	tidb-unistore::set_send_hook	12	a library port: only its tests and unported callers use it
 dead	tidb-variable::account_row	4	test support
-dead	tidb-variable::get_for_global_scope	4	a shorthand of tests over live code
+dead	tidb-variable::get_for_global_scope	7	a shorthand of tests over live code
 dead	tidb-variable::reset	5	a shorthand of tests over live code
 dead	tidb-variable::reset_instance	4	a shorthand of tests over live code
 dead	tidb-variable::seed_from_globals	7	a shorthand of tests over live code
@@ -571,8 +571,8 @@ fill	tidb-executor::IndexMergeRuntimeStatSnapshot@snapshot	6	one reading of the 
 fill	tidb-executor::PushdownStatementContext@pushdown_statement_context	18	what a pushed-down request says of its statement
 fill	tidb-executor::StmtExecInfo@summary_new_digest	23	Go's StmtExecInfo of a finished statement
 fill	tidb-executor::StmtUnits@engine_units	8	the units of one engine
-fill	tidb-executor::TableReaderForHandles@build	7
-fill	tidb-executor::TableReaderForHandles@execute_table_task	7
+fill	tidb-executor::TableReaderForHandles@build	7	Go hands the reader executor itself to the table worker; here its fields
+fill	tidb-executor::TableReaderForHandles@execute_table_task	7	Go hands the reader executor itself to the table worker; here its fields
 fill	tidb-executor::TaskMeta@handle_dispatch_req	11	the protobuf message of a dispatched task
 fill	tidb-executor::TaskMeta@receive_results	7	the protobuf message of a receiver
 fill	tidb-infoschema-issyncer::CatalogReloadStats@snapshot	6	one reading of the atomics
@@ -611,7 +611,6 @@ fill	tidb-sessionctx::LogicalPlanBuildState@save_logical_plan_build_ctx	5	Go's S
 fill	tidb-sessionctx::SnapshotReadOptions@snapshot_read_options	10	what Go's setOptionForSnapshot reads of the statement, each with its own getter
 fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_columns	6	a loaded column as an item to store
 fill	tidb-stats-handle-storage::ClusterStatsItem@loaded_indexes	6	a loaded index as an item to store
-fill	tidb-stats-handle-util::StatsSessionVarsSnapshot@update_sctx_vars_for_stats	7	the variables Go's UpdateSCtxVarsForStats reads
 fill	tidb-stats-util::JsonColumn@try_from	7	the JSON statistics from their wire form
 fill	tidb-stmtsummary::StmtExecFastUpdate@add	27	a finished statement, borrowed for the digest it repeats
 fill	tidb-tablecodec::TempIndexValueElem@decode	6	an element of a temporary index's value
@@ -1125,6 +1124,7 @@ idle	tidb-unistore::split_raw	16	a library port: only its tests and unported cal
 idle	tidb-util-disttask::find_server_info	6	Go's server does not reach it either
 idle	tidb-util-serviceurl::normalize_service_url	4	only tests call it, in Go too
 idle	tidb-variable::collect_allow_func_name_4_expression_index	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-variable::set_global_sys_var_only	16	Go's MockGlobalAccessor method, for tests
 idle	tidb-variable::set_instance_sys_var	4	the accessor of tests, as Go's mock
 idle	tidb-watcher::add	11	Go's server does not reach it either
 idle	tidb-watcher::close	15	Go's server does not reach it either
@@ -1462,21 +1462,22 @@ owner	filemeta	2	the parquet format's, and the file watcher's
 owner	importclient	2	br's, and Lightning's
 owner	indexpartspecification	2	the parser's node, and what buildIndexColumns borrows of it
 owner	infocache	3	Go's infoschema.InfoCache, the syncer's holder of it, and what runaway queries ask of it
-owner	infoschema	4
+owner	infoschema	3	the BR glue's and the planner's views of it, which tests wrap as Go's tests wrap the interface
 owner	insertvalues	2	Go's executor type, and the planner's values of an INSERT
 owner	logfile	2	the slow log's, and the log search's
 owner	memstorage	2	the in-memory key-value store of tests, and Go's objstore.MemStorage
 owner	metawriter	2	br's metautil.MetaWriter, and rtree's
-owner	pdclient	3
+owner	pdclient	3	metaservice is below tidb-kv and needs one method; unistore's is Go's own struct
 owner	processcputimeupdater	2	Go's topsql collector interface, and its implementation
 owner	requestbuilder	2	Go's distsql.RequestBuilder, and an HTTP request's
 owner	resourcepool	3	a DDL session's, the memory pool's, and LDAP's
 owner	scanworker	2	Go's ttlworker scanWorker, and unistore's MPP scan
 owner	selectresult	2	a DistSQL response, and the executor's merge of several
-owner	sessioncontext	9
+owner	sessioncontext	7	each is one Go package's use of sessionctx.Context; the ddl and dxf ones extend syssession's
 owner	sessionmanager	2	Go's crossks.SessionManager, and the domain's view of one
-owner	sessionpool	7
-owner	sessionvars	3
+owner	sessionpool	5	syssession's, Go extension's own type, and pools whose Get/Put rules differ
+owner	sessionvars	2	the builtins' view of it; the session owns the variables above that crate
+owner	sessionvarsprovider	2	the builtins' provider answers their view; syssession's runs a callback on the variables
 owner	sourcetable	3	the importer's, the planner's of an IMPORT INTO, and the infoschema's
 owner	spilldiskaction	2	Go declares it for the row container and for the sort
 owner	spillstatus	4	Go declares the constants in each package
@@ -2102,7 +2103,6 @@ words	tidb-planner::view_invalid tidb-session::view_invalid	4	different name sou
 words	tidb-privilege::export_attributes tidb-privilege::patch	14	Go has both
 words	tidb-server::poll_readable tidb-server::thread_io	17	one wait and a retried call
 words	tidb-session::enter_if_autocommit_off tidb-session::enter_implicit_provider	8	different statements
-words	tidb-session::get_sys_session tidb-session::open_refresh_system_session	5	one opens a session, the other hands out an opener
 words	tidb-session::log_commit_failed tidb-session::log_retried_commit	8	two messages
 words	tidb-session::parse_ts_expr_as_datetime tidb-variable::parse_read_timestamp	14	Go parseTsExprAsDatetime (staleread) and parseTSFromTime (sysvar)
 words	tidb-sessionctx::ddl_default_conversion_flags tidb-util::query_type_flags	4	different statements' flags

@@ -22,7 +22,7 @@ use crate::expression::Expression;
 use crate::math_fn::conv_valid_prefix;
 use crate::result_type::builtin_return_type;
 use tidb_ast::{QueryStmt, SelectField, Stmt};
-use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, SessionTimeZone, Time};
+use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, Time};
 use tidb_charset::Collation;
 
 // ---------------------------------------------------------------------------
@@ -206,48 +206,7 @@ fn call(name: &str, vals: &[Datum]) -> Datum {
 /// applies the same `to_binary` boundary before evaluating CRC32.
 #[test]
 fn crc32_gbk_charset_connection_rows() {
-    struct GbkSession;
-
-    impl crate::column_resolver::ColumnResolver for GbkSession {
-        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
-            None
-        }
-
-        fn time_zone(&self) -> SessionTimeZone {
-            SessionTimeZone::utc()
-        }
-
-        fn connection_charset_info(&self) -> (&str, &str) {
-            ("gbk", "gbk_bin")
-        }
-    }
-
-    impl Columns for GbkSession {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn connection_charset_info(&self) -> (&str, &str) {
-            ("gbk", "gbk_bin")
-        }
-    }
-
-    let eval = |sql: &str| {
-        let statement = tidb_parser::parse(&format!("SELECT {sql}")).expect("parse");
-        let Stmt::Query(query) = statement else {
-            panic!("expected query")
-        };
-        let QueryStmt::Select(select) = query.into_inner() else {
-            panic!("expected SELECT")
-        };
-        let SelectField::Expr { expr, .. } = &select.fields[0] else {
-            panic!("expected expression")
-        };
-        let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
-        let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
-        chunk.set_num_virtual_rows(1);
-        rewritten.eval(&GbkSession, chunk.get_row(0))
-    };
+    let eval = eval_in_gbk;
 
     assert_eq!(
         eval("crc32('一二三')").expect("CRC32 evaluates"),
