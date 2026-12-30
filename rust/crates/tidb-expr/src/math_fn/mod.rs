@@ -352,6 +352,11 @@ pub(crate) fn log(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
 }
 
 pub(crate) fn log2(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    log_of_base(vals, ctx, go_exp_log::log2::<GO_MATH_FMA>)
+}
+
+/// LOG2 and LOG10: NULL with a warning for an argument that is not positive.
+fn log_of_base(vals: &[Datum], ctx: &dyn Columns, log: fn(f64) -> f64) -> Result<Datum, EvalError> {
     let [v] = vals else {
         return Err(EvalError::Unsupported("bad function arity"));
     };
@@ -367,28 +372,13 @@ pub(crate) fn log2(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError
             );
             Datum::Null
         }
-        Some(x) => Datum::Real(go_exp_log::log2::<GO_MATH_FMA>(x)),
+        Some(x) => Datum::Real(log(x)),
         None => Datum::Null,
     })
 }
 
 pub(crate) fn log10(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let [v] = vals else {
-        return Err(EvalError::Unsupported("bad function arity"));
-    };
-    Ok(match numeric_arg(v, ctx)? {
-        // go `builtinLog10Sig.evalReal`: a non-positive argument warns
-        // `ErrInvalidArgumentForLogarithm` (3020) on its way to NULL.
-        Some(x) if x <= 0.0 => {
-            ctx.append_go_warning(
-                &crate::expression_errors::ERR_INVALID_ARGUMENT_FOR_LOGARITHM,
-                "Invalid argument for logarithm",
-            );
-            Datum::Null
-        }
-        Some(x) => Datum::Real(go_exp_log::go_log10(x)),
-        None => Datum::Null,
-    })
+    log_of_base(vals, ctx, go_exp_log::go_log10)
 }
 
 pub(crate) fn pow(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {

@@ -114,11 +114,7 @@ impl<'sql> Parser<'sql> {
             if self.starts_flashback_point() {
                 return Err(self.err_at(1, "expected a table name"));
             }
-            let mut tables = vec![self.parse_table_name()?];
-            while self.is_op(",") {
-                self.advance();
-                tables.push(self.parse_table_name()?);
-            }
+            let mut tables = self.parse_comma_list(Self::parse_table_name)?;
             if tables.len() > 1 || self.starts_flashback_point() {
                 return self.parse_flashback_to_point(tables, String::new());
             }
@@ -191,11 +187,7 @@ impl<'sql> Parser<'sql> {
         } else {
             return Err(self.err_here("expected TABLE"));
         }
-        let mut tables = vec![self.parse_table_name()?];
-        while self.is_op(",") {
-            self.advance();
-            tables.push(self.parse_table_name()?);
-        }
+        let tables = self.parse_comma_list(Self::parse_table_name)?;
         Ok(OptimizeTableStmt {
             no_write_to_binlog,
             tables,
@@ -329,11 +321,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::LOCATION) {
             self.advance();
             self.expect_kw(kw::LABELS)?;
-            labels.push(self.parse_string_lit()?);
-            while self.is_op(",") {
-                self.advance();
-                labels.push(self.parse_string_lit()?);
-            }
+            labels = self.parse_comma_list(Self::parse_string_lit)?;
         }
         Ok(labels)
     }
@@ -347,12 +335,7 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::TABLE)?;
         }
 
-        let mut locks = vec![self.parse_table_lock()?];
-        while self.is_op(",") {
-            self.advance();
-            locks.push(self.parse_table_lock()?);
-        }
-        Ok(locks)
+        self.parse_comma_list(Self::parse_table_lock)
     }
 
     /// Go `TableLock`: a table name and `READ [LOCAL]` or `WRITE [LOCAL]`.
@@ -471,11 +454,7 @@ impl<'sql> Parser<'sql> {
             return self.parse_split_between();
         }
         self.advance();
-        let mut points = vec![self.parse_row_value(0)?];
-        while self.is_op(",") {
-            self.advance();
-            points.push(self.parse_row_value(0)?);
-        }
+        let points = self.parse_comma_list(|parser| parser.parse_row_value(0))?;
         Ok(SplitOption::By(points))
     }
 
@@ -592,14 +571,7 @@ impl<'sql> Parser<'sql> {
         let mut columns = Vec::new();
         if self.is_op("(") {
             self.advance();
-            loop {
-                columns.push(self.parse_identifier()?);
-                if self.is_op(",") {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+            columns = self.parse_comma_list(Self::parse_identifier)?;
             self.expect_op(")")?;
         }
         self.expect_kw(kw::AS)?;
@@ -1185,18 +1157,11 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_rename_table_stmt(&mut self) -> PResult<RenameTableStmt> {
         self.expect_kw(kw::RENAME)?;
         self.expect_kw(kw::TABLE)?;
-        let mut pairs = Vec::new();
-        loop {
-            let old = self.parse_table_name()?;
-            self.expect_kw(kw::TO)?;
-            let new = self.parse_table_name()?;
-            pairs.push((old, new));
-            if self.is_op(",") {
-                self.advance();
-                continue;
-            }
-            break;
-        }
+        let pairs = self.parse_comma_list(|parser| {
+            let old = parser.parse_table_name()?;
+            parser.expect_kw(kw::TO)?;
+            Ok((old, parser.parse_table_name()?))
+        })?;
         Ok(RenameTableStmt { pairs })
     }
 
@@ -1229,15 +1194,7 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        let mut names = Vec::new();
-        loop {
-            names.push(self.parse_table_name()?);
-            if self.is_op(",") {
-                self.advance();
-                continue;
-            }
-            break;
-        }
+        let names = self.parse_comma_list(Self::parse_table_name)?;
         if self.is_kw(kw::RESTRICT) || self.is_kw(kw::CASCADE) {
             self.advance();
         }

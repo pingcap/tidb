@@ -1519,12 +1519,7 @@ impl<'sql> Parser<'sql> {
     /// has been parsed.
     fn parse_do_stmt(&mut self) -> PResult<Vec<Expr>> {
         self.expect_kw(kw::DO)?;
-        let mut exprs = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            exprs.push(self.parse_expression(prec::NONE)?);
-        }
-        Ok(exprs)
+        self.parse_expr_list()
     }
 
     /// Shared string-literal primitive. Source-owned callers choose the
@@ -1534,6 +1529,21 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here(message));
         }
         Ok(self.bumped_string())
+    }
+
+    /// `item [, item ...]`.
+    pub(crate) fn parse_comma_list<T>(&mut self, mut item: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
+        let first = item(self)?;
+        if !self.is_op(",") {
+            return Ok(vec![first]);
+        }
+        let mut items = Vec::with_capacity(4);
+        items.push(first);
+        while self.is_op(",") {
+            self.advance();
+            items.push(item(self)?);
+        }
+        Ok(items)
     }
 
     /// True if the token `n` positions ahead is the operator `op`.
@@ -1591,11 +1601,7 @@ impl<'sql> Parser<'sql> {
             let target = tables
                 .last_mut()
                 .expect("LOCK STATS requires its first table before partitions");
-            target.partitions.push(self.parse_identifier()?);
-            while self.is_op(",") {
-                self.advance();
-                target.partitions.push(self.parse_identifier()?);
-            }
+            target.partitions = self.parse_comma_list(Self::parse_identifier)?;
             if parenthesized {
                 self.expect_op(")")?;
             }
@@ -1822,14 +1828,7 @@ impl<'sql> Parser<'sql> {
             }
         } else if self.is_op("(") && self.peek_n(1).kind == TokenKind::Str {
             self.advance();
-            let mut statements = Vec::new();
-            loop {
-                statements.push(self.parse_string_lit()?);
-                if !self.is_op(",") {
-                    break;
-                }
-                self.advance();
-            }
+            let statements = self.parse_comma_list(Self::parse_string_lit)?;
             self.expect_op(")")?;
             PlanReplayerTarget::Statements(statements)
         } else if self.is_kw(kw::SLOW) {
@@ -1990,12 +1989,7 @@ impl<'sql> Parser<'sql> {
 
     /// A comma-separated list of Go `Identifier`s.
     fn parse_identifier_list(&mut self) -> PResult<Vec<String>> {
-        let mut names = vec![self.parse_identifier()?];
-        while self.is_op(",") {
-            self.advance();
-            names.push(self.parse_identifier()?);
-        }
-        Ok(names)
+        self.parse_comma_list(Self::parse_identifier)
     }
 
     /// Whether Go's `CharsetKw` starts here.

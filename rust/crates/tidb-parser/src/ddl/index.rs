@@ -248,13 +248,7 @@ impl<'sql> Parser<'sql> {
             if self.is_kw(kw::WITH) {
                 self.advance();
                 self.expect_op("(")?;
-                loop {
-                    parsers.push(self.parse_full_text_parser_spec()?);
-                    if !self.is_op(",") {
-                        break;
-                    }
-                    self.advance();
-                }
+                parsers = self.parse_comma_list(Self::parse_full_text_parser_spec)?;
                 self.expect_op(")")?;
             }
             parts.push(IndexPart::Column {

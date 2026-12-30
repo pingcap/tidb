@@ -20,6 +20,14 @@ use tidb_metrics::ddl::LBL_ADD_INDEX;
 use tidb_resourcemanager_pool_workerpool::{TaskMayPanic, Worker, WorkerPool};
 
 
+/// Go `errGroup.Wait()`: the error of the one goroutine the group runs.
+fn wait_err_group(err_group: &Mutex<Option<JoinHandle<Result<(), OperatorError>>>>) -> Result<(), OperatorError> {
+    match err_group.lock().unwrap().take() {
+        Some(handle) => handle.join().unwrap_or_else(|_| Err(reorg_panic())),
+        None => Ok(()),
+    }
+}
+
 /// Go `dbterror.ErrReorgPanic`, which a panicking task reports.
 fn reorg_panic() -> OperatorError {
     OperatorError::from_error(PipelineError::Ingest(tidb_ddl_ingest::Error::Database(
@@ -370,10 +378,7 @@ impl Operator for TableScanTaskSource {
 
     /// Go `TableScanTaskSource.Close`: the task generation's error.
     fn close(&self) -> Result<(), OperatorError> {
-        match self.err_group.lock().unwrap().take() {
-            Some(handle) => handle.join().unwrap_or_else(|_| Err(reorg_panic())),
-            None => Ok(()),
-        }
+        wait_err_group(&self.err_group)
     }
 
     fn operator_string(&self) -> String {
@@ -1167,10 +1172,7 @@ impl Operator for IndexWriteResultSink {
 
     /// Go `indexWriteResultSink.Close`.
     fn close(&self) -> Result<(), OperatorError> {
-        match self.err_group.lock().unwrap().take() {
-            Some(handle) => handle.join().unwrap_or_else(|_| Err(reorg_panic())),
-            None => Ok(()),
-        }
+        wait_err_group(&self.err_group)
     }
 
     fn operator_string(&self) -> String {
@@ -1330,10 +1332,7 @@ impl Operator for TempIndexScanTaskSource {
 
     /// Go `TempIndexScanTaskSource.Close`: the task generation's error.
     fn close(&self) -> Result<(), OperatorError> {
-        match self.err_group.lock().unwrap().take() {
-            Some(handle) => handle.join().unwrap_or_else(|_| Err(reorg_panic())),
-            None => Ok(()),
-        }
+        wait_err_group(&self.err_group)
     }
 
     fn operator_string(&self) -> String {
@@ -1577,10 +1576,7 @@ impl Operator for TempIndexResultSink {
 
     /// Go `tempIndexResultSink.Close`.
     fn close(&self) -> Result<(), OperatorError> {
-        match self.err_group.lock().unwrap().take() {
-            Some(handle) => handle.join().unwrap_or_else(|_| Err(reorg_panic())),
-            None => Ok(()),
-        }
+        wait_err_group(&self.err_group)
     }
 
     fn operator_string(&self) -> String {

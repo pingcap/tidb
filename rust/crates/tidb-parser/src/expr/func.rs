@@ -280,11 +280,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_row_constructor(&mut self) -> PResult<Expr> {
         self.advance(); // ROW
         self.expect_op("(")?;
-        let mut values = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            values.push(self.parse_expression(prec::NONE)?);
-        }
+        let values = self.parse_expr_list()?;
         if values.len() < 2 {
             return Err(self.err_here("ROW constructor requires at least 2 elements"));
         }
@@ -321,11 +317,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_char_func(&mut self) -> PResult<Expr> {
         self.advance(); // CHAR
         self.expect_op("(")?;
-        let mut args = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            args.push(self.parse_expression(prec::NONE)?);
-        }
+        let mut args = self.parse_expr_list()?;
         if self.is_kw(kw::USING) {
             self.advance();
             let charset = self.parse_charset_name()?;
@@ -586,11 +578,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_match_against(&mut self) -> PResult<Expr> {
         self.advance(); // MATCH
         self.expect_op("(")?;
-        let mut columns: Vec<tidb_ast::NamePath> = vec![self.parse_column_name()?.into()];
-        while self.is_op(",") {
-            self.advance();
-            columns.push(self.parse_column_name()?.into());
-        }
+        let columns: Vec<tidb_ast::NamePath> = self.parse_comma_list(|parser| Ok(parser.parse_column_name()?.into()))?;
         self.expect_op(")")?;
         self.expect_kw(kw::AGAINST)?;
         self.expect_op("(")?;

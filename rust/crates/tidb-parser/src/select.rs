@@ -140,11 +140,7 @@ impl<'sql> Parser<'sql> {
             let mut columns = Vec::new();
             if self.is_op("(") {
                 self.advance();
-                columns.push(self.parse_identifier()?);
-                while self.is_op(",") {
-                    self.advance();
-                    columns.push(self.parse_identifier()?);
-                }
+                columns = self.parse_comma_list(Self::parse_identifier)?;
                 self.expect_op(")")?;
             }
             self.expect_kw(kw::AS)?;
@@ -491,15 +487,10 @@ impl<'sql> Parser<'sql> {
 
     fn parse_values_no_tail(&mut self) -> PResult<SelectStmt> {
         self.expect_kw(kw::VALUES)?;
-        let mut values = Vec::new();
-        loop {
-            self.expect_kw(kw::ROW)?;
-            values.push(self.parse_row_value(0)?);
-            if !self.is_op(",") {
-                break;
-            }
-            self.advance();
-        }
+        let values = self.parse_comma_list(|parser| {
+            parser.expect_kw(kw::ROW)?;
+            parser.parse_row_value(0)
+        })?;
         Ok(SelectStmt {
             kind: SelectStatementKind::Values,
             is_in_braces: false,
@@ -538,18 +529,11 @@ impl<'sql> Parser<'sql> {
     /// parenthesized `OVER (...)` reference.
     fn parse_window_clause(&mut self) -> PResult<Vec<(String, WindowDef)>> {
         self.expect_kw(kw::WINDOW)?;
-        let mut windows = Vec::new();
-        loop {
-            let name = self.parse_identifier()?;
-            self.expect_kw(kw::AS)?;
-            let def = self.parse_window_def_body()?;
-            windows.push((name, def));
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
-        }
+        let windows = self.parse_comma_list(|parser| {
+            let name = parser.parse_identifier()?;
+            parser.expect_kw(kw::AS)?;
+            Ok((name, parser.parse_window_def_body()?))
+        })?;
         Ok(windows)
     }
 
@@ -711,11 +695,7 @@ impl<'sql> Parser<'sql> {
         let mut of = Vec::new();
         if self.is_kw(kw::OF) {
             self.advance();
-            of.push(self.parse_table_name()?);
-            while self.is_op(",") {
-                self.advance();
-                of.push(self.parse_table_name()?);
-            }
+            of = self.parse_comma_list(Self::parse_table_name)?;
         }
         let wait = if self.is_kw(kw::NOWAIT) {
             self.advance();
@@ -803,12 +783,7 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_expr_list(&mut self) -> PResult<Vec<Expr>> {
-        let mut list = vec![self.parse_expression(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            list.push(self.parse_expression(prec::NONE)?);
-        }
-        Ok(list)
+        self.parse_comma_list(|parser| parser.parse_expression(prec::NONE))
     }
 
     /// Parses `GROUP BY`'s own `expr [ASC|DESC], ...` list — each item

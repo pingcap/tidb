@@ -39,11 +39,7 @@ impl<'sql> Parser<'sql> {
 
         self.expect_kw(kw::USER)?;
         let if_not_exists = self.parse_if_not_exists()?;
-        let mut users = vec![self.parse_create_user_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            users.push(self.parse_create_user_spec()?);
-        }
+        let users = self.parse_comma_list(Self::parse_create_user_spec)?;
         // Go `parseCreateUserStmt` owns REQUIRE/WITH at statement scope,
         // after every comma-separated account specification and before
         // password/account policy options. Reuse the already source-shaped
@@ -87,17 +83,12 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_rename_user_stmt(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::RENAME)?;
         self.expect_kw(kw::USER)?;
-        let mut pairs = Vec::new();
-        loop {
-            let old_user = self.parse_user_spec()?;
-            self.expect_kw(kw::TO)?;
-            let new_user = self.parse_user_spec()?;
-            pairs.push(RenameUserPair { old_user, new_user });
-            if !self.is_op(",") {
-                break;
-            }
-            self.advance();
-        }
+        let pairs = self.parse_comma_list(|parser| {
+            let old_user = parser.parse_user_spec()?;
+            parser.expect_kw(kw::TO)?;
+            let new_user = parser.parse_user_spec()?;
+            Ok(RenameUserPair { old_user, new_user })
+        })?;
         Ok(AdminStmt::RenameUser { pairs })
     }
 
@@ -122,11 +113,7 @@ impl<'sql> Parser<'sql> {
                 host: role.host,
             })
         };
-        let mut users = vec![parse(self)?];
-        while self.is_op(",") {
-            self.advance();
-            users.push(parse(self)?);
-        }
+        let users = self.parse_comma_list(parse)?;
         Ok(AdminStmt::DropUser {
             is_role,
             if_exists,
@@ -194,12 +181,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `RolenameList`, which `RoleSpecList` repeats.
     pub(crate) fn parse_rolename_list(&mut self) -> PResult<Vec<RoleIdentity>> {
-        let mut roles = vec![self.parse_rolename()?];
-        while self.is_op(",") {
-            self.advance();
-            roles.push(self.parse_rolename()?);
-        }
-        Ok(roles)
+        self.parse_comma_list(Self::parse_rolename)
     }
 
     /// Parses one CREATE/ALTER/GRANT user specification from Go's
@@ -405,11 +387,7 @@ pub(crate) fn parse_alter_user_stmt(parser: &mut Parser) -> PResult<AlterUserStm
             resource_group: None,
         });
     }
-    let mut users = vec![parse_user_spec(parser)?];
-    while parser.is_op(",") {
-        parser.bump();
-        users.push(parse_user_spec(parser)?);
-    }
+    let users = parser.parse_comma_list(parse_user_spec)?;
     let tls_options = if parser.is_kw(kw::REQUIRE) {
         parser.bump();
         parser.parse_require_list()?

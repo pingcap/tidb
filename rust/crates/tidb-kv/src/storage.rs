@@ -695,6 +695,26 @@ struct MemTableState {
     stages: Vec<Vec<(Key, Option<Vec<u8>>)>>,
 }
 
+impl MemTableState {
+    /// Records a write of `key` for the statement and its open stage, and
+    /// returns the size of the entry it takes away.
+    fn note_write(&mut self, key: &Key) -> u64 {
+        if let Some(staging) = &self.staging {
+            staging.writes.note_key(staging.table_id, key.as_bytes());
+        }
+        let previous = Getter::get(&mut self.inner, key, GetOptions::default())
+            .ok()
+            .map(|entry| entry.value.clone());
+        let size = previous
+            .as_ref()
+            .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
+        if let Some(stage) = self.stages.last_mut() {
+            stage.push((key.clone(), previous));
+        }
+        size
+    }
+}
+
 impl MemTableStorage {
     /// Builds an empty in-process backend.
     #[must_use]
@@ -798,19 +818,8 @@ impl TableStorage for MemTableStorage {
 
     fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
         let mut st = self.state.write();
-        if let Some(staging) = &st.staging {
-            staging.writes.note_key(staging.table_id, key.as_bytes());
-        }
-        let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
-            .ok()
-            .map(|entry| entry.value.clone());
-        let replaced = previous
-            .as_ref()
-            .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
+        let replaced = st.note_write(&key);
         let added = (key.as_bytes().len() + value.len()) as u64;
-        if let Some(stage) = st.stages.last_mut() {
-            stage.push((key.clone(), previous));
-        }
         Mutator::set(&mut st.inner, key, value).map_err(StorageError::from)?;
         st.byte_size = st.byte_size.saturating_sub(replaced) + added;
         Ok(())
@@ -818,18 +827,7 @@ impl TableStorage for MemTableStorage {
 
     fn delete(&self, key: Key) -> Result<(), StorageError> {
         let mut st = self.state.write();
-        if let Some(staging) = &st.staging {
-            staging.writes.note_key(staging.table_id, key.as_bytes());
-        }
-        let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
-            .ok()
-            .map(|entry| entry.value.clone());
-        let removed = previous
-            .as_ref()
-            .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
-        if let Some(stage) = st.stages.last_mut() {
-            stage.push((key.clone(), previous));
-        }
+        let removed = st.note_write(&key);
         Mutator::delete(&mut st.inner, key).map_err(StorageError::from)?;
         st.byte_size = st.byte_size.saturating_sub(removed);
         Ok(())

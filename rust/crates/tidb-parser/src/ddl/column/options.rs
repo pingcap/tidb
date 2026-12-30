@@ -66,12 +66,7 @@ impl<'sql> Parser<'sql> {
                 ColumnOption::OnUpdate(self.parse_now_sym_option_fraction()?)
             } else if self.is_kw(kw::COMMENT) {
                 self.advance();
-                let token = self.peek().clone();
-                if token.kind != TokenKind::Str {
-                    return Err(self.err_here("expected a string literal after COMMENT"));
-                }
-                self.advance();
-                ColumnOption::Comment(self.decode_string(&token.text))
+                ColumnOption::Comment(self.parse_string_literal("expected a string literal after COMMENT")?)
             } else if self.is_kw(kw::SECONDARY_ENGINE_ATTRIBUTE) {
                 self.advance();
                 self.accept_eq();

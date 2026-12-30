@@ -691,14 +691,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::PARTITION) {
             self.advance();
             self.expect_op("(")?;
-            loop {
-                show.table_partitions.push(self.parse_identifier()?);
-                if self.is_op(",") {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
+            show.table_partitions = self.parse_comma_list(Self::parse_identifier)?;
             self.expect_op(")")?;
         }
         if self.is_kw(kw::INDEX) {

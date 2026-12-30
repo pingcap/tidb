@@ -36,12 +36,12 @@ impl<'sql> Parser<'sql> {
             if self.is_kw(kw::TARGET) {
                 self.advance();
                 self.expect_op("=")?;
-                trace_plan_target = self.parse_misc_string("TRACE PLAN target")?;
+                trace_plan_target = self.parse_string_literal("expected TRACE PLAN target")?;
             }
         } else if self.is_kw(kw::FORMAT) {
             self.advance();
             self.expect_op("=")?;
-            format = self.parse_misc_string("TRACE format")?;
+            format = self.parse_string_literal("expected TRACE format")?;
         }
         if !self.starts_traceable() {
             // LOAD, SET and a variable's name are shifted before the error.
@@ -127,7 +127,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_binlog_stmt(&mut self) -> PResult<BinlogStmt> {
         self.expect_kw(kw::BINLOG)?;
         Ok(BinlogStmt {
-            value: self.parse_misc_string("BINLOG payload")?,
+            value: self.parse_string_literal("expected BINLOG payload")?,
         })
     }
 
@@ -283,7 +283,7 @@ impl<'sql> Parser<'sql> {
         } else {
             self.expect_kw(kw::HELP)?;
             Ok(ServerControlStmt::Help(
-                self.parse_misc_string("HELP topic")?,
+                self.parse_string_literal("expected HELP topic")?,
             ))
         }
     }
@@ -370,14 +370,6 @@ impl<'sql> Parser<'sql> {
             self.advance();
         }
     }
-
-    fn parse_misc_string(&mut self, expected: &str) -> PResult<String> {
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here(&format!("expected {expected}")));
-        }
-        Ok(self.bumped_string())
-    }
-
 }
 
 /// Go keeps one option of each `Tp`.

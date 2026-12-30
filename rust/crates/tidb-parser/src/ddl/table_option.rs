@@ -16,7 +16,6 @@
 
 use tidb_ast::{TableOption, Expr};
 use tidb_lexer::kw;
-use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
@@ -340,12 +339,7 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(super) fn parse_table_option_string(&mut self, keyword: &str) -> PResult<String> {
-        let token = self.peek().clone();
-        if token.kind != TokenKind::Str {
-            return Err(self.err_here(&format!("expected a string literal after {keyword}")));
-        }
-        self.advance();
-        Ok(self.decode_string(&token.text))
+        self.parse_string_literal(&format!("expected a string literal after {keyword}"))
     }
 }
 

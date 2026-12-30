@@ -580,14 +580,17 @@ impl Table {
         table
     }
 
+    /// `StatsVer` follows the newest of the items.
+    fn raise_stats_version(&mut self, version: i64) {
+        let version = i32::try_from(version).unwrap_or(i32::MAX);
+        self.hist_coll.stats_version = self.hist_coll.stats_version.max(version);
+    }
+
     /// Go `HistColl.SetCol` of an analyzed, fully loaded column, recorded in
     /// `ColAndIdxExistenceMap` as analyzed; `StatsVer` follows the item's.
     pub fn set_col(&mut self, id: i64, mut column: Column) {
         column.stats_loaded_status = StatsLoadedStatus::full_load();
-        self.hist_coll.stats_version = self
-            .hist_coll
-            .stats_version
-            .max(i32::try_from(column.stats_version).unwrap_or(i32::MAX));
+        self.raise_stats_version(column.stats_version);
         write(self.col_and_idx_existence_map()).insert_column(id, true);
         self.hist_coll.set_column(id, column);
     }
@@ -596,10 +599,7 @@ impl Table {
     /// `ColAndIdxExistenceMap` as analyzed; `StatsVer` follows the item's.
     pub fn set_idx(&mut self, id: i64, mut index: Index) {
         index.stats_loaded_status = StatsLoadedStatus::full_load();
-        self.hist_coll.stats_version = self
-            .hist_coll
-            .stats_version
-            .max(i32::try_from(index.stats_version).unwrap_or(i32::MAX));
+        self.raise_stats_version(index.stats_version);
         write(self.col_and_idx_existence_map()).insert_index(id, true);
         self.hist_coll.set_index(id, index);
     }

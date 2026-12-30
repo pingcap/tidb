@@ -119,16 +119,6 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// `item [, item ...]`.
-    pub(crate) fn parse_comma_list<T>(&mut self, item: fn(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
-        let mut items = vec![item(self)?];
-        while self.is_op(",") {
-            self.advance();
-            items.push(item(self)?);
-        }
-        Ok(items)
-    }
-
     /// Go `'(' ColumnList ')'`.
     fn parse_mview_column_list(&mut self) -> PResult<Vec<String>> {
         self.expect_op("(")?;

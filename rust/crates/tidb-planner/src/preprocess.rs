@@ -1029,11 +1029,7 @@ impl Preprocessor<'_> {
         }
         let db = path_schema(path, self.ctx.current_db());
         if let Some(name) = self.ctx.latest_read_only_schema(&db) {
-            if !self.ctx.can_write_read_only_schema(&go_to_lower(&name)) {
-                self.err = Some(PlanError::from(
-                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.into()]),
-                ));
-            }
+            self.refuse_read_only_schema(name);
         }
     }
 
@@ -1249,9 +1245,17 @@ impl Preprocessor<'_> {
         if self.err.is_some() {
             return;
         }
-        if self.ctx.schema_by_name(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(&db)) {
+        if self.ctx.schema_by_name(&db).is_some() {
+            self.refuse_read_only_schema(db);
+        }
+    }
+
+    /// The error of a write to the read-only `schema`, unless the session may
+    /// write it.
+    fn refuse_read_only_schema(&mut self, schema: String) {
+        if !self.ctx.can_write_read_only_schema(&go_to_lower(&schema)) {
             self.err = Some(PlanError::from(
-                tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[db.into()]),
+                tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[schema.into()]),
             ));
         }
     }

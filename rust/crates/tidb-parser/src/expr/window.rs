@@ -326,12 +326,7 @@ impl<'sql> Parser<'sql> {
         let order_by = self.parse_order_by_clause()?;
         let separator = if self.is_kw(kw::SEPARATOR) {
             self.advance();
-            let t = self.peek().clone();
-            if t.kind != TokenKind::Str {
-                return Err(self.err_here("expected a string literal after SEPARATOR"));
-            }
-            self.advance();
-            tidb_ast::Name::from(self.decode_string(&t.text))
+            tidb_ast::Name::from(self.parse_string_literal("expected a string literal after SEPARATOR")?)
         } else {
             tidb_ast::Name::new_inline(",")
         };

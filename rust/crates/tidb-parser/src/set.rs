@@ -111,20 +111,11 @@ impl<'sql> Parser<'sql> {
         let password = if self.is_kw(kw::PASSWORD) {
             self.advance();
             self.expect_op("(")?;
-            let token = self.peek().clone();
-            if token.kind != TokenKind::Str {
-                return Err(self.err_here("expected a string in PASSWORD(...)"));
-            }
-            self.advance();
+            let password = self.parse_string_literal("expected a string in PASSWORD(...)")?;
             self.expect_op(")")?;
-            self.decode_string(&token.text)
+            password
         } else {
-            let token = self.peek().clone();
-            if token.kind != TokenKind::Str {
-                return Err(self.err_here("expected a password string"));
-            }
-            self.advance();
-            self.decode_string(&token.text)
+            self.parse_string_literal("expected a password string")?
         };
         let retain_current_password = if self.is_kw(kw::RETAIN) {
             self.advance();
@@ -176,11 +167,7 @@ impl<'sql> Parser<'sql> {
             DefaultRoleSelection::Roles(self.parse_rolename_list()?)
         };
         self.expect_kw(kw::TO)?;
-        let mut users = vec![self.parse_user_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            users.push(self.parse_user_spec()?);
-        }
+        let users = self.parse_comma_list(Self::parse_user_spec)?;
         Ok(SessionStmt::SetDefaultRole(Box::new(SetDefaultRoleStmt {
             selection,
             users,
@@ -189,13 +176,8 @@ impl<'sql> Parser<'sql> {
 
     fn parse_set_session_states(&mut self) -> PResult<SetSessionStatesStmt> {
         self.expect_kw(kw::SESSION_STATES)?;
-        let token = self.peek().clone();
-        if token.kind != TokenKind::Str {
-            return Err(self.err_here("expected serialized session state string"));
-        }
-        self.advance();
         Ok(SetSessionStatesStmt {
-            session_states: self.decode_string(&token.text),
+            session_states: self.parse_string_literal("expected serialized session state string")?,
         })
     }
 

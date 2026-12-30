@@ -44,12 +44,7 @@ impl<'sql> Parser<'sql> {
     /// Go `StringLitOrUserVariableList`: one or more string literals or user
     /// variables, never a computed expression.
     fn parse_binding_values(&mut self) -> PResult<Vec<BindingValue>> {
-        let mut values = vec![self.parse_binding_value()?];
-        while self.is_op(",") {
-            self.advance();
-            values.push(self.parse_binding_value()?);
-        }
-        Ok(values)
+        self.parse_comma_list(Self::parse_binding_value)
     }
 
     fn parse_binding_value(&mut self) -> PResult<BindingValue> {
@@ -196,12 +191,7 @@ impl<'sql> Parser<'sql> {
         let target = if self.is_kw(kw::SQL) {
             self.advance();
             self.expect_kw(kw::DIGEST)?;
-            let token = self.peek().clone();
-            if token.kind != TokenKind::Str {
-                return Err(self.err_here("expected a string SQL digest"));
-            }
-            self.advance();
-            SetBindingTarget::SqlDigest(self.decode_string(&token.text))
+            SetBindingTarget::SqlDigest(self.parse_string_literal("expected a string SQL digest")?)
         } else {
             SetBindingTarget::Statement(self.parse_binding_target()?)
         };

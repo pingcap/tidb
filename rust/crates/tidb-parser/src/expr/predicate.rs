@@ -33,11 +33,7 @@ impl<'sql> Parser<'sql> {
                 });
             }
             self.expect_op("(")?;
-            let mut list = vec![self.parse_expression(prec::NONE)?];
-            while self.is_op(",") {
-                self.advance();
-                list.push(self.parse_expression(prec::NONE)?);
-            }
+            let list = self.parse_expr_list()?;
             self.expect_op(")")?;
             Ok(Expr::In {
                 expr: Box::new(left),

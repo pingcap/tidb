@@ -3432,7 +3432,12 @@ where
     }
     let (job, handle) = with_result(f);
     let job = Box::new(job);
-    let spawned_at = Location::caller();
+    queue_on_worker(job, stack_bytes, Location::caller());
+    Ok(handle)
+}
+
+/// Queues `job` unstarted on the caller's worker.
+fn queue_on_worker(job: Box<dyn FnOnce() + Send>, stack_bytes: usize, spawned_at: &'static Location<'static>) {
     let priority = priority() as u8;
     WORKER.with(|worker| {
         let shared = &worker.get().expect("a goroutine runs on a worker").shared;
@@ -3440,7 +3445,6 @@ where
         runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
         shared.runq_len.store(runq.len(), Ordering::Release);
     });
-    Ok(handle)
 }
 
 /// [`go`] for a goroutine nobody joins (Go's `go f()` with nothing
@@ -3458,14 +3462,7 @@ where
     let job: Box<dyn FnOnce() + Send> = Box::new(move || {
         let _ = catch_unwind(AssertUnwindSafe(f));
     });
-    let spawned_at = Location::caller();
-    let priority = priority() as u8;
-    WORKER.with(|worker| {
-        let shared = &worker.get().expect("a goroutine runs on a worker").shared;
-        let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
-        shared.runq_len.store(runq.len(), Ordering::Release);
-    });
+    queue_on_worker(job, stack_bytes, Location::caller());
     Ok(())
 }
 

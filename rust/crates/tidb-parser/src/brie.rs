@@ -63,19 +63,11 @@ impl<'sql> Parser<'sql> {
             if self.is_op("*") {
                 self.advance();
             } else {
-                schemas.push(self.parse_identifier()?);
-                while self.is_op(",") {
-                    self.advance();
-                    schemas.push(self.parse_identifier()?);
-                }
+                schemas = self.parse_comma_list(Self::parse_identifier)?;
             }
         } else if self.is_kw(kw::TABLE) {
             self.advance();
-            tables.push(self.parse_table_name()?);
-            while self.is_op(",") {
-                self.advance();
-                tables.push(self.parse_table_name()?);
-            }
+            tables = self.parse_comma_list(Self::parse_table_name)?;
         } else {
             return Err(self.err_here("expected BACKUP/RESTORE DATABASE or TABLE"));
         }

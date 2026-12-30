@@ -136,11 +136,7 @@ impl<'sql> Parser<'sql> {
             }
             let cursor = self.parse_procedure_identifier()?;
             self.expect_kw(kw::INTO)?;
-            let mut variables = vec![self.parse_procedure_identifier()?];
-            while self.is_op(",") {
-                self.advance();
-                variables.push(self.parse_procedure_identifier()?);
-            }
+            let variables = self.parse_comma_list(Self::parse_procedure_identifier)?;
             return Ok(ProcedureStatement::FetchInto { cursor, variables });
         }
         if self.is_kw(kw::LEAVE) || self.is_kw(kw::ITERATE) {
@@ -253,11 +249,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.expect_kw(kw::HANDLER)?;
             self.expect_kw(kw::FOR)?;
-            let mut conditions = vec![self.parse_procedure_handler_condition()?];
-            while self.is_op(",") {
-                self.advance();
-                conditions.push(self.parse_procedure_handler_condition()?);
-            }
+            let conditions = self.parse_comma_list(Self::parse_procedure_handler_condition)?;
             let body = Box::new(self.parse_procedure_statement()?);
             return Ok(ProcedureDeclaration::Handler {
                 action,
@@ -277,11 +269,7 @@ impl<'sql> Parser<'sql> {
                 ))),
             });
         }
-        let mut names = vec![self.parse_identifier()?.to_lowercase()];
-        while self.is_op(",") {
-            self.advance();
-            names.push(self.parse_identifier()?.to_lowercase());
-        }
+        let names = self.parse_comma_list(|parser| Ok(parser.parse_identifier()?.to_lowercase()))?;
         let ty = self.parse_column_type()?;
         let default = if self.is_kw(kw::DEFAULT) {
             self.advance();
