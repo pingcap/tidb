@@ -14,6 +14,7 @@
 
 //! Shared `CREATE`/`ALTER TABLE` column-definition AST and restore boundary.
 
+use crate::util::restore_list;
 use crate::util::{back_quote, double_quotes, escape_string_literal};
 use crate::{Expr, PrimaryKeyStorage, RestoreContext, RestoreFlags};
 
@@ -77,17 +78,7 @@ impl ColumnDef {
         qualifier: &[crate::Name],
         context: &RestoreContext,
     ) {
-        for (index, part) in qualifier
-            .iter()
-            .map(crate::Name::as_str)
-            .chain(std::iter::once(self.name.as_str()))
-            .enumerate()
-        {
-            if index > 0 {
-                out.push('.');
-            }
-            out.push_str(&back_quote(part));
-        }
+        restore_list(out, qualifier .iter() .map(crate::Name::as_str) .chain(std::iter::once(self.name.as_str())), ".", |out, part| out.push_str(&back_quote(part)));
         out.push(' ');
         self.ty.restore_into(out);
         for opt in &self.options {

@@ -420,12 +420,7 @@ impl AdminStmt {
                 restore_list(out, users.iter(), ", ", |out, user| user.restore_into(out));
                 if !tls_options.is_empty() {
                     out.push_str(" REQUIRE ");
-                    for (index, option) in tls_options.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(" AND ");
-                        }
-                        option.restore_into(out);
-                    }
+                    restore_list(out, tls_options.iter(), " AND ", |out, option| option.restore_into(out));
                 }
                 if !resource_options.is_empty() {
                     out.push_str(" WITH");

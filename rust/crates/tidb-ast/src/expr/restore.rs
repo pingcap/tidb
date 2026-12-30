@@ -892,12 +892,7 @@ fn format_case_expr(
 fn format_match_against(columns: &[crate::NamePath], against: &Expr, modifier: MatchModifier, out: &mut String) {
     out.push_str("MATCH(");
     restore_list(out, columns.iter(), ",", |out, column| {
-        for (part_index, part) in column.iter().enumerate() {
-            if part_index > 0 {
-                out.push('.');
-            }
-            out.push_str(&identifier_to_lower(part));
-        }
+        restore_list(out, column.iter(), ".", |out, part| out.push_str(&identifier_to_lower(part)));
     });
     out.push_str(") AGAINST(");
     against.format_into(out);

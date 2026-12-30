@@ -1062,9 +1062,7 @@ pub(crate) fn build_mem_index_reader(
 ) -> Result<BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
     let index = table
-        .indices
-        .iter_deref()
-        .find(|index| index.read().id == index_id)
+        .find_index_by_id(index_id)
         .map(|index| index.read().clone())
         .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
     let meta = IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled());
@@ -1112,9 +1110,7 @@ pub(crate) fn build_mem_index_lookup_reader(
     let conditions = resolve_expressions(&conditions, schema)?;
     let index = table
         .read()
-        .indices
-        .iter_deref()
-        .find(|index| index.read().id == index_id)
+        .find_index_by_id(index_id)
         .map(|index| index.read().clone())
         .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
     let meta = IndexDecodeMeta::new(&table.read(), &index, tidb_datatype::new_collation_enabled());

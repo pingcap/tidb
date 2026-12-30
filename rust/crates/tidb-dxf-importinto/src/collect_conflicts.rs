@@ -216,7 +216,7 @@ pub(crate) fn get_kv_group_index_info(ti: &TableImporter, kv_group: &str) -> Res
     let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(kv_group).map_err(crate::planner::global_sort_error)?;
     let meta = ti.controller.table.meta();
     let meta = meta.read();
-    match meta.indices.iter_deref().find(|i| i.read().id == index_id) {
+    match meta.find_index_by_id(index_id) {
         Some(index) => Ok(Some(index.read().clone())),
         // should not happen
         None => Err(plain(format!(

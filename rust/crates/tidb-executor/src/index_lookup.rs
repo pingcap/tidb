@@ -409,7 +409,7 @@ impl IndexLookUpExecutor {
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
         let mut table_meta = table.meta();
-        let stored_index = table_meta.read().indices.iter_deref().find(|index| index.read().id == scan.index_id);
+        let stored_index = table_meta.read().find_index_by_id(scan.index_id);
         let (table, index) = match stored_index {
             Some(index) => (table, index),
             // Go builds over the plan's own `ts.Table` and `is.Index`: under

@@ -43,6 +43,12 @@ name    more crates define a free function of this name (two words or more)
 text    more crates contain this message (four words or more, or 40
         characters) than Go files do: a check, an error or a statement written
         again. Texts of `expect` and of assertions do not count.
+part    two functions of one crate share 40 to 99 tokens in runs of 24 or more,
+        and the Go functions they port do not: a piece Go wrote once, or called.
+idiom   a run of 24 tokens stands in more than 12 functions: everybody writes by
+        hand what should be one function. The key is the code itself.
+hand    a function does by hand what a helper of this repository does (`HAND`):
+        a list read or written with its separators, a lookup by name or ID.
 std     a crate writes a function of Go's standard library again: an error text
         of `strconv`, `net/url`, `encoding/hex` and the like, or their digit
         tables, outside the crate that ports it (`STD`).
@@ -86,7 +92,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "name", "text", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "name", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -121,6 +127,27 @@ GO_COPY = 0.6
 LONG_TEXT = 40
 # A run found in more functions than this is a language idiom.
 IDIOM = 12
+# `part`: the run, its names, the tokens in all, and the run Go's two may not share.
+PART_RUN, PART_NAMES, PART, PART_GO_RUN = 24, 6, 40, 14
+# `idiom`: the run and its names, and the share of functions that makes two runs one idiom.
+IDIOM_RUN, IDIOM_NAMES, IDIOM_ONE = 24, 5, 0.6
+# `hand`: the helper, where it lives, the crates it is for, and the code it replaces.
+HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code in (
+    ("restore_list", "tidb-ast/src/util.rs", "tidb-ast",
+     r'\.enumerate\(\)\s*\{\s*if \w+ (?:> 0|!= 0) \{\s*\w+\.push(?:_str)?\('),
+    ("parse_comma_list", "tidb-parser/src/lib.rs", "tidb-parser",
+     r'while self\.is_op\(","\)\s*\{\s*self\.(?:advance|bump)\(\);\s*\w+\.push\('),
+    ("parse_string_literal", "tidb-parser/src/lib.rs", "tidb-parser",
+     r'\.kind != TokenKind::Str\b[^;]*\{\s*return Err'),
+    ("find_column_info", "tidb-model/src/", "",
+     r'\bcolumns(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.find\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.name\.lowercase\(\) =='),
+    ("find_index_by_name", "tidb-model/src/", "",
+     r'\bindices(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.find\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.name\.lowercase\(\) =='),
+    ("find_index_by_id", "tidb-model/src/", "",
+     r'\bindices(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.find\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.id =='),
+    ("get_partition_ids", "tidb-model/src/", "",
+     r'\bdefinitions(?:\s*\.(?:iter|iter_deref|iter_handles)\(\))+\s*\.map\(\s*\|\s*&?(\w+)\s*\|\s*\1(?:\.read\(\))?\.id\s*\)'),
+)]
 # A table's row is mostly punctuation: a run of rows holds fewer names.
 TABLE_NAMES = 4
 NAME_FLOOR = 12
@@ -276,6 +303,35 @@ def shared_runs(functions, run=RUN, names=RUN_NAMES, in_all=0):
                     shared[left, right].update(range(offset, offset + RUN))
     return {(left, right): len(covered) for (left, right), covered in shared.items()
             if not in_all or len(naming.intersection(bodies[left][at] for at in covered)) >= in_all}
+
+
+def go_shares(tree, one, two):
+    """Whether two Go functions that these port have a run in common."""
+    def runs(source):
+        body = go_body(tree, source)
+        return {tuple(body[i:i + PART_GO_RUN]) for i in range(len(body) - PART_GO_RUN + 1)}
+    return one == two and bool(one) or any(runs(left) & runs(right) for left in one for right in two)
+
+
+def idioms(functions):
+    """(code, functions) of each run that stands in more than IDIOM of them."""
+    places = collections.defaultdict(set)
+    for which, (_, _, body) in enumerate(functions):
+        for i in range(len(body) - IDIOM_RUN + 1):
+            places[hash(tuple(body[i:i + IDIOM_RUN]))].add((which, i))
+    rows = []
+    for at in places.values():
+        holders = frozenset(which for which, _ in at)
+        if len(holders) > IDIOM:
+            which, start = min(at)
+            run = functions[which][2][start:start + IDIOM_RUN]
+            if len({t for t in run if t not in KEYWORDS and t != VARIABLE and (t[0].isalpha() or '"' in t)}) >= IDIOM_NAMES:
+                rows.append((-len(holders), " ".join(run), holders))
+    seen = []
+    for _, code, holders in sorted(rows, key=lambda row: row[:2]):
+        if not any(len(holders & other) > IDIOM_ONE * min(len(holders), len(other)) for other in seen):
+            seen.append(holders)
+            yield code, holders
 
 
 TABLE = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?(\w+)\s*:[^=;{]*=', re.M)
@@ -942,6 +998,27 @@ def copies(tree):
         key = "type", pair(one, two, here, there)
         found[key] = max(found.get(key, (0, "")), (size, f"{here} {there}"))
 
+    # A piece of two functions of one crate.
+    for (left, right), size in shared_runs(functions, PART_RUN, PART_NAMES).items():
+        (one, here, _), (two, there, _) = functions[left], functions[right]
+        if size < PART or one.split("::")[0] != two.split("::")[0] or in_client(one, two):
+            continue
+        keys = pair(one, two), pair(one, two, here, there)
+        if not any((kind, key) in found for kind in KINDS for key in keys) and not go_shares(tree, facts[left].go, facts[right].go):
+            found["part", keys[1] if one == two else keys[0]] = size, f"{here} {there}"
+
+    own = [function for function in functions if not in_client(function[0], function[0])]
+    for run, holders in idioms(own):
+        found["idiom", run.replace('\t', ' ')] = len(holders), " ".join(own[which][1] for which in sorted(holders)[:4])
+
+    for path, text, code, start, name, brace, end in functions_of(CRATES):
+        crate = path.split(os.sep)[0]
+        for helper, home, only, by_hand in HAND:
+            if name != helper and not path.startswith(home) and only in ("", crate):
+                if times := len(by_hand.findall(text, brace, end)):
+                    key = "hand", f"{helper} {crate}::{name}@{os.path.basename(path)}"
+                    found[key] = times + found.get(key, (0,))[0], f"{path}:{text.count(chr(10), 0, start) + 1}"
+
     for (name, crate), places in standard_library().items():
         found["std", f"{name} {crate}"] = len(places), " ".join(places)
 
@@ -965,7 +1042,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "text", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "text", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

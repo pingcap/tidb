@@ -268,12 +268,7 @@ impl ResourceGroupOption {
                     out.push_str("NULL");
                 } else {
                     out.push('(');
-                    for (index, option) in options.iter().enumerate() {
-                        if index > 0 {
-                            out.push(' ');
-                        }
-                        option.restore_into(out);
-                    }
+                    restore_list(out, options.iter(), " ", |out, option| option.restore_into(out));
                     out.push(')');
                 }
             }

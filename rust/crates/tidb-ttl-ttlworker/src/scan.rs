@@ -385,9 +385,7 @@ impl TtlScanTask {
                 self.tbl
                     .table_info
                     .read()
-                    .indices
-                    .iter_deref()
-                    .find(|index| index.read().id == index_id)
+                    .find_index_by_id(index_id)
                     .ok_or_else(|| format!("TTL index with id {index_id} not found"))?,
             ),
             None => None,

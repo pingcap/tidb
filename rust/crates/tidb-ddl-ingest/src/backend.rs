@@ -254,7 +254,7 @@ impl LitBackendCtx {
                 let table = self.table.lock().unwrap();
                 let index = table
                     .as_ref()
-                    .and_then(|table| table.indices.iter_deref().find(|i| i.read().id == e.index_id).map(|index| (table, index)));
+                    .and_then(|table| table.find_index_by_id(e.index_id).map(|index| (table, index)));
                 let error = match index {
                     Some((table, index)) => crate::util::try_convert_to_key_exists_err(error, &index.read(), table),
                     None => error,
@@ -325,7 +325,7 @@ impl LitBackendCtx {
         index_id: i64,
         table: &tidb_model::TableInfo,
     ) -> Result<()> {
-        let Some(index) = table.indices.iter_deref().find(|i| i.read().id == index_id) else {
+        let Some(index) = table.find_index_by_id(index_id) else {
             return Ok(());
         };
         // Go `handleErrorAfterCollectRemoteDuplicateRows`.

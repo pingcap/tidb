@@ -95,12 +95,7 @@ impl GrantStmt {
         restore_list(out, self.users.iter(), ", ", |out, user| user.restore_into(out));
         if !self.tls_options.is_empty() {
             out.push_str(" REQUIRE ");
-            for (index, option) in self.tls_options.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(" AND ");
-                }
-                option.restore_into(out);
-            }
+            restore_list(out, self.tls_options.iter(), " AND ", |out, option| option.restore_into(out));
         }
         if self.with_grant {
             out.push_str(" WITH GRANT OPTION");

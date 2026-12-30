@@ -305,9 +305,7 @@ fn compile_trigger(
                 let table = table.read();
                 let common_handle = table.is_common_handle;
                 let found = table
-                    .indices
-                    .iter_deref()
-                    .find(|index| index.read().id == id)
+                    .find_index_by_id(id)
                     .map(|index| {
                         let index = index.read();
                         (

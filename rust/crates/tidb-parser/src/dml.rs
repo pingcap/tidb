@@ -116,10 +116,7 @@ impl<'sql> Parser<'sql> {
             let path = self.bumped_string();
             let format = if self.is_kw(kw::FORMAT) {
                 self.advance();
-                if self.peek().kind != TokenKind::Str {
-                    return Err(self.err_here("expected IMPORT FORMAT string"));
-                }
-                Some(self.bumped_string())
+                Some(self.parse_string_literal("expected IMPORT FORMAT string")?)
             } else {
                 None
             };

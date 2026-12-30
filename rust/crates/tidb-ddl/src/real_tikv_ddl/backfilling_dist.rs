@@ -812,7 +812,7 @@ fn task_indexes(table: &tidb_model::TableInfo, meta: &BackfillTaskMeta) -> Vec<t
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .filter_map(|id| table.indices.iter_deref().find(|index| index.read().id == *id).map(|index| index.read().clone()))
+        .filter_map(|id| table.find_index_by_id(*id).map(|index| index.read().clone()))
         .collect()
 }
 
@@ -1138,9 +1138,7 @@ fn generate_merge_temp_index_plan<S: StoreClient>(
     for id in &reorg.index_ids {
         let index = reorg
             .table
-            .indices
-            .iter_deref()
-            .find(|index| index.read().id == *id)
+            .find_index_by_id(*id)
             .ok_or_else(|| plain(format!("index ID {id} not found")))?;
         let global = index.read().global;
         let physical_ids: Vec<i64> = match reorg.table.get_partition_info() {
@@ -1275,7 +1273,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         let index_id = tidb_tablecodec::table_key::decode_index_id(&start)
             .map_err(|e| Box::new(std::io::Error::other(e.to_string())) as tidb_dxf_execute::Error)?
             & tidb_tablecodec::INDEX_ID_MASK;
-        let Some(index) = self.table.indices.iter_deref().find(|index| index.read().id == index_id) else {
+        let Some(index) = self.table.find_index_by_id(index_id) else {
             return Err(Box::new(std::io::Error::other(format!("index (id={index_id}) not found"))));
         };
         let index = index.read();
@@ -1379,9 +1377,7 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
         for id in &reorg.index_ids {
             let index = reorg
                 .table
-                .indices
-                .iter_deref()
-                .find(|index| index.read().id == *id)
+                .find_index_by_id(*id)
                 .ok_or_else(|| std::io::Error::other("unexpected error, can't find index info"))?;
             if !index.read().unique {
                 continue;
@@ -1842,9 +1838,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 .iter()
                 .map(|id| {
                     self.table
-                        .indices
-                        .iter_deref()
-                        .find(|i| i.read().id == *id)
+                        .find_index_by_id(*id)
                         .unwrap()
                         .read()
                         .unique

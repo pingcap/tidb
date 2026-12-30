@@ -118,9 +118,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         .map(|id| {
             reorg
                 .table
-                .indices
-                .iter_deref()
-                .find(|i| i.read().id == *id)
+                .find_index_by_id(*id)
                 .map(|i| i.read().unique)
                 .ok_or_else(|| ClusterDdlError::backfill_message(format!("index info not found: {id}")))
         })

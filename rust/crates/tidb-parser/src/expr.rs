@@ -180,12 +180,7 @@ impl<'sql> Parser<'sql> {
                 }
                 let unquote = self.is_op("->>");
                 self.advance();
-                if self.peek().kind != TokenKind::Str {
-                    return Err(
-                        self.err_here("-> requires a string literal JSON path on the right side")
-                    );
-                }
-                let path = Expr::String(self.bumped_string());
+                let path = Expr::String(self.parse_string_literal("-> requires a string literal JSON path on the right side")?);
                 let extract = Expr::Func {
                     name: "json_extract".into(),
                     args: vec![left, path],

@@ -648,12 +648,7 @@ impl Hint {
                 style.write_name(out, qb_name);
                 if !views.is_empty() {
                     out.push_str(" , ");
-                    for (i, view) in views.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(". ");
-                        }
-                        view.restore_into(out, style);
-                    }
+                    restore_list(out, views.iter(), ". ", |out, view| view.restore_into(out, style));
                 }
             }
             HintKind::ReadFromStorage { store, tables, .. } => {

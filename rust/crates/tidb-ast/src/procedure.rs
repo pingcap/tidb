@@ -273,14 +273,11 @@ impl ProcedureStatement {
                 else_statements,
             } => {
                 out.push_str("IF ");
-                for (index, (condition, statements)) in branches.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str("ELSEIF ");
-                    }
+                restore_list(out, branches.iter(), "ELSEIF ", |out, (condition, statements)| {
                     condition.restore_into(out);
                     out.push_str(" THEN ");
                     restore_statement_list(out, context, statements);
-                }
+                });
                 if !else_statements.is_empty() {
                     out.push_str("ELSE ");
                     restore_statement_list(out, context, else_statements);

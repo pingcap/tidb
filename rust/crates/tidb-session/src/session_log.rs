@@ -217,7 +217,7 @@ impl Session {
                         return;
                     }
                 };
-                let Some(index) = table.indices.iter_deref().find(|index| index.read().id == id) else {
+                let Some(index) = table.find_index_by_id(id) else {
                     return;
                 };
                 let index = index.read().clone();

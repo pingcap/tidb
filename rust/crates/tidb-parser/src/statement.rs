@@ -449,10 +449,7 @@ impl<'sql> Parser<'sql> {
         }
         self.advance(); // LOAD
         self.advance(); // STATS
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here("expected LOAD STATS path string"));
-        }
-        Ok(admin(AdminStmt::LoadStats(Box::new(LoadStatsStmt { path: self.bumped_string() }))))
+        Ok(admin(AdminStmt::LoadStats(Box::new(LoadStatsStmt { path: self.parse_string_literal("expected LOAD STATS path string")? }))))
     }
 
     /// Go `parseAnalyzeTableStmt`.

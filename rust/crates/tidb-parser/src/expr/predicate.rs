@@ -100,10 +100,7 @@ impl<'sql> Parser<'sql> {
             return Ok(None);
         }
         self.advance();
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here("expected a string literal after ESCAPE"));
-        }
-        let decoded = self.bumped_string();
+        let decoded = self.parse_string_literal("expected a string literal after ESCAPE")?;
         match decoded.as_bytes() {
             [] => Ok(Some(0)),
             [b] => Ok(Some(*b)),

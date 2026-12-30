@@ -175,12 +175,7 @@ pub(super) fn restore_alter_action(
                 out.push_str(&back_quote(partition));
                 // Go writes the space even when no option follows.
                 out.push(' ');
-                for (index, option) in options.iter().enumerate() {
-                    if index > 0 {
-                        out.push(' ');
-                    }
-                    option.restore_into_with_context(out, &plain_context);
-                }
+                restore_list(out, options.iter(), " ", |out, option| option.restore_into_with_context(out, &plain_context));
             });
         }
         AlterPartitionAction::Add {

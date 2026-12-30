@@ -632,10 +632,7 @@ impl<'sql> Parser<'sql> {
         }
         self.advance();
         self.expect_kw(kw::OUTFILE)?;
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here("expected a string literal after INTO OUTFILE"));
-        }
-        let file_name = self.bumped_string();
+        let file_name = self.parse_string_literal("expected a string literal after INTO OUTFILE")?;
         let fields = if self.is_kw(kw::FIELDS) || self.is_kw(kw::COLUMNS) {
             self.advance();
             self.parse_fields_clause()?

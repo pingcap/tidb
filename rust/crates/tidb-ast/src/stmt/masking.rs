@@ -15,6 +15,7 @@
 //! Typed payload and canonical restore for the grammar owned by Go's
 //! `ddl_masking_parser.go` source domain.
 
+use crate::util::restore_list;
 use crate::{util::back_quote, Expr};
 
 /// Whether the optional policy state was absent, `ENABLE`, or `DISABLE`.
@@ -113,12 +114,7 @@ impl MaskingPolicyRestrictOps {
             return;
         }
         out.push_str("RESTRICT ON (");
-        for (index, name) in self.names().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(name);
-        }
+        restore_list(out, self.names(), ", ", |out, name| out.push_str(name));
         out.push(')');
     }
 }

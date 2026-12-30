@@ -317,12 +317,7 @@ impl SelectStmt {
         }
         if !self.hints.is_empty() {
             out.push_str("/*+ ");
-            for (i, h) in self.hints.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                h.restore_into_with_context(out, context);
-            }
+            restore_list(out, self.hints.iter(), " ", |out, h| h.restore_into_with_context(out, context));
             out.push_str("*/ ");
         }
         if self.distinct {

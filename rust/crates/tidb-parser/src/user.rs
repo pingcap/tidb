@@ -507,10 +507,7 @@ impl Parser<'_> {
                 _ => return Err(self.err_here("expected a REQUIRE option")),
             };
             self.advance();
-            if self.peek().kind != TokenKind::Str {
-                return Err(self.err_here("expected a string"));
-            }
-            options.push(attribute(self.bumped_string()));
+            options.push(attribute(self.parse_string_literal("expected a string")?));
             let another = [
                 kw::CIPHER,
                 kw::ISSUER,

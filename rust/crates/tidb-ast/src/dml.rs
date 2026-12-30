@@ -171,14 +171,11 @@ impl InsertStmt {
             // single row's values. No leading column-list parens.
             out.push_str(" SET ");
             let row = self.rows.first().expect("SET-form insert has one row");
-            for (i, (c, v)) in self.set_columns.iter().zip(row).enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
+            restore_list(out, self.set_columns.iter().zip(row), ",", |out, (c, v)| {
                 push_name_path(out, c);
                 out.push('=');
                 v.restore_into_with_context(out, context);
-            }
+            });
             restore_insert_tail(self, out, context);
             return;
         }
@@ -501,12 +498,7 @@ fn restore_dml_hints(out: &mut String, hints: &[Hint], context: &RestoreContext)
         return;
     }
     out.push_str("/*+ ");
-    for (index, hint) in hints.iter().enumerate() {
-        if index > 0 {
-            out.push(' ');
-        }
-        hint.restore_into_with_context(out, context);
-    }
+    restore_list(out, hints.iter(), " ", |out, hint| hint.restore_into_with_context(out, context));
     out.push_str("*/ ");
 }
 

@@ -94,9 +94,7 @@ impl ScanContext {
             .iter()
             .map(|id| {
                 table
-                    .indices
-                    .iter_deref()
-                    .find(|index| index.read().id == *id)
+                    .find_index_by_id(*id)
                     .ok_or_else(|| sql_error(tidb_terror::MysqlError::unknown(format!("index info not found: {id}"))))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -847,9 +845,7 @@ impl Worker<IndexRecordChunk, IndexWriteResult, OperatorError> for IndexIngestWo
                     .scan
                     .reorg
                     .table
-                    .indices
-                    .iter_deref()
-                    .find(|index| index.read().id == index_id)
+                    .find_index_by_id(index_id)
                     .expect("a registered index");
                 gerr = Some(tidb_ddl_ingest::util::try_convert_to_key_exists_err(
                     error,
@@ -906,9 +902,7 @@ impl IndexIngestWorker {
                     .scan
                     .reorg
                     .table
-                    .indices
-                    .iter_deref()
-                    .find(|index| index.read().id == entry.index_id)
+                    .find_index_by_id(entry.index_id)
                     .expect("an entry of a registered index");
                 let error =
                     tidb_ddl_ingest::util::try_convert_to_key_exists_err(error, &index.read(), &self.scan.reorg.table);

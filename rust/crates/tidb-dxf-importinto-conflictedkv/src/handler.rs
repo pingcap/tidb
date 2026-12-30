@@ -212,7 +212,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
         let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(&self.base.kv_group).map_err(|e| other(e.to_string()))?;
         let meta = self.base.target_table.meta();
         let meta = meta.read();
-        let Some(index) = meta.indices.iter_deref().find(|i| i.read().id == index_id) else {
+        let Some(index) = meta.find_index_by_id(index_id) else {
             // should not happen
             return Err(other(format!("index {index_id} in table {}", meta.name.original())));
         };

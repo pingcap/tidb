@@ -1123,10 +1123,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return Ok(None);
         }
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here(expected));
-        }
-        Ok(Some(self.bumped_string()))
+        Ok(Some(self.parse_string_literal(expected)?))
     }
 
     /// `CONVERT TO CharsetKw {CharsetName | DEFAULT}`; `None` is `DEFAULT`.
