@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	tidbmetrics "github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/mvservice"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
@@ -731,6 +732,12 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		return lockErr
 	}); err != nil {
 		return err
+	}
+	// The queued time can be stale after a metadata reload or a failed NEXT
+	// readback following a commit. Recheck under the row lock before writing history.
+	if scheduledID, ok := mvservice.ScheduledRefreshID(kctx); ok && (scheduledID != mviewID || !lockedRefreshInfo.refreshDue) {
+		applyMVRefreshStmtResult(e.Ctx().GetSessionVars().StmtCtx, newMVRefreshStmtResultFromWriteCounts(0, 0, 0))
+		return nil
 	}
 	refreshScheduleDuration := buildRefreshScheduleDuration(isInternalSQL, refreshStart, lockedRefreshInfo)
 	if refreshMode == ast.RefreshMaterializedViewModeFast && lockedRefreshInfo.lastSuccessReadTSONull {
@@ -1730,6 +1737,7 @@ func checkRefreshMaterializedViewReady(schemaName ast.CIStr, tblInfo *model.Tabl
 }
 
 type refreshInfoSnapshot struct {
+	refreshDue                           bool // Only set by lockRefreshInfoRow.
 	lastSuccessReadTSO                   uint64
 	lastSuccessReadTSONull               bool
 	lastSuccessRefreshEndUnixSeconds     int64
@@ -1794,7 +1802,7 @@ func lockRefreshInfoRow(
 	lockRS, err := sqlExec.ExecuteInternal(
 		kctx,
 		// Also select LAST_SUCCESS_READ_TSO so FAST refresh can reuse this mutex/metadata load path.
-		"SELECT MVIEW_ID, LAST_SUCCESS_READ_TSO, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT",
+		"SELECT NEXT_REFRESH_UNIX_SECONDS, LAST_SUCCESS_READ_TSO, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT",
 		mviewID,
 	)
 	if infoschema.ErrTableNotExists.Equal(err) {
@@ -1818,7 +1826,10 @@ func lockRefreshInfoRow(
 		return refreshInfoSnapshot{}, errors.New("refresh materialized view: refresh info row missing in mysql.tidb_mview_refresh_info")
 	}
 
-	return decodeRefreshInfoSnapshot(lockRows[0], 1, 2), nil
+	row := lockRows[0]
+	info := decodeRefreshInfoSnapshot(row, 1, 2)
+	info.refreshDue = !row.IsNull(0) && row.GetInt64(0) <= time.Now().Unix()
+	return info, nil
 }
 
 func acquireMVRefreshAdvisoryLock(

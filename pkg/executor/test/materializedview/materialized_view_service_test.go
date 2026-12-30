@@ -17,6 +17,7 @@ package materializedview
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,11 +37,66 @@ import (
 
 func TestMaterializedViewServiceAutomaticMaintenance(t *testing.T) {
 	t.Run("refresh_and_purge", testMaterializedViewServiceAutomaticRefreshAndPurge)
+	t.Run("stale_refresh", testMaterializedViewServiceStaleRefresh)
 	t.Run("repair_missing_next", testMaterializedViewServiceRepairMissingNext)
 	t.Run("no_pending", testMaterializedViewServiceNoPending)
 	t.Run("locked_schedule_state", testMaterializedViewServiceLockedScheduleState)
 	t.Run("terminal_next", testMaterializedViewServiceTerminalNext)
 	t.Run("mlog_analyze", testMaterializedViewServiceMLogAnalyze)
+}
+
+func testMaterializedViewServiceStaleRefresh(t *testing.T) {
+	for _, tc := range []struct{ name, next string }{
+		{"future", "UNIX_TIMESTAMP() + 7200"},
+		{"disabled", "NULL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t (g int not null, v int not null)")
+			tk.MustExec("create materialized view log on t (g, v)")
+			tk.MustExec("insert into t values (1, 10)")
+			tk.MustExec("create materialized view mv (g, s, c) refresh fast next date_add(now(), interval 2 hour) as select g, sum(v), count(*) from t group by g")
+			tk.MustExec("insert into t values (1, 20)")
+			tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=0")
+
+			// The scheduler has dispatched a due task, but the persisted schedule
+			// changes before the executor locks the refresh info row.
+			paused, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", sync.OnceFunc(func() {
+				close(paused)
+				<-resume
+			}))
+			finished := metrics.MVServiceRunEventCounterVec.WithLabelValues("mv_refresh", "finished")
+			failed := metrics.MVServiceRunEventCounterVec.WithLabelValues("mv_refresh", "failed")
+			before := testutil.ToFloat64(finished)
+			failedBefore := testutil.ToFloat64(failed)
+			require.NoError(t, dom.GetMVService().SetTaskBackpressureConfig(mvservice.TaskBackpressureConfig{}))
+			require.NoError(t, dom.StartMVService())
+			select {
+			case <-paused:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for the scheduled refresh")
+			}
+			tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=" + tc.next)
+			const info = "select LAST_SUCCESS_READ_TSO, NEXT_REFRESH_UNIX_SECONDS from mysql.tidb_mview_refresh_info"
+			snapshot := tk.MustQuery(info).Rows()
+			release()
+			require.Eventually(t, func() bool {
+				return testutil.ToFloat64(finished) > before
+			}, 10*time.Second, 100*time.Millisecond)
+			require.Equal(t, failedBefore, testutil.ToFloat64(failed))
+			tk.MustQuery("select * from mv").Check(testkit.Rows("1 10 1"))
+			tk.MustQuery(info).Check(snapshot)
+			tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_hist where REFRESH_METHOD='fast auto'").Check(testkit.Rows("0"))
+
+			tk.MustExec("refresh materialized view mv fast")
+			tk.MustQuery("select * from mv").Check(testkit.Rows("1 30 2"))
+		})
+	}
 }
 
 func testMaterializedViewServiceRepairMissingNext(t *testing.T) {

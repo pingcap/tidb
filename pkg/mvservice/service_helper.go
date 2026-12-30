@@ -448,6 +448,15 @@ func resolveMVLogIdentityByID(
 	return schemaName, mlogName, true, nil
 }
 
+type scheduledRefreshIDKey struct{}
+
+// ScheduledRefreshID identifies the MV dispatched by the scheduler. Other
+// internal SQL can request an explicit refresh independent of the schedule.
+func ScheduledRefreshID(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(scheduledRefreshIDKey{}).(int64)
+	return id, ok
+}
+
 // RefreshMV executes one incremental refresh round for a materialized view.
 //
 // It:
@@ -456,7 +465,8 @@ func resolveMVLogIdentityByID(
 // 3. Executes `REFRESH MATERIALIZED VIEW ... FAST`.
 // 4. Reads NEXT_REFRESH_UNIX_SECONDS from mysql.tidb_mview_refresh_info.
 //
-// The returned error only represents execution failures. A zero nextRefresh means
+// A stale task can skip the refresh and still read back the current schedule.
+// An error can come from either statement. A zero nextRefresh on success means
 // no further scheduling is needed (for example, the MV metadata was removed).
 func (*serviceHelper) RefreshMV(ctx context.Context, sysSessionPool basic.SessionPool, mviewID int64) (nextRefresh time.Time, err error) {
 	const (
@@ -501,7 +511,8 @@ func (*serviceHelper) RefreshMV(ctx context.Context, sysSessionPool basic.Sessio
 	}
 	defer restoreRefreshSessionVars()
 
-	if _, err = execRCRestrictedSQLWithSession(ctx, sctx, refreshMVSQL, []any{schemaName, mviewName}); err != nil {
+	refreshCtx := context.WithValue(ctx, scheduledRefreshIDKey{}, mviewID)
+	if _, err = execRCRestrictedSQLWithSession(refreshCtx, sctx, refreshMVSQL, []any{schemaName, mviewName}); err != nil {
 		if isMVTaskCanceledManually(err) {
 			return time.Time{}, errMVTaskCanceledManually
 		}
