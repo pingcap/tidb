@@ -102,15 +102,9 @@ require (
 	github.com/pingcap/errors v0.11.5-0.20260508054701-306e305bcf41
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
 	github.com/pingcap/fn v1.0.0
-<<<<<<< HEAD
 	github.com/pingcap/kvproto v0.0.0-20261110031835-14a9fc66a316
 	github.com/pingcap/log v1.1.1-0.20250917021125-19901e015dc9
 	github.com/pingcap/metering_sdk v0.0.0-20260814062708-9e3b68cd9adf
-=======
-	github.com/pingcap/kvproto v0.0.0-20261222034430-337d4a9121e7
-	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
-	github.com/pingcap/metering_sdk v0.0.0-20261118092607-18aaee053664
->>>>>>> ac246024dc7 (*: update client-go for graceful BatchCommands reconnects and bounded RPC error labels (#75851))
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20211011031125-9b13dc409c5e
 	github.com/pingcap/tipb v0.0.0-20261015020031-7adb3bb014c4
@@ -135,13 +129,8 @@ require (
 	github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.142
 	github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2
 	github.com/tiancaiamao/gp v0.0.0-20221230034425-4025bc8a4d4a
-<<<<<<< HEAD
-	github.com/tikv/client-go/v2 v2.0.8-0.20261215085957-768d4ab29b21
+	github.com/tikv/client-go/v2 v2.0.8-0.20261230060900-efab8b884851
 	github.com/tikv/pd/client v0.0.0-20261111082856-0157174063fa
-=======
-	github.com/tikv/client-go/v2 v2.0.8-0.20261230044629-bc42b92c6fb5
-	github.com/tikv/pd/client v0.0.0-20261208034717-d5c1ba0823cb
->>>>>>> ac246024dc7 (*: update client-go for graceful BatchCommands reconnects and bounded RPC error labels (#75851))
 	github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c
 	github.com/twmb/murmur3 v1.1.6
 	github.com/uber/jaeger-client-go v2.22.1+incompatible
