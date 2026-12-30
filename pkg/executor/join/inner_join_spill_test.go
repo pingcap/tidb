@@ -490,11 +490,11 @@ func TestHashJoinV2HashStateAcrossRepeatedOpen(t *testing.T) {
 	require.Equal(t, int64(18), joinedRows)
 }
 
-func prepareCorruptedRestorePartitions(t *testing.T, e *HashJoinV2Exec, tmpDir, prefix string) {
+func prepareCorruptedRestorePartitions(t *testing.T, e *HashJoinV2Exec, tmpDir, prefix string) string {
 	t.Helper()
 	e.spillHelper.init()
 	payload := []byte(strings.Repeat("x", 1024))
-	newPartition := func(corrupt bool) *restorePartition {
+	newPartition := func(corrupt bool) (*restorePartition, string) {
 		buildDisks := make([]*chunk.DataInDiskByChunks, e.Concurrency)
 		probeDisks := make([]*chunk.DataInDiskByChunks, e.Concurrency)
 		filePrefix := prefix
@@ -512,37 +512,44 @@ func prepareCorruptedRestorePartitions(t *testing.T, e *HashJoinV2Exec, tmpDir, 
 			pd.GetDiskTracker().AttachTo(e.diskTracker)
 			probeDisks[i] = pd
 		}
-		if corrupt {
-			chk := chunk.NewChunkWithCapacity(e.spillHelper.buildSpillChkFieldTypes, 32)
-			for rowIdx := range 32 {
-				chk.AppendUint64(0, uint64(rowIdx))
-				chk.AppendBytes(1, []byte{1})
-				chk.AppendBytes(2, payload)
-			}
-			require.NoError(t, buildDisks[0].Add(chk))
 
-			entries, err := os.ReadDir(tmpDir)
-			require.NoError(t, err)
-			truncated := 0
-			for _, entry := range entries {
-				if strings.HasPrefix(entry.Name(), filePrefix) {
-					require.NoError(t, os.Truncate(filepath.Join(tmpDir, entry.Name()), 0))
-					truncated++
-				}
+		chk := chunk.NewChunkWithCapacity(e.spillHelper.buildSpillChkFieldTypes, 32)
+		for rowIdx := range 32 {
+			chk.AppendUint64(0, uint64(rowIdx))
+			chk.AppendBytes(1, []byte{1})
+			chk.AppendBytes(2, payload)
+		}
+		require.NoError(t, buildDisks[0].Add(chk))
+
+		entries, err := os.ReadDir(tmpDir)
+		require.NoError(t, err)
+		var spillFile string
+		matched := 0
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), filePrefix) {
+				spillFile = filepath.Join(tmpDir, entry.Name())
+				matched++
 			}
-			require.Equal(t, 1, truncated)
+		}
+		require.Equal(t, 1, matched)
+		if corrupt {
+			require.NoError(t, os.Truncate(spillFile, 0))
 		}
 		return &restorePartition{
 			buildSideChunks: buildDisks,
 			probeSideChunks: probeDisks,
 			round:           1,
-		}
+		}, spillFile
 	}
 
-	// Push an extra untouched partition underneath the corrupted top partition to
-	// verify Close() cleans up remaining stacked partitions after a restore error.
-	e.spillHelper.stack.push(newPartition(false))
-	e.spillHelper.stack.push(newPartition(true))
+	// Push an extra untouched partition with a real spill file underneath the
+	// corrupted top partition to verify Close() cleans up remaining stacked
+	// partitions after a restore error.
+	extraPartition, extraSpillFile := newPartition(false)
+	corruptPartition, _ := newPartition(true)
+	e.spillHelper.stack.push(extraPartition)
+	e.spillHelper.stack.push(corruptPartition)
+	return extraSpillFile
 }
 
 func TestHashJoinV2RestoreBuildError(t *testing.T) {
@@ -626,7 +633,10 @@ func TestHashJoinV2RestoreBuildError(t *testing.T) {
 						_ = e.Close()
 					}
 				}()
-				prepareCorruptedRestorePartitions(t, e, tmpDir, prefix)
+				extraSpillFile := prepareCorruptedRestorePartitions(t, e, tmpDir, prefix)
+				_, statErr := os.Stat(extraSpillFile)
+				require.NoError(t, statErr)
+				require.Positive(t, e.diskTracker.BytesConsumed())
 				if mode.round0Rows == 0 {
 					e.spillHelper.spillTriggered = true
 				}
@@ -647,6 +657,8 @@ func TestHashJoinV2RestoreBuildError(t *testing.T) {
 				require.Equal(t, mode.round0Rows, round0Produced)
 				closed = true
 				require.NoError(t, e.Close())
+				_, statErr = os.Stat(extraSpillFile)
+				require.ErrorIs(t, statErr, os.ErrNotExist)
 				require.Equal(t, int64(0), e.diskTracker.BytesConsumed())
 			})
 		}
@@ -709,13 +721,18 @@ func TestHashJoinV2RestoreBuildErrorOnEarlyClose(t *testing.T) {
 
 		runCtx := context.Background()
 		require.NoError(t, e.Open(runCtx))
-		prepareCorruptedRestorePartitions(t, e, tmpDir, prefix)
+		extraSpillFile := prepareCorruptedRestorePartitions(t, e, tmpDir, prefix)
+		_, statErr := os.Stat(extraSpillFile)
+		require.NoError(t, statErr)
+		require.Positive(t, e.diskTracker.BytesConsumed())
 
 		chk := exec.NewFirstChunk(e)
 		require.NoError(t, exec.Next(runCtx, e, chk))
 		require.Positive(t, chk.NumRows())
 		// Simulate an upstream Limit closing the executor before draining restore results.
 		require.NoError(t, e.Close())
+		_, statErr = os.Stat(extraSpillFile)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
 		require.Equal(t, int64(0), e.diskTracker.BytesConsumed())
 	}
 	util.CheckNoLeakFiles(t, testFuncName)
