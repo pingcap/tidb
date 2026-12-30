@@ -3707,13 +3707,23 @@ struct UnistoreServerProcess {
 
 impl UnistoreServerProcess {
     fn start(name: &str) -> Self {
-        let free_port = || TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        Self::start_on(name, |_| TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port())
+    }
+
+    /// Starts the server on the port `pick_port` gives each attempt. Another
+    /// process may take the port before the server binds it, so the server is
+    /// up when it says so in its log, not when something answers there.
+    fn start_on(name: &str, pick_port: impl Fn(usize) -> u16) -> Self {
         let base = std::env::temp_dir().join(format!("tidb-server-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("create the server's directory");
         for attempt in 0.. {
-            let (port, status_port) = (free_port(), free_port());
+            let (port, status_port) = (pick_port(attempt), pick_port(attempt + 1));
             let log = base.with_extension(format!("{attempt}.log"));
             let output = std::fs::File::create(&log).expect("create the server log");
             let child = std::process::Command::new(env!("CARGO_BIN_EXE_tidb-server"))
+                // Its `tidb-slow.log`: a server that starts beside it removes
+                // one it finds missing (Go `initFileLog`).
+                .current_dir(&base)
                 .args(["--store", "unistore", "--path", base.to_str().unwrap()])
                 .args(["--host", "127.0.0.1", "-P", &port.to_string(), "--socket", ""])
                 .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
@@ -3725,7 +3735,8 @@ impl UnistoreServerProcess {
             let mut server = Self { child, port, log, base: base.clone() };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
             loop {
-                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                let ready = std::fs::read_to_string(&server.log).unwrap_or_default();
+                if ready.contains(r#""event":"cluster_session_node_ready""#) {
                     return server;
                 }
                 if let Some(status) = server.child.try_wait().unwrap() {
@@ -3761,6 +3772,28 @@ impl Drop for UnistoreServerProcess {
             let _ = std::fs::remove_file(&self.log);
         }
     }
+}
+
+/// A stranger that takes the picked port first, answers there and hangs up is
+/// not the server: the start moves to another port.
+#[test]
+fn a_started_server_answers_on_its_own_port() {
+    let stranger = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let taken = stranger.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((client, _)) = stranger.accept() {
+            drop(client);
+        }
+    });
+    let server = UnistoreServerProcess::start_on("own-port", |attempt| match attempt {
+        0 => taken,
+        _ => TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port(),
+    });
+    assert_ne!(server.port, taken);
+    let mut reader = PacketReader::new(server.connect());
+    reader.set_sequence(0);
+    handshake_salt(&reader.read_packet().unwrap());
+    let _ = std::fs::remove_dir_all(&server.base);
 }
 
 /// Go's `writeChunks` writes every record set through `rs.NewChunk(alloc)`:
@@ -3893,8 +3926,11 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
     );
     assert_eq!(login("raw").2, "OK", "a user written after startup loads at its login");
     run_write(&mut root, &mut root_reader, "CREATE USER u1 IDENTIFIED BY 'secret' WITH MAX_USER_CONNECTIONS 1");
-    let first = login("u1");
+    let mut first = login("u1");
     assert_eq!(first.2, "OK");
+    // Go counts a login after its OK (`onConn`), and before its first
+    // statement.
+    run_write(&mut first.0, &mut first.1, "DO 1");
     assert_eq!(login("u1").2, "1203 User u1@% has exceeded the 'max_user_connections' resource");
     drop(first);
     let again = std::time::Instant::now() + std::time::Duration::from_secs(10);

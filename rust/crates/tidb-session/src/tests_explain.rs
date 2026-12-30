@@ -4283,8 +4283,18 @@ fn a_reader_decodes_into_its_consumers_chunk_like_go() {
     }
 }
 
+/// Execution info has one shape whether its tasks took a millisecond or not.
+#[test]
+fn masked_execution_info_keeps_its_shape_on_a_slow_machine() {
+    let fast = mask_durations("cop_task: {num: 1, max: 270µs, proc_keys: 0, copr_cache_hit_ratio: 0.00}");
+    let slow = "cop_task: {num: 1, max: 1.27ms, proc_keys: 0, tot_proc: 1ms, tot_wait: 2ms, copr_cache_hit_ratio: 0.00}";
+    assert_eq!(mask_durations(slow), fast);
+}
+
 /// `text` with every duration (`583ns`, `6.42µs`, `1.2ms`, `0s`) as `D`, so
-/// execution info can be compared by shape.
+/// execution info can be compared by shape. The store's own times come in
+/// whole milliseconds and Go shows them only above zero
+/// (`selectResultRuntimeStats.String`), so they are left out.
 fn mask_durations(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -4308,7 +4318,7 @@ fn mask_durations(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    out.replace(", tot_proc: D", "").replace(", tot_wait: D", "")
 }
 
 /// Go `InsertExec` / `ReplaceExec`: the `Insert_1` row carries the
