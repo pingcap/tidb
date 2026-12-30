@@ -72,6 +72,7 @@ type rollbackBranch struct {
 
 type rollbackSymFunc struct {
 	callees                 map[string]bool
+	forwardTarget           string
 	writesIntermediateState bool
 	setsRollingback         bool
 	setsRollbackDone        bool
@@ -154,6 +155,7 @@ func parseRollbackSymModel(t *testing.T, fsys fs.FS) *rollbackSymModel {
 		require.NoError(t, err)
 		parsed, err := parser.ParseFile(fset, name, src, 0)
 		require.NoError(t, err)
+		stripFailpointEvalBodies(parsed)
 		for _, decl := range parsed.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Body == nil {
@@ -235,6 +237,36 @@ func isFailpointCall(call *ast.CallExpr) bool {
 	}
 	ident, ok := sel.X.(*ast.Ident)
 	return ok && ident.Name == "failpoint"
+}
+
+// isFailpointEvalIf reports whether stmt is failpoint-ctl output such as
+// `if _, _err_ := failpoint.Eval(_curpkg_("x")); _err_ == nil { ... }`.
+func isFailpointEvalIf(stmt *ast.IfStmt) bool {
+	assign, ok := stmt.Init.(*ast.AssignStmt)
+	if !ok || len(assign.Rhs) != 1 {
+		return false
+	}
+	call, ok := assign.Rhs[0].(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	ident, ok := sel.X.(*ast.Ident)
+	return ok && ident.Name == "failpoint" && (sel.Sel.Name == "Eval" || sel.Sel.Name == "EvalContext")
+}
+
+// stripFailpointEvalBodies empties failpoint-ctl injected bodies so AST walkers
+// analyze only production statements while preserving any else branch.
+func stripFailpointEvalBodies(file *ast.File) {
+	ast.Inspect(file, func(n ast.Node) bool {
+		if ifStmt, ok := n.(*ast.IfStmt); ok && isFailpointEvalIf(ifStmt) {
+			ifStmt.Body.List = nil
+		}
+		return true
+	})
 }
 
 func scanRollbackBranch(label string, stmts []ast.Stmt, workerVars map[string]bool) rollbackBranch {
@@ -358,6 +390,20 @@ func analyzeFuncDecl(fn *ast.FuncDecl) *rollbackSymFunc {
 		rollingbackVariants: make(map[string]bool),
 	}
 	workerVars := collectWorkerVarNames(fn)
+	if len(fn.Body.List) == 1 {
+		if ret, ok := fn.Body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+			if call, ok := ret.Results[0].(*ast.CallExpr); ok {
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					s.forwardTarget = "func:" + fun.Name
+				case *ast.SelectorExpr:
+					if ident, ok := fun.X.(*ast.Ident); ok && workerVars[ident.Name] {
+						s.forwardTarget = "worker." + fun.Sel.Name
+					}
+				}
+			}
+		}
+	}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.IfStmt:
@@ -567,34 +613,25 @@ func extractCancelAffinityCases(fn *ast.FuncDecl) map[string]cancelAffinityCase 
 }
 
 func (m *rollbackSymModel) findEntryRollbackBranches(root string) []rollbackBranch {
-	// Return rollback branches from the entry runStep function (or the first
-	// thin wrapper callee such as runAddIndexStep -> onCreateIndex).
+	// Only check the entry runStep function and verified single-return
+	// forwarding wrappers (e.g., runAddIndexStep -> worker.onCreateIndex).
+	// Never descend into arbitrary downstream helpers, which could mask an
+	// inverted or missing entry `if job.IsRollingback()` dispatch.
 	visited := make(map[string]bool)
-	queue := []string{root}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if visited[cur] {
-			continue
-		}
+	cur := root
+	for cur != "" && !visited[cur] {
 		visited[cur] = true
 		fn, ok := m.funcs[cur]
 		if !ok {
-			continue
+			return nil
 		}
 		if len(fn.rollbackBranches) > 0 {
 			return fn.rollbackBranches
 		}
 		if genericDispatchFuncs[cur] {
-			continue
+			return nil
 		}
-		for callee := range fn.callees {
-			if !visited[callee] && !genericDispatchFuncs[callee] {
-				if _, exists := m.funcs[callee]; exists {
-					queue = append(queue, callee)
-				}
-			}
-		}
+		cur = fn.forwardTarget
 	}
 	return nil
 }
@@ -1013,6 +1050,11 @@ func buildActionSpecs() *[256]actionSpec {
 			cancelStep: statelessStep(rollingbackBroken),
 			gc:         noActionGC,
 		},
+		model.ActionBrokenInvertedEntry: {
+			runStep:    (*worker).onBrokenInvertedEntry,
+			cancelStep: statelessStep(rollingbackBroken),
+			gc:         noActionGC,
+		},
 		model.ActionBrokenVariantRollback: {
 			runStep:    (*worker).onBrokenVariantRollback,
 			cancelStep: statelessStep(rollingbackVariant),
@@ -1068,7 +1110,7 @@ func rollingbackBroken() { job.State = model.JobStateRollingback }
 func rollingbackVariant() { job.State = model.JobStateRollingback }
 func rollingbackMissingCase() {
 	switch args.ModifyColumnType {
-	case model.ModifyTypeNoReorg:
+	case model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck:
 		job.State = model.JobStateRollingback
 	case model.ModifyTypeReorg:
 		job.State = model.JobStateRollingback
@@ -1083,6 +1125,16 @@ func convertBroken2Rollback() {
 			"handlers.go": &fstest.MapFile{Data: []byte(`package ddl
 func (w *worker) onBrokenMultiState() { job.SchemaState = model.StateWriteOnly }
 func (w *worker) onBrokenRollback() { job.SchemaState = model.StateDeleteOnly }
+func (w *worker) onBrokenInvertedEntry() {
+	if !job.IsRollingback() {
+		downstreamCompletionHelper()
+	}
+}
+func downstreamCompletionHelper() {
+	if job.IsRollingback() {
+		job.FinishTableJob(model.JobStateRollbackDone, model.StateNone, 0, nil)
+	}
+}
 func (w *worker) onBrokenVariantRollback() {
 	if job.IsRollingback() {
 		switch args.ModifyColumnType {
@@ -1121,6 +1173,9 @@ func updateVersionWithFailpoint() {
 	failpoint.Inject("mockCancel", func() {
 		job.State = model.JobStateCancelled
 	})
+	if _, _err_ := failpoint.Eval(_curpkg_("mockCancelEnabled")); _err_ == nil {
+		job.State = model.JobStateCancelled
+	}
 }
 func (w *worker) onBrokenConverter() {
 	if job.IsRollingback() {
@@ -1144,8 +1199,10 @@ func onAlreadyClean() { job.SchemaState = model.StateDeleteOnly }
 		require.Contains(t, joined, "convertJob2RollbackJob in pkg/ddl/rollingback.go must delegate to runCancelStep")
 		require.Contains(t, joined, "ActionBrokenMultiState: runStep (worker.onBrokenMultiState) writes intermediate SchemaState(s) but actionSpecs uses cancelDirectly")
 		require.Contains(t, joined, "ActionBrokenRollback: sets model.JobStateRollingback")
+		require.Contains(t, joined, "ActionBrokenInvertedEntry: sets model.JobStateRollingback (cancel=func:rollingbackBroken, run=worker.onBrokenInvertedEntry) but runStep never handles if job.IsRollingback()")
 		require.Contains(t, joined, "never handles if job.IsRollingback()")
 		require.Contains(t, joined, `ActionBrokenVariantRollback: sets model.JobStateRollingback but rollback branch "ModifyTypeReorg" in worker.onBrokenVariantRollback never reaches model.JobStateRollbackDone`)
+		require.Contains(t, joined, `ActionBrokenMissingCase: rollback switch in worker.onBrokenMissingCase is missing case for variant "ModifyTypeNoReorgWithCheck" (which enters JobStateRollingback)`)
 		require.Contains(t, joined, `ActionBrokenMissingCase: rollback switch in worker.onBrokenMissingCase is missing case for variant "ModifyTypeReorg" (which enters JobStateRollingback)`)
 		require.Contains(t, joined, `ActionBrokenCancelledRollback: rollbackEndsCancelled exemption requires rollback branch "rollback" (worker.onBrokenCancelledRollback) to reach model.JobStateCancelled`)
 		require.Contains(t, joined, "func:convertBroken2Rollback in pkg/ddl/rollingback.go is reachable from a forward runStep")
@@ -1168,6 +1225,7 @@ func onAlreadyClean() { job.SchemaState = model.StateDeleteOnly }
 		mutated[model.ActionAddColumn].cancelStep = cancelAtStateNone
 		mutated[model.ActionAddCheckConstraint].cancelStep = cancelAtStatePublic
 		mutated[model.ActionAlterIndexVisibility].cancelStep = cancelAtStatePublic
+		mutated[model.ActionRecoverSchema].cancelStep = cancelAtStatePublic
 		mutated[model.ActionFlashbackCluster].cancelStep = cancelAtStateNone
 
 		violations, _ := checkRuntimeRollbackSymmetry(&mutated, runtimeRollbackSymAllowlist{
@@ -1184,7 +1242,9 @@ func onAlreadyClean() { job.SchemaState = model.StateDeleteOnly }
 		require.Contains(t, joined, "add column: cancelAtStateNone rejects cancellation outside none, contradicting ActionTrait.IsRollbackable == true")
 		require.Contains(t, joined, "add check constraint: cancelAtStatePublic rejects cancellation outside public, contradicting ActionTrait.IsRollbackable == true")
 		require.Contains(t, joined, "alter index visibility: cancelAtStatePublic rejects cancellation outside public, contradicting ActionTrait.IsRollbackable == true")
+		require.Contains(t, joined, "flashback schema: cancelAtStatePublic rejects cancellation outside public, contradicting ActionTrait.IsRollbackable == true")
 		require.Contains(t, joined, "stale allowlist entry stateLimitedCancelBroadTrait[alter index visibility]")
+		require.Contains(t, joined, "stale allowlist entry stateLimitedCancelBroadTrait[flashback schema]")
 		require.Contains(t, joined, "stale allowlist entry nonRollbackableCancelDirectly[flashback cluster]")
 	})
 }
