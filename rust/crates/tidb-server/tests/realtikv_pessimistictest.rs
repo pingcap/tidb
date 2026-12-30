@@ -2585,7 +2585,7 @@ fn test_rc_point_write_lock_if_exists() {
     let table_id: i64 = tk.must_query("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t1'")[0][0].parse().unwrap();
 let idx_value = tidb_codec::encode_key(&[tidb_datatype::Datum::Int(1)]).unwrap();
 let sec_idx_key1 = tidb_tablecodec::table_key::encode_index_seek_key(table_id, 1, &idx_value);
-let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::RecordHandle::Int(1));
+let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::TableHandle::Int(1));
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk.check("select * from t1 where id1 = 1 for update", &["1 1 1"]);

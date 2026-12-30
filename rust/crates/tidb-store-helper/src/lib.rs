@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use tidb_tablecodec::table_key::{
     decode_key_head, decode_record_key, encode_table_prefix,
-    get_table_handle_key_range, KeyHead, RecordHandle, TABLE_PREFIX, TABLE_SPLIT_KEY_LEN,
+    get_table_handle_key_range, KeyHead, TableHandle, TABLE_PREFIX, TABLE_SPLIT_KEY_LEN,
 };
 use tidb_kv::region_map::RegionStore;
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -396,14 +396,14 @@ pub fn new_frame_item_from_region_key(key: &[u8]) -> Result<FrameItem, String> {
             frame.table_id = table_id;
             frame.is_record = true;
             match decode_record_key(key) {
-                Ok((_, RecordHandle::Int(handle))) => frame.record_id = handle,
-                Ok((_, RecordHandle::Common(data))) => {
+                Ok((_, TableHandle::Int(handle))) => frame.record_id = handle,
+                Ok((_, TableHandle::Common(data))) => {
                     frame.index_name = "PRIMARY".to_owned();
                     if let Ok(values) = tidb_tablecodec::table_key::decode_values_bytes_to_strings(&data) {
                         frame.index_values = values;
                     }
                 }
-                Ok((_, RecordHandle::Partition { .. })) | Err(_) => {}
+                Err(_) => {}
             }
             return Ok(frame);
         }

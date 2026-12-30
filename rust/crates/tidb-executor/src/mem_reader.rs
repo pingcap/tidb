@@ -43,10 +43,9 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_kv::mem_buffer::{MemBufferSnapshot, MemBufferSnapshotIter};
-use tidb_kv::{CommonHandle, Handle, IntHandle, Key, KeyRange, KvIterator, PartitionHandle};
+use tidb_kv::{CommonHandle, Handle, Key, KeyRange, KvIterator, PartitionHandle};
 use tidb_model::{ColumnInfo, GoShared, TableInfo};
 use tidb_store_driver_txn::union_iter::UnionIter;
-use tidb_tablecodec::table_key::RecordHandle;
 use tidb_terror::MysqlError;
 
 use crate::builder::{embedded_index_scan, embedded_table_scan, resolve_expressions};
@@ -234,11 +233,7 @@ impl MemTableDecoder {
 
     /// Go `tablecodec.DecodeRowKey`.
     fn decode_row_key(key: &Key) -> Result<Handle, ExecError> {
-        match tidb_tablecodec::table_key::decode_row_key(key.as_bytes()).map_err(decode_error)? {
-            RecordHandle::Int(value) => Ok(IntHandle::new(value).into()),
-            RecordHandle::Common(encoded) => Ok(CommonHandle::new(encoded).map_err(decode_error)?.into()),
-            other => Err(decode_error(other)),
-        }
+        tidb_tablecodec::table_key::decode_row_key(key.as_bytes()).map_err(decode_error)?.kv_handle().map_err(decode_error)
     }
 
     /// Go `decodeRecordKeyValue` (:475) and `decodeRowData` (:484).
@@ -1170,7 +1165,7 @@ mod tests {
     fn legacy_record_decoding_keeps_wide_bytes_and_fills_missing_columns() {
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_model::{column::{ColumnInfo, EXTRA_HANDLE_ID}, go_runtime::GoShared, TableInfo};
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
 
         let columns = [
             (7, FieldTypeCode::Blob),
@@ -1184,7 +1179,7 @@ mod tests {
         }));
         let zone = tidb_datatype::SessionTimeZone::utc();
         let decoder = MemTableDecoder::new(&TableInfo::default(), &columns, zone.clone());
-        let key = Key::from_bytes(encode_row_key_with_handle(5, &RecordHandle::Int(17)));
+        let key = Key::from_bytes(encode_row_key_with_handle(5, &TableHandle::Int(17)));
         let value = Datum::Bytes(vec![0xff; 65_536]);
         let encoded = tidb_tablecodec::encode_old_table_row(Some(&zone), std::slice::from_ref(&value), &[7])
         .unwrap();

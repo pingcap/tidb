@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use super::*;
 use tidb_datatype::{Datum, FieldType};
 use tidb_proto::{errorpb, metapb, KvrpcMutation, KvrpcOp};
-use tidb_tablecodec::table_key::{encode_row_key, encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{encode_row_key, encode_row_key_with_handle, TableHandle};
 use tidb_unistore_dbreader::{
     DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
 };
@@ -61,7 +61,7 @@ fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
 }
 
 fn row_key(handle: i64) -> Vec<u8> {
-    encode_row_key_with_handle(TABLE_ID, &RecordHandle::Int(handle))
+    encode_row_key_with_handle(TABLE_ID, &TableHandle::Int(handle))
 }
 
 fn mvcc_key(row_key: &[u8]) -> Vec<u8> {

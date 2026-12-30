@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use tidb_kv::Key;
 use tidb_store_driver_txn::txn_error::extract_key_exists_err_from_index;
 
-use tidb_table::tables::index_entries::{convert_handle, handle_of_index_value};
+use tidb_table::tables::index_entries::handle_of_index_value;
 use tidb_table::tables::{Index, TableCommon, KvTableError, RowDecodeContext, TableHandle};
 use tidb_tablecodec::{TEMP_INDEX_KEY_TYPE_DELETE, TEMP_INDEX_KEY_TYPE_MERGE};
 
@@ -372,7 +372,7 @@ fn check_handle_exists(
 ) -> Result<(), KvTableError> {
     let stored = handle_of_index_value(value)?;
     let has_been_back_filled =
-        convert_handle(&stored) == *handle && stored.partition_id().unwrap_or(physical_id) == physical_id;
+        tidb_table::tables::TableHandle::from(&stored) == *handle && stored.partition_id().unwrap_or(physical_id) == physical_id;
     if has_been_back_filled {
         return Ok(());
     }
@@ -527,7 +527,7 @@ fn check_temp_index_key(
     // The inequality means multiple modifications happened in the same key. We
     // use the handle in origin index value to check if the row exists: Go
     // `EncodeRecordKey` reads a partition handle's row in its own partition.
-    let row_key = table.record_key_of(owner.partition_id().unwrap_or(physical_id), &convert_handle(&owner));
+    let row_key = table.record_key_of(owner.partition_id().unwrap_or(physical_id), &tidb_table::tables::TableHandle::from(&owner));
     record.skip = match store.get(&Key::from_bytes(row_key)) {
         Ok(_) => true,
         // The row is deleted, so we can merge the delete operation to the
@@ -655,12 +655,6 @@ impl KvTableBackfill for TableCommon {
     }
 
     fn record_key_of(&self, physical_id: i64, handle: &TableHandle) -> Vec<u8> {
-        let handle = match handle {
-            TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-            TableHandle::Common(bytes) => {
-                tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone())
-            }
-        };
         tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
     }
 
@@ -874,14 +868,7 @@ pub fn encode_index_kvs(
     zone: &tidb_datatype::SessionTimeZone,
     entries: &mut Vec<IndexKV>,
 ) -> Result<(), KvTableError> {
-    let row_id = match handle {
-        TableHandle::Int(value) => {
-            let mut bytes = Vec::new();
-            tidb_codec::encode_int(&mut bytes, *value);
-            bytes
-        }
-        TableHandle::Common(bytes) => bytes.clone(),
-    };
+    let row_id = handle.encoded();
     for index_id in index_ids {
         let index = index_by_id(table, *index_id)?;
         if !skip_conditions && !table.index_condition_holds(index, row, zone)? {

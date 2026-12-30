@@ -30,7 +30,7 @@
 use super::*;
 use tidb_datatype::Datum;
 use tidb_proto::{KvrpcMutation, KvrpcOp};
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
 use tidb_unistore_tikv::mvcc_store::MvccStore;
 
 const TABLE_ID: i64 = 90;
@@ -54,7 +54,7 @@ fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
 }
 
 fn row_key(handle: i64) -> Vec<u8> {
-    encode_row_key_with_handle(TABLE_ID, &RecordHandle::Int(handle))
+    encode_row_key_with_handle(TABLE_ID, &TableHandle::Int(handle))
 }
 
 /// The `KEY(b)` entry prefix for `values`.

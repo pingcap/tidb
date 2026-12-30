@@ -571,9 +571,9 @@ fn TestResourceGroupTagEncoding() {
 /// tag's table ID and label follow the request's first key.
 #[test]
 fn resource_group_tag_builder_tags_client_rust_requests() {
-    use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+    use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
     use tikv_client::proto::{coprocessor, kvrpcpb};
-    let row_key = encode_row_key_with_handle(7, &RecordHandle::Int(1));
+    let row_key = encode_row_key_with_handle(7, &TableHandle::Int(1));
     let mut builder = ResourceGroupTagBuilder::new(None);
     builder.set_sql_digest(b"sql").set_plan_digest(b"plan");
     let expected = builder.encode_tag_with_key(&row_key);

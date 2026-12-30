@@ -46,7 +46,7 @@ use tidb_proto::coprocessor;
 use tidb_proto::kvrpcpb::ScanDetailV2;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
 use tidb_kv::{CommonHandle, Handle, IntHandle, Key};
 use tidb_unistore_dbreader::{
     DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
@@ -365,16 +365,13 @@ impl TableRowDecoder {
         // Go `tablecodec.DecodeRowKey`: an int handle answers directly, a
         // common handle carries the clustered primary key's datums.
         let (handle, common_handle) = match tidb_tablecodec::table_key::decode_row_key(key) {
-            Ok(RecordHandle::Int(handle)) => (handle, None),
-            Ok(RecordHandle::Common(encoded)) => {
+            Ok(TableHandle::Int(handle)) => (handle, None),
+            Ok(TableHandle::Common(encoded)) => {
                 let count = self.primary_column_ids.len();
                 match tidb_codec::decode(&encoded, count) {
                     Ok(datums) => (0, Some(datums)),
                     Err(err) => return Err(other(format!("invalid common handle: {err:?}"))),
                 }
-            }
-            Ok(RecordHandle::Partition { .. }) => {
-                return Err(other("partitioned scans are a later course of this port".to_owned()))
             }
             Err(err) => return Err(other(format!("invalid record key: {err:?}"))),
         };

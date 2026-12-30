@@ -1588,10 +1588,10 @@ impl SlowQueryExtractor {
 
     /// Go `SlowQueryExtractor.decodeToTime`: the handle's first column read as a
     /// `Datetime`, its wall clock taken as UTC, in Unix nanoseconds.
-    fn decode_to_time(handle: &tidb_tablecodec::table_key::RecordHandle) -> Result<i64, String> {
-        use tidb_tablecodec::table_key::RecordHandle;
+    fn decode_to_time(handle: &tidb_tablecodec::table_key::TableHandle) -> Result<i64, String> {
+        use tidb_tablecodec::table_key::TableHandle;
         let encoded = match handle {
-            RecordHandle::Common(encoded) => encoded.as_slice(),
+            TableHandle::Common(encoded) => encoded.as_slice(),
             // Go `IntHandle.EncodedCol` panics; an int handle never reaches a
             // slow-query scan, whose handle is the common `time` column.
             _ => return Err("slow query handle is not a common handle".into()),

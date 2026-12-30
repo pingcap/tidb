@@ -830,7 +830,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use tidb_tablecodec::table_key::{encode_index_seek_key, encode_record_key, RecordHandle};
+    use tidb_tablecodec::table_key::{encode_index_seek_key, encode_record_key, TableHandle};
     use tidb_codec::encode_int;
     use tidb_tablecodec::table_key::gen_table_record_prefix;
 
@@ -1022,11 +1022,11 @@ mod tests {
                     sha256: vec![index as u8; 32],
                     start_key: encode_record_key(
                         &gen_table_record_prefix(1),
-                        &RecordHandle::Int(index),
+                        &TableHandle::Int(index),
                     ),
                     end_key: encode_record_key(
                         &gen_table_record_prefix(1),
-                        &RecordHandle::Int(index + 1),
+                        &TableHandle::Int(index + 1),
                     ),
                     start_version: 17,
                     end_version: 23,
@@ -1419,7 +1419,7 @@ mod tests {
     fn encode_table_record(prefix: &[u8], row_id: u64) -> Vec<u8> {
         encode_record_key(
             prefix,
-            &RecordHandle::Int(i64::try_from(row_id).expect("row id fits")),
+            &TableHandle::Int(i64::try_from(row_id).expect("row id fits")),
         )
     }
 

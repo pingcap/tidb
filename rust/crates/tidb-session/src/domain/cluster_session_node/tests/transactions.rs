@@ -932,7 +932,7 @@ fn staged_handles(session: &Session, table_id: i64) -> Vec<i64> {
         .into_iter()
         .filter_map(|(key, _)| {
             match tidb_tablecodec::table_key::decode_record_key(key.as_bytes()) {
-                Ok((id, tidb_tablecodec::table_key::RecordHandle::Int(handle)))
+                Ok((id, tidb_tablecodec::table_key::TableHandle::Int(handle)))
                     if id == table_id =>
                 {
                     Some(handle)

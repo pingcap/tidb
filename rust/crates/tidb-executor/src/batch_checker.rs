@@ -69,7 +69,7 @@ impl KeyValueWithDupInfo<'_> {
         Ok(handle.map(|handle| {
             (
                 handle.partition_id().unwrap_or(physical_id),
-                tidb_table::tables::index_entries::convert_handle(&handle),
+                tidb_table::tables::TableHandle::from(&handle),
             )
         }))
     }
@@ -152,7 +152,7 @@ fn get_keys_need_check_one_row<'t>(
         let handle = table.handle_of_row(row, &zone, 0, None).map_err(kv_write_error)?;
         let new_key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
             physical_id,
-            &handle.record_handle(),
+            &handle,
         ));
         Some((handle, KeyValueWithDupInfo { new_key, temp_key_ver: 0, index: None }))
     } else {

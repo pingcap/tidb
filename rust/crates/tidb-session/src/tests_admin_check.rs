@@ -493,7 +493,7 @@ fn an_orphaned_index_entry_is_caught() {
     session
         .delete_store_key_for_test(&tidb_tablecodec::table_key::encode_row_key_with_handle(
             table_id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(2),
+            &tidb_tablecodec::table_key::TableHandle::Int(2),
         ))
         .expect("delete the row");
 
@@ -714,7 +714,7 @@ fn recover_and_cleanup_index_repair_what_check_finds() {
                 } else {
                     Ok(tidb_tablecodec::table_key::encode_row_key_with_handle(
                         table.table_id(),
-                        &tidb_tablecodec::table_key::RecordHandle::Int(2),
+                        &tidb_tablecodec::table_key::TableHandle::Int(2),
                     ))
                 }
             })
@@ -980,7 +980,7 @@ fn admin_check_index_reports_each_corruption_like_go() {
     let record = |handle: i64| {
         tidb_tablecodec::table_key::encode_row_key_with_handle(
             table_id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(handle),
+            &tidb_tablecodec::table_key::TableHandle::Int(handle),
         )
     };
     let entry_4 = entry(4);

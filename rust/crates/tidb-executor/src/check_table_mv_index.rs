@@ -814,7 +814,7 @@ impl MvIndexChecker<'_> {
         let handle_encode = |handle: &Handle| {
             Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 handle_physical_id(handle, target.index_phy_id),
-                &tidb_table::tables::TableHandle::from(handle).record_handle(),
+                &tidb_table::tables::TableHandle::from(handle),
             ))
         };
         let index_encode = |idx_row: &RecordData| self.gen_index_key(target, &idx_row.values, &idx_row.handle).ok();

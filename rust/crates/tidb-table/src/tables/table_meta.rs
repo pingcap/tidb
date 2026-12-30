@@ -27,7 +27,7 @@
 
 use tidb_exprctx::TruncateFlags as _;
 use tidb_datatype::UNSPECIFIED_LENGTH;
-use tidb_tablecodec::table_key::RecordHandle;
+
 use tidb_datatype::{ConversionFlags, Datum, FieldType, SessionTimeZone};
 use tidb_charset::Charset;
 use tidb_charset::Collation;
@@ -165,62 +165,7 @@ impl RowDecodeContext {
 
 }
 
-/// Go `kv.Handle`: the row identifier a record key encodes.
-///
-/// An integer handle comes from a single-column integer primary key (or the
-/// allocated `_tidb_rowid` when the table has none); a common handle is the
-/// codec encoding of a clustered primary key's columns, which is what makes a
-/// string or multi-column primary key clustered.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TableHandle {
-    /// Go `kv.IntHandle`.
-    Int(i64),
-    /// Go `kv.CommonHandle`, holding the encoded key datums.
-    Common(Vec<u8>),
-}
-
-/// The logical handle of a `kv.Handle`: a partition handle's inner one.
-impl From<&tidb_kv::Handle> for TableHandle {
-    fn from(handle: &tidb_kv::Handle) -> Self {
-        match handle {
-            tidb_kv::Handle::Int(handle) => Self::Int(handle.value()),
-            tidb_kv::Handle::Common(handle) => Self::Common(handle.encoded().to_vec()),
-            tidb_kv::Handle::Partition(partition) => Self::from(partition.inner()),
-        }
-    }
-}
-
-/// Go `kv.Handle.String()`.
-impl std::fmt::Display for TableHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Int(value) => write!(f, "{value}"),
-            Self::Common(encoded) => match tidb_kv::CommonHandle::new(encoded.clone()) {
-                Ok(handle) => handle.fmt(f),
-                Err(error) => write!(f, "{error}"),
-            },
-        }
-    }
-}
-
-impl TableHandle {
-    /// The record-key component this handle contributes.
-    pub fn record_handle(&self) -> RecordHandle {
-        match self {
-            TableHandle::Int(value) => RecordHandle::Int(*value),
-            TableHandle::Common(bytes) => RecordHandle::Common(bytes.clone()),
-        }
-    }
-
-    /// The integer value, for the callers that only support int handles.
-    #[must_use]
-    pub fn int_value(&self) -> Option<i64> {
-        match self {
-            TableHandle::Int(value) => Some(*value),
-            TableHandle::Common(_) => None,
-        }
-    }
-}
+pub use tidb_tablecodec::table_key::TableHandle;
 
 /// One index of a [`TableCommon`]: Go `table.Index`, the table's
 /// `*model.IndexInfo` and where its key parts sit in the table's columns.

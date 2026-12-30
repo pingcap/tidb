@@ -785,7 +785,7 @@ mod tests {
         let mut lock_ctx = tikv_client::kv::LockContext::new(10, 0, std::time::SystemTime::now());
         let key = tidb_tablecodec::table_key::encode_row_key_with_handle(
             7,
-            &tidb_tablecodec::table_key::RecordHandle::Int(3),
+            &tidb_tablecodec::table_key::TableHandle::Int(3),
         );
         assert!(generate_write_conflict_for_locked_with_conflict(5, &lock_ctx, &[key.clone()]).is_ok());
         lock_ctx.max_locked_with_conflict_ts = 42;

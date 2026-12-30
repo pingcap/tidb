@@ -305,7 +305,6 @@ fn decode_record(
     } else {
         HandleType::Common
     };
-    decoded.is_partition_handle = handle.partition_id().is_some();
     decoded.handle_value = handle.to_string();
     Ok(decoded)
 }

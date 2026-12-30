@@ -148,14 +148,6 @@ fn table_storage(txn: &mut dyn Transaction) -> Result<Box<dyn TableStorage>, Exe
     txn.table_storage().map_err(|error| ExecError::Mysql(tidb_terror::MysqlError::of_cause(&*error)))
 }
 
-/// Go `kv.Handle.Encoded()`.
-fn encoded_handle(handle: &TableHandle) -> Vec<u8> {
-    match handle {
-        TableHandle::Int(value) => tidb_codec::encode_int_to_cmp_uint(*value).to_be_bytes().to_vec(),
-        TableHandle::Common(bytes) => bytes.clone(),
-    }
-}
-
 /// Go `kv.Handle.Next()` compared with the handle: whether a later handle
 /// exists.
 fn handle_has_next(handle: &TableHandle) -> bool {
@@ -355,7 +347,7 @@ impl RecoverIndexExec {
         let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(self.physical_id);
         let start_key = match start_handle {
             None => Key::from_bytes(prefix.clone()).next(),
-            Some(handle) => Key::from_bytes(tidb_tablecodec::table_key::encode_row_key(self.physical_id, &encoded_handle(handle))).prefix_next(),
+            Some(handle) => Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(self.physical_id, &handle)).prefix_next(),
         };
         let end_key = Key::from_bytes(prefix).prefix_next();
         vec![tidb_kv::KeyRange { start_key, end_key }]
@@ -539,7 +531,7 @@ impl RecoverIndexExec {
             if row.skip {
                 continue;
             }
-            let record_key = tidb_tablecodec::table_key::encode_row_key(self.physical_id, &encoded_handle(&row.handle));
+            let record_key = tidb_tablecodec::table_key::encode_row_key_with_handle(self.physical_id, &row.handle);
             store.lock_keys_optimistically(&[Key::from_bytes(record_key)]).map_err(storage_error)?;
             // `index.Create(..., table.WithIgnoreAssertion,
             // table.DupKeyCheckSkip)`: every entry of the row, unchecked.
@@ -766,7 +758,7 @@ impl CleanupIndexExec {
         let keys: Vec<Key> = self
             .idx_values
             .iter()
-            .map(|(handle, physical_id, _)| Key::from_bytes(tidb_tablecodec::table_key::encode_row_key(*physical_id, &encoded_handle(handle))))
+            .map(|(handle, physical_id, _)| Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(*physical_id, &handle)))
             .collect();
         let values = store.batch_get(&keys).map_err(storage_error)?;
         Ok((keys, values))

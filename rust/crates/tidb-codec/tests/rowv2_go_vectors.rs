@@ -21,7 +21,7 @@
 //! (encode ours, decode ours), which cannot detect a symmetric encoder/decoder
 //! divergence from TiDB.
 
-use tidb_tablecodec::table_key::{encode_index_seek_key, encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{encode_index_seek_key, encode_row_key_with_handle, TableHandle};
 use tidb_codec::{encode_hash_datum, encode_key};
 use tidb_rowcodec::{decode_row_to_datums, encode_row, ColumnInfo, DecodeRowOptions, RawRowValue, RowDecoder, ROW_FLAG_LARGE};
 use tidb_datatype::{BinaryJSON, BinaryLiteral, CoreTime, Datum, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, SessionTimeZone, Time, TimeType};
@@ -232,7 +232,7 @@ fn fixed_width_column_kinds_match_go() {
 fn common_handle_padding_matches_go_on_both_sides_of_nine_bytes() {
     let short = fixture("common_handle_short_raw");
     assert!(short.len() < 9);
-    let handle = RecordHandle::Common(short);
+    let handle = TableHandle::Common(short);
     assert_eq!(handle.encoded().len(), 9);
     assert_eq!(
         encode_row_key_with_handle(42, &handle),
@@ -241,7 +241,7 @@ fn common_handle_padding_matches_go_on_both_sides_of_nine_bytes() {
 
     let long = fixture("common_handle_long_raw");
     assert!(long.len() >= 9);
-    let handle = RecordHandle::Common(long.clone());
+    let handle = TableHandle::Common(long.clone());
     assert_eq!(handle.encoded(), long);
     assert_eq!(
         encode_row_key_with_handle(42, &handle),

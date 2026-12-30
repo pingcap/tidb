@@ -479,11 +479,7 @@ fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::
     if tidb_tablecodec::is_record_key(key) {
         // For a data KV.
         let handle = match tidb_tablecodec::table_key::decode_row_key(key) {
-            Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) => tidb_table::tables::TableHandle::Int(h),
-            Ok(tidb_tablecodec::table_key::RecordHandle::Common(h)) => tidb_table::tables::TableHandle::Common(h),
-            Ok(tidb_tablecodec::table_key::RecordHandle::Partition { .. }) => {
-                return Error::Other("partition handle in a row key".to_owned());
-            }
+            Ok(handle) => handle,
             Err(error) => return Error::Other(error.to_string()),
         };
         // Go `TableKVDecoder.DecodeRawRowDataAsStr` over `tbl.Cols()`.

@@ -1166,7 +1166,7 @@ fn prefetch_conflicted_old_rows(
             let handle = index_entries::handle_of_index_value(value).map_err(kv_write_error)?;
             keys.push(Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 handle.partition_id().unwrap_or(r.physical_id),
-                &index_entries::convert_handle(&handle).record_handle(),
+                &tidb_table::tables::TableHandle::from(&handle),
             )));
         }
     }

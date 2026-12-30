@@ -550,7 +550,7 @@ fn loaded_generated_columns_keep_virtual_and_stored_semantics() {
     node.committed.lock().unwrap().insert(
         tidb_tablecodec::table_key::encode_row_key_with_handle(
             101,
-            &tidb_tablecodec::table_key::RecordHandle::Int(9),
+            &tidb_tablecodec::table_key::TableHandle::Int(9),
         ),
         tidb_tablecodec::encode_table_row(None, &[Datum::Int(999)], &[3], true, None).unwrap(),
     );

@@ -5476,7 +5476,7 @@ fn delete_ranges_are_recorded_and_worked_off_like_go() {
     drop_k_start.push(0);
     let mut truncate_start = tidb_tablecodec::table_key::encode_row_key_with_handle(
         t1,
-        &tidb_tablecodec::table_key::RecordHandle::Int(1),
+        &tidb_tablecodec::table_key::TableHandle::Int(1),
     );
     truncate_start.push(0);
     let expected = vec![

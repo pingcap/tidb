@@ -222,10 +222,6 @@ fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Resu
 
 /// Go `tablecodec.EncodeRecordKey(tbl.RecordPrefix(), recordID)`.
 fn record_key(physical_id: i64, handle: &TableHandle) -> Vec<u8> {
-    let handle = match handle {
-        TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-        TableHandle::Common(bytes) => tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone()),
-    };
     tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
 }
 

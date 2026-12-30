@@ -463,7 +463,7 @@ mod tests {
         let record = |id: i64| {
             tidb_tablecodec::table_key::encode_row_key_with_handle(
                 id,
-                &tidb_tablecodec::table_key::RecordHandle::Int(1),
+                &tidb_tablecodec::table_key::TableHandle::Int(1),
             )
         };
         let flags = tikv_client::MutationFlags::default();

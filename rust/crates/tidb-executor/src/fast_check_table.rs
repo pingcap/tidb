@@ -282,17 +282,6 @@ fn escape_name(name: &str) -> String {
     name.replace('`', "``")
 }
 
-/// Go `kv.Handle.Compare`: integer handles by value, common handles by their
-/// encoded bytes.
-fn compare_handle(a: &TableHandle, b: &TableHandle) -> Ordering {
-    match (a, b) {
-        (TableHandle::Int(a), TableHandle::Int(b)) => a.cmp(b),
-        (TableHandle::Common(a), TableHandle::Common(b)) => a.cmp(b),
-        (TableHandle::Int(_), TableHandle::Common(_)) => Ordering::Less,
-        (TableHandle::Common(_), TableHandle::Int(_)) => Ordering::Greater,
-    }
-}
-
 /// Go `consistency.RecordData`.
 #[derive(Clone)]
 struct RecordData {
@@ -559,7 +548,7 @@ fn handle_task(
         let handle_encode = |handle: &tidb_kv::Handle| {
             Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 tbl_meta.id,
-                &TableHandle::from(handle).record_handle(),
+                &TableHandle::from(handle),
             ))
         };
         let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
@@ -611,12 +600,12 @@ fn handle_task(
             (None, Some(index_record)) => {
                 let table_record = last_table_record
                     .as_ref()
-                    .filter(|last| compare_handle(&last.handle, &index_record.handle) == Ordering::Equal);
+                    .filter(|last| last.handle.cmp(&index_record.handle) == Ordering::Equal);
                 return Err(report(&index_record.handle, Some(index_record), table_record));
             }
             (Some(table_record), None) => return Err(report(&table_record.handle, None, Some(table_record))),
             (Some(table_record), Some(index_record)) => {
-                let order = compare_handle(&table_record.handle, &index_record.handle);
+                let order = table_record.handle.cmp(&index_record.handle);
                 if order == Ordering::Equal && get_check_sum(&tbl_row[i]) != get_check_sum(&idx_row[i]) {
                     return Err(report(&table_record.handle, Some(index_record), Some(table_record)));
                 }
@@ -626,7 +615,7 @@ fn handle_task(
                 if order == Ordering::Greater {
                     let last = last_table_record
                         .as_ref()
-                        .filter(|last| compare_handle(&last.handle, &index_record.handle) == Ordering::Equal);
+                        .filter(|last| last.handle.cmp(&index_record.handle) == Ordering::Equal);
                     return Err(report(&index_record.handle, Some(index_record), last));
                 }
             }

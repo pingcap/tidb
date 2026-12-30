@@ -761,24 +761,11 @@ impl PointRowDecoder {
                 Arc::new((columns, ids))
             })));
             let (columns, handle_column_ids) = &**v2;
-            let codec_handle = match handle {
-                TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
-                TableHandle::Common(encoded) => {
-                    let common = CommonHandle::new(encoded.clone())
-                        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-                    let parts = table
-                        .common_handle_offsets
-                        .iter()
-                        .enumerate()
-                        .filter(|(position, _)| {
-                            table.common_handle_prefix_lengths.get(*position).copied()
-                                == Some(tidb_datatype::UNSPECIFIED_LENGTH)
-                        })
-                        .filter_map(|(index, _)| common.encoded_column(index).map(<[u8]>::to_vec))
-                        .collect();
-                    tidb_rowcodec::Handle::Common(parts)
-                }
-            };
+            let codec_handle = row_decoder::rowcodec_handle(
+                handle,
+                &table.common_handle_offsets,
+                &table.common_handle_prefix_lengths,
+            )?;
             let default_datum = |index: usize| {
                 table.public_columns[index]
                     .origin_default_value(context.type_flags(), context.zone(), context.expression())
@@ -841,7 +828,7 @@ fn read_stored_record_one(
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
     let key = Key::from_bytes(encode_row_key_with_handle(
         physical_id,
-        &handle.record_handle(),
+        &handle,
     ));
     read_stored_record_key(store, key)
 }
@@ -863,7 +850,7 @@ fn read_stored_record(
     handle: &TableHandle,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
     for id in physical_ids {
-        let key = Key::from_bytes(encode_row_key_with_handle(id, &handle.record_handle()));
+        let key = Key::from_bytes(encode_row_key_with_handle(id, &handle));
         if let Some(record) = read_stored_record_key(store, key)? {
             return Ok(Some(record));
         }
@@ -1416,7 +1403,7 @@ impl TableCommon {
     ) -> Result<Vec<u8>, KvTableError> {
         Ok(encode_row_key_with_handle(
             self.locate_partition(row, ctx)?,
-            &handle.record_handle(),
+            &handle,
         ))
     }
 
@@ -1664,7 +1651,7 @@ impl TableCommon {
                     .iter()
                     .zip(ids)
                     .map(|(handle, id)| {
-                        Key::from_bytes(encode_row_key_with_handle(*id, &handle.record_handle()))
+                        Key::from_bytes(encode_row_key_with_handle(*id, &handle))
                     })
                     .collect(),
             ),
@@ -1675,7 +1662,7 @@ impl TableCommon {
                     handles
                         .iter()
                         .map(|handle| {
-                            Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()))
+                            Key::from_bytes(encode_row_key_with_handle(physical_id, &handle))
                         })
                         .collect(),
                 )
@@ -1704,7 +1691,7 @@ impl TableCommon {
         let mut positions = Vec::with_capacity(handles.len());
         let partition_ids = self.record_physical_ids();
         for (index, handle) in handles.iter().enumerate() {
-            let record_handle = handle.record_handle();
+            let record_handle = handle;
             match physical_ids.and_then(|ids| ids.get(index).copied()) {
                 Some(id) => {
                     keys.push(Key::from_bytes(encode_row_key_with_handle(
@@ -3032,7 +3019,7 @@ impl TableCommon {
             let handle = self.handle_of_row(row, &zone, 0, None)?;
             let key = Key::from_bytes(encode_row_key_with_handle(
                 physical_id,
-                &handle.record_handle(),
+                &handle,
             ));
             if !seen.insert(key.as_bytes().to_vec()) {
                 // Two rows in one VALUES list would otherwise overwrite one
@@ -3653,7 +3640,7 @@ impl TableCommon {
             };
             self.check_row_constraint_with_datum(row, ctx)?;
             let row = write_row.as_deref().unwrap_or(row);
-            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle));
             // A locally staged tombstone sets no presumption: the row was
             // deleted inside this transaction, and the reinsert overwrites it
             // (Go's `len(v) == 0` arm).
@@ -3923,7 +3910,7 @@ impl TableCommon {
             self.check_data_for_modify_column(new_data, Some(ctx))?;
             self.check_row_constraint_with_datum(new_data, ctx)?;
             self.rebuild_update_record_indices(store, old_data, new_data, handle, physical_id, &zone, opt, ctx)?;
-            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle));
             let value = self.encode_row_value(new_data, &zone, ctx.get_row_encoding_config(), handle)?;
             ctx.get_mutate_buffers().note_table(self.table_id);
             // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
@@ -4066,7 +4053,7 @@ impl TableCommon {
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
-        let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+        let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle));
         // "Assert the key doesn't exist while it actually exists", on a
         // client connection.
         let assertion = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/removeRecordForceAssertNotExist").is_some()

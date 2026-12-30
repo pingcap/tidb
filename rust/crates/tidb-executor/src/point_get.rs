@@ -1130,10 +1130,6 @@ pub(super) fn point_plan_prefetch_keys(
 ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), DriverError> {
     let key_error = |error| DriverError::unsupported(format!("unique index key encoding failed: {error:?}"));
     let row_key = |physical_id: i64, handle: &TableHandle| {
-        let handle = match handle {
-            TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-            TableHandle::Common(bytes) => tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone()),
-        };
         tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
     };
     let mut idx_keys = Vec::new();

@@ -1239,7 +1239,7 @@ pub(crate) mod tests {
             .unwrap();
         let key: String = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_tablecodec::table_key::encode_row_key_with_handle(
             table_id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(1),
+            &tidb_tablecodec::table_key::TableHandle::Int(1),
         ));
 
         let by_key = json("/mvcc/key/test/mv/1");
@@ -1417,7 +1417,7 @@ pub(crate) mod tests {
         let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "delete_row").unwrap();
         let key: String = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_tablecodec::table_key::encode_row_key_with_handle(
             table.read().id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(1),
+            &tidb_tablecodec::table_key::TableHandle::Int(1),
         ));
         assert_eq!(deleted["key"], key);
 

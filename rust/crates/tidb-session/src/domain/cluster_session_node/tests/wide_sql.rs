@@ -157,7 +157,7 @@ fn a_select_over_stored_enum_and_set_columns_answers_with_their_names() {
     cluster.committed.lock().expect("committed").insert(
         tidb_tablecodec::table_key::encode_row_key_with_handle(
             104,
-            &tidb_tablecodec::table_key::RecordHandle::Int(1),
+            &tidb_tablecodec::table_key::TableHandle::Int(1),
         ),
         row,
     );

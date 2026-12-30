@@ -21,7 +21,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use tidb_datatype::{BinaryLiteral, Datum, Decimal};
-use tidb_tablecodec::table_key::{decode_row_key, encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{decode_row_key, encode_row_key_with_handle, TableHandle};
 use tidb_tablecodec::{
     decode_handle_in_index_value, encode_handle_in_unique_index_value, encode_value,
     is_record_key, COMMON_HANDLE_FLAG, INDEX_VERSION_FLAG,
@@ -41,23 +41,23 @@ fn measure(name: &str, mut operation: impl FnMut()) {
 fn main() {
     // Source: `bench_test.go::BenchmarkEncodeRowKeyWithHandle`.
     measure("BenchmarkEncodeRowKeyWithHandle", || {
-        black_box(encode_row_key_with_handle(100, &RecordHandle::Int(100)));
+        black_box(encode_row_key_with_handle(100, &TableHandle::Int(100)));
     });
 
     // Source: `bench_test.go::BenchmarkEncodeEndKey`.
     measure("BenchmarkEncodeEndKey", || {
-        black_box(encode_row_key_with_handle(100, &RecordHandle::Int(100)));
-        black_box(encode_row_key_with_handle(100, &RecordHandle::Int(101)));
+        black_box(encode_row_key_with_handle(100, &TableHandle::Int(100)));
+        black_box(encode_row_key_with_handle(100, &TableHandle::Int(101)));
     });
 
     // Source: `bench_test.go::BenchmarkEncodeRowKeyWithPrefixNex`.
     measure("BenchmarkEncodeRowKeyWithPrefixNex", || {
-        let key = Key::from_bytes(encode_row_key_with_handle(100, &RecordHandle::Int(100)));
+        let key = Key::from_bytes(encode_row_key_with_handle(100, &TableHandle::Int(100)));
         black_box(key.prefix_next());
     });
 
     // Source: `bench_test.go::BenchmarkDecodeRowKey`.
-    let row_key = encode_row_key_with_handle(100, &RecordHandle::Int(100));
+    let row_key = encode_row_key_with_handle(100, &TableHandle::Int(100));
     measure("BenchmarkDecodeRowKey", || {
         black_box(decode_row_key(&row_key).unwrap());
     });

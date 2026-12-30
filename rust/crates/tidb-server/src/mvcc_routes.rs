@@ -130,13 +130,7 @@ fn handle_delete_key(
     let handle = get_handle(&table, Some(&*handle_str).filter(|handle| !handle.is_empty()), values)?;
 
     let encoded_key = if index_name.is_empty() {
-        let record_handle = match &handle {
-            tidb_table::tables::TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-            tidb_table::tables::TableHandle::Common(bytes) => {
-                tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone())
-            }
-        };
-        tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &record_handle)
+        tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
     } else {
         let (idx, idx_cols) = index_and_columns(&table, index_name)?;
         let idx_row = form_value2_datum_row(values, &idx_cols)?;
@@ -385,11 +379,7 @@ fn handle_mvcc_get_by_key(
     let table = table.read();
     let handle = get_handle(&table, handle, values)?;
 
-    let record_handle = match &handle {
-        tidb_table::tables::TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-        tidb_table::tables::TableHandle::Common(bytes) => tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone()),
-    };
-    let encoded_key = tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &record_handle);
+    let encoded_key = tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle);
     let data = store.mvcc_get_by_key(&encoded_key)?;
     let region_id = store.region_id_by_key(&encoded_key)?;
     let resp = MvccKv {
@@ -476,7 +466,7 @@ fn handle_mvcc_get_by_txn(
     let start_ts = tidb_go_strconv::parse_int(start_ts, 0, 64).map_err(|(_, error)| error.to_string())?;
     let (_, table_id) = get_table(schema, db_name, table_name)?;
     let start_key = tidb_tablecodec::table_key::encode_table_prefix(table_id);
-    let end_key = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::RecordHandle::Int(i64::MAX));
+    let end_key = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::TableHandle::Int(i64::MAX));
     match store.mvcc_get_by_start_ts(start_ts as u64, &start_key, &end_key)? {
         Some((key, region_id, response)) => to_json(&MvccKv {
             key: upper_hex(&key),

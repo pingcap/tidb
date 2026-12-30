@@ -26,7 +26,7 @@ use tidb_charset::Collation;
 use tidb_tablecodec::table_key::TABLE_PREFIX;
 use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
 use tidb_tablecodec::table_key::META_PREFIX;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
 use tidb_tablecodec::table_key::KeyHead;
 use tidb_tablecodec::table_key::truncate_to_row_key_len;
 use tidb_tablecodec::table_key::get_table_handle_key_range;
@@ -115,16 +115,16 @@ fn index_value(
 
 #[test]
 fn test_table_codec() {
-    let key = encode_row_key_with_handle(1, &RecordHandle::Int(2));
-    assert_eq!(decode_row_key(&key).unwrap(), RecordHandle::Int(2));
+    let key = encode_row_key_with_handle(1, &TableHandle::Int(2));
+    assert_eq!(decode_row_key(&key).unwrap(), TableHandle::Int(2));
     let mut encoded = Vec::new();
     encode_int(&mut encoded, 2);
     assert_eq!(tidb_tablecodec::table_key::encode_row_key(1, &encoded), key);
 
-    let start = encode_row_key_with_handle(100, &RecordHandle::Int(100));
+    let start = encode_row_key_with_handle(100, &TableHandle::Int(100));
     assert_eq!(start.len(), RECORD_ROW_KEY_LEN);
-    assert_eq!(decode_row_key(&start).unwrap(), RecordHandle::Int(100));
-    let end = encode_row_key_with_handle(100, &RecordHandle::Int(101));
+    assert_eq!(decode_row_key(&start).unwrap(), TableHandle::Int(100));
+    let end = encode_row_key_with_handle(100, &TableHandle::Int(101));
     assert!(start < end);
     assert_eq!(tidb_kv::Key::from_bytes(start).prefix_next().as_bytes(), end);
 }
@@ -488,7 +488,7 @@ fn test_index_key() {
 /// Source: `tablecodec_test.go::TestRecordKey`.
 #[test]
 fn test_record_key() {
-    let handle = RecordHandle::Int(u32::MAX.into());
+    let handle = TableHandle::Int(u32::MAX.into());
     let key = encode_row_key_with_handle(55, &handle);
     assert_eq!(
         decode_key_head(&key).unwrap(),
@@ -503,22 +503,14 @@ fn test_record_key() {
     assert!(decode_record_key(b"abcdefghijklmnopqrstuvwxyz").is_err());
     assert_eq!(decode_table_id(&[]), 0);
 
-    assert_eq!(
-        encode_record_key(
-            &gen_table_record_prefix(1),
-            &RecordHandle::partition(42, RecordHandle::Int(9)),
-        ),
-        encode_row_key_with_handle(42, &RecordHandle::Int(9))
-    );
-
     // Direct port of pkg/table/tables/tables_test.go::TestRowKeyCodec.
     for (table_id, handle) in [(1, 1_234_567_890), (2, 1), (3, -1), (4, -1)] {
-        let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+        let key = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
         assert_eq!(
             decode_record_key(&key),
-            Ok((table_id, RecordHandle::Int(handle)))
+            Ok((table_id, TableHandle::Int(handle)))
         );
-        assert_eq!(decode_row_key(&key), Ok(RecordHandle::Int(handle)));
+        assert_eq!(decode_row_key(&key), Ok(TableHandle::Int(handle)));
     }
 
     for invalid in [
@@ -580,7 +572,7 @@ fn test_prefix() {
     assert_eq!(truncate_to_row_key_len(&key).len(), key.len());
     assert!(is_record_key(&encode_row_key_with_handle(
         66,
-        &RecordHandle::Int(1)
+        &TableHandle::Int(1)
     )));
     assert!(is_index_key(&encode_table_index_prefix(66, 1)));
     assert!(is_table_key(&key));
@@ -864,9 +856,9 @@ fn test_v2_table_codec() {
     let mut row_key = vec![b'x', 0x04, 0x25, 0xd4];
     row_key.extend_from_slice(&encode_row_key_with_handle(
         31_415_926,
-        &RecordHandle::Int(9),
+        &TableHandle::Int(9),
     ));
-    assert_eq!(decode_row_key(&row_key).unwrap(), RecordHandle::Int(9));
+    assert_eq!(decode_row_key(&row_key).unwrap(), TableHandle::Int(9));
 
     assert_eq!(decode_table_id(b"x001HelloWorld"), 0);
     assert_eq!(decode_table_id(b"x001x001t123"), 0);
@@ -1045,8 +1037,8 @@ fn test_unique_global_index_key_with_null_values() {
 #[test]
 fn test_bench_daily() {
     for _ in 0..100 {
-        let key = encode_row_key_with_handle(100, &RecordHandle::Int(100));
-        assert_eq!(decode_row_key(&key).unwrap(), RecordHandle::Int(100));
+        let key = encode_row_key_with_handle(100, &TableHandle::Int(100));
+        assert_eq!(decode_row_key(&key).unwrap(), TableHandle::Int(100));
         assert!(is_record_key(&key));
         let value = encode_value(Some(&UTC), &Datum::Int(100)).unwrap();
         assert_eq!(decode_one(&value).unwrap().1, Datum::Int(100));
@@ -1059,24 +1051,24 @@ fn verify_table_id_for_ranges() {
     let partitions = vec![
         vec![
             TableKeyRange {
-                start_key: encode_row_key_with_handle(11, &RecordHandle::Int(1)),
-                end_key: encode_row_key_with_handle(11, &RecordHandle::Int(2)),
+                start_key: encode_row_key_with_handle(11, &TableHandle::Int(1)),
+                end_key: encode_row_key_with_handle(11, &TableHandle::Int(2)),
             },
             TableKeyRange {
-                start_key: encode_row_key_with_handle(11, &RecordHandle::Int(3)),
-                end_key: encode_row_key_with_handle(11, &RecordHandle::Int(4)),
+                start_key: encode_row_key_with_handle(11, &TableHandle::Int(3)),
+                end_key: encode_row_key_with_handle(11, &TableHandle::Int(4)),
             },
         ],
         vec![TableKeyRange {
-            start_key: encode_row_key_with_handle(12, &RecordHandle::Int(1)),
-            end_key: encode_row_key_with_handle(12, &RecordHandle::Int(2)),
+            start_key: encode_row_key_with_handle(12, &TableHandle::Int(1)),
+            end_key: encode_row_key_with_handle(12, &TableHandle::Int(2)),
         }],
     ];
     assert_eq!(verify_table_ids_for_ranges(&partitions).unwrap(), [11, 12]);
 
     let invalid = vec![vec![
         TableKeyRange {
-            start_key: encode_row_key_with_handle(11, &RecordHandle::Int(1)),
+            start_key: encode_row_key_with_handle(11, &TableHandle::Int(1)),
             end_key: Vec::new(),
         },
         TableKeyRange {
@@ -1093,11 +1085,11 @@ fn verify_table_id_for_ranges() {
 
     let mixed = vec![vec![
         TableKeyRange {
-            start_key: encode_row_key_with_handle(11, &RecordHandle::Int(1)),
+            start_key: encode_row_key_with_handle(11, &TableHandle::Int(1)),
             end_key: Vec::new(),
         },
         TableKeyRange {
-            start_key: encode_row_key_with_handle(12, &RecordHandle::Int(1)),
+            start_key: encode_row_key_with_handle(12, &TableHandle::Int(1)),
             end_key: Vec::new(),
         },
     ]];

@@ -390,7 +390,7 @@ impl<C: Columns> UnionScanExec<C> {
             } else {
                 self.table_record_id
             };
-            let check_key = encode_row_key_with_handle(table_id, &snapshot_handle.record_handle());
+            let check_key = encode_row_key_with_handle(table_id, &snapshot_handle);
             // :272-276. Present in the membuffer -> this transaction owns the
             // handle, so the COMMITTED row is dropped.
             if self.mem_buf_snap.get(&check_key).is_some() {
@@ -642,7 +642,7 @@ mod tests {
     /// The entries a transaction wrote for `handles`: tombstones, each an
     /// empty value, which is what makes a DELETEd committed row vanish.
     fn dirty_keys(table_id: i64, handles: &[i64]) -> Arc<MemBufferSnapshot> {
-        let key = |handle: &i64| encode_row_key_with_handle(table_id, &TableHandle::Int(*handle).record_handle());
+        let key = |handle: &i64| encode_row_key_with_handle(table_id, &TableHandle::Int(*handle));
         Arc::new(MemBufferSnapshot::new(
             handles.iter().map(|handle| (tidb_kv::Key::from_bytes(key(handle)), Vec::new())).collect(),
         ))

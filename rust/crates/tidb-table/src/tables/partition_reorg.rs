@@ -225,7 +225,7 @@ impl TableCommon {
     ) -> Result<Option<Vec<u8>>, KvTableError> {
         let key = Key::from_bytes(super::encode_row_key_with_handle(
             physical_id,
-            &handle.record_handle(),
+            &handle,
         ));
         match store.get(&key) {
             Ok(value) if value.is_empty() => Ok(None),

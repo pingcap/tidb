@@ -2061,7 +2061,7 @@ fn with_reporter(
     let handle_encode = |handle: &Handle| {
         Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
             physical_table_id,
-            &tidb_table::tables::TableHandle::from(handle).record_handle(),
+            &tidb_table::tables::TableHandle::from(handle),
         ))
     };
     let table = check.and_then(|_| {

@@ -330,7 +330,7 @@ fn histogram_to_proto(histogram: &tidb_stats::Histogram) -> tipb::Histogram {
 mod tests {
     use super::*;
     use tidb_datatype::CollationCollator;
-    use tidb_tablecodec::table_key::RecordHandle;
+    use tidb_tablecodec::table_key::TableHandle;
     use tidb_unistore_tikv::mvcc_store::MvccStore;
 
     #[test]
@@ -449,7 +449,7 @@ mod tests {
         }
 
         let key =
-            |id| tidb_tablecodec::table_key::encode_row_key_with_handle(42, &RecordHandle::Int(id));
+            |id| tidb_tablecodec::table_key::encode_row_key_with_handle(42, &TableHandle::Int(id));
         let row = [
             Datum::new_collation_string_datum(value, text),
             Datum::Null,

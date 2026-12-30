@@ -648,7 +648,7 @@ impl FKCheckExec {
             let handle = self.build_handle_from_fk_values(tbl, &vals, ctx)?;
             let key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 tbl.table_id(),
-                &handle.record_handle(),
+                &handle,
             ));
             return Ok((key, !self.plan.idx_is_exclusive));
         }
@@ -775,7 +775,7 @@ impl FKCheckExec {
                 self.to_be_locked_keys.push(Key::from_bytes(
                     tidb_tablecodec::table_key::encode_row_key_with_handle(
                         tbl.table_id(),
-                        &handle.record_handle(),
+                        &handle,
                     ),
                 ));
             }

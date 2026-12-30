@@ -917,7 +917,7 @@ mod tests {
     fn put(handler: &KvHandler, handle: i64, b: i64) {
         let key = tidb_tablecodec::table_key::encode_row_key_with_handle(
             90,
-            &tidb_tablecodec::table_key::RecordHandle::Int(handle),
+            &tidb_tablecodec::table_key::TableHandle::Int(handle),
         );
         let value =
             tidb_codec::encode_value(&[tidb_datatype::Datum::Int(2), tidb_datatype::Datum::Int(b)])
@@ -967,7 +967,7 @@ mod tests {
         // committed data only (`DBReader.Scan`), never the lock.
         let locked = tidb_tablecodec::table_key::encode_row_key_with_handle(
             90,
-            &tidb_tablecodec::table_key::RecordHandle::Int(7),
+            &tidb_tablecodec::table_key::TableHandle::Int(7),
         );
         rpc.handler
             .store

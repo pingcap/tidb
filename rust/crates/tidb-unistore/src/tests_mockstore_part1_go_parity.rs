@@ -37,7 +37,7 @@ use tidb_unistore_cophandler::handle_cop_request;
 use tidb_unistore_tikv::mvcc_store::{MvccStore, PessimisticLockReq, PrewriteReq};
 use tidb_unistore_kverrors::KvError;
 use prost::Message;
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
 use tidb_datatype::Datum;
 use tidb_proto::{coprocessor, tipb};
 
@@ -117,7 +117,7 @@ fn cop_row_value(handle: i64) -> Vec<u8> {
 /// Go `getTestPointRange` (`cop_handler_test.go:148`): the half-open record
 /// range covering exactly one int handle.
 fn cop_point_range(table_id: i64, handle: i64) -> coprocessor::KeyRange {
-    let start = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+    let start = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
     let end = convert_to_prefix_next(start.clone());
     coprocessor::KeyRange {
         start: start.into(),
@@ -155,7 +155,7 @@ fn cop_init_row(store: &mut MvccStore, key: &[u8], handle: i64, slot: usize) {
 /// Go `initTestData(store, data.encodedTestKVDatas)` for `keyNumber = 3`.
 fn cop_seed_three_rows(store: &mut MvccStore) {
     for handle in 0..3_i64 {
-        let key = encode_row_key_with_handle(COP_TABLE_ID, &RecordHandle::Int(handle));
+        let key = encode_row_key_with_handle(COP_TABLE_ID, &TableHandle::Int(handle));
         cop_init_row(store, &key, handle, handle as usize);
     }
 }

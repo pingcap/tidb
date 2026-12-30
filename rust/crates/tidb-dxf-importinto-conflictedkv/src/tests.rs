@@ -23,7 +23,7 @@ use tidb_ingestor_simplesst::KVPair;
 use tidb_lightning_backend_encode::EncodingConfig;
 use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_kv::storage::StorageError;
 use tidb_kv::kv_storage::{Storage, Transaction};
@@ -239,7 +239,7 @@ fn receiver(pairs: Vec<KVPair>) -> PairReceiver {
 }
 
 fn row_key(table_id: i64, h: i64) -> Vec<u8> {
-    tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &RecordHandle::Int(h))
+    tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &TableHandle::Int(h))
 }
 
 fn new_set(size: &Arc<AtomicI64>, limit: i64) -> BoundedKeySet {

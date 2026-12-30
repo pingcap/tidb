@@ -589,7 +589,7 @@ where
 #[cfg(test)]
 mod write_conflict_rewrite_tests {
     use tidb_tablecodec::table_key::{
-        encode_index_seek_key, encode_row_key_with_handle, hex, RecordHandle,
+        encode_index_seek_key, encode_row_key_with_handle, hex, TableHandle,
     };
     use tidb_store_driver_txn::txn_error::{new_write_conflict_args, pretty_write_key};
     use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
@@ -625,7 +625,7 @@ mod write_conflict_rewrite_tests {
 
     #[test]
     fn record_and_index_keys_gain_their_table_names() {
-        let record = encode_row_key_with_handle(28, &RecordHandle::Int(20));
+        let record = encode_row_key_with_handle(28, &TableHandle::Int(20));
         // An index key of table 28 whose one value is the integer 7.
         let index = encode_index_seek_key(28, 2, &[0x03, 0x80, 0, 0, 0, 0, 0, 0, 0x07]);
         let error = try_replace_write_conflict_error(
@@ -661,8 +661,8 @@ mod write_conflict_rewrite_tests {
 
     #[test]
     fn tables_the_infoschema_cannot_name_use_go_s_fallbacks() {
-        let missing = encode_row_key_with_handle(404, &RecordHandle::Int(1));
-        let orphan = encode_row_key_with_handle(29, &RecordHandle::Int(2));
+        let missing = encode_row_key_with_handle(404, &TableHandle::Int(1));
+        let orphan = encode_row_key_with_handle(29, &TableHandle::Int(2));
         let error = try_replace_write_conflict_error(
             commit_error(&missing, &orphan, Redaction::Disabled),
             Redaction::Disabled,
@@ -695,7 +695,7 @@ mod write_conflict_rewrite_tests {
     /// Go returns before touching the error when redaction is `ON`.
     #[test]
     fn redaction_on_skips_the_rewrite() {
-        let record = encode_row_key_with_handle(28, &RecordHandle::Int(20));
+        let record = encode_row_key_with_handle(28, &TableHandle::Int(20));
         let before = commit_error(&record, &record, Redaction::Enabled);
         let after = try_replace_write_conflict_error(before.clone(), Redaction::Enabled, tables);
         assert_eq!(after, before);
@@ -710,7 +710,7 @@ mod write_conflict_rewrite_tests {
     /// strings, so no table is named, and `FastGenByArgs` marks them again.
     #[test]
     fn redaction_marker_names_no_table_and_marks_again() {
-        let record = encode_row_key_with_handle(28, &RecordHandle::Int(20));
+        let record = encode_row_key_with_handle(28, &TableHandle::Int(20));
         let original = hex(&record);
         let before = commit_error(&record, &record, Redaction::Marker);
         assert_eq!(

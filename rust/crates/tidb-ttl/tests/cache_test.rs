@@ -53,7 +53,7 @@ use tidb_ast::CiString;
 use tidb_codec::{decode_cmp_uint_to_int, encode_key};
 use tidb_tablecodec::table_key::{
     encode_row_key, encode_row_key_with_handle, gen_table_prefix, gen_table_record_prefix,
-    RecordHandle,
+    TableHandle,
 };
 use tidb_ttl::cache::base::BaseCache;
 use tidb_ttl::cache::table::{
@@ -150,7 +150,7 @@ fn test_get_ascii_prefix_datum_from_bytes() {
 fn test_get_next_int_handle() {
     let tbl_id: i64 = 7;
     let record_prefix = gen_table_record_prefix(tbl_id);
-    let row_key = |handle: i64| encode_row_key_with_handle(tbl_id, &RecordHandle::Int(handle));
+    let row_key = |handle: i64| encode_row_key_with_handle(tbl_id, &TableHandle::Int(handle));
     let appended = |handle: i64, byte: u8| {
         let mut key = row_key(handle);
         key.push(byte);

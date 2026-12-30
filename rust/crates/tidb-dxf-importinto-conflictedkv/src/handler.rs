@@ -249,13 +249,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
         let key = decode_key(&self.base.keyspace, key)?;
         match &mut self.kind {
             KVHandlerKind::Data => {
-                let handle = match tidb_tablecodec::table_key::decode_row_key(&key).map_err(|e| other(e.to_string()))? {
-                    tidb_tablecodec::table_key::RecordHandle::Int(h) => TableHandle::Int(h),
-                    tidb_tablecodec::table_key::RecordHandle::Common(h) => TableHandle::Common(h),
-                    tidb_tablecodec::table_key::RecordHandle::Partition { .. } => {
-                        return Err(other("partition handle in a row key"));
-                    }
-                };
+                let handle = tidb_tablecodec::table_key::decode_row_key(&key).map_err(|e| other(e.to_string()))?;
                 self.base.encode_and_handle_row(ctx, &key, &handle, value, &mut self.row_handler)
             }
             KVHandlerKind::Index(h) => {
@@ -335,19 +329,10 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
 /// Go `encodeDataRowKey`: a partition handle's key is under its partition,
 /// like Go's `EncodeRecordKey`.
 pub(crate) fn encode_data_row_key(table_id: i64, handle: &tidb_kv::Handle) -> Vec<u8> {
-    let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
-    tidb_tablecodec::table_key::encode_record_key(&prefix, &record_handle(handle))
-}
-
-fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::RecordHandle {
-    use tidb_tablecodec::table_key::RecordHandle;
-    match handle {
-        tidb_kv::Handle::Int(h) => RecordHandle::Int(h.value()),
-        tidb_kv::Handle::Common(h) => RecordHandle::Common(h.encoded().to_vec()),
-        tidb_kv::Handle::Partition(p) => {
-            RecordHandle::Partition { partition_id: p.partition_id(), handle: Box::new(record_handle(p.inner())) }
-        }
-    }
+    tidb_tablecodec::table_key::encode_row_key_with_handle(
+        handle.partition_id().unwrap_or(table_id),
+        &TableHandle::from(handle),
+    )
 }
 
 /// Go `LazyRefreshedSnapshot`: a snapshot at a version refreshed at most

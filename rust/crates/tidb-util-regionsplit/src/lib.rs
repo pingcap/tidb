@@ -23,7 +23,7 @@ use tidb_jemalloc as _;
 use tidb_datatype::{ConversionContext, Datum, SessionTimeZone};
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, TableInfo};
 use tidb_tablecodec::table_key::{
-    encode_record_key, encode_table_index_prefix, gen_table_record_prefix, RecordHandle,
+    encode_record_key, encode_table_index_prefix, gen_table_record_prefix, TableHandle,
 };
 use tidb_terror::{MysqlError, TerrorError};
 
@@ -168,16 +168,10 @@ impl SplitHandleCols {
         &self,
         zone: &SessionTimeZone,
         row: &[Datum],
-    ) -> Result<RecordHandle, MysqlError> {
+    ) -> Result<TableHandle, MysqlError> {
         match self {
-            Self::Int => Ok(RecordHandle::Int(row.first().map_or(0, Datum::get_uint64) as i64)),
-            Self::Common(table) => match table
-                .common_handle_from_values(row, zone)
-                .map_err(encode_error)?
-            {
-                tidb_table::tables::TableHandle::Common(bytes) => Ok(RecordHandle::Common(bytes)),
-                tidb_table::tables::TableHandle::Int(value) => Ok(RecordHandle::Int(value)),
-            },
+            Self::Int => Ok(TableHandle::Int(row.first().map_or(0, Datum::get_uint64) as i64)),
+            Self::Common(table) => table.common_handle_from_values(row, zone).map_err(encode_error),
         }
     }
 
@@ -204,9 +198,9 @@ pub fn build_handle_cols_for_split(tb_info: &TableInfo) -> Result<SplitHandleCol
     .map(|table| SplitHandleCols::Common(Box::new(table)))
 }
 
-fn handle_bytes(handle: &RecordHandle) -> &[u8] {
+fn handle_bytes(handle: &TableHandle) -> &[u8] {
     match handle {
-        RecordHandle::Common(bytes) => bytes,
+        TableHandle::Common(bytes) => bytes,
         _ => &[],
     }
 }
@@ -241,7 +235,7 @@ pub fn get_split_table_keys(
         let mut record_id = low;
         for _ in 1..num {
             record_id = record_id.wrapping_add(step);
-            keys.push(encode_record_key(&record_prefix, &RecordHandle::Int(record_id)));
+            keys.push(encode_record_key(&record_prefix, &TableHandle::Int(record_id)));
         }
         return Ok(keys);
     }

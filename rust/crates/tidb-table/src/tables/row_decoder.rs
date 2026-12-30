@@ -714,26 +714,8 @@ impl RowDecoder {
     ) -> Result<(TableHandle, Vec<Datum>), KvTableError> {
         let handle = self.record_handle(key)?;
         if self.v2_fast_path && tidb_rowcodec::is_new_format(value) {
-            let codec_handle = match &handle {
-                TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
-                TableHandle::Common(encoded) => {
-                    let common = tidb_kv::CommonHandle::new(encoded.clone())
-                        .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-                    tidb_rowcodec::Handle::Common(
-                        self.common_handle_offsets
-                            .iter()
-                            .enumerate()
-                            .filter(|(position, _)| {
-                                self.common_handle_prefix_lengths.get(*position).copied()
-                                    == Some(UNSPECIFIED_LENGTH)
-                            })
-                            .filter_map(|(part, _)| {
-                                common.encoded_column(part).map(<[u8]>::to_vec)
-                            })
-                            .collect(),
-                    )
-                }
-            };
+            let codec_handle =
+                rowcodec_handle(&handle, &self.common_handle_offsets, &self.common_handle_prefix_lengths)?;
             let values = tidb_rowcodec::decode_row_to_datums(
                 value,
                 &self.v2_columns,
@@ -899,12 +881,7 @@ pub fn fill_row_checksum(
             .map(|offset| columns[*offset].read().id)
             .collect(),
     };
-    let kv_handle: tidb_kv::Handle = match handle {
-        TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
-        TableHandle::Common(encoded) => CommonHandle::new(encoded.clone())
-            .map_err(|error| decode_error(&error))?
-            .into(),
-    };
+    let kv_handle = handle.clone().kv_handle().map_err(|error| decode_error(&error))?;
     tidb_tablecodec::decode_handle_to_datum_map(
         Some(&kv_handle),
         &handle_column_ids,
@@ -949,6 +926,28 @@ fn get_col_origin_default_value(
         context.expression(),
     )
     .map_err(KvTableError::from)
+}
+
+/// The handle columns a version-2 row leaves out: those a common handle keeps
+/// whole, not only a prefix of.
+pub(super) fn rowcodec_handle(
+    handle: &TableHandle,
+    offsets: &[usize],
+    prefix_lengths: &[i64],
+) -> Result<tidb_rowcodec::Handle, KvTableError> {
+    Ok(match handle {
+        TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
+        TableHandle::Common(encoded) => {
+            let common = CommonHandle::new(encoded.clone())
+                .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
+            tidb_rowcodec::Handle::Common(
+                (0..offsets.len())
+                    .filter(|part| prefix_lengths.get(*part).copied() == Some(UNSPECIFIED_LENGTH))
+                    .filter_map(|part| common.encoded_column(part).map(<[u8]>::to_vec))
+                    .collect(),
+            )
+        }
+    })
 }
 
 #[cfg(test)]

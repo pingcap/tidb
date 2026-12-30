@@ -24,9 +24,8 @@ use std::fmt;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_kv::cluster_storage::DuplicateKeyHint;
 use tidb_model::{GoShared, TableInfo};
-use tidb_tablecodec::table_key::{decode_key_head, KeyHead, RecordHandle};
+use tidb_tablecodec::table_key::{decode_key_head, KeyHead};
 use tidb_tablecodec::{decode_handle_to_datum_map, decode_table_row_to_map, render_index_values_from_columns, INDEX_ID_MASK};
-use tidb_kv::{CommonHandle, Handle, IntHandle};
 
 use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict, WriteConflictArgs};
@@ -344,17 +343,13 @@ pub fn extract_key_exists_err(
 #[must_use]
 pub fn extract_key_exists_err_from_handle(key: &[u8], value: &[u8], tbl_info: &TableInfo) -> DuplicateKeyHint {
     let name = format!("{}.PRIMARY", tbl_info.name.original());
-    let handle = match decode_record_key(key) {
-        Ok((_, RecordHandle::Int(handle))) => Handle::Int(IntHandle::new(handle)),
-        Ok((_, RecordHandle::Common(encoded))) => match CommonHandle::new(encoded) {
-            Ok(handle) => Handle::Common(handle),
-            Err(error) => return gen_key_exists_error(&name, hex(key), Some(&error)),
-        },
-        Ok((_, other)) => return gen_key_exists_error(&name, hex(key), Some(&format!("{other:?}"))),
+    let handle = match decode_record_key(key).map(|(_, handle)| handle.kv_handle()) {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(error)) => return gen_key_exists_error(&name, hex(key), Some(&error)),
         Err(error) => return gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
     };
 
-    if let Ok((_, RecordHandle::Int(int_value))) = decode_record_key(key) {
+    if let Some(int_value) = handle.int_value() {
         if let Some(pk_info) = tbl_info.get_pk_col_info() {
             if pk_info.read().field_type.has_flag(FieldTypeFlags::UNSIGNED) {
                 let handle_str = (int_value as u64).to_string();

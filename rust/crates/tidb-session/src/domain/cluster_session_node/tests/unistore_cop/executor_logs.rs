@@ -92,7 +92,7 @@ fn a_unique_entry_without_its_row_is_logged() {
     let id = q(&mut tk, "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't'");
     let record = tidb_tablecodec::table_key::encode_row_key_with_handle(
         id[0][0].parse().unwrap(),
-        &tidb_tablecodec::table_key::RecordHandle::Int(1),
+        &tidb_tablecodec::table_key::TableHandle::Int(1),
     );
     tk.delete_store_key_for_test(&record).unwrap();
 

@@ -27,7 +27,7 @@ use tidb_stmtsummary::statement_summary::{
     STMT_SUMMARY_BY_DIGEST_MAP,
 };
 use tidb_tablecodec::table_key::is_index_key;
-use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::TableHandle;
 use tidb_tablecodec::table_key::encode_row_key_with_handle;
 
 use crate::{Session, StmtOutput};
@@ -145,7 +145,7 @@ fn deadlocks_table_exposes_package_rows_and_requires_process() {
             Ok((table.table_id(), index_key, db_id))
         })
         .unwrap();
-    let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(1));
+    let key = encode_row_key_with_handle(table_id, &TableHandle::Int(1));
     let row_key_hex = key
         .iter()
         .map(|byte| format!("{byte:02X}"))

@@ -119,12 +119,6 @@ fn assert_point_chunks(
     use tidb_kv::storage::TableStorage;
     let storage = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     for (handle, bytes, _) in rows {
-        let handle = match handle {
-            TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-            TableHandle::Common(bytes) => {
-                tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone())
-            }
-        };
         storage
             .set(
                 tidb_kv::Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(

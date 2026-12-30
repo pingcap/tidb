@@ -35,7 +35,7 @@ use tidb_jemalloc as _;
 
 use std::time::Duration;
 
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, TableHandle};
 use tidb_kv::kv_storage::Transaction;
 use tidb_store_driver_txn::cluster_table_storage::rollback_transaction;
 use tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority;
@@ -49,7 +49,7 @@ fn pd_address() -> String {
 }
 
 fn row_key(handle: i64) -> Vec<u8> {
-    encode_row_key_with_handle(TABLE_ID, &RecordHandle::Int(handle))
+    encode_row_key_with_handle(TABLE_ID, &TableHandle::Int(handle))
 }
 
 /// Go `kv.NewLockCtx(forUpdateTS, lockWaitTime, waitStartTime)`.

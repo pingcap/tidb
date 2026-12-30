@@ -257,7 +257,7 @@ impl UniquePointRead {
             match store.get(&key) {
                 Ok(entry) => {
                     let handle = handle_of_index_value(&entry)?;
-                    return Ok(Some((convert_handle(&handle), handle.partition_id())));
+                    return Ok(Some((TableHandle::from(&handle), handle.partition_id())));
                 }
                 Err(StorageError::NotFound) => {}
                 Err(error) => return Err(KvTableError::from(error)),
@@ -1761,7 +1761,7 @@ impl TableCommon {
                     .map(|entry| {
                         let handle = handle_of_index_value(entry)?;
                         Ok((
-                            convert_handle(&handle),
+                            TableHandle::from(&handle),
                             route.or_else(|| handle.partition_id()),
                         ))
                     })
@@ -1803,14 +1803,6 @@ fn json_element_datum(element: &tidb_datatype::BinaryJSON) -> Result<Datum, KvTa
 /// A distinct entry keeps the handle in its value; a non-distinct entry keeps
 /// it appended to its key, which is the same split Go's index reader makes.
 
-/// A kv handle as a table handle.
-pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {
-    match handle.int_value() {
-        Some(value) => TableHandle::Int(value),
-        None => TableHandle::Common(handle.clone().encoded()),
-    }
-}
-
 /// The handle an index entry `key`/`value` points to.
 pub fn index_entry_handle(
     index: &Index,
@@ -1825,7 +1817,7 @@ pub fn index_entry_handle(
     // rowcodec payload, and a version-1 common-handle table stores its three
     // version bytes.
     if index.read().unique && index_kv_is_unique(value) {
-        return Ok(convert_handle(&handle_of_index_value(value)?));
+        return Ok(TableHandle::from(&handle_of_index_value(value)?));
     }
     // The handle is appended to the key after the indexed values.
     let rest = skip_index_key_columns(key, index.column_offsets.len())

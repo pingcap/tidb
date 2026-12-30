@@ -235,12 +235,9 @@ impl HandleRef {
 /// Storage sources have already resolved physical partition identity. Share
 /// the KV package's integer/common identity within each resolved partition.
 fn merge_handle_key(handle: TableHandle) -> Result<tidb_kv::Handle, ExecError> {
-    match handle {
-        TableHandle::Int(value) => Ok(tidb_kv::IntHandle::new(value).into()),
-        TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded)
-            .map(Into::into)
-            .map_err(|error| ExecError::internal(format!("invalid merge common handle: {error}"))),
-    }
+    handle
+        .kv_handle()
+        .map_err(|error| ExecError::internal(format!("invalid merge common handle: {error}")))
 }
 
 /// Go's union HandleMap, with resolved partition ordinals outside the key.
@@ -2660,12 +2657,8 @@ impl FinalTableReader {
         let mut kv_handles = handles
             .iter()
             .map(|handle| {
-                let inner = match &handle.handle {
-                    TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(*value)),
-                    TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded.clone())
-                        .map(tidb_kv::Handle::Common)
-                        .map_err(|error| ExecError::internal(format!("{error:?}")))?,
-                };
+                let inner =
+                    handle.handle.clone().kv_handle().map_err(|error| ExecError::internal(format!("{error:?}")))?;
                 Ok(match &self.partition_ids {
                     Some(ids) => {
                         let pid = *ids.get(handle.partition_index).ok_or_else(|| {

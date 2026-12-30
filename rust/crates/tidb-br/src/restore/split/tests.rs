@@ -682,7 +682,7 @@ fn get_split_key_per_region() {
     let row = |h: i64| {
         tidb_tablecodec::table_key::encode_row_key_with_handle(
             table_id,
-            &tidb_tablecodec::table_key::RecordHandle::Int(h),
+            &tidb_tablecodec::table_key::TableHandle::Int(h),
         )
     };
     let ends = [1_i64, 10, 100, 1000, 10000, -1];

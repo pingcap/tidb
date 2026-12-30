@@ -29,16 +29,16 @@
 #[test]
 fn test_row_key_codec() {
     use tidb_tablecodec::table_key::{
-        decode_record_key, decode_row_key, encode_row_key_with_handle, RecordHandle,
+        decode_record_key, decode_row_key, encode_row_key_with_handle, TableHandle,
     };
 
     for (table_id, handle) in [(1, 1_234_567_890), (2, 1), (3, -1), (4, -1)] {
-        let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
+        let key = encode_row_key_with_handle(table_id, &TableHandle::Int(handle));
         assert_eq!(
             decode_record_key(&key),
-            Ok((table_id, RecordHandle::Int(handle)))
+            Ok((table_id, TableHandle::Int(handle)))
         );
-        assert_eq!(decode_row_key(&key), Ok(RecordHandle::Int(handle)));
+        assert_eq!(decode_row_key(&key), Ok(TableHandle::Int(handle)));
     }
     for invalid in [
         "",

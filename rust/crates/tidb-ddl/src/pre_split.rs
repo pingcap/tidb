@@ -22,7 +22,7 @@
 //! its own later.
 
 use tidb_tablecodec::table_key::{
-    encode_row_key_with_handle, encode_table_index_prefix, gen_table_prefix, RecordHandle,
+    encode_row_key_with_handle, encode_table_index_prefix, gen_table_prefix, TableHandle,
 };
 use tidb_logutil::zap_error;
 use std::time::Duration;
@@ -425,7 +425,7 @@ fn pre_split_physical_table_by_shard_row_id(
         let record_id = shard << format.incremental_bits;
         keys.push(encode_row_key_with_handle(
             physical_id,
-            &RecordHandle::Int(record_id),
+            &TableHandle::Int(record_id),
         ));
         shard += step;
     }
@@ -754,7 +754,7 @@ mod tests {
             &utc,
         );
         let record_prefix = tidb_tablecodec::table_key::gen_table_record_prefix(100);
-        let record = |id| encode_row_key_with_handle(100, &RecordHandle::Int(id));
+        let record = |id| encode_row_key_with_handle(100, &TableHandle::Int(id));
         assert_eq!(keys, [record(2500), record(5000), record(7500)]);
         assert!(keys.iter().all(|key| key.starts_with(&record_prefix)));
 
