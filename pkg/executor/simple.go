@@ -1460,11 +1460,35 @@ func addHistoricalData(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, use
 	return nil
 }
 
+// isNativePasswordHash reports whether pwd has the stored format of a
+// mysql_native_password hash: '*' followed by 40 hex digits. A
+// caching_sha2_password / tidb_sm3_password hash never has it: those are 70
+// bytes long and start with '$'.
+func isNativePasswordHash(pwd string) bool {
+	return len(pwd) == mysql.PWDHashLen+1 && pwd[0] == '*'
+}
+
 // checkPasswordsMatch used to compare whether the password encrypted with mysql.AuthCachingSha2Password or mysql.AuthTiDBSM3Password is repeated.
 func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) (bool, error) {
 	for _, row := range rows {
 		if !row.IsNull(0) {
 			pwd := row.GetString(0)
+			// The history of an account can hold mysql_native_password hashes
+			// although authPlugin is a hashing plugin: a legacy mysql.user row
+			// with an empty plugin column is resolved through
+			// default_authentication_plugin, so entries recorded while that
+			// default was mysql_native_password stay behind when it changes.
+			// Compare such an entry in its own format instead of failing to
+			// decode it as an authPlugin hash, which would abort the statement.
+			// The hex digits are compared without regard to case: a hash set
+			// with IDENTIFIED WITH ... AS is stored as written, while
+			// EncodePassword emits uppercase.
+			if isNativePasswordHash(pwd) {
+				if strings.EqualFold(pwd, auth.EncodePassword(oldPwd)) {
+					return false, nil
+				}
+				continue
+			}
 			authok, err := auth.CheckHashingPassword([]byte(pwd), oldPwd, authPlugin)
 			if err != nil {
 				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(err))
@@ -1911,10 +1935,18 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 		// change and must go through the standard admin check. See the
 		// allowlist note on alterUserHasPrivilegedOptions.
 		hasOtherStmtOptions := alterUserHasPrivilegedOptions(s)
-		// Read the target row (inside this transaction) BEFORE the privilege
-		// gate: classifying an explicit IDENTIFIED WITH as "no plugin change"
-		// needs the account's current plugin. The "user does not exist" outcome
-		// is still handled only after the privilege checks below, so an
+		// Only a self-service dual-password change needs the target row to
+		// decide whether CREATE USER (or UPDATE on mysql.user) is required. For
+		// everything else, reject a caller without it before the locking read,
+		// so the denied statement neither waits on nor takes the target row lock.
+		selfServiceDualPwdCandidate := alterCurrentUser && specDualPwdRequested && !hasOtherStmtOptions
+		if !selfServiceDualPwdCandidate && !(alterCurrentUser && alterPassword) && !(hasCreateUserPriv || hasSystemSchemaPriv) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("CREATE USER")
+		}
+		// Read the target row (inside this transaction) BEFORE the remaining
+		// privilege gate: classifying an explicit IDENTIFIED WITH as "no plugin
+		// change" needs the account's current plugin. The "user does not exist"
+		// outcome is still handled only after the privilege checks below, so an
 		// unprivileged caller cannot probe account existence.
 		exists, currentAuthPlugin, currentAuthString, err := userExistsInternalWithRetryVariants(ctx, sqlExecutor, &spec.User.Username, spec.User.Hostname)
 		if err != nil {
@@ -1926,7 +1958,7 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 		// by APPLICATION_PASSWORD_ADMIN, not the CREATE USER admin check.
 		sameOrUnspecifiedPlugin := spec.AuthOpt == nil || spec.AuthOpt.AuthPlugin == "" ||
 			effectiveAuthPlugin(spec.AuthOpt.AuthPlugin, defaultAuthPlugin) == effectiveAuthPlugin(currentAuthPlugin, defaultAuthPlugin)
-		selfServiceDualPwd := alterCurrentUser && specDualPwdRequested && !hasOtherStmtOptions && sameOrUnspecifiedPlugin
+		selfServiceDualPwd := selfServiceDualPwdCandidate && sameOrUnspecifiedPlugin
 		needAdminPrivCheck := !(alterCurrentUser && alterPassword) && !selfServiceDualPwd
 		if needAdminPrivCheck {
 			// The user executing the query (user) does not match the user specified (spec.User)
@@ -1944,6 +1976,10 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			// any user with only CREATE USER can not modify the properties of users with SUPER privilege.
 			// We extend this in TiDB with SEM, where SUPER users can not modify users with RESTRICTED_USER_ADMIN.
 			// For simplicity: RESTRICTED_USER_ADMIN also counts for SYSTEM_USER here.
+			//
+			// Only a self-service dual-password candidate whose explicit plugin
+			// differs from the current one still reaches this check; the other
+			// cases were rejected before the read above.
 			if !(hasCreateUserPriv || hasSystemSchemaPriv) {
 				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("CREATE USER")
 			}
@@ -1991,6 +2027,11 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			}
 			if spec.AuthOpt.AuthPlugin != "" && effectiveAuthPlugin(spec.AuthOpt.AuthPlugin, defaultAuthPlugin) != effectiveAuthPlugin(currentAuthPlugin, defaultAuthPlugin) {
 				return exeerrors.ErrPasswordCannotBeRetainedOnPluginChange.GenWithStackByArgs(spec.User.Username, spec.User.Hostname)
+			}
+			// MySQL tests the empty current password before the empty new one,
+			// so when both are empty it reports ER_SECOND_PASSWORD_CANNOT_BE_EMPTY.
+			if currentAuthString == "" {
+				return exeerrors.ErrSecondPasswordCannotBeEmpty.GenWithStackByArgs(spec.User.Username, spec.User.Hostname)
 			}
 			if (spec.AuthOpt.ByAuthString && spec.AuthOpt.AuthString == "") ||
 				(spec.AuthOpt.ByHashString && spec.AuthOpt.HashString == "") {
@@ -2956,6 +2997,11 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 	if s.RetainCurrentPassword {
 		if !isDualPasswordCapablePlugin(resolvedAuthPlugin) {
 			return errors.Errorf("Dual password is not supported for users authenticating with plugin '%s'", resolvedAuthPlugin)
+		}
+		// Same order as MySQL and executeAlterUser: an empty current password
+		// is reported before an empty new one.
+		if currentAuthString == "" {
+			return exeerrors.ErrSecondPasswordCannotBeEmpty.GenWithStackByArgs(u, h)
 		}
 		if s.Password == "" {
 			return exeerrors.ErrCurrentPasswordCannotBeRetained.GenWithStackByArgs(u, h)
