@@ -145,13 +145,11 @@ dead	tidb-datatype::string_to_int	54	not judged
 dead	tidb-datatype::truncate_datetime_fraction	11	not judged
 dead	tidb-datatype::valid_integer_prefix	44	not judged
 dead	tidb-ddl-build::build_field_type	119	not judged
-dead	tidb-ddl-build::contains_drop_partition_names	20	not judged
 dead	tidb-ddl-build::from_kv	11	not judged
 dead	tidb-ddl-build::lock_table_in_one_step	12	not judged
 dead	tidb-ddl-build::normalize_column_default	25	not judged
 dead	tidb-ddl-build::rebase_error	10	not judged
 dead	tidb-ddl-build::type_argument	14	not judged
-dead	tidb-ddl-ingest::log_clean_error	9	not judged
 dead	tidb-ddl::in_process_stack_from_image	6	not judged
 dead	tidb-ddl::new	7	not judged
 dead	tidb-ddl::new_index_backfiller	8	not judged
@@ -212,7 +210,6 @@ dead	tidb-executor::prepare_ast	4	not judged
 dead	tidb-executor::read_tables	6	not judged
 dead	tidb-executor::release_cache	5	not judged
 dead	tidb-executor::release_pending	6	not judged
-dead	tidb-executor::required_columns	9	not judged
 dead	tidb-executor::reset	5	not judged
 dead	tidb-executor::run_create_table_on	8	not judged
 dead	tidb-executor::run_create_table_on_with	17	not judged
@@ -480,22 +477,8 @@ dead	tidb-protocol::write_packets	18	not judged
 dead	tidb-queue::default	6	not judged
 dead	tidb-queue::grow	31	not judged
 dead	tidb-queue::new	20	not judged
-dead	tidb-ranger::build_column_ranges_for	20	not judged
-dead	tidb-ranger::build_index_ranges_for	17	not judged
-dead	tidb-ranger::build_ranges_for	14	not judged
-dead	tidb-ranger::by_name	11	not judged
-dead	tidb-ranger::cond_datum	7	not judged
-dead	tidb-ranger::convert_in_member	27	not judged
-dead	tidb-ranger::index	14	not judged
-dead	tidb-ranger::index_columns	7	not judged
-dead	tidb-ranger::name_to_offset	13	not judged
-dead	tidb-ranger::new	46	not judged
-dead	tidb-ranger::planner_rewriter_stage	91	not judged
 dead	tidb-ranger::quote_range_bytes	5	not judged
-dead	tidb-ranger::resolve	16	not judged
-dead	tidb-ranger::resolve_column	11	not judged
 dead	tidb-ranger::restore_range_literal	24	not judged
-dead	tidb-ranger::where_condition	12	not judged
 dead	tidb-redact::azure_blob_storage_fields	16	not judged
 dead	tidb-redact::azure_kms	19	not judged
 dead	tidb-redact::bool_field	5	not judged
@@ -548,7 +531,6 @@ dead	tidb-selection::quickselect	19	not judged
 dead	tidb-sem-v2::add_restricted_privilege	6	not judged
 dead	tidb-sem-v2::remove_restricted_privilege	6	not judged
 dead	tidb-sem-v2::set_tidb_release_version	5	not judged
-dead	tidb-sem::go_equal_fold_ascii	18	not judged
 dead	tidb-server-internal-column::dump_column_with_default	7	not judged
 dead	tidb-server::admit	9	not judged
 dead	tidb-server::client_plugin_name	11	not judged
@@ -593,81 +575,12 @@ dead	tidb-session::with_catalog	8	not judged
 dead	tidb-sessionctx::for_dml	8	not judged
 dead	tidb-sessionctx::for_dml_with_memory	14	not judged
 dead	tidb-sessionctx::for_dml_with_session	25	not judged
-dead	tidb-sessionctx::keep_or_set	7	not judged
-dead	tidb-sessionctx::keep_or_share	5	not judged
-dead	tidb-sessionctx::refresh_pushdown_blacklists	4	not judged
-dead	tidb-sessionctx::replace_optimizer_cost_env_any	7	not judged
-dead	tidb-sessionctx::static_or_owned	6	not judged
-dead	tidb-sessionctx::with_active_roles	4	not judged
-dead	tidb-sessionctx::with_allow_in_subq_to_join_and_agg	5	not judged
-dead	tidb-sessionctx::with_brief_binary_plan	4	not judged
-dead	tidb-sessionctx::with_cascades_planner	4	not judged
-dead	tidb-sessionctx::with_client_found_rows	4	not judged
-dead	tidb-sessionctx::with_client_warning_counts	9	not judged
 dead	tidb-sessionctx::with_clock	10	not judged
-dead	tidb-sessionctx::with_column_stats_usage	4	not judged
-dead	tidb-sessionctx::with_date_modes	7	not judged
 dead	tidb-sessionctx::with_ddl_job_context	11	not judged
-dead	tidb-sessionctx::with_enable_check_constraint	4	not judged
-dead	tidb-sessionctx::with_enable_correlate_subquery	4	not judged
-dead	tidb-sessionctx::with_enable_mview	4	not judged
-dead	tidb-sessionctx::with_enable_semi_join_rewrite	4	not judged
 dead	tidb-sessionctx::with_executor_chunk_sizes	4	not judged
-dead	tidb-sessionctx::with_executor_runtime_stats_source	7	not judged
-dead	tidb-sessionctx::with_explain_target_memory	4	not judged
-dead	tidb-sessionctx::with_full_outer_join	4	not judged
-dead	tidb-sessionctx::with_hashagg_concurrency_values	5	not judged
-dead	tidb-sessionctx::with_hypo_state	9	not judged
-dead	tidb-sessionctx::with_in_execute	4	not judged
-dead	tidb-sessionctx::with_in_transaction	4	not judged
-dead	tidb-sessionctx::with_index_lookup_push_down_session	7	not judged
-dead	tidb-sessionctx::with_index_merge	4	not judged
-dead	tidb-sessionctx::with_inl_join_inner_multi_pattern	4	not judged
-dead	tidb-sessionctx::with_internal_sql_scan_user_table	4	not judged
-dead	tidb-sessionctx::with_keys_read	4	not judged
-dead	tidb-sessionctx::with_kv_exec_counter	5	not judged
-dead	tidb-sessionctx::with_last_found_rows	4	not judged
-dead	tidb-sessionctx::with_lazy_clock	10	not judged
-dead	tidb-sessionctx::with_max_execution_time_ms	4	not judged
-dead	tidb-sessionctx::with_mview_maintenance	5	not judged
-dead	tidb-sessionctx::with_no_index_merge_hint	4	not judged
-dead	tidb-sessionctx::with_only_full_group_by	4	not judged
-dead	tidb-sessionctx::with_optimistic_transaction	4	not judged
-dead	tidb-sessionctx::with_optimizer_cost_env_any	11	not judged
 dead	tidb-sessionctx::with_optimizer_fix_control	7	not judged
-dead	tidb-sessionctx::with_parser_config	4	not judged
-dead	tidb-sessionctx::with_pessimistic_check_in_prewrite	4	not judged
-dead	tidb-sessionctx::with_pessimistic_lazy_dup_check	4	not judged
-dead	tidb-sessionctx::with_plan_cache_params	4	not judged
-dead	tidb-sessionctx::with_prepared_params	5	not judged
-dead	tidb-sessionctx::with_previous_statement	9	not judged
-dead	tidb-sessionctx::with_query_cop_store_limit	10	not judged
 dead	tidb-sessionctx::with_rand_session	4	not judged
-dead	tidb-sessionctx::with_rc_check_ts	4	not judged
-dead	tidb-sessionctx::with_read_consistency	5	not judged
-dead	tidb-sessionctx::with_replica_read	4	not judged
-dead	tidb-sessionctx::with_request_source	4	not judged
-dead	tidb-sessionctx::with_row_encoding_config	4	not judged
-dead	tidb-sessionctx::with_ruv2_metrics	7	not judged
-dead	tidb-sessionctx::with_select_for_update_refusal	4	not judged
-dead	tidb-sessionctx::with_selected_lock_keys	7	not judged
-dead	tidb-sessionctx::with_shard_row_id_defaults	5	not judged
-dead	tidb-sessionctx::with_skip_cte_consumer_counts	4	not judged
-dead	tidb-sessionctx::with_stats_handle_any	4	not judged
-dead	tidb-sessionctx::with_stmt_vars	4	not judged
-dead	tidb-sessionctx::with_straight_join_order	4	not judged
-dead	tidb-sessionctx::with_strict	5	not judged
-dead	tidb-sessionctx::with_string_type_flags	8	not judged
-dead	tidb-sessionctx::with_tiflash_cluster_info	4	not judged
 dead	tidb-sessionctx::with_tiflash_pre_agg_mode	6	not judged
-dead	tidb-sessionctx::with_tiflash_replica_read	4	not judged
-dead	tidb-sessionctx::with_txn_is_explicit	4	not judged
-dead	tidb-sessionctx::with_txn_plan_advisor	4	not judged
-dead	tidb-sessionctx::with_txn_writes	4	not judged
-dead	tidb-sessionctx::with_type_flags_before_hint	13	not judged
-dead	tidb-sessionctx::with_user_vars	6	not judged
-dead	tidb-sessionctx::with_vars	4	not judged
-dead	tidb-sessionctx::with_weak_consistency	4	not judged
 dead	tidb-sessionctx::with_week_and_division_scale	9	not judged
 dead	tidb-sessmgr::record_statement_started_with_digest	12	not judged
 dead	tidb-sessmgr::statement_state	10	not judged
@@ -682,7 +595,6 @@ dead	tidb-stats-handle-internal::top_n_equal	14	not judged
 dead	tidb-stats-handle-storage::analyzed_histogram_version	9	not judged
 dead	tidb-stats-handle-storage::prepare_cluster_load_stats	4	not judged
 dead	tidb-stats-handle-storage::to_statistics_table	66	not judged
-dead	tidb-stats-handle-usage-indexusage::reset_unshared	6	not judged
 dead	tidb-stats-handle::set_table_statistics	10	not judged
 dead	tidb-stats::calculate_default_value	20	not judged
 dead	tidb-stats::col_and_idx_existence_map	4	not judged
@@ -926,11 +838,7 @@ idle	tidb-datatype::vec_compare_ii	6	the live code has it inside its caller
 idle	tidb-datatype::vec_compare_iu	6	the live code has it inside its caller
 idle	tidb-datatype::vec_compare_ui	6	the live code has it inside its caller
 idle	tidb-datatype::vec_compare_uu	6	the live code has it inside its caller
-idle	tidb-ddl-build::check_column_attributes	34	not judged
-idle	tidb-ddl-build::check_drop_table_partition	33	not judged
-idle	tidb-ddl-build::convert_kill_flag	7	not judged
 idle	tidb-ddl-build::global_index_version	10	not judged
-idle	tidb-ddl-ingest::clean_up_temp_dir	60	not judged
 idle	tidb-ddl-ingest::consume_with_tag	5	the live code has it inside its caller
 idle	tidb-ddl-ingest::current_usage_with_tag	9	the live code has it inside its caller
 idle	tidb-ddl-ingest::release_with_tag	4	the live code has it inside its caller
@@ -940,7 +848,6 @@ idle	tidb-ddl::has_null_value	8	not judged
 idle	tidb-ddl::submit_job	13	not judged
 idle	tidb-disjointset::find_val	6	the live code has it inside its caller
 idle	tidb-disjointset::grow_new_int_set	6	the live code has it inside its caller
-idle	tidb-disk::initialize_temp_dir	6	not judged
 idle	tidb-distsql::set_partition_key_ranges	4	the live code has it inside its caller
 idle	tidb-distsql::set_partitions_and_handles	4	the live code has it inside its caller
 idle	tidb-distsql::set_table_handles	4	the live code has it inside its caller
@@ -1012,7 +919,6 @@ idle	tidb-expr::new_function_try_fold	15	not judged
 idle	tidb-expr::new_function_with_init	16	not judged
 idle	tidb-expr::numeric_return_field_type	7	not judged
 idle	tidb-expr::pos_from_position_expr	14	the live code has it inside its caller
-idle	tidb-expr::projection_expressions_to_pb_list	15	not judged
 idle	tidb-expr::push_down_exprs_with_extra_info	11	not judged
 idle	tidb-expr::real_argument_type	10	not judged
 idle	tidb-expr::set_metadata	10	not judged
@@ -1088,7 +994,6 @@ idle	tidb-kv::get	4	not judged
 idle	tidb-kv::get_error	6	not judged
 idle	tidb-kv::get_min_inner_txn_start_ts	8	not judged
 idle	tidb-kv::inc_int64	14	the live code has it inside its caller
-idle	tidb-kv::new_query_cop_store_limiter	8	not judged
 idle	tidb-kv::next_until	10	the live code has it inside its caller
 idle	tidb-kv::ranges_in	19	not judged
 idle	tidb-kv::set_to_non_partitioned	7	the live code has it inside its caller
@@ -1187,7 +1092,6 @@ idle	tidb-model::replace_with_overlapping_partition_idx	13	the live code has it 
 idle	tidb-model::str_to_job_state	15	only the BR and Lightning commands call it
 idle	tidb-model::write_setting_duration_with_separators	10	only tests call it, in Go too
 idle	tidb-model::write_string_fragment	16	not judged
-idle	tidb-mviewutil::replace_refresh_source_ids	4	not judged
 idle	tidb-mvmap::fnv_hash64	8	not judged
 idle	tidb-mvmap::get	13	not judged
 idle	tidb-mvmap::get_entry_data	7	not judged
@@ -1211,7 +1115,6 @@ idle	tidb-objstore::read_file	4	not judged
 idle	tidb-objstore::rename	7	not judged
 idle	tidb-objstore::seek	8	not judged
 idle	tidb-objstore::try_lock_remote	7	only the BR and Lightning commands call it
-idle	tidb-objstore::validate_cloud_storage_uri	17	not judged
 idle	tidb-objstore::walk_dir	22	not judged
 idle	tidb-objstore::write	8	not judged
 idle	tidb-objstore::write_file	6	not judged
@@ -1222,11 +1125,9 @@ idle	tidb-parser-types::toggle_flag	4	the live code has it inside its caller
 idle	tidb-parser-util::unescape_char	7	the live code has it inside its caller
 idle	tidb-parser::match_one	7	not judged
 idle	tidb-parser::parse_hint	18	the live code has it inside its caller
-idle	tidb-parser::restore_without_db	5	not judged
 idle	tidb-placement::get_leader_dc	8	its feature is not ported (the drift register)
 idle	tidb-placement::is_valid_leader_rule	13	not judged
 idle	tidb-planner-cardinality::is_full_range_including_nulls	13	not judged
-idle	tidb-planner-cardinality::out_of_range_eq_selectivity	18	not judged
 idle	tidb-planner-core-base::realloc_for_cascades	4	not judged
 idle	tidb-planner-core-joinorder::try_annotate_ordered_leading	11	the live code has it inside its caller
 idle	tidb-planner-core-operator-logicalop::copy_agg_hints	4	only tests call it, in Go too
@@ -1282,8 +1183,6 @@ idle	tidb-ranger::detach_cond_and_build_range_for_partition	15	not judged
 idle	tidb-ranger::extract_eq_and_in_condition	14	not judged
 idle	tidb-ranger::intersect_ranges	17	the live code has it inside its caller
 idle	tidb-ranger::range_single_col_to_string	53	not judged
-idle	tidb-ranger::refine_integer_string_comparison	51	not judged
-idle	tidb-ranger::stringify_conds	23	not judged
 idle	tidb-redact::init_redact	8	only the BR and Lightning commands call it
 idle	tidb-redact::stream_backup_task_info	24	not judged
 idle	tidb-regexpr-router::add_rule	43	not judged
@@ -1328,14 +1227,12 @@ idle	tidb-schemacmp::restore_column_info_from_unwrapped	32	not judged
 idle	tidb-schemacmp::restore_index_info_from_unwrapped	40	not judged
 idle	tidb-schemacmp::restore_table_info_from_unwrapped	56	not judged
 idle	tidb-schemacmp::wrap_map_key_error	4	not judged
-idle	tidb-sem::is_invisible_table	46	not judged
 idle	tidb-server-internal-util::parse_length_encoded_bytes	18	the live code has it inside its caller
 idle	tidb-server::start_status_listener	16	not judged
 idle	tidb-session::active_job	20	not judged
 idle	tidb-session::append_mutations	27	not judged
 idle	tidb-session::approx_compile_plan_token_cnt	37	the global memory arbitrator is not ported
 idle	tidb-session::approx_parse_sql_token_cnt	110	the global memory arbitrator is not ported
-idle	tidb-session::check_bootstrapped	7	not judged
 idle	tidb-session::exec_restricted_stmt	15	not judged
 idle	tidb-session::exec_with_context	6	the live code has it inside its caller
 idle	tidb-session::for_store	9	not judged
@@ -1344,17 +1241,7 @@ idle	tidb-session::new	48	not judged
 idle	tidb-session::next_chunk	5	not judged
 idle	tidb-session::query	4	not judged
 idle	tidb-session::schema_state	31	not judged
-idle	tidb-sessionctx::with_connection_id	4	not judged
-idle	tidb-sessionctx::with_connection_info	4	not judged
-idle	tidb-sessionctx::with_current_db	4	not judged
-idle	tidb-sessionctx::with_enable_redact_log	4	not judged
-idle	tidb-sessionctx::with_index_usage_collector_of	21	not judged
-idle	tidb-sessionctx::with_mlog_commit_ts_estimation	4	not judged
-idle	tidb-sessionctx::with_readonly_user_vars	7	not judged
-idle	tidb-sessionctx::with_sql_mode	11	not judged
 idle	tidb-sessionctx::with_staleness	4	not judged
-idle	tidb-sessionctx::with_table_lock_context	4	not judged
-idle	tidb-sessionctx::with_user	4	not judged
 idle	tidb-sessmgr::statement_metadata	17	not judged
 idle	tidb-sessmgr::statement_state	8	not judged
 idle	tidb-set::insert	10	not judged
@@ -1464,7 +1351,6 @@ idle	tidb-unistore::set_event_listener	5	not judged
 idle	tidb-unistore::split_raw	16	not judged
 idle	tidb-util-disttask::find_server_info	6	not judged
 idle	tidb-util-serviceurl::normalize_service_url	4	only tests call it, in Go too
-idle	tidb-util::read_lines	15	not judged
 idle	tidb-variable::collect_allow_func_name_4_expression_index	4	the live code has it inside its caller
 idle	tidb-variable::default	20	not judged
 idle	tidb-watcher::add	11	not judged
@@ -1869,8 +1755,6 @@ same	tidb-planner::has_cte_consumer_in_sub_plan tidb-planner::has_limit	56	two q
 same	tidb-planner::resolve_indices_itself@resolve_indices.rs tidb-planner::resolve_indices_itself@resolve_indices.rs	32	Go's BasePhysicalAgg.ResolveIndices serves both aggregates; the two Rust structs have no common base
 same	tidb-planner::with_optimizer_cost_env@stmt_ctx.rs tidb-planner::with_optimizer_cost_env@stmt_ctx.rs	44	two types
 same	tidb-privilege::role_identities tikv-client-rs::group_ranges_modifications	41	both only map a list of pairs into a struct of two strings
-same	tidb-ranger::resolve@go_cases.rs tidb-ranger::resolve@go_cases.rs	95	each test names its own columns
-same	tidb-ranger::resolve_column@go_cases.rs tidb-ranger::resolve_column@go_cases.rs	67	each test names its own columns
 same	tidb-session::run_create_view tidb-session::run_set_tiflash_replica	45	two jobs
 same	tidb-syssession::i64 tidb-syssession::u64	95	two types
 same	tidb-unistore::bootstrap_with_multi_regions tikv-client-rs::bootstrap_with_multi_regions	124	Go has both

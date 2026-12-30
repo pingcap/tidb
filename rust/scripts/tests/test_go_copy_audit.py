@@ -308,12 +308,20 @@ class GoCopyAudit(unittest.TestCase):
         rust["c/src/lib.rs"] = function("second", "open")
         rust["b/src/main.rs"] = "use c::Heap;\nfn main() { a::first(1).second(); }\n"
         self.assertEqual(dead(rust), {"a::second", "a::third", "c::second"})
+        # A method in a macro has a type the text does not name.
+        rust["c/src/lib.rs"] = "macro_rules! m { () => {\n    pub fn second(\n        mut self) -> u64 {\n        self.open();\n        1\n    }\n} }\n"
+        self.assertNotIn("c::second", dead(rust))
         # The namesake in the caller's own file is the one it means.
-        rust["b/src/main.rs"] = "fn main() { a::run(); }\n"
-        rust["a/src/lib.rs"] = "fn run() { second(1); }\n" + function("second", "open")
+        rust = {"b/src/main.rs": "fn main() { a::run(); }\n"}
+        rust["a/src/lib.rs"] = "pub fn run() { second(1); }\n" + function("second", "open")
         rust["a/src/other.rs"] = function("second", "close")
         self.assertEqual({key for kind, key in self.copies(rust) if kind == "dead" and "other" in self.copies(rust)[kind, key][1]},
                          {"a::second"})
+        rust["a/src/lib.rs"] = "pub fn run() { other::second(1); }\n" + function("second", "open")
+        self.assertEqual(dead(rust), set())
+        # A file for tests.
+        rust["a/src/more.rs"] = "#![cfg(test)]\n" + function("fourth", "close")
+        self.assertEqual(dead(rust), set())
         # Support for tests has only tests to call it.
         rust = {"c/src/lib.rs": function("mock_row", "open"), "b/src/main.rs": "fn main() {}\n"}
         self.assertEqual(dead(rust), set())

@@ -371,13 +371,16 @@ def called_in_go(tree):
 TYPE_ITEM = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(struct|enum|trait|union)\s+(\w+)', re.M)
 IMPORT = re.compile(r'\buse\s+[^;]*;')
 WORD = re.compile(r'[A-Za-z_]\w*')
+TAKES_SELF = re.compile(r"\bfn\s+\w+\s*(?:<[^{;]*?>)?\s*\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b")
 # `.name`, but not the end of a range.
 CALLED_ON = re.compile(r'(?<!\.)\.\s*([a-z_]\w*)')
+IN_PATH = re.compile(r'::\s*([a-z_]\w*)')
 # Support for tests is no product code, whichever crate holds it.
 FOR_TESTS = re.compile(r'test|mock')
 # One function or type: the crate, file and line it is in, its code lines, the type
 # and the trait it belongs to, whether other crates see it, and the names it uses;
-# `.name` for one that is only called on a value, so names no free function.
+# `.name` for one that is only called on a value, so names no free function,
+# `::name` for one that a path names, which may be of another file.
 Item = collections.namedtuple("Item", "name place crate lines owner trait public words")
 
 
@@ -385,7 +388,7 @@ def names_in(code):
     """The names of a piece of code, as in Item.words."""
     called = set(CALLED_ON.findall(code))
     free = set(WORD.findall(CALLED_ON.sub(' ', code)))
-    return free | {'.' + name for name in called - free}
+    return free | {'.' + name for name in called - free} | {'::' + name for name in IN_PATH.findall(code)}
 
 
 def items():
@@ -408,6 +411,8 @@ def items():
                 continue
             spans.append((start, end))
             owner, trait = next(((owner, trait) for a, b, owner, trait in outer if a < start < b), ("", ""))
+            # A method in the body of a macro: of a type that is not known here.
+            owner = owner or ("?" if TAKES_SELF.search(code, start, end) else "")
             item = Item(name, place(start), crate, shape.code_lines(code, start, end), owner, trait,
                         "pub" in code[start:code.index("fn", start)], names_in(code[start:end]))
             functions.append(item)
@@ -485,7 +490,7 @@ def reached_in(_):
 
     def mention(word, crate, place):
         """A file's own item is meant before one of the same name elsewhere."""
-        word, on_value = word.lstrip('.'), word[0] == '.'
+        word, on_value, in_path = word.lstrip('.:'), word[0] == '.', word[0] == ':'
         for name in (word, *renamed.get((crate, word), ())):
             free = []
             for which in named.get(name, ()):
@@ -494,10 +499,10 @@ def reached_in(_):
                     reach(which)
                 elif not on_value and (item.crate == crate or item.public and item.crate in crates[crate]):
                     free.append(which)
-            for which in [one for one in free if file_of(functions[one]) == place] or free:
+            for which in [one for one in free if file_of(functions[one]) == place and not in_path] or free:
                 reach(which)
             seen = [which for which in typed.get(name, ()) if types[which].crate == crate or types[which].crate in crates[crate]]
-            for which in [one for one in seen if types[one].place == place] or seen:
+            for which in [one for one in seen if types[one].place == place and not in_path] or seen:
                 reach_type(which)
 
     starts = {id(item) for item in first}
