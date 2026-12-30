@@ -317,9 +317,9 @@ func TestDumpStatsDeltaMergeKeepsEarliestInitTime(t *testing.T) {
 	// 1) Create/analyze t and t_lock so stats_meta has baseline rows.
 	// 2) Lock t_lock's stats_meta row with FOR UPDATE to block the first DumpStatsDeltaToKV.
 	// 3) After the first dump initializes its deltas, wait past dumpStatsMaxDuration, write to t again,
-	//    and run a second dump to produce a later InitTime.
-	// 4) Release the lock, then dump before the second InitTime expires to verify the earlier
-	//    InitTime triggers flushing.
+	//    and run a second dump, which leaves t to the first one.
+	// 4) Release the lock, then dump again less than dumpStatsMaxDuration after the second dump,
+	//    so that only the InitTime of the first dump is old enough to trigger flushing.
 	// 5) Before the first dump commits, load a t_other version newer than its start_ts + 5 * lease,
 	//    then verify the stats cache still loads the t_lock row of the first dump.
 	// 6) Verify the statement summary records the lock wait of the first dump's select ... for update.
@@ -497,9 +497,18 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 	default:
 	}
 
-	// Dumps of t1 and of all tables return before the first dump has written t1.
-	require.NoError(t, h.DumpStatsDeltaToKV(true, t1ID))
-	require.NoError(t, h.DumpStatsDeltaToKV(true))
+	// Dumps of t1 and of all tables find no new change, but they wait until the first dump has written t1.
+	waitErr := make(chan error, 2)
+	for _, ids := range [][]int64{{t1ID}, nil} {
+		go func() {
+			waitErr <- h.DumpStatsDeltaToKV(true, ids...)
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, waitErr)
+	// The periodic dump does not wait. It leaves a new change of t1 to the waiting dumps.
+	tk.MustExec("insert into t1 values (3)")
+	require.NoError(t, h.DumpStatsDeltaToKV(false))
 
 	// The second dump writes t2, which is in the same table ID bucket as t1.
 	tk.MustExec("insert into t2 values (2)")
@@ -533,10 +542,12 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 
 	tkLock.MustExec("rollback")
 	require.NoError(t, <-dump1Err)
+	require.NoError(t, <-waitErr)
+	require.NoError(t, <-waitErr)
 	require.NoError(t, <-dump2Err)
 	require.NoError(t, <-verErr)
 	tk.MustQuery("select table_id, modify_count from mysql.stats_meta where table_id in (?, ?) order by table_id", t1ID, t2ID).
-		Check(testkit.Rows(fmt.Sprintf("%d 1", t1ID), fmt.Sprintf("%d 1", t2ID)))
+		Check(testkit.Rows(fmt.Sprintf("%d 2", t1ID), fmt.Sprintf("%d 1", t2ID)))
 
 	// One sweep has taken the change of t1, but cannot merge it yet. The other one ends before that.
 	list := usage.NewSessionStatsList()
