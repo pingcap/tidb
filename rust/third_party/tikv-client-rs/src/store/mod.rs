@@ -30,7 +30,7 @@ pub use self::client::KvRpcClient;
 pub(crate) use self::client::RpcClient;
 pub use self::client::TikvConnect;
 #[allow(unused_imports)]
-pub use self::command::{BatchCommandRequest, BatchCommandResponse, CommandType};
+pub use self::command::CommandType;
 pub use self::endpoint::EndpointType;
 pub use self::errors::HasKeyErrors;
 pub use self::errors::HasRegionError;

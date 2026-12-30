@@ -2054,13 +2054,10 @@ mod resource_control_patch_tests {
 
     #[test]
     fn the_batch_copy_carries_the_patch() {
+        use super::batched_get;
         let get = kvrpcpb::GetRequest { key: b"key".to_vec(), ..Default::default() };
         let patch = &patches()[2];
-        let Some(crate::store::BatchCommandRequest::Get(sent)) =
-            crate::store::BatchCommandRequest::from_store_request(&get, Some(patch))
-        else {
-            panic!("a get batches");
-        };
+        let sent = batched_get(&get, Some(patch));
         let control = sent.context.and_then(|context| context.resource_control_context).expect("patched");
         assert_eq!(control.override_priority, 16);
         assert_eq!(control.penalty.map(|penalty| penalty.r_r_u), Some(1.5));
@@ -2446,15 +2443,10 @@ mod tests {
         }
 
         let get = kvrpcpb::GetRequest::default();
-        let batch = crate::store::BatchCommandRequest::from_store_request(&get, None)
-            .expect("Get is source-batchable")
-            .into_proto();
-        assert!(matches!(
-            batch.cmd,
-            Some(tikvpb::batch_commands_request::request::Cmd::Get(request))
-                if request.context.as_ref().unwrap().request_origin
-                    == kvrpcpb::RequestOrigin::TiDb as i32
-        ));
+        assert_eq!(
+            batched_get(&get, None).context.unwrap().request_origin,
+            kvrpcpb::RequestOrigin::TiDb as i32
+        );
 
         set_default_request_origin(kvrpcpb::RequestOrigin::Unknown);
         let mut explicit = kvrpcpb::GetRequest::default();
@@ -2526,7 +2518,7 @@ mod tests {
                 }),
                 ..Default::default()
             }));
-            let Some(batch) = crate::store::BatchCommandRequest::from_store_request(&*request, None)
+            let Some(batch) = crate::store::command::EncodedBatchCommand::from_store_request(&*request, None)
             else {
                 continue;
             };
@@ -2541,9 +2533,7 @@ mod tests {
                 ..Default::default()
             }));
             assert_eq!(batch.store_id(), store_id);
-            handles.push(std::thread::spawn(move || {
-                batch.into_proto().encode_to_vec()
-            }));
+            handles.push(std::thread::spawn(move || batch.framed().to_vec()));
         }
 
         assert_eq!(handles.len(), 29, "source batchable command matrix drifted");
@@ -2882,5 +2872,17 @@ mod tests {
         };
         assert_eq!(drained(false), Some(charged));
         assert_eq!(drained(true), None);
+    }
+}
+
+/// `get` as TiKV decodes it from a batch.
+#[cfg(test)]
+fn batched_get(get: &kvrpcpb::GetRequest, patch: Option<&ResourceControlPatch>) -> kvrpcpb::GetRequest {
+    let encoded = super::command::EncodedBatchCommand::from_store_request(get, patch).expect("a get batches");
+    let batch: tikvpb::BatchCommandsRequest =
+        prost::Message::decode(encoded.framed()).expect("a batch's repeated field");
+    match batch.requests.into_iter().next().and_then(|request| request.cmd) {
+        Some(tikvpb::batch_commands_request::request::Cmd::Get(get)) => get,
+        other => panic!("a get was sent as {other:?}"),
     }
 }

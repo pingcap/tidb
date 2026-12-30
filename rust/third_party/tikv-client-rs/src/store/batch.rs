@@ -26,10 +26,7 @@ use super::command::{
     BatchStreamProgress,
 };
 use super::priority_queue::{PriorityItem, PriorityQueue};
-#[cfg(test)]
-use super::BatchCommandRequest;
 use super::command::EncodedBatchCommand;
-use super::BatchCommandResponse;
 use crate::async_util::Cancellation;
 use crate::retry::{RetryBackoffer, BO_TIKV_RPC};
 use crate::stats::{
@@ -1334,7 +1331,7 @@ impl BatchCommandsWorker {
     /// `storeMetrics.batchReqStage`).
     /// Synchronous non-blocking fast path for submitting a batch command when
     /// the bounded queue has capacity, avoiding `tokio::select!` and timer
-    /// registration on the send path and keeping `BatchCommandRequest` out of
+    /// registration on the send path and keeping the encoded command out of
     /// caller async state machines.
     pub(crate) fn try_submit_with_stage_metrics(
         &self,
@@ -1586,10 +1583,10 @@ fn receive_batch_response_logged(
                        summary: &mut BatchReceiveSummary,
                        log_context: &mut BatchRecvLog<'_>| {
         summary.highest_request_id = Some(summary.highest_request_id.map_or(id, |max| max.max(id)));
-        let cmd_type = BatchCommandResponse::go_cmd_type(resp.cmd.as_ref());
+        let cmd_type = super::command::go_cmd_type(resp.cmd.as_ref());
         let disposition = BatchPendingResponses::deliver_entry(
             entry,
-            BatchCommandResponse::from_proto(resp),
+            super::command::from_batch_commands_response(resp),
             response_received_at,
             |telemetry| {
                 if let Some(context) = telemetry.client_spans() {
@@ -3170,6 +3167,7 @@ impl BatchCommandsBuilder {
 #[cfg(test)]
 mod encoded_frame_tests {
     use super::*;
+    use crate::proto::tikvpb::batch_commands_request::request::Cmd;
     use crate::proto::{coprocessor, kvrpcpb};
     use prost::Message as _;
 
@@ -3190,36 +3188,70 @@ mod encoded_frame_tests {
     }
 
     /// Every command a batch carries, with a context and with none, some
-    /// with payload beyond the context.
-    fn requests(origin: kvrpcpb::RequestOrigin) -> Vec<Box<dyn crate::store::Request>> {
-        let mut all: Vec<Box<dyn crate::store::Request>> = Vec::new();
+    /// with payload beyond the context; and what TiKV is to decode for it
+    /// once `patch` and the process's origin are in its context.
+    fn requests(
+        origin: kvrpcpb::RequestOrigin,
+        patch: Option<&crate::store::ResourceControlPatch>,
+    ) -> Vec<(Box<dyn crate::store::Request>, Cmd)> {
+        let mut all: Vec<(Box<dyn crate::store::Request>, Cmd)> = Vec::new();
+        macro_rules! add {
+            ($variant:ident, $request:expr) => {{
+                let request = $request;
+                let mut sent = request.clone();
+                if let Some(patch) = patch {
+                    crate::store::Request::apply_resource_control_patch(&mut sent, patch);
+                }
+                crate::store::request::fill_context_default_request_origin(&mut sent.context);
+                all.push((Box::new(request), Cmd::$variant(sent)));
+            }};
+        }
         macro_rules! both {
-            ($($type:ty),+ $(,)?) => {$(
-                all.push(Box::new(<$type>::default()));
+            ($($variant:ident($type:ty)),+ $(,)?) => {$(
+                add!($variant, <$type>::default());
                 let mut with_context = <$type>::default();
                 with_context.context = Some(context(origin));
-                all.push(Box::new(with_context));
+                add!($variant, with_context);
             )+};
         }
         both!(
-            kvrpcpb::GetRequest, kvrpcpb::ScanRequest, kvrpcpb::PrewriteRequest, kvrpcpb::CommitRequest,
-            kvrpcpb::CleanupRequest, kvrpcpb::BatchGetRequest, kvrpcpb::BatchRollbackRequest,
-            kvrpcpb::ScanLockRequest, kvrpcpb::ResolveLockRequest, kvrpcpb::GcRequest,
-            kvrpcpb::DeleteRangeRequest, kvrpcpb::RawGetRequest, kvrpcpb::RawBatchGetRequest,
-            kvrpcpb::RawPutRequest, kvrpcpb::RawBatchPutRequest, kvrpcpb::RawDeleteRequest,
-            kvrpcpb::RawBatchDeleteRequest, kvrpcpb::RawDeleteRangeRequest, kvrpcpb::RawScanRequest,
-            coprocessor::Request, kvrpcpb::PessimisticLockRequest, kvrpcpb::PessimisticRollbackRequest,
-            kvrpcpb::CheckTxnStatusRequest, kvrpcpb::CheckSecondaryLocksRequest, kvrpcpb::TxnHeartBeatRequest,
-            kvrpcpb::FlashbackToVersionRequest, kvrpcpb::PrepareFlashbackToVersionRequest,
-            kvrpcpb::FlushRequest, kvrpcpb::BufferBatchGetRequest,
+            Get(kvrpcpb::GetRequest),
+            Scan(kvrpcpb::ScanRequest),
+            Prewrite(kvrpcpb::PrewriteRequest),
+            Commit(kvrpcpb::CommitRequest),
+            Cleanup(kvrpcpb::CleanupRequest),
+            BatchGet(kvrpcpb::BatchGetRequest),
+            BatchRollback(kvrpcpb::BatchRollbackRequest),
+            ScanLock(kvrpcpb::ScanLockRequest),
+            ResolveLock(kvrpcpb::ResolveLockRequest),
+            Gc(kvrpcpb::GcRequest),
+            DeleteRange(kvrpcpb::DeleteRangeRequest),
+            RawGet(kvrpcpb::RawGetRequest),
+            RawBatchGet(kvrpcpb::RawBatchGetRequest),
+            RawPut(kvrpcpb::RawPutRequest),
+            RawBatchPut(kvrpcpb::RawBatchPutRequest),
+            RawDelete(kvrpcpb::RawDeleteRequest),
+            RawBatchDelete(kvrpcpb::RawBatchDeleteRequest),
+            RawDeleteRange(kvrpcpb::RawDeleteRangeRequest),
+            RawScan(kvrpcpb::RawScanRequest),
+            Coprocessor(coprocessor::Request),
+            PessimisticLock(kvrpcpb::PessimisticLockRequest),
+            PessimisticRollback(kvrpcpb::PessimisticRollbackRequest),
+            CheckTxnStatus(kvrpcpb::CheckTxnStatusRequest),
+            CheckSecondaryLocks(kvrpcpb::CheckSecondaryLocksRequest),
+            TxnHeartBeat(kvrpcpb::TxnHeartBeatRequest),
+            FlashbackToVersion(kvrpcpb::FlashbackToVersionRequest),
+            PrepareFlashbackToVersion(kvrpcpb::PrepareFlashbackToVersionRequest),
+            Flush(kvrpcpb::FlushRequest),
+            BufferBatchGet(kvrpcpb::BufferBatchGetRequest),
         );
-        all.push(Box::new(kvrpcpb::GetRequest {
+        add!(Get, kvrpcpb::GetRequest {
             context: Some(context(origin)),
             key: b"k1".to_vec(),
             version: 42,
             need_commit_ts: true,
-        }));
-        all.push(Box::new(kvrpcpb::PrewriteRequest {
+        });
+        add!(Prewrite, kvrpcpb::PrewriteRequest {
             context: Some(context(origin)),
             mutations: vec![kvrpcpb::Mutation { op: 1, key: b"k".to_vec(), value: b"v".to_vec(), ..Default::default() }],
             primary_lock: b"k".to_vec(),
@@ -3227,23 +3259,27 @@ mod encoded_frame_tests {
             lock_ttl: 3000,
             secondaries: vec![b"s".to_vec()],
             ..Default::default()
-        }));
-        all.push(Box::new(kvrpcpb::CommitRequest {
+        });
+        add!(Commit, kvrpcpb::CommitRequest {
             context: Some(context(origin)),
             start_version: 5,
             keys: vec![b"k".to_vec(), b"l".to_vec()],
             commit_version: 6,
             ..Default::default()
-        }));
-        all.push(Box::new(tikvpb::BatchCommandsEmptyRequest { test_id: 9, delay_time: 1 }));
-        all.push(Box::new(kvrpcpb::GetHealthFeedbackRequest::default()));
-        all.push(Box::new(kvrpcpb::BroadcastTxnStatusRequest::default()));
+        });
+        macro_rules! add_plain {
+            ($variant:ident, $request:expr) => {
+                all.push((Box::new($request), Cmd::$variant($request)));
+            };
+        }
+        add_plain!(Empty, tikvpb::BatchCommandsEmptyRequest { test_id: 9, delay_time: 1 });
+        add_plain!(GetHealthFeedback, kvrpcpb::GetHealthFeedbackRequest::default());
+        add_plain!(BroadcastTxnStatus, kvrpcpb::BroadcastTxnStatusRequest::default());
         all
     }
 
-    /// The frame bytes the typed path sent (the request copied, patched and
-    /// converted, then the generated message encoded) and the encoded path's,
-    /// for every batch command, without and with a resource-control patch,
+    /// The bytes of the generated message, encoded by prost from a patched copy
+    /// of the request, and the submitted encoding's, for every batch command, without and with a resource-control patch,
     /// with the request's own origin and with the process default filling it.
     #[test]
     fn encoded_frames_match_the_typed_frames_byte_for_byte() {
@@ -3258,15 +3294,11 @@ mod encoded_frame_tests {
         ] {
             crate::store::request::set_default_request_origin(default);
             for patch in [None, Some(&patch)] {
-                let requests = requests(origin);
+                let (requests, commands): (Vec<_>, Vec<_>) = requests(origin, patch).into_iter().unzip();
                 let typed = tikvpb::BatchCommandsRequest {
-                    requests: requests
-                        .iter()
-                        .map(|request| {
-                            BatchCommandRequest::from_store_request(&**request, patch)
-                                .expect("a batch command")
-                                .into_proto()
-                        })
+                    requests: commands
+                        .into_iter()
+                        .map(|cmd| tikvpb::batch_commands_request::Request { cmd: Some(cmd) })
                         .collect(),
                     request_ids: (1..=requests.len() as u64).collect(),
                     client_send_time_ns: 1_700_000_000_000_000_000,
@@ -3526,11 +3558,12 @@ mod tests {
         }
     }
 
-    fn empty(id: u64) -> BatchCommandRequest {
-        BatchCommandRequest::Empty(tikvpb::BatchCommandsEmptyRequest {
-            test_id: id,
-            delay_time: 0,
-        })
+    fn encoded(request: &dyn crate::store::Request) -> EncodedBatchCommand {
+        EncodedBatchCommand::from_store_request(request, None).expect("a batch command")
+    }
+
+    fn empty(id: u64) -> EncodedBatchCommand {
+        encoded(&tikvpb::BatchCommandsEmptyRequest { test_id: id, delay_time: 0 })
     }
 
     fn queued_entry(builder: &mut BatchCommandsBuilder, id: u64) -> Box<BatchCommandEntry> {
@@ -4302,10 +4335,7 @@ mod tests {
         let _first = builder.push(empty(1), 0, "");
         let _second = builder.push(empty(2), 0, "store-2");
         let _third = builder.push(
-            BatchCommandRequest::Get(kvrpcpb::GetRequest {
-                key: b"key".to_vec(),
-                ..Default::default()
-            }),
+            encoded(&kvrpcpb::GetRequest { key: b"key".to_vec(), ..Default::default() }),
             0,
             "",
         );
@@ -4570,7 +4600,7 @@ mod tests {
         assert_eq!(
             pending.complete(
                 1,
-                BatchCommandResponse::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 1 })
+                Box::new(tikvpb::BatchCommandsEmptyResponse { test_id: 1 })
             ),
             BatchResponseDisposition::Delivered
         );
@@ -4597,7 +4627,7 @@ mod tests {
         assert_eq!(
             pending.complete(
                 2,
-                BatchCommandResponse::Empty(tikvpb::BatchCommandsEmptyResponse { test_id: 2 })
+                Box::new(tikvpb::BatchCommandsEmptyResponse { test_id: 2 })
             ),
             BatchResponseDisposition::Outdated
         );
