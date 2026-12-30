@@ -945,6 +945,47 @@ func TestTiDBMemQuotaQuery(t *testing.T) {
 	sv := GetSysVar(vardef.TiDBMemQuotaQuery)
 	vars := NewSessionVars(nil)
 
+	memory.SetupGlobalMemArbitratorForTest(t.TempDir())
+	defer memory.CleanupGlobalMemArbitratorForTest()
+	memory.SetGlobalMemArbitratorWorkMode(memory.ArbitratorModeDisableName)
+	require.Equal(t, "-2", sv.Value)
+	oldLimit := memory.ServerMemoryLimit.Load()
+	memory.ServerMemoryLimit.Store(8 << 30)
+	defer memory.ServerMemoryLimit.Store(oldLimit)
+
+	require.False(t, memory.UsingGlobalMemArbitration())
+	require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, "-2"))
+	require.Equal(t, int64(vardef.DefTiDBMemQuotaQuery), vars.MemQuotaQuery)
+	require.Equal(t, int64(vardef.DefTiDBMemQuotaQuery), vars.MemTracker.GetBytesLimit())
+
+	require.True(t, memory.SetGlobalMemArbitratorWorkMode(memory.ArbitratorModePriorityName))
+	require.True(t, memory.UsingGlobalMemArbitration())
+	require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, "-2"))
+	require.Equal(t, int64(4<<30), vars.MemQuotaQuery)
+	require.Equal(t, int64(4<<30), vars.MemTracker.GetBytesLimit())
+	value, ok := vars.GetSystemVar(vardef.TiDBMemQuotaQuery)
+	require.True(t, ok)
+	require.Equal(t, "-2", value)
+
+	memory.ServerMemoryLimit.Store(12 << 30)
+	require.Equal(t, int64(4<<30), vars.MemQuotaQuery)
+	require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, "-2"))
+	require.Equal(t, int64(6<<30), vars.MemQuotaQuery)
+	for _, tc := range []struct {
+		limit uint64
+		quota int64
+	}{{0, 0}, {512 << 20, 1 << 30}, {2 << 30, 1 << 30}} {
+		memory.ServerMemoryLimit.Store(tc.limit)
+		require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, "-2"))
+		require.Equal(t, tc.quota, vars.MemQuotaQuery)
+	}
+	for _, val := range []string{"0", "-1", "1024", "1073741824"} {
+		require.NoError(t, vars.SetSystemVar(vardef.TiDBMemQuotaQuery, val))
+		expected, err := strconv.ParseInt(val, 10, 64)
+		require.NoError(t, err)
+		require.Equal(t, expected, vars.MemQuotaQuery)
+	}
+
 	for _, scope := range []vardef.ScopeFlag{vardef.ScopeGlobal, vardef.ScopeSession} {
 		newVal := 32 * 1024 * 1024
 		val, err := sv.Validate(vars, fmt.Sprintf("%d", newVal), scope)
@@ -952,8 +993,8 @@ func TestTiDBMemQuotaQuery(t *testing.T) {
 		require.NoError(t, err)
 
 		// min value out of range
-		newVal = -2
-		expected := -1
+		newVal = -3
+		expected := -2
 		val, err = sv.Validate(vars, fmt.Sprintf("%d", newVal), scope)
 		// expected to truncate
 		require.Equal(t, val, fmt.Sprintf("%d", expected))
