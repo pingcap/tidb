@@ -297,6 +297,17 @@ func TestPointGetId(t *testing.T) {
 		// Test explain format = 'plan_tree' result is useless, plan id will be reset when running `explain`.
 		require.Equal(t, 1, p.ID())
 	}
+
+	// _tidb_rowid after a regular column
+	tk.MustExec("drop table t")
+	tk.MustExec("create table t (k int unique, v int, unique key kv(k, v))")
+	tk.MustExec("insert into t values (1, 10), (2, 20)")
+	for _, where := range []string{"k in (1, 2)", "(k, v) in ((1, 10), (2, 20))"} {
+		tk.MustQuery("explain format = 'brief' select k, _tidb_rowid from t where " + where).CheckContain("Batch_Point_Get")
+		tk.MustQuery("select k, _tidb_rowid from t where " + where).Sort().Check(testkit.Rows("1 1", "2 2"))
+		tk.MustQuery("select _tidb_rowid, k from t where " + where).Sort().Check(testkit.Rows("1 1", "2 2"))
+		tk.MustQuery("select *, _tidb_rowid, _tidb_rowid from t where " + where).Sort().Check(testkit.Rows("1 10 1 1", "2 20 2 2"))
+	}
 }
 
 func TestIssue20692(t *testing.T) {

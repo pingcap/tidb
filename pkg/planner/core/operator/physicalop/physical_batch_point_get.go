@@ -564,7 +564,10 @@ func (p *BatchPointGetPlan) Init(ctx base.PlanContext, stats *property.StatsInfo
 	p.SetSchema(schema)
 	p.SetOutputNames(names)
 	p.SetStats(stats)
-	p.Columns = ExpandVirtualColumn(p.Columns, p.Schema(), p.TblInfo.Columns)
+	// The fast path only handles tables without generated columns and leaves Columns empty, so there is nothing to expand.
+	if len(p.Columns) > 0 {
+		p.Columns = ExpandVirtualColumn(p.Columns, p.Schema(), p.TblInfo.Columns)
+	}
 	return p
 }
 
