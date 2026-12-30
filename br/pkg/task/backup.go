@@ -718,7 +718,7 @@ func RunBackup(c context.Context, g glue.Glue, cmdName string, cfg *BackupConfig
 				log.Info("failpoint progress-call-back injected")
 				atomic.AddUint64(&progressCount, 1)
 				if fileName, ok := v.(string); ok {
-					f, osErr := os.OpenFile(fileName, os.O_CREATE|os.O_WRONLY, os.ModePerm)
+					f, osErr := os.OpenFile(fileName, os.O_CREATE|os.O_WRONLY, os.ModePerm) // #nosec G302 -- failpoint-only marker file
 					if osErr != nil {
 						log.Warn("failed to create file", zap.Error(osErr))
 					}

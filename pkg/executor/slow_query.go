@@ -1340,7 +1340,7 @@ func (e *slowQueryRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Co
 			return err2
 		}
 		totalFileNum++
-		file, err := os.OpenFile(path, os.O_RDONLY, os.ModePerm)
+		file, err := os.Open(path)
 		if err != nil {
 			return handleErr(err)
 		}

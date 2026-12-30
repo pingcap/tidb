@@ -1995,7 +1995,7 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 			if !ok {
 				return
 			}
-			_, osErr := os.OpenFile(fileName, os.O_CREATE|os.O_WRONLY, os.ModePerm)
+			_, osErr := os.OpenFile(fileName, os.O_CREATE|os.O_WRONLY, os.ModePerm) // #nosec G302 -- failpoint-only marker file
 			if osErr != nil {
 				log.Warn("failed to create file", zap.Error(osErr))
 				return
