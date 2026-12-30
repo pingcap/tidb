@@ -1713,6 +1713,34 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 }
 
 func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
+	t.Run("concurrent invisible index rolls back staged index", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("create database test_db_state")
+		const sql = "alter table t drop primary key, add index ia(a)"
+		var published atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate", func(job, proxy *model.Job) {
+			if job.Query == sql && proxy.Type == model.ActionAddIndex && proxy.Error == nil {
+				published.Store(true)
+			}
+		})
+		testControlParallelExecSQL(t, tk, store, dom,
+			"alter table t add primary key(d) nonclustered, add unique index ud(d)",
+			"alter table t alter index ud invisible",
+			sql,
+			func(err1, err2 error) {
+				require.NoError(t, err1)
+				require.ErrorContains(t, err2, "3522")
+				require.True(t, published.Load())
+				rows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test_db_state' and table_name='t'").Rows()
+				id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+				require.NoError(t, err)
+				meta := testGetTable(t, dom, id).Meta()
+				require.Nil(t, meta.FindIndexByName("ia"))
+				require.Equal(t, model.StatePublic, meta.FindIndexByName("primary").State)
+				tk.MustExec("admin check table t")
+			})
+	})
 	t.Run("rename after concurrent add primary key", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := testkit.NewTestKit(t, store)
@@ -1761,9 +1789,20 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 }
 
 func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
-	t.Run("nullable unique index can become invisible", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	store := testkit.CreateMockStore(t)
+	t.Run("invisible unique index", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
+		tk.MustExec("create table vis(a int,b int not null,primary key(a) nonclustered,unique index ib(b) invisible)")
+		tk.MustGetErrCode("alter table vis drop primary key, add index ia(a)", errno.ErrPKIndexCantBeInvisible)
+		tk.MustExec("alter table vis drop primary key, drop index ib")
+		tk.MustQuery("show index from vis").Check(testkit.Rows())
+		tk.MustExec("alter table vis add unique index idx(b) invisible, add primary key(b) nonclustered")
+	})
+	t.Run("nullable unique index can become invisible", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		defer tk.MustExec("drop table if exists t")
 		tk.MustExec("create table t(a int not null, unique index ua(a))")
 		tk.MustExec("alter table t modify column a int null, alter index ua invisible")
 		tk.MustQuery("select is_nullable from information_schema.columns where table_schema='test' and table_name='t' and column_name='a'").
@@ -1773,7 +1812,7 @@ func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t(a int, index ia(a))")
 	require.ErrorContains(t, tk.ExecToErr("alter table t rename index ia to IA, drop index ia"), "operate same index 'ia'")

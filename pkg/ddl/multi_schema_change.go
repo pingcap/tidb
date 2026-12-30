@@ -323,6 +323,25 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			actionTypes = append(actionTypes, sub.Type)
 		}
 		jobCtx.deferStorageClassTransitionStaging = false
+		// Only the complete batch reveals which public index is the effective primary key.
+		tblInfo, err = getTableInfo(metaMut, job.TableID, job.SchemaID)
+		if err != nil {
+			return discardBatch(err)
+		}
+		public := *tblInfo
+		public.Indices = make([]*model.IndexInfo, 0, len(tblInfo.Indices))
+		for _, idx := range tblInfo.Indices {
+			if idx.State == model.StatePublic {
+				public.Indices = append(public.Indices, idx)
+			}
+		}
+		if err := checkInvisibleIndexOnPK(&public); err != nil {
+			// Roll back staged reorg work from the pre-batch sub-job states.
+			jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
+				markMultiSchemaRollingback(restored, toTError(err))
+			})
+			return 0, err
+		}
 		if len(actionTypes) > 1 {
 			// Publish every related table updated under the shared schema version.
 			diff.Version = ver
@@ -437,6 +456,10 @@ func handleRevertibleException(job *model.Job, subJob *model.SubJob, err *terror
 	if subJob.IsNormal() {
 		return
 	}
+	markMultiSchemaRollingback(job, err)
+}
+
+func markMultiSchemaRollingback(job *model.Job, err *terror.Error) {
 	job.State = model.JobStateRollingback
 	job.Error = err
 	// Flush the cancelling state and cancelled state to sub-jobs.
