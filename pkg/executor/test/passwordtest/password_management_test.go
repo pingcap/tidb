@@ -900,7 +900,6 @@ func TestPasswordMySQLCompatibility(t *testing.T) {
 
 func TestLegacyMalformedPasswordHistoryUpgrade(t *testing.T) {
 	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
 
 	// Exact 70-byte rounds_2_digits_70 fixture accepted prior to strict hash validation.
 	legacyHash := "$A$05$01234567890123456789" + strings.Repeat("a", 44)
@@ -913,6 +912,7 @@ func TestLegacyMalformedPasswordHistoryUpgrade(t *testing.T) {
 		{"sm3", mysql.AuthTiDBSM3Password},
 	} {
 		t.Run(p.tag, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
 			// Case A: ALTER USER recovers and prunes the legacy malformed row.
 			u1 := "legacy_hist_alt_" + p.tag
 			tk.MustExec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' BY 'valid1' PASSWORD HISTORY 2", u1, p.plugin))
