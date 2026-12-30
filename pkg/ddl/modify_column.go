@@ -1068,11 +1068,12 @@ func (c *mvExprChangeChecker) checkPredicate(
 		}
 	}
 	// Preserve dependencies such as IS NULL on a previously NOT NULL column.
-	oldExpr, _, err := buildMViewSingleTableExpr(sctx, baseName, alias, before, sel.Where, expression.WithDisableConstantFolding())
+	ctx := sctx.GetExprCtx()
+	oldExpr, err := expression.BuildSimpleExpr(ctx, sel.Where, mviewExprInput(ctx, baseName, alias, before), expression.WithDisableConstantFolding())
 	if err != nil {
 		return err
 	}
-	newExpr, _, err := buildMViewSingleTableExpr(sctx, baseName, alias, base, sel.Where, expression.WithDisableConstantFolding())
+	newExpr, err := expression.BuildSimpleExpr(ctx, sel.Where, mviewExprInput(ctx, baseName, alias, base), expression.WithDisableConstantFolding())
 	if err != nil {
 		return err
 	}

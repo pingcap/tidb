@@ -105,6 +105,43 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 		tk.MustQuery("select * from mv_week").Check(testkit.Rows("1 2"))
 	})
 
+	t.Run("virtual column determinism", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set default_week_format = 3")
+		tk.MustExec(`create table t_mv_virtual (
+			k int not null, tm time, d date,
+			cast_dt datetime as (cast(tm as datetime)) virtual,
+			implicit_dt datetime as (tm) virtual,
+			folded_dt datetime as (if(1, d, cast(tm as datetime))) virtual,
+			unlogged_dt datetime as (cast(tm as datetime)) virtual,
+			indirect_dt datetime as (unlogged_dt + interval 1 second) virtual,
+			any_k int as (any_value(k)) virtual,
+			stored_dt datetime as (cast(tm as datetime)) stored,
+			safe_dt datetime as (stored_dt + interval 1 second) virtual,
+			w int as (week(d)) virtual)`)
+		tk.MustExec("create materialized view log on t_mv_virtual (k, cast_dt, implicit_dt, folded_dt, indirect_dt, any_k, safe_dt, w)")
+		tk.MustExec("insert into t_mv_virtual (k, tm, d) values (1, '12:00:00', '2023-01-01')")
+
+		for _, tt := range []struct{ invalidCol, query string }{
+			{"cast_dt", "(k, cnt) as select k, count(*) from t_mv_virtual t where t.cast_dt is not null group by k"},
+			{"implicit_dt", "(dt, cnt) as select implicit_dt, count(*) from t_mv_virtual group by implicit_dt"},
+			{"folded_dt", "(k, c, cnt) as select k, count(folded_dt), count(*) from t_mv_virtual group by k"},
+			{"unlogged_dt", "(dt, cnt) as select indirect_dt, count(*) from t_mv_virtual group by indirect_dt"},
+			{"any_k", "(k, cnt) as select k, count(*) from t_mv_virtual where any_k > 0 group by k"},
+		} {
+			t.Run(tt.invalidCol, func(t *testing.T) {
+				err := tk.ExecToErr("create materialized view mv_" + tt.invalidCol + " " + tt.query)
+				require.ErrorContains(t, err, "virtual generated column "+tt.invalidCol+" must be deterministic")
+			})
+		}
+
+		// Stored values stop the dependency chain, and WEEK's mode was fixed at table creation.
+		tk.MustExec("set default_week_format = 0")
+		tk.MustExec("create materialized view mv_safe (k, cnt) refresh fast as select k, count(*) from t_mv_virtual where safe_dt is not null and w = 52 group by k")
+		tk.MustQuery("select * from mv_safe").Check(testkit.Rows("1 1"))
+	})
+
 	// COUNT(column) is supported when the required COUNT(*)/COUNT(1) is also present.
 	tk.MustExec("create materialized view mv_count_column (a, cnt_b, cnt) as select a, count(b), count(1) from t_mv_validation group by a")
 	tk.MustQuery("select a, cnt_b, cnt from mv_count_column order by a").Check(testkit.Rows("1 2 2", "2 1 1"))

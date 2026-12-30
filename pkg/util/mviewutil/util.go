@@ -91,9 +91,12 @@ func (defaultExprChecker) Leave(n ast.Node) bool {
 	return !isDefault
 }
 
-// CheckVirtualColumnDefaults rejects DEFAULT(column) reachable through virtual
-// columns used by the view. Stored values are not recomputed when a default changes.
-func CheckVirtualColumnDefaults(cols map[string]*model.ColumnInfo, usedCols map[string]struct{}) error {
+// CheckVirtualColumns rejects DEFAULT(column) and checks each virtual expression
+// reachable from the view once. Stored columns are not recomputed on read.
+func CheckVirtualColumns(
+	cols map[string]*model.ColumnInfo, usedCols map[string]struct{},
+	checkExpr func(*model.ColumnInfo, ast.ExprNode) error,
+) error {
 	checked := make(map[string]struct{})
 	var check func(string) error
 	check = func(name string) error {
@@ -112,6 +115,9 @@ func CheckVirtualColumnDefaults(cols map[string]*model.ColumnInfo, usedCols map[
 		}
 		if !ast.Walk(expr, defaultExprChecker{}) {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column %s", col.Name.O)
+		}
+		if err := checkExpr(col, expr); err != nil {
+			return err
 		}
 		for dep := range col.Dependences {
 			if err := check(dep); err != nil {
