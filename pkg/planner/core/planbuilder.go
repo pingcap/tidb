@@ -6602,22 +6602,42 @@ func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (st
 // checkCrossDBBindingPrivileges checks the privileges on a cross-db binding like `select * from *.t`.
 // The wildcard stands for any database, so it requires the privileges at the global level.
 func checkCrossDBBindingPrivileges(vars *variable.SessionVars, pm privilege.Manager, stmt ast.StmtNode) error {
-	privs := []mysql.PrivilegeType{mysql.SelectPriv}
+	// Only CTE names have no database after this, and they don't need any privileges.
+	stmt, err := parser.New().ParseOneStmt(utilparser.RestoreWithDefaultDB(stmt, "*", ""), "", "")
+	if err != nil {
+		return err
+	}
+	var writePrivs []mysql.PrivilegeType
+	var writeTables []*ast.TableName
 	switch x := stmt.(type) {
 	case *ast.InsertStmt:
-		privs = append(privs, mysql.InsertPriv)
+		writePrivs = append(writePrivs, mysql.InsertPriv)
 		if x.IsReplace {
-			privs = append(privs, mysql.DeletePriv)
+			writePrivs = append(writePrivs, mysql.DeletePriv)
 		} else if len(x.OnDuplicate) > 0 {
-			privs = append(privs, mysql.UpdatePriv)
+			writePrivs = append(writePrivs, mysql.UpdatePriv)
 		}
+		writeTables = findTargetTables(x.Table, nil)
 	case *ast.UpdateStmt:
-		privs = append(privs, mysql.UpdatePriv)
+		writePrivs = append(writePrivs, mysql.UpdatePriv)
+		targets := make([]*ast.TableName, 0, len(x.List))
+		for _, assign := range x.List {
+			targets = append(targets, &ast.TableName{Schema: assign.Column.Schema, Name: assign.Column.Table})
+		}
+		writeTables = findTargetTables(x.TableRefs, targets)
 	case *ast.DeleteStmt:
-		privs = append(privs, mysql.DeletePriv)
+		writePrivs = append(writePrivs, mysql.DeletePriv)
+		var targets []*ast.TableName
+		if x.Tables != nil {
+			targets = x.Tables.Tables
+		}
+		writeTables = findTargetTables(x.TableRefs, targets)
 	}
 	addTable := func(visitInfos []visitInfo, priv mysql.PrivilegeType, privName string, tbl *ast.TableName) []visitInfo {
 		db := tbl.Schema.L
+		if db == "" {
+			return visitInfos // CTE
+		}
 		if db == "*" {
 			db = ""
 		}
@@ -6629,7 +6649,10 @@ func checkCrossDBBindingPrivileges(vars *variable.SessionVars, pm privilege.Mana
 	}
 	var visitInfos, forShareLockVisitInfo []visitInfo
 	for _, tbl := range bindinfo.CollectTableNames(stmt) {
-		for _, priv := range privs {
+		visitInfos = addTable(visitInfos, mysql.SelectPriv, "SELECT", tbl)
+	}
+	for _, tbl := range writeTables {
+		for _, priv := range writePrivs {
 			visitInfos = addTable(visitInfos, priv, strings.ToUpper(priv.String()), tbl)
 		}
 	}
@@ -6639,7 +6662,10 @@ func checkCrossDBBindingPrivileges(vars *variable.SessionVars, pm privilege.Mana
 		if sel.SelectIntoOpt != nil {
 			visitInfos = appendVisitInfo(visitInfos, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 		}
-		for _, tbl := range lockedTables(sel) {
+		if sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone {
+			continue
+		}
+		for _, tbl := range findTargetTables(sel.From, sel.LockInfo.Tables) {
 			const lockPrivs = mysql.DeletePriv | mysql.UpdatePriv | mysql.LockTablesPriv
 			if sel.LockInfo.IsForShare() {
 				forShareLockVisitInfo = addTable(forShareLockVisitInfo, lockPrivs, "SELECT with locking clause", tbl)
@@ -6669,32 +6695,36 @@ func (*selectStmtCollector) Leave(ast.Node) bool {
 	return true
 }
 
-// lockedTables returns the tables locked by a locking read. It only uses the names in the statement,
-// because the tables of a cross-db binding can't be resolved.
-func lockedTables(sel *ast.SelectStmt) []*ast.TableName {
-	if sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone || sel.From == nil {
+// findTargetTables returns the tables in from that are locked or written. It returns all tables if there are
+// no explicit targets. It only uses the names in the statement, because the tables of a cross-db binding
+// can't be resolved.
+func findTargetTables(from *ast.TableRefsClause, targets []*ast.TableName) []*ast.TableName {
+	if from == nil {
 		return nil
 	}
-	allTables := ExtractTableList(resolve.NewNodeW(sel.From), false)
-	if len(sel.LockInfo.Tables) == 0 {
+	allTables := ExtractTableList(resolve.NewNodeW(from), false)
+	if len(targets) == 0 {
 		return allTables
 	}
 	updatable, tableByName := make(map[string]bool), make(map[string]*ast.TableName)
-	collectTableName(sel.From.TableRefs, &updatable, &tableByName)
-	targets := make([]*ast.TableName, 0, len(sel.LockInfo.Tables))
-	for _, target := range sel.LockInfo.Tables {
-		tbl, ok := tableByName[target.Schema.L+"."+target.Name.L]
-		if !ok {
-			// The stored statement can have a database name before an alias.
-			tbl, ok = tableByName[target.Name.L]
+	collectTableName(from.TableRefs, &updatable, &tableByName)
+	tables := make([]*ast.TableName, 0, len(targets))
+	for _, target := range targets {
+		found := false
+		for name, tbl := range tableByName {
+			// The name is an alias or has a database name. The stored statement can have a database name before an alias.
+			if name == target.Name.L || name == target.Schema.L+"."+target.Name.L ||
+				(target.Schema.L == "" && strings.HasSuffix(name, "."+target.Name.L)) {
+				tables = append(tables, tbl)
+				found = true
+			}
 		}
-		if !ok {
+		if !found {
 			// Don't skip the check if the target is unknown.
 			return allTables
 		}
-		targets = append(targets, tbl)
 	}
-	return targets
+	return tables
 }
 
 // checkExplorePrivileges builds only the logical plan in the caller's session.

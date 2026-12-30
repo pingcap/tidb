@@ -212,12 +212,21 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	}
 
 	// INTO OUTFILE and locking reads require more than SELECT, like for the other bindings.
+	digests := make(map[string]struct{})
+	for _, row := range root.MustQuery("show global bindings").Rows() {
+		digests[row[9].(string)] = struct{}{}
+	}
 	createBinding := func(stmt string) string {
 		root.MustExec("create global binding using " + stmt)
-		node, err := parser.New().ParseOneStmt(stmt, "", "")
-		require.NoError(t, err)
-		_, digest := bindinfo.NormalizeStmtForBinding(node, "test", false)
-		return "'" + digest + "'"
+		for _, row := range root.MustQuery("show global bindings").Rows() {
+			digest := row[9].(string)
+			if _, ok := digests[digest]; !ok {
+				digests[digest] = struct{}{}
+				return "'" + digest + "'"
+			}
+		}
+		require.FailNow(t, "no new binding", stmt)
+		return ""
 	}
 	allowed := func(target string) {
 		t.Helper()
@@ -263,6 +272,60 @@ func TestExplainExplorePrivileges(t *testing.T) {
 		root.MustExec("revoke " + priv + " on *.* from reader")
 	}
 	tk.MustExec("set tidb_enable_shared_lock_promotion = off")
+
+	// A CTE can't be locked, but the tables in its query and the tables with the same name outside its scope can.
+	allowed(createBinding("with c as (select a from *.t) select a from c for update"))
+	allowed(createBinding("with c as (select a from *.t) select x.a from c x, test.t2 for update of x"))
+	denied(createBinding("with c as (select a from *.t for update) select a from c"))
+	denied(createBinding("with c as (select a from *.t) select c.a from c, test.t2 for update"))
+	denied(createBinding("select x.a from (with t2 as (select a from *.t) select a from t2) x, t2 for update"))
+
+	// The write privileges are only required on the written tables.
+	insertDigest := createBinding("insert into test.t2 select a from *.t")
+	replaceDigest := createBinding("replace into test.t2 select a from *.t")
+	onDupDigest := createBinding("insert into test.t2 select a from *.t on duplicate key update a = 1")
+	updateT2Digests := []string{
+		createBinding("update test.t2, *.t set t2.a = 1 where t2.a = t.a"),
+		createBinding("update test.t2 x, *.t set x.a = 1 where x.a = t.a"),
+		createBinding("with c as (select a from *.t) update test.t2, c set t2.a = 1 where t2.a = c.a"),
+	}
+	deleteDigests := []string{
+		createBinding("delete test.t2 from test.t2, *.t where t2.a = t.a"),
+		createBinding("delete x from test.t2 x, *.t where x.a = t.a"),
+	}
+	checkWrite := func(privs string, allowedDigests ...string) {
+		if privs != "" {
+			root.MustExec("grant " + privs + " on test.t2 to reader")
+		}
+		for _, digest := range slices.Concat([]string{insertDigest, replaceDigest, onDupDigest}, updateT2Digests, deleteDigests) {
+			if slices.Contains(allowedDigests, digest) {
+				allowed(digest)
+			} else {
+				denied(digest)
+			}
+		}
+		if privs != "" {
+			root.MustExec("revoke " + privs + " on test.t2 from reader")
+		}
+	}
+	checkWrite("")
+	checkWrite("insert", insertDigest)
+	checkWrite("insert, delete", append(deleteDigests, insertDigest, replaceDigest)...)
+	checkWrite("insert, update", append(updateT2Digests, insertDigest, onDupDigest)...)
+	// The written table can be the wildcard, or it is unknown which table has the column.
+	root.MustExec("grant insert, update, delete on test.* to reader")
+	for _, stmt := range []string{
+		"insert into *.t (a) select a from test.t2",
+		"update test.t2, *.t set t.b = 1 where t2.a = t.a",
+		"update test.t2, *.t set b = 1 where t2.a = t.a",
+		"delete `*`.t from test.t2, *.t where t2.a = t.a",
+		"delete t from test.t2, *.t where t2.a = t.a",
+		"delete x from test.t2, *.t x where t2.a = x.a",
+		"delete from *.t where a = 1",
+	} {
+		denied(createBinding(stmt))
+	}
+	root.MustExec("revoke insert, update, delete on test.* from reader")
 	root.MustExec("revoke select on *.* from reader")
 	tk.MustExec("set role none")
 
