@@ -26791,8 +26791,7 @@ yynewstate:
 			// MySQL 8.0 user_func_auth_option allows RETAIN CURRENT PASSWORD on
 			// the current-user form. The parser accepts it here and tags the
 			// statement with CurrentDualPasswordOption; the executor (see
-			// executeAlterUser) propagates this to the synthetic UserSpec where
-			// the stub returns ER_NOT_SUPPORTED_YET until the behavior PR lands.
+			// executeAlterUser) propagates this to the synthetic UserSpec.
 			auth := &ast.AuthOption{
 				AuthString:   yyS[yypt-3].ident,
 				ByAuthString: true,
