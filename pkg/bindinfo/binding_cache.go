@@ -34,16 +34,12 @@ import (
 )
 
 const (
-	// gcRetentionLease is the number of leases that deleted binding tombstones are
-	// retained in mysql.bind_info before GCBinding physically removes them.
+	// gcRetentionLease is the number of leases deleted binding tombstones are retained before GC.
 	gcRetentionLease = 10
-	// fullLoadLagLease is the sync-lag threshold (in leases) beyond which an
-	// incremental LoadFromStorageToCache automatically promotes to a full load.
-	// Using half of gcRetentionLease (15s for the default 3s Lease) stays well
-	// above the 1*Lease sync period while still leaving a 15s margin (> 10s
-	// timeLagTolerance) before any tombstone created after the previous sync can
-	// be garbage-collected.
-	fullLoadLagLease = gcRetentionLease / 2
+	// reconcileLagLease is the background sync lag threshold (half of gcRetentionLease,
+	// 15s for the default 3s Lease) beyond which SyncFromStorageToCache runs digest-only
+	// deletion reconciliation alongside incremental loading.
+	reconcileLagLease = gcRetentionLease / 2
 )
 
 var bindingCacheTestKey = struct{}{}
@@ -53,7 +49,12 @@ type BindingCacheUpdater interface {
 	BindingCache
 
 	// LoadFromStorageToCache loads global bindings from storage to the memory cache.
+	// Incremental calls (fullLoad=false) do not trigger lag deletion reconciliation.
 	LoadFromStorageToCache(fullLoad, fromRemote bool) (err error)
+
+	// SyncFromStorageToCache performs periodic background sync, running digest-only
+	// deletion reconciliation when sync lag reaches the GC safety threshold.
+	SyncFromStorageToCache() (err error)
 
 	// UpdateBindingUsageInfoToStorage is to update the binding usage info into storage
 	UpdateBindingUsageInfoToStorage() error
@@ -72,21 +73,13 @@ type bindingCacheUpdater struct {
 	// This value is used to avoid reloading older bindings from storage.
 	lastUpdateTime atomic.Value
 
-	// lastSyncStart records the monotonic start time of the last successful
-	// LoadFromStorageToCache call (captured before querying storage).
-	lastSyncStart time.Time
+	lastSyncStart    time.Time // monotonic start of last full load or background sync
+	lastReconcileEnd time.Time // monotonic completion of last lag deletion reconciliation (cooldown)
+	pendingReconcile bool      // deferred deletion reconciliation waiting for cooldown
 
-	// lastFullLoadEnd records the monotonic completion time of the last
-	// successful full load, used as a cooldown to prevent a slow full load from
-	// immediately re-triggering another full load on the next incremental tick.
-	lastFullLoadEnd time.Time
-
-	// pendingFullLoad records a lag-triggered full load that was deferred by the
-	// full-load cooldown so it still runs once the cooldown expires even if
-	// subsequent incremental polls keep advancing lastSyncStart.
-	pendingFullLoad bool
-
-	nowFunc func() time.Time
+	// Test-only hooks; configure before concurrent loads begin (not synchronized with mu).
+	nowFunc    func() time.Time
+	onSyncFunc func(fullLoad, reconcileDeleted bool)
 }
 
 func (u *bindingCacheUpdater) now() time.Time {
@@ -96,8 +89,35 @@ func (u *bindingCacheUpdater) now() time.Time {
 	return time.Now()
 }
 
+type digestLister interface {
+	getAllDigests() []string
+}
+
+func (u *bindingCacheUpdater) getAllCachedDigests() []string {
+	if lister, ok := u.BindingCache.(digestLister); ok {
+		return lister.getAllDigests()
+	}
+	bindings := u.GetAllBindings()
+	digests := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		if b != nil {
+			digests = append(digests, b.SQLDigest)
+		}
+	}
+	return digests
+}
+
 // LoadFromStorageToCache loads bindings from the storage into the cache.
 func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) (err error) {
+	return u.loadFromStorageToCache(fullLoad, fromRemote, false)
+}
+
+// SyncFromStorageToCache periodically synchronizes bindings from storage in background workers.
+func (u *bindingCacheUpdater) SyncFromStorageToCache() (err error) {
+	return u.loadFromStorageToCache(false, false, true)
+}
+
+func (u *bindingCacheUpdater) loadFromStorageToCache(fullLoad, fromRemote, allowLagReconcile bool) (err error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
@@ -109,26 +129,24 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 	}
 
 	syncStart := u.now()
-	if !fullLoad && Lease > 0 {
-		threshold := fullLoadLagLease * Lease
+	lastUpdateTime := u.lastUpdateTime.Load().(types.Time)
+	isFullLoad := fullLoad || lastUpdateTime.IsZero()
+	reconcileDeleted := false
+	if allowLagReconcile && !isFullLoad && Lease > 0 {
+		threshold := reconcileLagLease * Lease
 		lagged := !u.lastSyncStart.IsZero() && syncStart.Sub(u.lastSyncStart) >= threshold
-		if lagged || u.pendingFullLoad {
-			if u.lastFullLoadEnd.IsZero() || syncStart.Sub(u.lastFullLoadEnd) >= threshold {
-				fullLoad = true
-				if u.pendingFullLoad {
-					bindingLogger().Info("running deferred full binding load after cooldown",
-						zap.Duration("sinceLastFullLoad", syncStart.Sub(u.lastFullLoadEnd)),
-						zap.Duration("threshold", threshold))
-				} else {
-					bindingLogger().Info("binding sync lagged beyond GC safety window, promoting to full load",
-						zap.Duration("elapsed", syncStart.Sub(u.lastSyncStart)),
-						zap.Duration("threshold", threshold))
-				}
-			} else if !u.pendingFullLoad {
-				u.pendingFullLoad = true
-				bindingLogger().Warn("binding sync lagged after recent full load, deferring full-load promotion during cooldown",
+		if lagged || u.pendingReconcile {
+			if u.lastReconcileEnd.IsZero() || syncStart.Sub(u.lastReconcileEnd) >= threshold {
+				reconcileDeleted = true
+				bindingLogger().Info("reconciling binding deletions after sync lag",
+					zap.Bool("deferred", u.pendingReconcile),
 					zap.Duration("elapsed", syncStart.Sub(u.lastSyncStart)),
-					zap.Duration("sinceLastFullLoad", syncStart.Sub(u.lastFullLoadEnd)),
+					zap.Duration("threshold", threshold))
+			} else if !u.pendingReconcile {
+				u.pendingReconcile = true
+				bindingLogger().Warn("deferring binding deletion reconciliation during cooldown",
+					zap.Duration("elapsed", syncStart.Sub(u.lastSyncStart)),
+					zap.Duration("sinceLastReconcile", syncStart.Sub(u.lastReconcileEnd)),
 					zap.Duration("threshold", threshold))
 			}
 		}
@@ -136,16 +154,14 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 
 	hasNewBinding := false
 	defer func(begin time.Time) {
-		if fullLoad || cacheSizeChange || hasNewBinding {
-			bindingLogger().Info("load bindings", zap.Bool("fullLoad", fullLoad), zap.Bool("fromRemote", fromRemote),
-				zap.Bool("cacheSizeChange", cacheSizeChange), zap.Bool("hasNewBinding", hasNewBinding),
+		if fullLoad || reconcileDeleted || cacheSizeChange || hasNewBinding {
+			bindingLogger().Info("load bindings", zap.Bool("fullLoad", fullLoad), zap.Bool("reconcileDeleted", reconcileDeleted),
+				zap.Bool("fromRemote", fromRemote), zap.Bool("cacheSizeChange", cacheSizeChange), zap.Bool("hasNewBinding", hasNewBinding),
 				zap.Int64("cacheCapacity", u.GetMemCapacity()), zap.Int64("cacheUsage", u.GetMemUsage()),
 				zap.Int64("cachedBindingNum", int64(u.Size())), zap.Duration("duration", time.Since(begin)), zap.Error(err))
 		}
 	}(time.Now())
 
-	lastUpdateTime := u.lastUpdateTime.Load().(types.Time)
-	isFullLoad := fullLoad || lastUpdateTime.IsZero()
 	var timeCondition string
 	if isFullLoad { // avoid "update_time>'0000-00-00 00:00:00'", which is invalid
 		lastUpdateTime = types.ZeroTimestamp
@@ -166,8 +182,16 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 			lastUpdateTime.Type(), lastUpdateTime.Fsp())
 		timeCondition = fmt.Sprintf("USE INDEX (time_index) WHERE update_time>'%s'", updateTimeBoundary.String())
 	}
+	// Reuse unchanged prepared cached bindings to skip redundant prepareHints/EXPLAIN.
+	reuseCached := func(row *Binding) *Binding {
+		if cached := u.GetBinding(row.SQLDigest); cached != nil && cached.Hint != nil && sameStoredBinding(cached, row) {
+			return cached
+		}
+		return nil
+	}
+	fetchLiveDigests := reconcileDeleted && len(u.getAllCachedDigests()) > 0
 	condition := fmt.Sprintf(`%s ORDER BY update_time, create_time`, timeCondition)
-	bindings, skippedMaxTime, err := readBindingsFromStorageWithSkipped(u.sPool, nil, condition)
+	bindings, skippedMaxTime, liveDigests, err := readBindingsFromStorageWithReconcile(u.sPool, nil, reuseCached, fetchLiveDigests, condition)
 	if err != nil {
 		return err
 	}
@@ -180,42 +204,55 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 			hasNewBinding = true
 		}
 	}
-	err = u.applyBindings(bindings, isFullLoad, skippedMaxTime)
+	err = u.applyBindings(bindings, isFullLoad, skippedMaxTime, liveDigests)
 
-	// update last-update-time, last-sync-start, and metrics
-	u.lastUpdateTime.Store(lastUpdateTime)
-	u.lastSyncStart = syncStart
-	if isFullLoad {
-		u.lastFullLoadEnd = u.now()
-		u.pendingFullLoad = false
-	}
 	metrics.BindingCacheMemUsage.Set(float64(u.GetMemUsage()))
 	metrics.BindingCacheMemLimit.Set(float64(u.GetMemCapacity()))
 	metrics.BindingCacheNumBindings.Set(float64(len(u.GetAllBindings())))
+	if err != nil {
+		return err
+	}
+
+	// Update watermarks only after applyBindings succeeds. User-path incremental
+	// loads do not advance lastSyncStart so they cannot mask a background sync gap.
+	u.lastUpdateTime.Store(lastUpdateTime)
+	syncEnd := u.now()
+	if isFullLoad || allowLagReconcile {
+		u.lastSyncStart = syncStart
+	}
+	if isFullLoad {
+		u.pendingReconcile = false
+	} else if reconcileDeleted {
+		u.lastReconcileEnd = syncEnd
+		u.pendingReconcile = false
+	}
+	if Lease > 0 && (isFullLoad || reconcileDeleted) {
+		if threshold := reconcileLagLease * Lease; syncEnd.Sub(syncStart) >= threshold {
+			bindingLogger().Warn("binding cache load exceeded lag threshold",
+				zap.Bool("fullLoad", isFullLoad), zap.Bool("reconcileDeleted", reconcileDeleted),
+				zap.Duration("duration", syncEnd.Sub(syncStart)), zap.Duration("threshold", threshold))
+		}
+	}
+	if intest.InTest && u.onSyncFunc != nil {
+		u.onSyncFunc(isFullLoad, reconcileDeleted)
+	}
 	return nil
 }
 
+func sameStoredBinding(a, b *Binding) bool {
+	return a == b || (a != nil && b != nil &&
+		a.OriginalSQL == b.OriginalSQL && a.Db == b.Db && a.BindSQL == b.BindSQL &&
+		a.Status == b.Status && a.CreateTime.Compare(b.CreateTime) == 0 &&
+		a.UpdateTime.Compare(b.UpdateTime) == 0 && a.Source == b.Source &&
+		a.Charset == b.Charset && a.Collation == b.Collation &&
+		a.SQLDigest == b.SQLDigest && a.PlanDigest == b.PlanDigest)
+}
+
+// isSameBinding checks whether two prepared bindings match. Hint and TableNames
+// are derived deterministically from the stored SQL fields checked by sameStoredBinding.
 func isSameBinding(a, b *Binding) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return a.OriginalSQL == b.OriginalSQL &&
-		a.Db == b.Db &&
-		a.BindSQL == b.BindSQL &&
-		a.Status == b.Status &&
-		a.CreateTime.Compare(b.CreateTime) == 0 &&
-		a.UpdateTime.Compare(b.UpdateTime) == 0 &&
-		a.Source == b.Source &&
-		a.Charset == b.Charset &&
-		a.Collation == b.Collation &&
-		a.SQLDigest == b.SQLDigest &&
-		a.PlanDigest == b.PlanDigest &&
-		a.ID == b.ID &&
-		(a.Hint != nil) == (b.Hint != nil) &&
-		len(a.TableNames) == len(b.TableNames)
+	return a == b || (sameStoredBinding(a, b) &&
+		a.ID == b.ID && (a.Hint != nil) == (b.Hint != nil) && len(a.TableNames) == len(b.TableNames))
 }
 
 // applyBindings resolves each digest's ordered history before publishing changes.
@@ -223,7 +260,10 @@ func isSameBinding(a, b *Binding) bool {
 // When fullLoad is true, bindings represents a full storage snapshot, so any
 // cached digest absent from storage (e.g. after GC) or resolved to deleted is evicted,
 // except digests present in skippedMaxTime whose live storage row failed hint preparation.
-func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, skippedMaxTime map[string]types.Time) (err error) {
+// When fullLoad is false and liveDigests is non-nil, liveDigests is the authoritative
+// set of non-deleted digests from the same snapshot, so cached digests absent from
+// liveDigests are evicted before admitting replacements.
+func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, skippedMaxTime map[string]types.Time, liveDigests map[string]struct{}) (err error) {
 	type update struct {
 		binding       *Binding
 		maxUpdateTime types.Time
@@ -288,12 +328,28 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, 
 		removed = append(removed, digest)
 	}
 	if fullLoad {
-		for _, digest := range u.GetAllDigests() {
+		for _, digest := range u.getAllCachedDigests() {
 			if _, seen := selected[digest]; !seen {
 				if _, skipped := skippedMaxTime[digest]; !skipped {
 					removed = append(removed, digest)
 				}
 			}
+		}
+	} else if liveDigests != nil {
+		for _, digest := range u.getAllCachedDigests() {
+			if _, live := liveDigests[digest]; live {
+				continue
+			}
+			current, seen := selected[digest]
+			if seen {
+				if current.binding == nil {
+					// Already scheduled for removal via removedCandidates.
+					continue
+				}
+				current.skip = true
+				selected[digest] = current
+			}
+			removed = append(removed, digest)
 		}
 	}
 
@@ -314,8 +370,11 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, 
 			// UsageInfo and avoid unnecessary re-parsing.
 			continue
 		}
-		if err = u.SetBinding(digest, current.binding); err != nil {
-			bindingLogger().Warn("BindingHandle.Update", zap.Error(err))
+		if setErr := u.SetBinding(digest, current.binding); setErr != nil {
+			bindingLogger().Warn("BindingHandle.Update", zap.Error(setErr))
+			if err == nil {
+				err = setErr
+			}
 		}
 	}
 	return err
@@ -464,8 +523,6 @@ type BindingCache interface {
 	GetBinding(sqlDigest string) *Binding
 	// GetAllBindings gets all the bindings in the cache.
 	GetAllBindings() []*Binding
-	// GetAllDigests gets all SQL digests tracked by the cache.
-	GetAllDigests() []string
 	// SetBinding sets the binding for the specified sqlDigest.
 	SetBinding(sqlDigest string, binding *Binding) (err error)
 	// RemoveBinding removes the bindings for the specified sqlDigests.
@@ -571,9 +628,10 @@ func (c *bindingCache) GetAllBindings() []*Binding {
 	return bindings
 }
 
-// GetAllDigests returns all SQL digests tracked by the cache.
+// getAllDigests returns all SQL digests tracked by the cache, including digests
+// that may have been evicted from ristretto under memory pressure.
 // The function is thread-safe.
-func (c *bindingCache) GetAllDigests() []string {
+func (c *bindingCache) getAllDigests() []string {
 	return c.digestBiMap.All()
 }
 
@@ -607,6 +665,8 @@ func (c *bindingCache) RemoveBinding(sqlDigests ...string) {
 	for _, sqlDigest := range sqlDigests {
 		c.cache.Del(sqlDigest)
 	}
+	// Ensure ristretto's async metrics (KeysEvicted/CostEvicted) reflect the
+	// deletions immediately before callers read Size/GetMemUsage or admit replacements.
 	c.cache.Wait()
 }
 

@@ -232,35 +232,39 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create table t_gc_repro(a int, b int, key idx_a(a), key idx_b(b))")
 
+	digestOf := func(sql string) string {
+		stmt, err := parser.New().ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		_, d := bindinfo.NormalizeStmtForBinding(stmt, "test", false)
+		return d
+	}
+
 	query := "select * from t_gc_repro where a = 1"
 	createSQL := "create global binding for " + query + " using select /*+ use_index(t_gc_repro, idx_a) */ * from t_gc_repro where a = 1"
-	dropSQL := "drop global binding for " + query
-	stmt, err := parser.New().ParseOneStmt("select * from test.t_gc_repro where a = 1", "", "")
-	require.NoError(t, err)
-	_, sqlDigest := bindinfo.NormalizeStmtForBinding(stmt, "", false)
+	sqlDigest := digestOf(query)
 
-	dropAndGC := func() {
-		tk.MustExec(dropSQL)
-		tk.MustExec("update mysql.bind_info set update_time = '2000-01-01 00:00:00' where sql_digest = ?", sqlDigest)
+	dropAndGC := func(q, d string) {
+		tk.MustExec("drop global binding for " + q)
+		tk.MustExec("update mysql.bind_info set update_time = '2000-01-01 00:00:00' where sql_digest = ?", d)
 		require.NoError(t, dom.BindingHandle().GCBinding())
-		tk.MustQuery("select count(*) from mysql.bind_info where sql_digest = ?", sqlDigest).Check(testkit.Rows("0"))
+		tk.MustQuery("select count(*) from mysql.bind_info where sql_digest = ?", d).Check(testkit.Rows("0"))
 	}
 
 	t.Run("ADMIN RELOAD BINDINGS clears GCd binding without evicting failed preparation", func(t *testing.T) {
 		tk.MustExec(createSQL)
-		require.NotNil(t, dom.BindingHandle().GetBinding(sqlDigest))
+		origBinding := dom.BindingHandle().GetBinding(sqlDigest)
+		require.NotNil(t, origBinding)
 
-		// A live storage row whose prepareHints fails (e.g. invalid hint/validation
-		// error) must not be classified as absent and evicted during full reload.
+		// Live storage row failing prepareHints must not be evicted or overwritten on full reload.
 		origBindSQL := tk.MustQuery("select bind_sql from mysql.bind_info where sql_digest = ?", sqlDigest).Rows()[0][0].(string)
 		tk.MustExec("update mysql.bind_info set bind_sql = 'select /*+ non_exist_hint() */ * from test.t_gc_repro where a = 1' where sql_digest = ?", sqlDigest)
 		tk.MustExec("admin reload bindings")
-		require.NotNil(t, dom.BindingHandle().GetBinding(sqlDigest))
+		afterReload := dom.BindingHandle().GetBinding(sqlDigest)
+		require.Same(t, origBinding, afterReload)
+		require.Equal(t, origBindSQL, afterReload.BindSQL)
 		tk.MustExec("update mysql.bind_info set bind_sql = ? where sql_digest = ?", origBindSQL, sqlDigest)
 
-		// Delete directly to leave stale cache on dom, then verify ADMIN RELOAD BINDINGS clears it.
 		tk.MustExec("delete from mysql.bind_info where sql_digest = ?", sqlDigest)
-		require.NotNil(t, dom.BindingHandle().GetBinding(sqlDigest))
 		tk.MustExec("admin reload bindings")
 		require.Nil(t, dom.BindingHandle().GetBinding(sqlDigest))
 		tk.MustQuery("show global bindings").Check(testkit.Rows())
@@ -268,9 +272,16 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("0"))
 	})
 
-	t.Run("incremental sync promotes to full load on sync lag", func(t *testing.T) {
+	t.Run("background sync reconciles GCd bindings without full reload, loop, or user-path blocking", func(t *testing.T) {
 		lease := bindinfo.Lease
 		require.Greater(t, lease, time.Duration(0))
+
+		queryKeep := "select * from t_gc_repro where b = 2"
+		createKeepSQL := "create global binding for " + queryKeep + " using select /*+ use_index(t_gc_repro, idx_b) */ * from t_gc_repro where b = 2"
+		sqlDigestKeep := digestOf(queryKeep)
+		queryNew := "select a from t_gc_repro where a = 2"
+		createNewSQL := "create global binding for " + queryNew + " using select /*+ use_index(t_gc_repro, idx_a) */ a from t_gc_repro where a = 2"
+		sqlDigestNew := digestOf(queryNew)
 
 		now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
 		nodeBTK := testkit.NewTestKit(t, store)
@@ -279,65 +290,178 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		defer nodeB.Close()
 		bindinfo.SetSyncClockForTest(nodeB, func() time.Time { return now })
 
+		fullLoads, reconciles, prepareCount := 0, 0, 0
+		bindinfo.SetSyncObserverForTest(nodeB, func(fullLoad, reconcileDeleted bool) {
+			if fullLoad {
+				fullLoads++
+			}
+			if reconcileDeleted {
+				reconciles++
+			}
+		})
+		var onPrepare func()
+		bindinfo.SetPrepareHintsObserverForTest(nodeBTK.Session(), func(_ *bindinfo.Binding) {
+			prepareCount++
+			if onPrepare != nil {
+				onPrepare()
+			}
+		})
+		defer bindinfo.SetPrepareHintsObserverForTest(nodeBTK.Session(), nil)
+
+		tk.MustExec("delete from mysql.bind_info where source != 'builtin'")
+		tk.MustExec("admin reload bindings")
 		tk.MustExec(createSQL)
+		tk.MustExec(createKeepSQL)
+
 		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
-		require.NotNil(t, nodeB.GetBinding(sqlDigest))
-		dropAndGC()
+		require.Equal(t, 1, fullLoads)
+		require.Equal(t, 2, prepareCount)
+		keptBinding := nodeB.GetBinding(sqlDigestKeep)
+		keptBinding.UpdateLastUsedAt()
+		dropAndGC(query, sqlDigest)
 
-		// Within threshold (4 * Lease < 5 * Lease): stays incremental.
+		// Within threshold (4*Lease): stays incremental.
+		prepareCount = 0
 		now = now.Add(4 * lease)
-		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, 0, reconciles)
+		require.Zero(t, prepareCount)
 		require.NotNil(t, nodeB.GetBinding(sqlDigest))
 
-		// Failed sync past threshold does not advance lastSyncStart; recovery promotes to full load.
+		// Past threshold: user incremental refresh must not reconcile or advance baseline.
+		now = now.Add(5 * lease)
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.Equal(t, 0, reconciles)
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		// Next background tick reconciles deletions without full reload or re-preparing keptBinding.
+		now = now.Add(lease)
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, 1, fullLoads)
+		require.Equal(t, 1, reconciles)
+		require.Zero(t, prepareCount)
+		require.Nil(t, nodeB.GetBinding(sqlDigest))
+		require.Same(t, keptBinding, nodeB.GetBinding(sqlDigestKeep))
+		require.NotNil(t, keptBinding.UsageInfo.LastUsedAt.Load())
+
+		// Failed background sync preserves baseline; recovery evicts GC'd binding and loads new one.
+		tk.MustExec(createSQL)
+		now = now.Add(lease)
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		dropAndGC(query, sqlDigest)
+		tk.MustExec(createNewSQL)
+		prepareCount = 0
 		pool.fail = true
 		now = now.Add(5 * lease)
-		require.Error(t, nodeB.LoadFromStorageToCache(false, false))
+		require.Error(t, nodeB.SyncFromStorageToCache())
 		pool.fail = false
-		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, 1, fullLoads)
+		require.Equal(t, 2, reconciles)
+		require.Equal(t, 1, prepareCount)
+		require.Nil(t, nodeB.GetBinding(sqlDigest))
+		require.NotNil(t, nodeB.GetBinding(sqlDigestNew))
+		dropAndGC(queryNew, sqlDigestNew)
+
+		// Slow full load (12*Lease) triggers one fast digest-only reconcile, not a full-reload loop.
+		tk.MustExec(createSQL)
+		nodeB.RemoveBinding(sqlDigest, sqlDigestKeep)
+		onPrepare = func() { now = now.Add(6 * lease) }
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		onPrepare = nil
+		require.Equal(t, 2, fullLoads)
+		dropAndGC(query, sqlDigest)
+
+		prepareCount = 0
+		now = now.Add(lease)
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, 2, fullLoads)
+		require.Equal(t, 3, reconciles)
+		require.Zero(t, prepareCount)
 		require.Nil(t, nodeB.GetBinding(sqlDigest))
 
-		// Slow full load that outlives GC retention defers reconciliation during
-		// cooldown and still performs it once the cooldown expires, even under
-		// continuous 1*Lease incremental polls.
-		tk.MustExec(createSQL)
-		pool.onGet = func() { now = now.Add(11 * lease) }
-		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
-		pool.onGet = nil
-		require.NotNil(t, nodeB.GetBinding(sqlDigest))
-		dropAndGC()
+		// 30 minutes of 1*Lease ticks: zero extra full loads or reconciliations.
+		for range int((30 * time.Minute) / lease) {
+			now = now.Add(lease)
+			require.NoError(t, nodeB.SyncFromStorageToCache())
+		}
+		require.Equal(t, 2, fullLoads)
+		require.Equal(t, 3, reconciles)
+		require.Zero(t, prepareCount)
 
-		// Continuous 1*Lease polls during cooldown (1..4 * Lease after full load) stay incremental.
+		// Persistently slow storage obeys cooldown, preserves deferred reconcile across failure,
+		// and never promotes to full load over 20 slow ticks.
+		tk.MustExec(createSQL)
+		now = now.Add(5 * lease)
+		pool.onGet = func() { now = now.Add(5 * lease) }
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		pool.onGet = nil
+		dropAndGC(query, sqlDigest)
 		for range 4 {
 			now = now.Add(lease)
-			require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+			require.NoError(t, nodeB.SyncFromStorageToCache())
+			require.Equal(t, 4, reconciles)
 			require.NotNil(t, nodeB.GetBinding(sqlDigest))
 		}
-
-		// Once cooldown expires (5 * Lease after full load), a failed deferred full load
-		// keeps the pending reconciliation and the next poll executes it.
 		pool.fail = true
 		now = now.Add(lease)
-		require.Error(t, nodeB.LoadFromStorageToCache(false, false))
+		require.Error(t, nodeB.SyncFromStorageToCache())
 		pool.fail = false
 		now = now.Add(lease)
-		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.NoError(t, nodeB.SyncFromStorageToCache())
+		require.Equal(t, 5, reconciles)
 		require.Nil(t, nodeB.GetBinding(sqlDigest))
 
-		// Slow incremental sync measures lag from sync start rather than completion.
-		tk.MustExec(createSQL)
-		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
-		require.NotNil(t, nodeB.GetBinding(sqlDigest))
-		now = now.Add(lease)
+		prepareCount = 0
 		pool.onGet = func() { now = now.Add(4 * lease) }
-		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		for range 20 {
+			now = now.Add(lease)
+			require.NoError(t, nodeB.SyncFromStorageToCache())
+		}
 		pool.onGet = nil
-		dropAndGC()
+		require.Equal(t, 2, fullLoads)
+		require.LessOrEqual(t, reconciles-5, 10)
+		require.Zero(t, prepareCount)
+	})
 
-		// Only 1*Lease elapsed since completion, but 5*Lease since sync start (and past full-load cooldown) -> promotes.
-		now = now.Add(lease)
-		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
-		require.Nil(t, nodeB.GetBinding(sqlDigest))
+	t.Run("full load reuses unchanged cached bindings", func(t *testing.T) {
+		tk.MustExec("delete from mysql.bind_info where source != 'builtin'")
+		tk.MustExec("admin reload bindings")
+		query2 := "select a from t_gc_repro where b = 1"
+		sqlDigest2 := digestOf(query2)
+		tk.MustExec(createSQL)
+		tk.MustExec("create global binding for " + query2 + " using " + query2)
+
+		nodeBTK := testkit.NewTestKit(t, store)
+		prepareCount := 0
+		bindinfo.SetPrepareHintsObserverForTest(nodeBTK.Session(), func(_ *bindinfo.Binding) { prepareCount++ })
+		defer bindinfo.SetPrepareHintsObserverForTest(nodeBTK.Session(), nil)
+		nodeB := bindinfo.NewBindingHandle(&mockSessionPool{nodeBTK.Session()})
+		defer nodeB.Close()
+
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.Equal(t, 2, prepareCount)
+		c1, c2 := nodeB.GetBinding(sqlDigest), nodeB.GetBinding(sqlDigest2)
+		c1.UpdateLastUsedAt()
+
+		// Warm full load skips prepareHints for both unchanged bindings (including hintless c2).
+		prepareCount = 0
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.Zero(t, prepareCount)
+		require.Same(t, c1, nodeB.GetBinding(sqlDigest))
+		require.Same(t, c2, nodeB.GetBinding(sqlDigest2))
+		require.NotNil(t, c1.UsageInfo.LastUsedAt.Load())
+
+		// Changing one binding or seeding an unprepared entry (Hint == nil) re-prepares only that row.
+		tk.MustExec("set binding disabled for " + query)
+		unprepared := *c2
+		unprepared.Hint = nil
+		require.NoError(t, nodeB.SetBinding(sqlDigest2, &unprepared))
+		prepareCount = 0
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.Equal(t, 2, prepareCount)
+		require.Equal(t, bindinfo.StatusDisabled, nodeB.GetBinding(sqlDigest).Status)
+		require.NotNil(t, nodeB.GetBinding(sqlDigest2).Hint)
 	})
 }
 

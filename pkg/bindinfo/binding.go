@@ -384,6 +384,10 @@ func (*tableNameCollector) Leave(ast.Node) bool {
 	return true
 }
 
+type prepareHintsTestKeyType struct{}
+
+func (prepareHintsTestKeyType) String() string { return "prepare_hints_test_observer" }
+
 // prepareHints builds ID and Hint for Bindings. If sctx is not nil, we check if
 // the BindSQL is still valid.
 func prepareHints(sctx sessionctx.Context, binding *Binding) (rerr error) {
@@ -396,6 +400,11 @@ func prepareHints(sctx sessionctx.Context, binding *Binding) (rerr error) {
 	p := parser.New()
 	if (binding.Hint != nil && binding.ID != "") || binding.Status == StatusDeleted {
 		return nil
+	}
+	if intest.InTest && sctx != nil {
+		if observer, ok := sctx.Value(prepareHintsTestKeyType{}).(func(*Binding)); ok && observer != nil {
+			observer(binding)
+		}
 	}
 	dbName := binding.Db
 	bindingStmt, err := p.ParseOneStmt(binding.BindSQL, binding.Charset, binding.Collation)
