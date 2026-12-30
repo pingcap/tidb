@@ -1182,6 +1182,10 @@ func TestHashJoinEmptyBuildInterruptsProbe(t *testing.T) {
 	tk.MustExec("set @@cte_max_recursion_depth = 100000")
 	tk.MustExec("insert into slow_probe with recursive c(n) as (select 1 union all select n + 1 from c where n < 3000) select n, n from c")
 	tk.MustExec("analyze table slow_probe, small_build")
+	// The interrupted read ends when the reader asks for its next page, and a page that
+	// is already there may still be taken. Small pages keep that overrun to a few dozen
+	// rows each time.
+	tk.MustExec("set @@tidb_min_paging_size = 32, @@tidb_max_paging_size = 32")
 
 	const probe = "(select /*+ no_merge() */ a from slow_probe where sleep(0.001) = 1) x"
 	for _, version := range []string{"legacy", "optimized"} {

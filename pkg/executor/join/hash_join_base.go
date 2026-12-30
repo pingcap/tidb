@@ -196,25 +196,34 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 			}
 		}()
 	}
-	// waitBuild returns the outcome of the build. With a watcher it has to be called on
-	// every way out of the first iteration: the watcher may still send to joinResultCh,
-	// which is closed once this goroutine and the join workers are done.
-	waitBuild := func() (skipProbe bool) {
+	// waitBuild returns the outcome of the build. With a watcher it takes the watcher's
+	// result, once: the watcher may send to joinResultCh, which is closed when this
+	// goroutine and the join workers are done, so it must have ended before this function
+	// returns, whichever way that happens, a panic included.
+	var (
+		buildWaited bool
+		buildSkip   bool
+	)
+	waitBuild := func() bool {
+		if buildWaited {
+			return buildSkip
+		}
+		buildWaited = true
 		if buildWaitCh == nil {
-			skipProbe, fetcher.buildSuccess = wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
-			return skipProbe
+			buildSkip, fetcher.buildSuccess = wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
+			return buildSkip
 		}
 		res := <-buildWaitCh
-		fetcher.buildSuccess = res.buildSuccess
-		return res.skipProbe
+		buildSkip, fetcher.buildSuccess = res.skipProbe, res.buildSuccess
+		return buildSkip
+	}
+	if buildWaitCh != nil {
+		defer waitBuild()
 	}
 	hasWaitedForBuild := false
 	for {
 		probeSideResource := fetcher.getProbeSideResource(shouldLimitProbeFetchSize, maxChunkSize, hashJoinCtx)
 		if probeSideResource == nil {
-			if !hasWaitedForBuild && buildWaitCh != nil {
-				waitBuild()
-			}
 			return
 		}
 		probeSideResult := probeSideResource.chk
@@ -222,15 +231,11 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 		failpoint.Inject("ConsumeRandomPanic", nil)
 		if err != nil && !hasWaitedForBuild && probeCancelled.Load() {
 			// The read was interrupted on purpose, and whatever it returned is not needed.
-			waitBuild()
 			return
 		}
 		if err != nil {
 			hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{
 				err: err,
-			}
-			if !hasWaitedForBuild && buildWaitCh != nil {
-				waitBuild()
 			}
 			return
 		}
@@ -239,9 +244,6 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 		if err != nil {
 			hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{
 				err: err,
-			}
-			if !hasWaitedForBuild && buildWaitCh != nil {
-				waitBuild()
 			}
 			return
 		}
