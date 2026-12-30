@@ -2533,7 +2533,8 @@ func (b *builtinCastJSONAsDurationSig) evalDuration(ctx EvalContext, row chunk.R
 
 	switch val.TypeCode {
 	case types.JSONTypeCodeDate, types.JSONTypeCodeDatetime, types.JSONTypeCodeTimestamp:
-		time := val.GetTimeWithFsp(b.tp.GetDecimal())
+		// Using the target precision here would make RoundFrac skip rounding.
+		time := val.GetTimeWithFsp(types.MaxFsp)
 		res, err = time.ConvertToDuration()
 		if err != nil {
 			return res, false, err
