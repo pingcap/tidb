@@ -1172,8 +1172,6 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn use_plan_baselines(&self) -> bool;
     /// Go `matchSQLBindingCore`'s deferred `DurationOptimizer.BindingMatch`.
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration);
-    /// Go `StatementContext.AppendWarning` of a 1105 warning.
-    fn append_binding_warning(&mut self, message: String);
 }
 
 /// The statement hints of a statement that a binding rewrote. Go
@@ -1347,65 +1345,10 @@ pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     }
     let mut bound = stmt.clone();
     binding::bind_hints(&mut bound, &binding.hints);
-    for warning in filter_sem_restricted_hints(&mut bound) {
-        ctx.append_binding_warning(warning);
-    }
     binding.statement = Some(bound);
     binding.plan.set(BindingPlan::Pending);
     binding.replaced_hints = tidb_hint::stmt_node_table_hints(stmt).into_owned();
     Some(binding)
-}
-
-/// Go `hint.RegisterRestrictedHintChecker(semv2.IsRestrictedHint)`
-/// (`planner/core/core_init.go`): a hint SEM restricts is dropped from
-/// the statement with its warning.
-#[must_use]
-pub fn filter_sem_restricted_hints(stmt: &mut Stmt) -> Vec<String> {
-    struct Filter {
-        warnings: Vec<String>,
-    }
-
-    impl Filter {
-        fn retain(&mut self, hints: &mut tidb_ast::HintList) {
-            hints.retain(
-                |hint| match tidb_sem_v2::is_restricted_hint(&hint.lower_name()) {
-                    Ok(()) => true,
-                    Err(warning) => {
-                        self.warnings.push(warning);
-                        false
-                    }
-                },
-            );
-        }
-    }
-
-    impl tidb_ast::Visitor for Filter {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if let Some(select) = node.downcast_mut::<tidb_ast::SelectStmt>() {
-                self.retain(&mut select.hints);
-            } else if let Some(insert) = node.downcast_mut::<tidb_ast::InsertStmt>() {
-                self.retain(&mut insert.hints);
-            } else if let Some(update) = node.downcast_mut::<tidb_ast::UpdateStmt>() {
-                self.retain(&mut update.hints);
-            } else if let Some(delete) = node.downcast_mut::<tidb_ast::DeleteStmt>() {
-                self.retain(&mut delete.hints);
-            }
-            false
-        }
-
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            true
-        }
-    }
-
-    let mut filter = Filter {
-        warnings: Vec::new(),
-    };
-    // Without the policy no hint is restricted and the tree stays as it is.
-    if tidb_sem_v2::is_enabled() {
-        tidb_ast::Visitable::accept(stmt, &mut filter);
-    }
-    filter.warnings
 }
 
 use crate::plan_cache::PlanCacheStmt;

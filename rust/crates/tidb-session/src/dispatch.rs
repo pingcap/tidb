@@ -33,7 +33,7 @@ use tidb_driver_error::DriverError;
 pub(crate) use tidb_executor::compiler::explain::variant_name;
 use crate::record_set::{PendingExecution, PendingQuery, QueryTransactionEnd};
 use crate::{
-    statement_kind_of, Session, StatementKind, StmtOutput, WarningLevel,
+    statement_kind_of, Session, StatementKind, StmtOutput,
 };
 
 /// The `SELECT <exprs>` whose execution is Go `buildDo`'s Projection over a
@@ -1872,9 +1872,6 @@ impl Session {
         // runs is optimized and built here.
         if prepared.is_some() {
             self.check_optimized_stmt(sql, &stmt)?;
-        }
-        for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
-            self.append_warning(WarningLevel::Warning, 1105, warning);
         }
         // Go's `Preprocess` walks the AST once per statement and answers
         // every table-shaped question from that pass (`preprocess.go`); the

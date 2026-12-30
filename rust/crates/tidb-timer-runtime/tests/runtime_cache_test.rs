@@ -236,7 +236,7 @@ fn rescheduling_keeps_the_insertion_side_of_equal_trigger_times() {
     ]
     .map(|(id, interval)| new_test_timer(id, interval, now.clone()));
     let mut cache = TimersCache::new();
-    assert!(cache.partial_batch_update_timers(&timers));
+    assert!(cache.partial_batch_update_timers(timers.to_vec()));
 
     timers[5].spec.sched_policy_expr = "3m".to_owned();
     timers[5].version += 1;
@@ -267,7 +267,7 @@ fn reschedule_finds_an_equal_time_timer_after_its_index_shifts() {
     ]
     .map(|(id, interval)| new_test_timer(id, interval, now.clone()));
     let mut cache = TimersCache::new();
-    assert!(cache.partial_batch_update_timers(&timers));
+    assert!(cache.partial_batch_update_timers(timers.to_vec()));
 
     for timer in &mut timers[5..] {
         timer.spec.sched_policy_expr = "1m".to_owned();
@@ -498,7 +498,7 @@ fn test_full_update_cache() {
     t3.spec.sched_policy_expr = "1m".to_string();
     t3.version += 1;
     let t5 = new_test_timer("t5", "25m", now.clone());
-    cache.full_update_timers(&[t1.clone_record(), t3.clone_record(), t5.clone_record()]);
+    cache.full_update_timers(vec![t1.clone_record(), t3.clone_record(), t5.clone_record()]);
     check_sorted_cache(
         &cache,
         &[

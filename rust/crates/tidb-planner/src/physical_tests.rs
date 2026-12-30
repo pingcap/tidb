@@ -869,13 +869,6 @@ fn stats_propagate_and_stats_count_reads_the_row_count() {
     assert!(tree.stats_count().is_none());
     tree.set_stats(Some(StatsInfo::new(17.0, [(1_i64, 4.0)])));
     assert_eq!(tree.stats_count(), Some(17.0));
-    // With no probe parents the display count is the raw count.
-    assert_eq!(tree.get_est_row_count_for_display(), Some(17.0));
-    assert_eq!(tree.actual_probe_cnt(), Some(1));
-
-    tree.set_probe_parents(vec![99]);
-    assert!(tree.get_est_row_count_for_display().is_none());
-    assert!(tree.actual_probe_cnt().is_none());
     tree.dismantle();
 }
 

@@ -1083,17 +1083,19 @@ mod import_client_tests {
     #[test]
     fn a_store_is_dialed_at_its_peer_address() {
         let (_rpc, cluster, pd) = tikv_client::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
-        let (dialed, dials) = std::sync::mpsc::channel();
-        let listen = |name: &'static str| {
+        // A channel per store: a dial that was hung up on is retried.
+        let (tiflash, tiflash_dials) = std::sync::mpsc::channel();
+        let (tikv, tikv_dials) = std::sync::mpsc::channel();
+        let listen = |dialed: &std::sync::mpsc::Sender<&'static str>, name: &'static str| {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let dialed = dialed.clone();
             std::thread::spawn(move || listener.incoming().for_each(|_| dialed.send(name).unwrap_or_default()));
             addr
         };
-        cluster.update_store_addr(1, listen("tiflash address"), Vec::new());
-        cluster.update_store_peer_addr(1, listen("tiflash peer address"), Vec::new());
-        cluster.update_store_addr(2, listen("tikv address"), Vec::new());
+        cluster.update_store_addr(1, listen(&tiflash, "tiflash address"), Vec::new());
+        cluster.update_store_peer_addr(1, listen(&tiflash, "tiflash peer address"), Vec::new());
+        cluster.update_store_addr(2, listen(&tikv, "tikv address"), Vec::new());
         cluster.update_store_peer_addr(2, "", Vec::new());
 
         let runtime = tidb_kv::driver::tikv_store::store_runtime().unwrap();
@@ -1108,7 +1110,7 @@ mod import_client_tests {
                 .unwrap(),
         );
         let client = RemoteImportClient::new(store, tidb_pd_client::ClusterSecurity::default());
-        for (store_id, want) in [(1, "tiflash peer address"), (2, "tikv address")] {
+        for (store_id, dials, want) in [(1, tiflash_dials, "tiflash peer address"), (2, tikv_dials, "tikv address")] {
             // The listeners hang up on every caller.
             let error = client.add_force_partition_range(store_id, sst::AddPartitionRangeRequest::default()).unwrap_err();
             let dialed = dials.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no dial: {error:?}"));

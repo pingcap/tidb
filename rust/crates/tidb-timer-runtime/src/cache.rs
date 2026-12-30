@@ -242,18 +242,7 @@ impl TimersCache {
     }
 
     /// Go `(*timersCache).partialBatchUpdateTimers`.
-    pub fn partial_batch_update_timers(&mut self, timers: &[TimerRecord]) -> bool {
-        self.update_records(timers.iter().map(Cow::Borrowed))
-    }
-
-    pub(crate) fn partial_batch_update_owned_timers(&mut self, timers: Vec<TimerRecord>) -> bool {
-        self.update_records(timers.into_iter().map(Cow::Owned))
-    }
-
-    fn update_records<'a>(
-        &mut self,
-        timers: impl ExactSizeIterator<Item = Cow<'a, TimerRecord>>,
-    ) -> bool {
+    pub fn partial_batch_update_timers(&mut self, timers: Vec<TimerRecord>) -> bool {
         if self.items.is_empty() {
             if self.sorted.is_empty() && timers.len() > 1 {
                 return self.load_initial_records(timers);
@@ -263,15 +252,13 @@ impl TimersCache {
         }
         let mut change = false;
         for timer in timers {
-            change |= self.update_record(timer);
+            change |= self.update_record(Cow::Owned(timer));
         }
         change
     }
 
-    fn load_initial_records<'a>(
-        &mut self,
-        mut timers: impl ExactSizeIterator<Item = Cow<'a, TimerRecord>>,
-    ) -> bool {
+    fn load_initial_records(&mut self, timers: Vec<TimerRecord>) -> bool {
+        let mut timers = timers.into_iter();
         let mut items = std::mem::take(&mut self.items);
         let mut sorted = std::mem::take(&mut self.sorted);
         items.reserve(timers.len());
@@ -288,7 +275,7 @@ impl TimersCache {
                 repeated = Some(timer);
                 break;
             };
-            let mut item = TimerCacheItem::from_record(timer.into_owned(), &self.now_func);
+            let mut item = TimerCacheItem::from_record(timer, &self.now_func);
             let instant = item.next_try_trigger_time.instant();
             ordered &= previous.is_none_or(|previous| previous <= instant);
             previous = Some(instant);
@@ -309,21 +296,15 @@ impl TimersCache {
         self.items = items;
         self.sorted = sorted;
         for timer in repeated.into_iter().chain(timers) {
-            self.update_record(timer);
+            self.update_record(Cow::Owned(timer));
         }
         true
     }
 
     /// Go `(*timersCache).fullUpdateTimers`.
-    pub fn full_update_timers(&mut self, timers: &[TimerRecord]) {
-        if self.prepare_refresh(timers) {
-            self.partial_batch_update_timers(timers);
-        }
-    }
-
-    pub(crate) fn full_update_owned_timers(&mut self, timers: Vec<TimerRecord>) {
+    pub fn full_update_timers(&mut self, timers: Vec<TimerRecord>) {
         if self.prepare_refresh(&timers) {
-            self.partial_batch_update_owned_timers(timers);
+            self.partial_batch_update_timers(timers);
         }
     }
 
@@ -633,7 +614,7 @@ mod tests {
         let mut first = timer("first", 2, 0);
         first.event_data = vec![42; 1024];
         let data = first.event_data.as_ptr();
-        cache.full_update_owned_timers(vec![
+        cache.full_update_timers(vec![
             timer("late", 1, 10),
             first,
             timer("second", 1, 0),
@@ -645,7 +626,7 @@ mod tests {
         assert_eq!(installed.event_data.as_ptr(), data);
 
         cache.set_timer_proc_status("first", RuntimeProcStatus::WaitTriggerClose, "old");
-        assert!(!cache.partial_batch_update_owned_timers(vec![timer("first", 1, 10)]));
+        assert!(!cache.partial_batch_update_timers(vec![timer("first", 1, 10)]));
         assert_eq!(cache.items["first"].timer.as_ref().unwrap().version, 2);
         assert_eq!(cache.items["first"].proc_status, RuntimeProcStatus::Idle);
         assert!(cache.wait_close_timer_ids.is_empty());
@@ -657,16 +638,16 @@ mod tests {
         let mut cache = TimersCache::new();
         let kept = timer("kept", 1, 0);
         let removed = timer("removed", 1, 1);
-        cache.full_update_timers(&[kept.clone(), removed]);
+        cache.full_update_timers(vec![kept.clone(), removed]);
         cache.set_timer_proc_status("removed", RuntimeProcStatus::WaitTriggerClose, "event");
-        cache.full_update_timers(&[kept.clone(), kept]);
+        cache.full_update_timers(vec![kept.clone(), kept]);
         assert_eq!(cache.sorted, ["kept"]);
         assert_eq!(cache.items.len(), 1);
         assert!(cache.wait_close_timer_ids.is_empty());
 
         cache.sorted[0] = "orphan".into();
         cache.wait_close_timer_ids.insert("orphan".into());
-        cache.full_update_timers(&[]);
+        cache.full_update_timers(Vec::new());
         assert!(cache.items.is_empty());
         assert_eq!(cache.sorted, ["orphan"]);
         assert!(cache.wait_close_timer_ids.contains("orphan"));
@@ -691,7 +672,7 @@ mod tests {
             timer("last", 1, 1),
         ];
 
-        assert!(cache.partial_batch_update_timers(&timers));
+        assert!(cache.partial_batch_update_timers(timers.to_vec()));
         assert_eq!(cache.sorted, ["start", "tied", "first", "last"]);
         cache.update_next_try_trigger_time("start", GoTime::from_unix(0, 2));
         assert_eq!(cache.sorted, ["start", "tied", "first", "last"]);

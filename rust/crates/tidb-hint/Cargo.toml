@@ -19,6 +19,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }
+tidb-sem-v2 = { path = "../tidb-sem-v2" }
 
 [lints]
 workspace = true

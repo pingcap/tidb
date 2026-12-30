@@ -33,9 +33,8 @@
 //!   protobuf is owned by `tidb-proto`, but the per-operator conversion is a
 //!   later batch; Go's own base body is an error return
 //!   (`"plan %s fails converts to PB"`), which is what this returns.
-//! * `probeParents` is carried, but `GetEstRowCountForDisplay` and
-//!   `GetActualProbeCnt` need `utilfuncp.GetEstimatedProbeCntFromProbeParents`
-//!   and the runtime stats collector, neither of which is here.
+//! * `probeParents` is carried, but `GetEstRowCountForDisplay` is the flat
+//!   plan's and `GetActualProbeCnt` the coster's, which have the parents.
 //! * `MemoryUsage` returns a source-shaped estimate over the Rust layout; see
 //!   [`tidb_planner_core_base`].
 
@@ -4579,31 +4578,6 @@ impl PhysicalPlan {
     /// Go `SetProbeParents(...)` (`<17th>`).
     pub fn set_probe_parents(&mut self, probe_parents: Vec<i32>) {
         self.base_mut().set_probe_parents(probe_parents);
-    }
-
-    /// Go `GetEstRowCountForDisplay()` (`<18th>`): the StatsInfo row count
-    /// scaled by the probe parents' estimated probe count.
-    ///
-    /// A `todo`: the scaling factor is
-    /// `utilfuncp.GetEstimatedProbeCntFromProbeParents`, which reads the
-    /// parents' own stats. With no probe parents the factor is 1, so that
-    /// case is answered rather than deferred.
-    #[must_use]
-    pub fn get_est_row_count_for_display(&self) -> Option<f64> {
-        if self.base().probe_parents().is_empty() {
-            return self.stats_count();
-        }
-        None
-    }
-
-    /// Go `GetActualProbeCnt(statsColl)` (`<19th>`). The runtime stats
-    /// collector is `pkg/util/execdetails`, outside this crate.
-    #[must_use]
-    pub fn actual_probe_cnt(&self) -> Option<i64> {
-        if self.base().probe_parents().is_empty() {
-            return Some(1);
-        }
-        None
     }
 
     /// Go `PhysicalJoin.GetJoinType()` (`plan_base.go:379`), answered only by

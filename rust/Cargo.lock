@@ -10077,6 +10077,7 @@ dependencies = [
  "tidb-mysql",
  "tidb-parser",
  "tidb-plannererrors",
+ "tidb-sem-v2",
  "tidb-sqlkiller",
  "tidb-terror",
  "tidb-tracing",

@@ -15,7 +15,7 @@
 use tidb_ast::{Hint, HintKind, LeadingElement};
 
 use crate::query_block::hint_tables;
-use crate::statement::{filter_restricted, should_warn_restricted};
+use crate::statement::{filter_restricted_hints, should_warn_restricted_hint_in_parse_stmt_hints};
 use crate::{HintWarning, QBHintHandler};
 
 /// Go `HintFlagSemiJoinRewrite`.
@@ -442,7 +442,7 @@ pub fn parse_plan_hints(
     handling_exists_subquery: bool,
     not_handling_subquery: bool,
 ) -> (PlanHints, u64, Vec<HintWarning>) {
-    let (hints, mut warnings) = filter_restricted(hints, |name| !should_warn_restricted(name));
+    let (hints, mut warnings) = filter_restricted_hints(hints, |name| !should_warn_restricted_hint_in_parse_stmt_hints(name));
     let mut plan = PlanHints::default();
     let mut subquery_flags = 0;
     let mut leading_count = 0;

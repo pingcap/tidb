@@ -329,6 +329,15 @@ struct CtxState {
     cancel: Option<tidb_timer::store::CancelFn>,
 }
 
+impl CtxState {
+    /// Go `(*TimerGroupRuntime).initCtx`, under the runtime's lock.
+    fn init_ctx(&mut self) -> Context {
+        let (ctx, cancel) = Context::with_cancel();
+        self.cancel = Some(cancel);
+        self.ctx.insert(ctx).clone()
+    }
+}
+
 struct RuntimeShared {
     group_id: String,
     store: TimerStore,
@@ -461,10 +470,7 @@ impl TimerGroupRuntime {
 
     /// Go `(*TimerGroupRuntime).initCtx`.
     pub fn init_ctx(&self) {
-        let (ctx, cancel) = Context::with_cancel();
-        let mut state = self.shared.ctx_state.lock().unwrap();
-        state.ctx = Some(ctx);
-        state.cancel = Some(cancel);
+        self.shared.ctx_state.lock().unwrap().init_ctx();
     }
 
     /// Go `(*TimerGroupRuntime).Start`.
@@ -476,9 +482,7 @@ impl TimerGroupRuntime {
         if state.ctx.is_some() {
             return;
         }
-        let (ctx, cancel) = Context::with_cancel();
-        state.ctx = Some(ctx.clone());
-        state.cancel = Some(cancel);
+        let ctx = state.init_ctx();
 
         let runtime = self.clone();
         self.shared.wait_group.run(move || {
@@ -517,7 +521,7 @@ impl TimerGroupRuntime {
                 return;
             }
         };
-        self.cache().full_update_owned_timers(timers);
+        self.cache().full_update_timers(timers);
     }
 
     /// Go `(*TimerGroupRuntime).tryTriggerTimerEvents`.
@@ -703,7 +707,7 @@ impl TimerGroupRuntime {
             }
         }
 
-        self.cache().partial_batch_update_owned_timers(timers)
+        self.cache().partial_batch_update_timers(timers)
     }
 
     /// Go `(*TimerGroupRuntime).createWatchTimerChan`.

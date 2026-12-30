@@ -172,3 +172,62 @@ fn subquery_pre_evaluation_reads_no_hidden_variable_child() {
     let error = low.run("SELECT * FROM sem_view_db.v_inv_cluster").unwrap_err().to_mysql_error();
     assert_eq!(error.code, 1227, "{}", error.message);
 }
+
+/// Go `TestRestrictedBindingPlanHint` and the statement's own hints: each
+/// parse of the hints drops the restricted ones and warns once.
+#[test]
+fn restricted_hints_are_ignored_with_one_warning() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--ignored", "--exact", "tests_sem_v2::restricted_hints_are_ignored_with_one_warning_child"])
+        .output()
+        .expect("run the isolated SEM v2 test");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+#[ignore = "subprocess helper"]
+fn restricted_hints_are_ignored_with_one_warning_child() {
+    tidb_sem::disable();
+    tidb_sem_v2::disable();
+    tidb_sem_v2::install_variable_registry();
+    let mut session = bootstrap_session(&tidb_privilege::PrivilegeRegistry::default());
+    for sql in [
+        "create database d",
+        "use d",
+        "create table t(a int, b int, key idx_a(a))",
+        "insert into t values (1, 1), (2, 2)",
+        "create session binding using select /*+ ignore_index(t, idx_a) */ a from t where a = 1",
+    ] {
+        session.run(sql).unwrap();
+    }
+    tidb_sem_v2::enable_by(&tidb_sem_v2::Config {
+        version: "1.0".to_owned(),
+        tidb_version: tidb_sem_v2::tidb_release_version(),
+        restricted_hints: ["ignore_index", "set_var", "nth_plan"].map(str::to_owned).to_vec(),
+        ..tidb_sem_v2::Config::default()
+    })
+    .unwrap();
+    let mut run = |sql: &str| {
+        let (_, rows) = crate::tests_support::query_text(&mut session, sql);
+        let rows = format!("{rows:?}");
+        let warnings: Vec<_> = session.warnings().iter().map(|warning| warning.message().to_owned()).collect();
+        (rows, warnings)
+    };
+    let ignored = |name: &str| {
+        format!("the {name}() optimizer hint is restricted under the current security policy and is ignored")
+    };
+    let (rows, warnings) = run("select /*+ set_var(max_execution_time=1234) */ @@max_execution_time + 1");
+    assert!(!rows.contains("1235"), "{rows}");
+    assert_eq!(warnings, [ignored("SET_VAR")]);
+    let (rows, warnings) = run("explain format = 'plan_tree' select a from t where a = 1");
+    assert!(rows.contains("idx_a"), "{rows}");
+    assert_eq!(warnings, [ignored("IGNORE_INDEX")]);
+    let (rows, warnings) = run("explain format = 'plan_tree' select /*+ ignore_index(t, idx_a) */ b from t where a = 1");
+    assert!(rows.contains("idx_a"), "{rows}");
+    assert_eq!(warnings, [ignored("IGNORE_INDEX")]);
+}

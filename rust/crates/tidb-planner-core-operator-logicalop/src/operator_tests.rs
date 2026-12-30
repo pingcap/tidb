@@ -68,7 +68,7 @@ use super::show::{
 };
 use super::show_ddl_jobs::LogicalShowDDLJobs;
 use super::sort::{
-    get_possible_property_from_by_items, prune_by_items, LogicalSort, SortTopNPushDown,
+    get_possible_property_from_by_items, prune_by_items, LogicalSort,
 };
 use super::table_dual::LogicalTableDual;
 use super::table_scan::LogicalTableScan;
@@ -1584,23 +1584,6 @@ fn sort_extracts_correlated_cols_from_every_by_item() {
     assert_eq!(sort.extract_correlated_cols().len(), 1);
     // The enum dispatches to it.
     assert_eq!(LogicalPlan::Sort(Box::new(sort)).extract_correlated_cols().len(), 1);
-}
-
-/// Go `LogicalSort.PushDownTopN` (`logical_sort.go:84`)'s three outcomes.
-#[test]
-fn sort_push_down_topn_decision_matches_gos_three_branches() {
-    assert_eq!(
-        LogicalSort::push_down_topn_decision(None),
-        SortTopNPushDown::KeepSort
-    );
-    assert_eq!(
-        LogicalSort::push_down_topn_decision(Some(true)),
-        SortTopNPushDown::AdoptByItemsAndDropSort
-    );
-    assert_eq!(
-        LogicalSort::push_down_topn_decision(Some(false)),
-        SortTopNPushDown::DropSort
-    );
 }
 
 /// Go `LogicalLimit.BuildKeyInfo` (`logical_limit.go:98`): only `LIMIT 1` is

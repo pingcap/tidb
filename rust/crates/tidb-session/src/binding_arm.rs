@@ -381,7 +381,4 @@ impl tidb_planner::optimize::PlannerBindingContext for Session {
         self.phase_durations.set_binding_match(elapsed);
     }
 
-    fn append_binding_warning(&mut self, message: String) {
-        self.append_warning(crate::WarningLevel::Warning, 1105, message);
-    }
 }

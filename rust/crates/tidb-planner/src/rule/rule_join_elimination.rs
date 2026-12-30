@@ -280,15 +280,11 @@ fn try_to_eliminate_outer_join(
     }
     // Go touches the outer schema only under `len(parentCols) > 0` and the
     // inner schema under `len(aggCols) > 0`; a nil schema panics there.
-    // `IsColsAllFromOuterTable`, then `IsColFromInnerTable`.
     if !parent_columns.is_empty() {
         let outer_schema = outer
             .schema()
             .expect("outer join elimination requires the outer child schema");
-        if parent_columns
-            .iter()
-            .any(|column| !outer_schema.contains(column))
-        {
+        if !tidb_planner_core_rule_util::is_cols_all_from_outer_table(parent_columns, outer_schema) {
             return (LogicalPlan::Join(Box::new(join)), false);
         }
     }
@@ -296,10 +292,7 @@ fn try_to_eliminate_outer_join(
         let inner_schema = inner
             .schema()
             .expect("outer join elimination requires the inner child schema");
-        if agg_columns
-            .iter()
-            .all(|column| !inner_schema.contains(column))
-        {
+        if !tidb_planner_core_rule_util::is_col_from_inner_table(agg_columns, inner_schema) {
             let mut children = join.base.take_children();
             return (children.swap_remove(outer_index), true);
         }

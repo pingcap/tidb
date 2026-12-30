@@ -14,7 +14,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use tidb_goruntime::sync::RwLock;
 
 use tidb_ast::{CiString, Hint, HintKind, IndexType};
 use tidb_datatype::UNSPECIFIED_LENGTH;
@@ -62,18 +61,6 @@ impl HintWarning {
             identity: Some(proto.identity()),
         }
     }
-}
-
-/// Go `RestrictedHintChecker`.
-pub type RestrictedHintChecker = fn(&str) -> Option<HintWarning>;
-
-static RESTRICTED_HINT_CHECKER: RwLock<Option<RestrictedHintChecker>> = RwLock::new(None);
-
-/// Go `RegisterRestrictedHintChecker`.
-pub fn register_restricted_hint_checker(checker: RestrictedHintChecker) {
-    *RESTRICTED_HINT_CHECKER
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(checker);
 }
 
 /// Go `setVarHintChecker` callback.
@@ -201,7 +188,9 @@ impl StmtHints {
     }
 }
 
-pub(crate) fn should_warn_restricted(lower_name: &str) -> bool {
+/// Go `shouldWarnRestrictedHintInParseStmtHints`: the others warn when the
+/// plan's hints are parsed.
+pub(crate) fn should_warn_restricted_hint_in_parse_stmt_hints(lower_name: &str) -> bool {
     matches!(
         lower_name,
         "memory_quota"
@@ -220,27 +209,23 @@ pub(crate) fn should_warn_restricted(lower_name: &str) -> bool {
     )
 }
 
-pub(crate) fn filter_restricted(
+/// Go `filterRestrictedHints`, with the checker Go's planner registers
+/// (`RegisterRestrictedHintChecker(semv2.IsRestrictedHint)`).
+pub(crate) fn filter_restricted_hints(
     hints: &[Hint],
     should_warn: impl Fn(&str) -> bool,
 ) -> (Cow<'_, [Hint]>, Vec<HintWarning>) {
-    if hints.is_empty() {
-        return (Cow::Borrowed(hints), Vec::new());
-    }
-    let checker = *RESTRICTED_HINT_CHECKER
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(checker) = checker else {
-        return (Cow::Borrowed(hints), Vec::new());
-    };
     let mut filtered = None;
     let mut warnings = Vec::new();
+    if hints.is_empty() || !tidb_sem_v2::is_enabled() {
+        return (Cow::Borrowed(hints), warnings);
+    }
     for (i, hint) in hints.iter().enumerate() {
         let name = tidb_mysql::to_lowercase_cow(hint.written_name());
-        if let Some(warning) = checker(&name) {
+        if let Err(message) = tidb_sem_v2::is_restricted_hint(&name) {
             filtered.get_or_insert_with(|| hints[..i].to_vec());
             if should_warn(&name) {
-                warnings.push(warning);
+                warnings.push(HintWarning::ordinary(message));
             }
         } else if let Some(accepted) = &mut filtered {
             accepted.push(hint.clone());
@@ -294,7 +279,7 @@ where
 {
     let hints = source.as_ref();
     let query_has_hints = !hints.is_empty();
-    let (hints, mut warnings) = filter_restricted(hints, should_warn_restricted);
+    let (hints, mut warnings) = filter_restricted_hints(hints, should_warn_restricted_hint_in_parse_stmt_hints);
     let mut result = StmtHints {
         query_has_hints,
         ..StmtHints::default()

@@ -43,6 +43,6 @@ pub use query_block::{
     generate_qb_name, NodeType, QBHintBuildState, QBHintHandler, ViewHintContext,
 };
 pub use statement::{
-    parse_stmt_hints, register_restricted_hint_checker, HintWarning, HypoIndexChecker,
-    RestrictedHintChecker, SetVarHintChecker, StmtHintSource, StmtHints,
+    parse_stmt_hints, HintWarning, HypoIndexChecker,
+    SetVarHintChecker, StmtHintSource, StmtHints,
 };
