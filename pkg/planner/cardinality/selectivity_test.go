@@ -504,6 +504,8 @@ func TestVirtualColumnIndexEstimation(t *testing.T) {
 	// exponential backoff over-estimation. Pin analyze version 2 so the test
 	// always exercises the stats-v2 estimation path.
 	tk.MustExec("set @@session.tidb_analyze_version=2")
+	// Wait for secondary commits so both ANALYZE runs see the same 500 rows.
+	tk.Session().GetCommitWaitGroup().Wait()
 	tk.MustExec("analyze table t with 8 buckets, 0 topn")
 	// Confirm index iabd statistics were actually built before relying on the
 	// row-count comparisons below.
@@ -524,6 +526,7 @@ func TestVirtualColumnIndexEstimation(t *testing.T) {
 	tk.MustExec("create table t2(a int, b int, c int, d int, index iabd(a, b, d))")
 	tk.MustExec("insert into t2 select a, b, c, d from t")
 	tk.MustExec("set @@session.tidb_analyze_version=2")
+	tk.Session().GetCommitWaitGroup().Wait()
 	tk.MustExec("analyze table t2 columns a, b with 8 buckets, 0 topn")
 	// Confirm index iabd statistics were actually built before relying on the
 	// row-count comparison below.
@@ -1673,6 +1676,8 @@ func TestSubsetIdxCardinality(t *testing.T) {
 		testKit.MustExec("insert into t select a, b, c from t")
 	}
 	testKit.MustExec("insert into t select a, b + 10, c from t")
+	// The final INSERT doubles the row count. Wait for its secondary commits before collecting stats.
+	testKit.Session().GetCommitWaitGroup().Wait()
 	require.NoError(t, h.DumpStatsDeltaToKV(true))
 	testKit.MustExec(`analyze table t`)
 
