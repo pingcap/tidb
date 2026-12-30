@@ -28,7 +28,11 @@ go_test(
     ],
     embed = [":auth"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 16,
+=======
+    shard_count = 23,
+>>>>>>> bdac64e7c04 (parser, executor, privilege: strictly validate caching_sha2_password and tidb_sm3_password hash format (#75907))
     deps = [
         "//pkg/parser/mysql",
         "@com_github_stretchr_testify//require",
