@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/plugin"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	servererr "github.com/pingcap/tidb/pkg/server/err"
 	"github.com/pingcap/tidb/pkg/server/internal"
@@ -550,12 +551,19 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 
 		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
 		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder")
-		holder := testkit.NewTestKitWithSession(t, store, cc.getCtx().Session)
+		oldCtx := cc.getCtx()
+		holder := testkit.NewTestKitWithSession(t, store, oldCtx.Session)
 		holder.MustExec("SET ROLE 'rtest'")
+		holder.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("`rtest`@`%`"))
 		holder.MustExec("USE repro")
 		cc.dbname = "repro"
+		holder.MustExec("SET @reset_secret_var = 'secret_val'")
+		holder.MustQuery("SELECT @reset_secret_var").Check(testkit.Rows("secret_val"))
+		holder.MustExec("CREATE TEMPORARY TABLE tmp_t(id INT PRIMARY KEY, v VARCHAR(32))")
+		holder.MustExec("INSERT INTO tmp_t VALUES (1, 'secret')")
+		holder.MustQuery("SELECT * FROM tmp_t").Check(testkit.Rows("1 secret"))
 		holder.MustExec("PREPARE ps FROM 'SELECT 1'")
-		_, _, _, err := cc.getCtx().Prepare("SELECT 1")
+		_, _, _, err := oldCtx.Prepare("SELECT 1")
 		require.NoError(t, err)
 		holder.MustQuery("SELECT GET_LOCK('reset_db_fail_lock', 0)").Check(testkit.Rows("1"))
 		holder.MustExec("BEGIN PESSIMISTIC")
@@ -592,6 +600,18 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		probe.MustExec("ROLLBACK")
 		probe.MustQuery("SELECT IS_FREE_LOCK('reset_db_fail_lock')").Check(testkit.Rows("1"))
 		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+		_, err = clientPipe.Write([]byte{1, 0, 0, 0, mysql.ComPing})
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.False(t, oldCtx.GetSessionVars().InTxn())
+		require.Empty(t, oldCtx.stmts)
+
+		reconn := newResetTestConn(t, store, "holder")
+		fresh := testkit.NewTestKitWithSession(t, store, reconn.Context().Session)
+		fresh.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("NONE"))
+		fresh.MustQuery("SELECT @reset_secret_var").Check(testkit.Rows("<nil>"))
+		fresh.MustExec("SET ROLE 'rtest'")
+		fresh.MustExec("USE repro")
+		fresh.MustGetErrCode("SELECT * FROM tmp_t", mysql.ErrNoSuchTable)
 	})
 
 	t.Run("account verification failure", func(t *testing.T) {
@@ -607,12 +627,19 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 
 		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
 		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder_lock")
-		holder := testkit.NewTestKitWithSession(t, store, cc.getCtx().Session)
+		oldCtx := cc.getCtx()
+		holder := testkit.NewTestKitWithSession(t, store, oldCtx.Session)
 		holder.MustExec("SET ROLE 'rtest2'")
+		holder.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("`rtest2`@`%`"))
 		holder.MustExec("USE repro2")
 		cc.dbname = "repro2"
+		holder.MustExec("SET @reset_acct_var = 'secret_acct'")
+		holder.MustQuery("SELECT @reset_acct_var").Check(testkit.Rows("secret_acct"))
+		holder.MustExec("CREATE TEMPORARY TABLE tmp_t2(id INT PRIMARY KEY, v VARCHAR(32))")
+		holder.MustExec("INSERT INTO tmp_t2 VALUES (1, 'secret2')")
+		holder.MustQuery("SELECT * FROM tmp_t2").Check(testkit.Rows("1 secret2"))
 		holder.MustExec("PREPARE ps2 FROM 'SELECT 1'")
-		_, _, _, err := cc.getCtx().Prepare("SELECT 1")
+		_, _, _, err := oldCtx.Prepare("SELECT 1")
 		require.NoError(t, err)
 		holder.MustQuery("SELECT GET_LOCK('reset_acct_fail_lock', 0)").Check(testkit.Rows("1"))
 		holder.MustExec("BEGIN PESSIMISTIC")
@@ -651,6 +678,19 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		probe.MustExec("ROLLBACK")
 		probe.MustQuery("SELECT IS_FREE_LOCK('reset_acct_fail_lock')").Check(testkit.Rows("1"))
 		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+		_, err = clientPipe.Write([]byte{1, 0, 0, 0, mysql.ComPing})
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.False(t, oldCtx.GetSessionVars().InTxn())
+		require.Empty(t, oldCtx.stmts)
+
+		probe.MustExec("ALTER USER 'holder_lock'@'localhost' ACCOUNT UNLOCK")
+		reconn := newResetTestConn(t, store, "holder_lock")
+		fresh := testkit.NewTestKitWithSession(t, store, reconn.Context().Session)
+		fresh.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("NONE"))
+		fresh.MustQuery("SELECT @reset_acct_var").Check(testkit.Rows("<nil>"))
+		fresh.MustExec("SET ROLE 'rtest2'")
+		fresh.MustExec("USE repro2")
+		fresh.MustGetErrCode("SELECT * FROM tmp_t2", mysql.ErrNoSuchTable)
 	})
 
 	t.Run("table lock released on failed reset", func(t *testing.T) {
@@ -694,6 +734,198 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
 
 		probe.MustExec("INSERT INTO repro3.t VALUES (2, 20)")
+	})
+
+	t.Run("post-swap failure in handleCommonConnectionReset", func(t *testing.T) {
+		plugin.StaticPlugins.Clear()
+		plugin.Shutdown(context.Background())
+		t.Cleanup(func() {
+			plugin.Shutdown(context.Background())
+			plugin.StaticPlugins.Clear()
+		})
+
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro4")
+		probe.MustExec("CREATE TABLE repro4.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro4.t VALUES (1, 10)")
+		probe.MustExec("CREATE USER 'holder_post_swap'@'localhost'")
+		probe.MustExec("GRANT SELECT, UPDATE, CREATE TEMPORARY TABLES ON repro4.* TO 'holder_post_swap'@'localhost'")
+
+		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
+		connGaugeBefore := promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName))
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder_post_swap")
+		oldCtx := cc.getCtx()
+		connID := cc.connectionID
+
+		holder := testkit.NewTestKitWithSession(t, store, oldCtx.Session)
+		holder.MustExec("USE repro4")
+		cc.dbname = "repro4"
+		holder.MustExec("SET @old_var = 'old'")
+		holder.MustExec("CREATE TEMPORARY TABLE old_tmp(id INT)")
+		holder.MustExec("INSERT INTO old_tmp VALUES (1)")
+		holder.MustExec("PREPARE old_ps FROM 'SELECT 1'")
+		_, _, _, err := oldCtx.Prepare("SELECT 1")
+		require.NoError(t, err)
+		holder.MustQuery("SELECT GET_LOCK('reset_post_swap_old_lock', 0)").Check(testkit.Rows("1"))
+		holder.MustExec("BEGIN PESSIMISTIC")
+		holder.MustQuery("SELECT * FROM t WHERE id=1 FOR UPDATE").Check(testkit.Rows("1 10"))
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		err = probe.ExecToErr("SELECT * FROM repro4.t WHERE id=1 FOR UPDATE NOWAIT")
+		require.True(t, storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err), "unexpected lock error: %v", err)
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_post_swap_old_lock')").Check(testkit.Rows("0"))
+
+		var (
+			hookCalled   bool
+			newCtx       *TiDBContext
+			swapSetupErr error
+		)
+		execOnNewSession := func(s *TiDBContext, sql string) (int64, bool, error) {
+			rss, err := s.Session.Execute(context.Background(), sql)
+			if err != nil {
+				return 0, false, err
+			}
+			var (
+				firstVal int64
+				hasVal   bool
+			)
+			for _, rs := range rss {
+				req := rs.NewChunk(nil)
+				for {
+					if err := rs.Next(context.Background(), req); err != nil {
+						_ = rs.Close()
+						return 0, false, err
+					}
+					if req.NumRows() == 0 {
+						break
+					}
+					if !hasVal && req.NumCols() > 0 && !req.GetRow(0).IsNull(0) {
+						firstVal = req.GetRow(0).GetInt64(0)
+						hasVal = true
+					}
+				}
+				if err := rs.Close(); err != nil {
+					return 0, false, err
+				}
+			}
+			return firstVal, hasVal, nil
+		}
+
+		const auditPluginName = "reset_post_swap_audit"
+		err = plugin.StaticPlugins.Add(auditPluginName, func() *plugin.Manifest {
+			m := &plugin.AuditManifest{
+				Manifest: plugin.Manifest{
+					Kind:       plugin.Audit,
+					Name:       auditPluginName,
+					Version:    1,
+					Validate:   func(context.Context, *plugin.Manifest) error { return nil },
+					OnInit:     func(context.Context, *plugin.Manifest) error { return nil },
+					OnShutdown: func(context.Context, *plugin.Manifest) error { return nil },
+				},
+				OnConnectionEvent: func(_ context.Context, event plugin.ConnectionEvent, info *variable.ConnectionInfo) error {
+					if event != plugin.ChangeUser || info == nil || info.ConnectionID != connID {
+						return nil
+					}
+					hookCalled = true
+					newCtx = cc.getCtx()
+					if newCtx == nil || newCtx == oldCtx {
+						swapSetupErr = errors.Errorf("expected swapped session context, got nil=%v same=%v", newCtx == nil, newCtx == oldCtx)
+						return errors.New("audit reject reset")
+					}
+					if _, _, _, err := newCtx.Prepare("SELECT 2"); err != nil {
+						swapSetupErr = errors.Annotate(err, "prepare on newCtx")
+						return errors.New("audit reject reset")
+					}
+					for _, stmt := range []string{
+						"SET @new_var = 'new_leaked'",
+						"CREATE TEMPORARY TABLE new_tmp(id INT)",
+						"INSERT INTO new_tmp VALUES (2)",
+					} {
+						if _, _, err := execOnNewSession(newCtx, stmt); err != nil {
+							swapSetupErr = errors.Annotatef(err, "exec %q on newCtx", stmt)
+							return errors.New("audit reject reset")
+						}
+					}
+					val, ok, err := execOnNewSession(newCtx, "SELECT GET_LOCK('reset_post_swap_new_lock', 0)")
+					if err != nil {
+						swapSetupErr = errors.Annotate(err, "GET_LOCK on newCtx")
+						return errors.New("audit reject reset")
+					}
+					if !ok || val != 1 {
+						swapSetupErr = errors.Errorf("expected GET_LOCK to return 1, got ok=%v val=%d", ok, val)
+						return errors.New("audit reject reset")
+					}
+					for _, stmt := range []string{
+						"BEGIN PESSIMISTIC",
+						"SELECT * FROM repro4.t WHERE id=1 FOR UPDATE",
+					} {
+						if _, _, err := execOnNewSession(newCtx, stmt); err != nil {
+							swapSetupErr = errors.Annotatef(err, "exec %q on newCtx", stmt)
+							return errors.New("audit reject reset")
+						}
+					}
+					return errors.New("audit reject reset")
+				},
+			}
+			return plugin.ExportManifest(m)
+		})
+		require.NoError(t, err)
+
+		pluginCfg := plugin.Config{
+			Plugins:    []string{auditPluginName + "-1"},
+			EnvVersion: map[string]uint16{"go": 1112},
+		}
+		require.NoError(t, plugin.Load(context.Background(), pluginCfg))
+		require.NoError(t, plugin.Init(context.Background(), pluginCfg))
+
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
+		core, logs := observer.New(zap.InfoLevel)
+		ctx := context.WithValue(context.Background(), logutil.CtxLogKey, zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "audit reject reset")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.True(t, hookCalled)
+		require.NoError(t, swapSetupErr)
+		require.NotNil(t, newCtx)
+		require.NotSame(t, oldCtx, newCtx)
+		require.Same(t, newCtx, cc.getCtx())
+
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
+		require.Equal(t, connGaugeBefore, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName)))
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "audit reject reset")
+
+		_, err = clientPipe.Write([]byte{1, 0, 0, 0, mysql.ComPing})
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		probe.MustQuery("SELECT * FROM repro4.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_post_swap_old_lock')").Check(testkit.Rows("1"))
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_post_swap_new_lock')").Check(testkit.Rows("1"))
+		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+		require.False(t, newCtx.GetSessionVars().InTxn())
+		require.Empty(t, newCtx.stmts)
+
+		reconn := newResetTestConn(t, store, "holder_post_swap")
+		fresh := testkit.NewTestKitWithSession(t, store, reconn.Context().Session)
+		fresh.MustQuery("SELECT @old_var").Check(testkit.Rows("<nil>"))
+		fresh.MustQuery("SELECT @new_var").Check(testkit.Rows("<nil>"))
+		fresh.MustExec("USE repro4")
+		fresh.MustGetErrCode("SELECT * FROM old_tmp", mysql.ErrNoSuchTable)
+		fresh.MustGetErrCode("SELECT * FROM new_tmp", mysql.ErrNoSuchTable)
 	})
 
 	t.Run("successful reset keeps connection open", func(t *testing.T) {

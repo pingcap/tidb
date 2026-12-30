@@ -178,6 +178,7 @@ go_test(
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "//pkg/planner/core/resolve",
+        "//pkg/plugin",
         "//pkg/resourcegroup",
         "//pkg/server/err",
         "//pkg/server/internal",
