@@ -3393,3 +3393,78 @@ func TestColumnPrivilege4TraceAndExplain(t *testing.T) {
 	userTk.MustQuery(traceSQL).CheckNotContain("session.RollbackTxn")
 	userTk.MustQuery(explainSQL)
 }
+
+func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE lock_priv_db`)
+	rootTk.MustExec(`CREATE TABLE lock_priv_db.t (id INT PRIMARY KEY, u INT UNIQUE, v INT)`)
+	rootTk.MustExec(`INSERT INTO lock_priv_db.t VALUES (1, 10, 100), (2, 20, 200)`)
+
+	rootTk.MustExec(`CREATE USER 'lock_ro'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON lock_priv_db.t TO 'lock_ro'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_upd'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, UPDATE ON lock_priv_db.t TO 'lock_upd'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_del'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, DELETE ON lock_priv_db.t TO 'lock_del'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_tbl'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, LOCK TABLES ON lock_priv_db.* TO 'lock_tbl'@'%'`)
+
+	roTk := testkit.NewTestKit(t, store)
+	require.NoError(t, roTk.Session().Auth(&auth.UserIdentity{
+		Username: "lock_ro", Hostname: "%", AuthUsername: "lock_ro", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// Plain PointGet and BatchPointGet SELECT remain allowed with SELECT privilege only.
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1`).Check(testkit.Rows("1 10 100"))
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id IN (1, 2)`).Sort().Check(testkit.Rows("1 10 100", "2 20 200"))
+
+	// Locking reads on PointGet, BatchPointGet, and TableDual fast paths require UPDATE, DELETE, or LOCK TABLES.
+	lockingQueries := []string{
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE NOWAIT`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE WAIT 1`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE OF t`,
+		`SELECT * FROM lock_priv_db.t WHERE u = 10 FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE u IN (10, 20) FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 9999999999 FOR UPDATE`,
+	}
+	for _, sql := range lockingQueries {
+		err := roTk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql=%s err=%v", sql, err)
+		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
+	}
+
+	// Non-promoted FOR SHARE requires SELECT only; promoted FOR SHARE requires locking privileges.
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 1`)
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1 FOR SHARE`).Check(testkit.Rows("1 10 100"))
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 1`)
+	for _, sql := range []string{
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR SHARE`,
+		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR SHARE`,
+	} {
+		err := roTk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql=%s err=%v", sql, err)
+		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
+	}
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 0`)
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 0`)
+
+	roTk.MustExec(`BEGIN`)
+	err := roTk.ExecToErr(`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "err=%v", err)
+	roTk.MustExec(`ROLLBACK`)
+
+	// Users with UPDATE, DELETE, or LOCK TABLES succeed and keep using PointGet / BatchPointGet.
+	for _, user := range []string{"lock_upd", "lock_del", "lock_tbl"} {
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+			Username: user, Hostname: "%", AuthUsername: user, AuthHostname: "%",
+		}, nil, nil, nil))
+		tk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`).Check(testkit.Rows("1 10 100"))
+		tk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`).Sort().Check(testkit.Rows("1 10 100", "2 20 200"))
+		tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`).CheckContain("Point_Get")
+		tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`).CheckContain("Batch_Point_Get")
+	}
+}
