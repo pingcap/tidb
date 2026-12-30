@@ -722,16 +722,6 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		return err
 	}
 
-	if sel.Where != nil {
-		// Current-time functions can be folded within one statement, but their
-		// results can change between refreshes without producing any MLog rows.
-		currentTimeChecker := &mviewCurrentTimeChecker{}
-		ast.Walk(sel.Where, currentTimeChecker)
-		if currentTimeChecker.hasCurrentTime {
-			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
-		}
-	}
-
 	// Validate Stage-1 query contract and ensure MV LOG columns cover query references.
 	queryAnalysis, err := validateCreateMaterializedViewQuery(
 		ctx,
@@ -1675,12 +1665,10 @@ func validateCreateMaterializedViewQuery(
 	}
 
 	if sel.Where != nil {
-		expr, err := buildMViewSingleTableExpr(sctx, baseTableName, fromAlias, baseTableInfo, sel.Where)
-		if err != nil {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause is not supported")
-		}
-		if expression.CheckNonDeterministic(expr) {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		ctx := sctx.GetExprCtx()
+		input := mviewExprInput(ctx, baseTableName, fromAlias, baseTableInfo)
+		if err := checkMViewExprDeterminism(ctx, sel.Where, "WHERE clause", input); err != nil {
+			return nil, err
 		}
 		for _, col := range collectColumnNamesInExpr(sel.Where) {
 			colName, err := resolveMViewColumnName(col, baseTableName, fromAlias, baseColMap)
@@ -1833,7 +1821,19 @@ func validateCreateMaterializedViewQuery(
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack(fmt.Sprintf("materialized view log does not contain column %s", colName))
 		}
 	}
-	if err := mviewutil.CheckVirtualColumnDefaults(baseColMap, usedCols); err != nil {
+	var virtualInput expression.BuildOption
+	checkVirtualColumn := func(col *model.ColumnInfo, expr ast.ExprNode) error {
+		ctx := sctx.GetExprCtx()
+		if virtualInput == nil {
+			// Generated expressions resolve against the table's own name, even in aliased queries.
+			virtualInput = mviewExprInput(ctx, baseTableName, ast.CIStr{}, baseTableInfo)
+		}
+		// Reading a virtual column also casts the result to its declared type.
+		// For example, dt DATETIME AS (tm) depends on today's date if tm is TIME.
+		return checkMViewExprDeterminism(ctx, expr, "virtual generated column "+col.Name.O,
+			virtualInput, expression.WithCastExprTo(&col.FieldType))
+	}
+	if err := mviewutil.CheckVirtualColumns(baseColMap, usedCols, checkVirtualColumn); err != nil {
 		return nil, err
 	}
 
@@ -1865,20 +1865,45 @@ func extractSingleTableNameAndAliasFromSelect(sel *ast.SelectStmt) (*ast.TableNa
 	return tbl, ts.AsName, nil
 }
 
-func buildMViewSingleTableExpr(
-	sctx sessionctx.Context, baseTableName *ast.TableName, fromAlias ast.CIStr,
-	baseTableInfo *model.TableInfo, expr ast.ExprNode, opts ...expression.BuildOption,
-) (expression.Expression, error) {
+type mviewExprBuildContext struct {
+	expression.BuildContext
+	timeDependent bool
+}
+
+func (c *mviewExprBuildContext) MarkTimeDependent() {
+	c.timeDependent = true
+}
+
+// mviewExprInput resolves column types without expanding virtual expressions.
+// CheckVirtualColumns builds only those reachable from the view.
+func mviewExprInput(
+	ctx expression.BuildContext, baseTableName *ast.TableName, fromAlias ast.CIStr, baseTableInfo *model.TableInfo,
+) expression.BuildOption {
 	resolveTableName := baseTableName.Name
 	if fromAlias.L != "" {
 		resolveTableName = fromAlias
 	}
-	cols, names, err := expression.ColumnInfos2ColumnsAndNames(sctx.GetExprCtx(), baseTableName.Schema, resolveTableName, baseTableInfo.Cols(), baseTableInfo)
-	if err != nil {
-		return nil, err
+	cols, names := expression.ColumnInfos2ColumnsNoExpr(ctx, baseTableName.Schema, resolveTableName, baseTableInfo.Cols())
+	return expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo)
+}
+
+func checkMViewExprDeterminism(ctx expression.BuildContext, expr ast.ExprNode, subject string, opts ...expression.BuildOption) error {
+	// Check the AST before constant folding can hide dependencies on the
+	// current time or session settings missing from the MV definition.
+	checker := &mviewFuncChecker{subject: subject}
+	ast.Walk(expr, checker)
+	if checker.err != nil {
+		return checker.err
 	}
-	opts = append(opts, expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo))
-	return expression.BuildSimpleExpr(sctx.GetExprCtx(), expr, opts...)
+	buildCtx := &mviewExprBuildContext{BuildContext: ctx}
+	built, err := expression.BuildSimpleExpr(buildCtx, expr, opts...)
+	if err != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW %s is not supported", subject)
+	}
+	if buildCtx.timeDependent || expression.CheckNonDeterministic(built) {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW %s must be deterministic", subject)
+	}
+	return nil
 }
 
 func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, fromAlias ast.CIStr, baseColMap map[string]*model.ColumnInfo) (string, error) {
@@ -1900,27 +1925,36 @@ func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, f
 	return colName, nil
 }
 
-type mviewCurrentTimeChecker struct {
-	hasCurrentTime bool
+type mviewFuncChecker struct {
+	subject string
+	err     error
 }
 
-func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
+func (c *mviewFuncChecker) Enter(node ast.Node) bool {
 	if fn, ok := node.(*ast.FuncCallExpr); ok {
 		switch fn.FnName.L {
+		case ast.Week:
+			// WEEK(date) reads the executing session's default_week_format.
+			if len(fn.Args) == 1 {
+				c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack("WEEK() requires an explicit mode in the CREATE MATERIALIZED VIEW %s", c.subject)
+			}
+		case ast.UnixTimestamp:
+			if len(fn.Args) != 0 {
+				return false
+			}
+			fallthrough
 		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
 			ast.Curdate, ast.CurrentDate, ast.UTCDate,
 			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
-			ast.TiDBCurrentTso:
-			c.hasCurrentTime = true
-		case ast.UnixTimestamp:
-			c.hasCurrentTime = len(fn.Args) == 0
+			ast.TiDBCurrentTso, ast.TiDBBoundedStaleness:
+			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW %s must be deterministic", c.subject)
 		}
 	}
-	return c.hasCurrentTime
+	return c.err != nil
 }
 
-func (c *mviewCurrentTimeChecker) Leave(ast.Node) bool {
-	return !c.hasCurrentTime
+func (c *mviewFuncChecker) Leave(ast.Node) bool {
+	return c.err == nil
 }
 
 func collectColumnNamesInExpr(expr ast.ExprNode) []*ast.ColumnName {
