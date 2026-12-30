@@ -179,7 +179,6 @@ func TestCheckPrivilegeWithRoles(t *testing.T) {
 	tk.MustExec(`SET ROLE ALL EXCEPT r_1, r_2;`)
 	require.Equal(t, 1, len(tk.Session().GetSessionVars().ActiveRoles))
 
-<<<<<<< HEAD
 	// Column Privilege
 	rootTk.MustExec("CREATE USER u")
 	rootTk.MustExec("CREATE ROLE r")
@@ -192,7 +191,7 @@ func TestCheckPrivilegeWithRoles(t *testing.T) {
 	tk.MustExec("SET ROLE r;")
 	tk.MustQuery("SELECT a FROM test.t;")
 	tk.MustGetErrCode("SELECT b FROM test.t;", mysql.ErrColumnaccessDenied)
-=======
+
 	t.Run("role account lookup", func(t *testing.T) {
 		rootTk.MustExec(`CREATE ROLE 'r_acct'@'%'`)
 		rootTk.MustExec(`GRANT SELECT ON test.* TO 'r_acct'@'%'`)
@@ -317,7 +316,6 @@ func TestCheckPrivilegeWithRoles(t *testing.T) {
 		require.False(t, pcPat.DBIsVisible(nil, "role_view_db"))
 		require.Error(t, tkPat.ExecToErr(`SET ROLE 'r_pat'@'%'`))
 	})
->>>>>>> b5aa5395f06 (test: stabilize flaky TestCheckPrivilegeWithRoles (#75248))
 }
 
 // TestErrorMessage checks that the identity in error messages matches the mysql.user table one.
@@ -1964,7 +1962,6 @@ func TestInfoSchemaUserPrivileges(t *testing.T) {
 	anonTk.MustQuery(`SELECT grantee FROM information_schema.table_privileges`).Check(testkit.Rows())
 	anonTk.MustQuery(`SELECT grantee FROM information_schema.schema_privileges`).Check(testkit.Rows())
 
-<<<<<<< HEAD
 	// IS_GRANTABLE of a column privilege reflects GRANT OPTION on its own table.
 	rootTk.MustExec(`CREATE TABLE test.isgrant1 (a INT)`)
 	rootTk.MustExec(`CREATE TABLE test.isgrant2 (a INT)`)
@@ -1973,64 +1970,6 @@ func TestInfoSchemaUserPrivileges(t *testing.T) {
 	rootTk.MustExec(`GRANT SELECT(a) ON test.isgrant2 TO 'isgrantee'@'%'`)
 	rootTk.MustQuery(`SELECT table_name, is_grantable FROM information_schema.column_privileges WHERE grantee = "'isgrantee'@'%'" ORDER BY table_name`).
 		Check(testkit.Rows("isgrant1 YES", "isgrant2 NO"))
-=======
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE USER uanobody, uaroot, uaselectonmysqluser, uaselectonmysql, uacreateonly, uasystemholder")
-	tk.MustExec(`CREATE USER uavictim@'%' ATTRIBUTE '{"secret": "victim-data"}'`)
-	tk.MustExec(`ALTER USER root@'%' ATTRIBUTE '{"secret": "root-data"}'`)
-	tk.MustExec("GRANT SUPER ON *.* TO uaroot")
-	tk.MustExec("GRANT SELECT ON mysql.user TO uaselectonmysqluser")
-	tk.MustExec("GRANT SELECT ON mysql.* TO uaselectonmysql")
-	tk.MustExec("GRANT CREATE USER ON *.* TO uacreateonly")
-	tk.MustExec("GRANT SYSTEM_USER ON *.* TO uasystemholder")
-
-	authLocalhost := func(user string) {
-		tk.Session().Auth(&auth.UserIdentity{
-			Username: user,
-			Hostname: "localhost",
-		}, nil, nil, nil)
-	}
-
-	authLocalhost("uanobody")
-	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows("uanobody"))
-
-	authLocalhost("uaroot")
-	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows("uaroot"))
-
-	authLocalhost("uaselectonmysqluser")
-	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
-		"root", "uacreateonly", "uanobody", "uaroot", "uaselectonmysql", "uaselectonmysqluser", "uasystemholder", "uavictim",
-	))
-
-	authLocalhost("uaselectonmysql")
-	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
-		"root", "uacreateonly", "uanobody", "uaroot", "uaselectonmysql", "uaselectonmysqluser", "uasystemholder", "uavictim",
-	))
-
-	// CREATE USER without SYSTEM_USER: visible for self and all non-SYSTEM_USER accounts.
-	authLocalhost("uacreateonly")
-	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
-		"uacreateonly", "uanobody", "uaselectonmysql", "uaselectonmysqluser", "uavictim",
-	))
-
-	rootTk := testkit.NewTestKit(t, store)
-	rootTk.MustExec("GRANT CREATE USER ON *.* TO uasystemholder")
-	authLocalhost("uasystemholder")
-	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
-		"root", "uacreateonly", "uanobody", "uaroot", "uaselectonmysql", "uaselectonmysqluser", "uasystemholder", "uavictim",
-	))
-
-	rootTk.MustExec(`CREATE USER 'ua_acct'@'%' ATTRIBUTE '{"k":"wild"}'`)
-	rootTk.MustExec(`CREATE USER 'ua_acct'@'127.0.0.1' ATTRIBUTE '{"k":"exact"}'`)
-	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "ua_acct", Hostname: "127.0.0.1"}, nil, nil, nil))
-	tk.MustQuery(`SELECT user, host FROM information_schema.user_attributes ORDER BY user, host`).Check(testkit.Rows(
-		"ua_acct 127.0.0.1",
-	))
-	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "ua_acct", Hostname: "10.0.0.1"}, nil, nil, nil))
-	tk.MustQuery(`SELECT user, host FROM information_schema.user_attributes ORDER BY user, host`).Check(testkit.Rows(
-		"ua_acct %",
-	))
->>>>>>> b5aa5395f06 (test: stabilize flaky TestCheckPrivilegeWithRoles (#75248))
 }
 
 // Issues https://github.com/pingcap/tidb/issues/25972 and https://github.com/pingcap/tidb/issues/26451
@@ -2740,7 +2679,7 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	tk.MustExec("grant select(a) on test.acc to ccc")
 	tk.MustExec("grant insert on test.acc to ccc")
 	tk.MustExec("grant update on test.* to ccc")
-	require.False(t, handle.Get().RequestVerification(nil, "ccc", "%", "test", "acc", "a", mysql.SelectPriv))
+	require.False(t, handle.Get().RequestVerificationForTest(nil, "ccc", "%", "test", "acc", "a", mysql.SelectPriv))
 	rootTk := testkit.NewTestKit(t, store)
 	require.NoError(t, rootTk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
 	for _, viewer := range []*testkit.TestKit{tk, rootTk} {

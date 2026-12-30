@@ -392,23 +392,6 @@ func (e *memtableRetriever) setDataForUserAttributes(ctx context.Context, sctx s
 	if len(chunkRows) == 0 {
 		return nil
 	}
-<<<<<<< HEAD
-=======
-	var filter privileges.UserAttrFilter
-	viewer := sctx.GetSessionVars().User
-	if viewer != nil {
-		user, host := viewer.Username, viewer.Hostname
-		if viewer.AuthUsername != "" || viewer.AuthHostname != "" {
-			user, host = viewer.AuthUsername, viewer.AuthHostname
-		}
-		filter = privileges.NewUserAttrFilter(
-			sctx.GetSessionVars().ActiveRoles,
-			user,
-			host,
-			privilege.GetPrivilegeManager(sctx),
-		)
-	}
->>>>>>> b5aa5395f06 (test: stabilize flaky TestCheckPrivilegeWithRoles (#75248))
 	rows := make([][]types.Datum, 0, len(chunkRows))
 	for _, chunkRow := range chunkRows {
 		if chunkRow.Len() != 3 {

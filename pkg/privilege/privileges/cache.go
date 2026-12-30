@@ -1660,15 +1660,9 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 	return p.requestVerification(activeRoles, user, host, "", "", "", mysql.SuperPriv)
 }
 
-<<<<<<< HEAD
-// RequestVerification checks whether the user have sufficient privileges to do the operation.
-// `column == privilege.AnyColumn` means it matches ANY column in the table.
-func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
-=======
 // requestVerification checks whether the exact account has sufficient privileges to do the operation.
-// `column == "*"` means it matches ANY column in the table.
+// `column == privilege.AnyColumn` means it matches ANY column in the table.
 func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
->>>>>>> b5aa5395f06 (test: stabilize flaky TestCheckPrivilegeWithRoles (#75248))
 	if priv == mysql.UsagePriv {
 		return true
 	}

@@ -643,8 +643,8 @@ func TestColumnPrivNotGrantedByTableColumnPrivSummary(t *testing.T) {
 	require.NoError(t, p.LoadTablesPrivTable(se.GetSQLExecutor()))
 	require.NoError(t, p.LoadColumnsPrivTable(se.GetSQLExecutor()))
 
-	require.True(t, p.RequestVerification(nil, "user", "%", "db", "table", "c1", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(nil, "user", "%", "db", "table", "c2", mysql.SelectPriv))
+	require.True(t, p.RequestVerificationForTest(nil, "user", "%", "db", "table", "c1", mysql.SelectPriv))
+	require.False(t, p.RequestVerificationForTest(nil, "user", "%", "db", "table", "c2", mysql.SelectPriv))
 }
 
 // This test case aims to make sure that no memory leak happens during building

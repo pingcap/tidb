@@ -270,18 +270,8 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 		return true
 	}
 
-<<<<<<< HEAD
-	// Privileges are granted to the account the user matched at login, e.g. the
-	// definer of a view created by 'u' connected from localhost is 'u'@'%'.
-	userName, hostName := grantAccountOf(user)
-	terror.Log(p.Handle.ensureActiveUser(ctx, userName))
-	mysqlPriv := p.Handle.Get()
-	roles := mysqlPriv.getDefaultRoles(userName, hostName)
-	return mysqlPriv.RequestVerification(roles, userName, hostName, db, table, column, priv)
-=======
 	mysqlPriv, u, h, roles := p.resolveUserForVerification(ctx, user)
 	return mysqlPriv.requestVerification(roles, u, h, db, table, column, priv)
->>>>>>> b5aa5395f06 (test: stabilize flaky TestCheckPrivilegeWithRoles (#75248))
 }
 
 func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authentication, salt []byte, sessionVars *variable.SessionVars, authConn conn.AuthConn, authPlugin *extension.AuthPlugin, pwd string) error {
