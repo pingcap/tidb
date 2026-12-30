@@ -70,7 +70,7 @@ func TestLitExprContext(t *testing.T) {
 		{
 			sqlMode: mysql.ModeStrictTransTables | mysql.ModeNoZeroDate | mysql.ModeNoZeroInDate |
 				mysql.ModeErrorForDivisionByZero,
-			checkFlags: baseFlags,
+			checkFlags: baseFlags &^ types.FlagIgnoreZeroDateErr,
 			checkErrLevel: func() errctx.LevelMap {
 				m := stmtctx.DefaultStmtErrLevels
 				m[errctx.ErrGroupTruncate] = errctx.LevelError
@@ -106,7 +106,7 @@ func TestLitExprContext(t *testing.T) {
 		},
 		{
 			sqlMode:    mysql.ModeStrictTransTables | mysql.ModeNoZeroDate,
-			checkFlags: baseFlags | types.FlagIgnoreZeroInDateErr,
+			checkFlags: baseFlags&^types.FlagIgnoreZeroDateErr | types.FlagIgnoreZeroInDateErr,
 			checkErrLevel: func() errctx.LevelMap {
 				m := stmtctx.DefaultStmtErrLevels
 				m[errctx.ErrGroupTruncate] = errctx.LevelError
