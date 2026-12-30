@@ -682,6 +682,27 @@ func NewSequenceAllocator(store kv.Storage, dbID, tbID int64, info *model.Sequen
 
 // NewAllocatorsFromTblInfo creates an array of allocators of different types with the information of model.TableInfo.
 func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo) Allocators {
+	return ReconcileAllocators(r, dbID, tblInfo, Allocators{})
+}
+
+// ReconcileAllocators reconciles kept cached allocators against tblInfo using
+// the same construction rules as NewAllocatorsFromTblInfo. Callers must first
+// drop any allocators invalidated by the DDL action (such as rebase,
+// AUTO_ID_CACHE, or sequence changes); remaining kept allocators are matched by
+// physical AllocatorType and reused lazily, obsolete allocators are dropped,
+// and missing required allocators are constructed from tblInfo.
+func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
+	reuseOrNew := func(tp AllocatorType, makeNew func() Allocator) Allocator {
+		// Match physical AllocatorType directly because Allocators.Get aliases
+		// AutoIncrementType to RowIDAllocType when SepAutoInc is false.
+		for _, a := range kept.Allocs {
+			if a.GetType() == tp {
+				return a
+			}
+		}
+		return makeNew()
+	}
+
 	var allocs []Allocator
 	idCacheOpt := CustomAutoIncCacheOption(tblInfo.AutoIDCache)
 	tblVer := AllocOptionTableInfoVersion(tblInfo.Version)
@@ -689,20 +710,24 @@ func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInf
 	hasRowID := !tblInfo.PKIsHandle && !tblInfo.IsCommonHandle
 	hasAutoIncID := tblInfo.GetAutoIncrementColInfo() != nil
 	if hasRowID || (hasAutoIncID && !tblInfo.SepAutoInc()) {
-		alloc := NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), RowIDAllocType, idCacheOpt, tblVer)
-		allocs = append(allocs, alloc)
+		allocs = append(allocs, reuseOrNew(RowIDAllocType, func() Allocator {
+			return NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), RowIDAllocType, idCacheOpt, tblVer)
+		}))
 	}
 	if hasAutoIncID && tblInfo.SepAutoInc() {
-		alloc := NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), AutoIncrementType, idCacheOpt, tblVer)
-		allocs = append(allocs, alloc)
+		allocs = append(allocs, reuseOrNew(AutoIncrementType, func() Allocator {
+			return NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), AutoIncrementType, idCacheOpt, tblVer)
+		}))
 	}
-	hasAutoRandID := tblInfo.ContainsAutoRandomBits()
-	if hasAutoRandID {
-		alloc := NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), AutoRandomType, idCacheOpt, tblVer)
-		allocs = append(allocs, alloc)
+	if tblInfo.ContainsAutoRandomBits() {
+		allocs = append(allocs, reuseOrNew(AutoRandomType, func() Allocator {
+			return NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), AutoRandomType, idCacheOpt, tblVer)
+		}))
 	}
 	if tblInfo.IsSequence() {
-		allocs = append(allocs, NewSequenceAllocator(r.Store(), dbID, tblInfo.ID, tblInfo.Sequence))
+		allocs = append(allocs, reuseOrNew(SequenceType, func() Allocator {
+			return NewSequenceAllocator(r.Store(), dbID, tblInfo.ID, tblInfo.Sequence)
+		}))
 	}
 	return NewAllocators(tblInfo.SepAutoInc(), allocs...)
 }
