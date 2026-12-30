@@ -4772,18 +4772,31 @@ func checkIndexCondition(tblInfo *model.TableInfo, indexCondition ast.ExprNode) 
 }
 
 func buildAffectColumn(idxInfo *model.IndexInfo, tblInfo *model.TableInfo) ([]*model.IndexColumn, error) {
-	ectx := exprstatic.NewExprContext()
-
-	// Build affect column for partial index.
-	if idxInfo.HasCondition() {
-		cols, err := tables.ExtractColumnsFromCondition(ectx, idxInfo, tblInfo, true)
-		if err != nil {
-			return nil, err
-		}
-		return tables.DedupIndexColumns(cols), nil
+	if !idxInfo.HasCondition() {
+		return nil, nil
 	}
-
-	return nil, nil
+	ectx := exprstatic.NewExprContext()
+	cols, err := tables.ExtractColumnsFromCondition(ectx, idxInfo, tblInfo, true)
+	if err != nil {
+		return nil, err
+	}
+	// Constant folding (e.g. IS [NOT] NULL on a NOT NULL column) can drop
+	// referenced columns from the folded expression while ConditionExprString
+	// still names them. Collect AST column references so AffectColumn keeps
+	// every column referenced by the stored predicate.
+	expr, err := idxInfo.ConditionExpr()
+	if err != nil {
+		return nil, err
+	}
+	for _, colName := range FindColumnNamesInExpr(expr) {
+		if col := model.FindColumnInfo(tblInfo.Columns, colName.Name.L); col != nil {
+			cols = append(cols, &model.IndexColumn{
+				Name:   col.Name,
+				Offset: col.Offset,
+			})
+		}
+	}
+	return tables.DedupIndexColumns(cols), nil
 }
 
 // buildIndexConditionChecker builds an expression for evaluating the index condition based on
