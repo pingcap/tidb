@@ -97,6 +97,7 @@ fn a_statements_requests_carry_its_trace_and_connection() {
     rows(&mut tk, "begin pessimistic");
     ids.push(take(&sent, &ctx, &["lock"], || drop(rows(&mut tk, "update trace_ids set v = 5 where id = 1"))));
     ids.push(take(&sent, &ctx, &["lock"], || drop(rows(&mut tk, "update trace_ids set v = 6 where id = 2"))));
+    ids.push(take(&sent, &ctx, &["cop"], || drop(rows(&mut tk, "select sum(v) from trace_ids"))));
     ids.push(take(&sent, &ctx, &["prewrite"], || drop(rows(&mut tk, "commit"))));
     stack.rpc.set_send_hook(None);
     let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
@@ -104,6 +105,10 @@ fn a_statements_requests_carry_its_trace_and_connection() {
     // The transaction's statements share its start ts, and count up.
     assert_eq!(ids[4][..8], ids[5][..8]);
     assert_eq!(ids[5][..8], ids[6][..8]);
+    // Go `TxnCtx.StatementCount`: the statements before this one, BEGIN
+    // included, whether it writes, reads or ends the transaction.
+    let counts: Vec<_> = ids.iter().map(|id| u64::from_be_bytes(id[8..16].try_into().unwrap())).collect();
+    assert_eq!(counts, [0, 0, 0, 0, 1, 2, 3, 4]);
 }
 
 /// Starts a recorder that keeps the traces `dump_trigger` marks.

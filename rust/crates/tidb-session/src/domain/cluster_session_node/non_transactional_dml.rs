@@ -29,6 +29,9 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         batch: &tidb_ast::BatchDmlStmt,
     ) -> Result<QueryResult<'s>, MysqlError> {
+        self.session.check_sandbox_mode(None).map_err(MysqlError::from)?;
+        // Its checks read the domain's latest infoschema, as Go's do.
+        self.rebuild_catalog_if_stale();
         let outcome = crate::nontransactional::handle_non_transactional_dml(
             &mut self,
             batch,

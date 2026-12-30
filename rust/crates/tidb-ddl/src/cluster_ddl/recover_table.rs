@@ -159,7 +159,6 @@ pub(super) fn gc_error(error: tidb_gcutil::Error<tidb_terror::MysqlError>) -> Dd
     DdlPlanError::from_mysql_error(error.into())
 }
 
-/// Go `onRecoverTable`.
 /// Go `recoverGCBarrierTTL` (d2d8d42b916).
 const RECOVER_GC_BARRIER_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 

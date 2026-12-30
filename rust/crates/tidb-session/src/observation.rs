@@ -382,8 +382,7 @@ impl Session {
             .take()
             .filter(|pending| &*pending.source.sql == sql);
         if pending.is_none() {
-            // `begin_statement` has counted this statement.
-            self.reset_stmt_trace_id(self.txn_statement_count.get().saturating_sub(1));
+            self.reset_stmt_trace_id();
         }
         let PendingStatementExecDetails { source, ctx } = pending.unwrap_or_else(|| PendingStatementExecDetails {
             ctx: self.ctx_exec_details.take().unwrap_or_default(),
@@ -724,7 +723,7 @@ impl Session {
         // (`ExecuteInternal(ctx, sql)`, Go testkit's `MustQueryWithContext`),
         // hands the details it carries too.
         let ctx = self.ctx_exec_details.take().unwrap_or_default();
-        self.reset_stmt_trace_id(self.txn_statement_count.get());
+        self.reset_stmt_trace_id();
         self.publish_kv_context(&ctx.ru_details, &ctx.exec_details, &source.normalized, &source.digest, None);
         self.pending_statement_exec_details = Some(PendingStatementExecDetails { source, ctx });
     }
@@ -776,15 +775,6 @@ impl Session {
     /// details its caller's ctx carries.
     pub(crate) fn enter_statement_ctx(&mut self, details: crate::user_table::StatementCtxDetails) {
         self.ctx_exec_details = Some(details);
-    }
-
-    /// The digest [`Self::context_with_initialized_exec_details`] computed for
-    /// the statement about to run, so its process info reuses it.
-    pub(crate) fn pending_statement_digest(&self, sql: &str) -> Option<Arc<str>> {
-        self.pending_statement_exec_details
-            .as_ref()
-            .filter(|pending| &*pending.source.sql == sql)
-            .map(|pending| Arc::clone(pending.source.digest.shared_str()))
     }
 
     /// The session's statement ctx values, shared with the transactions and
@@ -966,65 +956,29 @@ impl Session {
 
     /// Starts observation when durable completion belongs outside Session.
     pub fn begin_routed_statement_observation(&mut self, sql: &str, stmt: &Stmt) {
-        self.begin_routed_statement_observation_retained(sql, stmt, None);
-    }
-
-    /// [`Self::begin_routed_statement_observation`]; `retained` is the
-    /// statement PREPARE kept when `stmt` is it (see
-    /// [`Self::observe_statement_node_retained`]).
-    fn begin_routed_statement_observation_retained(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
-        self.begin_statement_observation(sql);
-        // Go `inheritContextFromExecuteStmt`: an EXECUTE's body is prepared,
-        // whichever protocol carried it.
-        self.observe_statement_node_retained(stmt, self.binary_prepared_execution || self.in_prepare, retained);
         // The outer routed execution owns one LazyTxn.onStmtStart, including
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {
-            // A binary EXECUTE opened its boundary before its plan-cache
-            // lookup.
             if !self.context_of_stmt_reset {
-                self.promote_plan_origin();
+                self.reset_context_of_stmt(sql, stmt, None);
+                self.publish_statement_start(sql);
             }
-            self.begin_process_plan_info();
             // Go `ResetContextOfStmt` classifies the statement an EXECUTE runs.
             self.routed_statement_kind = Some(crate::classify::statement_kind_of(self.execute_target(stmt)));
-            if let Some(guard) = &self.process {
-                let digest = self
-                    .statement_observation
-                    .as_ref()
-                    .map(|o| o.source.digest.shared_str());
-                guard.record_statement_started_with_digest(
-                    &self.statement_text(sql),
-                    digest,
-                    self.server_status_2_str_static(),
-                );
-            }
         }
         self.routed_statement_observation_depth += 1;
     }
 
-    fn begin_prepared_routed_statement_observation_retained(
-        &mut self,
-        sql: &str,
-        stmt: &Stmt,
-        retained: Option<&Arc<Stmt>>,
-    ) {
-        self.begin_routed_statement_observation_retained(sql, stmt, retained);
-        if let Some(observation) = &mut self.statement_observation {
-            observation.prepared = true;
-        }
+    /// Runs what follows as part of the statement whose context
+    /// [`Self::reset_context_of_stmt`] reset: `ExplainExec` runs the DDL it
+    /// analyzes.
+    pub(crate) fn enter_nested_statement(&mut self) {
+        self.routed_statement_observation_depth += 1;
     }
 
-    /// Starts the outer durable scope for a binary prepared write, with its
-    /// PREPARE-time source.
-    pub fn begin_prepared_routed_statement_observation_with_source(
-        &mut self,
-        source: &Arc<tidb_sessionctx::StatementSource>,
-        stmt: &Stmt,
-        retained: Option<&Arc<Stmt>>,
-    ) {
-        self.context_with_initialized_exec_details_with_source(source);
-        self.begin_prepared_routed_statement_observation_retained(&source.sql, stmt, retained);
+    pub(crate) fn leave_nested_statement(&mut self) {
+        self.routed_statement_observation_depth -= 1;
+        self.context_of_stmt_reset = true;
     }
 
     /// Publishes one routed completion through the same summary/counter owner.
@@ -1052,6 +1006,7 @@ impl Session {
             {
                 self.vars.prev_row_count = 0;
             }
+            self.context_of_stmt_reset = false;
             self.finish_routed_statement_warnings(succeeded);
             // Go files the statement's error with its warnings after
             // `FinishExecuteStmt`.
@@ -1117,6 +1072,24 @@ impl Session {
         let sql_digest = if observation.source.normalized.is_empty() { "" } else { observation.source.digest.as_str() };
         self.trace_stmt_finish(sql_digest, &observation.label, succeeded, failure.as_ref().map(|failure| failure.text.as_str()));
         self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, failure);
+        self.end_statement_observation(observation);
+    }
+
+    /// Ends the observation of a statement that failed before there was an
+    /// `ExecStmt` to finish (Go `ExecuteStmt` returning a `Compile` error).
+    pub(crate) fn abandon_statement_observation(&mut self) {
+        if self.routed_statement_observation_depth != 0 {
+            return;
+        }
+        let Some(observation) = self.statement_observation.take() else {
+            return;
+        };
+        self.statement_stats.clear_ru_exec_context();
+        self.end_statement_observation(observation);
+        self.refresh_process_status();
+    }
+
+    fn end_statement_observation(&mut self, observation: StatementObservation) {
         // The statement is over: its privilege check's slot lets go of its
         // phases, and the next statement resets them in place once nothing
         // else holds them (Go resets its cached `StmtCtx`).

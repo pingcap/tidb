@@ -886,8 +886,6 @@ impl StatementLifecycle<'_> {
         outcome
     }
 
-    /// Ends the explicit transaction by publishing its buffer at its own start
-    /// timestamp; see [`TxnManager::commit`].
     /// Go's resource group of an explicit transaction: a transaction not
     /// yet activated starts in the statement's group (`session/txn.go`); an
     /// active one moves only on the statement's hint or the rebind of a

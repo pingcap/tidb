@@ -3809,7 +3809,7 @@ impl Session {
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
     ) -> Result<crate::StatementExecution<'a>, crate::DriverError> {
-        self.begin_statement_execution(prepared.sql())?;
+        self.begin_statement_execution(prepared.sql());
         let result = self.open_cached_prepared_select(execution, prepared);
         Ok(self.return_opened_record_set(result)?.attach(self))
     }

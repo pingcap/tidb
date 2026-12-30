@@ -205,7 +205,6 @@ pub trait StatsExec: AnalyzeExec {
         statement: &tidb_executor_lockstats::ClusterStatsLockStatement,
         service: &dyn StatsStatementService,
     ) -> Result<(), DriverError> {
-        self.begin_routed_statement_warnings();
         let warning = service.lock_stats(statement)?;
         if !warning.is_empty() {
             self.append_routed_warning(1105, warning);

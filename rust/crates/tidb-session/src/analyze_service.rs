@@ -40,9 +40,6 @@ impl tidb_executor::analyze::exec::AnalyzeExec for crate::Session {
         crate::Session::publish_table_delta(self);
     }
 
-    fn begin_routed_statement_warnings(&mut self) {
-        crate::Session::begin_routed_statement_warnings(self);
-    }
 
     fn append_routed_warning(&mut self, code: u16, message: String) {
         crate::Session::append_routed_warning(self, code, message);

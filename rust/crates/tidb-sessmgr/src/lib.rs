@@ -1696,7 +1696,6 @@ impl ProcessGuard {
     #[allow(clippy::too_many_arguments)]
     pub fn publish_statement_start_with_metadata(
         &self,
-        publish_sql: bool,
         sql: &str,
         digest: Option<&Arc<str>>,
         state: &str,
@@ -1710,9 +1709,7 @@ impl ProcessGuard {
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if publish_sql {
-            entry.statement_started_with_digest(sql, digest, state);
-        }
+        entry.statement_started_with_digest(sql, digest, state);
         entry.cur_txn_start_ts = cur_txn_start_ts;
         if entry.resource_group_name != resource_group_name {
             entry.resource_group_name.clear();
@@ -1957,12 +1954,27 @@ impl ProcessGuard {
         state: impl Into<std::borrow::Cow<'static, str>>,
     ) -> ProcessStatementGuard {
         let state = state.into();
+        self.entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish_statement_with_digest(sql, digest, &state);
+        self.hold_statement(db, state)
+    }
+
+    /// Keeps the published statement running for the lifetime of the
+    /// returned guard.
+    #[must_use]
+    pub fn hold_statement(
+        &self,
+        db: &str,
+        state: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> ProcessStatementGuard {
+        let state = state.into();
         let db = {
             let mut entry = self
                 .entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entry.publish_statement_with_digest(sql, digest, &state);
             entry.statement_holds = entry.statement_holds.saturating_add(1);
             (entry.db != db).then(|| db.to_owned())
         };

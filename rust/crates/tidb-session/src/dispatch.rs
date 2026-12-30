@@ -1073,6 +1073,7 @@ impl Session {
     /// Parses and runs one statement (Go `session.ExecuteStmt` after `Parse`).
     pub fn execute_statement(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
         let stmt = self.parse_at_statement_boundary(sql)?;
+        self.check_optimized_stmt(sql, &stmt)?;
         self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None)
     }
 
@@ -1085,7 +1086,8 @@ impl Session {
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
         self.begin_text_statement_boundary(&stmt);
-        self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None)
+        self.check_optimized_stmt(sql, &stmt)
+            .and_then(|()| self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None))
             .map_err(|error| self.redact_exec_error(error))
     }
 
@@ -1712,9 +1714,7 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         let lasts = is_staleness && !self.is_autocommit();
         self.open_stale_transaction(ts, is_staleness, !self.is_autocommit())?;
-        self.running_as_of = true;
         let outcome = self.execute_parsed_statement_inner("", stripped, None, None, BroughtPlan::None);
-        self.running_as_of = false;
         match outcome {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = if self.is_autocommit() || self.vars.snapshot_ts() != 0 {
@@ -1755,8 +1755,7 @@ impl Session {
         sql: &str,
         compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<crate::OpenedStatement, DriverError> {
-        self.begin_statement_execution(sql)?;
-        self.begin_text_statement_boundary(&stmt);
+        self.begin_statement(sql, &stmt);
         // Go `Compile`'s `CountStmtNode`, once the query is planned.
         let count = self.stmt_node_count(&stmt);
         let result =
@@ -1817,10 +1816,17 @@ impl Session {
         result
     }
 
+    /// What Go's `planner.Optimize` asks of a statement before it plans it:
+    /// `allowInReadOnlyMode`, then `PlanBuilder.Build`'s `checkSEMStmt`.
+    pub(crate) fn check_optimized_stmt(&self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
+        self.validate_statement_read_only_mode(stmt)?;
+        self.check_sem_stmt(sql, stmt)
+    }
+
     /// Go `PlanBuilder.checkSEMStmt`, the first step of `Build` for every
     /// statement: SQL the SEM v2 policy restricts needs
     /// `RESTRICTED_SQL_ADMIN`, ahead of any privilege check.
-    pub(crate) fn check_sem_stmt(&self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
+    fn check_sem_stmt(&self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
         if tidb_sem_v2::is_enabled()
             && tidb_sem_v2::is_restricted_sql(&sem_stmt_view(stmt))
             && !self.has_dynamic_privilege("RESTRICTED_SQL_ADMIN", false)
@@ -1859,8 +1865,11 @@ impl Session {
         // compiles (an EXECUTE's prepared statement).
         self.stmt_ctx_shared
             .set_preserve_found_rows(self.vars.stmt_type_is_do || preserve_found_rows(&stmt));
-        self.check_sem_stmt(sql, &stmt)?;
-        self.validate_statement_read_only_mode(&stmt)?;
+        // The connection checked the statement it compiles; what an EXECUTE
+        // runs is optimized and built here.
+        if prepared.is_some() {
+            self.check_optimized_stmt(sql, &stmt)?;
+        }
         for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
             self.append_warning(WarningLevel::Warning, 1105, warning);
         }
@@ -1907,8 +1916,6 @@ impl Session {
         } else if !self.readonly_user_vars.is_empty() {
             self.readonly_user_vars = std::sync::Arc::default();
         }
-        self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
-        self.validate_statement_read_only_in_staleness(&stmt)?;
         if self.vars.snapshot_ts() != 0
             && self.in_transaction()
             && self.historical_read_ts() != Some(self.vars.snapshot_ts())
@@ -2267,10 +2274,9 @@ impl Session {
         compiled: ExecStmt,
         sql: &str,
     ) -> Result<crate::OpenedStatement, DriverError> {
-        let result = self.begin_statement_execution(sql).and_then(|()| {
-            self.reset_exec_stmt_for_retry(&compiled);
-            self.open_compiled_query(compiled, None)
-        });
+        self.begin_statement_execution(sql);
+        self.reset_exec_stmt_for_retry(&compiled);
+        let result = self.open_compiled_query(compiled, None);
         self.return_opened_record_set(result)
     }
 
@@ -2313,14 +2319,13 @@ impl Session {
         compiled: ExecStmt,
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
-        self.run_with_columns_using(sql, false, move |session| {
-            session.reset_exec_stmt_for_retry(&compiled);
-            let output = session.exec_compiled_dml(compiled, None)?;
+        self.begin_statement_execution(sql);
+        self.reset_exec_stmt_for_retry(&compiled);
+        let result = self.exec_compiled_dml(compiled, None).inspect(|_| {
             // Go `handleNoDelayExecutor`'s `TryNewCacheChunk`.
-            let _ = session.statement_pool_chunk(&[]);
-            Ok(output)
-        })
-        .map(|(output, _)| output)
+            let _ = self.statement_pool_chunk(&[]);
+        });
+        self.finish_statement_execution(result)
     }
 
     // Go keys memory arbitration by StatementContext.SQLDigest's normalized
@@ -3090,7 +3095,7 @@ impl Session {
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
             return Ok(());
         }
-        if self.staleness_requires_read_only() && !self.running_as_of {
+        if self.staleness_requires_read_only() {
             // Go master: COMPARE reads its snapshots on its own; only its
             // OUTPUT table is a write.
             if let Stmt::Admin(admin) = stmt {
@@ -3487,7 +3492,6 @@ impl Session {
 
     fn refuse_pinned_historical_read(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
         if self.historical_read_provider.is_some() {
-            self.validate_statement_read_only_in_staleness(stmt)?;
             return tidb_executor::adapter::check_no_delay_snapshot_writes(self, stmt);
         }
 

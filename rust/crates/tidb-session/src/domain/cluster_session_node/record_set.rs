@@ -95,7 +95,10 @@ impl<'s> ClusterServerSession<'s> {
                     .finish_statement_execution(Err(tidb_driver_error::DriverError::from(error.clone())));
                 Err(self.record_statement_failure(error))
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.session.close_context_of_stmt();
+                Err(error)
+            }
         }
     }
 
@@ -170,11 +173,6 @@ impl<'s> ClusterServerSession<'s> {
         // context. The session files its own planning and execution errors;
         // the transaction activation, snapshot and lock steps below are this
         // node's, so their failures are filed here.
-        self.prepare_statement_context(
-            resource_group,
-            shape != StatementReadShape::Write,
-        )
-        .map_err(|error| self.record_statement_failure(error))?;
         let buffers_rows = shape == StatementReadShape::LockingRead
             && self
                 .node

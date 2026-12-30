@@ -1410,6 +1410,14 @@ impl Session {
         })
     }
 
+    /// Keeps the statement [`Self::reset_context_of_stmt`] published in the
+    /// process list until its result set ends.
+    pub(crate) fn hold_process_statement(&self) -> Option<process::ProcessStatementGuard> {
+        self.process
+            .as_ref()
+            .map(|guard| guard.hold_statement(&self.vars.current_db, self.server_status_2_str_static()))
+    }
+
     /// Marks the statements that follow as a binary-protocol EXECUTE (or
     /// ends that span). Go's `executeStmtImpl` clears `currentPlan` for
     /// `execStmt.Name == ""`, so the process list carries no plan detail
@@ -1703,24 +1711,16 @@ impl Session {
         self.vars.sandbox_mode = true;
     }
 
-    /// Go's `TiDBContext.checkSandBoxMode` (`pkg/server/driver_tidb.go`): a
-    /// sandboxed session may run `SET PASSWORD` and `ALTER USER` and nothing
-    /// else; everything else reports 1820. Go gates on the PARSED statement
-    /// (its front end hands `ExecuteStmt` an `ast.StmtNode`), so a syntax
-    /// error still surfaces as a syntax error -- which is why this parses
-    /// first and lets a parse failure fall through to the normal path that
-    /// reports it. The extra parse is paid only while sandboxed, a state one
-    /// statement ends.
-    pub(crate) fn check_sandbox_mode(&self, sql: &str) -> Result<(), DriverError> {
-        if !self.vars.sandbox_mode {
+    /// Go `TiDBContext.checkSandBoxMode`: a sandboxed session may run `SET
+    /// PASSWORD` and `ALTER USER` and nothing else, an EXECUTE (`None`)
+    /// included.
+    pub(crate) fn check_sandbox_mode(&self, stmt: Option<&Stmt>) -> Result<(), DriverError> {
+        if !self.vars.sandbox_mode || self.vars.restricted_sql {
             return Ok(());
         }
-        let Ok(stmt) = self.parse(sql) else {
-            return Ok(());
-        };
         match stmt {
-            Stmt::Session(session) if matches!(*session, SessionStmt::SetPassword(_)) => Ok(()),
-            Stmt::Admin(admin) if matches!(*admin, tidb_ast::AdminStmt::AlterUser(_)) => Ok(()),
+            Some(Stmt::Session(session)) if matches!(**session, SessionStmt::SetPassword(_)) => Ok(()),
+            Some(Stmt::Admin(admin)) if matches!(**admin, tidb_ast::AdminStmt::AlterUser(_)) => Ok(()),
             _ => Err(DriverError::from(
                 tidb_exeerrors::ERR_MUST_CHANGE_PASSWORD
                     .gen_with_stack_by_args(&[]),

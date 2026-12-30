@@ -528,7 +528,7 @@ fn dml_batch_context_rebuild_keeps_one_active_statement_tracker() {
     cancel_on_oom(&mut session);
     // The SET above leaves its statement's authority installed; this test
     // builds its contexts inside a statement of its own.
-    session.begin_statement_execution("SELECT 1").unwrap();
+    session.begin_statement_execution("SELECT 1");
     session.set_connection_id(71);
     // Go assigns `SessionVars.MemQuotaQuery` directly; `SET` clamps a
     // positive quota under 128.
@@ -552,7 +552,7 @@ fn dml_batch_late_previous_authority_drop_cannot_unbind_current_oom_action() {
     cancel_on_oom(&mut session);
     session.set_connection_id(72);
     let previous = session.statement_context(false).statement_memory();
-    session.begin_statement_execution("SELECT 1").unwrap();
+    session.begin_statement_execution("SELECT 1");
     // Go assigns `SessionVars.MemQuotaQuery` directly; `SET` clamps a
     // positive quota under 128.
     session.vars.mem_quota_query = 1;

@@ -130,9 +130,6 @@ impl TemporaryTableHandler {
     }
 }
 
-/// Go `tblsession.MutateContext.AddTemporaryTableToTxn`: the transaction's
-/// entry for temporary table `table_id` (created at its first write), marked
-/// modified, with the session data its committed size is read from.
 /// Go `executor.filterTemporaryTableKeys`: `keys` without those of the
 /// temporary tables this transaction uses, which are never locked in the
 /// store.

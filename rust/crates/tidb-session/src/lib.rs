@@ -588,9 +588,6 @@ pub struct Session {
     pub(crate) statement_detached: bool,
     /// Go `StmtCtx.IsStaleness`, cleared by FinishExecuteStmt.
     statement_is_staleness: bool,
-    /// The statement runs in the stale transaction opened for it alone; its
-    /// read-only checks came before that transaction, as Go's do.
-    running_as_of: bool,
     /// Go `sessiontxn.AssertLockErr` failpoint assertion data.
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
     /// Go `sctx.Value(sessiontxn.AssertRecordsKey)`.
@@ -1008,10 +1005,9 @@ pub struct Session {
     /// boundary for the same statement would reset the counts the first one
     /// snapshotted.
     statement_boundary_open: bool,
-    /// Whether a binary EXECUTE already ran THIS statement's
-    /// `ResetContextOfStmt` before it looked its plan up in the cache
-    /// ([`Self::reset_context_of_prepared_stmt`]); the execution that follows
-    /// runs under that context.
+    /// Whether THIS statement's `ResetContextOfStmt` ran before it compiled
+    /// ([`Self::reset_context_of_stmt`]); the execution that follows runs
+    /// under that context.
     context_of_stmt_reset: bool,
     /// Privilege requests derived once per prepared text -- Go's
     /// `PlanCacheStmt.VisitInfos`, checked on every EXECUTE without
@@ -1238,7 +1234,6 @@ impl Session {
             statement_observation: None,
             statement_detached: false,
             statement_is_staleness: false,
-            running_as_of: false,
             assert_lock_errors: None,
             assert_records: None,
             assert_txn_info_schema: None,
@@ -2681,15 +2676,14 @@ impl Session {
         self.session_memory.set_spill_storage(storage);
     }
 
-    /// Installs the server-owned process memory arbitrator for statements this
-    /// session starts after the authority becomes available.
     /// Go `ResetContextOfStmt`'s OOM log hook: the domain's
     /// `ExpensiveQueryHandle().LogOnQueryExceedMemQuota`.
     pub fn set_oom_log_hook(&mut self, hook: tidb_variable::mem_quota::OomLogHook) {
         self.session_memory.set_log_hook(hook);
     }
 
-    /// Attaches the session's memory to the node's arbitrator.
+    /// Installs the server-owned process memory arbitrator for statements this
+    /// session starts after the authority becomes available.
     pub fn set_mem_arbitrator(&mut self, arbitrator: Arc<tidb_memory::MemArbitrator>) {
         self.session_memory.set_mem_arbitrator(arbitrator);
     }
@@ -2716,11 +2710,9 @@ impl Session {
         sql: &str,
         compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<StmtOutput, DriverError> {
-        self.run_with_columns_using(sql, false, move |session| {
-            session.begin_text_statement_boundary(&stmt);
-            session.execute_parsed_statement(sql, stmt, None, compiled.into())
-        })
-        .map(|(output, _)| output)
+        self.begin_statement(sql, &stmt);
+        let result = self.execute_parsed_statement(sql, stmt, None, compiled.into());
+        self.finish_statement_execution(result)
     }
 
     /// [`Session::run`] over the statement a front end already parsed from
@@ -3093,21 +3085,6 @@ impl Session {
         self.node().put_key_for_test(key, value)
     }
 
-    fn run_with_columns_using(
-        &mut self,
-        sql: &str,
-        capture_result_authority: bool,
-        execute: impl FnOnce(&mut Self) -> Result<StmtOutput, DriverError>,
-    ) -> Result<(StmtOutput, Option<ResultMaterializationAuthority>), DriverError> {
-        self.begin_statement_execution(sql)?;
-        let result = execute(self);
-        let result_authority = (capture_result_authority
-            && matches!(&result, Ok(StmtOutput::Rows { .. })))
-        .then(|| self.result_materialization_authority());
-        self.finish_statement_execution(result)
-            .map(|output| (output, result_authority))
-    }
-
     /// A `clientConn` writes this session's results: an executor that takes
     /// the writer's chunk itself (Go `ExplainExec`) takes it from the
     /// allocator.
@@ -3206,15 +3183,20 @@ impl Session {
     // Go resets statement state before executor construction. Keep this
     // boundary separate from completion, which belongs to record-set close
     // for queries and to execution itself for statements without results.
-    fn begin_statement_execution(&mut self, sql: &str) -> Result<(), DriverError> {
-        if std::mem::take(&mut self.context_of_stmt_reset) {
-            return Ok(());
+    fn begin_statement_execution(&mut self, sql: &str) {
+        if !std::mem::take(&mut self.context_of_stmt_reset) && self.new_stmt_ctx(sql) {
+            self.publish_statement_start(sql);
         }
+    }
+
+    /// The new `StmtCtx` of Go `ResetContextOfStmt`; false when the statement
+    /// keeps its own because it is being retried.
+    fn new_stmt_ctx(&mut self, sql: &str) -> bool {
         self.reset_for_retry();
         if std::mem::take(&mut self.retrying_statement) {
             self.statement_message.clear();
             self.statement_affected_rows = 0;
-            return Ok(());
+            return false;
         }
         self.mdl_tables_recorded_by_plan_cache = false;
         self.vars.stmt_ctx_task_id += 1;
@@ -3236,21 +3218,10 @@ impl Session {
         self.begin_process_plan_info();
         // Go's fresh `StmtCtx.StaleTSOProvider` per statement.
         self.stale_tso_now = None;
-        self.check_sandbox_mode(sql)?;
         self.begin_statement_observation(sql);
-        self.publish_statement_start(sql);
-        // Go `session.ExecuteStmt`, after `LazyTxn.onStmtStart`.
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockStmtSlow", |value| {
-            if sql.contains("/* sleep */") {
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(
-                    value.as_int().unwrap_or_default().max(0) as u64,
-                ));
-            }
-        });
         // Go's `ResetContextOfStmt` promotes the PRECEDING statement's
         // publication into the `Prev*` fields the next statement reads, so
         // the promotion happens at the boundary, once, for every statement.
-        // A routed statement opened its boundary with its observation.
         if self.routed_statement_observation_depth == 0 {
             self.promote_plan_origin();
         }
@@ -3258,7 +3229,18 @@ impl Session {
         self.vars.pre_use_chunk_alloc =
             self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
-        Ok(())
+        true
+    }
+
+    /// [`Self::begin_statement_execution`] and the statement's warnings, for a
+    /// text statement whose context [`Self::reset_context_of_stmt`] did not
+    /// reset yet.
+    pub(crate) fn begin_statement(&mut self, sql: &str, stmt: &Stmt) {
+        if std::mem::take(&mut self.context_of_stmt_reset) {
+            return;
+        }
+        self.begin_statement_execution(sql);
+        self.begin_text_statement_boundary(stmt);
     }
 
     /// Go `StmtCtx.TaskID`: another one once a statement has begun.
@@ -3275,20 +3257,22 @@ impl Session {
         self.vars.prev_found_in_binding = std::mem::take(&mut self.vars.found_in_binding);
     }
 
-    /// Go `ExecuteStmt`'s `ResetContextOfStmt` for a binary EXECUTE: it runs
-    /// once, before `Compile` looks the statement's plan up in the plan
-    /// cache, and the execution that follows opens no second boundary. A
-    /// boundary the sandbox refuses stays closed, and the statement's
-    /// lifecycle reports the refusal.
+    /// Go `ExecuteStmt`'s `ResetContextOfStmt`: it runs once, before
+    /// `Compile`, and the execution that follows opens no second context.
     /// `retained` is the statement PREPARE kept when `stmt` is it: its
     /// observation defers the binding normalization to the summary.
-    pub fn reset_context_of_prepared_stmt(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
-        self.close_context_of_prepared_stmt();
-        if self.begin_statement_execution(sql).is_ok() {
+    pub fn reset_context_of_stmt(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
+        self.context_of_stmt_reset = false;
+        if retained.is_some() {
+            self.statement_boundary_open = false;
+            self.new_stmt_ctx(sql);
             self.begin_prepared_statement_boundary_retained(stmt, None, retained);
-            self.context_of_stmt_reset = true;
             self.statement_boundary_open = true;
+        } else {
+            self.new_stmt_ctx(sql);
+            self.begin_text_statement_boundary(stmt);
         }
+        self.context_of_stmt_reset = true;
     }
 
     /// Go `ExecuteStmt`'s `ExecBinaryParam` under the statement context of
@@ -3317,12 +3301,13 @@ impl Session {
         Ok(params?)
     }
 
-    /// The end of the statement [`Self::reset_context_of_prepared_stmt`]
-    /// opened: a statement that failed before its execution began leaves no
-    /// boundary open for the next one.
-    pub fn close_context_of_prepared_stmt(&mut self) {
+    /// The end of the statement [`Self::reset_context_of_stmt`] began: one
+    /// that failed before its execution leaves no context open for the next,
+    /// and there is no `ExecStmt` to finish.
+    pub fn close_context_of_stmt(&mut self) {
         self.context_of_stmt_reset = false;
         self.statement_boundary_open = false;
+        self.abandon_statement_observation();
     }
 
     /// Go `StatementContext.ResetForRetry`: what one execution of the
@@ -3350,9 +3335,10 @@ impl Session {
             .write() = None;
     }
 
-    /// Go `ExecStmt.Exec`'s `SetProcessInfo`: the statement a peer's
-    /// `SHOW PROCESSLIST` sees.
-    fn publish_statement_start(&mut self, sql: &str) {
+    /// Go `executeStmtImpl`'s `SetProcessInfo` and `LazyTxn.onStmtStart`: the
+    /// statement a peer's `SHOW PROCESSLIST` and `TIDB_TRX` see. A statement
+    /// its checks refused is neither.
+    pub(crate) fn publish_statement_start(&mut self, sql: &str) {
         // A statement is visible to a peer's SHOW PROCESSLIST for exactly as
         // long as it runs, which is why the process list is updated here --
         // the one door every statement of this session goes through -- rather
@@ -3382,7 +3368,6 @@ impl Session {
             let snapshot = self.statement_var_snapshot();
             // The connection's own entry: the registry's map stays unlocked.
             guard.publish_statement_start_with_metadata(
-                self.routed_statement_observation_depth == 0,
                 &text,
                 digest,
                 self.server_status_2_str_static(),

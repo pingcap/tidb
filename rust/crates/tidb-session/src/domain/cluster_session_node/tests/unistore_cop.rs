@@ -6320,13 +6320,6 @@ fn gc_variables_live_in_mysql_tidb_as_go() {
     assert_eq!(query("select @@global.tidb_gc_life_time"), [["20m0s"]]);
 }
 
-/// Go `w.sess.Execute` inside the job step's transaction: a statement on the step session
-/// reads at the step's start timestamp and stages its rows into the step's
-/// buffer, publishing nothing itself; the rows appear when the step commits
-/// that buffer and vanish when it does not. The INSERT's presume-not-exist
-/// flag travels with the buffer, so a duplicate the optimistic statement did
-/// not check in place is refused at the step's commit.
-
 /// One statement on a DDL step session of its own (Go `w.sess.Execute` in
 /// the step's transaction), the session ended after it.
 fn exec_in_step_txn(

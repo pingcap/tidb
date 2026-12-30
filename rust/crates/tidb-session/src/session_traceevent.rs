@@ -47,29 +47,32 @@ impl Session {
     /// start ts, its statement count and the trace's random number. Go resets
     /// it in `runStmt`; here the requests of the statement's own compile
     /// phase carry it too.
-    ///
-    /// `statements` is Go `TxnCtx.StatementCount`: the open transaction's
-    /// statements before this one.
-    pub(crate) fn reset_stmt_trace_id(&mut self, statements: u64) {
+    pub(crate) fn reset_stmt_trace_id(&mut self) {
         // Outside a transaction `PrepareTxnCtx` gave the statement a new
         // `TxnCtx`.
-        let (start_ts, statements) = if self.in_transaction() { (self.txn_ctx_start_ts(), statements) } else { (0, 0) };
+        let (start_ts, statements) = if self.in_transaction() { (self.txn_ctx_start_ts(), self.txn_statement_count.get()) } else { (0, 0) };
         let generate = |ctx: &TraceContext| tidb_traceevent::generate_client_trace_id(ctx, start_ts, statements);
         let next = with_active_trace_context(generate).unwrap_or_else(|| generate(&TraceContext::new()));
         let ids = &mut self.stmt_trace_ids;
         ids.previous = std::mem::replace(&mut ids.current, next);
     }
 
-    /// Go `TxnCtx.StatementCount++`, counted as the statement starts; a
-    /// `new_txn_ctx` starts over (Go `PrepareTxnCtx`).
+    /// A new `TxnCtx`'s `StatementCount` (Go `PrepareTxnCtx`).
+    pub(crate) fn reset_txn_statement_count(&self) {
+        self.txn_statement_count.set(0);
+    }
+
+    /// Go `TxnCtx.StatementCount++`, counted once the statement has compiled;
+    /// a `new_txn_ctx` starts over.
     pub(crate) fn count_txn_statement(&self, new_txn_ctx: bool) {
         let before = if new_txn_ctx { 0 } else { self.txn_statement_count.get() };
         self.txn_statement_count.set(before + 1);
     }
 
-    /// Leaves the running statement out of the count: `NewTxnInStmt` commits
-    /// the transaction the statement found open, and Go counts a statement
-    /// after its `Exec`, in the transaction that is open then.
+    /// Leaves the running statement, counted before its `Exec`, out of the
+    /// count: `NewTxnInStmt` commits the transaction the statement found
+    /// open, and Go counts a statement after its `Exec`, in the transaction
+    /// that is open then.
     pub(crate) fn uncount_running_statement(&self) {
         self.txn_statement_count.set(self.txn_statement_count.get().saturating_sub(1));
     }

@@ -1024,6 +1024,7 @@ impl TxnManager {
     /// succeeded; a read-only commit (0) keeps the previous one, as Go's
     /// `CommitTxn` does. `@@tidb_last_txn_info` was written by the commit
     /// hook.
+    ///
     /// Go `doCommitWithRetry`: a commit timestamp before the session's last
     /// one fails the commit ("lastCommitTS could be the same, e.g. when the
     /// txn is considered readonly").

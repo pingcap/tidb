@@ -126,8 +126,6 @@ pub trait DdlExec {
     fn ddl_target_checks(&mut self, stmt: &Stmt) -> Result<(), DriverError>;
     /// Go's preprocessor resolving one named table (1146 / 1046).
     fn require_table_exists(&mut self, path: &[tidb_ast::Name]) -> Result<(), DriverError>;
-    /// Starts the statement's own warnings.
-    fn begin_routed_statement_warnings(&mut self);
     /// Appends the DDL build context's warnings to the statement's.
     fn drain_context_warnings(&mut self, ctx: &crate::StmtContext);
     /// Go `dropLocalTemporaryTables`.
@@ -248,7 +246,6 @@ pub trait DdlExec {
             | DdlStmt::DropPlacementPolicy(..)
             | DdlStmt::AlterPlacementPolicy(..) => {
                 self.ddl_target_checks(stmt).map_err(MysqlError::from)?;
-                self.begin_routed_statement_warnings();
                 self.run_executor_statement(sql, stmt).map_err(MysqlError::from)
             }
             _ => Err(unplanned_ddl()),
@@ -259,7 +256,6 @@ pub trait DdlExec {
     /// temporary tables the statement also names.
     fn execute_drop_table(&mut self, sql: &str, stmt: &Stmt, ddl: &DdlStmt) -> Result<(), MysqlError> {
         let Some((persistent, local)) = self.drop_table_job(ddl) else {
-            self.begin_routed_statement_warnings();
             return self.run_executor_statement(sql, stmt).map_err(MysqlError::from);
         };
         let persistent = Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::DropTable(Box::new(persistent))));
@@ -354,7 +350,6 @@ pub trait DdlExec {
         let context = self.ddl_statement_context();
         let resolved = tidb_ddl::cluster_ddl::schema::resolve_schema_options(options, &context)
             .map_err(|error| MysqlError::from(ddl_error(&error)))?;
-        self.begin_routed_statement_warnings();
         let modify_schema = |exec: &mut Self, options: Vec<DatabaseOption>| {
             let part = DdlStmt::AlterDatabase { name: name.clone(), options };
             exec.run_executor_statement(sql, &Stmt::Ddl(tidb_ast::NodeBox::new(part))).map_err(MysqlError::from)

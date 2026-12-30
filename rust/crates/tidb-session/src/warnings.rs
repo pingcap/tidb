@@ -254,8 +254,7 @@ impl Session {
         // Go `Parse`: "Load the session variables to the context. This is
         // necessary for the parser to get the current sql_mode."
         self.load_common_global_variables_if_needed()?;
-        // Text SET/control routes can bypass begin_statement_execution.
-        // Retire their predecessor before evaluating the new command.
+        // Retire the previous statement before evaluating the new command.
         if let Some(previous) = self.statement_result_authority.get_mut().take() {
             previous.statement_memory().finish_statement();
         }
@@ -295,8 +294,6 @@ impl Session {
 
     fn open_parsed_statement(&mut self, sql: &str, stmt: &Stmt, parse_duration: std::time::Duration) -> Result<(), DriverError> {
         let previous = self.open_statement_boundary()?;
-        // A control statement never reaches `begin_statement_execution`.
-        self.vars.stmt_ctx_task_id += 1;
         self.record_observation_parse(sql, parse_duration);
         self.observe_statement_node(stmt, false);
         self.reset_text_prepared_params(stmt);
@@ -499,7 +496,9 @@ impl Session {
     /// the front end already parsed: Go parses a command once
     /// (`session.ParseSQL`) and every later step reads that node.
     pub(crate) fn begin_text_statement_boundary(&mut self, stmt: &Stmt) {
-        self.observe_statement_node(stmt, false);
+        // Go `inheritContextFromExecuteStmt`: an EXECUTE's body is prepared,
+        // whichever protocol carried it.
+        self.observe_statement_node(stmt, self.binary_prepared_execution || self.in_prepare);
         // The front end's own parse already opened the boundary
         // (`parse_at_statement_boundary`); a second open would take the
         // (already-empty) buffer and reset the counts the first boundary
@@ -570,25 +569,6 @@ impl Session {
         }
         let previous = std::mem::take(&mut self.warnings);
         self.install_statement_warning_state(stmt, previous);
-    }
-
-    /// The statement boundary for a cluster-routed statement, which bypasses
-    /// the ordinary run path: the previous statement's warnings go, and the
-    /// routed statement is never SHOW WARNINGS.
-    pub fn begin_routed_statement_warnings(&mut self) {
-        self.restore_statement_variables();
-        // Go's `ResetContextOfStmt` runs once per statement. A text statement
-        // the front end parsed already reset here
-        // (`parse_at_statement_boundary`), and the buffer now holds the
-        // parser's own warnings for it, which the statement must keep.
-        if !std::mem::take(&mut self.statement_boundary_open) {
-            self.reset_plan_cache_tracker();
-            self.reset_statement_outcome();
-            self.snapshot_previous_warning_counts();
-            self.warnings.clear();
-            self.in_show_warning = false;
-        }
-        self.warn_routed_uncacheable_reason();
     }
 
     /// The end of a routed statement: Go's `clientConn.handleStmt` appends

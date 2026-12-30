@@ -199,8 +199,6 @@ impl<'s> ClusterServerSession<'s> {
                 self.session.record_statement_txn_start_ts(start_ts);
             }
         } else if !self.session.in_transaction() {
-            let resource_group = self.session.current_resource_group().to_owned();
-            self.prepare_statement_context(&resource_group, false)?;
             self.node.txn.activate_current()?;
             self.session.begin_implicit_transaction().map_err(MysqlError::from)?;
         }

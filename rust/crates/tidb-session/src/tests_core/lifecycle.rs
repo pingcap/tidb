@@ -108,7 +108,7 @@ fn statement_contexts_keep_one_session_memory_root() {
         "planning and execution account through the same active statement"
     );
     let _ = retained.consume(-128);
-    session.begin_statement_execution("SELECT 1").unwrap();
+    session.begin_statement_execution("SELECT 1");
     let next = session.statement_context(false).statement_memory();
     assert!(first.is_finished());
     assert!(!Arc::ptr_eq(first.stmt_tracker(), next.stmt_tracker()));
@@ -560,7 +560,7 @@ fn an_admin_statement_answers_rows_only_when_go_plans_a_schema() {
 fn mpp_statement_contexts_share_counters_until_completion() {
 
     let mut session = Session::new();
-    session.begin_statement_execution("select 1").unwrap();
+    session.begin_statement_execution("select 1");
     let context = session.statement_context(false);
     let request = tidb_executor::remote_scan::pushdown_statement_context(&context);
     let id = request.mpp_query_info.query_id(request.mpp_server_id);

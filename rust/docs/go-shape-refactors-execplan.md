@@ -24,13 +24,14 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 ### Order of work (user, 2026-12-26: "a plan to fix the structural divergence and remove duplicated implementations")
 
 This section orders the lettered items below; their details stay there.
-Measured on 2026-12-29 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
+Measured on 2026-12-30 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,195 known, each kept with its reason in the ledger: idle ports, the
+- Copies: 1,181 known, each kept with its reason in the ledger: idle ports, the
   helper names and messages that several crates repeat, and look-alikes.
-- Shape: 56 known. 20 functions over twice Go's length: arms of one `match` over the
-  expression nodes, wiring, generated code in Go, or code P3 rewrites. 36 Go functions
-  that two Rust functions name, all layers of one port. No merged function.
+- Shape: 55 known. 20 functions over twice Go's length: arms of one `match` over the
+  expression nodes, wiring, generated code in Go, or code P3 rewrites. 35 Go functions
+  that two Rust functions name: halves of one port, thin adapters, or two
+  functions in Go too; each was read and none is a second copy. No merged function.
 - Layers: a transaction has four layers (Go two); statement state is copied
   through `StmtContext`'s 240 setters and three snapshot types; cancellation has
   `CancelHandle`, the client's `Cancellation` and `TraceContext` beside Go's one
@@ -83,9 +84,9 @@ Steps:
   Not here: functions P3 removes or rewrites (`execute_general`,
   `plan_and_execute_parsed_statement`).
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
-  read instead of copied, one `ExecuteStmt` and one `Compile`.
+  read instead of copied, one `context.Context`.
   Two halves that touch different files: the statement context and the session
-  variables (E2, E4), and the one `ExecuteStmt`/`Compile` (E3, E5).
+  variables (E2, E4), and Go's `context.Context` of a statement (E5).
   Order of the first half:
   a. what a statement writes into its context although only a `SET`, a `USE` or
      a login changes it moves to one shared value the context points at. This is
@@ -207,10 +208,7 @@ Root cause: Rust inverts Go's crate direction (`tidb-sessionctx` depends on
 copy-on-write `Arc` (~298 fields, 216 `with_*` setters; Go has 142 fields), so
 per-statement state lives in session-owned cells. Session variables are copied
 through `StatementVarSnapshot` (~130 fields), `StmtSessionVars`,
-`StmtCtxSession` (105 methods). Go's `ExecuteStmt` →
-`ResetContextOfStmt` → `Compile` → `runStmt` runs as two orchestrators
-(`dispatch.rs` and the cluster node's `run_statement`), three compile
-functions and about 20 entry points.
+`StmtCtxSession` (105 methods).
 Deferred: stable AST node ids. The marker scheme covers Go's pointer-keyed
 maps.
 
@@ -221,20 +219,12 @@ maps.
   - `StmtCtxShared` (Go `stmtCtxMu` plus the atomics) is fresh at the
     `ResetContextOfStmt` boundary (`begin_statement_execution`). Move the
     remaining cells into it, one per slice: plan-cache-unqualified, related table ids, affected rows, statement kind,
-    `in_set_session_states_stmt` (a Go StmtCtx field; set by SimpleExec, read
-    at other statements' boundaries, so it waits for E3). Each slice deletes
+    `in_set_session_states_stmt` (a Go StmtCtx field, set by SimpleExec). One
+    `ResetContextOfStmt` before `Compile` sets each. Each slice deletes
     the session field, the session-state field, the accessor and the manual
     reset.
   - Then typed sysvars behind one copy-on-write `Arc`, one family per slice,
     with a sysbench ladder before and after.
-- [ ] E3 One `ExecuteStmt`/`Compile`:
-  - Go's one `ExecStmt` stays two types: `identity::CompiledStmt` (a statement
-    that is no query or DML) and `dispatch::ExecStmt` (a query or write). They
-    share no field but the plan, and no function takes both.
-  - The node's `run_statement` follows `executeStmtImpl`'s order; the client's
-    file request and the body of a text EXECUTE are still decided in it.
-  - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
-    (`execute_prepared.rs`) inside the statement lifecycle of every statement.
 - [ ] E4 One `planner.Optimize` entry. Done: a query (`optimize_query_stmt`), a write (`optimize_dml`, `optimize_insert`) and any other statement (`optimize_stmt`) are planned by one function each. Each checks privileges, table locks and table modes between the build and `DoOptimize`. Left: one entry over them.
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
@@ -243,7 +233,7 @@ maps.
   `ExecWithContext`, `MockSessionManager`, the instance-plan-cache key.
 
 Gates: one revertable commit per slice, with nextest on its crates. Each phase
-ends with the scoped gate and replay; E2 and E3 also run the realtikv
+ends with the scoped gate and replay; E2 also runs the realtikv
 transaction runners and sysbench. Sharing changes pass the stress rule.
 
 ## Surprises & Discoveries

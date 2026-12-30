@@ -241,7 +241,7 @@ impl Session {
 
     /// [`Self::run_prepared`] for a front end that owns session teardown.
     pub(crate) fn open_prepared(&mut self, execution: &mut PreparedExecution<'_>) -> Result<OpenedStatement, DriverError> {
-        self.begin_statement_execution(execution.prepared.sql())?;
+        self.begin_statement_execution(execution.prepared.sql());
         let result = self.run_prepared(execution);
         self.return_opened_record_set(result)
     }

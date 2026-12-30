@@ -70,7 +70,7 @@
 //!   now classified at PREPARE and routed to the same place, so which protocol
 //!   carried it does not enter into any of this.
 //! * `SET autocommit = 0`, which carries no keyword at all: the store
-//!   session's `prepare_statement_context` enters the pending transaction for
+//!   session's `prepare_txn_ctx` enters the pending transaction for
 //!   the statement about to run (Go `PrepareTxnCtx`), and
 //!   [`ClusterServerSession::commit_if_session_left_transaction`] is the
 //!   statement that ends the transaction from the inside.
@@ -312,6 +312,28 @@ enum Executed {
     Query(tidb_tracing::ThreadRegionScope, Option<Box<CompiledStmt>>),
     /// An `ADMIN TRACE` compiled; the wrapped statement is the caller's to run.
     Trace,
+}
+
+/// Go `TiDBContext.ExecuteStmt`'s `*ast.NonTransactionalDMLStmt`, which
+/// `HandleNonTransactionalDML` runs instead of `ExecuteStmt`.
+fn batch_dml(stmt: &Stmt) -> Option<&tidb_ast::BatchDmlStmt> {
+    match stmt {
+        Stmt::Dml(dml) => match dml.as_ref() {
+            tidb_ast::DmlStmt::Batch(batch) => Some(batch),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn mock_stmt_slow(sql: &str) {
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockStmtSlow", |value| {
+        if sql.contains("/* sleep */") {
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(
+                value.as_int().unwrap_or_default().max(0) as u64,
+            ));
+        }
+    });
 }
 
 /// The statement an `ADMIN TRACE` plan wraps.
@@ -914,45 +936,7 @@ impl<'s> ClusterServerSession<'s> {
         node.follower.rebuild_if_stale(&mut self.session, &node.txn);
     }
 
-    /// Go `PrepareTxnCtx` for the statement about to run: follows the catalog,
-    /// then enters the `autocommit = 0` transaction (pending: it takes a
-    /// timestamp at the first statement that activates it).
-    pub fn prepare_statement_context(
-        &mut self,
-        resource_group: &str,
-        read_only: bool,
-    ) -> Result<(), MysqlError> {
-        self.session.reset_statement_retargets_txn_resource_group();
-        // Go `executeStmtImpl`: `PrepareTxnCtx`, then
-        // `loadCommonGlobalVariablesIfNeeded` (a no-op once the statement's
-        // parse took the copy).
-        self.session
-            .load_common_global_variables_if_needed()
-            .map_err(MysqlError::from)?;
-        self.rebuild_catalog_if_stale();
-        if read_only && self.node.txn.explicit().is_none() && !self.session.in_transaction() {
-            let vars = self.session.vars();
-            if vars.snapshot_ts() != 0 || vars.read_staleness() != 0 {
-                return Ok(());
-            }
-        }
-        let node = &mut *self.node;
-        node.txn.enter_if_autocommit_off(
-            &self.session,
-            resource_group,
-            node.follower.schema_version(),
-        );
-        // Go `SetOptionsOnTxnActive` reads the session values when the
-        // transaction activates, so a pending one follows each statement's.
-        if let Some(transaction) = self.node.txn.explicit() {
-            let session = &self.session;
-            transaction.set_activation_options(&mut || TxnManager::statement_transaction_options(session));
-        }
-        Ok(())
-    }
-
-    /// Runs one client statement after refreshing the catalog and opening any
-    /// implicit transaction. A pessimistic statement's locking point reads
+    /// Runs a statement [`Self::prepare_txn_ctx`] prepared. A pessimistic statement's locking point reads
     /// lock inside execution with returned row values (Go
     /// `PointGetExecutor.getAndLock`, `InitReturnValues` /
     /// `SetPessimisticLockCache`), through `TableStorage::lock_keys`.
@@ -963,10 +947,6 @@ impl<'s> ClusterServerSession<'s> {
         is_dml: bool,
         run: impl FnMut(&mut Session) -> Result<T, MysqlError>,
     ) -> Result<T, MysqlError> {
-        self.prepare_statement_context(
-            resource_group,
-            shape != StatementReadShape::Write,
-        )?;
         self.lifecycle()
             .with_bound_statement(shape, resource_group, true, is_dml, run)
     }
@@ -1143,10 +1123,7 @@ impl<'s> ClusterServerSession<'s> {
     /// same error is not filed twice.
     fn record_statement_failure(&mut self, error: MysqlError) -> MysqlError {
         self.node.txn.change_pending_to_invalid();
-        self.session.close_context_of_prepared_stmt();
-        self.session
-            .record_ddl_failure(error.code, error.message.clone(), error.identity);
-        error
+        self.fail_execute_stmt(error, true)
     }
 
     /// Go `runStmt` of a transaction statement: its `SimpleExec`, and the
@@ -1318,14 +1295,13 @@ impl<'s> ClusterServerSession<'s> {
         let schema = tidb_executor::trace::check(trace, &*self.session).map_err(|error| {
             let error = MysqlError::from(error);
             self.session.log_compile_failure(sql, &(&error).into());
-            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
-            error
+            self.fail_execute_stmt(error, true)
         })?;
-        tidb_executor::trace::refuse_trace_plan(trace).map_err(MysqlError::unknown)?;
+        tidb_executor::trace::refuse_trace_plan(trace)
+            .map_err(|error| self.fail_execute_stmt(MysqlError::unknown(error), false))?;
         // Go writeChunks allocates the TraceExec record set's chunk before
         // Next calls executeChild. The materialized row builder must reserve
         // those columns before any of the child's executors can take them.
-        self.session.reset_chunk_allocator();
         let _ = self.session.statement_context(false);
         let columns = tidb_planner::show_schema::result_columns(&schema);
         let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
@@ -1771,10 +1747,6 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         self.session.require_table_exists(path)
     }
 
-    fn begin_routed_statement_warnings(&mut self) {
-        self.session.begin_routed_statement_warnings();
-    }
-
     fn drain_context_warnings(&mut self, ctx: &tidb_sessionctx::StmtContext) {
         self.session.drain_context_warnings(ctx);
     }
@@ -1949,6 +1921,9 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<Option<QueryResult<'s>>, MysqlError> {
+        if let Some(batch) = batch_dml(stmt) {
+            return self.run_non_transactional_dml(batch).map(Some);
+        }
         let executed = self.run_statement(sql, stmt, true)?;
         // Go `Explain.renderResultForExplore`'s
         // `LoadPlanReplayerForExplainExplore`, which runs once `Compile` has
@@ -1972,103 +1947,153 @@ impl<'s> ClusterServerSession<'s> {
         }
     }
 
-    /// Go `session.ExecuteStmt` up to its record set: the statement context,
-    /// a LOCAL file request parked, transaction control, `Compile`, and
-    /// `runStmt` for a statement that answers no rows -- what is left for
-    /// the caller is opening a query's (or a TRACE's) record set.
-    /// `record_failure` is Go `TiDBContext.ExecuteStmt` appending the error
-    /// to the statement context, which the wire's connection does.
+    /// Go `session.ExecuteStmt` up to its record set, in `executeStmtImpl`'s
+    /// order: what is left for the caller is opening a query's (or a TRACE's)
+    /// record set. `record_failure` is Go `TiDBContext.ExecuteStmt` appending
+    /// the error to the statement context, which the wire's connection does.
     fn run_statement(
         &mut self,
         sql: &str,
         stmt: &Stmt,
         record_failure: bool,
     ) -> Result<Executed, MysqlError> {
-        // Go `PlanBuilder.Build` rejects DDL before reaching a Domain.
-        if self.node.domain.is_none() && matches!(stmt, Stmt::Ddl(_)) {
-            return Err(MysqlError::unknown("DDL is not supported in cross keyspace session"));
-        }
+        // Go `TiDBContext.ExecuteStmt`, which does not file this error.
+        self.session.check_sandbox_mode(Some(stmt)).map_err(MysqlError::from)?;
+        // Go's `session.ExecuteStmt` region covers `Compile` and `runStmt`;
+        // a query's record set is opened inside it and drained outside.
+        let region = tidb_tracing::begin_thread_region_scope("session.ExecuteStmt");
         self.node.txn.events_mut().begin_stmt();
-        // Go `PrepareTxnCtx`'s `decideTxnMode`, before the statement plans.
-        self.session.decide_autocommit_statement_txn_mode(stmt);
         self.node.parked_local_infile = None;
         self.session.clear_local_infile();
-        // Go `ExecuteStmt` checks the statement before its `onStmtStart`: a
-        // refused one is no statement of the transaction.
-        if let Err(error) = self.validate_statement(stmt) {
-            self.session.classify_statement(stmt);
-            self.session.record_compile_failure_row_count();
-            if record_failure {
-                self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
-            }
-            return Err(error);
-        }
-        // Go `LoadDataExec` / `LoadStatsExec`: the statement runs far enough
-        // to be admitted, then parks its file request on the session.
-        if let Some(path) = self.local_infile_path_parsed(sql, stmt)? {
-            self.session
-                .validate_statement_read_only_mode(stmt)
-                .map_err(MysqlError::from)?;
-            self.accept_local_infile_parsed(sql, stmt)?;
-            self.node.parked_local_infile = Some(ParkedLocalInfile {
-                sql: sql.to_owned(),
-                stmt: stmt.clone(),
-                path,
-            });
-            return Ok(Executed::Done(WriteOutcome::default()));
-        }
         // A text `EXECUTE` of a statement this node runs runs that statement
         // (Go `ExecuteExec` builds the prepared plan as its body).
-        if let Some((body_sql, body)) = self.session.prepared_node_body(stmt) {
-            // Go `allowInReadOnlyMode` asks about the EXECUTE.
-            self.session
-                .validate_statement_read_only_mode(stmt)
-                .map_err(|error| self.record_statement_failure(error.into()))?;
-            let previous = std::mem::replace(&mut self.session.in_prepare, true);
-            self.session.routed_uncacheable_reason = self.session.executed_uncacheable_reason(stmt);
-            let result = self.run_statement(&body_sql, &body, record_failure);
-            self.session.routed_uncacheable_reason = None;
-            self.session.in_prepare = previous;
-            return result;
+        let Some((body_sql, body)) = self.session.prepared_node_body(stmt) else {
+            return self.execute_stmt_impl(region, stmt, sql, stmt, record_failure);
+        };
+        let previous = std::mem::replace(&mut self.session.in_prepare, true);
+        self.session.routed_uncacheable_reason = self.session.executed_uncacheable_reason(stmt);
+        let result = self.execute_stmt_impl(region, stmt, &body_sql, &body, record_failure);
+        self.session.routed_uncacheable_reason = None;
+        self.session.in_prepare = previous;
+        result
+    }
+
+    /// Go `executeStmtImpl` up to `Compile`. `stmt` (of text `sql`) is the
+    /// statement to run, `sent` the one the client sent: `stmt`, or the
+    /// EXECUTE of it.
+    fn execute_stmt_impl(
+        &mut self,
+        region: tidb_tracing::ThreadRegionScope,
+        sent: &Stmt,
+        sql: &str,
+        stmt: &Stmt,
+        record_failure: bool,
+    ) -> Result<Executed, MysqlError> {
+        self.prepare_txn_ctx(stmt);
+        self.session
+            .load_common_global_variables_if_needed()
+            .map_err(MysqlError::from)?;
+        // Go `handleStmt`'s `ContextWithInitializedExecDetails`.
+        self.session.context_with_initialized_exec_details(sql);
+        self.session.reset_context_of_stmt(sql, stmt, None);
+        // Go checks the statement before its `onStmtStart`: a refused one is
+        // no statement of the transaction.
+        if let Err(error) = self.validate_statement(sent) {
+            self.session.classify_statement(stmt);
+            self.session.record_compile_failure_row_count();
+            return Err(self.fail_execute_stmt(error, record_failure));
         }
+        // Go `allowInReadOnlyMode` asks about the EXECUTE.
+        if !std::ptr::eq(sent, stmt) {
+            self.session
+                .validate_statement_read_only_mode(sent)
+                .map_err(|error| self.fail_execute_stmt(error.into(), true))?;
+        }
+        self.session.publish_statement_start(sql);
+        // Go `LoadDataExec` / `LoadStatsExec`: the statement runs far enough
+        // to be admitted, then parks its file request on the session, its
+        // context still open.
+        match self.park_local_infile(sql, stmt) {
+            Ok(false) => self.compile_and_run(region, sql, stmt, record_failure),
+            Ok(true) => Ok(Executed::Done(WriteOutcome::default())),
+            Err(error) => Err(self.fail_execute_stmt(error, false)),
+        }
+    }
+
+    /// The error of a statement that failed before it ran.
+    fn fail_execute_stmt(&mut self, error: MysqlError, record_failure: bool) -> MysqlError {
+        self.session.close_context_of_stmt();
+        if record_failure {
+            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+        }
+        error
+    }
+
+    /// Whether `stmt` needs a file of the client's, which it now waits for.
+    fn park_local_infile(&mut self, sql: &str, stmt: &Stmt) -> Result<bool, MysqlError> {
+        let Some(path) = self.local_infile_path_parsed(sql, stmt)? else {
+            return Ok(false);
+        };
+        self.session
+            .validate_statement_read_only_mode(stmt)
+            .map_err(MysqlError::from)?;
+        self.accept_local_infile_parsed(sql, stmt)?;
+        self.node.parked_local_infile = Some(ParkedLocalInfile {
+            sql: sql.to_owned(),
+            stmt: stmt.clone(),
+            path,
+        });
+        Ok(true)
+    }
+
+    /// Go `executeStmtImpl` from its `onTxnManagerStmtStartOrRetry`:
+    /// `Compile`, and `runStmt` for a statement that answers no rows.
+    fn compile_and_run(
+        &mut self,
+        region: tidb_tracing::ThreadRegionScope,
+        sql: &str,
+        stmt: &Stmt,
+        record_failure: bool,
+    ) -> Result<Executed, MysqlError> {
         // Go `ExplainExec.getAnalyzeExecToExecutedNoDelay`: `EXPLAIN ANALYZE
         // ALTER TABLE ...`'s `DDLExec` has an empty schema, so it runs in
         // `handleNoDelay` with the DDL's own semantics (the job's query is
         // the whole statement), and the EXPLAIN then renders its plan. It
         // runs inside the EXPLAIN's statement: the EXPLAIN alone is
         // compiled, counted, logged and summarized.
+        let mut counted = classify_transaction_control_stmt(stmt).is_some();
         if let Stmt::Admin(admin) = stmt {
             if let tidb_ast::AdminStmt::Explain(explain) = admin.as_ref() {
                 if let Some(target @ Stmt::Ddl(_)) = explain.statement().filter(|_| explain.analyze) {
+                    self.session.enter_nested_statement();
                     let executed = self
                         .compile(sql, target)
-                        .and_then(|(kind, mut compiled)| self.run_without_result(kind, sql, target, compiled.as_deref_mut()));
-                    if let Err(error) = executed {
-                        if record_failure {
-                            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
-                        }
-                        return Err(error);
-                    }
+                        .and_then(|(kind, mut compiled)| {
+                            self.session.count_txn_statement(false);
+                            counted = true;
+                            self.run_without_result(kind, sql, target, compiled.as_deref_mut())
+                        });
+                    self.session.leave_nested_statement();
+                    executed.map_err(|error| self.fail_execute_stmt(error, record_failure))?;
                 }
             }
         }
         // Go `Compile`'s fresh `TelemetryInfo`, for every statement
         // `runStmt` executes -- transaction control included.
         self.session.reset_telemetry_info();
-        // Go's `session.ExecuteStmt` region covers `Compile` and `runStmt`;
-        // a query's record set is opened inside it and drained outside.
-        let execute_stmt = tidb_tracing::begin_thread_region_scope("session.ExecuteStmt");
-        self.session
-            .load_common_global_variables_if_needed()
-            .map_err(MysqlError::from)?;
-        self.prepare_txn_ctx(stmt)?;
-        self.on_txn_manager_stmt_start(stmt)?;
+        self.on_txn_manager_stmt_start(stmt)
+            .map_err(|error| self.fail_execute_stmt(error, false))?;
+        mock_stmt_slow(sql);
         // A query or a write is compiled, and timed, where it is planned.
         let compile_started =
             (!matches!(stmt, Stmt::Query(_) | Stmt::Dml(_))).then(tidb_goruntime::time::Instant::now);
         let compiled = self.compile(sql, stmt);
         if compiled.is_err() {
             self.session.record_compile_failure_row_count();
+        } else if !counted {
+            // Transaction control counts in the transaction it leaves the
+            // session in.
+            self.session.count_txn_statement(false);
         }
         let compiled_here = match (&compiled, compile_started) {
             (
@@ -2092,7 +2117,7 @@ impl<'s> ClusterServerSession<'s> {
             self.session.count_stmt_node(stmt);
         }
         let compiled = match compiled {
-            Ok((CompiledStatement::Query, compiled)) => return Ok(Executed::Query(execute_stmt, compiled)),
+            Ok((CompiledStatement::Query, compiled)) => return Ok(Executed::Query(region, compiled)),
             // Go `TraceExec` runs the statement it wraps and reports its spans.
             Ok((CompiledStatement::Trace, _)) => return Ok(Executed::Trace),
             compiled => compiled,
@@ -2122,23 +2147,18 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<WriteOutcome, MysqlError> {
         self.node.txn.events_mut().on_stmt_end();
         self.node.txn.change_pending_to_invalid();
-        match &executed {
-            Ok(outcome) => {
-                self.session.count_executed_statement();
-                self.session.set_statement_outcome(*outcome);
-            }
+        let outcome = executed.map_err(|error| {
             // The data-conversion codes a DML filed as its own warning are
             // not appended twice.
-            Err(error) => {
-                if record_failure
-                    && (matches!(stmt, Stmt::Ddl(_))
-                        || !matches!(error.code, 1148 | 1210 | 1264 | 1265 | 1366 | 1406))
-                {
-                    self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
-                }
-            }
-        }
-        executed
+            let append = record_failure
+                && (matches!(stmt, Stmt::Ddl(_))
+                    || !matches!(error.code, 1148 | 1210 | 1264 | 1265 | 1366 | 1406));
+            self.fail_execute_stmt(error, append)
+        })?;
+        self.session.close_context_of_stmt();
+        self.session.count_executed_statement();
+        self.session.set_statement_outcome(outcome);
+        Ok(outcome)
     }
 
     /// Finishes the parked statement over the client's file, which it reads
@@ -2314,10 +2334,6 @@ impl<'s> ClusterServerSession<'s> {
         })
     }
 
-    /// One parse per command (Go `session.ParseSQL`, done by the connection
-    /// through [`Session::parse_at_statement_boundary`]); routing, the SET door, the
-    /// kind, the resource group, the prelock keys and the run all read that
-    /// node.
     /// Go `ExecuteInternal`: one statement of internal SQL through
     /// [`ClusterServerSession::execute_stmt`]. Answers the rows of a result set, none
     /// otherwise; [`Session::affected_rows`] then holds the count.
@@ -2401,39 +2417,50 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `PrepareTxnCtx`: once per statement, before it starts on the
     /// transaction's provider and is compiled.
-    fn prepare_txn_ctx(&mut self, stmt: &Stmt) -> Result<(), MysqlError> {
+    pub(crate) fn prepare_txn_ctx(&mut self, stmt: &Stmt) {
+        self.session.decide_autocommit_statement_txn_mode(stmt);
+        self.session.reset_statement_retargets_txn_resource_group();
         // A statement without a query result leaves no result field names.
         self.session.last_result_output_names = tidb_datatype::OutputNames::default();
-        // Transaction control starts and counts in the transaction it leaves
-        // the session in ([`Self::run_transaction_control`]).
-        if classify_transaction_control_stmt(stmt).is_some() {
-            self.rebuild_catalog_if_stale();
-            return Ok(());
-        }
         // Go builds a fresh `TxnCtx` -- membuffer and GLOBAL temporary rows --
         // for every statement no transaction continues into: neither this
         // node's explicit transaction nor one the session itself opened.
         let continues = self.node.txn.explicit().is_some();
         if !continues {
+            self.session.reset_txn_statement_count();
+        }
+        // Transaction control starts in the transaction it leaves the session
+        // in ([`Self::run_transaction_control`]).
+        if classify_transaction_control_stmt(stmt).is_some() {
+            self.rebuild_catalog_if_stale();
+            return;
+        }
+        if !continues {
             self.session.start_statement_transaction_scope();
         }
-        self.session.count_txn_statement(!continues);
         // Go resolves and plans against the current infoschema before it
         // chooses a statement snapshot. Keep schema refresh ahead of routing,
         // access-shape classification, and the statement lifecycle.
         self.rebuild_catalog_if_stale();
-        // With autocommit off a statement over rows enters the transaction it
-        // may activate.
-        if continues
-            || self.session.is_autocommit()
-            || !matches!(stmt, Stmt::Dml(_)) && self.session.statement_kind_parsed(stmt) == StmtKind::Write
-        {
-            return Ok(());
+        // With autocommit off the statement enters the transaction it may
+        // activate; one that only reads history has none to enter.
+        if !continues && !self.session.is_autocommit() {
+            let vars = self.session.vars();
+            let reads_history = !self.session.in_transaction()
+                && (vars.snapshot_ts() != 0 || vars.read_staleness() != 0)
+                && self.session.statement_read_shape_bound(stmt) != StatementReadShape::Write;
+            if !reads_history {
+                let resource_group = self.session.statement_resource_group(stmt).into_owned();
+                let node = &mut *self.node;
+                node.txn.enter_if_autocommit_off(&self.session, &resource_group, node.follower.schema_version());
+            }
         }
-        let resource_group = self.session.statement_resource_group(stmt).into_owned();
-        let is_write = self.session.statement_read_shape_bound(stmt) == StatementReadShape::Write;
-        self.prepare_statement_context(&resource_group, !is_write)
-            .map_err(|error| self.record_statement_failure(error))
+        // Go `SetOptionsOnTxnActive` reads the session values when the
+        // transaction activates, so a pending one follows each statement's.
+        if let Some(transaction) = self.node.txn.explicit() {
+            let session = &self.session;
+            transaction.set_activation_options(&mut || TxnManager::statement_transaction_options(session));
+        }
     }
 
     /// Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`.
@@ -2479,19 +2506,12 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<(CompiledStatement, Option<Box<CompiledStmt>>), MysqlError> {
-        self
-            .session
-            .validate_statement_read_only_mode(stmt)
-            .map_err(MysqlError::from)?;
-        self
-            .session
-            .check_sem_stmt(sql, stmt)
-            .map_err(MysqlError::from)?;
-        self.session.restore_statement_variables();
+        // Go `PlanBuilder.Build` rejects DDL before reaching a Domain.
+        if self.node.domain.is_none() && matches!(stmt, Stmt::Ddl(_)) {
+            return Err(MysqlError::unknown("DDL is not supported in cross keyspace session"));
+        }
+        self.session.check_optimized_stmt(sql, stmt).map_err(MysqlError::from)?;
         if classify_transaction_control_stmt(stmt).is_some() {
-            // Go `TiDBContext.checkSandBoxMode` gates every statement of a
-            // session admitted with an expired password, BEGIN included.
-            self.session.check_sandbox_mode(sql).map_err(MysqlError::from)?;
             compile_simple_statement(sql);
             self.session.assert_simple_statement_path();
             let stale_txn_start_ts = match stmt {
@@ -2603,7 +2623,6 @@ impl<'s> ClusterServerSession<'s> {
                 node.execute_ordinary_write_parsed(sql, stmt, compiled)
             }),
             CompiledStatement::TransactionControl { stale_txn_start_ts } => {
-                self.session.begin_routed_statement_warnings();
                 self.observe_routed_write(sql, stmt, |node| node.run_transaction_control(stmt, stale_txn_start_ts))
             }
             CompiledStatement::Trace | CompiledStatement::Query => {
@@ -2627,6 +2646,9 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: &Stmt,
     ) -> Result<QueryResult<'s>, MysqlError> {
+        if let Some(batch) = batch_dml(stmt) {
+            return self.run_non_transactional_dml(batch);
+        }
         match self.run_statement(sql, stmt, false)? {
             Executed::Done(outcome) => Ok(QueryResult::new(Box::new(
                 crate::domain::pipeline_session::affected_rows_source(outcome.affected_rows),
@@ -2638,21 +2660,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go's `runStmt` for a statement that answers a result set.
     fn open_query(self, sql: &str, stmt: &Stmt, mut compiled: Option<Box<CompiledStmt>>) -> Result<QueryResult<'s>, MysqlError> {
-        if let Stmt::Dml(dml) = stmt {
-            if let tidb_ast::DmlStmt::Batch(batch) = dml.as_ref() {
-                return self.run_non_transactional_dml(batch);
-            }
-        }
-        // Go `handleStmt`'s `ContextWithInitializedExecDetails`, before the
-        // statement below can reach storage -- and before `ExecuteStmt`
-        // publishes the process info, which takes the digest computed here.
-        self.session.context_with_initialized_exec_details(sql);
-        let process_statement = match self.session.pending_statement_digest(sql) {
-            Some(digest) => self
-                .session
-                .retain_process_statement_with_digest(sql, &digest),
-            None => self.session.retain_process_statement(sql),
-        };
+        let process_statement = self.session.hold_process_statement();
         let resource_group = self.session.statement_resource_group(stmt).into_owned();
         let shape = self.session.statement_read_shape_bound(stmt);
         // Go `ExecuteStmt` compiles a locking SELECT once; its
