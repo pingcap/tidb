@@ -352,6 +352,51 @@ func TestSnapshotRepoSuiteTaskCompletedSnapshotAdmin(t *testing.T) {
 	suite.tk.MustQuery("select count(*) from " + suite.dbName + ".t").Check(testkit.Rows("4"))
 }
 
+func TestSnapshotAbortRemovesCheckpoint(t *testing.T) {
+	for _, layout := range []repo.Layout{repo.LayoutRepo, repo.LayoutLegacy} {
+		t.Run(string(layout), func(t *testing.T) {
+			suite := newSnapshotRepoSuite(t, "br_abort_checkpoint")
+			suite.createSimpleTable()
+			suite.tk.MustExec("create table " + suite.dbName + ".t_tail like " + suite.dbName + ".t")
+			suite.tk.MustExec("insert into " + suite.dbName + ".t values (1, 10)")
+			suite.tk.MustExec("insert into " + suite.dbName + ".t_tail values (2, 20)")
+			backupCfg := suite.backupConfig()
+			backupCfg.Layout = layout
+			backupGlue := &snapshotRepoGlue{TestKitGlue: TestKitGlue{tk: suite.tk}}
+			require.NoError(t, task.RunBackup(context.Background(), backupGlue, task.FullBackupCmd, &backupCfg))
+			backupID := repo.BackupID(backupGlue.records["backup id"])
+			suite.tk.MustExec("drop database " + suite.dbName)
+
+			const restoreCheckpointFP = "github.com/pingcap/tidb/br/pkg/restore/snap_client/corrupt-files"
+			require.NoError(t, failpoint.Enable(restoreCheckpointFP, `return("corrupt-last-table-files")`))
+			t.Cleanup(func() {
+				_ = failpoint.Disable(restoreCheckpointFP)
+			})
+			restoreCfg := suite.restoreConfig(backupID)
+			restoreCfg.Layout = layout
+			restoreCfg.UseCheckpoint = true
+			err := suite.runRestore(restoreCfg)
+			require.NoError(t, failpoint.Disable(restoreCheckpointFP))
+			require.ErrorContains(t, err, "skip the last table files")
+
+			registryTable := registry.RestoreRegistryDBName + "." + registry.RestoreRegistryTableName
+			paused := suite.tk.MustQuery("select id from " + registryTable + " where status = 'paused'").Rows()
+			require.Len(t, paused, 1)
+			checkpointDB := fmt.Sprintf("%s_%v", checkpoint.SnapshotRestoreCheckpointDatabaseName, paused[0][0])
+			t.Cleanup(func() {
+				suite.tk.MustExec("drop database if exists `" + checkpointDB + "`")
+			})
+			checkpointQuery := fmt.Sprintf("select schema_name from information_schema.schemata where schema_name = '%s'", checkpointDB)
+			suite.tk.MustQuery(checkpointQuery).Check(testkit.Rows(checkpointDB))
+
+			abortCfg := restoreCfg
+			require.NoError(t, task.RunRestoreAbort(context.Background(), &TestKitGlue{tk: suite.tk}, task.FullRestoreCmd, &abortCfg))
+			suite.tk.MustQuery("select id from " + registryTable).Check(testkit.Rows())
+			suite.tk.MustQuery(checkpointQuery).Check(testkit.Rows())
+		})
+	}
+}
+
 func TestSnapshotRepoSuiteResumeKeepsBackupIDAndReusesCheckpointData(t *testing.T) {
 	if !*realtikvtest.WithRealTiKV {
 		t.Skip("only run snapshot repo resume test with real tikv")

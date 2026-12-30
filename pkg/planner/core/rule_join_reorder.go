@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/joinorder"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -64,6 +65,9 @@ func extractJoinGroupImpl(p base.LogicalPlan) *joinGroupResult {
 	// For volatile, side-effect, or otherwise non-deterministic expressions, moving them can
 	// change evaluation times/orders or observable results, so we skip reordering through
 	// Selection in such cases.
+	if _, isSelection := p.(*logicalop.LogicalSelection); isSelection {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThroughSel)
+	}
 	if selection, isSelection := p.(*logicalop.LogicalSelection); isSelection && p.SCtx().GetSessionVars().TiDBOptJoinReorderThroughSel &&
 		!slices.ContainsFunc(selection.Conditions, func(expr expression.Expression) bool {
 			return expression.IsMutableEffectsExpr(expr) || expression.CheckNonDeterministic(expr)
@@ -327,6 +331,7 @@ type joinTypeWithExtMsg struct {
 
 // Optimize implements the base.LogicalOptRule.<0th> interface.
 func (s *JoinReOrderSolver) Optimize(_ context.Context, p base.LogicalPlan) (base.LogicalPlan, bool, error) {
+	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableAdvancedJoinReorder)
 	if p.SCtx().GetSessionVars().TiDBOptEnableAdvancedJoinReorder {
 		p, err := joinorder.Optimize(p)
 		return p, false, err
@@ -384,6 +389,10 @@ func (s *JoinReOrderSolver) optimizeRecursive(ctx base.PlanContext, p base.Logic
 			}
 
 			joinGroupNum := len(curJoinGroup)
+			if allInnerJoin {
+				// The threshold is only consulted for all-inner-join groups: others always use greedy.
+				ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
+			}
 			useGreedy := !allInnerJoin || joinGroupNum > ctx.GetSessionVars().TiDBOptJoinReorderThreshold
 
 			leadingHintInfo, hasDiffLeadingHint := joinorder.CheckAndGenerateLeadingHint(joinOrderHintInfo)
@@ -643,30 +652,21 @@ func (s *baseSingleGroupJoinOrderSolver) connectJoinNodes(
 	return currentJoin, true
 }
 
-// generateJoinOrderNode used to derive the stats for the joinNodePlans and generate the jrNode groups based on the cost.
-func (s *baseSingleGroupJoinOrderSolver) generateJoinOrderNode(joinNodePlans []base.LogicalPlan) ([]*jrNode, error) {
+// generateJoinOrderNode derives stats and estimates the cost of each join group input.
+func generateJoinOrderNode(joinNodePlans []base.LogicalPlan) ([]*jrNode, error) {
 	joinGroup := make([]*jrNode, 0, len(joinNodePlans))
 	for _, node := range joinNodePlans {
 		_, _, err := node.RecursiveDeriveStats(nil)
 		if err != nil {
 			return nil, err
 		}
-		cost := s.baseNodeCumCost(node)
+		cost := joinorder.LegacyLeafCost(node)
 		joinGroup = append(joinGroup, &jrNode{
 			p:       node,
 			cumCost: cost,
 		})
 	}
 	return joinGroup, nil
-}
-
-// baseNodeCumCost calculate the cumulative cost of the node in the join group.
-func (s *baseSingleGroupJoinOrderSolver) baseNodeCumCost(groupNode base.LogicalPlan) float64 {
-	cost := groupNode.StatsInfo().RowCount
-	for _, child := range groupNode.Children() {
-		cost += s.baseNodeCumCost(child)
-	}
-	return cost
 }
 
 // checkConnection used to check whether two nodes have equal conditions or not.

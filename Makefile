@@ -260,6 +260,19 @@ else
 	CGO_ENABLED=1 $(GOBUILD) -gcflags="all=-N -l" $(RACE_FLAG) -ldflags '$(LDFLAGS) $(CHECK_FLAG)' -o '$(TARGET)' ./cmd/tidb-server
 endif
 
+# server_keylog builds bin/tidb-server-keylog, which writes TLS secrets in NSS
+# key log format to $SSLKEYLOGFILE so tools like Wireshark can decrypt captured
+# traffic. TLS must be enabled, for example with auto-tls (bash):
+#
+#   SSLKEYLOGFILE=/path/to/keylog.txt bin/tidb-server-keylog -config <(echo -en "[security]\nauto-tls=true\n")
+.PHONY: server_keylog
+server_keylog: ## Build TiDB server binary that writes TLS secrets to $SSLKEYLOGFILE (never use in production)
+ifeq ($(TARGET), "")
+	CGO_ENABLED=1 $(GOBUILD_NO_TAGS) -tags $(BUILD_TAGS),sslkeylog $(RACE_FLAG) -ldflags '$(LDFLAGS) $(CHECK_FLAG)' -o bin/tidb-server-keylog ./cmd/tidb-server
+else
+	CGO_ENABLED=1 $(GOBUILD_NO_TAGS) -tags $(BUILD_TAGS),sslkeylog $(RACE_FLAG) -ldflags '$(LDFLAGS) $(CHECK_FLAG)' -o '$(TARGET)' ./cmd/tidb-server
+endif
+
 .PHONY: server_failpoint
 server_failpoint: failpoint-enable ## Build TiDB server binary with failpoints enabled
 	$(SERVER_BUILD_CMD) || { $(FAILPOINT_DISABLE); exit 1; }
@@ -563,7 +576,7 @@ mock_import: mockgen
 	tools/bin/mockgen -package mocklocal github.com/pingcap/tidb/pkg/ingestor/ingestctrl DiskUsage,TiKVModeSwitcher,StoreHelper > br/pkg/mock/mocklocal/local.go
 	tools/bin/mockgen -package mock github.com/pingcap/tidb/br/pkg/utils TaskRegister > br/pkg/mock/task_register.go
 	tools/bin/mockgen -package mock github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor TaskTable,TaskExecutor,Extension > pkg/dxf/framework/mock/task_executor_mock.go
-	tools/bin/mockgen -package mock github.com/pingcap/tidb/pkg/dxf/framework/scheduler Scheduler,Cleaner,ExpiredFileCleaner,TaskManager > pkg/dxf/framework/mock/scheduler_mock.go
+	tools/bin/mockgen -package mock github.com/pingcap/tidb/pkg/dxf/framework/scheduler Scheduler,Cleaner,TaskManager > pkg/dxf/framework/mock/scheduler_mock.go
 	tools/bin/mockgen -destination pkg/dxf/framework/scheduler/mock/scheduler_mock.go -package mock github.com/pingcap/tidb/pkg/dxf/framework/scheduler Extension
 	tools/bin/mockgen -embed -package mockexecute github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute StepExecutor > pkg/dxf/framework/mock/execute/execute_mock.go
 	tools/bin/mockgen -package mock github.com/pingcap/tidb/pkg/dxf/importinto MiniTaskExecutor > pkg/dxf/importinto/mock/import_mock.go

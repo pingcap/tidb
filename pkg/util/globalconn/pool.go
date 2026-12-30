@@ -20,8 +20,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-
-	"modernc.org/mathutil"
 )
 
 const (
@@ -164,7 +162,7 @@ func (p *LockFreeCircularPool) InitExt(size uint32, fillCount uint32) {
 	p.cap = size
 	p.slots = make([]lockFreePoolItem, p.cap)
 
-	fillCount = mathutil.MinUint32(p.cap-1, fillCount)
+	fillCount = min(p.cap-1, fillCount)
 	var i uint32
 	//nolint: intrange
 	for i = 0; i < fillCount; i++ {
@@ -180,7 +178,7 @@ func (p *LockFreeCircularPool) InitExt(size uint32, fillCount uint32) {
 
 // InitForTest used to unit test overflow of head & tail.
 func (p *LockFreeCircularPool) InitForTest(head uint32, fillCount uint32) {
-	fillCount = mathutil.MinUint32(p.cap-1, fillCount)
+	fillCount = min(p.cap-1, fillCount)
 	var i uint32
 	for i = range fillCount {
 		p.slots[i] = lockFreePoolItem{value: i + 1, seq: head + i + 1}

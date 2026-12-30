@@ -69,8 +69,12 @@ type MySQLConnectParam struct {
 
 // ToDriverConfig converts the MySQLConnectParam to a mysql.Config.
 func (param *MySQLConnectParam) ToDriverConfig() *mysql.Config {
-	cfg := mysql.NewConfig()
-	cfg.Params = make(map[string]string)
+	// Parse this fixed DSN so the driver stores the charset in the right place.
+	// Since v1.9, putting charset in Params sends SET charset instead of SET NAMES.
+	cfg, _ := mysql.ParseDSN("/?charset=utf8mb4")
+	if cfg.Params == nil {
+		cfg.Params = make(map[string]string)
+	}
 
 	cfg.User = param.User
 	cfg.Passwd = param.Password
@@ -79,7 +83,6 @@ func (param *MySQLConnectParam) ToDriverConfig() *mysql.Config {
 		cfg.Net = param.Net
 	}
 	cfg.Addr = net.JoinHostPort(param.Host, strconv.Itoa(param.Port))
-	cfg.Params["charset"] = "utf8mb4"
 	cfg.Params["sql_mode"] = fmt.Sprintf("'%s'", param.SQLMode)
 	cfg.MaxAllowedPacket = int(param.MaxAllowedPacket)
 

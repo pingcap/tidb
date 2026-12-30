@@ -729,17 +729,17 @@ func (tr *TableImporter) preprocessEngine(
 	flushPendingChunks := make([]chunkFlushStatus, 0, 16)
 
 	chunkCpChan := make(chan *checkpoints.ChunkCheckpoint, 16)
+	checkpointDone := make(chan struct{})
+	defer func() {
+		close(chunkCpChan)
+		<-checkpointDone
+	}()
 	go func() {
-		for {
-			select {
-			case cp, ok := <-chunkCpChan:
-				if !ok {
-					return
-				}
-				saveCheckpoint(rc, tr, engineID, cp)
-			case <-ctx.Done():
-				return
-			}
+		defer close(checkpointDone)
+		// Drain completed chunks even on cancellation. Exiting early can block
+		// the producer on a full queue and discard already-flushed checkpoints.
+		for cp := range chunkCpChan {
+			saveCheckpoint(rc, tr, engineID, cp)
 		}
 	}()
 
@@ -1032,8 +1032,11 @@ func (tr *TableImporter) postProcess(
 		cp.Status = checkpoints.CheckpointStatusAlteredAutoInc
 	}
 
-	// tidb backend don't need checksum & analyze
-	if rc.cfg.PostRestore.Checksum == config.OpLevelOff && rc.cfg.PostRestore.Analyze == config.OpLevelOff {
+	// tidb backend don't need checksum & analyze. The local backend still has to resolve
+	// duplicates and add the indexes dropped before the import.
+	localBackendHasWork := isLocalBackend(rc.cfg) &&
+		(rc.cfg.Conflict.Strategy != config.NoneOnDup || rc.cfg.TikvImporter.AddIndexBySQL)
+	if rc.cfg.PostRestore.Checksum == config.OpLevelOff && rc.cfg.PostRestore.Analyze == config.OpLevelOff && !localBackendHasWork {
 		tr.logger.Debug("skip checksum & analyze, either because not supported by this backend or manually disabled")
 		err := rc.saveStatusCheckpoint(ctx, tr.tableName, checkpoints.WholeTableEngineID, nil, checkpoints.CheckpointStatusAnalyzeSkipped)
 		return false, errors.Trace(err)
@@ -1263,6 +1266,15 @@ update mysql.stats_meta
 	}
 }
 
+// Use the last occurrence of each normalized name for both CSV decoding and row encoding.
+func sourceColumnPositions(columns []string) map[string]int {
+	positions := make(map[string]int, len(columns))
+	for i, column := range columns {
+		positions[column] = i
+	}
+	return positions
+}
+
 func parseColumnPermutations(
 	tableInfo *model.TableInfo,
 	columns []string,
@@ -1271,10 +1283,7 @@ func parseColumnPermutations(
 ) ([]int, error) {
 	colPerm := make([]int, 0, len(tableInfo.Columns)+1)
 
-	columnMap := make(map[string]int)
-	for i, column := range columns {
-		columnMap[column] = i
-	}
+	columnMap := sourceColumnPositions(columns)
 
 	tableColumnMap := make(map[string]int)
 	for i, col := range tableInfo.Columns {

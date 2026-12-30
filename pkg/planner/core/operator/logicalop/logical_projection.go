@@ -25,6 +25,7 @@ import (
 	fd "github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
@@ -57,7 +58,7 @@ func (p LogicalProjection) Init(ctx base.PlanContext, qbOffset int) *LogicalProj
 // ExplainInfo implements Plan interface.
 func (p *LogicalProjection) ExplainInfo() string {
 	eCtx := p.SCtx().GetExprCtx().GetEvalCtx()
-	enableRedactLog := p.SCtx().GetSessionVars().EnableRedactLog
+	enableRedactLog := p.SCtx().GetSessionVars().PlanRedactLog()
 	return expression.ExplainExpressionList(eCtx, p.Exprs, p.Schema(), enableRedactLog)
 }
 
@@ -508,7 +509,7 @@ func (p *LogicalProjection) buildSchemaByExprs(selfSchema *expression.Schema) *e
 	return schema
 }
 
-// TryToGetChildProp will check if this sort property can be pushed or not.
+// TryToGetChildProp translates required properties to the input of the projection.
 // When a sort column will be replaced by scalar function, we refuse it.
 // When a sort column will be replaced by a constant, we just remove it.
 func (p *LogicalProjection) TryToGetChildProp(prop *property.PhysicalProperty) (*property.PhysicalProperty, bool) {
@@ -520,6 +521,14 @@ func (p *LogicalProjection) TryToGetChildProp(prop *property.PhysicalProperty) (
 			return nil, false
 		}
 		newProp.SortItems = newSortItems
+	}
+
+	if prop.MPPPartitionTp == property.HashType {
+		for _, key := range prop.MPPPartitionCols {
+			if !key.IsProjectedUnchanged(p.Schema(), p.Exprs) {
+				return nil, false
+			}
+		}
 	}
 
 	// If PartialOrderInfo is present, check if it can be passed through this projection.
@@ -534,6 +543,23 @@ func (p *LogicalProjection) TryToGetChildProp(prop *property.PhysicalProperty) (
 		}
 	}
 
+	if skip := prop.SkipScanInfo; skip != nil {
+		// A computed expression may vary among rows of the same prefix.
+		for _, expr := range p.Exprs {
+			col, ok := expr.(*expression.Column)
+			if !ok || col.VirtualExpr != nil {
+				return nil, false
+			}
+		}
+		newProp.SkipScanInfo = skip
+		if skip.TargetCol != nil {
+			idx := p.Schema().ColumnIndex(skip.TargetCol)
+			if idx < 0 {
+				return nil, false
+			}
+			newProp.SkipScanInfo = &property.SkipScanInfo{TargetCol: p.Exprs[idx].(*expression.Column)}
+		}
+	}
 	return newProp, true
 }
 
@@ -544,9 +570,12 @@ func (p *LogicalProjection) tryTransformSortItems(items []property.SortItem) ([]
 	newItems := make([]property.SortItem, 0, len(items))
 	for _, item := range items {
 		idx := p.Schema().ColumnIndex(item.Col)
+		if idx < 0 {
+			return nil, false
+		}
 		switch expr := p.Exprs[idx].(type) {
 		case *expression.Column:
-			newItems = append(newItems, property.SortItem{Col: expr, Desc: item.Desc})
+			newItems = append(newItems, property.SortItem{Col: expr, Desc: item.Desc, NullsHigh: item.NullsHigh})
 		case *expression.ScalarFunction:
 			return nil, false
 		}
@@ -609,6 +638,30 @@ func (p *LogicalProjection) getGroupNDVs(childProfile *property.StatsInfo, selfS
 		ndvs = append(ndvs, groupNDV)
 	}
 	return ndvs
+}
+
+// projectHandleColumns maps keys to projection outputs in place and adds
+// missing handle columns without changing the original output schema.
+func (p *LogicalProjection) projectHandleColumns(keys []*expression.Column) []*expression.Column {
+	var extended *expression.Schema
+	for i, key := range keys {
+		idx := slices.IndexFunc(p.Exprs, key.EqualColumn)
+		if idx >= 0 {
+			keys[i] = p.Schema().Columns[idx]
+			continue
+		}
+		// Keep the original output schema for the aggregation above the join.
+		if extended == nil {
+			extended = p.Schema().Clone()
+		}
+		extended.Append(key)
+		p.Exprs = append(p.Exprs, key)
+		p.SetOutputNames(append(p.OutputNames(), types.EmptyName))
+	}
+	if extended != nil {
+		p.SetSchema(extended)
+	}
+	return keys
 }
 
 // AppendExpr adds the expression to the projection.

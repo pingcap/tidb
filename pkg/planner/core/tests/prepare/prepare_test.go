@@ -46,6 +46,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParameterizedExplainPrepareMetadata(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int primary key)")
+	for _, tc := range []struct {
+		sql         string
+		firstColumn string
+		count       int
+	}{
+		{"explain format='brief' select * from t where a = ?", "id", 5},
+		{"explain explore select * from t where a = ?", "statement", 14},
+	} {
+		id, params, fields, err := tk.Session().PrepareStmt(tc.sql)
+		require.NoError(t, err)
+		require.Equal(t, 1, params)
+		require.Len(t, fields, tc.count)
+		require.Equal(t, tc.firstColumn, fields[0].ColumnAsName.O)
+		require.NoError(t, tk.Session().DropPreparedStmt(id))
+	}
+	_, _, _, err := tk.Session().PrepareStmt("explain select missing_col from t where a = ?")
+	require.ErrorContains(t, err, "Unknown column")
+}
+
 func TestPointGetPreparedPlan4PlanCache(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk1 := testkit.NewTestKit(t, store)

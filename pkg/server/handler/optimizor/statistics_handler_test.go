@@ -136,7 +136,7 @@ func prepareData(t *testing.T, client *testserverclient.TestServerClient, statHa
 	tk.MustExec("insert into test(a,b) values (1, 'v'),(3, 'vvv'),(5, 'vv')")
 	is := statHandle.Domain().InfoSchema()
 	tk.MustExec("flush stats_delta *.*")
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 }
 
 func testDumpPartitionTableStats(t *testing.T, client *testserverclient.TestServerClient, handler *optimizor.StatsHandler) {
@@ -178,7 +178,7 @@ func preparePartitionData(t *testing.T, client *testserverclient.TestServerClien
 	tk.MustExec("analyze table test2")
 	is := statHandle.Domain().InfoSchema()
 	tk.MustExec("flush stats_delta *.*")
-	require.NoError(t, h.Update(context.Background(), is))
+	require.NoError(t, h.Cache().Update(context.Background(), is))
 }
 
 func prepareTableWithoutStats(t *testing.T, client *testserverclient.TestServerClient) {
@@ -228,10 +228,7 @@ func checkCorrelation(t *testing.T, client *testserverclient.TestServerClient) {
 }
 
 func checkData(t *testing.T, path string, client *testserverclient.TestServerClient) {
-	db, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
-		config.AllowAllFiles = true
-		config.Params["sql_mode"] = "''"
-	}))
+	db, err := sql.Open("mysql", client.GetDSN())
 	require.NoError(t, err, "Error connecting")
 	tk := testkit.NewDBTestKit(t, db)
 	defer func() {
@@ -241,7 +238,24 @@ func checkData(t *testing.T, path string, client *testserverclient.TestServerCli
 
 	tk.MustExec("use tidb")
 	tk.MustExec("drop stats test")
-	tk.MustExec(fmt.Sprintf("load stats '%s'", path))
+
+	tk.MustExec("create user load_stats_user")
+	userDB, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
+		config.User = "load_stats_user"
+		config.DBName = ""
+		config.AllowAllFiles = true
+	}))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, userDB.Close())
+	}()
+	for _, priv := range []string{"INSERT", "SELECT"} {
+		_, err = userDB.Exec(fmt.Sprintf("load stats '%s'", path))
+		require.ErrorContains(t, err, priv+" command denied to user 'load_stats_user'@'%' for table 'test'")
+		tk.MustExec("grant " + priv + " on tidb.test to load_stats_user")
+	}
+	_, err = userDB.Exec(fmt.Sprintf("load stats '%s'", path))
+	require.NoError(t, err)
 
 	rows := tk.MustQuery("show stats_meta")
 	require.True(t, rows.Next(), "unexpected data")
@@ -301,7 +315,7 @@ func TestStatsPriorityQueueAPI(t *testing.T) {
 
 	// Init the queue.
 	handle := dom.StatsHandle()
-	require.False(t, handle.HandleAutoAnalyze())
+	require.False(t, handle.AutoAnalyze().HandleAutoAnalyze())
 
 	resp, err = client.FetchStatus("/stats/priority-queue")
 	require.NoError(t, err)

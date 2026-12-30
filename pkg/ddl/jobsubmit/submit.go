@@ -30,11 +30,13 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -174,6 +176,9 @@ func GenGIDAndInsertJobsWithRetry(
 			txn.GetSnapshot().SetOption(kv.SnapshotTS, forUpdateTS)
 
 			m := meta.NewMutator(txn)
+			if err = checkAffinityTableGroupIDBudgets(m, specs, count); err != nil {
+				return errors.Trace(err)
+			}
 			ids, err := m.GenGlobalIDs(count)
 			if err != nil {
 				return errors.Trace(err)
@@ -184,6 +189,12 @@ func GenGIDAndInsertJobsWithRetry(
 				}
 			})
 			assignGIDsForJobs(specs, ids)
+			if err = reserveAffinityTableGroupIDs(m, specs); err != nil {
+				return errors.Trace(err)
+			}
+			if err = assignAffinityTableGroupMemberIDs(m, specs); err != nil {
+				return errors.Trace(err)
+			}
 
 			if beforeInsertWithAssignedIDs != nil {
 				cleanup = beforeInsertWithAssignedIDs(specs)
@@ -212,6 +223,105 @@ func GenGIDAndInsertJobsWithRetry(
 	return resErr
 }
 
+// CheckAffinityTableGroupIDBudget checks that the global ID stays within
+// tidb_affinity_table_group_max_global_id after allocating idCount IDs for the job and
+// reserving the physical IDs of the group.
+func CheckAffinityTableGroupIDBudget(currentID int64, idCount int, group *model.AffinityTableGroupInfo) error {
+	reserved := group.Partitions * group.MemberSlots
+	limit := vardef.AffinityTableGroupMaxGlobalID.Load()
+	if currentID+int64(idCount)+reserved > limit {
+		return dbterror.ErrAffinityTableGroupIDBudget.GenWithStackByArgs(reserved, currentID, vardef.TiDBAffinityTableGroupMaxGlobalID, limit)
+	}
+	return nil
+}
+
+// checkAffinityTableGroupIDBudgets runs before any ID is allocated. JobSubmitter
+// submits each job that creates an affinity table group alone.
+func checkAffinityTableGroupIDBudgets(m *meta.Mutator, specs []*JobSpec, idCount int) error {
+	for _, spec := range specs {
+		if spec.Job.Type != model.ActionCreateAffinityTableGroup {
+			continue
+		}
+		currentID, err := m.GetGlobalID()
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if err := CheckAffinityTableGroupIDBudget(currentID, idCount, spec.Args.(*model.AffinityTableGroupArgs).GroupInfo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reserveAffinityTableGroupIDs reserves the contiguous physical IDs of the groups.
+func reserveAffinityTableGroupIDs(m *meta.Mutator, specs []*JobSpec) error {
+	for _, spec := range specs {
+		if spec.Job.Type != model.ActionCreateAffinityTableGroup {
+			continue
+		}
+		group := spec.Args.(*model.AffinityTableGroupArgs).GroupInfo
+		currentID, err := m.AdvanceGlobalIDs(int(group.Partitions * group.MemberSlots))
+		if err != nil {
+			return errors.Trace(err)
+		}
+		group.StartID = currentID + 1
+	}
+	return nil
+}
+
+// CheckAffinityTableGroupSlots checks that the group has a member slot left.
+func CheckAffinityTableGroupSlots(m meta.Reader, group *model.AffinityTableGroupInfo) error {
+	nextSlot, err := m.GetAffinityTableGroupNextSlot(group.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if nextSlot >= group.MemberSlots {
+		return dbterror.ErrAffinityTableGroupSlotsUsedUp.GenWithStackByArgs(group.MemberSlots, group.Name.O)
+	}
+	return nil
+}
+
+// allocAffinityTableGroupSlot allocates a member slot of the group that ref
+// refers to. Submissions are serialized by the global ID lock, so a slot is
+// allocated only once.
+func allocAffinityTableGroupSlot(m *meta.Mutator, ref *model.TableAffinityInfo) (*model.AffinityTableGroupInfo, int64, error) {
+	group, err := m.GetAffinityTableGroup(ref.GroupID)
+	if err != nil {
+		return nil, 0, errors.Trace(err)
+	}
+	if group == nil || group.State != model.StatePublic {
+		return nil, 0, infoschema.ErrAffinityTableGroupNotExists.GenWithStackByArgs(ref.GroupName)
+	}
+	if err := CheckAffinityTableGroupSlots(m, group); err != nil {
+		return nil, 0, err
+	}
+	slot, err := m.AllocAffinityTableGroupSlot(group.ID)
+	return group, slot, errors.Trace(err)
+}
+
+// assignAffinityTableGroupMemberIDs assigns the partition IDs of member tables.
+// Their table IDs are ordinary global IDs.
+func assignAffinityTableGroupMemberIDs(m *meta.Mutator, specs []*JobSpec) error {
+	for _, spec := range specs {
+		if spec.Job.Type != model.ActionCreateTable {
+			continue
+		}
+		info := spec.Args.(*model.CreateTableArgs).TableInfo
+		if !info.IsAffinityTableGroupMember() {
+			continue
+		}
+		group, slot, err := allocAffinityTableGroupSlot(m, info.Affinity)
+		if err != nil {
+			return err
+		}
+		for i := range info.Partition.Definitions {
+			start, _ := group.OrdinalRange(int64(i))
+			info.Partition.Definitions[i].ID = start + slot
+		}
+	}
+	return nil
+}
+
 type gidAllocator struct {
 	idx int
 	ids []int64
@@ -225,7 +335,7 @@ func (a *gidAllocator) next() int64 {
 
 func (a *gidAllocator) assignIDsForTable(info *model.TableInfo) {
 	info.ID = a.next()
-	if partitionInfo := info.GetPartitionInfo(); partitionInfo != nil {
+	if partitionInfo := info.GetPartitionInfo(); partitionInfo != nil && !info.IsAffinityTableGroupMember() {
 		a.assignIDsForPartitionInfo(partitionInfo)
 	}
 }
@@ -238,7 +348,7 @@ func (a *gidAllocator) assignIDsForPartitionInfo(partitionInfo *model.PartitionI
 
 func idCountForTable(info *model.TableInfo) int {
 	c := 1
-	if partitionInfo := info.GetPartitionInfo(); partitionInfo != nil {
+	if partitionInfo := info.GetPartitionInfo(); partitionInfo != nil && !info.IsAffinityTableGroupMember() {
 		c += len(partitionInfo.Definitions)
 	}
 	return c
@@ -271,7 +381,7 @@ func getRequiredGIDCount(specs []*JobSpec) int {
 			for _, tblArgs := range args.Tables {
 				count += idCountForTable(tblArgs.TableInfo)
 			}
-		case model.ActionCreateSchema, model.ActionCreateResourceGroup:
+		case model.ActionCreateSchema, model.ActionCreateResourceGroup, model.ActionCreateAffinityTableGroup:
 			count++
 		case model.ActionAlterTablePartitioning:
 			args := spec.Args.(*model.TablePartitionArgs)
@@ -339,6 +449,12 @@ func assignGIDsForJobs(specs []*JobSpec, ids []int64) {
 				args := spec.Args.(*model.ResourceGroupArgs)
 				args.RGInfo.ID = alloc.next()
 			}
+		case model.ActionCreateAffinityTableGroup:
+			group := spec.Args.(*model.AffinityTableGroupArgs).GroupInfo
+			if !spec.IDAllocated {
+				group.ID = alloc.next()
+			}
+			spec.Job.SchemaID = group.ID
 		case model.ActionAlterTablePartitioning:
 			if !spec.IDAllocated {
 				args := spec.Args.(*model.TablePartitionArgs)

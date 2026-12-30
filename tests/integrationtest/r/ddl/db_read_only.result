@@ -642,3 +642,41 @@ purge materialized view log on ro_maintenance.t;
 Error 3989 (HY000): Schema 'ro_maintenance' is in read only mode.
 alter database ro_maintenance read only = 0;
 drop database ro_maintenance;
+create database ro_delete_prepare_a;
+create database ro_delete_prepare_b;
+create table ro_delete_prepare_a.t(id int primary key);
+create table ro_delete_prepare_b.t(id int primary key);
+insert into ro_delete_prepare_a.t values(1);
+insert into ro_delete_prepare_b.t values(1);
+alter database ro_delete_prepare_b read only = 1;
+set @previous_prepared_cache = @@tidb_enable_prepared_plan_cache;
+set tidb_enable_prepared_plan_cache = 0;
+use ro_delete_prepare_a;
+prepare ro_multi_delete from 'delete t from ro_delete_prepare_a.t join ro_delete_prepare_b.t on ro_delete_prepare_a.t.id = ro_delete_prepare_b.t.id where ro_delete_prepare_a.t.id = ?';
+set @delete_id = 1;
+use ro_delete_prepare_b;
+execute ro_multi_delete using @delete_id;
+select * from ro_delete_prepare_a.t;
+id
+select * from ro_delete_prepare_b.t;
+id
+1
+insert into ro_delete_prepare_a.t values(1);
+alter table ro_delete_prepare_a.t add column extra int;
+execute ro_multi_delete using @delete_id;
+select id from ro_delete_prepare_a.t;
+id
+select id from ro_delete_prepare_b.t;
+id
+1
+select database();
+database()
+ro_delete_prepare_b
+delete from ro_delete_prepare_b.t;
+Error 3989 (HY000): Schema 'ro_delete_prepare_b' is in read only mode.
+deallocate prepare ro_multi_delete;
+set tidb_enable_prepared_plan_cache = @previous_prepared_cache;
+alter database ro_delete_prepare_b read only = 0;
+use test;
+drop database ro_delete_prepare_a;
+drop database ro_delete_prepare_b;

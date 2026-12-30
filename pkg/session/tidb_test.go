@@ -19,12 +19,14 @@ import (
 	"encoding/base64"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -33,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	session_metrics "github.com/pingcap/tidb/pkg/session/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -40,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/require"
+	rmclient "github.com/tikv/pd/client/resource_group/controller"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
 	"go.uber.org/zap"
@@ -283,8 +287,44 @@ func TestCrossKSSessionDistSQLCtxDoesNotExposeTypedNilRUReporter(t *testing.T) {
 
 	se.sessionVars.StmtCtx.ResourceGroupName = "default"
 
+	reporter, group := se.GetRUV2ConsumptionReporter()
+	require.True(t, reporter == nil)
+	require.Equal(t, "default", group)
+	require.False(t, se.sessionVars.StmtCtx.HasCachedDistSQLCtx())
 	dctx := se.GetDistSQLCtx()
 	require.True(t, dctx.RUConsumptionReporter == nil)
+}
+
+func TestRUV2ConsumptionReporterOnRetry(t *testing.T) {
+	dom := domain.NewMockDomain()
+	se := &session{dom: dom, sessionVars: variable.NewSessionVars(nil)}
+	sc := se.sessionVars.StmtCtx
+	sc.ResourceGroupName = "original"
+	dctx := se.GetDistSQLCtx()
+	require.True(t, dctx.RUConsumptionReporter == nil)
+
+	// An existing DistSQL request owns both fields, including a nil reporter.
+	controller := new(rmclient.ResourceGroupsController)
+	dom.SetResourceGroupsController(controller)
+	sc.ResourceGroupName = "changed"
+	reporter, group := se.GetRUV2ConsumptionReporter()
+	require.True(t, reporter == nil)
+	require.Equal(t, "original", group)
+
+	sc.ResetForRetry()
+	reporter, group = se.GetRUV2ConsumptionReporter()
+	require.Same(t, controller, reporter)
+	require.Equal(t, "changed", group)
+	require.False(t, sc.HasCachedDistSQLCtx())
+
+	retried := se.GetDistSQLCtx()
+	require.NotSame(t, dctx, retried)
+	require.Equal(t, sc.TaskID, retried.TaskID)
+	dom.SetResourceGroupsController(nil)
+	sc.ResourceGroupName = "later"
+	reporter, group = se.GetRUV2ConsumptionReporter()
+	require.Same(t, controller, reporter)
+	require.Equal(t, "changed", group)
 }
 
 func TestDistSQLCtxPagingSizeBytesRequiresHardCappedResourceGroup(t *testing.T) {
@@ -320,6 +360,22 @@ func TestDistSQLCtxPagingSizeBytesRequiresHardCappedResourceGroup(t *testing.T) 
 	check("rg_paging_capped", true, pagingSizeBytes)
 	check("rg_paging_unlimited", true, 0)
 	check("rg_paging_capped", false, 0)
+}
+
+func TestResourceGroupAllowsPagingSizeBytesWithoutInfoSchema(t *testing.T) {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	// A domain that is not initialized yet has no info schema and no resource group
+	// controller, like the SYSTEM domain while it loads the masking policies at startup.
+	dom := domain.NewDomain(store, time.Second, 0, 0, nil)
+	defer dom.Close()
+	require.Nil(t, dom.ResourceGroupsController())
+	require.Nil(t, dom.InfoSchema())
+	require.NotPanics(t, func() {
+		require.False(t, resourceGroupAllowsPagingSizeBytes(dom, "default"))
+	})
 }
 
 func TestDistSQLCtxPagingSizeBytesGlobalUpdate(t *testing.T) {

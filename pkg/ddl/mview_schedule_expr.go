@@ -33,17 +33,64 @@ import (
 	"go.uber.org/zap"
 )
 
-// BuildAndValidateMViewScheduleExpr restores an AST expression into canonical SQL and
-// validates that its expression type is DATE/DATETIME/TIMESTAMP.
+type mviewScheduleExprChecker struct {
+	clause string
+	err    error
+}
+
+func (c *mviewScheduleExprChecker) Enter(node ast.Node) bool {
+	switch n := node.(type) {
+	case *ast.VariableExpr:
+		c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			fmt.Sprintf("%s expression cannot reference variables", c.clause))
+	case *ast.FuncCallExpr:
+		switch n.FnName.L {
+		case ast.Database, ast.Schema, ast.User, ast.SessionUser, ast.SystemUser,
+			ast.CurrentUser, ast.CurrentRole, ast.CurrentResourceGroup, ast.ConnectionID,
+			ast.LastInsertId, ast.LastVal, ast.RowCount, ast.FoundRows, ast.GetVar, ast.SetVar, ast.GetParam,
+			ast.GetLock, ast.ReleaseLock, ast.ReleaseAllLocks, ast.IsFreeLock, ast.IsUsedLock:
+			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+				fmt.Sprintf("%s expression cannot use session-dependent function %s()", c.clause, strings.ToUpper(n.FnName.L)))
+		case ast.Sleep, ast.Benchmark, ast.NextVal, ast.SetVal:
+			// Schedule evaluation runs synchronously in the DDL worker and may be
+			// retried. It must not block the worker or modify a sequence on retry.
+			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+				fmt.Sprintf("%s expression cannot use function %s()", c.clause, strings.ToUpper(n.FnName.L)))
+		}
+	}
+	return c.err != nil
+}
+
+func (c *mviewScheduleExprChecker) Leave(ast.Node) bool {
+	return c.err == nil
+}
+
+// BuildAndValidateMViewScheduleExpr validates a temporal schedule expression
+// and returns its canonical SQL for later evaluation.
 func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNode, clause string) (string, error) {
+	// DDL workers and MV service evaluate the stored SQL in other sessions.
+	// Variables and functions such as DATABASE() and BENCHMARK() need explicit
+	// checks because they do not require optional evaluation properties.
+	checker := &mviewScheduleExprChecker{clause: clause}
+	ast.Walk(expr, checker)
+	if checker.err != nil {
+		return "", checker.err
+	}
+
 	exprSQL, err := restoreNodeToCanonicalSQL(expr)
 	if err != nil {
 		return "", err
 	}
 
-	builtExpr, err := expression.BuildSimpleExpr(sctx.GetExprCtx(), expr)
+	// Check every branch before folding can hide a function's dependencies
+	// or evaluate it in the submitting session.
+	builtExpr, err := expression.BuildSimpleExpr(sctx.GetExprCtx(), expr, expression.WithDisableConstantFolding())
 	if err != nil {
 		return "", errors.Trace(err)
+	}
+	if !expression.GetOptionalEvalPropsForExpr(builtExpr).IsEmpty() {
+		return "", dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			fmt.Sprintf("%s expression cannot use functions that require additional session or server state", clause))
 	}
 
 	ft := builtExpr.GetType(sctx.GetExprCtx().GetEvalCtx())
@@ -58,6 +105,38 @@ func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNod
 		)
 	}
 	return exprSQL, nil
+}
+
+// Validate both clauses before submitting DDL. A future or NULL START WITH
+// can skip NEXT when the worker computes the first run.
+func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode) error {
+	if startExpr == "" && nextExpr == "" {
+		return nil
+	}
+	sctx, err := e.sessPool.Get()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer e.sessPool.Put(sctx)
+	restore := expression.SetMaterializedScheduleEvalSession(sctx, sqlMode)
+	defer restore()
+	// Refresh the statement timestamp cached by the pooled session.
+	if _, err := loadCreateMaterializedViewScheduleNow(e.ctx, sess.NewSession(sctx)); err != nil {
+		return errors.Trace(err)
+	}
+	for _, expr := range []string{startExpr, nextExpr} {
+		if expr == "" {
+			continue
+		}
+		at, err := expression.EvalMaterializedScheduleExpr(sctx, expr, sqlMode)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if _, err := expression.MaterializedScheduleTimeToUnixSeconds(at); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
 }
 
 func deriveMaterializedScheduleNextUnixSecondsForDDL(
