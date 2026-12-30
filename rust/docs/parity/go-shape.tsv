@@ -1,6 +1,6 @@
 # go-shape-audit.py's accepted debt: kind, function, value. It may only shrink.
 long	tidb-ast::format_into	189
-long	tidb-ast::restore_into	203
+long	tidb-ast::restore_into	178
 long	tidb-ast::restore_into_with_context	185
 long	tidb-domain-core::new	153
 long	tidb-executor::optimizer_cost_env	222
@@ -10,7 +10,6 @@ long	tidb-expr::eval_borrowed_string	196
 long	tidb-expr::scalar_expr_supported_by_tikv	159
 long	tidb-model::get_args_v1	155
 long	tidb-model::projection	263
-long	tidb-mysql::binary_float_hex	158
 long	tidb-mysql::render_argument	160
 long	tidb-planner-core-operator-logicalop::ascend	155
 long	tidb-planner-core-operator-logicalop::descend	159

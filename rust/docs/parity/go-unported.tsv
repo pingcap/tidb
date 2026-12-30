@@ -150,7 +150,7 @@ func	pkg/table	13
 func	pkg/table/tables	44
 func	pkg/table/tblctx	2
 func	pkg/table/temptable	2
-func	pkg/tablecodec	17
+func	pkg/tablecodec	16
 func	pkg/timer/metrics	1
 func	pkg/timer/runtime	1
 func	pkg/timer/tablestore	1
@@ -180,7 +180,7 @@ func	pkg/util/gctuner	7
 func	pkg/util/generic	1
 func	pkg/util/geocodec	2
 func	pkg/util/globalconn	1
-func	pkg/util/hint	9
+func	pkg/util/hint	7
 func	pkg/util/httputil	2
 func	pkg/util/importer	30
 func	pkg/util/injectfailpoint	2
@@ -248,7 +248,7 @@ test	pkg/dxf/importinto/conflictedkv	2
 test	pkg/dxf/importinto/taskinfo	6
 test	pkg/dxf/operator	1
 test	pkg/errno	3
-test	pkg/executor	344
+test	pkg/executor	343
 test	pkg/executor/aggfuncs	44
 test	pkg/executor/importer	26
 test	pkg/executor/internal/applycache	1

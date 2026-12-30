@@ -232,7 +232,8 @@ pub fn first_window_func(expr: &Expr) -> Option<String> {
 
 impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `AggregateFuncExtractor` as `extractAggFuncsInExprs` drives it
-    /// (`logical_plan_builder.go:2982`): collect every aggregate call, and
+    /// (`logical_plan_builder.go:2982`), and `extractAggFuncsInByItems` for
+    /// GROUP BY: collect every aggregate call, and
     /// substitute a [`MarkerKind::Agg`] marker for it.
     ///
     /// Go's extractor SKIPS an aggregate already claimed by

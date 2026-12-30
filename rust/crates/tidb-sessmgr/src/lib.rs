@@ -227,7 +227,7 @@ struct TransactionEntry {
     related_table_ids: RelatedTableIds,
 }
 
-/// Go `ProcessInfo.ToRowForShow`: without `FULL`, `Info` is truncated with
+/// Without `FULL`, `SHOW PROCESSLIST` truncates `Info` with
 /// `fmt.Sprintf("%.100v", pi.Info)`, i.e. to its first 100 characters.
 pub const PROCESS_INFO_SHOW_LIMIT: usize = 100;
 

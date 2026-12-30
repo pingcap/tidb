@@ -1141,7 +1141,7 @@ pub fn err_table_not_exists(schema: &str, table: &str) -> tidb_terror::TerrorErr
 }
 
 impl TableEntry {
-    /// Go `table.Table.Meta()`.
+    /// The entry's stored metadata, whichever kind it is.
     #[must_use]
     pub fn meta(&self) -> tidb_model::GoShared<tidb_model::TableInfo> {
         match self {

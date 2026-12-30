@@ -7890,8 +7890,8 @@ impl StmtContext {
         self.vars.apply_cache_capacity
     }
 
-    /// Go `exprctx.CtxWithHandleTruncateErrLevel`: sets how a truncation is
-    /// reported, the `errctx.ErrGroupTruncate` entry of the level map and the
+    /// Sets how a truncation is reported, as `ctx_with_handle_truncate_err_level`
+    /// of `tidb-exprstatic` does for a static context: the `errctx.ErrGroupTruncate` entry of the level map and the
     /// type flags that follow it.
     #[must_use]
     pub fn with_truncate_level(mut self, truncate: Level) -> Self {
