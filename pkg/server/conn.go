@@ -188,7 +188,8 @@ type clientConn struct {
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
 		sync.RWMutex
-		*TiDBContext // an interface to execute sql statements.
+		*TiDBContext                // an interface to execute sql statements.
+		changeUserFrom *TiDBContext // authenticated owner until CHANGE USER succeeds or rolls back
 	}
 	attrs         map[string]string      // attributes parsed from client handshake response.
 	serverHost    string                 // server host
@@ -232,6 +233,7 @@ func (cc *clientConn) getCtx() *TiDBContext {
 func (cc *clientConn) SetCtx(ctx *TiDBContext) {
 	cc.ctx.Lock()
 	cc.ctx.TiDBContext = ctx
+	cc.ctx.changeUserFrom = nil
 	cc.ctx.Unlock()
 }
 
@@ -256,9 +258,9 @@ func (cc *clientConn) String() string {
 	)
 }
 
-func (cc *clientConn) setStatus(status int32) {
+func (cc *clientConn) setStatusLocked(status int32) {
 	atomic.StoreInt32(&cc.status, status)
-	if ctx := cc.getCtx(); ctx != nil {
+	if ctx := cc.ctx.TiDBContext; ctx != nil {
 		atomic.StoreInt32(&ctx.GetSessionVars().ConnectionStatus, status)
 	}
 }
@@ -859,7 +861,11 @@ func (cc *clientConn) openSession() error {
 	if err != nil {
 		return err
 	}
-	cc.SetCtx(ctx)
+	// Only CHANGE USER opens a new session over an existing one.
+	cc.ctx.Lock()
+	cc.ctx.changeUserFrom = cc.ctx.TiDBContext
+	cc.ctx.TiDBContext = ctx
+	cc.ctx.Unlock()
 
 	err = cc.server.checkConnectionCount()
 	if err != nil {
@@ -911,6 +917,7 @@ func (cc *clientConn) openSessionAndDoAuth(authData []byte, authPlugin string, z
 	cc.ctx.SetSessionManager(cc.server)
 	cc.ctx.Lock()
 	cc.ctx.authenticatedUser = *userIdentity
+	cc.ctx.changeUserFrom = nil
 	cc.ctx.Unlock()
 	return nil
 }
@@ -2910,10 +2917,11 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	cc.moveResourceGroupCounter(oldResourceGroup)
 	restoreOldSession := func() {
 		newResourceGroup := cc.currentResourceGroupName()
-		if newCtx := cc.getCtx(); newCtx != nil && newCtx != oldCtx {
+		newCtx := cc.getCtx()
+		cc.SetCtx(oldCtx)
+		if newCtx != nil && newCtx != oldCtx {
 			newCtx.CloseForReset()
 		}
-		cc.SetCtx(oldCtx)
 		cc.moveResourceGroupCounter(newResourceGroup)
 		cc.user = oldUser
 		cc.dbname = oldDBName

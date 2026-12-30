@@ -1223,15 +1223,15 @@ func (s *Server) KillWithNormalCloseMsg(connectionID uint64, query bool, maxExec
 
 // KillRemote authorizes the target session and interrupts it if it is still current.
 func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
-	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmtFromRemote, authorize)
+	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmtFromRemote, false, authorize)
 }
 
 // KillLocalSQL authorizes and interrupts the target of a local SQL KILL.
 func (s *Server) KillLocalSQL(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
-	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmt, authorize)
+	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmt, !query, authorize)
 }
 
-func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCloseMsg string, authorize func(*auth.UserIdentity) error) error {
+func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCloseMsg string, allowPreviousOwner bool, authorize func(*auth.UserIdentity) error) error {
 	if authorize == nil {
 		return errors.New("KILL requires authorization")
 	}
@@ -1252,8 +1252,13 @@ func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCl
 
 	conn.ctx.RLock()
 	target := conn.ctx.TiDBContext
+	previous := conn.ctx.changeUserFrom
 	var identity auth.UserIdentity
-	if target != nil {
+	if allowPreviousOwner && previous != nil {
+		// Local KILL CONNECTION can interrupt the handshake. Check the last
+		// authenticated account, including its SEM restrictions.
+		identity = previous.authenticatedUser
+	} else if target != nil {
 		identity = target.authenticatedUser
 	}
 	conn.ctx.RUnlock()
@@ -1265,7 +1270,7 @@ func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCl
 	if err := authorize(&identity); err != nil {
 		return err
 	}
-	killer, err := s.interruptAuthorizedSession(connectionID, conn, target, query, normalCloseMsg)
+	killer, err := s.interruptAuthorizedSession(connectionID, conn, target, previous, query, normalCloseMsg)
 	if err != nil {
 		return err
 	}
@@ -1273,16 +1278,17 @@ func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCl
 	return nil
 }
 
-func (s *Server) interruptAuthorizedSession(connectionID uint64, conn *clientConn, target *TiDBContext, query bool, normalCloseMsg string) (*sqlkiller.SQLKiller, error) {
+func (s *Server) interruptAuthorizedSession(connectionID uint64, conn *clientConn, target, previous *TiDBContext, query bool, normalCloseMsg string) (*sqlkiller.SQLKiller, error) {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	conn.ctx.RLock()
 	defer conn.ctx.RUnlock()
-	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target {
+	// CHANGE USER can finish authentication without replacing target again.
+	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target || conn.ctx.changeUserFrom != previous {
 		return nil, errors.New("KILL target session changed")
 	}
 	metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
-	return s.signalKill(conn, query, false, false, normalCloseMsg), nil
+	return s.signalKillLocked(conn, query, false, false, normalCloseMsg), nil
 }
 
 func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string) {
@@ -1300,16 +1306,18 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 		return
 	}
 
-	s.signalKill(conn, query, maxExecutionTime, runaway, normalCloseMsg).FinishResultSet()
+	conn.ctx.RLock()
+	killer := s.signalKillLocked(conn, query, maxExecutionTime, runaway, normalCloseMsg)
+	conn.ctx.RUnlock()
+	killer.FinishResultSet()
 }
 
-// signalKill returns the selected session's killer so remote callers can
-// finish the result set after releasing the connection and session locks.
-func (s *Server) signalKill(conn *clientConn, query, maxExecutionTime, runaway bool, normalCloseMsg string) *sqlkiller.SQLKiller {
+// signalKillLocked requires conn.ctx.RLock. Finish the result set after releasing it.
+func (s *Server) signalKillLocked(conn *clientConn, query, maxExecutionTime, runaway bool, normalCloseMsg string) *sqlkiller.SQLKiller {
 	if !query {
 		// Mark the client connection status as WaitShutdown, when clientConn.Run detect
 		// this, it will end the dispatch loop and exit.
-		conn.setStatus(connStatusWaitShutdown)
+		conn.setStatusLocked(connStatusWaitShutdown)
 		if conn.bufReadConn != nil {
 			// When attempting to 'kill connection' and TiDB is stuck in the network stack while writing packets,
 			// we can quickly exit the network stack and terminate the SQL execution by setting WriteDeadline.
@@ -1368,7 +1376,9 @@ func (s *Server) KillAllConnections() {
 	s.rwlock.Lock()
 	defer s.rwlock.Unlock()
 	for _, conn := range s.clients {
-		conn.setStatus(connStatusShutdown)
+		conn.ctx.RLock()
+		conn.setStatusLocked(connStatusShutdown)
+		conn.ctx.RUnlock()
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
 		}
