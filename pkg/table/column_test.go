@@ -273,6 +273,8 @@ func TestGetZeroValue(t *testing.T) {
 }
 
 func TestCastValue(t *testing.T) {
+	t.Run("floating point zero", testCastValueFloatingPointZero)
+
 	ctx := mock.NewContext()
 	colInfo := model.ColumnInfo{
 		FieldType: *types.NewFieldType(mysql.TypeLong),
@@ -330,6 +332,46 @@ func TestCastValue(t *testing.T) {
 	val, err = CastValue(ctx, types.NewDatum([]byte{0xE5, 0xA5, 0xBD, 0x81}), &colInfoS, false, false)
 	require.ErrorContains(t, err, "[table:1366]Incorrect string value '\\x81' for column ''")
 	require.Equal(t, "utf8mb4_general_ci", val.Collation())
+}
+
+func testCastValueFloatingPointZero(t *testing.T) {
+	ctx := mock.NewContext()
+	negativeZero := math.Copysign(0, -1)
+	input := types.NewFloat64Datum(negativeZero)
+	for _, tc := range []struct {
+		name string
+		tp   byte
+		kind byte
+	}{
+		{"FLOAT", mysql.TypeFloat, types.KindFloat32},
+		{"DOUBLE", mysql.TypeDouble, types.KindFloat64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col := &model.ColumnInfo{FieldType: *types.NewFieldType(tc.tp)}
+			casted, err := CastValue(ctx, input, col, false, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.kind, casted.Kind())
+			require.Equal(t, uint64(0), math.Float64bits(casted.GetFloat64()))
+
+			casted, err = CastValue(ctx, types.NewStringDatum("-0.0abc"), col, true, false)
+			require.Error(t, err)
+			require.Equal(t, tc.kind, casted.Kind())
+			require.Equal(t, uint64(0), math.Float64bits(casted.GetFloat64()))
+
+			col.GeneratedExprString = "-x"
+			col.GeneratedStored = true
+			casted, err = CastColumnValue(ctx.GetExprCtx(), input, col, false, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.kind, casted.Kind())
+			require.Equal(t, uint64(0), math.Float64bits(casted.GetFloat64()))
+
+			col.GeneratedStored = false
+			casted, err = CastColumnValue(ctx.GetExprCtx(), input, col, false, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.kind, casted.Kind())
+			require.Equal(t, math.Float64bits(negativeZero), math.Float64bits(casted.GetFloat64()))
+		})
+	}
 }
 
 func TestGetDefaultValue(t *testing.T) {
