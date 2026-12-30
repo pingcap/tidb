@@ -927,7 +927,10 @@ where
                 self.plan.set_snapshot_retry_owner(Arc::clone(&owner));
                 WriteBackoff::Source(SnapshotRegionBackoff::with_owner(legacy_backoff, owner))
             }
-            None => WriteBackoff::Legacy(legacy_backoff),
+            None => WriteBackoff::Legacy(crate::request::plan::ScheduledBackoff::new(
+                legacy_backoff,
+                crate::async_util::background_rpc_cancellation().unwrap_or_default(),
+            )),
         };
         self.make_retry_multi_region(backoff, InFlight::Committer)
     }

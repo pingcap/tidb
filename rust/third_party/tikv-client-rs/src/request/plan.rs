@@ -1843,7 +1843,47 @@ impl RegionRetryState for SnapshotRegionBackoff {
 #[derive(Clone)]
 pub(crate) enum WriteBackoff {
     Source(SnapshotRegionBackoff),
-    Legacy(Backoff),
+    Legacy(ScheduledBackoff),
+}
+
+/// A caller's own retry schedule under the write's cancellation: a batch that
+/// failed for good stops the others here too.
+#[derive(Clone)]
+pub(crate) struct ScheduledBackoff {
+    schedule: Backoff,
+    cancellation: Cancellation,
+}
+
+impl ScheduledBackoff {
+    pub(crate) fn new(schedule: Backoff, cancellation: Cancellation) -> Self {
+        Self { schedule, cancellation }
+    }
+}
+
+impl RegionRetryState for ScheduledBackoff {
+    async fn backoff(&mut self, config: RetryConfig, reason: String) -> Result<bool> {
+        let cancellation = self.cancellation.clone();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(cancellation.err().unwrap_or(Error::ContextCanceled)),
+            backed_off = self.schedule.backoff(config, reason) => backed_off,
+        }
+    }
+
+    fn fork(&self) -> (Self, Cancellation) {
+        let cancellation = self.cancellation.child();
+        (Self::new(self.schedule.clone(), cancellation.clone()), cancellation)
+    }
+
+    fn update_using_forked(&mut self, _forked: &Self) {}
+
+    fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        Some(self.cancellation.clone())
+    }
 }
 
 macro_rules! either_backoff {
@@ -2436,7 +2476,6 @@ where
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
         snapshot_async_batch_get: bool,
-        relocated: bool,
     ) -> Result<<Self as Plan>::Result> {
         let shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
         let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
@@ -2445,15 +2484,10 @@ where
             one_region,
             snapshot_region_scope,
             snapshot_async_batch_get,
-            relocated,
+            false,
         )?;
         if shards_len == 0 {
             return Ok(Vec::new());
-        }
-        if relocated {
-            // client-go `batchKeys.relocate`: a batch still in one region
-            // goes on in its loop, one that split starts over as new batches.
-            current_plan.start_round(shards_len > 1);
         }
         if shards_len == 1 {
             let (shard, region) = shards
@@ -2478,64 +2512,99 @@ where
             )
             .await;
         }
-        if let Some(primary) = Self::primary_shard(current_plan, &shards) {
-            return Box::pin(Self::primary_first_handler(
-                pd_client,
-                current_plan,
-                shards,
-                primary,
-                backoff,
-                permits,
-                in_flight,
-                preserve_region_results,
-                one_region,
-            ))
-            .await;
-        }
-        let permits = permits.cloned().or_else(|| in_flight.tokens());
-        let (forked, cancel) = backoff.fork();
-        let snapshot = snapshot_region_scope.is_some();
-        let cancels_others = !snapshot && current_plan.failure_cancels_others();
-        let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
-        let mut join_set = GoSet::new();
-        for (idx, shard) in shards.into_iter().enumerate() {
-            let (shard, region) = shard.expect("all shard lookups were validated before fanout");
-            let mut backoff = backoffs.next(idx);
-            let mut clone = Self::fanout_plan(current_plan, shard, &backoff, record_async_batch_get_metric);
-            let pd_client = Arc::clone(pd_client);
-            let permits = permits.clone();
-            let cancel = cancel.clone();
-            // The shard's work goes to the heap once, before the context
-            // wrappers and the spawn: each of them moves what it is given,
-            // and by value that was this ~5 KB future four more times per
-            // shard.
-            join_set.spawn(crate::trace::inherit_trace_context(
-                crate::async_util::inherit_background_rpc_context(
-                    crate::trace::inherit_client_spans(Box::pin(async move {
-                        let result = Self::traced_single_shard_handler(
-                            &pd_client,
-                            &mut clone,
-                            region,
-                            &mut backoff,
-                            permits.as_ref(),
-                            in_flight,
-                            preserve_region_results,
-                            one_region,
-                            record_async_batch_get_metric,
-                            None,
-                        )
-                        .await;
-                        Self::shard_done(idx, &clone, result, backoff, &cancel, cancels_others)
-                    })),
-                ),
-            ));
-        }
+        Self::fan_out(
+            pd_client,
+            current_plan,
+            shards,
+            backoff,
+            permits,
+            in_flight,
+            preserve_region_results,
+            one_region,
+            snapshot_region_scope,
+            record_async_batch_get_metric,
+        )
+        .await
+    }
 
-        let mut state = Self::shard_results(shards_len, snapshot_region_scope);
-        while let Some(joined) = join_set.join_next().await {
-            Self::record_shard_result(&mut state, current_plan, joined?);
-        }
-        Self::finish_shard_results(state, backoff, &cancel, preserve_region_results)
+    /// Runs each of `shards` on a goroutine of its own (client-go
+    /// `doActionOnGroupMutations`).
+    ///
+    /// Boxed behind its signature: a shard that splits later fans out again.
+    #[allow(clippy::too_many_arguments)]
+    fn fan_out<'a>(
+        pd_client: &'a Arc<PdC>,
+        current_plan: &'a mut P,
+        shards: Vec<Result<(P::Shard, RegionWithLeader)>>,
+        backoff: &'a mut R,
+        permits: Option<&'a Arc<BatchTokens>>,
+        in_flight: InFlight,
+        preserve_region_results: bool,
+        one_region: Option<bool>,
+        snapshot_region_scope: Option<bool>,
+        record_async_batch_get_metric: bool,
+    ) -> futures::future::BoxFuture<'a, Result<<Self as Plan>::Result>> {
+        Box::pin(async move {
+            let shards_len = shards.len();
+            if let Some(primary) = Self::primary_shard(current_plan, &shards) {
+                return Box::pin(Self::primary_first_handler(
+                    pd_client,
+                    current_plan,
+                    shards,
+                    primary,
+                    backoff,
+                    permits,
+                    in_flight,
+                    preserve_region_results,
+                    one_region,
+                ))
+                .await;
+            }
+            let permits = permits.cloned().or_else(|| in_flight.tokens());
+            let (forked, cancel) = backoff.fork();
+            let snapshot = snapshot_region_scope.is_some();
+            let cancels_others = !snapshot && current_plan.failure_cancels_others();
+            let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
+            let mut join_set = GoSet::new();
+            for (idx, shard) in shards.into_iter().enumerate() {
+                let (shard, region) = shard.expect("all shard lookups were validated before fanout");
+                let mut backoff = backoffs.next(idx);
+                let mut clone = Self::fanout_plan(current_plan, shard, &backoff, record_async_batch_get_metric);
+                let pd_client = Arc::clone(pd_client);
+                let permits = permits.clone();
+                let cancel = cancel.clone();
+                // The shard's work goes to the heap once, before the context
+                // wrappers and the spawn: each of them moves what it is given,
+                // and by value that was this ~5 KB future four more times per
+                // shard.
+                join_set.spawn(crate::trace::inherit_trace_context(
+                    crate::async_util::inherit_background_rpc_context(
+                        crate::trace::inherit_client_spans(Box::pin(async move {
+                            let result = Self::traced_single_shard_handler(
+                                &pd_client,
+                                &mut clone,
+                                region,
+                                &mut backoff,
+                                permits.as_ref(),
+                                in_flight,
+                                preserve_region_results,
+                                one_region,
+                                record_async_batch_get_metric,
+                                None,
+                            )
+                            .await;
+                            Self::shard_done(idx, &clone, result, backoff, &cancel, cancels_others)
+                        })),
+                    ),
+                ));
+            }
+
+            let mut state = Self::shard_results(shards_len, snapshot_region_scope);
+            while let Some(joined) = join_set.join_next().await {
+                Self::record_shard_result(&mut state, current_plan, joined?);
+            }
+            Self::finish_shard_results(state, backoff, &cancel, preserve_region_results)
+        })
     }
 
     /// [`Self::single_plan_handler`] on the caller's goroutine (Part F): client-go's
@@ -2857,16 +2926,16 @@ where
     async fn traced_single_shard_handler(
         pd_client: &Arc<PdC>,
         plan: &mut P,
-        region: RegionWithLeader,
+        mut region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
-        async_send: bool,
-        first: Option<FirstAttempt<P::Result>>,
+        mut async_send: bool,
+        mut first: Option<FirstAttempt<P::Result>>,
     ) -> Result<<Self as Plan>::Result> {
-        let trace = plan.transaction_batch_trace(region.id());
+        let mut trace = plan.transaction_batch_trace(region.id());
         if let Some(trace) = &trace {
             trace.emit_start();
         }
@@ -2875,42 +2944,47 @@ where
         // BatchGet path sends its first attempt with `SendReqAsync`, which
         // opens no span.
         let slot = Self::bo_span_slot(backoff, plan).await;
-        let shard = Self::single_shard_handler(
-            pd_client,
-            plan,
-            region,
-            backoff,
-            permits.map(Arc::as_ref),
-            async_send,
-            first,
-        );
-        let outcome = if async_send {
-            crate::trace::send_req_ctx(
-                slot.clone(),
-                false,
-                crate::trace::with_async_first_send(shard),
-            )
-            .await
-        } else {
-            crate::trace::send_req_ctx(slot.clone(), true, shard).await
-        };
-        let result = match outcome {
-            SendReqOutcome::Done(result) => result,
-            SendReqOutcome::Resplit { region_miss } => {
-                crate::trace::with_bo_span_slot(
-                    slot,
-                    Self::resplit(
-                        pd_client,
-                        plan,
-                        backoff,
-                        region_miss,
-                        permits,
-                        in_flight,
-                        preserve_region_results,
-                        one_region,
-                    ),
-                )
-                .await
+        // client-go `handleSingleBatch`'s loop: a batch that one region still
+        // holds is sent again from here.
+        let result = loop {
+            let shard = Self::single_shard_handler(
+                pd_client,
+                plan,
+                region,
+                backoff,
+                permits.map(Arc::as_ref),
+                async_send,
+                first.take(),
+            );
+            let outcome = if std::mem::take(&mut async_send) {
+                crate::trace::send_req_ctx(slot.clone(), false, crate::trace::with_async_first_send(shard)).await
+            } else {
+                crate::trace::send_req_ctx(slot.clone(), true, shard).await
+            };
+            let region_miss = match outcome {
+                SendReqOutcome::Done(result) => break result,
+                SendReqOutcome::Resplit { region_miss } => region_miss,
+            };
+            // Boxed: only this cold path pays for its state.
+            let relocated = Box::pin(Self::relocate(
+                pd_client,
+                plan,
+                backoff,
+                region_miss,
+                permits,
+                in_flight,
+                preserve_region_results,
+                one_region,
+            ));
+            match crate::trace::with_bo_span_slot(slot.clone(), relocated).await {
+                Ok(ControlFlow::Continue(same)) => {
+                    if let Some(trace) = &mut trace {
+                        trace.region_id = same.id();
+                    }
+                    region = same;
+                }
+                Ok(ControlFlow::Break(responses)) => break Ok(responses),
+                Err(error) => break Err(error),
             }
         };
         if let Some(trace) = &trace {
@@ -2925,62 +2999,63 @@ where
         result
     }
 
-    /// The caller's side of a terminal region miss from one `SendReqCtx`:
-    /// back off on it, unless the sender already did, then re-split the
-    /// request against fresh regions.
-    ///
-    /// Boxed behind its signature: the re-split runs this request's handler
-    /// again, and only this cold path pays for the allocation.
+    /// The caller's side of a terminal region miss from one `SendReqCtx`: back
+    /// off on it, unless the sender already did, then group the request
+    /// against fresh regions, as client-go's `batchMutations.relocate`. A
+    /// request that one region still holds goes on there; one that split is
+    /// run as new batches, whose result is the outcome.
     #[allow(clippy::too_many_arguments)]
-    fn resplit<'a>(
-        pd_client: &'a Arc<PdC>,
-        plan: &'a mut P,
-        backoff: &'a mut R,
+    async fn relocate(
+        pd_client: &Arc<PdC>,
+        plan: &mut P,
+        backoff: &mut R,
         region_miss: Option<(RetryConfig, String, Error)>,
-        permits: Option<&'a Arc<BatchTokens>>,
+        permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
-    ) -> futures::future::BoxFuture<'a, Result<<Self as Plan>::Result>> {
-        Box::pin(async move {
-            if let Some((config, reason, error)) = region_miss {
-                // client-go `MayBackoffForRegionError`: "for the real
-                // EpochNotMatch error, don't backoff and retry immediately."
-                let moved = matches!(&error, Error::RegionError(error)
-                    if error.epoch_not_match.is_some() && !crate::retry::is_fake_region_error(Some(error)));
-                let backed_off = if moved && plan.follows_moved_region_at_once() {
-                    Ok(true)
-                } else {
-                    backoff.backoff(config, reason).await
-                };
-                match backed_off {
-                    // Before the shards are cut: a retried prewrite's carry
-                    // no transaction size (`actionPrewrite.retry`).
-                    Ok(true) => plan.start_round(false),
-                    Ok(false) => return Err(error),
-                    Err(backoff_error) => return Err(backoff_error),
-                }
+    ) -> Result<ControlFlow<<Self as Plan>::Result, RegionWithLeader>> {
+        if let Some((config, reason, error)) = region_miss {
+            // client-go `MayBackoffForRegionError`: "for the real
+            // EpochNotMatch error, don't backoff and retry immediately."
+            let moved = matches!(&error, Error::RegionError(error)
+                if error.epoch_not_match.is_some() && !crate::retry::is_fake_region_error(Some(error)));
+            let backed_off = if moved && plan.follows_moved_region_at_once() {
+                true
+            } else {
+                backoff.backoff(config, reason).await?
+            };
+            if !backed_off {
+                return Err(error);
             }
-            // Each re-split batch gets a fresh selector, as client-go builds a
-            // new RegionRequestSender per batch. Carrying the old attempts over
-            // keeps an exhausted selector exhausted, so every retry re-splits
-            // again (nesting another level of this recursive handler) instead
-            // of trying the refreshed Region's replicas.
-            plan.reset_replica_selector_state();
-            Self::single_plan_handler(
-                pd_client,
-                plan,
-                backoff,
-                permits,
-                in_flight,
-                preserve_region_results,
-                one_region,
-                None,
-                false,
-                true,
-            )
+            // Before the shards are cut: a retried prewrite's carry
+            // no transaction size (`actionPrewrite.retry`).
+            plan.start_round(false);
+        }
+        // Each re-split batch gets a fresh selector, as client-go builds a
+        // new RegionRequestSender per batch: an exhausted selector carried
+        // over stays exhausted, so every retry would miss again instead of
+        // trying the refreshed Region's replicas.
+        plan.reset_replica_selector_state();
+        let shards = plan.take_shards(pd_client).collect::<Vec<_>>().await;
+        let (mut shards, _, _) = Self::grouped_shards(plan, shards, one_region, None, false, true)?;
+        if shards.is_empty() {
+            return Ok(ControlFlow::Break(Vec::new()));
+        }
+        // client-go `batchKeys.relocate`: a batch still in one region
+        // goes on in its loop, one that split starts over as new batches.
+        plan.start_round(shards.len() > 1);
+        if shards.len() == 1 {
+            let (shard, region) = shards
+                .pop()
+                .expect("single shard must exist")
+                .expect("all shard lookups were validated before dispatch");
+            Self::apply_only_shard(plan, shard, backoff);
+            return Ok(ControlFlow::Continue(region));
+        }
+        Self::fan_out(pd_client, plan, shards, backoff, permits, in_flight, preserve_region_results, one_region, None, false)
             .await
-        })
+            .map(ControlFlow::Break)
     }
 
     /// client-go `RegionRequestSender.SendReqCtx`: sends the request on the
@@ -4359,7 +4434,6 @@ where
                             self.one_region,
                             self.snapshot_region_scope,
                             self.snapshot_async_batch_get,
-                            false,
                         ),
                     )
                     .await

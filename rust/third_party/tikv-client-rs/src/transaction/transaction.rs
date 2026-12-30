@@ -12510,7 +12510,8 @@ mod tests {
                     };
                     let lost = || Err(Error::GrpcAPI(tonic::Status::unavailable("prewrite response lost")));
                     if request.mutations[0].key != vec![1] {
-                        // Region 2 never answers: it retries until cancelled.
+                        // Region 2 never answers: it retries until cancelled,
+                        // also on a schedule of the caller's own.
                         seen.lock().unwrap().1 += 1;
                         return lost();
                     }
@@ -12550,7 +12551,34 @@ mod tests {
             let error = committer.prewrite().await.unwrap_err();
             assert_eq!(committer.undetermined, own_answer_lost, "{error:?}");
             assert_eq!(matches!(error, Error::UndeterminedError(_)), own_answer_lost, "{error:?}");
+            let lost = sent.lock().unwrap().1;
+            assert!(lost < 1000, "the refused batch cancels the other's retries: {lost}");
         }
+    }
+
+    /// client-go `handleSingleBatch`: a batch whose region stays the same is
+    /// sent again from its loop, however often, on the same stack.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_in_one_region_is_sent_again_in_place() {
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&sent);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+            if request.is::<kvrpcpb::PrewriteRequest>() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(Error::GrpcAPI(tonic::Status::unavailable("prewrite response lost")));
+            }
+            Ok(Box::<kvrpcpb::BatchRollbackResponse>::default() as Box<dyn Any>)
+        })));
+        let mut committer = source_test_committer(
+            rpc,
+            Some(Key::from(vec![1])),
+            vec![source_test_mutation(vec![1], kvrpcpb::Op::Put)],
+            TransactionOptions::new_optimistic()
+                .retry_options(RetryOptions::new(Backoff::no_jitter_backoff(0, 0, 1000), Backoff::no_backoff())),
+            CommitSettings::default(),
+        );
+        committer.prewrite().await.unwrap_err();
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 1001);
     }
 
     /// client-go `twoPhaseCommitter.checkOnePCFallBack`: a prewrite of more
