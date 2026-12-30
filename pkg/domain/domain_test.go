@@ -53,6 +53,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
 	"go.etcd.io/etcd/tests/v3/integration"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 type fakeExternalWorkloadManager struct {
@@ -705,4 +706,11 @@ func TestIsAnalyzeTableSQL(t *testing.T) {
 	for _, tt := range tests {
 		require.True(t, isAnalyzeTableSQL(tt.sql))
 	}
+}
+
+func TestReleaseServerIDNilSession(t *testing.T) {
+	d := &Domain{serverID: 17, etcdClient: &clientv3.Client{}}
+	d.serverIDSession = nil
+	d.releaseServerID(context.Background())
+	require.Equal(t, uint64(0), d.ServerID())
 }

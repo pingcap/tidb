@@ -2914,9 +2914,16 @@ func (do *Domain) releaseServerID(context.Context) {
 		return
 	}
 
+	// The keeper can clear serverIDSession concurrently when the session
+	// expires, so take a local copy and skip the release when it is gone.
+	session := do.serverIDSession
+	if session == nil {
+		return
+	}
+
 	// closing session releases attached server id and etcd lease.
-	leaseID := int64(do.serverIDSession.Lease())
-	if err := do.serverIDSession.Close(); err != nil {
+	leaseID := int64(session.Lease())
+	if err := session.Close(); err != nil {
 		logutil.BgLogger().Error("releaseServerID fail",
 			zap.Uint64("serverID", serverID),
 			zap.Int64("leaseID", leaseID),
