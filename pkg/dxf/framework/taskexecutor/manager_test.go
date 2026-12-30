@@ -305,6 +305,22 @@ func TestStartTaskExecutorCrossKeyspaceRuntime(t *testing.T) {
 		require.False(t, tc.manager.startTaskExecutor(&tc.task.TaskBase))
 	})
 
+	t.Run("skips failSubtask when manager context is canceled during executor Init", func(t *testing.T) {
+		tc := newCrossKeyspaceStartCase(t, 205, "cross-ks-executor-init-cancel")
+		_ = tc.expectRuntimeAcquiredAndReleased()
+
+		executor := mock.NewMockTaskExecutor(tc.ctrl)
+		RegisterTaskType(proto.TaskTypeExample, func(_ context.Context, _ *proto.Task, _ Param) TaskExecutor {
+			return executor
+		})
+		executor.EXPECT().Init(gomock.Any()).DoAndReturn(func(context.Context) error {
+			tc.manager.cancel()
+			return context.Canceled
+		})
+
+		require.False(t, tc.manager.startTaskExecutor(&tc.task.TaskBase))
+	})
+
 	t.Run("stops when runtime acquisition fails", func(t *testing.T) {
 		tc := newCrossKeyspaceStartCase(t, 203, "cross-ks-executor-acquire-fail")
 		acquireErr := errors.New("acquire failed")

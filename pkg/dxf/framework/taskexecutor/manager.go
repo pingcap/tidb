@@ -380,7 +380,9 @@ func (m *Manager) startTaskExecutor(taskBase *proto.TaskBase) (executorStarted b
 	})
 	err = executor.Init(m.ctx)
 	if err != nil {
-		m.failSubtask(err, task.ID, executor)
+		if m.ctx.Err() == nil {
+			m.failSubtask(err, task.ID, executor)
+		}
 		releaseFn()
 		return false
 	}

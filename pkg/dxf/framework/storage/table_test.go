@@ -978,16 +978,21 @@ func TestSubTaskTable(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "tidb2", subtasks[0].ExecID)
 
-	// test GetSubtaskErrors
-	testutil.CreateSubTask(t, sm, 7, proto.StepOne, "tidb1", []byte("test"), proto.TaskTypeExample, 11)
-	subtasks, err = sm.GetAllSubtasksByStepAndState(ctx, 7, proto.StepOne, proto.SubtaskStatePending)
-	require.NoError(t, err)
-	require.Equal(t, 1, len(subtasks))
-	require.NoError(t, sm.UpdateSubtaskStateAndError(ctx, "tidb1", subtasks[0].ID, proto.SubtaskStateFailed, errors.New("test err")))
+	// test GetSubtaskErrors: skips nil errors and prioritizes non-cancel errors deterministically
+	canceledSubtaskID := testutil.CreateSubTask(t, sm, 7, proto.StepOne, "tidb0", []byte("test"), proto.TaskTypeExample, 11)
+	require.NoError(t, sm.UpdateSubtaskStateAndError(ctx, "tidb0", canceledSubtaskID, proto.SubtaskStateCanceled, nil))
+	cancelErrSubtaskID := testutil.CreateSubTask(t, sm, 7, proto.StepOne, "tidb1", []byte("test"), proto.TaskTypeExample, 11)
+	require.NoError(t, sm.UpdateSubtaskStateAndError(ctx, "tidb1", cancelErrSubtaskID, proto.SubtaskStateFailed, context.Canceled))
+	realErrSubtaskID := testutil.CreateSubTask(t, sm, 7, proto.StepOne, "tidb2", []byte("test"), proto.TaskTypeExample, 11)
+	require.NoError(t, sm.UpdateSubtaskStateAndError(ctx, "tidb2", realErrSubtaskID, proto.SubtaskStateFailed, kv.ErrKeyExists.FastGenByArgs("1", "idx")))
+	secondRealErrSubtaskID := testutil.CreateSubTask(t, sm, 7, proto.StepOne, "tidb3", []byte("test"), proto.TaskTypeExample, 11)
+	require.NoError(t, sm.UpdateSubtaskStateAndError(ctx, "tidb3", secondRealErrSubtaskID, proto.SubtaskStateFailed, errors.New("test err")))
 	subtaskErrs, err := sm.GetSubtaskErrors(ctx, 7)
 	require.NoError(t, err)
-	require.Equal(t, 1, len(subtaskErrs))
-	require.ErrorContains(t, subtaskErrs[0], "test err")
+	require.Len(t, subtaskErrs, 3)
+	require.ErrorContains(t, subtaskErrs[0], "Duplicate entry")
+	require.ErrorContains(t, subtaskErrs[1], "test err")
+	require.ErrorContains(t, subtaskErrs[2], "context canceled")
 }
 
 func TestBothTaskAndSubTaskTable(t *testing.T) {
@@ -1052,6 +1057,8 @@ func TestGetSubtaskCntByStates(t *testing.T) {
 	require.Equal(t, int64(1), cntByStates[proto.SubtaskStateFailed])
 
 	taskID := int64(2)
+	canceledErrSubtask := testutil.CreateSubTask(t, sm, taskID, proto.StepOne, "tidb0", nil, proto.TaskTypeExample, 1)
+	require.NoError(t, sm.UpdateSubtaskStateAndError(ctx, "tidb0", canceledErrSubtask, proto.SubtaskStateFailed, context.Canceled))
 	failedWithErr := testutil.CreateSubTask(t, sm, taskID, proto.StepOne, "tidb1", nil, proto.TaskTypeExample, 1)
 	require.NoError(t, sm.UpdateSubtaskStateAndError(ctx, "tidb1", failedWithErr, proto.SubtaskStateFailed, errors.New("subtask failed")))
 	failedWithoutErr := testutil.CreateSubTask(t, sm, taskID, proto.StepOne, "tidb2", nil, proto.TaskTypeExample, 1)
@@ -1061,10 +1068,11 @@ func TestGetSubtaskCntByStates(t *testing.T) {
 
 	cntByStates, subTaskErrs, err := sm.GetSubtaskStateCntAndErrorsByStep(ctx, taskID, proto.StepOne)
 	require.NoError(t, err)
-	require.Equal(t, int64(2), cntByStates[proto.SubtaskStateFailed])
+	require.Equal(t, int64(3), cntByStates[proto.SubtaskStateFailed])
 	require.Equal(t, int64(1), cntByStates[proto.SubtaskStateCanceled])
-	require.Len(t, subTaskErrs, 1)
+	require.Len(t, subTaskErrs, 2)
 	require.ErrorContains(t, subTaskErrs[0], "subtask failed")
+	require.ErrorContains(t, subTaskErrs[1], "context canceled")
 }
 
 func TestDistFrameworkMeta(t *testing.T) {

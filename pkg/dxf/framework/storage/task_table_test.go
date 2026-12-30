@@ -15,6 +15,7 @@
 package storage
 
 import (
+	"context"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -74,4 +75,32 @@ func TestSplitSubtasks(t *testing.T) {
 	require.Equal(t, subtasks[3:6], splitSubtasks[1])
 	require.Equal(t, subtasks[6:9], splitSubtasks[2])
 	require.Equal(t, subtasks[9:], splitSubtasks[3])
+}
+
+func TestPrioritizeSubtaskErrors(t *testing.T) {
+	serializedCancel, err := unmarshalSubtaskError(serializeErr(context.Canceled), false)
+	require.NoError(t, err)
+	serializedAnnotatedCancel, err := unmarshalSubtaskError(serializeErr(errors.Annotate(context.Canceled, "scan aborted")), false)
+	require.NoError(t, err)
+	dupKeyWithCancelMsg, err := unmarshalSubtaskError(serializeErr(kv.ErrKeyExists.FastGenByArgs("context canceled", "idx")), false)
+	require.NoError(t, err)
+	otherRealErr, err := unmarshalSubtaskError(serializeErr(errors.New("disk IO failure")), false)
+	require.NoError(t, err)
+
+	got := PrioritizeSubtaskErrors([]error{
+		nil,
+		context.Canceled,
+		serializedCancel,
+		serializedAnnotatedCancel,
+		dupKeyWithCancelMsg,
+		otherRealErr,
+	})
+	require.Len(t, got, 5)
+	require.ErrorContains(t, got[0], "Duplicate entry")
+	require.ErrorContains(t, got[1], "disk IO failure")
+	require.ErrorIs(t, got[2], context.Canceled)
+	require.ErrorContains(t, got[3], "context canceled")
+	require.ErrorContains(t, got[4], "scan aborted: context canceled")
+
+	require.Empty(t, PrioritizeSubtaskErrors([]error{nil, nil}))
 }

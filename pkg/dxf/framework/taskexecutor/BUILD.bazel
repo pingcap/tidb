@@ -57,7 +57,7 @@ go_test(
     ],
     embed = [":taskexecutor"],
     flaky = True,
-    shard_count = 18,
+    shard_count = 19,
     deps = [
         "//pkg/domain/sqlsvrapi",
         "//pkg/domain/sqlsvrapi/mock",

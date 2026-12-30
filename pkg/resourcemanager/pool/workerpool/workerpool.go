@@ -16,6 +16,7 @@ package workerpool
 
 import (
 	"context"
+	goerrors "errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,9 +39,20 @@ type Context struct {
 }
 
 // OnError store the error and cancel the context.
-// If the error is already set, it will not overwrite it.
+// If a non-cancellation error is already set, it will not overwrite it;
+// a non-cancellation error can replace a stored context.Canceled error.
 func (ctx *Context) OnError(err error) {
-	ctx.firstErr.CompareAndSwap(nil, &err)
+	if err != nil {
+		for {
+			old := ctx.firstErr.Load()
+			if old != nil && (!goerrors.Is(*old, context.Canceled) || goerrors.Is(err, context.Canceled)) {
+				break
+			}
+			if ctx.firstErr.CompareAndSwap(old, &err) {
+				break
+			}
+		}
+	}
 	logutil.BgLogger().Error("worker pool encountered error", zap.Error(err))
 	ctx.cancel()
 }

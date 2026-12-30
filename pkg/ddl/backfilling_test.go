@@ -146,6 +146,29 @@ func TestBackfillRetryableErrors(t *testing.T) {
 		err := pderr.ErrClientProtoUnmarshal.FastGenByArgs("invalid response")
 		require.False(t, isRetryableError(err, false))
 	})
+
+	t.Run("wrapped errors are classified before ToSQLError", func(t *testing.T) {
+		retryableErrs := []error{
+			fmt.Errorf("ingest failed: %w", errdef.ErrNoLeader.GenWithStackByArgs(1)),
+			fmt.Errorf("tso failed: %w", pderr.ErrClientCreateTSOStream.FastGenByArgs(pderr.RetryTimeoutErr)),
+			fmt.Errorf("tso closed: %w", pderr.ErrClientTSOStreamClosed.GenWithStackByArgs()),
+			fmt.Errorf("commit conflict: %w", kv.ErrWriteConflict),
+		}
+		for _, err := range retryableErrs {
+			require.True(t, isRetryableError(err, false), err.Error())
+			require.True(t, isRetryableJobError(err, 0), err.Error())
+		}
+
+		nonRetryableErrs := []error{
+			fmt.Errorf("duplicate key: %w", kv.ErrKeyExists.FastGenByArgs("1", "idx")),
+			fmt.Errorf("disk full: %w", errdef.ErrKVDiskFull.GenWithStack("store disk full")),
+			fmt.Errorf("check env: %w", dbterror.ErrIngestCheckEnvFailed.FastGenByArgs("disk space")),
+		}
+		for _, err := range nonRetryableErrs {
+			require.False(t, isRetryableError(err, true), err.Error())
+			require.False(t, isRetryableJobError(err, 0), err.Error())
+		}
+	})
 }
 
 func TestBuildIndexConditionCheckerUsesFixedCollation(t *testing.T) {
@@ -943,4 +966,35 @@ func TestIndexWriteResultSinkFlushesOnSourceFinish(t *testing.T) {
 	require.NoError(t, sink.Open())
 	require.NoError(t, sink.Close())
 	require.Equal(t, int32(1), bc.ingestCalls.Load())
+}
+
+type mockPipelineErrOperator struct {
+	closeErr error
+}
+
+func (*mockPipelineErrOperator) Open() error {
+	return nil
+}
+
+func (o *mockPipelineErrOperator) Close() error {
+	return o.closeErr
+}
+
+func (*mockPipelineErrOperator) String() string {
+	return "mockPipelineErrOperator"
+}
+
+func TestExecuteAndClosePipelinePreservesRootCauseError(t *testing.T) {
+	wctx := workerpool.NewContext(context.Background())
+	defer wctx.Cancel()
+	wctx.OnError(context.Canceled)
+
+	dupKeyErr := kv.ErrKeyExists.FastGenByArgs("1", "idx")
+	pipe := operator.NewAsyncPipeline(
+		&mockPipelineErrOperator{closeErr: context.Canceled},
+		&mockPipelineErrOperator{closeErr: dupKeyErr},
+	)
+
+	err := executeAndClosePipeline(wctx, pipe, nil, nil, 0)
+	require.ErrorIs(t, err, kv.ErrKeyExists)
 }

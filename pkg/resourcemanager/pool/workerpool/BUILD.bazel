@@ -27,7 +27,7 @@ go_test(
     embed = [":workerpool"],
     flaky = True,
     race = "on",
-    shard_count = 5,
+    shard_count = 6,
     deps = [
         "//pkg/resourcemanager/util",
         "//pkg/testkit/testsetup",

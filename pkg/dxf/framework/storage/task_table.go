@@ -866,7 +866,8 @@ func (mgr *TaskManager) GetSubtaskStateCntAndErrorsByStep(ctx context.Context, t
 	rs, err := mgr.ExecuteSQLWithNewSession(ctx,
 		`select state, error
 			from mysql.tidb_background_subtask
-			where task_key = %? and step = %?`,
+			where task_key = %? and step = %?
+			order by id`,
 		TaskIDToKey(taskID), step)
 	if err != nil {
 		return nil, nil, err
@@ -890,7 +891,7 @@ func (mgr *TaskManager) GetSubtaskStateCntAndErrorsByStep(ctx context.Context, t
 		subTaskErrors = append(subTaskErrors, subTaskErr)
 	}
 
-	return cntByStates, subTaskErrors, nil
+	return cntByStates, PrioritizeSubtaskErrors(subTaskErrors), nil
 }
 
 // GetSubtaskErrors gets subtasks' errors.
@@ -900,7 +901,8 @@ func (mgr *TaskManager) GetSubtaskErrors(ctx context.Context, taskID int64) ([]e
 	}
 	rs, err := mgr.ExecuteSQLWithNewSession(ctx,
 		`select error from mysql.tidb_background_subtask
-             where task_key = %? AND state in (%?, %?)`, TaskIDToKey(taskID), proto.SubtaskStateFailed, proto.SubtaskStateCanceled)
+             where task_key = %? AND state in (%?, %?)
+             order by id`, TaskIDToKey(taskID), proto.SubtaskStateFailed, proto.SubtaskStateCanceled)
 	if err != nil {
 		return nil, err
 	}
@@ -910,10 +912,50 @@ func (mgr *TaskManager) GetSubtaskErrors(ctx context.Context, taskID int64) ([]e
 		if err != nil {
 			return nil, err
 		}
+		if subTaskErr == nil {
+			continue
+		}
 		subTaskErrors = append(subTaskErrors, subTaskErr)
 	}
 
-	return subTaskErrors, nil
+	return PrioritizeSubtaskErrors(subTaskErrors), nil
+}
+
+// PrioritizeSubtaskErrors drops nil entries and places non-cancellation errors
+// ahead of context-cancellation errors while preserving relative order.
+func PrioritizeSubtaskErrors(errs []error) []error {
+	nonCancel := make([]error, 0, len(errs))
+	var cancelErrs []error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if isContextCanceledSubtaskErr(err) {
+			cancelErrs = append(cancelErrs, err)
+		} else {
+			nonCancel = append(nonCancel, err)
+		}
+	}
+	return append(nonCancel, cancelErrs...)
+}
+
+func isContextCanceledSubtaskErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if goerrors.Is(err, context.Canceled) {
+		return true
+	}
+	// Serialized context.Canceled errors lose their Go error type after JSON
+	// round-trip in mysql.tidb_background_subtask (class=0, code=0, rfccode=""/"0").
+	var tErr *errors.Error
+	if goerrors.As(err, &tErr) && tErr.Code() == 0 && (tErr.RFCCode() == "" || tErr.RFCCode() == "0") {
+		msg := tErr.GetMsg()
+		return msg == context.Canceled.Error() ||
+			strings.HasSuffix(msg, ": "+context.Canceled.Error()) ||
+			strings.Contains(msg, "code = Canceled")
+	}
+	return false
 }
 
 func unmarshalSubtaskError(errBytes []byte, isNull bool) (subtaskErr error, err error) {

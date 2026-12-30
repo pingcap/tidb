@@ -16,6 +16,8 @@ package workerpool
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -238,4 +240,22 @@ func TestWorkerPoolCancelContext(t *testing.T) {
 	wctx.Cancel()
 	pool.Release() // Should not be blocked by the result channel.
 	require.Equal(t, 0, int(pool.Running()))
+}
+
+func TestContextOnErrorPrioritizesNonCancel(t *testing.T) {
+	rootErr := errors.New("duplicate key")
+	secondErr := errors.New("second error")
+
+	wctx := NewContext(context.Background())
+	wctx.OnError(context.Canceled)
+	require.ErrorIs(t, wctx.OperatorErr(), context.Canceled)
+	wctx.OnError(rootErr)
+	require.ErrorIs(t, wctx.OperatorErr(), rootErr)
+	wctx.OnError(secondErr)
+	require.ErrorIs(t, wctx.OperatorErr(), rootErr)
+
+	wctx2 := NewContext(context.Background())
+	wctx2.OnError(fmt.Errorf("wrapped: %w", context.Canceled))
+	wctx2.OnError(rootErr)
+	require.ErrorIs(t, wctx2.OperatorErr(), rootErr)
 }
