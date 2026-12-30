@@ -1065,21 +1065,10 @@ pub fn explain_insert_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
-    // Go `buildInsert` resolves the target columns and checks a VALUES list's
-    // width before it builds an INSERT ... SELECT's source.
-    crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
     let (physical, scalar_subqueries) = crate::driver::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
-    // The source's own width: Go appends ON DUPLICATE fields past it.
-    let select_width = match &physical {
-        PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(|select| {
-            root.insert_select
-                .as_ref()
-                .and_then(|output| output.actual_col_len)
-                .or_else(|| select.schema().map(|schema| schema.columns.len()))
-        }),
-        _ => None,
-    };
-    crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, select_width)?;
+    // Go `buildExplain` builds the target plan's executor even when it does
+    // not run it, so `initInsertColumns` refuses here too.
+    crate::insert_common::resolve_insert_target(insert, catalog, current_db, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
 }
 

@@ -1,0 +1,46 @@
+## insert_plans_before_it_checks_its_columns
+create table ix(a int, b int, c int generated always as (a+1))
+explain format='brief' insert into ix(a,a) values (1,1)
+=> ERR 1110 Column 'a' specified twice
+explain format='brief' insert into ix(a,_tidb_rowid) values (1,1)
+=> ERR 1105 insert, update and replace statements for _tidb_rowid are not supported
+explain format='brief' insert into ix(a,a) select 1,1
+=> ERR 1110 Column 'a' specified twice
+explain format='brief' insert into ix(c) select 1
+=> ERR 3105 The value specified for generated column 'c' in table 'ix' is not allowed.
+explain format='brief' insert into ix(c) select 1,2
+=> ERR 1136 Column count doesn't match value count at row 1
+explain format='brief' insert into ix(a) values (1),(1,2)
+=> ERR 1136 Column count doesn't match value count at row 2
+explain format='brief' insert into ix values ()
+=> RS Insert|N/A|root||N/A
+explain format='brief' insert into ix select * from ix
+=> ERR 3105 The value specified for generated column 'c' in table 'ix' is not allowed.
+explain format='brief' insert into ix(a) select 1,2 on duplicate key update b=1
+=> ERR 1136 Column count doesn't match value count at row 1
+explain format='brief' insert into ix(a,a) values (1)
+=> ERR 1136 Column count doesn't match value count at row 1
+explain format='brief' insert into ix(a,a) select nope,1 from ix
+=> ERR 1054 Unknown column 'nope' in 'field list'
+explain format='brief' insert into ix(a,a) values (nope,1)
+=> ERR 1054 Unknown column 'nope' in 'field list'
+explain format='brief' insert into ix(a,_tidb_rowid) values (1)
+=> ERR 1136 Column count doesn't match value count at row 1
+insert into ix(a,a) values (1,1)
+=> ERR 1110 Column 'a' specified twice
+insert into ix(a,a) values (1)
+=> ERR 1136 Column count doesn't match value count at row 1
+insert into ix(a,a) select nope,1 from ix
+=> ERR 1054 Unknown column 'nope' in 'field list'
+insert into ix(a,a) values (nope,1)
+=> ERR 1054 Unknown column 'nope' in 'field list'
+insert into ix(a,_tidb_rowid) values (1)
+=> ERR 1136 Column count doesn't match value count at row 1
+insert into ix(a,_tidb_rowid) select nope,1 from ix
+=> ERR 1054 Unknown column 'nope' in 'field list'
+insert into ix(a,a) values (1,1) on duplicate key update nope=1
+=> ERR 1054 Unknown column 'nope' in 'field list'
+replace into ix(a,a) values (1)
+=> ERR 1136 Column count doesn't match value count at row 1
+select count(*) from ix
+=> RS 0

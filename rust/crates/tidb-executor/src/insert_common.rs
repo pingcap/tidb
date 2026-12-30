@@ -28,6 +28,7 @@ use tidb_driver_error::{DriverError, ExecError};
 use tidb_expr::expression::Expression;
 use tidb_goruntime::sync::Mutex;
 use tidb_infoschema::{split_table_path, SessionExtendedInfoSchema, TableEntry};
+use tidb_planner::plan_builder::insert_values::InsertTarget;
 use tidb_planner::plan_builder::update::WRITE_ROW_ID_REFUSED;
 use tidb_table::tables::auto_increment::get_auto_record_id;
 use tidb_kv::storage::TableStorage;
@@ -153,8 +154,8 @@ impl<'a> InsertValues<'a> {
         dml: Option<&'a DmlExec>,
     ) -> Result<Self, DriverError> {
         let table = &layout.table;
-        let exchange_check = exchange_partition_check(catalog, &layout.database, &layout.table_name)?;
-        let selected_partitions = selected_partition_ids(&insert.partitions, table, &layout.table_name)?;
+        let exchange_check = exchange_partition_check(catalog, &layout.target.database, &layout.target.table)?;
+        let selected_partitions = selected_partition_ids(&insert.partitions, table, &layout.target.table)?;
         let values_insert = insert.source.is_none() && load_restrictive.is_none();
         let (lists, gen_exprs, all_assignments_are_constant, has_on_duplicate) = match planned {
             Some(planned) => (
@@ -193,7 +194,7 @@ impl<'a> InsertValues<'a> {
             last_insert_id: 0,
             col_default_vals: Vec::new(),
             eval_buffer,
-            has_value: vec![false; layout.column_list.len()],
+            has_value: vec![false; layout.target.columns.len()],
             lazy_fill_auto_id: false,
             mem_tracker: dml.map_or_else(
                 || ctx.statement_memory().write_accountant(mem_quota::label::INSERT),
@@ -201,7 +202,7 @@ impl<'a> InsertValues<'a> {
             ),
             row_len: planned
                 .and_then(|planned| planned.actual_col_len)
-                .unwrap_or(layout.target_offsets.len()),
+                .unwrap_or(layout.target.offsets.len()),
             extra_cols: Vec::new(),
             stats: dml.and_then(DmlExec::insert_stats),
             dml,
@@ -337,7 +338,7 @@ impl<'a> InsertValues<'a> {
             buffer.set_datums(&row);
         }
         let mut warn_cnt = self.ctx.warning_count();
-        for (&offset, expr) in layout.target_offsets.iter().zip(list) {
+        for (&offset, expr) in layout.target.offsets.iter().zip(list) {
             // A generated column's own DEFAULT.
             let Some(expr) = expr else { continue };
             let input = match &self.eval_buffer {
@@ -364,7 +365,7 @@ impl<'a> InsertValues<'a> {
         let layout = self.layout;
         let mut row = self.new_row();
         let mut warn_cnt = self.ctx.warning_count();
-        for (&offset, expr) in layout.target_offsets.iter().zip(list) {
+        for (&offset, expr) in layout.target.offsets.iter().zip(list) {
             let Some(expr) = expr else { continue };
             let Expression::Constant(constant) = expr else {
                 unreachable!("the plan's lists hold constants only")
@@ -391,7 +392,7 @@ impl<'a> InsertValues<'a> {
         let layout = self.layout;
         for (offset, column) in layout.column_meta.iter().enumerate() {
             // `_tidb_rowid` is not one of Go's `Table.Cols()`.
-            if Some(offset) == layout.extra_handle_offset {
+            if Some(offset) == layout.target.extra_handle_offset {
                 continue;
             }
             match self.get_col_default_value(offset) {
@@ -441,7 +442,7 @@ impl<'a> InsertValues<'a> {
         let layout = self.layout;
         let mut row = self.new_row();
         let shape = if self.in_load_data { CastShape::LoadDataRow } else { CastShape::InsertSelectRow };
-        for (&offset, value) in layout.target_offsets.iter().zip(vals) {
+        for (&offset, value) in layout.target.offsets.iter().zip(vals) {
             row[offset] = self.cast_value(value, offset, self.row_count, shape)?;
             self.has_value[offset] = true;
         }
@@ -478,7 +479,7 @@ impl<'a> InsertValues<'a> {
             }
             return self.adjust_auto_random_datum(value, offset);
         }
-        if has_value && self.layout.extra_handle_offset == Some(offset) {
+        if has_value && self.layout.target.extra_handle_offset == Some(offset) {
             return self.adjust_implicit_row_id(value);
         }
         if !has_value {
@@ -529,7 +530,7 @@ impl<'a> InsertValues<'a> {
             }
         }
         // The extra handle is no column of the table.
-        let extra_handle = layout.extra_handle_offset.and_then(|_| row.pop());
+        let extra_handle = layout.target.extra_handle_offset.and_then(|_| row.pop());
         materialize_generated_for_write(
             &layout.table,
             &mut row,
@@ -799,7 +800,7 @@ impl<'a> InsertValues<'a> {
         let dup_key_check = self.optimize_dup_key_check_for_normal_insert();
         // One read of a clustered table's record keys instead of one per row.
         let mut keys_checked = false;
-        if dup_key_check == DupKeyCheckMode::InPlace && self.layout.extra_handle_offset.is_none() {
+        if dup_key_check == DupKeyCheckMode::InPlace && self.layout.target.extra_handle_offset.is_none() {
             let absent = self
                 .layout
                 .table
@@ -840,7 +841,7 @@ impl<'a> InsertValues<'a> {
         let row_id = extra_handle.map(Datum::get_int64);
         // Go `mlogTable.AddRecord`: the REPLACE marker is consumed before the
         // base add, so a failed add cannot leak it to a later row.
-        let mlog = self.mlogs.get(&layout.database, &layout.table_name);
+        let mlog = self.mlogs.get(&layout.target.database, &layout.target.table);
         let had_removed_conflict = mlog.is_some_and(|mlog| mlog.borrow_mut().take_removed_conflict());
         // Go `partitionedTableAddRecord`.
         if let Some(partitions) = &self.selected_partitions {
@@ -866,8 +867,8 @@ impl<'a> InsertValues<'a> {
         if dup_key_check != DupKeyCheckMode::Skip {
             self.fk.borrow_mut().insert_row_need_to_check(
                 self.catalog,
-                &layout.database,
-                &layout.table_name,
+                &layout.target.database,
+                &layout.target.table,
                 row,
                 ctx,
             )?;
@@ -923,8 +924,8 @@ impl<'a> InsertValues<'a> {
         let mut to_be_checked_rows = self.get_keys_need_check(rows, true)?;
         self.fk.borrow_mut().check_rows(
             self.catalog,
-            &layout.database,
-            &layout.table_name,
+            &layout.target.database,
+            &layout.target.table,
             &mut to_be_checked_rows,
             ctx,
         )?;
@@ -1068,7 +1069,7 @@ impl<'a> InsertValues<'a> {
         // Go's new row still ends with the `_tidb_rowid` the statement names,
         // which no stored row does.
         let identical =
-            layout.extra_handle_offset.is_none() && update_record::equal_datums_as_binary(&old_row, row)?;
+            layout.target.extra_handle_offset.is_none() && update_record::equal_datums_as_binary(&old_row, row)?;
         if identical {
             let mut key_set = update_record::LOCK_ROW_KEY;
             if ctx.lock_unchanged_keys() {
@@ -1078,8 +1079,8 @@ impl<'a> InsertValues<'a> {
         } else {
             DeleteRecords::new(self.fk).with_mlogs(self.mlogs).write(
                 self.catalog,
-                &layout.database,
-                &layout.table_name,
+                &layout.target.database,
+                &layout.target.table,
                 handle,
                 &old_row,
                 self.ignore_err,
@@ -1105,7 +1106,7 @@ impl<'a> InsertValues<'a> {
             .iter()
             .any(|column| column.generated.as_ref().is_some_and(|generated| !generated.stored))
         {
-            decode = decode.with_qualifier(&self.layout.database, &table.name());
+            decode = decode.with_qualifier(&self.layout.target.database, &table.name());
         }
         table
             .get_old_row(crate::statement_store_ref(self.ctx), physical_id, handle, &decode)
@@ -1259,7 +1260,7 @@ pub(crate) fn insert_rows_from_select<'a>(
 
 /// Go `InsertValues.doBatchInsert`.
 fn do_batch_insert(e: &InsertValues<'_>, batch: &mut BatchDml<'_>) -> Result<(), DriverError> {
-    batch.do_batch_insert(e.ctx, &e.layout.database)
+    batch.do_batch_insert(e.ctx, &e.layout.target.database)
 }
 
 /// The ids of the partitions a table reference of the statement `name`s (its
@@ -1297,23 +1298,16 @@ pub(crate) fn selected_partition_ids(
 pub(crate) struct InsertTargetLayout {
     /// The table the rest was read off.
     pub(crate) table: Arc<TableCommon>,
-    pub(crate) database: String,
-    pub(crate) table_name: String,
-    /// Go `Table.Cols()`, the columns of a row the statement builds, then
-    /// `_tidb_rowid` when it names that.
-    pub(crate) column_list: Vec<(String, FieldType)>,
-    pub(crate) target_offsets: Vec<usize>,
-    pub(crate) generated_targets: Vec<bool>,
-    /// What fills each of `column_list`.
+    /// The columns the statement writes. Go appends `_tidb_rowid`, when the
+    /// statement names it, at `len(tCols)` in `fillRow` and widens the row
+    /// buffer by one (`initEvalBuffer`), so the value travels with the row
+    /// and is taken off it as the record HANDLE rather than stored as a
+    /// column.
+    pub(crate) target: InsertTarget,
+    /// What fills each of the target's columns.
     pub(crate) column_meta: Vec<ColumnDefaultMeta>,
     /// Every column of the stored row, those not public yet included.
     pub(crate) stored_meta: Vec<ColumnDefaultMeta>,
-    /// Where `_tidb_rowid` sits in `column_list`, when the statement named
-    /// it. Go appends the same pseudo-column at `len(tCols)` in `fillRow`
-    /// and widens the row buffer by one (`initEvalBuffer`), so the value
-    /// travels with the row and is taken off it as the record HANDLE rather
-    /// than stored as a column.
-    pub(crate) extra_handle_offset: Option<usize>,
 }
 
 impl InsertTargetLayout {
@@ -1321,7 +1315,7 @@ impl InsertTargetLayout {
     /// with. The handle is no column: it must not reach row equality or the
     /// foreign-key checks.
     pub(crate) fn split_extra_handle<'r>(&self, row: &'r [Datum]) -> (&'r [Datum], Option<&'r Datum>) {
-        match (self.extra_handle_offset, row.split_last()) {
+        match (self.target.extra_handle_offset, row.split_last()) {
             (Some(_), Some((handle, row))) => (row, Some(handle)),
             _ => (row, None),
         }
@@ -1365,7 +1359,7 @@ impl InsertTargetLayout {
         if let Some(kept) = memo.and_then(|memo| memo.get::<Self>()) {
             let (database, name) = split_table_path(&insert.table, current_db)?;
             if matches!(catalog.get_in(database, name), Some(TableEntry::Kv(kv)) if Arc::ptr_eq(kv, &kept.table)) {
-                refuse_row_id_write(kept.extra_handle_offset, ctx)?;
+                refuse_row_id_write(kept.target.extra_handle_offset, ctx)?;
                 return Ok(kept);
             }
         }
@@ -1400,13 +1394,12 @@ pub(crate) fn resolve_insert_target(
     // Go `getAffectCols` (`buildInsert`): the columns the statement writes,
     // `_tidb_rowid` among them for a heap table that names it. A view
     // or a sequence is refused there.
-    let planned = planner_bridge::insert_target(insert, catalog, current_db, ctx)
+    let target = planner_bridge::insert_target(insert, catalog, current_db, ctx)
         .map_err(planner_error_to_driver)?;
     let (database, table_name) = split_table_path(&insert.table, current_db)?;
-    let (database, table_name) = (database.to_owned(), table_name.to_owned());
-    let table = catalog.get_in(&database, &table_name).ok_or_else(|| {
+    let table = catalog.get_in(database, table_name).ok_or_else(|| {
         DriverError::from(
-            tidb_infoschema::err_table_not_exists(&database, &table_name),
+            tidb_infoschema::err_table_not_exists(database, table_name),
         )
     })?;
     let TableEntry::Kv(kv) = table else {
@@ -1416,22 +1409,15 @@ pub(crate) fn resolve_insert_target(
     };
     #[cfg(any(test, feature = "test-util"))]
     INSERT_TARGET_LAYOUT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tidb_planner::plan_builder::insert_values::InsertTarget {
-        columns: column_list,
-        generated: generated_targets,
-        offsets: target_offsets,
-        extra_handle_offset,
-        ..
-    } = planned;
     // Go `initInsertColumns`: `_tidb_rowid` is writable only under
     // `tidb_opt_write_row_id`.
-    refuse_row_id_write(extra_handle_offset, ctx)?;
+    refuse_row_id_write(target.extra_handle_offset, ctx)?;
     let mut column_meta: Vec<_> = kv.logical_columns().iter().map(kv_column_metadata).collect();
     // The pseudo-column carries the same shape as a stored one so every
     // per-target lookup below stays indexed the same way. It is never
     // generated, and its "default" is the NULL that means "allocate a
     // handle" (Go `adjustImplicitRowID`'s `!hasValue` branch).
-    if extra_handle_offset.is_some() {
+    if target.extra_handle_offset.is_some() {
         column_meta.push(ColumnDefaultMeta {
             default_value: None,
             not_null: false,
@@ -1444,12 +1430,12 @@ pub(crate) fn resolve_insert_target(
     }
     // Go `initInsertColumns`' `table.CheckOnce`, after the planner's checks:
     // a column named twice, in the column list or the SET form.
-    for (position, &offset) in target_offsets.iter().enumerate() {
-        if target_offsets[..position].contains(&offset) {
+    for (position, &offset) in target.offsets.iter().enumerate() {
+        if target.offsets[..position].contains(&offset) {
             return Err(DriverError::from(
                 (&tidb_table::table_errors::ERR_DUPLICATE_COLUMN).gen_with_stack(format!(
                     "Column '{}' specified twice",
-                    column_list[offset].0
+                    target.columns[offset].0
                 )),
             ));
         }
@@ -1457,13 +1443,8 @@ pub(crate) fn resolve_insert_target(
     Ok(InsertTargetLayout {
         table: Arc::clone(kv),
         stored_meta: kv.columns().iter().map(kv_column_metadata).collect(),
-        database,
-        table_name,
-        column_list,
-        target_offsets,
-        generated_targets,
+        target,
         column_meta,
-        extra_handle_offset,
     })
 }
 

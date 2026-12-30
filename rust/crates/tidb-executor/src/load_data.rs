@@ -365,7 +365,7 @@ impl LoadDataWorker {
         let layout = resolve_insert_target(&insert, catalog, &self.database, ctx)?;
         let mlogs = MLogTables::wrap(
             catalog,
-            [(layout.database.as_str(), layout.table_name.as_str())],
+            [(layout.target.database.as_str(), layout.target.table.as_str())],
             tidb_table::tables::mview_log::MLogSourceStmt::LoadData,
         )?;
         let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::empty());
