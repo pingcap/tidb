@@ -58,21 +58,27 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	seen := make(map[*ssa.Function]struct{}, len(ssaRes.SrcFuncs)+1)
+	cache := newAnalysisCache()
 	for _, fn := range ssaRes.SrcFuncs {
-		if fn.Synthetic != "" || fn.Pos() == token.NoPos {
+		isRangeOverFunc := strings.HasPrefix(fn.Synthetic, "range-over-func")
+		if fn.Synthetic != "" && !isRangeOverFunc {
 			continue
 		}
-		if _, ok := allowedFiles[pass.Fset.PositionFor(fn.Pos(), false).Filename]; !ok {
+		if fn.Pos() != token.NoPos {
+			if _, ok := allowedFiles[pass.Fset.PositionFor(fn.Pos(), false).Filename]; !ok {
+				continue
+			}
+		} else if !isRangeOverFunc {
 			continue
 		}
 		seen[fn] = struct{}{}
-		analyzeFunc(pass, fn, allowedFiles)
+		analyzeFunc(pass, fn, allowedFiles, cache)
 	}
 	// Also inspect the synthetic package initializer (package-level var initializers).
 	if ssaRes.Pkg != nil {
 		if initFn := ssaRes.Pkg.Func("init"); initFn != nil {
 			if _, already := seen[initFn]; !already {
-				analyzeFunc(pass, initFn, allowedFiles)
+				analyzeFunc(pass, initFn, allowedFiles, cache)
 			}
 		}
 	}
@@ -92,7 +98,7 @@ func reportOpenedReader(pass *analysis.Pass, pos token.Pos, allowedFiles map[str
 	)
 }
 
-func analyzeFunc(pass *analysis.Pass, fn *ssa.Function, allowedFiles map[string]struct{}) {
+func analyzeFunc(pass *analysis.Pass, fn *ssa.Function, allowedFiles map[string]struct{}, cache *analysisCache) {
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			switch ins := instr.(type) {
@@ -111,10 +117,10 @@ func analyzeFunc(pass *analysis.Pass, fn *ssa.Function, allowedFiles map[string]
 						reportOpenedReader(pass, ins.Pos(), allowedFiles)
 						break
 					}
-					if borrowedFromHandledInput(ins, readerVal) {
+					if borrowedFromHandledInput(ins, readerVal, cache) {
 						continue
 					}
-					if !isHandled(readerVal, 0, true, nil) {
+					if !isHandled(readerVal, 0, true, nil, cache) {
 						reportOpenedReader(pass, ins.Pos(), allowedFiles)
 						break
 					}
@@ -191,7 +197,7 @@ func isObjectIOReader(t types.Type) bool {
 
 // borrowedFromHandledInput reports whether readerVal is returned unchanged from
 // a same-package helper's input parameter whose caller argument is already handled.
-func borrowedFromHandledInput(call *ssa.Call, readerVal ssa.Value) bool {
+func borrowedFromHandledInput(call *ssa.Call, readerVal ssa.Value, cache *analysisCache) bool {
 	callee := call.Call.StaticCallee()
 	if callee == nil || len(callee.Blocks) == 0 {
 		return false
@@ -204,7 +210,7 @@ func borrowedFromHandledInput(call *ssa.Call, readerVal ssa.Value) bool {
 	if !ok || paramIdx < 0 || paramIdx >= len(call.Call.Args) {
 		return false
 	}
-	return isHandled(call.Call.Args[paramIdx], 0, true, nil)
+	return isHandled(call.Call.Args[paramIdx], 0, true, nil, cache)
 }
 
 type unchangedParamRes struct {
@@ -307,7 +313,34 @@ func resolveUnchangedParam(v ssa.Value, onPath map[ssa.Value]bool, memo map[ssa.
 	return res, hitCycle
 }
 
-const maxDepth = 4
+const (
+	maxDepth          = 4
+	maxTrackedIndices = 64
+)
+
+type paramDepthKey struct {
+	param *ssa.Parameter
+	depth int
+}
+
+type paramFlowSummary struct {
+	flows          map[int]bool
+	storesToParams bool
+}
+
+// analysisCache memoizes caller-independent helper summaries within a single
+// analysis pass so repeated calls across deep helper chains stay fast.
+type analysisCache struct {
+	handled    map[paramDepthKey]bool
+	paramFlows map[paramDepthKey]paramFlowSummary
+}
+
+func newAnalysisCache() *analysisCache {
+	return &analysisCache{
+		handled:    make(map[paramDepthKey]bool),
+		paramFlows: make(map[paramDepthKey]paramFlowSummary),
+	}
+}
 
 // isHandled returns true if v (or a wrapper holding v) is closed, stored into
 // escaping state, passed to a same-package function that closes/stores it, or
@@ -315,7 +348,7 @@ const maxDepth = 4
 // When inspecting a callee (depth > 0), onParamStore resolves stores into
 // callee parameters (and optional struct field index, or -1 for whole/non-field)
 // against the caller's argument bindings.
-func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(paramIdx, fieldIdx int) bool) bool {
+func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(paramIdx, fieldIdx int) bool, cache *analysisCache) bool {
 	if start == nil || depth > maxDepth {
 		return false
 	}
@@ -332,6 +365,8 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 		}
 		if !unrestricted[v] {
 			unrestricted[v] = true
+			delete(restrictedFields, v)
+			delete(restrictedIndices, v)
 			visited[v] = true
 			queue = append(queue, v)
 		}
@@ -357,20 +392,24 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 		}
 	}
 	enqueueIndex := func(v ssa.Value, elemIdx int64) {
-		if v == nil {
-			return
-		}
-		if unrestricted[v] {
+		if v == nil || unrestricted[v] {
 			return
 		}
 		if restrictedIndices[v] == nil {
 			restrictedIndices[v] = map[int64]bool{}
 		}
-		if !restrictedIndices[v][elemIdx] {
-			restrictedIndices[v][elemIdx] = true
-			visited[v] = true
-			queue = append(queue, v)
+		if restrictedIndices[v][elemIdx] {
+			return
 		}
+		if len(restrictedIndices[v]) >= maxTrackedIndices {
+			// Widen to unrestricted once a value accumulates too many distinct
+			// indices (e.g. a slice-draining loop) to avoid O(N^2) work.
+			enqueue(v)
+			return
+		}
+		restrictedIndices[v][elemIdx] = true
+		visited[v] = true
+		queue = append(queue, v)
 	}
 	fieldAllowed := func(v ssa.Value, fieldIdx int) bool {
 		if unrestricted[v] {
@@ -513,7 +552,7 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 							continue
 						}
 						if fn, ok := ins.Fn.(*ssa.Function); ok && i < len(fn.FreeVars) {
-							if isHandled(fn.FreeVars[i], depth+1, false, nil) {
+							if isHandled(fn.FreeVars[i], depth+1, false, nil, cache) {
 								return true
 							}
 						}
@@ -523,32 +562,37 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 				enqueue(ins)
 
 			case *ssa.Defer:
-				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore, cache) {
 					return true
 				}
 
 			case *ssa.Go:
-				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore, cache) {
 					return true
 				}
 
 			case *ssa.Call:
-				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, enqueueField, onParamStore, cache) {
 					return true
 				}
 				// If cur is passed as an argument to a constructor/wrapper call (e.g.,
-				// NewCompressedReader(r) or file.NewParquetReader(wrapper)), track
+				// NewLimitedInterceptReader(r, ...) or file.NewParquetReader(wrapper)), track
 				// the returned value(s) that can carry ownership: if the wrapper itself
 				// is closed/returned/stored, treat cur as handled; if the wrapper is
 				// abandoned (like #70929), it will NOT be treated as handled.
+				// Known non-owning adapters (e.g., compressedio.NewReader, io.NopCloser)
+				// do not close the underlying reader when closed and are skipped.
 				// For method calls where cur is the receiver (e.g., pr.NumRows(),
 				// pr.MetaData()), only propagate if the return type itself has Close().
 				if isMethodRecv(&ins.Call, cur) {
 					enqueueCallResults(ins, enqueue, true, nil)
-				} else if isPassedAsArg(&ins.Call, cur) {
+				} else if isPassedAsArg(&ins.Call, cur) && !isNonOwningReaderWrapper(&ins.Call) {
 					var allowedResults map[int]bool
 					if callee := ins.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 && depth < maxDepth {
-						allowedResults = computeCalleeFlowResults(callee, &ins.Call, cur, depth+1)
+						if callee.Signature.Results().Len() == 0 {
+							break
+						}
+						allowedResults = computeCalleeFlowResults(callee, &ins.Call, cur, depth+1, cache)
 					}
 					enqueueCallResults(ins, enqueue, false, allowedResults)
 				}
@@ -852,8 +896,25 @@ func mapKeyOverwrittenBefore(store *ssa.MapUpdate, use ssa.Instruction, mapAlias
 		return false
 	}
 	isOverwrite := func(instr ssa.Instruction) bool {
-		upd, ok := instr.(*ssa.MapUpdate)
-		return ok && upd != store && isAlias(upd.Map) && mapKeysMatch(store.Key, upd.Key)
+		switch ins := instr.(type) {
+		case *ssa.MapUpdate:
+			return ins != store && isAlias(ins.Map) && mapKeysMatch(store.Key, ins.Key)
+		case *ssa.Call:
+			if ins.Call.IsInvoke() {
+				return false
+			}
+			builtin, ok := ins.Call.Value.(*ssa.Builtin)
+			if !ok {
+				return false
+			}
+			switch builtin.Name() {
+			case "delete":
+				return len(ins.Call.Args) == 2 && isAlias(ins.Call.Args[0]) && mapKeysMatch(store.Key, ins.Call.Args[1])
+			case "clear":
+				return len(ins.Call.Args) == 1 && isAlias(ins.Call.Args[0])
+			}
+		}
+		return false
 	}
 	return useInvalidatedByStoreOrder(store, use, isOverwrite)
 }
@@ -880,11 +941,11 @@ func mapKeysMatch(a, b ssa.Value) bool {
 
 // computeCalleeFlowResults returns the set of return indices of callee that
 // can carry cur (for any parameter receiving cur).
-func computeCalleeFlowResults(callee *ssa.Function, common *ssa.CallCommon, cur ssa.Value, depth int) map[int]bool {
+func computeCalleeFlowResults(callee *ssa.Function, common *ssa.CallCommon, cur ssa.Value, depth int, cache *analysisCache) map[int]bool {
 	allowed := make(map[int]bool)
 	for i, arg := range common.Args {
 		if arg == cur && i < len(callee.Params) {
-			for idx := range paramFlowsToReturns(callee.Params[i], depth, nil) {
+			for idx := range paramFlowsToReturns(callee.Params[i], depth, nil, cache) {
 				allowed[idx] = true
 			}
 		}
@@ -892,11 +953,18 @@ func computeCalleeFlowResults(callee *ssa.Function, common *ssa.CallCommon, cur 
 	return allowed
 }
 
-func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(paramIdx, fieldIdx int)) map[int]bool {
+func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(paramIdx, fieldIdx int), cache *analysisCache) map[int]bool {
 	flows := make(map[int]bool)
 	if param == nil || depth > maxDepth {
 		return flows
 	}
+	key := paramDepthKey{param: param, depth: depth}
+	if cache != nil {
+		if cached, ok := cache.paramFlows[key]; ok && (onParamStore == nil || !cached.storesToParams) {
+			return cached.flows
+		}
+	}
+	storesToParams := false
 	unrestricted := map[ssa.Value]bool{param: true}
 	restrictedFields := map[ssa.Value]map[int]bool{}
 	restrictedIndices := map[ssa.Value]map[int64]bool{}
@@ -904,6 +972,8 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 	enqueue := func(v ssa.Value) {
 		if v != nil && !unrestricted[v] {
 			unrestricted[v] = true
+			delete(restrictedFields, v)
+			delete(restrictedIndices, v)
 			queue = append(queue, v)
 		}
 	}
@@ -933,10 +1003,15 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 		if restrictedIndices[v] == nil {
 			restrictedIndices[v] = map[int64]bool{}
 		}
-		if !restrictedIndices[v][elemIdx] {
-			restrictedIndices[v][elemIdx] = true
-			queue = append(queue, v)
+		if restrictedIndices[v][elemIdx] {
+			return
 		}
+		if len(restrictedIndices[v]) >= maxTrackedIndices {
+			enqueue(v)
+			return
+		}
+		restrictedIndices[v][elemIdx] = true
+		queue = append(queue, v)
 	}
 	fieldAllowed := func(v ssa.Value, fieldIdx int) bool {
 		if unrestricted[v] {
@@ -970,8 +1045,9 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 				}
 			case *ssa.Store:
 				if ins.Val == cur {
-					if onParamStore != nil {
-						if p, fidx := paramStoreTarget(ins.Addr); p != nil {
+					if p, fidx := paramStoreTarget(ins.Addr); p != nil {
+						storesToParams = true
+						if onParamStore != nil {
 							onParamStore(paramIndex(p), fidx)
 						}
 					}
@@ -988,8 +1064,9 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 				}
 			case *ssa.MapUpdate:
 				if ins.Value == cur {
-					if onParamStore != nil {
-						if p, fidx := paramStoreTarget(ins.Map); p != nil {
+					if p, fidx := paramStoreTarget(ins.Map); p != nil {
+						storesToParams = true
+						if onParamStore != nil {
 							onParamStore(paramIndex(p), fidx)
 						}
 					}
@@ -1067,17 +1144,21 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 			case *ssa.Call:
 				if isMethodRecv(&ins.Call, cur) {
 					enqueueCallResults(ins, enqueue, true, nil)
-				} else if isPassedAsArg(&ins.Call, cur) {
+				} else if isPassedAsArg(&ins.Call, cur) && !isNonOwningReaderWrapper(&ins.Call) {
 					var subAllowed map[int]bool
 					if callee := ins.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 && depth < maxDepth {
+						if callee.Signature.Results().Len() == 0 && len(callee.Params) <= 1 {
+							break
+						}
 						subAllowed = make(map[int]bool)
 						for i, arg := range ins.Call.Args {
 							if arg == cur && i < len(callee.Params) {
 								subFlows := paramFlowsToReturns(callee.Params[i], depth+1, func(destParamIdx, fieldIdx int) {
 									if destParamIdx >= 0 && destParamIdx < len(ins.Call.Args) {
 										dest := ins.Call.Args[destParamIdx]
-										if onParamStore != nil {
-											if p, outerField := paramStoreTarget(dest); p != nil {
+										if p, outerField := paramStoreTarget(dest); p != nil {
+											storesToParams = true
+											if onParamStore != nil {
 												if outerField >= 0 {
 													onParamStore(paramIndex(p), outerField)
 												} else {
@@ -1087,7 +1168,7 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 										}
 										enqueueHelperStoreDest(dest, fieldIdx, enqueue, enqueueField, enqueueIndex)
 									}
-								})
+								}, cache)
 								for idx := range subFlows {
 									subAllowed[idx] = true
 								}
@@ -1097,6 +1178,12 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 					enqueueCallResults(ins, enqueue, false, subAllowed)
 				}
 			}
+		}
+	}
+	if cache != nil {
+		cache.paramFlows[key] = paramFlowSummary{
+			flows:          flows,
+			storesToParams: storesToParams,
 		}
 	}
 	return flows
@@ -1141,6 +1228,24 @@ func isMethodRecv(common *ssa.CallCommon, cur ssa.Value) bool {
 		return true
 	}
 	return false
+}
+
+// isNonOwningReaderWrapper reports whether common calls a known adapter that
+// wraps an underlying reader without closing it when the adapter is closed
+// (e.g., compressedio.NewReader, io.NopCloser).
+func isNonOwningReaderWrapper(common *ssa.CallCommon) bool {
+	callee := common.StaticCallee()
+	if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil {
+		return false
+	}
+	switch callee.Pkg.Pkg.Path() {
+	case "github.com/pingcap/tidb/pkg/objstore/compressedio":
+		return callee.Name() == "NewReader"
+	case "io":
+		return callee.Name() == "NopCloser"
+	default:
+		return false
+	}
 }
 
 func isPassedAsArg(common *ssa.CallCommon, cur ssa.Value) bool {
@@ -1245,6 +1350,7 @@ func handleCallCommon(
 	enqueue func(ssa.Value),
 	enqueueField func(ssa.Value, int),
 	onParamStore func(paramIdx, fieldIdx int) bool,
+	cache *analysisCache,
 ) bool {
 	if common.IsInvoke() {
 		if common.Value == cur && common.Method != nil && common.Method.Name() == "Close" {
@@ -1287,7 +1393,25 @@ func handleCallCommon(
 			}
 			for i, arg := range common.Args {
 				if arg == cur && i < len(callee.Params) {
-					if isHandled(callee.Params[i], depth+1, false, callerParamStore) {
+					key := paramDepthKey{param: callee.Params[i], depth: depth + 1}
+					if cache != nil {
+						if res, ok := cache.handled[key]; ok {
+							if res {
+								return true
+							}
+							continue
+						}
+					}
+					paramStoreCalled := false
+					trackedParamStore := func(paramIdx, fieldIdx int) bool {
+						paramStoreCalled = true
+						return callerParamStore(paramIdx, fieldIdx)
+					}
+					res := isHandled(callee.Params[i], depth+1, false, trackedParamStore, cache)
+					if cache != nil && !paramStoreCalled {
+						cache.handled[key] = res
+					}
+					if res {
 						return true
 					}
 				}
@@ -1349,15 +1473,18 @@ func addrEscapesWithField(addr ssa.Value, innerField int, visited map[ssa.Value]
 		case *ssa.FieldAddr:
 			fieldIdx = x.Field
 			cur = x.X
+		case *ssa.Field:
+			fieldIdx = x.Field
+			cur = x.X
 		case *ssa.IndexAddr:
 			fieldIdx = -1
 			cur = x.X
 		case *ssa.Slice:
 			fieldIdx = -1
 			cur = x.X
-		case *ssa.Alloc, *ssa.MakeSlice:
-			// Local stack/heap or slice alloc does not escape by itself unless the
-			// container value itself is returned/stored elsewhere.
+		case *ssa.Alloc, *ssa.MakeSlice, *ssa.MakeMap:
+			// Local stack/heap, slice, or map alloc does not escape by itself unless
+			// the container value itself is returned/stored elsewhere.
 			return false
 		case *ssa.UnOp:
 			cur = x.X
@@ -1415,6 +1542,9 @@ func enqueueHelperStoreDest(addr ssa.Value, innerField int, enqueue func(ssa.Val
 			} else {
 				enqueue(x)
 			}
+			return
+		case *ssa.MakeMap:
+			enqueue(x)
 			return
 		case *ssa.Slice:
 			if hasSliceIdx && enqueueIndex != nil {

@@ -18,6 +18,8 @@ import (
 	"context"
 	"io"
 
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/compressedio"
 	"github.com/pingcap/tidb/pkg/objstore/objectio"
 )
 
@@ -647,4 +649,148 @@ func badWrapMethodOtherField(ctx context.Context, s Storage) (*fileMeta, error) 
 		return nil, err
 	}
 	return wrapHolderMethodOther(r), nil
+}
+
+func eachPath(yield func(string) bool) {
+	yield("iter.csv")
+}
+
+func badRangeOverFuncLeak(ctx context.Context, s Storage) error {
+	for path := range eachPath {
+		r, err := s.Open(ctx, path) // want `opened objectio\.Reader must be closed`
+		if err != nil {
+			return err
+		}
+		_, _ = io.ReadAll(r)
+	}
+	return nil
+}
+
+func goodRangeOverFuncClose(ctx context.Context, s Storage) error {
+	for path := range eachPath {
+		r, err := s.Open(ctx, path)
+		if err != nil {
+			return err
+		}
+		_ = r.Close()
+	}
+	return nil
+}
+
+func badCompressedIONonOwningClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "non_owning.snappy") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	cr, err := compressedio.NewReader(compressedio.Snappy, compressedio.DecompressConfig{}, r)
+	if err != nil {
+		return err
+	}
+	defer cr.Close()
+	_, err = io.ReadAll(cr)
+	return err
+}
+
+func badNopCloserNonOwningClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "nop_closer.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	nc := io.NopCloser(r)
+	defer nc.Close()
+	_, err = io.ReadAll(nc)
+	return err
+}
+
+func goodLimitedInterceptReaderOwningClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "owning.snappy")
+	if err != nil {
+		return err
+	}
+	cr, err := objstore.NewLimitedInterceptReader(r, compressedio.Snappy, compressedio.DecompressConfig{}, 0)
+	if err != nil {
+		_ = r.Close()
+		return err
+	}
+	defer cr.Close()
+	_, err = io.ReadAll(cr)
+	return err
+}
+
+func badMapDeleteBeforeLookup(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "map_delete.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	delete(m, "x")
+	if v := m["x"]; v != nil {
+		_ = v.Close()
+	}
+	return nil
+}
+
+func badMapClearBeforeRange(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "map_clear.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	clear(m)
+	for _, v := range m {
+		_ = v.Close()
+	}
+	return nil
+}
+
+func badSliceDrainLoopTerminates(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "slice_drain.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	rs := make([]objectio.Reader, 65536)
+	rs[65535] = r
+	for len(rs) > 0 {
+		rs = rs[1:]
+	}
+	return nil
+}
+
+func goodSliceDrainLoopCloses(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "slice_drain_close.csv")
+	if err != nil {
+		return err
+	}
+	rs := make([]objectio.Reader, 65536)
+	rs[65535] = r
+	for len(rs) > 0 {
+		if rs[0] != nil {
+			_ = rs[0].Close()
+		}
+		rs = rs[1:]
+	}
+	return nil
+}
+
+func putIntoMap(m map[string]objectio.Reader, r objectio.Reader) {
+	m["k"] = r
+}
+
+func badPutIntoLocalMapDiscarded(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "put_local_map_discard.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	putIntoMap(make(map[string]objectio.Reader), r)
+	return nil
+}
+
+func goodPutIntoLocalMapReturned(ctx context.Context, s Storage) (map[string]objectio.Reader, error) {
+	r, err := s.Open(ctx, "put_local_map_return.csv")
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]objectio.Reader)
+	putIntoMap(m, r)
+	return m, nil
 }
