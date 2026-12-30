@@ -1896,9 +1896,6 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 			tableLookUpTask.helperFiltered = true
 			w.idxLookup.helper.filteredDispatched.Add(int64(rowCnt))
 		}
-		if w.idxLookup.stats != nil {
-			atomic.StoreInt64(&w.idxLookup.stats.helperSkipped, w.helperSkipped)
-		}
 		if w.idxLookup.partitionTableMode {
 			tableLookUpTask.partitionTable = w.idxLookup.prunedPartitions[curResultIdx]
 		}
@@ -2102,6 +2099,11 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 		}
 		if w.idxLookup.helper != nil {
 			w.idxLookup.helper.observeScan(chk.NumRows(), chk.NumRows()-int(w.helperSkipped-skippedBefore), helperHandles != nil)
+			// Published here and not with the task: a chunk whose entries are all skipped
+			// produces no task.
+			if w.idxLookup.stats != nil && w.helperSkipped != skippedBefore {
+				atomic.StoreInt64(&w.idxLookup.stats.helperSkipped, w.helperSkipped)
+			}
 		}
 		if w.checkIndexValue != nil {
 			if retChk == nil {

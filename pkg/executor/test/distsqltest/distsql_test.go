@@ -552,6 +552,13 @@ func TestIndexLookUpHelperWalkedConditions(t *testing.T) {
 				tk.MustQuery(sql).Check(expected)
 			}
 		}
+		// The helper finds no handle, so the walk skips every entry and hands no task to the
+		// table workers. The skipped entries are still reported.
+		sql := fmt.Sprintf("select id, created, v from %s where grp = 1 and v < 0 and created > 4000 order by created, id limit 10", tbl)
+		analyze := tk.MustQuery("explain analyze " + sql).String()
+		require.Contains(t, analyze, "helper:idx_v", analyze)
+		require.NotContains(t, analyze, "fallback:{", analyze)
+		require.Regexp(t, "skipped:[1-9]", analyze)
 	}
 }
 

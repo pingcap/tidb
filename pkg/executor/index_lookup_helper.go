@@ -140,6 +140,12 @@ type indexLookUpHelper struct {
 	// emitted holds the handles of the rows already returned, so that the fallback does not
 	// return them again. It makes the fallback independent of ties in the required order.
 	emitted *kv.HandleMap
+	// emittedMem is the memory charged for emitted. noFallback is set once the fallback can
+	// no longer happen, after which the returned handles are not kept. Only Next uses both.
+	emittedMem int64
+	noFallback bool
+	// gaveUp is set by the helper scan when it ends without a result.
+	gaveUp atomic.Bool
 	// consumedEntries counts the ordered index entries behind the fully consumed tasks.
 	consumedEntries int64
 
@@ -168,6 +174,10 @@ func (e *IndexLookUpExecutor) startHelper(ctx context.Context) {
 	h.handles.Store(nil)
 	h.resetMemTracker(e.memTracker)
 	h.emitted = kv.NewHandleMap()
+	h.emittedMem = 0
+	// Without the sort columns the result only filters the walk, so there is no fallback.
+	h.noFallback = h.sortColIdxs == nil
+	h.gaveUp.Store(false)
 	h.consumedEntries = 0
 	h.returned.Store(0)
 	h.filteredDispatched.Store(0)
@@ -243,6 +253,7 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 			// The statement is ending, or the fallback or Close stopped the walk.
 			return
 		}
+		h.gaveUp.Store(true)
 		if e.stats != nil {
 			atomic.StoreInt64(&e.stats.helperGaveUp, reason)
 			atomic.StoreInt64(&e.stats.helperWait, int64(waited))
@@ -447,17 +458,50 @@ func (e *IndexLookUpExecutor) recordEmitted(task *lookupTableTask, rows []chunk.
 	if task.helperFiltered {
 		e.helper.filteredReturned.Add(int64(len(rows)))
 	}
+	h := e.helper
+	if !h.keepsEmitted() {
+		return nil
+	}
 	var emittedMem int64
 	for _, row := range rows {
 		handle, err := e.getHandle(row, e.handleIdx, e.isCommonHandle(), getHandleFromTable)
 		if err != nil {
 			return err
 		}
-		e.helper.emitted.Set(handle, struct{}{})
+		h.emitted.Set(handle, struct{}{})
 		emittedMem += handleMapEntryMemUsage(handle)
 	}
-	e.helper.memTracker.Consume(emittedMem)
+	// The fallback is optional: give it up before the handles kept for it are the reason the
+	// statement exceeds its memory quota. The walk can still return every row.
+	if limit := h.quotaTracker.GetBytesLimit(); limit > 0 && h.quotaTracker.BytesConsumed()+emittedMem > limit {
+		h.dropEmitted()
+		return nil
+	}
+	h.memTracker.Consume(emittedMem)
+	h.emittedMem += emittedMem
 	return nil
+}
+
+// keepsEmitted reports whether the handles of the returned rows are still kept for the fallback.
+func (h *indexLookUpHelper) keepsEmitted() bool {
+	if h.noFallback {
+		return false
+	}
+	if h.gaveUp.Load() {
+		// There will be no helper result to fall back to.
+		h.dropEmitted()
+		return false
+	}
+	return true
+}
+
+// dropEmitted stops keeping the handles of the returned rows and rules the fallback out,
+// which cannot tell the returned rows from the others without them.
+func (h *indexLookUpHelper) dropEmitted() {
+	h.noFallback = true
+	h.emitted = nil
+	h.memTracker.Consume(-h.emittedMem)
+	h.emittedMem = 0
 }
 
 // shouldFallback decides whether looking up every helper handle is cheaper than continuing
@@ -504,7 +548,7 @@ func (h *indexLookUpHelper) shouldFallback(helperHandles int) bool {
 // tryFallback switches to the fallback when the helper result is complete and small enough.
 func (e *IndexLookUpExecutor) tryFallback(ctx context.Context) (bool, error) {
 	h := e.helper
-	if h.sortColIdxs == nil {
+	if h.noFallback {
 		return false, nil
 	}
 	select {
@@ -667,6 +711,12 @@ func (e *IndexLookUpExecutor) sortFallbackRows() error {
 
 // emitFallback appends the next rows of the sorted fallback output to req.
 func (h *indexLookUpHelper) emitFallback(req *chunk.Chunk) {
+	// Close may run during Next and releases the rows under the same lock.
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if h.closed {
+		return
+	}
 	n := min(len(h.fallbackRows)-h.fallbackCursor, req.RequiredRows()-req.NumRows())
 	if n > 0 {
 		req.AppendRows(h.fallbackRows[h.fallbackCursor : h.fallbackCursor+n])

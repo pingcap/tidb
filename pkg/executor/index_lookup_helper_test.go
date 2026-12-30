@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/stretchr/testify/require"
 )
 
@@ -172,4 +173,43 @@ func TestIndexLookUpHelperFilteredBudget(t *testing.T) {
 	h.filteredDispatched.Store(100)
 	close(finished)
 	require.Equal(t, -1, budgetOf(h))
+}
+
+func TestIndexLookUpHelperDropEmitted(t *testing.T) {
+	session := memory.NewTracker(memory.LabelForSession, -1)
+	newHelper := func() *indexLookUpHelper {
+		h := &indexLookUpHelper{emitted: kv.NewHandleMap(), quotaTracker: session}
+		h.resetMemTracker(session)
+		return h
+	}
+
+	// The handles kept for the fallback are given back once it is ruled out.
+	h := newHelper()
+	h.emitted.Set(kv.IntHandle(1), struct{}{})
+	h.emittedMem = handleMapEntryMemUsage(kv.IntHandle(1))
+	h.memTracker.Consume(h.emittedMem)
+	require.Positive(t, session.BytesConsumed())
+	h.dropEmitted()
+	require.True(t, h.noFallback)
+	require.Nil(t, h.emitted)
+	require.Zero(t, h.emittedMem)
+	require.Zero(t, session.BytesConsumed())
+
+	// Without a fallback, or once the helper has ended without a result, the handles of the
+	// returned rows are not kept.
+	h = newHelper()
+	require.True(t, h.keepsEmitted())
+	h.noFallback = true
+	require.False(t, h.keepsEmitted())
+	require.NotNil(t, h.emitted)
+
+	h = newHelper()
+	h.emitted.Set(kv.IntHandle(1), struct{}{})
+	h.emittedMem = handleMapEntryMemUsage(kv.IntHandle(1))
+	h.memTracker.Consume(h.emittedMem)
+	h.gaveUp.Store(true)
+	require.False(t, h.keepsEmitted())
+	require.True(t, h.noFallback)
+	require.Nil(t, h.emitted)
+	require.Zero(t, session.BytesConsumed())
 }
