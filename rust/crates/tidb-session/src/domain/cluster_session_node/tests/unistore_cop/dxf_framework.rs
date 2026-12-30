@@ -25,7 +25,7 @@ use tidb_dxf_testutil as testutil;
 /// Go `testutil.InitTableTest`: a store and a task manager over the node's
 /// DXF session pool, set as the instance's task manager. Go mocks the CPU
 /// count to 8, the node resource's default.
-fn init_table_test() -> (UnistoreClusterStack, Arc<TaskManager>) {
+pub(super) fn init_table_test() -> (UnistoreClusterStack, Arc<TaskManager>) {
     let (stack, _users) = dxf_cop_backed_stack();
     let gm = Arc::new(TaskManager::new(Arc::new(ClientSessions(stack.factory.dxf_session_pool()))));
     set_task_manager(Some(Arc::clone(&gm)));
