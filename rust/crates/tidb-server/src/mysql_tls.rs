@@ -1084,14 +1084,7 @@ mod account_tls_batch_tests {
         );
         let old = leaf(&initial);
         let runner = TlsRotation::with_interval(manager.clone(), Duration::from_millis(10));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while leaf(&manager.current().unwrap()) == old {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "automatic renewal did not publish"
-            );
-            tidb_goruntime::proc::sleep(Duration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventuallyf(|| leaf(&manager.current().unwrap()) != old, Duration::from_secs(10), Duration::from_millis(2), "automatic renewal did not publish");
         drop(runner);
         let retired = leaf(&manager.current().unwrap());
         tidb_goruntime::proc::sleep(Duration::from_millis(25));

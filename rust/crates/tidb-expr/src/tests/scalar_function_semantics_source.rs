@@ -31,6 +31,7 @@
 //! built with that post-inference shape directly; the inference step itself
 //! is outside what this crate models.
 
+use crate::testutil::new_function_with_mock_ctx;
 use std::collections::BTreeSet;
 
 use crate::column::Column;
@@ -63,15 +64,7 @@ fn real_const(value: f64) -> Expression {
 /// literal. Note the ret type Go's helper uses is `TypeLonglong`
 /// (`constant_test.go:62`).
 fn lt_column_vs_real_const(value: f64) -> ScalarFunction {
-    crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "lt",
-        longlong_type(),
-        vec![
-            Expression::Column(Column::new(1, double_type())),
-            real_const(value),
-        ],
-    ).unwrap().into_scalar_function().unwrap()
+    new_function_with_mock_ctx("lt", vec![Expression::Column(Column::new(1, double_type())), real_const(value)]).into_scalar_function().unwrap()
 }
 
 /// GO PORT of `scalar_function_test.go:95` `TestScalarFunction` (first half).
@@ -163,12 +156,7 @@ fn test_expression_semantic_equal() {
         Expression::Column(column.clone())
     }
     fn function(name: &str, args: Vec<Expression>) -> Expression {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            name,
-            longlong_type(),
-            args,
-        ).unwrap()
+        new_function_with_mock_ctx(name, args)
     }
     let a = Column::new(1, double_type());
     let b = Column::new(2, longlong_type());
@@ -331,18 +319,13 @@ fn test_issue_23309() {
     let mut not_null_double = FieldType::new(FieldTypeCode::Double);
     not_null_double.add_flags(FieldTypeFlags::NOT_NULL);
 
-    let sf = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "ne",
-        longlong_type(),
-        vec![
-            Expression::Column(Column::new(1, not_null_double)),
-            Expression::Constant(Constant::new(
-                Datum::Null,
-                FieldType::new(FieldTypeCode::Null),
-            )),
-        ],
-    ).unwrap().into_scalar_function().unwrap();
+    let sf = new_function_with_mock_ctx("ne", vec![
+        Expression::Column(Column::new(1, not_null_double)),
+        Expression::Constant(Constant::new(
+            Datum::Null,
+            FieldType::new(FieldTypeCode::Null),
+        )),
+    ]).into_scalar_function().unwrap();
 
     // v := sf.GetArgs()[1].Eval(...) must be SQL NULL.
     let Expression::Constant(null_operand) = &sf.get_args()[1] else {

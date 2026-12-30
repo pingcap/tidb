@@ -20,20 +20,7 @@ use tidb_exprctx::Columns;
 use tidb_exprctx::Level;
 use tidb_exprctx::EvalError;
 use tidb_exprctx::NoColumns;
-
-fn parse_expr(sql_expr: &str) -> tidb_ast::Expr {
-    let statement = tidb_parser::parse(&format!("SELECT {sql_expr}")).expect("parses");
-    let tidb_ast::Stmt::Query(query) = statement else {
-        panic!("expected a query")
-    };
-    let tidb_ast::QueryStmt::Select(select) = &*query else {
-        panic!("expected a SELECT")
-    };
-    let tidb_ast::SelectField::Expr { expr, .. } = &select.fields.fields()[0] else {
-        panic!("expected an expression field")
-    };
-    expr.clone()
-}
+use super::parse_expr;
 
 fn eval_built(sql_expr: &str, ctx: &impl Columns) -> Result<Datum, EvalError> {
     let expression = rewrite_expr(&parse_expr(sql_expr))?;

@@ -21,7 +21,7 @@
 //! (through the `QuerySession::execute_write` hook), exactly as a stock client
 //! expects; queries answer with a streamed text result set.
 
-use sha1::{Digest, Sha1};
+use tidb_session::testkit::scramble;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tidb_mysql::consts::{
@@ -29,7 +29,6 @@ use tidb_mysql::consts::{
     ClientProtocol41, ClientSecureConnection, ComFieldList, ComInitDB, ComSetOption, ComShutdown,
 };
 use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComPing;
 use tidb_mysql::consts::ComQuery;
 use tidb_mysql::consts::ComStmtClose;
@@ -42,16 +41,9 @@ use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
     ConnectionTracker,
 };
-use tidb_session::domain::mock_store::MockStoreDomain;
 use tidb_globalconn::parse_conn_id;
-
-/// Go's server over a mock store whose node authenticates against, and keeps
-/// its accounts in, `store`: connections are served from its session factory.
-fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
-    MockStoreDomain::create_with_users(std::sync::Arc::new(store.clone()))
-        .expect("boot the server's store")
-}
-
+use crate::support::{handshake_salt, read_length_encoded_string, read_text_value, run_query, run_write, write_packet};
+use crate::support::node_over;
 
 fn users() -> ConfiguredUserStore {
     // The account and DDL statements below are privileged on a Go TiDB, and
@@ -72,12 +64,6 @@ fn users() -> ConfiguredUserStore {
     ConfiguredUserStore::from_accounts(tidb_privilege::load::registry_from_user_rows([alice]))
 }
 
-fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
 fn assert_error_packet(packet: &[u8], code: u16, state: &[u8; 5]) {
     assert_eq!(packet.first(), Some(&0xff), "ERR packet: {packet:?}");
     assert_eq!(
@@ -92,21 +78,6 @@ fn assert_error_packet(packet: &[u8], code: u16, state: &[u8; 5]) {
 fn assert_error_packet_exact(packet: &[u8], code: u16, state: &[u8; 5], message: &str) {
     assert_error_packet(packet, code, state);
     assert_eq!(&packet[9..], message.as_bytes(), "ERR message: {packet:?}");
-}
-
-fn handshake_salt(initial: &[u8]) -> [u8; 20] {
-    assert_eq!(initial[0], 10);
-    let version_end = initial[1..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|offset| offset + 1)
-        .unwrap();
-    let first = version_end + 1 + 4;
-    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
-    let mut salt = [0; 20];
-    salt[..8].copy_from_slice(&initial[first..first + 8]);
-    salt[8..].copy_from_slice(&initial[second..second + 12]);
-    salt
 }
 
 fn handshake_capabilities(initial: &[u8]) -> u32 {
@@ -125,20 +96,6 @@ fn handshake_capabilities(initial: &[u8]) -> u32 {
         initial[upper_offset],
         initial[upper_offset + 1],
     ])) << 16)
-}
-
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
 }
 
 fn authenticate(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>) {
@@ -223,7 +180,7 @@ fn handshake_reply_with_password(
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(user);
     response.push(0);
-    let auth = if password.is_empty() { Vec::new() } else { native_response(password, &salt).to_vec() };
+    let auth = if password.is_empty() { Vec::new() } else { scramble(password, &salt).to_vec() };
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
     response.extend_from_slice(b"mysql_native_password\0");
@@ -231,63 +188,6 @@ fn handshake_reply_with_password(
     write_packet(client, 1, &response);
     reader.set_sequence(2);
     reader.read_packet().unwrap()
-}
-
-/// Reads a protocol length-encoded string, including the multi-byte length
-/// prefixes a value longer than 250 bytes uses -- `SHOW CREATE TABLE` and
-/// `sql_mode` both produce those.
-fn read_length_encoded_string(packet: &mut &[u8]) -> Vec<u8> {
-    let first = packet[0];
-    let (length, header) = match first {
-        // 0xfb is the protocol's NULL marker. `read_text_value` distinguishes
-        // it; a caller that reaches here for a NULL reads an empty value.
-        0xfb => (0, 1),
-        0xfc => (
-            usize::from(u16::from_le_bytes([packet[1], packet[2]])),
-            3,
-        ),
-        0xfd => (
-            u32::from_le_bytes([packet[1], packet[2], packet[3], 0]) as usize,
-            4,
-        ),
-        0xfe => (
-            usize::try_from(u64::from_le_bytes(
-                packet[1..9].try_into().expect("eight length bytes"),
-            ))
-            .expect("a length that fits this platform"),
-            9,
-        ),
-        other => (usize::from(other), 1),
-    };
-    *packet = &packet[header..];
-    let (value, remaining) = packet.split_at(length);
-    *packet = remaining;
-    value.to_vec()
-}
-
-/// Reads one value of a TEXT result-set row, where NULL is its own 0xfb
-/// marker rather than a zero-length string.
-fn read_text_value(packet: &mut &[u8]) -> String {
-    if packet[0] == 0xfb {
-        *packet = &packet[1..];
-        return "NULL".to_owned();
-    }
-    String::from_utf8_lossy(&read_length_encoded_string(packet)).into_owned()
-}
-
-/// Sends one ComQuery expected to answer with an OK packet (a write or DDL)
-/// and returns its `affected_rows`.
-fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> u64 {
-    let mut command = vec![ComQuery];
-    command.extend_from_slice(sql.as_bytes());
-    write_packet(client, 0, &command);
-    reader.set_sequence(1);
-    let packet = reader.read_packet().unwrap();
-    assert_eq!(packet[0], 0x00, "a write answers with an OK packet: {packet:?}");
-    // OK payload: header 0x00, length-encoded affected_rows, ...
-    let affected = packet[1];
-    assert!(affected < 0xfb, "test writes report small counts");
-    u64::from(affected)
 }
 
 /// Sends one small ComQuery write and returns its affected-row count and the
@@ -359,46 +259,6 @@ fn run_transaction_control(
     // OK payload: header, affected_rows, last_insert_id, then status flags.
     let status = u16::from_le_bytes([packet[3], packet[4]]);
     status & 0x0001 != 0
-}
-
-/// Sends one ComQuery and reads its (deprecate-EOF) text result set:
-/// column-count, column definitions, rows, terminal OK-with-0xFE-header.
-/// Returns each row's columns as strings.
-fn run_query(
-    client: &mut TcpStream,
-    reader: &mut PacketReader<TcpStream>,
-    sql: &str,
-) -> Vec<Vec<String>> {
-    let mut command = vec![ComQuery];
-    command.extend_from_slice(sql.as_bytes());
-    write_packet(client, 0, &command);
-    reader.set_sequence(1);
-
-    let first = reader.read_packet().unwrap();
-    assert_ne!(first[0], 0xff, "query errored: {first:?}");
-    let column_count = usize::from(first[0]);
-    assert!(column_count > 0, "the pipeline answers with result sets");
-    for _ in 0..column_count {
-        let _column_definition = reader.read_packet().unwrap();
-    }
-    let mut rows = Vec::new();
-    loop {
-        let packet = reader.read_packet().unwrap();
-        // Go dumpLengthEncodedInt uses 0xfe for a row cell only at
-        // lengths >= 2^24. An OK-as-EOF may carry DML's info string and
-        // exceed 13 bytes; its size is not the legacy EOF packet size.
-        if packet[0] == 0xfe && packet.len() < (1 << 24) {
-            break;
-        }
-        assert_ne!(packet[0], 0xff, "query {sql} failed while streaming: {packet:?}");
-        let mut remaining = packet.as_slice();
-        let mut row = Vec::new();
-        for _ in 0..column_count {
-            row.push(read_text_value(&mut remaining));
-        }
-        rows.push(row);
-    }
-    rows
 }
 
 /// Sends ComStmtPrepare and returns `(statement_id, parameter_count,
@@ -3898,7 +3758,7 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
         response.extend_from_slice(user.as_bytes());
         response.push(0);
         // `root` is passwordless; every other account's password is `secret`.
-        let auth = if user == "root" { Vec::new() } else { native_response(b"secret", &salt).to_vec() };
+        let auth = if user == "root" { Vec::new() } else { scramble(b"secret", &salt).to_vec() };
         response.push(u8::try_from(auth.len()).unwrap());
         response.extend_from_slice(&auth);
         response.extend_from_slice(b"mysql_native_password\0");
@@ -4689,7 +4549,7 @@ fn test_extension_conn_event() {
         response.extend_from_slice(user.as_bytes());
         response.push(0);
         let auth = if user == "alice" {
-            native_response(b"secret", &salt).to_vec()
+            scramble(b"secret", &salt).to_vec()
         } else {
             Vec::new()
         };
@@ -4891,14 +4751,6 @@ fn send_query(client: &mut TcpStream, sql: &str) {
     write_packet(client, 0, &command);
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !done() {
-        assert!(std::time::Instant::now() < deadline, "{what}");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
 /// Go `Server.DrainClients` and `clientConn.Run`'s shutdown checks: a running
 /// statement and an open transaction finish, and an idle connection does not
 /// hold the server up.
@@ -4913,10 +4765,10 @@ fn shutdown_lets_statements_and_transactions_finish() {
     assert!(run_transaction_control(&mut transaction, &mut transaction_reader, "begin"));
     run_write(&mut transaction, &mut transaction_reader, "insert into sd values (1)");
     send_query(&mut statement, "insert into sd select 2 from (select sleep(1)) t");
-    wait_until("the statement runs", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         run_query(&mut idle, &mut idle_reader, "select count(*) from information_schema.processlist where info like 'insert into sd select 2%'")
             == [["1"]]
-    });
+    }, std::time::Duration::from_secs(10), std::time::Duration::from_millis(5), "the statement runs");
 
     let started = std::time::Instant::now();
     let shutdown = node.shutdown.clone();
@@ -5393,11 +5245,7 @@ fn test_add_query_metrics() {
         };
         let want = counted() + 2.0;
         run_write(client, reader, sql);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while counted() < want {
-            assert!(std::time::Instant::now() < deadline, "{sql} not counted");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| counted() >= want, std::time::Duration::from_secs(10), std::time::Duration::from_millis(1), format_args!("{sql} not counted"));
     };
     run_write(&mut client, &mut reader, "create table test.query_total_test (id int primary key)");
 
@@ -5424,17 +5272,11 @@ fn test_add_query_metrics() {
             None => drain_answer(reader),
         }
         // The command is counted after its answer is sent.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while total() == total_before {
-            assert!(std::time::Instant::now() < deadline, "{label}/{result}/{group} not counted");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
-        }
+        let (wait, tick) = (std::time::Duration::from_secs(10), std::time::Duration::from_millis(1));
+        tidb_goruntime::testify::eventuallyf(|| total() != total_before, wait, tick, format_args!("{label}/{result}/{group} not counted"));
         let slot = ["Select", "Insert", "Update", "Delete", "Replace", "Other"].iter().position(|name| *name == sql_type);
         want[slot.unwrap()] += 1.0;
-        while typed() != want {
-            assert!(std::time::Instant::now() < deadline, "{payload:?} {sql_type}: {:?}, want {want:?}", typed());
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| typed() == want, wait, tick, format_args!("{payload:?} {sql_type}: want {want:?}"));
         assert_eq!(total(), total_before + 1.0, "{label}/{result}/{group}");
         statement.map(|answer| u32::from_le_bytes(answer[1..5].try_into().unwrap()))
     };
@@ -5505,11 +5347,12 @@ fn a_connection_counts_its_packet_bytes_and_a_server_its_events() {
     for _ in 0..4 {
         answer += reader.read_packet().unwrap().len() + 4;
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while bytes("Out") - before.1 < answer as f64 {
-        assert!(std::time::Instant::now() < deadline, "{} of {answer} bytes counted", bytes("Out") - before.1);
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(
+        || bytes("Out") - before.1 >= answer as f64,
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(1),
+        format_args!("{answer} bytes counted"),
+    );
     assert_eq!((bytes("In") - before.0, bytes("Out") - before.1), (sql.len() as f64 + 1.0, answer as f64));
 
     let events = |name| counter_value("tidb_server_event_total", &[("type", name)]);
@@ -5567,11 +5410,7 @@ fn a_statement_that_does_not_compile_is_measured_as_general() {
         send_query(&mut client, sql);
         reader.set_sequence(1);
         assert_eq!(reader.read_packet().unwrap()[0], 0xff, "{sql}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while count(label) == before {
-            assert!(std::time::Instant::now() < deadline, "{sql} is not measured as {label}");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| count(label) != before, std::time::Duration::from_secs(10), std::time::Duration::from_millis(1), format_args!("{sql} is not measured as {label}"));
     }
 }
 
@@ -5616,7 +5455,7 @@ fn packets_match_go() {
         login.push(46);
         login.extend_from_slice(&[0; 23]);
         login.extend_from_slice(b"alice\0\x14");
-        login.extend_from_slice(&native_response(b"secret", &salt));
+        login.extend_from_slice(&scramble(b"secret", &salt));
         login.extend_from_slice(b"test\0mysql_native_password\0");
         write_packet(&mut client, 1, &login);
         reader.set_sequence(2);

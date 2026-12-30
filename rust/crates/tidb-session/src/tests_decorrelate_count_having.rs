@@ -26,12 +26,9 @@
 //! `(select count(1) k from t1 s where s.c1 = t1.c1 having k != 0)`
 //! statement, replayed by the difftest ratchet.
 
+use crate::tests_support::rows;
 use crate::tests_support::*;
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 /// One schema for every test: `t1` rows 1..3, `t2` groups of size 2 (a=1),
 /// size 2 with one NULL `b` (a=2), and no group at all (a=3).

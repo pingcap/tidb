@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows as strings;
+use crate::support::text_list as strings;
 
 #[test]
 fn drop_database_removes_the_check_attached_schema() {

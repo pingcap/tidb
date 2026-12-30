@@ -19,7 +19,7 @@
 //! contended key from a second transaction until the first releases it, and
 //! that the released key is then immediately lockable.
 
-use crate::realtikv_fixture::CommitMutations;
+use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use std::time::Duration;
 
 use tidb_kv::transaction::{BufferMutation, LockWaitTime};

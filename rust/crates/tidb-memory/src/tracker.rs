@@ -1766,16 +1766,8 @@ mod tests {
     // Go `TestReplaceBytesUsedForCleanupWithMemArbitrator`.
     #[test]
     fn replace_bytes_used_for_cleanup_with_mem_arbitrator() {
-        struct Recorder;
-        impl crate::RecordMemState for Recorder {
-            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let g = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(Recorder));
+        use crate::NoRecorder;
+        let g = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(NoRecorder));
         assert!(g.auto_run(
             crate::MemArbitratorActions::default(),
             crate::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -2385,16 +2377,8 @@ mod tests {
         assert!(slot.get_children_for_test().is_empty());
 
         // 4. Active arbitrator registration blocks init_in_place until detached.
-        struct NoopRecorder;
-        impl crate::RecordMemState for NoopRecorder {
-            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let arb = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(NoopRecorder));
+        use crate::NoRecorder;
+        let arb = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(NoRecorder));
         assert!(arb.auto_run(
             crate::MemArbitratorActions::default(),
             crate::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,

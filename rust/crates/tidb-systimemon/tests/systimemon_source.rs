@@ -20,7 +20,7 @@ use tidb_jemalloc as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use tidb_systimemon::start_monitor;
 
@@ -44,9 +44,6 @@ fn test_systime_monitor() {
         );
     });
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !err_triggered.load(Ordering::SeqCst) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventually(|| err_triggered.load(Ordering::SeqCst), Duration::from_secs(1), Duration::from_millis(10));
     assert!(err_triggered.load(Ordering::SeqCst));
 }

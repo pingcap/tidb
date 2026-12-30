@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_tagged_integer_rows_60 as try_sql;
+use crate::support::try_tagged_60 as try_sql;
 
 #[test]
 fn three_way_and_null_safe() {

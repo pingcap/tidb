@@ -21,16 +21,8 @@
 //! Each test installs the process loggers over its own files; nextest runs
 //! every test in its own process, so they do not share them.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{one, row_text};
 use crate::Session;
-
-fn one(session: &mut Session, sql: &str) -> String {
-    row_text(session.run(sql))
-        .into_iter()
-        .next()
-        .and_then(|row| row.into_iter().next())
-        .unwrap_or_default()
-}
 
 /// A fresh directory holding this test's log files.
 pub(crate) fn log_dir(test: &str) -> std::path::PathBuf {

@@ -19,13 +19,7 @@ use tidb_ast::{
     AlterMaskingPolicyAction, AlterTableAction, DdlStmt, MaskingPolicyRestrictOps,
     MaskingPolicyState, Stmt,
 };
-
-fn assert_parser_case(sql: &str, expected: Option<&str>) {
-    match expected {
-        Some(expected) => assert_eq!(r(sql), expected, "source SQL: {sql}"),
-        None => assert!(parse(sql).is_err(), "source SQL unexpectedly parsed: {sql}"),
-    }
-}
+use super::assert_parser_case;
 
 #[test]
 fn go_parser_test_masking_policy_cases() {

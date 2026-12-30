@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::debug_rows_with_sql as rows;
+use crate::support::debug_rows as rows;
 
 #[test]
 fn qualifier_unions_named_partitions() {

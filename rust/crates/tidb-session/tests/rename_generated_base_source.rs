@@ -3,11 +3,8 @@
 //! `checkModifyColumnWithGeneratedColumnsConstraint`,
 //! `pkg/ddl/modify_column.go:1415`) — TiDB does not rewrite the expression.
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn generated_base_column_cannot_be_renamed() {

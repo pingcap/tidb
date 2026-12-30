@@ -17,16 +17,8 @@
 //! error-code survey (`INTEGRATION_COMPARE_ERROR_CODES` over every topic).
 #![cfg(test)]
 
+use crate::tests_support::error_of;
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
 
 /// Go `executor.CreateForeignKey` refuses a temporary child table with
 /// `ErrCannotAddForeign` before resolving its columns
@@ -39,7 +31,7 @@ fn adding_a_foreign_key_to_a_global_temporary_table_is_refused_first() {
         .unwrap();
     session.run("create table t2 (a int, b int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t1_tmp add foreign key (c) references t2(a)"
         ),

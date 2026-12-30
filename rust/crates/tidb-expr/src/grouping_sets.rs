@@ -395,6 +395,7 @@ pub fn restore_gby_expression(exprs: &[Column], idxes: &[usize]) -> Vec<Expressi
 
 #[cfg(test)]
 mod tests {
+    use crate::testutil::new_function_with_mock_ctx;
     use super::*;
     use crate::schema::Schema;
     use tidb_datatype::{FieldType, FieldTypeCode};
@@ -406,12 +407,7 @@ mod tests {
     }
 
     fn plus(left: Expression, right: Expression) -> Expression {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![left, right],
-        ).unwrap()
+        new_function_with_mock_ctx("plus", vec![left, right])
     }
 
     fn longlong(value: i64) -> Expression {

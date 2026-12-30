@@ -330,22 +330,11 @@ fn parse_heap_profile_file_name(name: &str) -> Option<(&str, DateTime<FixedOffse
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemStats, RecordMemState, RuntimeMemStateV1};
+    use crate::MemStats;
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::{Arc, Mutex};
 
-    struct NoRecorder;
-
-    impl RecordMemState for NoRecorder {
-        fn load(&self) -> Result<Option<RuntimeMemStateV1>, String> {
-            Ok(None)
-        }
-
-        fn store(&self, _: &RuntimeMemStateV1) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
+    use crate::NoRecorder;
     /// Go `heapProfileTestEnv`, whose profiles go to `heap_profiles` under a
     /// new directory.
     struct Env {

@@ -2691,6 +2691,7 @@ mod value_encoding_error_tests {
 
 #[cfg(test)]
 mod version_one_index_dispatch_tests {
+    use crate::selectivity::index_range_estimate_tests::range;
     use super::*;
 
     fn index() -> tidb_stats::index::Index {
@@ -2744,16 +2745,6 @@ mod version_one_index_dispatch_tests {
         let estimate =
             get_index_row_count(&context, &[], &[], &[range], &EstimatorOptions::default(), &|_| {}).unwrap();
         assert!((estimate.est - 22.0).abs() < 1e-10, "{estimate:?}");
-    }
-
-    fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
-        Range {
-            collators: tidb_ranger::types::Collators::from_elem(Collation::Binary, low.len()),
-            low_val: low.into(),
-            high_val: high.into(),
-            low_exclude: false,
-            high_exclude: false,
-        }
     }
 
     fn topn_column(value: i64, count: u64) -> tidb_stats::column::Column {

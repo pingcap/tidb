@@ -222,6 +222,8 @@ pub mod union_scan;
 pub mod view;
 
 #[cfg(any(test, feature = "test-util"))]
+pub mod test_http;
+#[cfg(any(test, feature = "test-util"))]
 pub use ddl::run_create_table_on;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::point_get::POINT_GET_EXECUTORS_RECREATED;

@@ -838,7 +838,7 @@ stats-lease = "-1s"
     /// "keyspace name or standby mode is required for nextgen TiDB" check.
     #[test]
     fn keyspace_name_flag_reaches_the_kernel_check() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = keyspace_node_config("flag", None, &["--keyspace-name", "ks_flag"]);
@@ -851,7 +851,7 @@ stats-lease = "-1s"
     /// config-file key is honoured without the flag.
     #[test]
     fn keyspace_name_from_the_config_file_reaches_the_kernel_check() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = keyspace_node_config("file", Some("keyspace-name = \"ks_file\"\n"), &[]);
@@ -864,7 +864,7 @@ stats-lease = "-1s"
     /// config file's `keyspace-name`.
     #[test]
     fn keyspace_name_flag_wins_over_the_config_file() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = keyspace_node_config(

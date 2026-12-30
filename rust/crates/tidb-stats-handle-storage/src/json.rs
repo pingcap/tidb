@@ -760,22 +760,6 @@ mod tests {
         assert!(resident.is_none() && needed);
     }
 
-    fn column(id: i64, name: &str) -> tidb_table::column::Column {
-        tidb_table::column::Column {
-            info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                id: id,
-                name: tidb_ast::CiString::new(name.to_owned()),
-                field_type: FieldType::new(FieldTypeCode::LongLong),
-                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            }),
-            generated: None,
-            default_value: None,
-            origin_default: None,
-        }
-    }
-
     /// The v4.0-era inference: no `stats_ver` key plus a real NDV must read
     /// as version 1, or every pre-2021 fixture's histogram goes unused.
     #[test]
@@ -937,14 +921,14 @@ mod tests {
     fn json_builds_full_table_including_hidden_columns_and_fm_sketch() {
         // Go's PK-is-handle column carries `PriKeyFlag`, which
         // `TableStatsFromJSON` reads for `IsHandle`.
-        let handle = column(1, "a");
+        let handle = tidb_table::column::public_column_for_test(1, "a", FieldType::new(FieldTypeCode::LongLong));
         handle
             .info
             .write()
             .add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
         let mut schema = TableCommon::new(41, vec![handle]);
         schema.set_pk_handle_offset(0);
-        schema.add_hidden_column(column(2, "_V$_expr"));
+        schema.add_hidden_column(tidb_table::column::public_column_for_test(2, "_V$_expr", FieldType::new(FieldTypeCode::LongLong)));
         let dumped = JsonTable {
             count: 9,
             modify_count: 2,
@@ -1012,7 +996,7 @@ mod tests {
 
     #[test]
     fn zero_index_placeholder_keeps_presence_and_load_state() {
-        let schema = TableCommon::new(42, vec![column(1, "a")]);
+        let schema = TableCommon::new(42, vec![tidb_table::column::public_column_for_test(1, "a", FieldType::new(FieldTypeCode::LongLong))]);
         let stats = statistics_table_from_json(
             &schema,
             42,
@@ -1066,7 +1050,7 @@ mod tests {
     /// pseudo.
     #[test]
     fn uninitialized_placeholder_keeps_realtime_count_and_is_pseudo() {
-        let schema = TableCommon::new(41, vec![column(1, "a")]);
+        let schema = TableCommon::new(41, vec![tidb_table::column::public_column_for_test(1, "a", FieldType::new(FieldTypeCode::LongLong))]);
         let stats = statistics_table_from_json(
             &schema,
             41,

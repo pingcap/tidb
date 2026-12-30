@@ -17,7 +17,7 @@ use tidb_errno::errcode::ErrWriteConflict;
 
 #[test]
 fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     use tidb_config::config_tree::config::update_global;
@@ -1427,7 +1427,7 @@ fn tidb_current_ts_reports_the_open_transactions_timestamp() {
 
 #[test]
 fn transaction_observation_batch_text_prepared_and_failed_commit_share_history() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     use tidb_txninfo::RECORDER;

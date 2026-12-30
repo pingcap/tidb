@@ -285,6 +285,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Weak;
+    use tidb_expropt::mock::{MockInfoSchema, MockKvStore, MockSessionVars, MockSqlExecutor};
     use tidb_expropt::{
         AdvisoryLockPropReader, CurrentUserPropReader, DdlOwnerPropReader, EvalPropContext, InfoSchemaPropReader,
         KvStorePropReader, PrivilegeCheckerPropReader, SequenceOperatorPropReader,
@@ -300,98 +301,13 @@ mod tests {
         std::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
     }
 
-    #[derive(Default)]
-    struct MockSessionVars {
-        user: Mutex<Option<Arc<UserIdentity>>>,
-        active_roles: Mutex<Vec<Arc<RoleIdentity>>>,
-    }
-
-    impl ExproptSessionVars for MockSessionVars {
-        fn user(&self) -> Option<Arc<UserIdentity>> {
-            self.user.lock().unwrap().clone()
-        }
-
-        fn active_roles(&self) -> Vec<Arc<RoleIdentity>> {
-            self.active_roles.lock().unwrap().clone()
-        }
-
-        fn connection_id(&self) -> u64 {
-            0
-        }
-
-        fn last_found_rows(&self) -> u64 {
-            0
-        }
-
-        fn prev_affected_rows(&self) -> i64 {
-            0
-        }
-
-        fn prev_last_insert_id(&self) -> u64 {
-            0
-        }
-
-        fn set_last_insert_id(&self, _: u64) {}
-
-        fn get_hint_resource_group_name(&self) -> String {
-            String::new()
-        }
-    }
-
-    struct MockStore;
-    impl KvStorage for MockStore {}
-
-    struct MockSqlExecutor;
-    impl SqlExecutor for MockSqlExecutor {
-        fn parse_with_params(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            _sql: &str,
-            _arguments: &[tidb_sqlescape::SqlArg<'_>],
-        ) -> tidb_sqlexec::Result<tidb_ast::Stmt> {
-            unreachable!("session-expression test does not execute SQL")
-        }
-
-        fn exec_restricted_stmt(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            _statement: &tidb_ast::Stmt,
-            _options: &[tidb_sqlexec::OptionFuncAlias],
-        ) -> tidb_sqlexec::Result<(
-            Vec<Vec<tidb_datatype::Datum>>,
-            Vec<tidb_resolve::ResultFieldRef>,
-        )> {
-            Ok((Vec::new(), Vec::new()))
-        }
-
-        fn exec_restricted_sql(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            _options: &[tidb_sqlexec::OptionFuncAlias],
-            _sql: &str,
-            _arguments: &[tidb_sqlescape::SqlArg<'_>],
-        ) -> tidb_sqlexec::Result<(
-            Vec<Vec<tidb_datatype::Datum>>,
-            Vec<tidb_resolve::ResultFieldRef>,
-        )> {
-            Ok((Vec::new(), Vec::new()))
-        }
-    }
-
-    struct MockInfoSchema(i64);
-    impl MetaOnlyInfoSchema for MockInfoSchema {
-        fn schema_meta_version(&self) -> i64 {
-            self.0
-        }
-    }
-
     /// The mock session, Go's `mock.Context`.
     struct MockSession {
         this: Weak<MockSession>,
         vars: Arc<MockSessionVars>,
         ddl_owner: AtomicBool,
         privilege_manager: Mutex<Option<Arc<dyn PrivilegeManager>>>,
-        store: Arc<MockStore>,
+        store: Arc<MockKvStore>,
         executor: Arc<MockSqlExecutor>,
         /// Records the advisory-lock calls, so the fixture is more than a stub.
         advisory_locks: Mutex<Vec<String>>,
@@ -404,7 +320,7 @@ mod tests {
                 vars: Arc::default(),
                 ddl_owner: AtomicBool::new(false),
                 privilege_manager: Mutex::new(None),
-                store: Arc::new(MockStore),
+                store: Arc::new(MockKvStore),
                 executor: Arc::new(MockSqlExecutor),
                 advisory_locks: Mutex::new(Vec::new()),
             })

@@ -450,23 +450,11 @@ fn month_and_monthname_source_vectors() {
     .is_err());
 }
 
-struct FractionalClock;
-
-impl Columns for FractionalClock {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        // SET timestamp = 1700000000.654321 is a TypeFloat in Go and
-        // materializes this binary-float nanosecond value.
-        Some((1_700_000_000, 654_320_955, 0))
-    }
-}
-
 #[test]
 fn current_time_truncates_to_microseconds_before_fsp_rounding() {
-    let clock = FractionalClock;
+    // SET timestamp = 1700000000.654321 is a TypeFloat in Go and materializes
+    // this binary-float nanosecond value.
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_320_955, 0);
     assert_eq!(
         current_time(&[Datum::Int(6)], "curtime", &clock).unwrap(),
         Datum::new_string_datum("22:13:20.654320".to_string())
@@ -484,7 +472,9 @@ fn current_time_truncates_to_microseconds_before_fsp_rounding() {
 
 #[test]
 fn current_clock_null_fsp_follows_each_go_signature() {
-    let clock = FractionalClock;
+    // SET timestamp = 1700000000.654321 is a TypeFloat in Go and materializes
+    // this binary-float nanosecond value.
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_320_955, 0);
     assert_eq!(now(&[Datum::Null], &clock), now(&[Datum::Int(0)], &clock));
     assert_eq!(
         utc_timestamp(&[Datum::Null], &clock),
@@ -838,7 +828,7 @@ fn str_to_date_source_vectors() {
 /// (master answers NULL).
 #[test]
 fn str_to_date_punctuation_token_uses_go_unicode_categories() {
-    let relaxed = Modes(tidb_datatype::DateModes {
+    let relaxed = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
         no_zero_date: false,
         no_zero_in_date: true,
         allow_invalid_dates: false,
@@ -877,20 +867,6 @@ fn str_to_date_exhausted_tokens_preserve_go_meridiem_fix_state() {
     );
 }
 
-/// A session whose `sql_mode` bits are chosen per test; everything else
-/// is [`crate::NoColumns`]' defaults.
-struct Modes(tidb_datatype::DateModes);
-
-impl Columns for Modes {
-    fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn date_modes(&self) -> tidb_datatype::DateModes {
-        self.0
-    }
-}
-
 /// `TestIssue9732`, recorded VERBATIM in
 /// `tests/integrationtest/r/expression/issues.result`: the SAME six
 /// partial-format calls answer NULL under the default `sql_mode` and a
@@ -912,7 +888,7 @@ impl Columns for Modes {
 /// not the "in date" one that reads like the obvious candidate.
 #[test]
 fn str_to_date_partial_formats_follow_no_zero_date() {
-    let relaxed = Modes(tidb_datatype::DateModes {
+    let relaxed = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
         no_zero_date: false,
         no_zero_in_date: true,
         allow_invalid_dates: false,
@@ -973,7 +949,7 @@ fn str_to_date_day_of_month_follows_allow_invalid_dates() {
     );
     assert_eq!(
         call("str_to_date", &args,
-            &Modes(tidb_datatype::DateModes {
+            &tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
                 no_zero_date: true,
                 no_zero_in_date: true,
                 allow_invalid_dates: true,
@@ -1301,18 +1277,6 @@ fn week_source_vectors() {
 /// by the session before it reaches this interface.
 #[test]
 fn test_week_without_mode_sig() {
-    struct Mode(i64);
-
-    impl Columns for Mode {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn default_week_format(&self) -> i64 {
-            self.0
-        }
-    }
-
     for (date, mode, expected) in [
         ("2008-02-20", 0, 7),
         ("2000-12-31", 0, 53),
@@ -1321,7 +1285,7 @@ fn test_week_without_mode_sig() {
         ("2008-02-20", 0, 7),
     ] {
         assert_eq!(
-            crate::tests::eval_builtin_func("WEEK", &datetime_str_arg(date), &Mode(mode))
+            crate::tests::eval_builtin_func("WEEK", &datetime_str_arg(date), &tidb_expropt::mock::Context::default().with_default_week_format(mode))
                 .expect("WEEK must dispatch")
                 .expect("source row must evaluate"),
             Datum::Int(expected),

@@ -15,27 +15,13 @@
 //! Go `pkg/planner/core/tests/pointget/point_get_plan_test.go` over the
 //! cop-backed TestKit stack.
 
+use super::sql_kit::explain_brief;
 use super::*;
 
 fn session(stack: &UnistoreClusterStack, connection: u64) -> Session {
     let mut session = stack.factory.open_session(session_context(connection)).expect("session opens");
     rows(&mut session, "use test");
     session
-}
-
-/// EXPLAIN brief rows with the plan ids dropped from the operator names.
-fn explain_brief(tk: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    displayed(rows(tk, &format!("explain format = 'brief' {sql}")))
-        .into_iter()
-        .map(|mut row| {
-            if let Some((name, id)) = row[0].rsplit_once('_') {
-                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
-                    row[0] = name.to_owned();
-                }
-            }
-            row
-        })
-        .collect()
 }
 
 fn plan_tree(session: &mut Session, sql: &str) -> Vec<String> {

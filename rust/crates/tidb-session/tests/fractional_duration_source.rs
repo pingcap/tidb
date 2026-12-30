@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_tagged_rows_70 as try_sql;
+use crate::support::try_tagged_70 as try_sql;
 
 #[test]
 fn microsecond_fields() {

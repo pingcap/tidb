@@ -29,15 +29,9 @@
 
 #![cfg(test)]
 
+use crate::tests_support::error_of;
 use crate::tests_support::*;
 use crate::*;
-
-/// The `(code, message)` a failed statement reports on the wire.
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).expect_err(sql);
-    let mysql = error.to_mysql_error();
-    (mysql.code, mysql.message)
-}
 
 /// Go `set tidb_enable_fast_table_check`: `FastCheckTableExec` (the
 /// default) or `CheckTableExec`.

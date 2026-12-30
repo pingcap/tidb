@@ -38,8 +38,9 @@ tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
 tidb-servermemorylimit = { path = ".", features = ["failpoints", "intest", "testexport"] }

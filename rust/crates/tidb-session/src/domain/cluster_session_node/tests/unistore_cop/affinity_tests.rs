@@ -16,6 +16,7 @@
 //! of CREATE, ALTER, TRUNCATE TABLE and TRUNCATE PARTITION jobs, including
 //! the ones that fail or are cancelled.
 
+use crate::testkit::affinity_policies;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64};
@@ -1357,15 +1358,6 @@ fn alter_affinity_policy(
     partitions: &[&str],
 ) -> Result<(), String> {
     deliver_job(tk, affinity_policy_job(stack, table, policy, partitions))
-}
-
-/// Go `affinityPolicies`: the balance policy of each group in PD, or
-/// "missing" for a group PD does not have.
-fn affinity_policies(ids: &[String]) -> Vec<String> {
-    let groups = tidb_domain_affinity::get_groups(ids).unwrap();
-    ids.iter()
-        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.balance_policy.clone()))
-        .collect()
 }
 
 /// Go `affinityGroupIDsOf`: a table's group IDs in partition order.

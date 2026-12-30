@@ -148,15 +148,6 @@ fn check(record: &[i64], ids: &[i64]) {
     }
 }
 
-/// Go `require.Eventually` with its 10 s and 10 ms.
-fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !condition() {
-        assert!(std::time::Instant::now() < deadline, "{what}");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 /// Go `TestDDLReorgTaskConcurrencyLimit`.
 #[test]
 fn test_ddl_reorg_task_concurrency_limit() {
@@ -198,16 +189,16 @@ fn test_ddl_reorg_task_concurrency_limit() {
             std::thread::spawn(move || worker.must_exec(&format!("alter table test.t{i} add index idx(a)")))
         })
         .collect();
-    eventually("every index job is queued", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         tk.must_query("select count(*) from mysql.tidb_ddl_job where reorg = 1").rows()[0][0] == total.to_string()
-    });
+    }, std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "every index job is queued");
     // A later general DDL can finish only after the scheduler has considered
     // the earlier index jobs.
     tk.must_exec("create table at_default (a int)");
     assert_eq!(dispatched.load(SeqCst), default_limit);
 
     tk.must_exec(&format!("set global tidb_ddl_reorg_task_concurrency_limit = {}", default_limit + 1));
-    eventually("a higher limit admits one more job", || dispatched.load(SeqCst) == default_limit + 1);
+    tidb_goruntime::testify::eventuallyf(|| dispatched.load(SeqCst) == default_limit + 1, std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "a higher limit admits one more job");
 
     tk.must_exec("set global tidb_ddl_reorg_task_concurrency_limit = 0");
     tk.must_exec("create table after_reset (a int)");
@@ -221,7 +212,7 @@ fn test_ddl_reorg_task_concurrency_limit() {
         }
     });
     release.send(()).unwrap();
-    eventually("the released worker returns", || returned.load(SeqCst));
+    tidb_goruntime::testify::eventuallyf(|| returned.load(SeqCst), std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "the released worker returns");
     // The default number of jobs are still running, so the free slot must
     // stay idle.
     tk.must_exec("create table after_completion (a int)");
@@ -229,7 +220,7 @@ fn test_ddl_reorg_task_concurrency_limit() {
     // Dropping below the default limit must admit the last job without
     // another SET GLOBAL.
     release.send(()).unwrap();
-    eventually("the last job is admitted", || dispatched.load(SeqCst) == total);
+    tidb_goruntime::testify::eventuallyf(|| dispatched.load(SeqCst) == total, std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "the last job is admitted");
     drop(release);
     for worker in workers {
         worker.join().unwrap();

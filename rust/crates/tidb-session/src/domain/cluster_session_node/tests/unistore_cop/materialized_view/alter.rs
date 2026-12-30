@@ -16,21 +16,8 @@
 
 use super::create::new_mview_test_kit;
 use super::*;
-
-fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
-    (stack, users, tk)
-}
-
-fn user_session(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, connection_id: u64, user: &str) -> Session {
-    let mut session = stack
-        .factory
-        .open_session(super::super::super::node_fixture::session_context_with_identity(connection_id, log_in(users, user)))
-        .unwrap();
-    must_exec_all(&mut session, &["set tidb_mview_enable = on"]);
-    session
-}
+use super::mview_test_kit;
+use super::user_session;
 
 fn decode_job(hex: &str) -> tidb_model::Job {
     let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
@@ -315,11 +302,7 @@ fn test_materialized_view_ddl_protects_min_max_supporting_base_table_indexes_aga
     blocked.wait_for("the first drop index job to pause");
     let mut tk2 = new_mview_test_kit(&stack, 2804);
     let second = std::thread::spawn(move || answer(&mut tk2, "drop index idx_ba on t_concurrent_drop_idx"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") != "2" {
-        assert!(std::time::Instant::now() < deadline, "the second drop index job was never queued");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
-    }
+    tidb_goruntime::testify::eventuallyf(|| single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") == "2", std::time::Duration::from_secs(5), std::time::Duration::from_millis(50), "the second drop index job was never queued");
     drop(resume);
     assert_eq!(first.join().unwrap(), "OK");
     assert_min_max_refusal(&second.join().unwrap(), "mv_concurrent_drop_idx");

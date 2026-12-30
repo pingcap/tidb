@@ -517,6 +517,7 @@ impl PitrCollector {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_storage::HookedStorage;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::*;
@@ -747,7 +748,17 @@ mod tests {
     fn test_prepare_mig_writes_operation_metadata() {
         let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let w = Arc::clone(&writes);
-        let wrap = move |s: Arc<dyn Storage>| -> Arc<dyn Storage> { Arc::new(CaptureStorage { inner: s, writes: Arc::clone(&w), fail_write_path: Mutex::new(String::new()) }) };
+        let wrap = move |s: Arc<dyn Storage>| -> Arc<dyn Storage> { 
+            let w = Arc::clone(&w);
+            Arc::new(HookedStorage {
+                inner: s,
+                on_write: Box::new(move |_, data| {
+                    w.lock().unwrap().push(data.to_vec());
+                    Ok(())
+                }),
+                on_close: Box::new(|| {}),
+            })
+        };
         let coll = new_coll_with_task_storage("TestPiTRCollectorPrepareMigWritesOperationMetadata", Some(&wrap));
         coll.inner().prepare_mig(&coll.cx).unwrap();
         let metas: Vec<tidb_objstore::locking::LockMeta> = writes
@@ -768,21 +779,28 @@ mod tests {
     /// preparation on the next batch`: a failed publication is retried.
     #[test]
     fn test_retry_failed_preparation_on_the_next_batch() {
-        let holder: Arc<Mutex<Option<Arc<CaptureStorage>>>> = Arc::default();
-        let h = Arc::clone(&holder);
+        let fail_write_path = Arc::new(Mutex::new(String::new()));
+        let fail = Arc::clone(&fail_write_path);
         let wrap = move |s: Arc<dyn Storage>| -> Arc<dyn Storage> {
-            let c = Arc::new(CaptureStorage { inner: s, writes: Arc::default(), fail_write_path: Mutex::new(String::new()) });
-            *h.lock().unwrap() = Some(Arc::clone(&c));
-            c
+            let fail = Arc::clone(&fail);
+            Arc::new(HookedStorage {
+                inner: s,
+                on_write: Box::new(move |name, _| {
+                    if *fail.lock().unwrap() == name {
+                        return Err(tidb_objstore::Error::other("injected metadata write failure"));
+                    }
+                    Ok(())
+                }),
+                on_close: Box::new(|| {}),
+            })
         };
         let coll = new_coll_with_task_storage("retry", Some(&wrap));
-        let storage = holder.lock().unwrap().clone().unwrap();
-        *storage.fail_write_path.lock().unwrap() = coll.inner().meta_path();
+        *fail_write_path.lock().unwrap() = coll.inner().meta_path();
         let batch = [backup_file_set(&[], &[(1, 10)])];
         let err = coll.start_restore_batch(&batch).err().unwrap();
         assert!(err.to_string().contains("injected metadata write failure"), "{err}");
         assert!(coll.ext_full_bkups().is_empty());
-        storage.fail_write_path.lock().unwrap().clear();
+        fail_write_path.lock().unwrap().clear();
         coll.must_start_restore_batch(&batch)().unwrap();
         let ext = coll.ext_full_bkups();
         assert_eq!(ext.len(), 1);
@@ -792,70 +810,5 @@ mod tests {
         assert_eq!(ext.len(), 1);
         coll.require_rewrite(&ext[0], &[(1, 10), (2, 20)]);
         coll.done();
-    }
-
-    /// Go `lockCaptureStorage`: records the writes and fails one path.
-    struct CaptureStorage {
-        inner: Arc<dyn Storage>,
-        writes: Arc<Mutex<Vec<Vec<u8>>>>,
-        fail_write_path: Mutex<String>,
-    }
-
-    impl Storage for CaptureStorage {
-        fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> tidb_objstore::error::Result<()> {
-            if *self.fail_write_path.lock().unwrap() == name {
-                return Err(tidb_objstore::Error::other("injected metadata write failure"));
-            }
-            self.writes.lock().unwrap().push(data.to_vec());
-            self.inner.write_file(ctx, name, data)
-        }
-        fn read_file(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<Vec<u8>> {
-            self.inner.read_file(ctx, name)
-        }
-        fn file_exists(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<bool> {
-            self.inner.file_exists(ctx, name)
-        }
-        fn delete_file(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<()> {
-            self.inner.delete_file(ctx, name)
-        }
-        fn open(
-            &self,
-            ctx: &Context,
-            path: &str,
-            option: Option<&tidb_objstore::storeapi::ReaderOption>,
-        ) -> tidb_objstore::error::Result<Box<dyn tidb_objstore::objectio::Reader>> {
-            self.inner.open(ctx, path, option)
-        }
-        fn delete_files(&self, ctx: &Context, names: &[String]) -> tidb_objstore::error::Result<()> {
-            self.inner.delete_files(ctx, names)
-        }
-        fn walk_dir(
-            &self,
-            ctx: &Context,
-            opt: Option<&tidb_objstore::storeapi::WalkOption>,
-            f: &mut dyn FnMut(&str, i64) -> tidb_objstore::error::Result<()>,
-        ) -> tidb_objstore::error::Result<()> {
-            self.inner.walk_dir(ctx, opt, f)
-        }
-        fn uri(&self) -> String {
-            self.inner.uri()
-        }
-        fn create(
-            &self,
-            ctx: &Context,
-            path: &str,
-            option: Option<&tidb_objstore::storeapi::WriterOption>,
-        ) -> tidb_objstore::error::Result<Box<dyn tidb_objstore::objectio::Writer>> {
-            self.inner.create(ctx, path, option)
-        }
-        fn rename(&self, ctx: &Context, old_file_name: &str, new_file_name: &str) -> tidb_objstore::error::Result<()> {
-            self.inner.rename(ctx, old_file_name, new_file_name)
-        }
-        fn presign_file(&self, ctx: &Context, file_name: &str, expire: Duration) -> tidb_objstore::error::Result<String> {
-            self.inner.presign_file(ctx, file_name, expire)
-        }
-        fn as_copier(&self) -> Option<&dyn tidb_objstore::storeapi::Copier> {
-            self.inner.as_copier()
-        }
     }
 }

@@ -24,7 +24,7 @@ use super::*;
 #[test]
 fn a_commit_checks_the_schema_of_the_tables_it_only_locked() {
     // NextGen refuses to turn metadata locks off.
-    if tidb_config_kerneltype::is_next_gen() || crate::domain::isolate_process_globals() {
+    if tidb_config_kerneltype::is_next_gen() || tidb_intest::isolate_process_globals() {
         return;
     }
     let (stack, _users) = cop_backed_stack();

@@ -29,8 +29,7 @@ use tidb_gocontext::Context;
 use super::Manager;
 use crate::interface::{
     clear_cleaner_factory, register_cleaner_factory, register_scheduler_clean_up_factory, BatchCleaner, CleanUpRoutine,
-    Cleaner, Error, Param,
-};
+    Cleaner, Error, };
 use crate::mock::{
     new_session_pool_for_store, MockExtension, MockRuntime, MockRuntimeHandle, MockScheduler, MockServer, MockServerInfo,
     MockSession, MockTaskManager,
@@ -216,11 +215,7 @@ fn test_scheduler_clean_task() {
     };
     started_rx.recv_timeout(Duration::from_secs(3)).expect("cleanup task loop did not run immediately");
     cancel.cancel();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while !loop_done.is_finished() {
-        assert!(std::time::Instant::now() < deadline, "cleanup task loop did not stop");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| loop_done.is_finished(), Duration::from_secs(3), Duration::from_millis(10), "cleanup task loop did not stop");
     loop_done.join().unwrap();
     task_mgr.assert_satisfied();
 }
@@ -478,11 +473,6 @@ impl CrossKeyspaceStartCase {
     }
 }
 
-fn same_runtime(param: &Param, handle: &Arc<MockRuntimeHandle>) -> bool {
-    let runtime = param.task_runtime.as_ref().expect("the manager hands the task runtime");
-    std::ptr::addr_eq(Arc::as_ptr(runtime), Arc::as_ptr(handle))
-}
-
 /// Go `TestStartSchedulerCrossKeyspaceRuntime`.
 #[test]
 fn test_start_scheduler_cross_keyspace_runtime() {
@@ -500,7 +490,7 @@ fn test_start_scheduler_cross_keyspace_runtime() {
                 TASK_TYPE_EXAMPLE.clone(),
                 Arc::new(move |_, got_task, param| {
                     assert_eq!(got_task.base.id, task_id);
-                    assert!(same_runtime(&param, &runtime_handle));
+                    assert!(runtime_handle.is(param.task_runtime.as_ref()));
                     assert_eq!(param.task_runtime.as_ref().unwrap().store_keyspace(), "user_ks");
                     let scheduler = Arc::new(MockScheduler::new(got_task));
                     scheduler.ext.expect("Init", Ok::<(), Error>(()));
@@ -542,7 +532,7 @@ fn test_start_scheduler_cross_keyspace_runtime() {
             register_scheduler_factory(
                 TASK_TYPE_EXAMPLE.clone(),
                 Arc::new(move |_, got_task, param| {
-                    assert!(same_runtime(&param, &runtime_handle));
+                    assert!(runtime_handle.is(param.task_runtime.as_ref()));
                     assert_eq!(param.task_runtime.as_ref().unwrap().store_keyspace(), "user_ks");
                     let scheduler = MockScheduler::new(got_task);
                     scheduler.ext.expect("Init", Err::<(), Error>(plain("init failed")));
@@ -627,11 +617,7 @@ fn test_fast_respond_no_need_resource_task_when_schedulers_reach_limit() {
         expect_task(&task_mgr, &task2_reverted);
 
         mgr.start_schedulers(vec![task1, task2]).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while !cancel_called.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(std::time::Instant::now() < deadline, "{state}: the no-resource task was not scheduled");
-            tidb_goruntime::proc::sleep(Duration::from_millis(100));
-        }
+        tidb_goruntime::testify::eventuallyf(|| cancel_called.load(std::sync::atomic::Ordering::SeqCst), Duration::from_secs(15), Duration::from_millis(100), format_args!("{state}: the no-resource task was not scheduled"));
         drop(ch_tx);
         wait_schedulers(&mgr);
         task_mgr.assert_satisfied();

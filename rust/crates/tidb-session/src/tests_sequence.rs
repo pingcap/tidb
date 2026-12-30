@@ -16,6 +16,7 @@
 //! (which `tidb_table::sequence` covers). Every expectation is a value or
 //! message captured from real TiDB.
 
+use crate::tests_support::error_of;
 use crate::tests_support::*;
 use crate::*;
 
@@ -24,13 +25,6 @@ fn scalar(session: &mut Session, sql: &str) -> String {
     let (_, rows) = query_text(session, sql);
     assert_eq!(rows.len(), 1, "{sql}");
     rows[0][0].clone()
-}
-
-/// The `(code, message)` a failed statement reports on the wire.
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).expect_err(sql);
-    let mysql = error.to_mysql_error();
-    (mysql.code, mysql.message)
 }
 
 /// The corpus fixture, end to end:

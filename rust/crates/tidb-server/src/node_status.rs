@@ -944,11 +944,12 @@ pub(crate) mod tests {
                 .unwrap();
             state
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while job_state().as_deref() != Some("paused") {
-            assert!(std::time::Instant::now() < deadline, "the job is not paused: {:?}", job_state());
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
-        }
+        tidb_goruntime::testify::eventuallyf(
+            || job_state().as_deref() == Some("paused"),
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(50),
+            "the job is not paused",
+        );
         assert!(!ddl.is_finished());
 
         // test upgrade show for 1 server

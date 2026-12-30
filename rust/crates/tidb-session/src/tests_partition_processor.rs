@@ -24,6 +24,7 @@
 
 use crate::tests_support::row_text;
 use crate::Session;
+use crate::tests_support::partitions;
 
 /// Every plan line, joined by tabs, so a test can assert over the whole
 /// printed tree rather than one column of it.
@@ -31,25 +32,6 @@ fn plan_lines(session: &mut Session, sql: &str) -> Vec<String> {
     row_text(session.run(sql))
         .into_iter()
         .map(|row| row.join("\t"))
-        .collect()
-}
-
-/// The partitions an `EXPLAIN` names, in plan order.
-///
-/// Read per CELL rather than per line: the access object is one column
-/// (`table:t2, partition:p1`), so splitting a tab-joined line on `", "`
-/// would carry the next column into the name.
-fn partitions(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .filter_map(|row| {
-            row.iter()
-                .find_map(|cell| {
-                    cell.split(", ")
-                        .find_map(|part| part.strip_prefix("partition:"))
-                })
-                .map(str::to_owned)
-        })
         .collect()
 }
 

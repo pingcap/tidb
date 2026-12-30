@@ -5,24 +5,13 @@
 use tidb_session::Session;
 
 fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                        tidb_datatype::Datum::String(string) => String::from_utf8_lossy(string.bytes()).into_owned(),
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        tidb_datatype::Datum::Null => "Null".to_owned(),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect(),
-        other => panic!("expected rows, got {other:?}"),
-    }
+    crate::support::lines(session, sql, |d| match d {
+        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        tidb_datatype::Datum::String(string) => String::from_utf8_lossy(string.bytes()).into_owned(),
+        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
+        tidb_datatype::Datum::Null => "Null".to_owned(),
+        other => format!("{other:?}"),
+    }, "|")
 }
 
 #[test]

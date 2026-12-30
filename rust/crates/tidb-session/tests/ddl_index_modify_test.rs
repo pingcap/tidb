@@ -153,11 +153,7 @@ fn test_cancel_ddl_stops_analyze() {
 
     let mut other = tk.new_tk();
     let ddl = std::thread::spawn(move || tk.must_exec_to_err("alter table t add index idx_a(a)"));
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while job_id.load(Ordering::SeqCst) == 0 {
-        assert!(std::time::Instant::now() < deadline, "the ANALYZE did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| job_id.load(Ordering::SeqCst) != 0, Duration::from_secs(60), Duration::from_millis(10), "the ANALYZE did not start");
     other.must_exec(&format!("admin cancel ddl jobs {}", job_id.load(Ordering::SeqCst)));
     let error = ddl.join().expect("the DDL answers an error");
     assert!(error.message.contains("Cancelled DDL job"), "{}", error.message);

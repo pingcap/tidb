@@ -20,7 +20,7 @@ use tidb_planner::optimize::PlanCacheContext as _;
 use tidb_executor::compiler::PreparedAstCompile;
 use tidb_datatype::Datum;
 
-use crate::tests_support::row_text;
+use crate::tests_support::{row_text, show_warnings};
 use crate::Session;
 
 #[test]
@@ -2275,10 +2275,6 @@ fn a_plan_reading_now_is_reused() {
     assert_eq!(last_plan_from_cache(&mut session), [["1"]]);
 }
 
-fn warnings(session: &mut Session) -> Vec<Vec<String>> {
-    row_text(session.run("show warnings"))
-}
-
 /// Go's `PlanCacheTracker.SetSkipPlanCache` warns why an EXECUTE skipped the
 /// prepared plan cache; the reason had been recorded silently.
 #[test]
@@ -2290,7 +2286,7 @@ fn a_skipped_execute_says_why() {
     session.run("set tidb_enable_plan_cache_for_param_limit = off").unwrap();
     session.run("execute l using @n").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2315,7 +2311,7 @@ fn explain_format_plan_cache_plans_through_the_cache() {
         .run("explain format = 'plan_cache' select * from (select * from t) tx")
         .unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2438,7 +2434,7 @@ fn bit_column_in_drops_a_negative_parameter_without_caching() {
         .unwrap();
     session.run("EXECUTE stmt USING @a,@b,@c,@d,@e,@f").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2598,7 +2594,7 @@ fn an_empty_index_range_plans_a_table_dual() {
     session.run("set @a=-32373, @b='545:50:46.85487'").unwrap();
     session.run("execute stmt using @a, @b").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2671,7 +2667,7 @@ fn a_rebuild_that_skips_the_cache_refuses_the_hit() {
     session.run("set @x='x'").unwrap();
     session.run("execute stmt using @x, @x, @x, @x").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2699,7 +2695,7 @@ fn ignore_plan_cache_hints_say_where_they_came_from() {
         .unwrap();
     session.run("execute st using @a").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2711,7 +2707,7 @@ fn ignore_plan_cache_hints_say_where_they_came_from() {
         .unwrap();
     session.run("execute st using @a").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2740,7 +2736,7 @@ fn a_prefix_index_plan_fails_its_rebuild_on_the_next_hit() {
     session.run("execute st using @a").unwrap();
     session.run("execute st using @a").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2769,7 +2765,7 @@ fn an_empty_index_merge_partial_is_a_full_scan_the_cache_refuses() {
         .unwrap();
     session.run("execute stmt using @a,@b,@c,@d,@e,@f").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2795,7 +2791,7 @@ fn a_recursive_cte_seed_over_a_parameter_is_cached() {
         row_text(session.run("execute stmt using @d, @a")),
         [["1"], ["2"], ["3"], ["4"], ["5"]]
     );
-    assert!(warnings(&mut session).is_empty());
+    assert!(show_warnings(&mut session).is_empty());
     assert_eq!(
         row_text(session.run("execute stmt using @d, @b")),
         [["1"], ["2"], ["3"], ["4"]]
@@ -2855,7 +2851,7 @@ fn an_empty_index_merge_partial_reads_nothing() {
     assert_eq!(cache_flag(&mut session), "1");
     assert!(row_text(session.run("execute s3 using @b3,@a3")).is_empty());
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [
             [
                 "Warning",

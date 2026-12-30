@@ -497,22 +497,17 @@ mod tests {
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     fn column(offset: usize, name: &str) -> SourceColumn {
-        tidb_table::column::Column {
-            info: tidb_model::GoShared::new({
-                let info = tidb_model::ColumnInfo {
-                    id: offset as i64 + 1,
-                    name: tidb_ast::CiString::new(name.to_owned()),
-                    offset: (offset) as i64,
-                    field_type: FieldType::new(FieldTypeCode::LongLong),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info
-            }),
-            generated: None,
-            default_value: None,
-            origin_default: None,
-        }
+        tidb_table::column::Column::new(tidb_model::GoShared::new({
+            let info = tidb_model::ColumnInfo {
+                id: offset as i64 + 1,
+                name: tidb_ast::CiString::new(name.to_owned()),
+                offset: (offset) as i64,
+                field_type: FieldType::new(FieldTypeCode::LongLong),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info
+        }))
     }
 
     /// `t (a BIGINT PRIMARY KEY, b BIGINT)`: `a` is the int handle.

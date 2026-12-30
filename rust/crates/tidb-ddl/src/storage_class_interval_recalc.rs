@@ -421,7 +421,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::NaiveDateTime;
 
@@ -430,7 +430,7 @@ mod tests {
     }
 
     /// Go `buildStorageClassTableInfo`.
-    fn table_info(sql: &str) -> TableInfo {
+    pub(crate) fn table_info(sql: &str) -> TableInfo {
         let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql} is DDL") };
         let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else { panic!("{sql} creates a table") };
         tidb_ddl_build::table_info_build::build_table_info_from_ast(

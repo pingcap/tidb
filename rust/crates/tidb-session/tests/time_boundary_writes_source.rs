@@ -5,22 +5,10 @@
 use tidb_session::Session;
 
 fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Duration(d) => format!("{d}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows, got {other:?}"),
-    }
+    crate::support::lines(session, sql, |d| match d {
+        tidb_datatype::Datum::Duration(d) => format!("{d}"),
+        other => format!("{other:?}"),
+    }, "|").join(";")
 }
 
 fn setup(session: &mut Session) {

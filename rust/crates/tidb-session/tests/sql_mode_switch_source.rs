@@ -5,7 +5,7 @@
 
 use tidb_session::Session;
 
-use crate::support::quoted_string_integer_rows_with_sql as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn strict_failure_then_relaxed_success_in_one_session() {

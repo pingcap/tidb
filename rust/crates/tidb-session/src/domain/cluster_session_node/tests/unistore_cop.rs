@@ -20,6 +20,7 @@
 //! client -- never fails in-tree. This module builds the same stack `--store unistore`
 //! boots and pins those plans.
 
+use crate::tests_support::mask_durations;
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use crate::domain::cluster_session_node::DomainSessions as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
@@ -402,11 +403,7 @@ fn a_ddl_step_announces_its_version_to_the_reload_loop() {
     let mut session = stack.factory.open_session(session_context(131)).unwrap();
     let before = stack.workers.reloader.stats().nudged;
     rows(&mut session, "create table test.announce_t (a int)");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while stack.workers.reloader.stats().nudged == before {
-        assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
-    }
+    tidb_goruntime::testify::eventuallyf(|| stack.workers.reloader.stats().nudged != before, std::time::Duration::from_secs(3), std::time::Duration::from_millis(5), "no schema version was announced to the reload loop");
 }
 
 /// A node over a store bootstrapped in either kernel's layout serves the
@@ -417,7 +414,7 @@ fn a_ddl_step_announces_its_version_to_the_reload_loop() {
 #[test]
 fn a_node_serves_a_store_of_either_layout_by_name() {
     use crate::mysql_bootstrap::BootstrapLayout;
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     for (layout, first_user_table) in [
@@ -579,7 +576,7 @@ fn expression_defaults_and_the_clustered_mode_follow_go() {
 
 #[test]
 fn shared_session_activation_inherits_globals_and_obeys_set() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
@@ -1525,20 +1522,12 @@ fn uninitialized_statistics_remain_hidden_and_pseudo() {
 /// that grant, which the statement summary records.
 #[test]
 fn statement_summary_records_the_memory_arbitration_wait() {
-    struct Recorder;
-    impl tidb_memory::RecordMemState for Recorder {
-        fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
-            Ok(None)
-        }
-        fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
-            Ok(())
-        }
-    }
+    use tidb_memory::NoRecorder;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(82)).expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE arb (id BIGINT PRIMARY KEY)");
-    let arbitrator = tidb_memory::MemArbitrator::new(1 << 30, 4, 3, 0, Box::new(Recorder));
+    let arbitrator = tidb_memory::MemArbitrator::new(1 << 30, 4, 3, 0, Box::new(NoRecorder));
     assert!(arbitrator.auto_run(
         tidb_memory::MemArbitratorActions::default(),
         tidb_memory::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -6768,11 +6757,7 @@ fn the_sysvar_reload_reads_a_peers_row_through_the_domains_sessions_as_go() {
     );
     let reloads = stack.loops.sysvar_reloader.stats().reloads;
     stack.loops.sysvar_reloader.waker().nudge();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack.loops.sysvar_reloader.stats().reloads == reloads {
-        assert!(std::time::Instant::now() < deadline, "the sysvar reload did not run");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| stack.loops.sysvar_reloader.stats().reloads != reloads, Duration::from_secs(5), Duration::from_millis(10), "the sysvar reload did not run");
     assert_eq!(
         displayed(rows(&mut session, "SELECT @@global.tidb_mem_quota_query")),
         [["536870912"]]
@@ -7115,29 +7100,6 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
     rows(&mut session, "set global tidb_enable_foreign_key = OFF");
     assert_eq!(displayed(rows(&mut session, "select @@global.tidb_enable_foreign_key")), [["0"]]);
     rows(&mut session, "set global tidb_enable_foreign_key = ON");
-}
-
-fn mask_durations(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
-        out.push_str(&rest[..start]);
-        let number = rest[start..]
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .map_or(rest.len(), |end| start + end);
-        match ["ns", "µs", "ms", "s"].into_iter().find(|unit| rest[number..].starts_with(unit)) {
-            Some(unit) => {
-                out.push('D');
-                rest = &rest[number + unit.len()..];
-            }
-            None => {
-                out.push_str(&rest[start..number]);
-                rest = &rest[number..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Go `SessionVars.InTxn` under autocommit=0: the pending transaction a

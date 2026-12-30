@@ -46,9 +46,6 @@ pub mod new_domain;
 pub mod unistore_node;
 pub mod mock_store;
 
-#[cfg(test)]
-use tidb_test_isolation::isolate_process_globals;
-
 
 
 

@@ -893,6 +893,7 @@ fn get_svr_info_for_log(info: &ServerInfo) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tidb_logutil::capture_log;
     use std::collections::BTreeMap;
 
     use std::sync::atomic::{
@@ -1400,20 +1401,12 @@ mod tests {
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/bb"));
             // The watch applies both deletes before job 3's injected
             // compaction, so it is job 3's own event the failpoint fails.
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while syncer
+            tidb_goruntime::testify::eventuallyf(|| !syncer
                 .job_node_versions
                 .lock()
                 .unwrap()
                 .get(&2)
-                .is_some_and(|item| item.len() != 0)
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "job 2's deletes must reach the syncer"
-                );
-                tidb_goruntime::proc::sleep(Duration::from_millis(5));
-            }
+                .is_some_and(|item| item.len() != 0), Duration::from_secs(5), Duration::from_millis(5), "job 2's deletes must reach the syncer");
         }
 
         // job 3 is matched after restart from a compaction error
@@ -1791,23 +1784,6 @@ mod tests {
             .store(0, AtomicOrdering::Release);
         put_kv_to_etcd_mono(&ctx, &etcd, 3, "testKey", "1").unwrap();
         assert_eq!(Some(b"1".to_vec()), etcd.get_value("testKey"));
-    }
-
-    /// Points the global logger at a fresh file and returns the file.
-    fn capture_log(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "tidb-{name}-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut file = tidb_logutil::new_file_log_config(300);
-        file.filename = path.to_string_lossy().into_owned();
-        let config = tidb_logutil::new_log_config("info", "text", "", "", file, false);
-        tidb_logutil::init_logger(&config).unwrap();
-        path
     }
 
     /// Go `isUpdatedLatestVersion`'s two lines, with `strconv.Atoi`'s error.

@@ -22,45 +22,9 @@
 use crate::support::testkit::TestKit;
 use tidb_infoschema::TableEntry;
 use tidb_table::tables::TableCommon;
-
-/// Go `tbl.Meta().ForeignKeys` (the public ones), in the shapes the
-/// assertions read.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-struct ForeignKeyView {
-    version: i64,
-    name: String,
-    cols: Vec<String>,
-    ref_schema: String,
-    ref_table: String,
-    ref_cols: Vec<String>,
-    on_delete: tidb_ast::ReferOptionType,
-    on_update: tidb_ast::ReferOptionType,
-}
-
-fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
-    let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
-    };
-    table
-        .meta()
-        .read()
-        .foreign_keys
-        .iter_deref()
-        .map(|fk| fk.read().clone())
-        .filter(|fk| fk.state == tidb_model::SchemaState::PUBLIC)
-        .map(|fk| ForeignKeyView {
-            version: fk.version,
-            name: fk.name.original().to_owned(),
-            cols: names(fk.cols.snapshot()),
-            ref_schema: fk.ref_schema.original().to_owned(),
-            ref_table: fk.ref_table.original().to_owned(),
-            ref_cols: names(fk.ref_cols.snapshot()),
-            on_delete: fk.on_delete.into(),
-            on_update: fk.on_update.into(),
-        })
-        .collect()
-}
+use crate::support::ForeignKeyView;
+use crate::support::foreign_keys;
+use crate::support::referred_foreign_keys;
 
 /// Go `getTableInfo(t, dom, db, table)`: the storage-backed table as the
 /// domain's current schema holds it.
@@ -69,32 +33,6 @@ fn table_info(tk: &TestKit, db: &str, table: &str) -> TableCommon {
         TableEntry::Kv(table) => (*table).clone(),
         other => panic!("expected a storage-backed table {db}.{table}, got {other:?}"),
     }
-}
-
-/// Go `getTableInfoReferredForeignKeys`: the constraints in the domain's
-/// current schema that name `db.table` as their referenced table (computed
-/// on demand here; see the sibling `fk_create_meta_info_source` module doc).
-fn referred_foreign_keys(tk: &TestKit, db: &str, table: &str) -> Vec<(String, String, ForeignKeyView)> {
-    let catalog = tk.info_schema();
-    let mut found = Vec::new();
-    for child_db in catalog.database_names() {
-        let Some(tables) = catalog.table_names(&child_db) else {
-            continue;
-        };
-        for child_table in tables {
-            let Some(TableEntry::Kv(child)) = catalog.table_in(&child_db, &child_table) else {
-                continue;
-            };
-            for foreign_key in foreign_keys(&child) {
-                if foreign_key.ref_schema.eq_ignore_ascii_case(db)
-                    && foreign_key.ref_table.eq_ignore_ascii_case(table)
-                {
-                    found.push((child_db.clone(), child_table.clone(), foreign_key.clone()));
-                }
-            }
-        }
-    }
-    found
 }
 
 /// Go `getTableInfo(t, dom, db, table).ForeignKeys`.

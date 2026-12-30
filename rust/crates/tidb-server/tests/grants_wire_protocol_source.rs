@@ -43,7 +43,7 @@
 //! NOT in the provisioning file at all. Root creates it with a password at
 //! runtime, and a brand-new connection then authenticates as `bob` through a
 //! real handshake.
-use sha1::{Digest, Sha1};
+use tidb_session::testkit::scramble;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tidb_mysql::consts::{
@@ -51,22 +51,14 @@ use tidb_mysql::consts::{
     ClientSecureConnection,
 };
 use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComQuery;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
     ConnectionTracker,
 };
-use tidb_session::domain::mock_store::MockStoreDomain;
-
-/// Go's server over a mock store whose node authenticates against, and keeps
-/// its accounts in, `store`: connections are served from its session factory.
-pub(crate) fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
-    MockStoreDomain::create_with_users(std::sync::Arc::new(store.clone()))
-        .expect("boot the server's store")
-}
-
+use crate::support::{handshake_salt, read_length_encoded_string, run_query, run_write, write_packet};
+use crate::support::node_over;
 
 /// The operator's initial provisioning: `root`/`rootpw` and nothing else.
 /// Every other account in this file is created at runtime through SQL.
@@ -75,41 +67,6 @@ pub(crate) fn users() -> ConfiguredUserStore {
         "root\t%\tmysql_native_password\t*79D0CF9A6A052105DA1E1181406C34FC87AAC89D\n",
     )
     .unwrap()
-}
-
-pub(crate) fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
-fn handshake_salt(initial: &[u8]) -> [u8; 20] {
-    assert_eq!(initial[0], 10);
-    let version_end = initial[1..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|offset| offset + 1)
-        .unwrap();
-    let first = version_end + 1 + 4;
-    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
-    let mut salt = [0; 20];
-    salt[..8].copy_from_slice(&initial[first..first + 8]);
-    salt[8..].copy_from_slice(&initial[second..second + 12]);
-    salt
-}
-
-fn native_response(password: &[u8], salt: &[u8]) -> Vec<u8> {
-    // An empty password has an empty response.
-    if password.is_empty() {
-        return Vec::new();
-    }
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    stage_one.iter().zip(challenge.iter()).map(|(one, two)| one ^ two).collect()
 }
 
 fn authenticate(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, user: &str, password: &[u8]) {
@@ -156,7 +113,7 @@ fn try_authenticate_with_plugin(
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(user.as_bytes());
     response.push(0);
-    let auth = native_response(password, &salt);
+    let auth = if password.is_empty() { Vec::new() } else { scramble(password, &salt).to_vec() };
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
     response.extend_from_slice(auth_plugin.as_bytes());
@@ -262,41 +219,6 @@ fn skip_grant_table_still_rejects_insecure_transport_before_auth_switch() {
     assert_eq!(tracker.active(), 0);
 }
 
-fn read_length_encoded_string(packet: &mut &[u8]) -> Vec<u8> {
-    let first = packet[0];
-    let (length, header) = match first {
-        0xfb => (0, 1),
-        0xfc => (
-            usize::from(u16::from_le_bytes([packet[1], packet[2]])),
-            3,
-        ),
-        other => (usize::from(other), 1),
-    };
-    let value = packet[header..header + length].to_vec();
-    *packet = &packet[header + length..];
-    value
-}
-
-fn read_text_value(packet: &mut &[u8]) -> String {
-    String::from_utf8_lossy(&read_length_encoded_string(packet)).into_owned()
-}
-
-/// Sends one write/DDL ComQuery and returns the OK packet's affected-row
-/// count, failing loudly (with the ERR payload) if the server answered an
-/// error instead.
-pub(crate) fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> u64 {
-    let mut command = vec![ComQuery];
-    command.extend_from_slice(sql.as_bytes());
-    write_packet(client, 0, &command);
-    reader.set_sequence(1);
-    let packet = reader.read_packet().unwrap();
-    assert_eq!(
-        packet[0], 0x00,
-        "{sql} expected an OK packet, got: {packet:?}"
-    );
-    u64::from(packet[1])
-}
-
 /// Sends one ComQuery expected to fail, and returns
 /// `(error_code, SQLSTATE, message)` read straight off the ERR packet's wire
 /// bytes.
@@ -318,36 +240,6 @@ pub(crate) fn run_query_expect_error(
     let sql_state = String::from_utf8_lossy(&packet[4..9]).into_owned();
     let message = String::from_utf8_lossy(&packet[9..]).into_owned();
     (code, sql_state, message)
-}
-
-/// Sends one ComQuery and reads its (deprecate-EOF) text result set.
-pub(crate) fn run_query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> Vec<Vec<String>> {
-    let mut command = vec![ComQuery];
-    command.extend_from_slice(sql.as_bytes());
-    write_packet(client, 0, &command);
-    reader.set_sequence(1);
-
-    let first = reader.read_packet().unwrap();
-    assert_ne!(first[0], 0xff, "{sql} errored: {first:?}");
-    let column_count = usize::from(first[0]);
-    assert!(column_count > 0, "the pipeline answers with result sets");
-    for _ in 0..column_count {
-        let _column_definition = reader.read_packet().unwrap();
-    }
-    let mut rows = Vec::new();
-    loop {
-        let packet = reader.read_packet().unwrap();
-        if packet[0] == 0xfe && packet.len() < 9 + 4 {
-            break;
-        }
-        let mut remaining = packet.as_slice();
-        let mut row = Vec::new();
-        for _ in 0..column_count {
-            row.push(read_text_value(&mut remaining));
-        }
-        rows.push(row);
-    }
-    rows
 }
 
 /// Source `pkg/session/test/privileges::{TestSessionAuth,TestSkipWithGrant}`

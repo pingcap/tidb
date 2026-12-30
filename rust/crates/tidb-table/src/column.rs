@@ -828,3 +828,17 @@ pub fn json_write_error(error: &tidb_datatype::DatumValueError) -> Option<tidb_e
     }
 }
 
+/// A public column of the newest version, as `CREATE TABLE` leaves it.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn public_column_for_test(id: i64, name: &str, field_type: tidb_datatype::FieldType) -> Column {
+    Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+        id,
+        name: tidb_ast::CiString::new(name),
+        field_type,
+        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+        state: tidb_model::SchemaState::PUBLIC,
+        ..tidb_model::ColumnInfo::default()
+    }))
+}
+

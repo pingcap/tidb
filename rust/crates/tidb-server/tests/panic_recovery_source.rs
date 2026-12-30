@@ -9,6 +9,8 @@
 //! panics ends ITS connection, and the server lives to serve the next one.
 //! Recovery writes through the retained PacketIO before transport/session cleanup.
 
+use tidb_session::testkit::scramble;
+use crate::support::{alice, handshake_salt, write_packet};
 use crate::result_rows::{bigint, fill};
 use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
@@ -19,7 +21,6 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_datatype::{Datum, FieldTypeCode};
 
-use sha1::{Digest, Sha1};
 use tidb_mysql::consts::{
     ClientConnectAtts, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
     ClientSecureConnection,
@@ -28,13 +29,12 @@ use tidb_protocol::CompressionAlgorithm;
 use tidb_protocol::PacketIoReader;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComPing;
 use tidb_mysql::consts::ComQuery;
 use tidb_mysql::consts::ComQuit;
 use tidb_mysql::consts::ComStmtPrepare;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{ConcurrentSqlNode, ConfiguredUserStore, NodeConfig, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{ConcurrentSqlNode, NodeConfig, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 
 
@@ -187,48 +187,6 @@ fn config() -> NodeConfig {
     config
 }
 
-fn users() -> ConfiguredUserStore {
-    ConfiguredUserStore::parse(
-        "alice\t%\tmysql_native_password\t*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\n",
-    )
-    .unwrap()
-}
-
-fn write_packet(stream: &mut impl Write, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
-fn handshake_fields(initial: &[u8]) -> [u8; 20] {
-    assert_eq!(initial[0], 10);
-    let version_end = initial[1..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|offset| offset + 1)
-        .unwrap();
-    let first = version_end + 1 + 4;
-    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
-    let mut salt = [0; 20];
-    salt[..8].copy_from_slice(&initial[first..first + 8]);
-    salt[8..].copy_from_slice(&initial[second..second + 12]);
-    salt
-}
-
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
-}
-
 trait Wire: Read + Write {}
 impl<T: Read + Write> Wire for T {}
 
@@ -289,7 +247,7 @@ fn authenticate(
     client
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let salt = handshake_fields(&PacketReader::new(&mut client).read_packet().unwrap());
+    let salt = handshake_salt(&PacketReader::new(&mut client).read_packet().unwrap());
     let compression = match algorithm {
         CompressionAlgorithm::None => 0,
         CompressionAlgorithm::Zlib => 1 << 5,
@@ -321,7 +279,7 @@ fn authenticate(
     };
     response.extend_from_slice(b"alice\0");
     response.push(20);
-    response.extend_from_slice(&native_response(b"secret", &salt));
+    response.extend_from_slice(&scramble(b"secret", &salt));
     response.extend_from_slice(b"mysql_native_password\0");
     response.push(0);
     if algorithm == CompressionAlgorithm::Zstd {
@@ -374,7 +332,7 @@ fn panic_recovery_retires_connection_when_error_write_fails() {
             peer,
             tidb_server::ConnectionCancellation::default(),
             &*server_factory,
-            &users(),
+            &alice(),
             &Arc::new(tidb_server::ConnectionTracker::default()),
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -415,7 +373,7 @@ fn panic_case(sql: &str, opcode: u8, algorithm: CompressionAlgorithm, tls_enable
     config.auto_tls = false;
     let tls = tls_enabled.then(|| TestTls::new(&mut config));
     let factory = Arc::new(PanickingFactory::default());
-    let node = ConcurrentSqlNode::bind(&config, factory.clone(), users().into()).unwrap();
+    let node = ConcurrentSqlNode::bind(&config, factory.clone(), alice().into()).unwrap();
     let address = node.local_addr().unwrap();
     let tracker = node.tracker();
     let server = std::thread::spawn(move || node.serve_connections(2));

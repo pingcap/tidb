@@ -1348,7 +1348,7 @@ pub(crate) fn substitute_column(
 /// `GetRowCountByIndexRanges` over a `HistColl`, the call `fillIndexPath`'s
 /// `detachCondAndBuildRangeForPath` makes for every filled index path.
 #[cfg(test)]
-mod index_range_estimate_tests {
+pub(crate) mod index_range_estimate_tests {
     use std::sync::Arc;
     use tidb_planner_property::stats_info::loaded_hist_coll_for_test;
 
@@ -1365,7 +1365,7 @@ use tidb_charset::Collation;
         Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong))
     }
 
-    fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
+    pub(crate) fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
         Range {
             collators: tidb_ranger::types::Collators::from_elem(Collation::Binary, low.len()),
             low_val: low.into(),

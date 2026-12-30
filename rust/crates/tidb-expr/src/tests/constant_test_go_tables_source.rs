@@ -23,6 +23,7 @@
 //! [`crate::expr_util::RealFunctionBuilder`] -- the crate's full `NewFunction`
 //! -- exactly where Go's test used `newFunction(ctx, ...)`.
 
+use crate::testutil::new_function_with_mock_ctx;
 use super::*;
 use crate::column::Column;
 use crate::constant::Constant;
@@ -886,13 +887,7 @@ fn folding_ifnull_takes_the_collation_of_the_value_it_returns() {
 fn folding_keeps_isnull_of_a_column_masking_may_replace() {
     let mut not_null = longlong_type();
     not_null.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-    let isnull = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "isnull",
-        longlong_type(),
-        vec![Expression::Column(Column::new(1, not_null))],
-    )
-    .unwrap();
+    let isnull = new_function_with_mock_ctx("isnull", vec![Expression::Column(Column::new(1, not_null))]);
     let guard = crate::constant_fold::skip_not_null_folding_scope(true);
     assert!(matches!(fold(&isnull), Expression::ScalarFunction(_)));
     drop(guard);

@@ -16,7 +16,7 @@ use crate::domain::resultset_source::ResultSetSource;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
 use tidb_datatype::FieldTypeFlags;
 use tidb_terror::MysqlError;
-use sha1::{Digest, Sha1};
+pub(super) use crate::testkit::scramble;
 use std::net::SocketAddr;
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -231,24 +231,6 @@ pub(super) fn loaded_catalog_with(extra: Vec<TableInfo>) -> SessionExtendedInfoS
         }],
         11,
     )
-}
-
-pub(super) fn scramble(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut hasher = Sha1::new();
-    hasher.update(salt);
-    hasher.update(stage_two);
-    let challenge = hasher.finalize();
-    let mut response = [0; 20];
-    for ((destination, stage_one), challenge) in response
-        .iter_mut()
-        .zip(stage_one.iter())
-        .zip(challenge.iter())
-    {
-        *destination = stage_one ^ challenge;
-    }
-    response
 }
 
 /// One mock node: the committed rows, the published catalog, and a DDL

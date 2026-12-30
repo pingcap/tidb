@@ -22,6 +22,7 @@
 //! decisions directly on hand-built plans: which node ends up where, which
 //! predicate travels how far, which column survives.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_planner_core_base::PlanCacheMarker;
@@ -71,7 +72,7 @@ fn int_type() -> FieldType {
     FieldType::new(FieldTypeCode::Long)
 }
 
-fn column(id: i64) -> Column {
+pub(crate) fn column(id: i64) -> Column {
     let mut col = Column::default();
     col.unique_id = id;
     col.id = id;
@@ -89,55 +90,30 @@ fn schema_of(ids: &[i64]) -> Schema {
 
 /// `col(id) = <constant>`, the shape `extractOnCondition` files onto one side.
 fn eq_const(id: i64, value: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        int_type(),
-        vec![
-            col_expr(id),
-            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-        ],
-    ).unwrap()
+    new_function_with_mock_ctx("eq", vec![
+        col_expr(id),
+        Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+    ])
 }
 
 fn not_ne_const(id: i64, value: i64) -> Expression {
-    let not_equal = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "ne",
-        int_type(),
-        vec![
-            col_expr(id),
-            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-        ],
-    ).unwrap();
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "not",
-        int_type(),
-        vec![not_equal],
-    ).unwrap()
+    let not_equal = new_function_with_mock_ctx("ne", vec![
+        col_expr(id),
+        Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+    ]);
+    new_function_with_mock_ctx("not", vec![not_equal])
 }
 
 /// `col(left) = col(right)`, the shape that becomes an `EqualCondition`.
 fn eq_cols(left: i64, right: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        int_type(),
-        vec![col_expr(left), col_expr(right)],
-    ).unwrap()
+    new_function_with_mock_ctx("eq", vec![col_expr(left), col_expr(right)])
 }
 
 fn gt_const(id: i64, value: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "gt",
-        int_type(),
-        vec![
-            col_expr(id),
-            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-        ],
-    ).unwrap()
+    new_function_with_mock_ctx("gt", vec![
+        col_expr(id),
+        Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+    ])
 }
 
 fn const_true() -> Expression {
@@ -148,7 +124,7 @@ fn const_false() -> Expression {
     Expression::Constant(Constant::new_zero())
 }
 
-fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
+pub(crate) fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
     let mut base = BaseLogicalPlan::new(allocator, tp, 0);
     base.base.set_schema(schema);
     base
@@ -748,16 +724,10 @@ fn predicate_push_down_splits_an_inner_join_condition_by_side() {
     join.set_children(vec![left, right]);
     // WHERE left.a > 7 AND right.c > 9
     let gt_const = |id: i64, value: i64| {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            int_type(),
-            vec![
-                col_expr(id),
-                Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-            ],
-        )
-        .unwrap()
+        new_function_with_mock_ctx("gt", vec![
+            col_expr(id),
+            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+        ])
     };
     let root = selection_over(&allocator, vec![gt_const(1, 7), gt_const(3, 9)], join);
 
@@ -805,18 +775,8 @@ fn predicate_push_down_drops_not_is_null_for_a_not_null_child_column() {
         JoinType::Inner,
     )));
     join.set_children(vec![left, right]);
-    let is_null = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "isnull",
-        int_type(),
-        vec![Expression::Column(left_column)],
-    ).unwrap();
-    let not_is_null = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "not",
-        int_type(),
-        vec![is_null],
-    ).unwrap();
+    let is_null = new_function_with_mock_ctx("isnull", vec![Expression::Column(left_column)]);
+    let not_is_null = new_function_with_mock_ctx("not", vec![is_null]);
     let root = selection_over(&allocator, vec![not_is_null], join);
 
     let out = push(&ctx, root);
@@ -1169,10 +1129,6 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
     out.dismantle();
 }
 
-fn logical_fn(name: &str, args: Vec<Expression>) -> Expression {
-    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, int_type(), args).unwrap()
-}
-
 /// An aggregation over a two-column source whose outputs are `first_row(a)`
 /// (column 1, also the group-by column) and `count(b)` (column 9).
 fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
@@ -1203,10 +1159,10 @@ fn predicate_push_down_relaxes_a_dnf_with_an_unpushable_branch_below_an_aggregat
     // original stays above.
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let dnf = logical_fn(
+    let dnf = new_function_with_mock_ctx(
         "or",
         vec![
-            logical_fn("and", vec![eq_const(1, 7), gt_const(9, 3)]),
+            new_function_with_mock_ctx("and", vec![eq_const(1, 7), gt_const(9, 3)]),
             eq_const(1, 8),
         ],
     );
@@ -1235,7 +1191,7 @@ fn predicate_push_down_moves_a_fully_pushable_dnf_below_an_aggregate() {
     // and nothing is left above.
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let dnf = logical_fn("or", vec![eq_const(1, 7), eq_const(1, 8)]);
+    let dnf = new_function_with_mock_ctx("or", vec![eq_const(1, 7), eq_const(1, 8)]);
     let root = selection_over(&allocator, vec![dnf], grouped_count_over_source(&allocator));
 
     let out = push(&ctx, root);

@@ -305,11 +305,7 @@ fn run_auto_pause_case(tk: &mut Tk, alter_sql: &str, check_sql: &str, verify_job
     verify_job(&job);
 
     tk.must_exec(&format!("admin resume ddl jobs {job_id}"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while tk.exec(check_sql).is_err() {
-        assert!(std::time::Instant::now() < deadline, "{check_sql} never succeeded");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
-    }
+    tidb_goruntime::testify::eventuallyf(|| !tk.exec(check_sql).is_err(), std::time::Duration::from_secs(30), std::time::Duration::from_millis(200), format_args!("{check_sql} never succeeded"));
 }
 
 /// Go `addindextest1.TestAddIndexDistAutoPauseOnKVDiskFull`.

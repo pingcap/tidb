@@ -76,23 +76,11 @@ impl tidb_expropt::AdvisoryLockContext for HeldLocks {
     }
 }
 
-impl Columns for LockSession {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn get_optional_prop_provider(
-        &self,
-        key: tidb_exprctx::OptionalEvalPropKey,
-    ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-        (key == tidb_exprctx::OptionalEvalPropKey::AdvisoryLock).then(|| {
-            std::sync::Arc::new(tidb_expropt::AdvisoryLockPropProvider::new(std::sync::Arc::new(self.held.clone())))
-                as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
-        })
-    }
-}
-
 impl LockSession {
+    fn context(&self) -> tidb_expropt::mock::Context {
+        tidb_expropt::mock::Context::default().with_advisory_locks(self.held.clone())
+    }
+
     /// Evaluates each select-field expression of `sql` in one statement and
     /// returns the labels of the single result row.
     fn query_row(&self, sql: &str) -> Vec<String> {
@@ -116,7 +104,7 @@ impl LockSession {
                 // give the tree one empty virtual row like testkit would.
                 let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
                 chunk.set_num_virtual_rows(1);
-                rewritten.eval(self, chunk.get_row(0)).unwrap().label()
+                rewritten.eval(&self.context(), chunk.get_row(0)).unwrap().label()
             })
             .collect()
     }
@@ -163,32 +151,7 @@ fn test_get_lock_call_semantics_table() {
         session.query_row("SELECT get_lock('testlock1', 0)"),
         ["INT:1"]
     );
-    let warnings = std::cell::RefCell::new(Vec::<(u16, String)>::new());
-    struct WarnSession<'a> {
-        inner: &'a LockSession,
-        warnings: &'a std::cell::RefCell<Vec<(u16, String)>>,
-    }
-    impl Columns for WarnSession<'_> {
-        fn get(&self, path: &[tidb_ast::Name]) -> Option<Datum> {
-            self.inner.get(path)
-        }
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            self.inner.get_optional_prop_provider(key)
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-        fn truncate_level(&self) -> tidb_exprctx::context::Level {
-            Level::Warn
-        }
-    }
-    let warn_session = WarnSession {
-        inner: &session,
-        warnings: &warnings,
-    };
+    let warn_session = session.context();
     assert_eq!(
         session.query_row("SELECT get_lock('testlock2', -10)"),
         ["INT:1"]
@@ -213,7 +176,7 @@ fn test_get_lock_call_semantics_table() {
             .eval(&warn_session, chunk.get_row(0))
             .expect("eval");
     }
-    let got_warnings = warnings.borrow();
+    let got_warnings = warn_session.warnings.borrow();
     assert_eq!(
         &*got_warnings,
         &[(
@@ -257,7 +220,7 @@ fn test_get_lock_rejects_bad_names_with_3057() {
         let rewritten = rewrite_expr_resolved(expr, &NoResolver).expect("rewrite");
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
         chunk.set_num_virtual_rows(1);
-        let err = rewritten.eval(&session, chunk.get_row(0)).expect_err(sql);
+        let err = rewritten.eval(&session.context(), chunk.get_row(0)).expect_err(sql);
         match err {
             EvalError::AdvisoryLock { code, .. } => assert_eq!(code, 3057, "{sql}"),
             other => panic!("{sql}: expected ErrUserLockWrongName (3057), got {other:?}"),

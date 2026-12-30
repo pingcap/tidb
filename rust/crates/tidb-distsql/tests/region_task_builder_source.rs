@@ -43,7 +43,7 @@ type RegionTaskCase<'a> = (&'a [&'a str], &'a [ExpectedRegionTask<'a>]);
 type RegionBatchCase<'a> = (&'a [&'a str], isize, &'a [&'a [KeyPair<'a>]]);
 type RegionPagingCase<'a> = (&'a [&'a str], isize, &'a [KeyPair<'a>]);
 
-fn kr(start: &str, end: &str) -> KeyRange {
+pub(crate) fn kr(start: &str, end: &str) -> KeyRange {
     KeyRange {
         start_key: start.as_bytes().to_vec().into(),
         end_key: end.as_bytes().to_vec().into(),

@@ -5,6 +5,7 @@
 
 #![allow(missing_docs)]
 
+use tidb_session::testkit::scramble;
 use crate::result_rows::{bigint, fill};
 use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
@@ -16,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::Mutex;
 
-use sha1::{Digest, Sha1};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_executor::StatementMemory;
 use tidb_mysql::consts::{
@@ -27,7 +27,6 @@ use tidb_mysql::types::{TypeBlob, TypeLonglong};
 use tidb_vardef::OomAction;
 use tidb_planner::transaction_control::{classify_transaction_control, TransactionControl};
 use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComInitDB;
 use tidb_mysql::consts::ComPing;
 use tidb_mysql::consts::ComQuery;
@@ -39,12 +38,13 @@ use tidb_mysql::consts::ComStmtPrepare;
 use tidb_mysql::consts::ComStmtReset;
 use tidb_mysql::consts::ComStmtSendLongData;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{serve_mysql_connection, ConnectionCancellation, ConnectionExit, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_variable::wire_status::WireStatus;
 use tidb_terror::MysqlError;
 use tidb_executor::ddl_exec::WriteOutcome;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+use crate::support::{alice, handshake_salt, write_packet};
 
 
 #[derive(Default)]
@@ -140,10 +140,7 @@ struct Session {
 
 impl QuerySession for Session {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -180,48 +177,6 @@ impl QuerySessionFactory for Factory {
             lifecycle: Arc::clone(&self.lifecycle),
         })
     }
-}
-
-fn users() -> ConfiguredUserStore {
-    ConfiguredUserStore::parse(
-        "alice\t%\tmysql_native_password\t*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\n",
-    )
-    .unwrap()
-}
-
-fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
-fn handshake_salt(initial: &[u8]) -> [u8; 20] {
-    assert_eq!(initial[0], 10);
-    let version_end = initial[1..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|offset| offset + 1)
-        .unwrap();
-    let first = version_end + 1 + 4;
-    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
-    let mut salt = [0; 20];
-    salt[..8].copy_from_slice(&initial[first..first + 8]);
-    salt[8..].copy_from_slice(&initial[second..second + 12]);
-    salt
-}
-
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
 }
 
 fn authenticate(
@@ -276,7 +231,7 @@ fn authenticate_with_options(
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(user.as_bytes());
     response.push(0);
-    let auth = native_response(password, &salt);
+    let auth = scramble(password, &salt);
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
     response.extend_from_slice(b"mysql_native_password\0");
@@ -328,10 +283,7 @@ struct LocalInfileSession {
 
 impl QuerySession for LocalInfileSession {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -403,7 +355,7 @@ fn load_stats_uses_client_local_infile_packets() {
             &LocalInfileFactory {
                 received: worker_received,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -426,11 +378,7 @@ fn load_stats_uses_client_local_infile_packets() {
     assert_eq!(&request[1..], b"client/stats.json");
     // Go pipes each packet into the statement as it arrives.
     write_packet(&mut client, 2, br#"{"database_name":"#);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while received.lock().unwrap().as_slice() != br#"{"database_name":"# {
-        assert!(std::time::Instant::now() < deadline, "the first packet waits for the whole file");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(|| received.lock().unwrap().as_slice() == br#"{"database_name":"#, std::time::Duration::from_secs(10), std::time::Duration::from_millis(1), "the first packet waits for the whole file");
     write_packet(&mut client, 3, br#""test"}"#);
     write_packet(&mut client, 4, &[]);
     reader.set_sequence(5);
@@ -462,7 +410,7 @@ fn load_stats_requires_client_local_files() {
             &LocalInfileFactory {
                 received: worker_received,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -582,10 +530,7 @@ impl QuerySession for PreparedSession {
     }
 
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -722,10 +667,7 @@ struct CursorEncodingSession {
 
 impl QuerySession for CursorEncodingSession {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -798,7 +740,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
             &CursorEncodingFactory {
                 lifecycle: worker_lifecycle,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -928,10 +870,7 @@ struct CursorReaderFailureSession {
 
 impl QuerySession for CursorReaderFailureSession {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -1041,7 +980,7 @@ fn cursor_reader_error_is_reported_by_fetch_and_closes_cursor() {
                 storage: worker_storage,
                 spill_path: worker_spill_path,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1201,7 +1140,7 @@ fn a_prepared_write_answers_with_an_ok_packet_carrying_affected_rows() {
             peer_addr,
             ConnectionCancellation::default(),
             &factory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1292,7 +1231,7 @@ fn real_tcp_connection_runs_handshake_query_ping_quit_and_exact_cleanup() {
             peer_addr,
             ConnectionCancellation::default(),
             &factory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1377,7 +1316,7 @@ fn malformed_handshake_response_uses_the_generic_protocol_error() {
             peer_addr,
             ConnectionCancellation::default(),
             &Factory { queries, lifecycle },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1425,7 +1364,7 @@ fn handshake_without_protocol_41_uses_the_source_auth_mode_error() {
             peer_addr,
             ConnectionCancellation::default(),
             &Factory { queries, lifecycle },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1484,7 +1423,7 @@ fn real_tcp_prepared_lifecycle_reports_exact_eight_binary_executes_and_type_reus
                 executed_parameters: worker_parameters,
                 lifecycle: worker_lifecycle,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1562,7 +1501,7 @@ fn assert_prepared_point_read_cursor_protocol(deprecate_eof: bool) {
                 executed_parameters: worker_parameters,
                 lifecycle: worker_lifecycle,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1661,7 +1600,7 @@ fn cursor_execute_releases_snapshot_before_fetch_and_fetch_uses_only_materialize
                 executed_parameters: worker_parameters,
                 lifecycle: worker_lifecycle,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1759,7 +1698,7 @@ fn real_tcp_malformed_prepared_execute_counts_command_without_success() {
                 executed_parameters: worker_parameters,
                 lifecycle: worker_lifecycle,
             },
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1807,10 +1746,7 @@ struct RejectingSession;
 
 impl QuerySession for RejectingSession {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -1846,7 +1782,7 @@ fn query_error_is_written_as_err_and_connection_remains_command_aligned() {
             peer_addr,
             ConnectionCancellation::default(),
             &RejectingFactory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -1902,10 +1838,7 @@ impl QuerySession for TransactionSession {
     }
 
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -2028,7 +1961,7 @@ fn a_write_inside_a_transaction_reports_the_open_transaction_on_its_own_ok_packe
             peer_addr,
             ConnectionCancellation::default(),
             &TransactionFactory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2111,7 +2044,7 @@ fn begin_and_commit_dispatch_toggles_the_in_transaction_status_flag() {
             peer_addr,
             ConnectionCancellation::default(),
             &TransactionFactory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2222,10 +2155,7 @@ impl QuerySession for LongDataSession {
     }
 
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -2374,7 +2304,7 @@ fn send_long_data_writes_no_packet_and_lands_as_the_concatenated_parameter() {
             peer_addr,
             ConnectionCancellation::default(),
             &factory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2481,7 +2411,7 @@ fn long_data_quota_refuses_before_copy_and_releases_on_execute_and_close() {
             peer_addr,
             ConnectionCancellation::default(),
             &factory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2585,7 +2515,7 @@ fn stmt_reset_drops_the_long_data_buffer_before_the_next_execute() {
             peer_addr,
             ConnectionCancellation::default(),
             &factory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2667,7 +2597,7 @@ fn a_multi_row_write_ok_packet_carries_the_records_message_as_info() {
             peer_addr,
             ConnectionCancellation::default(),
             &MessageFactory,
-            &users(),
+            &alice(),
             &Arc::new(ConnectionTracker::default()),
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2722,10 +2652,7 @@ struct MessageSession;
 
 impl QuerySession for MessageSession {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -2827,7 +2754,7 @@ fn a_bare_ok_reports_the_last_statements_rows_id_and_message() {
             peer_addr,
             ConnectionCancellation::default(),
             &LastStatementFactory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2892,7 +2819,7 @@ fn test_stmt_send_long_data_max_allowed_packet() {
             peer_addr,
             ConnectionCancellation::default(),
             &factory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -2985,8 +2912,7 @@ struct MultiStatementStreamErrorSession;
 
 impl QuerySession for MultiStatementStreamErrorSession {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn parse<'a>(&mut self, sql: &'a str) -> Result<Vec<(Cow<'a, str>, tidb_ast::Stmt)>, MysqlError> {
@@ -3029,7 +2955,7 @@ fn multi_statement_result_set_error_preserves_packet_sequence() {
             peer_addr,
             ConnectionCancellation::default(),
             &MultiStatementStreamErrorFactory,
-            &users(),
+            &alice(),
             &worker_tracker,
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -3109,7 +3035,7 @@ fn a_refused_command_is_answered_counted_and_logged_as_in_go() {
             peer_addr,
             ConnectionCancellation::default(),
             &EndingFactory { refusal: None },
-            &users(),
+            &alice(),
             &Arc::new(ConnectionTracker::default()),
             DEFAULT_MAX_ALLOWED_PACKET,
         )
@@ -3212,7 +3138,7 @@ fn a_connections_end_is_logged_and_counted_as_in_go() {
                 peer_addr,
                 ConnectionCancellation::default(),
                 &EndingFactory { refusal },
-                &users(),
+                &alice(),
                 &Arc::new(ConnectionTracker::default()),
                 DEFAULT_MAX_ALLOWED_PACKET,
             );

@@ -14,16 +14,16 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
-use std::cell::RefCell;
+use crate::testutil::new_function_with_mock_ctx;
 
 use super::*;
 use crate::builtin_registry::verify_args_wrapper;
 use crate::expression::Expression;
 use crate::math_fn::conv_valid_prefix;
 use crate::result_type::builtin_return_type;
-use tidb_ast::{QueryStmt, SelectField, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, Time};
 use tidb_charset::Collation;
+use super::{chunk_row_value, empty_row};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -31,7 +31,7 @@ use tidb_charset::Collation;
 
 /// One constant argument typed by its datum kind -- Go `kindToFieldType`
 /// (`pkg/expression/evaluator_test.go:33`), used by the signature-built tests.
-fn const_arg(datum: Datum) -> Expression {
+pub(crate) fn const_arg(datum: Datum) -> Expression {
     let field_type = match &datum {
         Datum::Null => FieldType::new(C::Null),
         Datum::Int(_) => int_ft(),
@@ -92,86 +92,6 @@ fn eval_as(
 /// Same evaluation with the discarding default context.
 fn eval_default(name: &str, args: Vec<Datum>, ret_type: FieldType) -> Result<Datum, EvalError> {
     eval_as(name, args, ret_type, &tidb_exprctx::context::NoColumns)
-}
-
-fn empty_row() -> tidb_chunk::row::Row<'static> {
-    let chunk = Box::leak(Box::new(tidb_chunk::chunk::Chunk::new_empty_chunk(&[])));
-    chunk.get_row(0)
-}
-
-/// A [`Columns`] stub whose only live behavior is the warning sink. The
-/// trait's default truncate level is Warn, matching Go mock sessions built
-/// with `WithIgnoreTruncateErr(true)` (or warn-level errctx maps).
-struct WarnCountCtx {
-    warnings: RefCell<Vec<(u16, String)>>,
-}
-
-impl WarnCountCtx {
-    fn new() -> Self {
-        Self {
-            warnings: RefCell::new(Vec::new()),
-        }
-    }
-    fn count(&self) -> usize {
-        self.warnings.borrow().len()
-    }
-}
-
-impl Columns for WarnCountCtx {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-}
-
-/// Evaluates `sql` over one row of typed columns through the rewrite-then-
-/// evaluate path a table-backed query takes. This is how an argument's FIELD
-/// TYPE reaches operator dispatch from inside this crate: an `UNSIGNED`
-/// flag or a declared width travels there, never on a `Datum`.
-fn chunk_row_value(sql: &str, columns: &[(&str, FieldType, Datum)]) -> String {
-    struct Resolver(Vec<(String, FieldType)>);
-    impl crate::column_resolver::ColumnResolver for Resolver {
-        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
-            let name = path.last()?;
-            let index = self.0.iter().position(|(n, _)| n == name)?;
-            Some((index, self.0[index].1.clone(), index as i64 + 1))
-        }
-        fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-            tidb_datatype::SessionTimeZone::utc()
-        }
-    }
-
-    let resolver = Resolver(
-        columns
-            .iter()
-            .map(|(name, ft, _)| ((*name).to_owned(), ft.clone()))
-            .collect(),
-    );
-    let field_types: Vec<FieldType> = columns.iter().map(|(_, ft, _)| ft.clone()).collect();
-    let stmt = tidb_parser::parse(&format!("select {sql}")).expect("parse");
-    let Stmt::Query(query) = stmt else {
-        panic!("not a query")
-    };
-    let QueryStmt::Select(select) = query.into_inner() else {
-        panic!("not a select")
-    };
-    let SelectField::Expr { expr, .. } = &select.fields[0] else {
-        panic!("no field expression")
-    };
-    let rewritten = match crate::column_resolver::rewrite_expr_resolved(expr, &resolver) {
-        Ok(rewritten) => rewritten,
-        Err(err) => return format!("{err:?}"),
-    };
-    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&field_types, 1);
-    for (index, (_, _, value)) in columns.iter().enumerate() {
-        chunk.append_datum(index, value);
-    }
-    match rewritten.eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0)) {
-        Ok(value) => value.label(),
-        Err(err) => format!("{err:?}"),
-    }
 }
 
 fn s(text: &str) -> Datum {
@@ -238,7 +158,7 @@ fn conv_digit_overflow_above_u64_errors_with_the_digits() {
             Datum::Int(16),
         ],
         real_ft(),
-        &WarnCountCtx::new(),
+        &tidb_expropt::mock::Context::default(),
     )
     .expect_err("a digit string above u64::MAX must overflow");
     assert!(
@@ -294,7 +214,7 @@ fn conv_source_table_type_and_valid_prefix_rows() {
     // Building the three-zero call succeeds (Go:
     // `funcs[ast.Conv].getFunction(ctx, []Expression{NewZero() x3})`).
     let zeros = [Datum::Int(0), Datum::Int(0), Datum::Int(0)];
-    assert!(eval_builtin_func("CONV", &zeros, &WarnCountCtx::new()).is_some());
+    assert!(eval_builtin_func("CONV", &zeros, &tidb_expropt::mock::Context::default()).is_some());
 }
 
 /// Go `pkg/expression/builtin_math_test.go:677 TestDegrees`,
@@ -316,25 +236,25 @@ fn math_string_coercion_raises_one_truncate_warning_each() {
         ("TAN", vec!["sdfgsdfg"]),
     ] {
         for text in invalid_texts {
-            let ctx = WarnCountCtx::new();
+            let ctx = tidb_expropt::mock::Context::default();
             let got = eval_builtin_func(name, &[Datum::new_string_datum(text.to_owned())], &ctx)
                 .unwrap_or_else(|| panic!("{name} belongs to the math family"));
             assert!(matches!(&got, Ok(_)), "{name}({text:?}) must evaluate");
             // These cases ARE the getWarning branch: success + one warning.
-            assert_eq!(ctx.count(), 1, "{name}({text:?}) warns once");
+            assert_eq!(ctx.warnings.borrow().len(), 1, "{name}({text:?}) warns once");
         }
 
         // Each test's clean text row raises nothing (`"0.000"`, except
         // Degrees' own `""` which coerces silently to 0).
         let clean = if name == "DEGREES" { "" } else { "0.000" };
-        let ctx = WarnCountCtx::new();
+        let ctx = tidb_expropt::mock::Context::default();
         let got = eval_builtin_func(name, &[Datum::new_string_datum(clean.to_owned())], &ctx)
             .unwrap_or_else(|| panic!("{name} belongs to the math family"));
         assert!(
             matches!(&got, Ok(Datum::Real(_))),
             "{name}({clean:?}) stays real, got {got:?}"
         );
-        assert_eq!(ctx.count(), 0, "numeric text raises no warning");
+        assert_eq!(ctx.warnings.borrow().len(), 0, "numeric text raises no warning");
     }
 }
 
@@ -352,7 +272,7 @@ fn cot_zero_overflows_as_double_error() {
         e("cot(0)"),
         "DataOutOfRange { value: \"DOUBLE\", expression: \"cot(0)\" }"
     );
-    let ctx = WarnCountCtx::new();
+    let ctx = tidb_expropt::mock::Context::default();
     let got = eval_builtin_func("COT", &[Datum::Real(0.0)], &ctx).unwrap();
     // The kernel itself words the overflow with the evaluated argument
     // (Go formats it as `FormatFloat(val, 'f', -1, 64)`).
@@ -371,7 +291,7 @@ fn math_overflow_errors_render_the_source_expression() {
         ("pow", vec![Datum::Int(10), Datum::Int(700)], "pow(10, 700)"),
         ("cot", vec![Datum::Real(0.0)], "cot(0)"),
     ] {
-        let error = eval_as(name, args, real_ft(), &WarnCountCtx::new())
+        let error = eval_as(name, args, real_ft(), &tidb_expropt::mock::Context::default())
             .expect_err("math overflow must return an error");
         assert_eq!(
             error,
@@ -388,7 +308,7 @@ fn math_overflow_errors_render_the_source_expression() {
 /// exact double constant rather than a rounded decimal literal.
 #[test]
 fn pi_is_the_exact_f64_constant() {
-    let got = eval_builtin_func("PI", &[], &WarnCountCtx::new())
+    let got = eval_builtin_func("PI", &[], &tidb_expropt::mock::Context::default())
         .expect("PI dispatches")
         .expect("PI evaluates");
     assert_eq!(got, Datum::Real(std::f64::consts::PI));
@@ -813,39 +733,8 @@ fn vectorized_builtin_miscellaneous_func() {
 /// follows `warnCnt.add(n)` exactly.
 #[test]
 fn sleep_vectorized_incorrect_argument_levels() {
-    struct Levels {
-        warn: bool,
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-    impl Columns for Levels {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-        /// Go errctx maps BadNull/NoDefault to LevelWarn on the mock session:
-        /// the "Incorrect arguments to sleep" event downgrades to a warning
-        /// instead of failing the statement.
-        fn bad_null_level(&self) -> tidb_exprctx::Level {
-            if self.warn {
-                tidb_exprctx::Level::Warn
-            } else {
-                tidb_exprctx::Level::Error
-            }
-        }
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            crate::test_identity::TestSession::default().props().get(key)
-        }
-    }
 
-    let ctx = Levels {
-        warn: true,
-        warnings: RefCell::new(Vec::new()),
-    };
+    let ctx = crate::test_identity::TestSession::default().context().with_bad_null_level(tidb_exprctx::Level::Warn);
     // Non-warn, non-null inputs complete without warnings; each incorrect
     // input adds exactly one.
     assert_eq!(sleep_row(Datum::Real(1.0), &ctx), Ok(Datum::Int(0)));
@@ -857,10 +746,7 @@ fn sleep_vectorized_incorrect_argument_levels() {
 
     // Strict model: NULL errors outright; after resetting the warning buffer
     // (Go: SetWarnings(nil)) -2.5 errors again identically.
-    let strict = Levels {
-        warn: false,
-        warnings: RefCell::new(Vec::new()),
-    };
+    let strict = crate::test_identity::TestSession::default().context().with_bad_null_level(tidb_exprctx::Level::Error);
     assert!(matches!(
         sleep_row(Datum::Null, &strict),
         Err(EvalError::IncorrectArguments(_))
@@ -881,26 +767,15 @@ fn sleep_vectorized_incorrect_argument_levels() {
 /// kept for an INSERT, UPDATE or DELETE, whose execution reports it.
 #[test]
 fn sleep_is_interrupted_by_the_session_killer() {
-    struct Session(crate::test_identity::TestSession);
-    impl Columns for Session {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            self.0.props().get(key)
-        }
-    }
     for (in_dml, reset) in [(false, true), (true, false)] {
         let killer = std::sync::Arc::new(tidb_sqlkiller::SqlKiller::default());
         killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-        let ctx = Session(crate::test_identity::TestSession {
+        let ctx = crate::test_identity::TestSession {
             sql_killer: Some(std::sync::Arc::clone(&killer)),
             in_insert_update_or_delete: in_dml,
             ..Default::default()
-        });
+        }
+        .context();
         let started = std::time::Instant::now();
         assert_eq!(sleep_row(Datum::Real(5.0), &ctx), Ok(Datum::Int(1)));
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "the kill ends the sleep");
@@ -911,7 +786,7 @@ fn sleep_is_interrupted_by_the_session_killer() {
 /// One SLEEP row through the scalar-function tier, exactly what `vecEvalType`
 /// collapses to per virtual row: result value or the failing error.
 fn sleep_row(arg: Datum, ctx: &impl Columns) -> Result<Datum, EvalError> {
-    crate::new_function::new_function_base(&crate::NoColumns, "sleep", int_ft(), vec![const_arg(arg)]).unwrap().into_scalar_function().unwrap()
+    new_function_with_mock_ctx("sleep", vec![const_arg(arg)]).into_scalar_function().unwrap()
         .eval(ctx, empty_row())
 }
 

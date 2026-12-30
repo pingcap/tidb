@@ -16,7 +16,7 @@
 //! records it: `BATCH ... LIMIT n` splits a DML into jobs over shard-column
 //! ranges. The statement was refused before.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_text, row_text};
 use crate::Session;
 
 fn session_with_rows(rows: i64) -> Session {
@@ -28,10 +28,6 @@ fn session_with_rows(rows: i64) -> Session {
             .unwrap();
     }
     session
-}
-
-fn error_of(session: &mut Session, sql: &str) -> String {
-    session.run(sql).unwrap_err().to_string()
 }
 
 /// One job per `LIMIT` shard values; every job is its own statement.
@@ -119,20 +115,20 @@ fn null_shard_values_are_read_by_the_first_job() {
 fn batch_dml_refuses_what_go_refuses() {
     let mut session = session_with_rows(3);
     assert_eq!(
-        error_of(&mut session, "batch on b limit 1 delete from t"),
+        error_text(&mut session, "batch on b limit 1 delete from t"),
         "Non-transactional DML, shard column b is not indexed"
     );
     assert_eq!(
-        error_of(&mut session, "batch on a limit 1 update t set a = a + 1"),
+        error_text(&mut session, "batch on a limit 1 update t set a = a + 1"),
         "Non-transactional DML, shard column cannot be updated"
     );
     assert_eq!(
-        error_of(&mut session, "batch on a limit 1 delete from t order by a"),
+        error_text(&mut session, "batch on a limit 1 delete from t order by a"),
         "Non-transactional statements don't support order by"
     );
     session.run("begin").unwrap();
     assert_eq!(
-        error_of(&mut session, "batch on a limit 1 delete from t"),
+        error_text(&mut session, "batch on a limit 1 delete from t"),
         "non-transactional DML can only run in auto-commit mode. auto-commit:true, inTxn:true"
     );
     session.run("rollback").unwrap();
@@ -140,7 +136,7 @@ fn batch_dml_refuses_what_go_refuses() {
         .run("create table c(a int, b int, c int, primary key(a, b) clustered, key(c))")
         .unwrap();
     assert_eq!(
-        error_of(&mut session, "batch limit 1 delete from c"),
+        error_text(&mut session, "batch limit 1 delete from c"),
         "Non-transactional DML, the clustered index contains multiple columns. Please specify a shard column"
     );
 }

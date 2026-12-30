@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows as strings;
+use crate::support::text_list as strings;
 
 #[test]
 fn create_index_if_not_exists_is_idempotent() {

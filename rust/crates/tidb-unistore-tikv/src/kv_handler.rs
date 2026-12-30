@@ -1365,6 +1365,7 @@ impl KvHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mvcc_store::tests::put;
     use tidb_proto::{KvrpcMutation, KvrpcOp};
 
     // All WRITTEN: server.go's own coverage is the RPC integration suites.
@@ -1385,15 +1386,6 @@ mod tests {
             }),
             ..kvrpcpb::Context::default()
         })
-    }
-
-    fn put(key: &[u8], value: &[u8]) -> KvrpcMutation {
-        KvrpcMutation {
-            op: KvrpcOp::Put as i32,
-            key: key.to_vec(),
-            value: value.to_vec(),
-            ..KvrpcMutation::default()
-        }
     }
 
     #[test]

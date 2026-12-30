@@ -27,85 +27,21 @@
 
 #![allow(missing_docs)]
 
+use tidb_mysql::consts::{ComQuit};
+use tidb_protocol::{DEFAULT_MAX_ALLOWED_PACKET, PacketReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
-use tidb_mysql::consts::{
-    ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41, ClientSecureConnection,
-};
-use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
-use tidb_mysql::consts::ComQuit;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_parser::auth::hash_password_with_salt_bytes;
-use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_terror::MysqlError;
+use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker};
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
+use crate::support::{IdleSession, RecordingFactory, handshake_response, write_packet};
 
 const CACHING_SHA2: &str = "caching_sha2_password";
 const TIDB_SM3: &str = "tidb_sm3_password";
 const NATIVE: &str = "mysql_native_password";
-
-struct Session;
-
-impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
-    }
-
-    fn execute_stmt<'a>(
-        &'a mut self,
-        _sql: &str,
-        _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-        unreachable!("no statement is issued by these tests")
-    }
-}
-
-#[derive(Default)]
-struct RecordingFactory {
-    contexts: Mutex<Vec<SessionContext>>,
-}
-
-impl QuerySessionFactory for RecordingFactory {
-    type Session = Session;
-
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
-        self.contexts.lock().unwrap().push(context);
-        Ok(Session)
-    }
-}
-
-fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
-fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
-    let capabilities = ClientProtocol41
-        | ClientSecureConnection
-        | ClientPluginAuth
-        | ClientDeprecateEOF;
-    let mut response = Vec::new();
-    response.extend_from_slice(&capabilities.to_le_bytes());
-    response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
-    response.push(46);
-    response.extend_from_slice(&[0; 23]);
-    response.extend_from_slice(user.as_bytes());
-    response.push(0);
-    response.push(u8::try_from(auth.len()).unwrap());
-    response.extend_from_slice(auth);
-    response.extend_from_slice(plugin.as_bytes());
-    response.push(0);
-    response
-}
 
 /// One account on `plugin`, whose stored `authentication_string` is the one
 /// `CREATE USER ... IDENTIFIED WITH <plugin> BY '<password>'` writes.
@@ -135,7 +71,7 @@ fn open(address: std::net::SocketAddr, user: &str, client_plugin: &str, auth: &[
     reader.set_sequence(0);
     let greeting = reader.read_packet().unwrap();
     assert_eq!(greeting[0], 10, "protocol 10 greeting");
-    write_packet(&mut client, 1, &handshake_response(user, client_plugin, auth));
+    write_packet(&mut client, 1, &handshake_response(user, client_plugin, auth, 0));
     reader.set_sequence(2);
     Wire { client, reader }
 }
@@ -144,12 +80,12 @@ fn serve(
     users: ConfiguredUserStore,
 ) -> (
     std::net::SocketAddr,
-    Arc<RecordingFactory>,
+    Arc<RecordingFactory<IdleSession>>,
     std::thread::JoinHandle<tidb_server::ConnectionReport>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let factory = Arc::new(RecordingFactory::default());
+    let factory = Arc::new(RecordingFactory::<IdleSession>::default());
     let worker_factory = Arc::clone(&factory);
     let worker = std::thread::spawn(move || {
         let (stream, peer_addr) = listener.accept().unwrap();

@@ -327,11 +327,7 @@ mod tests {
         bindings.gc().unwrap();
         assert_eq!(pool.0.load(Ordering::SeqCst), 0);
         owner.campaign_owner(&[]).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !owner.is_owner() {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(1));
         bindings.gc().unwrap();
         assert_eq!(pool.0.load(Ordering::SeqCst), 1);
         owner.campaign_cancel();
@@ -383,11 +379,7 @@ mod tests {
             || Duration::from_millis(10),
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while target.usage.load(Ordering::SeqCst) < 2 {
-            assert!(Instant::now() < deadline);
-            tidb_goruntime::proc::sleep(Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventually(|| target.usage.load(Ordering::SeqCst) >= 2, Duration::from_secs(5), Duration::from_millis(1));
         drop(worker);
         assert!(target.closed.load(Ordering::SeqCst));
         let counts = [

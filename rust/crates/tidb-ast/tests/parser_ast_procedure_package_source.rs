@@ -18,7 +18,7 @@ use tidb_ast::{
     AdminStmt, Op, ColumnType, ColumnTypeArg, CreateProcedureStmt, Expr,
     NodeBox, ProcedureDeclaration, ProcedureHandlerAction, ProcedureHandlerCondition,
     ProcedureParameter, ProcedureParameterMode, ProcedureStatement, ProcedureWhen,
-    QueryStmt, SelectField, SelectStatementKind, SelectStmt, SessionStmt, SetStmt, Stmt,
+    QueryStmt, SelectField, SelectStmt, SessionStmt, SetStmt, Stmt,
     VariableAssignment, Visitable, Visitor,
 };
 
@@ -51,7 +51,7 @@ fn ty(name: &str, width: &str) -> ColumnType {
 
 /// Builds `SELECT <expr>` as an ordinary nested SQL statement.
 fn select_expr(expr: Expr) -> ProcedureStatement {
-    let mut select = empty_select();
+    let mut select = SelectStmt::default();
     select.fields.push(SelectField::Expr { expr, alias: None });
     ProcedureStatement::Sql(Box::new(Stmt::Query(NodeBox::new(
         QueryStmt::Select(Box::new(select)),
@@ -59,7 +59,7 @@ fn select_expr(expr: Expr) -> ProcedureStatement {
 }
 
 fn select_star_from(table: &[&str]) -> ProcedureStatement {
-    let mut select = empty_select();
+    let mut select = SelectStmt::default();
     select.fields.push(SelectField::Wildcard(Vec::new()));
     select.from = Some(tidb_ast::Join {
         left: tidb_ast::JoinNode::Table(tidb_ast::TableRef {
@@ -82,39 +82,6 @@ fn select_star_from(table: &[&str]) -> ProcedureStatement {
     ProcedureStatement::Sql(Box::new(Stmt::Query(NodeBox::new(
         QueryStmt::Select(Box::new(select)),
     ))))
-}
-
-fn empty_select() -> SelectStmt {
-    SelectStmt {
-        kind: SelectStatementKind::Select,
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: Default::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: tidb_ast::QueryBlockOffset::default(),
-        as_view_schema: false,
-    }
 }
 
 fn parameter(mode: ProcedureParameterMode, name: &str, ty: ColumnType) -> ProcedureParameter {
@@ -622,7 +589,7 @@ fn cursor_block(with_extras: bool) -> ProcedureStatement {
 }
 
 fn select_int_stmt() -> Stmt {
-    let mut select = empty_select();
+    let mut select = SelectStmt::default();
     select.fields.push(SelectField::Expr {
         expr: int("1"),
         alias: None,

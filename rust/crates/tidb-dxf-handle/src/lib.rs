@@ -479,7 +479,7 @@ pub fn update_pause_scale_in_flag(ctx: &tidb_gocontext::Context, flag: &tidb_dxf
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tidb_gocontext::{Context, CtxError};
 
@@ -492,11 +492,7 @@ mod tests {
 
     /// Go `require.Eventually(t, end.Load, 5*time.Second, 100*time.Millisecond)`.
     fn eventually(end: &AtomicBool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !end.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline, "condition never satisfied");
-            tidb_goruntime::proc::sleep(Duration::from_millis(100));
-        }
+        tidb_goruntime::testify::eventuallyf(|| end.load(Ordering::SeqCst), Duration::from_secs(5), Duration::from_millis(100), "condition never satisfied");
     }
 
     /// Go `TestRunWithRetry`.

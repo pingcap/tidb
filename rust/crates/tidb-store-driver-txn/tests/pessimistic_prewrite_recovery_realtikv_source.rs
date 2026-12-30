@@ -20,7 +20,7 @@
 //! Run with `scripts/run-realtikv-pessimistic-prewrite-recovery.sh`, or provide
 //! `PESSIMISTIC_PREWRITE_RECOVERY_PD_ADDR` for an existing test cluster.
 
-use crate::realtikv_fixture::CommitMutations;
+use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use std::time::Duration;
 
 use tidb_proto::{

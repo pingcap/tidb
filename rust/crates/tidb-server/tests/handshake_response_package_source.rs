@@ -21,15 +21,7 @@ use tidb_mysql::consts::{
     ClientSecureConnection, ClientZstdCompressionAlgorithm,
 };
 use tidb_server::{parse_response, HandshakeResponse41, WireString};
-
-fn response_header(capability: u32, collation: u8) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(&capability.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    bytes.push(collation);
-    bytes.extend_from_slice(&[0; 23]);
-    bytes
-}
+use crate::support::response_header;
 
 fn lenenc_string(value: &[u8]) -> Vec<u8> {
     assert!(value.len() <= 250);

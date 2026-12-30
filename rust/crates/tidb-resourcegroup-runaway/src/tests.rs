@@ -17,7 +17,6 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use chrono::{Local, TimeZone, Utc};
-use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
 use tidb_sqlescape::SqlArg;
 
@@ -56,67 +55,7 @@ impl ResourceGroupsController for FakeGroups {
 
 /// A session whose executors answer every statement with no rows.
 #[derive(Default)]
-struct RecordingPool(Arc<NoRows>);
-
-#[derive(Default)]
-struct NoRows;
-
-impl tidb_sqlexec::SqlExecutor for NoRows {
-    fn execute(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _sql: &str,
-    ) -> tidb_sqlexec::Result<Vec<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(Vec::new())
-    }
-
-    fn execute_internal(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _sql: &str,
-        _arguments: &[SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(None)
-    }
-
-    fn execute_stmt(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _statement: &tidb_ast::Stmt,
-    ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(None)
-    }
-}
-
-impl tidb_sqlexec::RestrictedSqlExecutor for NoRows {
-    fn parse_with_params(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        sql: &str,
-        _arguments: &[SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<tidb_ast::Stmt> {
-        Err(format!("unparsed {sql}").into())
-    }
-
-    fn exec_restricted_stmt(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _statement: &tidb_ast::Stmt,
-        _options: &[tidb_sqlexec::OptionFuncAlias],
-    ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-        Ok((Vec::new(), Vec::new()))
-    }
-
-    fn exec_restricted_sql(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _options: &[tidb_sqlexec::OptionFuncAlias],
-        _sql: &str,
-        _arguments: &[SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-        Ok((Vec::new(), Vec::new()))
-    }
-}
+struct RecordingPool(Arc<tidb_sqlexec::mock::NoRows>);
 
 impl SqlSession for RecordingPool {
     fn get_sql_executor(&self) -> Arc<dyn tidb_sqlexec::SqlExecutor> {

@@ -21,26 +21,11 @@
 use super::*;
 use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags};
 
-use crate::expression::Expression;
-
-/// One constant argument typed by its datum kind -- Go `kindToFieldType`
-/// (`evaluator_test.go:33`).
-fn const_arg(datum: Datum) -> Expression {
-    let field_type = match &datum {
-        Datum::Null => FieldType::new(C::Null),
-        Datum::Int(_) => FieldType::new(C::LongLong),
-        Datum::UInt(_) => FieldType::new(C::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED),
-        Datum::Float32(_) | Datum::Real(_) => FieldType::new(C::Double),
-        Datum::String(_) | Datum::Bytes(_) => FieldType::new(C::VarString),
-        Datum::Decimal(_) => FieldType::new(C::NewDecimal),
-        other => panic!("no test mapping for {other:?}"),
-    };
-    Expression::Constant(crate::constant::Constant::new(datum, field_type))
-}
+use super::const_arg;
 
 /// Go `evalBuiltinFunc`: evaluate `name(args)` presenting the value as
 /// `ret_type`.
-fn eval_as(name: &str, args: Vec<Datum>, ret_type: FieldType) -> Result<Datum, crate::EvalError> {
+pub(crate) fn eval_as(name: &str, args: Vec<Datum>, ret_type: FieldType) -> Result<Datum, crate::EvalError> {
     let function = crate::new_function::new_function_base(
         &crate::NoColumns,
         name,

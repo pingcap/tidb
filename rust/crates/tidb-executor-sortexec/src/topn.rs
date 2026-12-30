@@ -1005,6 +1005,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use tidb_executor_internal_exec::testutil;
+    use crate::tests::{scalar_plus_col_expr, schema_of};
     use tidb_expr::schema::Schema;
     use super::*;
     use tidb_executor::limit::LimitExec;
@@ -1012,7 +1014,6 @@ mod tests {
     use crate::SortExec;
     use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
-    use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
     use tidb_exprctx::NoColumns;
 
@@ -1094,33 +1095,10 @@ mod tests {
         }
     }
 
-    pub fn schema_of(n_cols: usize) -> Schema {
-        let cols = (0..n_cols)
-            .map(|i| {
-                let mut c = Column::new(i as i64 + 1, long());
-                c.index = i as i64;
-                c
-            })
-            .collect();
-        Schema::new(cols)
-    }
-
     fn col_expr(idx: usize) -> Expression {
         let mut c = Column::new(idx as i64 + 1, long());
         c.index = idx as i64;
         Expression::Column(c)
-    }
-
-    fn scalar_plus_col_expr(idx: usize) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![
-                col_expr(idx),
-                Expression::Constant(Constant::new(Datum::Int(1), long())),
-            ],
-        ).unwrap()
     }
 
     pub fn source(
@@ -1282,20 +1260,7 @@ mod tests {
     /// Reads only the payload column, which the string key columns make
     /// `drain` (all-int64) unusable for.
     fn drain_payload(exec: &mut dyn Executor) -> Vec<i64> {
-        exec.open().unwrap();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                out.push(req.get_row(r).get_int64(2));
-            }
-        }
-        exec.close().unwrap();
-        out
+        testutil::drain(exec, |row| row.get_int64(2))
     }
 
     /// Go `TestRankTopN`'s second case: two `RankInfo.TruncateKeyExprs`
@@ -1443,32 +1408,7 @@ mod tests {
     }
 
     pub fn drain(exec: &mut dyn Executor) -> Vec<Vec<Option<i64>>> {
-        exec.open().unwrap();
-        let n_cols = exec.ret_field_types().len();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                let row = req.get_row(r);
-                out.push(
-                    (0..n_cols)
-                        .map(|c| {
-                            if row.is_null(c) {
-                                None
-                            } else {
-                                Some(row.get_int64(c))
-                            }
-                        })
-                        .collect(),
-                );
-            }
-        }
-        exec.close().unwrap();
-        out
+        testutil::drain(exec, testutil::int_row)
     }
 
     /// A deterministic pseudo-random generator, so a failure is reproducible
@@ -1986,7 +1926,8 @@ mod tests {
 /// implementation, not only to itself.
 #[cfg(test)]
 mod spill_tests {
-    use super::tests::{by, drain, schema_of, source};
+    use crate::tests::{schema_of, spill_files_in};
+    use super::tests::{by, drain, source};
     use super::*;
     use tidb_vardef::OomAction;
     use crate::test_temp_storage::{scratch_dir as scratch_temp_dir, storage as test_storage};
@@ -2009,22 +1950,6 @@ mod spill_tests {
             count,
             memory,
         )
-    }
-
-    fn spill_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.contains("ChunkDataInDiskByChunks"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// Keys drawn from a domain SMALLER than the input, so ties straddle the

@@ -79,11 +79,7 @@ fn a_global_merge_goes_on_without_a_vanished_partition_histogram() {
         // The three partitions' sketches are read right before the pause.
         let sketch_reads = "select ifnull(sum(exec_count), 0) >= 3 from information_schema.statements_summary \
                             where digest_text like 'select%from `mysql` . `stats_fm_sketch`%'";
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while q(&mut other, sketch_reads) != [["1"]] {
-            assert!(std::time::Instant::now() < deadline, "the merge reads the sketches");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventuallyf(|| q(&mut other, sketch_reads) == [["1"]], std::time::Duration::from_secs(60), std::time::Duration::from_millis(10), "the merge reads the sketches");
         q(
             &mut other,
             "delete from mysql.stats_histograms where table_id = (select tidb_partition_id from information_schema.partitions \

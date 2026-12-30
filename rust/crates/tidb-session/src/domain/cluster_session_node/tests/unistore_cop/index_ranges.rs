@@ -21,6 +21,7 @@
 
 use super::sql_kit::*;
 use super::*;
+use super::sql_kit::sorted;
 
 fn ids(tk: &mut Session, sql: &str) -> Vec<i64> {
     let mut ids = rows(tk, sql)
@@ -32,12 +33,6 @@ fn ids(tk: &mut Session, sql: &str) -> Vec<i64> {
         .collect::<Vec<_>>();
     ids.sort_unstable();
     ids
-}
-
-fn sorted(tk: &mut Session, sql: &str) -> Vec<String> {
-    let mut out = q(tk, sql).into_iter().map(|row| row.join(" ")).collect::<Vec<_>>();
-    out.sort();
-    out
 }
 
 fn bare(name: &str) -> String {

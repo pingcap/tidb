@@ -264,18 +264,7 @@ mod tests {
         column::Column as ExpressionColumn, evaluator::EvaluatorSuite,
         new_function::new_function_base, NoColumns,
     };
-    use tidb_datatype::{CoreTime, Datum, FieldType, TimeType};
-
-    struct Paris;
-    impl Columns for Paris {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn time_zone(&self) -> SessionTimeZone {
-            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Europe/Paris").unwrap())
-        }
-    }
+    use tidb_datatype::{CoreTime, FieldType, TimeType};
 
     fn suite(name: &str, fields: &[FieldType], output: &FieldType) -> EvaluatorSuite {
         let args = fields
@@ -305,7 +294,7 @@ mod tests {
             input.append_time(0, Time::new(wall, TimeType::DateTime, fsp).unwrap());
             let mut output = Chunk::new_chunk_with_capacity(std::slice::from_ref(&output_type), 1);
             suite("unix_timestamp", &fields, &output_type)
-                .run(&Paris, &mut input, &mut output)
+                .run(&tidb_expropt::mock::Context::default().with_location(SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Europe/Paris").unwrap())), &mut input, &mut output)
                 .unwrap();
             let result = output.column(0);
             assert!(!result.is_null(0));
@@ -334,7 +323,7 @@ mod tests {
         }
         let mut output = Chunk::new_chunk_with_capacity(std::slice::from_ref(&date), 2);
         suite("convert_tz", &fields, &date)
-            .run(&Paris, &mut input, &mut output)
+            .run(&tidb_expropt::mock::Context::default().with_location(SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Europe/Paris").unwrap())), &mut input, &mut output)
             .unwrap();
         let result = output.column(0);
         assert_eq!(

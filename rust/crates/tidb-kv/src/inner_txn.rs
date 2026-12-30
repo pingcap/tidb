@@ -269,6 +269,7 @@ pub fn print_long_time_internal_txn(
 
 #[cfg(test)]
 mod tests {
+    use tidb_logutil::capture_log;
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -294,23 +295,6 @@ mod tests {
         assert_eq!(REGISTRY.snapshot(), vec![1002]);
         drop((keep, zero, max));
         assert!(REGISTRY.snapshot().is_empty());
-    }
-
-    /// Points the global logger at a fresh file and returns the file.
-    fn capture_log(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "tidb-{name}-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut file = tidb_logutil::new_file_log_config(300);
-        file.filename = path.to_string_lossy().into_owned();
-        let config = tidb_logutil::new_log_config("info", "text", "", "", file, false);
-        tidb_logutil::init_logger(&config).unwrap();
-        path
     }
 
     /// Go `PrintLongTimeInternalTxn`'s line: the elapsed time, the start TS

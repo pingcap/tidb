@@ -54,7 +54,7 @@ fn generic(schema: &str, name: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
-fn interval(value: Expr, unit: &str) -> Expr {
+pub(crate) fn interval(value: Expr, unit: &str) -> Expr {
     Expr::Interval {
         value: Box::new(value),
         unit: tidb_ast::TimeUnitType::from_name(unit).expect("a time unit"),

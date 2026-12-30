@@ -3016,11 +3016,7 @@ mod tests {
         );
         let queue = initialized_queue();
         // The recovered panic resets the queue before anyone closes it.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while queue.is_initialized() {
-            assert!(Instant::now() < deadline, "the run panic did not reset the queue");
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventuallyf(|| !queue.is_initialized(), Duration::from_secs(5), Duration::from_millis(5), "the run panic did not reset the queue");
         queue.close();
         assert!(!queue.is_initialized());
     }

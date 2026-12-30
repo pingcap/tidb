@@ -4,19 +4,10 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows as rows;
+use crate::support::text_rows as rows;
 
 fn setup(session: &mut Session) {
-    session
-        .run("set global tidb_enable_check_constraint = on")
-        .unwrap();
-    session
-        .run(
-            "create table t (a int primary key, b int, c int, \
-             constraint chk_b check (b > 0), \
-             constraint chk_c check (c < 0) not enforced)",
-        )
-        .unwrap();
+    crate::support::create_two_checks(session, "not enforced");
 }
 
 #[test]

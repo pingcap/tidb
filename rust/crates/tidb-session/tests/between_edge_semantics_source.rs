@@ -2,26 +2,8 @@
 //! swapped), a NULL bound yields UNKNOWN (the row is dropped), and NOT
 //! BETWEEN excludes the NULL row too.
 
+use crate::support::text_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(i) => format!("{i}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(";")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 fn seed(session: &mut Session) {
     session.run("create table t (a int)").unwrap();

@@ -2,29 +2,8 @@
 //! with a fractional exponent raises the out-of-range error, and SIGN/ABS
 //! follow the usual sign rules.
 
+use crate::support::try_tagged as try_sql;
 use tidb_session::Session;
-
-fn try_sql(session: &mut Session, sql: &str) -> String {
-    match session.run(sql) {
-        Ok(tidb_session::StmtResult::Rows(rows)) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Real(f) => format!("f:{f}"),
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        tidb_datatype::Datum::Null => "Null".to_owned(),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        Ok(_) => "done".to_owned(),
-        Err(e) => format!("ERR {}", e.to_string()),
-    }
-}
 
 #[test]
 fn sqrt_pow_sign_edges() {

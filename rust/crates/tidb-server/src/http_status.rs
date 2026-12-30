@@ -1714,11 +1714,7 @@ mod tests {
         let busy = traceevent_response("");
         assert_eq!(busy.status(), 429);
         drop(first);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while TRACEEVENT_STREAMING.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(std::time::Instant::now() < deadline, "the stream released its slot");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
-        }
+        tidb_goruntime::testify::eventuallyf(|| !TRACEEVENT_STREAMING.load(std::sync::atomic::Ordering::SeqCst), std::time::Duration::from_secs(5), std::time::Duration::from_millis(20), "the stream released its slot");
         let bad = traceevent_response("{not json");
         assert_eq!(bad.status(), 400);
         assert!(!TRACEEVENT_STREAMING.load(std::sync::atomic::Ordering::SeqCst));
@@ -2736,10 +2732,7 @@ mod schema_route_tests {
         let syncer = tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None);
         let owner = tidb_owner::MockManager::new(tidb_owner::Context::background(), "node-1", None, tidb_ddl_util::DDL_OWNER_KEY);
         tidb_owner::Manager::campaign_owner(&owner, &[]).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !tidb_owner::Manager::is_owner(&owner) && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventually(|| tidb_owner::Manager::is_owner(&owner), std::time::Duration::from_secs(5), std::time::Duration::from_millis(10));
         let manager: &dyn tidb_owner::Manager = &owner;
         let one: serde_json::Value =
             serde_json::from_str(&server_info_response(Some(&syncer), Some(manager)).unwrap()).unwrap();

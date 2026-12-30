@@ -27,6 +27,7 @@ use tidb_schemacmp::{
     equality_singleton, field_tp, map_lattice, maybe, singleton, BitSet, Bool, Byte, Equality, IncompatibleError, Int64,
     Lattice, LatticeMap, StringList, Tuple, Uint, Value,
 };
+use crate::support::assert_regexp;
 
 /// Go `eqBytes`: a sample type used for testing `EqualitySingleton`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,14 +195,6 @@ fn cmp_err_join(
 
 fn assert_lattice_eq(actual: &dyn Lattice, expected: &dyn Lattice) {
     assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-}
-
-fn assert_regexp(pattern: &str, error: &IncompatibleError) {
-    let re = regex::Regex::new(pattern).expect("the Go test pattern compiles");
-    assert!(
-        re.is_match(&error.to_string()),
-        "error {error:?} does not match {pattern:?}"
-    );
 }
 
 // Go `TestCompatibilities`.

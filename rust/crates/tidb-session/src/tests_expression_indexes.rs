@@ -32,12 +32,8 @@
 //! Mirrors Go `pkg/ddl/create_table.go`'s `BuildHiddenColumnInfo` and the
 //! expression-index path of `pkg/ddl/index.go`'s `CreateIndex`.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_code, rows};
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 /// The error code a statement fails with, or `None` when it succeeded.
 fn admin_check(session: &mut Session, table: &str, after: &str) {
@@ -46,14 +42,6 @@ fn admin_check(session: &mut Session, table: &str, after: &str) {
             "ADMIN CHECK TABLE {table} failed after {after}: {}",
             error.to_mysql_error().message
         );
-    }
-}
-
-/// The error code a statement fails with, or `None` when it succeeded.
-fn code(session: &mut Session, sql: &str) -> Option<u16> {
-    match session.run(sql) {
-        Ok(_) => None,
-        Err(error) => Some(error.to_mysql_error().code),
     }
 }
 
@@ -148,19 +136,19 @@ fn insert_arity_counts_only_the_visible_columns() {
     session.run("CREATE TABLE control (a INT, b INT)").unwrap();
     for values in ["(1)", "(1,2,3)"] {
         assert_eq!(
-            code(&mut session, &format!("INSERT INTO t VALUES {values}")),
-            code(
+            error_code(&mut session, &format!("INSERT INTO t VALUES {values}")),
+            error_code(
                 &mut session,
                 &format!("INSERT INTO control VALUES {values}")
             ),
             "arity of {values} must not depend on the expression index"
         );
         assert!(
-            code(&mut session, &format!("INSERT INTO t VALUES {values}")).is_some(),
+            error_code(&mut session, &format!("INSERT INTO t VALUES {values}")).is_some(),
             "{values} is not two columns and must be refused"
         );
     }
-    assert_eq!(code(&mut session, "INSERT INTO t VALUES (1,2)"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO t VALUES (1,2)"), None);
 }
 
 /// Captured: `desc t` reports `a` and `b` only.
@@ -394,7 +382,7 @@ fn a_unique_expression_index_enforces_uniqueness() {
         .unwrap();
     session.run("INSERT INTO u8 VALUES ('ab')").unwrap();
     assert_eq!(
-        code(&mut session, "INSERT INTO u8 VALUES ('AB')"),
+        error_code(&mut session, "INSERT INTO u8 VALUES ('AB')"),
         Some(1062)
     );
     admin_check(&mut session, "u8", "a rejected duplicate");
@@ -443,48 +431,48 @@ fn refusals_match_gos_errnos() {
         .unwrap();
     // 3762: the expression is nothing but a column.
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r((a))"),
+        error_code(&mut session, "CREATE INDEX i ON r((a))"),
         Some(3762),
         "a bare column"
     );
     // 3758: a variable, a subquery, or `values(x)`.
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r((a + @@max_connections))"),
+        error_code(&mut session, "CREATE INDEX i ON r((a + @@max_connections))"),
         Some(3758),
         "a system variable"
     );
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r((values(a)))"),
+        error_code(&mut session, "CREATE INDEX i ON r((values(a)))"),
         Some(3758),
         "values(x)"
     );
     // 8200: a function call outside GAFunction4ExpressionIndex.
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r((abs(a)))"),
+        error_code(&mut session, "CREATE INDEX i ON r((abs(a)))"),
         Some(8200),
         "a non-GA function"
     );
     // 1111: an aggregate.
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r((sum(a)))"),
+        error_code(&mut session, "CREATE INDEX i ON r((sum(a)))"),
         Some(1111),
         "an aggregate"
     );
     // 3800: a row value.
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r(((a,a)))"),
+        error_code(&mut session, "CREATE INDEX i ON r(((a,a)))"),
         Some(3800),
         "a row value"
     );
     // 1054: a column the table does not have.
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r((zz + 1))"),
+        error_code(&mut session, "CREATE INDEX i ON r((zz + 1))"),
         Some(1054),
         "an unknown column"
     );
     // A GA function is ACCEPTED -- the whitelist is not a blanket refusal.
     assert_eq!(
-        code(&mut session, "CREATE INDEX i ON r((upper(s)))"),
+        error_code(&mut session, "CREATE INDEX i ON r((upper(s)))"),
         None,
         "a GA function"
     );
@@ -499,11 +487,11 @@ fn an_expression_index_cannot_read_an_auto_increment_column() {
         .run("CREATE TABLE ta (a INT AUTO_INCREMENT PRIMARY KEY, b INT)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "CREATE INDEX idxa ON ta((a+1))"),
+        error_code(&mut session, "CREATE INDEX idxa ON ta((a+1))"),
         Some(3754)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE tb (a INT AUTO_INCREMENT PRIMARY KEY, INDEX idxb ((a+1)))"
         ),
@@ -514,9 +502,9 @@ fn an_expression_index_cannot_read_an_auto_increment_column() {
     session
         .run("SET SESSION tidb_enable_auto_increment_in_generated = 1")
         .unwrap();
-    assert_eq!(code(&mut session, "CREATE INDEX idxa ON ta((a+1))"), None);
+    assert_eq!(error_code(&mut session, "CREATE INDEX idxa ON ta((a+1))"), None);
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE tb (a INT AUTO_INCREMENT PRIMARY KEY, INDEX idxb ((a+1)))"
         ),
@@ -533,7 +521,7 @@ fn a_user_column_can_collide_with_the_hidden_columns_name() {
         .run("CREATE TABLE th (a INT, `_V$_idxh_0` INT)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "CREATE INDEX idxh ON th((a+1))"),
+        error_code(&mut session, "CREATE INDEX idxh ON th((a+1))"),
         Some(1060)
     );
 }
@@ -547,7 +535,7 @@ fn a_failed_create_index_leaves_no_orphan_hidden_column() {
     session.run("CREATE TABLE u (a VARCHAR(20))").unwrap();
     session.run("INSERT INTO u VALUES ('ab'),('AB')").unwrap();
     assert_eq!(
-        code(&mut session, "CREATE UNIQUE INDEX i ON u((upper(a)))"),
+        error_code(&mut session, "CREATE UNIQUE INDEX i ON u((upper(a)))"),
         Some(1062)
     );
     let text = show_create(&mut session, "u");
@@ -604,7 +592,7 @@ fn a_column_an_expression_index_reads_cannot_be_renamed() {
         .run("CREATE TABLE fr (a INT, b INT, INDEX idx((a+b)))")
         .unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE fr RENAME COLUMN a TO z"),
+        error_code(&mut session, "ALTER TABLE fr RENAME COLUMN a TO z"),
         Some(3837)
     );
     // Renaming a column to its own name is a no-op before any check.
@@ -613,7 +601,7 @@ fn a_column_an_expression_index_reads_cannot_be_renamed() {
         .run("ALTER TABLE fr RENAME COLUMN a TO A, ADD COLUMN c INT")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE fr RENAME COLUMN missing TO missing"
         ),
@@ -622,11 +610,11 @@ fn a_column_an_expression_index_reads_cannot_be_renamed() {
     // The duplicate-name and `_tidb_rowid` checks are captured as running
     // FIRST, so they keep their codes even on a depended-on column.
     assert_eq!(
-        code(&mut session, "ALTER TABLE fr RENAME COLUMN a TO b"),
+        error_code(&mut session, "ALTER TABLE fr RENAME COLUMN a TO b"),
         Some(1060)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE fr RENAME COLUMN a TO _tidb_rowid"
         ),
@@ -698,7 +686,7 @@ fn modifying_a_depended_on_column_is_refused_even_without_a_rename() {
     }
     // The rename half keeps its own code, unwrapped.
     assert_eq!(
-        code(&mut session, "ALTER TABLE gm CHANGE a a2 INT"),
+        error_code(&mut session, "ALTER TABLE gm CHANGE a a2 INT"),
         Some(3108)
     );
 
@@ -723,7 +711,7 @@ fn modifying_a_depended_on_column_is_refused_even_without_a_rename() {
         );
     }
     assert_eq!(
-        code(&mut session, "ALTER TABLE em CHANGE a a2 VARCHAR(10)"),
+        error_code(&mut session, "ALTER TABLE em CHANGE a a2 VARCHAR(10)"),
         Some(3837)
     );
 
@@ -784,7 +772,7 @@ fn every_ga_function_passes_the_gate() {
     ];
     assert_eq!(ga.len(), 30, "Go's list has 30 entries");
     for (n, (expr, go_code)) in ga.iter().enumerate() {
-        let got = code(&mut session, &format!("CREATE INDEX ga{n} ON g(({expr}))"));
+        let got = error_code(&mut session, &format!("CREATE INDEX ga{n} ON g(({expr}))"));
         assert_ne!(
             got,
             Some(8200),
@@ -832,7 +820,7 @@ fn a_function_off_the_ga_list_is_8200() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX ng{n} ON n(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX ng{n} ON n(({expr}))")),
             Some(8200),
             "{expr} is not on GAFunction4ExpressionIndex"
         );
@@ -859,14 +847,14 @@ fn the_gate_walks_into_nested_calls() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX ne{n} ON w(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX ne{n} ON w(({expr}))")),
             Some(8200),
             "{expr} hides a non-GA call"
         );
     }
     // ... and a GA call nested in a GA call is still accepted.
     assert_eq!(
-        code(&mut session, "CREATE INDEX ok ON w((lower(upper(a))))"),
+        error_code(&mut session, "CREATE INDEX ok ON w((lower(upper(a))))"),
         None,
         "lower(upper(a)) is GA all the way down"
     );
@@ -905,7 +893,7 @@ fn gos_report_order_outranks_the_8200_gate() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX or{n} ON o(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX or{n} ON o(({expr}))")),
             Some(*want),
             "{expr}: Go reports its flags in a fixed order and 8200 comes last"
         );
@@ -944,7 +932,7 @@ fn a_blocked_function_is_3758_not_8200() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX bl{n} ON il(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX bl{n} ON il(({expr}))")),
             Some(3758),
             "{expr} is on IllegalFunctions4GeneratedColumns"
         );
@@ -973,7 +961,7 @@ fn a_ga_call_with_the_wrong_argument_count_is_1582() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX ay{n} ON ar(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX ay{n} ON ar(({expr}))")),
             Some(1582),
             "{expr} has an argument count Go's baseFunctionClass refuses"
         );
@@ -1013,7 +1001,7 @@ fn the_forms_go_reaches_as_function_calls_are_8200() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX fk{n} ON fc(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX fk{n} ON fc(({expr}))")),
             Some(8200),
             "{expr} is a function call to Go's walk, under a name off the GA list"
         );
@@ -1057,7 +1045,7 @@ fn the_forms_go_never_function_checks_are_accepted() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX pn{n} ON op(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX pn{n} ON op(({expr}))")),
             None,
             "{expr} never reaches Go's function check"
         );
@@ -1072,7 +1060,7 @@ fn the_forms_go_never_function_checks_are_accepted() {
 fn the_gate_covers_every_index_shape_but_not_a_generated_column() {
     let mut session = Session::new();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE s1 (a CHAR(20), KEY k((lcase(a))))"
         ),
@@ -1080,7 +1068,7 @@ fn the_gate_covers_every_index_shape_but_not_a_generated_column() {
         "CREATE TABLE ... KEY"
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE s2 (a CHAR(20), UNIQUE KEY k((lcase(a))))"
         ),
@@ -1089,17 +1077,17 @@ fn the_gate_covers_every_index_shape_but_not_a_generated_column() {
     );
     session.run("CREATE TABLE s3 (a CHAR(20), i INT)").unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE s3 ADD INDEX k((concat(a,'x')))"),
+        error_code(&mut session, "ALTER TABLE s3 ADD INDEX k((concat(a,'x')))"),
         Some(8200),
         "ALTER TABLE ADD INDEX"
     );
     assert_eq!(
-        code(&mut session, "CREATE INDEX k2 ON s3(i, (lcase(a)))"),
+        error_code(&mut session, "CREATE INDEX k2 ON s3(i, (lcase(a)))"),
         Some(8200),
         "a non-first key part"
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE INDEX k3 ON s3((lower(a)), (lcase(a)))"
         ),
@@ -1110,7 +1098,7 @@ fn the_gate_covers_every_index_shape_but_not_a_generated_column() {
     // at all -- captured: `create table t(a char(20), c char(20) as
     // (lcase(a)))` is ACCEPTED, and so is indexing that column afterwards.
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE s4 (a CHAR(20), c CHAR(20) AS (lcase(a)), KEY (c))"
         ),
@@ -1171,13 +1159,13 @@ fn an_expression_index_whose_result_is_json_is_3753() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX jx{n} ON j(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX jx{n} ON j(({expr}))")),
             Some(3753),
             "{expr}"
         );
     }
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE INDEX jok ON j((json_extract(b,'$.a')+0))"
         ),
@@ -1221,7 +1209,7 @@ fn an_expression_index_whose_result_is_text_is_3757() {
     .enumerate()
     {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX ux{n} ON u(({expr}))")),
+            error_code(&mut session, &format!("CREATE INDEX ux{n} ON u(({expr}))")),
             Some(3757),
             "{expr}"
         );
@@ -1229,7 +1217,7 @@ fn an_expression_index_whose_result_is_text_is_3757() {
     // `CAST` is what Go's own message recommends, and it works: the result is
     // a `varchar(20)`, which is neither JSON nor a BLOB.
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE INDEX uok ON u((cast(json_unquote(b) as char(20))))"
         ),
@@ -1253,7 +1241,7 @@ fn an_expression_index_whose_result_is_text_is_3757() {
 fn the_result_type_refusals_reach_every_index_statement() {
     let mut session = Session::new();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE r1 (b JSON, KEY k((json_extract(b,'$.a'))))"
         ),
@@ -1262,7 +1250,7 @@ fn the_result_type_refusals_reach_every_index_statement() {
     );
     session.run("CREATE TABLE r2 (b JSON)").unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE r2 ADD INDEX k((json_extract(b,'$.a')))"
         ),
@@ -1270,7 +1258,7 @@ fn the_result_type_refusals_reach_every_index_statement() {
         "ALTER TABLE ADD INDEX"
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE r2 ADD INDEX k2((json_unquote(b)))"
         ),
@@ -1279,7 +1267,7 @@ fn the_result_type_refusals_reach_every_index_statement() {
     );
     // A non-first key part reaches it as well -- the check is per part.
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE r3 (a INT, b JSON, KEY k(a, (json_extract(b,'$.a'))))"
         ),
@@ -1316,29 +1304,29 @@ fn a_string_builtins_argument_width_reaches_the_index_type_gate() {
         .unwrap();
     for name in ["lower", "upper", "reverse"] {
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX i1 ON w(({name}(mt)))")),
+            error_code(&mut session, &format!("CREATE INDEX i1 ON w(({name}(mt)))")),
             Some(3757),
             "{name}(mediumtext)"
         );
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX i2 ON w(({name}(lt)))")),
+            error_code(&mut session, &format!("CREATE INDEX i2 ON w(({name}(lt)))")),
             Some(3757),
             "{name}(longtext)"
         );
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX i3 ON w(({name}(t)))")),
+            error_code(&mut session, &format!("CREATE INDEX i3 ON w(({name}(t)))")),
             Some(1071),
             "{name}(text)"
         );
         assert_eq!(
-            code(&mut session, &format!("CREATE INDEX i4 ON w(({name}(v)))")),
+            error_code(&mut session, &format!("CREATE INDEX i4 ON w(({name}(v)))")),
             Some(3761),
             "{name}(varchar(0))"
         );
         // The control: a width the gate is happy with is still accepted, so
         // the derivation did not simply refuse the whole family.
         assert_eq!(
-            code(
+            error_code(
                 &mut session,
                 &format!("CREATE INDEX ok_{name} ON w(({name}(c)))")
             ),
@@ -1527,13 +1515,13 @@ fn an_order_by_position_never_names_a_hidden_column() {
     s.run("CREATE TABLE t (a INT, b INT, c INT, KEY expression_index ((CASE WHEN a < 0 THEN 1 ELSE 2 END)))")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut s,
             "SELECT * FROM t WHERE CASE WHEN a < 0 THEN 1 ELSE 2 END <= 1 ORDER BY 4"
         ),
         Some(1054)
     );
-    assert_eq!(code(&mut s, "SELECT * FROM t ORDER BY 3"), None);
+    assert_eq!(error_code(&mut s, "SELECT * FROM t ORDER BY 3"), None);
 }
 
 /// Go `FastCheckTableExec`'s index-side checksum over an expression index:

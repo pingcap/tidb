@@ -333,7 +333,6 @@ mod mysql_bootstrap_tableinfo_source;
 mod named_check_lifecycle_source;
 mod nested_view_and_alter_view_source;
 mod not_enforced_show_create_source;
-mod not_exists_anti_join_source;
 mod null_eq_show_databases_source;
 mod null_fk_exempt_source;
 mod null_last_order_idiom_source;

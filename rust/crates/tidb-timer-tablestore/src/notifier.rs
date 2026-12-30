@@ -404,24 +404,16 @@ mod tests {
         }
     }
 
-    fn wait_until(condition: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !condition() {
-            assert!(Instant::now() < deadline);
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
-    }
-
     /// Go `notifyLoop`: `KeepAlive` renews the lease however often events
     /// come, so steady activity does not let the key's lease expire.
     #[test]
     fn steady_events_do_not_stop_the_lease_renewals() {
         let etcd = Arc::new(CountingEtcd::default());
         let notifier = Notifier::start("key".to_owned(), etcd.clone());
-        wait_until(|| {
+        tidb_goruntime::testify::eventually(|| {
             notifier.notify(WatchTimerEventType::Update, "1");
             etcd.renewals.load(Ordering::SeqCst) >= 3
-        });
+        }, Duration::from_secs(60), Duration::from_millis(5));
         notifier.close();
         assert_eq!(etcd.grants.load(Ordering::SeqCst), 1);
         assert!(etcd.puts.lock().unwrap().iter().all(|lease| *lease == 1));
@@ -441,17 +433,17 @@ mod tests {
         etcd.ended_leases.store(1, Ordering::SeqCst);
         let notifier = Notifier::start("key".to_owned(), etcd.clone());
         notifier.notify(WatchTimerEventType::Create, "1");
-        wait_until(|| etcd.grant_failures.load(Ordering::SeqCst) == 0);
+        tidb_goruntime::testify::eventually(|| etcd.grant_failures.load(Ordering::SeqCst) == 0, Duration::from_secs(60), Duration::from_millis(5));
         assert!(etcd.puts.lock().unwrap().is_empty());
         notifier.notify(WatchTimerEventType::Update, "1");
-        wait_until(|| etcd.puts.lock().unwrap().len() == 1);
-        wait_until(|| etcd.ended_leases.load(Ordering::SeqCst) == 0);
+        tidb_goruntime::testify::eventually(|| etcd.puts.lock().unwrap().len() == 1, Duration::from_secs(60), Duration::from_millis(5));
+        tidb_goruntime::testify::eventually(|| etcd.ended_leases.load(Ordering::SeqCst) == 0, Duration::from_secs(60), Duration::from_millis(5));
         assert_eq!(etcd.puts.lock().unwrap()[0], 1);
         // The loop learns of the ended lease a moment after the keepalive.
-        wait_until(|| {
+        tidb_goruntime::testify::eventually(|| {
             notifier.notify(WatchTimerEventType::Update, "1");
             etcd.puts.lock().unwrap().contains(&2)
-        });
+        }, Duration::from_secs(60), Duration::from_millis(5));
         notifier.close();
         assert_eq!(etcd.grants.load(Ordering::SeqCst), 2);
     }

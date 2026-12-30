@@ -189,14 +189,7 @@ fn test_manager() {
         .is_none());
     rows(&mut ordinary, "create table test.t_after_runtime(id int)");
     let version = target.factory.catalog.get_latest().schema_meta_version();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while runtime.info_cache().get_latest().schema_meta_version() < version {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "cross-KS schema loop did not advance"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
+    tidb_goruntime::testify::eventuallyf(|| runtime.info_cache().get_latest().schema_meta_version() >= version, Duration::from_secs(5), Duration::from_millis(20), "cross-KS schema loop did not advance");
     assert!(runtime
         .info_cache()
         .get_latest()
@@ -708,11 +701,8 @@ fn test_manager_etcd() {
         .unwrap();
     rows(&mut ordinary,&format!("replace into mysql.tidb_mdl_info(job_id,version,table_ids) values(999999,{version},'{}')",table.read().id));
     let ack_key = format!("/tidb/ddl/all_schema_by_job_versions/999999/{id}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while runtime.info_cache().get_latest().schema_meta_version() < version {
-        assert!(std::time::Instant::now() < deadline);
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
+    let (wait, tick) = (Duration::from_secs(10), Duration::from_millis(20));
+    tidb_goruntime::testify::eventually(|| runtime.info_cache().get_latest().schema_meta_version() >= version, wait, tick);
     tidb_goruntime::proc::sleep(Duration::from_millis(150));
     assert!(
         observer.get(ack_key.as_bytes()).unwrap().is_none(),
@@ -724,19 +714,22 @@ fn test_manager_etcd() {
     let globals = accessor_of(&session);
     assert_eq!(globals.get("cte_max_recursion_depth").unwrap(), "1000");
     rows(&mut ordinary, "set global cte_max_recursion_depth = 7");
-    while globals.get("cte_max_recursion_depth").unwrap() != "7" {
-        assert!(std::time::Instant::now() < deadline, "the notified variable was not reloaded");
-        observer.put(tidb_pd_client::SYSVAR_UPDATE_KEY.as_bytes(), b"").unwrap();
-        tidb_goruntime::proc::sleep(Duration::from_millis(50));
-    }
+    tidb_goruntime::testify::eventuallyf(
+        || {
+            observer.put(tidb_pd_client::SYSVAR_UPDATE_KEY.as_bytes(), b"").unwrap();
+            globals.get("cte_max_recursion_depth").unwrap() == "7"
+        },
+        wait,
+        tick,
+        "the notified variable was not reloaded",
+    );
     pool.put(&session);
-    while observer.get(ack_key.as_bytes()).unwrap().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "MDL ack did not follow commit"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
+    tidb_goruntime::testify::eventuallyf(
+        || observer.get(ack_key.as_bytes()).unwrap().is_some(),
+        wait,
+        tick,
+        "MDL ack did not follow commit",
+    );
     assert_eq!(runtime.coordinator().internal_session_count(), 0);
     // Go TestDomainAlterTableModeInKeyspaceSubmitOnly: an uninitialized
     // watcher must refresh the target's etcd state before enqueuing DDL.

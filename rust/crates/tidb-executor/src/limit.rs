@@ -314,40 +314,13 @@ impl Executor for LimitExec {
 
 #[cfg(test)]
 mod tests {
+    use tidb_executor_internal_exec::testutil::{OneChunkSource, drain};
     use super::*;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
-    }
-
-    /// A test-only source that emits one prebuilt chunk, then EOF (same helper
-    /// pattern as the selection tests).
-    struct OneChunkSource {
-        meta: BaseExecutorV2,
-        data: Option<Chunk>,
-    }
-
-    impl Executor for OneChunkSource {
-        fn open(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-            req.reset();
-            if let Some(data) = self.data.take() {
-                for r in 0..data.num_rows() {
-                    req.append_row(data.get_row(r));
-                }
-            }
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn base(&self) -> &BaseExecutorV2 {
-            &self.meta
-        }
     }
 
     /// A deterministic multi-batch source whose `open` rewinds it. Fixed
@@ -462,20 +435,7 @@ mod tests {
     }
 
     fn collect(exec: &mut LimitExec) -> Vec<i64> {
-        exec.open().unwrap();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                out.push(req.get_row(r).get_int64(0));
-            }
-        }
-        exec.close().unwrap();
-        out
+        drain(exec, |row| row.get_int64(0))
     }
 
     #[test]

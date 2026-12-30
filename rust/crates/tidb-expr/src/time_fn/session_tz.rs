@@ -283,21 +283,6 @@ mod tests {
         assert!(crate::tests::builtin("unix_timestamp", &[]).is_err());
     }
 
-    /// A session in a NAMED zone. `NoColumns` reports a fixed offset, where a
-    /// daylight-saving transition cannot occur at all, so the transition
-    /// behaviour is unreachable without one of these.
-    struct ParisSession;
-
-    impl Columns for ParisSession {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn time_zone(&self) -> SessionTimeZone {
-            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Europe/Paris").unwrap())
-        }
-    }
-
     /// Captured from a real TiDB session (`gorun`, `set @@time_zone =
     /// 'Europe/Paris'`). Paris skips 02:00 -> 03:00 on 2025-03-30, so every
     /// wall clock in the gap names no instant at all; TiDB answers the
@@ -317,7 +302,7 @@ mod tests {
             ("2025-10-26 02:30:00", 1_761_442_200),
         ] {
             assert_eq!(
-                crate::tests::builtin_in("unix_timestamp", &[s(arg)], &ParisSession).unwrap(),
+                crate::tests::builtin_in("unix_timestamp", &[s(arg)], &tidb_expropt::mock::Context::default().with_location(SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Europe/Paris").unwrap()))).unwrap(),
                 Datum::Int(want),
                 "UNIX_TIMESTAMP({arg}) in Europe/Paris"
             );

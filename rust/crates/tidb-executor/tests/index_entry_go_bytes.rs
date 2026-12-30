@@ -27,6 +27,7 @@
 //! its own reader perfectly and still hands a Go reader -- an index-only
 //! scan, `ADMIN CHECK INDEX`, a DDL backfill -- corrupted data.
 
+use tidb_table::column::public_column_for_test as column;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -48,24 +49,11 @@ const WHOLE_COLUMN: i64 = -1;
 const PRI_KEY_FLAG: u32 = 1 << 1;
 
 fn fixture(name: &str) -> Vec<u8> {
-    let prefix = format!("{name}=");
     let hex = FIXTURE
         .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
         .unwrap_or_else(|| panic!("fixture has no {name} entry"));
-    assert!(hex.len() % 2 == 0, "{name} is not whole bytes");
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
-        .collect()
-}
-
-fn nibble(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        other => panic!("fixture has non-hex byte {other:#x}"),
-    }
+    hex::decode(hex).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -141,22 +129,6 @@ fn table_with_collation(columns: Vec<tidb_table::column::Column>, use_new_collat
         written,
         store,
     )
-}
-
-fn column(id: i64, name: &str, field_type: FieldType) -> tidb_table::column::Column {
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-            id: id,
-            name: tidb_ast::CiString::new(name.to_owned()),
-            field_type: field_type,
-            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-            state: tidb_model::SchemaState::PUBLIC,
-            ..tidb_model::ColumnInfo::default()
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
 }
 
 fn varchar(collation: Collation) -> FieldType {

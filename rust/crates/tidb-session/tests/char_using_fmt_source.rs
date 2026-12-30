@@ -6,7 +6,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_tagged_rows_60 as try_sql;
+use crate::support::try_tagged_60 as try_sql;
 
 #[test]
 fn char_composition_and_short_formats() {

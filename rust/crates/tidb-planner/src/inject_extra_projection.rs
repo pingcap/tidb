@@ -440,6 +440,7 @@ fn eval_order_by_items(
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalTableDual};
     use tidb_planner_core_base::PlanIdAllocator;
@@ -455,12 +456,7 @@ mod tests {
     }
 
     fn plus(a: i64, b: i64) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![col_expr(a), col_expr(b)],
-        ).unwrap()
+        new_function_with_mock_ctx("plus", vec![col_expr(a), col_expr(b)])
     }
 
     fn dual(allocator: &PlanIdAllocator, schema_columns: Vec<Column>) -> PhysicalPlan {

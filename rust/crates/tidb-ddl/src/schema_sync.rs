@@ -1031,10 +1031,7 @@ mod tests {
         });
 
         syncer.owner_update_global_version(&context, 8).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while reloader.stats().nudged == 0 && Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(|| reloader.stats().nudged != 0, Duration::from_secs(1), Duration::from_millis(5));
         assert_eq!(reloader.stats().nudged, 1);
 
         stop.store(true, Ordering::SeqCst);
@@ -1074,10 +1071,7 @@ mod tests {
             &context,
             &waker,
         );
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while reloader.stats().nudged == 0 && Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(|| reloader.stats().nudged != 0, Duration::from_secs(1), Duration::from_millis(5));
         assert_eq!(reloader.stats().nudged, 1);
     }
 
@@ -1227,7 +1221,7 @@ mod tests {
         if tidb_config_kerneltype::is_next_gen() {
             return;
         }
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use tidb_schemaver::{AllServerInfo, Context, DoneCh, SyncSummary, WatchChan};
@@ -1345,7 +1339,7 @@ mod tests {
     /// tick is 30 s, so only that wakeup can report the new version in time.
     #[test]
     fn a_reload_pass_wakes_the_ack_loop_before_its_tick() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use tidb_schemaver::{AllServerInfo, Context, DoneCh, SyncSummary, WatchChan};

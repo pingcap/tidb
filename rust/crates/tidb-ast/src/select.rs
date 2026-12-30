@@ -102,7 +102,7 @@ impl PartialEq for QueryBlockOffset {
 impl Eq for QueryBlockOffset {}
 
 /// A `SELECT`, `TABLE`, or standalone `VALUES` statement.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SelectStmt {
     /// The SQL statement form preserved by restore.
     pub kind: SelectStatementKind,

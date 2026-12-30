@@ -75,7 +75,7 @@
 //! is the second way this comparison loses rows and is covered below.
 
 use super::Session;
-use crate::tests_support::row_text;
+use crate::tests_support::rows;
 
 /// `TestIssue20121`'s three tables, verbatim from
 /// `tests/integrationtest/t/expression/issues.test:592-613`.
@@ -101,10 +101,6 @@ fn issue20121_session() -> Session {
             .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
     session
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
 }
 
 /// The six recorded row sets, quoted from

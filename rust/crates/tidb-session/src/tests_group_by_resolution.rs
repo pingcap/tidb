@@ -16,13 +16,8 @@
 //! keys: Go's `resolveFromSelectFields`, `gbyResolver`, `aggOrderByResolver`
 //! and `aggregate.GetGroupKey`.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text};
 use crate::Session;
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).unwrap_err().to_mysql_error();
-    (error.code, error.message)
-}
 
 /// Go keys an ENUM group item by its value (issue #26885): the invalid
 /// value 0 and the member '' share the name '' but are different groups.

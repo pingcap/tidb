@@ -16,6 +16,7 @@
 //! another session created while the job waited, pinned by a Go testkit run
 //! whose `beforeRunOneJobStep` hook inserts the same row.
 
+use crate::tests_support::{exec, joined_rows};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,20 +24,6 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_model::{ActionType, Job};
 
-use super::Session;
-
-fn exec(session: &mut Session, sql: &str) {
-    if let Err(error) = session.run(sql) {
-        panic!("{sql}: {:?}", error.to_mysql_error());
-    }
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    crate::tests_support::row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 #[test]
 // Go master ff28966df44: the job's error is the bare
@@ -92,7 +79,7 @@ fn a_policy_created_while_the_job_waited_is_if_not_exists_note_like_go() {
     for (index, (column, sql, error, warnings, left)) in cases.into_iter().enumerate() {
         let table = format!("t{index}");
         exec(session, &format!("create table {table}(c varchar(20), b varchar(20))"));
-        let table_id = rows(
+        let table_id = joined_rows(
             session,
             &format!("select tidb_table_id from information_schema.tables where table_name='{table}'"),
         )
@@ -119,9 +106,9 @@ fn a_policy_created_while_the_job_waited_is_if_not_exists_note_like_go() {
             error,
             "{sql}"
         );
-        assert_eq!(rows(session, "show warnings"), warnings, "{sql}");
+        assert_eq!(joined_rows(session, "show warnings"), warnings, "{sql}");
         assert_eq!(
-            rows(
+            joined_rows(
                 session,
                 &format!(
                     "select policy_name, column_name, expression from mysql.tidb_masking_policy \

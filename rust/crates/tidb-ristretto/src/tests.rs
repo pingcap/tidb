@@ -37,13 +37,7 @@ fn item(key: u64, value: i64) -> Item<i64> {
         expiration: None,
     }
 }
-fn eventually(mut check: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
-    while !check() {
-        assert!(Instant::now() < until, "condition did not become true");
-        thread::sleep(Duration::from_millis(1));
-    }
-}
+
 #[derive(Default)]
 struct Events {
     evicted: Mutex<Vec<Item<i64>>>,
@@ -263,7 +257,7 @@ fn test_recache_with_ttl() {
     c.set_with_ttl(&1, 1, 1, 20_000_000);
     c.wait();
     assert_eq!(c.get(&1), Some(1));
-    eventually(|| c.get(&1).is_none());
+    tidb_goruntime::testify::eventually(|| c.get(&1).is_none(), Duration::from_secs(5), Duration::from_millis(1));
     c.set_with_ttl(&1, 2, 1, 1_000_000_000);
     c.wait();
     assert_eq!(c.get(&1), Some(2));
@@ -277,7 +271,7 @@ fn test_cache_set_with_ttl() {
     assert!(!c.set_with_ttl(&1, 1, 1, -1));
     assert!(c.set_with_ttl(&1, 1, 1, 20_000_000));
     c.wait();
-    eventually(|| !events.evicted.lock().unwrap().is_empty());
+    tidb_goruntime::testify::eventually(|| !events.evicted.lock().unwrap().is_empty(), Duration::from_secs(5), Duration::from_millis(1));
     assert_eq!(events.evicted.lock().unwrap()[0].key, 1);
     c.set_with_ttl(&2, 1, 1, 20_000_000);
     c.wait();
@@ -289,7 +283,7 @@ fn test_cache_set_with_ttl() {
     c.wait();
     c.set_with_ttl(&3, 2, 1, 20_000_000);
     c.wait();
-    eventually(|| c.get(&3).is_none());
+    tidb_goruntime::testify::eventually(|| c.get(&3).is_none(), Duration::from_secs(5), Duration::from_millis(1));
 }
 #[test]
 fn test_cache_del() {
@@ -331,7 +325,7 @@ fn test_cache_get_ttl() {
     assert_eq!(c.get_ttl(&3), None);
     c.set_with_ttl(&3, 3, 1, 20_000_000);
     c.wait();
-    eventually(|| c.get_ttl(&3).is_none());
+    tidb_goruntime::testify::eventually(|| c.get_ttl(&3).is_none(), Duration::from_secs(5), Duration::from_millis(1));
 }
 #[test]
 fn test_cache_clear() {
@@ -569,7 +563,7 @@ fn calloc_case(ttl: bool) {
     });
     c.wait();
     if ttl {
-        eventually(|| live.load(AtomicOrdering::SeqCst) == 0);
+        tidb_goruntime::testify::eventually(|| live.load(AtomicOrdering::SeqCst) == 0, Duration::from_secs(5), Duration::from_millis(1));
     } else {
         c.clear();
     }
@@ -590,7 +584,7 @@ fn test_cache_with_ttl() {
         c.set_with_ttl(&1, 1, 1, 20_000_000);
         c.wait();
         assert_eq!(c.get(&1), Some(1));
-        eventually(|| c.get(&1).is_none());
+        tidb_goruntime::testify::eventually(|| c.get(&1).is_none(), Duration::from_secs(5), Duration::from_millis(1));
     }
 }
 
@@ -611,7 +605,7 @@ fn test_policy_metrics() {
 fn test_policy_process_items() {
     let c = cache(10);
     c.core.push_reads(vec![1, 2, 2]).unwrap();
-    eventually(|| c.core.policy.lock().unwrap().admit.estimate(2) == 2);
+    tidb_goruntime::testify::eventually(|| c.core.policy.lock().unwrap().admit.estimate(2) == 2, Duration::from_secs(5), Duration::from_millis(1));
     assert_eq!(c.core.policy.lock().unwrap().admit.estimate(1), 1);
 }
 #[test]
@@ -1041,7 +1035,7 @@ fn frequency_protects_hot_resident_and_reports_rejections() {
     for _ in 0..10 {
         c.get(&1);
     }
-    eventually(|| c.core.policy.lock().unwrap().admit.estimate(1) > 0);
+    tidb_goruntime::testify::eventually(|| c.core.policy.lock().unwrap().admit.estimate(1) > 0, Duration::from_secs(5), Duration::from_millis(1));
     c.set(&2, 2, 1);
     c.wait();
     assert_eq!(c.get(&1), Some(1));

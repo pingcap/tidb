@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::quoted_string_integer_rows as rows;
+use crate::support::quoted_rows as rows;
 
 fn setup(session: &mut Session) {
     session.run("create table src (x int, y varchar(4))").unwrap();

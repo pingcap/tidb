@@ -19,26 +19,7 @@
 //! each copied Go row has exactly one executable Rust owner.
 
 use super::*;
-
-type Case = (&'static str, bool, &'static str);
-
-fn assert_cases(cases: &[Case]) {
-    for (sql, accepted, expected) in cases {
-        match (parse(sql), accepted) {
-            (Ok(statement), true) => {
-                assert_eq!(statement.restore(), *expected, "source SQL: {sql}")
-            }
-            (Err(_), false) => {}
-            (Ok(statement), false) => {
-                panic!(
-                    "Go rejects but Rust accepted {sql}: {}",
-                    statement.restore()
-                )
-            }
-            (Err(error), true) => panic!("Go accepts but Rust rejected {sql}: {error:?}"),
-        }
-    }
-}
+use super::assert_cases;
 
 fn assert_fragment_cases(
     sql_prefix: &str,

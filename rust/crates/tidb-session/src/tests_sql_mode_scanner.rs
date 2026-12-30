@@ -58,11 +58,7 @@
 
 use tidb_executor::compiler::PreparedAstCompile;
 use super::{Session, StmtResult};
-use crate::tests_support::{row_text, show_create};
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
+use crate::tests_support::{rows, show_create};
 
 fn one(session: &mut Session, sql: &str) -> String {
     rows(session, sql).remove(0).remove(0)

@@ -23,16 +23,9 @@
 //! `cop[tikv]` task and no `TableReader` wrapper here; see
 //! `tidb_executor::explain`'s module doc).
 
+use crate::tests_support::joined_rows;
 use crate::tests_support::*;
 use crate::*;
-
-/// The plan rows of one statement as `|`-joined text, one string per row.
-fn plan(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 /// `r/planner/core/join_reorder_through_projection.result`'s schema: an
 /// integer primary key, which is the clustered handle, plus a secondary index
@@ -73,7 +66,7 @@ fn pk_session() -> Session {
 #[test]
 fn a_join_on_both_sides_clustered_primary_keys_merges() {
     let mut session = pk_session();
-    let rows = plan(
+    let rows = joined_rows(
         &mut session,
         "explain select * from t2 join t3 on t2.a = t3.a",
     );
@@ -122,7 +115,7 @@ fn the_merged_rows_are_the_joins_rows() {
 #[test]
 fn a_join_on_an_indexed_non_handle_column_still_hashes() {
     let mut session = pk_session();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select * from t2 join t3 on t2.b = t3.b",
     )
@@ -149,7 +142,7 @@ fn a_heap_table_join_still_hashes() {
     session.run("create table h2(c1 int, c2 int)").unwrap();
     session.run("insert into h1 values(1,1),(2,2)").unwrap();
     session.run("insert into h2 values(2,3),(4,4)").unwrap();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select * from h1 join h2 on h1.c1 = h2.c1",
     )
@@ -168,7 +161,7 @@ fn a_heap_table_join_still_hashes() {
 fn a_left_join_merges_and_keeps_its_unmatched_rows() {
     let mut session = pk_session();
     session.run("insert into t2 values(9,90,'w')").unwrap();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select * from t2 left join t3 on t2.a = t3.a",
     )
@@ -188,7 +181,7 @@ fn a_left_join_merges_and_keeps_its_unmatched_rows() {
 #[test]
 fn an_aliased_self_join_merges_and_an_unaliased_one_is_refused() {
     let mut session = pk_session();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select x.a from t2 x join t2 y on x.a = y.a",
     )
@@ -220,7 +213,7 @@ fn an_order_by_limit_reads_the_index_in_order() {
     session
         .run("create table t (a int, b int, c int, key ia(a))")
         .unwrap();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select x.a from (select a from t order by a desc limit 2) x",
     )
@@ -262,7 +255,7 @@ fn an_order_by_limit_reads_the_index_in_order() {
 #[test]
 fn a_join_over_a_derived_merge_join_merges_and_all_three_scans_keep_order() {
     let mut session = pk_session();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select t1.a, dt.doubled_b, dt.shifted_b from t1, \
          (select t2.a as a2, t2.b * 2 as doubled_b, t3.b + 100 as shifted_b \
@@ -297,7 +290,7 @@ fn a_merge_hint_enforces_child_sorts_without_ordered_scans() {
             .run(&format!("insert into {name} values(1,'x'),(2,'y')"))
             .unwrap();
     }
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select /*+ merge_join(m1, m2) */ * \
          from m1 join m2 on m1.b = m2.b",
@@ -376,7 +369,7 @@ fn the_derived_merge_join_returns_the_recorded_rows() {
 #[test]
 fn a_nested_join_reports_its_merge_keys_to_the_join_above_it() {
     let mut session = pk_session();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select * from t1 join t2 on t1.a = t2.a join t3 on t1.a = t3.a",
     )
@@ -401,7 +394,7 @@ fn a_nested_join_reports_its_merge_keys_to_the_join_above_it() {
 #[test]
 fn a_derived_table_that_does_not_project_its_order_column_hashes_above() {
     let mut session = pk_session();
-    let joined = plan(
+    let joined = joined_rows(
         &mut session,
         "explain select t1.a from t1, (select t2.b as k from t2 join t3 on t2.a = t3.a) dt \
          where t1.a = dt.k",
@@ -484,7 +477,7 @@ fn merge_join_json_boundary_uses_encoded_identity() {
             "SELECT /*+ MERGE_JOIN(a,b) */ COUNT(b.id),SUM(b.id) FROM mj_outer a LEFT JOIN mj_inner b ON a.j=b.j",
             "SELECT /*+ MERGE_JOIN(a,b) */ COUNT(a.id),SUM(a.id) FROM mj_inner a RIGHT JOIN mj_outer b ON a.j=b.j",
         ] {
-            let physical = plan(&mut session, &format!("EXPLAIN {sql}"));
+            let physical = joined_rows(&mut session, &format!("EXPLAIN {sql}"));
             assert!(physical.iter().any(|row| row.contains("MergeJoin")));
             assert_eq!(physical.iter().any(|row| row.contains("Shuffle")), concurrency > 1);
             // Pinned Go retains only the first encoded inner group, although
@@ -519,7 +512,7 @@ fn stream_aggregate_json_boundary_uses_encoded_identity() {
         session
             .run(&format!("SET tidb_max_chunk_size={size}"))
             .unwrap();
-        assert!(plan(&mut session, &format!("EXPLAIN {sql}"))
+        assert!(joined_rows(&mut session, &format!("EXPLAIN {sql}"))
             .iter()
             .any(|row| row.contains("StreamAgg")));
         let expected = if size == 32 {
@@ -624,7 +617,7 @@ fn hinted_away_hash_join_falls_back_to_an_enforced_merge_join() {
     session.run("create table t2(a int, key(a))").unwrap();
     session.run("insert into t1 values (1), (2)").unwrap();
     session.run("insert into t2 values (1), (3)").unwrap();
-    let cross = plan(
+    let cross = joined_rows(
         &mut session,
         "explain format='plan_tree' select /*+ no_hash_join(t1) */ * from t1, t2",
     );
@@ -636,7 +629,7 @@ fn hinted_away_hash_join_falls_back_to_an_enforced_merge_join() {
         row_text(session.run("select /*+ no_hash_join(t1) */ * from t1, t2")).len(),
         4
     );
-    let conflict = plan(
+    let conflict = joined_rows(
         &mut session,
         "explain format='plan_tree' select /*+ no_merge_join(t1), merge_join(t1) */ * from t1, t2 where t1.a=t2.a",
     );

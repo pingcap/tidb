@@ -3698,15 +3698,7 @@ mod session_source_tests {
             3
         );
 
-        struct Recorder;
-        impl tidb_memory::RecordMemState for Recorder {
-            fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-            fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
+        use tidb_memory::NoRecorder;
         let mut session = Session::new();
         session
             .run("CREATE TABLE t (id BIGINT PRIMARY KEY)")
@@ -3716,7 +3708,7 @@ mod session_source_tests {
         session
             .run("SET tidb_mem_arbitrator_wait_averse='nolimit'")
             .unwrap();
-        let arbitrator = tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(Recorder));
+        let arbitrator = tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoRecorder));
         arbitrator.set_work_mode(tidb_memory::ArbitratorWorkMode::Standard);
         session.set_mem_arbitrator(arbitrator.clone());
         for sql in [

@@ -3,13 +3,10 @@
 //! `hashPartitionManagement`). Refusals: non-partitioned (1505), non-HASH
 //! (1509), count < 1 (1515), removing the last partition (1508).
 
+use crate::support::error;
 use tidb_session::Session;
 
-use crate::support::debug_rows_with_sql as rows;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
+use crate::support::debug_rows as rows;
 
 #[test]
 fn coalesce_rehashes_rows() {

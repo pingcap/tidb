@@ -151,35 +151,22 @@ fn every_hybrid_etint_argument_reads_as_its_ordinal() {
 /// naming the ORIGINAL text of the argument the layer cast.
 #[test]
 fn the_int_cast_raises_the_cast_s_own_1292() {
-    #[derive(Default)]
-    struct Sink {
-        warnings: std::cell::RefCell<Vec<String>>,
-    }
-    impl crate::Columns for Sink {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push(format!("{code} {message}"));
-        }
-    }
-
     for (name, value, want) in [
         ("ROUND", "abc", "1292 Truncated incorrect INTEGER value: 'abc'"),
         ("MAKE_SET", "x", "1292 Truncated incorrect INTEGER value: 'x'"),
         ("INSERT", "2x", "1292 Truncated incorrect INTEGER value: '2x'"),
     ] {
-        let sink = Sink::default();
+        let sink = tidb_expropt::mock::Context::default();
         crate::cast::cast_arg_as_int(&Datum::new_string_datum(value.to_string()), None, &sink)
             .unwrap();
-        assert_eq!(sink.warnings.into_inner(), vec![want.to_string()], "{name}");
+        assert_eq!(sink.texts(), vec![want.to_string()], "{name}");
     }
 
     // An argument the cast consumes WHOLE raises nothing, which is the half
     // that makes the warning above evidence rather than noise.
-    let sink = Sink::default();
+    let sink = tidb_expropt::mock::Context::default();
     crate::cast::cast_arg_as_int(&Datum::new_string_datum("2".to_string()), None, &sink).unwrap();
-    assert!(sink.warnings.into_inner().is_empty());
+    assert!(sink.texts().is_empty());
 }
 
 /// `OCT` is the measured NON-member: its `types.ETInt` `argTps` entry is

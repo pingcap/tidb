@@ -13,6 +13,7 @@
 //! with a unique index, explicit AUTO_INCREMENT values, an encoding error
 //! and the non-strict truncation.
 
+use crate::tests::import;
 use super::chunk_process::{Chunk, ChunkProcessor, DataDeliver, QueryChunk};
 use super::kv_encode::TableKVEncoder;
 use super::{ASTArgs, LoadDataController};
@@ -38,12 +39,6 @@ impl EngineWriter for Recorder {
     fn close(&mut self, _: &Context) -> tidb_lightning_backend::Result<ChunkFlushStatus> {
         Ok(ChunkFlushStatus::default())
     }
-}
-
-fn import(sql: &str) -> tidb_ast::ImportIntoStmt {
-    let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse(sql).unwrap() else { panic!() };
-    let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else { panic!() };
-    *stmt.clone()
 }
 
 #[test]

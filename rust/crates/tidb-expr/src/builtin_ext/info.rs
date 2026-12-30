@@ -157,10 +157,10 @@ fn scientific(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expropt::mock::Context;
     use crate::tests::eval_builtin_func;
-    use crate::{Columns, Datum};
+    use crate::Datum;
     use prost::Message;
-    use std::cell::RefCell;
     use tidb_proto::tipb::{ExplainData, ExplainOperator, TaskType};
 
     fn call(name: &str, value: Datum) -> Datum {
@@ -246,19 +246,6 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct Warnings(RefCell<Vec<(u16, String)>>);
-
-    impl Columns for Warnings {
-        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
     #[test]
     fn decode_plan_builtins_preserve_their_distinct_error_policies() {
         let mut raw = String::new();
@@ -320,7 +307,7 @@ mod tests {
             "malformed"
         );
 
-        let warnings = Warnings::default();
+        let warnings = Context::default();
         for (input, warning) in [
             ("some random bytes", "illegal base64 data at input byte 4"),
             ("c29tZSByYW5kb20gYnl0ZXM=", "snappy: corrupt input"),
@@ -339,7 +326,7 @@ mod tests {
                 ""
             );
             assert_eq!(
-                warnings.0.borrow().last().unwrap(),
+                warnings.warnings.borrow().last().unwrap(),
                 &(1105, warning.to_owned())
             );
         }
@@ -409,7 +396,7 @@ mod tests {
             Datum::new_string_datum(Vec::new())
         );
         assert_eq!(
-            warnings.0.borrow().last().unwrap(),
+            warnings.warnings.borrow().last().unwrap(),
             &(1105, "illegal base64 data at input byte 0".to_owned())
         );
     }

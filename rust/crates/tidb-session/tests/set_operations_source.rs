@@ -2,25 +2,8 @@
 //! EXCEPT subtracts and deduplicates, INTERSECT keeps shared values, and a
 //! trailing ORDER BY/LIMIT sorts and truncates the UNION's combined output.
 
+use crate::support::text_list as rows_sorted;
 use tidb_session::Session;
-
-fn rows_sorted(session: &mut Session, sql: &str) -> Vec<String> {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(i) => format!("{i}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect(),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 #[test]
 fn union_except_intersect_semantics() {

@@ -57,15 +57,6 @@ fn recent_lookup_totals(controller: &AdaptiveLimitController) -> (u64, u64) {
     controller.lock().recent_lookup_yield.totals()
 }
 
-/// Go `require.Eventually` over a minute-scale bound.
-fn eventually(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !condition() {
-        assert!(Instant::now() < deadline, "condition never held");
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
-}
-
 type ReservationResult = Result<(usize, bool), CtxError>;
 
 fn spawn_reserve(
@@ -695,7 +686,7 @@ fn test_adaptive_limit_controller_direct_lookup_grows_on_no_output() {
         } else {
             let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(5));
             let admitted = spawn_reserve(&controller, &ctx, AdaptiveAdmissionStage::LookupHandles, 1000);
-            eventually(|| controller.lock().lookup_admission_blocked.waiters == 1);
+            tidb_goruntime::testify::eventually(|| controller.lock().lookup_admission_blocked.waiters == 1, Duration::from_secs(1), Duration::from_millis(1));
             controller.complete_lookup(reserved, reserved, 0);
             let (n, _) = admitted.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
             assert_eq!(n, 32, "{name}");
@@ -790,7 +781,7 @@ fn test_adaptive_limit_controller_merges_concurrent_lookup_blocks() {
         }
     };
     spawn_two(&results_tx);
-    eventually(|| controller.lock().lookup_admission_blocked.waiters == 2);
+    tidb_goruntime::testify::eventually(|| controller.lock().lookup_admission_blocked.waiters == 2, Duration::from_secs(1), Duration::from_millis(1));
 
     controller.abort_lookup(reserved);
     assert_eq!(results.recv().unwrap().map(|(_, admitted)| admitted), Ok(true));
@@ -809,7 +800,7 @@ fn test_adaptive_limit_controller_merges_concurrent_lookup_blocks() {
     let (reserved, ok) = reserve_lookup_for_test(&controller, 1);
     assert!(ok);
     spawn_two(&results_tx);
-    eventually(|| controller.lock().lookup_admission_blocked.waiters == 2);
+    tidb_goruntime::testify::eventually(|| controller.lock().lookup_admission_blocked.waiters == 2, Duration::from_secs(1), Duration::from_millis(1));
     controller.stop();
     assert_eq!(controller.lock().lookup_admission_blocked.waiters, 0);
     for _ in 0..2 {

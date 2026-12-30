@@ -66,6 +66,8 @@ pub mod sorted_row_container;
 mod tests_chunk_util;
 #[cfg(test)]
 mod tests_codec;
+#[cfg(test)]
+mod tests_encrypted_disk;
 
 pub use column_slot::{ColumnHandle, ColumnRead, ColumnRef, ColumnWrite};
 pub use column_view::{CellBytes, ColumnBytes};

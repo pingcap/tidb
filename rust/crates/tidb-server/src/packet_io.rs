@@ -362,14 +362,6 @@ mod tests {
         client.write_all(&framed).unwrap();
     }
 
-    fn eventually(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done() {
-            assert!(Instant::now() < deadline, "{what}");
-            tidb_goruntime::proc::sleep(Duration::from_millis(1));
-        }
-    }
-
     /// Go `TestPacketIOReadLoopTLSCloseAfterReadDeadline`'s plaintext
     /// half: the probe reads ahead while no packet is requested, so a
     /// client's end behind a pending command reads gone, and the command is
@@ -394,7 +386,7 @@ mod tests {
         send(&mut client, b"\x03select 42");
         client.shutdown(Shutdown::Write).unwrap();
         let liveness = io.liveness();
-        eventually("the probe never saw the client's end", || !liveness.is_alive());
+        tidb_goruntime::testify::eventuallyf(|| !liveness.is_alive(), std::time::Duration::from_secs(5), std::time::Duration::from_millis(1), "the probe never saw the client's end");
         io.set_sequence(0);
         assert_eq!(io.read_packet().unwrap(), b"\x03select 42");
         io.set_sequence(0);

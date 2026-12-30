@@ -188,6 +188,8 @@ pub mod set_opr;
 #[cfg(test)]
 mod set_opr_tests;
 #[cfg(test)]
+mod test_catalog;
+#[cfg(test)]
 mod tests;
 pub mod set;
 mod show;

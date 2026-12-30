@@ -1186,20 +1186,8 @@ pub(super) fn on_rollback_reorganize_partition(
 
 #[cfg(test)]
 mod tests {
+    use crate::storage_class_interval_recalc::tests::table_info;
     use super::*;
-
-    fn table_info(sql: &str) -> TableInfo {
-        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql} is DDL") };
-        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else { panic!("{sql} creates a table") };
-        tidb_ddl_build::table_info_build::build_table_info_from_ast(
-            create,
-            "utf8mb4",
-            "utf8mb4_bin",
-            &tidb_metabuild::Context::new([]),
-            false,
-        )
-        .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
-    }
 
     fn job(action: ActionType) -> ActiveDdlJob {
         let mut job = Job::default();

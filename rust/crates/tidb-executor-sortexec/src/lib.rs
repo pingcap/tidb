@@ -666,7 +666,9 @@ fn log_panic(panic: &(dyn std::any::Any + Send)) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
+    use tidb_executor_internal_exec::testutil::{OneChunkSource, drain, int_row};
     use tidb_expr::schema::Schema;
     use super::*;
     use tidb_vardef::OomAction;
@@ -679,34 +681,6 @@ mod tests {
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
-    }
-
-    /// A test-only source that emits one prebuilt chunk, then EOF (same
-    /// helper pattern as the limit/selection tests).
-    struct OneChunkSource {
-        meta: BaseExecutorV2,
-        data: Option<Chunk>,
-    }
-
-    impl Executor for OneChunkSource {
-        fn open(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-            req.reset();
-            if let Some(data) = self.data.take() {
-                for r in 0..data.num_rows() {
-                    req.append_row(data.get_row(r));
-                }
-            }
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn base(&self) -> &BaseExecutorV2 {
-            &self.meta
-        }
     }
 
     /// A test-only source that emits `rows` in chunks of `chunk_size`, so a
@@ -771,7 +745,7 @@ mod tests {
         )
     }
 
-    fn schema_of(n_cols: usize) -> Schema {
+    pub(crate) fn schema_of(n_cols: usize) -> Schema {
         let cols = (0..n_cols)
             .map(|i| {
                 let mut c = Column::new(i as i64 + 1, long());
@@ -788,16 +762,11 @@ mod tests {
         Expression::Column(c)
     }
 
-    fn scalar_plus_col_expr(idx: usize) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![
-                col_expr(idx),
-                Expression::Constant(Constant::new(Datum::Int(1), long())),
-            ],
-        ).unwrap()
+    pub(crate) fn scalar_plus_col_expr(idx: usize) -> Expression {
+        new_function_with_mock_ctx("plus", vec![
+            col_expr(idx),
+            Expression::Constant(Constant::new(Datum::Int(1), long())),
+        ])
     }
 
     /// Builds a sort over one chunk whose rows are given per column as
@@ -936,32 +905,8 @@ mod tests {
         assert_eq!(out[4095], vec![Some(4095)]);
     }
 
-    fn collect(exec: &mut SortExec<NoColumns>) -> Vec<Vec<Option<i64>>> {
-        exec.open().unwrap();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                let row = req.get_row(r);
-                out.push(
-                    (0..exec.ret_field_types().len())
-                        .map(|c| {
-                            if row.is_null(c) {
-                                None
-                            } else {
-                                Some(row.get_int64(c))
-                            }
-                        })
-                        .collect(),
-                );
-            }
-        }
-        exec.close().unwrap();
-        out
+    fn collect(exec: &mut dyn Executor) -> Vec<Vec<Option<i64>>> {
+        drain(exec, int_row)
     }
 
     fn rows1(vals: &[Option<i64>]) -> Vec<Vec<Option<i64>>> {
@@ -1179,7 +1124,7 @@ mod tests {
     /// lock is the CRATE's rather than this module's.
     use crate::test_temp_storage::{scratch_dir as scratch_temp_dir, storage as test_storage};
 
-    fn spill_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    pub(crate) fn spill_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir)
             .map(|entries| {
                 entries

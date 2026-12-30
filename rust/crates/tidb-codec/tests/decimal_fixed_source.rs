@@ -18,6 +18,7 @@ use std::cmp::Ordering;
 
 use tidb_codec::{decode_decimal, decode_one, encode_decimal_fixed, CodecError, DECIMAL_FLAG};
 use tidb_datatype::Decimal;
+use crate::support::parse_decimal;
 
 #[derive(Clone, Copy)]
 enum SourceDecimal {
@@ -271,13 +272,6 @@ fn fixed_key(decimal: &Decimal, precision: i64, scale: i64) -> Result<Vec<u8>, C
     let mut output = vec![DECIMAL_FLAG];
     encode_decimal_fixed(&mut output, decimal, precision, scale)?;
     Ok(output)
-}
-
-fn parse_decimal(literal: &str) -> Decimal {
-    match literal.strip_prefix('-') {
-        Some(magnitude) => Decimal::from_literal(magnitude).negate(),
-        None => Decimal::from_literal(literal),
-    }
 }
 
 fn natural_precision(decimal: &Decimal) -> usize {

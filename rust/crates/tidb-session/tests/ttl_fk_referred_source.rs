@@ -3,11 +3,8 @@
 //! for a table referenced by foreign key is not allowed" — on both CREATE
 //! and ALTER.
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn ttl_on_fk_referred_table_refused() {

@@ -83,7 +83,7 @@
 //! two-element list, and the scalar path's `return 1` never entered into it.
 
 use super::Session;
-use crate::tests_support::row_text;
+use crate::tests_support::{row_text, warning_texts};
 
 /// The reported table, verbatim.
 fn blob_session() -> Session {
@@ -97,14 +97,6 @@ fn blob_session() -> Session {
             .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
     session
-}
-
-fn warning_texts(session: &Session) -> Vec<String> {
-    session
-        .warnings()
-        .iter()
-        .map(|w| format!("{} {}", w.code(), w.message()))
-        .collect()
 }
 
 /// The reported statement: four warnings, two per value, because `'W'` is

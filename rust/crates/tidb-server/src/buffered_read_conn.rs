@@ -244,7 +244,7 @@ impl ConnLiveness {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -264,14 +264,6 @@ mod tests {
     fn on_both(body: fn()) {
         body();
         tidb_goruntime::proc::spawn(1 << 20, body).unwrap().join().unwrap();
-    }
-
-    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done() {
-            assert!(Instant::now() < deadline, "{what}");
-            tidb_goruntime::proc::sleep(Duration::from_millis(1));
-        }
     }
 
     /// A read waits until its deadline and times out; the connection is
@@ -319,13 +311,13 @@ mod tests {
             let sent: Vec<u8> = (0..DEFAULT_READER_SIZE + 100).map(|i| (i % 251) as u8).collect();
             client.write_all(&sent).unwrap();
             client.shutdown(Shutdown::Write).unwrap();
-            eventually("the probe never filled the buffer", || {
+            tidb_goruntime::testify::eventuallyf(|| {
                 assert!(liveness.is_alive(), "the end is behind a full buffer");
                 conn.lock().end == DEFAULT_READER_SIZE
-            });
+            }, Duration::from_secs(5), Duration::from_millis(1), "the probe never filled the buffer");
             let mut received = vec![0; 200];
             conn.read_exact(&mut received).unwrap();
-            eventually("the probe never saw the end", || !liveness.is_alive());
+            tidb_goruntime::testify::eventuallyf(|| !liveness.is_alive(), Duration::from_secs(5), Duration::from_millis(1), "the probe never saw the end");
             conn.read_to_end(&mut received).unwrap();
             assert_eq!(received, sent);
         });
@@ -342,7 +334,7 @@ mod tests {
             let mut conn = conn.clone();
             move || conn.read(&mut [0; 4]).unwrap()
         });
-        eventually("the read never started", || conn.0.try_lock().is_err());
+        tidb_goruntime::testify::eventuallyf(|| conn.0.try_lock().is_err(), Duration::from_secs(5), Duration::from_millis(1), "the read never started");
         assert!(liveness.is_alive());
         client.write_all(b"xy").unwrap();
         assert_eq!(reader.join().unwrap(), 2);

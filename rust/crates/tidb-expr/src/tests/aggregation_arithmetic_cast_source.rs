@@ -14,7 +14,9 @@
 
 //! Behavioral tests retained from Go.
 
-use std::cell::RefCell;
+use crate::tests::compare_control_source::clock_ctx;
+use crate::testutil::new_function_with_mock_ctx;
+use tidb_expropt::mock::Context;
 
 use super::*;
 use crate::column::Column;
@@ -22,23 +24,6 @@ use tidb_exprctx::context::NoColumns;
 use crate::expression::Expression;
 use tidb_datatype::{BinaryJSON, Decimal, FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
-
-/// A [`Columns`] stub that records warnings exactly like Go's
-/// `StmtCtx.GetWarnings()`. Default trait methods answer every other session
-/// question the way Go's zero-value statement context does
-/// (`TruncateAsWarning`, i.e. truncate events warn instead of erroring).
-#[derive(Default)]
-struct WarningCtx(RefCell<Vec<(u16, String)>>);
-
-impl Columns for WarningCtx {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.0.borrow_mut().push((code, message.to_owned()));
-    }
-}
 
 fn int_ft() -> FieldType {
     FieldType::new(C::LongLong)
@@ -79,34 +64,6 @@ fn cast_eval(
     assert_eq!(target, "cast");
     crate::builtin_cast::build_cast_function(&crate::builtin::UnfoldedBuildContext, arg, ret_type)?
         .eval(ctx, tidb_chunk::row::Row::empty())
-}
-
-/// A [`Columns`] stub with the statement clock pinned to 2020-10-10 00:00:00
-/// UTC -- the fixed date this module's temporal tables use instead of Go's
-/// `time.Now()` fixtures. Duration sources mix their TIME part into THIS
-/// date, which makes the mixed rows deterministic.
-#[derive(Default)]
-struct ClockCtx {
-    warnings: RefCell<Vec<(u16, String)>>,
-    through_concat: bool,
-}
-
-impl Columns for ClockCtx {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((1_602_288_000, 0, 0))
-    }
-
-    fn cast_time_to_year_through_concat(&self) -> bool {
-        self.through_concat
-    }
 }
 
 /// Numeric decimal comparison in Go's sense (`MyDecimal.Compare == 0`),
@@ -162,7 +119,7 @@ fn test_arithmetic_plus() {
     let cols = ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let lhs = const_typed(Datum::Int(12), int_ft());
     let rhs = const_typed(Datum::Int(1), int_ft());
-    let sf = crate::new_function::new_function_base(&crate::NoColumns, "plus", int_ft(), vec![lhs, rhs]).unwrap().into_scalar_function().unwrap();
+    let sf = new_function_with_mock_ctx("plus", vec![lhs, rhs]).into_scalar_function().unwrap();
     assert_eq!(
         sf.eval(&cols, tidb_chunk::row::Row::empty()).unwrap(),
         Datum::Int(13)
@@ -230,15 +187,10 @@ fn test_arithmetic_plus() {
         ft
     };
     let hex = tidb_datatype::parse_hex_str("0x20000000000000").expect("hex literal");
-    let sf = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "plus",
-        int_ft(),
-        vec![
-            const_typed(Datum::BinaryLiteral(hex.clone()), literal_ft()),
-            const_typed(Datum::Int(1), int_ft()),
-        ],
-    ).unwrap().into_scalar_function().unwrap();
+    let sf = new_function_with_mock_ctx("plus", vec![
+        const_typed(Datum::BinaryLiteral(hex.clone()), literal_ft()),
+        const_typed(Datum::Int(1), int_ft()),
+    ]).into_scalar_function().unwrap();
     assert_eq!(
         sf.eval(&cols, tidb_chunk::row::Row::empty()).unwrap(),
         Datum::Int(9007199254740993)
@@ -248,15 +200,10 @@ fn test_arithmetic_plus() {
         .expect("bit literal")
         .as_binary_literal()
         .clone();
-    let sf = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "plus",
-        int_ft(),
-        vec![
-            const_typed(Datum::BinaryLiteral(bit), literal_ft()),
-            const_typed(Datum::Int(1), int_ft()),
-        ],
-    ).unwrap().into_scalar_function().unwrap();
+    let sf = new_function_with_mock_ctx("plus", vec![
+        const_typed(Datum::BinaryLiteral(bit), literal_ft()),
+        const_typed(Datum::Int(1), int_ft()),
+    ]).into_scalar_function().unwrap();
     assert_eq!(
         sf.eval(&cols, tidb_chunk::row::Row::empty()).unwrap(),
         Datum::Int(4)
@@ -323,15 +270,10 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
     // of "Column#1". Reproduce by evaluating mul(col, constant) over a row.
     let mut column = Column::new(0, int_ft());
     column.orig_name = "test.t.col1".into();
-    let function = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "mul",
-        int_ft(),
-        vec![
-            Expression::Column(column),
-            const_typed(Datum::Int(-1), int_ft()),
-        ],
-    ).unwrap().into_scalar_function().unwrap();
+    let function = new_function_with_mock_ctx("mul", vec![
+        Expression::Column(column),
+        const_typed(Datum::Int(-1), int_ft()),
+    ]).into_scalar_function().unwrap();
     let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[int_ft()], 1);
     chunk.append_datum(0, &Datum::Int(i64::MIN));
 
@@ -355,21 +297,11 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
     left.orig_name = "t5.col7".into();
     let mut right = Column::new(1, int_ft());
     right.orig_name = "t5.col2".into();
-    let add = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "plus",
-        int_ft(),
-        vec![Expression::Column(left), Expression::Column(right)],
-    ).unwrap().into_scalar_function().unwrap();
-    let multiply = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "mul",
-        int_ft(),
-        vec![
-            Expression::ScalarFunction(add.into()),
-            const_typed(Datum::Int(i64::MAX), int_ft()),
-        ],
-    ).unwrap().into_scalar_function().unwrap();
+    let add = new_function_with_mock_ctx("plus", vec![Expression::Column(left), Expression::Column(right)]).into_scalar_function().unwrap();
+    let multiply = new_function_with_mock_ctx("mul", vec![
+        Expression::ScalarFunction(add.into()),
+        const_typed(Datum::Int(i64::MAX), int_ft()),
+    ]).into_scalar_function().unwrap();
     let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[int_ft(), int_ft()], 1);
     chunk.append_datum(0, &Datum::Int(2));
     chunk.append_datum(1, &Datum::Int(1));
@@ -451,15 +383,10 @@ fn arithmetic_families_answer_at_the_generators_boundaries() {
         .eval(&zoned, tidb_chunk::row::Row::empty())
     };
     let eval_unsigned_decimal_rhs = |name: &str, l: Datum, r: Decimal| {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            name,
-            int_ft(),
-            vec![
-                const_typed(l, dec_ft()),
-                const_typed(Datum::Decimal(r), unsigned_dec()),
-            ],
-        ).unwrap().into_scalar_function().unwrap()
+        new_function_with_mock_ctx(name, vec![
+            const_typed(l, dec_ft()),
+            const_typed(Datum::Decimal(r), unsigned_dec()),
+        ]).into_scalar_function().unwrap()
         .eval(&zoned, tidb_chunk::row::Row::empty())
     };
 
@@ -540,7 +467,7 @@ fn test_cast_functions_char_and_binary() {
         tp
     };
     // cast("你好world" as char(5)): keeps the first five RUNES.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         const_typed(Datum::new_string_datum(you_world.to_string()), source.clone()),
@@ -550,13 +477,13 @@ fn test_cast_functions_char_and_binary() {
     .unwrap();
     assert_eq!(text(&out), "你好wor");
     assert_eq!(
-        (*ctx.0.borrow()).last().unwrap().0,
+        (*ctx.warnings.borrow()).last().unwrap().0,
         1406,
         "Data Too Long is warned"
     );
 
     // cast("a" as char(5)): nothing to cut, no event at all.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         const_typed(Datum::new_string_datum("a".to_string()), source.clone()),
@@ -565,7 +492,7 @@ fn test_cast_functions_char_and_binary() {
     )
     .unwrap();
     assert_eq!(text(&out), "a");
-    assert!((*ctx.0.borrow()).is_empty());
+    assert!((*ctx.warnings.borrow()).is_empty());
 
     let bin5 = {
         let mut tp = FieldType::new(C::String);
@@ -576,7 +503,7 @@ fn test_cast_functions_char_and_binary() {
         tp
     };
     // cast("你好world" as binary(5)): first five BYTES (invalid UTF-8 kept).
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         const_typed(Datum::new_string_datum(you_world.to_string()), source.clone()),
@@ -585,10 +512,10 @@ fn test_cast_functions_char_and_binary() {
     )
     .unwrap();
     assert_eq!(raw_bytes(&out)[..5], you_world.as_bytes()[..5]);
-    assert_eq!((*ctx.0.borrow()).last().unwrap().0, 1406);
+    assert_eq!((*ctx.warnings.borrow()).last().unwrap().0, 1406);
 
     // cast("a" as binary(5)): zero-padded to five bytes, no truncation.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         const_typed(Datum::new_string_datum("a".to_string()), source.clone()),
@@ -597,11 +524,11 @@ fn test_cast_functions_char_and_binary() {
     )
     .unwrap();
     assert_eq!(raw_bytes(&out), b"a\0\0\0\0");
-    assert!((*ctx.0.borrow()).is_empty());
+    assert!((*ctx.warnings.borrow()).is_empty());
 
     // Declaring a pad wider than max_allowed_packet answers NULL with the
     // 1301 packet-overflow warning (Go errWarnAllowedPacketOverflowed).
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let mut huge = bin5;
     huge.set_flen(4294967295);
     let out = cast_eval(
@@ -612,7 +539,7 @@ fn test_cast_functions_char_and_binary() {
     );
     assert!(out.unwrap().is_null());
     assert_eq!(
-        *ctx.0.borrow(),
+        *ctx.warnings.borrow(),
         vec![(
             1301,
             "Result of cast_as_binary() was larger than max_allowed_packet (67108864) - truncated"
@@ -629,7 +556,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     let near = "18446744073709551614";
 
     // '18446744073709551616' as unsigned → u64::MAX + ErrTruncatedWrongVal.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         string_const(long),
@@ -639,12 +566,12 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     .unwrap();
     assert_eq!(out, Datum::UInt(u64::MAX));
     assert_eq!(
-        *ctx.0.borrow(),
+        *ctx.warnings.borrow(),
         vec![(1292, format!("Truncated incorrect INTEGER value: '{long}'"))]
     );
 
     // '-1' as unsigned → low bits wrap; Go ALSO warns ErrCastNegIntAsUnsigned.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         string_const("-1"),
@@ -654,7 +581,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     .unwrap();
     assert_eq!(out, Datum::UInt(u64::MAX));
     assert_eq!(
-        *ctx.0.borrow(),
+        *ctx.warnings.borrow(),
         vec![(
             8031,
             "Cast to unsigned converted negative integer to it's positive complement".to_owned()
@@ -663,7 +590,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
 
     // '-18446744073709551616' as unsigned → low 64 bits of i64::MIN + warn.
     let negative_low = "-18446744073709551616";
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         string_const(negative_low),
@@ -673,7 +600,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     .unwrap();
     assert_eq!(out, Datum::UInt(9223372036854775808));
     assert_eq!(
-        *ctx.0.borrow(),
+        *ctx.warnings.borrow(),
         vec![(
             1292,
             format!("Truncated incorrect INTEGER value: '{negative_low}'")
@@ -683,7 +610,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     // '125e342.83' / '1e9223372036854775807' as unsigned → prefix digits 125
     // and 1, each warning truncation.
     for (input, want) in [("125e342.83", 125u64), ("1e9223372036854775807", 1)] {
-        let ctx = WarningCtx::default();
+        let ctx = Context::default();
         let out = cast_eval(
             "cast",
             string_const(input),
@@ -693,7 +620,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
         .unwrap();
         assert_eq!(out, Datum::UInt(want), "{input}");
         assert_eq!(
-            *ctx.0.borrow(),
+            *ctx.warnings.borrow(),
             vec![(
                 1292,
                 format!("Truncated incorrect INTEGER value: '{input}'")
@@ -702,7 +629,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     }
 
     // as signed: complement semantics carry Go's own errno identities.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         string_const(long),
@@ -712,11 +639,11 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     .unwrap();
     assert_eq!(out, Datum::Int(-1));
     assert_eq!(
-        *ctx.0.borrow(),
+        *ctx.warnings.borrow(),
         vec![(1292, format!("Truncated incorrect INTEGER value: '{long}'"))]
     );
 
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         string_const(near),
@@ -726,7 +653,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     .unwrap();
     assert_eq!(out, Datum::Int(-2));
     assert_eq!(
-        *ctx.0.borrow(),
+        *ctx.warnings.borrow(),
         vec![(
             8030,
             "Cast to signed converted positive out-of-range integer to its negative complement"
@@ -736,7 +663,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
 
     // '125e342.83' / '1e9223372036854775807' as signed → prefix digits only.
     for (input, want) in [("125e342.83", 125i64), ("1e9223372036854775807", 1)] {
-        let ctx = WarningCtx::default();
+        let ctx = Context::default();
         let out = cast_eval(
             "cast",
             string_const(input),
@@ -746,7 +673,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
         .unwrap();
         assert_eq!(out, Datum::Int(want), "{input}");
         assert_eq!(
-            *ctx.0.borrow(),
+            *ctx.warnings.borrow(),
             vec![(
                 1292,
                 format!("Truncated incorrect INTEGER value: '{input}'")
@@ -773,7 +700,7 @@ fn int_binary_target(unsigned: bool) -> FieldType {
 
 #[test]
 fn test_cast_functions_neg_int_as_unsigned_warns_8031() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         string_const("-1"),
@@ -783,7 +710,7 @@ fn test_cast_functions_neg_int_as_unsigned_warns_8031() {
     .unwrap();
     assert_eq!(out, Datum::UInt(u64::MAX));
     assert_eq!(
-        *ctx.0.borrow(),
+        *ctx.warnings.borrow(),
         vec![(
             8031,
             "Cast to unsigned converted negative integer to it's positive complement".to_owned()
@@ -797,7 +724,7 @@ fn test_cast_functions_time_to_decimal_saturates() {
     // Go expects 99999.99 plus a types.ErrOverflow warning. The VALUE pins;
     // Go's warning identity (errno 1264 "Out of range") diverges from the
     // Rust production warning (1690 "(7, 2)") -- see receipt gap.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let time = fixed_datetime();
     let target = {
         let mut tp = FieldType::new(C::NewDecimal);
@@ -823,7 +750,7 @@ fn test_cast_functions_time_to_decimal_saturates() {
 #[test]
 fn test_cast_functions_uint_to_wide_decimal() {
     // cast(uint-max as decimal(65,0)) keeps every digit.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let target = {
         let mut tp = FieldType::new(C::NewDecimal);
         tp.add_flags(FieldTypeFlags::BINARY);
@@ -853,7 +780,7 @@ fn test_cast_functions_bad_string_as_decimal_reads_zero_silently() {
     // TruncateAsWarning both inputs answer a zero-valued decimal and append
     // Go's ErrTruncatedWrongVal warning.
     for s in ["hello", ""] {
-        let ctx = WarningCtx::default();
+        let ctx = Context::default();
         let out = cast_eval("cast", string_const(s), dec_ft(), &ctx);
         assert!(out.is_ok(), "{s}");
     }
@@ -862,19 +789,19 @@ fn test_cast_functions_bad_string_as_decimal_reads_zero_silently() {
 #[test]
 fn test_cast_functions_bad_string_as_decimal_warns_1292() {
     for s in ["hello", ""] {
-        let ctx = WarningCtx::default();
+        let ctx = Context::default();
         let out = cast_eval("cast", string_const(s), dec_ft(), &ctx)
             .expect("truncated decimal conversion remains a warning");
         assert_eq!(out, Datum::Decimal(Decimal::from_int(0)), "{s}");
         assert_eq!(
-            *ctx.0.borrow(),
+            *ctx.warnings.borrow(),
             vec![(1292, format!("Truncated incorrect DECIMAL value: '{s}'"))]
         );
     }
 }
 #[test]
 fn test_cast_functions_int_as_char_zero_width() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let mut source = str_ft();
     source.set_charset_name("utf8mb4");
     let mut target = FieldType::new(C::String);
@@ -915,7 +842,7 @@ fn fixed_duration() -> MySqlDuration {
 #[test]
 fn test_cast_func_sig_as_decimal() {
     // First table: Go compares numerically against NewDecFromInt values.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let wants = [1i64, 1, 1, 20201010101010, 125959];
     let sources: Vec<Expression> = vec![
         const_typed(Datum::Int(1), int_ft()),
@@ -995,7 +922,7 @@ fn duration_ft(decimal: i64) -> FieldType {
 
 #[test]
 fn test_cast_func_sig_as_int() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let json_three = BinaryJSON::parse("3").unwrap();
     let cases: Vec<(Expression, C, i64)> = vec![
         (
@@ -1038,7 +965,7 @@ fn test_cast_func_sig_as_int() {
 /// `finish_append_fixed` when a UNION projected one into such a column.
 #[test]
 fn test_cast_signed_to_bit_returns_zero_padded_bytes() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let mut bit20 = FieldType::new(C::Bit);
     bit20.set_flen(20);
     let out = cast_eval(
@@ -1076,7 +1003,7 @@ fn test_cast_signed_to_bit_returns_zero_padded_bytes() {
 
 #[test]
 fn test_cast_func_sig_as_real() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let json_three = BinaryJSON::parse("3").unwrap();
     let cases: Vec<(Expression, f64)> = vec![
         (
@@ -1135,7 +1062,7 @@ fn cast_decimal_as_real_propagates_child_metadata() {
 fn test_cast_func_sig_as_string() {
     // Unspecified-length table: float rendering follows Go's shortest-float
     // FormatFloat.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let mut binary_varstring = str_ft();
     binary_varstring.set_charset_name("binary");
     binary_varstring.set_collation_name("binary");
@@ -1178,12 +1105,12 @@ fn test_cast_func_sig_as_string() {
         let out = cast_eval("cast", arg, binary_varstring.clone(), &ctx).unwrap();
         assert_eq!(text(&out), want);
     }
-    assert!((*ctx.0.borrow()).is_empty());
+    assert!((*ctx.warnings.borrow()).is_empty());
 }
 
 #[test]
 fn test_cast_func_sig_as_string_truncates_at_flen() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let want_flens = [3i64, 3, 3, 3, 3, 3, 3];
     let source_with_flen = |mut ft: FieldType, flen: i64| {
         ft.set_flen(flen);
@@ -1237,13 +1164,13 @@ fn utf8_ft() -> FieldType {
 
 #[test]
 fn test_cast_func_sig_as_time() {
-    let ctx = ClockCtx::default();
+    let ctx = clock_ctx();
     let tm = fixed_datetime();
     let dt = fixed_date();
 
     // Table one: every source lands on tm (Datetime(0)). The Duration
     // source mixes its clock into the statement date (Go `time.Now()`;
-    // this module pins it through [`ClockCtx`]).
+    // this module pins it through [`clock_ctx`]).
     let datetime_target = |decimal: i64| {
         let mut tp = FieldType::new(C::Datetime);
         tp.set_decimal(decimal);
@@ -1353,7 +1280,7 @@ fn test_cast_func_sig_as_time() {
 }
 #[test]
 fn test_cast_func_sig_as_duration() {
-    let ctx = ClockCtx::default();
+    let ctx = clock_ctx();
     let dur = fixed_duration();
 
     // Table one: DefaultFsp target; every source renders dur's clock. The
@@ -1428,7 +1355,7 @@ fn test_cast_func_sig_as_duration() {
 #[test]
 fn test_cast_func_sig_null_and_hybrid() {
     // NULL passes through the string cast still NULL.
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let out = cast_eval(
         "cast",
         const_typed(Datum::Null, real_ft()),
@@ -1460,7 +1387,7 @@ fn test_cast_func_sig_null_and_hybrid() {
 
 #[test]
 fn test_cast_json_as_decimal_sig() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let mut target = dec_ft();
     target.set_flen(60);
     target.set_decimal(2);
@@ -1510,7 +1437,7 @@ fn test_cast_json_as_decimal_sig() {
 // flag mutation keep parity at value level; metadata-only divergence is
 // documented inline.
 
-fn wrap_and_eval(expr: Expression, ctx: &WarningCtx) -> (i64, f64, Decimal, String) {
+fn wrap_and_eval(expr: Expression, ctx: &Context) -> (i64, f64, Decimal, String) {
     use crate::wrap_cast::{
         wrap_with_cast_as_decimal, wrap_with_cast_as_int, wrap_with_cast_as_real,
         wrap_with_cast_as_string,
@@ -1541,7 +1468,7 @@ fn wrap_and_eval(expr: Expression, ctx: &WarningCtx) -> (i64, f64, Decimal, Stri
 
 #[test]
 fn test_wrap_with_cast_as_types_classes_numeric_rows() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let rows: Vec<(Expression, i64, f64, &str)> = vec![
         (
             const_typed(Datum::Int(123), FieldType::new(C::Long)),
@@ -1587,7 +1514,7 @@ fn test_wrap_with_cast_as_types_classes_real_to_decimal_keeps_fraction() {
     let expr = const_typed(Datum::Real(123.555), real_ft());
     let wrapped = crate::wrap_cast::wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, expr).unwrap();
     let value = wrapped
-        .eval(&WarningCtx::default(), tidb_chunk::row::Row::empty())
+        .eval(&Context::default(), tidb_chunk::row::Row::empty())
         .unwrap();
     assert_eq!(
         value,
@@ -1613,7 +1540,7 @@ fn test_wrap_with_cast_as_types_classes_enum_row() {
     let wrapped = wrap_with_cast_as_int(&crate::builtin::UnfoldedBuildContext, enum_value, None).unwrap();
     assert_eq!(
         wrapped
-            .eval(&WarningCtx::default(), tidb_chunk::row::Row::empty())
+            .eval(&Context::default(), tidb_chunk::row::Row::empty())
             .unwrap(),
         Datum::UInt(123)
     );
@@ -1636,21 +1563,21 @@ fn test_wrap_with_cast_as_string_binary_literal_warns_invalid_utf8() {
         source.clone(),
     );
     let target = FieldType::new(C::VarString);
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let wrapped = crate::builtin_cast::build_cast_function_with_check(&crate::builtin::UnfoldedBuildContext, invalid, target, false, false).unwrap();
     let out = wrapped
         .eval(&ctx, tidb_chunk::row::Row::empty())
         .expect("CAST AS CHAR warns rather than errors");
     assert_eq!(out, Datum::Null);
-    assert_eq!(ctx.0.borrow().len(), 1);
-    assert_eq!(ctx.0.borrow()[0].0, 3854);
+    assert_eq!(ctx.warnings.borrow().len(), 1);
+    assert_eq!(ctx.warnings.borrow()[0].0, 3854);
 
     // A valid binary payload takes the same decoder path without a warning.
     let valid = const_typed(
         Datum::new_binary_literal(tidb_datatype::BinaryLiteral::from(vec![b'a'])),
         source,
     );
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let wrapped =
         crate::builtin_cast::build_cast_function_with_check(&crate::builtin::UnfoldedBuildContext, valid, FieldType::new(C::VarString), false, false)
             .unwrap();
@@ -1658,12 +1585,12 @@ fn test_wrap_with_cast_as_string_binary_literal_warns_invalid_utf8() {
         .eval(&ctx, tidb_chunk::row::Row::empty())
         .expect("valid binary string");
     assert_eq!(out, Datum::new_string_datum("a"));
-    assert!(ctx.0.borrow().is_empty());
+    assert!(ctx.warnings.borrow().is_empty());
 }
 
 #[test]
 fn test_wrap_with_cast_as_types_classes_temporal_rows() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     let tm = fixed_datetime();
     let (i, r, d, s) = wrap_and_eval(
         const_typed(Datum::Time(tm.clone()), FieldType::new(C::Datetime)),
@@ -1694,7 +1621,7 @@ fn test_wrap_with_cast_as_types_classes_temporal_rows() {
 
 #[test]
 fn test_wrap_with_cast_as_types_classes_unsigned_extras() {
-    let ctx = WarningCtx::default();
+    let ctx = Context::default();
     use crate::wrap_cast::{wrap_with_cast_as_decimal, wrap_with_cast_as_string};
     let mut unsigned_col_ft = int_ft();
     unsigned_col_ft.add_flags(FieldTypeFlags::UNSIGNED);
@@ -1730,7 +1657,7 @@ fn test_wrap_with_cast_as_types_classes_unsigned_extras() {
 #[test]
 fn test_wrap_with_cast_as_types_classes_uint_as_time() {
     use crate::wrap_cast::wrap_with_cast_as_time;
-    let ctx = ClockCtx::default();
+    let ctx = clock_ctx();
     // cast(a bigint unsigned as datetime): the packed clock renders whole.
     let mut unsigned_col_ft = int_ft();
     unsigned_col_ft.add_flags(FieldTypeFlags::UNSIGNED);
@@ -1753,7 +1680,7 @@ fn test_wrap_with_cast_as_types_classes_uint_as_time() {
 #[test]
 fn test_wrap_with_cast_as_time() {
     use crate::wrap_cast::wrap_with_cast_as_time;
-    let ctx = ClockCtx::default();
+    let ctx = clock_ctx();
     let date_ft = || FieldType::new(C::Date);
     let tm_ft = || FieldType::new(C::Datetime);
     // Go compares res.Compare(c.res) with res.Type() equal to the target.
@@ -1787,7 +1714,7 @@ fn test_wrap_with_cast_as_time() {
             fixed_date(),
         ),
         // A Duration source mixes into the statement date -- here pinned by
-        // [`ClockCtx`] to the fixture day.
+        // [`clock_ctx`] to the fixture day.
         (
             const_typed(Datum::Duration(fixed_duration()), duration_ft(0)),
             tm_ft(),
@@ -1824,7 +1751,7 @@ fn test_wrap_with_cast_as_time() {
 #[test]
 fn test_wrap_with_cast_as_duration() {
     use crate::wrap_cast::wrap_with_cast_as_duration;
-    let ctx = ClockCtx::default();
+    let ctx = clock_ctx();
     let dur = fixed_duration();
     let want = fixed_duration();
     // The DATETIME source keeps its own clock (10:10:10); every other
@@ -1870,7 +1797,7 @@ fn test_wrap_with_cast_as_duration() {
 fn test_cast_duration_as_year_yields_the_current_year() {
     let source = FieldType::new(C::Duration);
     let value = Datum::Duration(MySqlDuration::new(12, 59, 59, 0, 0).expect("duration"));
-    let ctx = ClockCtx::default();
+    let ctx = clock_ctx();
     let year = || i64::from(chrono::Datelike::year(&chrono::Utc::now().with_timezone(&crate::Columns::time_zone(&ctx))));
     let before = year();
     let got = crate::cast::eval_cast(&tidb_ast::CastType::Year, value, Some(&source), &ctx)
@@ -1883,10 +1810,7 @@ fn test_cast_duration_as_year_yields_the_current_year() {
 fn test_cast_duration_as_year_honors_concat_mode() {
     let source = FieldType::new(C::Duration);
     let value = Datum::Duration(MySqlDuration::new(0, 20, 12, 0, 0).expect("duration"));
-    let ctx = ClockCtx {
-        through_concat: true,
-        ..ClockCtx::default()
-    };
+    let ctx = clock_ctx().with_cast_time_to_year_through_concat(true);
     let got = crate::cast::eval_cast(&tidb_ast::CastType::Year, value, Some(&source), &ctx)
         .expect("CAST AS YEAR through concatenation");
     assert_eq!(got, Datum::Int(2012));
@@ -1914,7 +1838,7 @@ fn test_wrap_with_cast_as_string() {
         (Datum::Int(-127), C::Short, "-127"),
         (Datum::Int(-127), C::Int24, "-127"),
     ] {
-        let ctx = WarningCtx::default();
+        let ctx = Context::default();
         let expr = const_typed(datum.clone(), int_ft_collation_bin(code));
         let wrapped = wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, expr).unwrap();
         let out = wrapped.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap();
@@ -1967,7 +1891,7 @@ fn test_cast_binary_string_as_json_sig() {
     // A BINARY-charset source becomes a JSON opaque; strings print as
     // base64:typeNN:<payload> where the payload carries Go's opaque value
     // bytes verbatim.
-    let ctx = ClockCtx::default();
+    let ctx = clock_ctx();
     let binary_ft = |code: C, flen: i64| {
         let mut ft = FieldType::new(code);
         ft.set_collation_name("binary");
@@ -2298,14 +2222,14 @@ fn test_cast_string_as_decimal_sig_with_unsigned_flag_in_union() {
         let source = const_typed(Datum::new_string_datum(text.to_owned()), source_type.clone());
         let wrapped = crate::wrap_cast::build_cast_function_4_union(&crate::builtin::UnfoldedBuildContext, source, target.clone())
             .expect("string UNION decimal cast builds");
-        let ctx = WarningCtx::default();
+        let ctx = Context::default();
         assert_eq!(
             wrapped.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
             Datum::Decimal(Decimal::from_literal(want)),
             "string UNION decimal cast {text}"
         );
         if text.starts_with('-') {
-            assert!(ctx.0.borrow().is_empty());
+            assert!(ctx.warnings.borrow().is_empty());
         }
     }
 }
@@ -2315,7 +2239,7 @@ fn json_numeric_batch_arithmetic_uses_json_source_not_serialized_document() {
     // Go builtinCastJSONAsIntSig invokes ConvertJSONToInt64, so a JSON
     // string's numeric content and JSON booleans participate in bit ops.
     for (input, expected) in [("\"7\"", 3), ("true", 1), ("false", 0)] {
-        let ctx = WarningCtx::default();
+        let ctx = Context::default();
         let arg = const_typed(
             Datum::Json(BinaryJSON::parse(input).unwrap()),
             FieldType::new(C::Json),
@@ -2328,7 +2252,7 @@ fn json_numeric_batch_arithmetic_uses_json_source_not_serialized_document() {
         ).unwrap().into_scalar_function().unwrap();
         let result = function.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap();
         assert_eq!(text(&result), expected.to_string(), "{input}");
-        assert!(ctx.0.borrow().is_empty(), "{:?}", ctx.0.borrow());
+        assert!(ctx.warnings.borrow().is_empty(), "{:?}", ctx.warnings.borrow());
     }
 }
 
@@ -2350,7 +2274,7 @@ fn json_numeric_batch_scalar_and_vector_casts_share_warnings_and_nulls() {
         input.append_null(0);
         input.set_sel(Some(vec![1, 0]));
         for vectorized in [false, true] {
-            let ctx = WarningCtx::default();
+            let ctx = Context::default();
             let values = if vectorized {
                 vec_eval_rows(&expression, &ctx, &input).unwrap()
             } else {
@@ -2360,7 +2284,7 @@ fn json_numeric_batch_scalar_and_vector_casts_share_warnings_and_nulls() {
             };
             assert!(values[0].is_null());
             assert_eq!(text(&values[1]), expected, "{name}/{vectorized}");
-            let warnings = ctx.0.borrow();
+            let warnings = ctx.warnings.borrow();
             assert_eq!(warnings.len(), 1, "{name}/{vectorized}: {warnings:?}");
             assert_eq!(
                 warnings[0].0,

@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows as strings;
+use crate::support::text_list as strings;
 
 #[test]
 fn full_tables_types_all_three_kinds() {

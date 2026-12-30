@@ -15,15 +15,7 @@
 //! Go master `pkg/executor/test/distsqltest/distsql_test.go`.
 
 use crate::testkit::TestKit;
-
-/// Go `fmt.Sprint(tk.MustQuery(sql).Rows())`.
-fn rows_text(tk: &mut TestKit, sql: &str) -> String {
-    tk.must_query(sql).rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>().join("\n")
-}
-
-fn rows_of(tk: &mut TestKit, sql: &str) -> Vec<String> {
-    tk.must_query(sql).rows().iter().map(|row| row.join(" ")).collect()
-}
+use crate::tests_support::rows_of;
 
 /// The first `max_distsql_concurrency` an EXPLAIN ANALYZE reports.
 fn max_distsql_concurrency(analyze: &str) -> usize {
@@ -70,23 +62,23 @@ fn test_index_reader_limit_concurrency_with_unique_key_points() {
     // 35 unique points can never reach LIMIT 100, so the Scan -> Limit
     // request keeps the default concurrency.
     let q = query("t", &in_list(35));
-    let plan = rows_text(&mut tk, &format!("explain format='brief' {q}"));
+    let plan = tk.must_query(&format!("explain format='brief' {q}")).text();
     assert!(plan.contains("IndexReader"), "{plan}");
     assert!(plan.lines().any(|line| line.contains("Limit") && line.contains("cop[tikv]") && line.contains("offset:0, count:100")), "{plan}");
     assert_eq!(rows_of(&mut tk, &q).len(), 35);
-    let analyze = rows_text(&mut tk, &format!("explain analyze {q}"));
+    let analyze = tk.must_query(&format!("explain analyze {q}")).text();
     assert!(max_distsql_concurrency(&analyze) > 1, "{analyze}");
 
     // More unique points than the limit: the limit may stop the scan early,
     // keep the minimal concurrency.
     let q = query("t", &in_list(101));
     assert_eq!(rows_of(&mut tk, &q).len(), 100);
-    assert_eq!(max_distsql_concurrency(&rows_text(&mut tk, &format!("explain analyze {q}"))), 1);
+    assert_eq!(max_distsql_concurrency(&tk.must_query(&format!("explain analyze {q}")).text()), 1);
 
     // Without a unique key on listing_id, a point may match many rows.
     let q = query("t_no_uk", &in_list(35));
     assert_eq!(rows_of(&mut tk, &q).len(), 35);
-    assert_eq!(max_distsql_concurrency(&rows_text(&mut tk, &format!("explain analyze {q}"))), 1);
+    assert_eq!(max_distsql_concurrency(&tk.must_query(&format!("explain analyze {q}")).text()), 1);
 
     // A unique index allows duplicated NULLs.
     let q = "select listing_id, object_id from t force index(idx_lo) where listing_id is null \

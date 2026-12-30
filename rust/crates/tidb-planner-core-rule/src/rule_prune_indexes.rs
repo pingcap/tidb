@@ -441,6 +441,7 @@ pub fn prune_data_source_with_options(
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_model::TableInfoHolder;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
@@ -662,18 +663,13 @@ mod tests {
         }
         source.initialize_index_columns();
         source.interesting_columns = vec![column(1), column(3)];
-        source.pushed_down_conds = vec![tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(column(3)),
-                Expression::Constant(Constant::new(
-                    tidb_datatype::Datum::new_int(7),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap()].into();
+        source.pushed_down_conds = vec![new_function_with_mock_ctx("eq", vec![
+            Expression::Column(column(3)),
+            Expression::Constant(Constant::new(
+                tidb_datatype::Datum::new_int(7),
+                FieldType::new(FieldTypeCode::LongLong),
+            )),
+        ])].into();
         let interesting = [1, 3];
         let discounted = discounted_handle_prefix(&source, &interesting);
         assert_eq!(discounted.as_slice(), [3]);

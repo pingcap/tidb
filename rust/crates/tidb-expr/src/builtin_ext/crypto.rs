@@ -630,8 +630,9 @@ pub(crate) fn sha2_hex(bytes: &[u8], bits: i64, output: &mut [u8; 128]) -> Optio
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
+pub(crate) mod tests {
+    use tidb_expropt::mock::Context;
+    use crate::tests::crypto_encryption_source::{bytes_of, hex_upper};
     use std::collections::HashMap;
 
     use super::{ZlibInflater, dispatch};
@@ -657,47 +658,9 @@ mod tests {
             .expect("evaluation should succeed")
     }
 
-    #[derive(Default)]
-    struct WarningContext(RefCell<Vec<(u16, String)>>);
-
-    impl Columns for WarningContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
-    #[derive(Default)]
-    struct PasswordContext {
-        globals: HashMap<String, String>,
-        current_user: Option<String>,
-        login_user: Option<String>,
-    }
-
-    impl Columns for PasswordContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            crate::test_identity::TestSession {
-                current_user: self.current_user.clone(),
-                login_user: self.login_user.clone(),
-                global_vars: Some(self.globals.clone()),
-                ..crate::test_identity::TestSession::default()
-            }
-            .props()
-            .get(key)
-        }
-    }
-
-    fn password_context(enabled: bool) -> PasswordContext {
+    /// Go `TestValidatePasswordStrength`'s session: `testuser`, with the
+    /// `validate_password.*` globals.
+    pub(crate) fn password_context(enabled: bool) -> tidb_expropt::mock::Context {
         let mut globals = HashMap::from([
             ("validate_password.enable".to_owned(), "OFF".to_owned()),
             ("validate_password.policy".to_owned(), "MEDIUM".to_owned()),
@@ -720,14 +683,16 @@ mod tests {
         if enabled {
             globals.insert("validate_password.enable".to_owned(), "ON".to_owned());
         }
-        PasswordContext {
-            globals,
+        crate::test_identity::TestSession {
+            global_vars: Some(globals),
             current_user: Some("testuser@%".to_owned()),
             login_user: Some("testuser@127.0.0.1".to_owned()),
+            ..Default::default()
         }
+        .context()
     }
 
-    fn password_call(value: Datum, context: &PasswordContext) -> Datum {
+    fn password_call(value: Datum, context: &tidb_expropt::mock::Context) -> Datum {
         dispatch("VALIDATE_PASSWORD_STRENGTH", &[value], context)
             .expect("password strength should dispatch")
             .expect("password strength should evaluate")
@@ -760,24 +725,6 @@ mod tests {
 
     fn dec(text: &str) -> Datum {
         Datum::Decimal(Decimal::from_literal(text))
-    }
-
-    fn bytes_of(d: &Datum) -> Vec<u8> {
-        match d {
-            Datum::String(value) => value.bytes().to_vec(),
-            Datum::Bytes(value) => value.clone(),
-            other => panic!("expected string/bytes datum, got {other:?}"),
-        }
-    }
-
-    fn hex_upper(bytes: &[u8]) -> String {
-        const ALPHABET: &[u8; 16] = b"0123456789ABCDEF";
-        let mut output = String::with_capacity(bytes.len() * 2);
-        for &byte in bytes {
-            output.push(ALPHABET[usize::from(byte >> 4)] as char);
-            output.push(ALPHABET[usize::from(byte & 0x0f)] as char);
-        }
-        output
     }
 
     #[test]
@@ -965,7 +912,7 @@ mod tests {
     /// on the shared inverse-function boundary.
     #[test]
     fn uncompress_requires_a_complete_zlib_stream_and_reports_corruption() {
-        let warnings = WarningContext::default();
+        let warnings = Context::default();
         assert_eq!(
             call_with(
                 "UNCOMPRESS",
@@ -975,19 +922,19 @@ mod tests {
             Datum::Null
         );
         assert_eq!(
-            warnings.0.borrow().as_slice(),
+            warnings.warnings.borrow().as_slice(),
             &[(1259, "ZLIB: Input data corrupted".to_owned())]
         );
 
-        warnings.0.borrow_mut().clear();
+        warnings.warnings.borrow_mut().clear();
         let hello = hex_bytes("02000000789CCA48CDC9C907040000FFFF062C0215");
         assert_eq!(
             call_with("UNCOMPRESS", &[Datum::new_string_datum(hello)], &warnings,),
             Datum::Null
         );
-        assert_eq!(warnings.0.borrow()[0].0, 1258);
+        assert_eq!(warnings.warnings.borrow()[0].0, 1258);
 
-        warnings.0.borrow_mut().clear();
+        warnings.warnings.borrow_mut().clear();
         assert_eq!(
             call_with(
                 "UNCOMPRESSED_LENGTH",
@@ -996,7 +943,7 @@ mod tests {
             ),
             Datum::Int(0)
         );
-        assert_eq!(warnings.0.borrow()[0].0, 1259);
+        assert_eq!(warnings.warnings.borrow()[0].0, 1259);
     }
 
     /// Parser-auth's source-owned SM3 vectors, exercised through the SQL

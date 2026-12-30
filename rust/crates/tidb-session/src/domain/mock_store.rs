@@ -358,6 +358,24 @@ pub fn unistore_cluster_session_stack_for_test(
         .map_err(|error| format!("unistore stack: {error:?}"))
 }
 
+/// [`unistore_cluster_session_stack_for_test`] of a default node, whose
+/// `root` has no password.
+pub fn unistore_stack_for_test() -> UnistoreClusterStack {
+    let config = NodeConfig::with_defaults(
+        |config| {
+            config.store = tidb_config::store::StoreType("unistore".to_owned());
+            config.port = 0;
+        },
+        NodeOptions::default(),
+    )
+    .expect("node config");
+    let users = Arc::new(
+        ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
+            .expect("configured user store"),
+    );
+    unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack")
+}
+
 /// `<test binary>.<identity>.bootstrap-image`, or `None` when the binary
 /// cannot be named.
 fn bootstrap_image_path() -> Option<std::path::PathBuf> {
@@ -617,10 +635,11 @@ mod tests {
         let domain = Arc::downgrade(store.domain());
         drop(store);
         drop(session);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while domain.strong_count() != 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
-        }
-        assert_eq!(domain.strong_count(), 0, "the domain outlived its store");
+        tidb_goruntime::testify::eventuallyf(
+            || domain.strong_count() == 0,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(50),
+            "the domain outlived its store",
+        );
     }
 }

@@ -27,12 +27,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::rows;
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 /// A five-row UPDATE that collides on the THIRD row it processes leaves the
 /// table completely unchanged, not two rows moved.

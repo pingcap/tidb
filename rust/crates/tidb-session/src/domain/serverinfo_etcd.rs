@@ -99,11 +99,7 @@ mod tests {
         let client =
             tidb_pd_client::EtcdClient::connect([address], std::time::Duration::from_secs(1))
                 .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while client.get(b"/ready").is_err() {
-            assert!(std::time::Instant::now() < deadline, "etcd startup failed");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
-        }
+        tidb_goruntime::testify::eventuallyf(|| !client.get(b"/ready").is_err(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(20), "etcd startup failed");
         let etcd = Arc::new(EtcdClientOps::new(Arc::new(client.clone())));
         let create = |name: &str| {
             let identity = ServerIdAuthority::new(Some(etcd.clone()), true);

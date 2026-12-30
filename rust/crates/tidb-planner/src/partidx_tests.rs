@@ -14,6 +14,7 @@
 
 //! `partidx`'s tests over the planner's `DataSource`.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_model::TableInfoHolder;
 use tidb_ranger::points::StatementRangerEvaluator;
 use tidb_datatype::{FieldType, FieldTypeCode};
@@ -39,21 +40,12 @@ fn integer(value: i64) -> Expression {
     ))
 }
 
-fn call(name: &str, arguments: Vec<Expression>) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        name,
-        FieldType::new(FieldTypeCode::Tiny),
-        arguments,
-    ).unwrap()
-}
-
 fn compare(name: &str, left: Expression, right: Expression) -> Expression {
-    call(name, vec![left, right])
+    new_function_with_mock_ctx(name, vec![left, right])
 }
 
 fn not_is_null(column: Expression) -> Expression {
-    call("not", vec![call("isnull", vec![column])])
+    new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("isnull", vec![column])])
 }
 
 #[test]
@@ -93,13 +85,13 @@ fn comparison_and_not_null_implication_match_ranger_ranges() {
         &StatementRangerEvaluator(&tidb_exprctx::NoColumns),
         true,
         &[pre],
-        &[call("isnull", vec![column])]
+        &[new_function_with_mock_ctx("isnull", vec![column])]
     ));
 }
 
 #[test]
 fn unsupported_predicates_only_match_exactly() {
-    let pre = call("sin", vec![integer_column(1)]);
+    let pre = new_function_with_mock_ctx("sin", vec![integer_column(1)]);
     assert!(check_constraints(
         &StatementRangerEvaluator(&tidb_exprctx::NoColumns),
         true,
@@ -124,15 +116,15 @@ fn plan_cache_not_null_proof_has_the_source_and_or_shape() {
 
     assert!(always_meet_constraints(
         std::slice::from_ref(&pre),
-        &[call("and", vec![other_gt.clone(), target_gt.clone()])]
+        &[new_function_with_mock_ctx("and", vec![other_gt.clone(), target_gt.clone()])]
     ));
     assert!(!always_meet_constraints(
         std::slice::from_ref(&pre),
-        &[call("or", vec![other_gt, target_gt.clone()])]
+        &[new_function_with_mock_ctx("or", vec![other_gt, target_gt.clone()])]
     ));
     assert!(always_meet_constraints(
         std::slice::from_ref(&pre),
-        &[call(
+        &[new_function_with_mock_ctx(
             "or",
             vec![target_gt.clone(), compare("lt", integer(0), target.clone())]
         )]
@@ -143,7 +135,7 @@ fn plan_cache_not_null_proof_has_the_source_and_or_shape() {
         assert_eq!(
             always_meet_constraints(
                 std::slice::from_ref(&pre),
-                &[call("or", vec![not_is_null(column.clone()), target_gt.clone()])]
+                &[new_function_with_mock_ctx("or", vec![not_is_null(column.clone()), target_gt.clone()])]
             ),
             met
         );
@@ -153,12 +145,12 @@ fn plan_cache_not_null_proof_has_the_source_and_or_shape() {
         &[compare("nulleq", target.clone(), integer(0))]
     ));
     assert!(!always_meet_constraints(
-        &[call("isnull", vec![target.clone()])],
+        &[new_function_with_mock_ctx("isnull", vec![target.clone()])],
         &[target_gt]
     ));
     assert!(!always_meet_constraints(
         &[pre],
-        &[call("isnull", vec![target])]
+        &[new_function_with_mock_ctx("isnull", vec![target])]
     ));
 }
 

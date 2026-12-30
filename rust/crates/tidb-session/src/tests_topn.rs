@@ -22,16 +22,9 @@
 
 #![cfg(test)]
 
+use crate::tests_support::joined_rows;
 use crate::tests_support::*;
 use crate::*;
-
-/// The plan rows of one statement as `|`-joined text, one string per row.
-fn plan(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 fn flat(rows: Vec<Vec<String>>) -> Vec<String> {
     rows.into_iter().map(|row| row.join(",")).collect()
@@ -97,7 +90,7 @@ fn the_fused_topn_returns_gos_rows() {
 fn the_fused_topn_prints_gos_operator_info() {
     let mut session = topn_session();
     assert_eq!(
-        plan(&mut session, "explain select a from t order by a limit 2"),
+        joined_rows(&mut session, "explain select a from t order by a limit 2"),
         vec![
             "TopN_7|2.00|root||test.t.a, offset:0, count:2",
             "└─TableReader_17|2.00|root||data:TopN_16",
@@ -110,7 +103,7 @@ fn the_fused_topn_prints_gos_operator_info() {
     // `TopN_8|2.00|root||test.t.b, offset:1, count:2` over
     // `TableReader_18|3.00|root||data:TopN_17` with no root Projection.
     assert_eq!(
-        plan(&mut session, "explain select a from t order by b limit 1,2"),
+        joined_rows(&mut session, "explain select a from t order by b limit 1,2"),
         vec![
             "TopN_8|2.00|root||test.t.b, offset:1, count:2",
             "└─TableReader_18|3.00|root||data:TopN_17",
@@ -120,7 +113,7 @@ fn the_fused_topn_prints_gos_operator_info() {
     );
     // A descending by-item prints Go's `:desc` suffix, as the `Sort` did.
     assert_eq!(
-        plan(
+        joined_rows(
             &mut session,
             "explain select a from t order by b desc limit 3"
         ),
@@ -148,7 +141,7 @@ fn select_distinct_fuses_above_aggregation_and_keeps_gos_rows() {
         vec!["1".to_owned(), "2".to_owned()]
     );
     assert_eq!(
-        plan(
+        joined_rows(
             &mut session,
             "explain select distinct a from t order by a limit 2"
         ),
@@ -171,7 +164,7 @@ fn select_distinct_fuses_above_aggregation_and_keeps_gos_rows() {
 fn an_order_by_without_a_limit_still_builds_a_sort() {
     let mut session = topn_session();
     assert_eq!(
-        plan(&mut session, "explain select a from t order by a"),
+        joined_rows(&mut session, "explain select a from t order by a"),
         vec![
             "Sort_4|10000.00|root||test.t.a",
             "└─TableReader_8|10000.00|root||data:TableFullScan_7",
@@ -226,7 +219,7 @@ fn test_issue_54206() {
 fn a_group_by_pipeline_fuses_above_the_aggregate() {
     let mut session = topn_session();
     assert_eq!(
-        plan(
+        joined_rows(
             &mut session,
             "explain select a, count(*) from t group by a order by a limit 2"
         ),
@@ -353,7 +346,7 @@ fn a_pushed_topn_key_over_a_pushed_projection_reads_its_own_columns() {
                coalesce((((ifnull(review_count, 0) * ifnull(rating, 0)) + 0) / (ifnull(review_count, 0) + 1)), 0) desc, \
                (1 * (1 - vec_cosine_distance(embedding_title, '[1,0,0]'))) + \
                (1 * (1 - vec_cosine_distance(embedding_content, '[1,0,0]'))) desc limit 2";
-    let explain = plan(&mut session, &format!("explain format='brief' {sql}"));
+    let explain = joined_rows(&mut session, &format!("explain format='brief' {sql}"));
     assert!(
         explain
             .iter()
@@ -390,7 +383,7 @@ fn a_cte_seed_limit_sunk_into_an_index_lookup_keeps_its_schema() {
         .unwrap();
     let sql = "with cte as (select * from t1 where a < 10 order by a limit 1) \
                select * from cte where cte.a < 18 union select * from cte where cte.b > 1";
-    let explain = plan(&mut session, &format!("explain format='brief' {sql}"));
+    let explain = joined_rows(&mut session, &format!("explain format='brief' {sql}"));
     assert!(
         explain.iter().any(|row| row.contains("limit embedded")),
         "the seed's limit sinks into the index lookup:\n{}",

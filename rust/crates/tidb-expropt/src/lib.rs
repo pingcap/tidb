@@ -78,6 +78,8 @@ use tidb_exprctx::{
     OptionalEvalPropKey, OptionalEvalPropKeySet, OPT_PROPS_CNT,
 };
 
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
 mod advisory_lock;
 mod current_user;
 mod ddlowner;

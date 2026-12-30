@@ -14,92 +14,48 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
-use tidb_model::TableInfoHolder;
-use tidb_ast::Stmt;
+use tidb_ast::{CiString, Stmt};
+use tidb_model::{ColumnInfo, SchemaState, TableInfo};
+use tidb_planner_coretestsdk::MockInfoSchema;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_sessionctx::StmtContext;
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner::plan_builder::PlanBuilder;
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceTable;
-use tidb_infoschema::table_source::SourceColumn;
 
-/// The catalog of `TestLogicalPlanTypeRegression`: t1/t2/t3 as created by the
-/// test's `CREATE TABLE`s (`logical_plan_builder_test.go:63-68`).
-struct TypeRegressionCatalog {
-    tables: Vec<SourceTable>,
-}
-
-impl TableSource for TypeRegressionCatalog {
-    fn current_database(&self) -> &str {
-        "test"
-    }
-
-    fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable> {
-        self.tables.iter().find(|table| {
-            table.db_name.eq_ignore_ascii_case(db_name)
-                && table.table_name().eq_ignore_ascii_case(table_name)
-        })
-    }
-
-    fn database_exists(&self, db_name: &str) -> bool {
-        self.tables
-            .iter()
-            .any(|table| table.db_name.eq_ignore_ascii_case(db_name))
-    }
-}
-
-fn integer_column(code: FieldTypeCode, unsigned: bool) -> SourceColumn {
-    let mut ret_type = FieldType::new(code);
-    ret_type.set_flen(20);
-    ret_type.set_decimal(0);
+/// The one-column table that `CREATE TABLE name (c1 code)` creates.
+fn one_column_table(id: i64, name: &str, code: FieldTypeCode, unsigned: bool) -> TableInfo {
+    let mut field_type = FieldType::new(code);
+    field_type.set_flen(20);
+    field_type.set_decimal(0);
     if unsigned {
-        ret_type.add_flags(FieldTypeFlags::UNSIGNED);
+        field_type.add_flags(FieldTypeFlags::UNSIGNED);
     }
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new({
-            let info = tidb_model::ColumnInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("c1"),
-                offset: 0,
-                field_type: ret_type,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            info
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
+    let column = ColumnInfo {
+        id: 1,
+        name: CiString::new("c1"),
+        field_type,
+        state: SchemaState::PUBLIC,
+        ..ColumnInfo::default()
+    };
+    TableInfo {
+        id,
+        name: CiString::new(name),
+        columns: vec![column].into(),
+        state: SchemaState::PUBLIC,
+        ..TableInfo::default()
     }
 }
 
 /// `CREATE TABLE t1 (c1 int)` / `CREATE TABLE t2 (c1 int unsigned)` /
 /// `CREATE TABLE t3 (c1 bigint unsigned)` (`logical_plan_builder_test.go:64-66`).
-fn type_regression_catalog() -> TypeRegressionCatalog {
-    let mut t1 = SourceTable::default();
-    t1.set_table_id(101);
-    t1.db_name = "test".to_owned();
-    t1.set_table_name("t1".to_owned());
-    t1.physical_table_id = 101;
-    t1.columns = std::sync::Arc::new(vec![integer_column(FieldTypeCode::Long, false)]);
-    let mut t2 = SourceTable::default();
-    t2.set_table_id(102);
-    t2.db_name = "test".to_owned();
-    t2.set_table_name("t2".to_owned());
-    t2.physical_table_id = 102;
-    t2.columns = std::sync::Arc::new(vec![integer_column(FieldTypeCode::Long, true)]);
-    let mut t3 = SourceTable::default();
-    t3.set_table_id(103);
-    t3.db_name = "test".to_owned();
-    t3.set_table_name("t3".to_owned());
-    t3.physical_table_id = 103;
-    t3.columns = std::sync::Arc::new(vec![integer_column(FieldTypeCode::LongLong, true)]);
-    TypeRegressionCatalog {
-        tables: vec![t1, t2, t3],
-    }
+fn type_regression_catalog() -> MockInfoSchema {
+    MockInfoSchema::new(vec![
+        one_column_table(101, "t1", FieldTypeCode::Long, false),
+        one_column_table(102, "t2", FieldTypeCode::Long, true),
+        one_column_table(103, "t3", FieldTypeCode::LongLong, true),
+    ])
 }
 
 /// Builds one query against the regression catalog and returns the field type

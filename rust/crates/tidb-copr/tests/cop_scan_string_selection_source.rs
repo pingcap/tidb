@@ -305,32 +305,22 @@ fn fixture(collation: &str) -> (SessionExtendedInfoSchema, Arc<FakeRegion>, Clus
     let mut text = FieldType::new(FieldTypeCode::Varchar).with_collation_name(collation);
     text.set_flen(20);
     let columns = vec![
-        tidb_table::column::Column {
-            info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("id"),
-                field_type: FieldType::new(FieldTypeCode::LongLong),
-                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            }),
-            generated: None,
-            default_value: None,
-            origin_default: None,
-        },
-        tidb_table::column::Column {
-            info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                id: 2,
-                name: tidb_ast::CiString::new("s"),
-                field_type: text,
-                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            }),
-            generated: None,
-            default_value: None,
-            origin_default: None,
-        },
+        tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("id"),
+            field_type: FieldType::new(FieldTypeCode::LongLong),
+            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        })),
+        tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+            id: 2,
+            name: tidb_ast::CiString::new("s"),
+            field_type: text,
+            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        })),
     ];
     let storage = ClusterTableStorage::new(MutationBuffer::new(), snapshot)
         .with_client(client as Arc<dyn tidb_kv::Client>);

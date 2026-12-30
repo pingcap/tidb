@@ -17,11 +17,12 @@
 //! region holds are the response's chunks, and the index rows of the others
 //! are its intermediate output.
 
+use crate::mpp_exec_tests::column;
 use std::cell::RefCell;
 
 use super::*;
 use tidb_datatype::{Datum, FieldType};
-use tidb_proto::{errorpb, kvrpcpb::KvPair, metapb, KvrpcMutation, KvrpcOp};
+use tidb_proto::{errorpb, kvrpcpb::KvPair, metapb};
 use tidb_tablecodec::table_key::{encode_row_key, encode_row_key_with_handle, TableHandle};
 use tidb_unistore_dbreader::{
     DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, LocateExtraRegionResult,
@@ -30,6 +31,11 @@ use tidb_unistore_tikv::mvcc_store::MvccStore;
 
 const TABLE_ID: i64 = 90;
 const INDEX_ID: i64 = 1;
+
+/// Commits `value` at `key`'s place in the store.
+fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
+    crate::mpp_exec_tests::put(store, physical_key(&key), value);
+}
 
 /// Go `indexLookUpExec.fetchTableScans`: nextgen fixture keys use API V2.
 fn physical_key(key: &[u8]) -> Vec<u8> {
@@ -40,24 +46,6 @@ fn physical_key(key: &[u8]) -> Vec<u8> {
     } else {
         key.to_vec()
     }
-}
-
-fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
-    let key = physical_key(&key);
-    store
-        .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
-            mutations: vec![KvrpcMutation {
-                op: KvrpcOp::Put as i32,
-                key: key.clone(),
-                value,
-                ..KvrpcMutation::default()
-            }],
-            primary_lock: key.clone(),
-            start_version: 10,
-            ..tidb_proto::kvrpcpb::PrewriteRequest::default()
-        })
-        .expect("prewrites");
-    store.commit(&[key], 10, 11).expect("commits");
 }
 
 fn row_key(handle: i64) -> Vec<u8> {
@@ -192,16 +180,6 @@ impl ExtraDbReaderProvider for RegionStore<'_> {
             });
         }
         Ok(Box::new(self.store))
-    }
-}
-
-fn column(id: i64, tp: i32, pk_handle: bool) -> tipb::ColumnInfo {
-    tipb::ColumnInfo {
-        column_id: Some(id),
-        tp: Some(tp),
-        pk_handle: Some(pk_handle),
-        collation: (tp == 15).then(|| tidb_datatype::collation_to_proto("utf8mb4_bin")),
-        ..tipb::ColumnInfo::default()
     }
 }
 

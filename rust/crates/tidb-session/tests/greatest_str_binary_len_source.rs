@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_tagged_rows_70 as try_sql;
+use crate::support::try_tagged_70 as try_sql;
 
 #[test]
 fn string_extremum_and_binary_lengths() {

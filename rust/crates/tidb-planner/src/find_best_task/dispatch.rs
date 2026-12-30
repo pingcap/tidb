@@ -1422,6 +1422,7 @@ mod correlation_tests {
 
 #[cfg(test)]
 mod cross_estimate_dispatch_tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::{
         DispatchContext, PhysicalProperty, Task, TaskType,
         find_best_task_4_logical_data_source_without_enforcer,
@@ -1449,18 +1450,13 @@ mod cross_estimate_dispatch_tests {
         handle_type.set_flag(handle_type.flags() | tidb_datatype::FieldTypeFlags::PRI_KEY);
         let handle = Column::new(1, handle_type);
         let filtered = Column::new(2, FieldType::new(FieldTypeCode::LongLong));
-        let filter = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![
-                Expression::Column(filtered.clone()),
-                Expression::Constant(Constant::new(
-                    Datum::Int(50),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap();
+        let filter = new_function_with_mock_ctx("eq", vec![
+            Expression::Column(filtered.clone()),
+            Expression::Constant(Constant::new(
+                Datum::Int(50),
+                FieldType::new(FieldTypeCode::LongLong),
+            )),
+        ]);
         let histogram = Arc::new(tidb_stats::column::Column {
             histogram: Histogram {
                 id: 2,
@@ -2314,6 +2310,7 @@ fn apply_logical_join_hint(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physic
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, is_single_scan};
     use super::super::match_property::match_property;
     // Go's coverage for this loop is planner-integration bound (casetest
@@ -2769,15 +2766,10 @@ mod tests {
                 equal_cond_out_cnt: 0.8,
                 left_properties: vec![vec![left.clone()]],
                 right_properties: vec![vec![right.clone()]],
-                equal_conditions: vec![tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "eq",
-                    FieldType::new(FieldTypeCode::Tiny),
-                    vec![
-                        Expression::Column(left.clone()),
-                        Expression::Column(right.clone()),
-                    ],
-                ).unwrap().into_scalar_function().unwrap().into()],
+                equal_conditions: vec![new_function_with_mock_ctx("eq", vec![
+                    Expression::Column(left.clone()),
+                    Expression::Column(right.clone()),
+                ]).into_scalar_function().unwrap().into()],
                 ..LogicalJoin::default()
             }));
             let (candidates, _) =
@@ -2982,18 +2974,13 @@ mod tests {
         });
         let b = Column::new(12, FieldType::new(FieldTypeCode::LongLong));
         let cmp = |name: &str, col: &Column, v: i64| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![
-                    Expression::Column(col.clone()),
-                    Expression::Constant(Constant::new(
-                        Datum::Int(v),
-                        FieldType::new(FieldTypeCode::LongLong),
-                    )),
-                ],
-            ).unwrap()
+            new_function_with_mock_ctx(name, vec![
+                Expression::Column(col.clone()),
+                Expression::Constant(Constant::new(
+                    Datum::Int(v),
+                    FieldType::new(FieldTypeCode::LongLong),
+                )),
+            ])
         };
         let build = |conds: Vec<Expression>, paths: Vec<tidb_planner_util::path::SharedAccessPath>| {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
@@ -3099,19 +3086,6 @@ mod tests {
         );
         assert!(scan.access_condition.is_empty());
 
-        // Go's ranger reads PlanCacheParams, not Constant.Value saved at
-        // PREPARE. Cover both table ranges and index detachment in this funnel.
-        struct Parameters(Datum);
-        impl tidb_exprctx::Columns for Parameters {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
-                std::slice::from_ref(&self.0).get(order).cloned().ok_or(
-                    tidb_exprctx::EvalError::ParamIndexExceedParamCounts,
-                )
-            }
-        }
         let mut parameter_predicate = cmp("gt", &pk, 0);
         let Expression::ScalarFunction(comparison) = &mut parameter_predicate else {
             unreachable!()
@@ -3121,7 +3095,7 @@ mod tests {
         };
         parameter.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
         for value in [5, 9] {
-            let parameters = Parameters(Datum::Int(value));
+            let parameters = tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(value)]);
             let evaluate =
                 |expression: &Expression| tidb_expr::eval_expression_once(expression, &parameters);
             let sctx = StmtContext::for_query();
@@ -3216,18 +3190,13 @@ mod tests {
         let column = |unique_id| Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong));
         let (a, b, c) = (column(11), column(12), column(13));
         let cmp = |name: &str, left: &Column, value: i64| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![
-                    Expression::Column(left.clone()),
-                    Expression::Constant(Constant::new(
-                        Datum::Int(value),
-                        FieldType::new(FieldTypeCode::LongLong),
-                    )),
-                ],
-            ).unwrap()
+            new_function_with_mock_ctx(name, vec![
+                Expression::Column(left.clone()),
+                Expression::Constant(Constant::new(
+                    Datum::Int(value),
+                    FieldType::new(FieldTypeCode::LongLong),
+                )),
+            ])
         };
         let and = |items: Vec<Expression>| {
             tidb_expr::simple_expr::compose_cnf_condition(items).expect("non-empty CNF")
@@ -3428,12 +3397,7 @@ mod tests {
             ..tidb_model::IndexInfo::default()
         });
         let call = |name: &str, args| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                FieldType::new(FieldTypeCode::LongLong),
-                args,
-            ).unwrap()
+            new_function_with_mock_ctx(name, args)
         };
         let null = call("isnull", vec![Expression::Column(a.clone())]);
         assert!(
@@ -3897,18 +3861,13 @@ mod tests {
         // Go returns an empty-range dual before matching order or marking
         // forced paths. An impossible predicate needs no index ordering.
         let filter_column = source.base.base.schema().unwrap().columns[0].clone();
-        let mut equality = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![
-                tidb_expr::expression::Expression::Column(filter_column.clone()),
-                tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
-                    tidb_datatype::Datum::Null,
-                    FieldType::new(FieldTypeCode::Varchar),
-                )),
-            ],
-        ).unwrap().into_scalar_function().unwrap();
+        let mut equality = new_function_with_mock_ctx("eq", vec![
+            tidb_expr::expression::Expression::Column(filter_column.clone()),
+            tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
+                tidb_datatype::Datum::Null,
+                FieldType::new(FieldTypeCode::Varchar),
+            )),
+        ]).into_scalar_function().unwrap();
         equality.collation.set_charset_and_collation(
             "utf8mb4",
             filter_column.ret_type.as_deref().unwrap().collation_name(),
@@ -3981,18 +3940,13 @@ mod tests {
                         info
                     }),
             ].into(),
-            pushed_down_conds: vec![tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![
-                    Expression::Column(a),
-                    Expression::Constant(Constant::new(
-                        Datum::Int(1),
-                        FieldType::new(FieldTypeCode::LongLong),
-                    )),
-                ],
-            ).unwrap()].into(),
+            pushed_down_conds: vec![new_function_with_mock_ctx("eq", vec![
+                Expression::Column(a),
+                Expression::Constant(Constant::new(
+                    Datum::Int(1),
+                    FieldType::new(FieldTypeCode::LongLong),
+                )),
+            ])].into(),
             ..DataSource::default()
         };
         // Go `path.ConstCols`: `a = 1` pins the path's first column.
@@ -4021,18 +3975,13 @@ mod tests {
             .set_schema(Some(Schema::new(vec![warehouse.clone(), district.clone()])));
         let mut source = DataSource {
             base,
-            pushed_down_conds: vec![tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![
-                    Expression::Column(warehouse.clone()),
-                    Expression::Constant(Constant::new(
-                        Datum::Int(1),
-                        FieldType::new(FieldTypeCode::LongLong),
-                    )),
-                ],
-            ).unwrap()].into(),
+            pushed_down_conds: vec![new_function_with_mock_ctx("eq", vec![
+                Expression::Column(warehouse.clone()),
+                Expression::Constant(Constant::new(
+                    Datum::Int(1),
+                    FieldType::new(FieldTypeCode::LongLong),
+                )),
+            ])].into(),
             common_handle_cols: vec![warehouse, district],
             common_handle_lens: vec![UNSPECIFIED_LENGTH; 2],
             ..DataSource::default()
@@ -4592,12 +4541,7 @@ mod tests {
         let mut expression_agg = matching_agg.clone();
         if let LogicalPlan::Aggregation(agg) = &mut expression_agg {
             agg.group_by_items = vec![Expression::ScalarFunction(
-                tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "mod",
-                    FieldType::new(FieldTypeCode::LongLong),
-                    vec![Expression::Column(col(1)), Expression::Column(col(2))],
-                ).unwrap().into_scalar_function().unwrap().into(),
+                new_function_with_mock_ctx("mod", vec![Expression::Column(col(1)), Expression::Column(col(2))]).into_scalar_function().unwrap().into(),
             )].into();
         }
         assert!(

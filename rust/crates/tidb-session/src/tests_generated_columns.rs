@@ -26,20 +26,8 @@
 //! generated-column write rules, and `pkg/planner/core/planbuilder.go`'s
 //! `getInsertColExpr` / `buildUpdateLists`.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_code, rows};
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
-
-/// The error code a statement fails with, or `None` when it succeeded.
-fn code(session: &mut Session, sql: &str) -> Option<u16> {
-    match session.run(sql) {
-        Ok(_) => None,
-        Err(error) => Some(error.to_mysql_error().code),
-    }
-}
 
 /// The error message a statement fails with.
 fn message(session: &mut Session, sql: &str) -> String {
@@ -103,17 +91,17 @@ fn writing_to_a_generated_column_is_refused() {
         "The value specified for generated column 'b' in table 't1' is not allowed."
     );
     assert_eq!(
-        code(&mut session, "INSERT INTO t1 (a,c) VALUES (5,5)"),
+        error_code(&mut session, "INSERT INTO t1 (a,c) VALUES (5,5)"),
         Some(3105)
     );
     assert_eq!(
-        code(&mut session, "UPDATE t1 SET b = 3 WHERE a = 2"),
+        error_code(&mut session, "UPDATE t1 SET b = 3 WHERE a = 2"),
         Some(3105)
     );
     // No column list means every column is a target, so a full VALUES row
     // writes to the generated ones too.
     assert_eq!(
-        code(&mut session, "INSERT INTO t1 VALUES (7,8,9)"),
+        error_code(&mut session, "INSERT INTO t1 VALUES (7,8,9)"),
         Some(3105)
     );
 }
@@ -233,7 +221,7 @@ fn a_non_prior_generated_dependency_is_refused() {
     );
     // Its own value is a non-prior reference too.
     assert_eq!(
-        code(&mut session, "CREATE TABLE t (a INT, b INT AS (b+1))"),
+        error_code(&mut session, "CREATE TABLE t (a INT, b INT AS (b+1))"),
         Some(3107)
     );
 }
@@ -474,7 +462,7 @@ fn a_zero_divisor_in_a_generated_column_fails_the_write_under_the_default_mode()
         .unwrap();
     session.run("INSERT INTO d1 (a) VALUES (5)").unwrap();
     assert_eq!(
-        code(&mut session, "INSERT INTO d1 (a) VALUES (0)"),
+        error_code(&mut session, "INSERT INTO d1 (a) VALUES (0)"),
         Some(1365)
     );
     assert_eq!(
@@ -490,7 +478,7 @@ fn a_zero_divisor_in_a_generated_column_fails_the_write_under_the_default_mode()
         .run("CREATE TABLE d2 (a INT, b INT AS (100/a) VIRTUAL)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "INSERT INTO d2 (a) VALUES (0)"),
+        error_code(&mut session, "INSERT INTO d2 (a) VALUES (0)"),
         Some(1365)
     );
     assert!(rows(&mut session, "SELECT * FROM d2").is_empty());
@@ -505,7 +493,7 @@ fn an_update_that_makes_a_generated_column_divide_by_zero_is_refused() {
         .run("CREATE TABLE u1 (a INT, b INT AS (100/a) STORED)")
         .unwrap();
     session.run("INSERT INTO u1 (a) VALUES (5)").unwrap();
-    assert_eq!(code(&mut session, "UPDATE u1 SET a=0"), Some(1365));
+    assert_eq!(error_code(&mut session, "UPDATE u1 SET a=0"), Some(1365));
     assert_eq!(
         rows(&mut session, "SELECT * FROM u1"),
         vec![vec!["5".to_owned(), "20".to_owned()]]
@@ -523,7 +511,7 @@ fn an_expression_index_backfill_is_refused_when_a_row_divides_by_zero() {
     session.run("CREATE TABLE e2 (a INT)").unwrap();
     session.run("INSERT INTO e2 VALUES (0),(5)").unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE e2 ADD INDEX i((100/a))"),
+        error_code(&mut session, "ALTER TABLE e2 ADD INDEX i((100/a))"),
         Some(1365)
     );
     // A refused backfill leaves the rows exactly as they were.
@@ -650,7 +638,7 @@ fn modifying_a_columns_generated_status_is_3106_either_way() {
         "ordinary -> generated"
     );
     assert_eq!(
-        code(&mut session, "ALTER TABLE g MODIFY COLUMN d INT"),
+        error_code(&mut session, "ALTER TABLE g MODIFY COLUMN d INT"),
         Some(3106)
     );
     session
@@ -675,7 +663,7 @@ fn generated_modify_preserves_source_restrictions_and_atomicity() {
         ("ALTER TABLE gm MODIFY c INT AS(c+1) STORED", 3107),
         ("ALTER TABLE gm MODIFY b VARCHAR(10) AS(a+1) VIRTUAL", 8200),
     ] {
-        assert_eq!(code(&mut session, sql), Some(expected), "{sql}");
+        assert_eq!(error_code(&mut session, sql), Some(expected), "{sql}");
         assert_eq!(rows(&mut session, "SELECT * FROM gm"), [["10", "11", "12"]]);
     }
     session
@@ -689,7 +677,7 @@ fn generated_modify_preserves_source_restrictions_and_atomicity() {
         .run("CREATE TABLE ga (a INT PRIMARY KEY AUTO_INCREMENT, b INT AS(1) VIRTUAL)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE ga MODIFY b INT AS(a+1) VIRTUAL"),
+        error_code(&mut session, "ALTER TABLE ga MODIFY b INT AS(a+1) VIRTUAL"),
         Some(3109)
     );
     session
@@ -715,7 +703,7 @@ fn generated_modify_checks_prospective_dependency_order() {
         ("ALTER TABLE gp MODIFY c INT AS(missing+1)", 1054),
         ("ALTER TABLE gp MODIFY c INT AS(rand())", 3102),
     ] {
-        assert_eq!(code(&mut session, sql), Some(expected), "{sql}");
+        assert_eq!(error_code(&mut session, sql), Some(expected), "{sql}");
         assert_eq!(rows(&mut session, "SELECT * FROM gp"), [["4", "5", "6"]]);
     }
     session

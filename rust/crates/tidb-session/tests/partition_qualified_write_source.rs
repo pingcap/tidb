@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn delete_partition_p0_spares_other_partitions() {

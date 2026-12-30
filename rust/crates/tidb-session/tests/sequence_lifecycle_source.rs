@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::signed_unsigned_rows_with_sql as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn sequence_allocates_by_increment_and_drops() {

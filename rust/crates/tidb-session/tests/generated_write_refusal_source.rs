@@ -1,11 +1,8 @@
 //! Explicit writes to a generated column are refused with Go's
 //! ErrBadGeneratedColumn text — both INSERT and UPDATE.
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn generated_column_writes_refused() {

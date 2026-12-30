@@ -53,15 +53,6 @@ impl Drop for NoMinCount {
     }
 }
 
-/// Go `require.Eventually(t, f, 30*time.Second, 50*time.Millisecond)`.
-fn eventually(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + SOON;
-    while !f() {
-        assert!(std::time::Instant::now() < deadline, "{what}");
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Runs `f` with a session of the statistics handle's pool, as Go
 /// `statsutil.CallWithSCtx(h.Pool().SPool(), f)`.
 fn with_stats_session<T>(domain: &Arc<Domain>, f: impl FnOnce(&dyn AutoAnalyzeSessionContext) -> T) -> T {
@@ -241,7 +232,7 @@ fn test_auto_analyze_through_dxf() {
         } else {
             assert_eq!(active_at_submit.load(Ordering::SeqCst), 2, "case {i}");
             // The statement has waited for its own task only. The other one can still run.
-            eventually("the other task ends", || displayed(rows(&mut tk, ACTIVE_TASKS)) == [["0"]]);
+            tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut tk, ACTIVE_TASKS)) == [["0"]], SOON, Duration::from_millis(20), "the other task ends");
             tasks += 2;
         }
         assert_eq!(displayed(rows(&mut tk, ALL_TASKS)), vec![succeeded.clone(); tasks], "case {i}");
@@ -257,11 +248,11 @@ const RUNNING_TASK: &str = "select concurrency from mysql.tidb_global_task where
 /// Waits until the statement runs: a second auto-analyze process then shows
 /// the same statement as the waiting process, whose ID it answers.
 fn wait_for_statement(domain: &Domain, waiting: &AtomicU64) -> u64 {
-    eventually("the statement runs", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         let processes = domain.processes().get_sys_process_list();
         let Some(waiting) = processes.get(&waiting.load(Ordering::SeqCst)) else { return false };
         processes.len() == 2 && processes.values().all(|info| info.info == waiting.info)
-    });
+    }, SOON, Duration::from_millis(20), "the statement runs");
     waiting.load(Ordering::SeqCst)
 }
 
@@ -343,9 +334,9 @@ fn test_kill_dispatched_auto_analyze() {
     // The task has one slot, which does not limit the statement: it analyzes both partitions at once,
     // as tidb_auto_build_stats_concurrency allows.
     assert_eq!(displayed(rows(&mut tk, RUNNING_TASK)), [["1"]]);
-    eventually("both partitions run", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         displayed(rows(&mut tk, "select count(*) from mysql.analyze_jobs where state = 'running'")) == [["2"]]
-    });
+    }, SOON, Duration::from_millis(20), "both partitions run");
     // A DXF service node that stops during the statement leaves its job running, with the ID of the
     // waiting process.
     rows(
@@ -359,9 +350,9 @@ fn test_kill_dispatched_auto_analyze() {
     done.join().expect("the auto analyze stops after it is killed");
     // The dispatcher waits for the end of a cancelled task for a limited time only, so the task can
     // still be on its way to the reverted state here.
-    eventually("the task is reverted", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         displayed(rows(&mut tk, TASKS)) == [["AutoAnalyze", "reverted"]] && processes.get_sys_process_list().is_empty()
-    });
+    }, SOON, Duration::from_millis(20), "the task is reverted");
     // The task carried the ID of the waiting process, which a KILL can reach.
     assert_eq!(
         displayed(rows(
@@ -397,9 +388,9 @@ fn test_kill_dispatched_auto_analyze() {
 
     // Stop the statement, which blocks until it is killed.
     processes.kill_sys_processes();
-    eventually("the task ends", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         rows(&mut tk, RUNNING_TASK).is_empty() && processes.get_sys_process_list().is_empty()
-    });
+    }, SOON, Duration::from_millis(20), "the task ends");
 
     // A statement that starts after the shutdown kill submits no task: no later kill would end its
     // wait, which can then block the shutdown.
@@ -427,7 +418,7 @@ fn a_shutdown_stops_the_auto_analyze() {
     let done = std::thread::spawn(move || handle_auto_analyze(&ticking));
     let processes = domain.processes();
     const JOBS: &str = "select state from mysql.analyze_jobs where table_name = 't'";
-    eventually("the statement runs", || displayed(rows(&mut tk, JOBS)) == [["running"]]);
+    tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut tk, JOBS)) == [["running"]], SOON, Duration::from_millis(20), "the statement runs");
     // With the variable off, the statement runs on this node and there is no task.
     assert_eq!(processes.get_sys_process_list().len(), 1);
     assert!(rows(&mut tk, TASKS).is_empty());
@@ -435,7 +426,7 @@ fn a_shutdown_stops_the_auto_analyze() {
     domain.stop_auto_analyze();
     processes.kill_sys_processes();
     done.join().expect("the kill ends the running analyze");
-    eventually("the job failed", || displayed(rows(&mut tk, JOBS)) == [["failed"]]);
+    tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut tk, JOBS)) == [["failed"]], SOON, Duration::from_millis(20), "the job failed");
     assert!(processes.get_sys_process_list().is_empty());
     // The table is still to analyze, but no tick starts that.
     handle_auto_analyze(domain);

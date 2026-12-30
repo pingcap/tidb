@@ -920,26 +920,11 @@ pub(crate) fn time_format(vals: &[Datum]) -> Result<Datum, EvalError> {
 
 #[cfg(test)]
 mod clock_source_tests {
-    use std::cell::RefCell;
+    use tidb_expropt::mock::Context;
 
     use super::*;
 
-    #[derive(Default)]
-    struct WarningContext {
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-
-    impl Columns for WarningContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
-    fn source_eval(name: &str, args: &[Datum], ctx: &WarningContext) -> Result<Datum, EvalError> {
+    fn source_eval(name: &str, args: &[Datum], ctx: &Context) -> Result<Datum, EvalError> {
         crate::tests::eval_builtin_func(name, args, ctx)
             .expect("TestClock builtin must be dispatched")
     }
@@ -953,7 +938,7 @@ mod clock_source_tests {
     /// diagnostic, not the generic fallback, and NULL args still mean fsp 0.
     #[test]
     fn clock_fsp_above_max_reports_coded_1426() {
-        let ctx = WarningContext::default();
+        let ctx = Context::default();
         let err = source_eval("NOW", &[Datum::Int(7)], &ctx).unwrap_err();
         assert!(
             matches!(
@@ -982,7 +967,7 @@ mod clock_source_tests {
     /// its three source values, every NULL arm, and the malformed TIME warning.
     #[test]
     fn test_clock() {
-        let ctx = WarningContext::default();
+        let ctx = Context::default();
         for (input, hour, minute, second, micros, time) in [
             ("10:10:10.123456", 10, 10, 10, 123_456, "10:10:10.123456"),
             ("11:11:11.11", 11, 11, 11, 110_000, "11:11:11.11"),

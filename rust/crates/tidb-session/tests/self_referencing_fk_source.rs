@@ -5,7 +5,7 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_nullable_integer_rows as rows;
+use crate::support::tagged_rows as rows;
 
 use crate::support::execute as try_sql;
 

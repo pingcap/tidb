@@ -60,34 +60,14 @@ impl<'a> DmlWrite<'a> {
         let mut fields = SelectFieldList::default();
         fields.push(SelectField::Wildcard(Vec::new()));
         SelectStmt {
-            kind: Default::default(),
-            is_in_braces: false,
-            with_before_braces: false,
             with: with.clone(),
             hints: hints.to_vec().into(),
-            priority: Default::default(),
-            sql_small_result: false,
-            sql_big_result: false,
-            sql_buffer_result: false,
-            sql_no_cache: false,
-            straight_join: false,
-            calc_found_rows: false,
-            distinct: false,
-            all: false,
             fields,
-            values: Vec::new(),
             from: Some(from),
             where_clause: where_clause.clone(),
-            group_by: Vec::new(),
-            rollup: false,
-            having: None,
-            windows: Vec::new(),
             order_by: order_by.clone(),
             limit: limit.clone(),
-            lock: None,
-            into_outfile: None,
-            query_block_offset: tidb_ast::QueryBlockOffset::default(),
-            as_view_schema: false,
+            ..Default::default()
         }
     }
 }

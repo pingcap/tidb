@@ -2672,27 +2672,9 @@ mod capability_tests {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    use crate::domain_test_support::NoSession;
     use crate::sql_node::QueryResult;
     use std::sync::Arc;
-
-    struct NoSession;
-
-    impl QuerySession for NoSession {
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-            // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
-        }
-
-        fn execute_stmt<'a>(
-            &'a mut self,
-            _sql: &str,
-            _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-            panic!("the log reads no statement")
-        }
-    }
 
     /// A session-less engine with Go's `SessionVars.SQLCPUUsages`.
     struct CpuSession(Arc<tidb_ppcpuusage::SqlCpuUsages>);
@@ -2703,7 +2685,7 @@ mod dispatch_tests {
         }
 
         fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-            NoSession.parse_statement(sql)
+            panic!("the labels read no statement: {sql}")
         }
 
         fn execute_stmt<'a>(

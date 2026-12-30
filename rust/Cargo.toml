@@ -131,7 +131,6 @@ members = [
     "crates/tidb-table-filter",
     "crates/tidb-table-router",
     "crates/tidb-table-rule-selector",
-    "crates/tidb-test-isolation",
     "crates/tidb-texttree",
     "crates/tidb-tiflashcompute",
     "crates/tidb-timeutil",

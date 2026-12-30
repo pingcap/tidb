@@ -2380,6 +2380,7 @@ fn like_escape_const(function: &ScalarFunction) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
 
     /// Go `extractTimeRange`: a time constant that does not convert to
@@ -2422,23 +2423,11 @@ mod tests {
                 Datum::Int(i64::from(escape)),
                 FieldType::new(FieldTypeCode::LongLong),
             ));
-            tidb_expr::new_function::new_function(
-                &tidb_exprctx::NoColumns,
-                func,
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![column, pattern, escape],
-            )
-            .unwrap()
+            new_function_with_mock_ctx(func, vec![column, pattern, escape])
         }
 
         fn or(&self, lhs: Expression, rhs: Expression) -> Expression {
-            tidb_expr::new_function::new_function(
-                &tidb_exprctx::NoColumns,
-                "or",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![lhs, rhs],
-            )
-            .unwrap()
+            new_function_with_mock_ctx("or", vec![lhs, rhs])
         }
 
         /// The pushed-down patterns and how many predicates stay for a

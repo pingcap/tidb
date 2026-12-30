@@ -1623,11 +1623,7 @@ mod tests {
         etcd.failing_keepalives.store(1, Ordering::Release);
         let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
         syncer.new_session_and_store_server_info().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while etcd.keepalives.lock().unwrap().is_empty() {
-            assert!(std::time::Instant::now() < deadline);
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(|| !etcd.keepalives.lock().unwrap().is_empty(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(5));
         assert_eq!(syncer.done().try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty));
     }
 

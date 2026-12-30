@@ -2,26 +2,8 @@
 //! reports `partitioned`, distinguishing it from a plain table (whose
 //! cell is empty).
 
+use crate::support::text_list as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                        tidb_datatype::Datum::String(string) => String::from_utf8_lossy(string.bytes()).into_owned(),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect(),
-        other => panic!("{other:?}"),
-    }
-}
 
 fn create_options(session: &mut Session, like: &str) -> String {
     let row = &rows(session, &format!("show table status like '{like}'"))[0];

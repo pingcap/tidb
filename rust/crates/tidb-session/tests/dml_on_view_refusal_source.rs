@@ -3,11 +3,8 @@
 //! UPDATE (ErrNonUpdatableTable 1288, errname.go:296), DELETE ("delete view
 //! %s is not supported now", logical_plan_builder.go:6626).
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn insert_update_delete_on_view_refuse() {

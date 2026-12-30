@@ -556,7 +556,7 @@ fn test_mv_service_full_chain_simulation() {
     let svc = new_mv_service(ctx, Arc::new(MockSessionPool), helper.clone(), default_mv_service_config());
     let calls = |h: &MockMVServiceHelper| (h.fetch_logs_calls.load(SeqCst), h.fetch_view_calls.load(SeqCst));
     let wait_fetch_cycle_since = |(logs, views): (i32, i32)| {
-        eventually(
+        tidb_goruntime::testify::eventually(
             || helper.fetch_logs_calls.load(SeqCst) > logs && helper.fetch_view_calls.load(SeqCst) > views,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -599,7 +599,7 @@ fn test_mv_service_full_chain_simulation() {
     wait_fetch_cycle_since(base);
     wait_signal(&helper.purge_signal, 2001);
     wait_signal(&helper.refresh_signal, 1001);
-    eventually(|| svc.combined_task_executor_metrics().finished_count == 2, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| svc.combined_task_executor_metrics().finished_count == 2, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     let metrics = svc.combined_task_executor_metrics();
     assert_eq!(
         [metrics.submitted_count, metrics.finished_count, metrics.failed_count, metrics.timeout_count, metrics.rejected_count],
@@ -623,7 +623,7 @@ fn test_mv_service_full_chain_simulation() {
     wait_fetch_cycle_since(base);
     wait_signal(&helper.purge_signal, 2002);
     wait_signal(&helper.refresh_signal, 1002);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             let m = svc.combined_task_executor_metrics();
             m.finished_count >= base_metrics.finished_count + 2
@@ -641,7 +641,7 @@ fn test_mv_service_full_chain_simulation() {
     module.advance(DEFAULT_MV_TASK_RETRY_BASE + MS);
     wait_signal(&helper.purge_signal, 2002);
     wait_signal(&helper.refresh_signal, 1002);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             let m = svc.combined_task_executor_metrics();
             m.finished_count >= base_metrics.finished_count + 4
@@ -662,7 +662,7 @@ fn test_mv_service_full_chain_simulation() {
     set_meta(&[], &[]);
     svc.notify_ddl_change();
     wait_fetch_cycle_since(base);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || svc.mlog_purge_mu.lock().unwrap().pending.is_empty() && svc.mview_refresh_mu.lock().unwrap().pending.is_empty(),
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,
@@ -1272,7 +1272,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_filters_unowned_tasks()
     let now = mvs_now();
     svc.next_mv_log_accumulation_scan_millis.store(0, SeqCst);
     svc.maybe_scan_mv_log_accumulation_alerts(&now);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             accumulation_scan_idle(&svc)
                 && helper.fetch_accumulation_task_calls.load(SeqCst) == 1
@@ -1295,7 +1295,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_filters_unowned_tasks()
         knobs.fetch_accumulation_row_counts = HashMap::from([(101, 1800), (102, 2800)]);
     }
     svc.maybe_scan_mv_log_accumulation_alerts(&now.add(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL));
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             accumulation_scan_idle(&svc)
                 && helper.fetch_accumulation_task_calls.load(SeqCst) == 2
@@ -1330,7 +1330,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_preserves_last_value_on
         set_task_owners_for_test(&svc, &[(101, 10)]);
 
         svc.maybe_scan_mv_log_accumulation_alerts(&clock.now());
-        eventually(
+        tidb_goruntime::testify::eventually(
             || accumulation_scan_idle(&svc) && svc.metrics.mv_log_accumulation_count.load(SeqCst) == 1,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -1345,7 +1345,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_preserves_last_value_on
         }
         clock.advance(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL);
         svc.maybe_scan_mv_log_accumulation_alerts(&clock.now());
-        eventually(
+        tidb_goruntime::testify::eventually(
             || accumulation_scan_idle(&svc) && helper.fetch_accumulation_task_calls.load(SeqCst) == 2,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -1370,7 +1370,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_preserves_last_value_on
         }
         clock.advance(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL - svc.basic_interval);
         svc.maybe_scan_mv_log_accumulation_alerts(&clock.now());
-        eventually(
+        tidb_goruntime::testify::eventually(
             || accumulation_scan_idle(&svc) && helper.fetch_accumulation_task_calls.load(SeqCst) == 3,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -1395,7 +1395,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_uses_strict_greater_tha
     let now = mvs_now();
     svc.next_mv_log_accumulation_scan_millis.store(0, SeqCst);
     svc.maybe_scan_mv_log_accumulation_alerts(&now);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || accumulation_scan_idle(&svc) && helper.fetch_accumulation_row_count_calls.load(SeqCst) == 1,
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,
@@ -1443,7 +1443,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_async_and_non_overlappi
 
     // Go `close(helper.blockAccumulationRowCount)`.
     drop(block_tx);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             accumulation_scan_idle(&svc)
                 && svc.metrics.mv_log_accumulation_count.load(SeqCst) == 1

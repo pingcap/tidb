@@ -32,19 +32,14 @@ use tidb_kv::Key;
             ["id", "v"]
                 .iter()
                 .enumerate()
-                .map(|(i, name)| tidb_table::column::Column {
-                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                        id: i as i64 + 1,
-                        name: tidb_ast::CiString::new(name.to_string()),
-                        field_type: FieldType::new(FieldTypeCode::LongLong),
-                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    }),
-                    generated: None,
-                    default_value: None,
-                    origin_default: None,
-                })
+                .map(|(i, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    id: i as i64 + 1,
+                    name: tidb_ast::CiString::new(name.to_string()),
+                    field_type: FieldType::new(FieldTypeCode::LongLong),
+                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                })))
                 .collect(),
         );
         table.set_pk_handle_offset(0);
@@ -165,19 +160,14 @@ use tidb_kv::Key;
             ["v", "payload"]
                 .iter()
                 .enumerate()
-                .map(|(i, name)| tidb_table::column::Column {
-                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                        id: i as i64 + 1,
-                        name: tidb_ast::CiString::new(name.to_string()),
-                        field_type: FieldType::new(FieldTypeCode::LongLong),
-                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    }),
-                    generated: None,
-                    default_value: None,
-                    origin_default: None,
-                })
+                .map(|(i, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    id: i as i64 + 1,
+                    name: tidb_ast::CiString::new(name.to_string()),
+                    field_type: FieldType::new(FieldTypeCode::LongLong),
+                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                })))
                 .collect(),
         );
         let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
@@ -330,19 +320,14 @@ use tidb_kv::Key;
             let (mut store, snapshot, buffer) = storage(&[]);
             let mut table = TableCommon::new(
                 42,
-                vec![tidb_table::column::Column {
-                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                        id: 1,
-                        name: tidb_ast::CiString::new("a"),
-                        field_type: FieldType::new(FieldTypeCode::LongLong),
-                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    }),
-                    generated: None,
-                    default_value: None,
-                    origin_default: None,
-                }],
+                vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    id: 1,
+                    name: tidb_ast::CiString::new("a"),
+                    field_type: FieldType::new(FieldTypeCode::LongLong),
+                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                }))],
             );
             for (id, unique) in [(1, true), (2, false)] {
                 table.add_index(
@@ -523,19 +508,14 @@ use tidb_kv::Key;
         let store = ClusterTableStorage::new(buffer.clone(), handle);
         let mut table = TableCommon::new(
             42,
-            vec![tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: FieldType::new(FieldTypeCode::LongLong),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }],
+            vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: FieldType::new(FieldTypeCode::LongLong),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            }))],
         );
         let ctx = crate::StmtContext::default().with_txn_store(Box::new(store.clone()));
         let row = [Datum::Int(7)];
@@ -661,19 +641,14 @@ use tidb_kv::Key;
                     ["id", "v"]
                         .into_iter()
                         .enumerate()
-                        .map(|(i, name)| tidb_table::column::Column {
-                            info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                                id: i as i64 + 1,
-                                name: tidb_ast::CiString::new(name.to_owned()),
-                                field_type: FieldType::new(FieldTypeCode::LongLong),
-                                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                                state: tidb_model::SchemaState::PUBLIC,
-                                ..tidb_model::ColumnInfo::default()
-                            }),
-                            generated: None,
-                            default_value: None,
-                            origin_default: None,
-                        })
+                        .map(|(i, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                            id: i as i64 + 1,
+                            name: tidb_ast::CiString::new(name.to_owned()),
+                            field_type: FieldType::new(FieldTypeCode::LongLong),
+                            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                            state: tidb_model::SchemaState::PUBLIC,
+                            ..tidb_model::ColumnInfo::default()
+                        })))
                         .collect(),
                 );
                 table.set_name("index_errors");

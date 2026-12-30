@@ -1693,14 +1693,6 @@ mod recover_gc_barrier_tests {
         result
     }
 
-    fn eventually(mut condition: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !condition() {
-            assert!(std::time::Instant::now() < deadline, "condition never held");
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// Go `TestRecoverGCBarrierUsesActualKeyspaceAndRenews` (d2d8d42b916):
     /// the barrier is set in the store's keyspace, renewed in the
     /// background, and deleted.
@@ -1715,7 +1707,7 @@ mod recover_gc_barrier_tests {
         // Background renewer updates the barrier independently while work runs.
         with_renew_interval(Duration::from_millis(15), || {
             let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), job_id, 150);
-            eventually(|| store.barriers.lock().unwrap().first().is_some_and(|barrier| barrier.2 == 150));
+            tidb_goruntime::testify::eventually(|| store.barriers.lock().unwrap().first().is_some_and(|barrier| barrier.2 == 150), Duration::from_secs(2), Duration::from_millis(10));
             assert_eq!(renewer.renew_err(), None);
         });
         assert_eq!(store.barriers.lock().unwrap().len(), 1);
@@ -1736,7 +1728,7 @@ mod recover_gc_barrier_tests {
         set_recover_gc_barrier(Some(store.as_ref()), 7, 100).unwrap();
         with_renew_interval(Duration::from_millis(15), || {
             let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), 7, 100);
-            eventually(|| renewer.renew_err().is_some());
+            tidb_goruntime::testify::eventually(|| renewer.renew_err().is_some(), Duration::from_secs(2), Duration::from_millis(10));
             assert_eq!(renewer.renew_err().as_deref(), Some("injected renew failure"));
         });
     }

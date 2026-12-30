@@ -604,11 +604,7 @@ fn tidb_index_usage_reads_the_shared_collector_for_every_catalog_index() {
     );
     pending.flush();
     // The collector's worker merges the flushed sample on its own thread.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while collector.get_index_usage(table_id, secondary_id).query_total != 7 {
-        assert!(std::time::Instant::now() < deadline, "the worker merges the sample");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(|| collector.get_index_usage(table_id, secondary_id).query_total == 7, std::time::Duration::from_secs(30), std::time::Duration::from_millis(1), "the worker merges the sample");
     session.set_index_usage_collector(std::sync::Arc::clone(&collector));
 
     let (_, rows) = query_text(
@@ -1852,38 +1848,8 @@ fn a_metric_table_reads_prometheus_once_per_quantile_like_go() {
 /// table's PromQL, the scan's time range and `tidb_metric_query_step`.
 #[test]
 fn a_metric_table_queries_the_prometheus_pd_names_like_go() {
-    use std::io::{Read, Write};
+    use tidb_executor::test_http::serve_http;
     use tidb_domain_infosync::prometheus_addr::{init_prometheus_addr, PrometheusEtcd};
-    fn serve(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let server = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for body in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                loop {
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
-                    let text = String::from_utf8_lossy(&request).into_owned();
-                    let Some((head, sent)) = text.split_once("\r\n\r\n") else { continue };
-                    let length = head
-                        .lines()
-                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned))
-                        .map_or(0, |length| length.parse::<usize>().unwrap());
-                    if sent.len() >= length {
-                        requests.push(format!("{} {sent}", head.lines().next().unwrap()));
-                        break;
-                    }
-                }
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-                    .unwrap();
-            }
-            requests
-        });
-        (address, server)
-    }
     struct Etcd(String);
     impl PrometheusEtcd for Etcd {
         fn endpoints(&self) -> Vec<String> {
@@ -1893,11 +1859,12 @@ fn a_metric_table_queries_the_prometheus_pd_names_like_go() {
             Ok(None)
         }
     }
-    let (prometheus, prometheus_server) = serve(vec![
-        r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"10.0.1.1:4000","job":"tidb"},"values":[[1577103095.5,"1"],[1577103155,"NaN"]]}]}}"#.to_owned(),
-        r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#.to_owned(),
+    let (prometheus, prometheus_server) = serve_http(vec![
+        (200, r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"10.0.1.1:4000","job":"tidb"},"values":[[1577103095.5,"1"],[1577103155,"NaN"]]}]}}"#),
+        (200, r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#),
     ]);
-    let (pd, pd_server) = serve(vec![format!(r#"{{"pd-server":{{"metric-storage":"http://{prometheus}"}}}}"#)]);
+    let (pd, pd_server) = serve_http(vec![(200, format!(r#"{{"pd-server":{{"metric-storage":"{prometheus}"}}}}"#))]);
+    let pd = pd.trim_start_matches("http://").to_owned();
     let mut session = Session::new();
     // The session's domain installs its own store's etcd client, none here.
     session.run("set @@time_zone='+00:00'").unwrap();

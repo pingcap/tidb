@@ -435,83 +435,26 @@ pub(crate) fn read_full_at(
 
 #[cfg(test)]
 mod tests {
+    use crate::tests_encrypted_disk::{encrypted_chunks, encrypted_go_vector, fixture_cipher};
     use super::*;
     use crate::chunk::Chunk;
     use tidb_datatype::FieldTypeCode;
-    use tidb_layered_io::{ReadAtError, ReadAtResult};
-
-    struct BytesReader(&'static [u8]);
-
-    impl ReadAt for BytesReader {
-        fn read_at(&self, destination: &mut [u8], offset: i64) -> ReadAtResult {
-            let Ok(offset) = usize::try_from(offset) else {
-                return ReadAtResult::io(
-                    0,
-                    io::Error::new(io::ErrorKind::InvalidInput, "negative offset"),
-                );
-            };
-            if offset >= self.0.len() {
-                return ReadAtResult::eof(0);
-            }
-            let count = destination.len().min(self.0.len() - offset);
-            destination[..count].copy_from_slice(&self.0[offset..offset + count]);
-            if count == destination.len() {
-                ReadAtResult::ok(count)
-            } else {
-                ReadAtResult {
-                    n: count,
-                    error: Some(ReadAtError::Eof),
-                }
-            }
-        }
-    }
+    use tidb_layered_io::mock::MemoryFile;
 
     #[test]
     fn read_full_at_rejects_a_short_spill_read() {
         let mut destination = [0x7f; 4];
-        let error = read_full_at(&BytesReader(&[1, 2]), &mut destination, 0)
+        let error = read_full_at(&MemoryFile::new([1, 2]), &mut destination, 0)
             .expect_err("a truncated spill image must not decode as zero-filled data");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(destination, [1, 2, 0x7f, 0x7f]);
 
         let mut exact = [0; 2];
         assert_eq!(
-            read_full_at(&BytesReader(&[3, 4]), &mut exact, 0).expect("exact read"),
+            read_full_at(&MemoryFile::new([3, 4]), &mut exact, 0).expect("exact read"),
             2
         );
         assert_eq!(exact, [3, 4]);
-    }
-
-    const ENCRYPTED_GO_VECTORS: &str =
-        include_str!("../../../difftests/chunk-tests/fixtures/encrypted_spill_vectors.tsv");
-
-    fn encrypted_go_vector(key: &str) -> &'static str {
-        ENCRYPTED_GO_VECTORS
-            .lines()
-            .find_map(|line| line.strip_prefix(key)?.strip_prefix('\t'))
-            .unwrap_or_else(|| panic!("encrypted fixture line {key} missing"))
-    }
-
-    fn bytes_of(hex: &str) -> Vec<u8> {
-        hex.as_bytes()
-            .chunks_exact(2)
-            .map(|pair| {
-                u8::from_str_radix(std::str::from_utf8(pair).expect("hex pair"), 16)
-                    .expect("hex byte")
-            })
-            .collect()
-    }
-
-    fn fixture_cipher(key: &str) -> tidb_encrypt::CtrCipher {
-        let specification = encrypted_go_vector(key);
-        let (key_hex, nonce_hex) = specification
-            .strip_prefix("key=")
-            .and_then(|value| value.split_once(",nonce="))
-            .expect("key and nonce fixture");
-        let key: [u8; 16] = bytes_of(key_hex).try_into().expect("AES-128 key");
-        let nonce: [u8; 8] = bytes_of(nonce_hex).try_into().expect("CTR nonce");
-        tidb_encrypt::CtrCipher::new_for_test(key, u64::from_be_bytes(nonce))
-            .expect("fixture cipher")
     }
 
     /// Hex dumps of `d.buf` after `serializeDataToBuf`, produced by the REAL
@@ -635,28 +578,6 @@ mod tests {
             chk.append_float64(2, n as f64 / 3.0);
         }
         chk
-    }
-
-    fn encrypted_chunks() -> (Vec<FieldType>, Vec<Chunk>) {
-        let fields = vec![
-            FieldType::new(FieldTypeCode::Varchar),
-            FieldType::new(FieldTypeCode::LongLong),
-        ];
-        let mut chunks = Vec::new();
-        for chunk_idx in 0..9usize {
-            let mut chk = Chunk::new_chunk_with_capacity(&fields, 32);
-            for row_idx in 0..32usize {
-                let ordinal = chunk_idx * 32 + row_idx;
-                chk.append_string(0, "x".repeat(ordinal % 31 + 1));
-                if ordinal % 11 == 5 {
-                    chk.append_null(1);
-                } else {
-                    chk.append_int64(1, (ordinal * 17) as i64 - 9);
-                }
-            }
-            chunks.push(chk);
-        }
-        (fields, chunks)
     }
 
     fn render_encrypted_chunks(container: &mut DataInDiskByChunks) -> String {

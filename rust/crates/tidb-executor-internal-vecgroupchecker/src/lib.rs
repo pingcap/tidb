@@ -1424,25 +1424,6 @@ use tidb_exprctx::Level;
         use tidb_datatype::{CoreTime, Time, TimeType};
         use tidb_exprctx::Level;
         use tidb_datatype::SessionTimeZone;
-        struct Context {
-            level: Level,
-            zone: SessionTimeZone,
-            warnings: std::cell::RefCell<Vec<(u16, String)>>,
-        }
-        impl Columns for Context {
-            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> Level {
-                self.level
-            }
-            fn time_zone(&self) -> SessionTimeZone {
-                self.zone.clone()
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.warnings.borrow_mut().push((code, message.to_owned()));
-            }
-        }
         for zone in [
             SessionTimeZone::utc(),
             SessionTimeZone::Fixed {
@@ -1451,11 +1432,7 @@ use tidb_exprctx::Level;
             },
         ] {
             for level in [Level::Error, Level::Warn, Level::Ignore] {
-                let context = Context {
-                    level,
-                    zone: zone.clone(),
-                    warnings: Default::default(),
-                };
+                let context = tidb_expropt::mock::Context::new(level).with_location(zone.clone());
                 let field = FieldType::new(FieldTypeCode::Timestamp);
                 let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 2);
                 for day in [1, 2] {
@@ -1784,27 +1761,9 @@ use tidb_exprctx::Level;
     #[test]
     fn bit_boundary_overflow_preserves_go_error_policy() {
         use tidb_exprctx::Level;
-        struct Context {
-            level: Level,
-            warnings: std::cell::RefCell<Vec<(u16, String)>>,
-        }
-        impl Columns for Context {
-            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> Level {
-                self.level
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.warnings.borrow_mut().push((code, message.to_owned()));
-            }
-        }
         let message = "Truncated incorrect BINARY value: '0x010000000000000000'";
         for level in [Level::Error, Level::Warn, Level::Ignore] {
-            let context = Context {
-                level,
-                warnings: Default::default(),
-            };
+            let context = tidb_expropt::mock::Context::new(level);
             let field = FieldType::new(FieldTypeCode::Bit);
             let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 2);
             let value = Datum::Bit(tidb_datatype::BinaryLiteral::from(vec![
@@ -1889,16 +1848,7 @@ use tidb_exprctx::Level;
 
     #[test]
     fn equal_boundary_keys_skip_interior_evaluation_warnings() {
-        #[derive(Default)]
-        struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
-        impl Columns for Warnings {
-            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
-                None
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.0.borrow_mut().push((code, message.to_owned()));
-            }
-        }
+        use tidb_expropt::mock::Context;
         let field = FieldType::new(FieldTypeCode::Varchar);
         let expr = tidb_expr::wrap_cast::build_cast_function(
             &tidb_expr::wrap_cast::UnfoldedBuildContext,
@@ -1910,20 +1860,20 @@ use tidb_exprctx::Level;
         for _ in 0..32 {
             chunk.append_string(0, "1bad");
         }
-        let context = Warnings::default();
+        let context = Context::default();
         let mut checker = VecGroupChecker::new(vec![expr]);
         assert!(!checker.split_into_groups(&context, &chunk).unwrap());
         assert_eq!(ranges(&mut checker), [(0, 32)]);
-        assert_eq!(context.0.borrow().len(), 2);
-        assert!(context.0.borrow().iter().all(|(code, _)| *code == 1292));
+        assert_eq!(context.warnings.borrow().len(), 2);
+        assert!(context.warnings.borrow().iter().all(|(code, _)| *code == 1292));
 
         // Different boundaries require a complete column evaluation after
         // the two endpoint evaluations, including rows already compared.
-        context.0.borrow_mut().clear();
+        context.warnings.borrow_mut().clear();
         chunk.append_string(0, "2bad");
         assert!(checker.split_into_groups(&context, &chunk).unwrap());
         assert_eq!(ranges(&mut checker), [(0, 32), (32, 33)]);
-        assert_eq!(context.0.borrow().len(), 35);
+        assert_eq!(context.warnings.borrow().len(), 35);
     }
 
     #[test]
@@ -2124,18 +2074,6 @@ use tidb_exprctx::Level;
     /// which `HandleError` turns into one warning per key.
     #[test]
     fn quotient_boundary_keys_warn_and_keep_their_digits() {
-        struct Warnings(std::cell::RefCell<Vec<u16>>);
-        impl Columns for Warnings {
-            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> tidb_exprctx::Level {
-                tidb_exprctx::Level::Warn
-            }
-            fn append_warning(&self, code: u16, _: &str) {
-                self.0.borrow_mut().push(code);
-            }
-        }
         let mut field = FieldType::new(FieldTypeCode::NewDecimal);
         field.set_flen(24);
         field.set_decimal(14);
@@ -2145,11 +2083,11 @@ use tidb_exprctx::Level;
             let value = value.decimal_div(&Decimal::from_string("3.0000000000").0, 4).unwrap().0;
             chunk.append_datum(0, &Datum::Decimal(value));
         }
-        let warnings = Warnings(Default::default());
+        let warnings = tidb_expropt::mock::Context::default();
         let mut checker = VecGroupChecker::new(vec![column(0, field)]);
         assert!(!checker.split_into_groups(&warnings, &chunk).unwrap());
         assert_eq!(ranges(&mut checker), [(0, 1), (1, 3)]);
-        assert_eq!(*warnings.0.borrow(), [1265, 1265]);
+        assert_eq!(warnings.codes(), [1265, 1265]);
     }
 
     /// Go `TestVecGroupCheckerDATARACE`:

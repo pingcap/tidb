@@ -6,31 +6,7 @@
 
 use tidb_session::Session;
 
-fn strings(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(bytes) => {
-                            String::from_utf8_lossy(bytes).into_owned()
-                        }
-                        tidb_datatype::Datum::String(s) => {
-                            format!("'{}'", String::from_utf8_lossy(&s.bytes()))
-                        }
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => panic!("expected rows, got {other:?}"),
-    }
-}
-
-use crate::support::integer_rows as rows;
+use crate::support::{text_lines as strings, text_rows as rows};
 
 #[test]
 fn auto_inc_option_seeds_the_allocator() {

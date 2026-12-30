@@ -6327,14 +6327,7 @@ fn ddl_admission_and_switch_mdl_read_the_job_table_on_a_pooled_session_as_go() {
             rows(&mut writer, "alter table test.fb1 add column b int");
         }
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while displayed(rows(&mut probe, "select count(*) from mysql.tidb_mdl_info")) != [["1"]] {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the ALTER never waited on the reader"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
+    tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut probe, "select count(*) from mysql.tidb_mdl_info")) == [["1"]], Duration::from_secs(20), Duration::from_millis(20), "the ALTER never waited on the reader");
     let error = probe
         .node_conn()
         .execute("set global tidb_enable_metadata_lock = 0")

@@ -23,6 +23,7 @@
 //! Go uses (`abs`, `plus`, `rand`, `uuid`, `getparam`) and direct node
 //! construction only where Go's own walk leaves an unfolded node in place.
 
+use crate::testutil::new_function_with_mock_ctx;
 use tidb_datatype::{Datum, Decimal, EvalType, FieldType, FieldTypeCode};
 
 use crate::column::{Column, CorrelatedColumn};
@@ -89,15 +90,10 @@ fn test_constant_decorrelate_and_propagate_type_fragments() {
 #[test]
 fn test_scalar_function_decorrelate_rebuilds_arguments() {
     let column = Column::new(42, int_type());
-    let expression = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "plus",
-        int_type(),
-        vec![
-            Expression::CorrelatedColumn(CorrelatedColumn::new(column.clone())),
-            Expression::Column(column.clone()),
-        ],
-    ).unwrap();
+    let expression = new_function_with_mock_ctx("plus", vec![
+        Expression::CorrelatedColumn(CorrelatedColumn::new(column.clone())),
+        Expression::Column(column.clone()),
+    ]);
     assert!(expression.is_correlated());
 
     let schema = Schema::new(vec![column]);
@@ -200,7 +196,7 @@ fn test_const_level_case_table() {
     /// A node built without construction-time inference -- what survives when
     /// the real builder is not consulted (the deferred-carrying rows).
     fn raw(name: &str, args: Vec<Expression>) -> Expression {
-        crate::new_function::new_function_base(&crate::NoColumns, name, int_type(), args).unwrap()
+        new_function_with_mock_ctx(name, args)
     }
 
     let build = |name: &str, args: Vec<Expression>| -> Expression {

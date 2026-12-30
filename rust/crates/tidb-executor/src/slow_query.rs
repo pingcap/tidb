@@ -1437,11 +1437,7 @@ mod tests {
         // before accepting connections. Unit tests start it explicitly.
         crate::slow_query_cache::start_slow_query_cache();
         put_into_global_cache(key.clone(), sql_text.to_owned());
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while global_unredacted_queries(vec![key.clone()]) != Some(vec![sql_text.to_owned()]) {
-            assert!(std::time::Instant::now() < deadline);
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(|| global_unredacted_queries(vec![key.clone()]) == Some(vec![sql_text.to_owned()]), Duration::from_secs(1), Duration::from_millis(5));
 
         let columns = vec![(
             tidb_variable::slow_log::SLOW_LOG_IN_MEMORY_ORIGINAL_QUERY_STR.to_owned(),

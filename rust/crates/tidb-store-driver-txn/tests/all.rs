@@ -27,6 +27,7 @@ mod optimistic_2pc_realtikv_source;
 mod pessimistic_lock_realtikv_source;
 mod pessimistic_prewrite_recovery_realtikv_source;
 mod realtikv_fixture;
+mod support;
 mod tikv_mem_buffer_backend_source;
 mod tikv_transaction_driver_source;
 mod transaction_read_source;

@@ -1,27 +1,8 @@
 //! SHOW TABLE STATUS for a VIEW: the row reports the view's name with a
 //! NULL Engine and the `VIEW` comment (Go `fetchTableStatus`'s view arm).
 
+use crate::support::text_list as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                        tidb_datatype::Datum::String(s) => String::from_utf8_lossy(s.bytes()).into_owned(),
-                        tidb_datatype::Datum::Null => "Null".to_owned(),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect(),
-        other => panic!("expected rows, got {other:?}"),
-    }
-}
 
 fn setup(session: &mut Session) {
     session.run("create table t (a int)").unwrap();

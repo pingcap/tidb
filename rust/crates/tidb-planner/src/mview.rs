@@ -2178,6 +2178,7 @@ fn estimate_mlog_commit_ts_selectivity(
 /// Go master `planner/mview/stats_test.go`.
 #[cfg(test)]
 mod mlog_commit_ts_stats_tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::{
         estimate_mlog_commit_ts_selectivity, extract_mlog_commit_ts_filter_bound, normalize_mlog_commit_ts_inclusive_lower,
         split_mlog_commit_ts_filter_selectivity, MLogCommitTSFilterWindow,
@@ -2205,7 +2206,7 @@ mod mlog_commit_ts_stats_tests {
     }
 
     fn function(name: &str, left: Expression, right: Expression) -> Expression {
-        tidb_expr::new_function_base(&NoColumns, name, FieldType::new(FieldTypeCode::Tiny), vec![left, right]).unwrap()
+        new_function_with_mock_ctx(name, vec![left, right])
     }
 
     /// Go's `mlogStatsTestContext`: a planning context carrying the window.

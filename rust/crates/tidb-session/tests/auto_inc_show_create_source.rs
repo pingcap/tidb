@@ -6,7 +6,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_lines as strings;
+use crate::support::text_lines as strings;
 
 #[test]
 fn show_create_prints_auto_increment_option() {

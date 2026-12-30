@@ -30,16 +30,9 @@
 //!   `Conds2TableDual` (`expression_util.go:24`) replaces the child with a
 //!   zero-row `LogicalTableDual` rather than a `Selection` admitting nothing.
 
+use crate::tests_support::joined_rows;
 use crate::tests_support::*;
 use crate::*;
-
-/// The plan rows of one statement as `|`-joined text.
-fn plan(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 fn fixture() -> Session {
     let mut session = Session::new();
@@ -52,7 +45,7 @@ fn fixture() -> Session {
 #[test]
 fn a_predicate_reaches_every_union_all_term() {
     let mut session = fixture();
-    let rows = plan(
+    let rows = joined_rows(
         &mut session,
         "explain select * from (select a, b from u union all select a, b from u) x where b > 0",
     );
@@ -73,7 +66,7 @@ fn a_predicate_reaches_every_union_all_term() {
 #[test]
 fn a_constant_term_folds_to_a_table_dual() {
     let mut session = fixture();
-    let rows = plan(
+    let rows = joined_rows(
         &mut session,
         "explain select * from (select a, 0 c from u union all select a, b from u) x where c > 0",
     );
@@ -112,7 +105,7 @@ fn a_constant_false_where_plans_as_a_dual() {
         "explain select * from u where 0",
         "explain select * from u where 1 > 2",
     ] {
-        let text = plan(&mut session, sql).join("\n");
+        let text = joined_rows(&mut session, sql).join("\n");
         assert!(
             text.contains("TableDual"),
             "`{sql}` admits nothing, so Go plans a dual:\n{text}"
@@ -145,7 +138,7 @@ fn a_union_all_side_can_drive_an_index_join() {
     // newer cost model made the PK-lookup index join lose this comparison.
     // The union side is still a PRICED child (its cop Selection and
     // Projection survive), which is the behavior this test guards.
-    let plan = plan(
+    let plan = joined_rows(
         &mut session,
         "explain select count(1) from (select coalesce(d.name, 'x') n, sum(u.v) s \
          from (select k, 0 v from fact union all select k, v from fact) u \

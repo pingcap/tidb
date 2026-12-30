@@ -16,21 +16,7 @@
 
 use crate::tests_support::row_text;
 use crate::Session;
-
-/// The partitions an `EXPLAIN` names, in plan order.
-fn partitions(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .filter_map(|row| {
-            row.iter()
-                .find_map(|cell| {
-                    cell.split(", ")
-                        .find_map(|part| part.strip_prefix("partition:"))
-                })
-                .map(str::to_owned)
-        })
-        .collect()
-}
+use crate::tests_support::partitions;
 
 /// A plain-string `IN` list is pruned under the COLUMN's collation, not the
 /// connection's.

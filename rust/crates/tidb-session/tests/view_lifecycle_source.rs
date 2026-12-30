@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows_with_sql as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn view_create_read_replace_and_drop() {

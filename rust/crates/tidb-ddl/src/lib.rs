@@ -135,31 +135,6 @@ impl StartMode {
     }
 }
 
-/// Tests of process-global sysvar hooks must not share those hooks with other
-/// simulated nodes. Runs the original test body in its own harness process.
-#[cfg(test)]
-pub(crate) fn isolate_process_globals() -> bool {
-    const MARKER: &str = "TIDB_DDL_ISOLATED_GLOBALS_TEST";
-    let thread = std::thread::current();
-    let name = thread.name().expect("named Rust test thread");
-    if std::env::var(MARKER).as_deref() == Ok(name) {
-        return false;
-    }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", name, "--nocapture"])
-        .env(MARKER, name)
-        .output()
-        .expect("start isolated global-state test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "isolated test {name} failed or was not selected: {}\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
-}
-
 /// Go distributed backfill task metadata and executor.
 pub mod backfilling_dist_executor;
 /// Go distributed backfill scheduler.

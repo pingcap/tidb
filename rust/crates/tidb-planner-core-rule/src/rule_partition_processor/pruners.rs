@@ -900,6 +900,7 @@ fn hash_pruning_integer(value: &Datum, field_type: &tidb_datatype::FieldType) ->
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
 
     /// A partitioned table as the pruners read it: Go's `PartitionExpr` and
@@ -1173,12 +1174,7 @@ mod tests {
         if flipped {
             args.reverse();
         }
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-            args,
-        ).unwrap()
+        new_function_with_mock_ctx(name, args)
     }
 
     fn constant_condition(value: Datum) -> tidb_expr::expression::Expression {
@@ -1192,23 +1188,13 @@ mod tests {
 
     fn is_null(column: &tidb_expr::column::Column) -> tidb_expr::expression::Expression {
         tidb_expr::expression::Expression::ScalarFunction(
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "isnull",
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                vec![tidb_expr::expression::Expression::Column(column.clone())],
-            ).unwrap().into_scalar_function().unwrap().into(),
+            new_function_with_mock_ctx("isnull", vec![tidb_expr::expression::Expression::Column(column.clone())]).into_scalar_function().unwrap().into(),
         )
     }
 
     fn logic(name: &str, args: Vec<tidb_expr::expression::Expression>) -> tidb_expr::expression::Expression {
         tidb_expr::expression::Expression::ScalarFunction(
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                args,
-            ).unwrap().into_scalar_function().unwrap().into(),
+            new_function_with_mock_ctx(name, args).into_scalar_function().unwrap().into(),
         )
     }
 
@@ -1335,12 +1321,7 @@ mod tests {
             ],
             unsigned: false,
         };
-        spec.expr = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "year",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(datetime.clone())],
-        ).unwrap();
+        spec.expr = new_function_with_mock_ctx("year", vec![Expression::Column(datetime.clone())]);
         let march_2007 = Datum::Time(
             tidb_datatype::Time::new(
                 tidb_datatype::CoreTime::from_date(2007, 3, 8, 0, 0, 0, 0),
@@ -1369,12 +1350,7 @@ mod tests {
         let mut datetime_spec =
             range_table_with_bounds(vec![RangeBound::Value(733_108), RangeBound::Value(733_132)]);
         datetime_spec.pi.expr = "to_days(`d`)".to_owned();
-        datetime_spec.expr = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "to_days",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(datetime_column.clone())],
-        ).unwrap();
+        datetime_spec.expr = new_function_with_mock_ctx("to_days", vec![Expression::Column(datetime_column.clone())]);
         datetime_spec.dependencies = vec!["d".to_owned()];
         let datetime = |year, month, day| {
             Datum::Time(
@@ -1414,12 +1390,7 @@ mod tests {
             RangeBound::MaxValue,
         ]);
         timestamp_spec.pi.expr = "unix_timestamp(`report_updated`)".to_owned();
-        timestamp_spec.expr = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "unix_timestamp",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(timestamp_column.clone())],
-        ).unwrap();
+        timestamp_spec.expr = new_function_with_mock_ctx("unix_timestamp", vec![Expression::Column(timestamp_column.clone())]);
         timestamp_spec.dependencies = vec!["report_updated".to_owned()];
         let may_2008 = Datum::Time(
             Time::new(

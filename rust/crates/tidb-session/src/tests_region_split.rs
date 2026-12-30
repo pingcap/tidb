@@ -17,21 +17,8 @@
 //! `executor/split_table.test`, `executor/sample.test` and
 //! `executor/chunk_reuse.test` record them.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, rows};
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 fn split(session: &mut Session, sql: &str) -> Vec<String> {
     let mut answer = rows(session, sql);
@@ -63,7 +50,7 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
         vec!["3", "1"]
     );
     assert_eq!(
-        code(&mut session, "split table t index idx1 by (\"abcd\")"),
+        error_of(&mut session, "split table t index idx1 by (\"abcd\")"),
         (1265, "Incorrect value: 'abcd' for column 'b'".to_owned())
     );
     // The index end key `t_i2` is a boundary already.
@@ -75,7 +62,7 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
         vec!["9", "1"]
     );
     assert_eq!(
-        code(&mut session, "split table t index idx1 between (2,'a') and (1,'c') regions 10"),
+        error_of(&mut session, "split table t index idx1 between (2,'a') and (1,'c') regions 10"),
         (
             8212,
             "Failed to split region ranges: Split index `idx1` region lower value (2,a) should less than the upper value (1,c)"
@@ -83,7 +70,7 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t index idx1 between () and (1) regions 10"
         ),
@@ -93,7 +80,7 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t index idx1 between (0) and (1000000000) regions 10000"
         ),
@@ -104,7 +91,7 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
     );
     // The value converts before the region count is checked.
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t index idx1 between (\"aa\") and (1000000000) regions 0"
         ),
@@ -119,7 +106,7 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
         vec!["10", "1"]
     );
     assert_eq!(
-        code(&mut session, "split table t between (2) and (1) regions 10"),
+        error_of(&mut session, "split table t between (2) and (1) regions 10"),
         (
             8212,
             "Failed to split region ranges: lower value 2 should less than the upper value 1"
@@ -127,21 +114,21 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
         )
     );
     assert_eq!(
-        code(&mut session, "split table t between () and (1) regions 10"),
+        error_of(&mut session, "split table t between () and (1) regions 10"),
         (
             1105,
             "Split table region lower value count should be 1".to_owned()
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t between (0) and (1000000000) regions 0"
         ),
         (1105, "Split table region num should more than 0".to_owned())
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t between (\"aa\") and (1000000000) regions 10"
         ),
@@ -151,7 +138,7 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
         )
     );
     assert_eq!(
-        code(&mut session, "split table t between (0) and (100) regions 10"),
+        error_of(&mut session, "split table t between (0) and (100) regions 10"),
         (
             8212,
             "Failed to split region ranges: the region size is too small, expected at least 1000, but got 10"
@@ -188,7 +175,7 @@ fn split_table_reads_the_configured_region_limit() {
     s.run("create table lim (a int primary key, b int, key ib (b))").unwrap();
     for (what, target) in [("table", "lim"), ("index", "lim index ib")] {
         let over = format!("split table {target} between (0) and (1000000) regions 5");
-        assert_eq!(code(&mut s, &over), (1105, format!("Split {what} region num exceeded the limit 4")));
+        assert_eq!(error_of(&mut s, &over), (1105, format!("Split {what} region num exceeded the limit 4")));
         s.run(&format!("split table {target} between (0) and (1000000) regions 4")).unwrap();
     }
 }
@@ -212,7 +199,7 @@ fn split_table_spans_the_int64_domain_and_converts_to_the_handle_type() {
         .run("create table t2(a int(20) auto_increment primary key)")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t2 between (-9223372036854775808) and (9223372036854775807) regions 16"
         ),
@@ -222,7 +209,7 @@ fn split_table_spans_the_int64_domain_and_converts_to_the_handle_type() {
         )
     );
     assert_eq!(
-        code(&mut session, "split table t2 by (a)"),
+        error_of(&mut session, "split table t2 by (a)"),
         (1105, "Expect constant values".to_owned())
     );
 }
@@ -257,7 +244,7 @@ fn split_table_splits_each_selected_partition() {
     );
     session.run("create table n (a int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split region for partition table n between (0) and (10000) regions 2"
         )
@@ -275,7 +262,7 @@ fn split_table_over_a_common_handle() {
         .run("create table t (a varchar(255), b double, c int, primary key (a, b))")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t between ('aaa') and ('aaa', 100.0) regions 10"
         ),
@@ -285,14 +272,14 @@ fn split_table_over_a_common_handle() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table t between ('aaa', 0.0) and (100.0, 'aaa') regions 10"
         ),
         (1265, "Incorrect value: 'aaa' for column 'b'".to_owned())
     );
     assert_eq!(
-        code(&mut session, "split table t between ('bbb', 0.0) and ('aaa', 0.0) regions 10"),
+        error_of(&mut session, "split table t between ('bbb', 0.0) and ('aaa', 0.0) regions 10"),
         (
             8212,
             "Failed to split region ranges: Split table `t` region lower value (bbb,0) should less than the upper value (aaa,0)"
@@ -300,7 +287,7 @@ fn split_table_over_a_common_handle() {
         )
     );
     assert_eq!(
-        code(&mut session, "split table t by (null, null)"),
+        error_of(&mut session, "split table t by (null, null)"),
         (1048, "Column 'a' cannot be null".to_owned())
     );
     assert_eq!(
@@ -328,7 +315,7 @@ fn split_table_over_a_common_handle() {
         .run("CREATE TABLE c (`id` varchar(10) NOT NULL, primary key (`id`) CLUSTERED)")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table c index `primary` between (0) and (1000) regions 2"
         ),
@@ -338,7 +325,7 @@ fn split_table_over_a_common_handle() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "split table c index nope between (0) and (1000) regions 2"
         ),
@@ -392,7 +379,7 @@ fn tablesample_reads_the_first_row_of_each_region() {
         vec![vec!["500", "a"], vec!["9223372036854775809", "b"]]
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "select * from information_schema.tables tablesample regions()"
         ),
@@ -578,7 +565,7 @@ fn region_split_policies_print_back_and_warn_for_a_new_index() {
         .run("create table c (id bigint, user_id bigint, primary key (id) clustered, index idx_user_id (user_id))")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table c split primary key between (0) and (1000000) regions 4"
         ),
@@ -594,7 +581,7 @@ fn region_split_policies_print_back_and_warn_for_a_new_index() {
         "\n/*T![region_split] SPLIT INDEX `idx_user_id` BETWEEN (1000) AND (100000) REGIONS 3 */"
     ));
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table c split index idx_user_id between (0) and (10000) regions 0"
         ),
@@ -604,7 +591,7 @@ fn region_split_policies_print_back_and_warn_for_a_new_index() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table c split index nope between (0) and (10000) regions 2"
         )
@@ -677,23 +664,23 @@ fn show_table_regions_lists_split_regions_as_go_does() {
         expected
     );
     assert_eq!(
-        code(&mut session, "show table t index nope regions"),
+        error_of(&mut session, "show table t index nope regions"),
         (1176, "Key 'nope' doesn't exist in table 't'".to_owned())
     );
     assert_eq!(
-        code(&mut session, "show table t partition (p0) regions"),
+        error_of(&mut session, "show table t partition (p0) regions"),
         (1747, "PARTITION () clause on non partitioned table".to_owned())
     );
     session.run("create temporary table tmp (a int)").unwrap();
     assert_eq!(
-        code(&mut session, "show table tmp regions"),
+        error_of(&mut session, "show table tmp regions"),
         (
             8006,
             "`show table regions` is unsupported on temporary tables.".to_owned()
         )
     );
     assert_eq!(
-        code(&mut session, "show table t distributions"),
+        error_of(&mut session, "show table t distributions"),
         (
             1105,
             "get leader failed, pd http cli is nil".to_owned()

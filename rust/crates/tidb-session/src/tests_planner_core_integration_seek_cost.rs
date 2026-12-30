@@ -17,10 +17,7 @@
 //! range, and an IN-list prefix may be pruned into a filter.
 
 use crate::testkit::TestKit;
-
-fn rows_of(tk: &mut TestKit, sql: &str) -> Vec<String> {
-    tk.must_query(sql).rows().iter().map(|row| row.join(" ")).collect()
-}
+use crate::tests_support::rows_of;
 
 /// Go `statstestutil.HandleNextDDLEventWithTxn(h)` after each CREATE (test
 /// builds do not deliver DDL events to the stats handle).

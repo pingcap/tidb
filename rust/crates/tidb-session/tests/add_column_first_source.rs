@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::quoted_string_integer_rows as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn first_positions_the_new_column() {

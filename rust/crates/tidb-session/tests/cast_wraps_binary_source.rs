@@ -3,31 +3,8 @@
 //! BINARY operator forces a byte-exact comparison (which utf8mb4_bin
 //! already is).
 
+use crate::support::tagged_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::UInt(v) => format!("u:{v}"),
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        tidb_datatype::Datum::String(value) => {
-                            format!("s:{}", String::from_utf8_lossy(value.bytes()))
-                        }
-                        tidb_datatype::Datum::Decimal(value) => format!("d:{}", value.to_string()),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 #[test]
 fn cast_boundaries_and_binary_operator() {

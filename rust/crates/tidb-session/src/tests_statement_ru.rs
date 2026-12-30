@@ -16,11 +16,8 @@
 //! `statement_ru_plan_walk_integration_test.go`, which like these runs only
 //! under the NextGen kernel: `--features tidb-config-kerneltype/nextgen`).
 
+use crate::tests_support::exec;
 use crate::Session;
-
-fn run(session: &mut Session, sql: &str) {
-    session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-}
 
 /// Go `statement_ru_test.go`'s setup: the RU formulas until the guard drops.
 struct FormulaGuard(Option<std::sync::Arc<tidb_resourcegroup_ruv2::CompiledFormula>>);
@@ -63,21 +60,21 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
     }
     let _formula = use_formula(&unit_formula());
     let mut session = Session::new();
-    run(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
+    exec(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
 
     let total_before = tidb_metrics::ru_v2::RUV2_TOTAL.get();
-    run(&mut session, "insert into t values (1, 10), (2, 20), (3, 30)");
+    exec(&mut session, "insert into t values (1, 10), (2, 20), (3, 30)");
     let insert_ru = last_statement_ru(&session);
     assert!(insert_ru > 0.0, "insert {insert_ru}");
 
-    run(&mut session, "select * from t where b > 5");
+    exec(&mut session, "select * from t where b > 5");
     let select_ru = last_statement_ru(&session);
     assert!(select_ru > 0.0, "select {select_ru}");
     assert!(tidb_metrics::ru_v2::RUV2_TOTAL.get() >= total_before + insert_ru + select_ru - 1e-9);
 
     // Go: UniStore Get responses carry no scan details, so a point lookup's
     // scan evidence is incomplete and its RU is not calculated...
-    run(&mut session, "select * from t where a = 2");
+    exec(&mut session, "select * from t where a = 2");
     assert_eq!(last_statement_ru(&session), 0.0, "point get without scan details");
     // ...until the response hook supplies them (Go
     // TestStatementRUWrappedStatements' `responseHook`).
@@ -94,26 +91,26 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
             }));
         }
     })));
-    run(&mut session, "select * from t where a = 2");
+    exec(&mut session, "select * from t where a = 2");
     let point_ru = last_statement_ru(&session);
     session.set_store_response_hook(None);
     assert!(point_ru > 0.0, "point get {point_ru}");
 
-    run(&mut session, "begin");
-    run(&mut session, "update t set b = b + 1 where a = 1");
-    run(&mut session, "commit");
+    exec(&mut session, "begin");
+    exec(&mut session, "update t set b = b + 1 where a = 1");
+    exec(&mut session, "commit");
 
     // Go TestStatementRUWrappedStatements "prepared analyze": ANALYZE is
     // eligible and reports under its own statement type.
     let analyze_before = tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get();
-    run(&mut session, "analyze table t");
+    exec(&mut session, "analyze table t");
     assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get() > analyze_before);
 
     // The explicit transaction's write units are accounted on COMMIT.
     let commit_before = tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["commit"]).get();
-    run(&mut session, "begin");
-    run(&mut session, "update t set b = b + 1 where a = 2");
-    run(&mut session, "commit");
+    exec(&mut session, "begin");
+    exec(&mut session, "update t set b = b + 1 where a = 2");
+    exec(&mut session, "commit");
     assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["commit"]).get() > commit_before);
 }
 
@@ -126,10 +123,10 @@ fn a_first_analyze_reports_its_statement_ru() {
     }
     let _formula = use_formula(&unit_formula());
     let mut session = Session::new();
-    run(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
+    exec(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
     let analyzed = || tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["analyze"]).get();
     let before = analyzed();
-    run(&mut session, "analyze table t");
+    exec(&mut session, "analyze table t");
     assert!(analyzed() > before);
 }
 
@@ -142,10 +139,10 @@ fn a_write_from_the_plan_cache_reports_its_statement_ru() {
     }
     let _formula = use_formula(&unit_formula());
     let mut session = Session::new();
-    run(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
-    run(&mut session, "prepare w1 from 'insert into t values (?, ?)'");
-    run(&mut session, "prepare w2 from 'update t set b = b + ? where b > 0'");
-    run(&mut session, "prepare w3 from 'delete from t where b > ?'");
+    exec(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
+    exec(&mut session, "prepare w1 from 'insert into t values (?, ?)'");
+    exec(&mut session, "prepare w2 from 'update t set b = b + ? where b > 0'");
+    exec(&mut session, "prepare w3 from 'delete from t where b > ?'");
     for (statement, cached, params) in [
         ("w1", false, "@a, @a"),
         ("w1", true, "@b, @b"),
@@ -154,8 +151,8 @@ fn a_write_from_the_plan_cache_reports_its_statement_ru() {
         ("w3", false, "@c"),
         ("w3", true, "@d"),
     ] {
-        run(&mut session, "set @a = 1, @b = 2, @c = 4, @d = 0");
-        run(&mut session, &format!("execute {statement} using {params}"));
+        exec(&mut session, "set @a = 1, @b = 2, @c = 4, @d = 0");
+        exec(&mut session, &format!("execute {statement} using {params}"));
         assert_eq!(session.vars.found_in_plan_cache, cached, "{statement} {params}");
         assert!(last_statement_ru(&session) > 0.0, "{statement} {params}");
     }
@@ -171,8 +168,8 @@ fn a_ttl_jobs_statements_count_as_statement_ru() {
     }
     let _formula = use_formula(&unit_formula());
     let mut session = Session::new();
-    run(&mut session, "create table ttl_ru (id int primary key, v int)");
-    run(&mut session, "insert into ttl_ru values (1, 10), (2, 20)");
+    exec(&mut session, "create table ttl_ru (id int primary key, v int)");
+    exec(&mut session, "insert into ttl_ru values (1, 10), (2, 20)");
     session.set_restricted_sql(true);
     let counters = || (tidb_metrics::ru_v2::RUV2_TOTAL.get(), tidb_metrics::ru_v2::RUV2_TTL_TOTAL.get());
     for (source, job_id, sql, counted) in [
@@ -184,7 +181,7 @@ fn a_ttl_jobs_statements_count_as_statement_ru() {
         session.set_internal_request_source(source);
         session.vars.ttl_job_id = job_id.to_owned();
         let before = counters();
-        run(&mut session, sql);
+        exec(&mut session, sql);
         let after = counters();
         let (total, ttl) = (after.0 - before.0, after.1 - before.1);
         assert_eq!(total > 0.0, counted, "{source} {job_id:?} {sql}: {total}");
@@ -220,7 +217,7 @@ fn explain_analyze_ru_format_matches_go_recording() {
         ["Projection_3\troot\t1\t\t\t\t", "\u{2514}\u{2500}TableDual_4\troot\t1\t\t\t\t"]
     );
     let _formula = use_formula(&unit_formula());
-    run(&mut session, "create table ru_write_units (id int primary key, v varchar(10000))");
+    exec(&mut session, "create table ru_write_units (id int primary key, v varchar(10000))");
     for (sql, want) in [
         (
             "explain analyze format='ru' select 1",
@@ -252,12 +249,12 @@ fn explain_analyze_ru_format_matches_go_recording() {
         assert_eq!(rows(&mut session, sql), want, "{sql}");
     }
     // An explicit transaction's write payload is not committed yet.
-    run(&mut session, "begin");
+    exec(&mut session, "begin");
     assert_eq!(
         rows(&mut session, "explain analyze format='ru' insert into ru_write_units values (2, 'explicit')"),
         ["Insert_1\troot\t0\t46.00\t46.00\t100.00%\t"]
     );
-    run(&mut session, "commit");
+    exec(&mut session, "commit");
     // Go `buildExplainPlan`.
     let error = session.run("explain format='ru' select 1").unwrap_err();
     assert!(
@@ -278,11 +275,11 @@ fn a_joins_accepted_pairs_are_its_output_units() {
         tiflash_ru: "joinoutputrow".to_owned(),
     });
     let mut session = Session::new();
-    run(&mut session, "create table mj1 (a int primary key, b int)");
-    run(&mut session, "create table mj2 (a int, b int, key(a))");
-    run(&mut session, "insert into mj1 values (1,1),(2,2),(3,3),(4,4)");
-    run(&mut session, "insert into mj2 values (1,1),(1,2),(2,3),(2,4),(3,5),(9,9)");
-    run(&mut session, "set tidb_hash_join_version = 'legacy'");
+    exec(&mut session, "create table mj1 (a int primary key, b int)");
+    exec(&mut session, "create table mj2 (a int, b int, key(a))");
+    exec(&mut session, "insert into mj1 values (1,1),(2,2),(3,3),(4,4)");
+    exec(&mut session, "insert into mj2 values (1,1),(1,2),(2,3),(2,4),(3,5),(9,9)");
+    exec(&mut session, "set tidb_hash_join_version = 'legacy'");
     for (sql, want) in [
         (
             "select /*+ MERGE_JOIN(mj1, mj2) */ * from mj1 join mj2 on mj1.a = mj2.a",

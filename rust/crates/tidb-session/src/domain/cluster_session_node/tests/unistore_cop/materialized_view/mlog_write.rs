@@ -69,7 +69,7 @@ fn next_conn_id() -> u64 {
 }
 /// Go `tk.MustQuery(sql).Rows()[0][column].(string)`.
 fn cell(tk: &mut Session, sql: &str, column: usize) -> String {
-    super::refresh::rows_of(tk, sql)[0][column].clone().expect("a non-NULL cell")
+    super::rows_of(tk, sql)[0][column].clone().expect("a non-NULL cell")
 }
 
 #[test]

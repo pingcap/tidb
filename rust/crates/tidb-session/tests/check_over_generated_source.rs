@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows_with_sql as rows;
+use crate::support::text_rows as rows;
 
 fn setup(session: &mut Session) {
     session

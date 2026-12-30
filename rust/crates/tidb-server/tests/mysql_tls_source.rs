@@ -24,9 +24,11 @@
 use std::io::{IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use tidb_server::{load_tls_certificates, ClientStream, MysqlServerTls};
+use crate::support::client_session;
+use crate::support::write_self_signed_pem;
+use crate::support::temporary_directory;
 
 fn tls_config(cert: Option<&Path>, key: Option<&Path>, auto_tls: bool) -> tidb_server::NodeConfig {
     let mut config =
@@ -168,52 +170,6 @@ fn the_same_socket_carries_plaintext_and_then_tls() {
 
     server.join().expect("server thread");
     std::fs::remove_dir_all(&directory).expect("remove temporary directory");
-}
-
-/// A client that trusts exactly the certificate the server was given, so the
-/// handshake proves the server's material rather than a disabled verifier.
-fn client_session(cert_path: &Path) -> rustls::ClientConnection {
-    let mut roots = rustls::RootCertStore::empty();
-    let file = std::fs::File::open(cert_path).expect("open certificate");
-    for certificate in rustls_pemfile::certs(&mut std::io::BufReader::new(file)) {
-        roots
-            .add(certificate.expect("PEM certificate"))
-            .expect("trust the server certificate");
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    rustls::ClientConnection::new(
-        Arc::new(config),
-        "localhost".try_into().expect("server name"),
-    )
-    .expect("client session")
-}
-
-fn write_self_signed_pem(directory: &Path) -> (PathBuf, PathBuf) {
-    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .expect("generate certificate");
-    let cert_path = directory.join("cert.pem");
-    let key_path = directory.join("key.pem");
-    std::fs::write(&cert_path, certified.cert.pem()).expect("write certificate");
-    std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write key");
-    (cert_path, key_path)
-}
-
-fn temporary_directory(label: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!(
-        "tidb-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).expect("create temporary directory");
-    directory
 }
 
 /// Go util.LoadTLSCertificates.GetCertificate reloads files per handshake,

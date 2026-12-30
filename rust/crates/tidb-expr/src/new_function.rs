@@ -584,29 +584,13 @@ mod tests {
     #[test]
     fn comparison_refinement_precedes_callback_and_all_folding_modes() {
         use crate::constant_fold::ConstantFoldMode;
-        #[derive(Default)]
-        struct Warnings(std::cell::RefCell<Vec<String>>);
-        impl Columns for Warnings {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.0.borrow_mut().push(format!("{code} {message}"));
-            }
-            fn warning_count(&self) -> usize {
-                self.0.borrow().len()
-            }
-            fn truncate_warnings(&self, count: usize) {
-                self.0.borrow_mut().truncate(count);
-            }
-        }
         for mode in [
             ConstantFoldMode::Normal,
             ConstantFoldMode::Disabled,
             ConstantFoldMode::Try,
         ] {
             for kind in ["unsigned", "truncated", "decimal"] {
-                let ctx = Warnings::default();
+                let ctx = tidb_expropt::mock::Context::default();
                 let mut field = FieldType::new(FieldTypeCode::LongLong);
                 let constant = match kind {
                     "unsigned" => {
@@ -756,22 +740,10 @@ mod tests {
     /// treat it as a strict literal.
     #[test]
     fn folding_a_parameter_keeps_context_only_provenance() {
-        struct Parameters(Vec<Datum>);
-        impl Columns for Parameters {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
-                self.0
-                    .get(order)
-                    .cloned()
-                    .ok_or(EvalError::ParamIndexExceedParamCounts)
-            }
-        }
         let mut parameter = Constant::new(Datum::Int(7), FieldType::new(FieldTypeCode::LongLong));
         parameter.param_marker = Some(ParamMarker { order: 0 });
         let folded = new_function(
-            &Parameters(vec![Datum::Int(7)]),
+            &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(7)]),
             "plus",
             FieldType::new(FieldTypeCode::LongLong),
             vec![int_constant(1), Expression::Constant(parameter)],
@@ -789,7 +761,7 @@ mod tests {
             crate::expression::ConstLevel::ONLY_IN_CONTEXT
         );
         assert_eq!(
-            crate::eval_expression_once(&folded, &Parameters(vec![Datum::Int(11)])).unwrap(),
+            crate::eval_expression_once(&folded, &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(11)])).unwrap(),
             Datum::Int(12)
         );
     }

@@ -66,19 +66,7 @@
 //! fix must not reach it.
 
 use super::Session;
-use crate::tests_support::row_text;
-
-fn warnings(session: &Session) -> Vec<(u16, String)> {
-    session
-        .warnings()
-        .iter()
-        .map(|w| (w.code(), w.message().to_owned()))
-        .collect()
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
+use crate::tests_support::{rows, warnings_of};
 
 /// Applies one DATETIME literal default through every DDL entry point that
 /// Go routes through `SetDefaultValue`. Keeping these four together prevents
@@ -223,7 +211,7 @@ fn check_insert(
                 )],
                 _ => Vec::new(),
             };
-            assert_eq!(warnings(session), expected_warnings, "{sql}");
+            assert_eq!(warnings_of(session), expected_warnings, "{sql}");
             assert_eq!(
                 rows(session, &format!("SELECT v FROM {table} WHERE id = {id}")),
                 [[expected.to_owned()]],
@@ -529,14 +517,14 @@ fn update_follows_the_same_table() {
 
     session.run("UPDATE u SET v = 'not-a-date'").unwrap();
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(1292, "Incorrect date value: 'not-a-date'".to_owned())]
     );
     assert_eq!(rows(&mut session, "SELECT v FROM u"), [["0000-00-00"]]);
 
     // The control: an accepted UPDATE under the same mode.
     session.run("UPDATE u SET v = '0000-00-00'").unwrap();
-    assert_eq!(warnings(&session), []);
+    assert_eq!(warnings_of(&session), []);
     assert_eq!(rows(&mut session, "SELECT v FROM u"), [["0000-00-00"]]);
 
     let mut strict = Session::new();

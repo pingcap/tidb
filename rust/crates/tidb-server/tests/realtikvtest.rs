@@ -19,23 +19,12 @@
 //! job. Like Go's packages, they run one at a time (`cargo nextest run -j 1
 //! ... -E 'test(realtikv_)'`): they share the cluster and its databases.
 
+use tidb_session::testkit::go_string;
 use tidb_server::ClusterServerSession;
 use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use tidb_session::domain::resultset_source::ResultSetSource as _;
 use tidb_session::domain::session_api::SessionContext;
 use tidb_session::Session;
-
-/// Go `session.ResultSetToStringSlice`'s rendering of one datum: NULL is
-/// `<nil>`, anything else `Datum.ToString`.
-fn go_string(datum: &tidb_datatype::Datum) -> String {
-    if datum.is_null() {
-        return "<nil>".to_owned();
-    }
-    let bytes = datum
-        .to_bytes()
-        .unwrap_or_else(|error| panic!("Datum.ToString of {datum:?}: {error:?}"));
-    String::from_utf8_lossy(&bytes).into_owned()
-}
 
 /// Go `realtikvtest.CreateMockStoreAndSetup`: the domain over the cluster,
 /// `None` when no cluster is configured.

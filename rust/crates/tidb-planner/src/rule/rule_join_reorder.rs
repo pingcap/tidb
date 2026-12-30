@@ -1463,13 +1463,13 @@ fn err_unknown_join_column(column: &str, place: &str) -> PlanError {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
+    use crate::rule::rule_aggregation_push_down::tests::{data_source, field_name};
     use tidb_model::TableInfoHolder;
     use super::*;
-    use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use tidb_planner_core_base::PlanIdAllocator;
-    use tidb_planner_property::stats_info::StatsInfo;
     use tidb_datatype::{
-        Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
+        Datum, FieldType, FieldTypeCode,
     };
     use tidb_expr::constant::Constant;
 
@@ -1477,27 +1477,6 @@ mod tests {
         let mut column = Column::new(id, FieldType::new(FieldTypeCode::LongLong));
         column.id = id;
         column
-    }
-
-    fn field_name(table: &str) -> FieldName {
-        FieldName::new(FieldNameMetadata {
-            table: IdentifierMetadata::new(table),
-            original_table: IdentifierMetadata::new(table),
-            column: IdentifierMetadata::new("a"),
-            original_column: IdentifierMetadata::new("a"),
-            ..FieldNameMetadata::default()
-        })
-    }
-
-    fn data_source(allocator: &PlanIdAllocator, id: i64, table: &str, rows: f64) -> LogicalPlan {
-        let mut base = BaseLogicalPlan::new(allocator, DataSource::TYPE, 1);
-        base.base.set_schema(Some(Schema::new(vec![column(id)])));
-        base.base.set_output_names(vec![field_name(table)]);
-        base.base
-            .set_stats(Some(StatsInfo::new(rows, [(id, rows)])));
-        let mut source = DataSource::new(base, id, table);
-        source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]).into());
-        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn inner_join(
@@ -1510,15 +1489,10 @@ mod tests {
             tidb_planner_core_joinorder::new_cartesian_join(context, JoinType::Inner, left, right)
                 .unwrap();
         if let Some((left, right)) = equality {
-            join.equal_conditions.push(tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![
-                    Expression::Column(column(left)),
-                    Expression::Column(column(right)),
-                ],
-            ).unwrap().into_scalar_function().unwrap().into());
+            join.equal_conditions.push(new_function_with_mock_ctx("eq", vec![
+                Expression::Column(column(left)),
+                Expression::Column(column(right)),
+            ]).into_scalar_function().unwrap().into());
         }
         LogicalPlan::Join(Box::new(join))
     }
@@ -1571,23 +1545,13 @@ mod tests {
         base.set_children(vec![child]);
         let mut projection = LogicalProjection::new(
             base,
-            vec![tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "plus",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![Expression::Column(column(1)), Expression::Column(column(1))],
-            ).unwrap()],
+            vec![new_function_with_mock_ctx("plus", vec![Expression::Column(column(1)), Expression::Column(column(1))])],
         );
         let result = try_inline_projection(&context, &mut projection).unwrap();
         assert_eq!(result.group.len(), 2);
         assert!(result.column_expressions.contains_key(&10));
 
-        projection.exprs[0] = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(column(1)), Expression::Column(column(2))],
-        ).unwrap();
+        projection.exprs[0] = new_function_with_mock_ctx("plus", vec![Expression::Column(column(1)), Expression::Column(column(2))]);
         assert!(try_inline_projection(&context, &mut projection).is_none());
     }
 
@@ -1610,18 +1574,13 @@ mod tests {
         let context = crate::rule::rule_tests::test_context(&allocator);
         let mut solver = LegacyGroupSolver::new(&context, BasicJoinGroupInfo::default(), true);
         let plan = data_source(&allocator, 1, "t", 1.0);
-        let deterministic = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![
-                Expression::Column(column(1)),
-                Expression::Constant(Constant::new(
-                    Datum::Int(1),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap();
+        let deterministic = new_function_with_mock_ctx("plus", vec![
+            Expression::Column(column(1)),
+            Expression::Constant(Constant::new(
+                Datum::Int(1),
+                FieldType::new(FieldTypeCode::LongLong),
+            )),
+        ]);
         let (plan, first) = solver
             .inject_expression(plan, deterministic.clone())
             .unwrap();

@@ -1357,11 +1357,7 @@ mod tests {
     }
 
     fn wait_for(count: &std::sync::atomic::AtomicUsize, want: usize) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while count.load(Ordering::SeqCst) != want {
-            assert!(std::time::Instant::now() < deadline, "{} of {want}", count.load(Ordering::SeqCst));
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| count.load(Ordering::SeqCst) == want, std::time::Duration::from_secs(20), std::time::Duration::from_millis(1), want);
     }
 
     fn drain(mut response: Box<dyn ConcurrentRead + Send>, progress: &Progress) -> usize {

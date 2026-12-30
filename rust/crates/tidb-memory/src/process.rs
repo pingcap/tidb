@@ -570,15 +570,7 @@ mod tests {
     /// the arbitrator off and on starts its thresholds again.
     #[test]
     fn a_runtime_tick_near_the_limit_writes_a_heap_profile() {
-        struct NoRecorder;
-        impl crate::RecordMemState for NoRecorder {
-            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
+        use crate::NoRecorder;
         let base = std::env::temp_dir().join(format!("mem-arbitrator-tick-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         // The sample alone: every byte in use is the failpoint's.

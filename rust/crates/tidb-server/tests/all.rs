@@ -75,6 +75,7 @@ mod realtikv_importintotest;
 mod realtikv_txntest;
 mod realtikv_pessimistictest;
 mod realtikv_pipelineddmltest;
+mod support;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 tidb_planner_init::link!();

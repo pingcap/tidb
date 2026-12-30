@@ -6,28 +6,16 @@
 use tidb_session::Session;
 
 fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(bytes) => {
-                            format!("bytes:{}", String::from_utf8_lossy(bytes))
-                        }
-                        tidb_datatype::Datum::String(value) => {
-                            format!("bytes:{}", String::from_utf8_lossy(value.bytes()))
-                        }
-                        tidb_datatype::Datum::Null => "Null".to_owned(),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
+    crate::support::lines(session, sql, |d| match d {
+        tidb_datatype::Datum::Bytes(bytes) => {
+            format!("bytes:{}", String::from_utf8_lossy(bytes))
+        }
+        tidb_datatype::Datum::String(value) => {
+            format!("bytes:{}", String::from_utf8_lossy(value.bytes()))
+        }
+        tidb_datatype::Datum::Null => "Null".to_owned(),
+        other => format!("{other:?}"),
+    }, "|").join(";")
 }
 
 #[test]

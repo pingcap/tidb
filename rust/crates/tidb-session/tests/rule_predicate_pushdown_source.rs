@@ -134,9 +134,5 @@ fn test_predicate_pushdown_suite_scalar_in_null_semantics() {
 
 fn plan_text(tk: &mut TestKit, sql: &str) -> String {
     tk.must_query(&format!("explain format = 'plan_tree' {sql}"))
-        .rows()
-        .iter()
-        .map(|row| row.join(" "))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .text()
 }

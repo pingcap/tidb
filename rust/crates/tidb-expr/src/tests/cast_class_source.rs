@@ -32,18 +32,13 @@ use std::collections::BTreeMap;
 
 use tidb_datatype::FieldType;
 
-use super::function_class_source::{argument, type_from_text, type_text, value_text, MockContext};
+use super::MockContext;
+use super::function_class_source::{argument, type_from_text, type_text, value_text};
 use crate::builtin::ColumnsBuildContext;
 use crate::builtin_cast::build_cast_function_with_check;
 use crate::expression::Expression;
+use super::pb_code;
 
-/// Go `function.(*ScalarFunction).Function.PbCode()`.
-fn pb_code(function: &Expression) -> tidb_proto::tipb::ScalarFuncSig {
-    match function {
-        Expression::ScalarFunction(function) => function.pb_code(),
-        _ => tidb_proto::tipb::ScalarFuncSig::Unspecified,
-    }
-}
 use crate::wrap_cast::type_of;
 
 const MATRIX: &str = include_str!("../../testdata/cast_class_matrix.txt");

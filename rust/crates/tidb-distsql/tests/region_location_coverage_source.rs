@@ -15,16 +15,10 @@
 //! Exact generated cases from
 //! `pkg/store/copr/region_cache_test.go::TestValidateLocationCoverage`.
 
+use crate::region_task_builder_source::kr;
 use tidb_copr::region_task::CopTask;
 use tidb_copr::region_location::RegionTaskLocation;
 use tidb_kv::KeyRange;
-
-fn kr(start: &str, end: &str) -> KeyRange {
-    KeyRange {
-        start_key: start.as_bytes().to_vec().into(),
-        end_key: end.as_bytes().to_vec().into(),
-    }
-}
 
 fn kl(start: &str, end: &str, region_id: u64) -> Option<RegionTaskLocation> {
     Some(RegionTaskLocation {

@@ -30,14 +30,6 @@ fn outcome(tk: &mut Session, sql: &str) -> String {
     if answer.is_empty() { "OK".to_owned() } else { answer }
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(std::time::Instant::now() < deadline, "{what}");
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Runs `first`, and `second` in another session so that it is admitted
 /// against the schema before `first` and its job runs after. Answers both,
 /// with the second session.
@@ -70,9 +62,9 @@ fn queued_behind_step(
             let mut observer = factory.open_session(session_context(1003)).expect("session opens");
             let second = second.clone();
             *later.lock().unwrap() = Some(std::thread::spawn(move || (outcome(&mut other, &second), other)));
-            wait_until("the second job was never queued", || {
+            tidb_goruntime::testify::eventuallyf(|| {
                 answer(&mut observer, "select count(*) from mysql.tidb_ddl_job") == "2"
-            });
+            }, Duration::from_secs(30), Duration::from_millis(20), "the second job was never queued");
         }
     });
     let first = outcome(&mut tk, first);
@@ -276,12 +268,12 @@ fn the_wait_for_open_transactions_can_be_cancelled() {
     let ddl = std::thread::spawn(move || answer(&mut alter, "alter database d read only = 1"));
     let mut tk = session(&stack, 1023);
     let mut id = String::new();
-    wait_until("the job never started", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         id = answer(&mut tk, "select job_id from mysql.tidb_ddl_job");
         !id.is_empty()
-    });
+    }, Duration::from_secs(30), Duration::from_millis(20), "the job never started");
     assert_eq!(answer(&mut tk, &format!("admin cancel ddl jobs {id}")), format!("{id}|successful"));
-    wait_until("the job still waits for the transaction", || ddl.is_finished());
+    tidb_goruntime::testify::eventuallyf(|| ddl.is_finished(), Duration::from_secs(30), Duration::from_millis(20), "the job still waits for the transaction");
     assert_eq!(ddl.join().unwrap(), "ERR 8214 Cancelled DDL job");
     exec_all(&mut writer, &["commit"]);
     assert_eq!(answer(&mut writer, "select * from d.t"), "1");
@@ -327,7 +319,7 @@ fn build_interrupted_by(
     let ddl = std::thread::spawn(move || {
         outcome(&mut creator, "create materialized view mv(a,s,c) refresh fast next date_add(now(), interval 1 hour) as select a,sum(b),count(1) from t group by a")
     });
-    wait_until("the build never started", || reading.load(Ordering::SeqCst));
+    tidb_goruntime::testify::eventuallyf(|| reading.load(Ordering::SeqCst), Duration::from_secs(30), Duration::from_millis(20), "the build never started");
     let building_since = std::time::Instant::now();
     let id = answer(&mut tk, "select job_id from mysql.tidb_ddl_job");
     assert_eq!(answer(&mut tk, &format!("admin {command} ddl jobs {id}")), format!("{id}|successful"));
@@ -350,9 +342,9 @@ fn a_running_view_build_can_be_cancelled() {
 fn a_running_view_build_can_be_paused_and_resumed() {
     let (stack, _users) = cop_backed_stack();
     let (ddl, building_since, mut tk, id) = build_interrupted_by(&stack, "pause");
-    wait_until("the job never paused", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         answer(&mut tk, &format!("select state from information_schema.ddl_jobs where job_id={id}")) == "paused"
-    });
+    }, Duration::from_secs(30), Duration::from_millis(20), "the job never paused");
     assert!(building_since.elapsed() < BUILD_TIME, "the paused build ran to its end");
     stack.rpc.set_send_hook(None);
     assert_eq!(answer(&mut tk, &format!("admin resume ddl jobs {id}")), format!("{id}|successful"));

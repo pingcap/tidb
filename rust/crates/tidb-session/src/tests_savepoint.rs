@@ -33,12 +33,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::{row_text, rows};
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 fn ids(session: &mut Session) -> Vec<String> {
     rows(session, "SELECT id FROM sp ORDER BY id")

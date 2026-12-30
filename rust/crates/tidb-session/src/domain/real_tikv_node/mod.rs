@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn configured_account_policy_makes_skip_grant_table_a_real_login_authority() {
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let mut config = NodeConfig::with_defaults(
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn cluster_startup_installs_the_bootstrap_system_timezone() {
         // SetSystemTZ runs once per process, including in earlier server tests.
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         initialize_cluster_system_tz_with_read(|| Ok("Asia/Shanghai".to_owned()))
@@ -403,7 +403,7 @@ mod tests {
     /// sysvar row -- and stores `true` when the key is missing.
     #[test]
     fn startup_mdl_state_is_the_metadata_lock_meta_key_as_go() {
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn skip_grant_sysvar_runtime_is_fail_closed_at_first_login_and_reloads_without_accounts() {
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let mut config = NodeConfig::with_defaults(
@@ -490,10 +490,7 @@ mod tests {
         .expect("the production runtime wiring starts")
         .expect("skip-grant mode owns a sysvar reloader");
         reloader.waker().nudge();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while reloader.stats().reloads == 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventually(|| reloader.stats().reloads != 0, Duration::from_secs(2), Duration::from_millis(2));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         users
             .authenticate(
@@ -510,7 +507,7 @@ mod tests {
 
     #[test]
     fn ordinary_cluster_sysvars_are_also_installed_before_login_and_reloaded() {
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let mut config = NodeConfig::with_defaults(
@@ -550,10 +547,7 @@ mod tests {
             "a complete empty startup image removes a previously loaded ON row"
         );
         reloader.waker().nudge();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while reloader.stats().reloads == 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventually(|| reloader.stats().reloads != 0, Duration::from_secs(2), Duration::from_millis(2));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(
             users

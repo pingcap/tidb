@@ -1937,7 +1937,7 @@ fn test_server_helper_m_log_analyze_stops_queued_tasks() {
     ));
     stopped.store(true, SeqCst);
     release_tx.send(()).unwrap();
-    crate::test_helpers_test::eventually(
+    tidb_goruntime::testify::eventually(
         || executor.metrics.counters.finished_count.load(SeqCst) == 2,
         crate::test_helpers_test::TEST_EVENTUALLY_WAIT,
         crate::test_helpers_test::TEST_EVENTUALLY_TICK,

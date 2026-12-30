@@ -15,17 +15,8 @@
 //! Statements Go's planner refuses, names or resolves in a way
 //! `planner/core/integration.test` and `executor/executor.test` record.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text};
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
 
 /// Go `buildUpdate` sets `inUpdateStmt` before building the join, so a
 /// NATURAL join keeps both sides' columns: `b.b` names the right side's
@@ -45,7 +36,7 @@ fn a_natural_join_update_names_both_sides_columns() {
         .unwrap();
     session.run("insert into t1 values (1, 1), (2, 2)").unwrap();
     assert_eq!(
-        code(&mut session, "update t1 as a natural join t1 b set a.a = 2, b.b = 3"),
+        error_of(&mut session, "update t1 as a natural join t1 b set a.a = 2, b.b = 3"),
         (
             1706,
             "Primary key/partition key update is not allowed since the table is updated both as 'a' and 'b'.".to_owned()
@@ -63,7 +54,7 @@ fn a_primary_key_updated_through_two_aliases_is_refused() {
         .unwrap();
     session.run("insert into t values (1, 2)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "update t m, t n set m.a = m.a + 10, n.a = n.a + 10"
         ),
@@ -73,7 +64,7 @@ fn a_primary_key_updated_through_two_aliases_is_refused() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "update t m, t n, t q set m.b = m.b + 1, n.b = n.b + 10, q.a = q.a - 10"
         )
@@ -96,14 +87,14 @@ fn from_aliases_and_where_columns_are_checked_before_folding() {
     let mut session = Session::new();
     session.run("create table t (a int, b int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "select a, b from (select 1 a) `x`, (select 2 b) `x`"
         ),
         (1066, "Not unique table/alias: 'x'".to_owned())
     );
     assert_eq!(
-        code(&mut session, "select * from t where 0 and c = 10").0,
+        error_of(&mut session, "select * from t where 0 and c = 10").0,
         1054
     );
 }
@@ -116,11 +107,11 @@ fn only_full_group_by_sees_aggregates_in_having_and_order_by() {
     let mut session = Session::new();
     session.run("create table t (v1 int, v2 int)").unwrap();
     assert_eq!(
-        code(&mut session, "select v1 from t having count(v2)").0,
+        error_of(&mut session, "select v1 from t having count(v2)").0,
         8123
     );
     assert_eq!(
-        code(&mut session, "select v1 from t order by count(v2), count(v1)"),
+        error_of(&mut session, "select v1 from t order by count(v2), count(v1)"),
         (
             3029,
             "Expression #2 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query".to_owned()
@@ -134,7 +125,7 @@ fn only_full_group_by_sees_aggregates_in_having_and_order_by() {
 fn a_generated_column_reading_auto_increment_is_refused_at_create() {
     let mut session = Session::new();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table t (a int primary key auto_increment, b int, c int as (a + 8) virtual)"
         ),
@@ -159,7 +150,7 @@ fn a_truncated_constant_condition_fails_a_strict_update() {
     session.run("create table t (a varchar(10))").unwrap();
     session.run("insert into t values ('x')").unwrap();
     assert_eq!(
-        code(&mut session, "update t set a = 'def' where from_base64('')"),
+        error_of(&mut session, "update t set a = 'def' where from_base64('')"),
         (1292, "Truncated incorrect DOUBLE value: ''".to_owned())
     );
 }
@@ -172,7 +163,7 @@ fn a_complex_values_subquery_is_refused() {
     let mut session = Session::new();
     session.run("create table t (a int, b int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "insert into t values (81, (select (select '1' as c0 where '1' >= subq_0.c0) as c1 from (select '1' as c0) as subq_0))"
         ),

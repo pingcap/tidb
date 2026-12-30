@@ -26,6 +26,7 @@
 //! the reverse-order collection inside `FilterOutInPlace` cannot change the
 //! outcome, so no ordering assumption is smuggled in.
 
+use crate::testutil::new_function_with_mock_ctx;
 use crate::column::Column;
 use crate::constant::Constant;
 use crate::expression::Expression;
@@ -47,10 +48,6 @@ fn longlong_const(v: i64) -> Expression {
     Expression::Constant(Constant::new(Datum::Int(v), int_type()))
 }
 
-fn func(name: &str, args: Vec<Expression>) -> Expression {
-    crate::new_function::new_function_base(&crate::NoColumns, name, int_type(), args).unwrap()
-}
-
 /// Go's `isLogicOrFunction` predicate (`util_test.go:394`).
 fn is_logic_or(e: &Expression) -> bool {
     matches!(e, Expression::ScalarFunction(f) if f.func_name.lowercase() == "or")
@@ -61,9 +58,9 @@ fn test_filter_keeps_exactly_the_predicate_matches() {
     // Same three conditions as util_test.go:334-338:
     // eq(a,b), eq(b,c), or(1,a).
     let mut remained = vec![
-        func("eq", vec![col(0), col(1)]),
-        func("eq", vec![col(1), col(2)]),
-        func("or", vec![longlong_const(1), col(0)]),
+        new_function_with_mock_ctx("eq", vec![col(0), col(1)]),
+        new_function_with_mock_ctx("eq", vec![col(1), col(2)]),
+        new_function_with_mock_ctx("or", vec![longlong_const(1), col(0)]),
     ];
 
     // `filtered` carries what Go's Filter would append into `result`.

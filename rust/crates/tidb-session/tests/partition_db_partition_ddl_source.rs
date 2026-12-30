@@ -1292,7 +1292,8 @@ fn issue_57780_add_and_change_column_on_partitioned_table() {
 /// not reach the test).
 type Observed = std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<(tidb_model::SchemaState, &'static str, String)>>>;
 
-fn observe(tk: &mut TestKit, sql: &str) -> String {
+/// The rows of `sql`, or its error, while a job of the DDL owner waits.
+pub(crate) fn observe(tk: &mut TestKit, sql: &str) -> String {
     match tk.exec_rs(sql) {
         (_, Some(error)) => format!("ERR {}", error.error_string()),
         (rs, None) => format!("{:?}", rs.sort().rows()),

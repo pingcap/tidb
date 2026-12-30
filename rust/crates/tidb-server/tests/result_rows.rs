@@ -14,6 +14,9 @@
 
 //! Rows of a fake result set.
 
+use tidb_terror::MysqlError;
+use tidb_server::ResultSetSource;
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::sync::LazyLock;
 
 use tidb_chunk::chunk::Chunk;
@@ -33,5 +36,57 @@ pub(crate) fn fill(chunk: &mut Chunk, rows: impl IntoIterator<Item = Vec<Datum>>
         for (column, value) in row.iter().enumerate() {
             chunk.append_datum(column, value);
         }
+    }
+}
+
+/// The metadata of `rows.id`, a BIGINT key of `schema`.
+pub(crate) fn id_field(schema: &str) -> Vec<ResultFieldMetadata> {
+    vec![ResultFieldMetadata {
+        schema: schema.into(),
+        table: "rows".into(),
+        org_table: "rows".into(),
+        name: "id".into(),
+        org_name: "id".into(),
+        empty_org_name: false,
+        field_type: ResultFieldTypeMetadata {
+            code: FieldTypeCode::LongLong,
+            flags: 0x0003,
+            flen: Some(20),
+            decimal: Some(0),
+            collation: tidb_charset::Collation::Binary,
+        },
+    }]
+}
+
+/// The rows of `schema.rows`.
+pub(crate) struct Rows {
+    pub(crate) schema: &'static str,
+    pub(crate) ids: Vec<i64>,
+}
+
+impl ResultSetSource for Rows {
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), MysqlError> {
+        fill(chunk, self.ids.drain(..).map(|id| vec![Datum::Int(id)]));
+        Ok(())
+    }
+
+    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, MysqlError> {
+        Ok(id_field(self.schema))
+    }
+
+    fn finish(&mut self) -> Result<(), MysqlError> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), MysqlError> {
+        Ok(())
     }
 }

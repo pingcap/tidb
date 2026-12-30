@@ -20,31 +20,10 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use std::sync::Arc;
 
 use tidb_session::domain::cluster_session_node::DomainTestSessions as _;
-use tidb_session::domain::configured_user_store::ConfiguredUserStore;
-use tidb_domain_core::node_config::{NodeConfig, NodeOptions};
-use tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test;
-use tidb_session::domain::unistore_node::UnistoreClusterStack;
+use tidb_session::domain::mock_store::unistore_stack_for_test;
 use tidb_session::{Session, StmtResult};
-
-
-fn unistore_stack() -> UnistoreClusterStack {
-    let config = NodeConfig::with_defaults(
-        |config| {
-            config.store = tidb_config::store::StoreType("unistore".to_owned());
-            config.port = 0;
-        },
-        NodeOptions::default(),
-    )
-    .expect("node config");
-    let users = Arc::new(
-        ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
-            .expect("configured user store"),
-    );
-    unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack")
-}
 
 fn scalar_text(session: &mut Session, sql: &str) -> Option<String> {
     match session.run(sql).unwrap() {
@@ -63,7 +42,7 @@ fn scalar_text(session: &mut Session, sql: &str) -> Option<String> {
 // Transcreated from pinned Go `pkg/util/workloadrepo.TestSettingSQLVariables`.
 #[test]
 fn test_setting_sql_variables() {
-    let stack = unistore_stack();
+    let stack = unistore_stack_for_test();
     let worker = tidb_workloadrepo::Worker::new(None, None, None, "worker");
     tidb_workloadrepo::node::register_sysvar_hooks(&stack.factory.global_vars(), &worker);
     // Go `testkit.NewTestKit(t, store)`: a client session, whose `SET GLOBAL`
@@ -142,7 +121,7 @@ fn test_setting_sql_variables() {
 /// ten source tables, dumped from Go master: one line each, in table order.
 #[test]
 fn repository_statements_are_gos() {
-    let stack = unistore_stack();
+    let stack = unistore_stack_for_test();
     let pool = tidb_workloadrepo::node::WorkloadRepositorySessionPool::new(&stack.factory);
     let mut session = tidb_workloadrepo::SessionPool::get(&pool).expect("system session");
     let mut written = String::new();
@@ -166,7 +145,7 @@ fn repository_statements_are_gos() {
 /// start, and `ADMIN CREATE WORKLOAD SNAPSHOT` says it is off.
 #[test]
 fn a_repository_without_etcd_answers_as_gos() {
-    let stack = unistore_stack();
+    let stack = unistore_stack_for_test();
     let _worker = tidb_workloadrepo::node::setup_repository(&stack.factory);
     let mut session = stack.factory.create_session_4_test(1).expect("session");
     for (sql, message) in [

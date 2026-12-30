@@ -17,16 +17,8 @@
 //! identifier, duplicate and count checks (`checkTableInfoValidExtra`), as
 //! `ddl/db_integration.test`, `executor/ddl.test` and `ddl/db.test` record.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_text, row_text};
 use crate::Session;
-
-fn error_of(session: &mut Session, sql: &str) -> String {
-    session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_string()
-}
 
 #[test]
 fn identifiers_longer_than_64_characters_are_refused() {
@@ -34,29 +26,29 @@ fn identifiers_longer_than_64_characters_are_refused() {
     let long = |c: char| c.to_string().repeat(65);
     let too_long = |name: &str| format!("Identifier name '{name}' is too long");
     assert_eq!(
-        error_of(&mut session, &format!("create database {}", long('a'))),
+        error_text(&mut session, &format!("create database {}", long('a'))),
         too_long(&long('a'))
     );
     assert_eq!(
-        error_of(&mut session, &format!("create table {}(c int)", long('b'))),
+        error_text(&mut session, &format!("create table {}(c int)", long('b'))),
         too_long(&long('b'))
     );
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("create table t(c1 int, {} int)", long('c'))
         ),
         too_long(&long('c'))
     );
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("create table t(c int, index {}(c))", long('d'))
         ),
         too_long(&long('d'))
     );
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("create view v(`{}`) as select 1", long('e'))
         ),
@@ -64,14 +56,14 @@ fn identifiers_longer_than_64_characters_are_refused() {
     );
     session.run("create table t(c1 int)").unwrap();
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("alter table t add column {} int", long('f'))
         ),
         too_long(&long('f'))
     );
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("create index {} on t(c1)", long('g'))
         ),
@@ -120,7 +112,7 @@ fn names_go_refuses_on_their_face() {
             "unsupported add column 'c' constraint AUTO_INCREMENT when altering 'test.t'",
         ),
     ] {
-        assert_eq!(error_of(&mut session, sql), expected, "{sql}");
+        assert_eq!(error_text(&mut session, sql), expected, "{sql}");
     }
     // A column COMMENT is an ordinary ADD COLUMN option.
     session
@@ -140,7 +132,7 @@ fn a_table_has_at_most_64_indexes() {
         .collect::<Vec<_>>()
         .join(", ");
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("create table t({columns}, {indexes})")
         ),
@@ -154,7 +146,7 @@ fn a_table_has_at_most_64_indexes() {
         .run(&format!("create table t({columns}, {indexes})"))
         .unwrap();
     assert_eq!(
-        error_of(&mut session, "create index k64 on t (c64)"),
+        error_text(&mut session, "create index k64 on t (c64)"),
         "Too many keys specified; max 64 keys allowed"
     );
 }
@@ -184,21 +176,21 @@ fn a_column_or_index_comment_holds_1024_bytes() {
     let long = "b".repeat(1025);
     session.run("create table t(c1 int)").unwrap();
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("alter table t add column c2 int comment '{long}'")
         ),
         "Comment for field 'c2' is too long (max = 1024)"
     );
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             &format!("create index i on t(c1) comment '{long}'")
         ),
         "Comment for index 'i' is too long (max = 1024)"
     );
     assert_eq!(
-        error_of(&mut session, "alter table t change c1 _tidb_rowid bigint"),
+        error_text(&mut session, "alter table t change c1 _tidb_rowid bigint"),
         "Incorrect column name '_tidb_rowid'"
     );
     session.run("set sql_mode = ''").unwrap();
@@ -225,11 +217,11 @@ fn an_expression_default_is_cast_into_the_column() {
         .run("create table t2 (c int, c1 enum('y','n') default (date_format(now(),'%Y-%m-%d')))")
         .unwrap();
     assert_eq!(
-        error_of(&mut session, "insert into t2 values ()"),
+        error_text(&mut session, "insert into t2 values ()"),
         "Data truncated for column '%s' at row %d"
     );
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             "create table t0 (c int, c1 int auto_increment default (str_to_date('1980-01-01','%Y-%m-%d')))"
         ),

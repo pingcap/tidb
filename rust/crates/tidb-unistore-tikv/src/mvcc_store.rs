@@ -2673,7 +2673,7 @@ impl tidb_unistore_dbreader::DbReader for MvccStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Go `MVCCStore.Prewrite` under `regCtx.AcquireLatches`: two
@@ -2735,7 +2735,7 @@ mod tests {
         assert_eq!(got.map(|v| v.len()), Some(1 << 20));
     }
 
-    fn put(key: &[u8], value: &[u8]) -> KvrpcMutation {
+    pub(crate) fn put(key: &[u8], value: &[u8]) -> KvrpcMutation {
         KvrpcMutation {
             op: KvrpcOp::Put as i32,
             key: key.to_vec(),

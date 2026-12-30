@@ -489,20 +489,7 @@ mod tests {
 
     #[test]
     fn string_left_addtime_preserves_zero_date_and_invalid_date_warning() {
-        use std::cell::RefCell;
-        #[derive(Default)]
-        struct Strict(RefCell<Vec<(u16, String)>>);
-        impl Columns for Strict {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
-                None
-            }
-            fn truncate_level(&self) -> crate::Level {
-                crate::Level::Error
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.0.borrow_mut().push((code, message.to_owned()));
-            }
-        }
+        use tidb_expropt::mock::Context;
         let text = FieldType::new(FieldTypeCode::VarString);
         let fields = [text.clone(), text.clone()];
         let mut input = Chunk::new_chunk_with_capacity(&fields, 2);
@@ -512,7 +499,7 @@ mod tests {
         }
         input.set_sel(Some(vec![1, 0]));
         let mut output = Chunk::new_chunk_with_capacity(std::slice::from_ref(&text), 2);
-        let ctx = Strict::default();
+        let ctx = Context::new(crate::Level::Error);
         suite("addtime", &fields, &text)
             .run(&ctx, &mut input, &mut output)
             .unwrap();
@@ -520,7 +507,7 @@ mod tests {
         assert!(result.is_null(0));
         assert_eq!(result.get_raw(1), b"0000-00-00 00:00:01.123456");
         assert_eq!(
-            ctx.0.into_inner(),
+            ctx.warnings.into_inner(),
             [(1292, "Incorrect datetime value: '2024-2-30'".to_owned())]
         );
     }

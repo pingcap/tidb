@@ -17,20 +17,11 @@
 //! function classes build them, the `from_binary` charset boundary, the
 //! row/vectorized body split, and typed literals.
 
-use crate::tests_support::{row_text, warnings_of};
+use crate::tests_support::{error_of, row_text, warnings_of};
 use crate::Session;
 
 fn cell(session: &mut Session, sql: &str) -> String {
     row_text(session.run(sql)).remove(0).remove(0)
-}
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
 }
 
 /// The operator info of the plan's `Selection`.
@@ -104,7 +95,7 @@ fn float_cast_keeps_float64_during_evaluation() {
     ] {
         assert_eq!(cell(&mut session, sql), "1", "{sql}");
     }
-    let (code, message) = code(&mut session, "select cast('1e300' as float)");
+    let (code, message) = error_of(&mut session, "select cast('1e300' as float)");
     assert_eq!(
         (code, message.as_str()),
         (1690, "constant 1e+300 overflows float")
@@ -221,7 +212,7 @@ fn explicit_cast_from_binary_warns_and_errors_when_pushed_down() {
         r#"not(like("0", cast(from_binary(cast(test.fb.a, binary(3))), var_string(3)), 92))"#
     );
     assert_eq!(
-        code(&mut session, sql),
+        error_of(&mut session, sql),
         (
             1105,
             r"Cannot convert string '\xFF\xFF\xFF' from binary to utf8mb4".to_owned()
@@ -252,7 +243,7 @@ fn implicit_from_binary_folds_hex_literals_like_go() {
         r#"like(cast(test.hb.i, var_string(20)), "1%", 92)"#
     );
     assert_eq!(
-        code(&mut session, "select * from hb where concat(u, 0x80) = 'x'"),
+        error_of(&mut session, "select * from hb where concat(u, 0x80) = 'x'"),
         (
             1105,
             r"Cannot convert string '\x80' from binary to utf8mb4".to_owned()
@@ -293,7 +284,7 @@ fn bit_in_list_and_unpreparable_statements() {
         1
     );
     assert_eq!(
-        code(&mut session, "select * from bi where id in (-1, -2)"),
+        error_of(&mut session, "select * from bi where id in (-1, -2)"),
         (
             1582,
             "Incorrect parameter count in the call to native function 'in'".to_owned()
@@ -303,7 +294,7 @@ fn bit_in_list_and_unpreparable_statements() {
         "prepare st from \"load data local infile '/tmp/x.csv' into table bi\"",
         "prepare st from \"import into bi from 'xx' format 'delimited'\"",
     ] {
-        assert_eq!(code(&mut session, sql).0, 1295, "{sql}");
+        assert_eq!(error_of(&mut session, sql).0, 1295, "{sql}");
     }
 }
 
@@ -334,13 +325,13 @@ fn result_types_and_from_unixtime_string_argument() {
 fn time_literal_is_gated_like_go() {
     let mut session = Session::new();
     assert_eq!(
-        code(&mut session, "select time '2017-01-01 00:00:00'"),
+        error_of(&mut session, "select time '2017-01-01 00:00:00'"),
         (
             1292,
             "Incorrect time value: '2017-01-01 00:00:00'".to_owned()
         )
     );
-    assert_eq!(code(&mut session, "select time '12:61:00'").0, 1292);
+    assert_eq!(error_of(&mut session, "select time '12:61:00'").0, 1292);
     assert_eq!(
         cell(&mut session, "select time '12:30:45.123'"),
         "12:30:45.123"
@@ -633,7 +624,7 @@ fn a_compare_as_time_extremum_casts_and_warns_like_go() {
         .unwrap();
     for sql in ["SELECT greatest(c, f) FROM p WHERE a = 2", "SELECT least(c, g) FROM p WHERE a = 2"] {
         assert_eq!(
-            code(&mut session, sql),
+            error_of(&mut session, sql),
             (1105, "strconv.Atoi: parsing \"01x\": invalid syntax".to_owned()),
             "{sql}"
         );
@@ -699,8 +690,8 @@ fn test_soundex() {
     assert_eq!(rows(&mut tk, "select collation(soundex(a)), coercibility(soundex(a)) from t limit 1"), [["utf8_unicode_ci", "2"]]);
 
     // ErrWrongParamcountToNativeFct.
-    assert_eq!(code(&mut tk, "select soundex()").0, 1582);
-    assert_eq!(code(&mut tk, "select soundex('a', 'b')").0, 1582);
+    assert_eq!(error_of(&mut tk, "select soundex()").0, 1582);
+    assert_eq!(error_of(&mut tk, "select soundex('a', 'b')").0, 1582);
 }
 
 /// Go `TestRegexp...`'s "numeric regexp result" (e7c11282c9c): REGEXP_LIKE

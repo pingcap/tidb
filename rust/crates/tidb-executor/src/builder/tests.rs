@@ -790,22 +790,6 @@ fn cached_physical_union_and_max_one_row_build_directly() {
     ));
 }
 
-fn long_column(name: &str, id: i64) -> tidb_table::column::Column {
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-            id: id,
-            name: tidb_ast::CiString::new(name.to_owned()),
-            field_type: FieldType::new(FieldTypeCode::LongLong),
-            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-            state: tidb_model::SchemaState::PUBLIC,
-            ..tidb_model::ColumnInfo::default()
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
-}
-
 fn two_long_schema() -> Schema {
     Schema::new(
         [1, 2]
@@ -849,7 +833,7 @@ fn table_reader_build_records_go_stmtctx_table_access() {
         "reader",
         crate::TableCommon::new(
             table_id,
-            vec![long_column("id", 1), long_column("value", 2)],
+            vec![tidb_table::column::public_column_for_test(1, "id", FieldType::new(FieldTypeCode::LongLong)), tidb_table::column::public_column_for_test(2, "value", FieldType::new(FieldTypeCode::LongLong))],
         ),
     );
     let mut scan = table_scan(1, table_id, 1, 1);

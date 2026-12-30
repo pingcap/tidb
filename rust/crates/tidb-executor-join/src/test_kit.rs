@@ -15,6 +15,7 @@
 //! Fixtures the join tests share: integer sources, conditions, a drain and a
 //! nested loop to compare the joins with.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -119,7 +120,7 @@ pub(crate) fn in_eq_residual(lhs: usize, rhs: usize, left_width: usize) -> Expre
 
 fn compare(op: &str, left: Column, right: Column) -> Expression {
     let args = vec![Expression::Column(left), Expression::Column(right)];
-    tidb_expr::new_function_base(&NoColumns, op, long(), args).unwrap()
+    new_function_with_mock_ctx(op, args)
 }
 
 /// `n` rows `(i % modulus, i)`, every 11th key NULL when `nulls`.
@@ -145,19 +146,8 @@ fn int_row(row: &[Datum]) -> Vec<i64> {
 
 /// Opens the join, drains it and closes it.
 pub(crate) fn run(join: &mut dyn Executor) -> Vec<Vec<i64>> {
-    join.open().unwrap();
     let types = join.ret_field_types().to_vec();
-    let mut out = Vec::new();
-    let mut req = join.new_chunk();
-    loop {
-        join.next(&mut req).unwrap();
-        if req.num_rows() == 0 {
-            break;
-        }
-        out.extend((0..req.num_rows()).map(|row| int_row(&req.get_row(row).get_datum_row(&types))));
-    }
-    join.close().unwrap();
-    out
+    tidb_executor_internal_exec::testutil::drain(join, |row| int_row(&row.get_datum_row(&types)))
 }
 
 /// The rows in no order: joins agree on rows without agreeing on their order.

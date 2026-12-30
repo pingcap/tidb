@@ -21,6 +21,7 @@
 //! child-executor fixtures exercise build admission, cancellation and cleanup.
 //! This is not full SQL/spill coverage of the upstream join package.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_chunk::chunk::Chunk;
 use tidb_codec::{encode_hash_datum, CodecError, JoinKeyColumns, SerializeMode, INT_FLAG, UINT_FLAG};
 
@@ -1005,7 +1006,7 @@ fn scan_row_table_after_probe_done(
 
 /// A row layout with one inlined fixed-width integer key and no null map,
 /// matching the fixture `base_join_probe_source.rs` already uses.
-fn one_int_key_layout() -> JoinTableMeta {
+pub(crate) fn one_int_key_layout() -> JoinTableMeta {
     let key = [FieldType::new(FieldTypeCode::LongLong)];
     JoinTableMeta {
         null_map_length: 0,
@@ -2896,12 +2897,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
         column.index = index as i64;
         Expression::Column(column)
     };
-    let predicate = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "gt",
-        FieldType::new(FieldTypeCode::Tiny),
-        vec![make_column(1), make_column(left_types.len() + 3)],
-    ).unwrap();
+    let predicate = new_function_with_mock_ctx("gt", vec![make_column(1), make_column(left_types.len() + 3)]);
     // Go createSimpleFilter: column 0 > 10000, on the preserved outer
     // side (left for inner). Rejected preserved rows must still be emitted.
     let side_filter = std::sync::Arc::new(tidb_executor_join::base_join_probe::JoinFilter::new(
@@ -3516,7 +3512,7 @@ use tidb_charset::Collation;
 }
 
 /// Go `getNextRowAddress`, reading the link at the row's start.
-fn next_row_of(row: &[u8], tag_helper: &tidb_executor_join::tagged_ptr::TagPtrHelper, hash_value: u64) -> usize {
+pub(crate) fn next_row_of(row: &[u8], tag_helper: &tidb_executor_join::tagged_ptr::TagPtrHelper, hash_value: u64) -> usize {
     let raw = usize::from_le_bytes(row[..size_of::<usize>()].try_into().unwrap());
     tidb_executor_join::join_row_table::get_next_row_address(raw, tag_helper, hash_value)
 }

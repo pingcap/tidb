@@ -2,34 +2,8 @@
 //! goes missing, and SHOW CREATE TABLE keeps the renamed column AND the
 //! full PARTITION BY clause (both partition definitions).
 
+use crate::support::text_lines as rows;
 use tidb_session::Session;
-
-fn strings(session: &mut Session, sql: &str) -> Vec<String> {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(bytes) => {
-                            String::from_utf8_lossy(bytes).into_owned()
-                        }
-                        tidb_datatype::Datum::String(s) => {
-                            String::from_utf8_lossy(&s.bytes()).into_owned()
-                        }
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n===CELL===\n")
-            })
-            .collect(),
-        other => panic!("expected rows, got {other:?}"),
-    }
-}
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    strings(session, sql).join("\n")
-}
 
 fn setup(session: &mut Session) {
     session
@@ -55,8 +29,7 @@ fn rename_column_preserves_partitioned_show_create() {
     assert!(error.to_string().contains("Unknown column 'b'"), "{error}");
 
     // SHOW CREATE keeps the renamed column AND the partition clause.
-    let shown = strings(&mut session, "show create table t");
-    let ddl = &shown[0];
+    let ddl = rows(&mut session, "show create table t");
     assert!(ddl.contains("`bb` int DEFAULT NULL"), "{ddl}");
     assert!(ddl.contains("PARTITION BY RANGE (`a`)"), "{ddl}");
     assert!(ddl.contains("PARTITION `p0` VALUES LESS THAN (10)"), "{ddl}");

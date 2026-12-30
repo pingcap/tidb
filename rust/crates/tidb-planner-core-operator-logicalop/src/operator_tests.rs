@@ -20,6 +20,7 @@
 //! no session for. Each test therefore states the CONTRACT of one ported Go
 //! body directly: what it classifies, what it keeps, what it drops.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_planner_property::SortItem;
@@ -105,7 +106,7 @@ fn tiny() -> FieldType {
 }
 
 fn call(name: &str, args: Vec<Expression>) -> ScalarFunction {
-    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, tiny(), args).unwrap().into_scalar_function().unwrap()
+    new_function_with_mock_ctx(name, args).into_scalar_function().unwrap()
 }
 
 fn eq(left: Expression, right: Expression) -> Expression {

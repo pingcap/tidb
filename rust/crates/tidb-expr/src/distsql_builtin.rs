@@ -267,6 +267,7 @@ pub fn pb_to_expr(
 
 #[cfg(test)]
 mod tests {
+    use crate::testutil::new_function_with_mock_ctx;
     use super::*;
 
     fn text(value: &str) -> tipb::Expr {
@@ -557,13 +558,7 @@ mod tests {
                     .eval(&crate::ZonedNoColumns(zone.clone()), row.to_row())
                     .unwrap();
                 assert_eq!(value, Datum::Time(local));
-                let call = crate::new_function::new_function_base(
-                    &crate::NoColumns,
-                    "isnull",
-                    FieldType::new(FieldTypeCode::LongLong),
-                    vec![literal],
-                )
-                .unwrap();
+                let call = new_function_with_mock_ctx("isnull", vec![literal]);
                 let parent = converter.expr_to_pb(&call).unwrap();
                 assert_eq!(parent.children[0].val, pb.val);
             }
@@ -976,20 +971,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        struct Strict;
-        impl crate::Columns for Strict {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> crate::Level {
-                crate::Level::Error
-            }
-        }
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
         assert_eq!(
             pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                 .unwrap()
-                .eval(&Strict, row.to_row())
+                .eval(&tidb_expropt::mock::Context::new(crate::Level::Error), row.to_row())
                 .unwrap(),
             Datum::Int(1)
         );

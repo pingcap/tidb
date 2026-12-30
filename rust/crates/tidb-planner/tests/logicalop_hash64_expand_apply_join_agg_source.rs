@@ -14,6 +14,7 @@
 
 //! Behavioral tests retained from Go.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_expr::column::Column;
@@ -29,7 +30,7 @@ use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
 
 /// Go `&expression.Column{ID: n, Index: i, RetType: TypeLonglong}`.
-fn column(unique_id: i64, index: i64) -> Column {
+pub(crate) fn column(unique_id: i64, index: i64) -> Column {
     let mut col = Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong));
     col.id = unique_id;
     col.index = index;
@@ -43,12 +44,7 @@ fn col_expr(unique_id: i64, index: i64) -> Expression {
 /// Go `expression.NewFunction(ctx, ast.EQ, TypeLonglong, lhs, rhs)` as a bare
 /// scalar function.
 fn eq(lhs: Column, rhs: Column) -> ScalarFunction {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![Expression::Column(lhs), Expression::Column(rhs)],
-    ).unwrap().into_scalar_function().unwrap()
+    new_function_with_mock_ctx("eq", vec![Expression::Column(lhs), Expression::Column(rhs)]).into_scalar_function().unwrap()
 }
 
 /// GO PORT of

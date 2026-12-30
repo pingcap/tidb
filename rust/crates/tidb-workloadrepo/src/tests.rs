@@ -293,38 +293,6 @@ fn test_cluster() -> (String, Arc<MemoryStore>, MemoryPool) {
 /// allows a minute, because the worker retries on one-second ticks.
 const GO_EVENTUALLY: Duration = Duration::from_secs(60);
 
-/// Go `require.Eventually(t, condition, time.Minute, tick)`: the condition is
-/// first checked one tick after the call, then on every tick. The first tick
-/// is load-bearing here: a worker registers its snapshot-ID watch on its own
-/// goroutine, and checking at once can race a manual snapshot past it.
-fn eventually(tick: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + GO_EVENTUALLY;
-    loop {
-        tidb_goruntime::proc::sleep(tick);
-        if condition() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "condition did not become true within {GO_EVENTUALLY:?}"
-        );
-    }
-}
-
-fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if predicate() {
-            return;
-        }
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        predicate(),
-        "condition did not become true within {timeout:?}"
-    );
-}
-
 fn date(offset: i64) -> String {
     generate_partition_name(
         Local::now()
@@ -573,21 +541,21 @@ fn test_global_worker() {
     worker.change_sampling_interval("1").unwrap();
     worker.change_snapshot_interval("3600").unwrap();
     worker.set_repository_dest("table").unwrap();
-    eventually(Duration::from_secs(1), || {
+    tidb_goruntime::testify::eventually(|| {
         worker.check_tables_exist(Local::now())
-    });
-    eventually(Duration::from_secs(1), || {
+    }, GO_EVENTUALLY, Duration::from_secs(1));
+    tidb_goruntime::testify::eventually(|| {
         pool.database
             .lock()
             .unwrap()
             .captures
             .iter()
             .any(|capture| capture.table == "HIST_MEMORY_USAGE")
-    });
+    }, GO_EVENTUALLY, Duration::from_secs(1));
     worker.take_snapshot().unwrap();
-    eventually(Duration::from_secs(1), || {
+    tidb_goruntime::testify::eventually(|| {
         pool.database.lock().unwrap().max_snap_id > 0
-    });
+    }, GO_EVENTUALLY, Duration::from_secs(1));
     worker.stop();
     assert!(worker.take_snapshot().is_err());
 }
@@ -601,15 +569,15 @@ fn test_admin_workload_repo() {
     worker.change_sampling_interval("600").unwrap();
     worker.change_snapshot_interval("5000").unwrap();
     worker.start().unwrap();
-    eventually(Duration::from_secs(1), || {
+    tidb_goruntime::testify::eventually(|| {
         worker.check_tables_exist(Local::now())
-    });
+    }, GO_EVENTUALLY, Duration::from_secs(1));
     worker.take_snapshot().unwrap();
     // Go: `select snap_id, count(*) from workload_schema.hist_snapshots group
     // by snap_id` has a row -- the row `takeSnapshot` itself inserts. The
     // snapshot goroutine's END_TIME update would also need its watch, which
     // it registers asynchronously once the tables exist.
-    eventually(Duration::from_secs(1), || pool.database.lock().unwrap().max_snap_id >= 1);
+    tidb_goruntime::testify::eventually(|| pool.database.lock().unwrap().max_snap_id >= 1, GO_EVENTUALLY, Duration::from_secs(1));
     worker.stop();
     assert_eq!(
         worker.take_snapshot().unwrap_err().error_string(),
@@ -625,7 +593,7 @@ fn test_sampling_timing_worker() {
     worker.change_sampling_interval("1").unwrap();
     worker.change_snapshot_interval("3600").unwrap();
     worker.start().unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    tidb_goruntime::testify::eventually(|| {
         pool.database
             .lock()
             .unwrap()
@@ -634,7 +602,7 @@ fn test_sampling_timing_worker() {
             .filter(|capture| capture.table == "HIST_MEMORY_USAGE")
             .count()
             >= 3
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(20));
     let first = pool
         .database
         .lock()
@@ -653,7 +621,7 @@ fn test_sampling_timing_worker() {
 
     worker.change_sampling_interval("2").unwrap();
     let before = first.len();
-    wait_until(GO_EVENTUALLY, || {
+    tidb_goruntime::testify::eventually(|| {
         pool.database
             .lock()
             .unwrap()
@@ -662,7 +630,7 @@ fn test_sampling_timing_worker() {
             .filter(|capture| capture.table == "HIST_MEMORY_USAGE")
             .count()
             >= before + 2
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(20));
     let captures = pool
         .database
         .lock()
@@ -701,7 +669,7 @@ fn test_snapshot_timing_worker() {
     worker.change_sampling_interval("600").unwrap();
     worker.change_snapshot_interval("1").unwrap();
     worker.start().unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    tidb_goruntime::testify::eventually(|| {
         let database = pool.database.lock().unwrap();
         ["HIST_MEMORY_USAGE2", "HIST_MEMORY_USAGE3"]
             .into_iter()
@@ -713,7 +681,7 @@ fn test_snapshot_timing_worker() {
                     .count()
                     >= 3
             })
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(20));
     let database = pool.database.lock().unwrap();
     for table in ["HIST_MEMORY_USAGE2", "HIST_MEMORY_USAGE3"] {
         let captures = database
@@ -747,9 +715,9 @@ fn test_multiple_worker() {
         worker.change_snapshot_interval("3600").unwrap();
     }
     first.start().unwrap();
-    eventually(Duration::from_millis(100), || worker_is_owner(&first));
+    tidb_goruntime::testify::eventually(|| worker_is_owner(&first), GO_EVENTUALLY, Duration::from_millis(100));
     second.start().unwrap();
-    eventually(Duration::from_millis(100), || {
+    tidb_goruntime::testify::eventually(|| {
         let database = pool.database.lock().unwrap();
         ["worker1", "worker2"].into_iter().all(|worker| {
             database.captures.iter().any(|capture| {
@@ -757,18 +725,18 @@ fn test_multiple_worker() {
                     && capture.args == [SqlArg::from(worker)]
             })
         })
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(100));
     assert!(worker_is_owner(&first));
     assert!(!worker_is_owner(&second));
 
     first.stop();
-    eventually(Duration::from_millis(100), || worker_is_owner(&second));
+    tidb_goruntime::testify::eventually(|| worker_is_owner(&second), GO_EVENTUALLY, Duration::from_millis(100));
     first.start().unwrap();
-    eventually(Duration::from_millis(100), || {
+    tidb_goruntime::testify::eventually(|| {
         first.enabled() && !worker_is_owner(&first) && worker_is_owner(&second)
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(100));
     second.stop();
-    eventually(Duration::from_millis(100), || worker_is_owner(&first));
+    tidb_goruntime::testify::eventually(|| worker_is_owner(&first), GO_EVENTUALLY, Duration::from_millis(100));
     first.stop();
 }
 
@@ -800,7 +768,7 @@ fn test_house_keeper_thread() {
     let owner =
         (worker.owner_factory.as_ref().unwrap())("/tidb/workloadrepo/owner", "workloadrepo");
     owner.campaign_owner(&[]).unwrap();
-    wait_until(GO_EVENTUALLY, || owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), GO_EVENTUALLY, Duration::from_millis(20));
     let stop = Arc::new(AtomicBool::new(false));
     let runner = {
         let worker = Arc::clone(&worker);
@@ -812,17 +780,17 @@ fn test_house_keeper_thread() {
             });
         })
     };
-    wait_until(GO_EVENTUALLY, || {
+    tidb_goruntime::testify::eventually(|| {
         let database = pool.database.lock().unwrap();
         database.tables["HIST_PROCESSLIST"].partitions == [date(0), date(1), date(2)]
             && database.tables["HIST_DATA_LOCK_WAITS"].partitions
                 == [date(-1), date(0), date(1), date(2)]
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(20));
     worker.set_retention_days("1").unwrap();
-    wait_until(GO_EVENTUALLY, || {
+    tidb_goruntime::testify::eventually(|| {
         pool.database.lock().unwrap().tables["HIST_DATA_LOCK_WAITS"].partitions
             == [date(0), date(1), date(2)]
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(20));
     stop.store(true, Ordering::Release);
     runner.join().unwrap();
     owner.close();
@@ -861,11 +829,11 @@ fn test_owner_random_down() {
             worker
         })
         .collect::<Vec<_>>();
-    eventually(Duration::from_millis(100), || {
+    tidb_goruntime::testify::eventually(|| {
         workers.iter().any(|worker| worker_is_owner(worker))
             && workers[0].check_tables_exist(Local::now())
             && pool.database.lock().unwrap().max_snap_id > 0
-    });
+    }, GO_EVENTUALLY, Duration::from_millis(100));
 
     for mode in 0..3 {
         let old_index = workers
@@ -880,15 +848,15 @@ fn test_owner_random_down() {
             2 => old_owner.resign_owner(&Context::background()).unwrap(),
             _ => unreachable!(),
         }
-        eventually(Duration::from_millis(100), || {
+        tidb_goruntime::testify::eventually(|| {
             workers
                 .iter()
                 .enumerate()
                 .any(|(index, worker)| index != old_index && worker_is_owner(worker))
-        });
-        eventually(Duration::from_millis(100), || {
+        }, GO_EVENTUALLY, Duration::from_millis(100));
+        tidb_goruntime::testify::eventually(|| {
             pool.database.lock().unwrap().max_snap_id > previous_snap_id
-        });
+        }, GO_EVENTUALLY, Duration::from_millis(100));
         match mode {
             0 => workers[old_index].start().unwrap(),
             1 => old_owner.campaign_owner(&[3]).unwrap(),
@@ -909,10 +877,10 @@ fn test_stopping_and_restarting_worker() {
     worker.change_sampling_interval("1").unwrap();
     worker.change_snapshot_interval("1").unwrap();
     worker.set_repository_dest("table").unwrap();
-    eventually(Duration::from_secs(1), || {
+    tidb_goruntime::testify::eventually(|| {
         let database = pool.database.lock().unwrap();
         !database.captures.is_empty() && database.max_snap_id > 0
-    });
+    }, GO_EVENTUALLY, Duration::from_secs(1));
     worker.stop();
     let stopped = {
         let database = pool.database.lock().unwrap();
@@ -924,10 +892,10 @@ fn test_stopping_and_restarting_worker() {
         assert_eq!((database.captures.len(), database.max_snap_id), stopped);
     }
     worker.start().unwrap();
-    eventually(Duration::from_secs(1), || {
+    tidb_goruntime::testify::eventually(|| {
         let database = pool.database.lock().unwrap();
         database.captures.len() > stopped.0 && database.max_snap_id > stopped.1
-    });
+    }, GO_EVENTUALLY, Duration::from_secs(1));
     worker.stop();
 }
 

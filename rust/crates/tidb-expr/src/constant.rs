@@ -539,20 +539,6 @@ mod tests {
         FieldType::new(FieldTypeCode::Long)
     }
 
-    struct Parameters(Vec<Datum>);
-
-    impl crate::Columns for Parameters {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
-            self.0
-                .get(order)
-                .cloned()
-                .ok_or(EvalError::ParamIndexExceedParamCounts)
-        }
-    }
 
     fn parameter(order: i64) -> Expression {
         let mut constant = Constant::new(Datum::Int(99), ft());
@@ -585,16 +571,16 @@ mod tests {
             Datum::Decimal(tidb_datatype::Decimal::from_scaled_i128(12340, 3)),
         ] {
             assert_eq!(
-                crate::eval_expression_once(&expression, &Parameters(vec![value.clone()])).unwrap(),
+                crate::eval_expression_once(&expression, &tidb_expropt::mock::Context::default().with_param_list(vec![value.clone()])).unwrap(),
                 value,
             );
         }
         assert!(crate::eval_expression_once(&expression, &crate::NoColumns).is_err());
         assert!(
-            crate::eval_expression_once(&parameter(-1), &Parameters(vec![Datum::Int(3)])).is_err()
+            crate::eval_expression_once(&parameter(-1), &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(3)])).is_err()
         );
         assert!(
-            crate::eval_expression_once(&parameter(1), &Parameters(vec![Datum::Int(3)])).is_err()
+            crate::eval_expression_once(&parameter(1), &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(3)])).is_err()
         );
         let Expression::Constant(saved) = expression else {
             unreachable!()
@@ -612,7 +598,7 @@ mod tests {
             (Datum::Null, Datum::Null),
         ] {
             assert_eq!(
-                constant.eval_in(&Parameters(vec![value])).unwrap(),
+                constant.eval_in(&tidb_expropt::mock::Context::default().with_param_list(vec![value])).unwrap(),
                 expected
             );
         }
@@ -623,7 +609,7 @@ mod tests {
         // declared result conversion whenever DeferredExpr is present.
         constant.param_marker = Some(ParamMarker { order: 0 });
         assert_eq!(
-            constant.eval_in(&Parameters(vec![Datum::Int(7)])).unwrap(),
+            constant.eval_in(&tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(7)])).unwrap(),
             Datum::Real(7.0),
         );
     }
@@ -635,7 +621,7 @@ mod tests {
             FieldType::new(FieldTypeCode::NewDecimal).with_decimal(2),
         );
         constant.deferred_expr = Some(Box::new(parameter(0)));
-        let context = Parameters(vec![Datum::Decimal(
+        let context = tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Decimal(
             tidb_datatype::Decimal::from_scaled_i128(12345, 3),
         )]);
         assert_eq!(
@@ -664,12 +650,12 @@ mod tests {
         ).unwrap();
         crate::fold_constant_in_mode(
             &mut expression,
-            &Parameters(vec![Datum::Int(1)]),
+            &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(1)]),
             crate::ConstantFoldMode::Normal,
         );
         for (input, expected) in [(Datum::Int(1), 7), (Datum::Int(0), 11), (Datum::Null, 11)] {
             assert_eq!(
-                crate::eval_expression_once(&expression, &Parameters(vec![input])).unwrap(),
+                crate::eval_expression_once(&expression, &tidb_expropt::mock::Context::default().with_param_list(vec![input])).unwrap(),
                 Datum::Int(expected),
             );
         }
@@ -677,7 +663,7 @@ mod tests {
 
     #[test]
     fn prepared_public_folding_keeps_nested_lazy_branches_live() {
-        let ctx = Parameters(vec![Datum::Int(1)]);
+        let ctx = tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(1)]);
         let builder = crate::expr_util::RealFunctionBuilder::new(&ctx);
         // Go EXECUTE results for parameters [0, 1, NULL, -2]. Compare with
         // those answers as well as the unfurled tree, not just two Rust paths.
@@ -715,7 +701,7 @@ mod tests {
                 .into_iter()
                 .zip(answers)
             {
-                let ctx = Parameters(vec![value]);
+                let ctx = tidb_expropt::mock::Context::default().with_param_list(vec![value]);
                 let expected = expected.map_or(Datum::Null, Datum::Int);
                 assert_eq!(
                     crate::eval_expression_once(&original, &ctx).unwrap(),
@@ -737,7 +723,7 @@ mod tests {
         let expected = crate::eval_expression_once(&literal, &crate::NoColumns);
         assert!(expected.is_err());
         assert_eq!(
-            crate::eval_expression_once(&expression, &Parameters(vec![Datum::Int(i64::MAX)])),
+            crate::eval_expression_once(&expression, &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(i64::MAX)])),
             expected,
         );
     }
@@ -776,7 +762,7 @@ mod tests {
             (Datum::Int(1), Some(75000)),
             (Datum::Int(-2), Some(-225000)),
         ] {
-            let ctx = Parameters(vec![value]);
+            let ctx = tidb_expropt::mock::Context::default().with_param_list(vec![value]);
             let mut input = Chunk::new_chunk_with_capacity(&[decimal.clone(), decimal.clone()], 1);
             input.append_datum(0, &Datum::Decimal(Decimal::from_scaled_i128(1000, 2)));
             input.append_datum(1, &Datum::Decimal(Decimal::from_scaled_i128(25, 2)));
@@ -825,7 +811,7 @@ mod tests {
         let mut parameter = Constant::new(Datum::Int(7), ft());
         parameter.param_marker = Some(ParamMarker { order: 2 });
         for value in [Datum::Int(7), Datum::Int(11), Datum::Null] {
-            let context = Parameters(vec![Datum::Null, Datum::Null, value.clone()]);
+            let context = tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Null, Datum::Null, value.clone()]);
             assert_eq!(parameter.eval_in(&context).unwrap(), value);
         }
     }

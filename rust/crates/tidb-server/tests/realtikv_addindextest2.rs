@@ -83,11 +83,7 @@ fn test_alter_job_on_dxf() {
                 let rows = tk1.must_query("select job_id from mysql.tidb_ddl_job");
                 assert_eq!(rows.len(), 1);
                 tk1.must_exec(&format!("admin alter ddl jobs {} thread = 8, batch_size = 256, max_write_speed=1024", rows[0][0]));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-                while !modified.load(Ordering::SeqCst) {
-                    assert!(std::time::Instant::now() < deadline, "the task executor saw the modification");
-                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-                }
+                tidb_goruntime::testify::eventuallyf(|| modified.load(Ordering::SeqCst), std::time::Duration::from_secs(20), std::time::Duration::from_millis(100), "the task executor saw the modification");
                 *batch_size_after_alter.lock().unwrap() =
                     Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
             });
@@ -721,11 +717,7 @@ fn test_alter_job_on_dxf_with_global_sort() {
                 let rows = tk1.must_query("select job_id from mysql.tidb_ddl_job");
                 assert_eq!(rows.len(), 1);
                 tk1.must_exec(&format!("admin alter ddl jobs {} thread = 8, batch_size = 256", rows[0][0]));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !modified_read_index.load(Ordering::SeqCst) {
-                    assert!(std::time::Instant::now() < deadline, "the task executor saw the modification");
-                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-                }
+                tidb_goruntime::testify::eventuallyf(|| modified_read_index.load(Ordering::SeqCst), std::time::Duration::from_secs(30), std::time::Duration::from_millis(100), "the task executor saw the modification");
                 *batch_size_after_alter.lock().unwrap() =
                     Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
             });
@@ -744,11 +736,7 @@ fn test_alter_job_on_dxf_with_global_sort() {
                 let rows = tk2.must_query("select job_id from mysql.tidb_ddl_job");
                 assert_eq!(rows.len(), 1);
                 tk2.must_exec(&format!("admin alter ddl jobs {} thread = 2", rows[0][0]));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !modified_merge.load(Ordering::SeqCst) {
-                    assert!(std::time::Instant::now() < deadline, "the task executor saw the merge modification");
-                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-                }
+                tidb_goruntime::testify::eventuallyf(|| modified_merge.load(Ordering::SeqCst), std::time::Duration::from_secs(30), std::time::Duration::from_millis(100), "the task executor saw the merge modification");
                 *merge_pool_size.lock().unwrap() = Some(op.get_worker_pool_size());
             });
         })

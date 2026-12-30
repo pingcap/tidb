@@ -660,18 +660,7 @@ use tidb_charset::Collation;
     /// Captured with `gorunmsg` on `FORMAT(1234567.891, 2, <locale>)`.
     #[test]
     fn unknown_and_null_locales_warn_1649() {
-        use tidb_exprctx::context::Columns;
-
-        #[derive(Default)]
-        struct Sink(std::cell::RefCell<Vec<(u16, String)>>);
-        impl Columns for Sink {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.0.borrow_mut().push((code, message.to_owned()));
-            }
-        }
+        use tidb_expropt::mock::Context;
 
         let number = Datum::Real(1_234_567.891);
         let two = Datum::Int(2);
@@ -694,21 +683,21 @@ use tidb_charset::Collation;
                 vec![(1649_u16, "Unknown locale: 'NULL'".to_owned())],
             ),
         ] {
-            let sink = Sink::default();
+            let sink = Context::default();
             let result = format_num_locale(&[number.clone(), two.clone()], locale, &sink).unwrap();
             assert_eq!(
                 result,
                 Datum::new_bytes_datum(text.as_bytes().to_vec()),
                 "{locale:?}"
             );
-            assert_eq!(sink.0.into_inner(), warnings, "{locale:?}");
+            assert_eq!(sink.warnings.into_inner(), warnings, "{locale:?}");
         }
 
         // The TWO-argument form is `builtinFormatSig`, which discards `found`
         // and never warns even though it passes the same `en_US`.
-        let sink = Sink::default();
+        let sink = Context::default();
         format_num(&[number.clone(), two.clone()], &sink).unwrap();
-        assert!(sink.0.into_inner().is_empty());
+        assert!(sink.warnings.into_inner().is_empty());
 
         // Through the DISPATCHER, so the three-argument arm's own NULL/found
         // handling is covered rather than only the shared evaluator's: a NULL
@@ -725,7 +714,7 @@ use tidb_charset::Collation;
             ),
             (Datum::new_string_datum("en_US".to_owned()), vec![]),
         ] {
-            let sink = Sink::default();
+            let sink = Context::default();
             eval_builtin_func(
                 "FORMAT",
                 &[number.clone(), two.clone(), locale.clone()],
@@ -733,7 +722,7 @@ use tidb_charset::Collation;
             )
             .expect("FORMAT/3 dispatches")
             .expect("FORMAT/3 evaluates");
-            assert_eq!(sink.0.into_inner(), warnings, "{locale:?}");
+            assert_eq!(sink.warnings.into_inner(), warnings, "{locale:?}");
         }
     }
 

@@ -577,11 +577,7 @@ mod tests {
         let keeper = ServerIdKeeper::start(owner.clone(), syncer, policy).unwrap();
         let (id, key) = (owner.id(), format!("{SERVER_ID_PATH}/{}", owner.id()));
         let lease = || etcd.keys.lock().unwrap().get(&key).map(|(_, lease)| *lease);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while lease().is_none_or(|lease| lease <= first) {
-            assert!(Instant::now() < deadline);
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(|| !lease().is_none_or(|lease| lease <= first), Duration::from_secs(10), Duration::from_millis(5));
         assert_eq!(owner.id(), id);
         assert!(!owner.is_lost());
         drop(keeper);

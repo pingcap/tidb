@@ -17,12 +17,8 @@
 
 use super::super::sql_kit::Logged;
 use super::*;
-
-pub(super) fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
-    (stack, users, tk)
-}
+use super::mview_test_kit;
+use super::rows_of;
 
 /// Go `testkit.Rows(...)`: rows of space-separated cells.
 pub(super) fn rows(rows: &[&str]) -> String {
@@ -37,11 +33,6 @@ pub(super) fn go_check(tk: &mut Session, sql: &str) -> Vec<String> {
         .into_iter()
         .map(|row| row.into_iter().map(|cell| cell.unwrap_or_else(|| "<nil>".to_owned())).collect::<Vec<_>>().join(" "))
         .collect()
-}
-
-pub(super) fn rows_of(tk: &mut Session, sql: &str) -> Vec<Vec<Option<String>>> {
-    let rows = answer(tk, sql);
-    serde_json::from_str(rows.strip_prefix("RS:").unwrap_or_else(|| panic!("{sql}: {rows}"))).unwrap()
 }
 
 /// Go `requireRowsContainPrefix`: some row's first cell starts with `prefix`.
@@ -1372,11 +1363,7 @@ fn test_materialized_view_refresh_history() {
             assert!(std::time::Instant::now() < deadline, "no running heartbeat");
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while heartbeat(&mut tk).is_none_or(|current| current == first) {
-            assert!(std::time::Instant::now() < deadline, "the heartbeat never moved");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-        }
+        tidb_goruntime::testify::eventuallyf(|| !heartbeat(&mut tk).is_none_or(|current| current == first), std::time::Duration::from_secs(10), std::time::Duration::from_millis(100), "the heartbeat never moved");
         drop(pause);
         assert_eq!(refresh.join().unwrap(), "OK");
         assert_eq!(last_hist(&mut tk, id, "REFRESH_STATUS, LAST_HEARTBEAT_TIME is not null"), r#"RS:[["success","1"]]"#);
@@ -1845,11 +1832,7 @@ fn test_materialized_view_refresh_complete_out_of_place_cutover_failure() {
         let pause = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewOutOfPlaceAfterCreateShadow", "pause");
         let mut tk_refresh = super::create::new_mview_test_kit(&stack, 3722);
         let refresh = std::thread::spawn(move || exec_to_err(&mut tk_refresh, "refresh materialized view mv complete out of place"));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while answer(&mut tk, shadow_tables) == "RS:[]" {
-            assert!(std::time::Instant::now() < deadline, "the shadow table never appeared");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-        }
+        tidb_goruntime::testify::eventuallyf(|| answer(&mut tk, shadow_tables) != "RS:[]", std::time::Duration::from_secs(30), std::time::Duration::from_millis(100), "the shadow table never appeared");
         must_exec_all(&mut super::create::new_mview_test_kit(&stack, 3723), &["create index idx_mv_s_refresh_ddl on mv (s)"]);
         drop(pause);
         let error = refresh.join().unwrap();
@@ -2119,12 +2102,8 @@ fn test_materialized_view_refresh_requires_operate_view_privilege() {
 
 /// Go's `require.Eventually` over the view's one running history row.
 fn eventually_refresh_running(tk: &mut Session, id: i64) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let sql = format!("select count(*) from mysql.tidb_mview_refresh_hist where MVIEW_ID = {id} and REFRESH_STATUS = 'running'");
-    while single_value(tk, &sql) != "1" {
-        assert!(std::time::Instant::now() < deadline, "the refresh never wrote its running history row");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| single_value(tk, &sql) == "1", std::time::Duration::from_secs(10), std::time::Duration::from_millis(100), "the refresh never wrote its running history row");
 }
 
 /// The cancellation fixture: `<table>` with its log and `<view>`, the

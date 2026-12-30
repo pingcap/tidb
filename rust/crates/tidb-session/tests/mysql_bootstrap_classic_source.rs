@@ -31,36 +31,17 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use tidb_infoschema::cluster_catalog::{
-    load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
+    load_info_schema, MetaSnapshot,
 };
 use tidb_ddl::cluster_ddl::{transit_one_job_step, PersistedDdlJobPlan};
 use tidb_session::mysql_bootstrap::BootstrapLayout;
 use tidb_meta::key;
 use tidb_metadef::BOOTSTRAP_TABLES;
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
+use crate::support::{MetaStore, bootstrapped_with, history_jobs};
 
 const GO_TABLE_INFOS: &str = include_str!("data/mysql_bootstrap_classic_tableinfos.json");
 const GO_JOBS: &str = include_str!("data/mysql_bootstrap_classic_jobs.json");
-
-#[derive(Clone, Default)]
-struct MetaStore {
-    pairs: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-impl MetaSnapshot for MetaStore {
-    fn get(&mut self, raw_key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-        Ok(self.pairs.get(raw_key).cloned())
-    }
-
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        Ok(self
-            .pairs
-            .range(prefix.to_vec()..)
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect())
-    }
-}
 
 fn apply_mutations(store: &mut MetaStore, mutations: &[BufferMutation]) {
     for mutation in mutations {
@@ -76,20 +57,6 @@ fn apply_mutations(store: &mut MetaStore, mutations: &[BufferMutation]) {
             BufferMutationOp::Lock => {}
         }
     }
-}
-
-/// What a fresh store holds once Go's `bootstrap(s)` ran on it in `layout`.
-fn bootstrapped_with(layout: BootstrapLayout) -> MetaStore {
-    use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
-    let timeout = std::time::Duration::from_secs(20);
-    tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(layout));
-    let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-    tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).expect("a fresh store bootstraps");
-    tidb_session::bootstrap_publish::override_layout_on_this_thread(None);
-    let version = tidb_kv::kv_storage::Storage::current_version(&opener).unwrap();
-    let mut snapshot = loader_snapshot(&opener, version);
-    let pairs = [b"m", b"t"].into_iter().flat_map(|prefix| snapshot.scan_prefix(prefix).unwrap()).collect();
-    MetaStore { pairs }
 }
 
 fn int_key(store: &mut MetaStore, raw_key: Vec<u8>) -> i64 {
@@ -339,13 +306,3 @@ fn a_next_gen_keyspace_is_served_by_name() {
     a_keyspace_is_served_by_name(BootstrapLayout::NextGen, bootstrapped_with(BootstrapLayout::NextGen));
 }
 
-/// The bootstrap's DDL history, read with SQL (Go `GetAllHistoryDDLJobs`).
-fn history_jobs(store: &mut MetaStore) -> Vec<tidb_model::Job> {
-    tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
-        store,
-        std::sync::Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-    )
-    .unwrap()
-    .history_jobs()
-    .unwrap()
-}

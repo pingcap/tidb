@@ -909,6 +909,7 @@ fn restore_range_literal(value: &Datum) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
 
     fn int_col(unique_id: i64) -> Expression {
@@ -923,15 +924,6 @@ mod tests {
             Datum::Int(v),
             FieldType::new(FieldTypeCode::LongLong),
         ))
-    }
-
-    fn func(name: &str, args: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            args,
-        ).unwrap()
     }
 
     fn shown(result: &ColumnRangeResult) -> Vec<String> {
@@ -1034,8 +1026,8 @@ mod tests {
         let tp = FieldType::new(FieldTypeCode::LongLong);
         let a = int_col(1);
         let conds = vec![
-            func("gt", vec![a.clone(), int_const(1)]),
-            func("lt", vec![a.clone(), int_const(5)]),
+            new_function_with_mock_ctx("gt", vec![a.clone(), int_const(1)]),
+            new_function_with_mock_ctx("lt", vec![a.clone(), int_const(5)]),
         ];
         let result = build_table_range(&conds, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert_eq!(shown(&result), ["(1,5)"]);
@@ -1048,7 +1040,7 @@ mod tests {
         assert_eq!(shown(&empty), ["[NULL,+inf]"]);
 
         // `a != 3` over the table: two int-bounded ranges.
-        let ne = vec![func("ne", vec![a.clone(), int_const(3)])];
+        let ne = vec![new_function_with_mock_ctx("ne", vec![a.clone(), int_const(3)])];
         let result = build_table_range(&ne, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert_eq!(shown(&result), ["[-inf,3)", "(3,+inf]"]);
     }
@@ -1059,7 +1051,7 @@ mod tests {
     #[test]
     fn null_points_drop_from_table_ranges() {
         let tp = FieldType::new(FieldTypeCode::LongLong);
-        let is_null = vec![func("isnull", vec![int_col(1)])];
+        let is_null = vec![new_function_with_mock_ctx("isnull", vec![int_col(1)])];
         let table = build_table_range(&is_null, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert!(table.ranges.is_empty(), "{:?}", shown(&table));
         let column = build_column_range(&is_null, &tp, UNSPECIFIED_LENGTH, 0).expect("builds");

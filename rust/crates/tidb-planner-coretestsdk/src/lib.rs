@@ -34,7 +34,7 @@ use tidb_model::{
     TableInfo,
 };
 use tidb_parser::auth::UserIdentity;
-use tidb_infoschema::table_source::TableSource;
+use tidb_infoschema::table_source::{SourceColumn, TableSource};
 use tidb_infoschema::table_source::SourceView;
 use tidb_infoschema::table_source::SourceTable;
 
@@ -502,34 +502,7 @@ pub fn get_field_value(prefix: &str, row: &str) -> String {
 
 fn source_table(table: GoShared<TableInfo>) -> SourceTable {
     let info = table.read();
-    let columns = std::sync::Arc::new(info
-        .columns
-        .iter_deref()
-        .map(|column| {
-            let column = column.read();
-            tidb_infoschema::table_source::SourceColumn {
-                info: tidb_model::GoShared::new({
-                    let mut info = tidb_model::ColumnInfo {
-                        id: column.id,
-                        name: tidb_ast::CiString::new(column.name.original().to_owned()),
-                        offset: (usize::try_from(column.offset)
-                    .expect("fixture column offsets are nonnegative")) as i64,
-                        field_type: column.field_type.clone(),
-                        state: if column.state == SchemaState::PUBLIC { tidb_model::SchemaState::PUBLIC } else { tidb_model::SchemaState::NONE },
-                        hidden: column.hidden,
-                        ..tidb_model::ColumnInfo::default()
-                    };
-                    if column.get_flag() & u64::from(FieldTypeFlags::PRI_KEY) != 0 {
-                        info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-                    }
-                    info
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }
-        })
-        .collect());
+    let columns = std::sync::Arc::new(info.columns.iter_deref().map(SourceColumn::new).collect());
     let (partition_definition_names, partition_definition_ids) = info
         .partition
         .as_ref()
@@ -593,29 +566,7 @@ impl MockInfoSchema {
                         .iter()
                         .map(|name| name.original().to_owned())
                         .collect(),
-                    columns: info
-                        .columns
-                        .iter_deref()
-                        .map(|column| {
-                            let column = column.read();
-                            tidb_infoschema::table_source::SourceColumn {
-                                info: tidb_model::GoShared::new({
-                                    let info = tidb_model::ColumnInfo {
-                                        id: column.id,
-                                        name: tidb_ast::CiString::new(column.name.original().to_owned()),
-                                        offset: (usize::try_from(column.offset).unwrap()) as i64,
-                                        field_type: column.field_type.clone(),
-                                        state: if column.state == SchemaState::PUBLIC { tidb_model::SchemaState::PUBLIC } else { tidb_model::SchemaState::NONE },
-                                        ..tidb_model::ColumnInfo::default()
-                                    };
-                                    info
-                                }),
-                                generated: None,
-                                default_value: None,
-                                origin_default: None,
-                            }
-                        })
-                        .collect(),
+                    columns: info.columns.iter_deref().map(SourceColumn::new).collect(),
                     definer: view.definer.clone(),
                     security_definer: view.security == tidb_ast::ViewSecurity::DEFINER,
                 });

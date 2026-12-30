@@ -16,8 +16,7 @@
 
 use tidb_ast::{
     AdminStmt, Assignment, Op, ColumnOrUserVar, DmlStmt, Expr, ImportIntoStmt,
-    ImportSource, Join, LoadDataOption, NodeBox, QueryStmt, SelectField, SelectStatementKind,
-    SelectStmt, SetOprStmt, SetOprTerm, SetOprTermBody, SetOp, Stmt, TableRef, WithClause,
+    ImportSource, Join, LoadDataOption, NodeBox, QueryStmt, SelectField, SelectStmt, SetOprStmt, SetOprTerm, SetOprTermBody, SetOp, Stmt, TableRef, WithClause,
 };
 
 fn int(value: &str) -> Expr {
@@ -32,42 +31,9 @@ fn column(path: &[&str]) -> Expr {
     Expr::Column(path.iter().map(|name| name.to_string()).collect())
 }
 
-fn empty_select() -> SelectStmt {
-    SelectStmt {
-        kind: SelectStatementKind::Select,
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: Default::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: tidb_ast::QueryBlockOffset::default(),
-        as_view_schema: false,
-    }
-}
-
 /// Adds a wildcard field and single-table FROM clause.
 fn select_star_from(table: &[&str]) -> NodeBox<QueryStmt> {
-    let mut select = empty_select();
+    let mut select = SelectStmt::default();
     select.fields.push(SelectField::Wildcard(Vec::new()));
     select.from = Some(single_join(table));
     NodeBox::new(QueryStmt::Select(Box::new(select)))
@@ -146,7 +112,7 @@ fn cte_c(query: NodeBox<QueryStmt>) -> WithClause {
 }
 
 fn bare_select_body(from_table: &'static [&'static str]) -> SelectStmt {
-    let mut select = empty_select();
+    let mut select = SelectStmt::default();
     select.fields.push(SelectField::Wildcard(Vec::new()));
     select.from = Some(single_join(from_table));
     select

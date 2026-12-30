@@ -451,15 +451,6 @@ mod tests {
         no_other_calls!();
     }
 
-    /// Go `require.Eventually(cond, 5*time.Second, 50*time.Millisecond)`.
-    fn eventually(cond: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !cond() {
-            assert!(std::time::Instant::now() < deadline, "condition never held");
-            tidb_goruntime::proc::sleep(Duration::from_millis(50));
-        }
-    }
-
     /// Go `TestTaskRegisterFailedGrant` and `TestTaskRegisterFailedReput`:
     /// with the keepalive stopped (`brie-task-register-keepalive-stop`) the
     /// key disappears with its lease; while granting (or putting) fails the
@@ -474,7 +465,7 @@ mod tests {
         let _retry = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/br/pkg/utils/brie-task-register-retry-interval", "return(200)");
         register.register_task().unwrap();
 
-        eventually(|| etcd.keys.lock().unwrap().is_empty());
+        tidb_goruntime::testify::eventually(|| etcd.keys.lock().unwrap().is_empty(), Duration::from_secs(5), Duration::from_millis(50));
         // Past one keepalive interval (1s), so the failing grant or put is
         // retrying every 200ms when the failpoints go: the key must be back
         // well before a 10s `RegisterRetryInternal` would allow.
@@ -482,7 +473,7 @@ mod tests {
 
         drop(stop);
         drop(failed);
-        eventually(|| !etcd.keys.lock().unwrap().is_empty());
+        tidb_goruntime::testify::eventually(|| !etcd.keys.lock().unwrap().is_empty(), Duration::from_secs(5), Duration::from_millis(50));
         for key in etcd.keys.lock().unwrap().keys() {
             assert_eq!(key, "/tidb/brie/import/restore/test");
         }

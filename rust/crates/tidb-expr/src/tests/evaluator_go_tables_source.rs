@@ -19,16 +19,11 @@
 //! `TestBinopBitop`, `:307`; `TestBinopNumeric`, `:344`) are carried whole by
 //! sibling module [`super::evaluator_binop`] and are not duplicated here.
 
+use crate::testutil::new_function_with_mock_ctx;
 use super::*;
 use crate::{constant::Constant, expression::Expression};
 use tidb_datatype::{FieldType, FieldTypeCode};
-
-/// A leaked-empty row context for one-shot scalar evaluation, mirroring the
-/// shared helper other source modules keep locally.
-fn empty_row() -> tidb_chunk::row::Row<'static> {
-    let chunk = Box::leak(Box::new(tidb_chunk::chunk::Chunk::new_empty_chunk(&[])));
-    chunk.get_row(0)
-}
+use super::empty_row;
 
 /// The complete master table of `pkg/expression/evaluator_test.go:488
 /// TestExtract`, minus the composite-unit rows whose argument carries
@@ -289,61 +284,24 @@ fn unary_minus_hybrid_and_binary_literal_kinds_match_source() {
 /// the session killer hook this crate's context contract does not carry.
 #[test]
 fn sleep_errctx_levels_and_null_arguments_follow_the_caller() {
-    use std::cell::RefCell;
-    struct Levels {
-        warn: bool,
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-    impl Columns for Levels {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-        fn bad_null_level(&self) -> tidb_exprctx::Level {
-            if self.warn {
-                tidb_exprctx::Level::Warn
-            } else {
-                tidb_exprctx::Level::Error
-            }
-        }
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            crate::test_identity::TestSession::default().props().get(key)
-        }
-    }
 
     fn sleep_row(arg: Datum, ctx: &impl Columns) -> Result<Datum, EvalError> {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "sleep",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Constant(Constant::new(
-                arg,
-                FieldType::new(FieldTypeCode::Double),
-            ))],
-        ).unwrap().into_scalar_function().unwrap()
+        new_function_with_mock_ctx("sleep", vec![Expression::Constant(Constant::new(
+            arg,
+            FieldType::new(FieldTypeCode::Double),
+        ))]).into_scalar_function().unwrap()
         .eval(ctx, empty_row())
     }
 
     // Non-strict model.
-    let warn_ctx = Levels {
-        warn: true,
-        warnings: RefCell::new(Vec::new()),
-    };
+    let warn_ctx = crate::test_identity::TestSession::default().context().with_bad_null_level(tidb_exprctx::Level::Warn);
     assert_eq!(sleep_row(Datum::Null, &warn_ctx), Ok(Datum::Int(0)));
     assert_eq!(warn_ctx.warnings.borrow().len(), 1);
     assert_eq!(sleep_row(Datum::Real(-1.0), &warn_ctx), Ok(Datum::Int(0)));
     assert_eq!(warn_ctx.warnings.borrow().len(), 2);
 
     // Strict model error case.
-    let strict = Levels {
-        warn: false,
-        warnings: RefCell::new(Vec::new()),
-    };
+    let strict = crate::test_identity::TestSession::default().context().with_bad_null_level(tidb_exprctx::Level::Error);
     assert!(matches!(
         sleep_row(Datum::Null, &strict),
         Err(EvalError::IncorrectArguments(_))

@@ -23,7 +23,7 @@
 use tidb_ast::{
     Op, Expr, FLAG_CONSTANT, FLAG_HAS_AGGREGATE_FUNC, FLAG_HAS_DEFAULT, FLAG_HAS_FUNC,
     FLAG_HAS_PARAM_MARKER, FLAG_HAS_REFERENCE, FLAG_HAS_SUBQUERY, FLAG_HAS_VARIABLE,
-    SelectField, SelectStatementKind, SelectStmt, };
+    SelectField, SelectStmt, };
 
 fn column(path: &[&str]) -> Expr {
     Expr::Column(path.iter().map(|name| name.to_string()).collect())
@@ -219,7 +219,7 @@ fn flag() {
     };
 
     // `(select 1) as a`: the select list holds a scalar subquery field.
-    let mut subquery_field_select = empty_select();
+    let mut subquery_field_select = SelectStmt::default();
     subquery_field_select.fields.push(SelectField::Expr {
         expr: Expr::Subquery(scalar_select(int("1"))),
         alias: Some("a".into()),
@@ -343,40 +343,8 @@ fn func_expr(name: &str, args: Vec<Expr>) -> Expr {
 }
 
 fn scalar_select(expr: Expr) -> tidb_ast::NodeBox<tidb_ast::QueryStmt> {
-    let mut select = empty_select();
+    let mut select = SelectStmt::default();
     select.fields.push(SelectField::Expr { expr, alias: None });
     tidb_ast::NodeBox::new(tidb_ast::QueryStmt::Select(Box::new(select)))
 }
 
-fn empty_select() -> SelectStmt {
-    SelectStmt {
-        kind: SelectStatementKind::Select,
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: Default::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: tidb_ast::QueryBlockOffset::default(),
-        as_view_schema: false,
-    }
-}

@@ -14,12 +14,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::rows;
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 #[test]
 fn auto_random_metadata_round_trips_through_show_create_table() {

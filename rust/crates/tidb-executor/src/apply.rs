@@ -26,6 +26,7 @@ pub use native::NestedLoopApplyExec;
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use std::sync::Arc;
     use tidb_chunk::chunk::Chunk;
@@ -178,12 +179,7 @@ mod tests {
             Expression::Column(column)
         };
         let comparison = |name, args| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                long(),
-                args,
-            ).unwrap()
+            new_function_with_mock_ctx(name, args)
         };
         let child_filter = comparison(
             "lt",

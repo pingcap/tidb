@@ -297,6 +297,7 @@ impl ConditionChecker<'_> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_datatype::{Datum, FieldType};
 use tidb_charset::Collation;
@@ -335,12 +336,7 @@ use tidb_charset::Collation;
     }
 
     fn func(name: &str, collation: &str, args: Vec<Expression>) -> Expression {
-        let mut scalar = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            args,
-        ).unwrap().into_scalar_function().unwrap();
+        let mut scalar = new_function_with_mock_ctx(name, args).into_scalar_function().unwrap();
         scalar
             .collation
             .set_charset_and_collation("utf8mb4", collation);

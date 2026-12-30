@@ -5,7 +5,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows_joined as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn set_names_updates_collation_connection() {

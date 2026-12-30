@@ -1447,33 +1447,6 @@ mod tests {
         }
     }
 
-    /// Polls `condition` until it holds or `timeout` elapses, as Go's
-    /// `require.Eventually` does.
-    fn eventually(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if condition() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// Polls `condition` for `duration`, as Go's `require.Never` does.
-    fn never(duration: Duration, mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + duration;
-        while Instant::now() < deadline {
-            if condition() {
-                return false;
-            }
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
-        true
-    }
-
     /// Go `TestStmtWindow`.
     #[test]
     fn test_stmt_window() {
@@ -1563,10 +1536,7 @@ mod tests {
         ss.add(&generate_stmt_exec_info_4_test("digest4")); // evicts digest2
 
         // The log is async; wait briefly for drain.
-        assert!(
-            eventually(Duration::from_secs(1), || storage.evicted().len() == 2),
-            "expected 2 evicted records to be logged"
-        );
+        tidb_goruntime::testify::eventuallyf(|| storage.evicted().len() == 2, Duration::from_secs(1), Duration::from_millis(10), "expected 2 evicted records to be logged");
 
         let evicted = storage.evicted();
         let mut digests: Vec<String> = evicted.iter().map(|r| r.digest.clone()).collect();
@@ -1580,10 +1550,7 @@ mod tests {
         // Disable and verify no further log writes.
         ss.set_persist_evicted(false);
         ss.add(&generate_stmt_exec_info_4_test("digest5")); // evicts digest3
-        assert!(
-            never(Duration::from_millis(100), || storage.evicted().len() != 2),
-            "evicted count should remain 2 after disabling"
-        );
+        tidb_goruntime::testify::never(|| storage.evicted().len() != 2, Duration::from_millis(100), Duration::from_millis(10));
 
         ss.close();
         reset_time_now();
@@ -1817,11 +1784,7 @@ mod tests {
         std::fs::write(&other, "keep").unwrap();
         let (_, writer) = full_statement_log(dir.path(), |cfg| cfg.file_max_days = 1);
         writer.write_line("the line that rotates");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while expired.exists() {
-            assert!(std::time::Instant::now() < deadline, "the aged backup must be pruned");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventuallyf(|| !expired.exists(), std::time::Duration::from_secs(30), std::time::Duration::from_millis(5), "the aged backup must be pruned");
         assert!(other.exists());
     }
 

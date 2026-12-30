@@ -1619,7 +1619,6 @@ pub(crate) fn prepare_accepted_stream(stream: &ClientSocket) -> Result<(), SqlNo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::QuerySession;
     use crate::node_config::MemoryArbitratorConfig;
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr};
@@ -1661,7 +1660,7 @@ mod tests {
     fn cluster_lifecycle_batch_unclaimed_identity_closes_before_handshake() {
         struct LostFactory(Arc<tidb_domain::server_id::ServerIdAuthority>);
         impl QuerySessionFactory for LostFactory {
-            type Session = UnusedSession;
+            type Session = crate::domain_test_support::NoSession;
             fn open_session(&self, _: SessionContext) -> Result<Self::Session, MysqlError> {
                 panic!("unclaimed identity must not authenticate a session")
             }
@@ -1700,29 +1699,10 @@ mod tests {
         assert_eq!(tracker.accepted(), 0);
     }
 
-    struct UnusedSession;
-
-    impl QuerySession for UnusedSession {
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-            // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
-        }
-
-        fn execute_stmt<'a>(
-            &'a mut self,
-            _sql: &str,
-            _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-            panic!("the drain regression never completes authentication")
-        }
-    }
-
     struct UnusedFactory;
 
     impl QuerySessionFactory for UnusedFactory {
-        type Session = UnusedSession;
+        type Session = crate::domain_test_support::NoSession;
 
         fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
             panic!("the drain regression never completes authentication")
@@ -1899,11 +1879,7 @@ mod tests {
         });
 
         let stalled_client = TcpStream::connect(address).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while tracker.active() != 1 {
-            assert!(Instant::now() < deadline, "first worker did not start");
-            tidb_goruntime::proc::sleep(Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| tracker.active() == 1, Duration::from_secs(2), Duration::from_millis(1), "first worker did not start");
         let failed_setup_client = TcpStream::connect(address).unwrap();
         server.join().unwrap().unwrap();
 
@@ -2090,11 +2066,7 @@ mod tests {
         assert!(!SERVER_HEALTH.load(Ordering::Acquire), "server should not be healthy");
         let shutdown = node.shutdown_handle();
         let server = std::thread::spawn(move || node.run());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !SERVER_HEALTH.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "server should be healthy");
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventuallyf(|| SERVER_HEALTH.load(Ordering::Acquire), Duration::from_secs(5), Duration::from_millis(5), "server should be healthy");
         shutdown.shutdown();
         server.join().unwrap().unwrap();
         assert!(!SERVER_HEALTH.load(Ordering::Acquire));
@@ -2172,11 +2144,7 @@ mod tests {
         // returns without ever handing a socket to a worker.
         let tracker = node.tracker();
         let server = std::thread::spawn(move || node.serve_connections(1).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !server.is_finished() {
-            assert!(Instant::now() < deadline, "shutdown did not stop admission");
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventuallyf(|| server.is_finished(), Duration::from_secs(2), Duration::from_millis(5), "shutdown did not stop admission");
         server.join().unwrap();
         assert_eq!(tracker.accepted(), 0);
     }

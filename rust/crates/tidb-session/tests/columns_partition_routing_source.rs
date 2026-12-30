@@ -2,28 +2,8 @@
 //! rows land by string comparison and list membership respectively, and
 //! partition-qualified reads agree.
 
+use crate::support::text_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                        tidb_datatype::Datum::String(string) => String::from_utf8_lossy(string.bytes()).into_owned(),
-                        tidb_datatype::Datum::Int(i) => format!("{i}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 #[test]
 fn string_typed_partition_columns_route() {

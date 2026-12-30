@@ -44,12 +44,12 @@ fn test_runaway_scalar_subquery_cache_hit() {
     tk.must_get_err_code(sql, tidb_errno::errcode::ErrResourceGroupQueryRunawayInterrupted);
     // The cache admits an entry in the background: until it has, the INSERT
     // scans the keys again and is rejected again.
-    eventually("the INSERT reads the cached scan", || match tk.exec(sql) {
+    tidb_goruntime::testify::eventuallyf(|| match tk.exec(sql) {
         Ok(_) => true,
         Err(error) => {
             assert_eq!(error.code, tidb_errno::errcode::ErrResourceGroupQueryRunawayInterrupted, "{error}");
             false
         }
-    });
+    }, std::time::Duration::from_secs(5), std::time::Duration::from_millis(10), "the INSERT reads the cached scan");
     tk.must_query("select * from dst").check(["7260"]);
 }

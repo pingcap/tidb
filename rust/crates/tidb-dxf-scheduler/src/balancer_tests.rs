@@ -14,6 +14,7 @@
 
 //! Go `balancer_test.go`.
 
+use crate::slots::tests::slots;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,10 +30,6 @@ use crate::{NodeManager, Scheduler, SlotManager, TaskManager};
 
 fn st(id: i64, exec_id: &str, state: &SubtaskState) -> SubtaskBase {
     SubtaskBase { id, exec_id: exec_id.to_owned(), state: state.clone(), ..SubtaskBase::default() }
-}
-
-fn slots(entries: &[(&str, isize)]) -> HashMap<String, isize> {
-    entries.iter().map(|(id, n)| ((*id).to_owned(), *n)).collect()
 }
 
 fn strs(ids: &[&str]) -> Vec<String> {

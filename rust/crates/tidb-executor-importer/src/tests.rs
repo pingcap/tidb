@@ -1,6 +1,6 @@
 use super::*;
 
-fn import(sql: &str) -> ImportIntoStmt {
+pub(crate) fn import(sql: &str) -> ImportIntoStmt {
     let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse(sql).unwrap() else {
         panic!()
     };
@@ -295,19 +295,14 @@ fn mapping_table() -> tidb_table::tables::TableCommon {
         ["a", "b"]
             .into_iter()
             .enumerate()
-            .map(|(offset, name)| tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: offset as i64 + 1,
-                    offset: offset as i64,
-                    name: tidb_ast::CiString::new(name),
-                    field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Long),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..Default::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            })
+            .map(|(offset, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: offset as i64 + 1,
+                offset: offset as i64,
+                name: tidb_ast::CiString::new(name),
+                field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Long),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..Default::default()
+            })))
             .collect(),
     )
 }

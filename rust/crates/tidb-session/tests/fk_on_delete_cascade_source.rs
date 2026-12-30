@@ -3,18 +3,10 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_integer_rows as rows;
+use crate::support::tagged_rows as rows;
 
 fn setup(session: &mut Session) {
-    session.run("create table p (id int primary key)").unwrap();
-    session
-        .run(
-            "create table c (id int primary key, pid int, \
-             foreign key (pid) references p(id) on delete cascade)",
-        )
-        .unwrap();
-    session.run("insert into p values (1), (2)").unwrap();
-    session.run("insert into c values (1, 1), (2, 1), (3, 2)").unwrap();
+    crate::support::create_family(session, "cascade");
 }
 
 #[test]

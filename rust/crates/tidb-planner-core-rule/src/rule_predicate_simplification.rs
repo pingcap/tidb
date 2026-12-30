@@ -700,6 +700,7 @@ pub fn predicate_simplification(ctx: &RuleContext<'_>, mut plan: LogicalPlan) ->
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
     use tidb_exprctx::NoColumns;
 
@@ -717,32 +718,6 @@ mod tests {
 
     fn integer(value: i64) -> Expression {
         Expression::Constant(Constant::new(Datum::Int(value), integer_type()))
-    }
-
-    fn function(name: &str, args: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::Tiny),
-            args,
-        ).unwrap()
-    }
-
-    struct WarningContext {
-        level: tidb_exprctx::Level,
-        warnings: std::cell::RefCell<Vec<(u16, String)>>,
-    }
-
-    impl tidb_exprctx::Columns for WarningContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> tidb_exprctx::Level {
-            self.level
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
     }
 
     #[test]
@@ -765,11 +740,11 @@ mod tests {
             let parameter = Expression::Constant(parameter);
             // Classification is guarded, but Go IsConstFalse reads the bound value.
             assert_eq!(predicate_type(&ctx, &parameter).1, PredicateType::Other);
-            let scalar = function("eq", vec![column(1), integer(7)]);
-            let remaining = function("eq", vec![column(2), integer(8)]);
+            let scalar = new_function_with_mock_ctx("eq", vec![column(1), integer(7)]);
+            let remaining = new_function_with_mock_ctx("eq", vec![column(2), integer(8)]);
             let result = prune_empty_or_branches(
                 &ctx,
-                vec![scalar, function("or", vec![parameter, remaining.clone()])],
+                vec![scalar, new_function_with_mock_ctx("or", vec![parameter, remaining.clone()])],
             );
             assert_eq!(result.len(), 2);
             assert!(
@@ -837,12 +812,12 @@ mod tests {
     fn redundant_or_retains_conjunction_branches_after_recursive_cleanup() {
         let allocator = PlanIdAllocator::new();
         let ctx = test_context(&allocator);
-        let a = function("eq", vec![column(1), integer(1)]);
-        let b = function("eq", vec![column(2), integer(2)]);
-        let leaf = function("eq", vec![column(3), integer(3)]);
-        let conjunction = function(
+        let a = new_function_with_mock_ctx("eq", vec![column(1), integer(1)]);
+        let b = new_function_with_mock_ctx("eq", vec![column(2), integer(2)]);
+        let leaf = new_function_with_mock_ctx("eq", vec![column(3), integer(3)]);
+        let conjunction = new_function_with_mock_ctx(
             "and",
-            vec![function("or", vec![a.clone(), a.clone()]), b.clone()],
+            vec![new_function_with_mock_ctx("or", vec![a.clone(), a.clone()]), b.clone()],
         );
         let original = compose_dnf_condition(vec![
             conjunction.clone(),
@@ -868,17 +843,17 @@ mod tests {
     fn join_simplification_preserves_filter_without_full_propagation() {
         let allocator = PlanIdAllocator::new();
         let ctx = test_context(&allocator);
-        let predicates = vec![function(
+        let predicates = vec![new_function_with_mock_ctx(
             "or",
             vec![
-                function(
+                new_function_with_mock_ctx(
                     "and",
                     vec![
-                        function("eq", vec![column(1), column(2)]),
-                        function("gt", vec![column(1), integer(7)]),
+                        new_function_with_mock_ctx("eq", vec![column(1), column(2)]),
+                        new_function_with_mock_ctx("gt", vec![column(1), integer(7)]),
                     ],
                 ),
-                function("eq", vec![column(3), integer(9)]),
+                new_function_with_mock_ctx("eq", vec![column(3), integer(9)]),
             ],
         )];
         let calls = std::cell::Cell::new(0);
@@ -922,10 +897,7 @@ mod tests {
             tidb_exprctx::Level::Warn,
             tidb_exprctx::Level::Ignore,
         ] {
-            let context = WarningContext {
-                level,
-                warnings: Default::default(),
-            };
+            let context = tidb_expropt::mock::Context::new(level);
             let allocator = PlanIdAllocator::new();
             let mut ctx = test_context(&allocator);
             ctx.eval_context = &context;
@@ -966,10 +938,7 @@ mod tests {
 
     #[test]
     fn short_circuit_preserves_go_conversion_order_and_cache_guard() {
-        let context = WarningContext {
-            level: tidb_exprctx::Level::Warn,
-            warnings: Default::default(),
-        };
+        let context = tidb_expropt::mock::Context::new(tidb_exprctx::Level::Warn);
         let allocator = PlanIdAllocator::new();
         let mut ctx = test_context(&allocator);
         ctx.eval_context = &context;
@@ -1002,10 +971,7 @@ mod tests {
 
     #[test]
     fn strict_short_circuit_retains_truncated_operands() {
-        let context = WarningContext {
-            level: tidb_exprctx::Level::Error,
-            warnings: Default::default(),
-        };
+        let context = tidb_expropt::mock::Context::new(tidb_exprctx::Level::Error);
         let allocator = PlanIdAllocator::new();
         let mut ctx = test_context(&allocator);
         ctx.eval_context = &context;
@@ -1037,10 +1003,10 @@ mod tests {
     fn logical_constants_and_in_not_equal_follow_go_order() {
         let allocator = PlanIdAllocator::new();
         let ctx = test_context(&allocator);
-        let comparison = function("eq", vec![column(1), integer(7)]);
+        let comparison = new_function_with_mock_ctx("eq", vec![column(1), integer(7)]);
         let conditions = apply_predicate_simplification(
             &ctx,
-            vec![function(
+            vec![new_function_with_mock_ctx(
                 "and",
                 vec![comparison, Expression::Constant(Constant::new_zero())],
             )],
@@ -1053,8 +1019,8 @@ mod tests {
         let conditions = apply_predicate_simplification(
             &ctx,
             vec![
-                function("in", vec![column(1), integer(1), integer(2), integer(3)]),
-                function("ne", vec![column(1), integer(2)]),
+                new_function_with_mock_ctx("in", vec![column(1), integer(1), integer(2), integer(3)]),
+                new_function_with_mock_ctx("ne", vec![column(1), integer(2)]),
             ],
             false,
             None,

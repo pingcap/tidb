@@ -54,6 +54,8 @@ pub use arbitrator::{
     DEF_TASK_TICK_DUR, ERR_ARBITRATE_FAIL, MAX_ARBITRATOR_MODE,
 };
 pub use arbitrator_utils::{hash_even_num, hash_str};
+#[cfg(any(test, feature = "intest"))]
+pub use mem_state_recorder::NoRecorder;
 pub use mem_state_recorder::{
     parse_soft_limit_text, parse_work_mode_text, runtime_mem_state_recorder_file_path,
     RuntimeMemStateRecorder,

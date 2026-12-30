@@ -23,26 +23,7 @@ use tidb_gcworker::node::NodeGcSessions;
 use tidb_gcworker::seams::GcSessionFactory;
 use tidb_ddl::ddl_delete_range::DelRangeTask;
 use tidb_session::domain::cluster_session_node::DomainSessions as _;
-use tidb_session::domain::configured_user_store::ConfiguredUserStore;
-use tidb_domain_core::node_config::{NodeConfig, NodeOptions};
-use tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test;
-use tidb_session::domain::unistore_node::UnistoreClusterStack;
-
-fn unistore_stack() -> UnistoreClusterStack {
-    let config = NodeConfig::with_defaults(
-        |config| {
-            config.store = tidb_config::store::StoreType("unistore".to_owned());
-            config.port = 0;
-        },
-        NodeOptions::default(),
-    )
-    .expect("node config");
-    let users = Arc::new(
-        ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
-            .expect("configured user store"),
-    );
-    unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack")
-}
+use tidb_session::domain::mock_store::unistore_stack_for_test;
 
 /// The GC worker's sessions run Go's statements against the node: the
 /// `mysql.tidb` load and upsert (`loadValueFromSysTable`,
@@ -52,7 +33,7 @@ fn unistore_stack() -> UnistoreClusterStack {
 /// the tables up.
 #[test]
 fn gc_worker_sessions_run_gos_system_table_statements() {
-    let stack = unistore_stack();
+    let stack = unistore_stack_for_test();
     let sessions = NodeGcSessions::new(
         &stack.factory,
         Arc::new(|_| Ok(None)),

@@ -80,22 +80,6 @@ impl KvIterator for MapIterator {
     }
 }
 
-struct OwnedGetter {
-    values: BTreeMap<Key, Vec<u8>>,
-}
-
-impl Getter for OwnedGetter {
-    type Error = TestError;
-
-    fn get(&mut self, key: &Key, _options: GetOptions) -> Result<ValueEntry, Self::Error> {
-        self.values
-            .get(key)
-            .cloned()
-            .map(|value| ValueEntry::new(value, 0))
-            .ok_or(TestError::NotFound)
-    }
-}
-
 struct Stage {
     handle: StagingHandle,
     before_values: BTreeMap<Key, Vec<u8>>,
@@ -156,7 +140,7 @@ impl FakeBackend {
 impl MemBufferBackend for FakeBackend {
     type Error = TestError;
     type Iter = MapIterator;
-    type SnapshotGetter = OwnedGetter;
+    type SnapshotGetter = Snapshot;
 
     fn len(&self) -> usize {
         self.values.len()
@@ -316,7 +300,7 @@ impl MemBufferBackend for FakeBackend {
     }
 
     fn snapshot_getter(&mut self) -> Self::SnapshotGetter {
-        OwnedGetter {
+        Snapshot {
             values: self.values.clone(),
         }
     }

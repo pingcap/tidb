@@ -23,13 +23,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::support::{run_query, run_write, write_packet};
 use tidb_mysql::consts::{ComInitDB, ComResetConnection};
 use tidb_protocol::{DEFAULT_MAX_ALLOWED_PACKET, PacketReader};
 use tidb_server::{ConnectionCancellation, ConnectionTracker, serve_mysql_connection};
 use tidb_session::domain::mock_store::MockStoreDomain;
 
 use crate::grants_wire_protocol_source::{
-    run_query, run_query_expect_error, run_write, try_authenticate, users, write_packet,
+    run_query_expect_error, try_authenticate, users,
 };
 
 const TABLE_ACCESS_DENIED: u16 = 1142;

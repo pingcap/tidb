@@ -17,59 +17,17 @@
 #![allow(non_snake_case)]
 
 // Runs on jemalloc, as the server binary does.
+use tidb_layered_io::mock::MemoryFile;
 use tidb_jemalloc as _;
 
 use std::hint::black_box;
-use std::io::{self, Write};
-use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
+use std::io::Write;
 use std::time::Instant;
 use tidb_checksum as checksum;
 use tidb_encrypt as encrypt;
-use tidb_layered_io::{CloseWrite, ReadAt, ReadAtResult};
+use tidb_layered_io::ReadAt;
 
 const ITERATIONS: usize = 1_000_000;
-
-#[derive(Clone, Default)]
-struct MemoryFile(Arc<Mutex<Vec<u8>>>);
-
-impl Write for MemoryFile {
-    fn write(&mut self, source: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .expect("memory file")
-            .extend_from_slice(source);
-        Ok(source.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl CloseWrite for MemoryFile {
-    fn close(self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl ReadAt for MemoryFile {
-    fn read_at(&self, destination: &mut [u8], offset: i64) -> ReadAtResult {
-        let bytes = self.0.lock().expect("memory file");
-        if offset < 0 || offset as usize > bytes.len() {
-            return ReadAtResult::eof(0);
-        }
-        let copied = destination
-            .len()
-            .min(bytes.len().saturating_sub(offset as usize));
-        destination[..copied].copy_from_slice(&bytes[offset as usize..offset as usize + copied]);
-        if copied < destination.len() {
-            ReadAtResult::eof(copied)
-        } else {
-            ReadAtResult::ok(copied)
-        }
-    }
-}
 
 fn measure(name: &str, logical_len: usize, reader: impl ReadAt) {
     let started = Instant::now();

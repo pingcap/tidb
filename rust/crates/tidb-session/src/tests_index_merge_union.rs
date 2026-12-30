@@ -17,15 +17,8 @@
 //! clustered composite primary key, ranged over the PRIMARY index's columns,
 //! and keeps a partial whose range is empty.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{plan_tree, row_text};
 use crate::Session;
-
-fn plan_tree(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(&format!("explain format='plan_tree' {sql}")))
-        .into_iter()
-        .map(|row| format!("{} {} {}", row[0].trim(), row[2], row[3]))
-        .collect()
-}
 
 /// `planner/core/casetest/index/index.test`'s clustered `t1`: each OR branch
 /// on the primary key is a TableRangeScan partial, as TiDB records. Before,

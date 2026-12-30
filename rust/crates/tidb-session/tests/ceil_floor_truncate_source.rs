@@ -5,7 +5,7 @@
 
 use tidb_session::Session;
 
-use crate::support::decimal_integer_rows_with_sql as rows;
+use crate::support::tagged_rows as rows;
 
 #[test]
 fn rounding_direction_edges() {

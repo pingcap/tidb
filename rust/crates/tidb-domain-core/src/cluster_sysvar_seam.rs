@@ -224,7 +224,7 @@ mod reloader_tests {
 
     #[test]
     fn a_reload_pass_publishes_a_fresh_read_into_the_live_table() {
-        if tidb_test_isolation::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let live = GlobalSysvars::new();
@@ -244,10 +244,7 @@ mod reloader_tests {
         .expect("a nonzero interval spawns");
         // Wait for at least one pass rather than a fixed sleep: the interval
         // is short, but a loaded CI box can still be slower than one tick.
-        let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
-        while calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(StdDuration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventually(|| calls.load(Ordering::SeqCst) != 0, StdDuration::from_secs(2), StdDuration::from_millis(2));
         reloader.shutdown().expect("shutdown joins cleanly");
         assert!(calls.load(Ordering::SeqCst) >= 1);
         assert_eq!(live.get("require_secure_transport").as_deref(), Ok("ON"));
@@ -280,7 +277,7 @@ mod reloader_tests {
 
     #[test]
     fn a_failed_read_leaves_the_live_table_untouched() {
-        if tidb_test_isolation::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let live = GlobalSysvars::new();
@@ -292,10 +289,7 @@ mod reloader_tests {
             Box::new(|| Err("cluster unreachable".to_owned())),
         )
         .expect("a nonzero interval spawns");
-        let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
-        while reloader.stats().failures == 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(StdDuration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventually(|| reloader.stats().failures != 0, StdDuration::from_secs(2), StdDuration::from_millis(2));
         reloader.shutdown().expect("shutdown joins cleanly");
         assert_eq!(live.get("autocommit").as_deref(), Ok("OFF"));
         assert!(reloader.stats().failures >= 1);

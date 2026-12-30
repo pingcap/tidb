@@ -65,12 +65,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::rows;
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 /// `h` is the handle, `k` the indexed column, `v` a column the index does NOT
 /// carry -- so `select h, v ... use index(ki)` is a double read (Go's

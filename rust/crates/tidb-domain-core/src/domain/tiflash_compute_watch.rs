@@ -87,11 +87,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     fn wait_for(count: &AtomicUsize, at_least: usize) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while count.load(SeqCst) < at_least {
-            assert!(std::time::Instant::now() < deadline, "{} of {at_least}", count.load(SeqCst));
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| count.load(SeqCst) >= at_least, Duration::from_secs(30), Duration::from_millis(1), at_least);
     }
 
     /// The list is dropped at every interval and on every change of the key,

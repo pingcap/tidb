@@ -23,7 +23,8 @@
 
 use tidb_ddl_build::table_info_build::build_table_info_from_ast;
 use tidb_model::table_info::TableInfo;
-use tidb_schemacmp::{decode_column_field_types, encode, IncompatibleError, Table};
+use tidb_schemacmp::{decode_column_field_types, encode, Table};
+use crate::support::assert_regexp;
 
 fn to_table_info(create_table_stmt: &str) -> TableInfo {
     let statement = tidb_parser::parse(create_table_stmt).expect("the test SQL parses");
@@ -75,14 +76,6 @@ fn check_decode_field_types(info: &TableInfo, tt: &Table) {
             .expect("every column decodes");
         assert_eq!(typ, &col.field_type);
     }
-}
-
-fn assert_regexp(pattern: &str, error: &IncompatibleError) {
-    let re = regex::Regex::new(pattern).expect("the Go test pattern compiles");
-    assert!(
-        re.is_match(&error.to_string()),
-        "error {error:?} does not match {pattern:?}"
-    );
 }
 
 fn table_eq(a: &Table, b: &Table) -> bool {

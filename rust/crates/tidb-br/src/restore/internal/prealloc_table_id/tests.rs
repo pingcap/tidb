@@ -23,7 +23,7 @@ use tidb_model::{DBInfo, GoShared, PartitionDefinition, PartitionInfo, TableInfo
 use super::*;
 
 /// Go `testAllocator`.
-struct TestAllocator(Cell<i64>);
+pub(in crate::restore::internal) struct TestAllocator(pub(in crate::restore::internal) Cell<i64>);
 
 impl GlobalIdAllocator for TestAllocator {
     fn get_global_id(&self) -> Result<i64> {

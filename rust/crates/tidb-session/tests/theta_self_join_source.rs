@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_integer_rows_60 as rows;
+use crate::support::try_tagged_60 as rows;
 
 #[test]
 fn inequality_self_join_pairs() {

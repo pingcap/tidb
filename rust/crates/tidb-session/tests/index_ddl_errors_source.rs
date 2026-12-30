@@ -4,31 +4,8 @@
 //! doesn't exist"), and SHOW INDEX lists the PRIMARY entry with the
 //! non-unique flag and the secondary index with NonUnique=1.
 
+use crate::support::text_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(bytes) => {
-                            String::from_utf8_lossy(bytes).into_owned()
-                        }
-                        tidb_datatype::Datum::String(string) => {
-                            String::from_utf8_lossy(string.bytes()).into_owned()
-                        }
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 fn setup(session: &mut Session) {
     session.run("create table t (a int primary key, b int)").unwrap();

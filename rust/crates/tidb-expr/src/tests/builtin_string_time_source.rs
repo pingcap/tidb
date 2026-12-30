@@ -23,115 +23,11 @@
 
 use super::*;
 use crate::expression::Expression;
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Barrier;
 use tidb_ast::{QueryStmt, SelectField, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, MySqlDuration, SessionTimeZone, Time, TimeType};
-
-/// A [`Columns`] stub modeling the statement state Go's packet-sig tests
-/// construct by hand: `max_allowed_packet` lowered to a known bound plus
-/// warning-class statement flags, so packet/truncate events surface through
-/// [`Columns::append_warning`] instead of aborting.
-struct PacketWarnCtx {
-    max_allowed_packet: u64,
-    warnings: RefCell<Vec<(u16, String)>>,
-}
-
-impl PacketWarnCtx {
-    fn new(max_allowed_packet: u64) -> Self {
-        Self {
-            max_allowed_packet,
-            warnings: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn drain(&self) -> Vec<(u16, String)> {
-        self.warnings.borrow_mut().drain(..).collect()
-    }
-}
-
-impl Columns for PacketWarnCtx {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn max_allowed_packet(&self) -> u64 {
-        self.max_allowed_packet
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-
-    // Go's mock context answers best-effort values plus a warning under
-    // `WithIgnoreTruncateErr`; Warn is this crate's matching level.
-    fn truncate_level(&self) -> Level {
-        Level::Warn
-    }
-
-    fn strict_sql_mode(&self) -> bool {
-        false
-    }
-}
-
-/// The fixed statement clock Go's dynamic-clock tests replace with
-/// `time.Now()`: UTC zone, one pinned instant, zero sub-microsecond nanos so
-/// truncation and rounding rules stay separable.
-#[derive(Clone)]
-struct UtcClockCtx {
-    secs: i64,
-    nanos: u32,
-    warnings: RefCell<Vec<(u16, String)>>,
-}
-
-impl UtcClockCtx {
-    fn new(secs: i64) -> Self {
-        Self {
-            secs,
-            nanos: 0,
-            warnings: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn with_nanos(secs: i64, nanos: u32) -> Self {
-        Self {
-            nanos,
-            ..Self::new(secs)
-        }
-    }
-
-    fn drain(&self) -> Vec<(u16, String)> {
-        self.warnings.borrow_mut().drain(..).collect()
-    }
-}
-
-impl Columns for UtcClockCtx {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((self.secs, self.nanos, 0))
-    }
-
-    fn time_zone(&self) -> SessionTimeZone {
-        SessionTimeZone::utc()
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-
-    fn truncate_level(&self) -> Level {
-        Level::Warn
-    }
-
-    fn strict_sql_mode(&self) -> bool {
-        false
-    }
-}
 
 /// Renders one Datum the way Go's `d.GetString()` test helper would print:
 /// SQL NULL shows as a marker so value assertions cannot pass accidentally.
@@ -288,7 +184,7 @@ fn test_rpad() {
 /// is an unmodeled facet rather than approximated behavior.
 #[test]
 fn test_rpad_sig() {
-    let ctx = PacketWarnCtx::new(1000);
+    let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1000);
     let varchar = || FieldType::new(FieldTypeCode::VarString);
 
     assert_eq!(
@@ -305,7 +201,7 @@ fn test_rpad_sig() {
         .unwrap(),
         Datum::new_string_datum("abc123")
     );
-    assert_eq!(ctx.drain(), vec![]);
+    assert_eq!(ctx.warnings.take(), vec![]);
 
     assert_eq!(
         eval_scalar(
@@ -322,7 +218,7 @@ fn test_rpad_sig() {
         Datum::Null
     );
     assert_eq!(
-        ctx.drain(),
+        ctx.warnings.take(),
         vec![(
             1301_u16,
             "Result of rpad() was larger than max_allowed_packet (1000) - truncated".to_owned()
@@ -338,7 +234,7 @@ fn test_rpad_sig() {
 /// propagates without touching the packet budget.
 #[test]
 fn insert_of_character_strings_respects_the_packet_limit() {
-    let ctx = PacketWarnCtx::new(3);
+    let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(3);
     let eval = |args: [Datum; 4]| {
         let codes = [
             FieldTypeCode::VarString,
@@ -368,7 +264,7 @@ fn insert_of_character_strings_respects_the_packet_limit() {
         ]),
         Datum::new_string_datum("abd")
     );
-    assert_eq!(ctx.drain(), vec![]);
+    assert_eq!(ctx.warnings.take(), vec![]);
     assert_eq!(
         eval([
             Datum::new_string_datum("abc"),
@@ -379,7 +275,7 @@ fn insert_of_character_strings_respects_the_packet_limit() {
         Datum::Null
     );
     assert_eq!(
-        ctx.drain(),
+        ctx.warnings.take(),
         vec![(
             1301_u16,
             "Result of insert() was larger than max_allowed_packet (3) - truncated".to_owned()
@@ -394,7 +290,7 @@ fn insert_of_character_strings_respects_the_packet_limit() {
         ]),
         Datum::new_string_datum("abc")
     );
-    assert_eq!(ctx.drain(), vec![]);
+    assert_eq!(ctx.warnings.take(), vec![]);
     for args in [
         [
             Datum::Null,
@@ -423,7 +319,7 @@ fn insert_of_character_strings_respects_the_packet_limit() {
     ] {
         assert_eq!(eval(args), Datum::Null);
     }
-    assert_eq!(ctx.drain(), vec![]);
+    assert_eq!(ctx.warnings.take(), vec![]);
 }
 
 /// Go `pkg/expression/builtin_string_test.go:2014 TestLoadFile`. Every path
@@ -643,7 +539,7 @@ fn test_from_base64_sig() {
         (long_input, 70_u64, Some(decoded.clone())),
         (long_input, 69_u64, None),
     ] {
-        let ctx = PacketWarnCtx::new(max_packet);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(max_packet);
         let result = crate::tests::eval_builtin_func(
             "FROM_BASE64",
             &[Datum::new_string_datum(input.to_owned())],
@@ -654,12 +550,12 @@ fn test_from_base64_sig() {
         match expected {
             Some(expected) => {
                 assert_eq!(result, Datum::new_bytes_datum(expected), "packet={max_packet}");
-                assert!(ctx.drain().is_empty(), "packet={max_packet}");
+                assert!(ctx.warnings.take().is_empty(), "packet={max_packet}");
             }
             None => {
                 assert_eq!(result, Datum::Null, "packet={max_packet}");
                 assert_eq!(
-                    ctx.drain(),
+                    ctx.warnings.take(),
                     vec![(
                         1301,
                         format!(
@@ -889,7 +785,7 @@ fn test_to_base64_sig_packet_boundaries() {
         (triple.into(), 258, true),
     ];
     for (payload, packet, is_null) in rows {
-        let ctx = PacketWarnCtx::new(packet);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(packet);
         let got = eval_scalar(
             "to_base64",
             FieldType::new(FieldTypeCode::VarString),
@@ -902,10 +798,10 @@ fn test_to_base64_sig_packet_boundaries() {
         .unwrap();
         if is_null {
             assert_eq!(got, Datum::Null, "packet {packet}");
-            assert_eq!(ctx.drain().len(), 1, "exactly one 1301 warning");
+            assert_eq!(ctx.warnings.take().len(), 1, "exactly one 1301 warning");
         } else {
             assert!(got != Datum::Null, "packet {packet}");
-            assert_eq!(ctx.drain(), vec![], "no warnings allowed");
+            assert_eq!(ctx.warnings.take(), vec![], "no warnings allowed");
             // And when it is NOT null the text matches the source's expected
             // encoding including its embedded newline columns.
             let _ = alphabet;
@@ -1009,7 +905,7 @@ fn test_weight_string_binary_cut_warning() {
             "Truncated incorrect BINARY(2) value: '中'",
         ),
     ] {
-        let ctx = PacketWarnCtx::new(64 << 20);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(64 << 20);
         let rewritten = chunk_rewrite(expr).expect("WEIGHT_STRING rewrites");
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
         chunk.set_num_virtual_rows(1);
@@ -1022,7 +918,7 @@ fn test_weight_string_binary_cut_warning() {
             .collect::<Vec<_>>();
         assert_eq!(result, Datum::new_bytes_datum(expected), "{expr}");
         assert_eq!(
-            ctx.drain(),
+            ctx.warnings.take(),
             vec![(1292, warning.to_owned())],
             "{expr} warning"
         );
@@ -1193,7 +1089,7 @@ fn test_format_values_and_number_side_truncate_warnings() {
     // formatTests1 value rows are carried verbatim by
     // builtin_ext::string2::format_matches_go_source_vectors; only their
     // warning halves are split between this fn and the gap below.
-    let ctx = PacketWarnCtx::new(64 << 20);
+    let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(64 << 20);
     for (number, precision, want) in [
         ("12332.123444", "4", Some("12,332.1234")),
         ("-12332.123444", "4", Some("-12,332.1234")),
@@ -1220,7 +1116,7 @@ fn test_format_values_and_number_side_truncate_warnings() {
         )
         .unwrap();
         assert_eq!(got_text(&got), want.unwrap(), "{number}/{precision}");
-        ctx.drain();
+        ctx.warnings.take();
     }
     // Truncated-number rows raise exactly ONE ErrTruncatedWrongVal-class
     // (1292) warning apiece; clean rows raise none.
@@ -1240,7 +1136,7 @@ fn test_format_values_and_number_side_truncate_warnings() {
             ],
             &ctx,
         );
-        ctx.drain()
+        ctx.warnings.take()
     };
     assert_eq!(
         warnings_of("12332.123444", "4"),
@@ -1290,7 +1186,7 @@ fn test_format_precision_side_truncate_warning_counts() {
         ("1", "", &["Truncated incorrect INTEGER value: ''"][..]),
     ];
     for (number, precision, expected_messages) in rows {
-        let ctx = PacketWarnCtx::new(64 << 20);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(64 << 20);
         let got = eval_scalar(
             "format",
             FieldType::new(FieldTypeCode::VarString),
@@ -1308,7 +1204,7 @@ fn test_format_precision_side_truncate_warning_counts() {
         )
         .unwrap();
         assert!(!got.is_null(), "FORMAT({number:?}, {precision:?})");
-        let warnings = ctx.drain();
+        let warnings = ctx.warnings.take();
         let expected = expected_messages
             .into_iter()
             .map(|message| (1292, (*message).to_owned()))
@@ -1588,22 +1484,6 @@ impl tidb_expropt::AdvisoryLockContext for LockSession {
     }
 }
 
-impl Columns for LockSession {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn get_optional_prop_provider(
-        &self,
-        key: tidb_exprctx::OptionalEvalPropKey,
-    ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-        (key == tidb_exprctx::OptionalEvalPropKey::AdvisoryLock).then(|| {
-            std::sync::Arc::new(tidb_expropt::AdvisoryLockPropProvider::new(std::sync::Arc::new(LockSession)))
-                as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
-        })
-    }
-}
-
 /// Go `pkg/expression/builtin_test.go:142 TestLock`. The statement context
 /// carries the advisory-lock provider in Go (`expropt.AdvisoryLockPropProvider`);
 /// the port evaluates the rewritten chunk-tier calls against an equivalent
@@ -1623,7 +1503,7 @@ fn test_lock() {
         };
         crate::column_resolver::rewrite_expr(expr)
             .expect("rewrites")
-            .eval(&LockSession, tidb_chunk::row::Row::empty())
+            .eval(&tidb_expropt::mock::Context::default().with_advisory_locks(LockSession), tidb_chunk::row::Row::empty())
             .unwrap()
     };
     assert_eq!(
@@ -1752,49 +1632,21 @@ fn test_date_delimiter_table() {
 /// this batch pins those mode-dependent rows through an explicit SQL-mode ctx.
 #[test]
 fn test_date_zero_value_mode_rows() {
-    struct DateModeCtx {
-        modes: tidb_datatype::DateModes,
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-
-    impl Columns for DateModeCtx {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn date_modes(&self) -> tidb_datatype::DateModes {
-            self.modes
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
-    let relaxed = DateModeCtx {
-        modes: tidb_datatype::DateModes {
+    let relaxed = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
             no_zero_date: false,
             no_zero_in_date: false,
             allow_invalid_dates: false,
-        },
-        warnings: RefCell::new(Vec::new()),
-    };
-    let no_zero_date = DateModeCtx {
-        modes: tidb_datatype::DateModes {
+        });
+    let no_zero_date = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
             no_zero_date: true,
             no_zero_in_date: false,
             allow_invalid_dates: false,
-        },
-        warnings: RefCell::new(Vec::new()),
-    };
-    let no_zero_in_date = DateModeCtx {
-        modes: tidb_datatype::DateModes {
+        });
+    let no_zero_in_date = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
             no_zero_date: false,
             no_zero_in_date: true,
             allow_invalid_dates: false,
-        },
-        warnings: RefCell::new(Vec::new()),
-    };
+        });
 
     // Go's IgnoreZeroInDate arm preserves zero calendar fields through DATE.
     for input in [
@@ -1891,7 +1743,7 @@ fn test_clock_parts_and_invalid_time_warning() {
     ] {
         assert_eq!(e(&format!("{func}({broken})")), want);
     }
-    let clock = UtcClockCtx::new(0);
+    let clock = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(0, 0, 0);
     let got = crate::tests::eval_builtin_func(
         "TIME",
         &[Datum::new_string_datum("2011-11-11 10:10:10.11.12")],
@@ -1902,7 +1754,7 @@ fn test_clock_parts_and_invalid_time_warning() {
     // `ParseDuration` falls back to `ParseDatetime`, which keeps the clock,
     // appends its own truncation warning, and rounds at the text's FSP (5).
     assert_eq!(got_text(&got), "10:10:10.12000");
-    let drained = clock.drain();
+    let drained = clock.warnings.take();
     assert_eq!(
         drained.len(),
         1,
@@ -1959,23 +1811,11 @@ fn test_time_values_and_result_type() {
 /// converting the value to NULL.
 #[test]
 fn test_day_of_month_zero_date_rows() {
-    struct IgnoreZeroDateCtx;
-
-    impl Columns for IgnoreZeroDateCtx {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn date_modes(&self) -> tidb_datatype::DateModes {
-            tidb_datatype::DateModes {
-                no_zero_date: false,
-                no_zero_in_date: true,
-                allow_invalid_dates: false,
-            }
-        }
-    }
-
-    let ctx = IgnoreZeroDateCtx;
+    let ctx = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
+        no_zero_date: false,
+        no_zero_in_date: true,
+        allow_invalid_dates: false,
+    });
     for input in [
         "0000-00-00",
         "2018-00-00",
@@ -2014,7 +1854,7 @@ fn test_date_format_zero_year_x_token() {
 /// source test itself.
 #[test]
 fn test_now_utc_timestamp_fixed_clock() {
-    let ctx = UtcClockCtx::new(1234);
+    let ctx = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(1234, 0, 0);
     // NOW(): truncation semantics, fractional seconds absent at default fsp.
     let now = crate::tests::eval_builtin_func("NOW", &[], &ctx).unwrap().unwrap();
     assert_eq!(got_text(&now), "1970-01-01 00:20:34");
@@ -2022,7 +1862,7 @@ fn test_now_utc_timestamp_fixed_clock() {
         !got_text(&now).contains('.'),
         "default fsp must not show a fraction"
     );
-    let half = UtcClockCtx::with_nanos(1234, 500_000_000);
+    let half = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(1234, 500_000_000, 0);
     let now6 = crate::tests::eval_builtin_func("NOW", &[Datum::Int(6)], &half)
         .unwrap()
         .unwrap();
@@ -2143,7 +1983,7 @@ fn test_add_time_sig_value_tables() {
     // numeric/truncate rows carries exactly one ErrTruncatedWrongVal-class
     // (1292) warning in master's accumulation bookkeeping.
     let null_at = |left: Datum, right: Datum| {
-        let local = UtcClockCtx::new(1234);
+        let local = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(1234, 0, 0);
         let got = eval_scalar(
             "addtime",
             FieldType::new(FieldTypeCode::VarString),
@@ -2155,7 +1995,7 @@ fn test_add_time_sig_value_tables() {
         )
         .unwrap();
         assert_eq!(got_text(&got), "<null>");
-        local.drain()
+        local.warnings.take()
     };
     let zeroes = |h: u32| Datum::Duration(duration_new(i64::from(h), 0, 0, 0));
     for (left, right) in [
@@ -2455,7 +2295,7 @@ fn test_add_sub_time_issue_56861_typed_tables() {
 /// TestIssue22206 upper bounds.
 #[test]
 fn test_from_unixtime_utc_fixed() {
-    let utc = UtcClockCtx::new(0);
+    let utc = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(0, 0, 0);
     let call = |args: Vec<Datum>| {
         crate::tests::from_unixtime(&args, &utc).map(|d| got_text(&d))
     };
@@ -2525,7 +2365,7 @@ fn test_from_unixtime_utc_fixed() {
 /// just below the half-up boundary and return a different microsecond.
 #[test]
 fn test_from_unixtime_real_uses_go_shortest_decimal_before_rounding() {
-    let utc = UtcClockCtx::new(0);
+    let utc = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(0, 0, 0);
     let result = crate::tests::eval_builtin_func("FROM_UNIXTIME", &[Datum::Real(1_451_606_400.0363455)], &utc)
         .unwrap()
         .unwrap();
@@ -2541,8 +2381,8 @@ fn test_from_unixtime_real_uses_go_shortest_decimal_before_rounding() {
 /// zero-argument CURRENT_TIME defaults to length 8.
 #[test]
 fn test_current_date_current_time_utc_time_clocks() {
-    let ctx = UtcClockCtx::new(1_234);
-    let half = UtcClockCtx::with_nanos(1_234, 500_000_000);
+    let ctx = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(1_234, 0, 0);
+    let half = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(1_234, 500_000_000, 0);
 
     assert_eq!(
         got_text(&crate::tests::eval_builtin_func("CURDATE", &[], &ctx).unwrap().unwrap()),
@@ -2565,7 +2405,7 @@ fn test_current_date_current_time_utc_time_clocks() {
         (vec![Datum::Int(3)], 12),
         (vec![Datum::Int(6)], 15),
     ] {
-        let ctx_local = UtcClockCtx::with_nanos(1_234, 500_000_000);
+        let ctx_local = tidb_expropt::mock::Context::default().with_location(SessionTimeZone::utc()).with_current_time(1_234, 500_000_000, 0);
         let text = got_text(
             &crate::tests::eval_builtin_func("CURRENT_TIME", &vals, &ctx_local)
                 .unwrap()

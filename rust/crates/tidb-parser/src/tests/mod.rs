@@ -238,3 +238,31 @@ mod user;
 mod util;
 mod view_source;
 mod with_parenthesized_source;
+
+pub(crate) fn assert_parser_case(sql: &str, expected: Option<&str>) {
+    match expected {
+        Some(expected) => assert_eq!(r(sql), expected, "source SQL: {sql}"),
+        None => assert!(parse(sql).is_err(), "source SQL unexpectedly parsed: {sql}"),
+    }
+}
+
+/// One row of a Go parser table: the SQL, whether it parses, the restored text.
+pub(crate) type Case = (&'static str, bool, &'static str);
+
+pub(crate) fn assert_cases(cases: &[Case]) {
+    for (sql, accepted, expected) in cases {
+        match (parse(sql), accepted) {
+            (Ok(statement), true) => {
+                assert_eq!(statement.restore(), *expected, "source SQL: {sql}")
+            }
+            (Err(_), false) => {}
+            (Ok(statement), false) => {
+                panic!(
+                    "Go rejects but Rust accepted {sql}: {}",
+                    statement.restore()
+                )
+            }
+            (Err(error), true) => panic!("Go accepts but Rust rejected {sql}: {error:?}"),
+        }
+    }
+}

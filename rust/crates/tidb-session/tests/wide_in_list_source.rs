@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_integer_rows as rows;
+use crate::support::tagged_rows as rows;
 
 #[test]
 fn wide_in_list_matches_half() {

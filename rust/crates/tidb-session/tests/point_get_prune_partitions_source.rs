@@ -18,18 +18,12 @@
 //! hides it (`IDsInDDLToIgnore`). Expected values were read from a Go master
 //! testkit probe driving the same `beforeRunOneJobStep` hook.
 
+use crate::partition_db_partition_ddl_source::observe;
 use crate::support::testkit::TestKit;
 use tidb_model::{ActionType, SchemaState};
 
 const EXPLAIN: &str = "explain format='brief' select a from t partition(p1) where _tidb_rowid = 2";
 const POINT: &str = "select a from t partition(p1) where _tidb_rowid = 2";
-
-fn observe(tk: &mut TestKit, sql: &str) -> String {
-    match tk.exec_rs(sql) {
-        (_, Some(error)) => format!("ERR {}", error.error_string()),
-        (rs, None) => format!("{:?}", rs.rows()),
-    }
-}
 
 /// `(state, explain access object, point rows)` per job step of `ddl`.
 fn run(ddl: &str, action: ActionType) -> Vec<(SchemaState, String, String)> {

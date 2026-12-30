@@ -332,16 +332,10 @@ mod tests {
     fn a_resign_returns_once_the_campaign_loop_takes_it() {
         let manager = MockManager::new(Context::background(), "resigner", Some("resign_store"), "resign_key");
         manager.campaign_owner(&[]).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !manager.is_owner() && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(|| manager.is_owner(), Duration::from_secs(5), Duration::from_millis(5));
         assert!(manager.is_owner());
         manager.resign_owner(&Context::background()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_millis(100);
-        while manager.is_owner() && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(|| !manager.is_owner(), Duration::from_millis(100), Duration::from_millis(5));
         assert!(!manager.is_owner(), "still the owner after the resign returned");
         manager.close();
     }

@@ -18,9 +18,10 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
+mod support;
 use std::sync::Arc;
+use support::txn_on;
 use tidb_store_driver_txn::TikvTransactionError;
-use tidb_store_driver_txn::transaction::client::TikvTxn;
 use tidb_kv::Key;
 use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferError;
 use tikv_client::{PdClient, Transaction, TransactionOptions};
@@ -59,20 +60,4 @@ fn driver_captures_configured_byte_limits_at_begin() {
         if *e == *tidb_kv::ERR_TXN_TOO_LARGE)
     );
     txn.kv_rollback().unwrap();
-}
-
-/// Go `NewTiKVTxn` over a client transaction on `pd`'s store.
-fn txn_on<S: PdClient>(
-    pd: &Arc<S>,
-    runtime: &Arc<tokio::runtime::Runtime>,
-    transaction: Transaction<S>,
-) -> Box<TikvTxn<S>> {
-    let store = runtime
-        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
-            pd.clone(),
-            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
-            tikv_client::Config::default(),
-        ))
-        .expect("a store over the mock PD");
-    TikvTxn::new_tikv_txn(&std::sync::Arc::new(tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store)), transaction, 0)
 }

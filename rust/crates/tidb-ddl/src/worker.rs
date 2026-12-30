@@ -2597,14 +2597,6 @@ mod schema_sync_tests {
         )
     }
 
-    fn becomes_owner(owner: &dyn tidb_owner::Manager, within: Duration) -> bool {
-        let deadline = std::time::Instant::now() + within;
-        while !owner.is_owner() && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
-        owner.is_owner()
-    }
-
     /// Go `ddl.Start`: an upgrade needs a DDL-enabled node, which it makes
     /// the owner; otherwise only a DDL-enabled node campaigns.
     #[test]
@@ -2619,7 +2611,7 @@ mod schema_sync_tests {
 
         let upgrading = new_ddl();
         upgrading.start(crate::StartMode::Upgrade, true).unwrap();
-        assert!(becomes_owner(upgrading.owner.as_ref(), Duration::from_secs(10)));
+        tidb_goruntime::testify::eventually(|| upgrading.owner.is_owner(), Duration::from_secs(10), Duration::from_millis(10));
 
         let normal = new_ddl();
         normal.start(crate::StartMode::Normal, false).unwrap();
@@ -2646,16 +2638,12 @@ mod schema_sync_tests {
         }
         let pool = Arc::new(Asked::default());
         let ddl = new_ddl(Arc::clone(&pool) as _);
-        assert!(!becomes_owner(ddl.owner.as_ref(), Duration::from_millis(300)));
+        tidb_goruntime::testify::never(|| ddl.owner.is_owner(), Duration::from_millis(300), Duration::from_millis(10));
         assert!(!pool.0.load(Ordering::SeqCst));
 
         ddl.start(crate::StartMode::Normal, true).unwrap();
-        assert!(becomes_owner(ddl.owner.as_ref(), Duration::from_secs(10)));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !pool.0.load(Ordering::SeqCst) {
-            assert!(std::time::Instant::now() < deadline, "the min job ID refresher asks for a session");
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventually(|| ddl.owner.is_owner(), Duration::from_secs(10), Duration::from_millis(10));
+        tidb_goruntime::testify::eventuallyf(|| pool.0.load(Ordering::SeqCst), Duration::from_secs(10), Duration::from_millis(10), "the min job ID refresher asks for a session");
     }
 
     /// Go `GetAllDDLJobs` in the store-level worker harness.
@@ -2950,7 +2938,7 @@ mod schema_sync_tests {
         if tidb_config_kerneltype::is_next_gen() {
             return;
         }
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         worker_without_mdl(false, false);
@@ -2962,7 +2950,7 @@ mod schema_sync_tests {
         if tidb_config_kerneltype::is_next_gen() {
             return;
         }
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         worker_without_mdl(true, false);
@@ -2974,7 +2962,7 @@ mod schema_sync_tests {
         if tidb_config_kerneltype::is_next_gen() {
             return;
         }
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         worker_without_mdl(false, true);
@@ -2982,7 +2970,7 @@ mod schema_sync_tests {
 
     #[test]
     fn persisted_worker_recovers_schema_barriers_before_history() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         tidb_vardef::set_enable_mdl(true);
@@ -3910,7 +3898,7 @@ mod schema_sync_tests {
     /// `mysql.tidb_ddl_reorg` row (`add_index_runs_as_a_persisted_job_like_go`).
     #[test]
     fn job_done_signal_closes_after_reorg_handles_are_cleaned() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         tidb_vardef::set_enable_mdl(true);
@@ -4016,10 +4004,7 @@ mod schema_sync_tests {
         let second = local_ddl_owner("isolated-ddl-second".to_owned(), u64::MAX);
         first.campaign_owner(&[]).unwrap();
         second.campaign_owner(&[]).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !(first.is_owner() && second.is_owner()) && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventually(|| first.is_owner() && second.is_owner(), Duration::from_secs(2), Duration::from_millis(10));
         let both_owned = first.is_owner() && second.is_owner();
         let competing = local_ddl_owner("isolated-ddl-competing".to_owned(), u64::MAX - 1);
         competing.campaign_owner(&[]).unwrap();

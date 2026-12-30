@@ -400,8 +400,8 @@ fn sample_value(value: &serde_json::Value) -> Result<f64, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::serve_http;
     use super::*;
-    use std::io::{Read, Write};
 
     fn extractor() -> MetricTableExtractor {
         MetricTableExtractor::new()
@@ -511,42 +511,6 @@ mod tests {
         assert_eq!(query_result(br#"{"resultType":"vector","result":[]}"#), Ok(Vec::new()));
     }
 
-    /// One Prometheus answering `responses` in order, and the requests it saw.
-    fn prometheus(responses: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for (code, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                loop {
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
-                    let text = String::from_utf8_lossy(&request).into_owned();
-                    let Some((head, sent)) = text.split_once("\r\n\r\n") else { continue };
-                    let length = head
-                        .lines()
-                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned))
-                        .map_or(0, |length| length.parse::<usize>().unwrap());
-                    if sent.len() >= length {
-                        requests.push(format!("{} {sent}", head.lines().next().unwrap()));
-                        break;
-                    }
-                }
-                write!(
-                    stream,
-                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-            requests
-        });
-        (address, server)
-    }
-
     const MATRIX: &str = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"127.0.0.1:10080"},"values":[[1577103095.25,"0.1"],[1577103155,"NaN"]]}]}}"#;
 
     /// Go `QueryRange`: a POST of the form `end`, `query`, `start`, `step`
@@ -554,7 +518,7 @@ mod tests {
     #[test]
     fn a_range_query_posts_its_form_and_reads_the_matrix_like_client_golang() {
         use chrono::TimeZone;
-        let (address, server) = prometheus(vec![(200, MATRIX)]);
+        let (address, server) = serve_http(vec![(200, MATRIX)]);
         let start = chrono::Utc.timestamp_millis_opt(1_577_103_095_500).unwrap();
         let end = chrono::Utc.timestamp_opt(1_577_103_695, 0).unwrap();
         let matrix = query_range(
@@ -584,7 +548,7 @@ mod tests {
     #[test]
     fn a_refused_post_falls_back_to_get_like_client_golang() {
         use chrono::TimeZone;
-        let (address, server) = prometheus(vec![(405, ""), (200, MATRIX)]);
+        let (address, server) = serve_http(vec![(405, ""), (200, MATRIX)]);
         let time = chrono::Utc.timestamp_opt(10, 0).unwrap();
         let matrix = query_range(&address, "up", time, time, 30, Instant::now() + PROM_READ_TIMEOUT).unwrap();
         assert_eq!(matrix.len(), 1);

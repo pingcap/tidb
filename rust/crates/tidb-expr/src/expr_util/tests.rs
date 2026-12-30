@@ -24,6 +24,7 @@
 //! assertions vacuous. `HashCode` is structural and context-free by
 //! construction, which is exactly what these shape assertions need.
 
+use crate::testutil::new_function_with_mock_ctx;
 use super::builder::RealFunctionBuilder;
 use super::*;
 use crate::column::{Column, CorrelatedColumn};
@@ -76,12 +77,6 @@ fn str_const(v: &str) -> Expression {
     ))
 }
 
-/// Go `newFunctionWithMockCtx(name, args...)`, minus the type inference the
-/// real `NewFunction` performs -- see this module's header.
-fn func(name: &str, args: Vec<Expression>) -> Expression {
-    crate::new_function::new_function_base(&crate::NoColumns, name, int_type(), args).unwrap()
-}
-
 fn shape(expr: &Expression) -> Vec<u8> {
     expr.clone().hash_code().to_vec()
 }
@@ -98,9 +93,9 @@ fn opts<'a>(builder: &'a RealFunctionBuilder<'static, crate::NoColumns>) -> Subs
 #[test]
 fn go_filter_out_in_place() {
     let mut remained = vec![
-        func("eq", vec![col(0), col(1)]),
-        func("eq", vec![col(1), col(2)]),
-        func("or", vec![int_const(1), col(0)]),
+        new_function_with_mock_ctx("eq", vec![col(0), col(1)]),
+        new_function_with_mock_ctx("eq", vec![col(1), col(2)]),
+        new_function_with_mock_ctx("or", vec![int_const(1), col(0)]),
     ];
     let is_logic_or = |e: &Expression| matches!(e, Expression::ScalarFunction(f) if f.func_name.lowercase() == "or");
     let filtered = filter_out_in_place(&mut remained, is_logic_or);
@@ -131,7 +126,7 @@ fn go_set_expr_column_in_operand() {
     let marked = set_expr_column_in_operand(col(0));
     assert!(marked.as_column().expect("a column").in_operand);
 
-    let fun = set_expr_column_in_operand(func("abs", vec![col(0)]));
+    let fun = set_expr_column_in_operand(new_function_with_mock_ctx("abs", vec![col(0)]));
     let Expression::ScalarFunction(f) = &fun else {
         panic!("expected a scalar function")
     };
@@ -157,8 +152,8 @@ fn go_substitute_cor_col_2_constant() {
     let opts = opts(&builder);
     let cor1 = cor_col(1, Some(Datum::Int(1)));
     let cor2 = cor_col(2, Some(Datum::Int(1)));
-    let plus = func("plus", vec![cor1, cor2]);
-    let plus2 = func("plus", vec![plus, int_const(1)]);
+    let plus = new_function_with_mock_ctx("plus", vec![cor1, cor2]);
+    let plus2 = new_function_with_mock_ctx("plus", vec![plus, int_const(1)]);
 
     let result = substitute_cor_col_2_constant(&plus2, &NoColumns, &opts)
         .expect("a wholly correlated tree folds");
@@ -173,7 +168,7 @@ fn go_substitute_cor_col_2_constant() {
     assert!(same_shape(&result, &column));
 
     // With a real column mixed in, the tree cannot fold to a constant.
-    let plus3 = func("plus", vec![plus2, col(1)]);
+    let plus3 = new_function_with_mock_ctx("plus", vec![plus2, col(1)]);
     let result = substitute_cor_col_2_constant(&plus3, &NoColumns, &opts).expect("no failure");
     assert!(matches!(result, Expression::ScalarFunction(_)));
 }
@@ -183,7 +178,7 @@ fn go_substitute_cor_col_2_constant() {
 fn go_pop_row_first_arg() {
     let builder = RealFunctionBuilder::new(&crate::NoColumns);
     let opts = opts(&builder);
-    let row = func("row", vec![col(1), col(2), col(3)]);
+    let row = new_function_with_mock_ctx("row", vec![col(1), col(2), col(3)]);
     let popped = pop_row_first_arg(&row, &opts)
         .expect("no build failure")
         .expect("a row pops");
@@ -201,15 +196,15 @@ fn go_pop_row_first_arg() {
 #[test]
 fn go_push_down_not_de_morgan() {
     let builder = RealFunctionBuilder::new(&crate::NoColumns);
-    let eq = func("eq", vec![col(1), int_const(1)]);
-    let or = func("or", vec![eq.clone(), eq.clone()]);
-    let and = func("and", vec![or, eq]);
-    let not = func("not", vec![and]);
+    let eq = new_function_with_mock_ctx("eq", vec![col(1), int_const(1)]);
+    let or = new_function_with_mock_ctx("or", vec![eq.clone(), eq.clone()]);
+    let and = new_function_with_mock_ctx("and", vec![or, eq]);
+    let not = new_function_with_mock_ctx("not", vec![and]);
     let original = not.clone();
 
-    let ne = func("ne", vec![col(1), int_const(1)]);
-    let and2 = func("and", vec![ne.clone(), ne.clone()]);
-    let expected = func("or", vec![and2, ne]);
+    let ne = new_function_with_mock_ctx("ne", vec![col(1), int_const(1)]);
+    let and2 = new_function_with_mock_ctx("and", vec![ne.clone(), ne.clone()]);
+    let expected = new_function_with_mock_ctx("or", vec![and2, ne]);
 
     let result = push_down_not(&not, &builder);
     assert!(
@@ -226,21 +221,21 @@ fn go_push_down_not_double_negation() {
     let builder = RealFunctionBuilder::new(&crate::NoColumns);
 
     // `not not (a=1)` optimizes to `a=1`.
-    let eq = func("eq", vec![col(1), int_const(1)]);
-    let not2 = func("not", vec![func("not", vec![eq.clone()])]);
+    let eq = new_function_with_mock_ctx("eq", vec![col(1), int_const(1)]);
+    let not2 = new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("not", vec![eq.clone()])]);
     assert!(same_shape(&push_down_not(&not2, &builder), &eq));
 
     // `not not not (a > 1)` optimizes to `a <= 1`.
-    let gt = func("gt", vec![col(1), int_const(1)]);
-    let not3 = func("not", vec![func("not", vec![func("not", vec![gt])])]);
-    let expected = func("le", vec![col(1), int_const(1)]);
+    let gt = new_function_with_mock_ctx("gt", vec![col(1), int_const(1)]);
+    let not3 = new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("not", vec![gt])])]);
+    let expected = new_function_with_mock_ctx("le", vec![col(1), int_const(1)]);
     assert!(same_shape(&push_down_not(&not3, &builder), &expected));
 
     // `not not not not (a <= 1)` optimizes back to `a <= 1`.
-    let le = func("le", vec![col(1), int_const(1)]);
+    let le = new_function_with_mock_ctx("le", vec![col(1), int_const(1)]);
     let mut not4 = le.clone();
     for _ in 0..4 {
-        not4 = func("not", vec![not4]);
+        not4 = new_function_with_mock_ctx("not", vec![not4]);
     }
     assert!(same_shape(&push_down_not(&not4, &builder), &le));
 }
@@ -251,13 +246,13 @@ fn go_push_down_not_double_negation() {
 fn go_push_down_not_wraps_non_predicate_in_is_true() {
     let builder = RealFunctionBuilder::new(&crate::NoColumns);
 
-    let not2 = func("not", vec![func("not", vec![col(1)])]);
-    let expected = func("istrue_with_null", vec![col(1)]);
+    let not2 = new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("not", vec![col(1)])]);
+    let expected = new_function_with_mock_ctx("istrue_with_null", vec![col(1)]);
     assert!(same_shape(&push_down_not(&not2, &builder), &expected));
 
     // `not not not a` becomes `not (a is true)`.
-    let not3 = func("not", vec![func("not", vec![func("not", vec![col(1)])])]);
-    let expected = func("not", vec![func("istrue_with_null", vec![col(1)])]);
+    let not3 = new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("not", vec![col(1)])])]);
+    let expected = new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("istrue_with_null", vec![col(1)])]);
     assert!(same_shape(&push_down_not(&not3, &builder), &expected));
 }
 
@@ -378,32 +373,32 @@ fn go_projection_benefits_from_pushed_down() {
     // The JSON functions TiKV evaluates well.
     let json_exprs = vec![
         col(0),
-        func("json_extract", vec![json_col(1), str_const("$.a")]),
-        func("json_depth", vec![json_col(1)]),
-        func("json_length", vec![json_col(1)]),
-        func("json_type", vec![json_col(1)]),
-        func("json_valid", vec![json_col(1)]),
-        func("json_contains", vec![json_col(1), json_col(2)]),
-        func("json_contains_path", vec![json_col(1), str_const("one"), str_const("$.a")]),
-        func("json_keys", vec![json_col(1)]),
-        func("json_search", vec![json_col(1), str_const("one"), str_const("a")]),
-        func("json_memberof", vec![json_col(2), json_col(1)]),
-        func("json_overlaps", vec![json_col(1), json_col(2)]),
+        new_function_with_mock_ctx("json_extract", vec![json_col(1), str_const("$.a")]),
+        new_function_with_mock_ctx("json_depth", vec![json_col(1)]),
+        new_function_with_mock_ctx("json_length", vec![json_col(1)]),
+        new_function_with_mock_ctx("json_type", vec![json_col(1)]),
+        new_function_with_mock_ctx("json_valid", vec![json_col(1)]),
+        new_function_with_mock_ctx("json_contains", vec![json_col(1), json_col(2)]),
+        new_function_with_mock_ctx("json_contains_path", vec![json_col(1), str_const("one"), str_const("$.a")]),
+        new_function_with_mock_ctx("json_keys", vec![json_col(1)]),
+        new_function_with_mock_ctx("json_search", vec![json_col(1), str_const("one"), str_const("a")]),
+        new_function_with_mock_ctx("json_memberof", vec![json_col(2), json_col(1)]),
+        new_function_with_mock_ctx("json_overlaps", vec![json_col(1), json_col(2)]),
     ];
     assert!(projection_benefits_from_pushed_down(&json_exprs, 3));
 
     // A bare JSON_UNQUOTE does not benefit...
-    let bare_unquote = vec![func("json_unquote", vec![json_col(1)])];
+    let bare_unquote = vec![new_function_with_mock_ctx("json_unquote", vec![json_col(1)])];
     assert!(!projection_benefits_from_pushed_down(&bare_unquote, 3));
 
     // ...but the `->>` spelling does.
-    let arrow = vec![func(
+    let arrow = vec![new_function_with_mock_ctx(
         "json_unquote",
         vec![crate::new_function::new_function_base(
             &crate::NoColumns,
             "cast",
             string_type(),
-            vec![func("json_extract", vec![json_col(1), str_const("$.a")])],
+            vec![new_function_with_mock_ctx("json_extract", vec![json_col(1), str_const("$.a")])],
         )
         .unwrap()],
     )];
@@ -413,7 +408,7 @@ fn go_projection_benefits_from_pushed_down() {
 /// Go `forcePushDownTiKV`: in debug usage every projection is pushed down.
 #[test]
 fn force_push_down_tikv_pushes_every_projection() {
-    let bare_unquote = vec![func("json_unquote", vec![json_col(1)])];
+    let bare_unquote = vec![new_function_with_mock_ctx("json_unquote", vec![json_col(1)])];
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/forcePushDownTiKV", "return");
     assert!(projection_benefits_from_pushed_down(&bare_unquote, 3));
     assert!(projection_benefits_from_pushed_down(&[col(0), col(1)], 2));
@@ -422,13 +417,13 @@ fn force_push_down_tikv_pushes_every_projection() {
 /// NEW COVERAGE: `IsColOpCol` needs both sides to be columns.
 #[test]
 fn is_col_op_col_needs_two_columns() {
-    let Expression::ScalarFunction(both) = func("eq", vec![col(1), col(2)]) else {
+    let Expression::ScalarFunction(both) = new_function_with_mock_ctx("eq", vec![col(1), col(2)]) else {
         panic!("expected a scalar function")
     };
     assert!(is_col_op_col(&both).is_some());
     assert!(extract_columns_from_col_op_col(&both).is_some());
 
-    let Expression::ScalarFunction(mixed) = func("eq", vec![col(1), int_const(2)]) else {
+    let Expression::ScalarFunction(mixed) = new_function_with_mock_ctx("eq", vec![col(1), int_const(2)]) else {
         panic!("expected a scalar function")
     };
     assert!(is_col_op_col(&mixed).is_none());
@@ -437,7 +432,7 @@ fn is_col_op_col_needs_two_columns() {
     }))
     .is_err());
 
-    let Expression::ScalarFunction(one) = func("isnull", vec![col(1)]) else {
+    let Expression::ScalarFunction(one) = new_function_with_mock_ctx("isnull", vec![col(1)]) else {
         panic!("expected a scalar function")
     };
     assert!(extract_columns_from_col_op_col(&one).is_none());
@@ -447,7 +442,7 @@ fn is_col_op_col_needs_two_columns() {
 /// direct argument indexing panics when a function index is out of range.
 #[test]
 fn get_func_arg_panics_on_an_out_of_range_function_index_like_go() {
-    let row = func("row", vec![col(1), col(2)]);
+    let row = new_function_with_mock_ctx("row", vec![col(1), col(2)]);
     let Expression::Column(first) = get_func_arg(&row, 0).expect("function argument") else {
         panic!("expected a column")
     };
@@ -483,8 +478,8 @@ fn real_function_builder_casts_comparison_arguments() {
 /// entry, so two equal conditions print twice in the normalized plan text.
 #[test]
 fn sorted_normalized_expression_list_keeps_duplicates() {
-    let condition = func("gt", vec![col(2), int_const(7)]);
-    let other = func("lt", vec![col(1), int_const(3)]);
+    let condition = new_function_with_mock_ctx("gt", vec![col(2), int_const(7)]);
+    let other = new_function_with_mock_ctx("lt", vec![col(1), int_const(3)]);
     assert_eq!(
         sorted_explain_normalized_expression_list(&[condition.clone(), other, condition]),
         "gt(t.c2, ?), gt(t.c2, ?), lt(t.c1, ?)"
@@ -514,24 +509,12 @@ fn normalized_cast_prints_go_s_name_and_target_type() {
 
 #[test]
 fn get_uint64_from_constant_resolves_bound_param_marker() {
-    struct BoundParams(Vec<Datum>);
-    impl crate::Columns for BoundParams {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
-            self.0
-                .get(order)
-                .cloned()
-                .ok_or(tidb_exprctx::EvalError::Unsupported("missing param"))
-        }
-    }
     let marker = |order: i64| {
         let mut c = Constant::new(Datum::Null, int_type());
         c.param_marker = Some(crate::constant::ParamMarker { order });
         Expression::Constant(c)
     };
-    let ctx = BoundParams(vec![
+    let ctx = tidb_expropt::mock::Context::default().with_param_list(vec![
         Datum::Int(2),
         Datum::UInt(3),
         Datum::Null,

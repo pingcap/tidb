@@ -2,28 +2,8 @@
 //! the input's fsp — '.5' yields X.5 and '.4' yields X.4 — while an
 //! integral timestamp stays an integer.
 
+use crate::support::try_tagged_70 as try_sql;
 use tidb_session::Session;
-
-fn try_sql(session: &mut Session, sql: &str) -> String {
-    match session.run(sql) {
-        Ok(tidb_session::StmtResult::Rows(rows)) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        tidb_datatype::Datum::Decimal(value) => format!("d:{}", value.to_string()),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        Ok(_) => "done".to_owned(),
-        Err(e) => format!("ERR {}", &e.to_string()[..70.min(e.to_string().len())]),
-    }
-}
 
 #[test]
 fn fractional_timestamp_scale() {

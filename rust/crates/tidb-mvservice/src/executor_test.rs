@@ -256,18 +256,18 @@ fn test_task_executor_backpressure() {
 
     module.advance(5 * SECOND);
     assert!(started.try_recv().is_err(), "task should still be blocked");
-    eventually(|| exec.metrics.counters.backpressure_count.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| exec.metrics.counters.backpressure_count.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert_eq!(exec.metrics.counters.backpressure_count.load(SeqCst), 1);
     // The 5 s advance fired the worker's backpressure wait; the worker then
     // re-checks and waits again. The next advance must find that wait, or its
     // deadline lies past the last mock instant and the task never runs (Go's
     // test has the same race, which load widens).
-    eventually(|| module.after_waiters_len() == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| module.after_waiters_len() == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
 
     controller.blocked.store(false, SeqCst);
     module.advance(SECOND);
     wait_for_signal(&done, HOUR);
-    eventually(|| exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     exec.close();
 }
 
@@ -306,7 +306,7 @@ fn test_task_executor_backpressure_check_does_not_block_submit() {
     };
     wait_started("t1");
     wait_started("t2");
-    eventually(|| exec.metrics.counters.finished_count.load(SeqCst) == 2, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| exec.metrics.counters.finished_count.load(SeqCst) == 2, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     exec.close();
 }
 
@@ -330,7 +330,7 @@ fn test_task_executor_close_interrupts_backpressure_wait() {
         matches!(closed.recv_timeout(Duration::from_secs(1)), Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected)),
         "close should interrupt backpressure wait"
     );
-    eventually(|| exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert!(exec.metrics.counters.backpressure_count.load(SeqCst) > 0);
 }
 

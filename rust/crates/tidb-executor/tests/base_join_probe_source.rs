@@ -23,6 +23,7 @@
 //! closure. Each test below therefore pins one semantic the Go source states
 //! directly, and names the Go function it is pinning.
 
+use crate::hash_join_v2_source::{next_row_of, one_int_key_layout};
 use tidb_chunk::chunk::Chunk;
 use tidb_codec::{JoinKeyColumns, SerializeMode};
 
@@ -34,7 +35,7 @@ use tidb_executor_join::base_join_probe::{
 };
 use tidb_executor_join::hash_table_v2::HashTableV2;
 use tidb_executor_join::join_row_table::{RowTable, RowTableSegment, SIZE_OF_NEXT_PTR};
-use tidb_executor_join::join_table_meta::{new_table_meta, JoinTableMeta, KeyMode};
+use tidb_executor_join::join_table_meta::{JoinTableMeta, KeyMode};
 use tidb_executor_join::row_table_builder::{fnv64, BuildContext, BuildPartitions, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
 use tidb_planner_core_base::JoinType;
@@ -45,16 +46,6 @@ use tidb_planner_core_base::JoinType;
 
 fn int_fields(width: usize) -> Vec<FieldType> {
     vec![FieldType::new(FieldTypeCode::LongLong); width]
-}
-
-/// A row layout with one inlined fixed-width integer key and no null map.
-fn one_int_key_layout() -> JoinTableMeta {
-    let key = [FieldType::new(FieldTypeCode::LongLong)];
-    JoinTableMeta {
-        null_map_length: 0,
-        row_data_offset: Some(SIZE_OF_NEXT_PTR),
-        ..new_table_meta(&[0], &key, &key, &key, None, Some(&[0]), false)
-    }
 }
 
 /// Builds a single-partition row table over `keys`, plus the tag width every
@@ -746,8 +737,3 @@ fn key_columns(code: FieldTypeCode) -> JoinKeyColumns {
     }
 }
 
-/// Go `getNextRowAddress`, reading the link at the row's start.
-fn next_row_of(row: &[u8], tag_helper: &TagPtrHelper, hash_value: u64) -> usize {
-    let raw = usize::from_le_bytes(row[..size_of::<usize>()].try_into().unwrap());
-    tidb_executor_join::join_row_table::get_next_row_address(raw, tag_helper, hash_value)
-}

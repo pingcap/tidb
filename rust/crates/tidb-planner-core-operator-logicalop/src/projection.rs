@@ -647,6 +647,7 @@ impl LogicalProjection {
 
 #[cfg(test)]
 mod statistics_tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_planner_property::stats_info::GroupNdv;
 
@@ -695,12 +696,7 @@ mod statistics_tests {
 
         // A computed output cannot carry a group that requires its input.
         projection.exprs[1] =
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "plus",
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                vec![Expression::Column(column(2)), Expression::Column(column(2))],
-            ).unwrap();
+            new_function_with_mock_ctx("plus", vec![Expression::Column(column(2)), Expression::Column(column(2))]);
         let (stats, _) = projection.derive_stats(&[child], &schema, &[true]).unwrap();
         assert!(stats.group_ndvs().is_empty());
     }

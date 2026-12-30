@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn transaction_observation_batch_settings_share_recorder_and_ordered_failures() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use tidb_txninfo::RECORDER;

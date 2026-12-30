@@ -396,10 +396,7 @@ fn test_gc_barrier_daemon_many_keyspaces() {
 fn run_until(mut d: GcBarrierDaemon, done: impl Fn() -> bool) {
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     let handle = std::thread::spawn(move || d.run(&ctx));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !done() && Instant::now() < deadline {
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventually(|| done(), Duration::from_secs(2), Duration::from_millis(10));
     assert!(done(), "the daemon did not renew in time");
     cancel.cancel();
     handle.join().unwrap();

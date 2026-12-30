@@ -2,13 +2,10 @@
 //! new name (Key_name `uq_renamed`, Non_unique 0) and uniqueness survives —
 //! the dup insert refuses against the renamed key.
 
+use crate::support::error;
 use tidb_session::Session;
 
-use crate::support::byte_rows_joined as rows;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
+use crate::support::text_rows as rows;
 
 #[test]
 fn renamed_index_keeps_uniqueness() {
@@ -26,7 +23,7 @@ fn renamed_index_keeps_uniqueness() {
         .split(';')
         .find(|row| row.contains("|uq_renamed|"))
         .expect("renamed index listed");
-    assert!(renamed.contains("|Int(0)|"), "Non_unique 0: {renamed}");
+    assert!(renamed.starts_with("t|0|uq_renamed|"), "Non_unique 0: {renamed}");
 
     session.run("insert into t values (1, 7)").unwrap();
     assert_eq!(

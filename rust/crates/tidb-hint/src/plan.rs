@@ -1110,7 +1110,7 @@ fn unmatched_table_names(tables: &[HintedTable]) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tidb_ast::HintTable;
 
@@ -1244,7 +1244,7 @@ mod tests {
         ]);
     }
 
-    fn read_from_storage(store: &str, tables: &[&str]) -> Hint {
+    pub(crate) fn read_from_storage(store: &str, tables: &[&str]) -> Hint {
         Hint {
             name: "READ_FROM_STORAGE".to_owned(),
             written_name: None,

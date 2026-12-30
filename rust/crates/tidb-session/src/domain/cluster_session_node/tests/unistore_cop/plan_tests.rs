@@ -694,11 +694,7 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
     };
     assert!(token.starts_with("capture_normal_replayer_"), "{token}");
     // The GC lease passes: expired files go, fresh ones stay.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while base.join(&old_dump).exists() || base.join(&old_extract).exists() {
-        assert!(std::time::Instant::now() < deadline, "the dump-file GC never ran");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
-    }
+    tidb_goruntime::testify::eventuallyf(|| !(base.join(&old_dump).exists() || base.join(&old_extract).exists()), std::time::Duration::from_secs(30), std::time::Duration::from_millis(50), "the dump-file GC never ran");
     assert!(base.join(&fresh_dump).exists());
     assert!(base.join("replayer").join(&token).exists());
     tidb_planner_extstore::set_global_ext_storage_for_test(None);

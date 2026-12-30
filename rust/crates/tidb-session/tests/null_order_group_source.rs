@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::nullable_integer_rows_with_sql as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn nulls_sort_first_then_last_and_group_together() {

@@ -17,26 +17,12 @@
 //! monitor's in `materialized_view.rs`).
 
 use super::*;
-
-fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
-    (stack, users, tk)
-}
+use super::{mview_test_kit, user_session};
 
 /// Go `mustExecMViewPurgeInternal`: the statement as materialized view
 /// maintenance's restricted SQL.
 fn must_exec_mview_purge_internal(tk: &mut Session, sql: &str) {
     assert_eq!(exec_refresh_internal(tk, sql), "OK", "{sql}");
-}
-
-fn user_session(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, connection_id: u64, user: &str) -> Session {
-    let mut session = stack
-        .factory
-        .open_session(super::super::super::node_fixture::session_context_with_identity(connection_id, log_in(users, user)))
-        .unwrap();
-    must_exec_all(&mut session, &["set tidb_mview_enable = on", "use test"]);
-    session
 }
 
 #[test]
@@ -181,10 +167,11 @@ fn test_purge_materialized_view_log_privilege() {
         "grant operate view on *.* to 'u3'@'%'",
     ]);
     let mut u1 = user_session(&stack, &users, 3901, "u1");
+    must_exec_all(&mut u1, &["use test"]);
     exec_err_contains(&mut u1, "purge materialized view log on t_purge_priv", "OPERATE VIEW command denied");
-    must_exec_all(&mut user_session(&stack, &users, 3902, "u2"), &["purge materialized view log on t_purge_priv"]);
+    must_exec_all(&mut user_session(&stack, &users, 3902, "u2"), &["use test", "purge materialized view log on t_purge_priv"]);
     must_exec_all(&mut tk, &["drop materialized view mv_purge_priv"]);
-    must_exec_all(&mut user_session(&stack, &users, 3903, "u3"), &["purge materialized view log on t_purge_priv"]);
+    must_exec_all(&mut user_session(&stack, &users, 3903, "u3"), &["use test", "purge materialized view log on t_purge_priv"]);
     must_exec_all(&mut tk, &["drop user 'u1'@'%'", "drop user 'u2'@'%'", "drop user 'u3'@'%'"]);
 }
 
@@ -269,11 +256,7 @@ fn read_affected_rows_metric_value(label: &str) -> f64 {
 /// around a statement of its own starts from a notifier with nothing left to
 /// delete.
 pub(in super::super) fn wait_ddl_notifier_drained(tk: &mut Session) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while single_value(tk, "select count(*) from mysql.tidb_ddl_notifier") != "0" {
-        assert!(std::time::Instant::now() < deadline, "the DDL notifier kept undelivered events");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| single_value(tk, "select count(*) from mysql.tidb_ddl_notifier") == "0", std::time::Duration::from_secs(120), std::time::Duration::from_millis(10), "the DDL notifier kept undelivered events");
 }
 
 fn last_purge_hist_row(tk: &mut Session, mlog_id: i64, columns: &str) -> Vec<String> {
@@ -576,11 +559,7 @@ fn test_purge_materialized_view_log_delete_error_after_partial_success() {
 
 /// Go's `require.Eventually` over a single-value query.
 fn eventually_single_value(tk: &mut Session, sql: &str, want: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while single_value(tk, sql) != want {
-        assert!(std::time::Instant::now() < deadline, "{sql} never answered {want}");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| single_value(tk, sql) == want, std::time::Duration::from_secs(10), std::time::Duration::from_millis(100), format_args!("{sql} never answered {want}"));
 }
 
 #[test]

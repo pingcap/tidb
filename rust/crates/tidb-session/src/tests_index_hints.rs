@@ -123,6 +123,7 @@
 
 #![cfg(test)]
 
+use crate::tests_support::{access_objects, error_of};
 use crate::tests_support::*;
 use tidb_context::WarningLevel;
 use crate::*;
@@ -137,15 +138,6 @@ fn hinted_session() -> Session {
         .run("INSERT INTO t VALUES (1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5)")
         .unwrap();
     session
-}
-
-/// The source column of an `EXPLAIN` row set: the `access object` of every
-/// row, which is where an index name shows up if one was chosen.
-fn access_objects(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row[3].clone())
-        .collect()
 }
 
 /// Whether any row of the plan reads through the named index.
@@ -168,12 +160,6 @@ fn reported(session: &Session) -> Vec<(&str, u16, String)> {
             )
         })
         .collect()
-}
-
-/// The code and message a statement failed with.
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).unwrap_err().to_mysql_error();
-    (error.code, error.message)
 }
 
 /// `FORCE INDEX` naming a real index constrains the access path even when the

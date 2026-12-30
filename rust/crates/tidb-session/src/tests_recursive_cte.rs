@@ -4,6 +4,7 @@
 //! taken with `rust/difftests/gorun` on the same schema, including the errnos
 //! -- not inferred from the fixpoint's shape.
 
+use crate::tests_support::error_of;
 use crate::tests_support::*;
 use crate::*;
 use std::sync::Arc;
@@ -14,13 +15,6 @@ fn column(result: Result<StmtResult, DriverError>) -> Vec<String> {
         .into_iter()
         .map(|mut row| row.remove(0))
         .collect()
-}
-
-/// The `(errno, message)` a failing statement reports on the wire.
-fn wire_error(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).expect_err("statement must fail");
-    let rendered = error.to_mysql_error();
-    (rendered.code, rendered.message)
 }
 
 /// The CTE producer is a real spill-backed operator: with temporary storage
@@ -66,7 +60,7 @@ fn cte_storage_obeys_the_session_spill_policy_and_quota() {
     session
         .run("SET @@global.tidb_enable_tmp_storage_on_oom = 0")
         .unwrap();
-    assert_eq!(wire_error(&mut session, sql).0, 8175);
+    assert_eq!(error_of(&mut session, sql).0, 8175);
     assert_eq!(storage.global_tracker().bytes_consumed(), 0);
 
     session
@@ -111,7 +105,7 @@ fn union_dedups_a_cycle_where_union_all_diverges() {
         vec!["1", "2", "3"]
     );
 
-    let (code, _) = wire_error(
+    let (code, _) = error_of(
         &mut session,
         "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT g.b FROM g, r WHERE g.a = r.x) \
          SELECT * FROM r",
@@ -137,7 +131,7 @@ fn depth_bound_reports_the_round_it_refused() {
     let mut session = Session::new();
 
     assert_eq!(
-        wire_error(
+        error_of(
             &mut session,
             "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t) SELECT * FROM t"
         ),
@@ -158,7 +152,7 @@ fn depth_bound_reports_the_round_it_refused() {
         vec!["1", "2", "3"]
     );
     assert_eq!(
-        wire_error(
+        error_of(
             &mut session,
             "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<4) \
              SELECT * FROM t"
@@ -188,7 +182,7 @@ fn depth_check_precedes_the_definition_limit_short_circuit() {
         Vec::<String>::new()
     );
     assert_eq!(
-        wire_error(
+        error_of(
             &mut session,
             "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t LIMIT 1) \
              SELECT * FROM t"
@@ -215,7 +209,7 @@ fn default_depth_is_one_thousand_rounds() {
         vec!["1000"]
     );
     assert_eq!(
-        wire_error(
+        error_of(
             &mut session,
             "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<1001) \
              SELECT COUNT(*) FROM t"
@@ -311,7 +305,7 @@ fn a_misused_query_and_a_missing_table_fail_in_statement_order() {
         ("EXPLAIN SELECT * FROM (SELECT 1)", 1248, alias),
         ("PREPARE s FROM 'SELECT * FROM (SELECT 1)'", 1248, alias),
     ] {
-        assert_eq!(wire_error(&mut session, sql), (code, message.to_owned()), "{sql}");
+        assert_eq!(error_of(&mut session, sql), (code, message.to_owned()), "{sql}");
     }
     session.run("SET sql_mode = 'ORACLE'").unwrap();
     assert_eq!(row_text(session.run("SELECT * FROM (SELECT 1)")), [["1"]]);
@@ -324,11 +318,11 @@ fn a_misused_query_and_a_missing_table_fail_in_statement_order() {
 fn union_limit_requires_parentheses_around_a_non_final_term() {
     let mut session = Session::new();
     assert_eq!(
-        wire_error(&mut session, "SELECT 1 LIMIT 1 UNION SELECT 2"),
+        error_of(&mut session, "SELECT 1 LIMIT 1 UNION SELECT 2"),
         (1221, "Incorrect usage of UNION and LIMIT".to_owned())
     );
     assert_eq!(
-        wire_error(&mut session, "SELECT 1 ORDER BY 1 UNION SELECT 2"),
+        error_of(&mut session, "SELECT 1 ORDER BY 1 UNION SELECT 2"),
         (1221, "Incorrect usage of UNION and ORDER BY".to_owned())
     );
     assert_eq!(
@@ -427,7 +421,7 @@ fn column_list_binds_before_the_first_round() {
         vec!["1", "2", "3"]
     );
     assert_eq!(
-        wire_error(
+        error_of(
             &mut session,
             "WITH RECURSIVE t(n,m) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<3) \
              SELECT * FROM t"
@@ -508,7 +502,7 @@ fn recursive_block_restrictions_report_gos_errnos() {
         ),
     ];
     for (sql, want) in cases {
-        let got = wire_error(&mut session, sql);
+        let got = error_of(&mut session, sql);
         assert_eq!(got.0, *want, "for {sql}: {}", got.1);
     }
 }
@@ -631,7 +625,7 @@ fn with_clause_scopes_the_whole_update_and_delete() {
         ),
     ] {
         assert_eq!(
-            wire_error(&mut session, sql),
+            error_of(&mut session, sql),
             (
                 1288,
                 format!("The target table cte of the {statement} is not updatable")
@@ -640,7 +634,7 @@ fn with_clause_scopes_the_whole_update_and_delete() {
         );
     }
     assert_eq!(
-        wire_error(
+        error_of(
             &mut session,
             "with t1 as (select 5 as a) update t1 set a = 2"
         ),
@@ -750,7 +744,7 @@ fn cte_names_resolve_without_a_current_database() {
         "SELECT * FROM nosuch",
     ] {
         assert_eq!(
-            wire_error(&mut session, sql),
+            error_of(&mut session, sql),
             (1046, "No database selected".to_owned()),
             "{sql}"
         );

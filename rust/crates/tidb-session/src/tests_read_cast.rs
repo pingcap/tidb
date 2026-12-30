@@ -78,19 +78,7 @@
 //! into comparison paths, and the controls below show why that matters.
 
 use super::Session;
-use crate::tests_support::row_text;
-
-fn warnings(session: &Session) -> Vec<(u16, String)> {
-    session
-        .warnings()
-        .iter()
-        .map(|w| (w.code(), w.message().to_owned()))
-        .collect()
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
+use crate::tests_support::{rows, warnings_of};
 
 /// One captured `SELECT CAST(...)`: either a value with no warning, or NULL
 /// with warning 1292.
@@ -109,7 +97,7 @@ fn check_cast(session: &mut Session, sql_mode: &str, target: &str, value: &str, 
     match expected {
         Read::Value(text) => {
             assert_eq!(got, [[text]], "{context}");
-            assert_eq!(warnings(session), Vec::new(), "{context}");
+            assert_eq!(warnings_of(session), Vec::new(), "{context}");
         }
         Read::WarnedNull => {
             assert_eq!(got, [["NULL"]], "{context}");
@@ -123,7 +111,7 @@ fn check_cast(session: &mut Session, sql_mode: &str, target: &str, value: &str, 
                 _ => value,
             };
             assert_eq!(
-                warnings(session),
+                warnings_of(session),
                 [(1292, format!("Incorrect datetime value: '{quoted}'"))],
                 "{context}"
             );
@@ -292,7 +280,7 @@ fn date_applies_its_own_zero_date_modes_after_the_argument_cast() {
             Vec::new()
         };
         assert_eq!(
-            warnings(&session),
+            warnings_of(&session),
             expected_warnings,
             "sql_mode='{sql_mode}'"
         );
@@ -374,7 +362,7 @@ fn a_non_integer_date_part_warns_8034() {
         for target in ["DATE", "DATETIME"] {
             let sql = format!("SELECT CAST('{value}' AS {target})");
             assert_eq!(rows(&mut session, &sql), [["NULL"]], "{sql}");
-            assert_eq!(warnings(&session), expected, "{sql}");
+            assert_eq!(warnings_of(&session), expected, "{sql}");
         }
         session.run("DELETE FROM s").unwrap();
         session
@@ -382,7 +370,7 @@ fn a_non_integer_date_part_warns_8034() {
             .unwrap();
         let sql = "SELECT CAST(v AS DATE) FROM s";
         assert_eq!(rows(&mut session, sql), [["NULL"]], "{value}");
-        assert_eq!(warnings(&session), expected, "column {value}");
+        assert_eq!(warnings_of(&session), expected, "column {value}");
     }
 }
 

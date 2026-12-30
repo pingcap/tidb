@@ -522,6 +522,7 @@ mod analyzed_filter_selectivity_tests {
         ))
     }
 
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::{analyzed_filter_selectivity, analyzed_filter_selectivity_with_options};
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
@@ -662,16 +663,11 @@ mod analyzed_filter_selectivity_tests {
         );
         let varchar = FieldType::new(FieldTypeCode::Varchar);
         let escape_type = FieldType::new(FieldTypeCode::LongLong);
-        let like = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "like",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(Column::new(1, varchar.clone())),
-                Expression::Constant(Constant::new(Datum::Bytes(b"%R%".to_vec()), varchar)),
-                Expression::Constant(Constant::new(Datum::Int(i64::from(b'\\')), escape_type)),
-            ],
-        ).unwrap();
+        let like = new_function_with_mock_ctx("like", vec![
+            Expression::Column(Column::new(1, varchar.clone())),
+            Expression::Constant(Constant::new(Datum::Bytes(b"%R%".to_vec()), varchar)),
+            Expression::Constant(Constant::new(Datum::Int(i64::from(b'\\')), escape_type)),
+        ]);
 
         let selectivity = analyzed_filter_selectivity(&stats, &[like]).unwrap();
         assert!((selectivity - 2.0 / 3.0).abs() < 1e-12);
@@ -686,18 +682,13 @@ mod analyzed_filter_selectivity_tests {
         let stats = StatsInfo::new(rows as f64, [(7, 1_500_000.0)]).with_hist_coll(
             info_only_hist_coll(rows, 7, "l_orderkey"),
         );
-        let condition = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "lt",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(Column::new(7, FieldType::new(FieldTypeCode::LongLong))),
-                Expression::Constant(Constant::new(
-                    Datum::Int(100_000),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap();
+        let condition = new_function_with_mock_ctx("lt", vec![
+            Expression::Column(Column::new(7, FieldType::new(FieldTypeCode::LongLong))),
+            Expression::Constant(Constant::new(
+                Datum::Int(100_000),
+                FieldType::new(FieldTypeCode::LongLong),
+            )),
+        ]);
         let selectivity = analyzed_filter_selectivity(&stats, &[condition]).unwrap();
         let expected = (rows as f64 / 3.0 - rows as f64 / 1_000.0) / rows as f64;
         assert_eq!(
@@ -732,15 +723,10 @@ mod analyzed_filter_selectivity_tests {
         let table_stats = StatsInfo::new(1_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
         let long = || FieldType::new(FieldTypeCode::LongLong);
         let compare = |name: &str, value| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                long(),
-                vec![
-                    Expression::Column(Column::new(unique_id, long())),
-                    Expression::Constant(Constant::new(Datum::Int(value), long())),
-                ],
-            ).unwrap()
+            new_function_with_mock_ctx(name, vec![
+                Expression::Column(Column::new(unique_id, long())),
+                Expression::Constant(Constant::new(Datum::Int(value), long())),
+            ])
         };
         let conditions = [compare("gt", 12), compare("lt", 15)];
         let baseline = analyzed_filter_selectivity_with_options(
@@ -804,15 +790,10 @@ mod analyzed_filter_selectivity_tests {
         let table_stats = StatsInfo::new(300_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
 
         let long = || FieldType::new(FieldTypeCode::LongLong);
-        let condition = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            long(),
-            vec![
-                Expression::Column(Column::new(unique_id, long())),
-                Expression::Constant(Constant::new(Datum::Int(1), long())),
-            ],
-        ).unwrap();
+        let condition = new_function_with_mock_ctx("eq", vec![
+            Expression::Column(Column::new(unique_id, long())),
+            Expression::Constant(Constant::new(Datum::Int(1), long())),
+        ]);
         let selectivity = analyzed_filter_selectivity(&table_stats, &[condition])
             .expect("an analyzed profile keeps the equality");
 
@@ -874,15 +855,10 @@ mod analyzed_filter_selectivity_tests {
         let table_stats = StatsInfo::new(1_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
         let long = || FieldType::new(FieldTypeCode::LongLong);
         let compare = |name: &str, value: i64| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                long(),
-                vec![
-                    Expression::Column(Column::new(unique_id, long())),
-                    Expression::Constant(Constant::new(Datum::Int(value), long())),
-                ],
-            ).unwrap()
+            new_function_with_mock_ctx(name, vec![
+                Expression::Column(Column::new(unique_id, long())),
+                Expression::Constant(Constant::new(Datum::Int(value), long())),
+            ])
         };
         let joint =
             analyzed_filter_selectivity(&table_stats, &[compare("ge", 2), compare("lt", 3)])
@@ -1083,22 +1059,12 @@ mod analyzed_filter_selectivity_tests {
         let table_stats = StatsInfo::new(1_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
         let long = || FieldType::new(FieldTypeCode::LongLong);
         let eq = |value: i64| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                long(),
-                vec![
-                    Expression::Column(Column::new(unique_id, long())),
-                    Expression::Constant(Constant::new(Datum::Int(value), long())),
-                ],
-            ).unwrap()
+            new_function_with_mock_ctx("eq", vec![
+                Expression::Column(Column::new(unique_id, long())),
+                Expression::Constant(Constant::new(Datum::Int(value), long())),
+            ])
         };
-        let dnf = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "or",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![eq(1), eq(2)],
-        ).unwrap();
+        let dnf = new_function_with_mock_ctx("or", vec![eq(1), eq(2)]);
         let selectivity =
             analyzed_filter_selectivity(&table_stats, &[dnf]).expect("an analyzed profile");
         assert!(
@@ -1151,23 +1117,17 @@ mod analyzed_filter_selectivity_tests {
         // Built as the rewriter builds it: the escape argument and the
         // derived collation decide whether the ranger accepts the pattern.
         let like = |pattern: &str| {
-            tidb_expr::new_function::new_function(
-                &tidb_exprctx::NoColumns,
-                "like",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![
-                    Expression::Column(Column::new(unique_id, varchar())),
-                    Expression::Constant(Constant::new(
-                        Datum::Bytes(pattern.as_bytes().to_vec()),
-                        varchar(),
-                    )),
-                    Expression::Constant(Constant::new(
-                        Datum::Int(i64::from(b'\\')),
-                        FieldType::new(FieldTypeCode::LongLong),
-                    )),
-                ],
-            )
-            .unwrap()
+            new_function_with_mock_ctx("like", vec![
+                Expression::Column(Column::new(unique_id, varchar())),
+                Expression::Constant(Constant::new(
+                    Datum::Bytes(pattern.as_bytes().to_vec()),
+                    varchar(),
+                )),
+                Expression::Constant(Constant::new(
+                    Datum::Int(i64::from(b'\\')),
+                    FieldType::new(FieldTypeCode::LongLong),
+                )),
+            ])
         };
 
         // One bucket's bounds start with `green`; its single row over 128.

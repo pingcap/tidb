@@ -22,6 +22,7 @@
 //! stages is what commit writes, and a rolled-back statement leaves nothing
 //! behind for commit to find.
 
+use crate::support::txn_on;
 use std::sync::Arc;
 
 use tikv_client::mock::mocktikv::MockPdClient;
@@ -77,23 +78,6 @@ fn driver(
 ) -> Box<TikvTxn<MockPdClient>> {
     txn_on(pd, runtime, begin(pd, runtime))
 }
-
-/// Go `NewTiKVTxn` over a client transaction on `pd`'s store.
-fn txn_on(
-    pd: &Arc<MockPdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
-    transaction: Transaction<MockPdClient>,
-) -> Box<TikvTxn<MockPdClient>> {
-    let store = runtime
-        .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
-            pd.clone(),
-            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
-            tikv_client::Config::default(),
-        ))
-        .expect("a store over the mock PD");
-    TikvTxn::new_tikv_txn(&std::sync::Arc::new(tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store)), transaction, 0)
-}
-
 
 fn call() -> tidb_gocontext::Context {
     tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(5)).0

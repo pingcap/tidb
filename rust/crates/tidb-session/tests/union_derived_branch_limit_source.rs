@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_integer_rows_60 as rows;
+use crate::support::try_tagged_60 as rows;
 
 #[test]
 fn union_as_derived_and_branch_limits() {

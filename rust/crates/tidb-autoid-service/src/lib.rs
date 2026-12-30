@@ -1062,11 +1062,7 @@ mod autoid_test {
         for (keyspace_id, path) in [(NULLSPACE, "tidb/autoid/leader/"), (5, "/tidb/autoid/leader/")] {
             let keys = Arc::new(CampaignKeys::default());
             let service = Service::new("addr", keys.clone(), store(), keyspace_id).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while keys.0.lock().unwrap().is_empty() {
-                assert!(std::time::Instant::now() < deadline, "no campaign");
-                tidb_goruntime::proc::sleep(Duration::from_millis(5));
-            }
+            tidb_goruntime::testify::eventuallyf(|| !keys.0.lock().unwrap().is_empty(), Duration::from_secs(10), Duration::from_millis(5), "no campaign");
             service.close();
             let key = String::from_utf8(keys.0.lock().unwrap()[0].clone()).unwrap();
             assert!(key.starts_with(path), "{key}");

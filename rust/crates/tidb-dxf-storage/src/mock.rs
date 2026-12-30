@@ -1,4 +1,4 @@
-//! Go `pkg/domain/sqlsvrapi/mock` and the framework's session doubles, for
+//! The session doubles of the task framework, with Go's `sqlsvrapi/mock`, for
 //! the tests of the crates over this one.
 
 use std::collections::VecDeque;
@@ -123,6 +123,14 @@ pub struct MockRuntimeHandle {
     pub keyspace: String,
     /// How often it was released.
     pub released: AtomicUsize,
+}
+
+impl MockRuntimeHandle {
+    /// Whether `runtime`, a `Param`'s `TaskRuntime`, is this handle.
+    #[must_use]
+    pub fn is(self: &Arc<Self>, runtime: Option<&Arc<dyn Runtime<dyn SessionContext>>>) -> bool {
+        runtime.is_some_and(|runtime| std::ptr::addr_eq(Arc::as_ptr(runtime), Arc::as_ptr(self)))
+    }
 }
 
 impl Runtime<dyn SessionContext> for MockRuntimeHandle {

@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_string_rows_with_sql as rows;
+use crate::support::tagged_rows as rows;
 
 #[test]
 fn concat_ws_and_trim_forms() {

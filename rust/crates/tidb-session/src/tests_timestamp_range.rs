@@ -92,7 +92,7 @@
 //! pins that, so a later tightening cannot quietly take it away.
 
 use super::Session;
-use crate::tests_support::row_text;
+use crate::tests_support::{error_code, row_text};
 
 fn session() -> Session {
     let mut session = Session::new();
@@ -107,14 +107,6 @@ fn set_zone(session: &mut Session, zone: &str) {
         .unwrap_or_else(|error| panic!("SET time_zone = '{zone}' failed: {error:?}"));
 }
 
-/// `None` when the statement succeeded, else its MySQL error number.
-fn code(session: &mut Session, sql: &str) -> Option<u16> {
-    match session.run(sql) {
-        Ok(_) => None,
-        Err(error) => Some(error.to_mysql_error().code),
-    }
-}
-
 /// The DDL `DEFAULT` path, both ends of the window, in four zones.
 #[test]
 fn a_timestamp_default_is_range_checked_in_the_session_zone() {
@@ -124,7 +116,7 @@ fn a_timestamp_default_is_range_checked_in_the_session_zone() {
         set_zone(session, zone);
         table += 1;
         let sql = format!("CREATE TABLE d{table} (ts TIMESTAMP DEFAULT '{literal}')");
-        assert_eq!(code(session, &sql), expected, "{zone}: {literal}");
+        assert_eq!(error_code(session, &sql), expected, "{zone}: {literal}");
     };
 
     // Just above the epoch in UTC: refused wherever the zone pushes it below.
@@ -158,7 +150,7 @@ fn a_timestamp_default_is_range_checked_under_a_dst_zone() {
         set_zone(session, "America/Los_Angeles");
         table += 1;
         let sql = format!("CREATE TABLE g{table} (ts TIMESTAMP DEFAULT '{literal}')");
-        assert_eq!(code(session, &sql), expected, "Los Angeles: {literal}");
+        assert_eq!(error_code(session, &sql), expected, "Los Angeles: {literal}");
     };
 
     // January is PST (-08:00), so the UTC maximum overflows and the maximum
@@ -204,7 +196,7 @@ fn an_inserted_timestamp_is_range_checked_in_the_session_zone() {
     ] {
         set_zone(&mut session, zone);
         assert_eq!(
-            code(&mut session, &format!("INSERT INTO t VALUES ('{literal}')")),
+            error_code(&mut session, &format!("INSERT INTO t VALUES ('{literal}')")),
             expected,
             "{zone}: {literal}"
         );
@@ -347,7 +339,7 @@ fn timestampadd_checks_a_timestamp_result_in_the_session_zone() {
         .expect("insert");
     set_zone(&mut session, "Europe/Paris");
     assert_eq!(
-        code(&mut session, "SELECT TIMESTAMPADD(HOUR, 1, ts) FROM t"),
+        error_code(&mut session, "SELECT TIMESTAMPADD(HOUR, 1, ts) FROM t"),
         Some(8179)
     );
     assert_eq!(

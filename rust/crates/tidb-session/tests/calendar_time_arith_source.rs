@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_tagged_rows_60 as try_sql;
+use crate::support::try_tagged_60 as try_sql;
 
 #[test]
 fn week_and_time_arithmetic() {

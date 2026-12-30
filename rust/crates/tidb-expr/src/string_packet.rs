@@ -314,42 +314,7 @@ pub(crate) fn to_base64(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datu
 mod space_tests {
     use tidb_mysql::consts::MaxBlobWidth;
     use super::{pad, space, to_base64};
-    use crate::{Columns, Datum, Decimal, EvalError, NoColumns};
-
-    /// A session whose `max_allowed_packet` is `limit` and that records the
-    /// warnings the builtins raise. The warning is half of what is ported
-    /// here: the oversized answer was ALREADY NULL, so a version that only
-    /// returned NULL would pass every value assertion and still leave the
-    /// client unable to tell a truncated result from a genuine one.
-    #[derive(Default)]
-    struct Packet {
-        limit: u64,
-        warnings: std::cell::RefCell<Vec<String>>,
-    }
-
-    impl Packet {
-        fn new(limit: u64) -> Self {
-            Self {
-                limit,
-                warnings: std::cell::RefCell::default(),
-            }
-        }
-        fn warnings(&self) -> Vec<String> {
-            self.warnings.borrow().clone()
-        }
-    }
-
-    impl Columns for Packet {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn max_allowed_packet(&self) -> u64 {
-            self.limit
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push(format!("{code} {message}"));
-        }
-    }
+    use crate::{Datum, Decimal, EvalError, NoColumns};
 
     /// The whole `max_allowed_packet` family, each against the packet limit
     /// its Go source test uses.
@@ -367,31 +332,31 @@ mod space_tests {
     /// ```
     #[test]
     fn max_allowed_packet_overflow_is_null_with_warning_1301() {
-        let over = |name: &str, result: Datum, ctx: &Packet| {
+        let over = |name: &str, result: Datum, ctx: &tidb_expropt::mock::Context| {
             assert_eq!(result, Datum::Null, "{name} over the packet limit is NULL");
             assert_eq!(
-                ctx.warnings(),
+                ctx.texts(),
                 vec![format!(
                     "1301 Result of {name}() was larger than max_allowed_packet ({}) - truncated",
-                    ctx.limit
+                    tidb_exprctx::Columns::max_allowed_packet(ctx)
                 )],
                 "{name} must warn exactly once"
             );
         };
 
-        let ctx = Packet::new(1_000);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         assert_eq!(
             space(&[Datum::Int(6)], &ctx),
             Ok(Datum::new_string_datum("      ".to_string()))
         );
         assert!(
-            ctx.warnings().is_empty(),
+            ctx.texts().is_empty(),
             "an in-budget result must not warn"
         );
-        let ctx = Packet::new(1_000);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         over("space", space(&[Datum::Int(1_001)], &ctx).unwrap(), &ctx);
 
-        let ctx = Packet::new(1_000);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         let repeated = crate::tests::builtin_in(
             "repeat",
             &[Datum::new_string_datum("a".to_string()), Datum::Int(1_001)],
@@ -409,21 +374,21 @@ mod space_tests {
                 Datum::new_string_datum("x".to_string()),
             ]
         };
-        let ctx = Packet::new(1_000);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         assert!(pad(&lpad_args(250), true, false, MaxBlobWidth, &ctx).unwrap() != Datum::Null);
-        assert!(ctx.warnings().is_empty());
-        let ctx = Packet::new(1_000);
+        assert!(ctx.texts().is_empty());
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         over("lpad", pad(&lpad_args(251), true, false, MaxBlobWidth, &ctx).unwrap(), &ctx);
-        let ctx = Packet::new(1_000);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         over("rpad", pad(&lpad_args(251), false, false, MaxBlobWidth, &ctx).unwrap(), &ctx);
 
         // `base64NeededEncodedLength` is the 4/3 expansion plus one newline
         // per 76 output characters: 741 input bytes need exactly 1000 and fit,
         // 742 need 1005 and do not.
-        let ctx = Packet::new(1_000);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         assert!(to_base64(&[Datum::new_string_datum("a".repeat(741))], &ctx).unwrap() != Datum::Null);
-        assert!(ctx.warnings().is_empty());
-        let ctx = Packet::new(1_000);
+        assert!(ctx.texts().is_empty());
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         over(
             "to_base64",
             to_base64(&[Datum::new_string_datum("a".repeat(742))], &ctx).unwrap(),
@@ -479,7 +444,7 @@ mod space_tests {
     /// negative target length yields NULL.
     #[test]
     fn pad_truncates_and_counts_characters_like_go() {
-        let ctx = Packet::new(1_000);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1_000);
         let args = |s: &str, len: i64, pad_str: &str| {
             [
                 Datum::new_string_datum(s.to_string()),
@@ -514,7 +479,7 @@ mod space_tests {
         // Go `targetLength*4 > b.tp.GetFlen()`: a character is four bytes
         // wide, so `mysql.MaxBlobWidth` holds a quarter as many of them.
         let widest = MaxBlobWidth / 4;
-        let ctx = Packet::new(64 << 20);
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(64 << 20);
         assert!(pad(&args("hi", widest, "?"), true, false, MaxBlobWidth, &ctx).unwrap() != Datum::Null);
         assert_eq!(pad(&args("hi", widest + 1, "?"), true, false, MaxBlobWidth, &ctx).unwrap(), Datum::Null);
         // A negative target length yields NULL (Go's out-of-range arm).
@@ -524,7 +489,7 @@ mod space_tests {
 #[cfg(test)]
 mod to_base64_tests {
     use super::to_base64;
-    use crate::{Columns, Datum, NoColumns};
+    use crate::{Datum, NoColumns};
 
     /// Length and newline count of `TO_BASE64` over `byte_count` `'a'` bytes.
     fn shape(byte_count: usize) -> (usize, usize) {
@@ -570,15 +535,6 @@ mod to_base64_tests {
     #[test]
     fn to_base64_source_max_allowed_packet_rows() {
         const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        struct Limit(u64);
-        impl Columns for Limit {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn max_allowed_packet(&self) -> u64 {
-                self.0
-            }
-        }
         for (input, max_allowed_packet) in [
             ("abc".to_owned(), 3u64),
             (ALPHABET.to_owned(), 88),
@@ -587,7 +543,7 @@ mod to_base64_tests {
             assert_eq!(
                 to_base64(
                     &[Datum::new_string_datum(input.clone())],
-                    &Limit(max_allowed_packet)
+                    &tidb_expropt::mock::Context::default().with_max_allowed_packet(max_allowed_packet)
                 )
                 .unwrap(),
                 Datum::Null,

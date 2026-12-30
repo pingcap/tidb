@@ -480,18 +480,6 @@ mod sel_fast_path_tests {
     #[test]
     fn quotient_group_keys_warn_once_and_stay_distinct() {
         use tidb_datatype::{Datum, Decimal};
-        struct Warnings(std::cell::RefCell<Vec<u16>>);
-        impl Columns for Warnings {
-            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> tidb_exprctx::Level {
-                tidb_exprctx::Level::Warn
-            }
-            fn append_warning(&self, code: u16, _: &str) {
-                self.0.borrow_mut().push(code);
-            }
-        }
         let mut field = FieldType::new(FieldTypeCode::NewDecimal);
         field.set_flen(24);
         field.set_decimal(14);
@@ -503,11 +491,11 @@ mod sel_fast_path_tests {
         }
         let mut column = Column::new(1, field);
         column.index = 0;
-        let warnings = Warnings(Default::default());
+        let warnings = tidb_expropt::mock::Context::default();
         let mut keys = GroupKeys::new();
         get_group_key(&warnings, &chk, &mut keys, &[Expression::Column(column)]).unwrap();
         let distinct: std::collections::HashSet<_> = (0..5).map(|row| keys.key(row).to_vec()).collect();
         assert_eq!(distinct.len(), 5);
-        assert_eq!(*warnings.0.borrow(), [1265]);
+        assert_eq!(warnings.codes(), [1265]);
     }
 }

@@ -23,6 +23,7 @@
 //! the shape it recognises, what it REFUSES to touch, and that it survives a
 //! tree far deeper than a recursive walk would.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_planner_property::SortItem;
@@ -32,7 +33,6 @@ use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{BaseFuncDesc, ByItems, WindowFuncDesc};
-use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -50,7 +50,7 @@ use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::rewrite::prune_columns;
-use crate::rule::rule_tests::push_down_topn;
+use crate::rule::rule_tests::{base, column, push_down_topn};
 use tidb_planner_core_operator_logicalop::plan_context::LogicalOptRule;
 use tidb_planner_core_operator_logicalop::plan_context::RuleContext;
 use super::rule_aggregation_elimination::AggregationEliminator;
@@ -72,7 +72,7 @@ use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
 use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
 use tidb_planner_core_operator_logicalop::union_all::LogicalUnionAll;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, LogicalWindow, WindowFrame};
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// A tree this deep would abort a recursive walk; see [`tidb_planner_core_operator_logicalop::fold`].
 const DEEP: usize = 20_000;
@@ -81,22 +81,8 @@ fn int_type() -> FieldType {
     FieldType::new(FieldTypeCode::Long)
 }
 
-fn column(id: i64) -> Column {
-    let mut col = Column::default();
-    col.unique_id = id;
-    col.id = id;
-    col.ret_type = Some(tidb_datatype::SharedFieldType::new(int_type()));
-    col
-}
-
 fn schema_of(ids: &[i64]) -> Schema {
     Schema::new(ids.iter().copied().map(column).collect())
-}
-
-fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
-    let mut base = BaseLogicalPlan::new(allocator, tp, 0);
-    base.base.set_schema(schema);
-    base
 }
 
 fn with_children(mut node: LogicalPlan, children: Vec<LogicalPlan>) -> LogicalPlan {
@@ -164,15 +150,10 @@ fn cte(allocator: &PlanIdAllocator) -> LogicalPlan {
 
 /// `col(id) <= value`, the shape `expression.FindUpperBound` recognises.
 fn le_const(id: i64, value: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "le",
-        int_type(),
-        vec![
-            Expression::Column(column(id)),
-            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-        ],
-    ).unwrap()
+    new_function_with_mock_ctx("le", vec![
+        Expression::Column(column(id)),
+        Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+    ])
 }
 
 /// A unary chain of `depth` projections above `leaf`, built ITERATIVELY.
@@ -1012,12 +993,7 @@ fn a_max_min_aggregation_without_a_child_panics_like_gos_direct_index() {
 // ***************************************************************************
 
 fn is_null_const(id: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "isnull",
-        int_type(),
-        vec![Expression::Column(column(id))],
-    ).unwrap()
+    new_function_with_mock_ctx("isnull", vec![Expression::Column(column(id))])
 }
 
 fn bare_dual(allocator: &PlanIdAllocator, row_count: usize) -> LogicalPlan {
@@ -1070,12 +1046,7 @@ fn a_selection_over_a_childless_outer_join_panics_when_converting_like_go() {
     );
     // Go's early gate requires a non-empty condition set before it indexes
     // the join children.
-    join.equal_conditions = vec![tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        int_type(),
-        vec![Expression::Column(column(1)), Expression::Column(column(2))],
-    ).unwrap().into_scalar_function().unwrap().into()];
+    join.equal_conditions = vec![new_function_with_mock_ctx("eq", vec![Expression::Column(column(1)), Expression::Column(column(2))]).into_scalar_function().unwrap().into()];
     let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(Box::new(join)));
 
     // Go `canConvertAntiJoin` indexes `p.Children()[outerChildIdx]`.

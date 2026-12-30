@@ -1716,39 +1716,10 @@ impl tidb_ttl::session::SessionContext for GlobalTimeZoneContext {
         unimplemented!()
     }
     fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
-        self
+        &tidb_sqlexec::mock::NoRows
     }
     fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
         std::sync::Arc::default()
-    }
-}
-
-/// The fixture's `GetSQLExecutor()`: every statement answers Go's `nil`
-/// record set.
-impl tidb_sqlexec::SqlExecutor for GlobalTimeZoneContext {
-    fn execute(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _sql: &str,
-    ) -> tidb_sqlexec::Result<Vec<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(Vec::new())
-    }
-
-    fn execute_internal(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _sql: &str,
-        _arguments: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(None)
-    }
-
-    fn execute_stmt(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _statement: &tidb_ast::Stmt,
-    ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(None)
     }
 }
 

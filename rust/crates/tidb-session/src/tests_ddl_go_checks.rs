@@ -17,21 +17,8 @@
 //! foreign-key validation, temporary-table allocators, column auto-convert,
 //! and key-part checks.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text, show_warnings};
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
-
-fn warnings(session: &mut Session) -> Vec<Vec<String>> {
-    row_text(session.run("show warnings"))
-}
 
 fn create_text(session: &mut Session, table: &str) -> String {
     row_text(session.run(&format!("show create table {table}")))[0][1].clone()
@@ -43,14 +30,14 @@ fn create_text(session: &mut Session, table: &str) -> String {
 fn ttl_options_are_checked_and_follow_a_renamed_column() {
     let mut session = Session::new();
     assert_eq!(
-        code(&mut session, "create table t (id int) ttl_enable = 'ON'"),
+        error_of(&mut session, "create table t (id int) ttl_enable = 'ON'"),
         (
             8150,
             "Cannot set TTL_ENABLE on a table without TTL config".to_owned()
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table t (id int) ttl_job_interval = '1h'"
         )
@@ -61,7 +48,7 @@ fn ttl_options_are_checked_and_follow_a_renamed_column() {
         .run("create table t (created_at datetime, updated_at datetime) ttl = `updated_at` + interval 2 year")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t change updated_at updated_at_new int"
         ),
@@ -94,7 +81,7 @@ fn a_ttl_table_and_a_foreign_key_parent_exclude_each_other() {
         .run("create table c (t_id int, foreign key fk_t_id(t_id) references t(id))")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t ttl = created_at + interval 5 year"
         ),
@@ -105,7 +92,7 @@ fn a_ttl_table_and_a_foreign_key_parent_exclude_each_other() {
         .run("create table t (id int primary key, created_at datetime) ttl = created_at + interval 5 year")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table c (t_id int, foreign key fk_t_id(t_id) references t(id))"
         ),
@@ -113,7 +100,7 @@ fn a_ttl_table_and_a_foreign_key_parent_exclude_each_other() {
     );
     session.run("create table c (t_id int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table c add foreign key fk_t_id(t_id) references t(id)"
         ),
@@ -129,7 +116,7 @@ fn a_foreign_key_writing_a_stored_generated_base_is_refused() {
     session.run("create table t2 (a int primary key)").unwrap();
     for action in ["on update cascade", "on delete set null"] {
         assert_eq!(
-            code(
+            error_of(
                 &mut session,
                 &format!(
                     "create table t1 (a int, b int generated always as (a+1) stored, foreign key (a) references t2(a) {action})"
@@ -142,7 +129,7 @@ fn a_foreign_key_writing_a_stored_generated_base_is_refused() {
         .run("create table t1 (a int, b int generated always as (a+1) stored)")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t1 add foreign key (a) references t2(a) on delete cascade"
         )
@@ -162,7 +149,7 @@ fn an_added_generated_column_reading_auto_increment_is_refused() {
         .run("create table t (a int primary key auto_increment, b int)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "alter table t add column C int as (a + 1)"),
+        error_of(&mut session, "alter table t add column C int as (a + 1)"),
         (
             3109,
             "Generated column 'c' cannot refer to auto-increment column.".to_owned()
@@ -218,7 +205,7 @@ fn temporary_tables_allocate_in_memory_one_id_at_a_time() {
     session
         .run("create temporary table l (id int primary key auto_increment) auto_increment = 100")
         .unwrap();
-    assert_eq!(code(&mut session, "show table l next_row_id").0, 1146);
+    assert_eq!(error_of(&mut session, "show table l next_row_id").0, 1146);
     session.run("insert into l values (null)").unwrap();
     assert_eq!(
         row_text(session.run("select @@last_insert_id")),
@@ -239,7 +226,7 @@ fn an_over_long_varchar_converts_outside_strict_mode() {
         .run("create table t (a varbinary(70000), b varchar(70000000))")
         .unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         vec![
             vec![
                 "Warning",
@@ -258,7 +245,7 @@ fn an_over_long_varchar_converts_outside_strict_mode() {
         .run("alter table u modify a varchar(70000000)")
         .unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         vec![vec![
             "Warning",
             "1246",
@@ -281,7 +268,7 @@ fn a_long_index_comment_warns_once() {
         ))
         .unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         vec![vec![
             "Warning",
             "1688",
@@ -303,7 +290,7 @@ fn a_primary_key_column_may_widen_without_reorganization() {
         .unwrap();
     assert_eq!(row_text(session.run("show columns from t"))[0][1], "bigint");
     assert_eq!(
-        code(&mut session, "alter table t modify k int").1,
+        error_of(&mut session, "alter table t modify k int").1,
         "Unsupported modify column: this column has primary key flag"
     );
 }
@@ -329,7 +316,7 @@ fn a_zero_timestamp_is_written_and_read_as_go_does() {
         .run("set session sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE'")
         .unwrap();
     assert_eq!(
-        code(&mut session, "update t set a = 0 where a = 0"),
+        error_of(&mut session, "update t set a = 0 where a = 0"),
         (1292, "Incorrect timestamp value: '0'".to_owned())
     );
 }
@@ -344,7 +331,7 @@ fn inline_keys_and_hidden_columns_are_checked() {
         "create table t (a text unique)",
     ] {
         assert_eq!(
-            code(&mut session, sql),
+            error_of(&mut session, sql),
             (
                 1170,
                 "BLOB/TEXT column 'a' used in key specification without a key length".to_owned()
@@ -354,7 +341,7 @@ fn inline_keys_and_hidden_columns_are_checked() {
     session.run("create table t (a int, b int)").unwrap();
     session.run("alter table t add index ((a + 1))").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t drop column _V$_expression_index_0"
         ),
@@ -375,7 +362,7 @@ fn an_ignored_table_option_warns_as_go_parser_does() {
         .run("CREATE TABLE a (id INT PRIMARY KEY) AUTOEXTEND_SIZE=4M")
         .unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1064",
@@ -404,16 +391,16 @@ fn alter_table_adds_and_drops_a_nonclustered_primary_key() {
         "{ddl}"
     );
     assert_eq!(row_text(s.run("desc t"))[0][3], "PRI");
-    assert_eq!(code(&mut s, "alter table t add primary key (a)").0, 1068);
+    assert_eq!(error_of(&mut s, "alter table t add primary key (a)").0, 1068);
     s.run("alter table t drop primary key").unwrap();
-    assert_eq!(code(&mut s, "select * from t use index(primary)").0, 1176);
+    assert_eq!(error_of(&mut s, "select * from t use index(primary)").0, 1176);
     assert_eq!(row_text(s.run("desc t"))[0][3], "MUL");
 
     s.run("create table n (a int, b int)").unwrap();
     s.run("insert into n values (null, 1)").unwrap();
-    assert_eq!(code(&mut s, "alter table n add primary key (a)").0, 1138);
+    assert_eq!(error_of(&mut s, "alter table n add primary key (a)").0, 1138);
     assert_eq!(
-        code(&mut s, "alter table n add primary key (b) clustered"),
+        error_of(&mut s, "alter table n add primary key (b) clustered"),
         (
             8200,
             "Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead".to_owned()
@@ -421,7 +408,7 @@ fn alter_table_adds_and_drops_a_nonclustered_primary_key() {
     );
     s.run("create table c (a int primary key)").unwrap();
     assert_eq!(
-        code(&mut s, "alter table c drop primary key"),
+        error_of(&mut s, "alter table c drop primary key"),
         (
             8200,
             "Unsupported drop primary key when the table is using clustered index".to_owned()
@@ -438,14 +425,14 @@ fn multi_schema_position_and_rebase_follow_go() {
     let mut s = Session::new();
     s.run("create table t(a int, b int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut s,
             "alter table t add index i(b), modify column a int null default 1 after a"
         ),
         (1054, "Unknown column 'a' in 't'".to_owned())
     );
     assert_eq!(
-        code(
+        error_of(
             &mut s,
             "alter table t add index i(a), modify column a int null default 1 after a"
         )
@@ -457,7 +444,7 @@ fn multi_schema_position_and_rebase_follow_go() {
     s.run("alter table ai auto_increment = 110, auto_increment = 90")
         .unwrap();
     assert_eq!(
-        warnings(&mut s),
+        show_warnings(&mut s),
         vec![vec![
             "Note",
             "1105",
@@ -477,7 +464,7 @@ fn truncated_temporal_default_warns_and_is_kept() {
         .run("alter table t add column da1 date default '2020-03-27 20:20:20 123456'")
         .unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         vec![vec![
             "Warning".to_owned(),
             "1292".to_owned(),
@@ -486,7 +473,7 @@ fn truncated_temporal_default_warns_and_is_kept() {
     );
     assert!(create_text(&mut session, "t").contains("`da1` date DEFAULT '2020-03-27'"));
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t add column da2 date default '2020-02-30'"
         )
@@ -521,7 +508,7 @@ fn enum_set_binary_literal_members_decode_in_the_column_charset() {
         vec![vec!["a".to_owned()], vec!["浣犲ソ".to_owned()]]
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table e2 (a set('a', 0x91, '?') charset gbk)"
         ),
@@ -659,14 +646,14 @@ fn attributes_label_rules_follow_go() {
     );
 
     assert_eq!(
-        code(&mut session, "alter table t2 attributes=\"a=b,c\""),
+        error_of(&mut session, "alter table t2 attributes=\"a=b,c\""),
         (
             8237,
             "Invalid attributes: attributes should be in format 'key=value': c".to_owned()
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t2 attributes=\"merge_option=allow,merge_option=deny\""
         ),
@@ -693,7 +680,7 @@ fn attributes_label_rules_follow_go() {
 
     session.run("create table n (c int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table n partition p0 attributes=\"k=v\""
         )
@@ -701,7 +688,7 @@ fn attributes_label_rules_follow_go() {
         1505
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t2 partition px attributes=\"k=v\""
         ),
@@ -709,7 +696,7 @@ fn attributes_label_rules_follow_go() {
     );
     session.run("create temporary table tt (c int)").unwrap();
     assert_eq!(
-        code(&mut session, "alter table tt attributes=\"k=v\""),
+        error_of(&mut session, "alter table tt attributes=\"k=v\""),
         (
             8200,
             "TiDB doesn't support ALTER TABLE for local temporary table".to_owned()
@@ -717,11 +704,11 @@ fn attributes_label_rules_follow_go() {
     );
     session.run("create view v as select 1").unwrap();
     assert_eq!(
-        code(&mut session, "alter table v attributes=\"k=v\"").0,
+        error_of(&mut session, "alter table v attributes=\"k=v\"").0,
         1347
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t2 attributes=\"x=y\", add column d int"
         ),
@@ -838,7 +825,7 @@ fn create_procedure_is_unsupported_and_keeps_the_transaction() {
         "create procedure if not exists p(in x int) begin select x; end",
     ] {
         assert_eq!(
-            code(&mut session, sql),
+            error_of(&mut session, sql),
             (8108, "Unsupported type *ast.ProcedureInfo".to_owned()),
             "{sql}"
         );
@@ -848,7 +835,7 @@ fn create_procedure_is_unsupported_and_keeps_the_transaction() {
     session.run("begin").unwrap();
     session.run("insert into t values (1)").unwrap();
     assert_eq!(
-        code(&mut session, "create procedure p() begin select 1; end").0,
+        error_of(&mut session, "create procedure p() begin select 1; end").0,
         8108
     );
     session.run("insert into t values (2)").unwrap();
@@ -867,12 +854,12 @@ fn drop_procedure_follows_build_simple() {
     session.run("use pdb").unwrap();
     session.run("create table t (a int)").unwrap();
     assert_eq!(
-        code(&mut session, "drop procedure p"),
+        error_of(&mut session, "drop procedure p"),
         (1305, "PROCEDURE pdb.p does not exist".to_owned())
     );
     session.run("drop procedure if exists p").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         vec![vec![
             "Note".to_owned(),
             "1305".to_owned(),
@@ -936,7 +923,7 @@ fn sql_require_primary_key_refuses_a_table_without_one() {
         "create temporary table t (a int)",
         "create temporary table t like nopk",
     ] {
-        assert_eq!(code(&mut session, sql).0, 3750, "{sql}");
+        assert_eq!(error_of(&mut session, sql).0, 3750, "{sql}");
     }
     session.run("create table t (a int primary key)").unwrap();
     session.run("create table t2 like t").unwrap();
@@ -956,7 +943,7 @@ fn an_ordinary_index_over_a_vector_column_is_refused() {
         "CREATE TABLE t1 (embedding VECTOR UNIQUE)",
         "CREATE TABLE t1 (embedding VECTOR, INDEX idx (embedding))",
     ] {
-        let (code, message) = code(&mut session, sql);
+        let (code, message) = error_of(&mut session, sql);
         assert_eq!(code, 8200, "{sql}");
         assert!(
             message.contains("only VECTOR INDEX can be added to vector column"),
@@ -964,7 +951,7 @@ fn an_ordinary_index_over_a_vector_column_is_refused() {
         );
     }
     session.run("create table t2 (embedding VECTOR)").unwrap();
-    let (code, message) = code(&mut session, "alter table t2 add index idx (embedding)");
+    let (code, message) = error_of(&mut session, "alter table t2 add index idx (embedding)");
     assert_eq!(code, 8200);
     assert!(message.contains("only VECTOR INDEX can be added to vector column"), "{message}");
 }

@@ -454,6 +454,7 @@ pub fn spend_partition_expression_plan_id(
 
 #[cfg(test)]
 mod list_columns_pruning_tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_model::partition::{PartitionDefinition, PartitionInfo};
     use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
@@ -488,24 +489,14 @@ mod list_columns_pruning_tests {
     }
 
     fn equals(column: &Column, value: i64) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(column.clone()),
-                Expression::Constant(Constant::new(Datum::Int(value), integer_type())),
-            ],
-        ).unwrap()
+        new_function_with_mock_ctx("eq", vec![
+            Expression::Column(column.clone()),
+            Expression::Constant(Constant::new(Datum::Int(value), integer_type())),
+        ])
     }
 
     fn or(arguments: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "or",
-            FieldType::new(FieldTypeCode::Tiny),
-            arguments,
-        ).unwrap()
+        new_function_with_mock_ctx("or", arguments)
     }
 
     fn list_columns_spec() -> PartitionExpr {

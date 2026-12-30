@@ -309,19 +309,14 @@ mod tests {
     fn auto_increment_table(unsigned: bool) -> TableCommon {
         let mut table = TableCommon::new(
             7,
-            vec![crate::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("id"),
-                    field_type: long().with_unsigned(unsigned),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }],
+            vec![crate::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("id"),
+                field_type: long().with_unsigned(unsigned),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            }))],
         );
         table.set_auto_increment_offset(0);
         table

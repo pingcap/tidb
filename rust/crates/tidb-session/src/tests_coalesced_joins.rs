@@ -10,7 +10,7 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::{row_text, sorted_rows};
 use crate::{Session, StmtOutput};
 
 /// A query's column names, which is the whole point of coalescing.
@@ -19,16 +19,6 @@ fn columns(session: &mut Session, sql: &str) -> Vec<String> {
         StmtOutput::Rows { columns, .. } => columns.into_iter().map(|(name, _)| name).collect(),
         other => panic!("expected rows from `{sql}`, got {other:?}"),
     }
-}
-
-/// A query's rows, sorted, so an assertion does not depend on join order.
-fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    let mut out: Vec<String> = row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect();
-    out.sort();
-    out
 }
 
 /// `n1(a, b)` and `n2(a, c)`: one common column, one matched key, and one
@@ -74,7 +64,7 @@ fn natural_join_reports_the_common_column_once_and_first() {
         ["a", "b", "c"]
     );
     assert_eq!(
-        rows(&mut session, "SELECT * FROM n1 NATURAL JOIN n2"),
+        sorted_rows(&mut session, "SELECT * FROM n1 NATURAL JOIN n2"),
         ["1|10|100"]
     );
 }
@@ -98,7 +88,7 @@ fn common_columns_take_the_left_sides_order_not_the_using_lists() {
             ["a", "b", "k", "z", "w"],
             "{sql}"
         );
-        assert_eq!(rows(&mut session, sql), ["1|2|7|9|5"], "{sql}");
+        assert_eq!(sorted_rows(&mut session, sql), ["1|2|7|9|5"], "{sql}");
     }
 }
 
@@ -115,7 +105,7 @@ fn a_right_join_mirrors_the_display_order() {
         ["b", "a", "w", "k", "z"]
     );
     assert_eq!(
-        rows(&mut session, "SELECT * FROM m1 RIGHT JOIN m2 USING (b, a)"),
+        sorted_rows(&mut session, "SELECT * FROM m1 RIGHT JOIN m2 USING (b, a)"),
         ["2|1|5|7|9"]
     );
     assert_eq!(
@@ -135,14 +125,14 @@ fn a_right_join_mirrors_the_display_order() {
 fn the_surviving_common_column_is_the_row_preserving_sides() {
     let mut session = natural_session();
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT a, n1.a, n2.a FROM n1 NATURAL LEFT JOIN n2"
         ),
         ["1|1|1", "2|2|NULL"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT a, n1.a, n2.a FROM n1 NATURAL RIGHT JOIN n2"
         ),
@@ -163,7 +153,7 @@ fn the_surviving_common_column_is_the_row_preserving_sides() {
 fn a_coalesced_column_is_still_reachable_through_either_qualifier() {
     let mut session = natural_session();
     assert_eq!(
-        rows(&mut session, "SELECT n1.a, n2.a FROM n1 NATURAL JOIN n2"),
+        sorted_rows(&mut session, "SELECT n1.a, n2.a FROM n1 NATURAL JOIN n2"),
         ["1|1"]
     );
     // `t.*` is untouched by coalescing: it is still the table's own columns
@@ -173,7 +163,7 @@ fn a_coalesced_column_is_still_reachable_through_either_qualifier() {
         ["a", "c"]
     );
     assert_eq!(
-        rows(&mut session, "SELECT n2.* FROM n1 NATURAL LEFT JOIN n2"),
+        sorted_rows(&mut session, "SELECT n2.* FROM n1 NATURAL LEFT JOIN n2"),
         ["1|100", "NULL|NULL"]
     );
 }
@@ -185,7 +175,7 @@ fn a_coalesced_column_is_still_reachable_through_either_qualifier() {
 fn qualified_using_column_survives_projection_pruning() {
     let mut session = natural_session();
     assert_eq!(
-        rows(&mut session, "SELECT n2.a FROM n1 JOIN n2 USING (a)"),
+        sorted_rows(&mut session, "SELECT n2.a FROM n1 JOIN n2 USING (a)"),
         ["1"]
     );
 }
@@ -202,7 +192,7 @@ fn a_natural_join_with_no_common_column_is_a_cross_join() {
     session.run("INSERT INTO x1 VALUES (1), (2)").unwrap();
     session.run("INSERT INTO x2 VALUES (3), (4)").unwrap();
     assert_eq!(
-        rows(&mut session, "SELECT * FROM x1 NATURAL JOIN x2"),
+        sorted_rows(&mut session, "SELECT * FROM x1 NATURAL JOIN x2"),
         ["1|3", "1|4", "2|3", "2|4"]
     );
     // The RIGHT-join mirror still applies with nothing to coalesce.
@@ -229,7 +219,7 @@ fn a_nested_natural_join_matches_the_childs_visible_columns() {
         ["a", "b", "c", "d"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT * FROM n1 JOIN n2 USING (a) JOIN t3 USING (a)"
         ),
@@ -265,7 +255,7 @@ fn a_plain_join_above_a_coalesced_one_keeps_the_right_sides_columns() {
         ["a", "b", "c", "a", "d"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT * FROM n1 JOIN n2 USING (a) JOIN t3 ON (n2.a = t3.a)"
         ),
@@ -299,15 +289,15 @@ fn a_comma_binds_looser_than_a_natural_join() {
         ["i", "i"]
     );
     assert_eq!(
-        rows(&mut session, "SELECT * FROM c1, c2 NATURAL LEFT JOIN c3"),
+        sorted_rows(&mut session, "SELECT * FROM c1, c2 NATURAL LEFT JOIN c3"),
         ["1|2"]
     );
     assert_eq!(
-        rows(&mut session, "SELECT * FROM c1, c2 NATURAL RIGHT JOIN c3"),
+        sorted_rows(&mut session, "SELECT * FROM c1, c2 NATURAL RIGHT JOIN c3"),
         ["1|3"]
     );
     assert_eq!(
-        rows(&mut session, "SELECT * FROM c1 NATURAL LEFT JOIN c2, c3"),
+        sorted_rows(&mut session, "SELECT * FROM c1 NATURAL LEFT JOIN c2, c3"),
         ["1|3"]
     );
 }
@@ -344,7 +334,7 @@ fn a_repeated_using_column_coalesces_once() {
 fn a_using_column_matches_case_insensitively() {
     let mut session = natural_session();
     assert_eq!(
-        rows(&mut session, "SELECT * FROM n1 JOIN n2 USING (A)"),
+        sorted_rows(&mut session, "SELECT * FROM n1 JOIN n2 USING (A)"),
         ["1|10|100"]
     );
 }
@@ -364,11 +354,11 @@ fn a_null_common_value_matches_nothing() {
         .run("INSERT INTO nn2 VALUES (NULL,7),(2,8)")
         .unwrap();
     assert_eq!(
-        rows(&mut session, "SELECT * FROM nn1 NATURAL JOIN nn2"),
+        sorted_rows(&mut session, "SELECT * FROM nn1 NATURAL JOIN nn2"),
         ["2|2|8"]
     );
     assert_eq!(
-        rows(&mut session, "SELECT * FROM nn1 NATURAL LEFT JOIN nn2"),
+        sorted_rows(&mut session, "SELECT * FROM nn1 NATURAL LEFT JOIN nn2"),
         ["1|1|NULL", "2|2|8", "NULL|9|NULL"]
     );
 }
@@ -404,14 +394,14 @@ fn a_real_column_beats_a_select_alias_in_group_by() {
 fn group_by_resolves_an_alias_the_scope_lacks() {
     let mut session = alias_session();
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT dept AS x, count(*) FROM gt GROUP BY x"
         ),
         ["a|2", "b|2", "c|1"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT concat(dept, '_s') AS x, count(*) FROM gt GROUP BY x"
         ),
@@ -435,7 +425,7 @@ fn group_by_resolves_an_alias_the_scope_lacks() {
 fn a_group_by_alias_satisfies_only_full_group_by_through_what_it_resolves_to() {
     let mut session = alias_session();
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT dept AS x, count(*) FROM gt GROUP BY x"
         ),
@@ -449,7 +439,7 @@ fn a_group_by_alias_satisfies_only_full_group_by_through_what_it_resolves_to() {
     // the same switch every other ONLY_FULL_GROUP_BY case answers to.
     session.run("SET sql_mode = ''").unwrap();
     assert_eq!(
-        rows(&mut session, "SELECT dept AS x, id FROM gt GROUP BY x").len(),
+        sorted_rows(&mut session, "SELECT dept AS x, id FROM gt GROUP BY x").len(),
         3
     );
 }
@@ -460,21 +450,21 @@ fn a_group_by_alias_satisfies_only_full_group_by_through_what_it_resolves_to() {
 fn having_and_order_by_see_both_names_after_a_group_by_alias() {
     let mut session = alias_session();
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT dept AS x, count(*) FROM gt GROUP BY x HAVING dept = 'a'"
         ),
         ["a|2"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT dept AS x, count(*) c FROM gt GROUP BY x HAVING x = 'a'"
         ),
         ["a|2"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT dept AS x, count(*) c FROM gt GROUP BY x HAVING c > 1"
         ),
@@ -563,7 +553,7 @@ fn a_qualified_star_loses_the_coalesced_copy_under_an_inner_join_with_on() {
         "SELECT s2.* FROM s1 NATURAL JOIN s2 JOIN s3 ON(s2.a = s3.a)",
     ] {
         assert_eq!(columns(&mut session, sql), ["c"], "{sql}");
-        assert_eq!(rows(&mut session, sql), ["20"], "{sql}");
+        assert_eq!(sorted_rows(&mut session, sql), ["20"], "{sql}");
     }
 
     // An OUTER join attaches its `ON` to the join itself, a comma join has no
@@ -575,7 +565,7 @@ fn a_qualified_star_loses_the_coalesced_copy_under_an_inner_join_with_on() {
         "SELECT s2.* FROM s1 JOIN s2 USING(a)",
     ] {
         assert_eq!(columns(&mut session, sql), ["a", "c"], "{sql}");
-        assert_eq!(rows(&mut session, sql), ["1|20"], "{sql}");
+        assert_eq!(sorted_rows(&mut session, sql), ["1|20"], "{sql}");
     }
 
     // The side that KEPT the common column is untouched, the unqualified `*`
@@ -586,7 +576,7 @@ fn a_qualified_star_loses_the_coalesced_copy_under_an_inner_join_with_on() {
         ["a", "b"]
     );
     assert_eq!(
-        rows(&mut session, &format!("SELECT s1.* {inner_on}")),
+        sorted_rows(&mut session, &format!("SELECT s1.* {inner_on}")),
         ["1|10"]
     );
     assert_eq!(
@@ -594,11 +584,11 @@ fn a_qualified_star_loses_the_coalesced_copy_under_an_inner_join_with_on() {
         ["a", "b", "c", "a", "d"]
     );
     assert_eq!(
-        rows(&mut session, &format!("SELECT * {inner_on}")),
+        sorted_rows(&mut session, &format!("SELECT * {inner_on}")),
         ["1|10|20|1|30"]
     );
     assert_eq!(
-        rows(&mut session, &format!("SELECT s2.a {inner_on}")),
+        sorted_rows(&mut session, &format!("SELECT s2.a {inner_on}")),
         ["1"]
     );
 }
@@ -614,21 +604,21 @@ fn the_redundant_side_of_using_resolves_above_an_aggregate() {
     let mut session = natural_session();
     session.run("SET sql_mode = ''").unwrap();
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT n1.a, n2.a FROM n1 JOIN n2 USING (a) GROUP BY n1.a"
         ),
         ["1|1"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT n2.a FROM n1 JOIN n2 USING (a) GROUP BY a"
         ),
         ["1"]
     );
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "SELECT count(n2.c) FROM n1 JOIN n2 USING (a) ORDER BY n2.a"
         ),
@@ -649,7 +639,7 @@ fn the_redundant_side_of_using_resolves_above_an_aggregate() {
 fn a_having_name_matches_an_aliased_select_column() {
     let mut session = natural_session();
     assert_eq!(
-        rows(&mut session, "SELECT b AS x FROM n1 HAVING b = 10"),
+        sorted_rows(&mut session, "SELECT b AS x FROM n1 HAVING b = 10"),
         ["10"]
     );
     let error = session

@@ -349,6 +349,7 @@ impl LogicalOptRule for MaxMinEliminator {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_planner_core_base::PlanTree;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
@@ -458,18 +459,13 @@ mod tests {
         let index = AccessPath::index_path(source.table_indices()[0].clone());
         source.all_possible_access_paths = vec![index.clone().into()];
         let condition =
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![
-                    Expression::Column(other),
-                    Expression::Constant(tidb_expr::constant::Constant::new(
-                        tidb_datatype::Datum::Int(1),
-                        FieldType::new(FieldTypeCode::Long),
-                    )),
-                ],
-            ).unwrap();
+            new_function_with_mock_ctx("eq", vec![
+                Expression::Column(other),
+                Expression::Constant(tidb_expr::constant::Constant::new(
+                    tidb_datatype::Datum::Int(1),
+                    FieldType::new(FieldTypeCode::Long),
+                )),
+            ]);
         assert!(check_column_can_use_index(
             &test_context(&allocator),
             &LogicalPlan::DataSource(Box::new(source.clone())),

@@ -35,18 +35,6 @@ fn sql_path(dir: &tempfile::TempDir) -> String {
     dir.path().display().to_string().replace('\'', "''")
 }
 
-/// Go `require.Eventually(check, timeout, tick)`.
-fn eventually(timeout: Duration, tick: Duration, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if check() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "condition never satisfied");
-        tidb_goruntime::proc::sleep(tick);
-    }
-}
-
 /// Five tables of 100 rows each in `test`.
 fn create_five_tables(tk: &mut crate::realtikvtest::Tk) {
     tk.must_exec("use test;");
@@ -179,7 +167,7 @@ fn test_show_backup_query_redact() {
                 "backup database * to 's3://nonexist/real?endpoint=http://127.0.0.1&access-key=notleaked&secret-access-key=notleaked'",
             )
         });
-        eventually(Duration::from_secs(5), Duration::from_secs(1), || {
+        tidb_goruntime::testify::eventually(|| {
             let rows = tk.must_query("show br job query 1;");
             let Some(item) = rows.first().map(|row| row[0].clone()) else {
                 return false;
@@ -187,7 +175,7 @@ fn test_show_backup_query_redact() {
             assert!(!item.contains("secret-access-key"), "The secret key not redacted: {item:?}");
             assert!(item.contains("BACKUP DATABASE * TO 's3://nonexist/real'"), "{item}");
             true
-        });
+        }, Duration::from_secs(5), Duration::from_secs(1));
         tk.must_exec("cancel br job 1;");
         // The background job returns.
         backup.join().unwrap();
@@ -212,10 +200,10 @@ fn test_cancel() {
         });
         // Go compares the statement's warning count before and after the
         // cancel: a job not yet registered makes `CANCEL BR JOB` warn.
-        eventually(Duration::from_secs(5), Duration::from_secs(1), || {
+        tidb_goruntime::testify::eventually(|| {
             tk.must_exec("cancel br job 1;");
             tk.must_query("show warnings").is_empty()
-        });
+        }, Duration::from_secs(5), Duration::from_secs(1));
         assert!(
             done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "the backup job doesn't be canceled"

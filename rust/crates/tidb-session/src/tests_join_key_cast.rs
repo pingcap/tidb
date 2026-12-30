@@ -29,16 +29,9 @@
 
 #![cfg(test)]
 
+use crate::tests_support::joined_rows;
 use crate::tests_support::*;
 use crate::*;
-
-/// The plan rows of one statement as `|`-joined text, one string per row.
-fn plan(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 /// `r/planner/core/join_key_type_cast.result`'s IndexJoin fixture.
 fn fixture() -> Session {
@@ -80,7 +73,7 @@ fn fixture() -> Session {
 fn the_hinted_index_join_ranges_over_the_injected_cast_column() {
     let mut session = fixture();
     for hint in ["INL_JOIN", "INL_HASH_JOIN"] {
-        let rows = plan(
+        let rows = joined_rows(
             &mut session,
             &format!(
                 "explain select /*+ {hint}(t_idx_int) */ * from t_idx_int \
@@ -142,7 +135,7 @@ fn the_hinted_index_join_returns_the_recorded_rows() {
 #[test]
 fn hinting_the_varchar_side_keeps_the_hash_join() {
     let mut session = fixture();
-    let rows = plan(
+    let rows = joined_rows(
         &mut session,
         "explain select /*+ INL_JOIN(t_idx_str) */ * from t_idx_int \
          join t_idx_str on t_idx_int.id = t_idx_str.id",

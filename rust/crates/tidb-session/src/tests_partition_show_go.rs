@@ -16,17 +16,8 @@
 //! indexed columns and SHOW output, as `ddl/db_partition.test`,
 //! `ddl/serial.test` and `executor/show.test` record.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text};
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
 
 fn create_text(session: &mut Session, table: &str) -> String {
     row_text(session.run(&format!("show create table {table}")))[0][1].clone()
@@ -67,11 +58,11 @@ fn hash_partition_management_keeps_names_and_options() {
         .unwrap();
     // The generated name is `p{count}`, so `p3` is taken.
     assert_eq!(
-        code(&mut session, "alter table t add partition partitions 1"),
+        error_of(&mut session, "alter table t add partition partitions 1"),
         (1517, "Duplicate partition name p3".to_owned())
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t add partition (partition q values less than (10))"
         )
@@ -105,7 +96,7 @@ fn partition_metadata_and_prefix_keys_follow_go() {
         )
     };
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table p (a varchar(20), unique index (a(5))) partition by range columns (a) (partition p0 values less than ('aaaaa'))"
         ),
@@ -115,7 +106,7 @@ fn partition_metadata_and_prefix_keys_follow_go() {
         .run("create table p (a varchar(20)) partition by range columns (a) (partition p0 values less than ('aaaaa'))")
         .unwrap();
     assert_eq!(
-        code(&mut session, "alter table p add unique index (a(5))"),
+        error_of(&mut session, "alter table p add unique index (a(5))"),
         needs_global("a")
     );
 }
@@ -138,7 +129,7 @@ fn an_indexed_column_keeps_a_compatible_collation() {
         session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t convert to charset utf8 collate utf8_general_ci"
         ),
@@ -330,7 +321,7 @@ fn show_like_identifier_names_an_output_column() {
         ("show charset like X", "x"),
     ] {
         assert_eq!(
-            code(&mut session, sql),
+            error_of(&mut session, sql),
             (1054, format!("Unknown column '{column}' in 'where clause'")),
             "{sql}"
         );

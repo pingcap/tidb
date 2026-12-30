@@ -131,11 +131,7 @@ fn test_activate_waits_until_server_ready() {
     let handle = std::thread::spawn(move || {
         serving.serve(None, &request("/tidb-pool/activate", &[], br#"{"keyspace_name":"ks"}"#)).unwrap()
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while shared().state != ACTIVATED_STATE {
-        assert!(Instant::now() < deadline, "the request did not activate");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| shared().state == ACTIVATED_STATE, Duration::from_secs(1), Duration::from_millis(10), "the request did not activate");
     assert!(!handle.is_finished(), "activate request returned before server ready");
 
     let mut ready_server = MockReadyServer::default();

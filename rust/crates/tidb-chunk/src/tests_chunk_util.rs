@@ -14,6 +14,7 @@
 
 //! Ports of `pkg/util/chunk/chunk_util_test.go`.
 
+use crate::chunk_util::tests::chk_fields;
 use tidb_datatype::{CoreTime, Datum, FieldType, FieldTypeCode, Time, TimeType};
 
 use crate::chunk::Chunk;
@@ -22,17 +23,6 @@ use crate::chunk_util::{
 };
 
 const NUM_ROWS: usize = 1024;
-
-fn util_fields() -> Vec<FieldType> {
-    vec![
-        FieldType::new(FieldTypeCode::VarString),
-        FieldType::new(FieldTypeCode::VarString),
-        FieldType::new(FieldTypeCode::LongLong),
-        FieldType::new(FieldTypeCode::LongLong),
-        FieldType::new(FieldTypeCode::Datetime),
-        FieldType::new(FieldTypeCode::VarString),
-    ]
-}
 
 fn zero_datetime() -> Time {
     Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap()
@@ -43,7 +33,7 @@ fn zero_datetime() -> Time {
 /// the outer columns identical across all rows. Returns the source chunk and
 /// Go's `selected` mask (`j % 7 != 0`).
 fn get_chk(is_last_3_col_the_same: bool) -> (Chunk, Vec<bool>) {
-    let fields = util_fields();
+    let fields = chk_fields();
     let mut src_chk = Chunk::new_chunk_with_capacity(&fields, NUM_ROWS);
     let mut selected = vec![false; NUM_ROWS];
     for j in 0..NUM_ROWS {
@@ -87,7 +77,7 @@ fn assert_selected_counts(selected: &[bool], dst: &Chunk) {
 #[test]
 fn copy_selected_join_rows() {
     let (src_chk, selected) = get_chk(true);
-    let fields = util_fields();
+    let fields = chk_fields();
 
     // Row-by-row reference result.
     let mut dst_chk = Chunk::new_chunk_with_capacity(&fields, NUM_ROWS);
@@ -107,7 +97,7 @@ fn copy_selected_join_rows() {
 #[test]
 fn copy_selected_join_rows_without_same_outers() {
     let (src_chk, selected) = get_chk(false);
-    let fields = util_fields();
+    let fields = chk_fields();
 
     let mut dst_chk = Chunk::new_chunk_with_capacity(&fields, NUM_ROWS);
     append_all_selected(&src_chk, &selected, &mut dst_chk);
@@ -124,7 +114,7 @@ fn copy_selected_join_rows_without_same_outers() {
 #[test]
 fn copy_selected_join_rows_direct_matches_row_by_row_copy() {
     let (src_chk, selected) = get_chk(false);
-    let fields = util_fields();
+    let fields = chk_fields();
 
     let mut dst_chk = Chunk::new_chunk_with_capacity(&fields, NUM_ROWS);
     append_all_selected(&src_chk, &selected, &mut dst_chk);

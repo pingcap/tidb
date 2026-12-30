@@ -6,7 +6,7 @@ use tidb_session::Session;
 
 use crate::support::testkit::TestKit;
 
-use crate::support::nullable_integer_rows_with_sql as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn empty_table_and_having_without_group_by() {

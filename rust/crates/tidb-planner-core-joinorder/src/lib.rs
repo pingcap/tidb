@@ -2436,6 +2436,7 @@ fn is_deterministic_const_expression(expression: &Expression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_model::TableInfoHolder;
     use super::*;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
@@ -2453,29 +2454,20 @@ mod tests {
         column
     }
 
-    fn call(name: &str, arguments: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            arguments,
-        ).unwrap()
-    }
-
     #[test]
     fn substitute_columns_follows_chains_and_rewrites_nested_arguments() {
         let mut replacements = BTreeMap::new();
         replacements.insert(3, Expression::Column(column(2)));
         replacements.insert(
             2,
-            call(
+            new_function_with_mock_ctx(
                 "plus",
                 vec![Expression::Column(column(1)), Expression::Column(column(1))],
             ),
         );
 
         let rewritten = substitute_cols_in_expr(
-            call(
+            new_function_with_mock_ctx(
                 "eq",
                 vec![Expression::Column(column(3)), Expression::Column(column(4))],
             ),
@@ -2545,7 +2537,7 @@ mod tests {
             &[]
         ));
 
-        let fixed_prefix = call(
+        let fixed_prefix = new_function_with_mock_ctx(
             "eq",
             vec![
                 Expression::Column(column(1)),
@@ -2761,7 +2753,7 @@ mod tests {
                 )
                 .collect();
             join_base.base.set_schema(Some(Schema::new(schema_cols)));
-            let Expression::ScalarFunction(equality) = call(
+            let Expression::ScalarFunction(equality) = new_function_with_mock_ctx(
                 "eq",
                 vec![
                     Expression::Column(column(left_col)),
@@ -2845,7 +2837,7 @@ mod tests {
             .set_stats(Some(StatsInfo::new(5.0, [(1, 5.0), (2, 5.0)])));
         join_base.set_children(vec![left.clone(), right.clone()]);
         let mut join = LogicalJoin::new(join_base, JoinType::Inner);
-        let Expression::ScalarFunction(equality) = call(
+        let Expression::ScalarFunction(equality) = new_function_with_mock_ctx(
             "eq",
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
         ) else {
@@ -2926,7 +2918,7 @@ mod tests {
                         .unwrap_or_default(),
                 );
                 join_base.base.set_schema(Some(Schema::new(schema_cols)));
-                let Expression::ScalarFunction(equality) = call(
+                let Expression::ScalarFunction(equality) = new_function_with_mock_ctx(
                     "eq",
                     vec![
                         Expression::Column(column(lcol)),

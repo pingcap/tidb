@@ -736,6 +736,7 @@ impl EvaluatorSuite {
 
 #[cfg(test)]
 mod tests {
+    use crate::testutil::new_function_with_mock_ctx;
     use std::cell::Cell;
 
     use super::*;
@@ -744,6 +745,7 @@ mod tests {
     use crate::column::Column;
     use crate::constant::{Constant, ParamMarker};
     use crate::NoColumns;
+    use tidb_expropt::mock::VarMap;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
@@ -776,19 +778,15 @@ mod tests {
         ))
     }
 
-    fn scalar(name: &str, args: Vec<Expression>) -> Expression {
-        crate::new_function::new_function_base(&crate::NoColumns, name, long(), args).unwrap()
-    }
-
     #[test]
     fn vectorized_builtin_arithmetic_evaluates_rhs_before_merging_nulls() {
         // Go builtin_arithmetic_vec.go builtinArithmeticMultiplyIntSig.vecEvalInt
         // evaluates both argument columns before MergeNulls. The vec-vs-eval
         // harness in TestVectorizedBuiltinArithmeticFunc only uses safe ranges;
         // this boundary deliberately distinguishes its two evaluation paths.
-        let expression = scalar(
+        let expression = new_function_with_mock_ctx(
             "mul",
-            vec![input_column(0), scalar("abs", vec![input_column(1)])],
+            vec![input_column(0), new_function_with_mock_ctx("abs", vec![input_column(1)])],
         );
         let mut input = Chunk::new_chunk_with_capacity(&[long(), long()], 1);
         input.append_null(0);
@@ -918,7 +916,7 @@ mod tests {
         }
 
         let suite = EvaluatorSuite::new(
-            vec![parameter(long()), scalar("getvar", vec![string_const("v")])],
+            vec![parameter(long()), new_function_with_mock_ctx("getvar", vec![string_const("v")])],
             false,
         );
         assert!(!suite.vectorizable());
@@ -1021,13 +1019,7 @@ mod tests {
             reads: Cell::new(0),
         };
         let mut input = Chunk::new_chunk_with_capacity(&[long()], 1);
-        let expression = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            long(),
-            vec![parameter(long()), input_column(0)],
-        )
-        .unwrap();
+        let expression = new_function_with_mock_ctx("plus", vec![parameter(long()), input_column(0)]);
         input.reset();
         assert_eq!(
             crate::expression::vec_eval_rows(&expression, &ctx, &input).unwrap(),
@@ -1107,20 +1099,8 @@ mod tests {
                 self.0
             }
         }
-        let nested = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "mul",
-            long(),
-            vec![input_column(1), int_const(2)],
-        )
-        .unwrap();
-        let expression = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            long(),
-            vec![input_column(0), nested],
-        )
-        .unwrap();
+        let nested = new_function_with_mock_ctx("mul", vec![input_column(1), int_const(2)]);
+        let expression = new_function_with_mock_ctx("plus", vec![input_column(0), nested]);
         for vectorized in [false, true] {
             let mut input = Chunk::new_chunk_with_capacity(&[long(), long()], 1);
             input.append_null(0);
@@ -1137,57 +1117,6 @@ mod tests {
                 assert!(result.is_ok());
                 assert!(output.get_row(0).is_null(0));
             }
-        }
-    }
-
-
-    /// Go `SessionVars.SetUserVarVal` over a test's variable map.
-    #[derive(Clone, Default)]
-    struct VarMap(std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
-
-    impl tidb_expropt::SessionVars for VarMap {
-        fn set_user_var_val(&self, name: &str, value: Datum) {
-            self.0.lock().unwrap().insert(name.to_owned(), value);
-        }
-    }
-
-    impl tidb_expropt::SessionVarsProvider for VarMap {
-        fn get_session_vars(&self) -> std::sync::Arc<dyn tidb_expropt::SessionVars> {
-            std::sync::Arc::new(self.clone())
-        }
-    }
-
-    impl VarMap {
-        fn get(&self, name: &str) -> Option<Datum> {
-            self.0.lock().unwrap().get(name).cloned()
-        }
-
-        /// Go `sessionexpr`'s session-vars provider over the map.
-        fn provider(&self, key: tidb_exprctx::OptionalEvalPropKey) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            (key == tidb_exprctx::OptionalEvalPropKey::SessionVars).then(|| {
-                std::sync::Arc::new(tidb_expropt::new_session_vars_provider(std::sync::Arc::new(self.clone())))
-                    as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
-            })
-        }
-    }
-
-    #[derive(Default)]
-    struct UserVariables(VarMap);
-
-    impl Columns for UserVariables {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn get_user_var_val(&self, name: &str) -> Option<Datum> {
-            self.0.get(&name.to_ascii_lowercase())
-        }
-
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            self.0.provider(key)
         }
     }
 
@@ -1219,7 +1148,7 @@ mod tests {
         let mut output = Chunk::new_chunk_with_capacity(&[string(), string()], 3);
 
         suite
-            .run(&UserVariables::default(), &mut input, &mut output)
+            .run(&VarMap::default(), &mut input, &mut output)
             .unwrap();
 
         assert_eq!(output.num_rows(), 3);
@@ -1232,35 +1161,35 @@ mod tests {
 
     #[test]
     fn vectorizable_matches_user_variable_and_sequence_ordering_rules() {
-        let nested_getvar = scalar(
+        let nested_getvar = new_function_with_mock_ctx(
             "plus",
-            vec![scalar("getvar", vec![string_const("v")]), int_const(1)],
+            vec![new_function_with_mock_ctx("getvar", vec![string_const("v")]), int_const(1)],
         );
         assert!(has_get_set_var_func(&nested_getvar));
         assert!(!vectorizable(&[nested_getvar]));
-        assert!(!vectorizable(&[scalar("getvar", vec![string_const("v")])]));
+        assert!(!vectorizable(&[new_function_with_mock_ctx("getvar", vec![string_const("v")])]));
 
-        assert!(vectorizable(&[scalar("nextval", vec![string_const("s")])]));
+        assert!(vectorizable(&[new_function_with_mock_ctx("nextval", vec![string_const("s")])]));
         assert!(vectorizable(&[
-            scalar("lastval", vec![string_const("s")]),
-            scalar("setval", vec![string_const("s"), int_const(1)]),
+            new_function_with_mock_ctx("lastval", vec![string_const("s")]),
+            new_function_with_mock_ctx("setval", vec![string_const("s"), int_const(1)]),
         ]));
         assert!(!vectorizable(&[
-            scalar("nextval", vec![string_const("s")]),
-            scalar("lastval", vec![string_const("s")]),
+            new_function_with_mock_ctx("nextval", vec![string_const("s")]),
+            new_function_with_mock_ctx("lastval", vec![string_const("s")]),
         ]));
         assert!(!vectorizable(&[
-            scalar("nextval", vec![string_const("s")]),
-            scalar("setval", vec![string_const("s"), int_const(1)]),
+            new_function_with_mock_ctx("nextval", vec![string_const("s")]),
+            new_function_with_mock_ctx("setval", vec![string_const("s"), int_const(1)]),
         ]));
         assert!(!vectorizable(&[
-            scalar("nextval", vec![string_const("s")]),
-            scalar("nextval", vec![string_const("s")]),
+            new_function_with_mock_ctx("nextval", vec![string_const("s")]),
+            new_function_with_mock_ctx("nextval", vec![string_const("s")]),
         ]));
 
-        let nested_nextval = scalar(
+        let nested_nextval = new_function_with_mock_ctx(
             "plus",
-            vec![scalar("nextval", vec![string_const("s")]), int_const(1)],
+            vec![new_function_with_mock_ctx("nextval", vec![string_const("s")]), int_const(1)],
         );
         assert!(vectorizable(&[nested_nextval]));
     }
@@ -1319,7 +1248,7 @@ mod tests {
         input.append_null(0);
         // Go evaluates physical rows, then intersects with this selection.
         input.set_sel(Some(vec![3, 2, 1]));
-        let filter = scalar("gt", vec![input_column(0), int_const(1)]);
+        let filter = new_function_with_mock_ctx("gt", vec![input_column(0), int_const(1)]);
         let (selected, nulls) = vectorized_filter_consider_null(
             &NoColumns,
             true,
@@ -1333,7 +1262,7 @@ mod tests {
         assert_eq!(nulls, vec![false, false, false, false, false]);
 
         input.set_sel(Some(vec![3, 4, 1]));
-        let filter = scalar("gt", vec![input_column(0), int_const(1)]);
+        let filter = new_function_with_mock_ctx("gt", vec![input_column(0), int_const(1)]);
         let (selected, nulls) = vectorized_filter_consider_null(
             &NoColumns,
             true,
@@ -1351,7 +1280,7 @@ mod tests {
         let mut operand = Column::new(1, long());
         operand.index = 0;
         operand.in_operand = true;
-        let eq = scalar("eq", vec![Expression::Column(operand), int_const(1)]);
+        let eq = new_function_with_mock_ctx("eq", vec![Expression::Column(operand), int_const(1)]);
         for tail in [0, 1] {
             let (selected, nulls) = vectorized_filter_consider_null(
                 &NoColumns,
@@ -1376,13 +1305,7 @@ mod tests {
         input.append_int64(1, 40);
         let original_input_owner = input.column_handle(0);
 
-        let plus_one = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            long(),
-            vec![input_column(1), int_const(1)],
-        )
-        .unwrap();
+        let plus_one = new_function_with_mock_ctx("plus", vec![input_column(1), int_const(1)]);
         let suite = EvaluatorSuite::new(vec![input_column(0), plus_one, input_column(0)], false);
         let mut output = Chunk::new_chunk_with_capacity(&[long(), long(), long()], 2);
 
@@ -1407,16 +1330,10 @@ mod tests {
         let mut output = Chunk::new_chunk_with_capacity(&[long(), long()], 1);
         let input_before = input.column_handle(0);
         let output_before = output.column_handle(0);
-        let unsupported = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            long(),
-            vec![
-                Expression::Constant(Constant::new(Datum::Int(i64::MAX), long())),
-                Expression::Constant(Constant::new(Datum::Int(1), long())),
-            ],
-        )
-        .unwrap();
+        let unsupported = new_function_with_mock_ctx("plus", vec![
+            Expression::Constant(Constant::new(Datum::Int(i64::MAX), long())),
+            Expression::Constant(Constant::new(Datum::Int(1), long())),
+        ]);
         let suite = EvaluatorSuite::new(vec![input_column(0), unsupported], false);
 
         assert!(matches!(
@@ -1518,7 +1435,7 @@ mod tests {
         input.append_null(1);
         let ctx = NoColumns;
 
-        let filters = vec![scalar("gt", vec![input_column(0), int_const(4)])];
+        let filters = vec![new_function_with_mock_ctx("gt", vec![input_column(0), int_const(4)])];
         let (selected, nulls) =
             vectorized_filter_consider_null(&ctx, true, &filters, &input, Vec::new(), Vec::new())
                 .unwrap();
@@ -1527,7 +1444,7 @@ mod tests {
 
         // The same bits read through a signed type are -1, through an
         // unsigned type 18446744073709551615.
-        let unsigned = vec![scalar(
+        let unsigned = vec![new_function_with_mock_ctx(
             "gt",
             vec![typed_input_column(1, unsigned_long()), int_const(-1)],
         )];
@@ -1535,7 +1452,7 @@ mod tests {
             vectorized_filter_consider_null(&ctx, true, &unsigned, &input, Vec::new(), Vec::new())
                 .unwrap();
         assert_eq!(selected, vec![true, true, true, false]);
-        let signed = vec![scalar(
+        let signed = vec![new_function_with_mock_ctx(
             "gt",
             vec![typed_input_column(1, long()), int_const(-1)],
         )];
@@ -1547,8 +1464,8 @@ mod tests {
         // A second filter sees only the rows the first kept, and an input
         // selection is honored.
         let both = vec![
-            scalar("gt", vec![input_column(0), int_const(4)]),
-            scalar("lt", vec![input_column(0), int_const(7)]),
+            new_function_with_mock_ctx("gt", vec![input_column(0), int_const(4)]),
+            new_function_with_mock_ctx("lt", vec![input_column(0), int_const(7)]),
         ];
         input.set_sel(Some(vec![0, 2, 3]));
         let (selected, _) =
@@ -1618,7 +1535,7 @@ mod tests {
             ),
         ];
         for (name, lhs, rhs, expected) in cases {
-            let filters = vec![scalar(name, vec![lhs, rhs])];
+            let filters = vec![new_function_with_mock_ctx(name, vec![lhs, rhs])];
             let (selected, nulls) = vectorized_filter_consider_null(
                 &ctx,
                 true,
@@ -1664,31 +1581,31 @@ mod tests {
         let cases: [(&str, Expression, [bool; 5], [bool; 5]); 4] = [
             (
                 "isnull",
-                scalar("isnull", vec![decimal_column(0, &decimal_type)]),
+                new_function_with_mock_ctx("isnull", vec![decimal_column(0, &decimal_type)]),
                 [false, true, false, true, false],
                 [false; 5],
             ),
             (
                 "not isnull",
-                scalar(
+                new_function_with_mock_ctx(
                     "not",
-                    vec![scalar("isnull", vec![decimal_column(0, &decimal_type)])],
+                    vec![new_function_with_mock_ctx("isnull", vec![decimal_column(0, &decimal_type)])],
                 ),
                 [true, false, true, false, true],
                 [false; 5],
             ),
             (
                 "not gt",
-                scalar(
+                new_function_with_mock_ctx(
                     "not",
-                    vec![scalar("gt", vec![input_column(1), int_const(4)])],
+                    vec![new_function_with_mock_ctx("gt", vec![input_column(1), int_const(4)])],
                 ),
                 [true, false, false, false, false],
                 [false, false, true, true, false],
             ),
             (
                 "not column",
-                scalar("not", vec![input_column(1)]),
+                new_function_with_mock_ctx("not", vec![input_column(1)]),
                 [true, false, false, false, false],
                 [false, false, true, true, false],
             ),

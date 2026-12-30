@@ -45,33 +45,12 @@ use crate::column::Column;
 use crate::constant::Constant;
 use crate::expression::Expression;
 use crate::new_function::new_function;
+use super::MockContext;
+use super::pb_code;
 
-/// Go `function.(*ScalarFunction).Function.PbCode()`.
-fn pb_code(function: &Expression) -> tidb_proto::tipb::ScalarFuncSig {
-    match function {
-        Expression::ScalarFunction(function) => function.pb_code(),
-        _ => tidb_proto::tipb::ScalarFuncSig::Unspecified,
-    }
-}
 use crate::wrap_cast::type_of;
 
 const MATRIX: &str = include_str!("../../testdata/function_class_matrix.txt");
-
-pub(super) struct MockContext;
-
-impl tidb_exprctx::Columns for MockContext {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((1_700_000_000, 0, 0))
-    }
-    /// Go `mock.NewContext`'s statement context keeps
-    /// `types.DefaultStmtFlags`, under which a truncation is an error.
-    fn truncate_level(&self) -> tidb_exprctx::Level {
-        tidb_exprctx::Level::Error
-    }
-}
 
 /// Go `typeText` of the probe.
 pub(super) fn type_text(tp: &FieldType) -> String {

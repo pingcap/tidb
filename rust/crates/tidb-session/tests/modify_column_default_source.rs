@@ -7,7 +7,7 @@ use tidb_session::Session;
 
 use crate::support::debug_rows as rows;
 
-use crate::support::byte_lines as strings;
+use crate::support::text_lines as strings;
 
 #[test]
 fn modify_replaces_column_default() {

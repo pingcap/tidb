@@ -56,6 +56,7 @@ impl LogicalOptRule for SemiJoinRewriter {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_goruntime::sync::Mutex;
 
     use tidb_datatype::{FieldType, FieldTypeCode};
@@ -92,15 +93,7 @@ mod tests {
     }
 
     fn equal(left: i64, right: i64) -> ScalarFunction {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(column(left)),
-                Expression::Column(column(right)),
-            ],
-        ).unwrap().into_scalar_function().unwrap()
+        new_function_with_mock_ctx("eq", vec![Expression::Column(column(left)), Expression::Column(column(right))]).into_scalar_function().unwrap()
     }
 
     fn join(

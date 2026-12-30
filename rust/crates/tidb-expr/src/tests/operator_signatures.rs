@@ -133,64 +133,6 @@ fn vector_comparisons_use_the_vector_signature_and_text_cast() {
     );
 }
 
-/// A `Columns` resolver that keeps every warning it is handed, so a test
-/// can assert the CODE, the exact MESSAGE, and the COUNT.
-#[derive(Default)]
-struct WarningLog(std::cell::RefCell<Vec<(u16, String)>>);
-
-impl crate::Columns for WarningLog {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-    fn append_warning(&self, code: u16, message: &str) {
-        self.0.borrow_mut().push((code, message.to_owned()));
-    }
-}
-
-impl WarningLog {
-    fn taken(&self) -> Vec<(u16, String)> {
-        self.0.take()
-    }
-}
-
-struct TemporalContext {
-    modes: tidb_datatype::DateModes,
-    zone: tidb_datatype::SessionTimeZone,
-    warnings: std::cell::RefCell<Vec<(u16, String)>>,
-}
-
-impl TemporalContext {
-    fn new(modes: tidb_datatype::DateModes, zone: tidb_datatype::SessionTimeZone) -> Self {
-        Self {
-            modes,
-            zone,
-            warnings: std::cell::RefCell::new(Vec::new()),
-        }
-    }
-
-    fn warnings(&self) -> Vec<(u16, String)> {
-        self.warnings.borrow().clone()
-    }
-}
-
-impl crate::Columns for TemporalContext {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-
-    fn date_modes(&self) -> tidb_datatype::DateModes {
-        self.modes
-    }
-
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.zone.clone()
-    }
-}
-
 #[test]
 fn time_comparison_uses_statement_date_modes_and_warning_sink() {
     let zone = tidb_datatype::SessionTimeZone::utc();
@@ -200,14 +142,11 @@ fn time_comparison_uses_statement_date_modes_and_warning_sink() {
             .time,
     );
     let right = Datum::new_string_datum("2020-02-31");
-    let strict = TemporalContext::new(
-        tidb_datatype::DateModes {
+    let strict = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
             no_zero_date: true,
             no_zero_in_date: true,
             allow_invalid_dates: false,
-        },
-        zone.clone(),
-    );
+        }).with_location(zone.clone());
 
     assert_eq!(
         eval_binary_in(
@@ -219,18 +158,15 @@ fn time_comparison_uses_statement_date_modes_and_warning_sink() {
         Ok(Datum::Null)
     );
     assert_eq!(
-        strict.warnings(),
+        *strict.warnings.borrow(),
         vec![(1292, "Incorrect datetime value: '2020-2-31'".to_owned())]
     );
 
-    let relaxed = TemporalContext::new(
-        tidb_datatype::DateModes {
+    let relaxed = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
             no_zero_date: true,
             no_zero_in_date: true,
             allow_invalid_dates: true,
-        },
-        zone,
-    );
+        }).with_location(zone);
     assert_eq!(
         eval_binary_in(
             Op::Lt,
@@ -240,7 +176,7 @@ fn time_comparison_uses_statement_date_modes_and_warning_sink() {
         ),
         Ok(Datum::Int(1))
     );
-    assert!(relaxed.warnings().is_empty());
+    assert!(relaxed.warnings.borrow().is_empty());
 }
 
 #[test]
@@ -256,7 +192,7 @@ fn time_comparison_uses_statement_timezone_for_offset_text() {
             .time,
     );
     let right = Datum::new_string_datum("2020-01-01 00:00:00+01:00");
-    let utc_ctx = TemporalContext::new(tidb_datatype::DateModes::default(), utc);
+    let utc_ctx = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes::default()).with_location(utc);
     assert_eq!(
         eval_binary_in(
             Op::Gt,
@@ -267,7 +203,7 @@ fn time_comparison_uses_statement_timezone_for_offset_text() {
         Ok(Datum::Int(1))
     );
 
-    let plus_two_ctx = TemporalContext::new(tidb_datatype::DateModes::default(), plus_two);
+    let plus_two_ctx = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes::default()).with_location(plus_two);
     assert_eq!(
         eval_binary_in(
             Op::Gt,
@@ -302,34 +238,34 @@ fn truncated(text: &str) -> (u16, String) {
 ///    expression over two bad strings raises TWO.
 #[test]
 fn string_to_real_coercion_raises_go_truncation_warnings() {
-    let log = WarningLog::default();
+    let log = tidb_expropt::mock::Context::default();
     let s = |text: &str| Datum::new_string_datum(text.to_owned());
 
     assert_eq!(to_f64_with_mysql_string(&s("12abc"), &log), Ok(12.0));
-    assert_eq!(log.taken(), vec![truncated("12abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("12abc")]);
 
     // The message names the operand AFTER `strings.TrimSpace`, and a
     // padded but otherwise complete number raises nothing at all.
     assert_eq!(to_f64_with_mysql_string(&s(" 12abc "), &log), Ok(12.0));
-    assert_eq!(log.taken(), vec![truncated("12abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("12abc")]);
     assert_eq!(to_f64_with_mysql_string(&s(" 12 "), &log), Ok(12.0));
-    assert_eq!(log.taken(), vec![]);
+    assert_eq!(log.warnings.take(), vec![]);
 
     // Silent rows. `12.` and `1e` are Go's own two "shorter prefix, no
     // error" returns from `getValidFloatPrefix`, and the empty string is
     // the `isFuncCast` exemption.
     for quiet in ["12", "12.5", "12.", "1e", ""] {
         assert!(to_f64_with_mysql_string(&s(quiet), &log).is_ok());
-        assert_eq!(log.taken(), vec![], "{quiet:?}");
+        assert_eq!(log.warnings.take(), vec![], "{quiet:?}");
     }
 
     // A prefix with no digits at all still reads 0 and still warns, and
     // an out-of-range exponent saturates to f64::MAX with the SAME
     // message rather than a distinct overflow one.
     assert_eq!(to_f64_with_mysql_string(&s("abc"), &log), Ok(0.0));
-    assert_eq!(log.taken(), vec![truncated("abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("abc")]);
     assert_eq!(to_f64_with_mysql_string(&s("1e400"), &log), Ok(f64::MAX));
-    assert_eq!(log.taken(), vec![truncated("1e400")]);
+    assert_eq!(log.warnings.take(), vec![truncated("1e400")]);
 
     // A comparison raises it only when the string actually meets a
     // NUMBER:  picks ETReal for that pair, while a
@@ -344,7 +280,7 @@ fn string_to_real_coercion_raises_go_truncation_warnings() {
         ),
         Ok(Datum::Int(1))
     );
-    assert_eq!(log.taken(), vec![truncated("12abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("12abc")]);
     assert_eq!(
         eval_binary_in(
             Op::Eq,
@@ -354,7 +290,7 @@ fn string_to_real_coercion_raises_go_truncation_warnings() {
         ),
         Ok(Datum::Int(0))
     );
-    assert_eq!(log.taken(), vec![]);
+    assert_eq!(log.warnings.take(), vec![]);
 
     // One warning per coercion, never deduplicated: both arguments of a
     // two-argument builtin raise their own.
@@ -363,26 +299,26 @@ fn string_to_real_coercion_raises_go_truncation_warnings() {
             .expect("dispatches"),
         Ok(Datum::Real(8.0))
     );
-    assert_eq!(log.taken(), vec![truncated("2abc"), truncated("3xyz")]);
+    assert_eq!(log.warnings.take(), vec![truncated("2abc"), truncated("3xyz")]);
 
     // The same sink serves every family that coerces, not just math:
     // FIELD, FORMAT, INTERVAL and FORMAT_BYTES each raise their own.
     assert!(super::builtin_in("field", &[Datum::Int(1), s("12abc")], &log).is_ok());
-    assert_eq!(log.taken(), vec![truncated("12abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("12abc")]);
     assert!(crate::string_fn::format_num(&[s("12abc"), Datum::Int(2)], &log).is_ok());
-    assert_eq!(log.taken(), vec![truncated("12abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("12abc")]);
     assert!(
         super::eval_builtin_func("INTERVAL", &[Datum::Int(1), s("12abc")], &log)
             .expect("dispatches")
             .is_ok()
     );
-    assert_eq!(log.taken(), vec![truncated("12abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("12abc")]);
     assert!(
         super::eval_builtin_func("FORMAT_BYTES", &[s("12abc")], &log)
             .expect("dispatches")
             .is_ok()
     );
-    assert_eq!(log.taken(), vec![truncated("12abc")]);
+    assert_eq!(log.warnings.take(), vec![truncated("12abc")]);
 }
 
 /// `MIN`/`MAX` over a `json` column -- TiDB's own issue-31640 case, whose
@@ -742,12 +678,12 @@ fn decimal_division_reports_codec_truncation_warning() {
         "10000000000000000000.000000000000000000000000000000",
     ));
     let right = Datum::Decimal(Decimal::from_literal("3.000000000000000000000000000000"));
-    let warnings = WarningLog::default();
+    let warnings = tidb_expropt::mock::Context::default();
     let result =
         eval_binary_in(Op::Div, left, right, &warnings)
             .expect("decimal division remains a value with a warning");
     assert!(matches!(result, Datum::Decimal(_)));
-    let warnings = warnings.taken();
+    let warnings = warnings.warnings.take();
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].0, 1292);
     assert!(warnings[0]
@@ -773,15 +709,6 @@ fn signed_int_division_rejects_the_only_overflow_case() {
 /// and integer conversion at its scale, precision and magnitude limits.
 #[test]
 fn decimal_integer_division_small_coefficients_match_bounded_kernel() {
-    struct Precision(u32);
-    impl crate::Columns for Precision {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn div_precision_increment(&self) -> u32 {
-            self.0
-        }
-    }
     for scale in 0..=3 {
         for increment in [0, 1, 4, 30] {
             for (numerator, denominator) in [
@@ -837,7 +764,7 @@ fn decimal_integer_division_small_coefficients_match_bounded_kernel() {
                         .collect();
                     let class = if unsigned { "BIGINT UNSIGNED" } else { "BIGINT" };
                     assert_eq!(
-                        eval_builtin_func_over("intdiv", args, &Precision(increment)),
+                        eval_builtin_func_over("intdiv", args, &tidb_expropt::mock::Context::default().with_div_precision_increment(increment)),
                         Some(integer.ok_or_else(|| {
                             out_of_range(class, Op::IntDiv, &operands[0], &operands[1])
                         })),

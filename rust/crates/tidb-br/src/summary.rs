@@ -476,15 +476,7 @@ pub fn log(msg: &str, fields: &[Field]) {
 
 #[cfg(test)]
 mod tests {
-    /// Serializes this module's tests, which point the process-wide logger
-    /// at their own sink.
-    fn global_logger_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
-        static GLOBAL_TEST_GUARD: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
-        GLOBAL_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
+    use tidb_logutil::global_logger_test_guard;
     use super::*;
 
     /// A `logFunc` that records what it was handed, standing in for Go's

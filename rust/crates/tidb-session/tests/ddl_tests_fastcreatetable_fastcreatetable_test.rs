@@ -90,15 +90,6 @@ fn all_ddl_job_types(tk: &mut TestKit) -> Vec<tidb_model::ActionType> {
         .collect()
 }
 
-/// Go `require.Eventually` every 100ms for 10s.
-fn eventually(mut condition: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !condition() {
-        assert!(std::time::Instant::now() < deadline, "the condition never held");
-        tidb_goruntime::proc::sleep(Duration::from_millis(100));
-    }
-}
-
 /// Go `TestMergedJob`: CREATE TABLE jobs queued together are merged into
 /// one CREATE TABLES job, which fails or succeeds as a whole.
 #[test]
@@ -122,16 +113,12 @@ fn test_merged_job() {
             tk1.must_exec("use test");
             tk1.must_exec("create table t(a int)");
         });
-        eventually(|| all_ddl_job_types(&mut tk).len() == 1);
+        tidb_goruntime::testify::eventually(|| all_ddl_job_types(&mut tk).len() == 1, Duration::from_secs(10), Duration::from_millis(100));
 
         // below 2 jobs are merged into 1, they will fail together.
         let got_job = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", |ch| {
             let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().expect("the submit channel");
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while ch.len() != 1 {
-                assert!(std::time::Instant::now() < deadline, "the second job never queued");
-                tidb_goruntime::proc::sleep(Duration::from_millis(100));
-            }
+            tidb_goruntime::testify::eventuallyf(|| ch.len() == 1, Duration::from_secs(10), Duration::from_millis(100), "the second job never queued");
         });
         let mut tk1 = tk.new_tk();
         scope.spawn(move || {
@@ -143,20 +130,16 @@ fn test_merged_job() {
             tk1.must_exec("use test");
             tk1.must_exec_to_err("create table t(a int)");
         });
-        eventually(|| {
+        tidb_goruntime::testify::eventually(|| {
             let types = all_ddl_job_types(&mut tk);
             types.len() == 2 && types[1] == tidb_model::ActionType::ACTION_CREATE_TABLES
-        });
+        }, Duration::from_secs(10), Duration::from_millis(100));
         drop(got_job);
 
         // below 2 jobs are merged into the third group, they will succeed together.
         let got_job = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", |ch| {
             let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().expect("the submit channel");
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while ch.len() != 1 {
-                assert!(std::time::Instant::now() < deadline, "the second job never queued");
-                tidb_goruntime::proc::sleep(Duration::from_millis(100));
-            }
+            tidb_goruntime::testify::eventuallyf(|| ch.len() == 1, Duration::from_secs(10), Duration::from_millis(100), "the second job never queued");
         });
         let mut tk1 = tk.new_tk();
         scope.spawn(move || {
@@ -168,10 +151,10 @@ fn test_merged_job() {
             tk1.must_exec("use test");
             tk1.must_exec("create table t2(id int AUTO_INCREMENT, c int) AUTO_INCREMENT 100");
         });
-        eventually(|| {
+        tidb_goruntime::testify::eventually(|| {
             let types = all_ddl_job_types(&mut tk);
             types.len() == 3 && types[2] == tidb_model::ActionType::ACTION_CREATE_TABLES
-        });
+        }, Duration::from_secs(10), Duration::from_millis(100));
         drop(got_job);
 
         // start to run the jobs

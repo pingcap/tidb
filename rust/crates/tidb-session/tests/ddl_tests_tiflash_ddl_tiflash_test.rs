@@ -19,9 +19,8 @@
 
 use std::time::Duration;
 
-use crate::support::testkit::TestKit;
+use crate::support::testkit::{TempDisableEmulatorGc, TestKit, change_gc_safe_point, table_meta};
 use tidb_domain_infosync::tiflash_manager::{make_new_rule, make_rule_id, MockTiFlash};
-use tidb_infoschema::TableEntry;
 
 /// Go `RoundToBeAvailable`.
 const ROUND_TO_BE_AVAILABLE: u32 = 2;
@@ -36,14 +35,6 @@ fn poll_tiflash_interval() -> Duration {
 }
 
 use tidb_ddl::tiflash_replica_manager::wait_poll_rounds_for_test as wait_poll_rounds;
-
-/// Go `tb.Meta()` of `db.table` in the latest schema.
-fn table_meta(tk: &TestKit, db: &str, table: &str) -> tidb_model::TableInfo {
-    match tk.get_table_by_name(db, table) {
-        TableEntry::Kv(table) => table.meta().read().clone(),
-        other => panic!("{db}.{table} is not a stored table: {other:?}"),
-    }
-}
 
 /// Go `CheckTableAvailableWithTableName`.
 fn check_table_available_with_table_name(tk: &TestKit, count: u64, labels: &[&str], db: &str, table: &str) {
@@ -61,42 +52,6 @@ fn check_table_available_with_table_name(tk: &TestKit, count: u64, labels: &[&st
 /// Go `CheckTableAvailable`.
 fn check_table_available(tk: &TestKit, count: u64, labels: &[&str]) {
     check_table_available_with_table_name(tk, count, labels, "test", "ddltiflash");
-}
-
-/// Go `ChangeGCSafePoint`.
-fn change_gc_safe_point(tk: &mut TestKit, at: chrono::DateTime<chrono::Local>, enable: &str, life_time: &str) {
-    let last_safe_point = at.format("%Y%m%d-%H:%M:%S %z").to_string();
-    for (name, value) in [
-        ("tikv_gc_safe_point", last_safe_point.as_str()),
-        ("tikv_gc_enable", enable),
-        ("tikv_gc_life_time", life_time),
-    ] {
-        tk.must_exec(&format!(
-            "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('{name}', '{value}', '') \
-             ON DUPLICATE KEY UPDATE variable_value = '{value}'"
-        ));
-    }
-}
-
-/// Go `TempDisableEmulatorGC`: the emulator restored on drop.
-struct TempDisableEmulatorGc(bool);
-
-impl TempDisableEmulatorGc {
-    fn new() -> Self {
-        let origin = tidb_ddl_util::is_emulator_gc_enable();
-        tidb_ddl_util::emulator_gc_disable();
-        Self(origin)
-    }
-}
-
-impl Drop for TempDisableEmulatorGc {
-    fn drop(&mut self) {
-        if self.0 {
-            tidb_ddl_util::emulator_gc_enable();
-        } else {
-            tidb_ddl_util::emulator_gc_disable();
-        }
-    }
 }
 
 /// Go `tiflashContext.CheckFlashback`.
@@ -377,27 +332,13 @@ fn table_replica_with_table_name(tk: &TestKit, db: &str, table: &str) -> Option<
     table_meta(tk, db, table).tiflash_replica.as_ref().map(|replica| replica.read().clone())
 }
 
-/// Go `require.Eventually(condition, timeout, tick)`.
-fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if condition() {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        tidb_goruntime::proc::sleep(tick);
-    }
-}
-
 /// Go `waitTableReplicaStateWithTableName`.
 fn wait_table_replica_state_with_table_name(tk: &TestKit, db: &str, table: &str, available: bool, timeout: Duration) {
-    assert!(
-        eventually(timeout, poll_tiflash_interval() / 2, || {
-            table_replica_with_table_name(tk, db, table).is_some_and(|replica| replica.available == available)
-        }),
-        "{db}.{table}'s replica never became available={available}"
+    tidb_goruntime::testify::eventuallyf(
+        || table_replica_with_table_name(tk, db, table).is_some_and(|replica| replica.available == available),
+        timeout,
+        poll_tiflash_interval() / 2,
+        format_args!("{db}.{table}'s replica never became available={available}"),
     );
     let replica = table_replica_with_table_name(tk, db, table).expect("a TiFlash replica");
     assert_eq!(replica.available, available);
@@ -575,9 +516,9 @@ fn test_tiflash_backoff() {
     // tables for post-availability progress refreshes on later ticks. First prove one
     // such refresh still happens after the table becomes available.
     tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(meta.id, 0.0);
-    assert!(eventually(TRANSITION_TIMEOUT, poll_tiflash_interval() / 2, || {
+    tidb_goruntime::testify::eventually(|| {
         tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(meta.id) == Some(1.0)
-    }));
+    }, TRANSITION_TIMEOUT, poll_tiflash_interval() / 2);
     // Then stop future polling and prove no in-flight or later refresh can still
     // reach the progress cache before teardown closes the mock status server.
     tk.session().set_tiflash_poll_for_test(false);
@@ -976,9 +917,9 @@ fn test_tiflash_progress_cache() {
     let meta = table_meta(&tk, "test", "ddltiflash");
     tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(meta.id, 0.0);
     // after available, it will still update progress cache.
-    assert!(eventually(TRANSITION_TIMEOUT, poll_tiflash_interval() / 2, || {
+    tidb_goruntime::testify::eventually(|| {
         tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(meta.id) == Some(1.0)
-    }));
+    }, TRANSITION_TIMEOUT, poll_tiflash_interval() / 2);
     assert_eq!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(meta.id), Some(1.0));
 }
 

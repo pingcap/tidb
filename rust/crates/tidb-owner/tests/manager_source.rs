@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tidb_owner::{
     acquire_distributed_lock, get_owner_key_info, get_owner_op_value, watch_owner_for_test,
@@ -207,14 +207,6 @@ impl OwnerStore for FakeStore {
     }
 }
 
-fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !predicate() {
-        assert!(Instant::now() < deadline, "condition did not become true");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
-}
-
 fn manager(store: Arc<FakeStore>, id: &str, key: &str) -> OwnerManager {
     OwnerManager::new(Context::background(), store, "owner-test", id, key)
 }
@@ -225,11 +217,11 @@ fn test_force_to_be_owner() {
     let store = Arc::new(FakeStore::default());
     let first = manager(Arc::clone(&store), "first", "/owner");
     first.campaign_owner(&[2]).unwrap();
-    wait_until(|| first.is_owner());
+    tidb_goruntime::testify::eventually(|| first.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     let forced = manager(Arc::clone(&store), "forced", "/owner");
     forced.force_to_be_owner(&Context::background()).unwrap();
     forced.campaign_owner(&[2]).unwrap();
-    wait_until(|| forced.is_owner() && !first.is_owner());
+    tidb_goruntime::testify::eventually(|| forced.is_owner() && !first.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     first.close();
     forced.close();
 }
@@ -239,15 +231,15 @@ fn test_single() {
     let store = Arc::new(FakeStore::default());
     let owner = manager(Arc::clone(&store), "one", "/owner-single");
     owner.campaign_owner(&[1]).unwrap();
-    wait_until(|| owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     let lease = store.owner_lease(b"/owner-single").unwrap();
     store.revoke(lease);
-    wait_until(|| {
+    tidb_goruntime::testify::eventually(|| {
         owner.is_owner()
             && store
                 .owner_lease(b"/owner-single")
                 .is_some_and(|new| new != lease)
-    });
+    }, Duration::from_secs(5), Duration::from_millis(10));
     owner.close();
 }
 
@@ -268,7 +260,7 @@ fn test_single_retry_on_lease_revoked_before_election() {
         },
     );
     owner.campaign_owner(&[]).unwrap();
-    wait_until(|| owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 3);
     owner.close();
 }
@@ -278,7 +270,7 @@ fn test_set_and_get_owner_op_value() {
     let store = Arc::new(FakeStore::default());
     let owner = manager(Arc::clone(&store), "one", "/owner-op");
     owner.campaign_owner(&[2]).unwrap();
-    wait_until(|| owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     owner
         .set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE)
         .unwrap();
@@ -302,7 +294,7 @@ fn test_set_and_get_owner_op_value() {
 
     // Let ddl run for the owner again.
     owner.campaign_owner(&[2]).unwrap();
-    wait_until(|| owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     // Mock the manager become not owner because the owner is deleted(like TTL is timeout).
     // And then the manager campaigns the owner again, and become the owner.
     {
@@ -311,7 +303,7 @@ fn test_set_and_get_owner_op_value() {
         let error = owner.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap_err();
         assert!(error.contains("put owner key failed, cmp is false"), "{error}");
         // The re-elected owner puts its key back (Go reads after `checkOwner`).
-        wait_until(|| owner.is_owner() && get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").is_ok());
+        tidb_goruntime::testify::eventually(|| owner.is_owner() && get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").is_ok(), Duration::from_secs(5), Duration::from_millis(10));
         assert_eq!(
             get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap(),
             OpType::NONE
@@ -328,7 +320,7 @@ fn test_get_owner_op_value_before_set() {
     let not_set = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp", "return(true)");
     let owner_mgr = tidb_owner::MockManager::new(Context::background(), "1", None, "/owner/key");
     owner_mgr.campaign_owner(&[]).unwrap();
-    wait_until(|| owner_mgr.is_owner());
+    tidb_goruntime::testify::eventually(|| owner_mgr.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
 
     // test set/get owner info
     assert_eq!(owner_mgr.get_owner_id(&Context::background()).unwrap(), owner_mgr.id());
@@ -351,14 +343,14 @@ fn test_cluster() {
     let second = manager(Arc::clone(&store), "second", "/owner-cluster");
     first.campaign_owner(&[2]).unwrap();
     second.campaign_owner(&[2]).unwrap();
-    wait_until(|| first.is_owner() ^ second.is_owner());
+    tidb_goruntime::testify::eventually(|| first.is_owner() ^ second.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     let first_was_owner = first.is_owner();
     if first_was_owner {
         first.close();
-        wait_until(|| second.is_owner());
+        tidb_goruntime::testify::eventually(|| second.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     } else {
         second.close();
-        wait_until(|| first.is_owner());
+        tidb_goruntime::testify::eventually(|| first.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     }
     first.close();
     second.close();
@@ -376,7 +368,7 @@ fn test_watch_owner() {
     let owner =
         OwnerManager::new(Context::background(), store.clone(), "owner-watch-test", "one", "/owner-watch");
     owner.campaign_owner(&[2]).unwrap();
-    wait_until(|| owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     let watched = store.get_prefix_metadata(b"/owner-watch").unwrap()[0].clone();
     let key = String::from_utf8(watched.key.clone()).unwrap();
     let session = || Session::new(&Context::background(), store.clone(), 60).unwrap();
@@ -404,13 +396,13 @@ fn test_watch_owner() {
     store.delete(key.as_bytes()).unwrap();
     watcher.join().unwrap();
     // The manager's own watch ends too, and it campaigns again.
-    wait_until(|| watch_owner_count("deleted") >= deleted + 2.0);
+    tidb_goruntime::testify::eventually(|| watch_owner_count("deleted") >= deleted + 2.0, Duration::from_secs(5), Duration::from_millis(10));
     let retired = || {
         tidb_metrics::owner::CAMPAIGN_OWNER_TOTAL
             .with_label_values(&["owner-watch-test", "no_longer_owner"])
             .get()
     };
-    wait_until(|| retired() >= 1.0);
+    tidb_goruntime::testify::eventually(|| retired() >= 1.0, Duration::from_secs(5), Duration::from_millis(10));
     owner.close();
 }
 
@@ -419,7 +411,7 @@ fn test_watch_owner_after_delete_owner_key() {
     let store = Arc::new(FakeStore::default());
     let owner = manager(Arc::clone(&store), "one", "/owner-watch-deleted");
     owner.campaign_owner(&[2]).unwrap();
-    wait_until(|| owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     let watched = store.get_prefix_metadata(b"/owner-watch-deleted").unwrap()[0].clone();
     store.delete(&watched.key).unwrap();
     let session = Session::new(&Context::background(), store.clone(), 60).unwrap();
@@ -459,7 +451,7 @@ fn test_acquire_distributed_lock() {
     tidb_goruntime::proc::sleep(Duration::from_millis(100));
     assert!(!acquired.load(Ordering::Acquire));
     first();
-    wait_until(|| acquired.load(Ordering::Acquire));
+    tidb_goruntime::testify::eventually(|| acquired.load(Ordering::Acquire), Duration::from_secs(5), Duration::from_millis(10));
     waiter.join().unwrap();
 }
 
@@ -578,9 +570,9 @@ fn one_failed_keepalive_does_not_retire_the_owner() {
     let listener = Arc::new(CountingListener::default());
     owner.set_listener(listener.clone());
     owner.campaign_owner(&[1]).unwrap();
-    wait_until(|| owner.is_owner());
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(5), Duration::from_millis(10));
     let lease = store.0.owner_lease(b"/owner-flaky");
-    wait_until(|| store.1.load(Ordering::SeqCst) >= 4);
+    tidb_goruntime::testify::eventually(|| store.1.load(Ordering::SeqCst) >= 4, Duration::from_secs(5), Duration::from_millis(10));
     assert_eq!(store.0.owner_lease(b"/owner-flaky"), lease);
     assert_eq!(listener.retired.load(Ordering::Acquire), 0);
     owner.close();

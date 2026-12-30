@@ -29,7 +29,7 @@ fn first_with_mode(sql: &str, mode: SqlMode) -> Token {
     Lexer::new(sql).with_sql_mode(mode).next_token()
 }
 
-fn tokens(sql: &str) -> Vec<Token> {
+pub(crate) fn tokens(sql: &str) -> Vec<Token> {
     Lexer::new(sql)
         .tokenize()
         .into_iter()

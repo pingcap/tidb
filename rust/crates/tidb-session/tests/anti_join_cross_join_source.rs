@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows_with_sql as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn anti_join_and_cartesian_product() {
@@ -18,6 +18,15 @@ fn anti_join_and_cartesian_product() {
         rows(
             &mut session,
             "select l.id from l left join r on l.id = r.id where r.id is null order by l.id"
+        ),
+        "1;3"
+    );
+
+    // NOT EXISTS keeps the unmatched rows too.
+    assert_eq!(
+        rows(
+            &mut session,
+            "select l.id from l where not exists (select 1 from r where r.id = l.id) order by l.id"
         ),
         "1;3"
     );

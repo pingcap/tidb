@@ -15,6 +15,7 @@
 //! Copy-on-write ports from pinned
 //! `pkg/planner/core/operator/logicalop/logicalop_test/logical_operator_test.go`.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use std::collections::BTreeMap;
 
 use tidb_datatype::{FieldType, FieldTypeCode};
@@ -30,15 +31,10 @@ fn column(unique_id: i64) -> Column {
 }
 
 fn plus(column: &Column) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "plus",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![
-            Expression::Column(column.clone()),
-            Expression::Column(column.clone()),
-        ],
-    ).unwrap()
+    new_function_with_mock_ctx("plus", vec![
+        Expression::Column(column.clone()),
+        Expression::Column(column.clone()),
+    ])
 }
 
 fn argument_ids(expression: &Expression) -> [i64; 2] {

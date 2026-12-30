@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use crate::tests_support::mask_durations;
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use crate::tests_support::*;
 use crate::*;
@@ -4289,36 +4290,6 @@ fn masked_execution_info_keeps_its_shape_on_a_slow_machine() {
     let fast = mask_durations("cop_task: {num: 1, max: 270µs, proc_keys: 0, copr_cache_hit_ratio: 0.00}");
     let slow = "cop_task: {num: 1, max: 1.27ms, proc_keys: 0, tot_proc: 1ms, tot_wait: 2ms, copr_cache_hit_ratio: 0.00}";
     assert_eq!(mask_durations(slow), fast);
-}
-
-/// `text` with every duration (`583ns`, `6.42µs`, `1.2ms`, `0s`) as `D`, so
-/// execution info can be compared by shape. The store's own times come in
-/// whole milliseconds and Go shows them only above zero
-/// (`selectResultRuntimeStats.String`), so they are left out.
-fn mask_durations(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
-        out.push_str(&rest[..start]);
-        let number = rest[start..]
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .map_or(rest.len(), |end| start + end);
-        let unit = ["ns", "µs", "ms", "s"]
-            .into_iter()
-            .find(|unit| rest[number..].starts_with(unit));
-        match unit {
-            Some(unit) => {
-                out.push('D');
-                rest = &rest[number + unit.len()..];
-            }
-            None => {
-                out.push_str(&rest[start..number]);
-                rest = &rest[number..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out.replace(", tot_proc: D", "").replace(", tot_wait: D", "")
 }
 
 /// Go `InsertExec` / `ReplaceExec`: the `Insert_1` row carries the

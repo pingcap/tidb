@@ -4,26 +4,7 @@
 use tidb_session::Session;
 
 fn strings(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Bytes(bytes) => {
-                            String::from_utf8_lossy(bytes).into_owned()
-                        }
-                        tidb_datatype::Datum::String(s) => {
-                            String::from_utf8_lossy(&s.bytes()).into_owned()
-                        }
-                        tidb_datatype::Datum::Int(i) => format!("{i}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect()
-            })
-            .collect(),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
+    crate::support::cells(session, sql, crate::support::text)
 }
 
 #[test]

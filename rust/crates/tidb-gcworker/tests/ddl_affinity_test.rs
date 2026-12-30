@@ -2,16 +2,7 @@
 
 use std::sync::Arc;
 
-use tidb_session::testkit::TestKit;
-
-
-/// Go `affinityPolicies`: the balance policies PD holds for `ids`.
-fn affinity_policies(ids: &[String]) -> Vec<String> {
-    let groups = tidb_domain_affinity::get_groups(ids).unwrap();
-    ids.iter()
-        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.balance_policy.clone()))
-        .collect()
-}
+use tidb_session::testkit::{TestKit, affinity_policies};
 
 /// Go `affinityGroupIDsOf`: a table's group IDs in partition order.
 fn affinity_group_ids_of(tk: &mut TestKit, db: &str, name: &str) -> Vec<String> {

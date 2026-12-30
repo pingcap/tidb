@@ -2585,33 +2585,21 @@ fn is_invalid_json_for_func_index(error: &EvalError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use tidb_expropt::mock::Context;
 
     use super::*;
     use tidb_exprctx::context::NoColumns;
 
-    struct WarningContext(RefCell<Vec<(u16, String)>>);
-
-    impl crate::Columns for WarningContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
     #[test]
     fn a_binary_literal_cast_to_decimal_is_fitted_to_the_target() {
         // `select cast(0xffff as decimal(1,0))` is 9 with warning 1690 in Go.
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         let value = Datum::BinaryLiteral(tidb_datatype::BinaryLiteral::from(vec![0xff, 0xff]));
         let result =
             eval_cast(&CastType::Decimal { flen: 1, scale: 0 }, value, None, &ctx).unwrap();
         assert_eq!(result.sql_string().unwrap(), "9");
         assert_eq!(
-            ctx.0
+            ctx.warnings
                 .borrow()
                 .iter()
                 .map(|(code, _)| *code)
@@ -2645,15 +2633,6 @@ mod tests {
 
     #[test]
     fn string_owner_batch_typed_json_and_vector_skip_padding_and_packet_gate() {
-        struct SmallPacket;
-        impl crate::Columns for SmallPacket {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn max_allowed_packet(&self) -> u64 {
-                4
-            }
-        }
         let target = FieldType::new(FieldTypeCode::String)
             .with_flen(8)
             .with_charset_name("binary")
@@ -2669,7 +2648,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                eval_string_cast_with_type(value, None, &target, &SmallPacket)
+                eval_string_cast_with_type(value, None, &target, &tidb_expropt::mock::Context::default().with_max_allowed_packet(4))
                     .unwrap()
                     .as_raw_bytes(),
                 Some(expected)
@@ -2678,24 +2657,12 @@ mod tests {
     }
 
     fn string_cast_policy(cast: CastType) {
-        struct Policy(tidb_exprctx::context::Level, RefCell<Vec<u16>>);
-        impl crate::Columns for Policy {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> tidb_exprctx::context::Level {
-                self.0
-            }
-            fn append_warning(&self, code: u16, _: &str) {
-                self.1.borrow_mut().push(code);
-            }
-        }
         for level in [
             tidb_exprctx::context::Level::Error,
             tidb_exprctx::context::Level::Warn,
             tidb_exprctx::context::Level::Ignore,
         ] {
-            let ctx = Policy(level, RefCell::new(Vec::new()));
+            let ctx = tidb_expropt::mock::Context::new(level);
             let result = eval_cast(&cast, Datum::new_string_datum("abc"), None, &ctx);
             if level == tidb_exprctx::context::Level::Error {
                 assert!(
@@ -2706,7 +2673,7 @@ mod tests {
                 assert_eq!(result.unwrap().as_raw_bytes(), Some(b"ab".as_slice()));
             }
             assert_eq!(
-                *ctx.1.borrow(),
+                ctx.codes(),
                 if level == tidb_exprctx::context::Level::Warn {
                     vec![1406]
                 } else {
@@ -2741,7 +2708,7 @@ mod tests {
             ("1101010101.a1aaaaa", "2011-01-01 01:01:00"),
             ("970101.111a1", "1997-01-01 11:01:00"),
         ] {
-            let ctx = WarningContext(RefCell::new(Vec::new()));
+            let ctx = Context::default();
             let got = eval_cast(
                 &CastType::DateTime { fsp: Some(0) },
                 Datum::new_string_datum(input),
@@ -2751,7 +2718,7 @@ mod tests {
             .expect("a truncated datetime remains a successful read cast");
             assert_eq!(render_time(&got), expected, "{input}");
             assert_eq!(
-                ctx.0.borrow().as_slice(),
+                ctx.warnings.borrow().as_slice(),
                 &[(
                     1292,
                     format!("Truncated incorrect datetime value: '{input}'")
@@ -2783,7 +2750,7 @@ mod tests {
                 (1292, "Truncated incorrect INTEGER value: '-9223372036854775809'"),
             ),
         ] {
-            let ctx = WarningContext(RefCell::new(Vec::new()));
+            let ctx = Context::default();
             assert_eq!(
                 eval_cast(
                     &CastType::Signed,
@@ -2796,7 +2763,7 @@ mod tests {
                 "{input}",
             );
             assert_eq!(
-                ctx.0.borrow().as_slice(),
+                ctx.warnings.borrow().as_slice(),
                 &[(warning.0, warning.1.to_owned())],
                 "{input}",
             );
@@ -2809,13 +2776,13 @@ mod tests {
     /// mandatory (`g-t3`: `CAST(j AS SIGNED)` over the object column).
     #[test]
     fn json_object_to_int_cast_warns_truncation_like_string() {
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         let json = Datum::new_json(tidb_datatype::BinaryJSON::parse("{}").expect("json"));
         let got = eval_cast(&CastType::Signed, json, None, &ctx)
             .expect("a truncated JSON int cast remains a successful read");
         assert_eq!(got, Datum::Int(0));
         assert_eq!(
-            ctx.0.borrow().as_slice(),
+            ctx.warnings.borrow().as_slice(),
             &[(1292, "Truncated incorrect INTEGER value: '{}'".to_owned())],
         );
     }
@@ -2824,7 +2791,7 @@ mod tests {
     /// 128 bytes (`"Truncated incorrect %-.64s value: '%-.128s'"`).
     #[test]
     fn double_cast_warning_value_truncates_at_128_bytes_like_go() {
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         let long = format!("x{margin}", margin = "9".repeat(300));
         let got = eval_cast(
             &CastType::Double,
@@ -2834,7 +2801,7 @@ mod tests {
         )
         .expect("a truncated DOUBLE cast remains a successful read");
         assert_eq!(got, Datum::Real(0.0));
-        let warnings = ctx.0.borrow();
+        let warnings = ctx.warnings.borrow();
         let (code, text) = &warnings[0];
         assert_eq!(*code, 1292);
         // The quoted subject is the first 128 bytes of the input, not all 300.
@@ -2850,7 +2817,7 @@ mod tests {
 
     #[test]
     fn double_cast_warning_subject_stops_at_nul_like_go() {
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         let got = eval_cast(
             &CastType::Double,
             Datum::new_string_datum("\0 12"),
@@ -2860,7 +2827,7 @@ mod tests {
         .expect("a truncated DOUBLE cast remains a successful read");
         assert_eq!(got, Datum::Real(0.0));
         assert_eq!(
-            ctx.0.borrow().as_slice(),
+            ctx.warnings.borrow().as_slice(),
             &[(1292, "Truncated incorrect DOUBLE value: ''".to_owned())]
         );
     }
@@ -2961,26 +2928,26 @@ mod tests {
 
     #[test]
     fn float32_unsigned_cast_reports_negative_overflow() {
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         assert_eq!(
             eval_cast(&CastType::Unsigned, Datum::Float32(-1.5), None, &ctx).unwrap(),
             Datum::UInt(18_446_744_073_709_551_614)
         );
         assert_eq!(
-            ctx.0.borrow().as_slice(),
+            ctx.warnings.borrow().as_slice(),
             &[(1690, "constant -2 overflows bigint".to_owned())]
         );
     }
 
     #[test]
     fn real_unsigned_cast_reports_positive_overflow() {
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         assert_eq!(
             eval_cast(&CastType::Unsigned, Datum::Real(1.0e30), None, &ctx).unwrap(),
             Datum::UInt(u64::MAX)
         );
         assert_eq!(
-            ctx.0.borrow().as_slice(),
+            ctx.warnings.borrow().as_slice(),
             &[(1690, "constant 1e+30 overflows bigint".to_owned())]
         );
     }
@@ -3007,17 +2974,8 @@ mod tests {
     #[test]
     fn a_string_cast_to_datetime_rounds_in_the_session_zone() {
         use crate::Columns as _;
-        struct Zoned(tidb_datatype::SessionTimeZone);
-        impl crate::Columns for Zoned {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-                self.0.clone()
-            }
-        }
-        let utc = Zoned(tidb_datatype::SessionTimeZone::utc());
-        let la = Zoned(tidb_datatype::SessionTimeZone::Named(
+        let utc = Context::default().with_location(tidb_datatype::SessionTimeZone::utc());
+        let la = Context::default().with_location(tidb_datatype::SessionTimeZone::Named(
             tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap(),
         ));
         for (input, in_utc, in_la) in [
@@ -3053,28 +3011,10 @@ mod tests {
 
     #[test]
     fn a_string_cast_to_timestamp_propagates_dst_gap_error() {
-        struct ZonedWarnings {
-            zone: tidb_datatype::SessionTimeZone,
-            warnings: RefCell<Vec<(u16, String)>>,
-        }
-        impl crate::Columns for ZonedWarnings {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-                self.zone.clone()
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.warnings.borrow_mut().push((code, message.to_owned()));
-            }
-        }
 
-        let ctx = ZonedWarnings {
-            zone: tidb_datatype::SessionTimeZone::Named(
+        let ctx = Context::default().with_location(tidb_datatype::SessionTimeZone::Named(
                 tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap(),
-            ),
-            warnings: RefCell::new(Vec::new()),
-        };
+            ));
         let got = cast_to_time(
             &Datum::new_string_datum("2018-03-11 02:00:16".to_owned()),
             None,
@@ -3243,22 +3183,13 @@ mod tests {
 
     #[test]
     fn duration_to_date_keeps_go_visible_date() {
-        struct AtMidnight;
-        impl crate::Columns for AtMidnight {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn now(&self) -> Option<(i64, u32, i32)> {
-                Some((1_785_974_400, 0, 0))
-            }
-        }
         let duration = Datum::Duration(
             tidb_datatype::MySqlDuration::new(12, 34, 56, 789_000, 3).expect("duration"),
         );
         let date = cast_to_time(
             &duration,
             None,
-            &AtMidnight,
+            &Context::default().with_current_time(1_785_974_400, 0, 0),
             tidb_datatype::TimeType::Date,
             0,
         )
@@ -3268,25 +3199,14 @@ mod tests {
 
     #[test]
     fn cast_time_dispatches_every_supported_source_domain() {
-        use std::cell::RefCell;
-
-        struct Warnings(RefCell<Vec<(u16, String)>>);
-        impl crate::Columns for Warnings {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-
-            fn append_warning(&self, code: u16, message: &str) {
-                self.0.borrow_mut().push((code, message.to_owned()));
-            }
-        }
+        use tidb_expropt::mock::Context;
 
         let cast = CastType::Time { fsp: Some(3) };
         let int_type = FieldType::new(FieldTypeCode::LongLong);
         let decimal_type = FieldType::new(FieldTypeCode::NewDecimal);
         let string_type = FieldType::new(FieldTypeCode::VarString);
         let duration_type = FieldType::new(FieldTypeCode::Duration);
-        let warnings = Warnings(RefCell::new(Vec::new()));
+        let warnings = Context::default();
 
         for (value, source, expected) in [
             (Datum::Int(125_959), &int_type, "12:59:59.000"),
@@ -3330,7 +3250,7 @@ mod tests {
         )
         .expect("numeric truncation is a warning");
         assert_eq!(numeric, Datum::Null);
-        assert_eq!(warnings.0.borrow().len(), 2);
+        assert_eq!(warnings.warnings.borrow().len(), 2);
 
         // Go's JSON duration signature accepts only temporal/string JSON;
         // scalar numeric JSON is a NULL plus the same truncation warning.
@@ -3343,7 +3263,7 @@ mod tests {
         )
         .expect("JSON mismatch is a warning");
         assert_eq!(json, Datum::Null);
-        assert_eq!(warnings.0.borrow().len(), 3);
+        assert_eq!(warnings.warnings.borrow().len(), 3);
     }
     #[test]
     fn duration_batch_json_duration_preserves_embedded_precision() {
@@ -3408,56 +3328,35 @@ mod tests {
 
     #[test]
     fn calendar_batch_json_duration_uses_statement_clock() {
-        struct Clock;
-        impl crate::Columns for Clock {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn now(&self) -> Option<(i64, u32, i32)> {
-                Some((1_785_974_400, 0, 0))
-            }
-        }
         let duration = tidb_datatype::MySqlDuration::new(12, 34, 56, 789_000, 3).unwrap();
         let json = Datum::Json(tidb_datatype::BinaryJSON::from_duration(duration));
         let value =
-            cast_to_time(&json, None, &Clock, tidb_datatype::TimeType::DateTime, 0).unwrap();
+            cast_to_time(&json, None, &Context::default().with_current_time(1_785_974_400, 0, 0), tidb_datatype::TimeType::DateTime, 0).unwrap();
         assert_eq!(value.sql_string().unwrap(), "2026-08-06 12:34:57");
     }
 
     #[test]
     fn calendar_batch_json_source_admission_keeps_numeric_null() {
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         let json = Datum::Json(tidb_datatype::BinaryJSON::parse("20240102").unwrap());
         let value = cast_to_time(&json, None, &ctx, tidb_datatype::TimeType::DateTime, 0).unwrap();
         assert!(value.is_null());
         assert_eq!(
-            ctx.0.borrow().as_slice(),
+            ctx.warnings.borrow().as_slice(),
             &[(
                 1292,
                 "Truncated incorrect datetime value: '20240102'".to_owned()
             )]
         );
-        struct NoZero(RefCell<Vec<(u16, String)>>);
-        impl crate::Columns for NoZero {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn date_modes(&self) -> tidb_datatype::DateModes {
-                tidb_datatype::DateModes {
-                    no_zero_date: true,
-                    ..Default::default()
-                }
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.0.borrow_mut().push((code, message.to_owned()));
-            }
-        }
-        let zero_ctx = NoZero(RefCell::new(Vec::new()));
+        let zero_ctx = Context::default().with_date_modes(tidb_datatype::DateModes {
+            no_zero_date: true,
+            ..Default::default()
+        });
         let json = Datum::Json(tidb_datatype::BinaryJSON::parse("\"0000-00-00\"").unwrap());
         let value =
             cast_to_time(&json, None, &zero_ctx, tidb_datatype::TimeType::DateTime, 3).unwrap();
         assert_eq!(value.sql_string().unwrap(), "0000-00-00 00:00:00.000");
-        assert!(zero_ctx.0.borrow().is_empty());
+        assert!(zero_ctx.warnings.borrow().is_empty());
         let value = cast_to_time(
             &Datum::new_string_datum("0000-00-00"),
             None,
@@ -3468,7 +3367,7 @@ mod tests {
         .unwrap();
         assert!(value.is_null());
         assert_eq!(
-            zero_ctx.0.borrow().as_slice(),
+            zero_ctx.warnings.borrow().as_slice(),
             &[(
                 1292,
                 "Incorrect datetime value: '0000-00-00 00:00:00.000'".to_owned()
@@ -3478,7 +3377,7 @@ mod tests {
 
     #[test]
     fn calendar_batch_typed_time_validates_timestamp_target() {
-        let ctx = WarningContext(RefCell::new(Vec::new()));
+        let ctx = Context::default();
         let time = tidb_datatype::parse_datetime("1960-01-01 12:34:56", &chrono::Utc, true, false)
             .unwrap()
             .time;
@@ -3491,7 +3390,7 @@ mod tests {
         )
         .unwrap();
         assert!(value.is_null());
-        assert_eq!(ctx.0.borrow().len(), 1);
-        assert_eq!(ctx.0.borrow()[0].0, 1292);
+        assert_eq!(ctx.warnings.borrow().len(), 1);
+        assert_eq!(ctx.warnings.borrow()[0].0, 1292);
     }
 }

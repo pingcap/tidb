@@ -42,6 +42,8 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 
 use crate::column::Column;
 use crate::expression::Expression;
+use super::MockContext;
+use super::pb_code;
 
 const MATRIX: &str = include_str!("../../testdata/pb_code_matrix.txt");
 const VECTOR_MATRIX: &str = include_str!("../../testdata/pb_code_vector_matrix.txt");
@@ -50,17 +52,6 @@ const CONVERTER_REFUSED: &str = include_str!("../../testdata/pb_converter_refuse
 
 const ONE_AND_TWO: &str = "iurdsbtDThj";
 const THREE: &str = "irdsbth";
-
-struct MockContext;
-
-impl tidb_exprctx::Columns for MockContext {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((1_700_000_000, 0, 0))
-    }
-}
 
 fn field_type(label: char) -> FieldType {
     match label {
@@ -135,14 +126,6 @@ fn rust_pb_code(name: &str, shape: &str) -> Result<&'static str, String> {
         crate::new_function::new_function(&MockContext, name, FieldType::new(FieldTypeCode::Unspecified), args)
             .map_err(|error| format!("{error:?}"))?;
     Ok(pb_code(&function).as_str_name())
-}
-
-/// Go `function.(*ScalarFunction).Function.PbCode()`.
-fn pb_code(function: &Expression) -> tidb_proto::tipb::ScalarFuncSig {
-    match function {
-        Expression::ScalarFunction(function) => function.pb_code(),
-        _ => tidb_proto::tipb::ScalarFuncSig::Unspecified,
-    }
 }
 
 /// Each signature the first matrix builds, with the evaluation types of the

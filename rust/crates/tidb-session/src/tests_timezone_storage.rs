@@ -132,7 +132,7 @@
 //! the conversion's zone fails all four tests there and none here.
 
 use super::Session;
-use crate::tests_support::row_text;
+use crate::tests_support::rows;
 
 /// A session with a database selected, ready for the fixtures below.
 fn session() -> Session {
@@ -146,10 +146,6 @@ fn set_zone(session: &mut Session, zone: &str) {
     session
         .run(&format!("SET time_zone = '{zone}'"))
         .unwrap_or_else(|error| panic!("SET time_zone = '{zone}' failed: {error:?}"));
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
 }
 
 /// Reads `sql` from `zone`, so each assertion names the reading session.

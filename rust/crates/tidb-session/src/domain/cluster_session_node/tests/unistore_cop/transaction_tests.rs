@@ -65,7 +65,7 @@ fn session_activation_preserves_assertion_level_until_transaction_end() {
 
 #[test]
 fn session_activation_controls_the_native_commit_protocol() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
@@ -4239,7 +4239,7 @@ fn locking_point_reads_in_a_transaction_plan_as_point_get_with_lock() {
 /// is the reproducer, and this pins the GC path end to end on the worker.
 #[test]
 fn binding_gc_commits_on_the_maintenance_thread() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
@@ -5273,13 +5273,7 @@ fn a_job_waiting_on_metadata_lock_does_not_block_other_tables_ddl_as_go() {
         }
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while displayed(rows(&mut probe, "select count(*) from mysql.tidb_mdl_info")) != [["1"]] {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the ALTER never waited on the reader"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
+    tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut probe, "select count(*) from mysql.tidb_mdl_info")) == [["1"]], Duration::from_secs(20), Duration::from_millis(20), "the ALTER never waited on the reader");
     let (created_tx, created_rx) = tidb_goruntime::chan::unbounded();
     let create = std::thread::spawn({
         let factory = Arc::clone(&stack.factory);

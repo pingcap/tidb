@@ -4,13 +4,10 @@
 //! continues at 51, zero-arg `LASTVAL()` fails Go's 1582 (arity 1,1), and
 //! DROP SEQUENCE removes the sequence.
 
+use crate::support::error;
 use tidb_session::Session;
 
-use crate::support::signed_unsigned_rows_with_sql as rows;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
+use crate::support::text_rows as rows;
 
 #[test]
 fn sequence_function_family() {

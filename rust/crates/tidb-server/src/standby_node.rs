@@ -701,7 +701,7 @@ mod tests {
         }
         // It installs the process-wide config and reads it back: another
         // test's config must not land in between.
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = crate::parse_node_config(["tidb-server", "--keyspace-name", "keyspace1"])
@@ -715,7 +715,7 @@ mod tests {
         if !tidb_config_kerneltype::is_next_gen() {
             return;
         }
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = crate::parse_node_config(["tidb-server"]).expect("parse flags");
@@ -775,7 +775,7 @@ mod tests {
     /// `TestSetupKeyspaceObservabilityForStarterSkipsNonTiKV`.
     #[test]
     fn starter_observability_comes_from_the_activation_metadata() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use std::collections::HashMap;

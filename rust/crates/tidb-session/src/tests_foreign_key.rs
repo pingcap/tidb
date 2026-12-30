@@ -25,20 +25,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_code, row_text, rows};
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
-
-/// The error code a statement fails with, or `None` when it succeeded.
-fn code(session: &mut Session, sql: &str) -> Option<u16> {
-    match session.run(sql) {
-        Ok(_) => None,
-        Err(error) => Some(error.to_mysql_error().code),
-    }
-}
 
 /// A parent holding `(1)` and a child that references it, with `action`
 /// spliced into the child's constraint.
@@ -60,13 +48,13 @@ fn pair(action: &str) -> Session {
 fn a_child_row_must_reference_an_existing_parent_row() {
     let mut session = pair("");
     assert_eq!(
-        code(&mut session, "INSERT INTO c VALUES (20, 99)"),
+        error_code(&mut session, "INSERT INTO c VALUES (20, 99)"),
         Some(1452)
     );
-    assert_eq!(code(&mut session, "INSERT INTO c VALUES (20, 2)"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO c VALUES (20, 2)"), None);
     // An UPDATE of the child re-checks exactly as an INSERT does.
     assert_eq!(
-        code(&mut session, "UPDATE c SET pid = 99 WHERE id = 20"),
+        error_code(&mut session, "UPDATE c SET pid = 99 WHERE id = 20"),
         Some(1452)
     );
     assert_eq!(rows(&mut session, "SELECT pid FROM c ORDER BY id").len(), 2);
@@ -84,12 +72,12 @@ fn a_null_referencing_column_skips_the_check_even_in_a_composite_key() {
         .run("CREATE TABLE cc (a INT, b INT, FOREIGN KEY (a, b) REFERENCES cp(x, y))")
         .unwrap();
     session.run("INSERT INTO cp VALUES (1, 1)").unwrap();
-    assert_eq!(code(&mut session, "INSERT INTO cc VALUES (1, NULL)"), None);
-    assert_eq!(code(&mut session, "INSERT INTO cc VALUES (NULL, 2)"), None);
-    assert_eq!(code(&mut session, "INSERT INTO cc VALUES (1, 1)"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO cc VALUES (1, NULL)"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO cc VALUES (NULL, 2)"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO cc VALUES (1, 1)"), None);
     // Both components non-null and no parent row: the one rejected case.
     assert_eq!(
-        code(&mut session, "INSERT INTO cc VALUES (1, 2)"),
+        error_code(&mut session, "INSERT INTO cc VALUES (1, 2)"),
         Some(1452)
     );
 }
@@ -99,12 +87,12 @@ fn a_null_referencing_column_skips_the_check_even_in_a_composite_key() {
 #[test]
 fn a_referenced_parent_row_cannot_be_deleted_without_an_action() {
     let mut session = pair("");
-    assert_eq!(code(&mut session, "DELETE FROM p WHERE id = 1"), Some(1451));
+    assert_eq!(error_code(&mut session, "DELETE FROM p WHERE id = 1"), Some(1451));
     assert_eq!(
         rows(&mut session, "SELECT id FROM p ORDER BY id"),
         vec![vec!["1"], vec!["2"]]
     );
-    assert_eq!(code(&mut session, "DELETE FROM p WHERE id = 2"), None);
+    assert_eq!(error_code(&mut session, "DELETE FROM p WHERE id = 2"), None);
 }
 
 /// `NO ACTION` and `SET DEFAULT` are not deferred and not defaulting: InnoDB
@@ -118,7 +106,7 @@ fn no_action_and_set_default_both_restrict() {
     ] {
         let mut session = pair(action);
         assert_eq!(
-            code(&mut session, "DELETE FROM p WHERE id = 1"),
+            error_code(&mut session, "DELETE FROM p WHERE id = 1"),
             Some(1451),
             "{action} should restrict"
         );
@@ -145,12 +133,12 @@ fn only_a_changed_referenced_value_triggers_the_parent_side() {
     session.run("INSERT INTO p VALUES (1, 'a')").unwrap();
     session.run("INSERT INTO c VALUES (10, 1)").unwrap();
     assert_eq!(
-        code(&mut session, "UPDATE p SET nm = 'z' WHERE id = 1"),
+        error_code(&mut session, "UPDATE p SET nm = 'z' WHERE id = 1"),
         None
     );
-    assert_eq!(code(&mut session, "UPDATE p SET id = 1 WHERE id = 1"), None);
+    assert_eq!(error_code(&mut session, "UPDATE p SET id = 1 WHERE id = 1"), None);
     assert_eq!(
-        code(&mut session, "UPDATE p SET id = 99 WHERE id = 1"),
+        error_code(&mut session, "UPDATE p SET id = 99 WHERE id = 1"),
         Some(1451)
     );
     assert_eq!(
@@ -287,8 +275,8 @@ fn update_ignore_skips_a_child_foreign_key_violation() {
 fn delete_ignore_skips_only_the_restricted_rows() {
     let mut session = pair("");
     // `p` holds 1 (referenced) and 2 (not).
-    assert_eq!(code(&mut session, "DELETE FROM p"), Some(1451));
-    assert_eq!(code(&mut session, "DELETE IGNORE FROM p"), None);
+    assert_eq!(error_code(&mut session, "DELETE FROM p"), Some(1451));
+    assert_eq!(error_code(&mut session, "DELETE IGNORE FROM p"), None);
     assert_eq!(rows(&mut session, "SELECT id FROM p"), vec![vec!["1"]]);
 }
 
@@ -298,12 +286,12 @@ fn delete_ignore_skips_only_the_restricted_rows() {
 fn foreign_key_checks_off_bypasses_the_checks_and_is_not_retroactive() {
     let mut session = pair("");
     assert_eq!(
-        code(&mut session, "INSERT INTO c VALUES (20, 99)"),
+        error_code(&mut session, "INSERT INTO c VALUES (20, 99)"),
         Some(1452)
     );
     session.run("SET foreign_key_checks = 0").unwrap();
-    assert_eq!(code(&mut session, "INSERT INTO c VALUES (20, 99)"), None);
-    assert_eq!(code(&mut session, "DELETE FROM p WHERE id = 1"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO c VALUES (20, 99)"), None);
+    assert_eq!(error_code(&mut session, "DELETE FROM p WHERE id = 1"), None);
     session.run("SET foreign_key_checks = 1").unwrap();
     assert_eq!(
         rows(&mut session, "SELECT id, pid FROM c ORDER BY id"),
@@ -311,7 +299,7 @@ fn foreign_key_checks_off_bypasses_the_checks_and_is_not_retroactive() {
     );
     // And the checks are back on for the NEXT statement.
     assert_eq!(
-        code(&mut session, "INSERT INTO c VALUES (30, 98)"),
+        error_code(&mut session, "INSERT INTO c VALUES (30, 98)"),
         Some(1452)
     );
 }
@@ -351,7 +339,7 @@ fn drop_table_is_refused_while_a_foreign_key_still_points_at_it() {
         "Cannot drop table 'p' referenced by a foreign key constraint 'fk_1' on table 'c'."
     );
     assert!(session.run("SELECT id FROM p").is_ok());
-    assert_eq!(code(&mut session, "DROP TABLE p, c"), None);
+    assert_eq!(error_code(&mut session, "DROP TABLE p, c"), None);
 }
 
 /// `TRUNCATE TABLE` uses the DDL owner error (1701), not the row-level
@@ -376,7 +364,7 @@ fn truncate_table_is_refused_while_a_foreign_key_still_points_at_it() {
     );
 
     session.run("SET foreign_key_checks = 0").unwrap();
-    assert_eq!(code(&mut session, "TRUNCATE TABLE p"), None);
+    assert_eq!(error_code(&mut session, "TRUNCATE TABLE p"), None);
     assert!(rows(&mut session, "SELECT id FROM p").is_empty());
     // The child row remains when checks are disabled, matching Go's owner
     // gate: no DDL-time referral validation is performed in this mode.
@@ -392,7 +380,7 @@ fn truncate_table_is_refused_while_a_foreign_key_still_points_at_it() {
     self_reference
         .run("INSERT INTO tree VALUES (1, NULL)")
         .unwrap();
-    assert_eq!(code(&mut self_reference, "TRUNCATE TABLE tree"), None);
+    assert_eq!(error_code(&mut self_reference, "TRUNCATE TABLE tree"), None);
 }
 
 /// With the checks off, `DROP TABLE` of a referenced parent is allowed --
@@ -401,7 +389,7 @@ fn truncate_table_is_refused_while_a_foreign_key_still_points_at_it() {
 fn foreign_key_checks_off_allows_dropping_a_referenced_parent() {
     let mut session = pair("");
     session.run("SET foreign_key_checks = 0").unwrap();
-    assert_eq!(code(&mut session, "DROP TABLE p"), None);
+    assert_eq!(error_code(&mut session, "DROP TABLE p"), None);
 }
 
 /// `DROP DATABASE` uses Go's cross-schema 3730 owner error and does not
@@ -433,7 +421,7 @@ fn drop_database_is_refused_by_an_outside_schema_foreign_key() {
     assert!(session.run("SELECT id FROM t2").is_ok());
 
     session.run("DROP TABLE test2.t3").unwrap();
-    assert_eq!(code(&mut session, "DROP DATABASE test"), None);
+    assert_eq!(error_code(&mut session, "DROP DATABASE test"), None);
 }
 
 #[test]
@@ -448,7 +436,7 @@ fn foreign_key_checks_off_allows_dropping_database_with_external_reference() {
         .unwrap();
 
     session.run("SET FOREIGN_KEY_CHECKS=0").unwrap();
-    assert_eq!(code(&mut session, "DROP DATABASE test"), None);
+    assert_eq!(error_code(&mut session, "DROP DATABASE test"), None);
     assert!(session.run("SELECT id FROM child_db.child").is_ok());
 }
 
@@ -476,7 +464,7 @@ fn a_mismatched_reference_arity_is_rejected() {
         .run("CREATE TABLE p (x INT, y INT, PRIMARY KEY (x, y))")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES p(x, y))"
         ),
@@ -579,7 +567,7 @@ fn a_layout_change_or_rename_is_refused_on_either_side_of_a_constraint() {
         // The constraint still holds afterwards, which is what makes the
         // acceptance safe rather than merely permissive.
         assert_eq!(
-            code(&mut session, "INSERT INTO c (id, pid) VALUES (30, 99)"),
+            error_code(&mut session, "INSERT INTO c (id, pid) VALUES (30, 99)"),
             Some(1452),
             "{statement}"
         );
@@ -588,7 +576,7 @@ fn a_layout_change_or_rename_is_refused_on_either_side_of_a_constraint() {
     let mut session = pair("");
     session.run("ALTER TABLE c DROP COLUMN id").unwrap();
     assert_eq!(
-        code(&mut session, "INSERT INTO c (pid) VALUES (99)"),
+        error_code(&mut session, "INSERT INTO c (pid) VALUES (99)"),
         Some(1452)
     );
     // An index change touches neither addressing scheme, so it still runs.
@@ -820,12 +808,12 @@ fn an_index_a_foreign_key_needs_cannot_be_dropped() {
         .unwrap();
     // The PARENT's index over the referenced columns.
     assert_eq!(
-        code(&mut session, "ALTER TABLE t1 DROP INDEX idx1"),
+        error_code(&mut session, "ALTER TABLE t1 DROP INDEX idx1"),
         Some(1553)
     );
     // The CHILD's index over the referencing columns.
     assert_eq!(
-        code(&mut session, "ALTER TABLE t2 DROP INDEX fk"),
+        error_code(&mut session, "ALTER TABLE t2 DROP INDEX fk"),
         Some(1553)
     );
     // Captured: `foreign_key_checks = 0` does NOT lift this. Go gates the
@@ -833,7 +821,7 @@ fn an_index_a_foreign_key_needs_cannot_be_dropped() {
     // switch that governs row-level checking, so the refusal stands.
     session.run("SET @@foreign_key_checks=0").unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE t1 DROP INDEX idx1"),
+        error_code(&mut session, "ALTER TABLE t1 DROP INDEX idx1"),
         Some(1553)
     );
     session.run("SET @@foreign_key_checks=1").unwrap();
@@ -859,27 +847,27 @@ fn an_index_no_foreign_key_needs_still_drops() {
         .run("ALTER TABLE t1 ADD INDEX idx_spare(id, b)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE t1 DROP INDEX idx_spare"),
+        error_code(&mut session, "ALTER TABLE t1 DROP INDEX idx_spare"),
         None
     );
     session
         .run("ALTER TABLE t2 ADD INDEX idx_spare2(id)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE t2 DROP INDEX idx_spare2"),
+        error_code(&mut session, "ALTER TABLE t2 DROP INDEX idx_spare2"),
         None
     );
     // A REDUNDANT index covering the same columns makes the drop legal: the
     // constraint keeps an index, just not this one.
     session.run("ALTER TABLE t1 ADD INDEX idx2(b)").unwrap();
-    assert_eq!(code(&mut session, "ALTER TABLE t1 DROP INDEX idx1"), None);
+    assert_eq!(error_code(&mut session, "ALTER TABLE t1 DROP INDEX idx1"), None);
     // And once the constraint itself is gone, both indexes go freely.
     // Dropping the child table withdraws the constraint the same way
     // `ALTER TABLE t2 DROP FOREIGN KEY fk` does -- that one is covered by
     // `dropping_a_foreign_key_keeps_the_index_it_relied_on`, which asserts
     // the index it leaves behind.
     session.run("DROP TABLE t2").unwrap();
-    assert_eq!(code(&mut session, "ALTER TABLE t1 DROP INDEX idx2"), None);
+    assert_eq!(error_code(&mut session, "ALTER TABLE t1 DROP INDEX idx2"), None);
 }
 
 /// The clustered-primary-key exemption is PARENT-side only.
@@ -899,7 +887,7 @@ fn the_clustered_handle_exemption_does_not_reach_the_child_index() {
         )
         .unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE t2 DROP INDEX fk"),
+        error_code(&mut session, "ALTER TABLE t2 DROP INDEX fk"),
         Some(1553)
     );
 }
@@ -935,7 +923,7 @@ fn a_foreign_key_cannot_name_a_virtual_generated_column() {
         .unwrap();
     // The REFERENCED column is virtual.
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE t2 (a INT, b INT, CONSTRAINT fk FOREIGN KEY(b) REFERENCES t1(b))"
         ),
@@ -945,7 +933,7 @@ fn a_foreign_key_cannot_name_a_virtual_generated_column() {
     session.run("CREATE TABLE t1 (a INT KEY)").unwrap();
     // The REFERENCING column is virtual.
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE t2 (a INT, c INT AS (a+1) VIRTUAL, \
              CONSTRAINT fk FOREIGN KEY(c) REFERENCES t1(a))"
@@ -957,7 +945,7 @@ fn a_foreign_key_cannot_name_a_virtual_generated_column() {
     // being resolved, so the refusal stands with the switch at 0.
     session.run("SET @@foreign_key_checks=0").unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE t3 (a INT, c INT AS (a+1) VIRTUAL, \
              CONSTRAINT fk FOREIGN KEY(c) REFERENCES t1(a))"
@@ -982,7 +970,7 @@ fn a_referential_action_may_not_write_a_generated_column() {
         "ON DELETE SET NULL",
     ] {
         assert_eq!(
-            code(
+            error_code(
                 &mut session,
                 &format!(
                     "CREATE TABLE t2 (a INT, b INT AS (a) STORED, \
@@ -1078,7 +1066,7 @@ fn replace_pair(action: &str) -> Session {
 fn a_replace_that_displaces_a_referenced_parent_row_is_refused() {
     let mut session = replace_pair("");
     assert_eq!(
-        code(&mut session, "REPLACE INTO t1 VALUES (1, 2)"),
+        error_code(&mut session, "REPLACE INTO t1 VALUES (1, 2)"),
         Some(1451)
     );
     // Refused means UNTOUCHED, not half-applied: the parent still holds the
@@ -1100,22 +1088,22 @@ fn a_replace_that_displaces_a_referenced_parent_row_is_refused() {
 fn a_replace_that_withdraws_nothing_is_still_accepted() {
     let mut session = replace_pair("");
     // The identical row: nothing is deleted, so nothing is withdrawn.
-    assert_eq!(code(&mut session, "REPLACE INTO t1 VALUES (1, 1)"), None);
+    assert_eq!(error_code(&mut session, "REPLACE INTO t1 VALUES (1, 1)"), None);
     // A row that collides with nothing at all.
-    assert_eq!(code(&mut session, "REPLACE INTO t1 VALUES (3, 3)"), None);
+    assert_eq!(error_code(&mut session, "REPLACE INTO t1 VALUES (3, 3)"), None);
     // The CHILD side of a REPLACE is unaffected, and keeps its own 1452.
     assert_eq!(
-        code(&mut session, "REPLACE INTO t2 VALUES (1, 9)"),
+        error_code(&mut session, "REPLACE INTO t2 VALUES (1, 9)"),
         Some(1452)
     );
-    assert_eq!(code(&mut session, "REPLACE INTO t2 VALUES (1, 3)"), None);
+    assert_eq!(error_code(&mut session, "REPLACE INTO t2 VALUES (1, 3)"), None);
     assert_eq!(
         rows(&mut session, "SELECT id, a FROM t1 ORDER BY id"),
         vec![vec!["1", "1"], vec!["3", "3"]]
     );
     // And `foreign_key_checks = 0` lifts the refusal, as it does for DELETE.
     session.run("SET @@foreign_key_checks=0").unwrap();
-    assert_eq!(code(&mut session, "REPLACE INTO t1 VALUES (1, 2)"), None);
+    assert_eq!(error_code(&mut session, "REPLACE INTO t1 VALUES (1, 2)"), None);
 }
 
 /// The same withdrawal under an action that FOLLOWS it: a REPLACE on the
@@ -1186,11 +1174,11 @@ fn dropping_a_constraint_and_adding_another_swaps_the_referential_action() {
     // "the ADD replaced it".
     let mut without = swappable();
     without.run("ALTER TABLE c DROP FOREIGN KEY fk_1").unwrap();
-    assert_eq!(code(&mut without, "DELETE FROM p WHERE id = 1"), None);
+    assert_eq!(error_code(&mut without, "DELETE FROM p WHERE id = 1"), None);
     assert_eq!(rows(&mut without, "SELECT * FROM c"), vec![vec!["10", "1"]]);
 
     let mut session = swappable();
-    assert_eq!(code(&mut session, "DELETE FROM p WHERE id = 1"), Some(1451));
+    assert_eq!(error_code(&mut session, "DELETE FROM p WHERE id = 1"), Some(1451));
     session.run("ALTER TABLE c DROP FOREIGN KEY fk_1").unwrap();
     session
         .run(
@@ -1198,7 +1186,7 @@ fn dropping_a_constraint_and_adding_another_swaps_the_referential_action() {
              REFERENCES p(id) ON DELETE CASCADE",
         )
         .unwrap();
-    assert_eq!(code(&mut session, "DELETE FROM p WHERE id = 1"), None);
+    assert_eq!(error_code(&mut session, "DELETE FROM p WHERE id = 1"), None);
     assert!(rows(&mut session, "SELECT * FROM c").is_empty());
 }
 
@@ -1223,7 +1211,7 @@ fn adding_a_foreign_key_checks_the_rows_the_table_already_holds() {
     };
     let mut session = orphaned("99");
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p(id)"
         ),
@@ -1232,7 +1220,7 @@ fn adding_a_foreign_key_checks_the_rows_the_table_already_holds() {
     for present in ["1", "NULL"] {
         let mut session = orphaned(present);
         assert_eq!(
-            code(
+            error_code(
                 &mut session,
                 "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p(id)"
             ),
@@ -1264,7 +1252,7 @@ fn adding_a_foreign_key_with_the_checks_off_blesses_the_rows_it_did_not_check() 
         vec![vec!["10", "77"]]
     );
     assert_eq!(
-        code(&mut session, "INSERT INTO c VALUES (11, 88)"),
+        error_code(&mut session, "INSERT INTO c VALUES (11, 88)"),
         Some(1452)
     );
 }
@@ -1314,19 +1302,19 @@ fn alter_add_foreign_key_checks_parent_index_and_self_reference() {
 fn a_constraint_name_is_unique_and_droppable_only_once() {
     let mut session = swappable();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE c ADD CONSTRAINT fk_1 FOREIGN KEY (pid) REFERENCES p(id)"
         ),
         Some(1826)
     );
     assert_eq!(
-        code(&mut session, "ALTER TABLE c DROP FOREIGN KEY nope"),
+        error_code(&mut session, "ALTER TABLE c DROP FOREIGN KEY nope"),
         Some(1091)
     );
     session.run("ALTER TABLE c DROP FOREIGN KEY fk_1").unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE c DROP FOREIGN KEY fk_1"),
+        error_code(&mut session, "ALTER TABLE c DROP FOREIGN KEY fk_1"),
         Some(1091)
     );
 }
@@ -1368,7 +1356,7 @@ fn a_rejected_add_leaves_nothing_behind_but_still_consumes_its_name() {
     session.run("CREATE TABLE c (id INT, pid INT)").unwrap();
     session.run("INSERT INTO c VALUES (10, 99)").unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p(id)"
         ),
@@ -1402,7 +1390,7 @@ fn the_generated_column_rules_fire_from_the_alter_path_too() {
         .run("CREATE TABLE virt (a INT, c INT AS (a+1) VIRTUAL, INDEX idx3 (c))")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE virt ADD CONSTRAINT fk FOREIGN KEY (c) REFERENCES t1(b)"
         ),
@@ -1414,7 +1402,7 @@ fn the_generated_column_rules_fire_from_the_alter_path_too() {
         .unwrap();
     for action in ["ON UPDATE CASCADE", "ON DELETE SET NULL"] {
         assert_eq!(
-            code(
+            error_code(
                 &mut session,
                 &format!(
                     "ALTER TABLE store ADD CONSTRAINT fk FOREIGN KEY (b) \
@@ -1426,7 +1414,7 @@ fn the_generated_column_rules_fire_from_the_alter_path_too() {
         );
     }
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE store ADD CONSTRAINT fk FOREIGN KEY (b) \
              REFERENCES t1(b) ON DELETE CASCADE"
@@ -1505,7 +1493,7 @@ fn show_create_table_qualifies_a_cross_schema_reference() {
 fn a_nullability_only_modify_of_a_constrained_column_is_accepted() {
     let mut session = cross_schema_pair();
     assert_eq!(
-        code(&mut session, "ALTER TABLE orders MODIFY user_id INT NULL"),
+        error_code(&mut session, "ALTER TABLE orders MODIFY user_id INT NULL"),
         None
     );
     let text = &rows(&mut session, "SHOW CREATE TABLE orders")[0][1];
@@ -1519,7 +1507,7 @@ fn a_nullability_only_modify_of_a_constrained_column_is_accepted() {
 fn an_integer_width_change_on_a_constrained_column_is_accepted() {
     let mut session = cross_schema_pair();
     assert_eq!(
-        code(&mut session, "ALTER TABLE orders MODIFY user_id INT(5)"),
+        error_code(&mut session, "ALTER TABLE orders MODIFY user_id INT(5)"),
         None
     );
 }
@@ -1541,7 +1529,7 @@ fn a_type_change_that_breaks_a_constraint_is_3780() {
         )
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE orders MODIFY user_id VARCHAR(10)"
         ),
@@ -1571,7 +1559,7 @@ fn a_type_change_that_breaks_a_constraint_is_3780() {
 fn a_change_column_rename_carries_the_constraint_to_the_new_name() {
     let mut session = cross_schema_pair();
     assert_eq!(
-        code(&mut session, "ALTER TABLE orders CHANGE user_id uid INT"),
+        error_code(&mut session, "ALTER TABLE orders CHANGE user_id uid INT"),
         None
     );
     let text = &rows(&mut session, "SHOW CREATE TABLE orders")[0][1];
@@ -1592,11 +1580,11 @@ fn a_change_column_rename_carries_the_constraint_to_the_new_name() {
         .run("INSERT INTO d2.users VALUES (1, NULL)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "INSERT INTO orders VALUES (1, 1, NULL)"),
+        error_code(&mut session, "INSERT INTO orders VALUES (1, 1, NULL)"),
         None
     );
     assert_eq!(
-        code(&mut session, "INSERT INTO orders VALUES (2, 99, NULL)"),
+        error_code(&mut session, "INSERT INTO orders VALUES (2, 99, NULL)"),
         Some(1452)
     );
 }
@@ -1624,7 +1612,7 @@ fn a_narrowing_width_change_on_a_constrained_column_is_1832() {
     // THE CONTROL: WIDENING a non-integer column is accepted, so the refusal
     // is about the direction rather than about the column being constrained.
     assert_eq!(
-        code(&mut session, "ALTER TABLE c MODIFY b VARCHAR(30)"),
+        error_code(&mut session, "ALTER TABLE c MODIFY b VARCHAR(30)"),
         None
     );
     assert_eq!(
@@ -1649,17 +1637,17 @@ fn any_decimal_precision_or_scale_move_on_a_constrained_column_is_1832() {
         .run("CREATE TABLE cd (b DECIMAL(10,2), z INT, FOREIGN KEY fk (b) REFERENCES pd(a))")
         .unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE cd MODIFY b DECIMAL(12,2)"),
+        error_code(&mut session, "ALTER TABLE cd MODIFY b DECIMAL(12,2)"),
         Some(1832)
     );
     assert_eq!(
-        code(&mut session, "ALTER TABLE cd MODIFY b DECIMAL(10,3)"),
+        error_code(&mut session, "ALTER TABLE cd MODIFY b DECIMAL(10,3)"),
         Some(1832)
     );
     // THE CONTROL: the identical type is the early return, not the decimal
     // arm, so it is still accepted.
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE cd MODIFY b DECIMAL(10,2) NOT NULL"
         ),
@@ -1674,11 +1662,11 @@ fn any_decimal_precision_or_scale_move_on_a_constrained_column_is_1832() {
 fn adding_a_column_to_a_constrained_table_is_accepted() {
     let mut session = cross_schema_pair();
     assert_eq!(
-        code(&mut session, "ALTER TABLE orders ADD COLUMN extra INT"),
+        error_code(&mut session, "ALTER TABLE orders ADD COLUMN extra INT"),
         None
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE orders ADD COLUMN first_col INT FIRST"
         ),
@@ -1688,14 +1676,14 @@ fn adding_a_column_to_a_constrained_table_is_accepted() {
         .run("INSERT INTO d2.users VALUES (1, NULL)")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "INSERT INTO orders (id, user_id) VALUES (1, 99)"
         ),
         Some(1452)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "INSERT INTO orders (id, user_id) VALUES (1, 1)"
         ),
@@ -1715,15 +1703,15 @@ fn drop_column_is_refused_only_for_the_columns_a_constraint_needs() {
         .run("CREATE TABLE c (b INT, z INT, FOREIGN KEY fk (b) REFERENCES p(k))")
         .unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE c DROP COLUMN b"),
+        error_code(&mut session, "ALTER TABLE c DROP COLUMN b"),
         Some(1828)
     );
     assert_eq!(
-        code(&mut session, "ALTER TABLE p DROP COLUMN k"),
+        error_code(&mut session, "ALTER TABLE p DROP COLUMN k"),
         Some(1829)
     );
-    assert_eq!(code(&mut session, "ALTER TABLE c DROP COLUMN z"), None);
-    assert_eq!(code(&mut session, "ALTER TABLE p DROP COLUMN z"), None);
+    assert_eq!(error_code(&mut session, "ALTER TABLE c DROP COLUMN z"), None);
+    assert_eq!(error_code(&mut session, "ALTER TABLE p DROP COLUMN z"), None);
 }
 
 /// The OTHER half of the rename rewrite, and the one a child-side-only test
@@ -1744,11 +1732,11 @@ fn a_parent_column_rename_carries_every_childs_reference_to_the_new_name() {
     session
         .run("CREATE TABLE c (cid INT, pid INT, FOREIGN KEY fk (pid) REFERENCES p(id))")
         .unwrap();
-    assert_eq!(code(&mut session, "ALTER TABLE p CHANGE id pk INT"), None);
+    assert_eq!(error_code(&mut session, "ALTER TABLE p CHANGE id pk INT"), None);
     let text = &rows(&mut session, "SHOW CREATE TABLE c")[0][1];
     assert!(text.contains("REFERENCES `p` (`pk`)"), "{text}");
     session.run("INSERT INTO p VALUES (1, 1)").unwrap();
-    assert_eq!(code(&mut session, "INSERT INTO c VALUES (10, 1)"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO c VALUES (10, 1)"), None);
     assert_eq!(
         message(&mut session, "INSERT INTO c VALUES (11, 99)").as_deref(),
         Some(
@@ -1869,7 +1857,7 @@ fn dml_trigger_batch_insert_checks_final_self_references() {
         vec![vec!["1", "2"], vec!["2", "NULL"]]
     );
     assert_eq!(
-        code(&mut session, "INSERT INTO self_fk VALUES(3,4),(4,99)"),
+        error_code(&mut session, "INSERT INTO self_fk VALUES(3,4),(4,99)"),
         Some(1452)
     );
     assert_eq!(
@@ -1949,12 +1937,12 @@ fn dml_trigger_batch_covering_fk_index_is_executable_and_explained() {
         "{plan:?}"
     );
     assert_eq!(
-        code(&mut session, "INSERT INTO wide_child VALUES(1)"),
+        error_code(&mut session, "INSERT INTO wide_child VALUES(1)"),
         Some(1452)
     );
     session.run("INSERT INTO wide_parent VALUES(1,7)").unwrap();
     session.run("INSERT INTO wide_child VALUES(1)").unwrap();
-    assert_eq!(code(&mut session, "DELETE FROM wide_parent"), Some(1451));
+    assert_eq!(error_code(&mut session, "DELETE FROM wide_parent"), Some(1451));
 }
 
 // This SQL contract includes rollback, owned by Session/ExecStmt.
@@ -2018,15 +2006,15 @@ fn fk_source_foreign_key_on_insert_child_table() {
             .unwrap();
         // Orphans on either component fail 1452.
         assert_eq!(
-            code(&mut session, "insert into t2 (id, a, b) values (5, 1, 0)"),
+            error_code(&mut session, "insert into t2 (id, a, b) values (5, 1, 0)"),
             Some(1452)
         );
         assert_eq!(
-            code(&mut session, "insert into t2 (id, a, b) values (6, 0, 1)"),
+            error_code(&mut session, "insert into t2 (id, a, b) values (6, 0, 1)"),
             Some(1452)
         );
         assert_eq!(
-            code(&mut session, "insert into t2 (id, a, b) values (7, 2, 2)"),
+            error_code(&mut session, "insert into t2 (id, a, b) values (7, 2, 2)"),
             Some(1452)
         );
         // INSERT ... SELECT enforces per source row.
@@ -2035,7 +2023,7 @@ fn fk_source_foreign_key_on_insert_child_table() {
             .run("insert into t2 (id, a, b) select id, a, b from t_data where t_data.id=1")
             .unwrap();
         assert_eq!(
-            code(
+            error_code(
                 &mut session,
                 "insert into t2 (id, a, b) select id, a, b from t_data where t_data.id=2"
             ),
@@ -2057,11 +2045,11 @@ fn fk_source_foreign_key_on_insert_child_table() {
     session.run("insert into t1 values (1, 1)").unwrap();
     session.run("insert into t2 values (1, 1)").unwrap();
     assert_eq!(
-        code(&mut session, "insert into t2 (id) values (10)"),
+        error_code(&mut session, "insert into t2 (id) values (10)"),
         Some(1452)
     );
     assert_eq!(
-        code(&mut session, "insert into t2 values (3, 2)"),
+        error_code(&mut session, "insert into t2 values (3, 2)"),
         Some(1452)
     );
     // Go keeps case-10's parent for case-11; only the child is replaced.
@@ -2076,7 +2064,7 @@ fn fk_source_foreign_key_on_insert_child_table() {
     session.run("insert into t2 values (1, 1)").unwrap();
     session.run("insert into t2 (id) values (10)").unwrap();
     assert_eq!(
-        code(&mut session, "insert into t2 values (3, 2)"),
+        error_code(&mut session, "insert into t2 values (3, 2)"),
         Some(1452)
     );
     assert_eq!(
@@ -2134,7 +2122,7 @@ fn fk_source_foreign_key_on_insert_on_duplicate_parent_table_check() {
     // Rewriting the referenced (a, b) of a parent row fails 1451 (plain
     // UPDATE form), while retaining the statement rollback owner.
     assert_eq!(
-        code(&mut session, "update t1 set a=a+10, b=b+20 where id = 11"),
+        error_code(&mut session, "update t1 set a=a+10, b=b+20 where id = 11"),
         Some(1451)
     );
 
@@ -2170,7 +2158,7 @@ fn fk_source_foreign_key_on_update_parent_table_check() {
         .run("update p set note=99 where id=1")
         .expect("unreferenced parent columns do not trigger FK action");
     assert_eq!(
-        code(&mut session, "update p set a=111 where id=1"),
+        error_code(&mut session, "update p set a=111 where id=1"),
         Some(1451)
     );
     assert_eq!(
@@ -2202,7 +2190,7 @@ fn fk_source_foreign_key_on_delete_parent_table_check() {
     session
         .run("delete from p where id=2")
         .expect("an unreferenced parent row can be deleted");
-    assert_eq!(code(&mut session, "delete from p where id=1"), Some(1451));
+    assert_eq!(error_code(&mut session, "delete from p where id=1"), Some(1451));
     assert_eq!(
         rows(&mut session, "select id from p order by id"),
         vec![vec!["1".to_owned()], vec!["3".to_owned()]]
@@ -2225,11 +2213,11 @@ fn fk_source_foreign_key_on_update_child_table() {
     session.run("insert into c values (1,11,21,'a')").unwrap();
 
     assert_eq!(
-        code(&mut session, "update c set a=100,b=200 where id=1"),
+        error_code(&mut session, "update c set a=100,b=200 where id=1"),
         Some(1452)
     );
     assert_eq!(
-        code(&mut session, "update c set a=12,b=23 where id=1"),
+        error_code(&mut session, "update c set a=12,b=23 where id=1"),
         Some(1452)
     );
     session
@@ -2491,7 +2479,7 @@ fn alter_foreign_key_original_schema_admission() {
         session.run("create table ap (id int primary key)").unwrap();
         session.run("create table ac (id int, a int)").unwrap();
         assert_eq!(
-            code(&mut session, &format!("alter table ac {sql}")),
+            error_code(&mut session, &format!("alter table ac {sql}")),
             Some(expected),
             "{sql}"
         );
@@ -2504,14 +2492,14 @@ fn alter_foreign_key_admission_precedes_existing_row_checks() {
     session.run("create table ap (id int primary key)").unwrap();
     session.run("create table ac (a int, index ia(a))").unwrap();
     session.run("insert into ac values(42)").unwrap();
-    assert_eq!(code(&mut session, "alter table ac add constraint fk foreign key(a) references ap(id), drop column missing"), Some(1091));
+    assert_eq!(error_code(&mut session, "alter table ac add constraint fk foreign key(a) references ap(id), drop column missing"), Some(1091));
     session.run("delete from ac").unwrap();
     session
         .run("alter table ac add foreign key(a) references ap(id)")
         .unwrap();
     let ddl = rows(&mut session, "show create table ac");
     assert!(ddl[0][1].contains("CONSTRAINT `fk_1`"), "{ddl:?}");
-    assert_eq!(code(&mut session, "alter table ac drop foreign key fk_1, add constraint fk_1 foreign key(a) references ap(id)"), Some(1826));
+    assert_eq!(error_code(&mut session, "alter table ac drop foreign key fk_1, add constraint fk_1 foreign key(a) references ap(id)"), Some(1826));
 }
 
 #[test]
@@ -2522,7 +2510,7 @@ fn alter_foreign_key_implicit_index_uses_shared_admission() {
         .run("create table ac (a int, b int, index fk(b))")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "alter table ac add constraint fk foreign key(a) references ap(id)"
         ),
@@ -2574,15 +2562,15 @@ fn fk_access_batch_child_checks_use_collated_keys() {
         .run("INSERT INTO fp VALUES ('AbC',1),('abc',2)")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "INSERT INTO fc VALUES (1,'aBc'),(2,'ABC '),(3,NULL)"
         ),
         None
     );
-    assert_eq!(code(&mut session, "UPDATE fc SET k='abc' WHERE id=1"), None);
+    assert_eq!(error_code(&mut session, "UPDATE fc SET k='abc' WHERE id=1"), None);
     assert_eq!(
-        code(&mut session, "INSERT INTO fc VALUES (4,'missing')"),
+        error_code(&mut session, "INSERT INTO fc VALUES (4,'missing')"),
         Some(1452)
     );
     assert_eq!(
@@ -2602,12 +2590,12 @@ fn fk_access_batch_restrict_uses_collation_and_statement_writes() {
     session.run("SET foreign_key_checks=0").unwrap();
     session.run("INSERT INTO fc VALUES ('abc')").unwrap();
     session.run("SET foreign_key_checks=1").unwrap();
-    assert_eq!(code(&mut session, "DELETE FROM fp"), Some(1451));
+    assert_eq!(error_code(&mut session, "DELETE FROM fp"), Some(1451));
     // Go's updateRowNeedToCheck does not withdraw a collated-equal old key.
-    assert_eq!(code(&mut session, "UPDATE fp SET k='ABC'"), None);
+    assert_eq!(error_code(&mut session, "UPDATE fp SET k='ABC'"), None);
     session.run("BEGIN").unwrap();
     session.run("DELETE FROM fc").unwrap();
-    assert_eq!(code(&mut session, "DELETE FROM fp"), None);
+    assert_eq!(error_code(&mut session, "DELETE FROM fp"), None);
     session.run("ROLLBACK").unwrap();
     assert_eq!(rows(&mut session, "SELECT k FROM fc"), vec![vec!["abc"]]);
 }
@@ -2651,14 +2639,14 @@ fn fk_access_batch_alter_validation_uses_parent_key_owner() {
     session.run("INSERT INTO fp VALUES ('AbC',1)").unwrap();
     session.run("INSERT INTO fc VALUES ('abc'),(NULL)").unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE fc ADD CONSTRAINT fk FOREIGN KEY(k) REFERENCES fp(k)"
         ),
         None
     );
     assert_eq!(
-        code(&mut session, "INSERT INTO fc VALUES ('absent')"),
+        error_code(&mut session, "INSERT INTO fc VALUES ('absent')"),
         Some(1452)
     );
 }
@@ -2669,12 +2657,12 @@ fn fk_access_batch_common_primary_prefix_and_exact_lookup() {
     session.run("CREATE TABLE fp (k VARCHAR(20), n INT, PRIMARY KEY(k,n) CLUSTERED) COLLATE=utf8mb4_general_ci").unwrap();
     session.run("CREATE TABLE fc (k VARCHAR(20), n INT, FOREIGN KEY(k) REFERENCES fp(k), FOREIGN KEY(k,n) REFERENCES fp(k,n)) COLLATE=utf8mb4_general_ci").unwrap();
     session.run("INSERT INTO fp VALUES ('AbC',1)").unwrap();
-    assert_eq!(code(&mut session, "INSERT INTO fc VALUES ('abc',1)"), None);
+    assert_eq!(error_code(&mut session, "INSERT INTO fc VALUES ('abc',1)"), None);
     assert_eq!(
-        code(&mut session, "INSERT INTO fc VALUES ('abc',2)"),
+        error_code(&mut session, "INSERT INTO fc VALUES ('abc',2)"),
         Some(1452)
     );
-    assert_eq!(code(&mut session, "DELETE FROM fp"), Some(1451));
+    assert_eq!(error_code(&mut session, "DELETE FROM fp"), Some(1451));
 }
 
 // Backend read errors must reach SQL even for IGNORE. They are not evidence
@@ -2879,7 +2867,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         "INSERT IGNORE INTO c VALUES(20,1)",
         "UPDATE c SET pid=2 WHERE id=10",
     ] {
-        assert_eq!(code(&mut session, sql), Some(9005), "{sql}");
+        assert_eq!(error_code(&mut session, sql), Some(9005), "{sql}");
     }
     assert_eq!(
         rows(&mut session, "SELECT id,pid FROM c"),
@@ -3374,9 +3362,9 @@ fn an_update_that_rewrites_the_same_key_checks_nothing_as_go() {
     ] {
         session.run(sql).unwrap();
     }
-    assert_eq!(code(&mut session, "update p set id = 1, name = 'z' where id = 1"), None);
+    assert_eq!(error_code(&mut session, "update p set id = 1, name = 'z' where id = 1"), None);
     assert_eq!(rows(&mut session, "select * from p"), vec![vec!["1", "z"]]);
-    assert_eq!(code(&mut session, "update c set pid = 1, id = 2 where id = 1"), None);
+    assert_eq!(error_code(&mut session, "update c set pid = 1, id = 2 where id = 1"), None);
     assert_eq!(rows(&mut session, "select * from c"), vec![vec!["2", "1"]]);
 }
 

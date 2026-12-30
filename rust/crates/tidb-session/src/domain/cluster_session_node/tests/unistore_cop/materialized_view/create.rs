@@ -562,11 +562,7 @@ fn test_create_materialized_view_pause_and_resume() {
     let job_id = wait_create_mview_write_reorganization(&mut tk_ctl);
     assert_eq!(answer(&mut tk_ctl, &format!("admin pause ddl jobs {job_id}")), format!(r#"RS:[["{job_id}","successful"]]"#));
     drop(pause);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while ddl_job_state(&mut tk_ctl, &job_id).to_lowercase() != "paused" {
-        assert!(std::time::Instant::now() < deadline, "the job never paused");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| ddl_job_state(&mut tk_ctl, &job_id).to_lowercase() == "paused", std::time::Duration::from_secs(30), std::time::Duration::from_millis(100), "the job never paused");
     assert_eq!(answer(&mut tk, "show tables like 'mv_pause'"), r#"RS:[["mv_pause"]]"#);
     for sql in ["select * from mv_pause", "select * from mv_pause where a = 1", "select * from mv_pause where a in (1, 2)"] {
         exec_err_contains(&mut tk, sql, "initial build is in progress");
@@ -682,13 +678,9 @@ fn test_create_materialized_view_if_not_exists() {
         let first = create(2609);
         entered.wait_for("the first create job");
         let second = create(2610);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // "both creators must pass the existence precheck before either job
         // creates the object"
-        while single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") != "2" {
-            assert!(std::time::Instant::now() < deadline, "both creators must pass the existence precheck");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventuallyf(|| single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") == "2", std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "both creators must pass the existence precheck");
         release.open();
         let mut notes = 0;
         for creator in [first, second] {

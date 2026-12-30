@@ -465,11 +465,11 @@ mod tests {
                 .filter(|path| *path != filename)
                 .collect::<Vec<_>>()
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !matches!(&backup()[..], [one] if one.to_string_lossy().ends_with(".log.gz")) {
-            assert!(std::time::Instant::now() < deadline, "{:?}", backup());
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventually(
+            || matches!(&backup()[..], [one] if one.to_string_lossy().ends_with(".log.gz")),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(5),
+        );
         let mut text = Vec::new();
         flate2::read::GzDecoder::new(File::open(&backup()[0]).unwrap()).read_to_end(&mut text).unwrap();
         assert_eq!(text, vec![b'a'; 1024 * 1024]);

@@ -22,6 +22,8 @@ use tidb_jemalloc as _;
 pub mod adaptive_limit_controller;
 pub mod fast_bytes_map;
 pub mod index_usage_reporter;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

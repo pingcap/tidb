@@ -29,6 +29,7 @@
 //! (pkg/executor/executor_required_rows_test.go:246); this port uses the same shipped
 //! 1024 (`tidb-vardef::defaults::DEF_MAX_CHUNK_SIZE`).
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
@@ -504,18 +505,13 @@ fn selection_required_rows() {
                 // (pkg/executor/executor_required_rows_test.go:482-490).
                 let mut column = Column::new(2, long());
                 column.index = 1;
-                let filter = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "eq",
-                    long(),
-                    vec![
-                        Expression::Column(column),
-                        Expression::Constant(Constant::new(
-                            Datum::Int(value),
-                            FieldType::new(FieldTypeCode::Tiny),
-                        )),
-                    ],
-                ).unwrap();
+                let filter = new_function_with_mock_ctx("eq", vec![
+                    Expression::Column(column),
+                    Expression::Constant(Constant::new(
+                        Datum::Int(value),
+                        FieldType::new(FieldTypeCode::Tiny),
+                    )),
+                ]);
                 (ds as Box<dyn Executor>, vec![filter])
             }
         };

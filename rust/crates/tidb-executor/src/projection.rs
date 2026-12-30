@@ -694,6 +694,7 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_expr::schema::Schema;
     use super::*;
     use crate::table_dual::TableDualExec;
@@ -812,12 +813,7 @@ mod tests {
 
     #[test]
     fn prepared_program_is_shared_but_parameter_contexts_are_isolated() {
-        let mut deferred = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![parameter(0), int_const(0)],
-        ).unwrap();
+        let mut deferred = new_function_with_mock_ctx("plus", vec![parameter(0), int_const(0)]);
         let planning =
             crate::StmtContext::for_query().with_prepared_params(vec![Datum::Int(1)].into());
         tidb_expr::fold_constant_in_mode(
@@ -914,18 +910,8 @@ mod tests {
 
     #[test]
     fn prepared_lazy_folding_keeps_warnings_execution_local() {
-        let division = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "intdiv",
-            long(),
-            vec![int_const(1), parameter(1)],
-        ).unwrap();
-        let original = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "if",
-            long(),
-            vec![parameter(0), int_const(7), division],
-        ).unwrap();
+        let division = new_function_with_mock_ctx("intdiv", vec![int_const(1), parameter(1)]);
+        let original = new_function_with_mock_ctx("if", vec![parameter(0), int_const(7), division]);
         let planning = crate::StmtContext::for_query()
             .with_prepared_params(vec![Datum::Int(1), Datum::Int(0)].into());
         let mut expression = original.clone();
@@ -964,12 +950,7 @@ mod tests {
         // Projection output schema: a single Long column.
         let out_col = Column::new(1, long());
         let proj_schema = Schema::new(vec![out_col]);
-        let plus = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![int_const(1), int_const(1)],
-        ).unwrap();
+        let plus = new_function_with_mock_ctx("plus", vec![int_const(1), int_const(1)]);
         let mut proj = ProjectionExec::new(
             BaseExecutorV2::new(proj_schema, 1, 1, 1024),
             vec![plus],
@@ -1058,15 +1039,10 @@ mod tests {
         first.index = 0;
         let mut second = Column::new(2, long());
         second.index = 1;
-        let plus = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![
-                Expression::Column(first),
-                Expression::Column(second.clone()),
-            ],
-        ).unwrap();
+        let plus = new_function_with_mock_ctx("plus", vec![
+            Expression::Column(first),
+            Expression::Column(second.clone()),
+        ]);
         let mut projection = ProjectionExec::new(
             BaseExecutorV2::new(
                 Schema::new(vec![Column::new(3, long()), Column::new(4, long())]),
@@ -1441,12 +1417,7 @@ mod tests {
 
         let mut col = Column::new(7, long());
         col.index = 0;
-        let expr = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![Expression::Column(col), int_const(1)],
-        ).unwrap();
+        let expr = new_function_with_mock_ctx("plus", vec![Expression::Column(col), int_const(1)]);
         // Evaluate directly (the projection's inner loop) to confirm column reads.
         let row = input.get_row(0);
         let out = expr.eval(&NoColumns, row).unwrap();

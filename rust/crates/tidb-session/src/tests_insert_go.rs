@@ -16,12 +16,8 @@
 //! each checked against Go (testkit or server runs on this branch where the
 //! recording does not settle it).
 
-use crate::tests_support::{row_text, warnings_of};
+use crate::tests_support::{error_text, row_text, warnings_of};
 use crate::Session;
-
-fn error_of(session: &mut Session, sql: &str) -> String {
-    session.run(sql).unwrap_err().to_string()
-}
 
 /// Go `TxnCtx.TemporaryTables`: a GLOBAL temporary table's allocator lives
 /// with its rows, one per transaction, so every transaction starts at 1 for
@@ -97,7 +93,7 @@ fn a_column_named_twice_is_refused() {
     let mut session = Session::new();
     session.run("create table t(c1 int)").unwrap();
     for sql in ["insert t set c1 = 4, c1 = 5", "insert t (c1, c1) values (4, 5)"] {
-        assert_eq!(error_of(&mut session, sql), "Column 'c1' specified twice");
+        assert_eq!(error_text(&mut session, sql), "Column 'c1' specified twice");
     }
 }
 
@@ -112,7 +108,7 @@ fn decimal_index_keys_carry_the_column_shape() {
     session.run("create table n(c numeric primary key)").unwrap();
     session.run("insert ignore into n values (null)").unwrap();
     assert_eq!(
-        error_of(&mut session, "insert into n values (0)"),
+        error_text(&mut session, "insert into n values (0)"),
         "Duplicate entry '0' for key 'n.PRIMARY'"
     );
 
@@ -141,7 +137,7 @@ fn strict_not_null_check_off_admits_a_single_null_row() {
     session.run("insert into t values (1, null)").unwrap();
     session.run("set session tidb_enable_strict_not_null_check = on").unwrap();
     assert_eq!(
-        error_of(&mut session, "insert into t values (2, null)"),
+        error_text(&mut session, "insert into t values (2, null)"),
         "Column 'col1' cannot be null"
     );
     assert_eq!(row_text(session.run("select * from t")), vec![vec!["1", ""]]);
@@ -160,15 +156,15 @@ fn on_duplicate_names_resolve_as_go_does() {
     session.run("create table t1(a bigint primary key, b bigint)").unwrap();
     session.run("create table t2(a bigint primary key, b bigint)").unwrap();
     assert_eq!(
-        error_of(&mut session, "insert into t1 select * from t2 on duplicate key update a = b"),
+        error_text(&mut session, "insert into t1 select * from t2 on duplicate key update a = b"),
         "Column 'b' in field list is ambiguous"
     );
     assert_eq!(
-        error_of(&mut session, "insert into t1 select * from t2 on duplicate key update c = b"),
+        error_text(&mut session, "insert into t1 select * from t2 on duplicate key update c = b"),
         "Unknown column 'c' in 'field list'"
     );
     assert_eq!(
-        error_of(&mut session, "insert into t1 select * from t2 on duplicate key update a = values(z)"),
+        error_text(&mut session, "insert into t1 select * from t2 on duplicate key update a = values(z)"),
         "Unknown column 'z' in 'field list'"
     );
 
@@ -292,7 +288,7 @@ fn a_ref_column_insert_keeps_the_no_default_rules() {
     let mut session = Session::new();
     session.run("create table s(a int not null, b int)").unwrap();
     assert_eq!(
-        error_of(&mut session, "insert into s (b) value (a)"),
+        error_text(&mut session, "insert into s (b) value (a)"),
         "Field 'a' doesn't have a default value"
     );
     session.run("set @@sql_mode = ''").unwrap();
@@ -339,7 +335,7 @@ fn an_on_duplicate_left_with_no_assignment_reports_the_duplicate() {
         .unwrap();
     let sql = "insert into t2 set a = 3, b = default, c = default(c) on duplicate key update b = default(b)";
     session.run(sql).unwrap();
-    assert_eq!(error_of(&mut session, sql), "Duplicate entry '3' for key 't2.PRIMARY'");
+    assert_eq!(error_text(&mut session, sql), "Duplicate entry '3' for key 't2.PRIMARY'");
     session
         .run("insert ignore into t2 set a = 3 on duplicate key update b = default(b)")
         .unwrap();
@@ -456,7 +452,7 @@ fn an_optimistic_lazy_insert_reports_its_duplicate_at_commit() {
         session.run(&format!("insert into {table} values (1, 3)")).unwrap();
         session.run(&format!("delete from {table} where j = 3")).unwrap();
         assert_eq!(
-            error_of(&mut session, "commit"),
+            error_text(&mut session, "commit"),
             format!("Duplicate entry '1' for key '{key}'")
         );
         assert_eq!(
@@ -497,7 +493,7 @@ fn insert_ignore_on_duplicate_checks_foreign_keys_against_the_new_row() {
         .unwrap();
     assert_eq!(warnings_of(&session)[0].0, 1452);
     assert_eq!(
-        error_of(
+        error_text(
             &mut session,
             "insert into parent values (2, 3) on duplicate key update ref = 3"
         )
@@ -539,7 +535,7 @@ fn insert_select_keeps_raw_cast_warnings() {
     );
     session.run("set sql_mode = default").unwrap();
     // The error stays raw too: only LOAD DATA completes it.
-    assert!(error_of(&mut session, "insert into tu (a) select -1")
+    assert!(error_text(&mut session, "insert into tu (a) select -1")
         .contains("constant -1 overflows bigint"));
 }
 
@@ -681,7 +677,7 @@ fn update_and_odku_row_outcomes_follow_go() {
         .run("insert into m5 values (1,1,1),(2,2,127)")
         .unwrap();
     assert_eq!(
-        error_of(&mut session, "update m5 set b=b+1, c=c+1 order by a"),
+        error_text(&mut session, "update m5 set b=b+1, c=c+1 order by a"),
         "Duplicate entry '2' for key 'm5.b'"
     );
     session.run("set tidb_txn_mode = 'pessimistic'").unwrap();

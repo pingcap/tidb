@@ -1712,7 +1712,8 @@ fn convert_point_to_sort_key_in_place(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
 
     fn start(value: Datum, excl: bool) -> Point {
@@ -1962,7 +1963,7 @@ mod tests {
         ))
     }
 
-    fn func_expr(name: &str, args: Vec<Expression>) -> Expression {
+    pub(crate) fn func_expr(name: &str, args: Vec<Expression>) -> Expression {
         tidb_expr::new_function_base(
             &tidb_exprctx::PlanCacheParams(&[tidb_datatype::Datum::Int(0), tidb_datatype::Datum::Int(0)]),
             name,
@@ -1990,18 +1991,6 @@ mod tests {
     #[test]
     fn compiled_range_endpoints_use_current_parameters() {
         use tidb_expr::constant::{Constant, ParamMarker};
-        struct Params(Vec<Datum>);
-        impl tidb_exprctx::Columns for Params {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
-                self.0
-                    .get(order)
-                    .cloned()
-                    .ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
-            }
-        }
         let parameter = |order, value| {
             let mut constant = Constant::new(value, FieldType::new(FieldTypeCode::LongLong));
             constant.param_marker = Some(ParamMarker { order });
@@ -2055,7 +2044,7 @@ mod tests {
             ),
         ];
         for (expression, value, expected) in cases {
-            let ctx = Params(vec![value]);
+            let ctx = tidb_expropt::mock::Context::default().with_param_list(vec![value]);
             let evaluate =
                 |expression: &Expression| expression.eval(&ctx, tidb_chunk::row::Row::empty());
             let mut builder = Builder::new(&evaluate);
@@ -2066,7 +2055,7 @@ mod tests {
         deferred.deferred_expr = Some(Box::new(bound.clone()));
         let expression = func_expr("eq", vec![col, Expression::Constant(deferred)]);
         for value in [9, 2] {
-            let ctx = Params(vec![Datum::Int(value)]);
+            let ctx = tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(value)]);
             let evaluate =
                 |expression: &Expression| expression.eval(&ctx, tidb_chunk::row::Row::empty());
             let mut builder = Builder::new(&evaluate);
@@ -2261,12 +2250,7 @@ mod tests {
             str_ft.clone(),
         ));
         let escape = int_const_expr(i64::from(b'\\'));
-        let mut like = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "like",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![col, pattern, escape],
-        ).unwrap().into_scalar_function().unwrap();
+        let mut like = new_function_with_mock_ctx("like", vec![col, pattern, escape]).into_scalar_function().unwrap();
         like.collation
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");
         let mut builder = Builder::default();
@@ -2337,16 +2321,11 @@ mod tests {
             FieldType::new(FieldTypeCode::LongLong),
         );
         escape.param_marker = Some(tidb_expr::constant::ParamMarker { order: 1 });
-        let mut function = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "like",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![
-                Expression::Column(tidb_expr::column::Column::new(1, str_ft.clone())),
-                Expression::Constant(pattern),
-                Expression::Constant(escape),
-            ],
-        ).unwrap().into_scalar_function().unwrap();
+        let mut function = new_function_with_mock_ctx("like", vec![
+            Expression::Column(tidb_expr::column::Column::new(1, str_ft.clone())),
+            Expression::Constant(pattern),
+            Expression::Constant(escape),
+        ]).into_scalar_function().unwrap();
         function
             .collation
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");

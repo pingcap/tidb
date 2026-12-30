@@ -56,15 +56,7 @@
 //! ```
 
 use super::Session;
-use crate::tests_support::row_text;
-
-fn warnings(session: &Session) -> Vec<(u16, String)> {
-    session
-        .warnings()
-        .iter()
-        .map(|w| (w.code(), w.message().to_owned()))
-        .collect()
-}
+use crate::tests_support::{row_text, warnings_of};
 
 /// The truncation warning one input leaves, or `None` when the whole string
 /// was consumed and the cast is exact.
@@ -109,7 +101,7 @@ fn a_partly_numeric_string_cast_to_int_warns_1292_and_keeps_the_prefix() {
             assert_eq!(got, [[value]], "{context}");
 
             let expected: Vec<_> = expected_warning(input).into_iter().collect();
-            assert_eq!(warnings(&session), expected, "{context}");
+            assert_eq!(warnings_of(&session), expected, "{context}");
             // The second channel: a driver learns the count from the OK/EOF
             // packet, never from the warning buffer it cannot see.
             assert_eq!(
@@ -130,7 +122,7 @@ fn signed_string_overflow_reaches_sql_and_implicit_int_consumers() {
         [["-2"]],
     );
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(
             8030,
             "Cast to signed converted positive out-of-range integer to its negative complement"
@@ -143,14 +135,14 @@ fn signed_string_overflow_reaches_sql_and_implicit_int_consumers() {
         row_text(session.run("SELECT VITESS_HASH('18446744073709551614')")),
         [[expected_hash]],
     );
-    assert_eq!(warnings(&session)[0].0, 8030);
+    assert_eq!(warnings_of(&session)[0].0, 8030);
 
     assert_eq!(
         row_text(session.run("SELECT CAST('18446744073709551616' AS SIGNED)")),
         [["-1"]],
     );
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(
             1292,
             "Truncated incorrect INTEGER value: '18446744073709551616'".to_owned(),
@@ -170,7 +162,7 @@ fn implicit_integer_cast_keeps_warning_after_plan_fold() {
         [[expected_hash]],
     );
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(
             8030,
             "Cast to signed converted positive out-of-range integer to its negative complement"
@@ -189,7 +181,7 @@ fn two_bad_casts_in_one_select_leave_two_warnings() {
     let got = row_text(session.run("select cast('x' as signed), cast('y' as signed)"));
     assert_eq!(got, [["0", "0"]]);
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [
             (1292, "Truncated incorrect INTEGER value: 'x'".to_owned()),
             (1292, "Truncated incorrect INTEGER value: 'y'".to_owned()),
@@ -253,7 +245,7 @@ fn an_unsigned_cast_warns_on_the_same_strings() {
             // Go `ErrCastNegIntAsUnsigned`, after the truncation warning.
             expected.push((8031, "Cast to unsigned converted negative integer to it's positive complement".to_owned()));
         }
-        assert_eq!(warnings(&session), expected, "{sql}");
+        assert_eq!(warnings_of(&session), expected, "{sql}");
     }
 }
 
@@ -281,7 +273,7 @@ fn a_strict_write_fails_on_the_same_cast_a_read_only_warns_about() {
         .run("INSERT INTO t VALUES (CAST('x' AS SIGNED))")
         .is_err());
     assert_eq!(
-        warnings(&strict),
+        warnings_of(&strict),
         [(1292, "Truncated incorrect INTEGER value: 'x'".to_owned())]
     );
     assert_eq!(strict.warnings()[0].warning_level(), crate::WarningLevel::Error);
@@ -298,7 +290,7 @@ fn a_strict_write_fails_on_the_same_cast_a_read_only_warns_about() {
         .run("INSERT INTO t VALUES (CAST('x' AS SIGNED))")
         .is_ok());
     assert_eq!(
-        warnings(&permissive),
+        warnings_of(&permissive),
         [(1292, "Truncated incorrect INTEGER value: 'x'".to_owned())]
     );
     assert_eq!(permissive.warnings()[0].warning_level(), crate::WarningLevel::Warning);
@@ -318,7 +310,7 @@ fn the_write_path_warns_once_per_evaluated_value() {
         .run("INSERT INTO t VALUES (CAST('y' AS SIGNED)),(CAST('z' AS SIGNED))")
         .unwrap();
     assert_eq!(
-        warnings(&permissive),
+        warnings_of(&permissive),
         [
             (1292, "Truncated incorrect INTEGER value: 'y'".to_owned()),
             (1292, "Truncated incorrect INTEGER value: 'z'".to_owned()),
@@ -332,7 +324,7 @@ fn the_write_path_warns_once_per_evaluated_value() {
         .run("INSERT INTO t VALUES (CAST('y' AS SIGNED)),(CAST('z' AS SIGNED))")
         .is_err());
     assert_eq!(
-        warnings(&strict),
+        warnings_of(&strict),
         [(1292, "Truncated incorrect INTEGER value: 'y'".to_owned())],
         "the second value is never reached, so it must not be reported"
     );
@@ -391,7 +383,7 @@ fn a_negative_real_cast_to_unsigned_keeps_its_low_64_bits() {
     ] {
         assert_eq!(row_text(session.run(sql))[0][0], value, "{sql}");
         assert_eq!(
-            warnings(&session),
+            warnings_of(&session),
             warning
                 .map(|(code, text)| vec![(code, text.to_owned())])
                 .unwrap_or_default(),
@@ -412,7 +404,7 @@ fn a_positive_real_unsigned_overflow_warns_at_runtime() {
         "18446744073709551615"
     );
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(1690, "constant 1e+30 overflows bigint".to_owned())]
     );
 }

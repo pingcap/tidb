@@ -302,4 +302,4 @@ fn compute_sorted_ids_hash(ids: &[i64]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
