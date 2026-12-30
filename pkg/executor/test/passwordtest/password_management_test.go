@@ -898,6 +898,57 @@ func TestPasswordMySQLCompatibility(t *testing.T) {
 	)
 }
 
+func TestLegacyMalformedPasswordHistoryUpgrade(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	// Exact 70-byte rounds_2_digits_70 fixture accepted prior to strict hash validation.
+	legacyHash := "$A$05$01234567890123456789" + strings.Repeat("a", 44)
+
+	for _, p := range []struct {
+		tag    string
+		plugin string
+	}{
+		{"sha2", mysql.AuthCachingSha2Password},
+		{"sm3", mysql.AuthTiDBSM3Password},
+	} {
+		t.Run(p.tag, func(t *testing.T) {
+			// Case A: ALTER USER recovers and prunes the legacy malformed row.
+			u1 := "legacy_hist_alt_" + p.tag
+			tk.MustExec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' BY 'valid1' PASSWORD HISTORY 2", u1, p.plugin))
+			tk.MustExec(
+				"INSERT INTO mysql.password_history (Host, User, Password_timestamp, Password) VALUES ('%', ?, '2020-01-01 00:00:00', ?)",
+				u1, legacyHash,
+			)
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ?", u1).Check(testkit.Rows("2"))
+
+			// Valid history entries must still reject password reuse.
+			tk.MustGetErrCode(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'valid1'", u1), errno.ErrExistsInHistoryPassword)
+			tk.MustGetErrCode(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'valid1'", u1), errno.ErrExistsInHistoryPassword)
+
+			// Rotating to a fresh password must succeed and prune the oldest (malformed) row.
+			tk.MustExec(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'fresh1'", u1))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ? AND password = ?", u1, legacyHash).Check(testkit.Rows("0"))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ?", u1).Check(testkit.Rows("2"))
+			tk.MustGetErrCode(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'valid1'", u1), errno.ErrExistsInHistoryPassword)
+			tk.MustGetErrCode(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'fresh1'", u1), errno.ErrExistsInHistoryPassword)
+
+			// Case B: SET PASSWORD recovers and prunes the legacy malformed row.
+			u2 := "legacy_hist_set_" + p.tag
+			tk.MustExec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' BY 'valid1' PASSWORD HISTORY 2", u2, p.plugin))
+			tk.MustExec(
+				"INSERT INTO mysql.password_history (Host, User, Password_timestamp, Password) VALUES ('%', ?, '2020-01-01 00:00:00', ?)",
+				u2, legacyHash,
+			)
+			tk.MustExec(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'fresh1'", u2))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ? AND password = ?", u2, legacyHash).Check(testkit.Rows("0"))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ?", u2).Check(testkit.Rows("2"))
+			tk.MustGetErrCode(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'valid1'", u2), errno.ErrExistsInHistoryPassword)
+			tk.MustGetErrCode(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'fresh1'", u2), errno.ErrExistsInHistoryPassword)
+		})
+	}
+}
+
 func loginFailedAncCheck(t *testing.T, store kv.Storage, user, host, password string, failedLoginCount int64, autoAccountLocked string) {
 	tk := testkit.NewTestKit(t, store)
 	require.Error(t, tk.Session().Auth(&auth.UserIdentity{Username: user, Hostname: host}, sha1Password(password), nil, nil))

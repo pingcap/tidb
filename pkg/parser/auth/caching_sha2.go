@@ -197,42 +197,48 @@ func hashCrypt(plaintext string, salt []byte, iterations int, hash func([]byte) 
 
 // parseHashingPasswordHash parses and strictly validates a serialized
 // caching_sha2_password or tidb_sm3_password authentication string.
-func parseHashingPasswordHash(pwhash []byte) (int, []byte, error) {
+func parseHashingPasswordHash(pwhash []byte) (int, []byte, []byte, error) {
+	// Both caching_sha2_password (SHAPWDHashLen) and tidb_sm3_password (SM3PWDHashLen)
+	// use the exact 70-byte serialized layout: $A$<3-hex>$<20-salt><43-digest>.
+	if len(pwhash) != mysql.SHAPWDHashLen {
+		return 0, nil, nil, errors.New("failed to decode hash parts")
+	}
+
 	pwhashParts := bytes.SplitN(pwhash, []byte("$"), 5)
 	if len(pwhashParts) != 4 || len(pwhashParts[0]) != 0 {
-		return 0, nil, errors.New("failed to decode hash parts")
+		return 0, nil, nil, errors.New("failed to decode hash parts")
 	}
 
 	if string(pwhashParts[1]) != hashingPasswordDigestType {
-		return 0, nil, errors.New("digest type is incompatible")
+		return 0, nil, nil, errors.New("digest type is incompatible")
 	}
 
 	if len(pwhashParts[2]) != hashingPasswordRoundsLen {
-		return 0, nil, errors.New("failed to decode iterations")
+		return 0, nil, nil, errors.New("failed to decode iterations")
 	}
 	iterations, err := strconv.ParseUint(string(pwhashParts[2]), 16, 64)
 	if err != nil || iterations == 0 {
-		return 0, nil, errors.New("failed to decode iterations")
+		return 0, nil, nil, errors.New("failed to decode iterations")
 	}
 
 	if len(pwhashParts[3]) != SALT_LENGTH+hashingPasswordDigestLen {
-		return 0, nil, errors.New("failed to decode hash parts")
+		return 0, nil, nil, errors.New("failed to decode hash parts")
 	}
 
-	return int(iterations) * ITERATION_MULTIPLIER, pwhashParts[3][:SALT_LENGTH], nil
+	return int(iterations) * ITERATION_MULTIPLIER, pwhashParts[3][:SALT_LENGTH], pwhashParts[3][SALT_LENGTH:], nil
 }
 
 // IsValidHashingPasswordHash reports whether pwhash matches the serialized
 // `$A$<3-hex-rounds>$<20-byte-salt><43-byte-digest>` format with non-zero rounds
 // used by caching_sha2_password and tidb_sm3_password.
 func IsValidHashingPasswordHash(pwhash string) bool {
-	_, _, err := parseHashingPasswordHash([]byte(pwhash))
+	_, _, _, err := parseHashingPasswordHash([]byte(pwhash))
 	return err == nil
 }
 
 // CheckHashingPassword checks if a caching_sha2_password or tidb_sm3_password authentication string matches a password
 func CheckHashingPassword(pwhash []byte, password string, hash string) (bool, error) {
-	iterations, salt, err := parseHashingPasswordHash(pwhash)
+	iterations, salt, digest, err := parseHashingPasswordHash(pwhash)
 	if err != nil {
 		return false, err
 	}
@@ -247,7 +253,7 @@ func CheckHashingPassword(pwhash []byte, password string, hash string) (bool, er
 		return false, errors.New("unsupported authentication plugin")
 	}
 
-	return bytes.Equal(pwhash, []byte(newHash)), nil
+	return bytes.Equal(digest, []byte(newHash[len(newHash)-hashingPasswordDigestLen:])), nil
 }
 
 // NewHashPassword creates a new password for caching_sha2_password or tidb_sm3_password

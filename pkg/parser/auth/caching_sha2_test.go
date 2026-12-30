@@ -214,6 +214,7 @@ func malformedHashingPasswordCases() []struct {
 		{"missing_third_dollar", "$A$005"},
 		{"non_dollar_prefix_70", strings.Repeat("x", 58) + "$A$005$12345"},
 		{"non_dollar_prefix_71", "x" + string(foobarPwdSHA2Hash)},
+		{"oversized_no_dollar", strings.Repeat("x", 1024)},
 		{"extra_dollar_in_payload", "$A$005$" + strings.Repeat("s", 10) + "$" + strings.Repeat("d", 52)},
 		{"many_dollars", strings.Repeat("$", 1024)},
 		{"digest_type_B", "$B$005$" + validPayload},
@@ -244,6 +245,8 @@ func malformedHashingPasswordCases() []struct {
 }
 
 func TestIsValidHashingPasswordHash(t *testing.T) {
+	require.Equal(t, mysql.SHAPWDHashLen, mysql.SM3PWDHashLen)
+
 	validCases := []struct {
 		name       string
 		hash       string
@@ -259,16 +262,44 @@ func TestIsValidHashingPasswordHash(t *testing.T) {
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
 			require.True(t, IsValidHashingPasswordHash(tc.hash))
-			iters, salt, err := parseHashingPasswordHash([]byte(tc.hash))
+			iters, salt, digest, err := parseHashingPasswordHash([]byte(tc.hash))
 			require.NoError(t, err)
 			require.Equal(t, tc.iterations, iters)
 			require.Len(t, salt, SALT_LENGTH)
+			require.Len(t, digest, hashingPasswordDigestLen)
 		})
 	}
 
 	for _, tc := range malformedHashingPasswordCases() {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			require.False(t, IsValidHashingPasswordHash(tc.hash))
+		})
+	}
+}
+
+func TestCheckHashingPasswordLowercaseHexRounds(t *testing.T) {
+	sha2Lower := strings.Replace(string(mysqlTest123Sha2Hash10kRounds), "$A$00A$", "$A$00a$", 1)
+	sm3Upper := hashCrypt("test123", []byte("01234567890123456789"), 10*ITERATION_MULTIPLIER, Sm3Hash, NewSM3)
+	sm3Lower := strings.Replace(sm3Upper, "$A$00A$", "$A$00a$", 1)
+
+	for _, tc := range []struct {
+		plugin string
+		hash   string
+	}{
+		{mysql.AuthCachingSha2Password, sha2Lower},
+		{mysql.AuthTiDBSM3Password, sm3Lower},
+	} {
+		t.Run(tc.plugin, func(t *testing.T) {
+			require.True(t, strings.HasPrefix(tc.hash, "$A$00a$"))
+			require.True(t, IsValidHashingPasswordHash(tc.hash))
+
+			ok, err := CheckHashingPassword([]byte(tc.hash), "test123", tc.plugin)
+			require.NoError(t, err)
+			require.True(t, ok)
+
+			ok, err = CheckHashingPassword([]byte(tc.hash), "test124", tc.plugin)
+			require.NoError(t, err)
+			require.False(t, ok)
 		})
 	}
 }
