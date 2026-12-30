@@ -35,23 +35,11 @@ const (
 	idxHeapFree
 	idxHeapReleased
 	idxHeapStacks
-	idxOSStacks
-	idxMSpanInuse
-	idxMSpanFree
-	idxMCacheInuse
-	idxMCacheFree
-	idxBuckHashSys
-	idxMetadataOther
-	idxOtherSys
-	idxTotalSys
 	idxHeapAllocsBytes
 	idxHeapAllocsObjects
 	idxHeapFreesObjects
 	idxHeapTinyAllocsObjects
 	idxHeapLiveObjects
-	idxHeapGoal
-	idxGCCyclesTotal
-	idxGCCyclesForced
 	numMemStatsSamples
 )
 
@@ -64,23 +52,11 @@ func newMemStatsSamples() *memStatsSamples {
 		idxHeapFree:              {Name: "/memory/classes/heap/free:bytes"},
 		idxHeapReleased:          {Name: "/memory/classes/heap/released:bytes"},
 		idxHeapStacks:            {Name: "/memory/classes/heap/stacks:bytes"},
-		idxOSStacks:              {Name: "/memory/classes/os-stacks:bytes"},
-		idxMSpanInuse:            {Name: "/memory/classes/metadata/mspan/inuse:bytes"},
-		idxMSpanFree:             {Name: "/memory/classes/metadata/mspan/free:bytes"},
-		idxMCacheInuse:           {Name: "/memory/classes/metadata/mcache/inuse:bytes"},
-		idxMCacheFree:            {Name: "/memory/classes/metadata/mcache/free:bytes"},
-		idxBuckHashSys:           {Name: "/memory/classes/profiling/buckets:bytes"},
-		idxMetadataOther:         {Name: "/memory/classes/metadata/other:bytes"},
-		idxOtherSys:              {Name: "/memory/classes/other:bytes"},
-		idxTotalSys:              {Name: "/memory/classes/total:bytes"},
 		idxHeapAllocsBytes:       {Name: "/gc/heap/allocs:bytes"},
 		idxHeapAllocsObjects:     {Name: "/gc/heap/allocs:objects"},
 		idxHeapFreesObjects:      {Name: "/gc/heap/frees:objects"},
 		idxHeapTinyAllocsObjects: {Name: "/gc/heap/tiny/allocs:objects"},
 		idxHeapLiveObjects:       {Name: "/gc/heap/objects:objects"},
-		idxHeapGoal:              {Name: "/gc/heap/goal:bytes"},
-		idxGCCyclesTotal:         {Name: "/gc/cycles/total:gc-cycles"},
-		idxGCCyclesForced:        {Name: "/gc/cycles/forced:gc-cycles"},
 	}
 }
 
@@ -111,11 +87,6 @@ func readMemStatsFromMetrics(m *runtime.MemStats) {
 	heapFree := metricUint64(samples[idxHeapFree])
 	heapReleased := metricUint64(samples[idxHeapReleased])
 	heapStacks := metricUint64(samples[idxHeapStacks])
-	osStacks := metricUint64(samples[idxOSStacks])
-	mspanInuse := metricUint64(samples[idxMSpanInuse])
-	mspanFree := metricUint64(samples[idxMSpanFree])
-	mcacheInuse := metricUint64(samples[idxMCacheInuse])
-	mcacheFree := metricUint64(samples[idxMCacheFree])
 	tinyAllocs := metricUint64(samples[idxHeapTinyAllocsObjects])
 
 	heapInuse := heapObjects + heapUnused
@@ -123,7 +94,6 @@ func readMemStatsFromMetrics(m *runtime.MemStats) {
 
 	m.Alloc = heapObjects
 	m.TotalAlloc = metricUint64(samples[idxHeapAllocsBytes])
-	m.Sys = metricUint64(samples[idxTotalSys])
 	m.Mallocs = metricUint64(samples[idxHeapAllocsObjects]) + tinyAllocs
 	m.Frees = metricUint64(samples[idxHeapFreesObjects]) + tinyAllocs
 	m.HeapAlloc = heapObjects
@@ -133,22 +103,16 @@ func readMemStatsFromMetrics(m *runtime.MemStats) {
 	m.HeapReleased = heapReleased
 	m.HeapObjects = metricUint64(samples[idxHeapLiveObjects])
 	m.StackInuse = heapStacks
-	m.StackSys = heapStacks + osStacks
-	m.MSpanInuse = mspanInuse
-	m.MSpanSys = mspanInuse + mspanFree
-	m.MCacheInuse = mcacheInuse
-	m.MCacheSys = mcacheInuse + mcacheFree
-	m.BuckHashSys = metricUint64(samples[idxBuckHashSys])
-	m.GCSys = metricUint64(samples[idxMetadataOther])
-	m.OtherSys = metricUint64(samples[idxOtherSys])
-	m.NextGC = metricUint64(samples[idxHeapGoal])
-	m.NumGC = uint32(metricUint64(samples[idxGCCyclesTotal]))
-	m.NumForcedGC = uint32(metricUint64(samples[idxGCCyclesForced]))
 	m.EnableGC = true
 }
 
-// ReadMemStats returns the cached memory statistics populated via STW-free runtime/metrics.
-// Pause history, LastGC, PauseTotalNs, GCCPUFraction, and BySize are left at zero values.
+// ReadMemStats returns the cached memory statistics populated via STW-free and
+// mheap_.lock-free runtime/metrics (heapStatsDep only).
+// Only Alloc, TotalAlloc, Mallocs, Frees, HeapAlloc, HeapSys, HeapIdle,
+// HeapInuse, HeapReleased, HeapObjects, StackInuse, and EnableGC are populated.
+// Fields requiring sysStatsDep (mheap_.lock) or STW (Sys, StackSys, MSpan*,
+// MCache*, BuckHashSys, GCSys, OtherSys, NextGC, NumGC, NumForcedGC, pause
+// history, LastGC, GCCPUFraction, BySize) are intentionally left at zero values.
 func ReadMemStats() (memStats *runtime.MemStats) {
 	s := stats.Load()
 	if s != nil {
@@ -165,8 +129,13 @@ func ReadMemStats() (memStats *runtime.MemStats) {
 	return
 }
 
-// ForceReadMemStats refreshes the cached memory statistics via STW-free runtime/metrics.
-// Pause history, LastGC, PauseTotalNs, GCCPUFraction, and BySize are left at zero values.
+// ForceReadMemStats refreshes the cached memory statistics via STW-free and
+// mheap_.lock-free runtime/metrics (heapStatsDep only).
+// Only Alloc, TotalAlloc, Mallocs, Frees, HeapAlloc, HeapSys, HeapIdle,
+// HeapInuse, HeapReleased, HeapObjects, StackInuse, and EnableGC are populated.
+// Fields requiring sysStatsDep (mheap_.lock) or STW (Sys, StackSys, MSpan*,
+// MCache*, BuckHashSys, GCSys, OtherSys, NextGC, NumGC, NumForcedGC, pause
+// history, LastGC, GCCPUFraction, BySize) are intentionally left at zero values.
 func ForceReadMemStats() *runtime.MemStats {
 	m := new(runtime.MemStats)
 	readMemStatsFromMetrics(m)
