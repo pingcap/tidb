@@ -100,42 +100,7 @@ pub fn sys_tbl_mgr(
         .map_err(|error| tidb_ddl_systable::SystemTableManagerError::Sql(error.message))
 }
 
-/// Go `OnExist`: what creating an object does on a name collision.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OnExist {
-    /// Go `OnExistError`: throws an error on name collision.
-    #[default]
-    Error,
-    /// Go `OnExistIgnore`: skips creating the new object.
-    Ignore,
-    /// Go `OnExistReplace`: replaces the old object by the new object. This
-    /// is only supported by VIEWs at the moment; for other object types it
-    /// is equivalent to `Error`.
-    Replace,
-}
-
-impl OnExist {
-    /// What a statement's IF NOT EXISTS asks for.
-    #[must_use]
-    pub fn if_not_exists(if_not_exists: bool) -> Self {
-        if if_not_exists {
-            Self::Ignore
-        } else {
-            Self::Error
-        }
-    }
-}
-
-/// Go `CreateTableConfig`: the configuration of `CreateTableWithInfo`
-/// (Go's `WithOnExist` / `WithIDAllocated` options set its fields).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CreateTableConfig {
-    /// Go `OnExist`.
-    pub on_exist: OnExist,
-    /// Go `IDAllocated`: the job has allocated all IDs for the tables it
-    /// affects, so DDL does not allocate them again. Only BR uses it.
-    pub id_allocated: bool,
-}
+pub use tidb_ddl_util::{CreateTableConfig, OnExist};
 
 /// Go `ddl.StartMode`: the mode a node starts its DDL in. `Upgrade` forces
 /// the node to be the DDL owner, and outside `Normal` the masking-policy

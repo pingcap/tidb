@@ -4713,6 +4713,7 @@ dependencies = [
  "tidb-copr",
  "tidb-datatype",
  "tidb-ddl-label",
+ "tidb-ddl-util",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-distsql",

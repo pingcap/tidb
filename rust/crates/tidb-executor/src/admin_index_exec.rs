@@ -27,10 +27,12 @@ use tidb_driver_error::ExecError;
 use tidb_kv::kv_storage::{Storage, Transaction};
 use tidb_kv::storage::TableStorage;
 use tidb_model::{ColumnInfo, GoShared, TableInfo};
+use tidb_planner_util::handle_cols::{new_int_handle_cols, HandleCols};
 use tidb_proto::tipb;
 use tidb_table::tables::{Index, TableCommon, TableHandle};
 use tidb_kv::Key;
 
+use crate::check_table_mv_index::{handle_column, primary_key_handle_cols};
 use crate::range_group_merge::SelectResult as _;
 
 /// Go `buildIdxColsConcatHandleCols`: the index's columns (all the table's
@@ -84,56 +86,45 @@ fn build_idx_cols_concat_handle_cols(
     columns
 }
 
-/// Go `buildHandleColsForExec` + `HandleCols.BuildHandle`: a row's handle,
-/// its last column for an int handle, the primary key's columns found by
-/// name for a common one.
-struct HandleCols {
-    /// The positions of the primary key's columns in the row, in key order;
-    /// empty for an int handle.
-    common_positions: Vec<usize>,
-}
-
-impl HandleCols {
-    fn new(tbl_info: &TableInfo, columns: &[GoShared<ColumnInfo>]) -> Self {
-        if !tbl_info.is_common_handle {
-            return Self { common_positions: Vec::new() };
-        }
-        let pk = tbl_info.indices.iter_deref().find(|index| index.read().primary);
-        let common_positions = pk
-            .map(|pk| {
-                pk.read()
-                    .columns
-                    .iter_deref()
-                    .filter_map(|c| {
-                        let name = c.read().name.lowercase().to_owned();
-                        columns.iter().position(|col| col.read().name.lowercase() == name)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self { common_positions }
+/// Go `buildHandleColsForExec`: the handle's columns in a row of `all_col_info`,
+/// the last one for an int handle, the primary key's found by name for a
+/// common one.
+fn build_handle_cols_for_exec(tbl_info: &GoShared<TableInfo>, all_col_info: &[GoShared<ColumnInfo>]) -> HandleCols {
+    let table = tbl_info.read();
+    if !table.is_common_handle {
+        let int_handle = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+        return new_int_handle_cols(handle_column(0, all_col_info.len() - 1, &int_handle));
     }
-
-    fn build_handle(
-        &self,
-        table: &TableCommon,
-        row: &[Datum],
-        zone: &tidb_datatype::SessionTimeZone,
-    ) -> Result<TableHandle, ExecError> {
-        if self.common_positions.is_empty() {
-            return match row.last() {
-                Some(Datum::Int(value)) => Ok(TableHandle::Int(*value)),
-                Some(Datum::UInt(value)) => Ok(TableHandle::Int(*value as i64)),
-                _ => Err(ExecError::Internal("a row without its int handle".into())),
-            };
-        }
-        let values: Vec<Datum> = self.common_positions.iter().map(|i| row[*i].clone()).collect();
-        table.common_handle_from_values(&values, zone).map_err(kv_error)
-    }
+    let pk_idx = tidb_table::tables::scan_from_infos::find_primary_index(&table).expect("a clustered primary key");
+    let positions: Vec<usize> = pk_idx
+        .read()
+        .columns
+        .iter_deref()
+        .map(|c| {
+            let c = c.read();
+            all_col_info
+                .iter()
+                .position(|col| col.read().name.lowercase() == c.name.lowercase())
+                .expect("the row carries its handle")
+        })
+        .collect();
+    primary_key_handle_cols(tbl_info, pk_idx, |part| positions[part])
 }
 
 fn kv_error(error: tidb_table::tables::KvTableError) -> ExecError {
     ExecError::Internal(format!("{error:?}").into())
+}
+
+/// Go `handleCols.BuildHandle(sc, row)`.
+fn row_handle(
+    handle_cols: &HandleCols,
+    zone: &tidb_datatype::SessionTimeZone,
+    row: tidb_chunk::row::Row<'_>,
+) -> Result<TableHandle, ExecError> {
+    let handle = handle_cols.build_handle(zone, row);
+    handle
+        .map(|handle| TableHandle::from(&handle))
+        .map_err(|error| kv_error(tidb_table::tables::KvTableError::Encode(error.to_string())))
 }
 
 fn storage_error(error: tidb_kv::storage::StorageError) -> ExecError {
@@ -305,7 +296,7 @@ impl RecoverIndexExec {
             has_gened_col_or_partial_index = true;
         }
         let columns = build_idx_cols_concat_handle_cols(&tbl_info, &index.column_offsets, has_gened_col_or_partial_index);
-        let handle_cols = HandleCols::new(&tbl_info, &columns);
+        let handle_cols = build_handle_cols_for_exec(&table.meta(), &columns);
         Some(Self {
             admin,
             physical_id: tbl_info.id,
@@ -432,7 +423,7 @@ impl RecoverIndexExec {
                 }
                 let chunk_row = chunk.get_row(i);
                 let values: Vec<Datum> = types.iter().enumerate().map(|(col, tp)| chunk_row.get_datum(col, tp)).collect();
-                let handle = self.handle_cols.build_handle(&self.table, &values, &zone)?;
+                let handle = row_handle(&self.handle_cols, &zone, chunk_row)?;
                 // The full-width row: each fetched column at its offset.
                 let mut row = vec![Datum::Null; width];
                 for (column, value) in self.columns.iter().zip(values) {
@@ -576,7 +567,7 @@ impl CleanupIndexExec {
         })?;
         let tbl_info = table.read_meta().clone();
         let mut columns = build_idx_cols_concat_handle_cols(&tbl_info, &index.column_offsets, false);
-        let handle_cols = HandleCols::new(&tbl_info, &columns);
+        let handle_cols = build_handle_cols_for_exec(&table.meta(), &columns);
         if index.read().global {
             columns.push(GoShared::new(ColumnInfo::new_extra_phys_tbl_id_col_info()));
         }
@@ -729,11 +720,11 @@ impl CleanupIndexExec {
                 let values: Vec<Datum> = types.iter().enumerate().map(|(col, tp)| row.get_datum(col, tp)).collect();
                 // A global index entry ends with the partition of its row: two
                 // partitions may hold the same handle.
-                let (handle_row, physical_id) = match values.split_last() {
-                    Some((Datum::Int(partition_id), row)) if self.index.read().global => (row, *partition_id),
-                    _ => (&values[..], self.physical_id),
+                let physical_id = match values.last() {
+                    Some(Datum::Int(partition_id)) if self.index.read().global => *partition_id,
+                    _ => self.physical_id,
                 };
-                let handle = self.handle_cols.build_handle(&self.table, handle_row, &zone)?;
+                let handle = row_handle(&self.handle_cols, &zone, row)?;
                 let idx_vals: Vec<Datum> = values[..idx_col_len].to_vec();
                 let at = *self.idx_values_at.entry((physical_id, handle.clone())).or_insert_with(|| {
                     self.idx_values.push((handle.clone(), physical_id, Vec::new()));

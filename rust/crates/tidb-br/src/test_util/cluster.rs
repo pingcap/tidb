@@ -28,7 +28,7 @@ use tidb_sqlescape::SqlArg;
 
 use crate::errors::{self, Result};
 use crate::glue::{
-    CreateTableConfig, Domain, GlobalIdAllocator, Glue, GlueClient, InfoSchema, LabelRule,
+    CreateTableConfig, Domain, GlobalIdAllocator, Glue, GlueClient, InfoSchema, LabelRule, OnExist,
     Progress, Session,
 };
 
@@ -115,7 +115,7 @@ impl MockCluster {
             .iter()
             .any(|t| t.name.lowercase() == info.name.lowercase())
         {
-            if cfg.on_exist_ignore {
+            if cfg.on_exist == OnExist::Ignore {
                 return Ok(());
             }
             return Err(Arc::new(tidb_terror::TerrorError::compatible(
@@ -228,7 +228,7 @@ impl Session for MockSession {
             db_name,
             table.clone(),
             CreateTableConfig {
-                on_exist_ignore: true,
+                on_exist: OnExist::Ignore,
                 ..cfg
             },
         )
@@ -262,7 +262,7 @@ impl Session for MockSession {
         for (db, ts) in tables {
             for t in ts {
                 let cfg = CreateTableConfig {
-                    on_exist_ignore: true,
+                    on_exist: OnExist::Ignore,
                     ..cfg
                 };
                 if let Err(e) = self.0.create_table_in(db, t.clone(), cfg) {

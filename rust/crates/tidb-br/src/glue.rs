@@ -248,14 +248,7 @@ pub trait Glue: Send + Sync {
     fn get_client(&self) -> GlueClient;
 }
 
-/// Go `ddl.CreateTableOption`s BR passes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CreateTableConfig {
-    /// Go `ddl.WithOnExist(ddl.OnExistIgnore)`.
-    pub on_exist_ignore: bool,
-    /// Go `ddl.WithIDAllocated(true)`: the table IDs are preallocated.
-    pub id_allocated: bool,
-}
+pub use tidb_ddl_util::{CreateTableConfig, OnExist};
 
 /// Go `Session`.
 pub trait Session: Send {
