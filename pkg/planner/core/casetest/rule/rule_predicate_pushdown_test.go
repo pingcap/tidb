@@ -192,6 +192,28 @@ func TestIssue73283(t *testing.T) {
 			tk.MustExec("drop table o")
 		}
 	})
+	t.Run("anti_join_enum_and_set_casts", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		for _, typ := range []string{"enum", "set"} {
+			tk.MustExec("create table o (k " + typ + "('a','b') character set binary not null)")
+			tk.MustExec("insert into o values ('a')")
+			for _, order := range []string{"('a','b')", "('b','a')"} {
+				tk.MustExec("create table i (k " + typ + order + " character set binary not null)")
+				tk.MustExec("insert into i values ('a')")
+				query := "select o.k from o where not exists (select 1 from i where i.k = o.k and cast(o.k as signed) = 1)"
+				tk.MustQuery(query).Check(testkit.Rows())
+				plan := tk.MustQuery("explain format='brief' " + query)
+				if order == "('a','b')" {
+					plan.CheckContain("cast(test.i.k")
+				} else {
+					plan.CheckNotContain("cast(test.i.k")
+				}
+				tk.MustExec("drop table i")
+			}
+			tk.MustExec("drop table o")
+		}
+	})
 	t.Run("anti_join_json_type", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")

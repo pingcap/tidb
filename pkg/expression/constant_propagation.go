@@ -141,6 +141,11 @@ func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
 func canSubstituteJoinKey(src, tgt *Column, sf *ScalarFunction, idx int) bool {
 	switch src.RetType.EvalType() {
 	case types.ETString:
+		// ENUM and SET compare by label, but numeric contexts expose the
+		// element position or bit mask, which depends on declaration order.
+		if src.RetType.Hybrid() && !src.RetType.Equal(tgt.RetType) {
+			return false
+		}
 		collation := src.RetType.GetCollate()
 		if collation == tgt.RetType.GetCollate() && (collation == charset.CollationBin || collation == charset.CollationUTF8MB40900Bin) {
 			return true
