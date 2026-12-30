@@ -140,30 +140,14 @@ impl MppTask {
 ///    its `ByItems` copied from `p.SortItems`, `IsPartialSort` from
 ///    `p.IsSortItemAllForPartition()`, and attached via
 ///    core's `attach2Task` Sort arm (Go `utilfuncp.Attach2Task4PhysicalSort`).
-pub fn enforce_property(
-    prop: &PhysicalProperty,
-    task: Task,
-    allocator: &PlanIdAllocator,
-    attacher: &dyn crate::task::TaskAttacher,
-) -> Result<Task, PlanError> {
-    enforce_property_in(
-        prop,
-        task,
-        allocator,
-        &tidb_ranger::points::evaluate_static,
-        None,
-        attacher,
-        None,
-    )
-}
-
-/// [`enforce_property`] with the statement's evaluator, MPP warning sink and
-/// core's attach hook.
+///
+/// `evaluate`, `mpp_warning_sink` and `attacher` are the statement's evaluator,
+/// its MPP warning sink and core's attach hook.
 ///
 /// # Errors
 ///
 /// The attachment's planner error.
-pub fn enforce_property_in(
+pub fn enforce_property(
     prop: &PhysicalProperty,
     mut task: Task,
     allocator: &PlanIdAllocator,

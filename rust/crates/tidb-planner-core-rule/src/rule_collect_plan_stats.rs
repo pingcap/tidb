@@ -72,7 +72,7 @@ impl LogicalOptRule for CollectPredicateColumnsPoint {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let (plan, usage) = collect_column_stats_usage_with_pruner(
+        let (plan, usage) = collect_column_stats_usage(
             plan,
             InterestingColumnPruner {
                 threshold: ctx.opt_index_prune_threshold,
@@ -804,7 +804,8 @@ impl Collector {
     }
 }
 
-fn collect_column_stats_usage_readonly(plan: &LogicalPlan) -> ColumnStatsUsage {
+/// The usage part of Go `CollectColumnStatsUsage`, of a plan that stays as it is.
+pub fn collect_column_stats_usage_readonly(plan: &LogicalPlan) -> ColumnStatsUsage {
     let mut collector = Collector::default();
     collector.collect_tree(plan);
     collector.result
@@ -815,25 +816,7 @@ fn collect_column_stats_usage_readonly(plan: &LogicalPlan) -> ColumnStatsUsage {
 /// The returned plan is the ownership-safe equivalent of Go mutating the
 /// pointed-to logical tree.
 #[must_use]
-pub fn collect_column_stats_usage(
-    plan: LogicalPlan,
-    opt_index_prune_threshold: i32,
-) -> (LogicalPlan, ColumnStatsUsage) {
-    collect_column_stats_usage_with_pruner(
-        plan,
-        InterestingColumnPruner {
-            threshold: opt_index_prune_threshold,
-            prefix_single_scan: false,
-            prefer_index_merge_by_fix_control: false,
-            scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-            skip_scan_enabled: &|| false,
-            hint_warning_sink: None,
-            kept_index_ids: HashMap::new(),
-        },
-    )
-}
-
-fn collect_column_stats_usage_with_pruner(
+fn collect_column_stats_usage(
     plan: LogicalPlan,
     mut preparation: InterestingColumnPruner<'_>,
 ) -> (LogicalPlan, ColumnStatsUsage) {
@@ -858,6 +841,20 @@ mod tests {
     use tidb_planner_util::path::AccessPath;
     use tidb_planner_core_operator_logicalop::join::LogicalJoin;
     use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
+
+    /// [`collect_column_stats_usage`] under default settings but for `threshold`.
+    fn usage_of(plan: LogicalPlan, threshold: i32) -> (LogicalPlan, ColumnStatsUsage) {
+        let preparation = InterestingColumnPruner {
+            threshold,
+            prefix_single_scan: false,
+            prefer_index_merge_by_fix_control: false,
+            scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+            skip_scan_enabled: &|| false,
+            hint_warning_sink: None,
+            kept_index_ids: HashMap::new(),
+        };
+        collect_column_stats_usage(plan, preparation)
+    }
     use crate::test_support::{test_context, TEST_BUILDER};
     use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
     use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
@@ -971,7 +968,7 @@ mod tests {
         )));
         selection.set_children(vec![projection]);
 
-        let (_, usage) = collect_column_stats_usage(selection, -1);
+        let (_, usage) = usage_of(selection, -1);
         assert_eq!(usage.predicate_columns.get(&item(7, 11)), Some(&true));
         assert_eq!(usage.predicate_columns.get(&item(7, 12)), Some(&false));
         assert_eq!(usage.visited_logical_table_ids, HashSet::from([7]));
@@ -989,7 +986,7 @@ mod tests {
         }));
         join.set_children(vec![left, right]);
 
-        let (_, usage) = collect_column_stats_usage(join, -1);
+        let (_, usage) = usage_of(join, -1);
         assert_eq!(usage.predicate_columns.get(&item(7, 11)), Some(&false));
         assert_eq!(usage.predicate_columns.get(&item(8, 21)), Some(&false));
         assert_eq!(usage.operator_count, 3);
@@ -1045,7 +1042,7 @@ mod tests {
         source.db_name = "mysql".to_owned().into();
         source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1).into())].into();
 
-        let (_, usage) = collect_column_stats_usage(plan, -1);
+        let (_, usage) = usage_of(plan, -1);
         assert!(usage.predicate_columns.is_empty());
         assert!(usage.visited_logical_table_ids.is_empty());
         assert!(usage.table_partition_ids.is_empty());
@@ -1066,7 +1063,7 @@ mod tests {
         }));
         join.set_children(vec![system, ordinary]);
 
-        let (plan, _) = collect_column_stats_usage(join, -1);
+        let (plan, _) = usage_of(join, -1);
         let children = plan.children();
         let LogicalPlan::DataSource(system) = &children[0] else {
             panic!("system DataSource")
@@ -1089,7 +1086,7 @@ mod tests {
         source.base.base.set_schema(Some(schema));
         source.pushed_down_conds = vec![Expression::ScalarFunction(eq(2, 2).into())].into();
 
-        let (_, usage) = collect_column_stats_usage(plan, -1);
+        let (_, usage) = usage_of(plan, -1);
         assert_eq!(usage.predicate_columns.get(&item(7, 12)), Some(&true));
         assert!(!usage.predicate_columns.contains_key(&item(7, 11)));
     }

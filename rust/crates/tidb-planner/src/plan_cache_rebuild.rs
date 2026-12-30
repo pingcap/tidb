@@ -745,7 +745,7 @@ fn rebuild_table_scan(
                         plan_id,
                         detail: "the primary key column has no type",
                     })?;
-            let result = tidb_ranger::ranger::build_table_range_in(
+            let result = tidb_ranger::ranger::build_table_range(
                 &scan.access_condition,
                 &pk_type,
                 0,
@@ -846,7 +846,7 @@ fn rebuild_point_ranges(
         PointRangeRebuild::Table(rebuild) => {
             bind_conditions(&mut rebuild.access_conditions, context)?;
             if let Some(handle_type) = &rebuild.handle_type {
-                let result = tidb_ranger::ranger::build_table_range_in(
+                let result = tidb_ranger::ranger::build_table_range(
                     &rebuild.access_conditions,
                     handle_type,
                     0,

@@ -2110,7 +2110,7 @@ fn a_childless_projection_panics_when_post_eliminating_like_go() {
     }));
     // Go `canProjectionBeEliminatedStrict` indexes `p.Children()[0]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eliminate_physical_projection(projection)
+        eliminate_physical_projection(projection, &std::collections::BTreeSet::new())
     }))
     .is_err());
 }
@@ -2266,7 +2266,7 @@ fn shuffle_keeps_source_projection_alive_across_post_optimization() {
         by_item_arrays: vec![vec![]],
         ..Default::default()
     }));
-    let mut plan = eliminate_physical_projection(plan);
+    let mut plan = eliminate_physical_projection(plan, &std::collections::BTreeSet::new());
     let ids = PlanIdAllocator::new();
     for _ in 0..103 {
         ids.alloc();

@@ -398,7 +398,7 @@ fn collect_outer_join_candidates_mode<
                 // Go `outerJoinProbe.probeFor{Inner,Outer}SideBuild`'s
                 // `addJoinedRow`.
                 base.add_joined_row();
-                base.append_build_row_to_cached_build_rows_v1_with_location(
+                base.append_build_row_to_cached_build_rows_v1(
                     ctx,
                     ctx.hash_table,
                     probe_row,

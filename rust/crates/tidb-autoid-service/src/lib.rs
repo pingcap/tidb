@@ -427,7 +427,7 @@ impl Service {
             self_addr,
             get_auto_id_service_leader_etcd_path(keyspace_id),
         ));
-        Self::new_with_manager_context(ctx, self_addr, leadership, Some(owner_cancel), store, keyspace_id)
+        Self::new_with_manager(ctx, self_addr, leadership, Some(owner_cancel), store, keyspace_id)
     }
 
     /// Go `newWithCli`: the service over `leadership`, which it campaigns
@@ -436,25 +436,10 @@ impl Service {
     /// # Errors
     ///
     /// The campaign cannot start.
+    ///
+    /// A failed or canceled campaign closes the service, revoking any ownership it
+    /// gained, and answers the error.
     pub fn new_with_manager(
-        self_addr: &str,
-        leadership: Arc<dyn tidb_owner::Manager>,
-        store: Arc<dyn Storage>,
-        keyspace_id: u32,
-    ) -> Result<Arc<Self>, String> {
-        Self::new_with_manager_context(
-            &tidb_gocontext::Context::background(),
-            self_addr,
-            leadership,
-            None,
-            store,
-            keyspace_id,
-        )
-    }
-
-    /// Go `newWithCli`'s body: a failed or canceled campaign closes the
-    /// service, revoking any ownership it gained, and answers the error.
-    fn new_with_manager_context(
         ctx: &tidb_gocontext::Context,
         self_addr: &str,
         leadership: Arc<dyn tidb_owner::Manager>,
@@ -858,7 +843,7 @@ mod autoid_test {
                 }
             },
         );
-        let error = Service::new_with_manager_context(&ctx, "addr", manager.clone(), None, store(), NULLSPACE)
+        let error = Service::new_with_manager(&ctx, "addr", manager.clone(), None, store(), NULLSPACE)
             .err()
             .expect("canceled startup fails");
         assert_eq!(error, "context canceled");
@@ -868,12 +853,7 @@ mod autoid_test {
 
         // a failed campaign closes the service
         let manager = CampaignManager::new(Some("campaign failed"));
-        let error = Service::new_with_manager(
-            "addr",
-            Arc::clone(&manager) as Arc<dyn tidb_owner::Manager>,
-            store(),
-            NULLSPACE,
-        )
+        let error = Service::new_with_manager(&tidb_gocontext::Context::background(), "addr", Arc::clone(&manager) as Arc<dyn tidb_owner::Manager>, None, store(), NULLSPACE)
         .err()
         .expect("a failed campaign fails");
         assert_eq!(error, "campaign failed");
@@ -883,7 +863,7 @@ mod autoid_test {
         // runs once
         let manager = CampaignManager::new(None);
         let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
-        let service = Service::new_with_manager_context(&ctx, "addr", manager.clone(), None, store(), NULLSPACE).unwrap();
+        let service = Service::new_with_manager(&ctx, "addr", manager.clone(), None, store(), NULLSPACE).unwrap();
         cancel.cancel();
         assert!(service.is_owner());
         assert_eq!(manager.closes(), 0);
@@ -1108,7 +1088,7 @@ mod autoid_test {
             Some("autoid_test_grpc"),
             tidb_autoid::cluster_auto_id::AUTO_ID_LEADER_PATH,
         ));
-        let service = Service::new_with_manager(&addr, manager, store(), NULLSPACE).unwrap();
+        let service = Service::new_with_manager(&tidb_gocontext::Context::background(), &addr, manager, None, store(), NULLSPACE).unwrap();
         let mut i = 0;
         while !service.is_owner() {
             tidb_goruntime::proc::sleep(Duration::from_millis(100));

@@ -65,7 +65,7 @@ mod transaction_buffer_tests {
             Arc::clone(&regions),
         ));
         let (store, _rpc) =
-            embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext()).unwrap();
+            embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext(), None).unwrap();
         let visibility = store.visibility();
         assert!(visibility(1).is_ok());
 
@@ -245,7 +245,7 @@ const BOOTSTRAP_IMAGE_MAGIC: &[u8; 8] = b"TIDBIMG3";
 impl BootstrapImage {
     /// Bootstraps a fresh embedded store and takes its image.
     pub fn make(security: &tidb_pd_client::ClusterSecurity) -> Result<Self, String> {
-        let stack = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
+        let stack = tidb_ddl::embedded_store::in_process_stack_from_image(
             security, None, default_mock_keyspace(),
         ).map_err(|error| error.message)?;
         // The image is a fresh bootstrap's store: Go `bootstrap(s)` commits
@@ -397,7 +397,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         tikv_store,
         rpc,
         handler: _handler,
-    } = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
+    } = tidb_ddl::embedded_store::in_process_stack_from_image(
         &config.cluster_security,
         image.map(|image| image.data.as_slice()),
         keyspace,

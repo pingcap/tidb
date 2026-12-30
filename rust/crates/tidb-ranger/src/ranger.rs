@@ -730,20 +730,6 @@ pub fn build_table_range<'a>(
     access_conditions: &'a [Expression],
     tp: &FieldType,
     range_max_size: i64,
-) -> Result<ColumnRangeResult<'a>, PointBuilderError> {
-    build_table_range_in(
-        access_conditions,
-        tp,
-        range_max_size,
-        &crate::points::evaluate_static,
-    )
-}
-
-/// Build an integer-handle range from retained conditions in this execution.
-pub fn build_table_range_in<'a>(
-    access_conditions: &'a [Expression],
-    tp: &FieldType,
-    range_max_size: i64,
     eval_expression: &super::points::ExpressionEvaluator<'_>,
 ) -> Result<ColumnRangeResult<'a>, PointBuilderError> {
     build_column_range_impl(
@@ -1076,7 +1062,7 @@ mod tests {
             func("gt", vec![a.clone(), int_const(1)]),
             func("lt", vec![a.clone(), int_const(5)]),
         ];
-        let result = build_table_range(&conds, &tp, 0).expect("builds");
+        let result = build_table_range(&conds, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert_eq!(shown(&result), ["(1,5)"]);
         assert_eq!(result.access_conds.len(), 2);
         assert!(result.remained_conds.is_empty());
@@ -1088,7 +1074,7 @@ mod tests {
 
         // `a != 3` over the table: two int-bounded ranges.
         let ne = vec![func("ne", vec![a.clone(), int_const(3)])];
-        let result = build_table_range(&ne, &tp, 0).expect("builds");
+        let result = build_table_range(&ne, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert_eq!(shown(&result), ["[-inf,3)", "(3,+inf]"]);
     }
 
@@ -1099,7 +1085,7 @@ mod tests {
     fn null_points_drop_from_table_ranges() {
         let tp = FieldType::new(FieldTypeCode::LongLong);
         let is_null = vec![func("isnull", vec![int_col(1)])];
-        let table = build_table_range(&is_null, &tp, 0).expect("builds");
+        let table = build_table_range(&is_null, &tp, 0, &crate::points::evaluate_static).expect("builds");
         assert!(table.ranges.is_empty(), "{:?}", shown(&table));
         let column = build_column_range(&is_null, &tp, UNSPECIFIED_LENGTH, 0).expect("builds");
         assert_eq!(shown(&column), ["[NULL,NULL]"]);

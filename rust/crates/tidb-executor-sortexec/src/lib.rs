@@ -126,7 +126,7 @@ pub fn less_row(
         let mut cmp = match (&a[i], &b[i]) {
             (Datum::Enum(left, _), Datum::Enum(right, _)) => left.value().cmp(&right.value()),
             (Datum::Set(left, _), Datum::Set(right, _)) => left.value().cmp(&right.value()),
-            (left, right) => tidb_expr::compare_datums_with_collation(
+            (left, right) => tidb_expr::compare_datums(
                 left,
                 right,
                 tidb_expr::collation_derive::collation_of_node(&item.expr),
@@ -188,7 +188,7 @@ pub fn compare_rows<C: Columns>(
                 } else {
                     let left = item.expr.eval(ctx, left)?;
                     let right = item.expr.eval(ctx, right)?;
-                    tidb_expr::compare_datums_with_collation(
+                    tidb_expr::compare_datums(
                         &left,
                         &right,
                         tidb_expr::collation_derive::collation_of_node(&item.expr),

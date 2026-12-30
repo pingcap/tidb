@@ -94,6 +94,16 @@ fn round_trip(ids: &[i64], values: &[Datum], columns: &[ColumnInfo]) -> Vec<Datu
 }
 
 /// Source: `common_test.go::TestRemoveKeyspacePrefix`.
+/// [`decode_row_to_map`] of `columns`.
+fn row_to_map(
+    row: &[u8],
+    columns: &[ColumnInfo],
+    timezone: Option<&tidb_datatype::SessionTimeZone>,
+    output: &mut BTreeMap<i64, Datum>,
+) -> Result<(), tidb_rowcodec::RowPackageError> {
+    decode_row_to_map(row, columns.iter().map(|column| (column.id, &column.field_type)), timezone, output)
+}
+
 #[test]
 fn test_remove_keyspace_prefix() {
     let nextgen = hex("78000001748000fffffffffffe5f728000000000000002");
@@ -124,7 +134,7 @@ fn test_encode_large_small_reuse_bug() {
     buffer.clear();
     encode_row(None, &[1], &[Datum::Int(2)], &mut buffer).unwrap();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(
+    row_to_map(
         &buffer,
         &[column(1, FieldTypeCode::LongLong)],
         None,
@@ -160,7 +170,7 @@ fn encoder_uses_go_column_count_and_multi_error_semantics() {
     )
     .unwrap();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(
+    row_to_map(
         &buffer[1..],
         &[column(1, FieldTypeCode::LongLong)],
         None,
@@ -248,7 +258,7 @@ fn test_decode_decimal_fsp_not_match() {
         "11.990"
     );
     let mut decoded_map = BTreeMap::new();
-    decode_row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
+    row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
     assert_eq!(
         decoded_map[&1].as_decimal().unwrap().to_string(),
         "11.9900"
@@ -276,7 +286,7 @@ fn packed_time_decode_defers_calendar_validation_like_go() {
     let columns = [column(1, FieldTypeCode::Datetime)];
 
     let mut decoded_map = BTreeMap::new();
-    decode_row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
+    row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
     let Datum::Time(map_value) = decoded_map[&1] else {
         panic!("expected time datum");
     };
@@ -398,7 +408,7 @@ fn test_nil_and_default() {
     let mut encoded = Vec::new();
     encode_row(None, &[1], &[Datum::Int(1)], &mut encoded).unwrap();
     let mut decoded_map = BTreeMap::from([(99, Datum::Int(99))]);
-    decode_row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
+    row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
     assert_eq!(
         decoded_map,
         BTreeMap::from([(1, Datum::Int(1)), (99, Datum::Int(99))])
@@ -1000,7 +1010,7 @@ fn test_encode_decode_row_with_checksum() {
     )
     .unwrap();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(
+    row_to_map(
         row,
         &[column(1, FieldTypeCode::String)],
         None,
@@ -1300,7 +1310,7 @@ fn test_types_new_row_codec_full_table_with_old_format_outputs() {
 
         // Decode to datum map: every ID exists, including explicit NULLs.
         let mut map = BTreeMap::new();
-        decode_row_to_map(&encoded, &case_columns, Some(&utc), &mut map).unwrap();
+        row_to_map(&encoded, &case_columns, Some(&utc), &mut map).unwrap();
         assert_eq!(map.len(), case_ids.len());
         for (index, &id) in case_ids.iter().enumerate() {
             let got = map

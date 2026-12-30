@@ -308,11 +308,8 @@ pub(crate) fn statistics_usage_before_and_after_logical_optimization(
     let node = tidb_resolve::NodeW::new(query.clone());
     let plan = builder.build_query_node(&node, false)?;
     let flags = builder.get_opt_flag();
-    let (plan, before) =
-        tidb_planner_core_rule::rule_collect_plan_stats::collect_column_stats_usage(
-            plan,
-            ctx.opt_index_prune_threshold(),
-        );
+    let before =
+        tidb_planner_core_rule::rule_collect_plan_stats::collect_column_stats_usage_readonly(&plan);
     let optimized = tidb_planner::optimizer::optimize_built_logical(
         plan,
         flags,
@@ -323,9 +320,6 @@ pub(crate) fn statistics_usage_before_and_after_logical_optimization(
         &column_ids,
         &session_zone,
     )?;
-    let (_, after) = tidb_planner_core_rule::rule_collect_plan_stats::collect_column_stats_usage(
-        optimized,
-        ctx.opt_index_prune_threshold(),
-    );
+    let after = tidb_planner_core_rule::rule_collect_plan_stats::collect_column_stats_usage_readonly(&optimized);
     Ok((before, after))
 }

@@ -214,7 +214,7 @@ fn pb_aggregate(
         .iter()
         .map(|expr| {
             validate_pb_expr(expr, fields.len())?;
-            tidb_expr::distsql_builtin::pb_to_expr_in(expr, fields, &zone)
+            tidb_expr::distsql_builtin::pb_to_expr(expr, fields, &zone)
         })
         .collect::<Result<Vec<_>, String>>()?;
     let group_types: Vec<_> = group_by

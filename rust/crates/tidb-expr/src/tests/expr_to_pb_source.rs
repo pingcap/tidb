@@ -389,7 +389,7 @@ fn test_push_collation_down() {
     for coll in ["binary", "latin1_bin", "utf8_bin", "utf8mb4_bin"] {
         fc.collation.set_charset_and_collation("binary", coll); // only collation matters
         let pb_expr = expressions_to_pb_list(&pc, &[Expression::ScalarFunction(fc.clone())]).unwrap();
-        let expr = crate::distsql_builtin::pb_to_expr(&pb_expr[0], &tps).unwrap();
+        let expr = crate::distsql_builtin::pb_to_expr(&pb_expr[0], &tps, tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         let Expression::ScalarFunction(expr) = expr else {
             panic!("PBToExpr answers a function");
         };

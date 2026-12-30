@@ -533,7 +533,7 @@ mod next_boundary_audit {
             let context = RequestEvalContext::new(SessionTimeZone::utc(), 4, flags);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let pb = tidb_proto::tipb::Expr::decode(unhex(fields[2]).as_slice()).unwrap();
-                let expr = match tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]) {
+                let expr = match tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()) {
                     Ok(expr) => expr,
                     Err(error) => return ("decode_error".to_owned(), error),
                 };
@@ -604,7 +604,7 @@ mod next_boundary_audit {
             let context = RequestEvalContext::new(SessionTimeZone::utc(), 4, flags);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let pb = tidb_proto::tipb::Expr::decode(unhex(fields[2]).as_slice()).unwrap();
-                let expr = match tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]) {
+                let expr = match tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()) {
                     Ok(expr) => expr,
                     Err(error) => return ("decode_error".to_owned(), error),
                 };
@@ -651,7 +651,7 @@ mod next_boundary_audit {
             };
             let mut pb = call(sig, vec![int(1), text("yes"), text("no")]);
             pb.field_type = Some(ty(253));
-            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             assert_eq!(
                 expr.eval(ctx().as_ref(), tidb_chunk::row::Row::empty())
                     .unwrap()
@@ -675,7 +675,7 @@ mod next_boundary_audit {
             vec![tipb::Expr::default(), bad, int(10)],
         );
         pb.field_type = Some(ty(253));
-        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         assert!(expr
             .eval(ctx().as_ref(), tidb_chunk::row::Row::empty())
             .is_err());
@@ -693,7 +693,7 @@ mod next_boundary_audit {
         ft.flen = Some(3);
         ft.decimal = Some(1);
         pb.field_type = Some(ft);
-        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         assert_eq!(
             expr.eval(ctx().as_ref(), tidb_chunk::row::Row::empty())
                 .unwrap(),
@@ -722,7 +722,7 @@ mod next_boundary_audit {
         ] {
             let mut pb = call(tipb::ScalarFuncSig::Conv, args);
             pb.field_type = Some(ty(253));
-            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             for flags in [0, FLAG_TRUNCATE_AS_WARNING, FLAG_IGNORE_TRUNCATE] {
                 let context = RequestEvalContext::new(SessionTimeZone::utc(), 4, flags);
                 let result = expr.eval(&context, tidb_chunk::row::Row::empty());
@@ -762,7 +762,7 @@ mod next_boundary_audit {
                 ft.flag = Some(if unsigned { 32 } else { 0 });
                 pb.field_type = Some(ft.clone());
                 let context = RequestEvalContext::new(SessionTimeZone::utc(), 4, flags);
-                let result = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[])
+                let result = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                     .unwrap()
                     .eval(&context, tidb_chunk::row::Row::empty());
                 if let Some(expected) = expected {
@@ -775,7 +775,7 @@ mod next_boundary_audit {
                 pb.sig = Some(tipb::ScalarFuncSig::CastRealAsReal as i32);
                 pb.children = vec![real(1.26)];
                 assert_eq!(
-                    tidb_expr::distsql_builtin::pb_to_expr(&pb, &[])
+                    tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
                         .unwrap()
                         .eval(&context, tidb_chunk::row::Row::empty())
                         .unwrap(),
@@ -906,7 +906,7 @@ mod next_boundary_audit {
             ..Default::default()
         };
         let pb = call(tipb::ScalarFuncSig::IfInt, vec![int(1), bad, int(0)]);
-        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         let result = expr.eval(context.as_ref(), tidb_chunk::row::Row::empty());
         assert!(
             matches!(result, Err(tidb_exprctx::EvalError::Conversion(_))),
@@ -923,7 +923,7 @@ mod next_boundary_audit {
             ..Default::default()
         };
         let pb = call(tipb::ScalarFuncSig::RealIsNull, vec![bad]);
-        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         let result = expr.eval(context.as_ref(), tidb_chunk::row::Row::empty());
         assert!(
             matches!(result, Err(tidb_exprctx::EvalError::Conversion(_))),
@@ -947,7 +947,7 @@ mod next_boundary_audit {
             flag: Some(128),
             ..Default::default()
         });
-        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         let result = expr
             .eval(&tidb_exprctx::NoColumns, tidb_chunk::row::Row::empty())
             .unwrap();
@@ -971,7 +971,7 @@ mod next_boundary_audit {
             vec![text(b"x"), text(b"y")],
         );
         pb.field_type = text(b"").field_type;
-        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         assert_eq!(tidb_expr::collation_derive::coercibility_of(&expr).0, 4);
     }
 
@@ -992,7 +992,7 @@ mod next_boundary_audit {
             call(IntIsNull, vec![text("invalid")]),
             call(RealIsNull, vec![text("invalid")]),
         ] {
-            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             for (flags, warning_count) in [
                 (0, 0),
                 (FLAG_TRUNCATE_AS_WARNING, 1),
@@ -1027,7 +1027,7 @@ mod next_boundary_audit {
             ),
         ] {
             let context = ctx();
-            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+            let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
             assert_eq!(
                 expr.eval(context.as_ref(), tidb_chunk::row::Row::empty())
                     .unwrap(),
@@ -1069,7 +1069,7 @@ mod next_boundary_audit {
                     flag: Some(128),
                     ..Default::default()
                 });
-                let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+                let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
                 let result = expr.eval(&context, tidb_chunk::row::Row::empty());
                 if warned && flags == 0 {
                     assert!(result.is_err());
@@ -1105,7 +1105,7 @@ mod next_boundary_audit {
             flag: Some(128),
             ..Default::default()
         });
-        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[]).unwrap();
+        let expr = tidb_expr::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref()).unwrap();
         let context = RequestEvalContext::new(SessionTimeZone::utc(), 4, FLAG_TRUNCATE_AS_WARNING);
         assert_eq!(
             expr.eval(&context, tidb_chunk::row::Row::empty()).unwrap(),

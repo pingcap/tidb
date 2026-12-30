@@ -39,7 +39,7 @@ fn check_column_can_use_index(
             opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan,
             ..ctx.estimator_options.ranger_options()
         };
-        tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+        tidb_ranger::detacher::detach_cond_and_build_range_for_index(
             &conditions,
             columns,
             lengths,

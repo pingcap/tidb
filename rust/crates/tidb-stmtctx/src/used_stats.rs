@@ -51,22 +51,11 @@ impl UsedStatsInfoForTable {
     /// Go prints up to three statuses, indexes before columns, and then a
     /// count grouped by status for the remainder. Missing schema names fall
     /// back to `ID <id>`.
+    ///
+    /// Go's `FindColumnNameByID` / `FindIndexNameByID` are lookups here: only the
+    /// statuses it prints ask for a name.
     #[must_use]
-    pub fn format_for_explain(
-        &self,
-        column_names: &BTreeMap<i64, String>,
-        index_names: &BTreeMap<i64, String>,
-    ) -> String {
-        self.format_for_explain_with(
-            &|id| column_names.get(&id).map(|name| std::borrow::Cow::Borrowed(name.as_str())),
-            &|id| index_names.get(&id).map(|name| std::borrow::Cow::Borrowed(name.as_str())),
-        )
-    }
-
-    /// [`Self::format_for_explain`] with Go's `FindColumnNameByID` /
-    /// `FindIndexNameByID` as lookups: only the statuses it prints ask for a
-    /// name.
-    pub fn format_for_explain_with<'n>(
+    pub fn format_for_explain<'n>(
         &self,
         column_name: &dyn Fn(i64) -> Option<std::borrow::Cow<'n, str>>,
         index_name: &dyn Fn(i64) -> Option<std::borrow::Cow<'n, str>>,

@@ -1270,7 +1270,7 @@ impl<'s> ClusterServerSession<'s> {
             self.session.mark_result_write_alloc();
         }
         let after_execute_stmt = file_transfer || self.session.stmt_ctx_shared.reading_rows();
-        self.session.finish_routed_statement_observation_with_error(
+        self.session.finish_routed_statement_observation(
             result.is_ok(),
             result.as_ref().map_or(0, |outcome| outcome.affected_rows),
             result
@@ -1316,7 +1316,7 @@ impl<'s> ClusterServerSession<'s> {
             tidb_executor::trace::trace_exec_next(&mut self.reborrow(), trace)
         }));
         self.session.forget_traced_statement();
-        self.session.finish_routed_statement_observation_with_error(traced.is_ok(), 0, None);
+        self.session.finish_routed_statement_observation(traced.is_ok(), 0, None);
         self.session.nested_chunk_alloc = nested;
         self.session.connection_writes_results = writes;
         // A child error becomes a trace event, not a failed client command.

@@ -1049,7 +1049,7 @@ fn ranges_for_partition(
         .iter()
         .flat_map(tidb_expr::expr_util::normal_form::split_cnf_items)
         .collect::<Vec<_>>();
-    let result = tidb_ranger::detacher::detach_cond_and_build_range_for_partition_in(
+    let result = tidb_ranger::detacher::detach_cond_and_build_range_for_partition(
         &access_conditions,
         idx_cols,
         idx_col_lens,

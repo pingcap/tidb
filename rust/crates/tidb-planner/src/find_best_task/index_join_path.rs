@@ -236,7 +236,7 @@ pub(crate) fn index_join_path_build(
         return Ok(IndexJoinPathOutcome::NotApplicable);
     }
     let mut tmp = index_join_path_tmp_init(info, idx_cols, idx_col_lens);
-    let extraction = tidb_ranger::detacher::extract_eq_and_in_condition_in(
+    let extraction = tidb_ranger::detacher::extract_eq_and_in_condition(
         info.inner_pushed_conditions,
         &tmp.cur_not_used_index_cols,
         &tmp.cur_not_used_col_lens,

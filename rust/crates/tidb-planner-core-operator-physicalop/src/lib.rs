@@ -1965,7 +1965,7 @@ pub fn find_best_task_4_logical_cte(
         Task::root(physical)
     };
     if prop.can_add_enforcer {
-        crate::enforce::enforce_property_in(prop, task, allocator, evaluate, mpp_warning_sink, attacher, None)
+        crate::enforce::enforce_property(prop, task, allocator, evaluate, mpp_warning_sink, attacher, None)
     } else {
         Ok(task)
     }

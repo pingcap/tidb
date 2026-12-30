@@ -1939,11 +1939,7 @@ mod tests {
         let decoder = MemTableDecoder::new(&TableInfo::default(), &columns, zone.clone());
         let key = encode_row_key_with_handle(5, &RecordHandle::Int(17));
         let value = Datum::Bytes(vec![0xff; 65_536]);
-        let encoded = tidb_tablecodec::encode_old_table_row(
-            Some(&zone),
-            std::slice::from_ref(&value),
-            &[7],
-        )
+        let encoded = tidb_tablecodec::encode_old_table_row(Some(&zone), std::slice::from_ref(&value), &[7])
         .unwrap();
         let (handle, decoded) = decoder.decode_record(&crate::StmtContext::default(), &key, &encoded).unwrap();
         assert_eq!(handle, TableHandle::Int(17));

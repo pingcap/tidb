@@ -53,7 +53,7 @@ impl DistAggregate {
         let args = expr
             .children
             .iter()
-            .map(|arg| tidb_expr::distsql_builtin::pb_to_expr_in(arg, columns, zone))
+            .map(|arg| tidb_expr::distsql_builtin::pb_to_expr(arg, columns, zone))
             .collect::<Result<Vec<_>, _>>()?;
         let kind = tipb::ExprType::try_from(expr.tp.unwrap_or_default())
             .map_err(|_| "unknown aggregate function type".to_owned())?;

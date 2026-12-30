@@ -461,7 +461,7 @@ pub(crate) fn range_columns_tuple_cmp(
             RangeColumnBound::MaxValue => return Ok(Ordering::Less),
             RangeColumnBound::Value(bound) => {
                 let order =
-                    tidb_expr::compare_datums_with_collation(value, bound, field_type.collation())
+                    tidb_expr::compare_datums(value, bound, field_type.collation())
                         .map_err(RoutingError::Eval)?;
                 if order != Ordering::Equal {
                     return Ok(order);

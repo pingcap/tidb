@@ -263,12 +263,10 @@ impl HashTableSlots<'_> {
     /// This is the `startSegmentIndex != 0 || endSegmentIndex != len` arm of
     /// the source's `build`, exposed so several threads can each own a
     /// disjoint slice of segments while sharing one bucket array.
-    pub fn build_segments(&self, segments: &mut [RowTableSegment], tag_helper: &TagPtrHelper) {
-        self.build_segments_with_mode(segments, tag_helper, true);
-    }
-
-    /// [`Self::build_segments`], linking rows with atomics when `concurrent`.
-    pub fn build_segments_with_mode(
+    ///
+    /// Rows are linked with atomics when `atomic`: other threads link into the same
+    /// buckets.
+    pub fn build_segments(
         &self,
         segments: &mut [RowTableSegment],
         tag_helper: &TagPtrHelper,

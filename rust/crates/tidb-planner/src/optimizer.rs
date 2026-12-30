@@ -521,7 +521,7 @@ fn post_optimize(
     ctx: &StmtContext,
     col_ref_from_update_plan: &BTreeSet<i64>,
 ) -> Result<PhysicalPlan, PlanError> {
-    let physical = crate::post_optimize::eliminate_physical_projection_for_update(
+    let physical = crate::post_optimize::eliminate_physical_projection(
         physical,
         col_ref_from_update_plan,
     );
@@ -1917,7 +1917,7 @@ mod statistics_initialization_tests {
                 if !bound {
                     // Go buildFromBinOp deliberately returns no points on Eval error.
                     let comparison_ranges =
-                        tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+                        tidb_ranger::detacher::detach_cond_and_build_range_for_index(
                             std::slice::from_ref(&comparison),
                             std::slice::from_ref(&column),
                             &[-1],
@@ -1929,7 +1929,7 @@ mod statistics_initialization_tests {
                         .unwrap();
                     assert!(comparison_ranges.ranges.is_empty());
                 }
-                let direct = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+                let direct = tidb_ranger::detacher::detach_cond_and_build_range_for_index(
                     &source.pushed_down_conds,
                     &[column],
                     &[-1],

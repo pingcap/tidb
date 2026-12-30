@@ -577,7 +577,7 @@ fn split_phase_defers_changing_and_generated_columns() {
     assert!(!full.by_id().contains_key(&4));
 
     let mut split = decoder
-        .decode_existing(&TableHandle::Int(9), &bytes)
+        .decode_existing(&TableHandle::Int(9), &bytes, true)
         .unwrap();
     assert_eq!(
         split.values(),

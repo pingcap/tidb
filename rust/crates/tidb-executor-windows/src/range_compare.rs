@@ -148,7 +148,7 @@ impl RangeComparison {
             (Datum::UInt(l), Datum::Int(r)) => compare_int(*l as i64, true, *r, false),
             (Datum::Decimal(l), Datum::Decimal(r)) => l.cmp(r) as i64,
             (Datum::Time(l), Datum::Time(r)) => l.compare(*r) as i64,
-            _ => tidb_expr::compare_datums_with_collation(
+            _ => tidb_expr::compare_datums(
                 &left,
                 &right,
                 tidb_expr::collation_derive::collation_of_node(lhs),
@@ -692,7 +692,7 @@ mod tests {
                                 let expected = (|| -> Result<i64, ExecError> {
                                     let left = lhs.eval(ctx, lrow)?;
                                     let right = rhs.eval(ctx, rrow)?;
-                                    Ok(tidb_expr::compare_datums_with_collation(
+                                    Ok(tidb_expr::compare_datums(
                                         &left,
                                         &right,
                                         tidb_expr::collation_derive::collation_of_node(lhs),

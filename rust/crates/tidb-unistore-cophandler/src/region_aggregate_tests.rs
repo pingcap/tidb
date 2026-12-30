@@ -66,7 +66,7 @@ fn region_aggregate_matches_go_wire_fixture() {
                 let mut agg = crate::RegionAggregator::build(&pb, &ctx)
                     .map_err(|e| ("build_error".to_owned(), e))?;
                 for leaf in leaves {
-                    let value = tidb_expr::distsql_builtin::pb_to_expr(&leaf, &[])
+                    let value = tidb_expr::distsql_builtin::pb_to_expr(&leaf, &[], tidb_datatype::SessionTimeZone::utc_ref())
                         .unwrap()
                         .eval(ctx.as_ref(), tidb_chunk::row::Row::empty())
                         .unwrap();

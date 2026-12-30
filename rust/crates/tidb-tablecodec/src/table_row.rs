@@ -34,7 +34,7 @@ use tidb_codec::{
     JSON_FLAG, NIL_FLAG, VARINT_FLAG, VECTOR_FLOAT32_FLAG,
 };
 use tidb_rowcodec::{
-    decode_row_to_map_with_fields, decode_shared_row_to_map_with_fields, encode_row_with_values,
+    decode_row_to_map, decode_shared_row_to_map_with_fields, encode_row_with_values,
     is_new_format, RowChecksumPolicy, RowPackageError,
     MIN_SHARED_ROW_VALUE_BYTES,
 };
@@ -266,17 +266,6 @@ pub fn encode_value(
 /// alternating `column ID, value` format.
 pub fn encode_table_row(
     timezone: Option<&SessionTimeZone>,
-    row: &[Datum],
-    column_ids: &[i64],
-    new_format: bool,
-    checksum: Option<&RowChecksumPolicy>,
-) -> Result<Vec<u8>, TableRowError> {
-    encode_table_row_with_values(timezone, row, column_ids, new_format, checksum)
-}
-
-/// Encodes a row whose selected datums may be borrowed from another row.
-pub fn encode_table_row_with_values(
-    timezone: Option<&SessionTimeZone>,
     row: &[impl Borrow<Datum>],
     column_ids: &[i64],
     new_format: bool,
@@ -299,20 +288,12 @@ pub fn encode_table_row_with_values(
         )?;
         return Ok(output);
     }
-    encode_old_table_row_with_values(timezone, row, column_ids)
+    encode_old_table_row(timezone, row, column_ids)
 }
 
 /// Encodes the legacy alternating `column ID, value` row layout.
-pub fn encode_old_table_row(
-    timezone: Option<&SessionTimeZone>,
-    row: &[Datum],
-    column_ids: &[i64],
-) -> Result<Vec<u8>, TableRowError> {
-    encode_old_table_row_with_values(timezone, row, column_ids)
-}
-
 #[inline(never)] // seldom run: kept out of its hot caller
-fn encode_old_table_row_with_values(
+pub fn encode_old_table_row(
     timezone: Option<&SessionTimeZone>,
     row: &[impl Borrow<Datum>],
     column_ids: &[i64],
@@ -487,7 +468,7 @@ pub fn decode_table_row_into_map(
     }
     if new_format {
         let fields = columns.iter().map(|(&id, field_type)| (id, field_type));
-        decode_row_to_map_with_fields(bytes, fields, timezone, result)?;
+        decode_row_to_map(bytes, fields, timezone, result)?;
         return Ok(());
     }
     decode_legacy_row_into_map(bytes, columns, timezone, result, None)
@@ -577,23 +558,16 @@ pub fn decode_handle_to_datum_map(
     Ok(())
 }
 
-/// Cuts requested values from a legacy alternating row without decoding them.
-pub fn cut_table_row(
-    data: &[u8],
-    column_offsets: &BTreeMap<i64, usize>,
-) -> Result<Vec<Option<Vec<u8>>>, TableRowError> {
-    cut_table_row_with(data, column_offsets, <[u8]>::to_vec)
-}
-
 /// Borrows requested encoded values from a legacy alternating row.
 pub fn cut_table_row_refs<'a>(
     data: &'a [u8],
     column_offsets: &BTreeMap<i64, usize>,
 ) -> Result<Vec<Option<&'a [u8]>>, TableRowError> {
-    cut_table_row_with(data, column_offsets, std::convert::identity)
+    cut_table_row(data, column_offsets, std::convert::identity)
 }
 
-fn cut_table_row_with<'a, T>(
+/// Cuts requested values from a legacy alternating row without decoding them.
+pub fn cut_table_row<'a, T>(
     data: &'a [u8],
     column_offsets: &BTreeMap<i64, usize>,
     project: impl Fn(&'a [u8]) -> T,

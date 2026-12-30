@@ -419,7 +419,7 @@ fn compare_range_column_bound(
             Ordering::Greater
         }),
         Datum::MaxValue => Ok(Ordering::Less),
-        _ => tidb_expr::compare_datums_with_collation(bound, endpoint, collation)
+        _ => tidb_expr::compare_datums(bound, endpoint, collation)
             .map_err(tidb_table::partition_routing::RoutingError::Eval),
     }
 }
@@ -503,7 +503,7 @@ pub fn list_column_location_for_ranges(
                 return Ok(None);
             };
             let matches = if point {
-                tidb_expr::compare_datums_with_collation(
+                tidb_expr::compare_datums(
                     value,
                     &range.high_val[0],
                     field_type.collation(),
@@ -600,7 +600,7 @@ fn tuple_endpoint_order(
                 }
             }
             Datum::MaxValue => Ordering::Less,
-            _ => tidb_expr::compare_datums_with_collation(value, endpoint, field_type.collation())?,
+            _ => tidb_expr::compare_datums(value, endpoint, field_type.collation())?,
         };
         if order != Ordering::Equal {
             return Ok(order);

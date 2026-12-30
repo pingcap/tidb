@@ -204,7 +204,7 @@ impl<'a> BaseSemiJoin<'a> {
                         // Go `baseSemiJoin.matchMultiBuildRows`' `addJoinedRow`.
                         self.base.add_joined_row();
                         self.base
-                            .append_build_row_to_cached_build_rows_v1_with_location(
+                            .append_build_row_to_cached_build_rows_v1(
                                 &self.ctx,
                                 self.ctx.hash_table,
                                 row,

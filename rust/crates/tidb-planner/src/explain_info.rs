@@ -996,7 +996,7 @@ fn format_used_stats_for_explain(
     used_stats
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .format_for_explain_with(&column_name, &index_name)
+        .format_for_explain(&column_name, &index_name)
 }
 
 /// The session facts a memory-table extractor's `ExplainInfo` reads.

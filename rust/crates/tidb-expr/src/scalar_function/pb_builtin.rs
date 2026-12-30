@@ -2441,7 +2441,7 @@ mod tests {
             ..Default::default()
         };
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
-        crate::distsql_builtin::pb_to_expr(&pb, &[])
+        crate::distsql_builtin::pb_to_expr(&pb, &[], tidb_datatype::SessionTimeZone::utc_ref())
             .unwrap_or_else(|error| panic!("{signature:?}: {error}"))
             .eval(&crate::NoColumns, row.to_row())
             .unwrap_or_else(|error| panic!("{signature:?}: {error:?}"))

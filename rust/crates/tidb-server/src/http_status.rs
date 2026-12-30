@@ -82,24 +82,6 @@ impl Drop for StatusServer {
 /// lands, and Go answers `/schema` from `GetLatest()` each time.
 pub type SchemaSource = Arc<dyn Fn() -> tidb_infoschema::SessionExtendedInfoSchema + Send + Sync>;
 
-/// Binds and serves `GET /status` in a background thread.
-pub fn start_status_listener(
-    host: &str,
-    port: u16,
-    tracker: Arc<ConnectionTracker>,
-    version: String,
-    git_hash: String,
-) -> std::io::Result<StatusServer> {
-    start_status_listener_with_routes(
-        host,
-        port,
-        tracker,
-        version,
-        git_hash,
-        StatusRoutes::default(),
-    )
-}
-
 /// The routes a node can serve beyond `/status`, each `None` when this node
 /// has no source for it.
 #[derive(Default, Clone)]
@@ -213,8 +195,9 @@ pub enum StatsDumpRequest {
     },
 }
 
-/// Bind HTTP and generated gRPC routes on Go's shared status port.
-pub fn start_status_listener_with_routes(
+/// Binds and serves HTTP and the generated gRPC routes on Go's shared status
+/// port, in a background thread.
+pub fn start_status_listener(
     host: &str,
     port: u16,
     tracker: Arc<ConnectionTracker>,
@@ -1784,13 +1767,7 @@ mod tests {
 
     #[test]
     fn peer_host_batch_drop_releases_the_listener() {
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::new(ConnectionTracker::default()),
-            "test".into(),
-            "test".into(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::new(ConnectionTracker::default()), "test".into(), "test".into(), StatusRoutes::default())
         .unwrap();
         let address = server.local_addr();
         drop(server);
@@ -1805,13 +1782,7 @@ mod tests {
     /// log search reports the node's missing log location as a warning.
     #[test]
     fn status_port_serves_diagnostics_to_cluster_tables() {
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::new(ConnectionTracker::default()),
-            "test".into(),
-            "test".into(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::new(ConnectionTracker::default()), "test".into(), "test".into(), StatusRoutes::default())
         .unwrap();
         let info = tidb_domain_serverinfo::serverinfo::ServerInfo {
             static_info: tidb_domain_serverinfo::serverinfo::StaticInfo {
@@ -1899,13 +1870,7 @@ mod tests {
 
     #[test]
     fn peer_host_batch_status_port_accepts_http2() {
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::new(ConnectionTracker::default()),
-            "test".into(),
-            "test".into(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::new(ConnectionTracker::default()), "test".into(), "test".into(), StatusRoutes::default())
         .unwrap();
         let mut stream = std::net::TcpStream::connect(server.local_addr()).unwrap();
         stream
@@ -1936,7 +1901,7 @@ mod tests {
                 Ok(())
             }),
         );
-        let server = start_status_listener_with_routes(
+        let server = start_status_listener(
             "127.0.0.1",
             0,
             Arc::new(ConnectionTracker::default()),
@@ -1999,13 +1964,7 @@ mod tests {
     #[test]
     fn status_answers_gos_shape_and_other_paths_answer_404() {
         let tracker = Arc::new(ConnectionTracker::default());
-        let server = start_status_listener(
-            "127.0.0.1",
-            0,
-            Arc::clone(&tracker),
-            "8.0.11-TiDB-test".to_owned(),
-            "abc123".to_owned(),
-        )
+        let server = start_status_listener("127.0.0.1", 0, Arc::clone(&tracker), "8.0.11-TiDB-test".to_owned(), "abc123".to_owned(), StatusRoutes::default())
         .expect("binds");
         let addr = server.local_addr();
 

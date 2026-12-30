@@ -201,7 +201,7 @@ impl TimersCache {
         let sort_index = item.sort_index;
         let previous = item.replace_record(timer.into_owned(), &self.now_func);
         let next = item.next_try_trigger_time.instant();
-        self.resort_with_index(&id, sort_index, Some((previous, next)));
+        self.resort(&id, sort_index, Some((previous, next)));
         if reset {
             self.set_timer_proc_status(&id, RuntimeProcStatus::Idle, "");
         }
@@ -423,7 +423,7 @@ impl TimersCache {
         let next = time.instant();
         item.next_try_trigger_time = time;
         let sort_index = item.sort_index;
-        self.resort_with_index(timer_id, sort_index, Some((previous, next)));
+        self.resort(timer_id, sort_index, Some((previous, next)));
     }
 
     /// Go `(*timersCache).iterTryTriggerTimers`.
@@ -452,11 +452,7 @@ impl TimersCache {
     }
 
     /// Go `(*timersCache).resort`.
-    pub fn resort(&mut self, timer_id: &str) {
-        self.resort_with_index(timer_id, self.items[timer_id].sort_index, None);
-    }
-
-    fn resort_with_index(
+    pub fn resort(
         &mut self,
         timer_id: &str,
         sort_index: usize,

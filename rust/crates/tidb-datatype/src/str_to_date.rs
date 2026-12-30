@@ -113,13 +113,7 @@ impl Time {
 
 /// Classifies whether a MySQL date format contains time and date fields.
 #[must_use]
-pub fn get_format_type(format: &str) -> (bool, bool) {
-    get_format_type_bytes(format.as_bytes())
-}
-
-/// Classifies a format using the original MySQL string bytes.
-#[must_use]
-pub fn get_format_type_bytes(format: &[u8]) -> (bool, bool) {
+pub fn get_format_type(format: &[u8]) -> (bool, bool) {
     let mut format = skip_whitespace(format);
     let mut is_duration = false;
     let mut is_date = false;
@@ -863,14 +857,14 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestGetFormatType`.
     #[test]
     fn test_get_format_type() {
-        assert_eq!(get_format_type("TEST"), (false, false));
-        assert_eq!(get_format_type("%y %m %d 2019 04 01"), (false, true));
-        assert_eq!(get_format_type("%h 30"), (true, false));
+        assert_eq!(get_format_type("TEST".as_bytes()), (false, false));
+        assert_eq!(get_format_type("%y %m %d 2019 04 01".as_bytes()), (false, true));
+        assert_eq!(get_format_type("%h 30".as_bytes()), (true, false));
     }
 
     #[test]
     fn get_format_type_supplemental_rows() {
-        assert_eq!(get_format_type("%Y-%m-%d %H:%i:%s"), (true, true));
-        assert_eq!(get_format_type("%"), (false, false));
+        assert_eq!(get_format_type("%Y-%m-%d %H:%i:%s".as_bytes()), (true, true));
+        assert_eq!(get_format_type("%".as_bytes()), (false, false));
     }
 }

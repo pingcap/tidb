@@ -34,7 +34,7 @@ use tidb_codec::Encoder;
 use tidb_datatype::{is_bin_collation, Datum, SessionTimeZone};
 use tidb_tablecodec::{
     datum_with_prefix_len, decode_handle_in_index_value, decode_index_values_from_columns, TempIndexValueElem,
-    encode_truncated_index_key_refs, generate_index_value_with_columns, render_index_values_from_columns,
+    encode_truncated_index_key, generate_index_value, render_index_values_from_columns,
     skip_index_key_columns,
     index_kv_is_unique, IndexColumn as CodecIndexColumn, IndexInfo as CodecIndexInfo,
     IndexValueHandle, TableColumn as CodecTableColumn, TableInfo as CodecTableInfo,
@@ -161,7 +161,7 @@ fn key_of_index_values<'a>(
         primary: info.primary,
     };
     let table_id = if info.global { global_index_table_id(info.id) } else { physical_id };
-    encode_truncated_index_key_refs(
+    encode_truncated_index_key(
         encoder,
         Some(zone),
         has_clustered_index,
@@ -309,22 +309,10 @@ impl TableCommon {
     /// Returns whether a local miss deferred the absence check (Go setPresume /
     /// lazyCheck). A tombstone is an observed deletion and sets no presumption.
     /// Storage errors are never evidence of absence.
-    pub fn check_insert_key(
-        &self,
-        store: &dyn TableStorage,
-        key: &Key,
-        duplicate_value: &str,
-        duplicate_key: &str,
-        lazy: bool,
-    ) -> Result<bool, KvTableError> {
-        self.check_insert_key_with_hint(store, key, lazy, || {
-            (Cow::Borrowed(duplicate_value), Cow::Borrowed(duplicate_key))
-        })
-    }
-
-    /// Builds diagnostic text only when returning or deferring a duplicate.
+    ///
+    /// The diagnostic text is built only when a duplicate is returned or deferred.
     #[inline(never)] // seldom run: kept out of its hot caller
-    pub(super) fn check_insert_key_with_hint<'a>(
+    pub fn check_insert_key<'a>(
         &self,
         store: &dyn TableStorage,
         key: &Key,
@@ -508,7 +496,7 @@ impl TableCommon {
 
     /// Renders duplicate-key values directly from the row projection.
     pub fn index_duplicate_value_text(&self, index: &Index, row: &[Datum]) -> String {
-        duplicate_value_text_parts(self.projected_index_values(index, row))
+        duplicate_value_text(self.projected_index_values(index, row))
     }
 
     /// Projects indexed values, borrowing unchanged values from the row.
@@ -1077,7 +1065,7 @@ impl TableCommon {
             Vec::new()
         };
         let global = index.read().global;
-        generate_index_value_with_columns(
+        generate_index_value(
             self.use_new_collation,
             Some(zone),
             common_handle_version == 1,
@@ -1342,7 +1330,7 @@ impl TableCommon {
                 // Not found: Go's ordinary not-found path below.
             }
             let lazy_check = if checked {
-                self.check_insert_key_with_hint(store, &key, lazy, duplicate_hint)?
+                self.check_insert_key(store, &key, lazy, duplicate_hint)?
             } else {
                 lazy
             };
@@ -1722,13 +1710,13 @@ impl TableCommon {
         )?;
         let key = Key::from_bytes(new_key);
         let lazy_check = if new_distinct {
-            self.check_insert_key_with_hint(
+            self.check_insert_key(
                 store,
                 &key,
                 opt.dup_key_check() == DupKeyCheckMode::Lazy,
                 || {
                     (
-                        Cow::Owned(duplicate_value_text_parts(
+                        Cow::Owned(duplicate_value_text(
                             new_values.iter().map(Cow::as_ref),
                         )),
                         Cow::Owned(self.qualified_key(index.read().name.original())),
@@ -2056,11 +2044,7 @@ pub fn index_entry_handle(
 /// Go builds it the same way -- `tables.go`'s `TruncateIndexValues` then
 /// `genIndexKeyStrs` -- so a unique prefix index reports the CUT value:
 /// `'abc'`, not the `'abcxyz'` that was offered.
-pub fn duplicate_value_text(values: &[Datum]) -> String {
-    duplicate_value_text_parts(values.iter())
-}
-
-pub(super) fn duplicate_value_text_parts(values: impl Iterator<Item = impl Borrow<Datum>>) -> String {
+pub fn duplicate_value_text(values: impl Iterator<Item = impl Borrow<Datum>>) -> String {
     values
         .map(|value| match value.borrow() {
             Datum::Bytes(bytes) => tidb_stringutil::fmt_non_ascii_printable_char_to_hex(bytes, bytes.len(), true),
@@ -2121,15 +2105,15 @@ mod tests {
             (Cow::Borrowed("abc"), Cow::Borrowed("table.idx"))
         };
 
-        assert!(!table.check_insert_key_with_hint(&mut store, &key, false, diagnostic).unwrap());
+        assert!(!table.check_insert_key(&mut store, &key, false, diagnostic).unwrap());
         assert_eq!(calls.get(), 0);
         // Go's deferred check only flags the key; the text is decoded from
         // the key when prewrite or a lock finds it (`extractKeyExistsErr`).
-        assert!(table.check_insert_key_with_hint(&mut store, &key, true, diagnostic).unwrap());
+        assert!(table.check_insert_key(&mut store, &key, true, diagnostic).unwrap());
         assert_eq!(calls.get(), 0);
 
         store.set(key.clone(), vec![1]).unwrap();
-        let err = table.check_insert_key_with_hint(&mut store, &key, false, diagnostic).unwrap_err();
+        let err = table.check_insert_key(&mut store, &key, false, diagnostic).unwrap_err();
         let KvTableError::Mysql(err) = err else {
             panic!("expected duplicate-key error");
         };

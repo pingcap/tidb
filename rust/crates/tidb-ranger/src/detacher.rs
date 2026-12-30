@@ -690,26 +690,10 @@ fn contains_mutable_const(conditions: &[Condition<'_>]) -> bool {
 }
 
 /// Go `ExtractEqAndInCondition` (`detacher.go:732`).
+///
+/// `eval_expression` evaluates constants for the current statement.
 #[must_use]
 pub fn extract_eq_and_in_condition<'a>(
-    conditions: &'a [Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    regard_null_as_point: bool,
-) -> EqAndInExtraction<'a> {
-    extract_eq_and_in_condition_in(
-        conditions,
-        cols,
-        lengths,
-        regard_null_as_point,
-        &crate::points::evaluate_static,
-    )
-}
-
-/// [`extract_eq_and_in_condition`] with the current statement's constant
-/// evaluator.
-#[must_use]
-pub fn extract_eq_and_in_condition_in<'a>(
     conditions: &'a [Expression],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
@@ -1967,27 +1951,11 @@ impl RangeDetacher<'_> {
 /// Go `DetachCondAndBuildRangeForIndex` (`detacher.go:1033`): the FULL
 /// entry with DNF consideration, consecutive-merge, and sort-key
 /// conversion.
+///
+/// It takes what Go reads from its `RangerContext`: the statement's
+/// quota-fallback handler, the current execution's values and the session's
+/// options.
 pub fn detach_cond_and_build_range_for_index(
-    conditions: &[Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    range_max_size: i64,
-) -> Result<DetachRangeResult, super::points::PointBuilderError> {
-    detach_cond_and_build_range_for_index_in(
-        conditions,
-        cols,
-        lengths,
-        range_max_size,
-        None,
-        &crate::points::evaluate_static,
-        RangerOptions::default(),
-    )
-}
-
-/// [`detach_cond_and_build_range_for_index`] with what Go reads from its
-/// `RangerContext`: the statement's quota-fallback handler, the current
-/// execution's values and the session's options.
-pub fn detach_cond_and_build_range_for_index_in(
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
@@ -2012,24 +1980,9 @@ pub fn detach_cond_and_build_range_for_index_in(
 
 /// Go `DetachCondAndBuildRangeForPartition`: no sort key, no
 /// consecutive-merge.
+///
+/// The bounds use the current execution's values.
 pub fn detach_cond_and_build_range_for_partition(
-    conditions: &[Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    range_max_size: i64,
-) -> Result<DetachRangeResult, super::points::PointBuilderError> {
-    detach_cond_and_build_range_for_partition_in(
-        conditions,
-        cols,
-        lengths,
-        range_max_size,
-        &crate::points::evaluate_static,
-        RangerOptions::default(),
-    )
-}
-
-/// Partition bounds use the same current values, without sort-key conversion.
-pub fn detach_cond_and_build_range_for_partition_in(
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
@@ -2075,7 +2028,7 @@ pub fn detach_partition_range_with_fallback_handler(
     .map(DetachRangeResult::into_owned)
 }
 
-/// [`detach_cond_and_build_range_for_index_in`] for a cached plan's rebuild,
+/// [`detach_cond_and_build_range_for_index`] for a cached plan's rebuild,
 /// which keeps the ranges and counts the conditions: no condition is copied.
 pub fn rebuild_range_for_index<'c>(
     conditions: &'c [Expression],
@@ -2323,7 +2276,7 @@ mod tests {
                 func(op, args)
             };
             let detach = |conditions: &[Expression], limit| {
-                detach_cond_and_build_range_for_index(conditions, &cols, &lengths, limit).map_err(|error| format!("{error:?}"))
+                detach_cond_and_build_range_for_index(conditions, &cols, &lengths, limit, None, &crate::points::evaluate_static, RangerOptions::default()).map_err(|error| format!("{error:?}"))
             };
             let mut arms = Vec::new();
             for (first, second) in [("ge", "le"), ("gt", "lt"), ("lt", "ge"), ("le", "gt")] {
@@ -2365,7 +2318,7 @@ mod tests {
             vec![a("eq", 1), or(vec![b("eq", 1), and(vec![b("gt", 4), b("lt", 9)])])],
             vec![a("ge", 1), a("le", 3), b("eq", 4)],
         ] {
-            let full = detach_cond_and_build_range_for_index(&conditions, &cols, &lengths, 0).unwrap();
+            let full = detach_cond_and_build_range_for_index(&conditions, &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).unwrap();
             let rebuilt = rebuild_range_for_index(
                 &conditions,
                 &cols,
@@ -2506,7 +2459,7 @@ mod tests {
             func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
             func("eq", vec![Expression::Column(b.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
+        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 2);
         assert!(
@@ -2522,7 +2475,7 @@ mod tests {
             "eq",
             vec![Expression::Column(b.clone()), int_const(2)],
         )];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
+        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(result.accesses.is_empty());
         assert_eq!(result.new_conditions.len(), 1);
 
@@ -2533,7 +2486,7 @@ mod tests {
             func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
             func("eq", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true);
+        let result = extract_eq_and_in_condition(&conds, &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(result.empty_range);
     }
 
@@ -2563,7 +2516,7 @@ mod tests {
                 ],
             ),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true);
+        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 1);
         let Expression::ScalarFunction(rebuilt) = &result.accesses[0] else {
@@ -2586,7 +2539,7 @@ mod tests {
             func("ge", vec![Expression::Column(a.clone()), int_const(2)]),
             func("le", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true);
+        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
         assert_eq!(result.accesses.len(), 1, "{:?}", result.new_conditions);
         let Expression::ScalarFunction(rebuilt) = &result.accesses[0] else {
@@ -2599,7 +2552,7 @@ mod tests {
             func("gt", vec![Expression::Column(a.clone()), int_const(1)]),
             func("lt", vec![Expression::Column(a.clone()), int_const(3)]),
         ];
-        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true);
+        let result = extract_eq_and_in_condition(&conds, &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert_eq!(result.accesses.len(), 1);
     }
 
@@ -2676,7 +2629,7 @@ mod tests {
         };
         let dnf = func("or", vec![arm(1, 2), arm(3, 4)]);
         let res =
-            detach_cond_and_build_range_for_index(&[dnf], &cols, &lengths, 0).expect("detaches");
+            detach_cond_and_build_range_for_index(&[dnf], &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).expect("detaches");
         assert!(res.is_dnf_cond);
         assert!(res.remained_conds.is_empty(), "{:?}", res.remained_conds);
         let shown: Vec<String> = res
@@ -2697,7 +2650,7 @@ mod tests {
                 func("eq", vec![Expression::Column(c), int_const(0)]),
             ],
         );
-        let res = detach_cond_and_build_range_for_index(&[poisoned.clone()], &cols, &lengths, 0)
+        let res = detach_cond_and_build_range_for_index(&[poisoned.clone()], &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default())
             .expect("detaches");
         assert!(res.is_dnf_cond);
         assert_eq!(res.remained_conds.len(), 1);
@@ -2725,7 +2678,7 @@ mod tests {
             func("eq", vec![Expression::Column(b.clone()), int_const(5)]),
         ];
         let res =
-            detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0).expect("detaches");
+            detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).expect("detaches");
         let shown: Vec<String> = res
             .ranges
             .iter()

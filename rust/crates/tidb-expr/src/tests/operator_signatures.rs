@@ -458,7 +458,7 @@ fn raw_values_compare_by_bytes() {
         (Datum::Bytes(vec![0x08, 0x02]), Ordering::Equal),
         (Datum::Bytes(vec![0x09]), Ordering::Less),
     ] {
-        assert_eq!(crate::compare_datums(&raw(), &other), Ok(order));
+        assert_eq!(crate::compare_datums(&raw(), &other, tidb_expr::collation_derive::DERIVATION_FREE_COLLATION), Ok(order));
     }
 }
 

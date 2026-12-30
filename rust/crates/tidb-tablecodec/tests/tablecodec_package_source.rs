@@ -83,6 +83,39 @@ fn table_column(id: i64, offset: usize, code: FieldTypeCode) -> TableColumn {
 }
 
 /// Source: `tablecodec_test.go::TestTableCodec`.
+/// [`generate_index_value`] of `index` of `table`.
+#[allow(clippy::too_many_arguments)]
+fn index_value(
+    use_new_collation: bool,
+    timezone: Option<&tidb_datatype::SessionTimeZone>,
+    table: &TableInfo,
+    index: &IndexInfo,
+    need_restored_data: bool,
+    distinct: bool,
+    untouched: bool,
+    indexed_values: &[Datum],
+    handle: &tidb_kv::Handle,
+    partition_id: i64,
+    handle_restored_data: &[Datum],
+) -> Result<Vec<u8>, tidb_tablecodec::TableIndexError> {
+    generate_index_value(
+        use_new_collation,
+        timezone,
+        table.is_common_handle && table.common_handle_version == 1,
+        index.global,
+        &index.columns,
+        need_restored_data,
+        distinct,
+        untouched,
+        indexed_values,
+        tidb_tablecodec::IndexValueHandle::from(handle),
+        partition_id,
+        handle_restored_data,
+        |offset| table.columns.get(offset).map(std::borrow::Cow::Borrowed),
+        || tidb_tablecodec::common_pk_restored_column_ids(use_new_collation, table),
+    )
+}
+
 #[test]
 fn test_table_codec() {
     let key = encode_row_key_with_handle(1, &RecordHandle::Int(2));
@@ -158,7 +191,7 @@ fn test_row_codec() {
         assert!(!decoded.contains_key(&99));
     }
     assert_eq!(
-        encode_old_table_row(Some(&UTC), &[], &[]).unwrap(),
+        encode_old_table_row(Some(&UTC), &[] as &[Datum], &[]).unwrap(),
         [tidb_codec::NIL_FLAG]
     );
 
@@ -379,27 +412,23 @@ fn test_cut_row() {
         Datum::Decimal(Decimal::from_literal("1")),
     ];
     let encoded = encode_old_table_row(Some(&UTC), &row, &[1, 2, 3]).unwrap();
-    let cut = cut_table_row(&encoded, &BTreeMap::from([(1, 0), (2, 1), (3, 2)])).unwrap();
+    let cut = cut_table_row(&encoded, &BTreeMap::from([(1, 0), (2, 1), (3, 2)]), <[u8]>::to_vec).unwrap();
     for (value, expected) in cut.into_iter().zip(row) {
         assert_eq!(decode_one(&value.unwrap()).unwrap().1, expected);
     }
-    assert!(cut_table_row(&[tidb_codec::NIL_FLAG], &BTreeMap::new())
+    assert!(cut_table_row(&[tidb_codec::NIL_FLAG], &BTreeMap::new(), <[u8]>::to_vec)
         .unwrap()
         .is_empty());
-    assert!(cut_table_row(&[], &BTreeMap::new()).unwrap().is_empty());
+    assert!(cut_table_row(&[], &BTreeMap::new(), <[u8]>::to_vec).unwrap().is_empty());
 }
 
 #[test]
 fn cut_legacy_row_counts_repeated_ids_toward_the_projection_limit() {
-    let row = encode_old_table_row(
-        Some(&UTC),
-        &[Datum::Int(1), Datum::Int(2), Datum::Int(3)],
-        &[4, 4, 5],
-    )
+    let row = encode_old_table_row(Some(&UTC), &[Datum::Int(1), Datum::Int(2), Datum::Int(3)], &[4, 4, 5])
     .unwrap();
     let offsets = BTreeMap::from([(4, 0), (5, 1)]);
     let expected = tidb_codec::encode_value(&[Datum::Int(2)]).unwrap();
-    assert_eq!(cut_table_row(&row, &offsets).unwrap(), [Some(expected.clone()), None]);
+    assert_eq!(cut_table_row(&row, &offsets, <[u8]>::to_vec).unwrap(), [Some(expected.clone()), None]);
     let borrowed = tidb_tablecodec::cut_table_row_refs(&row, &offsets).unwrap();
     assert_eq!(borrowed, [Some(expected.as_slice()), None]);
     assert_eq!(borrowed[0].unwrap().as_ptr(), row[6..].as_ptr());
@@ -420,7 +449,7 @@ fn encoded_index_key() -> (Vec<Datum>, Vec<u8>) {
 #[test]
 fn test_cut_key_new() {
     let (values, key) = encoded_index_key();
-    let (cut, handle) = cut_index_key(&key, 3).unwrap();
+    let (cut, handle) = cut_index_key(&key, 3, 3, <[u8]>::to_vec).unwrap();
     for (encoded, expected) in cut.iter().zip(&values) {
         assert_eq!(&decode_one(encoded).unwrap().1, expected);
     }
@@ -979,7 +1008,7 @@ fn test_unique_global_index_key_with_null_values() {
     assert!(!distinct);
     assert!(key.contains(&PARTITION_ID_FLAG));
 
-    let value = generate_index_value(
+    let value = index_value(
         true,
         Some(&UTC),
         &table,
@@ -1183,7 +1212,7 @@ fn restored_values_use_exact_collation_spelling() {
         };
         let handle = common_handle(encode_key(&[Datum::Int(1)]).unwrap());
         let source = vec![0xff, 0xfe, b' '];
-        let value = generate_index_value(
+        let value = index_value(
             true,
             Some(&UTC),
             &table,
@@ -1356,7 +1385,7 @@ fn clustered_v1_uses_changing_index_field_type() {
         primary: false,
     };
     let handle = common_handle(encode_key(&[Datum::Int(1)]).unwrap());
-    let value = generate_index_value(
+    let value = index_value(
         true,
         Some(&UTC),
         &table,
@@ -1390,7 +1419,7 @@ fn clustered_v1_uses_changing_index_field_type() {
     );
 
     index.columns[0].use_changing_type = false;
-    let value = generate_index_value(
+    let value = index_value(
         true,
         Some(&UTC),
         &table,

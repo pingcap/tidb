@@ -302,7 +302,7 @@ fn concurrent_build_chains_every_row_exactly_once() {
     let helper = &tag_helper;
     tidb_goruntime::thread::scope(|scope| {
         for part in parts {
-            scope.spawn(move || slots.build_segments(part, helper));
+            scope.spawn(move || slots.build_segments(part, helper, true));
         }
     });
 

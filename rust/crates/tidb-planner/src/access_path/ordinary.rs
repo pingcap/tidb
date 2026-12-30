@@ -444,7 +444,7 @@ pub(crate) fn detach_table_path(
             Some(handle) => tidb_ranger::detacher::detach_conds_for_column(conditions, handle, true),
             None => (Vec::new(), conditions.to_vec()),
         };
-        let built = tidb_ranger::ranger::build_table_range_in(
+        let built = tidb_ranger::ranger::build_table_range(
             &access,
             &handle_type,
             context.range_max_size,

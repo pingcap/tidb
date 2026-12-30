@@ -212,7 +212,7 @@ impl<'s> ClusterServerSession<'s> {
             });
         self.session.close_context_of_stmt();
         self.session.update_telemetry_metric();
-        self.session.finish_routed_statement_observation_with_error(
+        self.session.finish_routed_statement_observation(
             executed.is_ok(),
             *executed.as_ref().unwrap_or(&0),
             executed.as_ref().err().map(Into::into),

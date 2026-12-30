@@ -1331,7 +1331,7 @@ impl HashJoinV2Build {
                         return Ok(());
                     }
                     memory.check().map_err(ExecError::from)?;
-                    task.slots.as_slots().build_segments_with_mode(
+                    task.slots.as_slots().build_segments(
                         &mut task.segments,
                         &tag_helper,
                         task.atomic,

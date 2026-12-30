@@ -333,17 +333,13 @@ pub fn get_table_index_key_range(table_id: i64, index_id: i64) -> (Vec<u8>, Vec<
     )
 }
 
-/// Cuts `length` encoded index columns and returns the remaining handle suffix.
-pub fn cut_index_key(key: &[u8], length: usize) -> Result<(Vec<Vec<u8>>, &[u8]), TableIndexError> {
-    cut_index_key_with(key, length, length, <[u8]>::to_vec)
-}
-
 /// Borrows the encoded index columns and the remaining handle suffix.
 pub fn cut_index_key_refs(key: &[u8], length: usize) -> Result<(Vec<&[u8]>, &[u8]), TableIndexError> {
-    cut_index_key_with(key, length, length, std::convert::identity)
+    cut_index_key(key, length, length, std::convert::identity)
 }
 
-fn cut_index_key_with<'a, T>(
+/// Cuts `length` encoded index columns and returns the remaining handle suffix.
+pub fn cut_index_key<'a, T>(
     key: &'a [u8],
     length: usize,
     capacity: usize,
@@ -374,7 +370,7 @@ pub fn cut_index_key_by_ids<'a>(
     key: &'a [u8],
     column_ids: &[i64],
 ) -> Result<CutIndexValues<'a>, TableIndexError> {
-    let (values, remaining) = cut_index_key(key, column_ids.len())?;
+    let (values, remaining) = cut_index_key(key, column_ids.len(), column_ids.len(), <[u8]>::to_vec)?;
     Ok((column_ids.iter().copied().zip(values).collect(), remaining))
 }
 
@@ -869,40 +865,11 @@ pub fn generate_index_key(
     handle: Option<&Handle>,
 ) -> Result<(Vec<u8>, bool), TableIndexError> {
     truncate_index_values(table, index, indexed_values)?;
-    encode_truncated_index_key(
-        encoder,
-        timezone,
-        table.has_clustered_index(),
-        index,
-        physical_table_id,
-        indexed_values,
-        handle,
-    )
+    encode_truncated_index_key(encoder, timezone, table.has_clustered_index(), index, physical_table_id, indexed_values.iter(), handle)
 }
 
 /// Builds a key from values whose index prefixes the caller already applied.
-pub fn encode_truncated_index_key(
-    encoder: Encoder,
-    timezone: Option<&SessionTimeZone>,
-    has_clustered_index: bool,
-    index: &IndexInfo,
-    physical_table_id: i64,
-    indexed_values: &[Datum],
-    handle: Option<&Handle>,
-) -> Result<(Vec<u8>, bool), TableIndexError> {
-    encode_truncated_index_key_refs(
-        encoder,
-        timezone,
-        has_clustered_index,
-        index,
-        physical_table_id,
-        indexed_values.iter(),
-        handle,
-    )
-}
-
-/// Builds a key from the borrowed values in an already-truncated tuple.
-pub fn encode_truncated_index_key_refs<'a>(
+pub fn encode_truncated_index_key<'a>(
     encoder: Encoder,
     timezone: Option<&SessionTimeZone>,
     has_clustered_index: bool,
@@ -954,40 +921,6 @@ pub fn encode_truncated_index_key_refs<'a>(
     Ok((key, distinct))
 }
 
-/// Generates the selected legacy, extensible V0, or common-handle V1 index
-/// value.
-#[allow(clippy::too_many_arguments)]
-pub fn generate_index_value(
-    use_new_collation: bool,
-    timezone: Option<&SessionTimeZone>,
-    table: &TableInfo,
-    index: &IndexInfo,
-    need_restored_data: bool,
-    distinct: bool,
-    untouched: bool,
-    indexed_values: &[Datum],
-    handle: &Handle,
-    partition_id: i64,
-    handle_restored_data: &[Datum],
-) -> Result<Vec<u8>, TableIndexError> {
-    generate_index_value_with_columns(
-        use_new_collation,
-        timezone,
-        table.is_common_handle && table.common_handle_version == 1,
-        index.global,
-        &index.columns,
-        need_restored_data,
-        distinct,
-        untouched,
-        indexed_values,
-        IndexValueHandle::from(handle),
-        partition_id,
-        handle_restored_data,
-        |offset| table.columns.get(offset).map(Cow::Borrowed),
-        || common_pk_restored_column_ids(use_new_collation, table),
-    )
-}
-
 /// The parts of a row handle used by the index value encoder.
 #[derive(Clone, Copy)]
 pub enum IndexValueHandle<'a> {
@@ -1007,9 +940,12 @@ impl<'a> From<&'a Handle> for IndexValueHandle<'a> {
     }
 }
 
-/// Encodes an index value, resolving table metadata only for restored data.
+/// Generates the selected legacy, extensible V0, or common-handle V1 index
+/// value.
+///
+/// Table metadata is asked for only when data is restored.
 #[allow(clippy::too_many_arguments)]
-pub fn generate_index_value_with_columns<'a>(
+pub fn generate_index_value<'a>(
     use_new_collation: bool,
     timezone: Option<&SessionTimeZone>,
     common_handle_v1: bool,
@@ -1438,7 +1374,7 @@ pub fn decode_index_kv(
     columns: &[ColumnInfo],
 ) -> Result<Vec<Vec<u8>>, TableIndexError> {
     if value.len() <= MAX_OLD_ENCODE_VALUE_LEN && handle_status == HandleStatus::NotNeeded {
-        return cut_index_key(key, columns_len).map(|(values, _)| values);
+        return cut_index_key(key, columns_len, columns_len, <[u8]>::to_vec).map(|(values, _)| values);
     }
     let results = decode_index_kv_refs(use_new_collation, key, value, columns_len, handle_status, columns)?;
     Ok(results.into_iter().map(Cow::into_owned).collect())
@@ -1455,7 +1391,7 @@ pub fn decode_index_kv_refs<'a>(
 ) -> Result<Vec<Cow<'a, [u8]>>, TableIndexError> {
     let capacity =
         columns_len.saturating_add(usize::from(handle_status != HandleStatus::NotNeeded));
-    let (mut results, suffix) = cut_index_key_with(key, columns_len, capacity, Cow::Borrowed)?;
+    let (mut results, suffix) = cut_index_key(key, columns_len, capacity, Cow::Borrowed)?;
     if value.len() <= MAX_OLD_ENCODE_VALUE_LEN {
         if handle_status == HandleStatus::NotNeeded {
             return Ok(results);
@@ -1903,6 +1839,39 @@ mod source_tests {
         }
     }
 
+    /// [`generate_index_value`] of `index` of `table`.
+    #[allow(clippy::too_many_arguments)]
+    fn index_value(
+        use_new_collation: bool,
+        timezone: Option<&SessionTimeZone>,
+        table: &TableInfo,
+        index: &IndexInfo,
+        need_restored_data: bool,
+        distinct: bool,
+        untouched: bool,
+        indexed_values: &[Datum],
+        handle: &Handle,
+        partition_id: i64,
+        handle_restored_data: &[Datum],
+    ) -> Result<Vec<u8>, TableIndexError> {
+        generate_index_value(
+            use_new_collation,
+            timezone,
+            table.is_common_handle && table.common_handle_version == 1,
+            index.global,
+            &index.columns,
+            need_restored_data,
+            distinct,
+            untouched,
+            indexed_values,
+            IndexValueHandle::from(handle),
+            partition_id,
+            handle_restored_data,
+            |offset| table.columns.get(offset).map(Cow::Borrowed),
+            || common_pk_restored_column_ids(use_new_collation, table),
+        )
+    }
+
     #[test]
     fn test_multi_column_common_handle() {
         // Direct port of
@@ -1958,7 +1927,7 @@ mod source_tests {
             )
             .unwrap();
             assert_eq!(distinct, unique);
-            let value = generate_index_value(
+            let value = index_value(
                 true,
                 Some(&zone),
                 &table,
@@ -2075,7 +2044,7 @@ mod source_tests {
                 Some(&handle),
             )
             .unwrap();
-            let value = generate_index_value(
+            let value = index_value(
                 true,
                 Some(&zone),
                 &table,
@@ -2182,7 +2151,7 @@ mod source_tests {
         )
         .unwrap();
         assert!(distinct);
-        let value = generate_index_value(
+        let value = index_value(
             true,
             None,
             &table,
@@ -2255,7 +2224,7 @@ mod source_tests {
         )
         .unwrap();
         assert!(!distinct);
-        let value = generate_index_value(
+        let value = index_value(
             true,
             Some(&zone),
             &table,
@@ -2364,7 +2333,7 @@ mod source_tests {
         )
         .unwrap();
         assert!(!distinct);
-        let value = generate_index_value(
+        let value = index_value(
             true,
             None,
             &table,

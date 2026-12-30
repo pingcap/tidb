@@ -319,7 +319,7 @@ fn assert_datum_eq(actual: &Datum, expected: &Datum, what: &str) {
         assert_eq!(actual.nanoseconds(), expected.nanoseconds(), "{what}");
         return;
     }
-    let ordering = tidb_expr::compare_datums(actual, expected).expect("comparable datums");
+    let ordering = tidb_expr::compare_datums(actual, expected, tidb_charset::Collation::Utf8Mb4Bin).expect("comparable datums");
     assert_eq!(ordering, std::cmp::Ordering::Equal, "{what}: {actual:?} != {expected:?}");
 }
 

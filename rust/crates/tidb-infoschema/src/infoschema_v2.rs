@@ -564,18 +564,14 @@ impl Data {
         let mut idx = self.indexes.write().unwrap();
         idx.referred_foreign_keys.gc_drain(version, GC_BATCH_SIZE, false).len()
     }
-    /// Go `Data.GCOldVersion`: removes up to one batch of every index's
-    /// records older than `version`; returns the count and the by-name size.
-    pub fn gc_old_version(&self, version: i64) -> (usize, usize) {
-        self.gc_old_version_inner(version, false)
-    }
     /// Go `Data.gcOldVersionAll`: [`Self::gc_old_version`] drained to the
     /// end, as the background compaction runs it.
     pub fn gc_old_version_all(&self, version: i64) -> (usize, usize) {
-        self.gc_old_version_inner(version, true)
+        self.gc_old_version(version, true)
     }
-    /// Go `Data.gcOldVersion`.
-    fn gc_old_version_inner(&self, version: i64, drain_all: bool) -> (usize, usize) {
+    /// Go `Data.GCOldVersion`: removes up to one batch of every index's
+    /// records older than `version`; returns the count and the by-name size.
+    pub fn gc_old_version(&self, version: i64, drain_all: bool) -> (usize, usize) {
         let mut idx = self.indexes.write().unwrap();
         let mut deleted = idx.by_name.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
         let by_id = idx.by_id.gc_drain(version, GC_BATCH_SIZE, drain_all);

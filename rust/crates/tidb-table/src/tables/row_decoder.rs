@@ -579,7 +579,7 @@ impl RowDecoder {
         handle: &TableHandle,
         value: &[u8],
     ) -> Result<DecodedRow, KvTableError> {
-        let mut decoded = self.decode_existing_inner(handle, value, false)?;
+        let mut decoded = self.decode_existing(handle, value, false)?;
         self.eval_remaining(&mut decoded)?;
         Ok(decoded)
     }
@@ -587,14 +587,6 @@ impl RowDecoder {
     /// First phase of DDL column reorg: decodes existing values and ordinary
     /// defaults, but leaves changing and generated columns unevaluated.
     pub fn decode_existing(
-        &self,
-        handle: &TableHandle,
-        value: &[u8],
-    ) -> Result<DecodedRow, KvTableError> {
-        self.decode_existing_inner(handle, value, true)
-    }
-
-    fn decode_existing_inner(
         &self,
         handle: &TableHandle,
         value: &[u8],

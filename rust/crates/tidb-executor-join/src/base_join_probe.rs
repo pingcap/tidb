@@ -1218,29 +1218,6 @@ impl BaseJoinProbe {
     // Go's `appendBuildRowToCachedBuildRowsV1` takes the same six arguments
     // plus the receiver; splitting them into a struct would hide which call
     // site passes which of Go's parameters.
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_build_row_to_cached_build_rows_v1<R: BuildRowSource + ?Sized>(
-        &mut self,
-        ctx: &ProbeContext<'_>,
-        rows: &R,
-        probe_row_index: usize,
-        build_row_start: usize,
-        chk: &mut Chunk,
-        current_column_index_in_row: usize,
-        for_other_condition: bool,
-    ) {
-        self.append_build_row_to_cached_build_rows_v1_with_location(
-            ctx,
-            rows,
-            probe_row_index,
-            build_row_start,
-            None,
-            chk,
-            current_column_index_in_row,
-            for_other_condition,
-        );
-    }
-
     /// The scan both the outer and the semi joins do after the probe: appends
     /// this worker's build rows whose used flag is `used`, until `output` is
     /// full, and answers how many.
@@ -1259,7 +1236,7 @@ impl BaseJoinProbe {
         while inserted_rows < remain_cap && !rows.is_end() {
             let location = rows.current_row_location();
             if ctx.hash_table.is_build_row_matched_at_location(location) == used {
-                self.append_build_row_to_cached_build_rows_v1_with_location(
+                self.append_build_row_to_cached_build_rows_v1(
                     ctx,
                     ctx.hash_table,
                     0,
@@ -1282,7 +1259,7 @@ impl BaseJoinProbe {
 
     /// Location-aware form of Go `appendBuildRowToCachedBuildRowsV1`.
     #[allow(clippy::too_many_arguments)]
-    pub fn append_build_row_to_cached_build_rows_v1_with_location<R: BuildRowSource + ?Sized>(
+    pub fn append_build_row_to_cached_build_rows_v1<R: BuildRowSource + ?Sized>(
         &mut self,
         ctx: &ProbeContext<'_>,
         rows: &R,

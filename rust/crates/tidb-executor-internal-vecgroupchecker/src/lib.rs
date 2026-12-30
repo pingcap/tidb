@@ -560,7 +560,7 @@ fn keys_equal(
     debug_assert_eq!(left.len(), right.len());
     debug_assert_eq!(left.len(), collations.len());
     for ((left, right), collation) in left.iter().zip(right).zip(collations) {
-        if !tidb_expr::compare_datums_with_collation(left, right, *collation)?.is_eq() {
+        if !tidb_expr::compare_datums(left, right, *collation)?.is_eq() {
             return Ok(false);
         }
     }

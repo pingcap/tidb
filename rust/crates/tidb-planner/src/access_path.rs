@@ -243,7 +243,7 @@ impl AccessPathDerivationContext<'_> {
             opt_prefix_index_single_scan: self.opt_prefix_index_single_scan,
             ..self.estimator_options.ranger_options()
         };
-        let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+        let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index(
             conditions,
             columns,
             lengths,

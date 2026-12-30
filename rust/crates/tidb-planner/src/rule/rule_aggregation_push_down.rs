@@ -40,7 +40,7 @@ use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
 use tidb_exprctx::NoColumns;
 
-use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation_of, AggInfoRef};
+use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation, AggInfoRef};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
 
@@ -434,7 +434,7 @@ fn split_partial_agg(
         group_by_items: &agg.group_by_items,
         schema: agg.base.base.schema()?,
     };
-    let split = build_final_mode_aggregation_of(
+    let split = build_final_mode_aggregation(
         &NoColumns,
         ctx.column_allocator,
         original,

@@ -2282,7 +2282,7 @@ pub(crate) fn extremum(
     let mut best = read(&values[0])?;
     for value in &values[1..] {
         let value = read(value)?;
-        if crate::compare_datums_with_collation(&value, &best, collation)? == want {
+        if crate::compare_datums(&value, &best, collation)? == want {
             best = value;
         }
     }
@@ -2441,7 +2441,7 @@ impl CompareFunc {
                 eval_string_bytes(lhs)?.unwrap_or_default(),
                 eval_string_bytes(rhs)?.unwrap_or_default(),
             )),
-            _ => crate::compare_datums_with_collation(lhs, rhs, tidb_charset::Collation::Binary),
+            _ => crate::compare_datums(lhs, rhs, tidb_charset::Collation::Binary),
         }
     }
 

@@ -641,7 +641,7 @@ fn physical_shuffle_builds_worker_receivers_and_reads_each_source_once() {
         by_item_arrays: vec![vec![], vec![]],
         ..Default::default()
     }));
-    let mut plan = tidb_planner::post_optimize::eliminate_physical_projection(plan);
+    let mut plan = tidb_planner::post_optimize::eliminate_physical_projection(plan, &std::collections::BTreeSet::new());
     let ids = tidb_planner_core_base::PlanIdAllocator::new();
     for _ in 0..7 {
         ids.alloc();

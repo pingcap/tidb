@@ -160,7 +160,7 @@ fn encode(ids: &[i64], values: &[Datum]) -> Vec<u8> {
 fn decode(row: &[u8], columns: &[ColumnInfo]) -> Vec<String> {
     let utc = SessionTimeZone::utc();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(row, columns, Some(&utc), &mut decoded).unwrap();
+    decode_row_to_map(row, columns.iter().map(|column| (column.id, &column.field_type)), Some(&utc), &mut decoded).unwrap();
     decoded
         .values()
         .map(|datum| datum.as_decimal().unwrap().to_string())

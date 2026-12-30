@@ -527,7 +527,7 @@ where
                 // distinct here; collation folding belongs only to a truncated key.
                 left[index] == right[index]
             } else {
-                tidb_expr::compare_datums_with_collation(
+                tidb_expr::compare_datums(
                     &left[index],
                     &right[index],
                     column.field_type.collation(),

@@ -160,7 +160,7 @@ pub(crate) fn start_status_server(
         return Ok(None);
     }
     crate::log_status_listen(&config.status_host, config.status_port);
-    let server = crate::http_status::start_status_listener_with_routes(
+    let server = crate::http_status::start_status_listener(
         &config.status_host,
         config.status_port,
         tracker,

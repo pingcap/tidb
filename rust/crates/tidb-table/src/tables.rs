@@ -91,7 +91,7 @@ pub use index_entries::index_entry_handle;
 pub use index_entries::IndexEntryForCheck;
 pub use index_entries::IndexExistence;
 use tidb_hack::GoToLower;
-use tidb_tablecodec::encode_table_row_with_values;
+use tidb_tablecodec::encode_table_row;
 use tidb_kv::{CommonHandle, Key};
 
 /// Deduplicates index columns by table-column offset, preserving the first
@@ -2615,7 +2615,7 @@ impl TableCommon {
                 TableHandle::Common(bytes) => tidb_rowcodec::Handle::Common(vec![bytes.clone()]),
             })
         });
-        encode_table_row_with_values(
+        encode_table_row(
             Some(zone),
             &values,
             &ids,
@@ -4179,7 +4179,7 @@ fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
     // Go reports the values the handle holds, so a prefix key column shows
     // only its leading part (`TruncateIndexValues`), through the renderer of
     // every other index (`genIndexKeyStrs`).
-    index_entries::duplicate_value_text_parts(table.common_handle_offsets.iter().enumerate().map(
+    index_entries::duplicate_value_text(table.common_handle_offsets.iter().enumerate().map(
         |(position, offset)| {
             let value = row.get(*offset).unwrap_or(&Datum::Null);
             match (

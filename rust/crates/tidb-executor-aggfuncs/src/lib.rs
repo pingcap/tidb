@@ -83,7 +83,7 @@ pub fn extreme_collation(input: Option<&Expression>) -> Collation {
 ///
 /// # Errors
 ///
-/// An unordered scalar pair, as [`tidb_expr::compare_datums_with_collation`].
+/// An unordered scalar pair, as [`tidb_expr::compare_datums`].
 pub fn compare_extreme(
     candidate: &Datum,
     current: &Datum,
@@ -99,7 +99,7 @@ pub fn compare_extreme(
     if let (Some(left), Some(right)) = (name(candidate), name(current)) {
         return Ok(collation.compare(left, right));
     }
-    tidb_expr::compare_datums_with_collation(candidate, current, collation)
+    tidb_expr::compare_datums(candidate, current, collation)
 }
 
 #[cfg(test)]

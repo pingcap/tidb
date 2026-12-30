@@ -48,7 +48,7 @@
 //! * [`FinalTableReader`] holds Go's `buildFinalTableReader` inputs: a
 //!   reader over an already-known handle list. Stage 3 builds one per task
 //!   and drains it, exactly as `executeTask` does.
-//! * `tidb_expr::compare_datums_with_collation` is Go
+//! * `tidb_expr::compare_datums` is Go
 //!   `chunk.GetCompareFunc(keyType)`, already used by [`tidb_executor_sortexec`]; the
 //!   order-by heap calls it rather than growing a second comparator.
 //! * Range building and key encoding are NOT here at all -- a partial path
@@ -444,7 +444,7 @@ fn compare_merge_keys(
             } else {
                 let left = a.0.datum(a.1, i).expect("typed key column");
                 let right = b.0.datum(b.1, i).expect("typed key column");
-                tidb_expr::compare_datums_with_collation(&left, &right, item.collation)?
+                tidb_expr::compare_datums(&left, &right, item.collation)?
             }
         } else {
             let (Some(left), Some(right)) = (a.0.datum(a.1, i), b.0.datum(b.1, i)) else {
@@ -452,7 +452,7 @@ fn compare_merge_keys(
                     "index merge by-item key is shorter than the by-item list",
                 ));
             };
-            tidb_expr::compare_datums_with_collation(&left, &right, item.collation)?
+            tidb_expr::compare_datums(&left, &right, item.collation)?
         };
         if item.desc {
             order = order.reverse();
@@ -1966,7 +1966,7 @@ mod tests {
                 let items = vec![MergeByItem { collation, desc }];
                 for left in 0..values.len() {
                     for right in 0..values.len() {
-                        let mut expected = tidb_expr::compare_datums_with_collation(
+                        let mut expected = tidb_expr::compare_datums(
                             &values[left],
                             &values[right],
                             collation,

@@ -487,15 +487,7 @@ fn build_rows_are_reconstructed_from_their_packed_bytes() {
     // the probe columns, i.e. at offset len(lUsed).
     let mut out = Chunk::new(&int_fields(2), 8, 1024);
     for &address in &addresses {
-        probe.append_build_row_to_cached_build_rows_v1(
-            &ctx,
-            &fixture.hash_table,
-            0,
-            address,
-            &mut out,
-            0,
-            false,
-        );
+        probe.append_build_row_to_cached_build_rows_v1(&ctx, &fixture.hash_table, 0, address, None, &mut out, 0, false);
     }
     // Fewer than BATCH_BUILD_ROW_SIZE staged rows, so nothing has flushed yet.
     assert_eq!(out.column(1).rows(), 0);
@@ -533,15 +525,7 @@ fn staged_build_rows_flush_at_the_batch_size() {
             0,
             "no flush before the batch is full (row {index})"
         );
-        probe.append_build_row_to_cached_build_rows_v1(
-            &ctx,
-            &fixture.hash_table,
-            0,
-            segment.get_row_pointer(index),
-            &mut out,
-            0,
-            false,
-        );
+        probe.append_build_row_to_cached_build_rows_v1(&ctx, &fixture.hash_table, 0, segment.get_row_pointer(index), None, &mut out, 0, false);
     }
     assert_eq!(
         out.column(1).rows(),
@@ -570,15 +554,7 @@ fn an_unused_build_column_is_stepped_over_rather_than_appended() {
 
     let segment = &fixture.hash_table.sub_table(0).row_data.segments[0];
     let mut out = Chunk::new(&int_fields(1), 8, 1024);
-    probe.append_build_row_to_cached_build_rows_v1(
-        &ctx,
-        &fixture.hash_table,
-        0,
-        segment.get_row_pointer(0),
-        &mut out,
-        0,
-        false,
-    );
+    probe.append_build_row_to_cached_build_rows_v1(&ctx, &fixture.hash_table, 0, segment.get_row_pointer(0), None, &mut out, 0, false);
     probe.batch_construct_build_rows(&ctx, &fixture.hash_table, &mut out, 0, false);
 
     assert_eq!(out.column(0).rows(), 0, "no column data is appended");

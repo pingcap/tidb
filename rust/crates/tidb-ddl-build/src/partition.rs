@@ -939,7 +939,7 @@ pub(crate) fn parse_and_eval_bool_expr(
     if left.is_null() || right.is_null() {
         return Ok(-1);
     }
-    let order = tidb_expr::compare_datums_with_collation(&left, &right, tp.collation())
+    let order = tidb_expr::compare_datums(&left, &right, tp.collation())
         .map_err(|_| refuse(&tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE))?;
     Ok(order as i32)
 }

@@ -852,7 +852,7 @@ fn test_manager_etcd() {
 
     // Go TestManager's failed-bootstrap cleanup: no cached runtime,
     // registration/schema lease removed, client and target store closed.
-    let empty = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
+    let empty = tidb_ddl::embedded_store::in_process_stack_from_image(
         &tidb_pd_client::ClusterSecurity::plaintext(),
         None,
         Some(tikv_client::proto::keyspacepb::KeyspaceMeta {

@@ -68,21 +68,13 @@ pub struct InProcessStack {
 /// Builds [`InProcessStack`]; TiDB requests to peers use `security`, as Go's
 /// mock store dials them with the cluster security.
 pub fn in_process_stack(security: &ClusterSecurity) -> Result<InProcessStack, MysqlError> {
-    in_process_stack_from_image(security, None)
+    in_process_stack_from_image(security, None, None)
 }
 
 /// [`in_process_stack`] over a store that starts from `image`, a
 /// [`MvccStore::data_image`] of an earlier store (Go testkit's
 /// bootstrapped store image), or empty without one.
 pub fn in_process_stack_from_image(
-    security: &ClusterSecurity,
-    image: Option<&[u8]>,
-) -> Result<InProcessStack, MysqlError> {
-    in_process_stack_from_image_for_keyspace(security,image,None)
-}
-
-/// Go `mockstore.WithCurrentKeyspaceMeta` over the embedded store.
-pub fn in_process_stack_from_image_for_keyspace(
     security:&ClusterSecurity,
     image:Option<&[u8]>,
     keyspace:Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
@@ -99,7 +91,7 @@ pub fn in_process_stack_from_image_for_keyspace(
     }
     let handler = Arc::new(KvHandler::new(store, Arc::clone(&regions)));
     let (tikv_store, rpc) =
-        embedded_tikv_store_for_keyspace(Arc::clone(&handler), Arc::clone(&regions), &pd, security,keyspace)?;
+        embedded_tikv_store(Arc::clone(&handler), Arc::clone(&regions), &pd, security,keyspace)?;
     // The bootstrapped cluster protocol -- async commit and 1PC are both ON
     // on TiKV (`session_commit_protocol`) -- and the shared-oracle store can
     // answer both, exactly as Go's unistore does under its mock PD.
@@ -123,22 +115,6 @@ pub fn in_process_stack_from_image_for_keyspace(
 /// oracle, and loads its txn safe point from the mock PD's GC states like a
 /// real cluster's.
 pub fn embedded_tikv_store(
-    handler: Arc<KvHandler>,
-    regions: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
-    pd: &InProcessPd,
-    security: &ClusterSecurity,
-) -> Result<
-    (
-        TikvStore<tidb_unistore::mock::StorePdClient>,
-        tidb_unistore::rpc::RpcClient,
-    ),
-    MysqlError,
-> {
-    embedded_tikv_store_for_keyspace(handler,regions,pd,security,None)
-}
-
-/// Go `mockstore.newUnistore` with `WithCurrentKeyspaceMeta`.
-pub fn embedded_tikv_store_for_keyspace(
     handler:Arc<KvHandler>,
     regions:Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     pd:&InProcessPd,
@@ -179,7 +155,7 @@ mod keyspace_tests {
     #[test]
     fn test_split_regions_in_keyspace() {
         for name in ["SYSTEM", "tenant-split"] {
-            let stack=in_process_stack_from_image_for_keyspace(&ClusterSecurity::plaintext(),None,Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
+            let stack=in_process_stack_from_image(&ClusterSecurity::plaintext(),None,Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
                 name:name.into(), keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(42)), ..Default::default()
             })).unwrap();
             let mut txn=tidb_kv::kv_storage::Storage::begin(&stack.opener).unwrap();

@@ -514,22 +514,7 @@ fn encode_value_datum(
 
 /// Decodes present and explicit-NULL columns into a map. Missing columns are
 /// omitted, matching Go `DatumMapDecoder`.
-pub fn decode_row_to_map(
-    row_data: &[u8],
-    columns: &[ColumnInfo],
-    timezone: Option<&SessionTimeZone>,
-    output: &mut BTreeMap<i64, Datum>,
-) -> Result<(), RowPackageError> {
-    decode_row_to_map_with_fields(
-        row_data,
-        columns.iter().map(|column| (column.id, &column.field_type)),
-        timezone,
-        output,
-    )
-}
-
-/// Decodes a row into an existing map using borrowed field metadata.
-pub fn decode_row_to_map_with_fields<'a>(
+pub fn decode_row_to_map<'a>(
     row_data: &[u8],
     fields: impl IntoIterator<Item = (i64, &'a FieldType)>,
     timezone: Option<&SessionTimeZone>,

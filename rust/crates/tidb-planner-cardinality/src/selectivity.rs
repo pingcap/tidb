@@ -696,7 +696,7 @@ fn detach_index_range(
     columns: &[Column],
     lengths: &[i64],
 ) -> Result<tidb_ranger::detacher::DetachRangeResult, PointBuilderError> {
-    let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+    let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index(
         exprs,
         columns,
         lengths,

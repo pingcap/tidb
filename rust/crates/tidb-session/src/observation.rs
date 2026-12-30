@@ -982,13 +982,10 @@ impl Session {
     }
 
     /// Publishes one routed completion through the same summary/counter owner.
-    pub fn finish_routed_statement_observation(&mut self, succeeded: bool, affected_rows: u64) {
-        self.finish_routed_statement_observation_with_error(succeeded, affected_rows, None);
-    }
-
-    /// [`Self::finish_routed_statement_observation`] with the failed
-    /// statement's error, which Go logs and `recordLastQueryInfo` records.
-    pub fn finish_routed_statement_observation_with_error(
+    ///
+    /// `failure` is the failed statement's error, which Go logs and `recordLastQueryInfo`
+    /// records.
+    pub fn finish_routed_statement_observation(
         &mut self,
         succeeded: bool,
         affected_rows: u64,

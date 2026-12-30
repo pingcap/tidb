@@ -786,7 +786,7 @@ impl RegionAggregator {
             .group_by
             .iter()
             .map(|expr| {
-                tidb_expr::distsql_builtin::pb_to_expr_in(
+                tidb_expr::distsql_builtin::pb_to_expr(
                     expr,
                     &context.column_types,
                     &context.zone,
@@ -1133,7 +1133,7 @@ fn convert_shared(
     expr: &tipb::Expr,
     context: &Arc<RequestEvalContext>,
 ) -> Result<SimpleExpr, String> {
-    tidb_expr::distsql_builtin::pb_to_expr_in(expr, &context.column_types, &context.zone).map(
+    tidb_expr::distsql_builtin::pb_to_expr(expr, &context.column_types, &context.zone).map(
         |expression| {
             SimpleExpr::Shared(Arc::new(SharedExpression {
                 expression,
@@ -1183,7 +1183,7 @@ fn convert_expr_with_context(
         // UTC TIMESTAMP conversion. Keep cheap legacy leaves where their
         // representation preserves the datum, without materializing a row.
         let expression =
-            tidb_expr::distsql_builtin::pb_to_expr_in(expr, &context.column_types, &context.zone)?;
+            tidb_expr::distsql_builtin::pb_to_expr(expr, &context.column_types, &context.zone)?;
         return Ok(match expression {
             Expression::Constant(Constant {
                 value: Datum::Null, ..

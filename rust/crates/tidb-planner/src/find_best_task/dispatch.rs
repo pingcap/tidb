@@ -52,7 +52,7 @@ use tidb_model::TableInfoHolder;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use hashbrown::{HashMap, HashSet};
 
-use tidb_planner_core_operator_physicalop::enforce::enforce_property_in;
+use tidb_planner_core_operator_physicalop::enforce::enforce_property;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_planner_core_base::PlanCacheMarker;
@@ -826,7 +826,7 @@ fn find_best_task_4_logical_mem_table(
         let mut unordered_prop = direct_prop;
         unordered_prop.sort_items.clear();
         let unordered = find_best_task(logical, &unordered_prop, ctx)?;
-        return enforce_property_in(
+        return enforce_property(
             prop,
             unordered,
             ctx.allocator,
@@ -1206,7 +1206,7 @@ fn find_best_task_4_logical_data_source(
     unordered_prop.sort_items.clear();
     unordered_prop.mpp_partition_tp = tidb_planner_property::MppPartitionType::Any;
     let unordered = find_best_task_4_logical_data_source_without_enforcer(ds, &unordered_prop, ctx)?;
-    let enforced = enforce_property_in(
+    let enforced = enforce_property(
         prop,
         unordered,
         ctx.allocator,
@@ -2033,7 +2033,7 @@ fn enumerate_physical_plans_4_task_helper(
         // `applySkipScanHint`.
         let hint_applicable = hinted || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
         if add_enforcer {
-            cur_task = enforce_property_in(
+            cur_task = enforce_property(
                 prop,
                 cur_task,
                 ctx.allocator,

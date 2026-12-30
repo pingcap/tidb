@@ -1421,7 +1421,7 @@ mod attach_tests {
             idx_merge_is_intersection: true,
             ..CopTask::default()
         }
-        .convert_to_root_task_impl(&PlanIdAllocator::new())
+        .convert_to_root_task_impl(&PlanIdAllocator::new(), &tidb_ranger::points::evaluate_static, None)
         .expect("index merge converts to a root reader");
 
         let PhysicalPlan::IndexMergeReader(reader) = task.plan().expect("a retained reader") else {
@@ -1580,7 +1580,7 @@ mod task_tests {
                 ..Default::default()
             };
             let enforced =
-                tidb_planner_core_operator_physicalop::enforce::enforce_property_in(
+                tidb_planner_core_operator_physicalop::enforce::enforce_property(
                     &property,
                     task,
                     &allocator,
@@ -2157,7 +2157,7 @@ mod task_tests {
                     20.0,
                 ));
             }
-            let task = cop.convert_to_root_task_impl(&allocator).expect(kind);
+            let task = cop.convert_to_root_task_impl(&allocator, &tidb_ranger::points::evaluate_static, None).expect(kind);
             let PhysicalPlan::Selection(selection) = task.plan().unwrap() else {
                 panic!("root conditions must remain above the projection");
             };
@@ -2222,7 +2222,7 @@ mod task_tests {
                     origin_schema: Some(Schema::new(vec![column_with_id(11)])),
                     ..Default::default()
                 };
-                let task = cop.convert_to_root_task_impl(&allocator).unwrap();
+                let task = cop.convert_to_root_task_impl(&allocator, &tidb_ranger::points::evaluate_static, None).unwrap();
                 let plan = task.plan().unwrap();
                 assert!(matches!(
                     plan,
@@ -2249,7 +2249,7 @@ mod task_tests {
             root_task_conds: vec![Expression::Column(generated)],
             ..Default::default()
         };
-        let task = cop.convert_to_root_task_impl(&allocator).unwrap();
+        let task = cop.convert_to_root_task_impl(&allocator, &tidb_ranger::points::evaluate_static, None).unwrap();
         let PhysicalPlan::Selection(selection) = task.plan().unwrap() else {
             panic!("Go applies root conditions after constructing the origin projection");
         };

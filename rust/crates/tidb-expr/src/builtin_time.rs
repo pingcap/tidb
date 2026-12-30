@@ -30,7 +30,7 @@ use crate::wrap_cast::{
 };
 use crate::EvalError;
 use tidb_datatype::{
-    date_fsp, get_format_type_bytes, get_fsp, is_clock_unit, is_date_unit, is_microsecond_unit, Datum,
+    date_fsp, get_format_type, get_fsp, is_clock_unit, is_date_unit, is_microsecond_unit, Datum,
     EvalType, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
 use tidb_chunk::row::Row;
@@ -427,7 +427,7 @@ fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCod
         return (tp, 0);
     }
     let format = format.go_bytes();
-    let tp = match get_format_type_bytes(format) {
+    let tp = match get_format_type(format) {
         (true, false) => FieldTypeCode::Duration,
         (false, true) => FieldTypeCode::Date,
         _ => tp,

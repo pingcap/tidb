@@ -59,18 +59,15 @@ impl KeyRange {
             && (self.end_key.is_empty() || end_key <= self.end_key.as_slice())
     }
 
+}
+
     /// Go `(*KeyRange).Intersect`: the intersection with `[start, end)`.
     ///
     /// Returns `None` when the two do not intersect, mirroring Go's
     /// `isIntersect == false` (in which case Go also leaves both returned
     /// slices `nil`).
     #[must_use]
-    pub fn intersect(&self, start: &[u8], end: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        intersect_bounds(&self.start_key, &self.end_key, start, end)
-    }
-}
-
-fn intersect_bounds(
+pub fn intersect(
     lower: &[u8],
     upper: &[u8],
     start: &[u8],
@@ -528,7 +525,7 @@ impl RangeTree {
                 for (_, rg) in self.tree.range::<[u8], _>((lower, Unbounded)) {
                     if last_end < rg.start_key() {
                         if let Some((start_key, end_key)) =
-                            intersect_bounds(start_key, end_key, last_end, rg.start_key())
+                            intersect(start_key, end_key, last_end, rg.start_key())
                         {
                             incomplete.push(kvrpcpb::KeyRange { start_key, end_key });
                         }
@@ -1376,27 +1373,27 @@ mod tests {
 
         assert_eq!(
             Some((b"a".to_vec(), b"c".to_vec())),
-            rg.key_range.intersect(b"", b"")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", b"")
         );
-        assert_eq!(None, rg.key_range.intersect(b"", b"a"));
+        assert_eq!(None, intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", b"a"));
         assert_eq!(
             Some((b"a".to_vec(), b"b".to_vec())),
-            rg.key_range.intersect(b"", b"b")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", b"b")
         );
         assert_eq!(
             Some((b"a".to_vec(), b"b".to_vec())),
-            rg.key_range.intersect(b"a", b"b")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"a", b"b")
         );
         assert_eq!(
             Some((b"aa".to_vec(), b"b".to_vec())),
-            rg.key_range.intersect(b"aa", b"b")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"aa", b"b")
         );
         assert_eq!(
             Some((b"b".to_vec(), b"c".to_vec())),
-            rg.key_range.intersect(b"b", b"c")
+            intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"b", b"c")
         );
-        assert_eq!(None, rg.key_range.intersect(b"", &[1]));
-        assert_eq!(None, rg.key_range.intersect(b"c", b""));
+        assert_eq!(None, intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"", &[1]));
+        assert_eq!(None, intersect(&rg.key_range.start_key, &rg.key_range.end_key, b"c", b""));
     }
 
     /// Go `BenchmarkRangeTreeUpdate`, executed for a fixed iteration count.

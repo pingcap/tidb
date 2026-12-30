@@ -1301,7 +1301,7 @@ impl ScalarFunction {
                         })?;
                 cached.is_match(&text)
             } else {
-                crate::like::ilike_match_with_collation(
+                crate::like::ilike_match(
                     text,
                     pattern,
                     escape,

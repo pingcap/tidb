@@ -2698,10 +2698,10 @@ pub(crate) fn correlated_table_range_rebuilder(
             TableRangeHandle::Int(None) => {
                 return Err(tidb_driver_error::ExecError::internal("primary-key handle column is missing"));
             }
-            TableRangeHandle::Int(Some(pk_tp)) => tidb_ranger::ranger::build_table_range_in(&access, pk_tp, 0, &evaluate)
+            TableRangeHandle::Int(Some(pk_tp)) => tidb_ranger::ranger::build_table_range(&access, pk_tp, 0, &evaluate)
                 .map_err(|error| tidb_driver_error::ExecError::internal(format!("{error:?}")))?
                 .ranges,
-            TableRangeHandle::Common(idx_cols, idx_col_lens) => tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+            TableRangeHandle::Common(idx_cols, idx_col_lens) => tidb_ranger::detacher::detach_cond_and_build_range_for_index(
                 &access,
                 idx_cols,
                 idx_col_lens,
