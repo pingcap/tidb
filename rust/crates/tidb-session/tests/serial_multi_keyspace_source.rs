@@ -2758,6 +2758,80 @@ fn each_keyspace_has_its_own_fast_create_table() {
     }
 }
 
+/// A reorganization's batches keep the `tidb_txn_entry_size_limit` of their
+/// own keyspace, as it is when each batch runs: also on the workers that
+/// join when the running job gets more threads.
+#[test]
+fn each_keyspace_bounds_its_own_reorg_entries() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let open = |keyspace| tidb_session::domain::mock_store::MockTenant::open(keyspace, &system, None).unwrap();
+    const LOW: usize = 100 << 10;
+    const HIGH: usize = 8 << 20;
+    // ks_a's limit falls while its job runs; ks_b's job starts after that.
+    let tenants = [("ks_a", LOW, open("ks_a")), ("ks_b", HIGH, open("ks_b"))];
+    let _node = SharedNode::start();
+    // Nextgen takes a job's threads from the table's size, not the setting.
+    let _one_worker = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", |meta| {
+        meta.downcast_mut::<tidb_model::DDLReorgMeta>().expect("the reorg meta").set_concurrency(1);
+    });
+    for (keyspace, limit, store) in &tenants {
+        let mut session = store.new_session().unwrap();
+        for sql in [
+            format!("set global tidb_txn_entry_size_limit = {HIGH}"),
+            "create table test.t (id int primary key clustered, b varchar(10), pad longtext)".to_owned(),
+            "split table test.t by (10), (20), (30)".to_owned(),
+            format!("insert into test.t values (1, '1', ''), (11, '2', ''), (21, '3', ''), (31, '4', repeat('x', {}))", 2 * LOW),
+        ] {
+            session.run(&sql).unwrap_or_else(|error| panic!("{keyspace}: {sql}: {error:?}"));
+        }
+        // The threads that ran a batch; the first waits after its batch.
+        let workers = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let resized = Arc::new(AtomicBool::new(false));
+        let (seen, go) = (Arc::clone(&workers), Arc::clone(&resized));
+        let _batch = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/mockUpdateColumnWorkerStuck", move |_| {
+            let first = {
+                let mut seen = seen.lock().unwrap();
+                seen.insert(std::thread::current().id());
+                seen.len() == 1
+            };
+            if first {
+                eventually("no second worker joined the job", || go.load(SeqCst));
+            }
+        });
+        let result = std::thread::scope(|scope| {
+            let mut ddl = store.new_session().unwrap();
+            let ddl = scope.spawn(move || refusal(&mut ddl, "alter table test.t modify column b int"));
+            eventually("the job ran no batch", || !workers.lock().unwrap().is_empty());
+            assert_eq!(workers.lock().unwrap().len(), 1, "the job starts with one worker");
+            session.run(&format!("set global tidb_txn_entry_size_limit = {limit}")).unwrap();
+            let job = row_text(session.run("select job_id from information_schema.ddl_jobs where table_name = 't' and state = 'running'"));
+            session.run(&format!("admin alter ddl jobs {} thread = 4", job[0][0])).unwrap();
+            eventually("the job got no second worker", || workers.lock().unwrap().len() > 1);
+            resized.store(true, SeqCst);
+            ddl.join().unwrap()
+        });
+        if *limit == LOW {
+            let (code, message) = result.expect("the last row is over ks_a's limit");
+            assert_eq!(code, 8025, "{message}");
+        } else {
+            assert_eq!(result, None, "{keyspace}'s job is held to another limit");
+        }
+        assert_eq!(
+            row_text(session.run("select id, b, length(pad) from test.t order by id")),
+            [["1", "1", "0"], ["11", "2", "0"], ["21", "3", "0"], ["31", "4", "204800"]],
+            "{keyspace}"
+        );
+    }
+}
+
 /// New global hooks must write to the issuing tenant, including when both
 /// tenants have already finished bootstrap.
 #[test]

@@ -258,9 +258,10 @@ pub(super) fn run_in_new_txn<T>(
 }
 
 /// Go `updateTxnEntrySizeLimitIfNeeded`: the GLOBAL limit, not the session's,
-/// bounds a backfill transaction's entries.
-fn update_txn_entry_size_limit_if_needed(txn: &mut dyn Transaction) {
-    let entry_size_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(Ordering::SeqCst);
+/// bounds a backfill transaction's entries. `vardef` holds the values of the
+/// job's keyspace: a batch runs on a worker thread, which has not entered them.
+fn update_txn_entry_size_limit_if_needed(txn: &mut dyn Transaction, vardef: &tidb_vardef::VardefSnapshot) {
+    let entry_size_limit = vardef.txn_entry_size_limit().load(Ordering::SeqCst);
     if entry_size_limit > 0 {
         txn.set_entry_size_limit(entry_size_limit);
     }
@@ -1316,12 +1317,14 @@ impl<S: StoreClient> LocalReorg<'_, S> {
             );
         }
         let counters = crate::backfill_metrics::BackfillCounters::new(self.reorg, handle.physical_id);
+        let vardef = tidb_vardef::snapshot::current();
         let backfill_data = |start: &[u8], end: &[u8], batch_size: usize| match index_id {
             Some(index_id) => merge_temp_index_batch(
                 "AddIndexMergeDataInTxn",
                 self.opener,
                 self.backfiller,
                 self.reorg,
+                &vardef,
                 handle.physical_id,
                 index_id,
                 start,
@@ -1345,6 +1348,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
                 self.opener,
                 self.backfiller,
                 self.reorg,
+                &vardef,
                 handle.physical_id,
                 start,
                 end,
@@ -1354,7 +1358,6 @@ impl<S: StoreClient> LocalReorg<'_, S> {
                 self.step_cancelled,
             ),
         };
-        let vardef = tidb_vardef::snapshot::current();
         let reload_config = || update_config_from_sys_tbl(self.sess_pool, self.reorg, &vardef);
         let range_end_key = |start: &[u8], end: &[u8]| {
             let snap = reorg_snapshot(self.opener, u64::MAX, self.reorg);
@@ -1425,6 +1428,7 @@ fn run_batch(
     store: &dyn Storage,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
+    vardef: &tidb_vardef::VardefSnapshot,
     physical_id: i64,
     start: &[u8],
     end: &[u8],
@@ -1450,7 +1454,7 @@ fn run_batch(
         if !reorg_runnable(step_cancelled, check_owner)? {
             return Ok(BatchStep::Interrupted);
         }
-        update_txn_entry_size_limit_if_needed(txn);
+        update_txn_entry_size_limit_if_needed(txn, vardef);
         // Go `cleanUpIndexWorker.BackfillData`: it frees space.
         let disk_full_opt = match reorg.clean_up_global_index {
             true => DiskFullOpt::AllowedOnAlmostFull,
@@ -1550,6 +1554,7 @@ pub(super) fn merge_temp_index_batch(
     store: &dyn Storage,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
+    vardef: &tidb_vardef::VardefSnapshot,
     physical_id: i64,
     index_id: i64,
     start: &[u8],
@@ -1568,6 +1573,7 @@ pub(super) fn merge_temp_index_batch(
             store,
             backfiller,
             reorg,
+            vardef,
             physical_id,
             start,
             end,

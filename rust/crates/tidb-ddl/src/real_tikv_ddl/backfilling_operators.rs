@@ -1487,6 +1487,7 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
             &merge.opener,
             merge.backfiller.as_ref(),
             &merge.reorg,
+            &super::dist::executor_vardef(),
             merge.physical_id,
             merge.index_id,
             start,
