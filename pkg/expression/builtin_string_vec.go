@@ -1114,6 +1114,43 @@ func (b *builtinLpadUTF8Sig) vecEvalString(ctx EvalContext, input *chunk.Chunk, 
 	return nil
 }
 
+func (b *builtinFindInSetOnSetSig) vectorized() bool {
+	return true
+}
+
+func (b *builtinFindInSetOnSetSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+	names, err := b.bufAllocator.get()
+	if err != nil {
+		return err
+	}
+	defer b.bufAllocator.put(names)
+	if err := b.args[0].VecEvalString(ctx, input, names); err != nil {
+		return err
+	}
+	n := input.NumRows()
+	result.ResizeInt64(n, false)
+	result.MergeNulls(names)
+	res := result.Int64s()
+	elems := b.args[1].GetType(ctx).GetElems()
+	constName := b.args[0].ConstLevel() >= ConstOnlyInContext
+	var pos int64
+	for i := range n {
+		if result.IsNull(i) {
+			continue
+		}
+		if !constName || i == 0 {
+			pos = findSetMemberIndex(elems, names.GetString(i))
+		}
+		value, isNull, err := b.evalMember(ctx, input.GetRow(i), pos)
+		if err != nil {
+			return err
+		}
+		result.SetNull(i, isNull)
+		res[i] = value
+	}
+	return nil
+}
+
 func (b *builtinFindInSetSig) vectorized() bool {
 	return true
 }

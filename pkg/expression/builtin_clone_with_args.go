@@ -2815,6 +2815,12 @@ func (b *builtinCharLengthUTF8Sig) CloneWithArgs(args []Expression) builtinFunc 
 	return newSig
 }
 
+func (b *builtinFindInSetOnSetSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinFindInSetOnSetSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
 func (b *builtinFindInSetSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinFindInSetSig{}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
