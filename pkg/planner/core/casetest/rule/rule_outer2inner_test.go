@@ -115,6 +115,36 @@ func TestOuter2InnerSuite(t *testing.T) {
   from t1 left join t0 on t1.c0 = t0.c0
   where coalesce(t0.c0 < t1.c0, t1.c0)`).Check(testkit.Rows())
 
+			// Issue #75592: the predicate must be folded with the collation used at execution.
+			tk.MustExec("drop table if exists t0, t1, t2")
+			tk.MustExec("create table t0(id int primary key)")
+			tk.MustExec("create table t1(id int primary key, s varchar(10) collate utf8mb4_general_ci)")
+			tk.MustExec("create table t2(id int primary key, s varchar(10) collate utf8mb4_bin)")
+			tk.MustExec("insert into t0 values (1), (2)")
+			tk.MustExec("insert into t1 values (1, 'z')")
+			tk.MustExec("insert into t2 values (1, 'z')")
+			originCollation := tk.MustQuery("select @@collation_connection").Rows()[0][0].(string)
+			for _, c := range []struct {
+				collation, inner, predicate, joinType string
+				rows                                  []string
+			}{
+				{"utf8mb4_bin", "t1", "coalesce(s, 'a') = 'A'", "left outer join", []string{"2"}},
+				{"utf8mb4_bin", "t1", "ifnull(s, 'a') = 'A'", "left outer join", []string{"2"}},
+				{"utf8mb4_bin", "t1", "if(s is not null, s, 'a') = 'A'", "left outer join", []string{"2"}},
+				{"utf8mb4_bin", "t1", "case when s is not null then s else 'a' end = 'A'", "left outer join", []string{"2"}},
+				{"utf8mb4_bin", "t1", "coalesce(upper(s), 'a') = 'A'", "left outer join", []string{"2"}},
+				{"utf8mb4_bin", "t1", "'a' in (s, 'A')", "left outer join", []string{"1", "2"}},
+				{"utf8mb4_bin", "t1", "coalesce(s, 'a') = 'B'", "inner join", nil},
+				{"utf8mb4_general_ci", "t2", "coalesce(s, 'a') != 'A'", "left outer join", []string{"1", "2"}},
+				{"utf8mb4_general_ci", "t2", "coalesce(s, 'a') = 'A'", "inner join", nil},
+			} {
+				tk.MustExec("set collation_connection = " + c.collation)
+				sql := "select t0.id from t0 left join " + c.inner + " on t0.id = " + c.inner + ".id where " + c.predicate
+				tk.MustQuery("explain format = 'plan_tree' " + sql).CheckContain(c.joinType)
+				tk.MustQuery(sql).Sort().Check(testkit.Rows(c.rows...))
+			}
+			tk.MustExec("set collation_connection = " + originCollation)
+
 			tk.MustExec("drop table if exists t_outer, t")
 			tk.MustExec(`CREATE TABLE t_outer (
 			id bigint(20) NOT NULL,
