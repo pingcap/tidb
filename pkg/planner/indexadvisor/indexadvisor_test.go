@@ -102,6 +102,11 @@ func TestIndexAdvisorBasic1(t *testing.T) {
 	check(nil, t, tk, "test.t.a", "select * from t where a=1")
 	check(nil, t, tk, "test.t.a,test.t.b", "select * from t where a=1; select * from t where b=1")
 	check(nil, t, tk, "test.t.a,test.t.b", "select a from t where a=1; select b from t where b=1")
+
+	// OR queries whose ORDER BY or WHERE columns are aliases instead of table columns
+	check(nil, t, tk, "", "select c as sort_key from t where a=1 or b=2 order by sort_key")
+	check(nil, t, tk, "", "select c as sort_key from t where a=1 or b=2 order by c, sort_key")
+	check(nil, t, tk, "", "select * from (select a as x, b as y from t) dt where x=1 or y=2")
 }
 
 func TestIndexAdvisorBasic2(t *testing.T) {
