@@ -8,7 +8,11 @@ go_test(
         "main_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 20,
+=======
+    shard_count = 23,
+>>>>>>> bd9d126354f (sessionctx, executor, infoschema: avoid writing SessionVars.systems in concurrent memtable reads (#75725))
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",

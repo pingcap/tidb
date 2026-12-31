@@ -1266,3 +1266,32 @@ func TestStatisticShowPublicIndexes(t *testing.T) {
 	})
 	tk.MustExec("alter table t add index idx(b);")
 }
+
+func TestVariablesInfoJoinSessionVariablesConcurrent(t *testing.T) {
+	// Regression test for #74484 and #73702: concurrent scans over system memtables
+	// on a fresh session race on lazy population of SessionVars.systems.
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	expectedCount := tk.MustQuery("SELECT COUNT(*) FROM information_schema.variables_info").Rows()[0][0].(string)
+	expectedCountInt, err := strconv.Atoi(expectedCount)
+	require.NoError(t, err)
+
+	const joinSQL = "SELECT COUNT(*) FROM information_schema.variables_info v " +
+		"JOIN performance_schema.session_variables p ON v.VARIABLE_NAME = p.VARIABLE_NAME"
+	tk.MustHavePlan(joinSQL, "HashJoin")
+	for range 10 {
+		freshTK := testkit.NewTestKit(t, store)
+		freshTK.MustQuery(joinSQL).Check(testkit.Rows(expectedCount))
+	}
+
+	const unionSQL = "SELECT COUNT(*) FROM (" +
+		"SELECT VARIABLE_NAME FROM information_schema.variables_info " +
+		"UNION ALL " +
+		"SELECT VARIABLE_NAME FROM information_schema.variables_info" +
+		") t"
+	expectedUnionCount := strconv.Itoa(2 * expectedCountInt)
+	for range 5 {
+		freshTK := testkit.NewTestKit(t, store)
+		freshTK.MustQuery(unionSQL).Check(testkit.Rows(expectedUnionCount))
+	}
+}
