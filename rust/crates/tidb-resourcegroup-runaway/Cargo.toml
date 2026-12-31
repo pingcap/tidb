@@ -23,7 +23,6 @@ tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
-tidb-model = { path = "../tidb-model" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-terror = { path = "../tidb-terror" }
@@ -32,8 +31,12 @@ tidb-ttlcache = { path = "../tidb-ttlcache" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
+tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
+tidb-owner = { path = "../tidb-owner" }
 
 [dev-dependencies]
+tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
@@ -49,6 +52,7 @@ tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
 tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
+tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }

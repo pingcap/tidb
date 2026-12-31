@@ -54,7 +54,7 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 chrono.workspace = true
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
-tidb-syssession = { path = "../tidb-syssession" }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-terror = { path = "../tidb-terror" }
 serde_json.workspace = true
 prometheus = { version = "0.14", default-features = false }

@@ -53,56 +53,20 @@ impl ResourceGroupsController for FakeGroups {
     }
 }
 
-/// A session whose executors answer every statement with no rows.
-#[derive(Default)]
-struct RecordingPool(Arc<tidb_sqlexec::mock::NoRows>);
-
-impl SqlSession for RecordingPool {
-    fn get_sql_executor(&self) -> Arc<dyn tidb_sqlexec::SqlExecutor> {
-        Arc::clone(&self.0) as _
-    }
-    fn get_restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-        Arc::clone(&self.0) as _
-    }
-}
-
-impl tidb_syssession::SessionPool<dyn SqlSession> for RecordingPool {
-    fn with_session(&self, f: &mut dyn FnMut(&(dyn SqlSession + 'static)) -> bool) -> tidb_syssession::Result<()> {
-        f(self);
-        Ok(())
-    }
-}
-
-struct NoTables;
-
-impl InfoCache for NoTables {
-    fn table_exists(&self, _schema: &str, _table: &str) -> bool {
-        false
-    }
-    fn table_by_name(&self, _schema: &str, _table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        None
-    }
-}
-
-struct NotOwner;
-
-impl DdlOwner for NotOwner {
-    fn is_owner(&self) -> bool {
-        false
-    }
-}
-
-fn manager(groups: Arc<FakeGroups>) -> (Arc<Manager>, Arc<RecordingPool>) {
-    let pool = Arc::new(RecordingPool::default());
-    let manager = Manager::new(
+/// A manager whose sessions answer every statement with no rows, over an
+/// empty schema and without a DDL owner.
+fn manager(groups: Arc<FakeGroups>) -> Arc<Manager> {
+    let no_rows = Arc::new(tidb_sqlexec::mock::NoRows);
+    Manager::new(
         groups,
         "127.0.0.1:4000",
-        Arc::clone(&pool) as Arc<SessionPool>,
+        Arc::new(tidb_syssession::mock::MockContext::new(no_rows.clone(), no_rows)),
         Arc::new(ExitSignal::default()),
-        Arc::new(NoTables),
-        Arc::new(NotOwner),
-    );
-    (manager, pool)
+        Arc::new(tidb_infoschema_issyncer::catalog_watch::InfoCache::new(
+            tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1),
+        )),
+        None,
+    )
 }
 
 fn settings(action: rmpb::RunawayAction, processed_keys: i64) -> rmpb::RunawaySettings {
@@ -169,7 +133,7 @@ fn record_statements_follow_gos_text() {
 fn check_thresholds_failpoint_sets_keys_and_the_deadline_error() {
     let groups = Arc::new(FakeGroups::default());
     groups.put("rg1", Some(settings(rmpb::RunawayAction::Kill, 100)));
-    let (manager, _) = manager(Arc::clone(&groups));
+    let manager = manager(Arc::clone(&groups));
     let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).expect("settings derive a checker");
     {
         let _keys = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", "return(true)");
@@ -190,7 +154,7 @@ fn check_thresholds_failpoint_sets_keys_and_the_deadline_error() {
 fn processed_keys_threshold_kills_and_marks_once() {
     let groups = Arc::new(FakeGroups::default());
     groups.put("rg1", Some(settings(rmpb::RunawayAction::Kill, 100)));
-    let (manager, _) = manager(Arc::clone(&groups));
+    let manager = manager(Arc::clone(&groups));
     let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).expect("settings derive a checker");
     assert!(checker.check_thresholds(None, 60, None).is_none());
     assert_eq!(checker.check_action(), rmpb::RunawayAction::NoneAction);
@@ -218,7 +182,7 @@ fn watch_list_actions_apply_before_the_executor() {
     let groups = Arc::new(FakeGroups::default());
     groups.put("rg1", None);
     groups.put("rg2", None);
-    let (manager, _) = manager(Arc::clone(&groups));
+    let manager = manager(Arc::clone(&groups));
     let watch = |text: &str, action, switch: &str| QuarantineRecord {
         id: 1,
         resource_group_name: "rg1".to_owned(),
@@ -265,7 +229,7 @@ fn cooldown_and_switch_group_rewrite_the_request() {
     switch.switch_group_name = "rg2".to_owned();
     groups.put("rg_switch", Some(switch));
     groups.put("rg2", None);
-    let (manager, _) = manager(Arc::clone(&groups));
+    let manager = manager(Arc::clone(&groups));
     let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).unwrap();
     // Not yet runaway: the request is unchanged.
     let mut context = tidb_proto::kvrpcpb::Context::default();

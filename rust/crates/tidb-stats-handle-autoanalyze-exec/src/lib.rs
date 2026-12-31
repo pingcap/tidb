@@ -407,99 +407,28 @@ mod tests {
     use tidb_datatype::StringDatum;
 use tidb_charset::Collation;
     use tidb_sqlexec::{
-        get_exec_option, ExecutionContext, RecordSet, RestrictedSqlExecutor, SqlExecutor,
+        get_exec_option, RestrictedSqlExecutor,
     };
     use tidb_sqlexec_mock::MockRestrictedSqlExecutor;
     use tidb_stats_handle_util::Generator;
-    use tidb_syssession::SessionContext;
 
     use super::*;
+    use tidb_syssession::{mock::MockContext, SessionVarsProvider as _};
 
-    struct NoopSqlExecutor;
-
-    impl SqlExecutor for NoopSqlExecutor {
-        fn execute(
-            &self,
-            _context: &dyn ExecutionContext,
-            _sql: &str,
-        ) -> tidb_sqlexec::Result<Vec<Box<dyn RecordSet>>> {
-            unreachable!("ordinary SQL is not used by auto-analyze exec")
+    /// A session over `restricted` that prunes partitions dynamically and
+    /// analyzes a snapshot.
+    fn session_for_test(restricted: Arc<dyn RestrictedSqlExecutor>) -> MockContext {
+        let context = MockContext::new(Arc::new(tidb_sqlexec::mock::NoRows), restricted);
+        for (name, value) in [
+            (tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE, "dynamic"),
+            (tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, "ON"),
+        ] {
+            context.with_session_vars(&mut |vars| vars.set_system(name, value.to_owned()).unwrap()).unwrap();
         }
-
-        fn execute_internal(
-            &self,
-            _context: &dyn ExecutionContext,
-            _sql: &str,
-            _arguments: &[SqlArg<'_>],
-        ) -> tidb_sqlexec::Result<Option<Box<dyn RecordSet>>> {
-            unreachable!("ordinary SQL is not used by auto-analyze exec")
-        }
-
-        fn execute_stmt(
-            &self,
-            _context: &dyn ExecutionContext,
-            _statement: &tidb_ast::Stmt,
-        ) -> tidb_sqlexec::Result<Option<Box<dyn RecordSet>>> {
-            unreachable!("ordinary SQL is not used by auto-analyze exec")
-        }
+        context
     }
 
-    struct SessionForTest {
-        restricted: Arc<dyn RestrictedSqlExecutor>,
-        registered: AtomicBool,
-        vars: tidb_goruntime::sync::Mutex<tidb_syssession::SessionVars>,
-    }
-
-    impl SessionForTest {
-        fn new(restricted: Arc<dyn RestrictedSqlExecutor>) -> Self {
-            let mut vars = tidb_syssession::SessionVars::new();
-            vars.set_system(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE, "dynamic".to_owned()).unwrap();
-            vars.set_system(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, "ON".to_owned()).unwrap();
-            Self { restricted, registered: AtomicBool::new(false), vars: tidb_goruntime::sync::Mutex::new(vars) }
-        }
-    }
-
-    impl tidb_syssession::SessionVarsProvider for SessionForTest {
-        fn affected_rows(&self) -> u64 {
-            0
-        }
-
-        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> Result<(), SqlExecError> {
-            f(&mut self.vars.lock().unwrap());
-            Ok(())
-        }
-    }
-
-    impl SessionContext for SessionForTest {
-        fn close(&self) {}
-        fn rollback_txn(&self, _context: &dyn ExecutionContext) {}
-        fn has_prepared_txn_future(&self) -> bool {
-            false
-        }
-        fn txn_valid(&self) -> Result<bool, SqlExecError> {
-            Ok(false)
-        }
-        fn sql_executor(&self) -> Arc<dyn SqlExecutor> {
-            Arc::new(NoopSqlExecutor)
-        }
-        fn restricted_sql_executor(&self) -> Arc<dyn RestrictedSqlExecutor> {
-            Arc::clone(&self.restricted)
-        }
-        fn register_internal_session(&self) {
-            self.registered.store(true, Ordering::SeqCst);
-        }
-        fn unregister_internal_session(&self) {
-            self.registered.store(false, Ordering::SeqCst);
-        }
-        fn contains_internal_session(&self) -> bool {
-            self.registered.load(Ordering::SeqCst)
-        }
-        fn store_internal_session(&self) -> bool {
-            self.registered.swap(true, Ordering::SeqCst)
-        }
-    }
-
-    impl AutoAnalyzeSessionContext for SessionForTest {}
+    impl AutoAnalyzeSessionContext for MockContext {}
 
     /// The IDs a runner tracked, untracked and killed.
     #[derive(Default)]
@@ -550,7 +479,7 @@ use tidb_charset::Collation;
                 Ok((Vec::new(), Vec::new()))
             });
         let restricted_executor: Arc<dyn RestrictedSqlExecutor> = restricted.clone();
-        let context = SessionForTest::new(restricted_executor);
+        let context = session_for_test(restricted_executor);
         let released = Arc::new(AtomicU64::new(0));
         let released_by_generator = Arc::clone(&released);
         let generator = Generator::new(
@@ -580,7 +509,7 @@ use tidb_charset::Collation;
             assert_eq!(get_exec_option(options).analyze_ver, 2);
             Ok((Vec::new(), Vec::new()))
         });
-        let context = SessionForTest::new(restricted);
+        let context = session_for_test(restricted);
         let generator = Generator::new(|| 42, |_| {});
         assert!(new_runner(&generator, &recorded().1, None).auto_analyze(
             &context,
@@ -600,7 +529,7 @@ use tidb_charset::Collation;
                 "[executor:1317]Query execution was interrupted",
             )))
         });
-        let context = SessionForTest::new(restricted);
+        let context = session_for_test(restricted);
         let released = Arc::new(AtomicU64::new(0));
         let released_by_generator = Arc::clone(&released);
         let generator = Generator::new(
@@ -629,7 +558,7 @@ use tidb_charset::Collation;
         restricted
             .expect()
             .exec_restricted_sql(|_, _, _, _| panic!("analyze executor panic"));
-        let context = SessionForTest::new(restricted);
+        let context = session_for_test(restricted);
         let released = Arc::new(AtomicU64::new(0));
         let released_by_generator = Arc::clone(&released);
         let generator = Generator::new(
@@ -663,7 +592,7 @@ use tidb_charset::Collation;
             cancel.cancel();
             Err(Box::new(std::io::Error::other("interrupted")))
         });
-        let context = SessionForTest::new(restricted);
+        let context = session_for_test(restricted);
         let (recorded, tracker) = recorded();
         let killed_before_release = Arc::new(AtomicBool::new(false));
         let generator = {
@@ -695,7 +624,7 @@ use tidb_charset::Collation;
         }
         let restricted = Arc::new(MockRestrictedSqlExecutor::new());
         restricted.expect().exec_restricted_sql(|_, _, _, _| Ok((Vec::new(), Vec::new())));
-        let context = SessionForTest::new(restricted);
+        let context = session_for_test(restricted);
         let generator = Generator::new(|| 46, |_| {});
         let tracker = recorded().1;
         let dispatcher = Refuse(AtomicU64::new(0));
@@ -738,7 +667,7 @@ use tidb_charset::Collation;
                     Vec::new(),
                 ))
             });
-        let context = SessionForTest::new(restricted);
+        let context = session_for_test(restricted);
         let parameters = get_auto_analyze_parameters(&context);
         assert_eq!(
             parameters[tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO],

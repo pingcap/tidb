@@ -25,7 +25,8 @@ use tidb_sqlescape::SqlArg;
 
 use crate::manager::{Manager, MAX_RUNAWAY_TEXT_BYTES};
 use crate::syncer::{RUNAWAY_WATCH_DONE_FULL_TABLE_NAME, RUNAWAY_WATCH_FULL_TABLE_NAME, SYSTEM_SCHEMA};
-use crate::{SessionPool, SqlSession};
+use crate::SessionPool;
+use tidb_syssession::SessionContext;
 
 const MAX_ID_RETRIES: u64 = 3;
 
@@ -253,7 +254,7 @@ impl Manager {
     pub(crate) fn delete_expired_rows(&self, mut expired_duration: Duration) {
         const TABLE_NAME: &str = "tidb_runaway_queries";
         const COL_NAME: &str = "start_time";
-        if !self.ddl.is_owner() {
+        if !self.owner_manager.as_ref().is_some_and(|manager| manager.is_owner()) {
             return;
         }
         let mut batch_size = crate::manager::RUNAWAY_RECORD_GC_SELECT_BATCH_SIZE;
@@ -274,7 +275,7 @@ impl Manager {
                 ],
             );
         };
-        let Some(tb_info) = self.info_cache.table_by_name(SYSTEM_SCHEMA, TABLE_NAME) else {
+        let Some((_, tb_info)) = self.info_cache.get_latest().table_info_by_name(SYSTEM_SCHEMA, TABLE_NAME) else {
             // Go: a missing table (`ErrTableNotExists`) or no schema returns.
             return;
         };
@@ -452,15 +453,15 @@ fn others_ctx() -> tikv_client::trace::TraceContext {
 
 /// Go `exec.ExecuteInternal(ctx, sql, params...)` on the session's
 /// `GetSQLExecutor()`, its record set drained and closed.
-fn execute_internal(session: &dyn SqlSession, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
-    tidb_sqlexec::exec_sql(&others_ctx(), session.get_sql_executor().as_ref(), sql, args)
+fn execute_internal(session: &dyn SessionContext, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
+    tidb_sqlexec::exec_sql(&others_ctx(), session.sql_executor().as_ref(), sql, args)
         .map_err(|error| error.to_string())
 }
 
 /// Go's `BEGIN` ... `COMMIT` / `ROLLBACK` around `body` on one session.
 fn in_transaction(
-    session: &dyn SqlSession,
-    body: impl FnOnce(&dyn SqlSession) -> Result<(), String>,
+    session: &dyn SessionContext,
+    body: impl FnOnce(&dyn SessionContext) -> Result<(), String>,
 ) -> Result<(), String> {
     execute_internal(session, "BEGIN", &[])?;
     match body(session) {
@@ -494,7 +495,7 @@ pub fn handle_runaway_watch_done(pool: &SessionPool, record: &QuarantineRecord) 
 /// annotated `get session failed`.
 pub(crate) fn on_session<T>(
     pool: &SessionPool,
-    body: impl FnOnce(&dyn SqlSession) -> Result<T, String>,
+    body: impl FnOnce(&dyn SessionContext) -> Result<T, String>,
 ) -> Result<T, String> {
     pool.call(|session| Ok::<_, tidb_syssession::SysSessionError>(body(session)))
         .map_err(|error| format!("get session failed: {error}"))?
@@ -508,7 +509,7 @@ pub(crate) fn on_session<T>(
 pub fn exec_rc_restricted_sql(pool: &SessionPool, sql: &str, params: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
     on_session(pool, |session| {
         session
-            .get_restricted_sql_executor()
+            .restricted_sql_executor()
             .exec_restricted_sql(
                 &others_ctx(),
                 &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],

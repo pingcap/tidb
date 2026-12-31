@@ -58,6 +58,7 @@ tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints",
 tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }

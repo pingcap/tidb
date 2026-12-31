@@ -18,6 +18,8 @@
 //! `mysql.tidb_runaway_watch` flushers and the watch syncer.
 
 #![allow(missing_docs)]
+// The schema cache nests its types deeper than the default limit.
+#![recursion_limit = "256"]
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -72,33 +74,8 @@ pub trait ResourceGroupsController: Send + Sync {
     fn get_ru_version(&self) -> tikv_client::pd_resource_group::controller::RUVersion;
 }
 
-/// Go `sessionctx.Context` as the runaway records drive a pooled session.
-pub trait SqlSession {
-    /// Go `GetSQLExecutor()`.
-    fn get_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::SqlExecutor>;
-
-    /// Go `GetRestrictedSQLExecutor()`.
-    fn get_restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>;
-}
-
-/// Go `util.SessionPool` of [`SqlSession`]s.
-pub type SessionPool = dyn tidb_syssession::SessionPool<dyn SqlSession>;
-
-/// Go `*infoschema.InfoCache`'s latest schema, as the syncer and the record
-/// GC read it.
-pub trait InfoCache: Send + Sync {
-    /// Go `is.TableExists(schema, table)`.
-    fn table_exists(&self, schema: &str, table: &str) -> bool;
-
-    /// Go `is.TableByName(ctx, schema, table)`'s meta, `None` when the
-    /// table or the schema is missing.
-    fn table_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
-}
-
-/// Go `ddl.DDL.OwnerManager().IsOwner()`.
-pub trait DdlOwner: Send + Sync {
-    fn is_owner(&self) -> bool;
-}
+/// Go `util.SessionPool`.
+pub type SessionPool = dyn tidb_syssession::SessionPool<dyn tidb_syssession::SessionContext>;
 
 #[cfg(test)]
 mod tests;

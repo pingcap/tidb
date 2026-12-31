@@ -81,6 +81,7 @@ tidb-spill-storage = { path = "../../crates/tidb-spill-storage", features = ["fa
 tidb-sqlexec = { path = "../../crates/tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../../crates/tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-store-driver-txn = { path = "../../crates/tidb-store-driver-txn", features = ["test-util"] }
+tidb-syssession = { path = "../../crates/tidb-syssession", features = ["mock"] }
 tidb-systimemon = { path = "../../crates/tidb-systimemon", features = ["intest"] }
 tidb-table = { path = "../../crates/tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../../crates/tidb-traceevent", features = ["intest"] }

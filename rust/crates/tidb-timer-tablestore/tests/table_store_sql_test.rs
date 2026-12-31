@@ -802,58 +802,6 @@ impl SqlExecutor for MockSession {
     }
 }
 
-/// A `SessionContext` that hands out a separate executor, as Go's
-/// `mockSession.GetSQLExecutor` returns the session itself.
-struct RoutedSessionContext {
-    exec: Arc<MockSession>,
-}
-
-impl tidb_syssession::SessionVarsProvider for RoutedSessionContext {
-    fn affected_rows(&self) -> u64 {
-        0
-    }
-
-    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_syssession::SessionVars)) -> tidb_sqlexec::Result<()> {
-        f(&mut tidb_syssession::SessionVars::new());
-        Ok(())
-    }
-}
-
-impl SessionContext for RoutedSessionContext {
-    fn close(&self) {}
-
-    fn rollback_txn(&self, _context: &dyn tidb_sqlexec::ExecutionContext) {}
-
-    fn has_prepared_txn_future(&self) -> bool {
-        false
-    }
-
-    fn txn_valid(&self) -> tidb_sqlexec::Result<bool> {
-        Ok(false)
-    }
-
-    fn sql_executor(&self) -> Arc<dyn SqlExecutor> {
-        self.exec.clone()
-    }
-
-    fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-        unreachable!("timer table store does not use restricted SQL")
-    }
-
-    fn register_internal_session(&self) {}
-
-    fn unregister_internal_session(&self) {}
-
-    fn contains_internal_session(&self) -> bool {
-        true
-    }
-
-    fn store_internal_session(&self) -> bool {
-        true
-    }
-
-}
-
 /// Go's `mockSessionPool`.
 #[derive(Default)]
 struct MockSessionPool {
@@ -940,9 +888,7 @@ fn test_with_session() {
     let core = TableTimerStoreCore::new(pool.clone(), "db1", "t1");
 
     let reset_se = || {
-        let context: Arc<dyn SessionContext> = Arc::new(RoutedSessionContext {
-            exec: sctx.clone(),
-        });
+        let context: Arc<dyn SessionContext> = Arc::new(tidb_syssession::mock::MockContext::new(sctx.clone(), Arc::new(tidb_sqlexec::mock::NoRows)));
         *pool.session.lock().unwrap() = Some(SysSession::new_for_test(context).unwrap());
     };
     reset_se();

@@ -36,6 +36,7 @@ name = "all"
 path = "tests/all.rs"
 
 [dev-dependencies]
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }

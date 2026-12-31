@@ -32,6 +32,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-ast = { path = "../tidb-ast" }
 tidb-sqlexec-mock = { path = "../tidb-sqlexec-mock" }

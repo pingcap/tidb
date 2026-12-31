@@ -27,7 +27,8 @@ use tidb_proto::resource_manager as rmpb;
 
 use crate::manager::MAX_WATCH_RECORD_CHANNEL_SIZE;
 use crate::record::{exec_rc_restricted_sql, null_time, time_arg, QuarantineRecord};
-use crate::{InfoCache, SessionPool};
+use crate::SessionPool;
+use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 
 /// Label values for syncer metrics.
 const LBL_SYNC: &str = "sync";
@@ -130,14 +131,14 @@ pub(crate) struct SyncState {
 /// Go `syncer`.
 pub(crate) struct Syncer {
     sys_session_pool: Arc<SessionPool>,
-    info_cache: Arc<dyn InfoCache>,
+    info_cache: Arc<InfoCache>,
     /// Go `mu` and what it guards.
     pub(crate) mu: Mutex<SyncState>,
 }
 
 impl Syncer {
     /// Go `newSyncer`.
-    pub(crate) fn new(sys_session_pool: Arc<SessionPool>, info_cache: Arc<dyn InfoCache>) -> Self {
+    pub(crate) fn new(sys_session_pool: Arc<SessionPool>, info_cache: Arc<InfoCache>) -> Self {
         Self {
             sys_session_pool,
             info_cache,
@@ -183,12 +184,12 @@ impl Syncer {
 
     /// Go `checkWatchTableExist`.
     pub(crate) fn check_watch_table_exist(&self) -> bool {
-        self.info_cache.table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_TABLE_NAME)
+        self.info_cache.get_latest().table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_TABLE_NAME)
     }
 
     /// Go `checkWatchDoneTableExist`.
     pub(crate) fn check_watch_done_table_exist(&self) -> bool {
-        self.info_cache.table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_DONE_TABLE_NAME)
+        self.info_cache.get_latest().table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_DONE_TABLE_NAME)
     }
 
     /// Go `getWatchRecordByID`; the caller holds `mu`.

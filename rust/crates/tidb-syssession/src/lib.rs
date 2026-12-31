@@ -18,6 +18,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+#[cfg(feature = "mock")]
+pub mod mock;
+
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
