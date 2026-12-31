@@ -485,16 +485,12 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 			// TODO: Use newData directly.
 			value = oldData[col.Offset]
 			if col.ChangeStateInfo != nil {
-				// Recasting an unchanged NULL would replace the backfilled timestamp
-				// while leaving its index untouched.
-				touched[col.Offset] = touched[col.DependencyColumnOffset]
-				if touched[col.Offset] {
-					value, err = table.CastChangingColumnValue(sctx.GetExprCtx(), newData[col.DependencyColumnOffset], col.ColumnInfo)
-					if err != nil {
-						return err
-					}
+				value, err = table.CastChangingColumnValue(sctx.GetExprCtx(), newData[col.DependencyColumnOffset], col.ColumnInfo)
+				if err != nil {
+					return err
 				}
 				newData[col.Offset] = value
+				touched[col.Offset] = touched[col.DependencyColumnOffset]
 			}
 		} else {
 			value = newData[col.Offset]

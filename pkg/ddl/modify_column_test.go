@@ -816,7 +816,58 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		tk.MustExec("delete from t where c is not null")
 		tk.MustExec("set @start = current_timestamp")
 		tk.MustExec(alter)
-		tk.MustQuery("select count(*) from t where c between @start and current_timestamp").Check(testkit.Rows("32"))
+		tk.MustQuery("select count(*), count(distinct c) from t where c between @start and current_timestamp").Check(testkit.Rows("32 1"))
+		tk.MustExec("admin check table t")
+	})
+
+	updateBeforeBackfill := func(t *testing.T, tk *testkit.TestKit, alter string, statements ...string) {
+		t.Helper()
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tk2.MustExec("set timestamp = 1234567890")
+		var jobID atomic.Int64
+		var fired atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterModifyColumnStateDeleteOnly", func(id int64) {
+			jobID.Store(id)
+		})
+		// Wait for the write-only schema to be committed and visible to DML.
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.ID != jobID.Load() || job.SchemaState != model.StateWriteOnly || fired.Swap(true) {
+				return
+			}
+			for _, sql := range statements {
+				if _, err := tk2.Exec(sql); err != nil {
+					t.Errorf("%s failed: %v", sql, err)
+				}
+			}
+		})
+		tk.MustExec(alter)
+		require.NotZero(t, jobID.Load())
+		require.True(t, fired.Load())
+	}
+
+	t.Run("UpdateBeforeTimestampBackfill", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, c datetime null, n int, key kc(c))")
+		tk.MustExec("insert into t values (1, '2020-01-01 00:00:00', 0), (2, null, 0)")
+		tk.MustExec("set @start = current_timestamp")
+		updateBeforeBackfill(t, tk, "alter table t modify column c timestamp not null", "update t set n = 1")
+		tk.MustQuery("select n, c from t where id = 1").Check(testkit.Rows("1 2020-01-01 00:00:00"))
+		tk.MustQuery("select n, c between @start and current_timestamp from t where id = 2").Check(testkit.Rows("1 1"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("UpdateBeforeNullableBackfill", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, c int null, n int, key kc(c))")
+		tk.MustExec("insert into t values (1, 42, 0)")
+		updateBeforeBackfill(t, tk, "alter table t modify column c varchar(20) null",
+			"begin", "update t set n = 1 where id = 1", "commit")
+		tk.MustQuery("select n, c from t where id = 1").Check(testkit.Rows("1 42"))
 		tk.MustExec("admin check table t")
 	})
 
@@ -831,6 +882,7 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		tk2.MustExec("use test")
 		tk2.MustExec("set session sql_mode = 'STRICT_TRANS_TABLES'")
 		// A recast using the updating session's clock must be distinguishable from backfill.
+		tk2.MustExec("set time_zone = '+08:00'")
 		tk2.MustExec("set timestamp = 1234567890")
 		var fired atomic.Bool
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", func() {

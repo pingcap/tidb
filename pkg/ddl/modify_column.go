@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -90,6 +91,14 @@ func getChangingCol(
 		changingCol = args.Column.Clone()
 		changingCol.Name = ast.NewCIStr(model.GenUniqueChangingColumnName(tblInfo, oldCol))
 		changingCol.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: oldCol.Offset}
+		if oldCol.GetType() != mysql.TypeTimestamp && changingCol.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(changingCol.GetFlag()) {
+			fsp := changingCol.GetDecimal()
+			now, err := types.TruncateFrac(time.Now().UTC(), fsp)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			changingCol.NullTimestamp = types.NewTime(types.FromGoTime(now), mysql.TypeTimestamp, fsp).String()
+		}
 		InitAndAddColumnToTable(tblInfo, changingCol)
 
 		var redundantIdxs []int64

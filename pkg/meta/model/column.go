@@ -80,6 +80,9 @@ func GenRemovingObjName(name string) string {
 type ChangeStateInfo struct {
 	// DependencyColumnOffset is the changing column offset that the current column depends on when executing modify/change column.
 	DependencyColumnOffset int `json:"relative_col_offset"`
+	// NullTimestamp is the UTC timestamp shared by backfill and concurrent DML
+	// when replacing NULL with a NOT NULL TIMESTAMP.
+	NullTimestamp string `json:"null_timestamp,omitempty"`
 }
 
 // ColumnInfo provides meta data describing of a table column.
