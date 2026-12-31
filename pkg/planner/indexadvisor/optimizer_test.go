@@ -238,10 +238,10 @@ func TestOptimizerQueryPlanCost(t *testing.T) {
 	tk.MustExec(`create table t0 (a int, b int, c int)`)
 
 	opt := indexadvisor.NewOptimizer(tk.Session())
-	cost1, err := opt.QueryPlanCost("select a, b from t0 where a=1 and b=1")
+	cost1, err := opt.QueryPlanCost(context.Background(), "select a, b from t0 where a=1 and b=1")
 	require.NoError(t, err)
 
-	cost2, err := opt.QueryPlanCost("select a, b from t0 where a=1 and b=1", indexadvisor.Index{
+	cost2, err := opt.QueryPlanCost(context.Background(), "select a, b from t0 where a=1 and b=1", indexadvisor.Index{
 		SchemaName: "test",
 		TableName:  "t0",
 		IndexName:  "idx_a",
@@ -251,7 +251,7 @@ func TestOptimizerQueryPlanCost(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, cost2 < cost1)
 
-	cost3, err := opt.QueryPlanCost("select a, b from t0 where a=1 and b=1", indexadvisor.Index{
+	cost3, err := opt.QueryPlanCost(context.Background(), "select a, b from t0 where a=1 and b=1", indexadvisor.Index{
 		SchemaName: "test",
 		TableName:  "t0",
 		IndexName:  "idx_a",

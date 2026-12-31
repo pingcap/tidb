@@ -31,7 +31,7 @@ import (
 
 // QueryPlanCostHook is used to calculate the cost of the query plan on this sctx.
 // This hook is used to avoid cyclic import.
-var QueryPlanCostHook func(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error)
+var QueryPlanCostHook func(ctx context.Context, sctx sessionctx.Context, stmt ast.StmtNode) (float64, error)
 
 // Optimizer is the interface of a what-if optimizer.
 // This interface encapsulates all methods the Index Advisor needs to interact with the TiDB optimizer.
@@ -56,7 +56,7 @@ type Optimizer interface {
 	EstIndexSize(db, table string, cols ...string) (indexSize float64, err error)
 
 	// QueryPlanCost return the cost of the query plan.
-	QueryPlanCost(sql string, hypoIndexes ...Index) (cost float64, err error)
+	QueryPlanCost(ctx context.Context, sql string, hypoIndexes ...Index) (cost float64, err error)
 }
 
 // optimizerImpl is the implementation of Optimizer.
@@ -218,7 +218,7 @@ func (opt *optimizerImpl) addHypoIndex(hypoIndexes ...Index) error {
 }
 
 // QueryPlanCost return the cost of the query plan.
-func (opt *optimizerImpl) QueryPlanCost(sql string, hypoIndexes ...Index) (cost float64, err error) {
+func (opt *optimizerImpl) QueryPlanCost(ctx context.Context, sql string, hypoIndexes ...Index) (cost float64, err error) {
 	stmt, err := ParseOneSQL(sql)
 	if err != nil {
 		return 0, err
@@ -242,7 +242,7 @@ func (opt *optimizerImpl) QueryPlanCost(sql string, hypoIndexes ...Index) (cost 
 	if err := opt.addHypoIndex(hypoIndexes...); err != nil {
 		return 0, err
 	}
-	return QueryPlanCostHook(opt.sctx, stmt)
+	return QueryPlanCostHook(ctx, opt.sctx, stmt)
 }
 
 // EstIndexSize return the estimated index size of the specified table and columns

@@ -117,7 +117,7 @@ func adviseIndexesWithOption(ctx context.Context, sctx sessionctx.Context,
 	advisorLogger().Info("indexable columns filled", zap.Int("indexable-cols", indexableColSet.Size()))
 
 	// start the advisor
-	indexes, allCandidates, err := adviseIndexes(querySet, indexableColSet, opt, option)
+	indexes, allCandidates, err := adviseIndexes(ctx, querySet, indexableColSet, opt, option, sctx.GetSessionVars().SQLKiller.HandleSignal)
 	if err != nil {
 		advisorLogger().Warn("advise indexes failed", zap.Error(err))
 		return nil, err
@@ -268,12 +268,12 @@ func prepareRecommendation(indexes s.Set[Index], queries s.Set[Query], optimizer
 		var workloadCostBefore, workloadCostAfter float64
 		impacts := make([]*ImpactedQuery, 0, queries.Size())
 		for _, query := range queries.ToList() {
-			costBefore, err := optimizer.QueryPlanCost(query.Text)
+			costBefore, err := optimizer.QueryPlanCost(context.Background(), query.Text)
 			if err != nil {
 				advisorLogger().Info("failed to get query plan cost", zap.Error(err))
 				return nil, err
 			}
-			costAfter, err := optimizer.QueryPlanCost(query.Text, idx)
+			costAfter, err := optimizer.QueryPlanCost(context.Background(), query.Text, idx)
 			if err != nil {
 				advisorLogger().Info("failed to get query plan cost", zap.Error(err))
 				return nil, err
