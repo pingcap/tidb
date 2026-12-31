@@ -77,7 +77,9 @@ type AccessPath struct {
 	EqOrInCondCount int
 	IndexFilters    []expression.Expression
 	TableFilters    []expression.Expression
-	// FTSQueryInfo describes inverted access through Index using AccessConds.
+	// For FTS, AccessConds contains only the original SQL predicates executed
+	// exactly by the index. Lossy prefilters live only in FTSQueryInfo, and
+	// their SQL predicates still require a table or handle-range check.
 	// Ranges independently restrict the table's handles. There is no separate
 	// index selection stage, so CountAfterIndex equals CountAfterAccess.
 	// TopK remains a candidate until physical construction checks all filters.
@@ -187,6 +189,42 @@ type AccessPath struct {
 
 	// Disables plan cache for plans using this Path.
 	NoncacheableReason string
+}
+
+// SameFTSCondition compares cloned SQL predicates. ScalarFunction.Equal
+// omits the comparison collation, which determines whether the index can
+// evaluate a string predicate exactly, including inside AND, OR and NOT.
+func SameFTSCondition(ctx expression.EvalContext, a, b expression.Expression) bool {
+	return a == b || a.Equal(ctx, b) && sameFTSCollations(a, b)
+}
+
+func sameFTSCollations(a, b expression.Expression) bool {
+	x, ok := a.(*expression.ScalarFunction)
+	if !ok || a == b {
+		return true
+	}
+	y, ok := b.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	xCharset, xCollation := x.CharsetAndCollation()
+	yCharset, yCollation := y.CharsetAndCollation()
+	return xCharset == yCharset && xCollation == yCollation && slices.EqualFunc(x.GetArgs(), y.GetArgs(), sameFTSCollations)
+}
+
+// IsFTSAccessCond reports whether the index evaluates the entire predicate.
+func (path *AccessPath) IsFTSAccessCond(ctx expression.EvalContext, cond expression.Expression) bool {
+	return slices.ContainsFunc(path.AccessConds, func(access expression.Expression) bool {
+		return SameFTSCondition(ctx, access, cond)
+	})
+}
+
+// SetFTSTableFilters keeps each predicate that still needs evaluation after
+// inverted access. After handle range extraction, pass only the remaining SQL.
+func (path *AccessPath) SetFTSTableFilters(ctx expression.EvalContext, conditions []expression.Expression) {
+	path.TableFilters = expression.Filter(nil, conditions, func(cond expression.Expression) bool {
+		return !path.IsFTSAccessCond(ctx, cond)
+	})
 }
 
 // Clone returns a deep copy of the original AccessPath.

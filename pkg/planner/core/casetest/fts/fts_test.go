@@ -16,6 +16,7 @@ package fts
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -97,6 +99,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"select count(*) from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select * from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select " + match + " from t1 where " + match + " limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select " + match + " from (select id, title from t1) v where " + match + " limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
 		} {
 			tk.MustQuery("explain " + tc.sql)
@@ -114,10 +118,34 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			query := scan.UsedColumnarIndexes[0].QueryInfo.GetFtsQueryInfo()
 			require.NotNil(t, query)
 			require.Equal(t, tc.want, query.QueryType, tc.sql)
+			if !strings.Contains(tc.sql, "order by") {
+				require.Equal(t, ^uint32(0), query.GetTopK(), tc.sql)
+			}
 			require.NotEmpty(t, scan.Columns)
 			hasScore := scan.Columns[len(scan.Columns)-1].ID == model.VirtualColFTSScoreID
 			require.Equal(t, tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore, hasScore, tc.sql)
 		}
+	})
+	t.Run("a limited derived table does not export its score", func(t *testing.T) {
+		require.ErrorContains(t, tk.ExecToErr("explain select fts_match_word('foo',v.title) from "+
+			"(select id,title from t1 where fts_match_word('foo',title) limit 1) v"),
+			"requires a matching 'FTS_MATCH_WORD()' in WHERE")
+	})
+	t.Run("implicit limit only passes through the score", func(t *testing.T) {
+		tk.MustExec("set sql_select_limit=1")
+		defer tk.MustExec("set sql_select_limit=default")
+		rows := tk.MustQuery("explain format='brief' select fts_match_word('foo', title) as score from t1 where fts_match_word('foo', title)")
+		plan := strings.Join(testdata.ConvertRowsToStrings(rows.Rows()), "\n")
+		require.Contains(t, plan, "->_FTS_SCORE")
+		require.NotContains(t, plan, "ftsIndex:top")
+	})
+	t.Run("projection does not mask a missing index path", func(t *testing.T) {
+		require.ErrorContains(t, tk.ExecToErr("explain select fts_match_word('foo',title) from t1 ignore index(title) where fts_match_word('foo',title)"),
+			"matching current TiFlash full-text index path")
+	})
+	t.Run("ordering does not mask a missing index path", func(t *testing.T) {
+		require.ErrorContains(t, tk.ExecToErr("explain select id from t1 ignore index(title) where fts_match_word('foo',title) order by fts_match_word('foo',title) desc limit 1"),
+			"matching current TiFlash full-text index path")
 	})
 	tk.MustExec(`create table t_multi(
 		id int primary key, a text, b text collate utf8mb4_bin, c text, d text collate utf8mb4_0900_bin,
@@ -129,6 +157,11 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	t.Run("a LIKE prefilter cannot validate a pure negative search", func(t *testing.T) {
+		for _, pattern := range []string{"%ab%", "%abcd%"} {
+			tk.MustContainErrMsg("explain select id from t_multi where not fts_match_word('foo', a) and b like '"+pattern+"'", "pure-negative")
+		}
+	})
 	// An explicit COLLATE can override the column's bytewise equality.
 	for _, predicate := range []string{
 		"d = 'ABC' collate utf8mb4_general_ci",
@@ -390,6 +423,10 @@ func TestTiFlashFTSIndexTopN(t *testing.T) {
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
 
 	runFTSExplainCases(t, tk, "TestTiFlashFTSIndexTopN")
+	t.Run("zero count does not push the offset as TopK", func(t *testing.T) {
+		rows := tk.MustQuery("explain format='brief' select id from t1 where fts_match_word('foo',title) order by fts_match_word('foo',title) desc limit 1,0")
+		require.NotContains(t, strings.Join(testdata.ConvertRowsToStrings(rows.Rows()), "\n"), "ftsIndex:top")
+	})
 }
 
 func TestTiFlashFTSIndexJoin(t *testing.T) {
@@ -449,6 +486,47 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t_int")
 	testkit.SetTiFlashReplica(t, dom, "test", "t_common")
+	t.Run("correlated TopN keeps the selected score", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=1, tidb_opt_insubq_to_join_and_agg=1")
+		tk.MustExec("create table outer_t(id bigint primary key)")
+		// Above the propagation limit, the AND produced by pushing down NOT
+		// stays in one conjunct. Only foo should contribute to the score.
+		cols := make([]string, expression.MaxPropagateColsCnt+1)
+		for i := range cols {
+			cols[i] = "c" + strconv.Itoa(i)
+		}
+		tk.MustExec("create table docs(id bigint primary key, body text, " + strings.Join(cols, " int, ") + " int, fulltext key ft(body with (standard)))")
+		testkit.SetTiFlashReplica(t, dom, "test", "docs")
+		tk.MustQuery(`explain select * from outer_t where id=1 and id in (
+			select id from docs where not (not fts_match_word('foo',body) or not fts_match_word('bar',body))
+			and (` + strings.Join(cols, "+") + `) > 0 order by fts_match_word('foo',body) desc limit 10)`)
+		explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+		var query *tipb.FTSQueryInfo
+		var apply bool
+		for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+			switch node := op.Origin.(type) {
+			case *physicalop.PhysicalApply:
+				apply = true
+			case *physicalop.PhysicalTableScan:
+				if node.HasFullTextIndexPushDown() {
+					query = node.UsedColumnarIndexes[0].QueryInfo.GetFtsQueryInfo()
+				}
+			}
+		}
+		require.True(t, apply, "the correlated alternative must rerun predicate pushdown")
+		require.NotNil(t, query)
+		require.Equal(t, tipb.FTSQueryType_FTSQueryTypeWithScore, query.QueryType)
+		require.Len(t, query.MatchExpr, 1)
+		modes := make(map[string]string)
+		for _, child := range query.MatchExpr[0].Children {
+			clause, err := expression.DecodeFTSQueryClause(*child)
+			require.NoError(t, err)
+			modes[clause.Query.(string)] = clause.ScoreMode
+		}
+		require.Equal(t, map[string]string{"foo": expression.FtsScoreModeInherit, "bar": expression.FtsScoreModeFilter}, modes)
+	})
 	for _, tc := range []struct{ table, predicate, expectedRange string }{
 		{"t_int", "id=42", "range:[42,42]"},
 		{"t_common", "k1=42 and k2=7", "range:[42 7,42 7]"},
@@ -505,6 +583,13 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 				require.Empty(t, path.IndexFilters)
 				require.Equal(t, path.CountAfterAccess, path.CountAfterIndex, "a fused inverted query is one access stage")
 				require.Equal(t, ds.StatsInfo().RowCount, path.CountAfterAccess, "all predicates are covered by access")
+				stats := ds.StatsInfo()
+				bound := ds.FTSQueryInfo()
+				_, _, err := ds.PredicatePushDown(ds.AllConds)
+				require.NoError(t, err)
+				require.NoError(t, ds.FTSResolveError())
+				require.Same(t, stats, ds.StatsInfo(), "unchanged pushdown must preserve cached stats")
+				require.Same(t, bound, ds.FTSQueryInfo())
 				checked = true
 			}
 			for _, child := range plan.Children() {

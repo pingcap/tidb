@@ -88,9 +88,7 @@ func buildFullTextIndexExtra(ctx expression.EvalContext, path *util.AccessPath, 
 	// necessarily evaluated inside the inverted engine before its TopK.
 	canPushTopK := len(path.TableFilters) == 0
 	for _, cond := range handleConds {
-		if !slices.ContainsFunc(path.AccessConds, func(access expression.Expression) bool {
-			return access.Equal(ctx, cond)
-		}) {
+		if !path.IsFTSAccessCond(ctx, cond) {
 			canPushTopK = false
 			break
 		}
