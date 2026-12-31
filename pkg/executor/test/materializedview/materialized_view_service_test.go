@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/mvservice"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -38,11 +39,45 @@ import (
 func TestMaterializedViewServiceAutomaticMaintenance(t *testing.T) {
 	t.Run("refresh_and_purge", testMaterializedViewServiceAutomaticRefreshAndPurge)
 	t.Run("stale_refresh", testMaterializedViewServiceStaleRefresh)
+	t.Run("recreated_view", testMaterializedViewServiceRecreatedView)
 	t.Run("repair_missing_next", testMaterializedViewServiceRepairMissingNext)
 	t.Run("no_pending", testMaterializedViewServiceNoPending)
 	t.Run("locked_schedule_state", testMaterializedViewServiceLockedScheduleState)
 	t.Run("terminal_next", testMaterializedViewServiceTerminalNext)
 	t.Run("mlog_analyze", testMaterializedViewServiceMLogAnalyze)
+}
+
+func testMaterializedViewServiceRecreatedView(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (g int not null, v int not null)")
+	tk.MustExec("create materialized view log on t (g, v)")
+	createView := func() int64 {
+		tk.MustExec(`create materialized view mv (g, s, c) refresh fast next date_add(now(), interval 2 hour)
+			attributes='mview_alert_refresh_failed=yes' as select g, sum(v), count(*) from t group by g`)
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+		require.NoError(t, err)
+		return tbl.Meta().ID
+	}
+
+	// MVService resolved the name before the view was dropped and recreated.
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnMViewMaintenance)
+	oldID := createView()
+	ctx = mvservice.WithScheduledRefreshID(ctx, oldID)
+	tk.MustExec("drop materialized view mv")
+	newID := createView()
+	require.NotEqual(t, oldID, newID)
+
+	// A late ID check would hit NOWAIT and report a failure on the replacement.
+	tk.MustExec("begin pessimistic")
+	tk.MustQuery("select MVIEW_ID from mysql.tidb_mview_refresh_info where MVIEW_ID=? for update", newID).Check(testkit.Rows(fmt.Sprint(newID)))
+	_, _, err := tk.Session().GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, "refresh materialized view test.mv fast")
+	tk.MustExec("rollback")
+	assert.NoError(t, err)
+	tk.MustQuery(`select
+		(select count(*) from mysql.tidb_mview_refresh_hist where MVIEW_ID=? and REFRESH_METHOD='fast auto'),
+		(select count(*) from mysql.tidb_mview_refresh_alert where MVIEW_ID=?)`, newID, newID).Check(testkit.Rows("0 0"))
 }
 
 func testMaterializedViewServiceStaleRefresh(t *testing.T) {

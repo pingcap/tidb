@@ -450,6 +450,11 @@ func resolveMVLogIdentityByID(
 
 type scheduledRefreshIDKey struct{}
 
+// WithScheduledRefreshID binds a scheduled FAST statement to the MV that was dispatched.
+func WithScheduledRefreshID(ctx context.Context, mviewID int64) context.Context {
+	return context.WithValue(ctx, scheduledRefreshIDKey{}, mviewID)
+}
+
 // ScheduledRefreshID identifies the MV dispatched by the scheduler. Other
 // internal SQL can request an explicit refresh independent of the schedule.
 func ScheduledRefreshID(ctx context.Context) (int64, bool) {
@@ -511,7 +516,7 @@ func (*serviceHelper) RefreshMV(ctx context.Context, sysSessionPool basic.Sessio
 	}
 	defer restoreRefreshSessionVars()
 
-	refreshCtx := context.WithValue(ctx, scheduledRefreshIDKey{}, mviewID)
+	refreshCtx := WithScheduledRefreshID(ctx, mviewID)
 	if _, err = execRCRestrictedSQLWithSession(refreshCtx, sctx, refreshMVSQL, []any{schemaName, mviewName}); err != nil {
 		if isMVTaskCanceledManually(err) {
 			return time.Time{}, errMVTaskCanceledManually

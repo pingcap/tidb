@@ -414,6 +414,13 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	if err != nil {
 		return err
 	}
+	// The name may now refer to a new MV. Skip the old task before taking
+	// locks or registering the failure handler for the replacement.
+	scheduledID, scheduled := mvservice.ScheduledRefreshID(kctx)
+	if scheduled && scheduledID != tblInfo.ID {
+		applyMVRefreshStmtResult(e.Ctx().GetSessionVars().StmtCtx, newMVRefreshStmtResultFromWriteCounts(0, 0, 0))
+		return nil
+	}
 	if refreshMode != ast.RefreshMaterializedViewModeCompleteOutOfPlace {
 		if err := activateSchemaReadOnlyWrite(e.Ctx(), tblInfo); err != nil {
 			return err
@@ -735,7 +742,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	}
 	// The queued time can be stale after a metadata reload or a failed NEXT
 	// readback following a commit. Recheck under the row lock before writing history.
-	if scheduledID, ok := mvservice.ScheduledRefreshID(kctx); ok && (scheduledID != mviewID || !lockedRefreshInfo.refreshDue) {
+	if scheduled && !lockedRefreshInfo.refreshDue {
 		applyMVRefreshStmtResult(e.Ctx().GetSessionVars().StmtCtx, newMVRefreshStmtResultFromWriteCounts(0, 0, 0))
 		return nil
 	}
