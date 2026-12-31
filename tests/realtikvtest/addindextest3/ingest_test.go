@@ -905,33 +905,35 @@ func TestAddIndexBackfillLostTempIndexValues(t *testing.T) {
 	tk1 := testkit.NewTestKit(t, store)
 	tk1.MustExec("use addindexlit;")
 
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAddIndexScan", func() {
+	var beforeScanErr, beforeMergeErr error
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAddIndexScan", sync.OnceFunc(func() {
 		_, err := tk1.Exec("insert into t values (2, 0);")
 		assert.NoError(t, err)
 		_, err = tk1.Exec("delete from t where id = 1;")
 		assert.NoError(t, err)
-		_, err = tk1.Exec("insert into t values (3, 0);")
-		assert.NoError(t, err)
+		// Deleting row 1 must not hide row 2's pending insert for b = 0.
+		_, beforeScanErr = tk1.Exec("insert into t values (3, 0);")
 		_, err = tk1.Exec("delete from t where id = 2;")
 		assert.NoError(t, err)
-	})
+		// Reuse the original handle so the backfill scan includes it.
+		_, err = tk1.Exec("insert into t values (1, 0);")
+		assert.NoError(t, err)
+	}))
 
 	beforeIngestOnce := sync.Once{}
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/ingest/beforeBackendIngest", func() {
 		beforeIngestOnce.Do(func() {
-			_, err := tk1.Exec("insert into t(id) values (4);")
+			// The insert must preserve the delete so merge can remove the backfilled key for row 1.
+			_, err := tk1.Exec("delete from t where id = 1;")
 			assert.NoError(t, err)
-			_, err = tk1.Exec("delete from t where id = 3;")
+			_, err = tk1.Exec("insert into t(id) values (4);")
 			assert.NoError(t, err)
 		})
 	})
-	var rows [][]any
 	beforeMergeOnce := sync.Once{}
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", func() {
 		beforeMergeOnce.Do(func() {
-			rows = tk1.MustQuery("select * from t use index();").Rows()
-			_, err := tk1.Exec("insert into t values (3, 0);")
-			assert.NoError(t, err)
+			_, beforeMergeErr = tk1.Exec("insert into t values (3, 0);")
 		})
 	})
 
@@ -940,11 +942,47 @@ func TestAddIndexBackfillLostTempIndexValues(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex"))
 	})
 
-	tk.MustGetErrMsg("alter table t add unique index idx(b);", "[kv:1062]Duplicate entry '0' for key 't.idx'")
-	require.Len(t, rows, 1)
-	require.Equal(t, rows[0][0].(string), "4")
-
+	tk.MustExec("alter table t add unique index idx(b);")
+	const duplicateErr = "[kv:1062]Duplicate entry '0' for key 't.idx'"
+	require.EqualError(t, beforeScanErr, duplicateErr)
+	require.EqualError(t, beforeMergeErr, duplicateErr)
+	tk.MustQuery("select * from t force index(idx);").Check(testkit.Rows("4 0"))
 	tk.MustExec("admin check table t;")
+}
+
+func TestAddIndexDoubleWritePreservesPendingInsert(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("DXF is always enabled on nextgen")
+	}
+	store := realtikvtest.CreateMockStoreAndSetup(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("drop database if exists addindexlit")
+	tk.MustExec("create database addindexlit")
+	tk.MustExec("use addindexlit")
+	tk.MustExec("set global tidb_ddl_enable_fast_reorg = on")
+	tk.MustExec("set global tidb_enable_dist_task = 0")
+	tk.MustExec("create table t(id int primary key, b int not null)")
+	tk.MustExec("insert into t values (1, 0)")
+
+	tk1 := testkit.NewTestKit(t, store)
+	tk1.MustExec("use addindexlit")
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeGetChunk", sync.OnceFunc(func() {
+		// The scan snapshot includes row 1, but even a partial ingest cannot have written its key yet.
+		_, err := tk1.Exec("insert into t values (4, 0)")
+		assert.NoError(t, err)
+		_, err = tk1.Exec("delete from t where id = 1")
+		assert.NoError(t, err)
+	}))
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", sync.OnceFunc(func() {
+		// The delete matches the backfilled owner, so ReadyToMerge accepts this double write.
+		_, err := tk1.Exec("insert into t values (3, 0)")
+		assert.NoError(t, err)
+	}))
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex", "return(false)")
+
+	// Merge must still see row 4's pending insert conflicting with row 3's normal entry.
+	tk.MustGetErrMsg("alter table t add unique index idx(b)", "[kv:1062]Duplicate entry '0' for key 't.idx'")
+	tk.MustQuery("select * from t order by id").Check(testkit.Rows("3 0", "4 0"))
 }
 
 func TestAddIndexInsertSameOriginIndexValue(t *testing.T) {
