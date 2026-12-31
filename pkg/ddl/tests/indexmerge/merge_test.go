@@ -345,9 +345,18 @@ func TestAddIndexMergeDeleteUniqueOnWriteOnly(t *testing.T) {
 			assert.NoError(t, err)
 			_, err = tk1.Exec("delete from t where b = 7;")
 			assert.NoError(t, err)
+			// The delete of (1, 1) must not hide the pending insert of (1, 8).
+			_, err = tk1.Exec("insert into t values (1, 8)")
+			assert.NoError(t, err)
+			_, err = tk1.Exec("delete from t where b = 1")
+			assert.NoError(t, err)
+			_, err = tk1.Exec("insert ignore into t values (1, 9)")
+			assert.NoError(t, err)
+			assert.Zero(t, tk1.Session().AffectedRows())
 		}
 	})
 	tk.MustExec("alter table t add unique index idx(a);")
+	tk.MustQuery("select b from t where a = 1").Check(testkit.Rows("8"))
 	tk.MustExec("admin check table t;")
 }
 

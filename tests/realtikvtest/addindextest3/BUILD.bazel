@@ -11,7 +11,11 @@ go_test(
         "temp_index_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 37,
+=======
+    shard_count = 44,
+>>>>>>> aad66c6b015 (table: fix missed duplicates after a delete during fast ADD UNIQUE INDEX (#75742))
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",
