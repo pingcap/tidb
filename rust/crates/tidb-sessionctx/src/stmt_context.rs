@@ -708,7 +708,7 @@ impl CachedStmtCtx {
                     memory,
                     session,
                 );
-                return StmtContext(arc_data, handles);
+                return StmtContext(arc_data, handles, None);
             }
         }
 
@@ -753,7 +753,7 @@ impl CachedStmtCtx {
         if !matches!(statement_class, StatementClass::Select) {
             data.set_strict_sql_mode(strict_sql_mode);
         }
-        StmtContext(Shared::new(data), handles)
+        StmtContext(Shared::new(data), handles, None)
     }
 }
 
@@ -1109,11 +1109,17 @@ impl StmtCells {
     }
 }
 
-/// The statement's shared data and its handles into the session's observation
-/// of it. Every executor keeps a context, so it is two pointers and a copy
-/// counts two references, however much a statement carries.
+/// The statement's shared data, its handles into the session's observation
+/// of it, and the store its readers use instead of the statement's
+/// ([`StmtContext::statement_read_view`]). Every executor keeps a context, so
+/// it is a few pointers and a copy counts references, however much a
+/// statement carries.
 #[derive(Clone)]
-pub struct StmtContext(Shared<StmtContextData>, Option<Arc<StatementHandles>>);
+pub struct StmtContext(
+    Shared<StmtContextData>,
+    Option<Arc<StatementHandles>>,
+    Option<Arc<dyn tidb_kv::storage::TableStorage>>,
+);
 
 impl Default for StmtContext {
     /// Go `NewStmtCtx`'s error levels, over zero values.
@@ -1125,7 +1131,7 @@ impl Default for StmtContext {
             truncate: levels.get(ErrGroup::Truncate),
             ..StmtContextData::default()
         };
-        Self(Shared::new(data), None)
+        Self(Shared::new(data), None, None)
     }
 }
 
@@ -2876,9 +2882,6 @@ pub struct StmtContextData {
     txn_cached_tables: tidb_tblctx::temporary_table::CachedTables,
     /// Go `sctx.Txn()`, see [`StmtContextSessionState::txn_store`].
     txn_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
-    /// The statement's for-update store while [`Self::txn_store`] is its
-    /// read-timestamp view ([`StmtContext::statement_read_view`]).
-    for_update_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
     /// Go `!SessionVars.InRestrictedSQL && SessionVars.PrimaryKeyRequired`
     /// (`@@sql_require_primary_key`), which `NewMetaBuildContextWithSctx`
     /// hands to DDL as `WithPrimaryKeyRequired`.
@@ -3245,7 +3248,6 @@ impl StmtContextData {
         self.protected_table_mode = None;
         self.prepared_params = None;
         self.txn_store = None;
-        self.for_update_store = None;
         self.txn_plan_advisor = None;
         self.hypo_indexes = None;
         self.hypo_tiflash_replicas = None;
@@ -4459,7 +4461,6 @@ statement_context_fields! {
             txn_temporary_tables: session.txn_temporary_tables,
             txn_cached_tables: session.txn_cached_tables,
             txn_store: session.txn_store,
-            for_update_store: None,
             primary_key_required: false,
             enable_check_constraint: false,
             enable_mview: false,
@@ -4599,6 +4600,7 @@ impl StmtContext {
                 session,
             )),
             handles,
+            None,
         )
     }
 
@@ -6652,7 +6654,7 @@ impl StmtContext {
     /// place.
     #[must_use]
     pub fn for_deferred_rendering(&self) -> Self {
-        Self(self.0.clone(), None)
+        Self(self.0.clone(), None, None)
     }
 
     /// Records every coprocessor response this statement reads in `stats`
@@ -8168,50 +8170,51 @@ impl StmtContext {
     /// write through; `None` for a statement no session runs.
     #[must_use]
     pub fn txn_store(&self) -> Option<Arc<dyn tidb_kv::storage::TableStorage>> {
-        self.txn_store.clone()
+        self.readers_store().cloned()
     }
 
     /// [`Self::txn_store`] borrowed, for a caller that only reads through it.
     #[must_use]
     pub fn txn_store_ref(&self) -> Option<&dyn tidb_kv::storage::TableStorage> {
-        self.txn_store.as_deref()
+        self.readers_store().map(|store| &**store)
+    }
+
+    /// The store this context's readers use: its read view, or else the
+    /// statement's own.
+    fn readers_store(&self) -> Option<&Arc<dyn tidb_kv::storage::TableStorage>> {
+        self.2.as_ref().or(self.txn_store.as_ref())
     }
 
     /// Go `executorBuilder.getSnapshot` outside `inSelectLockStmt` (and the
     /// insert / update / delete flags): this statement with its readers on the
     /// read-timestamp view of its store, when the statement reads at two
-    /// timestamps; [`Self::for_update_view`] returns to the for-update store.
+    /// timestamps; [`Self::for_update_view`] returns to the statement's own.
     #[must_use]
     pub fn statement_read_view(&self) -> Option<Self> {
-        let store = self.txn_store.as_ref()?;
-        let view = store.statement_read_view()?;
-        let mut ctx = self.clone();
-        let data = &mut ctx.0;
-        data.for_update_store = data.txn_store.replace(Arc::from(view));
-        Some(ctx)
+        let view = self.readers_store()?.statement_read_view()?;
+        Some(Self(self.0.clone(), self.1.clone(), Some(Arc::from(view))))
     }
 
     /// This statement with its readers on the snapshot it has now, whatever
     /// transaction it goes on in ([`tidb_kv::storage::TableStorage::own_snapshot_view`]).
     #[must_use]
     pub fn own_snapshot_view(&self) -> Option<Self> {
-        let view = self.txn_store.as_ref()?.own_snapshot_view()?;
+        let view = Arc::from(self.readers_store()?.own_snapshot_view()?);
         let mut ctx = self.clone();
-        ctx.0.txn_store = Some(Arc::from(view));
+        if ctx.2.is_some() {
+            ctx.2 = Some(view);
+        } else {
+            ctx.0.txn_store = Some(view);
+        }
         Some(ctx)
     }
 
     /// Go `executorBuilder.getSnapshot` inside `inSelectLockStmt`: this
-    /// statement on its for-update store, when [`Self::statement_read_view`]
-    /// moved its readers off it.
+    /// statement on its own store, the for-update one, when
+    /// [`Self::statement_read_view`] moved its readers off it.
     #[must_use]
     pub fn for_update_view(&self) -> Option<Self> {
-        let store = self.for_update_store.clone()?;
-        let mut ctx = self.clone();
-        let data = &mut ctx.0;
-        data.txn_store = Some(store);
-        data.for_update_store = None;
-        Some(ctx)
+        self.2.is_some().then(|| Self(self.0.clone(), self.1.clone(), None))
     }
 
     /// The statement runs over `store`, as Go's `sctx.Txn()` (a test
@@ -8219,6 +8222,7 @@ impl StmtContext {
     #[must_use]
     pub fn with_txn_store(mut self, store: Box<dyn tidb_kv::storage::TableStorage>) -> Self {
         self.txn_store = Some(Arc::from(store));
+        self.2 = None;
         self
     }
 

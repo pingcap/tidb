@@ -69,6 +69,32 @@ use tidb_kv::Key;
         table
     }
 
+    /// Go `executorBuilder.getSnapshot`: a reader outside a locking subtree
+    /// reads at the statement's read timestamp, one inside it at the
+    /// for-update timestamp. Both are contexts over the statement's own data,
+    /// not copies of it.
+    #[test]
+    fn a_read_view_changes_the_store_and_shares_the_statement() {
+        let slot = Arc::new(SwappableSnapshot::new());
+        let ctx = crate::StmtContext::default()
+            .with_txn_store(Box::new(storage(&[(b"k", b"for update")]).0.with_read_view_slot(Arc::clone(&slot))));
+        assert!(ctx.statement_read_view().is_none() && ctx.for_update_view().is_none());
+        let read = Arc::new(SharedMockSnapshot::new(MockSnapshot {
+            data: [(b"k".to_vec(), b"read".to_vec())].into(),
+            ..MockSnapshot::default()
+        }));
+        assert!(slot.bind(read).is_none());
+
+        let value = |ctx: &crate::StmtContext| ctx.txn_store_ref().unwrap().get(&key(b"k")).unwrap();
+        let reader = ctx.statement_read_view().unwrap();
+        let locker = reader.clone().for_update_view().unwrap();
+        assert_eq!((value(&ctx), value(&reader), value(&locker)), (b"for update".to_vec(), b"read".to_vec(), b"for update".to_vec()));
+        assert!(locker.for_update_view().is_none());
+        for view in [&reader, &locker] {
+            assert!(std::ptr::eq(&raw const **view, &raw const *ctx));
+        }
+    }
+
     #[test]
     fn table_mutation_batch_pessimistic_update_defers_destination_check() {
         use tidb_table::tables::TableHandle;
