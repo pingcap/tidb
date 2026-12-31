@@ -2155,7 +2155,7 @@ func TestMultiSchemaChangeDependencyMView(t *testing.T) {
 	tk.MustExec("set tidb_mview_enable=on")
 	tk.MustExec("create table t(a int not null,b int not null,index ia(a))")
 	tk.MustExec("create materialized view log on t(a,b)")
-	tk.MustExec("create materialized view mv(a,minb,cnt) refresh fast next now() as select a,min(b),count(1) from t group by a")
+	tk.MustExec("create materialized view mv(a,minb,cnt) refresh fast next now() + interval 1 hour as select a,min(b),count(1) from t group by a")
 	require.ErrorContains(t, tk.ExecToErr("alter table t add c int,add index ic(c),drop index ia"), "required by materialized view")
 	tk.MustExec("alter table t add c int,add index iac(a,c),drop index ia")
 	require.ErrorContains(t, tk.ExecToErr("alter table t add d int, alter index iac invisible"), "required by materialized view")

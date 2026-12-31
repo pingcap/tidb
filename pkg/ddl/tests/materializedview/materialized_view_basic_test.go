@@ -375,8 +375,16 @@ func TestCreateMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 		err = tk.ExecToErr("create materialized view mv_bad_time (a, s, cnt) refresh fast " + schedule + " as select a, sum(b), count(1) from t group by a")
 		require.ErrorContains(t, err, "Invalid JSON text")
 	}
+	for _, schedule := range []string{
+		"next timestamp '2020-01-01 00:00:00'",
+		"next now()",
+		"start with now() + interval 1 hour next now(6)",
+	} {
+		err = tk.ExecToErr("create materialized view mv_bad_time (a, s, cnt) refresh fast " + schedule + " as select a, sum(b), count(1) from t group by a")
+		require.ErrorContains(t, err, "REFRESH NEXT expression that evaluates to the current time or earlier")
+	}
 	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='create materialized view'").Rows())
-	tk.MustExec("create materialized view mv_date_schedule (a, s, cnt) refresh fast next cast('2030-01-02' as date) as select a, sum(b), count(1) from t group by a")
+	tk.MustExec("create materialized view mv_date_schedule (a, s, cnt) refresh fast next cast('2099-01-02' as date) as select a, sum(b), count(1) from t group by a")
 	tk.MustExec("create materialized view mv_current_date_schedule (a, s, cnt) refresh fast start with current_date next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
 	tk.MustExec("create materialized view mv_ok (a, s, cnt) refresh fast start with now() next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
 }
@@ -440,6 +448,11 @@ func TestAlterMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 
 	err := tk.ExecToErr("alter materialized view mv refresh next 300")
 	require.ErrorContains(t, err, "REFRESH NEXT expression must return DATE/DATETIME/TIMESTAMP")
+	for _, next := range []string{"now()", "now() - interval 1 minute"} {
+		err = tk.ExecToErr("alter materialized view mv refresh next " + next)
+		require.ErrorContains(t, err, "REFRESH NEXT expression that evaluates to the current time or earlier")
+	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='alter materialized view refresh'").Rows())
 
 	err = tk.ExecToErr("alter materialized view mv refresh start with 1 next date_add(now(), interval 1 hour)")
 	require.ErrorContains(t, err, "REFRESH START WITH expression must return DATE/DATETIME/TIMESTAMP")
@@ -465,7 +478,7 @@ func TestAlterMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 		})
 	}
 
-	tk.MustExec("alter materialized view mv refresh next cast('2030-01-02' as date)")
+	tk.MustExec("alter materialized view mv refresh next cast('2099-01-02' as date)")
 	tk.MustExec("alter materialized view mv refresh start with current_date next date_add(now(), interval 1 hour)")
 	tk.MustExec("alter materialized view mv refresh start with now() next date_add(now(), interval 1 hour)")
 }
@@ -754,6 +767,10 @@ func TestCreateMaterializedViewRefreshInfoNextUnixSecondsDerivation(t *testing.T
 func TestCreateMaterializedViewRefreshInfoNextUnixSecondsUsesUTC(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
+	// Keep the fixed UTC and DST test dates in the future.
+	const injectNowFailpoint = "github.com/pingcap/tidb/pkg/expression/injectNow"
+	require.NoError(t, failpoint.Enable(injectNowFailpoint, "return(1609459200)"))
+	defer func() { require.NoError(t, failpoint.Disable(injectNowFailpoint)) }()
 	tk.MustExec("use test")
 	tk.MustExec("set time_zone = '+08:00'")
 	tk.MustExec("create table t (a int not null, b int not null)")
@@ -794,9 +811,7 @@ func TestCreateMaterializedViewRefreshInfoNextUnixSecondsUsesUTC(t *testing.T) {
 		getMViewID("mv_utc_now"),
 	)).Check(testkit.Rows("1 1"))
 
-	const injectNowFailpoint = "github.com/pingcap/tidb/pkg/expression/injectNow"
 	require.NoError(t, failpoint.Enable(injectNowFailpoint, "return(1636275480)"))
-	defer func() { require.NoError(t, failpoint.Disable(injectNowFailpoint)) }()
 	tk.MustExec("set time_zone = 'America/Los_Angeles'")
 	tk.MustExec("create materialized view mv_dst_fallback (a, s, cnt) refresh fast next date_add(now(), interval 5 minute) as select a, sum(b), count(1) from t group by a")
 	tk.MustQuery(fmt.Sprintf(

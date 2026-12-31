@@ -109,7 +109,7 @@ func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNod
 
 // Validate both clauses before submitting DDL. A future or NULL START WITH
 // can skip NEXT when the worker computes the first run.
-func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode) error {
+func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode, requireFutureNext bool) error {
 	if startExpr == "" && nextExpr == "" {
 		return nil
 	}
@@ -121,19 +121,35 @@ func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.
 	restore := expression.SetMaterializedScheduleEvalSession(sctx, sqlMode)
 	defer restore()
 	// Refresh the statement timestamp cached by the pooled session.
-	if _, err := loadCreateMaterializedViewScheduleNow(e.ctx, sess.NewSession(sctx)); err != nil {
+	now, err := loadCreateMaterializedViewScheduleNow(e.ctx, sess.NewSession(sctx))
+	if err != nil {
 		return errors.Trace(err)
 	}
-	for _, expr := range []string{startExpr, nextExpr} {
+	eval := func(expr string) (*int64, error) {
 		if expr == "" {
-			continue
+			return nil, nil
 		}
 		at, err := expression.EvalMaterializedScheduleExpr(sctx, expr, sqlMode)
 		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		return expression.MaterializedScheduleTimeToUnixSeconds(at)
+	}
+	if _, err := eval(startExpr); err != nil {
+		return errors.Trace(err)
+	}
+	next, err := eval(nextExpr)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if requireFutureNext && next != nil {
+		// Compare at the same precision as NEXT_REFRESH_UNIX_SECONDS.
+		evalTime, err := now.GoTime(time.UTC)
+		if err != nil {
 			return errors.Trace(err)
 		}
-		if _, err := expression.MaterializedScheduleTimeToUnixSeconds(at); err != nil {
-			return errors.Trace(err)
+		if *next <= evalTime.Unix() {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REFRESH NEXT expression that evaluates to the current time or earlier")
 		}
 	}
 	return nil
