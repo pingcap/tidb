@@ -343,6 +343,18 @@ impl RetryClientTrait for PdClient {
             .map_err(gc_error)
     }
 
+    /// Go's mock PD client has one `UpdateServiceGCSafePoint`: the store's
+    /// keyspace never reaches it.
+    async fn update_service_safe_point_v2(
+        self: Arc<Self>,
+        _keyspace_id: u32,
+        service_id: String,
+        ttl: i64,
+        safe_point: u64,
+    ) -> Result<u64> {
+        self.update_service_gc_safe_point(service_id, ttl, safe_point).await
+    }
+
     /// Go `GetAllKeyspaces`.
     async fn get_all_keyspaces(&self, start_id: u32, limit: u32) -> Result<Vec<KeyspaceMeta>> {
         Ok(self.keyspaces.get_all_keyspaces(start_id, limit))

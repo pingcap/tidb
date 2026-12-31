@@ -78,4 +78,6 @@ pub trait ResourceGroupsController: Send + Sync {
 pub type SessionPool = dyn tidb_syssession::SessionPool<dyn tidb_syssession::SessionContext>;
 
 #[cfg(test)]
+tidb_planner_init::link!();
+#[cfg(test)]
 mod tests;

@@ -40,7 +40,7 @@ use tidb_unistore_tikv::region_manager::MockRegionManager;
 use tikv_client::oracle::oracles::MockOracle;
 use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta};
 use tikv_client::proto::{kvrpcpb, metapb};
-use tikv_client::request::{MAX_KEYSPACE_ID, NULL_KEYSPACE_ID};
+use tikv_client::request::MAX_KEYSPACE_ID;
 use tikv_client::transaction::gc::{
     new_gc_resolve_lock_max_backoffer, resolve_locks_for_range, BaseRegionLockResolver,
     KeyLocation, RegionLockResolver, SharedBackoffer,
@@ -750,7 +750,7 @@ fn test_prepare_gc() {
     assert_ne!(0, last_txn_safe_point);
     s.mock_pd()
         .gc_states()
-        .get_gc_states_client(NULL_KEYSPACE_ID)
+        .get_gc_states_client(s.job().keyspace_id)
         .set_gc_barrier("a", last_txn_safe_point, Duration::MAX)
         .unwrap();
     s.add_offset(40 * MINUTE);
