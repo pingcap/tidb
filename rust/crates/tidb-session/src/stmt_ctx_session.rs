@@ -134,8 +134,8 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.cost_env_cache
     }
 
-    fn current_sql_digest_key_ref(&self) -> &String {
-        &self.current_sql_digest_key
+    fn mem_arbitrator_digest_id(&self) -> u64 {
+        self.mem_arbitrator_digest_id
     }
 
     fn executor_first_run_breakpoint_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {

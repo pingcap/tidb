@@ -26,6 +26,13 @@ mod full_flow;
 const NO_WAIT_AVERSE: bool = false;
 const REQUIRE_PRIVILEGE: bool = true;
 
+/// Go `buildDigestIDForTest`.
+fn build_digest_id(parts: &[&str]) -> u64 {
+    let mut builder = crate::DigestIdBuilder::default();
+    parts.iter().for_each(|part| builder.add_string(part));
+    builder.sum64()
+}
+
 type CbMap = Arc<Mutex<HashMap<u64, i32>>>;
 
 struct HelperForTest {

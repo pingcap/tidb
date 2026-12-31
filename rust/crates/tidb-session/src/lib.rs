@@ -569,18 +569,10 @@ pub struct Session {
     /// statement tracker after execution; this slot lets the result keep the
     /// same tracker the executor used.
     statement_result_authority: std::cell::RefCell<Option<ResultMaterializationAuthority>>,
-    /// Go `digestKey := normalizedSQL` (`session.go`, the arbitrator
-    /// registration): the current statement's normalized text, which keys
-    /// the memory arbitrator's digest profile so a repeat of the same
-    /// statement reserves its previous peak up front. It uses ordinary
-    /// normalization of the original SQL, including for cached point reads;
-    /// no AST restoration or binding-specific database qualification is needed.
-    /// It is computed only while the arbitrator is enabled.
-    current_sql_digest_key: String,
-    /// The running statement's normalized text, computed once at statement
-    /// start with its digest (Go `StatementContext.SQLDigest`) and consumed by the
-    /// memory arbitration key; `None` when arbitration is off.
-    statement_normalized_sql: Option<String>,
+    /// Go `ExecuteStmt`'s `digestID`: the memory arbitrator's profile of the
+    /// current statement, by which a repeat of it reserves its previous peak
+    /// up front. It is computed only while the arbitrator is enabled.
+    mem_arbitrator_digest_id: u64,
     statement_observation: Option<tidb_executor::exec_stmt_observation::StatementObservation>,
     /// Whether the running statement's record set was detached for a lazy
     /// cursor (Go `execStmtResult.TryDetach`): only its `finishStmt` runs,
@@ -1229,8 +1221,7 @@ impl Session {
                 0,
             ),
             statement_result_authority: std::cell::RefCell::new(None),
-            current_sql_digest_key: String::new(),
-            statement_normalized_sql: None,
+            mem_arbitrator_digest_id: tidb_memory::INVALID_DIGEST_ID,
             statement_observation: None,
             statement_detached: false,
             statement_is_staleness: false,
@@ -3334,23 +3325,11 @@ impl Session {
         // than in one front end's command loop.
         // The process registry reuses the server-held PREPARE digest, and
         // normalizes ordinary statements only when it publishes a new one.
-        // Materialize normalized SQL here only when memory arbitration needs
-        // the text as well; pass its digest through to avoid a second hash.
-        let arbitrated = self.session_memory.arbitrator_enabled();
         let observation = self.current_statement_observation_identity(sql);
         // Go publishes `stmtNode.Text()` (`SetProcessInfo`).
         let text = self.statement_text(sql);
-        let normalized = arbitrated.then(|| {
-            observation.map_or_else(
-                || normalize_statement_digest(&text),
-                |(normalized, digest)| (normalized.to_owned(), digest.clone()),
-            )
-        });
         if let Some(guard) = &self.process {
-            let digest = normalized
-                .as_ref()
-                .map(|(_, digest)| digest.shared_str())
-                .or_else(|| observation.map(|(_, digest)| digest.shared_str()));
+            let digest = observation.map(|(_, digest)| digest.shared_str());
             // Go reads these off typed `SessionVars` fields; the snapshot is
             // their parsed form, refreshed only when the variable table
             // changes, so a statement start does not re-parse five values.
@@ -3371,11 +3350,6 @@ impl Session {
                 },
             );
         }
-        self.statement_normalized_sql = if arbitrated {
-            normalized.map(|(text, _)| text)
-        } else {
-            None
-        };
     }
 
     /// Go `SessionVars.MemDBFootprint`: the transaction buffer's memory tracker.
@@ -3711,15 +3685,15 @@ mod session_source_tests {
         let arbitrator = tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoRecorder));
         arbitrator.set_work_mode(tidb_memory::ArbitratorWorkMode::Standard);
         session.set_mem_arbitrator(arbitrator.clone());
+        let digest_id = |sql: &str, db: &str| {
+            crate::dispatch::build_mem_arbitrator_digest_id(&tidb_parser::normalize_digest(sql).0, db)
+        };
         for sql in [
             "SELECT id FROM t WHERE id IN (1, 2)",
             "SELECT /* comment */ id AS n FROM t WHERE id = 1",
         ] {
             session.run(sql).unwrap();
-            assert_eq!(
-                session.current_sql_digest_key,
-                tidb_parser::normalize_digest(sql).0
-            );
+            assert_eq!(session.mem_arbitrator_digest_id, digest_id(sql, "test"));
         }
         // An EXECUTE's key is its prepared statement's digest.
         let sql = "SELECT id FROM t WHERE id = ?";
@@ -3727,13 +3701,16 @@ mod session_source_tests {
         session.run("SET @id = 1").unwrap();
         session.run("SELECT 7").unwrap();
         session.run("EXECUTE s USING @id").unwrap();
-        assert_eq!(
-            session.current_sql_digest_key,
-            tidb_parser::normalize_digest(sql).0
-        );
+        assert_eq!(session.mem_arbitrator_digest_id, digest_id(sql, "test"));
+        // Another database's statement of the same text has its own profile.
+        session.run("CREATE DATABASE Other").unwrap();
+        session.run("USE Other").unwrap();
+        session.run("SELECT 1").unwrap();
+        assert_eq!(session.mem_arbitrator_digest_id, digest_id("SELECT 1", "other"));
+        assert_ne!(session.mem_arbitrator_digest_id, digest_id("SELECT 1", "test"));
         arbitrator.set_work_mode(tidb_memory::ArbitratorWorkMode::Disable);
         session.run("SELECT 2").unwrap();
-        assert!(session.current_sql_digest_key.is_empty());
+        assert_eq!(session.mem_arbitrator_digest_id, tidb_memory::INVALID_DIGEST_ID);
     }
 
     #[test]

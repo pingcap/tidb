@@ -797,7 +797,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             disk_tracker,
             snapshot.arbitrator_wait_averse,
             snapshot.arbitrator_reserved,
-            &self.current_sql_digest_key_ref(),
+            self.mem_arbitrator_digest_id(),
         );
         self.publish_statement_context(memory.stmt_tracker());
         ResultMaterializationAuthority::new(
@@ -2118,8 +2118,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn in_execute_ref(&self) -> &bool;
     /// Go `SessionVars` / `StmtCtx` state `cost_env_cache`, read.
     fn cost_env_cache_ref(&self) -> &std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>;
-    /// Go `SessionVars` / `StmtCtx` state `current_sql_digest_key`, read.
-    fn current_sql_digest_key_ref(&self) -> &String;
+    /// Go `ExecuteStmt`'s `digestID`: the statement's memory-arbitration profile.
+    fn mem_arbitrator_digest_id(&self) -> u64;
     /// Go `SessionVars` / `StmtCtx` state `executor_first_run_breakpoint`, read.
     fn executor_first_run_breakpoint_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
     /// Go `StmtCtx.RunawayChecker` of the running statement.

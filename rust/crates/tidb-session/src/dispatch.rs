@@ -175,6 +175,19 @@ fn cached_query(stmt: &Stmt) -> &tidb_ast::QueryStmt {
     query
 }
 
+/// Go `buildMemArbitratorDigestID`: the digest profile of a normalized
+/// statement in the database it runs in.
+pub(crate) fn build_mem_arbitrator_digest_id(normalized_sql: &str, current_db: &str) -> u64 {
+    if normalized_sql.is_empty() {
+        return tidb_memory::INVALID_DIGEST_ID;
+    }
+    let mut builder = tidb_memory::DigestIdBuilder::default();
+    builder.add_string("db");
+    builder.add_string(&tidb_hack::go_to_lower_cow(current_db));
+    builder.add_string(normalized_sql);
+    builder.sum64()
+}
+
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
 /// `used` records whether the schema still matched while the catalog was
 /// locked; a moved schema falls through to ordinary physical planning.
@@ -1140,7 +1153,7 @@ impl Session {
         let started = tidb_goruntime::time::Instant::now();
         let cache_hit = execution.cache_hit();
         let parameters = execution.parameters();
-        self.set_statement_arbitration_key(prepared.sql());
+        self.set_mem_arbitrator_digest_id(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
@@ -2297,17 +2310,18 @@ impl Session {
         self.finish_statement_execution(result)
     }
 
-    // Go keys memory arbitration by StatementContext.SQLDigest's normalized
-    // OriginalSQL, not binding normalization of a restored AST. The caller
-    // supplies PREPARE's original text, so bound values do not change the key.
-    fn set_statement_arbitration_key(&mut self, sql: &str) {
-        self.current_sql_digest_key = if self.session_memory.arbitrator_enabled() {
-            // `begin_statement_execution` normalized this statement already.
-            self.statement_normalized_sql
-                .take()
-                .unwrap_or_else(|| tidb_parser::normalize(sql, tidb_parser::RedactionMode::Enabled))
+    /// Go `ExecuteStmt`'s `digestID`, over `StatementContext.SQLDigest`'s
+    /// normalized text of `sql`. The caller supplies PREPARE's original text,
+    /// so bound values do not change the ID.
+    fn set_mem_arbitrator_digest_id(&mut self, sql: &str) {
+        self.mem_arbitrator_digest_id = if self.session_memory.arbitrator_enabled() {
+            let normalized = match self.current_statement_observation_identity(sql) {
+                Some((normalized, _)) => std::borrow::Cow::Borrowed(normalized),
+                None => tidb_parser::normalize(sql, tidb_parser::RedactionMode::Enabled).into(),
+            };
+            build_mem_arbitrator_digest_id(&normalized, &self.statement_db())
         } else {
-            String::new()
+            tidb_memory::INVALID_DIGEST_ID
         };
     }
 
@@ -2521,7 +2535,7 @@ impl Session {
         // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
         // warnings before it staying.
         let warnings_start = self.warnings.len();
-        self.set_statement_arbitration_key(sql);
+        self.set_mem_arbitrator_digest_id(sql);
         // Go `ResetContextOfStmt`: every statement's `StmtCtx.ResourceGroupName`
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
         // after binding selection, below).

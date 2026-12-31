@@ -532,7 +532,7 @@ impl SessionMemory {
     /// retaining the connection's accumulated cursor bytes.
     #[must_use]
     pub fn statement(&self) -> StatementMemory {
-        self.statement_with_arbitration(Some(false), 0, "")
+        self.statement_with_arbitration(Some(false), 0, tidb_memory::INVALID_DIGEST_ID)
     }
 
     /// Whether statements register with the process memory arbitrator
@@ -549,14 +549,14 @@ impl SessionMemory {
         &self,
         wait_averse: Option<bool>,
         reserve_size: i64,
-        digest_key: &str,
+        digest_id: u64,
     ) -> StatementMemory {
         self.statement_with_arbitration_trackers(
             Tracker::new(LABEL_FOR_SQL_TEXT, -1),
             Tracker::new(LABEL_FOR_SQL_TEXT, -1),
             wait_averse,
             reserve_size,
-            digest_key,
+            digest_id,
         )
     }
 
@@ -570,7 +570,7 @@ impl SessionMemory {
         disk_stmt: Arc<Tracker>,
         wait_averse: Option<bool>,
         reserve_size: i64,
-        digest_key: &str,
+        digest_id: u64,
     ) -> StatementMemory {
         let connection_id = self.roots.session.session_id.load(SeqCst);
         let (tmp_storage_on_oom, spill_storage, dispatch) = {
@@ -598,7 +598,7 @@ impl SessionMemory {
                 tidb_memory::ArbitrationPriority::Medium,
                 wait_averse,
                 reserve_size.max(0),
-                digest_key,
+                digest_id,
             );
         }
 
