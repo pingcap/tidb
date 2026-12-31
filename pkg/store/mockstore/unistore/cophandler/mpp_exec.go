@@ -1448,6 +1448,14 @@ func (e *aggExec) open() error {
 	return e.children[0].open()
 }
 
+// intToBitDatum converts the integer result of an expression whose type is BIT to the binary format stored in chunks.
+func intToBitDatum(d types.Datum, ft *types.FieldType) types.Datum {
+	if ft.GetType() != mysql.TypeBit || (d.Kind() != types.KindInt64 && d.Kind() != types.KindUint64) {
+		return d
+	}
+	return types.NewMysqlBitDatum(types.EncodeBitValue(d.GetUint64(), ft.GetFlen()))
+}
+
 func (e *aggExec) getGroupKey(row chunk.Row) (*chunk.MutRow, []byte, error) {
 	length := len(e.groupByExprs)
 	if length == 0 {
@@ -1461,7 +1469,7 @@ func (e *aggExec) getGroupKey(row chunk.Row) (*chunk.MutRow, []byte, error) {
 		if err != nil {
 			return nil, nil, errors.Trace(err)
 		}
-		gbyRow.SetDatum(i, v)
+		gbyRow.SetDatum(i, intToBitDatum(v, e.groupByTypes[i]))
 		b, err := codec.EncodeValue(sc.TimeZone(), nil, v)
 		err = sc.HandleError(err)
 		if err != nil {
@@ -1532,7 +1540,7 @@ func (e *aggExec) processAllRows() (*chunk.Chunk, error) {
 					return nil, errors.Trace(err)
 				}
 			}
-			newRow.SetDatum(i, result)
+			newRow.SetDatum(i, intToBitDatum(result, e.fieldTypes[i]))
 		}
 		if len(e.groupByRows) > 0 {
 			newRow.ShallowCopyPartialRow(len(e.aggExprs), e.groupByRows[i])
