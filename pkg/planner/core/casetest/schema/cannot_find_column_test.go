@@ -203,6 +203,24 @@ from t_issue65892_lookup`)
 		} {
 			tk.MustQuery(tc.sql).Check(testkit.Rows(tc.expected...))
 		}
+
+		tk.MustExec("drop table if exists issue75475_a, issue75475_b, issue75475_c, issue75475_d")
+		tk.MustExec("create table issue75475_a (id int primary key, v int)")
+		tk.MustExec("create table issue75475_b (id int primary key)")
+		tk.MustExec("create table issue75475_c (id int primary key)")
+		tk.MustExec("create table issue75475_d (id int primary key, q int)")
+		tk.MustExec("insert into issue75475_a values (1, 4)")
+		tk.MustExec("insert into issue75475_b values (1)")
+		tk.MustExec("insert into issue75475_c values (1)")
+		tk.MustExec("insert into issue75475_d values (4, 4)")
+		tk.MustQuery(`SELECT /* issue:75475-right */ t1.id, t2.id, dd.id, c.id
+FROM (issue75475_a t1 JOIN issue75475_b t2 USING(id))
+JOIN issue75475_d dd ON t1.v = dd.q
+RIGHT JOIN issue75475_c c ON c.id = t2.id AND dd.id = 4`).Check(testkit.Rows("1 1 4 1"))
+		tk.MustQuery(`SELECT /* issue:75475-inner */ t1.id, t2.id, dd.id, c.id
+FROM (issue75475_a t1 JOIN issue75475_b t2 USING(id))
+JOIN issue75475_d dd ON t1.v = dd.q
+JOIN issue75475_c c ON c.id = t2.id`).Check(testkit.Rows("1 1 4 1"))
 	})
 }
 

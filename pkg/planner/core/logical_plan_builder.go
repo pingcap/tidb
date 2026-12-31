@@ -1019,24 +1019,19 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 		lFullSchema, rFullSchema *expression.Schema
 		lFullNames, rFullNames   types.NameSlice
 	)
-	// Check for LogicalJoin or LogicalApply (which embeds LogicalJoin)
-	// LogicalApply is used for LATERAL joins and correlated subqueries
-	if left, ok := leftPlan.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
-		lFullSchema = left.FullSchema
-		lFullNames = left.FullNames
-	} else if left, ok := leftPlan.(*logicalop.LogicalApply); ok && left.FullSchema != nil {
-		lFullSchema = left.FullSchema
-		lFullNames = left.FullNames
+	// Check for LogicalJoin or LogicalApply (which embeds LogicalJoin), walking through
+	// transparent wrappers (e.g., LogicalSelection from an inner join's ON clause).
+	// LogicalApply is used for LATERAL joins and correlated subqueries.
+	if fullSchema, fullNames := findJoinFullSchema(leftPlan); fullSchema != nil {
+		lFullSchema = fullSchema
+		lFullNames = fullNames
 	} else {
 		lFullSchema = leftPlan.Schema()
 		lFullNames = leftPlan.OutputNames()
 	}
-	if right, ok := rightPlan.(*logicalop.LogicalJoin); ok && right.FullSchema != nil {
-		rFullSchema = right.FullSchema
-		rFullNames = right.FullNames
-	} else if right, ok := rightPlan.(*logicalop.LogicalApply); ok && right.FullSchema != nil {
-		rFullSchema = right.FullSchema
-		rFullNames = right.FullNames
+	if fullSchema, fullNames := findJoinFullSchema(rightPlan); fullSchema != nil {
+		rFullSchema = fullSchema
+		rFullNames = fullNames
 	} else {
 		rFullSchema = rightPlan.Schema()
 		rFullNames = rightPlan.OutputNames()
