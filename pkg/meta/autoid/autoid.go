@@ -785,18 +785,16 @@ func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator
 				// after AUTO_INCREMENT is removed.
 				return old
 			}
-			if col != nil && isNarrowIntCol(col) {
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				if a.isUnsigned && a.end < 0 {
-					// Hidden row IDs already need unsigned arithmetic.
-					return old
-				}
-				if a.base >= 0 && a.end >= 0 {
-					// Skipping a reserved batch can exhaust a narrow column.
-					// Share the cursor so concurrent schemas cannot issue the same ID.
-					b.allocatorBatch = a.allocatorBatch
-				}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.isUnsigned && a.end < 0 {
+				// Hidden row IDs already need unsigned arithmetic.
+				return old
+			}
+			if col != nil && isNarrowIntCol(col) && a.base >= 0 && a.end >= 0 {
+				// Skipping a reserved batch can exhaust a narrow column.
+				// Share the cursor so concurrent schemas cannot issue the same ID.
+				b.allocatorBatch = a.allocatorBatch
 			}
 			return want
 		}

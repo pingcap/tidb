@@ -704,6 +704,13 @@ func testApplyExchangeTablePartitionAutoID(t *testing.T, ptCache, ptRowID int64)
 	require.NoError(t, m.GetAutoIDAccessors(ntDB.ID, oldNTID).Put(oldIDs))
 	require.NoError(t, txn.Commit(ctx))
 
+	// The old IncrementID already equals the merged value. A reservation
+	// against that snapshot must still conflict with the exchange.
+	reservation, err := store.Begin()
+	require.NoError(t, err)
+	_, err = meta.NewMutator(reservation).GetAutoIDAccessors(ntDB.ID, oldNTID).IncrementID(nt.Version).Inc(1)
+	require.NoError(t, err)
+
 	builder = NewBuilder(re, 0, nil, NewData(), false)
 	require.NoError(t, builder.InitWithOldInfoSchema(oldIS))
 	readTxn, err := store.Begin()
@@ -736,5 +743,7 @@ func testApplyExchangeTablePartitionAutoID(t *testing.T, ptCache, ptRowID int64)
 	}
 	checkIDs(ntDB.ID, partID, want)
 	checkIDs(ptDB.ID, pt.ID, want)
-	checkIDs(ntDB.ID, oldNTID, oldIDs)
+	checkIDs(ntDB.ID, oldNTID, want)
+	err = reservation.Commit(ctx)
+	require.True(t, kv.IsTxnRetryableError(err), "expected write conflict, got %v", err)
 }

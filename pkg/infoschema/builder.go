@@ -549,11 +549,20 @@ func updateAutoIDForExchangePartition(store kv.Storage, pt *model.TableInfo, ptS
 		}
 		// The non-partitioned table now uses partID, but a concurrent insert
 		// may have reserved IDs under ntID before the swap committed.
-		oldAutoIDs, err := t.GetAutoIDAccessors(ntSchemaID, ntID).Get()
+		oldIDs := t.GetAutoIDAccessors(ntSchemaID, ntID)
+		oldAutoIDs, err := oldIDs.Get()
 		if err != nil {
 			return err
 		}
 		merged := autoid.MaxAutoIDGroup(pt, ptAutoIDs, ntAutoIDs, oldAutoIDs)
+		// HSet skips unchanged fields. Delete them in this txn first so even
+		// a reservation on an unchanged counter conflicts with the exchange.
+		if err := oldIDs.Del(); err != nil {
+			return err
+		}
+		if err := oldIDs.Put(merged); err != nil {
+			return err
+		}
 		if merged != ptAutoIDs {
 			if err := ptIDs.Put(merged); err != nil {
 				return err

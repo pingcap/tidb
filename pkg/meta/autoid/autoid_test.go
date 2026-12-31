@@ -802,4 +802,20 @@ func TestReconcileAllocators(t *testing.T) {
 	seq.Sequence.Increment = 2
 	changed := autoid.ReconcileAllocators(r, 1, seq, same)
 	require.NotSame(t, same.Get(autoid.SequenceType), changed.Get(autoid.SequenceType))
+
+	t.Run("unsigned BIGINT hidden handle above MaxInt64", func(t *testing.T) {
+		tbl := info.Clone()
+		tbl.PKIsHandle = false
+		tbl.AutoRandomBits = 0
+		tbl.AutoIDCache = 10
+		tbl.Columns[0].SetFlag(mysql.UniqueKeyFlag | mysql.AutoIncrementFlag | mysql.UnsignedFlag)
+		allocs := autoid.NewAllocatorsFromTblInfo(r, 1, tbl)
+		rowID := allocs.Get(autoid.RowIDAllocType)
+		require.NoError(t, rowID.Rebase(ctx, math.MinInt64, false))
+		require.Negative(t, rowID.End())
+
+		tbl.Columns[0].DelFlag(mysql.UnsignedFlag)
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
+		require.Same(t, rowID, allocs.Get(autoid.RowIDAllocType))
+	})
 }
