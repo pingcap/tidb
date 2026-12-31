@@ -871,6 +871,57 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
+	t.Run("LegacyResumeTimestampBackfill", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, c datetime null, n int, key kc(c))")
+		tk.MustExec("insert into t values (1, null, 0)")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tk2.MustExec("set timestamp = 1234567890")
+
+		var cleared, updated atomic.Bool
+		// Clear the persisted timestamp before the worker opens its first reorg transaction.
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(jobW *model.JobW) {
+			job := jobW.Job
+			if job.Type != model.ActionModifyColumn || job.SchemaState != model.StateWriteReorganization || cleared.Swap(true) {
+				return
+			}
+			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+			err := kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+				m := meta.NewMutator(txn)
+				info, err := m.GetTable(job.SchemaID, job.TableID)
+				if err != nil {
+					return err
+				}
+				for _, col := range info.Columns {
+					if col.ChangeStateInfo != nil && col.NullTimestamp != "" {
+						col.NullTimestamp = ""
+						return m.UpdateTable(job.SchemaID, info)
+					}
+				}
+				return fmt.Errorf("missing changing column timestamp")
+			})
+			if err != nil {
+				t.Errorf("simulate legacy job: %v", err)
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", func() {
+			if !updated.Swap(true) {
+				if _, err := tk2.Exec("update t set n = 1"); err != nil {
+					t.Errorf("update failed: %v", err)
+				}
+			}
+		})
+		tk.MustExec("set @start = current_timestamp")
+		tk.MustExec("alter table t modify column c timestamp not null")
+		require.True(t, cleared.Load())
+		require.True(t, updated.Load())
+		tk.MustExec("admin check table t")
+		tk.MustQuery("select n, c between @start and current_timestamp from t where id = 1").Check(testkit.Rows("1 1"))
+	})
+
 	t.Run("UpdateAfterTimestampBackfill", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")

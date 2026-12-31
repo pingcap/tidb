@@ -81,6 +81,22 @@ func clearModifyColumnTempFlags(col *model.ColumnInfo) {
 	col.ChangingFieldType = nil
 }
 
+func ensureChangingColNullTimestamp(oldCol, changingCol *model.ColumnInfo) (bool, error) {
+	if changingCol.ChangeStateInfo == nil || changingCol.NullTimestamp != "" {
+		return false, nil
+	}
+	if changingCol.GetType() != mysql.TypeTimestamp || !isNullToNotNullChange(oldCol, changingCol) {
+		return false, nil
+	}
+	fsp := changingCol.GetDecimal()
+	now, err := types.TruncateFrac(time.Now().UTC(), fsp)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	changingCol.NullTimestamp = types.NewTime(types.FromGoTime(now), mysql.TypeTimestamp, fsp).String()
+	return true, nil
+}
+
 func getChangingCol(
 	args *model.ModifyColumnArgs,
 	tblInfo *model.TableInfo,
@@ -91,13 +107,8 @@ func getChangingCol(
 		changingCol = args.Column.Clone()
 		changingCol.Name = ast.NewCIStr(model.GenUniqueChangingColumnName(tblInfo, oldCol))
 		changingCol.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: oldCol.Offset}
-		if oldCol.GetType() != mysql.TypeTimestamp && changingCol.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(changingCol.GetFlag()) {
-			fsp := changingCol.GetDecimal()
-			now, err := types.TruncateFrac(time.Now().UTC(), fsp)
-			if err != nil {
-				return nil, errors.Trace(err)
-			}
-			changingCol.NullTimestamp = types.NewTime(types.FromGoTime(now), mysql.TypeTimestamp, fsp).String()
+		if _, err := ensureChangingColNullTimestamp(oldCol, changingCol); err != nil {
+			return nil, errors.Trace(err)
 		}
 		InitAndAddColumnToTable(tblInfo, changingCol)
 
@@ -1560,6 +1571,9 @@ func (w *worker) doModifyColumnTypeWithData(
 		}
 		// delete only -> write only
 		updateObjectState(changingCol, changingIdxs, model.StateWriteOnly)
+		if _, err := ensureChangingColNullTimestamp(oldCol, changingCol); err != nil {
+			return ver, errors.Trace(err)
+		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != changingCol.State)
 		if err != nil {
 			return ver, errors.Trace(err)
@@ -1569,6 +1583,9 @@ func (w *worker) doModifyColumnTypeWithData(
 	case model.StateWriteOnly:
 		// write only -> reorganization
 		updateObjectState(changingCol, changingIdxs, model.StateWriteReorganization)
+		if _, err := ensureChangingColNullTimestamp(oldCol, changingCol); err != nil {
+			return ver, errors.Trace(err)
+		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != changingCol.State)
 		if err != nil {
 			return ver, errors.Trace(err)
@@ -1609,6 +1626,14 @@ func (w *worker) doModifyColumnTypeWithData(
 			}
 			switch job.ReorgMeta.Stage {
 			case model.ReorgStageModifyColumnUpdateColumn:
+				updated, err := ensureChangingColNullTimestamp(oldCol, changingCol)
+				if err != nil {
+					return ver, errors.Trace(err)
+				}
+				if updated {
+					// Sync the timestamp for legacy jobs before backfill and concurrent DML use it.
+					return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+				}
 				var done bool
 				reorgElements := BuildElements(changingCol, changingIdxs)
 				done, ver, err = doReorgWorkForModifyColumn(jobCtx, w, job, tbl, oldCol, reorgElements)
