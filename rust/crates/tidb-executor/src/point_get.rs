@@ -127,6 +127,17 @@ fn append_point_row(
     Ok(())
 }
 
+/// `table` reading only its partitions `kept`. On the heap, and out of line:
+/// a table is over a kilobyte, which every point read's frame would hold for
+/// a case only a running partition DDL has.
+#[cold]
+#[inline(never)]
+fn restricted_to_partitions(table: &TableCommon, kept: &[i64]) -> Box<TableCommon> {
+    let mut restricted = Box::new(table.clone());
+    restricted.restrict_read_to_partitions(kept);
+    restricted
+}
+
 /// Go `PointGetExecutor`.
 pub struct PointGetExecutor {
     meta: BaseExecutorV2,
@@ -474,9 +485,7 @@ impl PointGetExecutor {
                     if kept.is_empty() {
                         return Ok(());
                     }
-                    let mut own = table.clone();
-                    own.restrict_read_to_partitions(&kept);
-                    restricted = own;
+                    restricted = restricted_to_partitions(table, &kept);
                     table = &restricted;
                 }
                 let handle = self.handle.clone()
