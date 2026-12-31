@@ -1060,10 +1060,10 @@ func fetchRecordFromClusterStmtSummary(sctx base.PlanContext, planDigest string)
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBindInfo)
 	exec := sctx.GetSQLExecutor()
 	fields := "stmt_type, schema_name, digest_text, sample_user, prepared, query_sample_text, charset, collation, plan_hint, plan_digest"
-	sql := fmt.Sprintf("select %s from information_schema.cluster_statements_summary where plan_digest = '%s' union distinct ", fields, planDigest) +
-		fmt.Sprintf("select %s from information_schema.cluster_statements_summary_history where plan_digest = '%s' ", fields, planDigest) +
+	sql := fmt.Sprintf("select %s from information_schema.cluster_statements_summary where plan_digest = %%? union distinct ", fields) +
+		fmt.Sprintf("select %s from information_schema.cluster_statements_summary_history where plan_digest = %%? ", fields) +
 		"order by length(plan_digest) desc"
-	rs, err := exec.ExecuteInternal(ctx, sql)
+	rs, err := exec.ExecuteInternal(ctx, sql, planDigest, planDigest)
 	if rs == nil {
 		return nil, errors.New("can't find any records for '" + planDigest + "' in statement summary")
 	}
