@@ -22,9 +22,11 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -2046,6 +2048,79 @@ func TestDropTableWithPlacement(t *testing.T) {
 	bundles, err := infosync.GetAllRuleBundles(context.TODO())
 	require.NoError(t, err)
 	require.Equal(t, 0, len(bundles))
+}
+
+func TestDropPartitionRetriesPDErrors(t *testing.T) {
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
+	t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
+
+	for _, tc := range []struct {
+		name          string
+		failpoint     string
+		failures      int64
+		withPlacement bool
+	}{
+		{"delete labels on plain table", "github.com/pingcap/tidb/pkg/ddl/dropPartitionLabelRulesError", 1, false},
+		{"publish bundles after label updates", "github.com/pingcap/tidb/pkg/domain/infosync/putRuleBundlesError", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			withDDLErrorCountLimit(t, tk, 1)
+			tk.MustExec(`create table tp (id int primary key, v int) partition by range (id) (
+				partition p0 values less than (100), partition p1 values less than (200))`)
+			codec := store.GetCodec()
+			tableRuleID := label.NewRuleID(codec, "test", "tp", "")
+			partRuleID := label.NewRuleID(codec, "test", "tp", "p0")
+			ruleIDs := []string{tableRuleID, partRuleID}
+			if tc.withPlacement {
+				tk.MustExec("create placement policy pol followers=1")
+				tk.MustExec("alter table tp placement policy pol")
+				tk.MustExec(`alter table tp attributes="key=value"`)
+				tk.MustExec(`alter table tp partition p0 attributes="key=old"`)
+				tk.MustExec("alter table tp add unique index idx_v (v) global")
+				rules, err := infosync.GetLabelRules(t.Context(), ruleIDs)
+				require.NoError(t, err)
+				require.Contains(t, rules, partRuleID)
+				require.Contains(t, rules, tableRuleID)
+			}
+			tk.MustExec("insert into tp values (1,10), (150,20)")
+			before := external.GetTableByName(t, tk, "test", "tp").Meta().Partition
+			// Service errors bypass the PD client's internal retries. The second
+			// case must retry the DDL step even past tidb_ddl_error_count_limit.
+			testfailpoint.Enable(t, tc.failpoint, fmt.Sprintf("%d*return(true)", tc.failures))
+			tk.MustExec("alter table tp drop partition p0")
+
+			job := latestHistoryJobByType(t, tk, model.ActionDropTablePartition)
+			require.Equal(t, model.JobStateSynced, job.State)
+			require.Equal(t, tc.failures, job.ErrorCount)
+			args, err := model.GetFinishedTablePartitionArgs(job)
+			require.NoError(t, err)
+			require.Equal(t, []int64{before.Definitions[0].ID}, args.OldPhysicalTblIDs)
+			pi := external.GetTableByName(t, tk, "test", "tp").Meta().Partition
+			require.Equal(t, before.Definitions[1:], pi.Definitions)
+			require.Empty(t, pi.DroppingDefinitions)
+			require.Equal(t, model.StateNone, pi.DDLState)
+			require.Equal(t, model.ActionNone, pi.DDLAction)
+			// Reuse both the dropped range and the old global index key.
+			tk.MustExec("insert into tp values (50,10)")
+			tk.MustQuery("select * from tp order by id").Check(testkit.Rows("50 10", "150 20"))
+			tk.MustExec("admin check table tp")
+			if tc.withPlacement {
+				checkExistTableBundlesInPD(t, dom, "test", "tp")
+				// INFORMATION_SCHEMA.ATTRIBUTES hides rules for dropped partitions.
+				rules, err := infosync.GetLabelRules(t.Context(), ruleIDs)
+				require.NoError(t, err)
+				require.NotContains(t, rules, partRuleID)
+				require.NotNil(t, rules[tableRuleID])
+				want := &label.Rule{Labels: []pd.RegionLabel{{Key: "key", Value: "value"}}}
+				want.Reset(codec, "test", "tp", "", job.TableID, before.Definitions[1].ID)
+				require.JSONEq(t, want.String(), rules[tableRuleID].String())
+			}
+		})
+	}
 }
 
 func TestDropPartitionWithPlacement(t *testing.T) {

@@ -56,11 +56,27 @@ import (
 )
 
 func TestDropPartitionPropagatesMetadataUpdateError(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "return(1)")
+	_, err := runDropPartitionWriteOnlyStep(t, nil)
+	require.ErrorContains(t, err, "mock update version and tableInfo error")
+}
+
+func TestDropPartitionResolvesPlacementBeforeDeletingLabels(t *testing.T) {
+	// If label deletion runs first, its PD error will mask the missing policy.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/dropPartitionLabelRulesError", "return(true)")
+	job, err := runDropPartitionWriteOnlyStep(t, &model.PolicyRefInfo{ID: 99})
+	require.True(t, meta.ErrPolicyNotExists.Equal(err), "unexpected error: %v", err)
+	require.Equal(t, model.JobStateRunning, job.State)
+	require.Equal(t, model.StateWriteOnly, job.SchemaState)
+}
+
+func runDropPartitionWriteOnlyStep(t *testing.T, policy *model.PolicyRefInfo) (*model.Job, error) {
+	t.Helper()
 	store, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "return(1)")
 
+	var job *model.Job
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	err = kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
 		metaMut := meta.NewMutator(txn)
@@ -71,6 +87,7 @@ func TestDropPartitionPropagatesMetadataUpdateError(t *testing.T) {
 		}
 		tblInfo := &model.TableInfo{
 			ID: 2, Name: ast.NewCIStr("t"), State: model.StatePublic,
+			PlacementPolicyRef: policy,
 			Partition: &model.PartitionInfo{
 				Type: ast.PartitionTypeRange, Enable: true, Num: 2,
 				Definitions: definitions, DroppingDefinitions: definitions[:1],
@@ -78,7 +95,7 @@ func TestDropPartitionPropagatesMetadataUpdateError(t *testing.T) {
 			},
 		}
 		require.NoError(t, metaMut.CreateTableOrView(1, tblInfo))
-		job := &model.Job{
+		job = &model.Job{
 			Version: model.GetJobVerInUse(), Type: model.ActionDropTablePartition,
 			SchemaID: 1, SchemaName: "test", TableID: 2, TableName: "t",
 			State: model.JobStateRunning, SchemaState: model.StateWriteOnly,
@@ -89,10 +106,9 @@ func TestDropPartitionPropagatesMetadataUpdateError(t *testing.T) {
 		jobCtx := &jobContext{metaMut: metaMut, store: store, stepCtx: ctx}
 
 		_, err = (&worker{}).onDropTablePartition(jobCtx, job)
-		require.ErrorContains(t, err, "mock update version and tableInfo error")
-		return nil
+		return err
 	})
-	require.NoError(t, err)
+	return job, err
 }
 
 func TestAppendPhysicalTableIDs(t *testing.T) {
