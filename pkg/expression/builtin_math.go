@@ -2236,12 +2236,22 @@ func (b *builtinTruncateIntSig) evalInt(ctx EvalContext, row chunk.Row) (int64, 
 	if d >= 0 {
 		return x, false, nil
 	}
-	// -MinInt = MinInt, special case
-	if d == mathutil.MinInt {
+	// -MinInt = MinInt, special case. Any precision below -19 truncates
+	// every signed BIGINT to zero, and 10^19 does not fit in int64.
+	if d == mathutil.MinInt || d < -int64(len(uint64Pow10)-1) {
 		return 0, false, nil
 	}
-	shift := int64(math.Pow10(int(-d)))
-	return x / shift * shift, false, nil
+	unit := uint64Pow10[-d]
+	negative := x < 0
+	abs := uint64(x)
+	if negative {
+		abs = -abs
+	}
+	abs = abs / unit * unit
+	if negative {
+		return -int64(abs), false, nil
+	}
+	return int64(abs), false, nil
 }
 
 func (b *builtinTruncateUintSig) Clone() builtinFunc {
@@ -2276,10 +2286,11 @@ func (b *builtinTruncateUintSig) evalInt(ctx EvalContext, row chunk.Row) (int64,
 	if d >= 0 {
 		return x, false, nil
 	}
-	// -MinInt = MinInt, special case
-	if d == mathutil.MinInt {
+	// -MinInt = MinInt, special case. Any precision below -19 truncates
+	// every unsigned BIGINT to zero, and 10^19 is the last unit that fits in uint64.
+	if d == mathutil.MinInt || d < -int64(len(uint64Pow10)-1) {
 		return 0, false, nil
 	}
-	shift := uint64(math.Pow10(int(-d)))
-	return int64(uintx / shift * shift), false, nil
+	unit := uint64Pow10[-d]
+	return int64(uintx / unit * unit), false, nil
 }
