@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/globalconn"
 	"github.com/stretchr/testify/require"
@@ -528,6 +529,49 @@ func TestUser(t *testing.T) {
 
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'india'").Check(testkit.Rows())
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'us'").Check(testkit.Rows())
+}
+
+func TestUserCommentAndAttributeJSON(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	attributes := func(user string) string {
+		return tk.MustQuery("SELECT user_attributes FROM mysql.user WHERE user = ?", user).Rows()[0][0].(string)
+	}
+
+	// An attribute is one JSON document.
+	for _, attribute := range []string{
+		`{"a": "b"}, "c": "d"`,
+		`{"a": "b"} {"c": "d"}`,
+		`{"a": "b"`,
+		``,
+	} {
+		err := tk.ExecToErr(fmt.Sprintf("CREATE USER u_bad ATTRIBUTE '%s'", attribute))
+		require.ErrorIs(t, err, types.ErrInvalidJSONText, attribute)
+		tk.MustQuery("SELECT count(*) FROM mysql.user WHERE user = 'u_bad'").Check(testkit.Rows("0"))
+	}
+	tk.MustExec(`CREATE USER u1 ATTRIBUTE '{"a": "b"}'`)
+	err := tk.ExecToErr(`ALTER USER u1 ATTRIBUTE '{"a": "c"}, "c": "d"'`)
+	require.ErrorIs(t, err, types.ErrInvalidJSONText)
+	require.JSONEq(t, `{"metadata": {"a": "b"}}`, attributes("u1"))
+	tk.MustExec(`ALTER USER u1 ATTRIBUTE '{"c": [1, {"d": null}]}'`)
+	require.JSONEq(t, `{"metadata": {"a": "b", "c": [1, {"d": null}]}}`, attributes("u1"))
+
+	// A comment is always stored as it is.
+	for _, comment := range []string{
+		`x"}, "c": {"d": "e`,
+		`say "hi" <b> & 中文`,
+		`back\slash`,
+		"line1\nline2",
+	} {
+		tk.MustExec("DROP USER IF EXISTS u2")
+		tk.MustExec("CREATE USER u2 COMMENT '" + comment + "'")
+		created := attributes("u2")
+		tk.MustQuery("SELECT json_keys(user_attributes) FROM mysql.user WHERE user = 'u2'").Check(testkit.Rows(`["metadata"]`))
+		tk.MustQuery("SELECT user_attributes->>'$.metadata.comment' = '" + comment + "' FROM mysql.user WHERE user = 'u2'").Check(testkit.Rows("1"))
+		tk.MustExec("ALTER USER u2 COMMENT 'other'")
+		tk.MustExec("ALTER USER u2 COMMENT '" + comment + "'")
+		require.JSONEq(t, created, attributes("u2"))
+	}
 }
 
 func TestAlterUserPreservesRequire(t *testing.T) {

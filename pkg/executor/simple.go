@@ -1125,11 +1125,11 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 
 	var userAttributes []string
 	if s.CommentOrAttributeOption != nil {
-		if s.CommentOrAttributeOption.Type == ast.UserCommentType {
-			userAttributes = append(userAttributes, fmt.Sprintf("\"metadata\": {\"comment\": \"%s\"}", s.CommentOrAttributeOption.Value))
-		} else if s.CommentOrAttributeOption.Type == ast.UserAttributeType {
-			userAttributes = append(userAttributes, fmt.Sprintf("\"metadata\": %s", s.CommentOrAttributeOption.Value))
+		entry, err := buildUserMetadataEntry(s.CommentOrAttributeOption)
+		if err != nil {
+			return err
 		}
+		userAttributes = append(userAttributes, entry)
 	}
 
 	if s.ResourceGroupNameOption != nil {
@@ -2147,11 +2147,11 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 
 		var newAttributes []string
 		if s.CommentOrAttributeOption != nil {
-			if s.CommentOrAttributeOption.Type == ast.UserCommentType {
-				newAttributes = append(newAttributes, fmt.Sprintf(`"metadata": {"comment": "%s"}`, s.CommentOrAttributeOption.Value))
-			} else {
-				newAttributes = append(newAttributes, fmt.Sprintf(`"metadata": %s`, s.CommentOrAttributeOption.Value))
+			entry, err := buildUserMetadataEntry(s.CommentOrAttributeOption)
+			if err != nil {
+				return err
 			}
+			newAttributes = append(newAttributes, entry)
 		}
 		if s.ResourceGroupNameOption != nil {
 			if !vardef.EnableResourceControl.Load() {
@@ -2797,6 +2797,22 @@ func effectiveAuthPlugin(plugin, defaultPlugin string) string {
 		return mysql.AuthNativePassword
 	}
 	return defaultPlugin
+}
+
+// buildUserMetadataEntry builds the `metadata` entry of mysql.user.user_attributes
+// from the COMMENT or ATTRIBUTE option of CREATE USER and ALTER USER.
+func buildUserMetadataEntry(option *ast.CommentOrAttributeOption) (string, error) {
+	if option.Type == ast.UserCommentType {
+		comment, err := json.Marshal(option.Value)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf(`"metadata": {"comment": %s}`, comment), nil
+	}
+	if _, err := types.ParseBinaryJSONFromString(option.Value); err != nil {
+		return "", err
+	}
+	return `"metadata": ` + option.Value, nil
 }
 
 // buildAdditionalPasswordEntry turns the user's current authentication_string
