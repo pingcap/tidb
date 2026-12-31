@@ -137,7 +137,7 @@ pub(crate) fn run_cluster_session_node(
     crate::set_global_vars::set_global_vars(&config, &global_vars);
     let (mut stack, authority) =
         cluster_session_stack(&config, global_vars, spill_storage, memory_arbitrator)?;
-    // Go `store/driver` -> `gcworker.NewGCWorker` + `Start`: the GC leader
+    // Go `tikvStore.StartGCWorker` (`pkg/store/driver`): the GC leader
     // lease, safe points, lock resolution and delete ranges on TiKV. It
     // retires with the stack's workers, right after the replica-read checker.
     let gc_worker = tidb_gcworker::GcWorker::new(&stack.factory, authority.tikv_store()).map_err(|error| {

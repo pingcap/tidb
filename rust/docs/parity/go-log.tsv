@@ -3,11 +3,8 @@ pkg/autoid_service	autoid.go	Info	Alloc AutoID fail, not leader
 pkg/autoid_service	autoid.go	Info	Rebase() fail, not leader
 pkg/autoid_service	autoid.go	Warn	close auto ID service etcd client failed
 pkg/bindinfo	binding.go	Error	close result set failed
-pkg/bindinfo	binding_auto.go	Error	get plan digest failed
-pkg/bindinfo	binding_auto.go	Error	get plan execution info failed
 pkg/bindinfo	utils.go	Debug	restore SQL failed
 pkg/bindinfo	utils.go	Debug	unexpected statement type when generating bind SQL
-pkg/bindinfo	utils.go	Info	update binding usage info to storage
 pkg/config	config.go	Warn	skip invalid error message extension config
 pkg/ddl	add_column.go	Error	set default value failed
 pkg/ddl	add_column.go	Warn	decode enum binary literal to utf-8 failed
@@ -117,7 +114,6 @@ pkg/domain	domain.go	Recover	topNSlowQueryLoop
 pkg/domain	domain.go	Warn	LoadSysVarCacheLoop loop watch channel closed
 pkg/domain	domain.go	Warn	load privilege loop watch channel closed
 pkg/domain	domain.go	Warn	non tikv store, stop begin Advancer.
-pkg/domain	domain.go	Warn	notify update privilege message too large
 pkg/domain	runaway.go	Warn	cannot setup up resource controller, not using tikv storage
 pkg/domain/crossks	cross_ks.go	Info	close cross keyspace session manager
 pkg/domain/crossks	cross_ks.go	Info	create cross keyspace session manager
@@ -789,14 +785,10 @@ pkg/types	time.go	Error	never happen because we've control the format!
 pkg/types	time.go	Warn	use gotime.local because sc.timezone is nil
 pkg/util	misc.go	Fatal	could not load cluster ssl
 pkg/util	misc.go	Info	Disabling weak cipherSuite
-pkg/util	wait_group_wrapper.go	Info	WaitGroupEnhancedWrapper exec panic recovered
-pkg/util	wait_group_wrapper.go	Info	background process exited
-pkg/util	wait_group_wrapper.go	Info	background process started
 pkg/util	wait_group_wrapper.go	Info	waitGroupWrapper enable exit-checking
 pkg/util	wait_group_wrapper.go	Info	waitGroupWrapper exit-checking exited
 pkg/util	wait_group_wrapper.go	Info	waitGroupWrapper finish checking unexited process
 pkg/util	wait_group_wrapper.go	Info	waitGroupWrapper start exit-checking
-pkg/util	wait_group_wrapper.go	Panic	WaitGroupEnhancedWrapper received duplicated source process
 pkg/util	wait_group_wrapper.go	Warn	background process unexited while received exited signal
 pkg/util	worker_pool.go	Debug	wait for workers
 pkg/util/admin	admin.go	Info	check indices count
@@ -861,8 +853,6 @@ pkg/util/tiflashcompute	topo_fetcher.go	Info	fetchFixedPoolTopo
 pkg/util/topsql/reporter	pubsub.go	Error	[top-sql] got panic in pub sub data sink, just ignore
 pkg/util/topsql/reporter	ru_datamodel.go	Warn	[top-sql] quickselect failed on all ru records, returning unsorted
 pkg/util/topsql/reporter	single_target.go	Warn	single target dataSink close connection failed
-pkg/util/workloadrepo	snapshot.go	Debug	workload repository cannot get snap ID update
-pkg/util/workloadrepo	worker.go	Info	workload repository could not get instance ID
 pkg/util/workloadrepo	worker.go	Info	workload repository housekeeper panic
 pkg/util/workloadrepo	worker.go	Info	workload repository prestart panic
 pkg/util/workloadrepo	worker.go	Info	workload repository sample panic

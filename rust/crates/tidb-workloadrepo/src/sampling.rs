@@ -31,20 +31,17 @@ use crate::worker::{
 impl Worker {
     /// Go `samplingTable`.
     fn sampling_table(&self, ctx: &Context, rt: &RepositoryTable) {
-        let failed = |what: &str, error: String| {
-            bg_logger().info(
-                &format!("workload repository sampling failed: could not {what} insert statement"),
-                &[tidb_log::Field::string("tbl", &rt.dest_table), err_field(error)],
-            );
+        let failed = |message: &str, error: String| {
+            bg_logger().info(message, &[tidb_log::Field::string("tbl", &rt.dest_table), err_field(error)]);
         };
         let _ = self.with_session(|sess| {
             match build_insert_query(sess, rt) {
                 Ok(insert) => {
                     if let Err(error) = run_query(ctx, sess, insert, &[SqlArg::from(self.instance_id())]) {
-                        failed("run", error);
+                        failed("workload repository sampling failed: could not run insert statement", error);
                     }
                 }
-                Err(error) => failed("generate", error),
+                Err(error) => failed("workload repository sampling failed: could not generate insert statement", error),
             }
             Ok(())
         });

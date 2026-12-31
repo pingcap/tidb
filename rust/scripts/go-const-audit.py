@@ -110,7 +110,8 @@ def findings(tree):
         if path.startswith(OWNERS):
             continue
         groups[name, literal].add(path)
-        if fold(name) in owned and len(name) > 6:
+        # Go's package may have an error of an error code's name.
+        if fold(name) in owned and len(name) > 6 and not (name.startswith("ERR_") and '"' in str(literal)):
             result.add(("mysql", name, path))
     for (name, _), paths in groups.items():
         if len(paths) > 1 and len(go.get(fold(name), ())) <= 1:

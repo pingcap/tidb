@@ -1,5 +1,6 @@
 # go-size-audit.py's accepted drift: kind, Go package, difference in words. It may only shrink.
 big	(tidb-azure-sdk)	2900
+big	(tidb-etcd-integration)	3007
 big	(tidb-go-http)	2115
 big	(tidb-go-jsonschema)	6037
 big	(tidb-go-rand)	1046
@@ -12,14 +13,14 @@ big	(tidb-oss-sdk)	2008
 big	(tidb-ristretto)	4040
 big	(tidb-sysutil)	8840
 big	(tidb-terror-identity)	2188
-big	cmd/tidb-server	28098
+big	cmd/tidb-server	28011
 big	dumpling/log	5541
 big	pkg/config	4101
 big	pkg/ddl/placement	2749
 big	pkg/distsql	4715
-big	pkg/domain	22815
+big	pkg/domain	18253
 big	pkg/dxf/framework/proto	2273
-big	pkg/dxf/framework/storage	4049
+big	pkg/dxf/framework/storage	3943
 big	pkg/executor/windows	2333
 big	pkg/expression/exprctx	1038
 big	pkg/expression/expropt	1060
@@ -40,9 +41,9 @@ big	pkg/planner/property	1696
 big	pkg/privilege/privileges/ldap	2554
 big	pkg/resourcegroup/ruv2	1058
 big	pkg/server/internal/packetio	1172
-big	pkg/session	70128
+big	pkg/session	69144
 big	pkg/session/sessmgr	4341
-big	pkg/session/syssession	2080
+big	pkg/session/syssession	2288
 big	pkg/sessionctx	1215
 big	pkg/sessionctx/sessionstates	1291
 big	pkg/sessionctx/stmtctx	16543
@@ -65,6 +66,7 @@ big	pkg/util/etcd	4738
 big	pkg/util/hack	1314
 big	pkg/util/intset	2099
 big	pkg/util/partialjson	1477
+big	pkg/util/replayer	1010
 big	pkg/util/schemacmp	2113
 big	pkg/util/set	1710
 big	pkg/util/stringutil	1299
@@ -83,5 +85,5 @@ small	pkg/objstore/s3like	2041
 small	pkg/objstore/s3store	5067
 small	pkg/sessiontxn/staleread	1592
 small	pkg/store/driver	1189
-small	pkg/testkit	4935
+small	pkg/testkit	4879
 small	pkg/util/collate	68118

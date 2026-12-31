@@ -162,7 +162,7 @@ pub(crate) fn without_plan_baselines<T>(sctx: &dyn BindingSessionContext, f: imp
 }
 
 /// `f` with Go `vars.CurrentDB = db`, which its `defer` puts back.
-pub(crate) fn with_current_db<T>(sctx: &dyn BindingSessionContext, db: &str, f: impl FnOnce() -> T) -> T {
+pub(crate) fn in_current_db<T>(sctx: &dyn BindingSessionContext, db: &str, f: impl FnOnce() -> T) -> T {
     let set = |db: String| {
         sctx.session_vars(|vars| Ok::<_, tidb_sqlexec::SqlExecError>(std::mem::replace(&mut vars.current_db, db)))
             .unwrap_or_default()

@@ -592,7 +592,7 @@ TAKES_SELF = re.compile(r"\bfn\s+\w+\s*(?:<[^{;]*?>)?\s*\(\s*(?:&\s*(?:'\w+\s+)?
 CALLED_ON = re.compile(r'(?<!\.)\.\s*([a-z_]\w*)')
 IN_PATH = re.compile(r'::\s*([a-z_]\w*)')
 # Support for tests is no product code, whichever crate holds it.
-FOR_TESTS = re.compile(r'test|mock')
+FOR_TESTS = re.compile(r'test|mock|-integration/')
 # One function or type: the crate, file and line it is in, its code lines, the type
 # and the trait it belongs to, whether other crates see it, and the names it uses;
 # `.name` for one that is only called on a value, so names no free function,

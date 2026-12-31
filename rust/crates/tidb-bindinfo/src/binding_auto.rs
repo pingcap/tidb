@@ -24,7 +24,7 @@ use tidb_sqlescape::SqlArg;
 use crate::binding::Binding;
 use crate::binding_handle::{BindingHandle, BindingSessionContext, BindingSessionPool};
 use crate::binding_plan_evolution::{LlmBasedPlanPerfPredictor, PlanPerfPredictor, RuleBasedPlanPerfPredictor};
-use crate::binding_utils::{binding_logger, call_with_sctx, exec_rows, with_current_db, without_plan_baselines};
+use crate::binding_utils::{binding_logger, call_with_sctx, exec_rows, in_current_db, without_plan_baselines};
 
 /// Go `BindingPlanInfo`: a binding with the execution info of its plan,
 /// one row of `EXPLAIN EXPLORE`.
@@ -111,7 +111,7 @@ fn run_to_get_exec_info(s_pool: &BindingSessionPool, plans: &mut [BindingPlanInf
         call_with_sctx(s_pool, false, |sctx| {
             // Go `GetTotalCostDuration`: the statement's time since it started.
             let start = std::time::Instant::now();
-            let rows = with_current_db(sctx, &plan.binding.db, || {
+            let rows = in_current_db(sctx, &plan.binding.db, || {
                 without_plan_baselines(sctx, || exec_rows(sctx, &plan.binding.bind_sql, &[]))
             })?;
             plan.exec_times = 1;
@@ -254,7 +254,7 @@ fn get_binding_plan_digest(sctx: &dyn BindingSessionContext, schema: &str, bindi
         }
         _ => String::new(),
     };
-    with_current_db(sctx, schema, || {
+    in_current_db(sctx, schema, || {
         without_plan_baselines(sctx, || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(calculate)).unwrap_or_else(|panic| {
                 binding_logger().error(

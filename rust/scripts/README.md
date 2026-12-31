@@ -51,7 +51,7 @@ fail most and cost least: the audits below, the parser's suites, the parser
 compared with Go master's (`difftests/compare-parsers.py`) and the branch's new
 tests under the NextGen kernel. Run it before the gate.
 
-Five checks compare the source with Go's; each has a baseline in
+Six checks compare the source with Go's; each has a baseline in
 `docs/parity/` that may only shrink. `go-shape-audit.py`: a Rust function much
 longer than its Go function, one that merges several, a Go function ported twice.
 `go-copy-audit.py`: code, helpers, messages and types written more than once, two
@@ -60,6 +60,8 @@ reaches, and dead code. `go-metric-audit.py`: metric families Go
 has and Rust lacks. `go-log-audit.py`: Go's log messages, and the names of its recovered panics, Rust
 lacks. `go-unported-audit.py`: Go functions and tests whose names no Rust source
 mentions; `--list REGEX --texts` is the best place to look for missing behaviour.
+`go-size-audit.py`: a Go package whose Rust code is far longer or shorter; `--list N`
+shows the largest differences, `--files PACKAGE` the files of one.
 `go-idle-ports.py` prints each port no program reaches beside Go's callers.
 
 With a Go master server and a Rust server running, `difftests/` compares them:

@@ -76,7 +76,7 @@ pub(crate) fn generate(
         let orig_redact_log = set_redact_log(redact_log.to_owned())?;
         // `generatePlanWithSCtx` changes the session's `CurrentDB` for the
         // hints' check too; Go leaves the pooled session with it.
-        let plans = crate::binding_utils::with_current_db(sctx, default_schema, || {
+        let plans = crate::binding_utils::in_current_db(sctx, default_schema, || {
             generate_plans_in(sctx, default_schema, sql, charset, collation)
         });
         set_redact_log(orig_redact_log)?;

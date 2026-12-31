@@ -24,12 +24,15 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 ### Order of work (user, 2026-12-26: "a plan to fix the structural divergence and remove duplicated implementations")
 
 This section orders the lettered items below; their details stay there.
-Measured on 2026-12-30 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
+Measured on 2026-12-31 (`docs/parity/go-shape.tsv`, `go-copy.tsv`, `go-size.tsv`):
 
-- Copies: 1,181 known, each kept with its reason in the ledger: idle ports, the
-  helper names and messages that several crates repeat, and look-alikes.
-- Shape: 55 known. 20 functions over twice Go's length: arms of one `match` over the
-  expression nodes, wiring, generated code in Go, or code P3 rewrites. 35 Go functions
+- Copies: 2,274 rows of 31 kinds. Most are idle or dead ports, names and messages
+  that several crates repeat, and look-alikes, kept with a reason. 105 are seams:
+  traits with one implementation in the product and a fake in tests, where Go has no
+  interface. They go as the tests move to the mock store.
+- Size: 88 packages differ much from Go's; the largest are read first.
+- Shape: 49 known. 19 functions over twice Go's length: arms of one `match` over the
+  expression nodes, wiring, generated code in Go, or code P3 rewrites. 30 Go functions
   that two Rust functions name: halves of one port, thin adapters, or two
   functions in Go too; each was read and none is a second copy. No merged function.
 - Layers: a transaction has four layers (Go two); statement state is copied
