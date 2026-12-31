@@ -71,6 +71,14 @@ impl RealTiKV {
         // set it to default value.
         tk.must_exec("set global innodb_lock_wait_timeout = 50");
         tk.must_exec("use test");
+        // Each of Go's packages starts on its own cluster; here they share
+        // one, and a `RESTORE DATABASE *` meets every database left on it.
+        for row in tk.must_query("show databases") {
+            let database = row[0].to_lowercase();
+            if database != "test" && !tidb_metadef::db::is_mem_or_sys_db(&database) {
+                tk.must_exec(&format!("drop database `{}`", row[0]));
+            }
+        }
         // Go's cleanup unless `retainData`: no DXF task, no DDL job, and no
         // table or view in `test` survives from an earlier test.
         tk.must_exec("delete from mysql.tidb_global_task;");
