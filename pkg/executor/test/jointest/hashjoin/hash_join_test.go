@@ -1227,6 +1227,33 @@ func requireOrderedBy(t *testing.T, rows [][]any, col int) {
 
 // TestOrderPreservingHashJoin covers the hash join that serves ORDER BY from its probe
 // side instead of leaving a Sort above the join.
+// TestOrderPreservingHashJoinExplainExplore checks that EXPLAIN EXPLORE can enumerate plans
+// for a query whose planning records tidb_opt_hash_join_keep_order.
+func TestOrderPreservingHashJoinExplainExplore(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+
+	q := "select probe.b from probe join build on probe.a = build.a order by probe.b limit 10"
+	rows := tk.MustQuery("explain explore " + q).Rows()
+	require.NotEmpty(t, rows)
+	// The exploration flips the variable, so both the order-preserving hash join and a
+	// plan without it are among the candidates.
+	var ordered, other bool
+	for _, row := range rows {
+		plan := fmt.Sprint(row...)
+		if strings.Contains(plan, "keep probe order:true") {
+			ordered = true
+		} else {
+			other = true
+		}
+	}
+	require.True(t, ordered, "no candidate keeps the probe order: %v", rows)
+	require.True(t, other, "every candidate keeps the probe order: %v", rows)
+	// The exploration must leave the session's own setting alone.
+	tk.MustQuery("select @@tidb_opt_hash_join_keep_order").Check(testkit.Rows("1"))
+}
+
 func TestOrderPreservingHashJoin(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

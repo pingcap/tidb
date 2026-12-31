@@ -321,6 +321,14 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	if err != nil {
 		return nil, err
 	}
+	// The search leaves the session with the values of the last explored state. Go back to
+	// the start state, so that the hints of the plans found are validated under the default
+	// values and the pooled session does not keep the explored ones.
+	defer func() {
+		if resetErr := setVarsAndFixesUnderState(sctx, startState); resetErr != nil && err == nil {
+			err = resetErr
+		}
+	}()
 	visitedStates[startState.Encode()] = struct{}{}
 	stateList.PushBack(startState)
 
@@ -393,8 +401,8 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	return plans, nil
 }
 
-// genPlanUnderState returns a plan generated under the given state (vars and fix-controls).
-func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state) (plan *genedPlan, err error) {
+// setVarsAndFixesUnderState sets the variables and fix-controls of the session to the values of the state.
+func setVarsAndFixesUnderState(sctx sessionctx.Context, state *state) error {
 	for i, varName := range state.varNames {
 		switch varName {
 		case vardef.TiDBOptIndexScanCostFactor:
@@ -449,8 +457,10 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state)
 			sctx.GetSessionVars().SelectivityFactor = state.varValues[i].(float64)
 		case vardef.TiDBOptEnableAlternativeLogicalPlans:
 			sctx.GetSessionVars().EnableAlternativeLogicalPlans = state.varValues[i].(bool)
+		case vardef.TiDBOptHashJoinKeepOrder:
+			sctx.GetSessionVars().HashJoinKeepOrder = state.varValues[i].(bool)
 		default:
-			return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
+			return fmt.Errorf("unsupported variable %s in plan generation", varName)
 		}
 	}
 
@@ -463,10 +473,17 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state)
 	}
 	fixControlMap, _, err := fixcontrol.ParseToMap(fixControlStrBuilder.String())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	sctx.GetSessionVars().OptimizerFixControl = fixControlMap
+	return nil
+}
 
+// genPlanUnderState returns a plan generated under the given state (vars and fix-controls).
+func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state) (plan *genedPlan, err error) {
+	if err := setVarsAndFixesUnderState(sctx, state); err != nil {
+		return nil, err
+	}
 	if sel, isSel := stmt.(*ast.SelectStmt); isSel {
 		hasIndexHint := false
 		for _, indexHint := range state.indexHints {
@@ -557,7 +574,8 @@ func adjustVar(varName string, varVal any) (newVarVal any, err error) {
 		}
 		// increase 0.1 each step
 		return v + 0.1, nil
-	case vardef.TiDBOptPreferRangeScan, vardef.TiDBOptEnableNoDecorrelateInSelect, vardef.TiDBOptAlwaysKeepJoinKey, vardef.TiDBOptEnableSemiJoinRewrite, vardef.TiDBOptEnableAlternativeLogicalPlans: // flip the switch
+	case vardef.TiDBOptPreferRangeScan, vardef.TiDBOptEnableNoDecorrelateInSelect, vardef.TiDBOptAlwaysKeepJoinKey, vardef.TiDBOptEnableSemiJoinRewrite, vardef.TiDBOptEnableAlternativeLogicalPlans,
+		vardef.TiDBOptHashJoinKeepOrder: // flip the switch
 		return !varVal.(bool), nil
 	}
 	return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
@@ -652,6 +670,8 @@ func getStartState(vars []string, fixes []uint64, indexHintCount int) (*state, e
 			s.varValues = append(s.varValues, vardef.DefOptCartesianJoinOrderThreshold)
 		case vardef.TiDBOptEnableAlternativeLogicalPlans:
 			s.varValues = append(s.varValues, vardef.DefOptEnableAlternativeLogicalPlans)
+		case vardef.TiDBOptHashJoinKeepOrder:
+			s.varValues = append(s.varValues, vardef.DefOptHashJoinKeepOrder)
 		default:
 			return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
 		}
