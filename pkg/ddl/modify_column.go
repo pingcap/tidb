@@ -249,6 +249,42 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+<<<<<<< HEAD
+=======
+	if args.ModifyColumnType == model.ModifyTypeRenameOnly {
+		if oldCol.ID != args.Column.ID {
+			job.State = model.JobStateCancelled
+			return ver, dbterror.ErrColumnInChange.GenWithStackByArgs(oldCol.Name, args.Column.ID)
+		}
+		// Earlier jobs or subjobs may have changed the definition. Use the
+		// current one for both validation and publication.
+		newCol := oldCol.Clone()
+		newCol.Name = args.Column.Name
+		args.Column = newCol
+	}
+
+	// A partial index referencing oldCol may have been added after this job was submitted.
+	// Check at StateNone before any reorg, flag mutation, allocator migration, or non-revertible mark.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err = checkColumnReferencedByPartialCondition(tblInfo, oldCol.Name); err != nil {
+			if args.ModifyColumnType != model.ModifyTypeRenameOnly && hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
+	}
+
+	// The column found by name may not be the one checked when the job was submitted.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err := checkGeometryModify(oldCol, args.Column); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
+>>>>>>> 2749aaa723d (ddl: check old column name for partial index dependency in modify/rename column (#75726))
 	// Check index prefix length for the first time
 	if job.SchemaState == model.StateNone {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
@@ -315,11 +351,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	}
 
 	if err = checkModifyTypes(oldCol, args.Column, isColumnWithIndex(oldCol.Name.L, tblInfo.Indices)); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-
-	if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
