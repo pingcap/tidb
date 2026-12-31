@@ -163,6 +163,16 @@ EXPLAIN format = 'plan_tree' SELECT a, c FROM tu WHERE c = 1;
 EXPLAIN format = 'plan_tree' SELECT * FROM tu WHERE c in(1, 2, 3);
 EXPLAIN format = 'plan_tree' SELECT c, a FROM tu WHERE c in(1, 2, 3);
 
+# Issue #75589: ATAN2 distinguishes the sign of zero. The index must use the
+# same +0 as the stored row when evaluating the virtual column.
+DROP TABLE IF EXISTS tzero;
+CREATE TABLE tzero (id INT PRIMARY KEY, a DOUBLE, g DOUBLE AS (ATAN2(a, -1)) VIRTUAL, KEY idx(g));
+INSERT INTO tzero (id, a) VALUES (1, -0.0e0);
+SELECT id FROM tzero FORCE INDEX(idx) WHERE g = PI();
+SELECT id FROM tzero IGNORE INDEX(idx) WHERE g = PI();
+ADMIN CHECK TABLE tzero;
+DROP TABLE tzero;
+
 # should handle divide zero error for default sql mode
 set @@sql_mode=default;
 drop table if exists t1;
