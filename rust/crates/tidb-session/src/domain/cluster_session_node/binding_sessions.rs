@@ -25,7 +25,8 @@ use tidb_sessionctx::StmtContext;
 use super::sessions::ClusterStatsSessionContext;
 
 impl ClusterStatsSessionContext {
-    /// `plan` over the planned query of `stmt`.
+    /// `plan` over the planned query of `stmt`, in Go's
+    /// `sctx.GetLatestInfoSchema()`.
     fn plan_explored<T>(
         &self,
         stmt: &Stmt,
@@ -35,7 +36,10 @@ impl ClusterStatsSessionContext {
             return Err(DriverError::unsupported("plan exploration plans only queries"));
         };
         self.state
-            .with_open_session(|session| session.plan_explore_query(plan, query).map_err(Into::into))
+            .with_open_session(|session| {
+                session.node_conn().rebuild_catalog_if_stale();
+                session.plan_explore_query(plan, query).map_err(Into::into)
+            })
             .map_err(sql_exec_driver_error)
     }
 }
@@ -60,7 +64,12 @@ impl BindingSessionContext for ClusterStatsSessionContext {
     }
 
     fn table_info_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.state.with_open_session(|session| Ok(session.latest_table_info_by_name(schema, table))).ok().flatten()
+        self.with_session(|session| {
+            let catalog = session.node.domain().catalog.get_latest();
+            Ok(catalog.table_info_by_name(schema, table).map(|(_, info)| info))
+        })
+        .ok()
+        .flatten()
     }
 
     fn processed_keys(&self) -> u64 {

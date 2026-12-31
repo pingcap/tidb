@@ -163,17 +163,6 @@ impl Session {
         self.with_catalog_retrieving(&ctx, |catalog| plan(query, catalog, &current_db, &ctx))
     }
 
-    /// Go `GetLatestInfoSchema().TableInfoByName(schema, table)`.
-    pub(crate) fn latest_table_info_by_name(
-        &mut self,
-        schema: &str,
-        table: &str,
-    ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.with_catalog_mut(|catalog| Ok(catalog.table_info_by_name(schema, table).map(|(_, info)| info)))
-            .ok()
-            .flatten()
-    }
-
     /// Go `StatementContext.GetExecDetails().ScanDetail.ProcessedKeys` of the last
     /// statement.
     pub(crate) fn statement_processed_keys(&self) -> u64 {

@@ -463,3 +463,26 @@ fn test_bind_usage_info() {
     write();
     tk.must_query(&used).check_empty();
 }
+
+/// Go's plan hooks read `sctx.GetLatestInfoSchema()`: a pooled session plans
+/// over a table created after its own last statement.
+#[test]
+fn plan_exploration_reads_the_latest_schema() {
+    let mut tk = TestKit::new();
+    let handle = binding_handle(&mut tk);
+    let mut answer = None;
+    handle
+        .s_pool()
+        .with_session(&mut |sctx| {
+            sctx.sql_executor().execute_internal(&tidb_sqlexec::BackgroundContext, "select 1", &[]).unwrap();
+            tk.must_exec("create table later(a int, key(a))");
+            let stmt = tidb_parser::parse("select a from test.later").unwrap();
+            let found = sctx.table_info_by_name("test", "later").is_some();
+            answer = Some((found, sctx.calculate_plan_digest(&stmt).map(|digest| digest.len())));
+            true
+        })
+        .unwrap();
+    let (found, digest) = answer.unwrap();
+    assert!(found);
+    assert_eq!(digest.unwrap(), 64);
+}
