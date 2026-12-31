@@ -328,7 +328,7 @@ func TestIsNullRejectedProofModes(t *testing.T) {
 			expected: true,
 		},
 		{
-			name: "truncate_with_unsigned_nullable_scale_is_not_null_preserving",
+			name: "truncate_with_unsigned_nullable_scale_is_null_rejected",
 			expr: newNullRejectFunc(
 				t,
 				exprCtx,
@@ -337,7 +337,7 @@ func TestIsNullRejectedProofModes(t *testing.T) {
 				truncateUnsignedByNullableScale,
 				expression.NewZero(),
 			),
-			expected: false,
+			expected: true,
 		},
 		{
 			name:     "aes_encrypt_ignores_nullable_iv_in_ecb_mode",
