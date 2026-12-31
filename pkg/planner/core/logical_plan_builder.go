@@ -253,15 +253,12 @@ func (b *PlanBuilder) buildExpand(p base.LogicalPlan, gbyItems []expression.Expr
 	return expand, newGbyItems, nil
 }
 
-// skewDistinctAggApplicable reports whether the skew distinct rewrite can apply to these aggregate
-// functions, on any store. It mirrors the checks in SkewDistinctAggRewriter: exactly one DISTINCT
-// aggregate, and every aggregate is a supported function over at most one column or constant.
-func skewDistinctAggApplicable(aggFuncList []*ast.AggregateFuncExpr) bool {
-	nDistinct := 0
+// skewDistinctAggQualified reports whether every one of these aggregate functions is one the skew
+// distinct rewrite supports, on any store: a supported function over at most one column or
+// constant. It mirrors SkewDistinctAggRewriter.isQualifiedAgg. The rewrite also needs exactly one
+// DISTINCT aggregate, which the caller counts once identical aggregates are merged.
+func skewDistinctAggQualified(aggFuncList []*ast.AggregateFuncExpr) bool {
 	for _, f := range aggFuncList {
-		if f.Distinct {
-			nDistinct++
-		}
 		if f.Order != nil || len(f.Args) > 1 {
 			return false
 		}
@@ -282,7 +279,7 @@ func skewDistinctAggApplicable(aggFuncList []*ast.AggregateFuncExpr) bool {
 			return false
 		}
 	}
-	return nDistinct == 1
+	return true
 }
 
 func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, aggFuncList []*ast.AggregateFuncExpr, gbyItems []expression.Expression,
@@ -298,9 +295,7 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 	b.optFlag |= rule.FlagEliminateAgg
 	b.optFlag |= rule.FlagEliminateProjection
 
-	if len(gbyItems) > 0 && skewDistinctAggApplicable(aggFuncList) {
-		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptSkewDistinctAgg)
-	}
+	skewQualified := len(gbyItems) > 0 && skewDistinctAggQualified(aggFuncList)
 	if b.ctx.GetSessionVars().EnableSkewDistinctAgg {
 		b.optFlag |= rule.FlagSkewDistinctAgg
 	}
@@ -411,6 +406,19 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 					Data:   new(types.Datum),
 				}
 			}
+		}
+	}
+	if skewQualified {
+		// Count after identical aggregates are merged, as the rewrite sees them: two copies of
+		// count(distinct a) are one DISTINCT aggregate.
+		nDistinct := 0
+		for _, f := range plan4Agg.AggFuncs {
+			if f.HasDistinct {
+				nDistinct++
+			}
+		}
+		if nDistinct == 1 {
+			b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptSkewDistinctAgg)
 		}
 	}
 	for i, col := range p.Schema().Columns {

@@ -859,10 +859,23 @@ func preferKeyColumnFromTable(dataSource *DataSource, originColumns []*expressio
 	return resultColumn, resultColumnInfo
 }
 
+// clusteredPKHasPrefixColumn reports whether the table has a clustered primary key with a prefix column.
+func (ds *DataSource) clusteredPKHasPrefixColumn() bool {
+	if !ds.TableInfo.IsCommonHandle {
+		return false
+	}
+	pk := ds.TableInfo.GetPrimaryKey()
+	return pk != nil && slices.ContainsFunc(pk.Columns, func(c *model.IndexColumn) bool {
+		return c.Length != types.UnspecifiedLength
+	})
+}
+
 // IsSingleScan checks whether all the needed columns and conditions can be covered by the index.
 func (ds *DataSource) IsSingleScan(indexColumns []*expression.Column, idxColLens []int) bool {
-	if slices.ContainsFunc(idxColLens, func(l int) bool { return l != types.UnspecifiedLength }) {
-		// The variable only matters when the index has a prefix column.
+	hasPrefixCol := func(l int) bool { return l != types.UnspecifiedLength }
+	if slices.ContainsFunc(idxColLens, hasPrefixCol) || ds.clusteredPKHasPrefixColumn() {
+		// The variable only matters when a prefix column is involved: one of this index, or one of
+		// the clustered primary key, whose columns every index carries.
 		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPrefixIndexSingleScan)
 	}
 	if !ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan || ds.ColsRequiringFullLen == nil {

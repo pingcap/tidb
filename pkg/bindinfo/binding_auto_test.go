@@ -537,6 +537,19 @@ func TestExplainFormatVars(t *testing.T) {
 	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
 	got = explainVars("select b, count(distinct a), sum(distinct c) from t1 group by b")
 	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+	// The same DISTINCT aggregate written twice is built once, and the rewrite accepts it.
+	got = explainVars("select b, count(distinct a), count(distinct a) from t1 group by b")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+
+	// tidb_opt_prefix_index_single_scan matters when the index has a prefix column, or when the
+	// clustered primary key has one, because every index carries the primary key columns.
+	tk.MustExec(`create table tprefix (p varchar(10), c int, d varchar(10), primary key(p(2)) clustered, unique key ic(c), key id(d(2)))`)
+	got = explainVars("select count(*) from tprefix force index(id) where d is null")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptPrefixIndexSingleScan)
+	got = explainVars("select count(*) from tprefix force index(ic)")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptPrefixIndexSingleScan)
+	got = explainVars("select count(*) from t1 force index(a)")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptPrefixIndexSingleScan)
 
 	// While fix control 44262 is unset, tidb_skip_missing_partition_stats supplies its value.
 	tk.MustExec(`create table tp (a int, b int) partition by hash(a) partitions 4`)
@@ -585,6 +598,28 @@ func TestExplainExploreOnCallerSession(t *testing.T) {
 		}
 	}
 	require.True(t, found, rows)
+	// The hints of each generated plan are checked with an EXPLAIN statement on another session,
+	// so the statement context is still the one of the EXPLAIN EXPLORE statement.
+	require.Equal(t, `explain explore `+sql, tk.Session().GetSessionVars().StmtCtx.OriginalSQL)
+
+	// The search starts from the values the session has set, so the plan the session gets is
+	// among the generated plans. With these two factors the session reads the table through
+	// index a.
+	tk.MustExec(`set tidb_opt_table_full_scan_cost_factor = 1000000`)
+	tk.MustExec(`set tidb_opt_index_lookup_cost_factor = 0.000001`)
+	rangeSQL := `select * from t where a >= 0 and c = 1`
+	sessionPlan := tk.MustQuery(`explain format='brief' ` + rangeSQL).Rows()
+	require.Contains(t, sessionPlan[0][0], "IndexLookUp")
+	explored := tk.MustQuery(`explain explore ` + rangeSQL).Rows()
+	found = false
+	for _, row := range explored {
+		if strings.HasPrefix(row[2].(string), "IndexLookUp\t"+sessionPlan[0][1].(string)) {
+			found = true
+		}
+	}
+	require.True(t, found, explored)
+	tk.MustExec(`set tidb_opt_table_full_scan_cost_factor = default`)
+	tk.MustExec(`set tidb_opt_index_lookup_cost_factor = default`)
 
 	// Plan generation changes settings on the session and puts all of them back.
 	tk.MustExec(`set tidb_opt_index_scan_cost_factor = 3`)
