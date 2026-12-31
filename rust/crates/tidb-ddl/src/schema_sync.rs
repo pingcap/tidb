@@ -706,7 +706,7 @@ fn run_ack_loop(
         let observed_passes = reload_waker.passes();
         let loaded = catalog.get_latest().schema_meta_version();
         let reload_pass = reload_stats().passes;
-        let mdl_enabled = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
+        let mdl_enabled = tidb_vardef::is_mdl_enabled();
 
         // Go's domain reload path reports every newly loaded version with
         // job id zero. The etcd syncer turns this into the leased self-key

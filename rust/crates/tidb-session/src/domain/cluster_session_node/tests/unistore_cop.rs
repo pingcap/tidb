@@ -228,6 +228,7 @@ mod select_answers;
 mod server_answers;
 mod stored_rows;
 mod ttl_scan_planner_contracts;
+mod ru_stats_test;
 mod select_clauses;
 mod select_into;
 mod session_schema_changes;

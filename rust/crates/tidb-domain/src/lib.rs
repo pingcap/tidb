@@ -28,7 +28,6 @@ pub mod cluster_topology;
 pub mod extract;
 pub mod optimize_trace;
 pub mod plan_replayer;
-pub mod ru_stats;
 pub mod schema_checker;
 pub mod server_id;
 pub mod sysvar_cache;

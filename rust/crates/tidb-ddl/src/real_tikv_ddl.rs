@@ -924,7 +924,7 @@ fn run_delivered_job<S: StoreClient>(
         advisory_locks: Default::default(),
     };
     let mut schema_state = crate::cluster_ddl::DdlJobSchemaState::new(
-        tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()), job_w.clone(), worker,
+        tidb_vardef::is_mdl_enabled(), job_w.clone(), worker,
     );
     schema_state.info_cache = schema_sync.info_cache();
     let reorg_slot = add_index_reorg::ReorgSlot::default();
@@ -1287,7 +1287,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
 ) -> Result<(), ClusterDdlError> {
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStepAndWaitSync", &mut ());
     let job = tidb_model::GoShared::clone(job_w.job.as_ref().expect("a delivered job"));
-    schema_state.mdl_enabled = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
+    schema_state.mdl_enabled = tidb_vardef::is_mdl_enabled();
     schema_state.delivered_job = job_w.clone();
     wait_previous_version_synced(opener, schema_state, &job.read(), schema_sync)?;
 

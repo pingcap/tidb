@@ -587,7 +587,7 @@ where
         &resource_groups.store,
         &resource_groups.controller,
     );
-    factory.start_ru_stats_writer(Arc::new(options.opener.clone()));
+    factory.start_ru_stats_writer(Arc::clone(&options.resource_group_provider));
     let replica_read_checker =
         crate::domain::cluster_topology::ReplicaReadChecker::start(cluster_topology, options.users.global_vars())
             .map_err(engine_error)?;

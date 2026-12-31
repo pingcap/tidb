@@ -332,8 +332,9 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
     use tidb_kv::transaction::{BufferMutation, SchemaLeaseChecker, SchemaLeaseError};
     struct Changed;
     impl SchemaLeaseChecker for Changed {
-        fn check_by_schema_ver(&self, check_ts: u64) -> Result<(), SchemaLeaseError> {
-            assert!(check_ts > 0);
+        fn check_by_schema_ver(&self, txn_ts: u64, start_schema_ver: i64) -> Result<(), SchemaLeaseError> {
+            assert!(txn_ts > 0);
+            assert_eq!(start_schema_ver, 7);
             Err(SchemaLeaseError {
                 error: tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED
                     .gen_with_stack("schema changed"),
@@ -342,7 +343,7 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
     }
     let store = Store::new();
     let mut txn = store.facade();
-    txn.set_schema_lease_checker(Arc::new(Changed));
+    txn.set_schema_lease_checker(Arc::new(Changed), 7);
     let outcome = txn
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"invalid".to_vec()).unwrap()],

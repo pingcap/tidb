@@ -807,7 +807,7 @@ const MLOG_ROWS: &str = "select id, tracked, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW`
 /// Go `disableMDLForExistingMLogTest`: "Model a legacy installation whose
 /// MLogs already exist with MDL disabled."
 fn disable_mdl_for_existing_mlog_test() -> RestoreMdl {
-    let restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let restore = RestoreMdl(tidb_vardef::is_mdl_enabled());
     tidb_vardef::set_enable_mdl(false);
     restore
 }

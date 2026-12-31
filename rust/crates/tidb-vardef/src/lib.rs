@@ -515,12 +515,10 @@ pub fn set_oom_action(value: &str) {
     );
 }
 
-/// Go `IsMDLEnabled` with the process-global kernel selection made explicit.
-///
-/// NextGen cannot disable metadata locking; classic mode reads the mutable
-/// value changed by [`set_enable_mdl`].
-pub fn is_mdl_enabled(next_gen: bool) -> bool {
-    next_gen || ENABLE_MDL.load(Ordering::SeqCst)
+/// Go `IsMDLEnabled`: always on NextGen, and else as [`set_enable_mdl`] last
+/// set it.
+pub fn is_mdl_enabled() -> bool {
+    tidb_config_kerneltype::is_next_gen() || ENABLE_MDL.load(Ordering::SeqCst)
 }
 
 /// Go `SetEnableMDL`: changes the classic-kernel MDL backing value.

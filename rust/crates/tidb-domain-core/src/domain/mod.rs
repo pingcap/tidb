@@ -18,7 +18,7 @@
 //! sessions hold, is the parent module.
 
 pub mod ddl_notifier;
-mod ru_stats_writer;
+pub mod ru_stats;
 pub mod workload_learning;
 pub mod plan_replayer_owner;
 pub mod runaway_owner;
@@ -27,7 +27,6 @@ pub mod mv_service;
 mod telemetry;
 mod tiflash_compute_watch;
 mod masking_policy;
-pub mod schema_lease;
 pub mod sqlsvr;
 pub mod cross_ks;
 pub mod dist_task;
@@ -854,7 +853,7 @@ pub struct Domain {
     /// Go `analyzeJobsCleanupWorker`, installed after stable `Arc` ownership.
     pub analyze_jobs_cleanup_worker: std::sync::OnceLock<AnalyzeJobsCleanupWorker>,
     /// Go `Domain.requestUnitsWriterLoop`.
-    ru_stats_writer: std::sync::OnceLock<ru_stats_writer::RuStatsWriterWorker>,
+    ru_stats_writer: std::sync::OnceLock<Option<DomainWorker>>,
     workload_learning_worker: std::sync::OnceLock<workload_learning::WorkloadLearningWorker>,
     /// Go `TelemetryLoop`'s goroutine.
     telemetry_worker: std::sync::OnceLock<telemetry::TelemetryWorker>,
@@ -1729,25 +1728,10 @@ impl Domain {
             .set(AnalyzeJobsCleanupWorker::start(self, lease));
     }
 
-    /// Starts Go `Domain.requestUnitsWriterLoop` (`pkg/domain/domain.go:830`)
-    /// over this node's PD ResourceManager, meta store and internal-session
-    /// pool. Go starts it unconditionally beside the other domain loops,
-    /// over the store's PD client.
-    pub fn start_ru_stats_writer<S>(
-        self: &Arc<Self>,
-        opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
-    ) where
-        S: tidb_store_driver_txn::transaction::StoreClient
-            + tikv_client::pd_resource_group::controller::ResourceGroupProvider
-            + 'static,
-    {
-        if self.ru_stats_writer.get().is_some() {
-            return;
-        }
-        let deps = ru_stats_writer::ClusterRuStatsDeps::new(opener, self.advanced_sys_session_pool());
-        let _ = self
-            .ru_stats_writer
-            .set(ru_stats_writer::RuStatsWriterWorker::start(self, deps));
+    /// Starts Go `Domain.requestUnitsWriterLoop` over `rm_client`, Go
+    /// `do.GetPDClient()`.
+    pub fn start_ru_stats_writer(self: &Arc<Self>, rm_client: Arc<dyn tikv_client::pd_resource_group::controller::ResourceGroupProvider>) {
+        self.ru_stats_writer.get_or_init(|| ru_stats::request_units_writer_loop(self, rm_client));
     }
 
     /// Sets Go `Domain.store`, which the DDL job history is read through too.

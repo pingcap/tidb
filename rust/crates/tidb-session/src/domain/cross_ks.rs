@@ -178,9 +178,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             .catalog
         }));
         let validator = Arc::new(SchemaValidator::new(schema_lease));
-        validator.set_mdl_enabled(tidb_vardef::is_mdl_enabled(
-            tidb_config_kerneltype::is_next_gen(),
-        ));
         validator.update(
             startup_ts,
             0,

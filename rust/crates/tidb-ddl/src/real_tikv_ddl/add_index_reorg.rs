@@ -368,7 +368,7 @@ where
     // start timestamp. The empty table of `checkIfTableReorgWorkCanSkip` is
     // looked for at that version too, so Go's second probe after its own
     // delay has nothing to add.
-    if !reorg.merging && is_index_reorg(reorg) && !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+    if !reorg.merging && is_index_reorg(reorg) && !tidb_vardef::is_mdl_enabled() {
         tidb_failpoint::inject_call(
             "github.com/pingcap/tidb/pkg/ddl/beforeDelayForAsyncCommitInSkipCheck",
             &mut (),

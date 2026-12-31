@@ -34,7 +34,7 @@ pub(crate) fn check_materialized_view_enabled(context: &dyn DdlSessionContext) -
             "Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
         ));
     }
-    if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+    if !tidb_vardef::is_mdl_enabled() {
         return Err(tidb_dbterror::unsupported_ddl(
             "Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
         ));

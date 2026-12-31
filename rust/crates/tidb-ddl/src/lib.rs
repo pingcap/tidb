@@ -151,7 +151,7 @@ pub static ENABLE_SPLIT_TABLE_REGION: std::sync::atomic::AtomicU32 = std::sync::
 /// the allowed clock drift, after which such a transaction's `maxCommitTS`
 /// has passed and it falls back to a 2PC commit that checks the schema.
 pub(crate) fn delay_for_async_commit() {
-    if tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+    if tidb_vardef::is_mdl_enabled() {
         return;
     }
     let config = tikv_client::config::get_global_config();

@@ -420,10 +420,10 @@ mod tests {
         };
         set(Some(false));
         init_mdl_variable(&opener, MdlInitPolicy::EnableOnNull).unwrap();
-        assert!(!tidb_vardef::is_mdl_enabled(false));
+        assert!(!tidb_vardef::is_mdl_enabled());
         set(Some(true));
         init_mdl_variable(&opener, MdlInitPolicy::EnableOnNull).unwrap();
-        assert!(tidb_vardef::is_mdl_enabled(false));
+        assert!(tidb_vardef::is_mdl_enabled());
     }
 
     #[test]

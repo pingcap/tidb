@@ -1951,7 +1951,7 @@ impl Session {
     pub(crate) fn latest_info_schema_for_mdl(&self) -> Option<&std::sync::Arc<dyn LatestInfoSchema>> {
         self.latest_info_schema
             .as_ref()
-            .filter(|_| tidb_vardef::is_mdl_enabled(false))
+            .filter(|_| self.txn_writes.enable_mdl())
             .filter(|_| self.reads_current_schema())
     }
 
@@ -4055,6 +4055,8 @@ tidb_planner_init::link!();
 /// transaction prepares.
 struct PipelinedDmlDecision {
     bulk_dml_enabled: bool,
+    /// Go `TxnCtx.EnableMDL`.
+    enable_mdl: bool,
     config: tidb_variable::session_vars::PipelinedDmlConfig,
     read_only: bool,
     in_dml_stmt: bool,
@@ -4102,7 +4104,7 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
             warn("Pipelined DML is not supported in this deployment. Fallback to standard mode");
             return None;
         }
-        if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+        if !self.enable_mdl {
             warn("Pipelined DML can not be used without Metadata Lock. Fallback to standard mode");
             return None;
         }
@@ -4269,6 +4271,7 @@ impl StatementHandles {
 impl PipelinedDmlDecision {
     fn same_facts(&self, other: &Self) -> bool {
         self.bulk_dml_enabled == other.bulk_dml_enabled
+            && self.enable_mdl == other.enable_mdl
             && self.config == other.config
             && self.read_only == other.read_only
             && self.in_dml_stmt == other.in_dml_stmt
@@ -4289,6 +4292,7 @@ impl PipelinedDmlDecision {
             tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(this).batch_dml_vars();
         PipelinedDmlDecision {
             bulk_dml_enabled: this.vars.bulk_dml_enabled(),
+            enable_mdl: this.txn_writes.enable_mdl(),
             config: this.vars.pipelined_dml_config(),
             read_only: this.statement_read_only,
             in_dml_stmt: this.statement_class.is_dml(),

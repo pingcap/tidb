@@ -34,7 +34,6 @@ fn test_manager() {
     let validator = Arc::new(tidb_infoschema_isvalidator::SchemaValidator::new(
         Duration::from_secs(1),
     ));
-    validator.set_mdl_enabled(true);
     validator.update(
         target.factory.transactions.store().get_oracle().get_timestamp().unwrap(),
         0,

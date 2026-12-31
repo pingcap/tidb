@@ -39,13 +39,13 @@ impl Drop for RestoreMdl {
 /// Source: `pkg/sessionctx/vardef/tidb_vars_test.go::TestIsMDLEnabledInNextGen`.
 #[test]
 fn mdl_is_always_enabled_in_nextgen_source() {
-    let original = is_mdl_enabled(false);
+    let original = is_mdl_enabled();
     let _restore = RestoreMdl(original);
 
     set_enable_mdl(false);
-    assert!(is_mdl_enabled(true));
+    assert_eq!(is_mdl_enabled(), tidb_config_kerneltype::is_next_gen());
     set_enable_mdl(true);
-    assert!(is_mdl_enabled(true));
+    assert!(is_mdl_enabled());
 }
 
 /// Source: `pkg/sessionctx/vardef/runtime_test.go::TestIsReadOnlyVarInNextGen`.

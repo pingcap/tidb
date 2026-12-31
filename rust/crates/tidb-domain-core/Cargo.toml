@@ -87,6 +87,7 @@ tidb-ddl-notifier = { path = "../tidb-ddl-notifier" }
 tidb-domain = { path = "../tidb-domain" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-log = { path = "../tidb-log" }
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }

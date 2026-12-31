@@ -64,7 +64,7 @@ where
             Arc::new(move |value: &str| {
                 // Go `TiDBEnableMDL`'s `SetGlobal`.
                 let enable = tidb_vardef::option_values::tidb_opt_on(value);
-                if tidb_vardef::is_mdl_enabled(false) != enable {
+                if tidb_vardef::is_mdl_enabled() != enable {
                     switch_mdl(&switch_opener, sess_pool.as_ref(), enable)?;
                 }
                 Ok(())
@@ -86,7 +86,7 @@ fn switch_mdl<S: StoreClient>(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     enable: bool,
 ) -> Result<(), String> {
-    if tidb_vardef::is_mdl_enabled(false) == enable {
+    if tidb_vardef::is_mdl_enabled() == enable {
         return Ok(());
     }
     // Check if there is any DDL running, on a session of `d.sessPool`.

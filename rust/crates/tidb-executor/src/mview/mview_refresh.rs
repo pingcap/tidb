@@ -1477,7 +1477,7 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         let name = info.name.original().to_owned();
         let mview_id = info.id;
-        check_mv_refresh_mdl(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()))?;
+        check_mv_refresh_mdl(tidb_vardef::is_mdl_enabled())?;
         let mut refresh = self.open_system_session_writing(schema)?;
         if self.mv_refresh_observer().is_some() {
             // Go master `setMVRefreshObserveRedaction`: plans follow the
@@ -1603,8 +1603,7 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         let txn_start = Instant::now();
         self.observe_mv_refresh_step("TXN_BEGIN", || sys_sql(refresh, "BEGIN PESSIMISTIC", &[]))?;
-        // Go `sessVars.TxnCtx.EnableMDL`, which BEGIN captures.
-        let txn_enable_mdl = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
+        let txn_enable_mdl = refresh.txn_writes_ref().enable_mdl();
         let mut txn_finished = false;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", &mut ());
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterBegin", |_| {});

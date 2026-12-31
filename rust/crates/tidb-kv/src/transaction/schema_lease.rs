@@ -43,28 +43,13 @@ impl std::fmt::Display for SchemaLeaseError {
 
 impl std::error::Error for SchemaLeaseError {}
 
-/// Go `kv.SchemaChecker` / client-go `SchemaLeaseChecker`.
+/// client-go `transaction.SchemaLeaseChecker`.
 pub trait SchemaLeaseChecker: Send + Sync {
-    /// Go `CheckBySchemaVer(txnTS, startInfoSchema)`: whether a transaction
-    /// planned at the checker's schema version may commit at `check_ts`,
-    /// having written `related_physical_table_ids`.
+    /// Go `CheckBySchemaVer`: whether a transaction that started at the
+    /// schema version `start_schema_ver` may commit at `txn_ts`.
     ///
     /// # Errors
     ///
-    /// The rendered `ErrInfoSchemaChanged` or `ErrInfoSchemaExpired`.
-    fn check_by_schema_ver(
-        &self,
-        check_ts: u64,
-    ) -> Result<(), SchemaLeaseError>;
-
-    /// Go `domain.NewSchemaChecker(validator, schemaVer, nil, true).Check(txnTS)`
-    /// (`DDLExec.toErr`): whether a statement planned at `schema_ver` ran on
-    /// an outdated schema, with no tables to narrow the check.
-    ///
-    /// # Errors
-    ///
-    /// The rendered `ErrInfoSchemaChanged` or `ErrInfoSchemaExpired`.
-    fn check_schema_ver(&self, _check_ts: u64, _schema_ver: i64) -> Result<(), SchemaLeaseError> {
-        Ok(())
-    }
+    /// Go `ErrInfoSchemaChanged` or `ErrInfoSchemaExpired`.
+    fn check_by_schema_ver(&self, txn_ts: u64, start_schema_ver: i64) -> Result<(), SchemaLeaseError>;
 }

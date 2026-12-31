@@ -196,7 +196,6 @@ use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer
 use tidb_planner::transaction_control::{
     classify_transaction_control_stmt, TransactionControl,
 };
-use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_domain_core::cluster_account_seam::ClusterAccountWriter;
 #[cfg(test)]
@@ -747,24 +746,12 @@ impl CommitHooks for NodeCommitHooks {
         skipped
     }
 
-    /// The checker over the node's validator and the schema version this
-    /// transaction was planned against (`GetTxnInfoSchema().SchemaMetaVersion()`:
-    /// the version pinned at `BEGIN`, or the autocommit statement's own).
-    fn schema_lease_checker(
-        &self,
-        related_table_ids: Vec<i64>,
-        skipped_mdl_table_ids: Vec<i64>,
-    ) -> Option<Arc<dyn SchemaLeaseChecker>> {
-        self.shared.schema_validator.as_ref().map(|validator| {
-            Arc::new(
-                tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
-                    Arc::clone(validator),
-                    self.schema_version,
-                    related_table_ids,
-                    skipped_mdl_table_ids,
-                ),
-            ) as Arc<dyn SchemaLeaseChecker>
-        })
+    fn schema_validator(&self) -> Option<&Arc<SchemaValidator>> {
+        self.shared.schema_validator.as_ref()
+    }
+
+    fn schema_version(&self) -> i64 {
+        self.schema_version
     }
 
     fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
@@ -1642,10 +1629,12 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
                 return error;
             }
         };
-        let Some(checker) = self.commit_hooks().schema_lease_checker(Vec::new(), Vec::new()) else {
+        let hooks = self.commit_hooks();
+        let Some(validator) = hooks.schema_validator() else {
             return error;
         };
-        match checker.check_schema_ver(start_ts, stmt_schema_ver) {
+        let checker = tidb_domain::schema_checker::SchemaChecker::new(Arc::clone(validator), stmt_schema_ver, None, true);
+        match checker.check(start_ts) {
             Err(schema_info_err) => tidb_terror::MysqlError::from_terror(&schema_info_err.error),
             Ok(()) => error,
         }
@@ -2373,6 +2362,7 @@ impl<'s> ClusterServerSession<'s> {
         // node's explicit transaction nor one the session itself opened.
         let continues = self.node.txn.explicit().is_some();
         if !continues {
+            self.session.txn_writes.enter_mdl();
             self.session.reset_txn_statement_count();
         }
         // Transaction control starts in the transaction it leaves the session

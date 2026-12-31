@@ -245,19 +245,19 @@ fn enable_mdl_global_hook_updates_the_process_switch() {
         }
     }
 
-    let _restore = RestoreEnableMdl(tidb_vardef::is_mdl_enabled(false));
+    let _restore = RestoreEnableMdl(tidb_vardef::is_mdl_enabled());
     let globals = tidb_domain::global_sysvars::GlobalSysvars::new();
     register_switch_mdl(&globals);
 
     globals
         .set(tidb_vardef::tidb_vars::TIDB_ENABLE_MDL, "OFF".to_owned())
         .unwrap();
-    assert!(!tidb_vardef::is_mdl_enabled(false));
+    assert!(!tidb_vardef::is_mdl_enabled());
 
     globals
         .set(tidb_vardef::tidb_vars::TIDB_ENABLE_MDL, "ON".to_owned())
         .unwrap();
-    assert!(tidb_vardef::is_mdl_enabled(false));
+    assert!(tidb_vardef::is_mdl_enabled());
 
     // A load that carries NO row for it still publishes the effective value
     // -- the registry default -- rather than leaving the process flag at
@@ -269,7 +269,7 @@ fn enable_mdl_global_hook_updates_the_process_switch() {
     register_switch_mdl(&fresh_cluster);
     fresh_cluster.load_from_cluster([("autocommit".to_owned(), "ON".to_owned())]);
     assert_eq!(
-        tidb_vardef::is_mdl_enabled(false),
+        tidb_vardef::is_mdl_enabled(),
         tidb_vardef::defaults::DEF_TIDB_ENABLE_MDL
     );
 
@@ -280,20 +280,20 @@ fn enable_mdl_global_hook_updates_the_process_switch() {
         .set(tidb_vardef::tidb_vars::TIDB_ENABLE_MDL, "OFF".to_owned())
         .unwrap();
     globals.replace_from(&fresh);
-    assert!(!tidb_vardef::is_mdl_enabled(false));
+    assert!(!tidb_vardef::is_mdl_enabled());
 }
 
 #[test]
 fn replacing_empty_global_image_uses_mdl_default() {
     let _serialised = crate::tests_support::process_switch_tests();
-    let original = tidb_vardef::is_mdl_enabled(false);
+    let original = tidb_vardef::is_mdl_enabled();
     tidb_vardef::set_enable_mdl(false);
 
     let globals = tidb_domain::global_sysvars::GlobalSysvars::new();
     register_switch_mdl(&globals);
     globals.replace_from(&tidb_domain::global_sysvars::GlobalSysvars::from_cluster_rows([]));
 
-    assert!(tidb_vardef::is_mdl_enabled(false));
+    assert!(tidb_vardef::is_mdl_enabled());
     tidb_vardef::set_enable_mdl(original);
 }
 

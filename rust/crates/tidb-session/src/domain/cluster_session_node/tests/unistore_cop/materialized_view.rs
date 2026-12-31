@@ -2606,7 +2606,7 @@ fn test_materialized_view_refresh_requires_mdl() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled());
     let (_stack, mut tk) = mview_output_log_session();
     must_exec_all(&mut tk, &[
         "create table t_mdl (a int not null, b int not null)",
@@ -2669,7 +2669,7 @@ fn test_materialized_view_log_purge_requires_mdl() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled());
     let (_stack, mut tk) = mview_output_log_session();
     must_exec_all(&mut tk, &[
         "create table t_purge_mdl (a int not null, b int not null)",

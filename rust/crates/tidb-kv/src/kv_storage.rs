@@ -67,7 +67,12 @@ pub trait Transaction: Send {
 
     /// Go `SetOption(kv.SchemaChecker, checker)`: the commit asks it whether
     /// the schema the transaction was planned against is still in force.
-    fn set_schema_lease_checker(&mut self, _checker: std::sync::Arc<dyn crate::transaction::SchemaLeaseChecker>) {}
+    fn set_schema_lease_checker(
+        &mut self,
+        _checker: std::sync::Arc<dyn crate::transaction::SchemaLeaseChecker>,
+        _schema_ver: i64,
+    ) {
+    }
 
     /// Go `SetOption(kv.EnableAsyncCommit, enable)`.
     fn set_enable_async_commit(&mut self, _enable: bool) {}

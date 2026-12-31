@@ -312,9 +312,6 @@ pub struct SchemaValidator {
     /// it. Readers take their thread's shard, not a reader count every
     /// core shares (Go's `RWMutex.RLock` writes one).
     state: tidb_goruntime::sync::ShardedRwLock<ValidatorState>,
-    /// Go `vardef.IsMDLEnabled()` as the last commit's check read it: every
-    /// commit stores it, so it is a flag beside the state, not a write of it.
-    mdl_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl SchemaValidator {
@@ -333,7 +330,6 @@ impl SchemaValidator {
                     usize::try_from(DEF_TIDB_MAX_DELTA_SCHEMA_COUNT).unwrap_or_default(),
                 ),
             }),
-            mdl_enabled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -342,13 +338,6 @@ impl SchemaValidator {
     #[must_use]
     pub fn lease(&self) -> Duration {
         self.read().lease
-    }
-
-    /// boundary: Go `vardef.SetEnableMDL`. With metadata locking on, DDL
-    /// waits for the transaction instead, so [`Validator::check`] skips the
-    /// delta scan unless the caller asks for it.
-    pub fn set_mdl_enabled(&self, enabled: bool) {
-        self.mdl_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn read(&self) -> tidb_goruntime::sync::ShardedRwLockReadGuard<'_, ValidatorState> {
@@ -486,10 +475,11 @@ impl Validator for SchemaValidator {
                 return (None, Result::Fail);
             }
 
-            // `need_check_schema_by_delta` is false exactly when MDL was on,
-            // and the MDL read covers MDL being switched mid-transaction in
-            // either direction.
-            if (need_check_schema_by_delta || !self.mdl_enabled.load(std::sync::atomic::Ordering::Relaxed))
+            // With MDL on, a DDL waits for the transaction, so there is
+            // nothing to look for in the deltas. The two halves cover MDL
+            // being switched during the transaction: on, the transaction
+            // asks for the check; off, the switch does.
+            if (need_check_schema_by_delta || !tidb_vardef::is_mdl_enabled())
                 && state.is_related_tables_changed(schema_ver, related_physical_table_ids)
             {
                 return (None, Result::Fail);
@@ -940,16 +930,20 @@ mod tests {
             validator.check(grant_ts, 1, Some(&[1]), true).1,
             Result::Fail
         );
-        // MDL off still scans even when the caller says not to.
+        let original = tidb_vardef::is_mdl_enabled();
+        // MDL off still scans even when the caller says not to. NextGen has
+        // no MDL off.
+        tidb_vardef::set_enable_mdl(false);
         assert_eq!(
             validator.check(grant_ts, 1, Some(&[1]), false).1,
-            Result::Fail
+            if tidb_vardef::is_mdl_enabled() { Result::Succ } else { Result::Fail }
         );
         // MDL on, and no request to scan: DDL waited for the transaction.
-        validator.set_mdl_enabled(true);
+        tidb_vardef::set_enable_mdl(true);
         assert_eq!(
             validator.check(grant_ts, 1, Some(&[1]), false).1,
             Result::Succ
         );
+        tidb_vardef::set_enable_mdl(original);
     }
 }
