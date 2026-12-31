@@ -415,3 +415,51 @@ func TestPKRangeProbeWeakConsistency(t *testing.T) {
 		require.Equal(t, c.consistency == "strict", strings.Contains(info, "pk_range_probe:{"), c.consistency)
 	}
 }
+
+// A READ COMMITTED statement reads rows committed after its transaction took its schema. Without metadata locks
+// that schema can still hold an index another session has dropped. The rows inserted since have no entry in it,
+// so it must not bound the scan.
+func TestPKRangeProbeDroppedIndexReadCommitted(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk2.MustExec("use test")
+	tk.MustExec("set global tidb_enable_metadata_lock = 0")
+	defer tk.MustExec("set global tidb_enable_metadata_lock = 1")
+	tk.MustExec("create table t(a int primary key, b int, c int, key ic(c))")
+	tk.MustExec("insert into t values (1, 1, 1)")
+	tk.MustExec("set @@tidb_rc_read_check_ts = 0")
+	tk.MustExec("set tx_isolation = 'READ-COMMITTED'")
+	query := "select /*+ pk_filter(t, ic) */ * from t use index() where c = 5"
+
+	tk.MustExec("begin pessimistic")
+	require.Contains(t, explainString(tk, query), "pk_range_probe(ic)")
+	tk.MustQuery(query).Check(testkit.Rows())
+	tk2.MustExec("alter table t drop index ic")
+	tk2.MustExec("insert into t values (2, 2, 5)")
+	require.NotContains(t, explainString(tk, query), "pk_range_probe")
+	tk.MustQuery(query).Check(testkit.Rows("2 2 5"))
+	tk.MustExec("rollback")
+}
+
+// An invisible index bounds a scan only when tidb_opt_use_invisible_indexes is on.
+func TestPKRangeProbeInvisibleIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int primary key, b int, c int, key ic(c), key ib(b) invisible)")
+	fillPKRangeProbeTable(tk, "t", 100)
+	rows := testkit.Rows("40", "41", "42", "43", "44", "45", "46", "47", "48", "49")
+	for _, query := range []string{
+		"select /*+ pk_filter(t), use_index(t, primary) */ a from t where b = 4",
+		"select /*+ pk_filter(t, ib), use_index(t, primary) */ a from t where b = 4",
+	} {
+		tk.MustExec("set @@tidb_opt_use_invisible_indexes = off")
+		require.NotContains(t, explainString(tk, query), "pk_range_probe", query)
+		tk.MustQuery(query).Sort().Check(rows)
+		tk.MustExec("set @@tidb_opt_use_invisible_indexes = on")
+		require.Contains(t, explainString(tk, query), "pk_range_probe(ib)", query)
+		tk.MustQuery(query).Sort().Check(rows)
+	}
+}

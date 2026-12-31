@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/planner/util/domainmisc"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 )
@@ -111,12 +112,34 @@ func buildPKRangeProbes(sctx base.PlanContext, reader *physicalop.PhysicalTableR
 		return nil
 	}
 
+	// A READ COMMITTED statement reads rows committed after its transaction
+	// took its schema. If the index was dropped since, those rows have no
+	// entry in it, so the index must also be public in the latest schema,
+	// as for an index access path.
+	checkLatest := vars.IsIsolation(ast.ReadCommitted)
+	var latestIndexes map[int64]*model.IndexInfo
+	publicInLatest := func(idx *model.IndexInfo) bool {
+		if !checkLatest {
+			return true
+		}
+		if latestIndexes == nil {
+			var err error
+			latestIndexes, _, err = domainmisc.GetLatestIndexInfo(sctx, tbl.ID, 0)
+			if err != nil {
+				// Without the latest schema no index can be trusted.
+				latestIndexes = map[int64]*model.IndexInfo{}
+			}
+		}
+		latest, ok := latestIndexes[idx.ID]
+		return ok && latest.State == model.StatePublic
+	}
+
 	var probes []*physicalop.PKRangeProbe
 	for _, idx := range tbl.Indices {
-		if !pkRangeProbeIndexUsable(tbl, idx, ts) || !pkRangeProbeIndexHinted(ts, idx) {
+		if !pkRangeProbeIndexUsable(tbl, idx, ts, vars.OptimizerUseInvisibleIndexes) || !pkRangeProbeIndexHinted(ts, idx) {
 			continue
 		}
-		if probe := buildPKRangeProbe(tbl, idx, sel.Conditions); probe != nil {
+		if probe := buildPKRangeProbe(tbl, idx, sel.Conditions); probe != nil && publicInLatest(idx) {
 			probes = append(probes, probe)
 		}
 	}
@@ -148,8 +171,13 @@ func pkRangeProbeScanRows(ts *physicalop.PhysicalTableScan) float64 {
 
 // pkRangeProbeIndexUsable reports whether idx holds one entry per row, keyed
 // by the column values followed by, or mapping to, the row's handle.
-func pkRangeProbeIndexUsable(tbl *model.TableInfo, idx *model.IndexInfo, ts *physicalop.PhysicalTableScan) bool {
+func pkRangeProbeIndexUsable(tbl *model.TableInfo, idx *model.IndexInfo, ts *physicalop.PhysicalTableScan, useInvisible bool) bool {
 	if idx.State != model.StatePublic || idx.MVIndex || idx.Global || idx.IsColumnarIndex() {
+		return false
+	}
+	// An invisible index is hidden from the probes as it is from the access
+	// paths, unless tidb_opt_use_invisible_indexes is on.
+	if idx.Invisible && !useInvisible {
 		return false
 	}
 	// A partial index holds only the rows that meet its condition, so it bounds
