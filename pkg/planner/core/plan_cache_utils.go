@@ -433,8 +433,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	hashLen += 8 + 8 + 1 + 8 + 4 /*len(kv.TiDB.Name())*/ + 4 /*len(kv.TiKV.Name())*/ + 7 /*len(kv.TiFlash.Name())*/ + 8
 	// binding + connCharset + connCollation + inRestrictedSQL + readOnly + superReadOnly +
 	// exprPushdownBlacklistReloadTimeStamp + hasSubquery + foreignKeyChecks + enableAlternativeLogicalPlans +
-	// maxKeysRead
-	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 4
+	// maxKeysRead + useHashJoinV2
+	hashLen += len(binding) + len(connCharset) + len(connCollation) + 3 + 8 + 5
 	if hasOnDuplicate {
 		hashLen++ // enableOnDuplicateExpressionReuse
 	}
@@ -510,6 +510,9 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// tidb_max_keys_read disables index lookup push-down when the plan is built.
 	hash = append(hash, bool2Byte(vars.MaxKeysRead > 0))
+
+	// Only the optimized hash join can build on the left side of a semi or anti semi join.
+	hash = append(hash, bool2Byte(vars.UseHashJoinV2))
 
 	if hasOnDuplicate {
 		// This variable affects INSERT ... ON DUPLICATE KEY UPDATE expression sharing

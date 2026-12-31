@@ -363,6 +363,36 @@ func TestPreparedPlanCachePlanSelectionRegressions(t *testing.T) {
 	runPreparedPlanCacheInlJoinRangeScan(t, tk)
 	runPreparedPlanCachePointGetSafety(t, tk)
 
+	t.Run("HashJoinVersion", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table l(k int not null, a int)")
+		tk.MustExec("create table r(k int not null, a int)")
+		tk.MustExec("insert into l values (1, 1)")
+		tk.MustExec("insert into r values (1, null)")
+		tk.MustExec("set tidb_enable_prepared_plan_cache=on, tidb_enable_null_aware_anti_join=off")
+		tk.MustExec("set tidb_hash_join_version='optimized'")
+		tk.MustExec("prepare stmt from 'select /*+ hash_join_build(l) */ l.k from l " +
+			"where l.a not in (select r.a from r where l.k=r.k and r.k>=?)'")
+		tk.MustExec("set @k=1")
+
+		check := func(fromCache string) {
+			t.Helper()
+			// The subquery returns NULL, so NOT IN must reject the row on either executor.
+			tk.MustQuery("execute stmt using @k").Check(testkit.Rows())
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(fromCache))
+		}
+		check("0")
+		check("1")
+		tk.MustExec("set tidb_hash_join_version='legacy'")
+		check("0")
+		check("1")
+		tk.MustExec("set tidb_hash_join_version='optimized'")
+		check("1")
+		tk.MustExec("set tidb_hash_join_version='legacy', tidb_enable_prepared_plan_cache=off")
+		check("0")
+	})
+
 	t.Run("OnDuplicateUpdateExpressionReuseKey", testPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse)
 }
 
