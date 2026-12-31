@@ -363,6 +363,15 @@ func TestAggFieldTypeForIntegralPromotion(t *testing.T) {
 		require.Equal(t, fts[i+1].GetType(), aggTp.GetType())
 		require.Equal(t, uint(0), aggTp.GetFlag())
 	}
+
+	// BIGINT and MEDIUMINT merge to BIGINT regardless of the order, see #74957
+	longlong := NewFieldType(mysql.TypeLonglong)
+	int24 := NewFieldType(mysql.TypeInt24)
+	require.Equal(t, mysql.TypeLonglong, AggFieldType([]*FieldType{longlong, int24}).GetType())
+	require.Equal(t, mysql.TypeLonglong, AggFieldType([]*FieldType{int24, longlong}).GetType())
+	longlong.SetFlag(mysql.UnsignedFlag)
+	require.Equal(t, mysql.TypeNewDecimal, AggFieldType([]*FieldType{longlong, int24}).GetType())
+	require.Equal(t, mysql.TypeNewDecimal, AggFieldType([]*FieldType{int24, longlong}).GetType())
 }
 
 func TestAggregateEvalType(t *testing.T) {

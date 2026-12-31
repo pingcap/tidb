@@ -2970,6 +2970,11 @@ func TestCompareBuiltin(t *testing.T) {
 	result.Check(testkit.Rows("123 <nil>"))
 	tk.MustQuery("show warnings").Check(testkit.RowsWithSep("|", "Warning|1292|Incorrect time value: '123'", "Warning|1292|Incorrect time value: '234'", "Warning|1292|Incorrect time value: '123'"))
 	tk.MustQuery(`select 1 < 17666000000000000000, 1 > 17666000000000000000, 1 = 17666000000000000000`).Check(testkit.Rows("1 0 0"))
+	// greatest/least on BIGINT UNSIGNED and MEDIUMINT must not depend on the argument order, see #74957
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t (a bigint unsigned, b mediumint)")
+	tk.MustExec("insert into t values (18446744073709551615, 0)")
+	tk.MustQuery("select greatest(a, b), greatest(b, a), least(a, b), least(b, a) from t").Check(testkit.Rows("18446744073709551615 18446744073709551615 0 0"))
 
 	tk.MustExec("drop table if exists t")
 
