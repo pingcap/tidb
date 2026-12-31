@@ -203,7 +203,7 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	}()
 
 	activeTags := buildTagSet(opts.tags)
-	pkgTests, skippedBuildFiles, err := collectChangedTests(repoAbs, wtDir, baseSHA, headSHA, plan.testFiles, activeTags)
+	pkgTests, skippedBuildFiles, skippedExternalFiles, err := collectChangedTests(repoAbs, wtDir, baseSHA, headSHA, plan.testFiles, activeTags)
 	if err != nil {
 		fmt.Fprintf(stderr, "extract changed tests: %v\n", err)
 		return 2
@@ -245,8 +245,8 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 				verdictSkip, skippedNewFPTests)
 			return 0
 		}
-		fmt.Fprintf(stdout, "VERDICT: %s (no runnable changed Test* functions; build_tag_skipped=%v)\n",
-			verdictSkip, skippedBuildFiles)
+		fmt.Fprintf(stdout, "VERDICT: %s (no runnable changed Test* functions; build_tag_skipped=%v external_cluster_skipped=%v)\n",
+			verdictSkip, skippedBuildFiles, skippedExternalFiles)
 		return 0
 	}
 
@@ -254,6 +254,9 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "=== Revert-Red Check: %s..%s ===\n", shortSHA(baseSHA), shortSHA(headSHA))
 	fmt.Fprintf(stdout, "Production files to revert: restore=%d remove=%d | New failpoints: %s\n",
 		len(plan.prodRestore), len(plan.prodRemove), formatListOrNone(newFailpointLabels))
+	if len(skippedExternalFiles) > 0 {
+		fmt.Fprintf(stdout, "Skipped external-cluster test files: %v\n", skippedExternalFiles)
+	}
 	if len(skippedNewFPTests) > 0 {
 		fmt.Fprintf(stdout, "Skipped tests referencing new failpoints: %v\n", skippedNewFPTests)
 	}
@@ -1055,13 +1058,41 @@ func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map
 	return tests, false, nil
 }
 
-func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []string, activeTags map[string]bool) (map[string][]string, []string, error) {
+// externalClusterTestPrefixes lists test trees that require an external cluster
+// or external service/binary (e.g. real PD/TiKV, tidb-server, or LLM endpoint)
+// and cannot run as standalone `go test` packages in revert-red-check.
+var externalClusterTestPrefixes = []string{
+	"tests/realtikvtest/",
+	"tests/clusterintegrationtest/",
+	"tests/globalkilltest/",
+	"tests/graceshutdown/",
+	"tests/readonlytest/",
+	"tests/cncheckcert/",
+	"tests/llmtest/",
+}
+
+func isExternalClusterTestFile(relPath string) bool {
+	p := path.Clean(filepath.ToSlash(relPath))
+	for _, prefix := range externalClusterTestPrefixes {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []string, activeTags map[string]bool) (map[string][]string, []string, []string, error) {
 	pkgTestSets := map[string]map[string]bool{}
 	var skippedFiles []string
+	var skippedExternalFiles []string
 	for _, tf := range testFiles {
+		if isExternalClusterTestFile(tf) {
+			skippedExternalFiles = append(skippedExternalFiles, tf)
+			continue
+		}
 		diff, err := gitOutput(repo, "diff", "-U0", baseSHA+".."+headSHA, "--", tf)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		hc := parseHunkChanges(diff)
 		if len(hc.modified) == 0 && len(hc.pureDeletes) == 0 {
@@ -1069,7 +1100,7 @@ func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []strin
 		}
 		tests, skippedByTags, err := extractChangedTestsFromFile(filepath.Join(wtDir, tf), hc, activeTags)
 		if err != nil {
-			return nil, nil, fmt.Errorf("parse %s: %w", tf, err)
+			return nil, nil, nil, fmt.Errorf("parse %s: %w", tf, err)
 		}
 		if skippedByTags {
 			skippedFiles = append(skippedFiles, tf)
@@ -1090,7 +1121,7 @@ func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []strin
 	for pkg, set := range pkgTestSets {
 		result[pkg] = sortedKeysBool(set)
 	}
-	return result, skippedFiles, nil
+	return result, skippedFiles, skippedExternalFiles, nil
 }
 
 func revertProductionFiles(wtDir, baseSHA string, plan diffPlan) error {
@@ -1227,11 +1258,10 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		}
 	}
 
-	allPlain := strings.Join(plainLines, "\n")
 	res.RanTests = sortedKeysBool(ranSet)
 	res.PassedTests = sortedKeysBool(passedSet)
 	res.FailedTests = sortedKeysBool(failedSet)
-	res.TailOutput = tailLines(allPlain, 12)
+	res.TailOutput = formatFailureOutput(plainLines, failureTailLimit)
 
 	if buildFail {
 		res.Outcome = pkgOutcomeCompileErr
@@ -1522,6 +1552,55 @@ func formatListOrNone(items []string) string {
 		return "none"
 	}
 	return strings.Join(items, ", ")
+}
+
+const failureTailLimit = 40
+
+// formatFailureOutput returns up to tailLimit trailing lines and, when output
+// is longer than tailLimit, prepends key diagnostic anchor lines (such as
+// testify Error/Error Trace or panic headers) so long stack traces do not hide
+// the underlying failure reason.
+func formatFailureOutput(lines []string, tailLimit int) string {
+	if len(lines) <= tailLimit {
+		return strings.Join(lines, "\n")
+	}
+	tailStart := len(lines) - tailLimit
+	const maxHighlights = 12
+	var highlights []string
+	includeNext := false
+	for i := range tailStart {
+		if len(highlights) >= maxHighlights {
+			break
+		}
+		l := lines[i]
+		trimmed := strings.TrimSpace(l)
+		if includeNext {
+			includeNext = false
+			highlights = append(highlights, l)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Error Trace:") ||
+			strings.HasPrefix(trimmed, "Error:") ||
+			strings.HasPrefix(trimmed, "Messages:") ||
+			strings.Contains(trimmed, "panic:") ||
+			strings.Contains(trimmed, "Received unexpected error:") ||
+			strings.HasPrefix(trimmed, "FAIL\t") ||
+			strings.HasPrefix(trimmed, "--- FAIL:") {
+			highlights = append(highlights, l)
+			if strings.HasPrefix(trimmed, "Error:") || strings.Contains(trimmed, "Received unexpected error:") {
+				includeNext = true
+			}
+		}
+	}
+	tail := lines[tailStart:]
+	if len(highlights) == 0 {
+		return strings.Join(tail, "\n")
+	}
+	out := make([]string, 0, len(highlights)+1+len(tail))
+	out = append(out, highlights...)
+	out = append(out, "... (truncated) ...")
+	out = append(out, tail...)
+	return strings.Join(out, "\n")
 }
 
 func tailLines(s string, n int) string {

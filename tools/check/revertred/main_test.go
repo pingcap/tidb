@@ -16,6 +16,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"go/build"
 	"os"
 	"os/exec"
@@ -763,5 +764,83 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	code = runCLI(options{repo: repo, base: baseSHA, head: orderDepSHA, timeout: 30 * time.Second}, &out, &errBuf)
 	if code != 0 || !strings.Contains(out.String(), "VERDICT: SKIP (no selected tests executed on HEAD)") {
 		t.Fatalf("expected SKIP when reduced HEAD set fails without skipped setup test, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+
+	// 9. External-cluster test files (e.g. tests/realtikvtest/...) without realtikv build tags
+	// must be skipped while sibling unit tests in the same PR still run and verify REVERT-RED.
+	mustGit("checkout", "-q", baseSHA)
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("tests/realtikvtest/addindextest3/ingest_test.go", "package addindextest_test\n\nimport \"testing\"\n\nfunc TestNeedsRealTiKV(t *testing.T) { t.Fatal(\"no real tikv cluster\") }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "only realtikvtest changed")
+	onlyRealTiKVSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseSHA, head: onlyRealTiKVSHA, timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "VERDICT: SKIP") || !strings.Contains(out.String(), "external_cluster_skipped=[tests/realtikvtest/addindextest3/ingest_test.go]") {
+		t.Fatalf("expected SKIP when only tests/realtikvtest changed, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+
+	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestAddFixed(t *testing.T) { if Add(2, 3) != 5 { t.Fatalf(\"got %d\", Add(2, 3)) } }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "unit test plus realtikvtest")
+	mixedRealTiKVSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseSHA, head: mixedRealTiKVSHA, timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "VERDICT: PASS (REVERT-RED verified") || !strings.Contains(out.String(), "Skipped external-cluster test files: [tests/realtikvtest/addindextest3/ingest_test.go]") {
+		t.Fatalf("expected PASS skipping realtikvtest while running unit test, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+}
+
+func TestIsExternalClusterTestFile(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"tests/realtikvtest/addindextest3/ingest_test.go", true},
+		{"tests/clusterintegrationtest/foo_test.go", true},
+		{"tests/globalkilltest/global_kill_test.go", true},
+		{"tests/graceshutdown/graceshutdown_test.go", true},
+		{"tests/readonlytest/readonly_test.go", true},
+		{"tests/cncheckcert/cert_test.go", true},
+		{"tests/llmtest/llm_test.go", true},
+		{"pkg/ddl/tests/indexmerge/merge_test.go", false},
+		{"pkg/executor/test/fktest/foreign_key_test.go", false},
+		{"pkg/table/tables/index_test.go", false},
+	}
+	for _, tc := range cases {
+		if got := isExternalClusterTestFile(tc.path); got != tc.want {
+			t.Errorf("isExternalClusterTestFile(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestFormatFailureOutputPreservesErrorHeader(t *testing.T) {
+	lines := []string{
+		"=== RUN   TestAddIndex",
+		"    Error Trace: /repo/tests/foo_test.go:42",
+		"    Error:       Received unexpected error:",
+		"                 [pd] failed to get cluster id: connection refused",
+	}
+	for i := range 60 {
+		lines = append(lines, fmt.Sprintf("                 stack.frame.%d()", i))
+	}
+	lines = append(lines, "--- FAIL: TestAddIndex (100.00s)", "FAIL")
+
+	got := formatFailureOutput(lines, 40)
+	for _, want := range []string{
+		"Error Trace: /repo/tests/foo_test.go:42",
+		"Error:       Received unexpected error:",
+		"[pd] failed to get cluster id: connection refused",
+		"... (truncated) ...",
+		"stack.frame.59()",
+		"--- FAIL: TestAddIndex (100.00s)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected formatted failure output to contain %q, got:\n%s", want, got)
+		}
 	}
 }
