@@ -554,8 +554,7 @@ func updateAutoIDForExchangePartition(store kv.Storage, pt *model.TableInfo, ptS
 		if err != nil {
 			return err
 		}
-		merged := model.MaxAutoIDGroup(pt, ptAutoIDs, ntAutoIDs)
-		merged = model.MaxAutoIDGroup(pt, merged, oldAutoIDs)
+		merged := autoid.MaxAutoIDGroup(pt, ptAutoIDs, ntAutoIDs, oldAutoIDs)
 		if merged != ptAutoIDs {
 			if err := ptIDs.Put(merged); err != nil {
 				return err

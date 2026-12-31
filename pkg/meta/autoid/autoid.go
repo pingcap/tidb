@@ -709,6 +709,33 @@ func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInf
 	return NewAllocators(tblInfo.SepAutoInc(), allocs...)
 }
 
+// MaxAutoIDGroup compares each counter using its allocator's signedness.
+// Unsigned IDs above MaxInt64 are stored as negative int64 values.
+func MaxAutoIDGroup(tbl *model.TableInfo, groups ...model.AutoIDGroup) model.AutoIDGroup {
+	if len(groups) == 0 {
+		return model.AutoIDGroup{}
+	}
+	merged := groups[0]
+	if len(groups) == 1 {
+		return merged
+	}
+	maxID := func(x, y int64, unsigned bool) int64 {
+		if unsigned {
+			return int64(max(uint64(x), uint64(y)))
+		}
+		return max(x, y)
+	}
+	unsignedInc := tbl.IsAutoIncColUnsigned()
+	unsignedRow := unsignedInc && !tbl.SepAutoInc()
+	unsignedRandom := tbl.IsAutoRandomBitColUnsigned()
+	for _, group := range groups[1:] {
+		merged.RowID = maxID(merged.RowID, group.RowID, unsignedRow)
+		merged.IncrementID = maxID(merged.IncrementID, group.IncrementID, unsignedInc)
+		merged.RandomID = maxID(merged.RandomID, group.RandomID, unsignedRandom)
+	}
+	return merged
+}
+
 // ReconcileAllocators reconciles kept cached allocators against tblInfo using
 // the same construction rules as NewAllocatorsFromTblInfo. Callers must first
 // drop any allocators invalidated by the DDL action (such as rebase,
@@ -749,7 +776,10 @@ func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator
 			a.tbVersion != b.tbVersion || a.customStep != b.customStep || (a.customStep && a.step != b.step) {
 			return want
 		}
-		if a.isUnsigned != b.isUnsigned && a.allocType == RowIDAllocType {
+		if a.isUnsigned != b.isUnsigned {
+			if a.allocType != RowIDAllocType {
+				return want
+			}
 			col := tblInfo.GetAutoIncrementColInfo()
 			if col == nil && a.isUnsigned {
 				// Even a cold cache may have a persisted counter above MaxInt64
@@ -769,9 +799,9 @@ func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator
 					b.allocatorBatch = a.allocatorBatch
 				}
 			}
+			return want
 		}
-		if a.isUnsigned == b.isUnsigned &&
-			(a.sequence == b.sequence || (a.sequence != nil && b.sequence != nil && *a.sequence == *b.sequence)) {
+		if a.sequence == b.sequence || (a.sequence != nil && b.sequence != nil && *a.sequence == *b.sequence) {
 			return old
 		}
 	case *singlePointAlloc:

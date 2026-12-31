@@ -31,23 +31,6 @@ type AutoIDGroup struct {
 	RandomID    int64
 }
 
-// MaxAutoIDGroup compares each counter using its allocator's signedness.
-// Unsigned IDs above MaxInt64 are stored as negative int64 values.
-func MaxAutoIDGroup(tbl *TableInfo, a, b AutoIDGroup) AutoIDGroup {
-	maxID := func(x, y int64, unsigned bool) int64 {
-		if unsigned {
-			return int64(max(uint64(x), uint64(y)))
-		}
-		return max(x, y)
-	}
-	unsignedInc := tbl.IsAutoIncColUnsigned()
-	return AutoIDGroup{
-		RowID:       maxID(a.RowID, b.RowID, unsignedInc && !tbl.SepAutoInc()),
-		IncrementID: maxID(a.IncrementID, b.IncrementID, unsignedInc),
-		RandomID:    maxID(a.RandomID, b.RandomID, tbl.IsAutoRandomBitColUnsigned()),
-	}
-}
-
 // RecoverTableInfo contains information needed by DDL.RecoverTable.
 type RecoverTableInfo struct {
 	SchemaID      int64
