@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
 )
 
@@ -529,3 +530,149 @@ func TestRandomFail(t *testing.T) {
 	wg.Wait()
 	util.CheckNoLeakFiles(t, testFuncName)
 }
+<<<<<<< HEAD
+=======
+
+func TestCheckChunkSpill(t *testing.T) {
+	fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeVarString)}
+	newEmptyChunkOverThreshold := func() *chunk.Chunk {
+		memoryUsagePerColumn := chunk.New(fieldTypes, 0, 2).UsedMemoryUsage()
+		columnNum := int64(aggregate.SpillChunkSizeThreshold)/memoryUsagePerColumn + 1
+		wideFieldTypes := make([]*types.FieldType, columnNum)
+		for i := range wideFieldTypes {
+			wideFieldTypes[i] = fieldTypes[0]
+		}
+		return chunk.New(wideFieldTypes, 0, 2)
+	}
+	newChunkOverThreshold := func() *chunk.Chunk {
+		chk := chunk.New(fieldTypes, 0, 2)
+		chk.AppendBytes(0, make([]byte, aggregate.SpillChunkSizeThreshold))
+		return chk
+	}
+
+	t.Run("empty chunk over threshold", func(t *testing.T) {
+		chk := newEmptyChunkOverThreshold()
+		require.GreaterOrEqual(t, chk.UsedMemoryUsage(), int64(aggregate.SpillChunkSizeThreshold))
+		require.Zero(t, chk.NumRows())
+		require.False(t, aggregate.CheckChunkSpill(chk))
+	})
+
+	t.Run("nonempty chunk over threshold", func(t *testing.T) {
+		chk := newChunkOverThreshold()
+		require.Equal(t, 1, chk.NumRows())
+		require.False(t, chk.IsFull())
+		require.True(t, aggregate.CheckChunkSpill(chk))
+	})
+
+	t.Run("full chunk below threshold", func(t *testing.T) {
+		chk := chunk.New(fieldTypes, 1, 1)
+		chk.AppendString(0, "value")
+		require.Less(t, chk.UsedMemoryUsage(), int64(aggregate.SpillChunkSizeThreshold))
+		require.True(t, chk.IsFull())
+		require.True(t, aggregate.CheckChunkSpill(chk))
+	})
+
+	t.Run("non-full chunk below threshold", func(t *testing.T) {
+		chk := chunk.New(fieldTypes, 1, 2)
+		chk.AppendString(0, "value")
+		require.Less(t, chk.UsedMemoryUsage(), int64(aggregate.SpillChunkSizeThreshold))
+		require.False(t, chk.IsFull())
+		require.False(t, aggregate.CheckChunkSpill(chk))
+	})
+}
+
+type panicOnExceedAction struct {
+	memory.BaseOOMAction
+	msg     string
+	trigger atomic.Int32
+}
+
+func (a *panicOnExceedAction) Action(*memory.Tracker) {
+	a.trigger.Add(1)
+	panic(a.msg)
+}
+
+func (*panicOnExceedAction) GetPriority() int64 {
+	return memory.DefPanicPriority
+}
+
+func TestParallelHashAggSpillPanicAndKillNoDeadlock(t *testing.T) {
+	cases := []struct {
+		name               string
+		partialConcurrency int
+		finalConcurrency   int
+	}{
+		{name: "partial_gt_final", partialConcurrency: 8, finalConcurrency: 2},
+		{name: "partial_eq_final", partialConcurrency: 8, finalConcurrency: 8},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.TempStoragePath = t.TempDir()
+			})
+			testFuncName := util.GetFunctionName()
+
+			ctx := mock.NewContext()
+			initCtx(ctx, new(testutil.MockActionOnExceed), 256*1024, 32)
+			ctx.GetSessionVars().MemTracker.IsRootTrackerOfSess = true
+			ctx.GetSessionVars().MemTracker.Killer = &ctx.GetSessionVars().SQLKiller
+			ctx.GetSessionVars().SQLKiller.ConnID.Store(1)
+
+			const quotaErrMsg = "Out Of Quota For Local Temporary Space!"
+			diskPanicAction := &panicOnExceedAction{msg: quotaErrMsg}
+			diskQuotaTracker := memory.NewTracker(memory.LabelForGlobalStorage, 1)
+			diskQuotaTracker.SetActionOnExceed(diskPanicAction)
+			ctx.GetSessionVars().StmtCtx.DiskTracker = memory.NewTracker(memory.LabelForSQLText, -1)
+			ctx.GetSessionVars().StmtCtx.DiskTracker.AttachTo(diskQuotaTracker)
+
+			col0, col1 := generateData(100000, 50000)
+			dataSource := buildMockDataSource(getMockDataSourceParameters(ctx), col0, col1)
+			aggExec := buildHashAggExecutor(t, ctx, dataSource, testFuncName)
+			require.NoError(t, ctx.GetSessionVars().SetSystemVar(vardef.TiDBHashAggPartialConcurrency, fmt.Sprintf("%d", tc.partialConcurrency)))
+			require.NoError(t, ctx.GetSessionVars().SetSystemVar(vardef.TiDBHashAggFinalConcurrency, fmt.Sprintf("%d", tc.finalConcurrency)))
+
+			dataSource.PrepareChunks()
+			tmpCtx := context.Background()
+			require.NoError(t, aggExec.Open(tmpCtx))
+
+			chk := exec.NewFirstChunk(aggExec)
+			nextDone := make(chan error, 1)
+			go func() {
+				nextDone <- aggExec.Next(tmpCtx, chk)
+			}()
+			var err error
+			select {
+			case err = <-nextDone:
+			case <-time.After(10 * time.Second):
+				require.Fail(t, "HashAggExec.Next() timed out waiting for spill panic error")
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), quotaErrMsg)
+
+			// Simulate a delay before Close() (e.g., upper executors unwinding) while KILL arrives.
+			time.Sleep(50 * time.Millisecond)
+			ctx.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+			time.Sleep(20 * time.Millisecond)
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- aggExec.Close()
+			}()
+
+			select {
+			case closeErr := <-closeDone:
+				require.NoError(t, closeErr)
+			case <-time.After(10 * time.Second):
+				require.Fail(t, "HashAggExec.Close() deadlocked after spill panic and kill")
+			}
+
+			require.False(t, aggExec.IsInvalidMemoryUsageTrackingForTest())
+			// After the first spill round panics, fetchChildData must stop rather than spilling repeatedly.
+			require.LessOrEqual(t, int(diskPanicAction.trigger.Load()), tc.partialConcurrency)
+			util.CheckNoLeakFiles(t, testFuncName)
+		})
+	}
+}
+>>>>>>> 4c2696b34a0 (executor: fix deadlock in parallel HashAggExec.Close() when finalOutputCh is full (#75922))

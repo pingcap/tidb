@@ -87,9 +87,18 @@ func closeBaseExecutor(b *exec.BaseExecutor) {
 	}
 }
 
-func recoveryHashAgg(output chan *AfFinalResult, r any) {
+func sendResultToFinalOutputCh(output chan<- *AfFinalResult, finishCh <-chan struct{}, res *AfFinalResult) bool {
+	select {
+	case output <- res:
+		return true
+	case <-finishCh:
+		return false
+	}
+}
+
+func recoveryHashAgg(output chan<- *AfFinalResult, finishCh <-chan struct{}, r any) {
 	err := util.GetRecoverError(r)
-	output <- &AfFinalResult{err: err}
+	sendResultToFinalOutputCh(output, finishCh, &AfFinalResult{err: err})
 	logutil.BgLogger().Warn("parallel hash aggregation panicked", zap.Error(err), zap.Stack("stack"))
 }
 
