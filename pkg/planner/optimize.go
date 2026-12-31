@@ -476,6 +476,8 @@ var planBuilderPool = sync.Pool{
 }
 
 type logicalPlanBuildCtx struct {
+	planID                   int32
+	planColumnID             int64
 	stmtCtxState             stmtctx.LogicalPlanBuildState
 	plannerSelectBlockAsName *[]ast.HintTable
 	mapScalarSubQ            []any
@@ -485,6 +487,8 @@ type logicalPlanBuildCtx struct {
 
 func saveLogicalPlanBuildCtx(sessVars *variable.SessionVars) logicalPlanBuildCtx {
 	return logicalPlanBuildCtx{
+		planID:                   sessVars.PlanID.Load(),
+		planColumnID:             sessVars.PlanColumnID.Load(),
 		stmtCtxState:             sessVars.StmtCtx.SaveLogicalPlanBuildState(),
 		plannerSelectBlockAsName: sessVars.PlannerSelectBlockAsName.Load(),
 		mapScalarSubQ:            sessVars.MapScalarSubQ,
@@ -494,6 +498,8 @@ func saveLogicalPlanBuildCtx(sessVars *variable.SessionVars) logicalPlanBuildCtx
 }
 
 func restoreLogicalPlanBuildCtx(sessVars *variable.SessionVars, logicalPlanCtx logicalPlanBuildCtx) {
+	sessVars.PlanID.Store(logicalPlanCtx.planID)
+	sessVars.PlanColumnID.Store(logicalPlanCtx.planColumnID)
 	sessVars.StmtCtx.RestoreLogicalPlanBuildState(logicalPlanCtx.stmtCtxState)
 	sessVars.PlannerSelectBlockAsName.Store(logicalPlanCtx.plannerSelectBlockAsName)
 	sessVars.MapScalarSubQ = logicalPlanCtx.mapScalarSubQ
@@ -516,6 +522,7 @@ func buildAndOptimizeLogicalPlanRound(
 	bestCost *float64,
 	bestLogicalPlanCtx *logicalPlanBuildCtx,
 	optFlagAdjust func(uint64) uint64,
+	joinLateMaterialization *joinLateMaterializationRoundState,
 ) (base.Plan, types.NameSlice, bool, error) {
 	builder := planBuilderPool.Get().(*core.PlanBuilder)
 	defer planBuilderPool.Put(builder.ResetForReuse())
@@ -573,7 +580,16 @@ func buildAndOptimizeLogicalPlanRound(
 	if optFlagAdjust != nil {
 		optFlag = optFlagAdjust(optFlag)
 	}
-	finalPlan, cost, err := core.DoOptimize(ctx, sctx, optFlag, logic)
+	optimizeCtx := ctx
+	var proposal *core.JoinLateMaterializationAlternative
+	if joinLateMaterialization != nil {
+		proposal = joinLateMaterialization.candidate
+		if proposal == nil {
+			proposal = &core.JoinLateMaterializationAlternative{}
+		}
+		optimizeCtx = core.WithJoinLateMaterializationAlternative(ctx, proposal)
+	}
+	finalPlan, cost, err := core.DoOptimize(optimizeCtx, sctx, optFlag, logic)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -610,6 +626,10 @@ func buildAndOptimizeLogicalPlanRound(
 		*bestCost = cost
 		*bestPlan = finalPlan
 		*bestNames = names
+		if joinLateMaterialization != nil && joinLateMaterialization.candidate == nil {
+			joinLateMaterialization.best = proposal
+			joinLateMaterialization.bestRound = joinLateMaterialization.currentRound
+		}
 		if needRestoreLogicalPlanCtx {
 			*bestLogicalPlanCtx = saveLogicalPlanBuildCtx(sctx.GetSessionVars())
 		}
@@ -668,6 +688,15 @@ func shouldTryTiFlashOnlyRound(sessVars *variable.SessionVars) bool {
 	return shouldTryEngineRestrictedRounds(sessVars) &&
 		!sessVars.StmtCtx.AlternativeLogicalPlanMissingTiFlashPath &&
 		sessVars.IsMPPAllowed()
+}
+
+// joinLateMaterializationRoundState remembers the proposal belonging to the current
+// cost winner. Proposals from losing ordinary rounds never trigger extra work.
+type joinLateMaterializationRoundState struct {
+	candidate    *core.JoinLateMaterializationAlternative
+	best         *core.JoinLateMaterializationAlternative
+	currentRound alternativeRound
+	bestRound    alternativeRound
 }
 
 // alternativeRound describes one alternative logical-plan round.
@@ -800,6 +829,10 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		topsql.MockHighCPULoad(sctx.GetSessionVars().StmtCtx.OriginalSQL, sqlPrefixes, 10)
 	})
 	sessVars := sctx.GetSessionVars()
+	var joinLateMaterialization *joinLateMaterializationRoundState
+	if sessVars.EnableAlternativeLogicalPlans {
+		joinLateMaterialization = &joinLateMaterializationRoundState{}
+	}
 	var (
 		beginOpt        time.Time
 		optimizeStarted bool
@@ -857,6 +890,7 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		&bestCost,
 		&bestLogicalPlanCtx,
 		nil,
+		joinLateMaterialization,
 	)
 	if err != nil {
 		return nil, nil, 0, err
@@ -902,7 +936,46 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		}
 	}
 	var lastAltRoundErr error
-	for _, round := range enabledRounds {
+	joinLateMaterializationScheduled := false
+	for roundIndex := 0; ; roundIndex++ {
+		// Collect proposals without extra physical optimization in ordinary rounds.
+		// Only after their winner is known do we spend one additional round, using
+		// that winner's logical flags/session setup and its own baseline constraints.
+		if roundIndex == len(enabledRounds) {
+			// The extra round rebuilds the AST, so it is skipped like the other
+			// alternative rounds when a rebuild would repeat a side effect.
+			if joinLateMaterializationScheduled || sessVars.StmtCtx.SkipAlternativeLogicalPlans ||
+				bestPlan == nil || joinLateMaterialization == nil ||
+				joinLateMaterialization.best == nil || !joinLateMaterialization.best.HasProposal() {
+				break
+			}
+			joinLateMaterializationScheduled = true
+			proposal, baselineRound := joinLateMaterialization.best, joinLateMaterialization.bestRound
+			enabledRounds = append(enabledRounds, alternativeRound{
+				name:       "join-late-materialization",
+				adjustFlag: baselineRound.adjustFlag,
+				setup: func(sv *variable.SessionVars) func() {
+					var cleanup func()
+					if baselineRound.setup != nil {
+						cleanup = baselineRound.setup(sv)
+					}
+					proposal.Enabled = true
+					joinLateMaterialization.candidate = proposal
+					return func() {
+						proposal.Enabled = false
+						joinLateMaterialization.candidate = nil
+						if cleanup != nil {
+							cleanup()
+						}
+					}
+				},
+			})
+		}
+		round := enabledRounds[roundIndex]
+		if joinLateMaterialization != nil {
+			joinLateMaterialization.currentRound = round
+		}
+
 		restoreLogicalPlanBuildCtx(sessVars, initialLogicalPlanCtx)
 		failpoint.Inject("failIfAlternativeLogicalPlanRoundTriggered", func(val failpoint.Value) {
 			if testRoundAndSQL, ok := val.(string); ok &&
@@ -934,6 +1007,7 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 				&bestCost,
 				&bestLogicalPlanCtx,
 				round.adjustFlag,
+				joinLateMaterialization,
 			)
 		}()
 		if err != nil {
