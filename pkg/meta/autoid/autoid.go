@@ -264,14 +264,10 @@ func (all Allocators) Filter(pred func(Allocator) bool) Allocators {
 	}
 }
 
-type allocatorBatch struct {
-	mu   sync.Mutex
-	base int64
-	end  int64
-}
-
 type allocator struct {
-	*allocatorBatch
+	mu    sync.Mutex
+	base  int64
+	end   int64
 	store kv.Storage
 	// dbID is database ID where it was created.
 	dbID          int64
@@ -638,14 +634,13 @@ func NewAllocator(r Requirement, dbID, tbID int64, isUnsigned bool,
 		store = r.Store()
 	}
 	alloc := &allocator{
-		allocatorBatch: &allocatorBatch{},
-		store:          store,
-		dbID:           dbID,
-		tbID:           tbID,
-		isUnsigned:     isUnsigned,
-		step:           GetStep(),
-		lastAllocTime:  time.Now(),
-		allocType:      allocType,
+		store:         store,
+		dbID:          dbID,
+		tbID:          tbID,
+		isUnsigned:    isUnsigned,
+		step:          GetStep(),
+		lastAllocTime: time.Now(),
+		allocType:     allocType,
 	}
 	for _, fn := range opts {
 		fn.ApplyOn(alloc)
@@ -672,10 +667,9 @@ func NewAllocator(r Requirement, dbID, tbID int64, isUnsigned bool,
 // NewSequenceAllocator returns a new sequence value generator on the store.
 func NewSequenceAllocator(store kv.Storage, dbID, tbID int64, info *model.SequenceInfo) Allocator {
 	return &allocator{
-		allocatorBatch: &allocatorBatch{},
-		store:          store,
-		dbID:           dbID,
-		tbID:           tbID,
+		store: store,
+		dbID:  dbID,
+		tbID:  tbID,
 		// Sequence allocator is always signed.
 		isUnsigned:    false,
 		lastAllocTime: time.Now(),
@@ -788,10 +782,11 @@ func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator
 				// Hidden row IDs already need unsigned arithmetic.
 				return old
 			}
-			if col != nil && isNarrowIntCol(col) && a.base >= 0 && a.end >= 0 {
-				// Skipping a reserved batch can exhaust a narrow column.
-				// Share the cursor so concurrent schemas cannot issue the same ID.
-				b.allocatorBatch = a.allocatorBatch
+			if col != nil && isNarrowIntCol(col) && a.base >= 0 && a.base < a.end {
+				// Hand off the remaining batch so narrow columns do not waste it on reload
+				// and old-schema writers cannot push b's cursor past MaxInt64.
+				b.base, b.end = a.base, a.end
+				a.base = a.end
 			}
 			return want
 		}

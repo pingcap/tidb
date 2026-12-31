@@ -744,6 +744,43 @@ func TestReconcileAllocators(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(30), resized.End())
 
+	t.Run("old unsigned writer crosses MaxInt64 after batch handoff", func(t *testing.T) {
+		tbl := info.Clone()
+		tbl.ID = 2
+		tbl.PKIsHandle = false
+		tbl.AutoIDCache = 10
+		tbl.Columns[0].SetType(mysql.TypeTiny)
+		tbl.Columns[0].SetFlag(mysql.UniqueKeyFlag | mysql.AutoIncrementFlag | mysql.UnsignedFlag)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).CreateTableOrView(1, tbl)
+		}))
+		allocs := autoid.NewAllocatorsFromTblInfo(r, 1, tbl)
+		a := allocs.Get(autoid.RowIDAllocType)
+		_, last, err := a.Alloc(ctx, 4, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(4), last)
+
+		tbl.Columns[0].DelFlag(mysql.UnsignedFlag)
+		b := autoid.ReconcileAllocators(r, 1, tbl, allocs).Get(autoid.RowIDAllocType)
+		require.Equal(t, a.End(), a.Base())
+		require.NoError(t, a.Rebase(ctx, math.MaxInt64-7, false))
+		_, _, err = a.Alloc(ctx, 8, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(math.MinInt64), a.Base())
+		next, err := b.NextGlobalAutoID()
+		require.NoError(t, err)
+		require.Negative(t, next)
+
+		_, last, err = b.Alloc(ctx, 1, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(5), last)
+		_, last, err = b.Alloc(ctx, 5, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(10), last)
+		_, _, err = b.Alloc(ctx, 1, 1, 1)
+		require.ErrorIs(t, err, autoid.ErrAutoincReadFailed)
+	})
+
 	t.Run("dynamic and configured steps", func(t *testing.T) {
 		tbl := info.Clone()
 		tbl.AutoIDCache = 0

@@ -3487,7 +3487,8 @@ func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
 				require.NotSame(t, beforeAlloc, afterAlloc)
 				subTK.MustExec("insert into t(id) values (2)")
 				subTK.MustQuery("select id, b from t order by id").Check(testkit.Rows("1 1", "2 2"))
-				require.Equal(t, int64(2), beforeAlloc.Base(), "old schema must see IDs consumed by the new schema")
+				require.Equal(t, beforeAlloc.End(), beforeAlloc.Base(), "old schema must exhaust the transferred batch")
+				require.Equal(t, int64(2), afterAlloc.Base())
 				subTK.MustExec("admin check table t")
 			})
 
