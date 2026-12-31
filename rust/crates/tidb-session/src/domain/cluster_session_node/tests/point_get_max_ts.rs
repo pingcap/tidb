@@ -1138,7 +1138,6 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
         node.sent.lock().unwrap().clear();
         let _ = rows(session, sql);
         let sent = node.sent.lock().unwrap();
-        println!("{sql}: {:?}", sent.iter().map(|sent| (sent.kind, sent.context.replica_read)).collect::<Vec<_>>());
         sent.last().expect("the statement read").context.replica_read
     };
     session

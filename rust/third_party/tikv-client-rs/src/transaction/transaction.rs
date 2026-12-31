@@ -1928,6 +1928,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         transaction
     }
 
+    /// client-go `tikvrpc.NewRequest`: a write, which goes to the leader
+    /// however the transaction's snapshot reads.
     fn plan<Req: KvRequest>(&self, request: Req) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         PlanBuilder::new(self.store.rpc.clone(), self.store.keyspace, request)
             .request_source(self.commit_settings.request_source.context_value())
@@ -1939,7 +1941,6 @@ impl<PdC: PdClient> Transaction<PdC> {
             })
             .resource_control_option(self.resource_control.clone())
             .ru_details_option(self.ru_details.clone())
-            .replica_read(self.snapshot.replica_read_config())
     }
 
     /// Configure replica selection for reads through this transaction's
@@ -13028,6 +13029,48 @@ mod tests {
 
         assert_eq!(*primaries.lock().unwrap(), [b"b".to_vec(), b"a".to_vec()]);
         transaction.cancel_aggressive_locking().await.unwrap();
+    }
+
+    // client-go builds a lock request with `tikvrpc.NewRequest`: how the
+    // transaction's snapshot reads does not route it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pessimistic_lock_goes_to_the_leader_whatever_the_snapshot_reads() {
+        let rpc_locks = Arc::new(AtomicUsize::new(0));
+        let locks = Arc::clone(&rpc_locks);
+        let client = MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+            let request = request.downcast_ref::<kvrpcpb::PessimisticLockRequest>().expect("only the lock is sent");
+            let context = request.context.as_ref().unwrap();
+            assert_eq!(context.peer.as_ref().unwrap().store_id, 41);
+            assert!(!context.replica_read);
+            assert!(!context.stale_read);
+            assert_eq!(context.busy_threshold_ms, 0);
+            locks.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>)
+        });
+        let peer = |id, store_id| crate::proto::metapb::Peer { id, store_id, ..Default::default() };
+        let mut region = MockPdClient::region1();
+        region.leader = Some(peer(1, 41));
+        region.region.peers = vec![peer(1, 41), peer(2, 42)];
+        region.region.end_key.clear();
+        let rpc = Arc::new(MockPdClient::with_client_and_regions(client, vec![region]));
+        rpc.set_timestamp(Timestamp::from_version(2));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            rpc,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        for config in [
+            ReplicaReadConfig { read_type: ReplicaReadType::Follower, ..Default::default() },
+            ReplicaReadConfig { stale_read: true, busy_threshold_ms: 50, ..Default::default() },
+        ] {
+            transaction.set_replica_read_config(config);
+            let key = format!("key{}", rpc_locks.load(Ordering::SeqCst));
+            transaction.lock_keys([key]).await.unwrap();
+        }
+        assert_eq!(rpc_locks.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
