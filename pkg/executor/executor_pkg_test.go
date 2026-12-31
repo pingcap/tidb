@@ -1287,6 +1287,17 @@ func (e *countingVirtualExpr) Eval(
 const (
 	addedBaseA = 5
 	addedBaseB = 10
+	// snapshotBaseA / snapshotBaseB are the values of the two committed rows
+	// the uncommitted row is merged with.
+	snapshotBaseA = 3
+	snapshotBaseB = 9
+	// addedHandle is the handle of the uncommitted row.
+	addedHandle = 3
+	// mergedRows is the number of rows the merge of the two snapshot rows and
+	// the uncommitted row returns.
+	mergedRows = 3
+	// mergedChunkCapacity holds all the merged rows in one batch.
+	mergedChunkCapacity = 8
 )
 
 // countingSchema holds the schema and the column infos of a table whose only
@@ -1355,4 +1366,86 @@ func TestUnionScanAddedRowEvaluatedOnce(t *testing.T) {
 	require.EqualValues(t, 2, counter.count.Load())
 	require.EqualValues(t, addedBaseA, req.GetRow(0).GetInt64(2))
 	require.EqualValues(t, addedBaseB, req.GetRow(1).GetInt64(2))
+}
+
+// emptySnapshotExec is a child executor without any row, so the snapshot rows
+// of the union scan are exhausted after the prefilled ones.
+type emptySnapshotExec struct {
+	exec.BaseExecutor
+}
+
+func (*emptySnapshotExec) Open(context.Context) error { return nil }
+
+func (*emptySnapshotExec) Next(_ context.Context, req *chunk.Chunk) error {
+	req.Reset()
+	return nil
+}
+
+func (*emptySnapshotExec) Close() error { return nil }
+
+// newMockTxn starts a transaction on a mock store.
+func newMockTxn(t *testing.T) kv.Transaction {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, txn.Rollback()) })
+	return txn
+}
+
+// setCollators fills the collators of the executor like the builder does.
+func setCollators(us *UnionScanExec) {
+	for _, tp := range exec.RetTypes(us) {
+		us.collators = append(us.collators,
+			collate.GetCollator(tp.GetCollate()))
+	}
+}
+
+// newMergeScan builds a UnionScanExec that merges two
+// snapshot rows with one uncommitted row by the virtual generated column. The
+// uncommitted row loses the first comparison and wins the second one, so it is
+// compared with the snapshot rows twice.
+func newMergeScan(t *testing.T) (*UnionScanExec, *countingVirtualExpr) {
+	cs := newCountingSchema()
+	child := &emptySnapshotExec{
+		BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), cs.schema, 0),
+	}
+	base := exec.NewBaseExecutor(mock.NewContext(), cs.schema, 0, child)
+	us := &UnionScanExec{
+		BaseExecutor: base,
+		memBuf:       newMockTxn(t).GetMemBuffer(),
+		columns:      cs.colInfos,
+		// The snapshot rows already carry the value of the generated column,
+		// like the rows filled by the table layer do.
+		snapshotRows: [][]types.Datum{
+			types.MakeDatums(1, snapshotBaseA, snapshotBaseA),
+			types.MakeDatums(2, snapshotBaseB, snapshotBaseB),
+		},
+		virtualColumnIndex: []int{2},
+		addedRowsIter: &defaultRowsIter{data: [][]types.Datum{
+			types.MakeDatums(addedHandle, addedBaseA, nil),
+		}},
+		compareExec: compareExec{usedIndex: []int{2}},
+	}
+	setCollators(us)
+	us.snapshotChunkBuffer = us.NewChunk()
+	return us, cs.counter
+}
+
+func TestUnionScanAddedRowComparedWithSnapshotRows(t *testing.T) {
+	us, counter := newMergeScan(t)
+	// The chunk has to hold all the merged rows in one batch.
+	req := chunk.NewChunkWithCapacity(exec.RetTypes(us), mergedChunkCapacity)
+	require.NoError(t, us.Next(context.Background(), req))
+	require.Equal(t, mergedRows, req.NumRows())
+	// The uncommitted row is compared with both snapshot rows, so it must be
+	// evaluated once when it is fetched and not once per comparison. The two
+	// snapshot rows are evaluated when they are returned.
+	require.EqualValues(t, mergedRows, counter.count.Load())
+	// The uncommitted row is merged by its evaluated sort key, not as a NULL
+	// one, so it stays between the two snapshot rows.
+	require.EqualValues(t, snapshotBaseA, req.GetRow(0).GetInt64(2))
+	require.EqualValues(t, addedBaseA, req.GetRow(1).GetInt64(2))
+	require.EqualValues(t, snapshotBaseB, req.GetRow(2).GetInt64(2))
 }
