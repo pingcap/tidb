@@ -941,7 +941,10 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		// Only after their winner is known do we spend one additional round, using
 		// that winner's logical flags/session setup and its own baseline constraints.
 		if roundIndex == len(enabledRounds) {
-			if joinLateMaterializationScheduled || bestPlan == nil || joinLateMaterialization == nil ||
+			// The extra round rebuilds the AST, so it is skipped like the other
+			// alternative rounds when a rebuild would repeat a side effect.
+			if joinLateMaterializationScheduled || sessVars.StmtCtx.SkipAlternativeLogicalPlans ||
+				bestPlan == nil || joinLateMaterialization == nil ||
 				joinLateMaterialization.best == nil || !joinLateMaterialization.best.HasProposal() {
 				break
 			}

@@ -178,6 +178,15 @@ func (p *LogicalCTE) DeriveStats(_ []*property.StatsInfo, selfSchema *expression
 		return p.StatsInfo(), false, nil
 	}
 
+	// The merge join restriction of the join-late-materialization round
+	// describes the joins of the main plan. The CTE's seed and recursive parts
+	// are optimized on their own and their cost is not part of the comparison,
+	// so they must get the same plan as in the other rounds.
+	stmtCtx := p.SCtx().GetSessionVars().StmtCtx
+	allowedMergeJoins := stmtCtx.JoinLateMaterializationMergeJoins
+	stmtCtx.JoinLateMaterializationMergeJoins = nil
+	defer func() { stmtCtx.JoinLateMaterializationMergeJoins = allowedMergeJoins }()
+
 	var err error
 	if p.Cte.SeedPartPhysicalPlan == nil {
 		// Build push-downed predicates.

@@ -346,6 +346,15 @@ func splitJoinLateMaterializeTarget(t *joinLateMaterializeTarget) (*logicalop.Da
 	// Access paths may already have been derived (join reorder derives stats)
 	// against the wider schema, marking covering indexes as double reads.
 	// Clear the stats so the paths are derived again for the narrower schema.
+	// Derivation is not repeatable on the paths it has filled: it appends index
+	// filters to them and adds IndexMerge paths to PossibleAccessPaths, so
+	// start again from fresh copies of the paths the table was built with.
+	allPaths := make([]*util.AccessPath, len(ds.AllPossibleAccessPaths))
+	for i, path := range ds.AllPossibleAccessPaths {
+		allPaths[i] = freshAccessPath(path)
+	}
+	ds.AllPossibleAccessPaths = allPaths
+	ds.PossibleAccessPaths = slices.Clone(allPaths)
 	ds.SetStats(nil)
 
 	newHandle := t.handle.Clone().(*expression.Column)

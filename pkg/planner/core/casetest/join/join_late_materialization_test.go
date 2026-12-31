@@ -122,6 +122,10 @@ func TestJoinLateMaterializationResults(t *testing.T) {
 		"select pt.pad, u.pad from pt join u on pt.id = u.k order by pt.c, pt.id limit 10 offset %d",
 		// Without OFFSET: o is read through idx_d_c and u's filter discards most of its rows.
 		"select o.pad, u.pad from o join u on o.c = u.k where o.d = 3 and u.v < 300 order by o.c, o.id limit %d",
+		// An OR predicate adds an IndexMerge path and mod() is an index filter;
+		// both come from the stats derived before the split and must be rebuilt.
+		"select o.pad, u.pad from o join u on o.id = u.k where (o.c < 1400 or o.d = 3) order by o.c, o.id limit 10 offset %d",
+		"select o.pad, u.pad from o join u on o.id = u.k where mod(o.c, 2) = 0 order by o.c, o.id limit 10 offset %d",
 	}
 	unpaged := []string{
 		"select o.pad, u.pad from o join u on o.c = u.k where o.d = 3 and u.v < 300 order by o.c, o.id",
@@ -263,6 +267,13 @@ func TestJoinLateMaterializationAlternativeRound(t *testing.T) {
 		tk.MustQuery(sql)
 		setJoinLateMaterialization(tk, true)
 
+		// A user variable assignment must not be evaluated by a second AST build.
+		const sideEffectSQL = "select o.pad, u.pad from o join u on o.id = u.k where o.d = (select @x := @x + 1) order by o.c, o.id limit 10 offset 200"
+		tk.MustExec("set @x = 2")
+		require.NoError(t, failpoint.Enable(roundFailpoint, fmt.Sprintf("return(%q)", "join-late-materialization:"+sideEffectSQL)))
+		tk.MustQuery(sideEffectSQL)
+		tk.MustQuery("select @x").Check(testkit.Rows("3"))
+
 		const scalarSQL = "select o.pad, u.pad, (select max(v) from h) from o join u on o.id = u.k order by o.c, o.id limit 10 offset 2000"
 		require.NoError(t, failpoint.Enable(roundFailpoint, fmt.Sprintf("return(%q)", "join-late-materialization:"+scalarSQL)))
 		require.EqualError(t, tk.ExecToErr(scalarSQL), "unexpected alternative logical plan round")
@@ -373,4 +384,22 @@ func TestJoinLateMaterializationKeepsMergeJoin(t *testing.T) {
 	require.Contains(t, plan, "MergeJoin", plan)
 	require.NotContains(t, plan, "IndexLookUp", plan)
 	require.Equal(t, 2, strings.Count(plan, "TableRangeScan"), plan)
+
+	// A CTE that is not inlined is optimized on its own while the main plan is
+	// physically optimized. The restriction on the main plan's merge joins must
+	// not take the merge join away from the CTE body.
+	cteSQL := "with c as (select a.k, b.g from a join b on a.k = b.k where a.f < 50 and b.g < 5 order by a.k limit 10) " +
+		"(select a.pad p, b.pad q from a join b on a.id = b.id order by a.k, a.id limit 10 offset 15000) " +
+		"union all select k, g from c union all select k, g from c"
+	ctePlan := strings.Join(joinLateMaterializationPlan(tk, cteSQL), "\n")
+	setJoinLateMaterialization(tk, false)
+	cteBasePlan := strings.Join(joinLateMaterializationPlan(tk, cteSQL), "\n")
+	setJoinLateMaterialization(tk, true)
+	_, cteBaseBody, ok := strings.Cut(cteBasePlan, "CTE_0")
+	require.True(t, ok, cteBasePlan)
+	require.Contains(t, cteBaseBody, "MergeJoin", cteBasePlan)
+	require.NotEqual(t, cteBasePlan, ctePlan, "the main query must be rewritten:\n%s", ctePlan)
+	_, cteBody, ok := strings.Cut(ctePlan, "CTE_0")
+	require.True(t, ok, ctePlan)
+	require.Equal(t, cteBaseBody, cteBody, ctePlan)
 }
