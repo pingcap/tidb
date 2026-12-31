@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -241,6 +242,120 @@ func TestDeleteFile(t *testing.T) {
 	ret, err = store.FileExists(context.Background(), name)
 	require.NoError(t, err)
 	require.Equal(t, false, ret)
+}
+
+func TestLocalCopyFrom(t *testing.T) {
+	ctx := context.Background()
+	src, err := NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	dst, err := NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	data := []byte("sst content")
+	require.NoError(t, src.WriteFile(ctx, "a/1.sst", data))
+	srcInfo, err := os.Stat(filepath.Join(src.Base(), "a", "1.sst"))
+	require.NoError(t, err)
+
+	// Within one file system the file is hard linked.
+	require.NoError(t, dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: "b/linked.sst"}))
+	linkedInfo, err := os.Stat(filepath.Join(dst.Base(), "b", "linked.sst"))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(srcInfo, linkedInfo))
+
+	// Across file systems the hard link fails with EXDEV and the file is copied.
+	failpointName := "github.com/pingcap/tidb/pkg/objstore/local_link_cross_device"
+	require.NoError(t, failpoint.Enable(failpointName, "return(true)"))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable(failpointName))
+	})
+	require.NoError(t, dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: "c/copied.sst"}))
+	copied, err := dst.ReadFile(ctx, "c/copied.sst")
+	require.NoError(t, err)
+	require.Equal(t, data, copied)
+	copiedInfo, err := os.Stat(filepath.Join(dst.Base(), "c", "copied.sst"))
+	require.NoError(t, err)
+	require.False(t, os.SameFile(srcInfo, copiedInfo))
+	entries, err := os.ReadDir(filepath.Join(dst.Base(), "c"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	// Like the hard link, the copy does not overwrite an existing file.
+	require.NoError(t, src.WriteFile(ctx, "a/2.sst", []byte("other content")))
+	err = dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/2.sst", To: "c/copied.sst"})
+	require.ErrorIs(t, err, os.ErrExist)
+	err = dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/missing.sst", To: "c/missing.sst"})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	copied, err = dst.ReadFile(ctx, "c/copied.sst")
+	require.NoError(t, err)
+	require.Equal(t, data, copied)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "c"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	// The copy accepts a target name as long as the file system allows.
+	longName := "d/" + strings.Repeat("n", 255)
+	require.NoError(t, dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: longName}))
+	copied, err = dst.ReadFile(ctx, longName)
+	require.NoError(t, err)
+	require.Equal(t, data, copied)
+
+	// A file created at the target while the content is being copied is not replaced.
+	publishFailpointName := "github.com/pingcap/tidb/pkg/objstore/local_copy_before_publish"
+	require.NoError(t, failpoint.EnableCall(publishFailpointName, func(to string) {
+		require.NoError(t, os.WriteFile(to, []byte("concurrent content"), localFilePerm))
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable(publishFailpointName))
+	})
+	err = dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: "e/raced.sst"})
+	require.ErrorIs(t, err, os.ErrExist)
+	copied, err = dst.ReadFile(ctx, "e/raced.sst")
+	require.NoError(t, err)
+	require.Equal(t, []byte("concurrent content"), copied)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "e"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	// A copy cancelled before it is published leaves nothing behind.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	require.NoError(t, failpoint.EnableCall(publishFailpointName, func(string) {
+		cancel()
+	}))
+	err = dst.CopyFrom(cancelCtx, src, storeapi.CopySpec{From: "a/1.sst", To: "f/cancelled.sst"})
+	require.ErrorIs(t, err, context.Canceled)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "f"))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	// A copy with a cancelled context does not start.
+	err = dst.CopyFrom(cancelCtx, src, storeapi.CopySpec{From: "a/1.sst", To: "f/cancelled.sst"})
+	require.ErrorIs(t, err, context.Canceled)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "f"))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	// Content larger than a chunk is copied completely, also when its size is a multiple of the chunk size.
+	for _, size := range []int{7, 8, 9, 16, 19} {
+		content := bytes.Repeat([]byte("abcde"), 4)[:size]
+		var out bytes.Buffer
+		require.NoError(t, copyContent(ctx, &out, bytes.NewReader(content), 8))
+		require.Equal(t, content, out.Bytes())
+	}
+	// A copy cancelled while a chunk is copied stops before the next chunk.
+	chunkCtx, cancelChunk := context.WithCancel(ctx)
+	defer cancelChunk()
+	var out bytes.Buffer
+	in := io.TeeReader(strings.NewReader("0123456789abcdef"), writerFunc(func(p []byte) (int, error) {
+		cancelChunk()
+		return len(p), nil
+	}))
+	require.ErrorIs(t, copyContent(chunkCtx, &out, in, 8), context.Canceled)
+	require.Equal(t, "01234567", out.String())
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	return f(p)
 }
 
 func TestWalkDirWithSoftLinkFile(t *testing.T) {

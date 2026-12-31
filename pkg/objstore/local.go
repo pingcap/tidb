@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,6 +38,8 @@ import (
 const (
 	localDirPerm  os.FileMode = 0o777
 	localFilePerm os.FileMode = 0o644
+	// localCopyChunkSize is the size of the chunks in which a file is copied.
+	localCopyChunkSize int64 = 64 * 1024 * 1024
 	// LocalURIPrefix represents the local storage prefix.
 	LocalURIPrefix = "file://"
 )
@@ -367,7 +370,81 @@ func (l *LocalStorage) CopyFrom(ctx context.Context, e storeapi.Storage, spec st
 	if err := mkdirAll(filepath.Dir(to)); err != nil {
 		return errors.Trace(err)
 	}
+	err := linkFile(from, to)
+	if linkErr, ok := err.(*os.LinkError); ok && linkErr.Err == syscall.EXDEV {
+		// A hard link cannot cross file systems, copy the content instead.
+		return copyFile(ctx, from, to)
+	}
+	return err
+}
+
+func linkFile(from, to string) error {
+	failpoint.Inject("local_link_cross_device", func() {
+		failpoint.Return(&os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EXDEV})
+	})
 	return os.Link(from, to)
+}
+
+// copyFile copies the content of `from` to `to`. Like os.Link, it fails if `to` exists.
+// The content is written to a temporary file in the same directory first and then
+// hard linked to `to`, so `to` never holds a partial copy and a file created at `to`
+// in the meantime is not replaced. The copy stops when ctx is done.
+func copyFile(ctx context.Context, from, to string) (err error) {
+	if _, err = os.Lstat(to); err == nil {
+		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EEXIST}
+	} else if !os.IsNotExist(err) {
+		return errors.Trace(err)
+	}
+	src, err := os.Open(from)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer src.Close()
+
+	// The temporary name does not contain the target name, so it does not shorten
+	// the longest target name the file system accepts.
+	tmpPath := filepath.Join(filepath.Dir(to), ".tmp."+uuid.NewString())
+	dst, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, localFilePerm)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+	if err = copyContent(ctx, dst, src, localCopyChunkSize); err != nil {
+		_ = dst.Close()
+		return errors.Trace(err)
+	}
+	if err = dst.Sync(); err != nil {
+		_ = dst.Close()
+		return errors.Trace(err)
+	}
+	if err = dst.Close(); err != nil {
+		return errors.Trace(err)
+	}
+	failpoint.InjectCall("local_copy_before_publish", to)
+	if err = ctx.Err(); err != nil {
+		return errors.Trace(err)
+	}
+	// Unlike a rename, a hard link fails if the target was created in the meantime.
+	return errors.Trace(os.Link(tmpPath, to))
+}
+
+// copyContent copies src to dst in chunks of chunkSize bytes and checks ctx between the chunks,
+// so a large copy can be interrupted.
+func copyContent(ctx context.Context, dst io.Writer, src io.Reader, chunkSize int64) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := io.CopyN(dst, src, chunkSize)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func pathExists(_path string) (bool, error) {
