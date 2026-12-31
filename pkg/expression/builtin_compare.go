@@ -139,6 +139,10 @@ func (c *coalesceFunctionClass) getFunction(ctx BuildContext, args []Expression)
 		fieldEvalTps = append(fieldEvalTps, retEvalTp)
 	}
 
+	if retEvalTp == types.ETDecimal {
+		castCoalesceArgsToDecimalResult(ctx, args, resultFieldType)
+	}
+
 	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, retEvalTp, fieldEvalTps...)
 	if err != nil {
 		return nil, err
@@ -178,6 +182,44 @@ func (c *coalesceFunctionClass) getFunction(ctx BuildContext, args []Expression)
 	}
 
 	return sig, nil
+}
+
+// castCoalesceArgsToDecimalResult converts the arguments of a DECIMAL COALESCE to the result type.
+// The result carries the largest scale of the arguments, so an argument with another scale (or an integer argument)
+// must be converted. Otherwise the returned value keeps the scale of the argument it comes from:
+// COALESCE(1.25, decimal_20_6_col) would return 1.25 instead of 1.250000, which is what MySQL returns and what
+// IFNULL returns for the same arguments.
+func castCoalesceArgsToDecimalResult(ctx BuildContext, args []Expression, retTp *types.FieldType) {
+	retFlen, retDecimal := retTp.GetFlen(), retTp.GetDecimal()
+	if retFlen == types.UnspecifiedLength || retDecimal == types.UnspecifiedLength {
+		return
+	}
+	for i, arg := range args {
+		argTp := arg.GetType(ctx.GetEvalCtx())
+		argFlen, argDecimal := argTp.GetFlen(), argTp.GetDecimal()
+		if argTp.GetType() == mysql.TypeNull {
+			continue
+		}
+		if argTp.EvalType() != types.ETDecimal {
+			// An integer argument becomes a DECIMAL with scale 0. The length of an integer parameter is not known.
+			argDecimal = 0
+			if argFlen == types.UnspecifiedLength {
+				argFlen = mysql.MaxIntWidth
+			}
+		}
+		if argFlen == types.UnspecifiedLength || argDecimal == types.UnspecifiedLength {
+			continue
+		}
+		if argDecimal == retDecimal {
+			continue
+		}
+		// When the precision of the result is capped, it may be unable to hold the integer part of an argument.
+		// Leave such an argument as it is rather than truncate its value.
+		if argFlen-argDecimal > retFlen-retDecimal {
+			continue
+		}
+		args[i] = BuildCastFunction(ctx, arg, retTp.Clone())
+	}
 }
 
 // builtinCoalesceIntSig is builtin function coalesce signature which return type int

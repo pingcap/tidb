@@ -1737,3 +1737,19 @@ select mask_date(cast('2012-01-02' as date), '2020-1-2');
 select mask_date(cast('2012-01-02' as date), 'Y-13-01');
 -- error 1210
 select mask_date('2012-01-02', '2020-01-01');
+
+# TestCoalesceDecimalScale
+# The DECIMAL result of COALESCE has the largest scale of its arguments, whichever argument the value comes from.
+drop table if exists t;
+create table t (id int primary key, i int, u bigint unsigned, d2 decimal(10,2), d6 decimal(20,6), big decimal(65,0), sm decimal(40,30));
+insert into t values (1, 1, 2, 2.25, 1.5, 99999999999999999999999999999999999999999999999999999999999999999, 1.5), (2, null, null, null, null, null, null);
+select id, coalesce(1.25, d6), coalesce(d6, 3.14159), coalesce(d2, d6), coalesce(d6, d2), coalesce(null, 1.5, d6) from t order by id;
+select id, coalesce(i, 0.5), coalesce(i, d2), coalesce(d2, i), coalesce(u, d6), coalesce(d2, 0), coalesce(null, i, 0.5) from t order by id;
+select id, coalesce(d2, d6) + 1, concat(coalesce(d2, d6), 'x'), cast(coalesce(i, d2) as char), coalesce(d2, d6) = 2.25 from t order by id;
+select coalesce(d2, d6) as x, count(*) from t group by x order by x;
+select id, ifnull(d2, d6), coalesce(d2, d6), ifnull(i, 0.5), coalesce(i, 0.5) from t order by id;
+select coalesce(1, 2.50), coalesce(1.5, 2), coalesce(2.5, 0.125), coalesce(null, 7, 0.5);
+# The precision of the result is capped, so it cannot hold the integer part of `big`: the value is returned as it is.
+select id, coalesce(big, sm), coalesce(sm, big) from t order by id;
+explain format='plan_tree' select coalesce(d2, d6), coalesce(i, d2), coalesce(d2, 1.5), coalesce(i, u), coalesce(big, sm) from t;
+drop table t;
