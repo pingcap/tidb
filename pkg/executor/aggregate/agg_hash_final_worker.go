@@ -150,7 +150,9 @@ func (w *HashAggFinalWorker) generateResultAndSend(sctx sessionctx.Context, resu
 		}
 
 		if result.IsFull() {
-			w.outputCh <- &AfFinalResult{chk: result, giveBackCh: w.finalResultHolderCh}
+			if !sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{chk: result, giveBackCh: w.finalResultHolderCh}) {
+				return nil
+			}
 			result, finished = w.receiveFinalResultHolder()
 			if finished {
 				return
@@ -163,7 +165,7 @@ func (w *HashAggFinalWorker) sendFinalResult(sctx sessionctx.Context) {
 	waitStart := time.Now()
 	result, finished := w.receiveFinalResultHolder()
 	updateWaitTime(w.stats, waitStart)
-	if finished {
+	if finished || w.checkFinishChClosed() {
 		return
 	}
 
@@ -172,7 +174,14 @@ func (w *HashAggFinalWorker) sendFinalResult(sctx sessionctx.Context) {
 	execStart := time.Now()
 	updateExecTime(w.stats, execStart)
 	if w.spillHelper.isSpilledChunksIOEmpty() {
+<<<<<<< HEAD
 		w.generateResultAndSend(sctx, result)
+=======
+		if err := w.generateResultAndSend(sctx, result); err != nil {
+			sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{err: err})
+			return
+		}
+>>>>>>> 4c2696b34a0 (executor: fix deadlock in parallel HashAggExec.Close() when finalOutputCh is full (#75922))
 	} else {
 		for {
 			if w.checkFinishChClosed() {
@@ -186,11 +195,21 @@ func (w *HashAggFinalWorker) sendFinalResult(sctx sessionctx.Context) {
 			if eof {
 				break
 			}
+<<<<<<< HEAD
 			w.generateResultAndSend(sctx, result)
+=======
+			if err := w.generateResultAndSend(sctx, result); err != nil {
+				sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{err: err})
+				return
+			}
+>>>>>>> 4c2696b34a0 (executor: fix deadlock in parallel HashAggExec.Close() when finalOutputCh is full (#75922))
 		}
 	}
 
-	w.outputCh <- &AfFinalResult{chk: result, giveBackCh: w.finalResultHolderCh}
+	if w.checkFinishChClosed() {
+		return
+	}
+	sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{chk: result, giveBackCh: w.finalResultHolderCh})
 }
 
 func (w *HashAggFinalWorker) restoreDataFromDisk(sctx sessionctx.Context) (eof bool, hasError bool) {
@@ -201,7 +220,7 @@ func (w *HashAggFinalWorker) restoreDataFromDisk(sctx sessionctx.Context) (eof b
 	w.spillHelper.memTracker.Consume(-w.restoredAggResultMapperMem)
 	w.partialResultMap, w.restoredAggResultMapperMem, err = w.getInputFromDisk(sctx)
 	if err != nil {
-		w.outputCh <- &AfFinalResult{err: err}
+		sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{err: err})
 		return false, true
 	}
 
@@ -229,14 +248,17 @@ func (w *HashAggFinalWorker) run(ctx sessionctx.Context, waitGroup *sync.WaitGro
 
 	intestBeforeFinalWorkerStart()
 
+	if w.checkFinishChClosed() || w.spillHelper.checkError() {
+		return
+	}
+
 	if w.spillHelper.isSpilledChunksIOEmpty() {
 		err := w.consumeIntermData(ctx)
 		if err != nil {
-			w.outputCh <- &AfFinalResult{err: err}
+			sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{err: err})
 			return
 		}
-	} else {
-		if w.spillHelper.checkError() {
+		if w.checkFinishChClosed() {
 			return
 		}
 	}
@@ -245,7 +267,7 @@ func (w *HashAggFinalWorker) run(ctx sessionctx.Context, waitGroup *sync.WaitGro
 
 func (w *HashAggFinalWorker) cleanup(start time.Time, waitGroup *sync.WaitGroup) {
 	if r := recover(); r != nil {
-		recoveryHashAgg(w.outputCh, r)
+		recoveryHashAgg(w.outputCh, w.finishCh, r)
 	}
 	updateWorkerTime(w.stats, start)
 	waitGroup.Done()

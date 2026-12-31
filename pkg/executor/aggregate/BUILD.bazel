@@ -44,11 +44,18 @@ go_library(
 go_test(
     name = "aggregate_test",
     timeout = "short",
-    srcs = ["agg_spill_test.go"],
+    srcs = [
+        "agg_hash_close_test.go",
+        "agg_spill_test.go",
+    ],
+    embed = [":aggregate"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 3,
+=======
+    shard_count = 13,
+>>>>>>> 4c2696b34a0 (executor: fix deadlock in parallel HashAggExec.Close() when finalOutputCh is full (#75922))
     deps = [
-        ":aggregate",
         "//pkg/config",
         "//pkg/executor/aggfuncs",
         "//pkg/executor/internal/exec",
@@ -64,7 +71,9 @@ go_test(
         "//pkg/util/chunk",
         "//pkg/util/memory",
         "//pkg/util/mock",
+        "//pkg/util/sqlkiller",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_stretchr_testify//require",
+        "@com_github_twmb_murmur3//:murmur3",
     ],
 )

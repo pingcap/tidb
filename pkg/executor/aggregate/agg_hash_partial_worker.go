@@ -25,9 +25,12 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/aggfuncs"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/twmb/murmur3"
+	"go.uber.org/zap"
 )
 
 // HashAggPartialWorker indicates the partial workers of parallel hash agg execution,
@@ -86,8 +89,7 @@ func (w *HashAggPartialWorker) getChildInput() (*chunk.Chunk, bool) {
 }
 
 func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasError *bool, needShuffle *bool) bool {
-	if w.spillHelper.checkError() {
-		*hasError = true
+	if w.shouldStop() {
 		return false
 	}
 
@@ -97,7 +99,19 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 		return false
 	}
 
-	defer w.inflightChunkSync.Done()
+	if w.shouldStop() {
+		w.memTracker.Consume(-chk.MemoryUsage())
+		w.inflightChunkSync.Done()
+		return false
+	}
+
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			w.spillHelper.setError()
+		}
+		w.inflightChunkSync.Done()
+	}()
 	updateWaitTime(w.stats, waitStart)
 
 	w.intestDuringPartialWorkerRun()
@@ -121,6 +135,7 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 	*needShuffle = true
 
 	w.intestDuringPartialWorkerRun()
+	succeeded = true
 	return true
 }
 
@@ -169,17 +184,30 @@ func intestBeforePartialWorkerRun() {
 	})
 }
 
+func (w *HashAggPartialWorker) shouldStop() bool {
+	return w.checkFinishChClosed() || w.spillHelper.checkError()
+}
+
+func (w *HashAggPartialWorker) checkSpillStop() (bool, error) {
+	if w.shouldStop() {
+		return true, nil
+	}
+	if w.ctx != nil {
+		if err := w.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
 func (w *HashAggPartialWorker) finalizeWorkerProcess(needShuffle bool, finalConcurrency int, hasError bool) {
 	// Consume all chunks to avoid hang of fetcher
-	for range w.inputCh {
+	for chk := range w.inputCh {
+		w.memTracker.Consume(-chk.MemoryUsage())
 		w.inflightChunkSync.Done()
 	}
 
-	if w.checkFinishChClosed() {
-		return
-	}
-
-	if hasError {
+	if hasError || w.shouldStop() {
 		return
 	}
 
@@ -195,7 +223,9 @@ func (w *HashAggPartialWorker) run(ctx sessionctx.Context, waitGroup *sync.WaitG
 
 	defer func() {
 		if r := recover(); r != nil {
-			recoveryHashAgg(w.globalOutputCh, r)
+			hasError = true
+			w.spillHelper.setError()
+			recoveryHashAgg(w.globalOutputCh, w.finishCh, r)
 		}
 
 		w.finalizeWorkerProcess(needShuffle, finalConcurrency, hasError)
@@ -313,20 +343,24 @@ func (w *HashAggPartialWorker) prepareForSpill() {
 
 func (w *HashAggPartialWorker) spillDataToDisk() error {
 	err := w.spillDataToDiskImpl()
-	if err == nil {
+	if err == nil && !w.shouldStop() {
 		err = failpointError()
 	}
 	return err
 }
 
-func (w *HashAggPartialWorker) spillDataToDiskImpl() error {
+func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 	if len(w.partialResultsMap) == 0 {
 		return nil
 	}
 
 	defer func() {
 		if r := recover(); r != nil {
-			recoveryHashAgg(w.globalOutputCh, r)
+			err = util.GetRecoverError(r)
+			logutil.BgLogger().Warn("parallel hash aggregation panicked during spill", zap.Error(err), zap.Stack("stack"))
+		}
+		if w.tmpChkForSpill != nil {
+			w.tmpChkForSpill.Reset()
 		}
 
 		// Clear the partialResultsMap
@@ -342,23 +376,56 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() error {
 		}
 	}()
 
+	if stop, err := w.checkSpillStop(); stop {
+		return err
+	}
+
 	w.prepareForSpill()
 	for _, partialResultsMap := range w.partialResultsMap {
 		for key, partialResults := range partialResultsMap {
 			partitionNum := int(murmur3.Sum32(hack.Slice(key))) % spilledPartitionNum
 
+<<<<<<< HEAD
 			// Spill data when tmp chunk is full
 			if w.tmpChksForSpill[partitionNum].IsFull() {
 				err := w.spilledChunksIO[partitionNum].Add(w.tmpChksForSpill[partitionNum])
 				if err != nil {
 					return err
+=======
+		for partitionNum, keys := range w.partitionedKeysBuf {
+			if stop, err := w.checkSpillStop(); stop {
+				return err
+			}
+			for _, key := range keys {
+				partialResults := partialResultsMap.M[key]
+
+				// Serialize agg meta data to the tmp chunk
+				for i, aggFunc := range w.aggFuncs {
+					aggFunc.SerializePartialResult(partialResults[i], w.tmpChkForSpill, w.serializeHelpers)
+				}
+
+				// Append key
+				w.tmpChkForSpill.AppendString(len(w.aggFuncs), key)
+
+				// Spill data when the tmp chunk is full or its memory usage exceeds the threshold.
+				if CheckChunkSpill(w.tmpChkForSpill) {
+					if stop, err := w.spillTmpChkToDisk(partitionNum); stop {
+						return err
+					}
+>>>>>>> 4c2696b34a0 (executor: fix deadlock in parallel HashAggExec.Close() when finalOutputCh is full (#75922))
 				}
 				w.tmpChksForSpill[partitionNum].Reset()
 			}
 
+<<<<<<< HEAD
 			// Serialize agg meta data to the tmp chunk
 			for i, aggFunc := range w.aggFuncs {
 				aggFunc.SerializePartialResult(partialResults[i], w.tmpChksForSpill[partitionNum], w.serializeHelpers)
+=======
+			// Flush before reusing the tmp chunk for another partition.
+			if stop, err := w.spillTmpChkToDisk(partitionNum); stop {
+				return err
+>>>>>>> 4c2696b34a0 (executor: fix deadlock in parallel HashAggExec.Close() when finalOutputCh is full (#75922))
 			}
 
 			// Append key
@@ -374,6 +441,7 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() error {
 	return nil
 }
 
+<<<<<<< HEAD
 // Some tmp chunks may no be full, so we need to manually trigger the spill action.
 func (w *HashAggPartialWorker) spillRemainingDataToDisk() error {
 	for i := range spilledPartitionNum {
@@ -384,11 +452,23 @@ func (w *HashAggPartialWorker) spillRemainingDataToDisk() error {
 			}
 			w.tmpChksForSpill[i].Reset()
 		}
+=======
+func (w *HashAggPartialWorker) spillTmpChkToDisk(partitionNum int) (bool, error) {
+	if w.tmpChkForSpill.NumRows() == 0 {
+		return false, nil
+>>>>>>> 4c2696b34a0 (executor: fix deadlock in parallel HashAggExec.Close() when finalOutputCh is full (#75922))
 	}
-	return nil
+	if stop, err := w.checkSpillStop(); stop {
+		return true, err
+	}
+	if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
+		return true, err
+	}
+	w.tmpChkForSpill.Reset()
+	return false, nil
 }
 
 func (w *HashAggPartialWorker) processError(err error) {
-	w.globalOutputCh <- &AfFinalResult{err: err}
 	w.spillHelper.setError()
+	sendResultToFinalOutputCh(w.globalOutputCh, w.finishCh, &AfFinalResult{err: err})
 }
