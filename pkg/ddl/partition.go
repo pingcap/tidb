@@ -36,6 +36,7 @@ import (
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -4048,6 +4049,9 @@ func doPartitionReorgWork(w *worker, jobCtx *jobContext, job *model.Job, tbl tab
 	defer w.sessPool.Put(sctx)
 	rh := newReorgHandler(sess.NewSession(sctx))
 	reorgTblInfo := tbl.Meta().Clone()
+	// The backfill only moves existing rows, so do not evaluate their check constraints again.
+	// The result can depend on the time zone, so it could reject a row that is valid.
+	reorgTblInfo.Constraints = nil
 	var elements []*meta.Element
 	indices := make([]*model.IndexInfo, 0, len(tbl.Meta().Indices))
 	for _, index := range tbl.Meta().Indices {
@@ -4126,6 +4130,14 @@ type reorgPartitionWorker struct {
 	writeColOffsetMap map[int64]int
 	maxOffset         int
 	reorgedTbl        table.PartitionedTable
+
+	// Used to decode and re-encode a row that gets a new _tidb_rowid. This is done in UTC,
+	// since converting a TIMESTAMP to the time zone of the job and back is lossy for the
+	// hour that repeats when DST ends. rowDecoder still uses the time zone of the job, since
+	// KEY partitioning on a TIMESTAMP depends on it. The decoders cannot be shared, since
+	// they cache column defaults.
+	utcTblCtx     table.MutateContext
+	utcRowDecoder *decoder.RowDecoder
 }
 
 func newReorgPartitionWorker(i int, t table.PhysicalTable, decodeColMap map[int64]decoder.Column, reorgInfo *reorgInfo, jc *ReorgContext) (*reorgPartitionWorker, error) {
@@ -4155,6 +4167,12 @@ func newReorgPartitionWorker(i int, t table.PhysicalTable, decodeColMap map[int6
 		writeColOffsetMap[id] = offset
 		maxOffset = max(maxOffset, offset)
 	}
+	utcExprCtx, err := newReorgExprCtxWithReorgMeta(reorgInfo.ReorgMeta, bCtx.warnings)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	utcExprCtx = utcExprCtx.Apply(exprstatic.WithEvalCtx(
+		utcExprCtx.GetStaticEvalCtx().Apply(exprstatic.WithLocation(time.UTC))))
 	return &reorgPartitionWorker{
 		backfillCtx:       bCtx,
 		rowDecoder:        decoder.NewRowDecoder(t, t.WritableCols(), decodeColMap),
@@ -4162,6 +4180,8 @@ func newReorgPartitionWorker(i int, t table.PhysicalTable, decodeColMap map[int6
 		writeColOffsetMap: writeColOffsetMap,
 		maxOffset:         maxOffset,
 		reorgedTbl:        reorgedTbl,
+		utcTblCtx:         newReorgTableMutateContext(utcExprCtx),
+		utcRowDecoder:     decoder.NewRowDecoder(t, t.WritableCols(), decodeColMap),
 	}, nil
 }
 
@@ -4233,8 +4253,9 @@ func (w *reorgPartitionWorker) BackfillData(_ context.Context, handleRange reorg
 				return errors.Trace(err)
 			}
 
-			if vals, ok := found[string(key)]; ok {
-				if len(vals) == len(prr.vals) && bytes.Equal(vals, prr.vals) {
+			vals := prr.vals
+			if foundVals, ok := found[string(key)]; ok {
+				if bytes.Equal(foundVals, vals) {
 					// Already backfilled or double written earlier by concurrent DML
 					continue
 				}
@@ -4247,7 +4268,7 @@ func (w *reorgPartitionWorker) BackfillData(_ context.Context, handleRange reorg
 				if err != nil {
 					return errors.Trace(err)
 				}
-				_, err = w.rowDecoder.DecodeTheExistedColumnMap(w.exprCtx, h, prr.vals, w.loc, w.rowMap)
+				_, err = w.utcRowDecoder.DecodeTheExistedColumnMap(w.utcTblCtx.GetExprCtx(), h, prr.vals, time.UTC, w.rowMap)
 				if err != nil {
 					return errors.Trace(err)
 				}
@@ -4260,11 +4281,11 @@ func (w *reorgPartitionWorker) BackfillData(_ context.Context, handleRange reorg
 				}
 				// Use RemoveRecord/AddRecord to keep the indexes in-sync!
 				pt := w.table.GetPartitionedTable().GetPartition(currPartID)
-				err = pt.RemoveRecord(w.tblCtx, txn, h, tmpRow)
+				err = pt.RemoveRecord(w.utcTblCtx, txn, h, tmpRow)
 				if err != nil {
 					return errors.Trace(err)
 				}
-				h, err = pt.AddRecord(w.tblCtx, txn, tmpRow)
+				h, err = pt.AddRecord(w.utcTblCtx, txn, tmpRow)
 				if err != nil {
 					return errors.Trace(err)
 				}
@@ -4283,9 +4304,9 @@ func (w *reorgPartitionWorker) BackfillData(_ context.Context, handleRange reorg
 				if err != nil {
 					return errors.Trace(err)
 				}
-				prr.vals = newRow.Value
+				vals = newRow.Value
 			}
-			err = txn.Set(key, prr.vals)
+			err = txn.Set(key, vals)
 			if err != nil {
 				return errors.Trace(err)
 			}

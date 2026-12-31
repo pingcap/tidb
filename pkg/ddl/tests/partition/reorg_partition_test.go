@@ -1397,3 +1397,49 @@ func TestReorgPartitionRescansReallocatedRowID(t *testing.T) {
 		})
 	}
 }
+
+func TestReorgPartitionReallocatedRowIDTimestamp(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_opt_write_row_id = 1")
+	const reorg = "alter table t reorganize partition p0, p1 into (partition p01 values less than (20))"
+
+	// In New York, 05:30 and 06:30 UTC on this day are both 01:30, before and after DST ends.
+	tk.MustExec("set time_zone = 'UTC'")
+	tk.MustExec("create table t (a int, b int, ts timestamp, key ia(a)) partition by range (b) " +
+		"(partition p0 values less than (10), partition p1 values less than (20))")
+	// Handles 1 and 2 exist in both partitions, so the rows in p1 get a new _tidb_rowid.
+	tk.MustExec("insert into t (_tidb_rowid, a, b, ts) values " +
+		"(1, 1, 1, '2024-11-03 05:30:00'), (2, 2, 2, '2024-11-03 06:30:00')")
+	tk.MustExec("insert into t (_tidb_rowid, a, b, ts) values " +
+		"(1, 3, 11, '2024-11-03 05:30:00'), (2, 4, 12, '2024-11-03 06:30:00')")
+	// The stored rows do not contain ts2, so its value comes from the column default.
+	tk.MustExec("alter table t add column ts2 timestamp not null default '2024-11-03 06:30:00'")
+	rows := testkit.Rows(
+		"1 1 2024-11-03 05:30:00 2024-11-03 06:30:00",
+		"2 2 2024-11-03 06:30:00 2024-11-03 06:30:00",
+		"3 11 2024-11-03 05:30:00 2024-11-03 06:30:00",
+		"4 12 2024-11-03 06:30:00 2024-11-03 06:30:00")
+	tk.MustQuery("select * from t use index() order by a").Check(rows)
+	tk.MustExec("set time_zone = 'America/New_York'")
+	tk.MustExec(reorg)
+	tk.MustExec("set time_zone = 'UTC'")
+	tk.MustQuery("select * from t use index() order by a").Check(rows)
+	tk.MustQuery("select * from t force index(ia) order by a").Check(rows)
+	tk.MustExec("admin check table t")
+
+	// The second row satisfies the constraint in the session time zone, but not in UTC.
+	tk.MustExec("drop table t")
+	defer tk.MustExec("set global tidb_enable_check_constraint = default")
+	tk.MustExec("set global tidb_enable_check_constraint = on")
+	tk.MustExec("set time_zone = 'Asia/Shanghai'")
+	tk.MustExec("create table t (a int, b int, ts timestamp, check (ts >= '2020-01-01 00:00:00')) " +
+		"partition by range (b) (partition p0 values less than (10), partition p1 values less than (20))")
+	tk.MustExec("insert into t (_tidb_rowid, a, b, ts) values (1, 1, 1, '2021-01-01 00:00:00')")
+	tk.MustExec("insert into t (_tidb_rowid, a, b, ts) values (1, 2, 11, '2020-01-01 01:00:00')")
+	tk.MustExec(reorg)
+	tk.MustQuery("select * from t order by a").Check(testkit.Rows(
+		"1 1 2021-01-01 00:00:00", "2 11 2020-01-01 01:00:00"))
+	tk.MustContainErrMsg("insert into t values (3, 1, '2019-12-31 23:59:59')", "is violated")
+}
