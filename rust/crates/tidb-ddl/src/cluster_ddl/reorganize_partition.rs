@@ -1179,8 +1179,7 @@ pub(super) fn on_rollback_reorganize_partition(
     }
     txn.set_job_args(&args);
     rollback_reorganize_partition_with_err(txn, active, DdlPlanError::from(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         ))
 }
 

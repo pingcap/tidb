@@ -81,13 +81,13 @@ fn masking_template_aliases(code: u16) -> &'static [u16] {
 /// data-carrying error (Go's `init`).
 static MASKING_REDACT_ARG_POS_BY_CODE: LazyLock<HashMap<u16, &'static [usize]>> = LazyLock::new(|| {
     let mut by_code = HashMap::new();
-    for entry in tidb_errno::errname::CATALOG {
+    for &(code, message) in tidb_errno::errname::MYSQL_ERR_NAME {
         let pos = MASKING_EXTRA_REDACT_ARG_POS
             .iter()
-            .find(|(code, _)| *code == entry.code)
-            .map_or(entry.message.redact_arg_pos, |(_, pos)| *pos);
+            .find(|(extra, _)| *extra == code)
+            .map_or(message.redact_arg_pos, |(_, pos)| *pos);
         if !pos.is_empty() {
-            by_code.insert(entry.code, pos);
+            by_code.insert(code, pos);
         }
     }
     by_code

@@ -419,7 +419,7 @@ fn cancelled_ddl_job(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob
 /// Go `dbterror.ErrCancelledDDLJob`.
 fn cancelled_ddl_job_error() -> DdlPlanError {
     DdlPlanError::from(
-        tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+        tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
     )
 }
 

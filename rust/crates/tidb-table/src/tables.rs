@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A table stored as real TiKV-format key/value bytes, plus the scan executor
-//! that reads it back -- the storage-backed leg of the deployment ladder.
+//! Go `pkg/table/tables/tables.go`: a table stored as TiKV-format key/value
+//! bytes, plus the scan executor that reads it back.
 //!
 //! Rows are written with the transcreated codecs: record keys through
 //! `tidb_tablecodec::table_key::encode_row_key_with_handle` (`t{tid}_r{handle}`)

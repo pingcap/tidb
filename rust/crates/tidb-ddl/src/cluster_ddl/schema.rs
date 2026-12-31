@@ -751,7 +751,7 @@ pub(super) fn rollback_modify_schema_read_only(
     active.job.schema_state = SchemaState::NONE;
     if active.job.error.is_none() {
         active.job.error = Some(GoShared::new(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         ));
     }
     Ok(action_step(write))

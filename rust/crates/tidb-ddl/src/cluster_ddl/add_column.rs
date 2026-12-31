@@ -442,8 +442,7 @@ pub(super) fn rollingback_add_column(
     let write = update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::DELETE_ONLY)?;
     active.job.state = JobState::ROLLINGBACK;
     Ok(PersistedDdlActionStep { run_error: Some(DdlPlanError::from(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         )), ..action_step(write) })
 }
 

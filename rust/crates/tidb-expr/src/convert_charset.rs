@@ -312,10 +312,9 @@ pub(crate) fn from_binary(
     if error.is_none() {
         return Ok(retag(decoded, target_charset));
     }
-    let error = tidb_dbterror::ErrClass(tidb_terror::TerrorClass::Expression).new_std(3854)
-    .fast_gen(
-        tidb_errno::errname::ErrCannotConvertString.raw,
-        &[
+    let error = tidb_dbterror::ErrClass(tidb_terror::TerrorClass::Expression)
+        .new_std(tidb_errno::errcode::ErrCannotConvertString)
+        .fast_gen_by_args(&[
             tidb_mysql::errors::FormatArg::from(tidb_stringutil::fmt_non_ascii_printable_char_to_hex(
                 bytes,
                 MAX_BYTES_TO_SHOW,

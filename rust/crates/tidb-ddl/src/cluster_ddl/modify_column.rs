@@ -3424,8 +3424,7 @@ pub(super) fn rollingback_modify_column(
     let target = get_modify_column_info(txn, active, &mut args)?;
     let cancelled = || {
         DdlPlanError::from(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         )
     };
     match args.modify_column_type {

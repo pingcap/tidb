@@ -26,7 +26,7 @@ fn diagnostics(session: &mut Session, sql: &str) -> Vec<String> {
     use crate::domain::resultset_source::ResultSetSource;
     let mut out = Vec::new();
     let error = |code: u16, message: &str| {
-        format!("Error {code} ({}): {message}", tidb_mysql::errors::state::mysql_state(code))
+        format!("Error {code} ({}): {message}", tidb_mysql::errors::mysql_state(code))
     };
     // The connection parses each command at a statement boundary (Go's
     // `ResetContextOfStmt` for every statement, COMMIT included).
@@ -65,7 +65,7 @@ fn diagnostics(session: &mut Session, sql: &str) -> Vec<String> {
             "{} {} ({}): {}",
             row[0],
             code,
-            tidb_mysql::errors::state::mysql_state(code),
+            tidb_mysql::errors::mysql_state(code),
             row[2]
         ));
     }

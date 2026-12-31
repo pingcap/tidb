@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The per-statement evaluation context, which is Go's `StatementContext`.
+//! Go `pkg/sessionctx/stmtctx/stmtctx.go`: the per-statement context
+//! (`StatementContext`).
 
 use tidb_exprctx::TruncateFlags as _;
 use tidb_hack::shared::Shared;

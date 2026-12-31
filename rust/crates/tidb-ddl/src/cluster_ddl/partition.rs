@@ -1692,7 +1692,7 @@ pub(super) fn rollingback_add_table_partition(
     if info.get_partition_info().is_none_or(|partition| partition.read().adding_definitions.is_empty()) {
         return Err(cancelled_ddl_job(active));
     }
-    let cancelled = tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw);
+    let cancelled = tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone();
     convert_add_table_partition_job2_rollback_job(txn, active, &mut info, cancelled.into())
 }
 

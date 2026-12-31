@@ -16742,6 +16742,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-kerneltype",
  "tidb-copr",
+ "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",

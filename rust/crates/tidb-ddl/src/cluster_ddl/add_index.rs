@@ -1390,8 +1390,7 @@ pub(super) fn on_create_columnar_index(
             let indexes = [index];
             if active.job.is_cancelling() {
                 let error = DdlPlanError::from(
-                    tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                        .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+                    tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
                 );
                 return rollback_add_index_step(txn, active, &mut info, &indexes, error);
             }
@@ -2354,8 +2353,7 @@ pub(super) fn rollingback_add_index(
         return Err(cancelled_ddl_job(active));
     }
     let error = DdlPlanError::from(
-        tidb_dbterror::ERR_CANCELLED_DDL_JOB
-            .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+        tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
     );
     rollback_add_index_step(txn, active, &mut info, &indexes, error)
 }

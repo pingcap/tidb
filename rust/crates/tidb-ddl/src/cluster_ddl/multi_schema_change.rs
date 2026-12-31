@@ -888,8 +888,7 @@ pub(super) fn rolling_back_multi_schema_change(
     flush_cancelling(&sub_jobs);
     active.job.state = JobState::ROLLINGBACK;
     Err(DdlPlanError::from(
-        tidb_dbterror::ERR_CANCELLED_DDL_JOB
-            .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+        tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
     ))
 }
 

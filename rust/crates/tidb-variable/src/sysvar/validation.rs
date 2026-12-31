@@ -534,12 +534,12 @@ fn default_collation_for_utf8mb4_closure(
         tidb_datatype::get_collation_by_name(&validated)
             .map_err(|error| ValidationError::SqlError(error.to_sql_error()))?;
     if !tidb_datatype::is_default_collation_for_utf8mb4(&collation.name) {
-        return Err(ValidationError::SqlError(SqlError::new_f(
-            tidb_errno::errcode::ErrInvalidDefaultUTF8MB4Collation,
-            tidb_errno::errname::ErrInvalidDefaultUTF8MB4Collation.raw,
-            &[],
-            &[FormatArg::from(collation.name.as_str())],
-        )));
+        return Err(ValidationError::SqlError(
+            tidb_dbterror::CLASS_VARIABLE
+                .new_std(tidb_errno::errcode::ErrInvalidDefaultUTF8MB4Collation)
+                .fast_gen_by_args(&[FormatArg::from(collation.name.as_str())])
+                .to_sql_error(),
+        ));
     }
     Ok(collation.name)
 }

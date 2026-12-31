@@ -3092,7 +3092,7 @@ pub(super) fn rollingback_create_materialized_view(
             active.job.state = JobState::ROLLINGBACK;
             Ok(PersistedDdlActionStep {
                 run_error: Some(DdlPlanError::from(
-                    tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+                    tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
                 )),
                 ..super::add_index::waiting_step(&active.job)
             })
