@@ -515,22 +515,35 @@ func (p *PhysicalProperty) IsSubsetOf(keys []*MPPPartitionColumn) []int {
 //     In this case, we can see that the child supplied partition keys is subset of parent required partition cols.
 func (p *PhysicalProperty) NeedMPPExchangeByEquivalence(
 	currentPartitionColumn []*MPPPartitionColumn, fd *funcdep.FDSet) bool {
+	return p.MatchPartitionColsByEquivalence(currentPartitionColumn, fd) == nil
+}
+
+// MatchPartitionColsByEquivalence returns, for each current partition column, the offsets of all the required
+// partition columns equivalent to it. It returns nil if any current partition column has no equivalent one, which
+// means an exchange is necessary. See NeedMPPExchangeByEquivalence.
+func (p *PhysicalProperty) MatchPartitionColsByEquivalence(
+	currentPartitionColumn []*MPPPartitionColumn, fd *funcdep.FDSet) [][]int {
 	requiredPartitionCols := p.MPPPartitionCols
-	uniqueID2requiredPartitionCols := make(map[*MPPPartitionColumn]intset.FastIntSet, len(requiredPartitionCols))
 	// for each partition column, we calculate the equivalence alternative closure of it.
+	equivSets := make([]intset.FastIntSet, 0, len(requiredPartitionCols))
 	for _, pCol := range requiredPartitionCols {
-		uniqueID2requiredPartitionCols[pCol] = fd.ClosureOfEquivalence(intset.NewFastIntSet(int(pCol.Col.UniqueID)))
+		equivSets = append(equivSets, fd.ClosureOfEquivalence(intset.NewFastIntSet(int(pCol.Col.UniqueID))))
 	}
 
 	// there is a subset theorem here, if the child supplied keys is a subset of parent required mpp partition cols,
 	// the mpp partition exchanger can also be eliminated.
-SubsetLoop:
+	matches := make([][]int, 0, len(currentPartitionColumn))
 	for _, key := range currentPartitionColumn {
-		for pCol, equivSet := range uniqueID2requiredPartitionCols {
-			if checkEquivalence(equivSet, key, pCol) {
-				// yes, child can supply the same col partition prop. continue to next child supplied key.
-				continue SubsetLoop
+		var offsets []int
+		for i, pCol := range requiredPartitionCols {
+			if checkEquivalence(equivSets[i], key, pCol) {
+				offsets = append(offsets, i)
 			}
+		}
+		if len(offsets) > 0 {
+			// yes, child can supply the same col partition prop. continue to next child supplied key.
+			matches = append(matches, offsets)
+			continue
 		}
 		// once a child supplied keys can't find direct/in-direct equiv all parent required partition cols,
 		// we can break the subset check.
@@ -542,10 +555,10 @@ SubsetLoop:
 		// the child can supply: partition cols:  1, 4, 5
 		// fd: {2,3,4} = {2,3,4}
 		// column 5 will mixture the data distribute, even if parent required columns are all satisfied by child.
-		return true
+		return nil
 	}
 
-	return false
+	return matches
 }
 
 func checkEquivalence(equivSet intset.FastIntSet, key, pCol *MPPPartitionColumn) bool {

@@ -16,6 +16,7 @@ package physicalop
 
 import (
 	"math"
+	"slices"
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -201,6 +202,10 @@ type MppTask struct {
 
 	partTp   property.MPPPartitionType
 	HashCols []*property.MPPPartitionColumn
+	// hashColOffsets[i] holds the offsets of the required partition columns that HashCols[i] stands for. It is set when
+	// an exchange is skipped because HashCols are equivalent to only some of the required columns, or to a permutation
+	// of them. Nil means that HashCols correspond to the required columns one by one.
+	hashColOffsets [][]int
 
 	// rootTaskConds record filters of TableScan that cannot be pushed down to TiFlash.
 
@@ -239,6 +244,53 @@ func (t *MppTask) GetPartitionType() property.MPPPartitionType {
 // GetHashCols returns the hash columns of the mpp task.
 func (t *MppTask) GetHashCols() []*property.MPPPartitionColumn {
 	return t.HashCols
+}
+
+// InheritHashColOffsets copies from src which required partition columns the hash columns stand for.
+// It must be used when a new task takes over the hash columns of src.
+func (t *MppTask) InheritHashColOffsets(src *MppTask) {
+	t.hashColOffsets = src.hashColOffsets
+}
+
+// getHashColOffsets returns the offsets of the required partition columns that the i-th hash column stands for.
+func (t *MppTask) getHashColOffsets(i, requiredCols int) []int {
+	if t.hashColOffsets != nil {
+		return t.hashColOffsets[i]
+	}
+	if len(t.HashCols) != requiredCols {
+		return nil
+	}
+	return []int{i}
+}
+
+// MatchAllPartitionCols returns whether the task is partitioned by all the required partition columns in order.
+func (t *MppTask) MatchAllPartitionCols(requiredCols int) bool {
+	if len(t.HashCols) != requiredCols {
+		return false
+	}
+	for i := range t.HashCols {
+		if !slices.Contains(t.getHashColOffsets(i, requiredCols), i) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsCoPartitionedWith returns whether each pair of hash columns of the two sides of a shuffle join comes from the same
+// join equality. Otherwise, matching rows can be sent to different nodes.
+func (t *MppTask) IsCoPartitionedWith(other *MppTask, requiredCols int) bool {
+	if len(t.HashCols) != len(other.HashCols) {
+		return false
+	}
+	for i := range t.HashCols {
+		otherOffsets := other.getHashColOffsets(i, requiredCols)
+		if !slices.ContainsFunc(t.getHashColOffsets(i, requiredCols), func(offset int) bool {
+			return slices.Contains(otherOffsets, offset)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // GetWarnings returns the warnings of the mpp task.

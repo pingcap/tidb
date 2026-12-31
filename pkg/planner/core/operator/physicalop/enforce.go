@@ -68,7 +68,17 @@ func EnforceProperty(p *property.PhysicalProperty, tsk base.Task, ctx base.PlanC
 // EnforceExchanger enforces an exchange operator on the top of the mpp task if necessary.
 func (t *MppTask) EnforceExchanger(prop *property.PhysicalProperty, fd *funcdep.FDSet) *MppTask {
 	if !property.NeedEnforceExchanger(t.partTp, t.HashCols, prop, fd) {
-		return t
+		if prop.MPPPartitionTp != property.HashType {
+			return t
+		}
+		// The two sides of a shuffle join skip their exchanges independently, so
+		// remember which required columns are used to let the join compare them.
+		nt := t.Copy().(*MppTask)
+		nt.hashColOffsets = nil
+		if fd != nil {
+			nt.hashColOffsets = prop.MatchPartitionColsByEquivalence(t.HashCols, fd)
+		}
+		return nt
 	}
 	return t.Copy().(*MppTask).EnforceExchangerImpl(prop)
 }

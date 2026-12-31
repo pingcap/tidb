@@ -420,14 +420,13 @@ func convertPartitionKeysIfNeed4PhysicalHashJoin(pp base.PhysicalPlan, lTask, rT
 	return lTask, rTask
 }
 
-func enforceExchangerByBackup4PhysicalHashJoin(pp base.PhysicalPlan, task *physicalop.MppTask, idx int, expectedCols int) *physicalop.MppTask {
-	p := pp.(*physicalop.PhysicalHashJoin)
-	if backupHashProp := p.GetChildReqProps(idx); backupHashProp != nil {
-		if len(backupHashProp.MPPPartitionCols) == expectedCols {
-			return task.EnforceExchangerImpl(backupHashProp)
-		}
+// restorePartitionKeys4PhysicalHashJoin repartitions the child by all of its required partition keys if it is not yet.
+func restorePartitionKeys4PhysicalHashJoin(p *physicalop.PhysicalHashJoin, task *physicalop.MppTask, idx int) *physicalop.MppTask {
+	requiredProp := p.GetChildReqProps(idx)
+	if task.MatchAllPartitionCols(len(requiredProp.MPPPartitionCols)) {
+		return task
 	}
-	return nil
+	return task.EnforceExchangerImpl(requiredProp)
 }
 
 func attach2TaskForMpp4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task) base.Task {
@@ -441,24 +440,25 @@ func attach2TaskForMpp4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task
 		return base.InvalidTask
 	}
 	p := pp.(*physicalop.PhysicalHashJoin)
+	// Converting partition keys changes the hash columns but not the equalities they come from.
+	lOriginTask, rOriginTask := lTask, rTask
 	if p.MppShuffleJoin {
 		if len(lTask.HashCols) == 0 || len(rTask.HashCols) == 0 {
 			// if the hash columns are empty, this is very likely a bug.
 			return base.InvalidTask
 		}
-		if len(lTask.HashCols) != len(rTask.HashCols) {
-			// if the hash columns are not the same, The most likely scenario is that
-			// they have undergone exchange optimization, removing some hash columns.
-			// In this case, we need to restore them on the side that is missing.
-			if len(lTask.HashCols) < len(rTask.HashCols) {
-				lTask = enforceExchangerByBackup4PhysicalHashJoin(p, lTask, left, len(rTask.HashCols))
-			} else {
-				rTask = enforceExchangerByBackup4PhysicalHashJoin(p, rTask, right, len(lTask.HashCols))
-			}
-			if lTask == nil || rTask == nil {
+		if !lTask.IsCoPartitionedWith(rTask, len(p.GetChildReqProps(left).MPPPartitionCols)) {
+			// Each child may skip its exchange when it is already partitioned by some of the
+			// required keys. For example, for a = c and b = d, the left child can be partitioned
+			// by (a) and the right child by (d). Each of them is fine on its own, but matching
+			// rows are not on the same node. In this case, we need to restore the required keys.
+			lTask = restorePartitionKeys4PhysicalHashJoin(p, lTask, left)
+			rTask = restorePartitionKeys4PhysicalHashJoin(p, rTask, right)
+			if lTask.Invalid() || rTask.Invalid() {
 				return base.InvalidTask
 			}
 		}
+		lOriginTask, rOriginTask = lTask, rTask
 		lTask, rTask = convertPartitionKeysIfNeed4PhysicalHashJoin(p, lTask, rTask)
 	}
 	p.SetChildren(lTask.Plan(), rTask.Plan())
@@ -472,6 +472,7 @@ func attach2TaskForMpp4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task
 	// can be passed to the join result. Use AnyType instead.
 	partTp := property.AnyType
 	var hashCols []*property.MPPPartitionColumn
+	var outerOriginTask *physicalop.MppTask
 	if p.JoinType != base.FullOuterJoin {
 		outerTaskIndex := 1 - p.InnerChildIdx
 		if p.JoinType != base.InnerJoin {
@@ -483,8 +484,10 @@ func attach2TaskForMpp4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task
 		}
 		// can not use the task from tasks because it maybe updated.
 		outerTask := lTask
+		outerOriginTask = lOriginTask
 		if outerTaskIndex == 1 {
 			outerTask = rTask
+			outerOriginTask = rOriginTask
 		}
 		partTp = outerTask.GetPartitionType()
 		hashCols = outerTask.GetHashCols()
@@ -493,6 +496,9 @@ func attach2TaskForMpp4PhysicalHashJoin(pp base.PhysicalPlan, tasks ...base.Task
 		partTp,
 		hashCols,
 		nil, rTask.GetWarnings(), lTask.GetWarnings())
+	if outerOriginTask != nil {
+		task.InheritHashColOffsets(outerOriginTask)
+	}
 	// Current TiFlash doesn't support receive Join executors' schema info directly from TiDB.
 	// Instead, it calculates Join executors' output schema using algorithm like BuildPhysicalJoinSchema which
 	// produces full semantic schema.
@@ -2358,6 +2364,7 @@ func attach2Task4PhysicalCTEStorage(pp base.PhysicalPlan, tasks ...base.Task) ba
 		nt := physicalop.NewMppTask(p,
 			mpp.GetPartitionType(), mpp.GetHashCols(),
 			mpp.GetTblColHists(), mpp.GetWarnings())
+		nt.InheritHashColOffsets(mpp)
 		return nt
 	}
 	t.ConvertToRootTask(p.SCtx())
@@ -2389,6 +2396,7 @@ func attach2Task4PhysicalSequence(pp base.PhysicalPlan, tasks ...base.Task) base
 	p.SetChildren(children...)
 
 	mppTask := physicalop.NewMppTask(p, lastTask.GetPartitionType(), lastTask.GetHashCols(), lastTask.GetTblColHists(), nil)
+	mppTask.InheritHashColOffsets(lastTask)
 	tmpWarnings := make([]*physicalop.SimpleWarnings, 0, len(tasks))
 	for _, t := range tasks {
 		if mpp, ok := t.(*physicalop.MppTask); ok {
