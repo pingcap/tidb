@@ -814,6 +814,12 @@ func (e *ParallelNestedLoopApplyExec) fillInnerChunk(ctx context.Context, id int
 				e.joiners[id].OnMissMatch(e.hasNull[id], *e.outerRow[id], req)
 			}
 			e.releaseOuterRow(id)
+			if req.IsFull() {
+				// Return before taking the next outer row: its inner side has
+				// not been read, so the stale iterator and match state of the
+				// finished row must not be applied to it on the next call.
+				return nil
+			}
 			var exit bool
 			e.outerRow[id], exit = e.fetchNextOuterRow(id, req)
 			if exit || req.IsFull() || e.outerRow[id] == nil {
