@@ -857,10 +857,13 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	// which are not reset by restoreLogicalPlanBuildCtx. Evaluating enabled()
 	// upfront ensures each round's eligibility is determined solely by the
 	// original build's signals.
-	enabledRounds := make([]alternativeRound, 0, len(alternativeRounds))
-	for _, round := range alternativeRounds {
-		if round.enabled(sessVars) {
-			enabledRounds = append(enabledRounds, round)
+	var enabledRounds []alternativeRound
+	if !sessVars.StmtCtx.SkipAlternativeLogicalPlans {
+		enabledRounds = make([]alternativeRound, 0, len(alternativeRounds))
+		for _, round := range alternativeRounds {
+			if round.enabled(sessVars) {
+				enabledRounds = append(enabledRounds, round)
+			}
 		}
 	}
 	var lastAltRoundErr error
