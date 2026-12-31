@@ -15,8 +15,27 @@ use crate::{Error, Result};
 /// client-go `connPool`: the connection to one address, and its version.
 struct ConnPool<C> {
     client: C,
-    shared: Arc<dyn KvClient + Send + Sync>,
+    /// `client` as the trait object requests are sent on, one per thread:
+    /// each request holds it for its life, so a single one's reference count
+    /// would be written four times a request by every thread.
+    shared: Box<[Arc<dyn KvClient + Send + Sync>]>,
     ver: u64,
+}
+
+const SHARED_THREADS: usize = 32;
+
+impl<C: KvClient + Clone + Send + Sync + 'static> ConnPool<C> {
+    fn new(client: C, ver: u64) -> Self {
+        let shared = (0..SHARED_THREADS)
+            .map(|_| Arc::new(client.clone()) as Arc<dyn KvClient + Send + Sync>)
+            .collect();
+        ConnPool { client, shared, ver }
+    }
+
+    /// The calling thread's handle.
+    fn shared(&self) -> Arc<dyn KvClient + Send + Sync> {
+        Arc::clone(&self.shared[crate::async_util::thread_token() % SHARED_THREADS])
+    }
 }
 
 /// client-go `RPCClient`: the connections to the stores, by address.
@@ -54,7 +73,7 @@ impl<KvC: KvConnect> RpcClient<KvC> {
 
     /// [`Self::get_conn_pool`]'s map hit, `None` when `addr` must be dialled.
     pub(crate) fn cached(&self, addr: &str) -> Option<Arc<dyn KvClient + Send + Sync>> {
-        self.live(addr, |pool| Arc::clone(&pool.shared))
+        self.live(addr, ConnPool::shared)
     }
 
     /// client-go `getConnPool`, as the trait object requests are sent on.
@@ -65,7 +84,7 @@ impl<KvC: KvConnect> RpcClient<KvC> {
         }
         // A dial is the cold path: behind one box, its future is not part of
         // every routed request's.
-        Box::pin(self.create_conn_pool(addr, EndpointType::TiKv, |pool| Arc::clone(&pool.shared))).await
+        Box::pin(self.create_conn_pool(addr, EndpointType::TiKv, ConnPool::shared)).await
     }
 
     /// client-go `getConnPool`: the connection to `addr`, dialled for
@@ -105,7 +124,7 @@ impl<KvC: KvConnect> RpcClient<KvC> {
         vers.insert(addr.to_owned(), ver);
         let client = client.with_connection_info(addr.to_owned(), ver);
         client.set_event_listener(Arc::clone(&self.event_listener));
-        let pool = ConnPool { shared: Arc::new(client.clone()), client, ver };
+        let pool = ConnPool::new(client, ver);
         let made = of(&pool);
         self.conn_pools.write().unwrap_or_else(PoisonError::into_inner).insert(addr.to_owned(), pool);
         Ok(made)
@@ -152,5 +171,25 @@ impl<KvC: KvConnect> RpcClient<KvC> {
     #[cfg(test)]
     pub(crate) fn ver(&self, addr: &str) -> Option<u64> {
         self.conn_pools.read().unwrap().get(addr).map(|pool| pool.ver)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockKvClient;
+
+    /// A thread always gets its own handle, whose reference count no other
+    /// thread's requests write.
+    #[test]
+    fn each_thread_takes_its_own_handle_of_a_connection() {
+        let pool = ConnPool::new(MockKvClient::default(), 1);
+        let mine = pool.shared();
+        assert!(Arc::ptr_eq(&mine, &pool.shared()));
+        for (thread, handle) in pool.shared.iter().enumerate() {
+            let own = thread == crate::async_util::thread_token() % SHARED_THREADS;
+            assert_eq!(Arc::ptr_eq(&mine, handle), own);
+            assert_eq!(Arc::strong_count(handle), if own { 2 } else { 1 });
+        }
     }
 }
