@@ -36,11 +36,13 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/lightning/metric"
 	md "github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/objectio"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/promutil"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
 	router "github.com/pingcap/tidb/pkg/util/table-router"
 	"github.com/stretchr/testify/assert"
@@ -1233,7 +1235,7 @@ func TestMDLoaderSkipRealSizeEstimation(t *testing.T) {
 		}
 
 		_, err = md.NewLoaderWithStore(ctx, loaderCfg, openErrorStorage{Storage: baseStore})
-		require.Error(t, err)
+		require.ErrorContains(t, err, "sample parquet file 'db1.t1.001.parquet' of table `db1`.`t1` failed")
 
 		mdl, err := md.NewLoaderWithStore(ctx, loaderCfg, openErrorStorage{Storage: baseStore}, md.WithSkipRealSizeEstimation(true))
 		require.NoError(t, err)
@@ -1320,6 +1322,64 @@ func testSampleParquetDataSize(t *testing.T, count int) {
 func TestSampleParquetDataSize(t *testing.T) {
 	t.Run("count=1000", func(t *testing.T) { testSampleParquetDataSize(t, 1000) })
 	t.Run("count=0", func(t *testing.T) { testSampleParquetDataSize(t, 0) })
+}
+
+func TestLoadParquetFileWithoutData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows int
+	}{
+		{name: "no-rows", rows: 0},
+		{name: "only-nulls", rows: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestMydumpLoaderSuite(t)
+			s.touch(t, "db-schema-create.sql")
+			s.touch(t, "db.tbl-schema.sql")
+			columns := []testutils.ParquetColumn{{
+				// The long name makes this file the largest one of the table.
+				Name:      strings.Repeat("a", 1000),
+				Type:      parquet.Types.Int64,
+				Converted: schema.ConvertedTypes.None,
+				Gen: func(numRows int) (any, []int16) {
+					return []int64{}, make([]int16, numRows)
+				},
+			}}
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.1.parquet", columns, tc.rows))
+			columns[0].Name = "id"
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.3.parquet", columns, tc.rows))
+
+			ctx := metric.WithMetric(context.Background(), metric.NewMetrics(promutil.NewDefaultFactory()))
+			mdl, err := md.NewLoader(ctx, md.NewLoaderCfg(s.cfg))
+			require.NoError(t, err)
+
+			fileMeta := mdl.GetDatabases()[0].Tables[0].DataFiles[0].FileMeta
+			require.Positive(t, fileMeta.FileSize)
+			require.Equal(t, fileMeta.FileSize, fileMeta.RealSize)
+			require.Zero(t, fileMeta.Rows)
+
+			// Smaller files of the table have data, so the largest of them must be sampled.
+			columns[0].Gen = func(numRows int) (any, []int16) {
+				defLevels := make([]int16, numRows)
+				for i := range defLevels {
+					defLevels[i] = 1
+				}
+				return make([]int64, numRows), defLevels
+			}
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.2.parquet", columns, 1))
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.3.parquet", columns, 100000))
+			mdl, err = md.NewLoader(ctx, md.NewLoaderCfg(s.cfg))
+			require.NoError(t, err)
+			dataFiles := mdl.GetDatabases()[0].Tables[0].DataFiles
+			require.Len(t, dataFiles, 3)
+			require.Greater(t, dataFiles[0].FileMeta.FileSize, dataFiles[2].FileMeta.FileSize)
+			require.Greater(t, dataFiles[2].FileMeta.FileSize, dataFiles[1].FileMeta.FileSize)
+			require.InDelta(t, 100000, dataFiles[2].FileMeta.Rows, 1)
+			_, rowSize, err := parquetfile.SampleStatisticsFromParquet(ctx, "db.tbl.3.parquet", mdl.GetStore())
+			require.NoError(t, err)
+			require.InDelta(t, 100000*rowSize, dataFiles[2].FileMeta.RealSize, 1)
+		})
+	}
 }
 
 func TestSetupOptions(t *testing.T) {

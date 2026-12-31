@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -314,6 +315,118 @@ func TestParquetParserMultipleRowGroup(t *testing.T) {
 			require.Equal(t, info.Size(), finalScannedPos)
 			require.ErrorIs(t, parser.ReadRow(), io.EOF)
 		})
+	}
+}
+
+func writeParquetRowGroupsForTest(t *testing.T, path string, rowGroupSizes []int) {
+	t.Helper()
+
+	column, err := schema.NewPrimitiveNodeConverted(
+		"v", parquet.Repetitions.Required, parquet.Types.Int64, schema.ConvertedTypes.Int64, -1, -1, -1, -1)
+	require.NoError(t, err)
+	root, err := schema.NewGroupNode("schema", parquet.Repetitions.Required, schema.FieldList{column}, -1)
+	require.NoError(t, err)
+
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	writer := file.NewParquetWriter(f, root)
+	nextValue := int64(0)
+	for _, size := range rowGroupSizes {
+		values := make([]int64, size)
+		for i := range values {
+			values[i] = nextValue
+			nextValue++
+		}
+		rowGroupWriter := writer.AppendRowGroup()
+		columnWriter, err := rowGroupWriter.NextColumn()
+		require.NoError(t, err)
+		int64Writer, ok := columnWriter.(*file.Int64ColumnChunkWriter)
+		require.True(t, ok)
+		_, err = int64Writer.WriteBatch(values, nil, nil)
+		require.NoError(t, err)
+		require.NoError(t, columnWriter.Close())
+		require.NoError(t, rowGroupWriter.Close())
+	}
+	require.NoError(t, writer.Close())
+}
+
+func TestParquetParserEmptyRowGroups(t *testing.T) {
+	const (
+		fileName      = "empty-row-groups.parquet"
+		denseFileName = "no-empty-row-groups.parquet"
+	)
+	ctx := context.Background()
+
+	for _, layout := range []struct {
+		name          string
+		rowGroupSizes []int
+	}{
+		{name: "leading", rowGroupSizes: []int{0, 0, 5}},
+		{name: "middle", rowGroupSizes: []int{5, 0, 5}},
+		{name: "consecutive", rowGroupSizes: []int{5, 0, 0, 5, 0, 5}},
+		{name: "trailing", rowGroupSizes: []int{5, 0, 0}},
+		{name: "only-empty", rowGroupSizes: []int{0, 0}},
+	} {
+		dir := t.TempDir()
+		writeParquetRowGroupsForTest(t, filepath.Join(dir, fileName), layout.rowGroupSizes)
+		info, err := os.Stat(filepath.Join(dir, fileName))
+		require.NoError(t, err)
+		// The same rows without empty row groups give the expected statistics.
+		denseRowGroupSizes := slices.DeleteFunc(slices.Clone(layout.rowGroupSizes), func(size int) bool { return size == 0 })
+		writeParquetRowGroupsForTest(t, filepath.Join(dir, denseFileName), denseRowGroupSizes)
+		totalRows := 5 * len(denseRowGroupSizes)
+
+		store, err := objstore.NewLocalStorage(dir)
+		require.NoError(t, err)
+
+		for _, mode := range []struct {
+			name     string
+			fileSize int64
+			stream   bool
+		}{
+			{name: "row-group-preload"},
+			{name: "whole-file-preload", fileSize: info.Size()},
+			{name: "per-column-streaming", stream: true},
+		} {
+			t.Run(layout.name+"/"+mode.name, func(t *testing.T) {
+				if mode.stream {
+					originalThreshold := rowGroupInMemoryThreshold
+					rowGroupInMemoryThreshold = 1
+					defer func() { rowGroupInMemoryThreshold = originalThreshold }()
+				}
+
+				// Read from every position, as an import resumed from a checkpoint does.
+				for startRow := range totalRows + 1 {
+					parser := newParquetParserForTest(ctx, t, dir, fileName, mode.fileSize, FileMeta{})
+					require.Equal(t, mode.fileSize > 0, parser.preloadBase != nil)
+					require.NoError(t, parser.SetPos(int64(startRow), int64(startRow)))
+					for i := startRow; i < totalRows; i++ {
+						require.NoError(t, parser.ReadRow())
+						require.Equal(t, int64(i), parser.LastRow().Row[0].GetInt64())
+						require.Equal(t, int64(i+1), parser.LastRow().RowID)
+					}
+					require.ErrorIs(t, parser.ReadRow(), io.EOF)
+					require.ErrorIs(t, parser.ReadRow(), io.EOF)
+					scannedPos, err := parser.ScannedPos()
+					require.NoError(t, err)
+					require.Equal(t, info.Size(), scannedPos)
+				}
+
+				rowCount, avgRowSize, err := SampleStatisticsFromParquet(ctx, fileName, store)
+				require.NoError(t, err)
+				denseRowCount, denseAvgRowSize, err := SampleStatisticsFromParquet(ctx, denseFileName, store)
+				require.NoError(t, err)
+				require.EqualValues(t, totalRows, rowCount)
+				require.Equal(t, denseRowCount, rowCount)
+				require.Equal(t, denseAvgRowSize, avgRowSize)
+
+				peakMemory, err := EstimateParquetReaderMemory(ctx, store, fileName, 0)
+				require.NoError(t, err)
+				densePeakMemory, err := EstimateParquetReaderMemory(ctx, store, denseFileName, 0)
+				require.NoError(t, err)
+				require.Equal(t, densePeakMemory, peakMemory)
+			})
+		}
 	}
 }
 
