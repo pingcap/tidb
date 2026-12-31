@@ -6622,7 +6622,8 @@ func checkCrossDBBindingPrivileges(vars *variable.SessionVars, pm privilege.Mana
 		writePrivs = append(writePrivs, mysql.UpdatePriv)
 		targets := make([]*ast.TableName, 0, len(x.List))
 		for _, assign := range x.List {
-			targets = append(targets, &ast.TableName{Schema: assign.Column.Schema, Name: assign.Column.Table})
+			// Ignore the database name, because UPDATE checks the last table with this name or alias.
+			targets = append(targets, &ast.TableName{Name: assign.Column.Table})
 		}
 		writeTables = findTargetTables(x.TableRefs, targets)
 	case *ast.DeleteStmt:
@@ -6697,34 +6698,52 @@ func (*selectStmtCollector) Leave(ast.Node) bool {
 
 // findTargetTables returns the tables in from that are locked or written. It returns all tables if there are
 // no explicit targets. It only uses the names in the statement, because the tables of a cross-db binding
-// can't be resolved.
+// can't be resolved. If several tables match a target, it returns all of them.
 func findTargetTables(from *ast.TableRefsClause, targets []*ast.TableName) []*ast.TableName {
 	if from == nil {
 		return nil
 	}
-	allTables := ExtractTableList(resolve.NewNodeW(from), false)
 	if len(targets) == 0 {
-		return allTables
+		return ExtractTableList(resolve.NewNodeW(from), false)
 	}
-	updatable, tableByName := make(map[string]bool), make(map[string]*ast.TableName)
-	collectTableName(from.TableRefs, &updatable, &tableByName)
+	sources := collectTableSources(from.TableRefs, nil)
 	tables := make([]*ast.TableName, 0, len(targets))
 	for _, target := range targets {
-		found := false
-		for name, tbl := range tableByName {
-			// The name is an alias or has a database name. The stored statement can have a database name before an alias.
-			if name == target.Name.L || name == target.Schema.L+"."+target.Name.L ||
-				(target.Schema.L == "" && strings.HasSuffix(name, "."+target.Name.L)) {
-				tables = append(tables, tbl)
-				found = true
+		known := false
+		for _, source := range sources {
+			tbl, isTable := source.Source.(*ast.TableName)
+			alias := source.AsName.L
+			// The stored statement can have a database name before an alias, and DELETE also finds the alias `db.t` for db.t.
+			matched := alias != "" && (alias == target.Name.L || alias == target.Schema.L+"."+target.Name.L)
+			// A locking read can use the name of a table that has an alias.
+			matched = matched || isTable && tbl.Name.L == target.Name.L && (target.Schema.L == "" || target.Schema.L == tbl.Schema.L)
+			if !matched {
+				continue
 			}
+			known = isTable
+			if !isTable {
+				break
+			}
+			tables = append(tables, tbl)
 		}
-		if !found {
-			// Don't skip the check if the target is unknown.
-			return allTables
+		if !known {
+			// Don't skip the check if the target is unknown or a derived table.
+			return bindinfo.CollectTableNames(from)
 		}
 	}
 	return tables
+}
+
+// collectTableSources collects the tables and derived tables that are joined in node.
+func collectTableSources(node ast.ResultSetNode, sources []*ast.TableSource) []*ast.TableSource {
+	switch x := node.(type) {
+	case *ast.Join:
+		sources = collectTableSources(x.Left, sources)
+		sources = collectTableSources(x.Right, sources)
+	case *ast.TableSource:
+		sources = append(sources, x)
+	}
+	return sources
 }
 
 // checkExplorePrivileges builds only the logical plan in the caller's session.

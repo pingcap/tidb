@@ -292,6 +292,8 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	deleteDigests := []string{
 		createBinding("delete test.t2 from test.t2, *.t where t2.a = t.a"),
 		createBinding("delete x from test.t2 x, *.t where x.a = t.a"),
+		createBinding("delete test.t2 from test.t2, *.t2 where test.t2.a = 1"),
+		createBinding("delete test.t2 from test.t2, *.t as `*.t2` where t2.a = `*.t2`.a"),
 	}
 	checkWrite := func(privs string, allowedDigests ...string) {
 		if privs != "" {
@@ -322,6 +324,15 @@ func TestExplainExplorePrivileges(t *testing.T) {
 		"delete t from test.t2, *.t where t2.a = t.a",
 		"delete x from test.t2, *.t x where t2.a = x.a",
 		"delete from *.t where a = 1",
+		// An alias must not hide the written or locked table.
+		"update *.t, test.t2 as `*.t` set t.b = 1 where t.a = `*.t`.a",
+		"update test.t, *.t set test.t.b = 1 where test.t.a = 1",
+		"update (select a from *.t) t, test.t set t.b = 1",
+		"delete `*`.t from *.t, test.t2 as `*.t` where t.a = `*.t`.a",
+		"delete test.t from test.t, *.t2 as `test.t`",
+		"select t.a from *.t, test.t2 as `*.t` for update of `*`.t",
+		"select x.a from *.t2 as y, test.t as x, test.t2 as t2 for update of y, x",
+		"select x.a from *.t2 as y, test.t as t2, test.t as x for update of `*`.t2",
 	} {
 		denied(createBinding(stmt))
 	}
