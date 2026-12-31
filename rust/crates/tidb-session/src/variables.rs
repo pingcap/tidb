@@ -157,7 +157,7 @@ impl Session {
     /// this call was given (see [`Self::attach_globals`],
     /// [`Self::swap_globals`]), which is this process's only copy unless a
     /// front end also persists it: the convergence node's
-    /// `crate::cluster_sysvar_seam` (in `tidb-server`) is what makes that
+    /// [`Self::set_global_sys_var`] is what makes that
     /// table itself a scratch read of `mysql.global_variables`, validates
     /// this call against it, and persists the result. An in-process store
     /// whose bootstrap loaded the table writes the row into its own
@@ -480,9 +480,8 @@ impl Session {
             tidb_domain_infosync::check_affinity_table_group_supported()?;
         }
         if is_global {
-            if let Some(services) = &self.domain_services {
-                let sysvars = std::sync::Arc::clone(&services.sysvars);
-                return self.set_global_sys_var_through(sysvars.as_ref(), name, value);
+            if let Some(domain) = self.domain_handle() {
+                return self.set_global_sys_var(&domain, name, value);
             }
         }
         let result = if is_global {
@@ -501,20 +500,22 @@ impl Session {
         Ok(())
     }
 
-    /// Go `GlobalVarsAccessor.SetGlobalSysVar` over the domain's
-    /// `mysql.global_variables` (`set.go:166`): each GLOBAL assignment is
-    /// validated against a scratch copy read inside its own change and
-    /// persisted at once, so an assignment that fails leaves the earlier
+    /// Go `session.SetGlobalSysVar` (`set.go:166`): each GLOBAL assignment is
+    /// validated, and its `SetGlobal` run, against a copy of the domain's
+    /// cache and persisted at once, so an assignment that fails leaves the earlier
     /// ones of its statement stored, and the user's transaction is not
     /// touched. `SetExecutor.setSysVariable` then logs it.
-    fn set_global_sys_var_through(
+    fn set_global_sys_var(
         &mut self,
-        sysvars: &dyn crate::stored_state_service::SysvarService,
+        domain: &tidb_domain_core::domain::Domain,
         name: &str,
         value: String,
     ) -> Result<(), DriverError> {
-        let pending = sysvars.begin()?;
-        let live = self.swap_globals(Some(std::sync::Arc::new(pending.table())));
+        let initial = domain.global_vars.overrides();
+        // The hooks are the node's, as Go's registry is process-wide.
+        let scratch = crate::GlobalSysvars::from_cluster_rows(initial.clone())
+            .sharing_set_global_hooks(&domain.global_vars);
+        let live = self.swap_globals(Some(std::sync::Arc::new(scratch.clone())));
         let shown = if name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI {
             tidb_ast::redact_url(&value)
         } else {
@@ -536,7 +537,12 @@ impl Session {
         // `SetGlobal` stores Go's type-normalized value, which the hooks
         // below consume (see `set_node_wide_sys_var`).
         let stored = result.map_err(var_error)?;
-        pending.commit(name, &stored)?;
+        self.notify_global_config_change(name, &stored);
+        for (variable, value) in changed_globals(&initial, &scratch, name, stored) {
+            self.replace_global_variables_table_value(&variable, &value)?;
+        }
+        domain.global_vars.publish_instance_changes_from(&scratch);
+        domain.notify_update_sys_var_cache(true);
         tidb_logutil::bg_logger().info(
             "set global var",
             &[
@@ -545,7 +551,23 @@ impl Session {
                 tidb_log::Field::new("val", tidb_log::Value::Str(shown)),
             ],
         );
-        self.notify_global_config_change(name, &stored);
+        Ok(())
+    }
+
+    /// Go `session.replaceGlobalVariablesTableValue`, whose
+    /// `NotifyUpdateSysVarCache` the caller runs once for all its rows.
+    fn replace_global_variables_table_value(&mut self, var_name: &str, val: &str) -> Result<(), DriverError> {
+        let ctx = tidb_kv::with_internal_source_type(
+            &tidb_gocontext::Context::background(),
+            tidb_kv::INTERNAL_TXN_SYS_VAR,
+        );
+        self.execute_restricted_sql(
+            &ctx,
+            &[],
+            "REPLACE INTO %n.%n (variable_name, variable_value) VALUES (%?, %?)",
+            &["mysql", "global_variables", var_name, val].map(tidb_sqlescape::SqlArg::from),
+        )
+        .map_err(tidb_driver_error::sql_exec_driver_error)?;
         Ok(())
     }
 
@@ -1112,4 +1134,29 @@ pub(crate) fn parse_hints_without_catalog(hints: &tidb_ast::HintList, current_da
         REPLICA_READ_FOLLOWER,
     )
     .0
+}
+
+/// The rows the assignment of `name` writes: the variables its hooks moved
+/// besides `name` (Go's aliases, `SetGlobalSysVarOnly`), then `name` itself.
+fn changed_globals(
+    initial: &std::collections::HashMap<String, String>,
+    scratch: &crate::GlobalSysvars,
+    name: &str,
+    stored: String,
+) -> Vec<(String, String)> {
+    let current = scratch.overrides();
+    let mut names: Vec<&String> = current
+        .keys()
+        .chain(initial.keys())
+        .filter(|other| !other.eq_ignore_ascii_case(name))
+        .filter(|other| current.get(*other) != initial.get(*other))
+        .collect();
+    names.sort();
+    names.dedup();
+    let mut changed: Vec<(String, String)> =
+        names.into_iter().filter_map(|other| Some((other.clone(), scratch.get(other).ok()?))).collect();
+    let canonical = tidb_variable::sysvar::get_sys_var(name)
+        .map_or_else(|| name.to_ascii_lowercase(), |def| def.name.to_owned());
+    changed.push((canonical, stored));
+    changed
 }

@@ -79,14 +79,6 @@ impl DomainSessions for Domain {
         session.attach_privileges(self.privileges.clone());
         session.install_domain_services(crate::domain_services::DomainServices {
             ddl: Arc::clone(&self.ddl),
-            accounts: Arc::new(ClusterAccountService {
-                accounts: Arc::clone(&self.accounts),
-                factory: self.binding_session_factory.clone(),
-            }),
-            sysvars: Arc::new(ClusterSysvarService {
-                writer: Arc::clone(&self.sysvars),
-                domain: self.binding_session_factory.clone(),
-            }),
             analyze: super::statistics::analyze_handle(self),
             stats: super::statistics::stats_statement_service(self),
             domain: self.binding_session_factory.clone(),
@@ -380,12 +372,6 @@ impl DomainSessions for Domain {
         session.set_plan_cache_invalidation(Arc::clone(&services.plan_cache_invalidation));
         session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
         session.set_info_schema(Arc::clone(&loaded));
-        let accounts = Arc::clone(&self.accounts);
-        session.set_privilege_change_notifier(Arc::new(move || {
-            accounts
-                .notify_all_privileges_changed()
-                .map_err(tidb_driver_error::DriverError::from)
-        }));
         if let Some(syncer) = &self.global_config_syncer {
             session.set_global_config_syncer(Arc::clone(syncer));
         }

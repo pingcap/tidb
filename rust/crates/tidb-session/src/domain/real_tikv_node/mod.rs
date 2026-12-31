@@ -154,7 +154,7 @@ fn load_cluster_sysvars_with_read(
 /// in bootstrap mode; an upgrade runs `InitMDLVariableForUpgrade` itself),
 /// then `initGlobalVarFromSystemDB` the bootstrap-persisted system time zone.
 /// The sysvar cache itself is the domain's (`LoadSysVarCacheLoop`, started by
-/// [`tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop`]).
+/// [`tidb_domain_core::sysvar_cache::load_sys_var_cache_loop`]).
 pub fn init_startup_variables_from_cluster<S>(
     opener: &TikvStorage<S>,
     start_mode: tidb_ddl::StartMode,
@@ -245,7 +245,7 @@ fn spawn_cluster_sysvar_reloader_with_read(
     mut read: Box<dyn FnMut() -> Result<Vec<(String, String)>, String> + Send>,
 ) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
     let live = users.global_vars();
-    tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_in_loop(
+    tidb_domain_core::sysvar_cache::load_sys_var_cache_in_loop(
         sysvar_reload_interval(config.schema_lease),
         Box::new(move || {
             live.replace_from(&crate::GlobalSysvars::from_cluster_rows(read()?));

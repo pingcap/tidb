@@ -3503,3 +3503,56 @@ fn shared_lock_upgrade_gate() {
         session.run("SET GLOBAL tidb_enable_shared_lock_upgrade = OFF").unwrap();
     }
 }
+
+/// Go `SetExecutor` runs `GlobalVarsAccessor.SetGlobalSysVar` once for each
+/// GLOBAL assignment (`executor/set.go:166`): each is stored at once. A
+/// refused one stores nothing of its own, counts as the statement's error,
+/// and leaves the assignments before it stored.
+#[test]
+fn set_global_stores_each_assignment_at_once() {
+    let mut session = Session::new();
+    let stored = |session: &mut Session, name: &str| {
+        row_text(session.run(&format!("SELECT variable_value FROM mysql.global_variables WHERE variable_name = '{name}'")))
+    };
+    session.run("SET GLOBAL tidb_mem_quota_query = 123456789").unwrap();
+    assert_eq!(stored(&mut session, "tidb_mem_quota_query"), [["123456789"]]);
+    assert_eq!(row_text(session.run("SELECT @@global.tidb_mem_quota_query")), [["123456789"]]);
+
+    session.run("SET GLOBAL svc_no_such_variable = 1").expect_err("an unknown variable is refused");
+    // Go's SetExecutor appends the failure to the statement context.
+    assert_eq!(row_text(session.run("SELECT @@error_count")), [["1"]]);
+
+    let autocommit = stored(&mut session, "autocommit");
+    session
+        .run("SET GLOBAL tidb_mem_quota_query = 987654321, GLOBAL autocommit = 'bogus'")
+        .expect_err("a bad value is refused");
+    assert_eq!(stored(&mut session, "tidb_mem_quota_query"), [["987654321"]]);
+    assert_eq!(stored(&mut session, "autocommit"), autocommit);
+}
+
+/// Go `NotifyUpdateSysVarCache` and `notifyUpdatePrivilege` put their key
+/// with `PutKVToEtcd`, which tries `KeyOpDefaultRetryCnt` times: one lost
+/// request leaves no peer waiting for its own tick.
+#[test]
+fn announcements_are_retried_as_go_does() {
+    use prometheus::core::Collector as _;
+    /// The failed etcd puts to `endpoint` that were counted as retryable.
+    fn failed_puts(endpoint: &str) -> f64 {
+        let families = tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.collect();
+        let metrics = families.iter().flat_map(|family| family.get_metric());
+        metrics
+            .filter(|metric| metric.get_label().iter().any(|label| label.value().contains(endpoint)))
+            .map(|metric| metric.get_counter().get_value())
+            .sum()
+    }
+    // A port without a listener.
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let etcd = tidb_pd_client::EtcdClient::connect([&endpoint], std::time::Duration::from_millis(200)).unwrap();
+    let session = Session::new();
+    let node = crate::domain::mock_store::domain_of(&session).expect("a session on a store");
+    node.factory().install_etcd_client(std::sync::Arc::new(etcd));
+    node.factory().notify_update_sys_var_cache(true);
+    assert_eq!(failed_puts(&endpoint), 5.0);
+    node.factory().notify_update_all_users_privilege().unwrap();
+    assert_eq!(failed_puts(&endpoint), 10.0);
+}

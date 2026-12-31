@@ -180,8 +180,7 @@ use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use crate::domain::resultset_source::ResultSetSource;
 use crate::identity::CompiledStmt;
 use tidb_planner::common_plans::Plan;
-use tidb_privilege::PrivilegeRegistry;
-use crate::{GlobalSysvars, Session, StmtKind, StmtOutput};
+use crate::{Session, StmtKind, StmtOutput};
 use tidb_ast::Stmt;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -197,11 +196,9 @@ use tidb_planner::transaction_control::{
     classify_transaction_control_stmt, TransactionControl,
 };
 
-use tidb_domain_core::cluster_account_seam::ClusterAccountWriter;
 #[cfg(test)]
 use tidb_executor::cluster_analyze_seam::ClusterAnalyze;
 use tidb_domain_core::cluster_session::{cluster_session_catalog_with_templates, SkippedTable};
-use tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::domain::pipeline_session::MaterializedResultSetSource;
 use crate::domain::session_api::{ConnectionKillTarget, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
 use tidb_terror::MysqlError;
@@ -2639,49 +2636,6 @@ impl<'s> ClusterServerSession<'s> {
     }
 }
 
-
-/// The cluster account writer and this node's system sessions as the
-/// session's [`AccountService`].
-///
-/// [`AccountService`]: crate::stored_state_service::AccountService
-struct ClusterAccountService {
-    accounts: Arc<dyn ClusterAccountWriter>,
-    /// The node, whose domain pool Go's executor takes its system session
-    /// from (`GetSysSession`).
-    factory: Weak<Domain>,
-}
-
-impl crate::stored_state_service::AccountService for ClusterAccountService {
-    fn load_accounts(&self) -> Result<PrivilegeRegistry, tidb_driver_error::DriverError> {
-        self.accounts
-            .load_accounts()
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-
-    fn system_session(
-        &self,
-    ) -> Result<Box<dyn crate::user_table::AccountSqlSession>, tidb_driver_error::DriverError> {
-        let factory = self.factory.upgrade().ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported("cluster session factory is stopped")
-        })?;
-        let mut session = factory
-            .open_system_session()
-            .map_err(tidb_driver_error::DriverError::from)?;
-        // Go's privilege SQL runs under `kv.InternalTxnPrivilege`.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_PRIVILEGE);
-        Ok(Box::new(AccountSystemSession(session)))
-    }
-
-    fn notify_update_privilege(&self, users: &[String]) -> Result<(), tidb_driver_error::DriverError> {
-        self.accounts
-            .notify_update_privilege(users)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-}
-
-/// A system session running an account executor's SQL.
-struct AccountSystemSession(Session);
-
 /// Go `withRestrictedSQLExecutor` without `ExecOptionUseCurSession`: each
 /// statement takes an internal session of this node (`getInternalSession`)
 /// and runs in that session's own autocommit transaction.
@@ -3106,74 +3060,6 @@ pub(crate) fn sql_with_params<'a>(
     arguments: &[tidb_sqlescape::SqlArg<'_>],
 ) -> Result<std::borrow::Cow<'a, str>, tidb_sqlexec::SqlExecError> {
     Ok(tidb_sqlexec::sql_with_params(sql, arguments)?)
-}
-
-impl crate::user_table::AccountSqlSession for AccountSystemSession {
-    fn execute(
-        &mut self,
-        sql: &str,
-        ctx: Option<crate::user_table::StatementCtxDetails>,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
-        if let Some(ctx) = ctx {
-            self.0.enter_statement_ctx(ctx);
-        }
-        self.0
-            .node_conn()
-            .execute_internal(sql)
-            .map_err(tidb_driver_error::DriverError::from)
-    }
-}
-
-/// The cluster sysvar writer as the session's [`SysvarService`], the
-/// writes on the domain's internal sessions (Go `ExecRestrictedSQL`).
-///
-/// [`SysvarService`]: crate::stored_state_service::SysvarService
-pub(crate) struct ClusterSysvarService {
-    pub(crate) writer: Arc<dyn ClusterSysvarWriter>,
-    pub(crate) domain: Weak<Domain>,
-}
-
-struct ClusterPendingSysvarChange {
-    pending: Box<dyn tidb_domain_core::cluster_sysvar_seam::PendingSysvarChange>,
-    domain: Weak<Domain>,
-}
-
-impl crate::stored_state_service::SysvarService for ClusterSysvarService {
-    fn begin(
-        &self,
-    ) -> Result<Box<dyn crate::stored_state_service::PendingSysvarChange>, tidb_driver_error::DriverError>
-    {
-        let pending = self
-            .writer
-            .begin()
-            .map_err(tidb_driver_error::DriverError::unsupported)?;
-        Ok(Box::new(ClusterPendingSysvarChange {
-            pending,
-            domain: self.domain.clone(),
-        }))
-    }
-}
-
-impl crate::stored_state_service::PendingSysvarChange for ClusterPendingSysvarChange {
-    fn table(&self) -> GlobalSysvars {
-        self.pending.table()
-    }
-
-    fn commit(self: Box<Self>, name: &str, stored: &str) -> Result<(), tidb_driver_error::DriverError> {
-        let pool = self
-            .domain
-            .upgrade()
-            .map(|domain| domain.advanced_sys_session_pool());
-        self.pending
-            .commit(
-                name,
-                stored,
-                &tidb_domain_core::sys_session::StatsPool {
-                    session_pool: pool.as_ref(),
-                },
-            )
-            .map_err(tidb_driver_error::DriverError::from)
-    }
 }
 
 #[cfg(test)]

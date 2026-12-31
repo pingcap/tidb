@@ -138,6 +138,61 @@ pub fn priv_reload_event(registry: &PrivilegeRegistry, event: &PrivilegeEvent) -
     }
 }
 
+impl crate::domain::Domain {
+    /// Go `Domain.NotifyUpdateAllUsersPrivilege`.
+    ///
+    /// # Errors
+    ///
+    /// The privilege handle's reload failed.
+    pub fn notify_update_all_users_privilege(&self) -> Result<(), tidb_terror::MysqlError> {
+        self.notify_privilege_event(PrivilegeEvent { all: true, ..PrivilegeEvent::default() })
+    }
+
+    /// Go `Domain.NotifyUpdatePrivilege`: updates the privilege key in etcd,
+    /// whose watchers reload the users of `user_list`, and reloads them here.
+    ///
+    /// # Errors
+    ///
+    /// The privilege handle's reload failed.
+    pub fn notify_update_privilege(&self, user_list: Vec<String>) -> Result<(), tidb_terror::MysqlError> {
+        self.notify_privilege_event(PrivilegeEvent { user_list, ..PrivilegeEvent::default() })
+    }
+
+    /// Go `Domain.notifyUpdatePrivilege`.
+    fn notify_privilege_event(&self, mut event: PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> {
+        // No matter skip-grant-table is configured or not, sending an etcd
+        // message is required: a special TiDB instance may be changing a
+        // password that must take effect on the others.
+        if let Some(etcd) = self.etcd_client() {
+            event.server_id = self.server_identity().map_or(0, |identity| identity.id());
+            let data = event.encode();
+            if data.len() > 1 << 20 {
+                tidb_logutil::bg_logger().warn(
+                    "notify update privilege message too large",
+                    &[tidb_log::Field::string("value", data.as_str())],
+                );
+            }
+            let put = tidb_ddl_util::put_kv_to_etcd(
+                &tidb_gocontext::Context::background(),
+                &etcd,
+                tidb_pd_client::KEY_OP_DEFAULT_RETRY_CNT,
+                tidb_pd_client::PRIVILEGE_UPDATE_KEY,
+                data.as_bytes(),
+                None,
+            );
+            if let Err(error) = put {
+                tidb_logutil::bg_logger()
+                    .warn("notify update privilege failed", &[tidb_logutil::zap_error(error)]);
+            }
+        }
+        // With skip-grant-table no privilege is loaded.
+        if tidb_config::config_tree::config::get_global_config().security.skip_grant_table {
+            return Ok(());
+        }
+        priv_reload_event(&self.privileges, &event)
+    }
+}
+
 /// Go `Handle.sctx`: the domain's system session pool, each load one
 /// session's `SELECT HIGH_PRIORITY` reads ([`SqlPrivilegeTables`]).
 pub struct SysSessionPrivilegeLoader {

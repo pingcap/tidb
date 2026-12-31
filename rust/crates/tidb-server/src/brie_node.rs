@@ -208,8 +208,7 @@ impl tidb_br::glue::Domain for BrDomain {
     /// Go `NotifyUpdateAllUsersPrivilege`.
     fn notify_update_all_users_privilege(&self) -> Result<()> {
         self.0
-            .accounts
-            .notify_all_privileges_changed()
+            .notify_update_all_users_privilege()
             .map_err(|error| -> tidb_br::errors::Error { Arc::new(error) })
     }
 

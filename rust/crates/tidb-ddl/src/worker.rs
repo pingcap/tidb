@@ -1841,6 +1841,64 @@ where
         Ok(())
     }
 
+    /// Go `ddl.SwitchMDL`: enables or disables the metadata lock. Refused
+    /// while a DDL job is queued, and to turn the lock off while a
+    /// materialized view or its log exists.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, or a failed read or write.
+    pub fn switch_mdl(&self, enable: bool) -> Result<(), String> {
+        if tidb_vardef::is_mdl_enabled() == enable {
+            return Ok(());
+        }
+        let (ctx, _cancel) = GoContext::with_timeout(&GoContext::background(), Duration::from_secs(30));
+        // Check if there is any DDL running. This check can not cover every
+        // corner cases, so users need to guarantee that there is no DDL
+        // running by themselves.
+        let pooled = tidb_ddl_build::session_pool::pooled_session(self.scheduler.session_pool.as_ref())
+            .map_err(|error| error.message)?;
+        let has_rows = |query: &str, label: &str| {
+            pooled.session().execute(&ctx, query, label, &[])
+                .map(|rows| rows.is_some_and(|rows| !rows.is_empty()))
+                .map_err(|error| error.to_string())
+        };
+        if has_rows("select 1 from mysql.tidb_ddl_job", "check job")? {
+            return Err("please wait for all jobs done".to_owned());
+        }
+        if !enable {
+            for query in [
+                "SELECT 1 FROM mysql.tidb_mview_refresh_info LIMIT 1",
+                "SELECT 1 FROM mysql.tidb_mlog_purge_info LIMIT 1",
+            ] {
+                if has_rows(query, "check materialized view metadata lock")? {
+                    return Err("cannot disable tidb_enable_metadata_lock while materialized views or \
+                                materialized view logs exist"
+                        .to_owned());
+                }
+            }
+        }
+        drop(pooled);
+        tidb_vardef::set_enable_mdl(enable);
+        let ctx = tidb_kv::with_internal_source_type(&GoContext::background(), tidb_kv::INTERNAL_TXN_DDL);
+        let written = tidb_kv::run_in_new_txn(&ctx, self.opener.as_ref(), true, |_, txn| {
+            let mutator = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+            let old_enable = mutator.get_metadata_lock()?.unwrap_or(false);
+            if old_enable != enable {
+                mutator.set_metadata_lock(enable)?;
+            }
+            Ok(())
+        });
+        let enable = tidb_log::Field::new("enable", tidb_log::Value::Bool(enable));
+        if let Err(error) = written {
+            tidb_ddl_logutil::ddl_logger()
+                .warn("switch metadata lock feature", &[enable, tidb_logutil::zap_error(&error)]);
+            return Err(error.to_string());
+        }
+        tidb_ddl_logutil::ddl_logger().info("switch metadata lock feature", &[enable]);
+        Ok(())
+    }
+
     /// DDL rebases use the process AutoID service rather than stale IID metadata.
     pub fn with_auto_ids(mut self, client: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>) -> Self {
         let _ = self.scheduler.auto_ids.set(Arc::clone(&client));

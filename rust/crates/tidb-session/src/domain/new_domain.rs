@@ -419,6 +419,7 @@ where
         .with_auto_ids(Arc::clone(&options.auto_id_service))
         .with_region_store(Arc::clone(&options.region_store)),
     );
+    register_switch_mdl(&cluster_ddl, &users.global_vars());
     // Go `copr.MPPClient` over the store.
     let mpp_client: Arc<dyn tidb_kv::MppClient> = {
         let catalog = Arc::clone(&catalog);
@@ -429,16 +430,6 @@ where
     let mut factory = Domain::new(
         Arc::new(RealClusterTransactions::new(opener.clone(), txn_timeout)),
         Arc::clone(&cluster_ddl) as _,
-        Arc::new(
-            tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(users.accounts(), etcd.clone())
-                .with_server_id(Arc::clone(&server_id)),
-        ),
-        Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
-            Arc::new(opener.clone()),
-            users.global_vars(),
-            etcd.clone(),
-            Arc::clone(&ddl_session_pool) as _,
-        )),
         Arc::clone(&catalog),
         users.accounts(),
         users.global_vars(),
@@ -655,7 +646,7 @@ where
     );
     // Each rebuild reads `mysql.global_variables` through the domain's
     // sessions; the first runs before this returns.
-    let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
+    let sysvar_reloader = tidb_domain_core::sysvar_cache::load_sys_var_cache_loop(
         users.global_vars(),
         factory.advanced_sys_session_pool(),
         real_tikv_node::sysvar_reload_interval(config.schema_lease),
@@ -772,4 +763,22 @@ pub fn start_server_loops(
         _ttl_job_manager: factory.start_ttl_job_manager(),
         _mv_service: factory.start_mv_service().map_err(engine_error)?,
     })
+}
+
+/// Go `newDDL`'s `variable.SwitchMDL = d.SwitchMDL`: the `SetGlobal` of
+/// `tidb_enable_metadata_lock` in this domain's cache.
+pub(crate) fn register_switch_mdl<S: tidb_store_driver_txn::transaction::StoreClient>(
+    ddl: &Arc<tidb_ddl::worker::RealClusterDdl<S>>,
+    globals: &tidb_domain::global_sysvars::GlobalSysvars,
+) {
+    let ddl = Arc::downgrade(ddl);
+    globals.register_set_global_hook(
+        tidb_vardef::tidb_vars::TIDB_ENABLE_MDL,
+        Arc::new(move |value: &str| {
+            if let Some(ddl) = ddl.upgrade() {
+                ddl.switch_mdl(tidb_vardef::option_values::tidb_opt_on(value))?;
+            }
+            Ok(())
+        }),
+    );
 }

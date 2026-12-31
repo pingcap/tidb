@@ -56,11 +56,9 @@ use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_privilege::PrivilegeRegistry;
 use tidb_stats_handle_storage::table_size_stats::TableHistId;
 
-use crate::cluster_account_seam::ClusterAccountWriter;
 use crate::cluster_session::{
     cluster_session_catalog, cluster_session_catalog_with_templates, SkippedTable,
 };
-use crate::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::cluster_transactions::ClusterTransactions;
 use tidb_stats_handle_syncload::stats_watch::TableStatsState;
 use crate::ddl_job_history_store;
@@ -744,12 +742,6 @@ pub struct Domain {
     pub data_lock_waits: Arc<ClusterDataLockWaits>,
     /// The route a stored-schema change this node can express takes.
     pub ddl: Arc<dyn ClusterDdl>,
-    /// The route a stored-account change takes; see
-    /// [`crate::cluster_account_seam`].
-    pub accounts: Arc<dyn ClusterAccountWriter>,
-    /// The route a `SET GLOBAL` change takes; see
-    /// [`crate::cluster_sysvar_seam`].
-    pub sysvars: Arc<dyn ClusterSysvarWriter>,
     /// The cluster catalog, republished whole by the reload thread and by a
     /// DDL's own inline reload. A connection takes one `Arc` per statement, so
     /// no session ever sees a half-updated catalog.
@@ -1130,8 +1122,6 @@ impl Domain {
     pub fn new(
         transactions: Arc<dyn ClusterTransactions>,
         ddl: Arc<dyn ClusterDdl>,
-        accounts: Arc<dyn ClusterAccountWriter>,
-        sysvars: Arc<dyn ClusterSysvarWriter>,
         catalog: Arc<InfoCache>,
         privileges: PrivilegeRegistry,
         global_vars: GlobalSysvars,
@@ -1224,8 +1214,6 @@ impl Domain {
             schema_builder_domain,
             data_lock_waits,
             ddl,
-            accounts,
-            sysvars,
             catalog,
             privileges,
             pushdown_blacklists: Default::default(),

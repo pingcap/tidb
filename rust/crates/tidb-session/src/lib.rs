@@ -536,7 +536,6 @@ pub struct Session {
     /// every user and its announcement to every node of the cluster after
     /// FLUSH PRIVILEGES. `None` for a session with no domain, which reloads
     /// its own registry.
-    privilege_change_notifier: Option<Arc<dyn Fn() -> Result<(), DriverError> + Send + Sync>>,
     /// The users an account executor named to Go's `NotifyUpdatePrivilege`
     /// while its system session's transaction is open; notified once it
     /// commits.
@@ -1206,7 +1205,6 @@ impl Session {
             from_remote: false,
             domain_services: None,
             bound_analyze_stats_handle: None,
-            privilege_change_notifier: None,
             pending_privilege_users: None,
             context_values: HashMap::new(),
             executor_first_run_breakpoint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1535,7 +1533,6 @@ mod classify;
 pub mod session_errors;
 pub mod ddl_service;
 pub mod domain_services;
-pub mod stored_state_service;
 pub mod analyze_service;
 mod import_into;
 pub mod import_query;
@@ -3748,7 +3745,7 @@ mod session_source_tests {
     }
 }
 
-mod tests_stored_state_service;
+mod tests_analyze_service;
 pub mod mysql_bootstrap;
 pub mod upgrade_def;
 pub mod upgrade_run;
@@ -3756,7 +3753,6 @@ pub mod sync_upgrade;
 pub mod bootstrap_publish;
 pub mod starter_bootstrap_file;
 pub mod ddl_session_pool;
-pub mod cluster_sysvar_writer;
 use tidb_variable::sysvar;
 
 

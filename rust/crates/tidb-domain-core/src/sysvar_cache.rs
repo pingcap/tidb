@@ -12,85 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The route a `SET GLOBAL` statement takes when the cluster's stored
-//! sysvars live in `mysql.global_variables`, not just in this process.
-//!
-//! This is [`crate::cluster_account_seam`]'s twin for the same reason: a
-//! `SET GLOBAL` run only against this node's in-memory
-//! [`tidb_domain::global_sysvars::GlobalSysvars`] would answer `OK` to a client while
-//! every other node in the cluster -- and this node itself, after a restart
-//! -- never saw the change.
-//!
-//! # Ordering, mirroring the account seam exactly
-//!
-//! 1. open one transaction and read the cluster's own `mysql.global_variables`
-//!    through it, building a *scratch* [`GlobalSysvars`] that is the
-//!    cluster's current truth (not this node's possibly-stale copy);
-//! 2. run the statement's assignments against that scratch table, which
-//!    validates them (unknown name, wrong scope, wrong type/value) exactly as
-//!    the in-process path already does;
-//! 3. plan the row mutations that make `mysql.global_variables` equal the
-//!    scratch table's new state, and commit them on that same transaction;
-//! 4. only then announce the change on etcd and rebuild the node's live table
-//!    from the stored rows ([`notify_update_sys_var_cache`]).
-//!
-//! The failure invariant is the same as the account seam's: nothing the node
-//! serves reads from is touched until the 2PC has committed, and a statement
-//! whose commit is rejected -- including a write conflict with a Go TiDB that
-//! ran `SET GLOBAL` on the same variable at the same time -- leaves the live
-//! table exactly as it was.
+//! Go `pkg/domain`'s sysvar cache side: `Domain.NotifyUpdateSysVarCache` and
+//! `LoadSysVarCacheLoop`.
 
 use std::sync::Arc;
 use tidb_infoschema_issyncer::reload_signal::{ReloadCounters, ReloadError, ReloadLoop, ReloadWake};
 use std::time::Duration;
 
-use tidb_pd_client::{EtcdClient, KEY_OP_DEFAULT_RETRY_CNT, SYSVAR_UPDATE_KEY};
+use tidb_pd_client::{KEY_OP_DEFAULT_RETRY_CNT, SYSVAR_UPDATE_KEY};
 use tidb_domain::global_sysvars::GlobalSysvars;
 
-
-/// Go `session.SetGlobalSysVar` over the domain: an assignment is validated
-/// against [`PendingSysvarChange::table`], then committed.
-pub trait ClusterSysvarWriter: Send + Sync {
-    /// A copy of the node's sysvar cache, sharing its `SetGlobal` hooks, for
-    /// one assignment.
-    fn begin(&self) -> Result<Box<dyn PendingSysvarChange>, String>;
-}
-
-/// One global sysvar assignment, run against a copy of the node's cache
-/// before it commits.
-pub trait PendingSysvarChange {
-    /// The copy of the cache the assignment runs against (Go `Validate` and
-    /// `SetGlobalFromHook`).
-    fn table(&self) -> GlobalSysvars;
-
-    /// Go `replaceGlobalVariablesTableValue` for `name` (stored as `stored`)
-    /// and the aliases its hooks moved (`SetGlobalSysVarOnly`), each on an
-    /// internal session of `pool` (Go `ExecRestrictedSQL`), then
-    /// `Domain.NotifyUpdateSysVarCache(true)`: the cache is rebuilt from
-    /// `mysql.global_variables` and peers are told.
-    fn commit(
-        self: Box<Self>,
-        name: &str,
-        stored: &str,
-        pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_terror::MysqlError>;
-}
-
-/// Go `Domain.NotifyUpdateSysVarCache(true)`: peers are told, then this node
-/// rebuilds its own cache. Both failures are only logged: the rows are already
-/// durable, and every reader's own reload tick still finds them.
-pub fn notify_update_sys_var_cache(notifier: Option<&EtcdClient>, live: &GlobalSysvars) {
-    let notified = notifier.map(|etcd| {
-        let ctx = tidb_gocontext::Context::background();
-        tidb_ddl_util::put_kv_to_etcd(&ctx, etcd, KEY_OP_DEFAULT_RETRY_CNT, SYSVAR_UPDATE_KEY, b"", None)
-    });
-    if let Some(Err(error)) = notified {
-        tidb_logutil::bg_logger()
-            .warn("notify update sysvar cache failed", &[tidb_logutil::zap_error(error)]);
-    }
-    if let Err(error) = live.rebuild_sys_var_cache() {
-        tidb_logutil::bg_logger()
-            .error("rebuilding sysvar cache failed", &[tidb_logutil::zap_error(error)]);
+impl crate::domain::Domain {
+    /// Go `Domain.NotifyUpdateSysVarCache`: peers are told, then with
+    /// `update_local` this node rebuilds its own cache. Both failures are
+    /// only logged: the rows are already durable, and every reader's own
+    /// reload tick still finds them.
+    pub fn notify_update_sys_var_cache(&self, update_local: bool) {
+        if let Some(etcd) = self.etcd_client() {
+            let ctx = tidb_gocontext::Context::background();
+            let put =
+                tidb_ddl_util::put_kv_to_etcd(&ctx, &etcd, KEY_OP_DEFAULT_RETRY_CNT, SYSVAR_UPDATE_KEY, b"", None);
+            if let Err(error) = put {
+                tidb_logutil::bg_logger()
+                    .warn("notify update sysvar cache failed", &[tidb_logutil::zap_error(error)]);
+            }
+        }
+        if update_local {
+            if let Err(error) = self.global_vars.rebuild_sys_var_cache() {
+                tidb_logutil::bg_logger()
+                    .error("rebuilding sysvar cache failed", &[tidb_logutil::zap_error(error)]);
+            }
+        }
     }
 }
 
@@ -191,35 +143,6 @@ mod reloader_tests {
                 Ok(true)
             }),
         )
-    }
-
-    /// The failed etcd puts to `endpoint` that were counted as retryable.
-    fn failed_puts(endpoint: &str) -> f64 {
-        use prometheus::core::Collector as _;
-        let families = tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.collect();
-        let metrics = families.iter().flat_map(|family| family.get_metric());
-        metrics
-            .filter(|metric| metric.get_label().iter().any(|label| label.value().contains(endpoint)))
-            .map(|metric| metric.get_counter().get_value())
-            .sum()
-    }
-
-    /// Go `NotifyUpdateSysVarCache` and `notifyUpdatePrivilege` put their key
-    /// with `PutKVToEtcd`, which tries `KeyOpDefaultRetryCnt` times: one lost
-    /// request leaves no peer waiting for its own tick.
-    #[test]
-    fn announcements_are_retried_as_go_does() {
-        // Two ports without a listener.
-        let ports = [0, 1].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let endpoints = ports.map(|port| port.local_addr().unwrap().to_string());
-        let [sysvars, privileges] =
-            endpoints.each_ref().map(|endpoint| EtcdClient::connect([endpoint], StdDuration::from_millis(200)).unwrap());
-        notify_update_sys_var_cache(Some(&sysvars), &GlobalSysvars::new());
-        crate::cluster_account_seam::notify_privilege_update(
-            Some(&privileges),
-            &crate::cluster_privileges::PrivilegeEvent::default(),
-        );
-        assert_eq!(endpoints.map(|endpoint| failed_puts(&endpoint)), [5.0, 5.0]);
     }
 
     #[test]
@@ -357,21 +280,6 @@ mod reloader_tests {
         live
     }
 
-    /// Go `NotifyUpdateSysVarCache(true)`: one read of the table, and a
-    /// failed one leaves the cache as it was.
-    #[test]
-    fn a_committed_assignment_rebuilds_the_cache_from_one_read() {
-        let stored = Arc::new(StoredRows::default());
-        let live = live_over(&stored);
-        *stored.value.lock().unwrap() = Some("3");
-        notify_update_sys_var_cache(None, &live);
-        assert_eq!(live.get("auto_increment_increment").as_deref(), Ok("3"));
-        assert_eq!(stored.reads.load(Ordering::SeqCst), 1);
-        *stored.value.lock().unwrap() = None;
-        notify_update_sys_var_cache(None, &live);
-        assert_eq!(live.get("auto_increment_increment").as_deref(), Ok("3"));
-    }
-
     /// Go's `rebuildLock`: a rebuild that read the table before an assignment
     /// committed cannot end after the assignment's own rebuild.
     #[test]
@@ -386,7 +294,7 @@ mod reloader_tests {
                 tidb_goruntime::proc::sleep(StdDuration::from_millis(1));
             }
             *stored.value.lock().unwrap() = Some("2");
-            scope.spawn(|| notify_update_sys_var_cache(None, &live));
+            scope.spawn(|| live.rebuild_sys_var_cache().unwrap());
             tidb_goruntime::proc::sleep(StdDuration::from_millis(20));
             drop(gate);
         });

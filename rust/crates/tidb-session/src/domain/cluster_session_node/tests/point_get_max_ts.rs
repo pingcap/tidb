@@ -1083,13 +1083,16 @@ fn snapshot_read_policy_follows_deferred_max_ts_batch_and_explicit_execution() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let (mut session, node) = open_session();
+    let node = MockNode::with_replicas();
+    let mut session = open_session_on(&node);
     seed(&mut session);
     for explicit in [false, true] {
-        if explicit {
-            session.node_conn().execute_write("BEGIN").unwrap();
-        }
         for (mode, timeout) in [("follower", 731), ("closest-adaptive", 233), ("leader", 0)] {
+            // A transaction's snapshot keeps the rows it read, so each mode
+            // reads in a transaction of its own.
+            if explicit {
+                session.node_conn().execute_write("BEGIN").unwrap();
+            }
             session
                 .node_conn()
                 .execute_write(&format!(
@@ -1098,7 +1101,7 @@ fn snapshot_read_policy_follows_deferred_max_ts_batch_and_explicit_execution() {
                 .unwrap();
             for sql in [
                 "SELECT v FROM t WHERE id=1",
-                "SELECT v FROM t WHERE id IN (1,2) ORDER BY id",
+                "SELECT v FROM t WHERE id IN (2,3) ORDER BY id",
             ] {
                 node.sent.lock().unwrap().clear();
                 assert!(!rows(&mut session, sql).is_empty());
@@ -1111,9 +1114,9 @@ fn snapshot_read_policy_follows_deferred_max_ts_batch_and_explicit_execution() {
                     assert_eq!(context.max_execution_duration_ms, timeout, "{sql}");
                 }
             }
-        }
-        if explicit {
-            session.node_conn().execute_write("ROLLBACK").unwrap();
+            if explicit {
+                session.node_conn().execute_write("ROLLBACK").unwrap();
+            }
         }
     }
 }
@@ -1128,12 +1131,15 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let (mut session, node) = open_session();
+    let node = MockNode::with_replicas();
+    let mut session = open_session_on(&node);
     seed(&mut session);
     let last_replica_read = |session: &mut Session, sql: &str| {
         node.sent.lock().unwrap().clear();
         let _ = rows(session, sql);
-        node.sent.lock().unwrap().last().expect("the statement read").context.replica_read
+        let sent = node.sent.lock().unwrap();
+        println!("{sql}: {:?}", sent.iter().map(|sent| (sent.kind, sent.context.replica_read)).collect::<Vec<_>>());
+        sent.last().expect("the statement read").context.replica_read
     };
     session
         .node_conn()

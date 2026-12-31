@@ -113,7 +113,7 @@ fn changing_session_lock_wait_reaches_an_open_transaction() {
     let (mut session, cluster) = open_session();
     session
         .node_conn()
-        .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
+        .execute_write("INSERT INTO t (id, v) VALUES (7, 10), (13, 10)")
         .unwrap();
     session
         .node_conn()
@@ -127,7 +127,7 @@ fn changing_session_lock_wait_reaches_an_open_transaction() {
         cluster.lock_waits.lock().unwrap().clear();
         session
             .node_conn()
-            .execute_write(&format!("UPDATE t SET v = {seconds} WHERE id = 1"))
+            .execute_write(&format!("UPDATE t SET v = {seconds} WHERE id = {seconds}"))
             .unwrap();
         let waits = cluster.lock_waits.lock().unwrap();
         assert!(!waits.is_empty());
@@ -185,7 +185,9 @@ fn txn_write_throughput_sli_matches_source() {
 
     tidb_failpoint::enable(FAILPOINT, "return").expect("enable failpoint");
     let _guard = FailpointGuard;
-    let (mut session, _) = open_session();
+    let node = MockNode::start();
+    node.root("SET GLOBAL tidb_txn_mode = ''");
+    let mut session = open_session_on(&node);
 
     write(&mut session, "INSERT INTO t (id, v) VALUES (1, 3), (2, 4)");
     assert!(!session.get_txn_write_throughput_sli().is_invalid());
@@ -645,27 +647,15 @@ fn an_explicit_transaction_that_lost_the_race_fails_at_commit() {
     // could never report.
     assert_eq!(error.code, ErrWriteConflict, "{}", error.message);
     // Go sends `GetMsg()`, not `Error()`: no `[kv:9007]` prefix. And Go's
-    // `tryReplaceWriteConflictError` names the table of both keys from the
-    // transaction's infoschema.
+    // `tryReplaceWriteConflictError` names the key's table from the
+    // transaction's infoschema (the mock store answers no primary key).
     assert!(
         error.message.starts_with("Write conflict, txnStartTS="),
         "a lost race is a write conflict, got: {}",
         error.message
     );
-    assert!(
-        error
-            .message
-            .contains("key={tableID=101, tableName=app.t, handle=1}, originalKey="),
-        "the conflicting key names its table, got: {}",
-        error.message
-    );
-    assert!(
-        error
-            .message
-            .contains("primary={tableID=101, tableName=app.t, handle=1}, originalPrimaryKey="),
-        "the primary key names its table, got: {}",
-        error.message
-    );
+    let key = format!("key={{tableID={}, tableName=app.t, handle=1}}, originalKey=", table_id(&loser, "t"));
+    assert!(error.message.contains(&key), "the conflicting key names its table, got: {}", error.message);
     assert!(
         error
             .message

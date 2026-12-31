@@ -4,7 +4,6 @@
 //! stored-state seams, and one authenticated connection over a loaded catalog
 //! -- and the rest assert one subject each.
 
-pub(crate) mod mock_seams;
 mod node_fixture;
 mod observation_batch;
 

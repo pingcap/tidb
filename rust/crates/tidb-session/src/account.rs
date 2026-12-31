@@ -15,28 +15,9 @@
 use crate::*;
 
 impl Session {
-    /// Go `checkPasswordReusePolicy` reads `mysql.password_history` itself
-    /// on every statement (`passwordVerification`'s SELECT), so the stored
-    /// rows -- an `UPDATE` of their timestamps included -- are what the check
-    /// sees. The registry's copy of the account's history is replaced from
-    /// the table first; without the table there is only the registry.
-    /// Go `FLUSH PRIVILEGES` (`domain.NotifyUpdatePrivilege`): the privilege
-    /// cache is rebuilt from the `mysql.*` tables (`MySQLPrivilege.LoadAll`),
-    /// so a row written there directly -- `INSERT INTO mysql.role_edges` --
-    /// takes effect, and the live registry every session shares is replaced
-    /// in place.
-    /// Installs the domain's `NotifyUpdateAllUsersPrivilege`, which FLUSH
-    /// PRIVILEGES runs: this node's reload and the announcement to the
-    /// cluster's other nodes.
-    pub fn set_privilege_change_notifier(
-        &mut self,
-        notifier: Arc<dyn Fn() -> Result<(), DriverError> + Send + Sync>,
-    ) {
-        self.privilege_change_notifier = Some(notifier);
-    }
-
-
-
+    /// `FLUSH PRIVILEGES` of a session without a domain: the privilege cache
+    /// is rebuilt from the `mysql.*` tables (`MySQLPrivilege.LoadAll`), and
+    /// the live registry every session shares is replaced in place.
     pub(crate) fn reload_privileges_from_tables(&mut self) -> Result<(), DriverError> {
         let Some(registry) = self.privileges.clone() else {
             return Ok(());

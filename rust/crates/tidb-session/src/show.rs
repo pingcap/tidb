@@ -337,8 +337,8 @@ impl tidb_executor::admin::AdminExec for Session {
     /// reloads this node and announces the change so every peer reloads
     /// too; a session without a domain reloads its own registry.
     fn flush_privileges(&mut self) -> Result<(), DriverError> {
-        match &self.privilege_change_notifier {
-            Some(notify) => notify(),
+        match self.domain_handle() {
+            Some(domain) => Ok(domain.notify_update_all_users_privilege()?),
             None => self.reload_privileges_from_tables(),
         }
     }

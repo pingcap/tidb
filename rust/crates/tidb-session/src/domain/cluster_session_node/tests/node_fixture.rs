@@ -95,9 +95,9 @@ pub(super) struct Observed {
     pub(super) opened_at_max_ts: AtomicUsize,
     /// Transactions that committed something.
     pub(super) publications: AtomicUsize,
-    /// What the commit hook of each open transaction, and each open
-    /// snapshot, keeps alive.
-    open: Mutex<Vec<Weak<dyn Any + Send + Sync>>>,
+    /// Whether each transaction committed or failed to, kept alive by its
+    /// commit hook, and the snapshots.
+    open: Mutex<Vec<Weak<AtomicBool>>>,
     snapshots: Mutex<Vec<Weak<dyn ClusterSnapshot>>>,
     /// The requests the sessions sent.
     pub(super) sent: Mutex<Vec<Sent>>,
@@ -110,6 +110,8 @@ pub(super) struct Observed {
     race: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Every prewrite is refused.
     pub(super) fail_commit: AtomicBool,
+    /// Every prewrite meets a newer version of its key.
+    pub(super) conflict_commit: AtomicBool,
     /// Every prewrite meets this region error.
     pub(super) region_error: Mutex<Option<tikv_client::proto::errorpb::Error>>,
     /// The next timestamp future fails.
@@ -121,7 +123,9 @@ pub(super) struct Observed {
 impl Observed {
     /// The transactions and snapshots still open.
     pub(super) fn live(&self) -> usize {
-        let open = self.open.lock().unwrap().iter().filter(|open| open.strong_count() > 0).count();
+        // A committed transaction's own cleanup may outlive it.
+        let open = |ended: &Weak<AtomicBool>| ended.upgrade().is_some_and(|ended| !ended.load(Ordering::Acquire));
+        let open = self.open.lock().unwrap().iter().filter(|ended| open(ended)).count();
         open + self.snapshots.lock().unwrap().iter().filter(|open| open.strong_count() > 0).count()
     }
 
@@ -163,6 +167,17 @@ impl Observed {
             if let Some(region_error) = self.region_error.lock().unwrap().clone() {
                 let region_error = Some(Box::new(region_error));
                 return Some(Ok(Box::new(kvrpcpb::PrewriteResponse { region_error, ..Default::default() })));
+            }
+            if self.conflict_commit.load(Ordering::Acquire) {
+                let conflict = Some(kvrpcpb::WriteConflict {
+                    start_ts: request.start_version,
+                    key: request.mutations[0].key.clone(),
+                    primary: request.primary_lock.clone(),
+                    reason: kvrpcpb::write_conflict::Reason::Optimistic as i32,
+                    ..Default::default()
+                });
+                let errors = vec![kvrpcpb::KeyError { conflict, ..Default::default() }];
+                return Some(Ok(Box::new(kvrpcpb::PrewriteResponse { errors, ..Default::default() })));
             }
             if self.fail_commit.load(Ordering::Acquire) {
                 let errors = vec![kvrpcpb::KeyError {
@@ -227,19 +242,16 @@ impl TxnFuture for ObservedFuture {
     fn wait(self: Box<Self>, mut options: SessionTransactionOptions) -> Result<Box<dyn Transaction>, StorageError> {
         // The transaction owns its commit hook until it ends.
         let (hook, observed) = (options.commit_hook.take(), Arc::clone(&self.observed));
-        let open: Arc<dyn Fn(String, Option<String>) + Send + Sync> = Arc::new(move |info, error| {
+        let ended = Arc::new(AtomicBool::new(false));
+        self.observed.open.lock().unwrap().push(Arc::downgrade(&ended));
+        options.commit_hook = Some(CommitHook(Arc::new(move |info, error| {
+            ended.store(true, Ordering::Release);
             if error.is_none() {
                 observed.publications.fetch_add(1, Ordering::AcqRel);
             }
             if let Some(hook) = &hook {
                 (hook.0)(info, error);
             }
-        });
-        let token: Arc<dyn Any + Send + Sync> = Arc::new(Arc::clone(&open));
-        self.observed.open.lock().unwrap().push(Arc::downgrade(&token));
-        options.commit_hook = Some(CommitHook(Arc::new(move |info, error| {
-            let _open = &token;
-            open(info, error);
         })));
         let transaction = self.future.wait(options)?;
         self.observed.valid();
@@ -319,7 +331,18 @@ impl MockNode {
 
     /// [`Self::start`] with the tables `creates` make in `app` as well.
     pub(super) fn with_tables(creates: &[&str]) -> Self {
-        let domain = MockStoreDomain::create().expect("the mock store starts");
+        Self::over(MockStoreDomain::create().expect("the mock store starts"), creates)
+    }
+
+    /// [`Self::start`] on three stores, each with a replica of every region.
+    pub(super) fn with_replicas() -> Self {
+        let mut options = tidb_ddl::embedded_store::MockOptions::default();
+        options.tikv_stores = 3;
+        let lease = std::time::Duration::from_millis(500);
+        Self::over(MockStoreDomain::create_with_options(lease, &options).expect("the mock store starts"), &[])
+    }
+
+    fn over(domain: Arc<MockStoreDomain>, creates: &[&str]) -> Self {
         let mut root = domain.new_session().expect("a session opens");
         for sql in ["CREATE DATABASE app", "USE app"].iter().chain(&TABLES).chain(creates) {
             rows(&mut root, sql);
