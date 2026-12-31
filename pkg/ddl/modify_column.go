@@ -327,7 +327,8 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	if args.NewShardBits != 0 {
+	if args.NewShardBits != 0 && args.ModifyColumnType != model.ModifyTypeNoReorg &&
+		args.ModifyColumnType != model.ModifyTypeRenameOnly {
 		ids := jobCtx.metaMut.GetAutoIDAccessors(job.SchemaID, tblInfo.ID)
 		if err = checkNewAutoRandomBits(ids, tblInfo, oldCol, args); err != nil {
 			cancelOrRollbackModifyColumn(job, oldCol)

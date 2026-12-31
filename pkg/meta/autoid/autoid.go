@@ -716,9 +716,6 @@ func MaxAutoIDGroup(tbl *model.TableInfo, groups ...model.AutoIDGroup) model.Aut
 		return model.AutoIDGroup{}
 	}
 	merged := groups[0]
-	if len(groups) == 1 {
-		return merged
-	}
 	maxID := func(x, y int64, unsigned bool) int64 {
 		if unsigned {
 			return int64(max(uint64(x), uint64(y)))
@@ -771,7 +768,7 @@ func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator
 			return want
 		}
 		// Only custom steps are immutable. Transfer must finish before reconciliation.
-		if a.allocType != b.allocType || a.dbID != b.dbID || a.tbID != b.tbID ||
+		if a.dbID != b.dbID || a.tbID != b.tbID ||
 			a.tbVersion != b.tbVersion || a.customStep != b.customStep || (a.customStep && a.step != b.step) {
 			return want
 		}
