@@ -481,11 +481,17 @@ func (helper extractHelper) extractLikePattern(
 ) {
 	var colName string
 	var datums []types.Datum
+	var colOnLeft bool
 	switch fn.FuncName.L {
 	case ast.EQ, ast.Like, ast.Ilike, ast.Regexp, ast.RegexpLike:
-		colName, datums, _ = helper.extractColBinaryOpConsExpr(ctx, extractCols, fn)
+		colName, datums, colOnLeft = helper.extractColBinaryOpConsExpr(ctx, extractCols, fn)
 	}
 	if colName != extractColName {
+		return false, "", false
+	}
+	// The right operand is the pattern, except for the symmetric EQ. In
+	// `'axb' LIKE c` the pattern is the column, so the constant can't be used.
+	if fn.FuncName.L != ast.EQ && !colOnLeft {
 		return false, "", false
 	}
 	switch fn.FuncName.L {

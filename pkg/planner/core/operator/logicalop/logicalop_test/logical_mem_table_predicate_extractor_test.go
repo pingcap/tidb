@@ -752,6 +752,45 @@ func TestClusterLogTableExtractor(t *testing.T) {
 			patterns:  []string{"^.*a.*$", "^b"},
 		},
 		{
+			// The column is the pattern, so the constant can't be pushed down.
+			sql:       "select * from information_schema.cluster_log where 'axb' like message",
+			nodeTypes: set.NewStringSet(),
+			instances: set.NewStringSet(),
+		},
+		{
+			sql:       "select * from information_schema.cluster_log where 'axb' ilike message",
+			nodeTypes: set.NewStringSet(),
+			instances: set.NewStringSet(),
+		},
+		{
+			sql:       "select * from information_schema.cluster_log where 'axb' regexp message",
+			nodeTypes: set.NewStringSet(),
+			instances: set.NewStringSet(),
+		},
+		{
+			sql:       "select * from information_schema.cluster_log where regexp_like('axb', message)",
+			nodeTypes: set.NewStringSet(),
+			instances: set.NewStringSet(),
+		},
+		{
+			sql:       "select * from information_schema.cluster_log where ('axb' like message or message like '%a%')",
+			nodeTypes: set.NewStringSet(),
+			instances: set.NewStringSet(),
+		},
+		{
+			sql:       "select * from information_schema.cluster_log where 'axb' like message and message like '%a%'",
+			nodeTypes: set.NewStringSet(),
+			instances: set.NewStringSet(),
+			patterns:  []string{"^.*a.*$"},
+		},
+		{
+			// EQ is symmetric.
+			sql:       "select * from information_schema.cluster_log where 'gc'=message",
+			nodeTypes: set.NewStringSet(),
+			instances: set.NewStringSet(),
+			patterns:  []string{"^gc$"},
+		},
+		{
 			sql:       "select * from information_schema.cluster_log where message='gc'",
 			nodeTypes: set.NewStringSet(),
 			instances: set.NewStringSet(),
