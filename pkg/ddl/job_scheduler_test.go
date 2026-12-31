@@ -23,8 +23,10 @@ import (
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/mock"
+	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
+	"github.com/pingcap/tidb/pkg/ddl/systable"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/pingcap/tidb/pkg/util"
@@ -292,4 +294,20 @@ func TestUnSyncedJobTracker(t *testing.T) {
 func CleanMDLForTest(pool util.SessionPool, cli *clientv3.Client, job *model.Job, ver int64) error {
 	s := jobScheduler{schCtx: context.Background(), sessPool: sess.NewSessionPool(pool), ddlCtx: &ddlCtx{etcdCli: cli}}
 	return s.cleanMDLInfo(job, ver)
+}
+
+// RecoverMDLForTest isolates the successor from the domain's acknowledgement loop.
+func RecoverMDLForTest(ctx context.Context, pool util.SessionPool, job *model.Job) error {
+	sp := sess.NewSessionPool(pool)
+	s := jobScheduler{schCtx: ctx, sessPool: sp, sysTblMgr: systable.NewManager(sp)}
+	version, err := s.sysTblMgr.GetMDLVer(ctx, job.ID)
+	if err != nil {
+		return err
+	}
+	syncer := schemaver.NewMemSyncer()
+	if err := syncer.Init(ctx); err != nil {
+		return err
+	}
+	defer syncer.Close()
+	return s.recoverMDLVersion(&jobContext{schemaVerSyncer: syncer}, job, version)
 }

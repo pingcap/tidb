@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -672,13 +673,13 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 		failpoint.InjectCall("beforeRecoverSchemaVersion", job)
 		if vardef.IsMDLEnabled() {
 			version, err := s.sysTblMgr.GetMDLVer(s.schCtx, job.ID)
-			if err == nil {
-				jobCtx.logger.Info("the job have schema version un-synced",
+			if err == nil && version > 0 {
+				jobCtx.logger.Info("recovering unsynced schema version",
 					zap.Int64("version", version), zap.Stringer("job", job))
-				if err = s.syncAndCleanSchemaVersion(jobCtx, job, version); err != nil {
+				if err = s.recoverMDLVersion(jobCtx, job, version); err != nil {
 					return err
 				}
-			} else if !goerrors.Is(err, systable.ErrNotFound) {
+			} else if err != nil && !goerrors.Is(err, systable.ErrNotFound) {
 				jobCtx.logger.Warn("check MDL info failed", zap.Error(err))
 				return err
 			}
@@ -732,6 +733,43 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 	return nil
 }
 
+// A previous owner can finish the job and remove its acknowledgements after
+// GetMDLVer. Once the row is gone or newer, no node needs to acknowledge this
+// version again. An unchanged row may still be waiting for a long-running DML.
+func (s *jobScheduler) recoverMDLVersion(jobCtx *jobContext, job *model.Job, version int64) error {
+	waitCtx, cancelWait := context.WithCancel(s.schCtx)
+	var clearedByOther atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-waitCtx.Done():
+				return
+			case <-ticker.C:
+				curVer, err := s.sysTblMgr.GetMDLVer(waitCtx, job.ID)
+				if goerrors.Is(err, systable.ErrNotFound) || (err == nil && curVer > version) {
+					clearedByOther.Store(true)
+					cancelWait()
+					return
+				}
+			}
+		}
+	})
+
+	err := updateGlobalVersionAndWaitSynced(waitCtx, jobCtx, version, job)
+	cancelWait()
+	wg.Wait()
+	if err != nil {
+		if clearedByOther.Load() && s.schCtx.Err() == nil {
+			return nil
+		}
+		return err
+	}
+	return s.cleanMDLInfo(job, version)
+}
+
 func (s *jobScheduler) syncAndCleanSchemaVersion(jobCtx *jobContext, job *model.Job, ver int64) error {
 	if err := updateGlobalVersionAndWaitSynced(s.schCtx, jobCtx, ver, job); err != nil {
 		return err
@@ -757,12 +795,10 @@ func (s *jobScheduler) cleanMDLInfo(job *model.Job, ver int64) error {
 		}
 		_, err = sess.NewSession(sctx).Execute(s.schCtx, sql, "delete-mdl-info")
 		s.sessPool.Put(sctx)
-		if err != nil {
-			return errors.Trace(err)
-		}
+		return errors.Trace(err)
 	}
-	// Moving a job to history does not itself produce a schema diff.
-	if s.etcdCli != nil && shouldCleanJobEtcdKeys(job.State) {
+	// Keep acknowledgements until handleJobDone moves the job to history.
+	if ver == 0 && s.etcdCli != nil && shouldCleanJobEtcdKeys(job.State) {
 		path := fmt.Sprintf("%s/%d/", util.DDLAllSchemaVersionsByJob, job.ID)
 		return util.DeleteKeysWithPrefixFromEtcd(path, s.etcdCli, etcd.KeyOpDefaultRetryCnt, etcd.KeyOpDefaultTimeout)
 	}

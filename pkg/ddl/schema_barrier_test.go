@@ -169,11 +169,53 @@ func TestSchemaBarrierCleanup(t *testing.T) {
 		job.State = state
 		_, err := cli.Put(context.Background(), key, "42")
 		require.NoError(t, err)
+		tk.MustExec("replace into mysql.tidb_mdl_info(job_id,version,table_ids,owner_id) values(123,42,'1','old-owner')")
+		require.NoError(t, ddl.CleanMDLForTest(dom.SysSessionPool(), cli, job, 42))
+		tk.MustQuery("select version from mysql.tidb_mdl_info where job_id=123").Check(testkit.Rows())
+		before, err := cli.Get(context.Background(), key)
+		require.NoError(t, err)
+		assert.Len(t, before.Kvs, 1, state)
 		require.NoError(t, ddl.CleanMDLForTest(dom.SysSessionPool(), cli, job, 0))
 		resp, err := cli.Get(context.Background(), key)
 		require.NoError(t, err)
 		assert.Empty(t, resp.Kvs, state)
 	}
+}
+
+func TestSchemaBarrierOwnerOverlap(t *testing.T) {
+	integration.BeforeTestExternal(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+	cli := cluster.RandClient()
+	job := &model.Job{ID: 123, SchemaName: "test", State: model.JobStateRollbackDone}
+	key := fmt.Sprintf("%s/%d/node", util.DDLAllSchemaVersionsByJob, job.ID)
+	tk.MustExec("replace into mysql.tidb_mdl_info(job_id,version,table_ids,owner_id) values(123,42,'1','old-owner')")
+	_, err := cli.Put(context.Background(), key, "42")
+	require.NoError(t, err)
+
+	var fired atomic.Bool
+	testfailpoint.EnableCall(t, barrierFP+"afterPublishSchemaVersion", func(j *model.Job, ver int64) {
+		if j != job {
+			return
+		}
+		require.Equal(t, int64(42), ver)
+		// The old owner finishes both steps after the successor read the row,
+		// but before it starts waiting for acknowledgements.
+		require.NoError(t, ddl.CleanMDLForTest(dom.SysSessionPool(), cli, job, ver))
+		require.NoError(t, ddl.CleanMDLForTest(dom.SysSessionPool(), cli, job, 0))
+		resp, err := cli.Get(context.Background(), key)
+		require.NoError(t, err)
+		require.Empty(t, resp.Kvs)
+		fired.Store(true)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = ddl.RecoverMDLForTest(ctx, dom.SysSessionPool(), job)
+	require.True(t, fired.Load())
+	require.NoError(t, err)
+	require.NoError(t, ctx.Err())
 }
 
 func TestSchemaBarrierMetaConflict(t *testing.T) {
