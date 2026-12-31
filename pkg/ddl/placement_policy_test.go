@@ -26,6 +26,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -2070,12 +2071,20 @@ func TestDropPartitionRetriesPDErrors(t *testing.T) {
 			withDDLErrorCountLimit(t, tk, 1)
 			tk.MustExec(`create table tp (id int primary key, v int) partition by range (id) (
 				partition p0 values less than (100), partition p1 values less than (200))`)
+			codec := store.GetCodec()
+			tableRuleID := label.NewRuleID(codec, "test", "tp", "")
+			partRuleID := label.NewRuleID(codec, "test", "tp", "p0")
+			ruleIDs := []string{tableRuleID, partRuleID}
 			if tc.withPlacement {
 				tk.MustExec("create placement policy pol followers=1")
 				tk.MustExec("alter table tp placement policy pol")
 				tk.MustExec(`alter table tp attributes="key=value"`)
 				tk.MustExec(`alter table tp partition p0 attributes="key=old"`)
 				tk.MustExec("alter table tp add unique index idx_v (v) global")
+				rules, err := infosync.GetLabelRules(t.Context(), ruleIDs)
+				require.NoError(t, err)
+				require.Contains(t, rules, partRuleID)
+				require.Contains(t, rules, tableRuleID)
 			}
 			tk.MustExec("insert into tp values (1,10), (150,20)")
 			before := external.GetTableByName(t, tk, "test", "tp").Meta().Partition
@@ -2101,7 +2110,14 @@ func TestDropPartitionRetriesPDErrors(t *testing.T) {
 			tk.MustExec("admin check table tp")
 			if tc.withPlacement {
 				checkExistTableBundlesInPD(t, dom, "test", "tp")
-				tk.MustQuery("select attributes from information_schema.attributes").Check(testkit.Rows(`"key=value"`))
+				// INFORMATION_SCHEMA.ATTRIBUTES hides rules for dropped partitions.
+				rules, err := infosync.GetLabelRules(t.Context(), ruleIDs)
+				require.NoError(t, err)
+				require.NotContains(t, rules, partRuleID)
+				require.NotNil(t, rules[tableRuleID])
+				want := &label.Rule{Labels: []pd.RegionLabel{{Key: "key", Value: "value"}}}
+				want.Reset(codec, "test", "tp", "", job.TableID, before.Definitions[1].ID)
+				require.JSONEq(t, want.String(), rules[tableRuleID].String())
 			}
 		})
 	}
