@@ -39,9 +39,11 @@ import (
 	ast "github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/store/gcworker"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client/http"
 )
@@ -2119,6 +2121,175 @@ func TestDropPartitionRetriesPDErrors(t *testing.T) {
 				want.Reset(codec, "test", "tp", "", job.TableID, before.Definitions[1].ID)
 				require.JSONEq(t, want.String(), rules[tableRuleID].String())
 			}
+		})
+	}
+}
+
+func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
+	t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
+	if util.IsEmulatorGCEnable() {
+		util.EmulatorGCDisable()
+		t.Cleanup(util.EmulatorGCEnable)
+	}
+
+	const bundleError = "github.com/pingcap/tidb/pkg/domain/infosync/putRuleBundlesError"
+	for _, tc := range []struct {
+		action   model.ActionType
+		sql      string
+		cancelAt model.SchemaState
+		fault    string
+		failures int64
+	}{
+		{model.ActionAddTablePartition, "alter table tp add partition (partition p1 values less than (200))",
+			model.StateReplicaOnly, "github.com/pingcap/tidb/pkg/ddl/dropPartitionLabelRulesError", 1},
+		{model.ActionAlterTablePartitioning, "alter table tp partition by range (id) (partition p1 values less than (50), partition p0 values less than (100))",
+			model.StateWriteReorganization, "github.com/pingcap/tidb/pkg/ddl/alterTableLabelRuleError", 1},
+		{model.ActionReorganizePartition, "alter table tp reorganize partition p0 into (partition p1 values less than (50), partition p0 values less than (100))",
+			model.StateWriteReorganization, bundleError, 2},
+		{model.ActionRemovePartitioning, "alter table tp remove partitioning",
+			model.StateWriteReorganization, bundleError, 2},
+	} {
+		t.Run(tc.action.String(), func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			withDDLErrorCountLimit(t, tk, 1)
+			tk.MustExec("create placement policy pol followers=1")
+			tk.MustExec(`create table tp (id int, v int, key idx_v(v) global) placement policy pol
+				partition by range (id) (partition p0 values less than (100))`)
+			tk.MustExec(`alter table tp attributes="key=value"`)
+			tk.MustExec(`alter table tp partition p0 attributes="key=old"`)
+			tk.MustExec("insert into tp values (1,10), (90,20)")
+			before := external.GetTableByName(t, tk, "test", "tp").Meta()
+			codec := store.GetCodec()
+			ruleIDs := []string{label.NewRuleID(codec, "test", "tp", ""), label.NewRuleID(codec, "test", "tp", "p0")}
+			originalRules, err := infosync.GetLabelRules(t.Context(), ruleIDs)
+			require.NoError(t, err)
+			require.Len(t, originalRules, 2)
+
+			observer := testkit.NewTestKit(t, store)
+			var jobID int64
+			var staged *model.TableInfo
+			type retry struct {
+				jobID, errorCount int64
+				table             *model.TableInfo
+				rules             map[string]*label.Rule
+			}
+			var retries []retry
+			var resigned bool
+			var hookErr error
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type != tc.action || hookErr != nil {
+					return
+				}
+				if jobID == 0 && job.SchemaState == tc.cancelAt {
+					jobID = job.ID
+					observer.MustExec(fmt.Sprintf("admin cancel ddl jobs %d", jobID))
+					return
+				}
+				if !job.IsRollingback() {
+					return
+				}
+				if tc.action == model.ActionReorganizePartition && !resigned {
+					// Hand off the job before the cloned global index stops taking writes.
+					owner := dom.DDL().OwnerManager()
+					if hookErr = owner.ResignOwner(t.Context()); hookErr != nil {
+						return
+					}
+					// The mock owner processes resignation asynchronously.
+					resigned = true
+					assert.Eventually(t, func() bool { return !owner.IsOwner() }, 5*time.Second, time.Millisecond)
+					return
+				}
+				current := external.GetTableByName(t, observer, "test", "tp").Meta()
+				if current.Indices[len(current.Indices)-1].State == model.StateWriteOnly {
+					return
+				}
+				if staged == nil {
+					staged = current
+					// Seed a PD-only rule for the first staged partition. The second
+					// replacement reuses p0 and must keep the original partition rule.
+					def := staged.Partition.AddingDefinitions[0]
+					rule := &label.Rule{Labels: []pd.RegionLabel{{Key: "key", Value: "staged"}}}
+					rule.Reset(codec, "test", "tp", def.Name.L, def.ID)
+					hookErr = infosync.PutLabelRule(t.Context(), rule)
+					ruleIDs = append(ruleIDs, rule.ID)
+					testfailpoint.Enable(t, tc.fault, fmt.Sprintf("%d*return(true)", tc.failures))
+					return
+				}
+				r := retry{jobID: job.ID, errorCount: job.ErrorCount, table: current}
+				if tc.fault == bundleError {
+					r.rules, hookErr = infosync.GetLabelRules(t.Context(), ruleIDs)
+				}
+				retries = append(retries, r)
+			})
+			tk.MustGetErrCode(tc.sql, mysql.ErrCancelledDDLJob)
+			require.NoError(t, hookErr)
+			if tc.action == model.ActionReorganizePartition {
+				require.True(t, resigned)
+			}
+			require.NotNil(t, staged)
+			job := latestHistoryJobByType(t, tk, tc.action)
+			require.Equal(t, jobID, job.ID)
+			require.Equal(t, model.JobStateRollbackDone, job.State)
+			require.NotNil(t, job.Error)
+			require.EqualValues(t, mysql.ErrCancelledDDLJob, job.Error.Code())
+			// The conversion to Rollingback records the original cancellation once.
+			require.Equal(t, 1+tc.failures, job.ErrorCount)
+			require.Len(t, retries, int(tc.failures))
+			for i, r := range retries {
+				require.Equal(t, jobID, r.jobID)
+				require.Equal(t, int64(i+2), r.errorCount)
+				require.Equal(t, staged.Partition, r.table.Partition)
+				require.Equal(t, staged.Indices, r.table.Indices)
+				if tc.fault == bundleError {
+					// Labels were already restored, but cleanup metadata has not committed.
+					require.Equal(t, originalRules, r.rules)
+				}
+			}
+			after := external.GetTableByName(t, tk, "test", "tp").Meta()
+			require.Equal(t, before.ID, after.ID)
+			require.Equal(t, before.Indices, after.Indices)
+			require.Equal(t, before.Partition.Definitions, after.Partition.Definitions)
+			require.Empty(t, after.Partition.AddingDefinitions)
+			require.Empty(t, after.Partition.DroppingDefinitions)
+			require.Empty(t, after.Partition.OriginalPartitionIDsOrder)
+			require.Empty(t, after.Partition.DDLChangedIndex)
+			require.Zero(t, after.Partition.NewTableID)
+			require.Equal(t, model.StateNone, after.Partition.DDLState)
+			require.Equal(t, model.ActionNone, after.Partition.DDLAction)
+			checkExistTableBundlesInPD(t, dom, "test", "tp")
+			rules, err := infosync.GetLabelRules(t.Context(), ruleIDs)
+			require.NoError(t, err)
+			require.Equal(t, originalRules, rules)
+			tk.MustExec("admin check table tp")
+
+			// Derive GC targets from the staged metadata independently of finished job args.
+			var want [][]any
+			if tc.action != model.ActionAddTablePartition {
+				require.Len(t, staged.Indices, len(before.Indices)+1)
+				clone := staged.Indices[len(before.Indices)]
+				require.Equal(t, model.StateDeleteOnly, clone.State)
+				if clone.Global {
+					want = append(want, []any{tablecodec.EncodeTableIndexPrefix(before.ID, clone.ID).String(),
+						tablecodec.EncodeTableIndexPrefix(before.ID, clone.ID+1).String()})
+				}
+				addRange := func(id int64) {
+					want = append(want, []any{tablecodec.EncodeTablePrefix(id).String(), tablecodec.EncodeTablePrefix(id + 1).String()})
+				}
+				for _, def := range staged.Partition.AddingDefinitions {
+					addRange(def.ID)
+				}
+				// REMOVE PARTITIONING uses the staged partition itself as its new table.
+				if tc.action == model.ActionAlterTablePartitioning {
+					require.NotZero(t, staged.Partition.NewTableID)
+					addRange(staged.Partition.NewTableID)
+				}
+			}
+			got := tk.MustQuery("select start_key, end_key from mysql.gc_delete_range where job_id = ?", job.ID).Rows()
+			require.ElementsMatch(t, want, got)
 		})
 	}
 }

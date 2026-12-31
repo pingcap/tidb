@@ -1461,6 +1461,13 @@ func cancelRunningJob(job *model.Job,
 	if !job.IsRollbackable() {
 		return dbterror.ErrCannotCancelDDLJob.GenWithStackByArgs(job.ID)
 	}
+	// Partition rollback preserves job.Error as its cause. A new cancellation
+	// supersedes a transient forward error, but a repeated request must keep
+	// the cause of a cancellation already triggered by the error limit.
+	if !job.IsCancelling() && (job.Type == model.ActionAddTablePartition ||
+		job.Type == model.ActionExchangeTablePartition || isPartitionReorgDDL(job.Type)) {
+		job.Error = nil
+	}
 	job.State = model.JobStateCancelling
 	job.AdminOperator = byWho
 	return nil

@@ -314,46 +314,44 @@ func rollingbackCreateMaterializedView(_ *jobContext, job *model.Job) (ver int64
 	}
 }
 
-// rollbackExchangeTablePartition will clear the non-partitioned
-// table's ExchangePartitionInfo state.
-func rollbackExchangeTablePartition(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo) (ver int64, err error) {
-	tblInfo.ExchangePartitionInfo = nil
-	job.State = model.JobStateRollbackDone
-	job.SchemaState = model.StatePublic
-	if len(tblInfo.Constraints) == 0 {
-		return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+func rollingbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (int64, error) {
+	if job.SchemaState == model.StateNone {
+		job.State = model.JobStateCancelled
+		return 0, dbterror.ErrCancelledDDLJob
 	}
-	args, err := model.GetExchangeTablePartitionArgs(job)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-	pt, err := getTableInfo(jobCtx.metaMut, args.PTTableID, args.PTSchemaID)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-	pt.ExchangePartitionInfo = nil
-	var ptInfo []schemaIDAndTableInfo
-	ptInfo = append(ptInfo, schemaIDAndTableInfo{
-		schemaID: args.PTSchemaID,
-		tblInfo:  pt,
-	})
-	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, ptInfo...)
-	return ver, errors.Trace(err)
+	// Commit only the transition. No arguments were decoded, so keep the
+	// original RawArgs for the cleanup step, including across owner changes.
+	job.State = model.JobStateRollingback
+	jobCtx.stepOutcome = keepStepOutcome(0, false, nil)
+	return 0, dbterror.ErrCancelledDDLJob
 }
 
-func rollingbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	if job.SchemaState == model.StateNone {
-		// Nothing is changed
-		job.State = model.JobStateCancelled
-		return ver, dbterror.ErrCancelledDDLJob
-	}
-	var nt *model.TableInfo
-	nt, err = GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
+func rollbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (int64, error) {
+	args, err := model.GetExchangeTablePartitionArgs(job)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return 0, errors.Trace(err)
 	}
-	ver, err = rollbackExchangeTablePartition(jobCtx, job, nt)
-	return ver, errors.Trace(err)
+	nt, err := getPartitionJobTable(jobCtx.metaMut, job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	nt.ExchangePartitionInfo = nil
+	var ptInfo []schemaIDAndTableInfo
+	if len(nt.Constraints) > 0 {
+		pt, err := getTableInfo(jobCtx.metaMut, args.PTTableID, args.PTSchemaID)
+		if err != nil {
+			return 0, errors.Trace(err)
+		}
+		pt.ExchangePartitionInfo = nil
+		pt.Partition.DDLState = model.StateNone
+		pt.Partition.DDLAction = model.ActionNone
+		ptInfo = append(ptInfo, schemaIDAndTableInfo{schemaID: args.PTSchemaID, tblInfo: pt})
+	}
+
+	// The schema diff uses RollbackDone to reload the original table IDs.
+	job.State = model.JobStateRollbackDone
+	job.SchemaState = model.StatePublic
+	return updateVersionAndTableInfo(jobCtx, job, nt, true, ptInfo...)
 }
 
 func rollingbackTruncateTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
