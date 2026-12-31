@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -117,7 +118,15 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 
 		// Check if user exists.
-		exists, err := userExistsWithRetryVariants(ctx, e.Ctx(), &user.User.Username, user.User.Hostname)
+		failpoint.InjectCall("beforeRevokeAccountLookup", user.User.Username)
+		var exists bool
+		if e.allScopes {
+			// Resolve the account in the same snapshot as its grants.
+			lookupCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
+			exists, _, _, err = userExistsInternalWithRetryVariants(lookupCtx, internalSession.GetSQLExecutor(), &user.User.Username, user.User.Hostname)
+		} else {
+			exists, err = userExistsWithRetryVariants(ctx, e.Ctx(), &user.User.Username, user.User.Hostname)
+		}
 		if err != nil {
 			return err
 		}
@@ -283,6 +292,9 @@ func (e *RevokeExec) checkRevokeObjectPrivileges(ctx context.Context, internalSe
 						privs = append(privs, priv)
 					}
 				}
+			}
+			if len(privs) == 0 {
+				continue
 			}
 			if !checker.RequestVerification(roles, db, table, "", mysql.GrantPriv) {
 				return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.GrantPriv.String())

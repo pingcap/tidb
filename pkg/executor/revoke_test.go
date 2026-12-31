@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -125,6 +126,50 @@ func TestRevokeGlobal(t *testing.T) {
 			require.Equal(t, before, grantSnapshot())
 		})
 	}
+
+	t.Run("account snapshot", func(t *testing.T) {
+		revoker := testkit.NewTestKit(t, store)
+		renamer := testkit.NewTestKit(t, store)
+		revoker.MustExec(`CREATE TABLE test.revoke_snapshot (a INT)`)
+		revoker.MustExec(`CREATE USER 'revoke_snapshot_first'@'localhost', 'revoke_snapshot_source'@'localhost'`)
+		revoker.MustExec(`GRANT SELECT ON *.* TO 'revoke_snapshot_first'@'localhost'`)
+		revoker.MustExec(`GRANT INSERT ON test.revoke_snapshot TO 'revoke_snapshot_first'@'localhost'`)
+
+		renamed := false
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/beforeRevokeAccountLookup", func(name string) {
+			if name == "revoke_snapshot_target" {
+				renamer.MustExec(`RENAME USER 'revoke_snapshot_source'@'localhost' TO 'revoke_snapshot_target'@'localhost'`)
+				renamed = true
+			}
+		})
+		revoker.MustContainErrMsg(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'revoke_snapshot_first'@'localhost', 'revoke_snapshot_target'@'localhost'`, "Unknown user: revoke_snapshot_target")
+		require.True(t, renamed)
+		revoker.MustQuery(`SELECT Select_priv FROM mysql.user WHERE User = 'revoke_snapshot_first'`).Check(testkit.Rows("Y"))
+		revoker.MustQuery(`SELECT Table_priv FROM mysql.tables_priv WHERE User = 'revoke_snapshot_first'`).Check(testkit.Rows("Insert"))
+	})
+
+	t.Run("empty object grant", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec(`CREATE TABLE test.revoke_empty (a INT)`)
+		tk.MustExec(`CREATE TABLE test.revoke_visible (a INT)`)
+		tk.MustExec(`CREATE USER 'revoke_empty_actor'@'localhost', 'revoke_empty_target'@'localhost'`)
+		tk.MustExec(`GRANT ALL ON *.* TO 'revoke_empty_actor'@'localhost' WITH GRANT OPTION`)
+		tk.MustExec(`GRANT SELECT (a) ON test.revoke_empty TO 'revoke_empty_target'@'localhost'`)
+		tk.MustExec(`REVOKE SELECT (a) ON test.revoke_empty FROM 'revoke_empty_target'@'localhost'`)
+		tk.MustExec(`GRANT SELECT ON test.revoke_visible TO 'revoke_empty_target'@'localhost'`)
+		tk.MustQuery(`SELECT Table_name FROM mysql.tables_priv WHERE User = 'revoke_empty_target' AND Table_priv = ''`).Check(testkit.Rows("revoke_empty"))
+		tk.MustQuery(`SELECT Column_name FROM mysql.columns_priv WHERE User = 'revoke_empty_target'`).Check(testkit.Rows())
+
+		actor := testkit.NewTestKit(t, store)
+		require.NoError(t, actor.Session().Auth(&auth.UserIdentity{Username: "revoke_empty_actor", Hostname: "localhost"}, nil, nil, nil))
+		require.NoError(t, semv2.EnableBy(&semv2.Config{
+			TiDBVersion:      "v0.0.0",
+			RestrictedTables: []semv2.TableRestriction{{Schema: "test", Name: "revoke_empty", Hidden: true}},
+		}))
+		defer semv2.Disable()
+		actor.MustExec(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'revoke_empty_target'@'localhost'`)
+		tk.MustQuery(`SELECT Table_name FROM mysql.tables_priv WHERE User = 'revoke_empty_target'`).Check(testkit.Rows())
+	})
 }
 
 func TestRevokeDBScope(t *testing.T) {
