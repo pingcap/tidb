@@ -726,10 +726,9 @@ func MaxAutoIDGroup(tbl *model.TableInfo, groups ...model.AutoIDGroup) model.Aut
 		return max(x, y)
 	}
 	unsignedInc := tbl.IsAutoIncColUnsigned()
-	unsignedRow := unsignedInc && !tbl.SepAutoInc()
 	unsignedRandom := tbl.IsAutoRandomBitColUnsigned()
 	for _, group := range groups[1:] {
-		merged.RowID = maxID(merged.RowID, group.RowID, unsignedRow)
+		merged.RowID = maxID(merged.RowID, group.RowID, unsignedInc)
 		merged.IncrementID = maxID(merged.IncrementID, group.IncrementID, unsignedInc)
 		merged.RandomID = maxID(merged.RandomID, group.RandomID, unsignedRandom)
 	}

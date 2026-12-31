@@ -494,16 +494,15 @@ func applyExchangeTablePartition(b *Builder, m meta.Reader, diff *model.SchemaDi
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	var is InfoSchema = b.infoSchema
-	if b.enableV2 {
-		is = &b.infoschemaV2
+	pt, err := m.GetTable(ptSchemaID, ptID)
+	if err != nil {
+		return nil, errors.Trace(err)
 	}
-	pt, ok := is.TableByID(context.Background(), ptID)
-	if !ok {
+	if pt == nil {
 		return nil, ErrTableNotExists.FastGenByArgs(
 			fmt.Sprintf("(Schema ID %d)", ptSchemaID), fmt.Sprintf("(Table ID %d)", ptID))
 	}
-	err = updateAutoIDForExchangePartition(b.Requirement.Store(), pt.Meta(), ptSchemaID, ntSchemaID, ntID, partID)
+	err = updateAutoIDForExchangePartition(b.Requirement.Store(), pt, ptSchemaID, ntSchemaID, ntID, partID)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

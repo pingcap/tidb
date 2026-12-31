@@ -637,6 +637,15 @@ func TestApplyDiffWarmAllocatorReconcileV1V2(t *testing.T) {
 }
 
 func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
+	t.Run("shared", func(t *testing.T) {
+		testApplyExchangeTablePartitionAutoID(t, 0, 100)
+	})
+	t.Run("separate on partitioned table only", func(t *testing.T) {
+		testApplyExchangeTablePartitionAutoID(t, 1, 0)
+	})
+}
+
+func testApplyExchangeTablePartitionAutoID(t *testing.T, ptCache, ptRowID int64) {
 	re := internal.CreateAutoIDRequirement(t)
 	store := re.Store()
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
@@ -645,8 +654,12 @@ func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
 	pt := internal.MockTableInfo(t, store, "pt")
 	nt := internal.MockTableInfo(t, store, "nt")
 	for _, tbl := range []*model.TableInfo{pt, nt} {
+		tbl.Version = model.TableInfoVersion5
 		tbl.Columns[0].FieldType.AddFlag(mysql.AutoIncrementFlag | mysql.UnsignedFlag)
 	}
+	pt.AutoIDCache = ptCache
+	require.Equal(t, ptCache == 1, pt.SepAutoInc())
+	require.False(t, nt.SepAutoInc())
 	partID, err := internal.GenGlobalID(store)
 	require.NoError(t, err)
 	pt.Partition = &model.PartitionInfo{
@@ -678,7 +691,7 @@ func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)
 	require.NoError(t, m.GetAutoIDAccessors(ptDB.ID, pt.ID).Put(model.AutoIDGroup{
-		RowID:       100,
+		RowID:       ptRowID,
 		IncrementID: 20,
 		RandomID:    300,
 	}))
