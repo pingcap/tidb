@@ -1217,3 +1217,52 @@ func TestStaleReadTxnWithAutocommitOff(t *testing.T) {
 	require.False(t, sessVars.InTxn(), "DDL should implicitly end the stale-read txn")
 	tk.MustExec("drop table t2")
 }
+
+// See https://github.com/pingcap/tidb/issues/74680
+func TestStaleReadTxnKeptAfterActivatingTxnAgain(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value = variable_value")
+	tk.MustExec("create table t (id int primary key, v int)")
+	tk.MustExec("insert into t values (1, 10)")
+	time.Sleep(1200 * time.Millisecond)
+
+	// These statements call `Txn(true)` though the stale read txn is already active.
+	for _, sql := range []string{
+		"select count(*) from information_schema.tables",
+		"show master status",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk2 := testkit.NewTestKit(t, store)
+			tk2.MustExec("use test")
+			tk2.MustExec("update t set v = 10 where id = 1")
+			// Make sure @ts, which is truncated to milliseconds, is after the update.
+			time.Sleep(10 * time.Millisecond)
+			tk.MustExec("set @ts = now(6)")
+			time.Sleep(10 * time.Millisecond)
+
+			tk.MustExec("start transaction read only as of timestamp @ts")
+			sessVars := tk.Session().GetSessionVars()
+			startTS := sessVars.TxnCtx.StartTS
+			tk2.MustExec("update t set v = 99 where id = 1")
+
+			tk.MustQuery(sql)
+			require.True(t, sessVars.InTxn())
+			require.True(t, sessVars.TxnCtx.IsStaleness)
+			require.Equal(t, startTS, sessVars.TxnCtx.StartTS)
+
+			tk.MustQuery("select v from t where id = 1").Check(testkit.Rows("10"))
+			tk.MustGetErrMsg("select * from t for update",
+				"select lock hasn't been supported in stale read yet")
+			tk.MustGetErrMsg("update t set v = 11 where id = 1",
+				"only support read-only statement during read-only staleness transactions")
+
+			tk.MustExec("commit")
+			require.False(t, sessVars.InTxn())
+			tk.MustQuery("select v from t where id = 1").Check(testkit.Rows("99"))
+		})
+	}
+}
