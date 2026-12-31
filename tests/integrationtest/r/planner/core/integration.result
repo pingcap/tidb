@@ -2577,6 +2577,35 @@ Error 3029 (HY000): Expression #1 of ORDER BY contains aggregate function and ap
 select a from t where a = 1 having count(b) > 0;
 a
 1
+select a, count(b) from t where a = 1 order by count(b);
+a	count(b)
+1	1
+select a from t where a = 1 having count(b) > 0 order by count(b);
+a
+1
+select a, max(b) from t order by max(b) limit 2;
+Error 8123 (HY000): In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select a, min(b) from t order by min(b) limit 2;
+Error 8123 (HY000): In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select a from t having max(b) > 0 order by max(b);
+Error 8123 (HY000): In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select a, max(b) from t where a = 1 order by max(b), c;
+Error 8123 (HY000): In aggregated query without GROUP BY, expression #2 of ORDER BY contains nonaggregated column 'c'; this is incompatible with sql_mode=only_full_group_by
+select a, any_value(b) from t order by max(b);
+Error 3029 (HY000): Expression #1 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query
+select d.a, max(d.b) from (select 1 as a, 2 as b union all select 3, 4) as d order by max(d.b);
+Error 8123 (HY000): In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select d.a, max(d.b) from (select 1 as a, 2 as b union all select 3, 4) as d where d.a = 1 order by max(d.b);
+a	max(d.b)
+1	2
+select d.a from (select 1 as a union all select 2) as d where d.a = 1;
+a
+1
+with d as (select a, b from t) select a, max(b) from d order by max(b);
+Error 8123 (HY000): In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+with d as (select a, b from t) select a, max(b) from d where a = 1 order by max(b);
+a	max(b)
+1	2
 drop table if exists t;
 create table t (a int, b int, primary key(a,b));
 select * from t where (a,b) in ((1,2),(1,2));
