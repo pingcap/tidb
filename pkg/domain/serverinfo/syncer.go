@@ -61,6 +61,8 @@ type Syncer struct {
 	session         *concurrency.Session
 	topologySession *concurrency.Session
 	topologySyncCh  chan struct{}
+
+	skipSQLAddressRegistration bool
 }
 
 // serverInfoKeyPath returns the etcd key path for the given server ID under
@@ -72,13 +74,15 @@ func serverInfoKeyPath(id string) string {
 type syncerOptions struct {
 	skipStatusEndpointClaim bool
 	disableRPC              bool
+
+	skipSQLAddressRegistration bool
 }
 
 // SyncerOption configures a Syncer during construction.
 type SyncerOption func(*syncerOptions)
 
 // WithoutStatusEndpointClaim prevents the Syncer from claiming the configured status endpoint.
-// It is intended only for the non-serving Domain created while initializing global variables.
+// It is intended for non-serving domains, such as bootstrap-only jobs and standalone BR.
 // A serving primary TiDB Domain must keep the default endpoint-claim behavior.
 func WithoutStatusEndpointClaim() SyncerOption {
 	return func(options *syncerOptions) {
@@ -87,10 +91,20 @@ func WithoutStatusEndpointClaim() SyncerOption {
 }
 
 // WithDisableRPC marks the published server info as ineligible for TiDB RPC.
-// Domain passes it when the domain is started as standalone BR.
+// Domain passes it for non-serving processes such as standalone BR and bootstrap-only jobs.
 func WithDisableRPC() SyncerOption {
 	return func(options *syncerOptions) {
 		options.disableRPC = true
+	}
+}
+
+// WithoutSQLAddressRegistration prevents topology writes/removal and stale-server
+// cleanup based on the advertised SQL address. A non-serving job does not own
+// that address and must not overwrite or remove a live server's keys there.
+// UUID-based server information is still registered for DDL coordination.
+func WithoutSQLAddressRegistration() SyncerOption {
+	return func(options *syncerOptions) {
+		options.skipSQLAddressRegistration = true
 	}
 }
 
@@ -140,6 +154,7 @@ func newSyncer(
 		endpointClaim:  newStatusEndpointClaim(etcdCli, info, claimEnabled),
 		topologySyncCh: make(chan struct{}, 1),
 	}
+	is.skipSQLAddressRegistration = args.skipSQLAddressRegistration
 	is.info.Store(info)
 	return is
 }
@@ -332,7 +347,7 @@ func (s *Syncer) Restart(ctx context.Context) error {
 // This is best-effort: any error is logged and startup continues.
 func (s *Syncer) cleanupStaleServerAndOwnerInfo(ctx context.Context) {
 	info := s.info.Load()
-	if info.IsAssumed() {
+	if info.IsAssumed() || s.skipSQLAddressRegistration {
 		return
 	}
 	allInfo, err := getInfo(ctx, s.etcdCli, ServerInformationPath, KeyOpDefaultRetryCnt, KeyOpDefaultTimeout, clientv3.WithPrefix())
@@ -450,7 +465,7 @@ func isExitRequested(exitCh <-chan struct{}) bool {
 
 // NewTopologySessionAndStoreServerInfo creates a new etcd session and stores server info to etcd.
 func (s *Syncer) NewTopologySessionAndStoreServerInfo(ctx context.Context) error {
-	if s.etcdCli == nil {
+	if s.etcdCli == nil || s.skipSQLAddressRegistration {
 		return nil
 	}
 	info := s.GetLocalServerInfo()
@@ -466,7 +481,7 @@ func (s *Syncer) NewTopologySessionAndStoreServerInfo(ctx context.Context) error
 
 // StoreTopologyInfo stores the topology of tidb to etcd.
 func (s *Syncer) StoreTopologyInfo(ctx context.Context) error {
-	if diagnosticmode.Enabled() {
+	if s.skipSQLAddressRegistration || diagnosticmode.Enabled() {
 		return nil
 	}
 	if s.etcdCli == nil {
@@ -491,7 +506,7 @@ func (s *Syncer) StoreTopologyInfo(ctx context.Context) error {
 
 // refreshTopology refreshes etcd topology with ttl stored in "/topology/tidb/ip:port/ttl".
 func (s *Syncer) updateTopologyAliveness(ctx context.Context) error {
-	if diagnosticmode.Enabled() {
+	if s.skipSQLAddressRegistration || diagnosticmode.Enabled() {
 		return nil
 	}
 	if s.etcdCli == nil {
@@ -530,7 +545,7 @@ func (s *Syncer) GetAllTiDBTopology(ctx context.Context) ([]*TopologyInfo, error
 
 // RemoveTopologyInfo remove self server topology information from etcd.
 func (s *Syncer) RemoveTopologyInfo() {
-	if diagnosticmode.Enabled() {
+	if s.skipSQLAddressRegistration || diagnosticmode.Enabled() {
 		return
 	}
 	if s.etcdCli == nil {
@@ -550,7 +565,7 @@ func (s *Syncer) RemoveTopologyInfo() {
 
 // TopologyDone returns a channel that closes when the topology syncer is no longer being refreshed.
 func (s *Syncer) TopologyDone() <-chan struct{} {
-	if s.etcdCli == nil {
+	if s.etcdCli == nil || s.skipSQLAddressRegistration {
 		return make(chan struct{}, 1)
 	}
 	return s.topologySession.Done()
@@ -563,6 +578,9 @@ func (s *Syncer) RestartTopology(ctx context.Context) error {
 
 // TopologySyncLoop syncs the topology information periodically.
 func (s *Syncer) TopologySyncLoop(exitCh chan struct{}) {
+	if s.skipSQLAddressRegistration {
+		return
+	}
 	defer tidbutil.Recover(metrics.LabelDomain, "TopologySyncLoop", nil, false)
 	ticker := time.NewTicker(TopologyTimeToRefresh)
 	defer func() {

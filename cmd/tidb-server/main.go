@@ -162,7 +162,7 @@ const (
 	nmKeyspaceActivate  = "keyspace-activate"
 	nmStarterParams     = "starter-additional-params"
 
-	nmEnableOnlyRunBootstrap = "enable-only-run-bootstrap"
+	nmBootstrapOnly = "enable-only-run-bootstrap"
 )
 
 const (
@@ -240,7 +240,7 @@ var (
 	// Keyspace activate
 	keyspaceActivateMode *bool
 	// Only run bootstrap/upgrade and exit
-	enableOnlyRunBootstrap *bool
+	bootstrapOnlyMode *bool
 	// Starter additional params
 	starterAdditionalParams *string
 )
@@ -313,7 +313,7 @@ func initFlagSet() *flag.FlagSet {
 	maxIdleSeconds = fset.Uint(nmMaxIdleSeconds, 0, "max idle seconds for a connection, 0 means no limit")
 	keyspaceActivateMode = flagBoolean(fset, nmKeyspaceActivate, false, "exit after activating the keyspace")
 	starterAdditionalParams = fset.String(nmStarterParams, "", "starter additional params in k=v,k=v format")
-	enableOnlyRunBootstrap = flagBoolean(fset, nmEnableOnlyRunBootstrap, false, "run bootstrap/upgrade and exit")
+	bootstrapOnlyMode = flagBoolean(fset, nmBootstrapOnly, false, "run bootstrap/upgrade and exit")
 
 	session.RegisterMockUpgradeFlag(fset)
 	// Ignore errors; CommandLine is set for ExitOnError.
@@ -444,6 +444,9 @@ func main() {
 	// on initialized global config.
 	if kerneltype.IsNextGen() && len(config.GetGlobalConfig().KeyspaceName) == 0 && !config.GetGlobalConfig().Standby.StandByMode {
 		fmt.Fprintln(os.Stderr, "invalid config: keyspace name or standby mode is required for nextgen TiDB")
+		if config.GetGlobalConfig().BootstrapOnlyMode {
+			os.Exit(exitCodeErr)
+		}
 		os.Exit(0)
 	} else if kerneltype.IsClassic() && (len(config.GetGlobalConfig().KeyspaceName) > 0 || config.GetGlobalConfig().Standby.StandByMode || config.GetGlobalConfig().KeyspaceActivateMode) {
 		fmt.Fprintln(os.Stderr, "invalid config: keyspace name, standby mode or keyspace-activate mode is not supported for classic TiDB")
@@ -553,9 +556,9 @@ func main() {
 	resourcemanager.InstanceResourceManager.Start()
 	storage, dom, externalWorkloadManager, err := createStoreDDLOwnerMgrAndDomain(keyspaceName)
 	terror.MustNil(err)
-	if config.GetGlobalConfig().EnableOnlyRunBootstrap {
+	if config.GetGlobalConfig().BootstrapOnlyMode {
 		exitCode := cleanupAfterBootstrap(storage, dom, externalWorkloadManager)
-		// Returning normally lets deferred startup hooks such as EndStandby run.
+		// Returning normally lets deferred startup hooks run.
 		if exitCode != exitCodeOK {
 			os.Exit(exitCode)
 		}
@@ -625,11 +628,16 @@ func exitAfterKeyspaceActivate(svr *server.Server, storage kv.Storage, dom *doma
 
 func cleanupAfterBootstrap(storage kv.Storage, dom *domain.Domain, externalWorkloadManager extworkload.Manager) int {
 	logutil.BgLogger().Info("bootstrap completed, exiting")
-	closeExternalWorkloadManager(storage, externalWorkloadManager)
 	resourcemanager.InstanceResourceManager.Stop()
 	dom.StopAutoAnalyze()
+	// Stop new analyses before interrupting any already running system queries.
+	tracker := dom.SysProcTracker()
+	for connID := range tracker.GetSysProcessList() {
+		tracker.KillSysProcess(connID)
+	}
 	plugin.Shutdown(context.Background())
 	closeDDLOwnerMgrDomainAndStorage(storage, dom)
+	closeExternalWorkloadManager(storage, externalWorkloadManager)
 	disk.CleanUp()
 	closeStmtSummary()
 	cgmon.StopCgroupMonitor()
@@ -1039,8 +1047,8 @@ func overrideConfig(cfg *config.Config, fset *flag.FlagSet) {
 		cfg.KeyspaceActivateMode = *keyspaceActivateMode
 	}
 
-	if actualFlags[nmEnableOnlyRunBootstrap] {
-		cfg.EnableOnlyRunBootstrap = *enableOnlyRunBootstrap
+	if actualFlags[nmBootstrapOnly] {
+		cfg.BootstrapOnlyMode = *bootstrapOnlyMode
 	}
 }
 

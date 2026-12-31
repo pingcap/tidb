@@ -1936,24 +1936,37 @@ func TestKeyspaceActivateModeConfig(t *testing.T) {
 	require.ErrorContains(t, conf.Valid(), "keyspace-activate can only be configured for starter deploy mode")
 }
 
-func TestEnableOnlyRunBootstrapConfig(t *testing.T) {
+func TestBootstrapOnlyModeConfig(t *testing.T) {
 	if kerneltype.IsClassic() {
 		t.Skip("only for nextgen kernel")
 	}
 
 	conf := NewConfig()
-	conf.EnableOnlyRunBootstrap = true
+	conf.BootstrapOnlyMode = true
 	require.ErrorContains(t, conf.Valid(), "enable-only-run-bootstrap can only be configured for starter deploy mode")
 
 	conf.DeployMode = deploymode.Starter
+	conf.KeyspaceName = "SYSTEM"
 	require.NoError(t, conf.Valid())
+
+	t.Run("standby", func(t *testing.T) {
+		conf := *conf
+		conf.Standby.StandByMode = true
+		require.ErrorContains(t, conf.Valid(), "enable-only-run-bootstrap cannot be combined with standby-mode")
+	})
+	t.Run("diagnostic", func(t *testing.T) {
+		t.Cleanup(diagnosticmode.SetForTest(true))
+		require.ErrorContains(t, conf.Valid(), "enable-only-run-bootstrap cannot be combined with diagnostic-mode")
+	})
 
 	configFile := filepath.Join(t.TempDir(), "config.toml")
 	require.NoError(t, os.WriteFile(configFile, []byte(`deploy-mode = "starter"
+keyspace-name = "SYSTEM"
 enable-only-run-bootstrap = true`), 0644))
 	conf = NewConfig()
 	require.NoError(t, conf.Load(configFile))
-	require.True(t, conf.EnableOnlyRunBootstrap)
+	require.True(t, conf.BootstrapOnlyMode)
+	require.Equal(t, "SYSTEM", conf.KeyspaceName)
 	require.NoError(t, conf.Valid())
 }
 

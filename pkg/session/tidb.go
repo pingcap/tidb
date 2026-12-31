@@ -120,6 +120,16 @@ func (dm *domainMap) getWithEtcdClient(
 		return
 	}
 
+	// Bootstrap-only jobs never own SQL or status listeners. Apply these options
+	// to temporary upgrade/global-variable domains as well as the final domain.
+	if config.GetGlobalConfig().BootstrapOnlyMode {
+		opts.serverInfoSyncerOptions = append(opts.serverInfoSyncerOptions,
+			serverinfo.WithDisableRPC(),
+			serverinfo.WithoutStatusEndpointClaim(),
+			serverinfo.WithoutSQLAddressRegistration(),
+		)
+	}
+
 	ddlLease := vardef.GetSchemaLease()
 	statisticLease := vardef.GetStatsLease()
 	planReplayerGCLease := vardef.GetPlanReplayerGCLease()

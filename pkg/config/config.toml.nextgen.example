@@ -18,6 +18,7 @@ deploy-mode = "premium"
 
 # Initialize or upgrade the storage and exit without starting the SQL server.
 # This can only be configured when deploy-mode is "starter".
+# Requires keyspace-name; cannot be combined with standby-mode or diagnostic-mode.
 enable-only-run-bootstrap = false
 
 # Limits the local TiDB resources available to DXF tasks, [10, 100].

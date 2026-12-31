@@ -16,26 +16,36 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/executor/mppcoordmanager"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/resourcemanager"
+	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testsetup"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
 	"go.opencensus.io/stats/view"
 	"go.uber.org/goleak"
+	"go.uber.org/zap"
 )
 
 var isCoverageServer string
@@ -103,7 +113,7 @@ func TestOverrideConfigKeyspaceActivateMode(t *testing.T) {
 	require.Equal(t, "pod-name=pod-1,pod-ip=10.0.0.1,pod-namespace=ns-1,enable-rg-fallback=true", *starterAdditionalParams)
 }
 
-func TestOverrideConfigEnableOnlyRunBootstrap(t *testing.T) {
+func TestOverrideConfigBootstrapOnlyMode(t *testing.T) {
 	originalArgs := os.Args
 	os.Args = []string{"tidb-server"}
 	t.Cleanup(func() {
@@ -116,7 +126,105 @@ func TestOverrideConfigEnableOnlyRunBootstrap(t *testing.T) {
 	cfg := config.NewConfig()
 	cfg.DeployMode = deploymode.Starter
 	overrideConfig(cfg, fset)
-	require.True(t, cfg.EnableOnlyRunBootstrap)
+	require.True(t, cfg.BootstrapOnlyMode)
+}
+
+func TestBootstrapOnlyMissingKeyspace(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("only for nextgen kernel")
+	}
+	if os.Getenv("TIDB_BOOTSTRAP_ONLY_TEST") == "1" {
+		config.UpdateGlobal(func(cfg *config.Config) { cfg.DeployMode = deploymode.Starter })
+		os.Args = []string{"tidb-server", "--enable-only-run-bootstrap", "--keyspace-name="}
+		if os.Getenv("TIDB_BOOTSTRAP_VERSION_TEST") == "1" {
+			os.Args = append(os.Args, "-V")
+		}
+		main()
+		return
+	}
+	for _, versionOnly := range []bool{false, true} {
+		t.Run(fmt.Sprint("version=", versionOnly), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBootstrapOnlyMissingKeyspace$")
+			cmd.Env = append(os.Environ(), "TIDB_BOOTSTRAP_ONLY_TEST=1", "KEYSPACE_NAME=")
+			if versionOnly {
+				cmd.Env = append(cmd.Env, "TIDB_BOOTSTRAP_VERSION_TEST=1")
+			}
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, ctx.Err(), string(output))
+			if versionOnly {
+				require.NoError(t, err, string(output))
+				require.Contains(t, string(output), "Release Version:")
+			} else {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr, string(output))
+				require.Equal(t, exitCodeErr, exitErr.ExitCode(), string(output))
+				require.Contains(t, string(output), "keyspace name or standby mode is required")
+			}
+		})
+	}
+}
+
+type bootstrapCleanupManager struct {
+	extworkload.Manager
+	closed bool
+}
+
+func (m *bootstrapCleanupManager) Close() error {
+	m.closed = true
+	return nil
+}
+
+func TestCleanupAfterBootstrap(t *testing.T) {
+	// Cleanup stops process-wide services, so keep it isolated from other tests.
+	if os.Getenv("TIDB_BOOTSTRAP_CLEANUP_TEST") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCleanupAfterBootstrap$")
+		cmd.Env = append(os.Environ(), "TIDB_BOOTSTRAP_CLEANUP_TEST=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, ctx.Err(), string(output))
+		require.NoError(t, err, string(output))
+		return
+	}
+
+	restoreLogger := log.ReplaceGlobals(zap.NewNop(), &log.ZapProperties{Level: zap.NewAtomicLevel()})
+	defer restoreLogger()
+	store, dom := session.CreateStoreAndBootstrap(t)
+	domainClosed := false
+	defer func() {
+		if !domainClosed {
+			dom.Close()
+			store.Close()
+		}
+	}()
+	se, err := session.CreateSession(store)
+	require.NoError(t, err)
+	defer se.Close()
+	tracker := dom.SysProcTracker()
+	require.NoError(t, tracker.Track(42, se))
+	defer tracker.UnTrack(42)
+	se.SetProcessInfo("analyze table test.t", time.Now(), mysql.ComQuery, 0)
+	require.Contains(t, tracker.GetSysProcessList(), uint64(42))
+
+	mgr := &bootstrapCleanupManager{}
+	extworkload.SetManagerForStore(store, mgr)
+	dom.SetOnClose(func() {
+		assert.True(t, dom.AutoAnalyzeStopped())
+		assert.Error(t, se.GetSessionVars().SQLKiller.HandleSignal())
+		assert.False(t, mgr.closed, "DDL consumers must stop before the workload manager closes")
+		domainClosed = true
+		session.ResetStoreForWithTiKVTest(store)
+	})
+	executor.Start()
+	resourcemanager.InstanceResourceManager.Start()
+	copr.GlobalMPPFailedStoreProber.Run()
+	mppcoordmanager.InstanceMPPCoordinatorManager.Run()
+	require.Equal(t, exitCodeOK, cleanupAfterBootstrap(store, dom, mgr))
+	require.True(t, domainClosed)
+	require.True(t, mgr.closed)
+	require.Nil(t, extworkload.GetManagerFromStore(store))
 }
 
 func TestDiagnosticModeFlag(t *testing.T) {
