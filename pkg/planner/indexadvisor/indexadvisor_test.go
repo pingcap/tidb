@@ -222,6 +222,14 @@ func TestIndexAdvisorCoveringIndex(t *testing.T) {
 	check(nil, t, tk, "test.t.a_b", "select b from t where a=1")
 	check(nil, t, tk, "test.t.a_b_c", "select b, c from t where a=1")
 	check(nil, t, tk, "test.t.a_d_b", "select b from t where a=1 and d=1")
+
+	// columns that can't be indexed without a prefix length
+	tk.MustExec(`create table t_text (a int, b text, c int, d int)`)
+	check(nil, t, tk, "test.t_text.a", "select b from t_text where a=1")
+	check(nil, t, tk, "test.t_text.a", "select b, c from t_text where a=1")
+	check(nil, t, tk, "test.t_text.a_c", "select c from t_text where a=1")
+	check(nil, t, tk, "", "select * from t_text where b='x' or b='y'")
+	check(nil, t, tk, "test.t_text.a", "select a from t_text where a=1 or a=2 order by b limit 1")
 }
 
 func TestIndexAdvisorExistingIndex(t *testing.T) {

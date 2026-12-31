@@ -199,6 +199,9 @@ func (aa *autoAdmin) heuristicCoveredIndexes(
 		if selectCols == nil || selectCols.Size() == 0 || selectCols.Size() > aa.option.MaxIndexWidth {
 			continue
 		}
+		if !aa.allIndexable(selectCols.ToList()...) {
+			continue // an index can't cover this query
+		}
 		schemaName, tableName := selectCols.ToList()[0].SchemaName, selectCols.ToList()[0].TableName
 
 		// generate cover-index candidates
@@ -266,6 +269,17 @@ func (aa *autoAdmin) heuristicCoveredIndexes(
 	return candidateIndexes, nil
 }
 
+// allIndexable returns whether all of the columns can be used as index columns without a prefix length.
+func (aa *autoAdmin) allIndexable(cols ...Column) bool {
+	for _, col := range cols {
+		tp, err := aa.optimizer.ColumnType(col)
+		if err != nil || !isIndexableColumnType(tp) {
+			return false
+		}
+	}
+	return true
+}
+
 func (aa *autoAdmin) heuristicMergeIndexes(
 	candidateIndexes s.Set[Index], querySet s.Set[Query]) (s.Set[Index], error) {
 	// try to build index s.Set {(c1), (c2)} for predicate like `where c1=1 or c2=2` so that index-merge can be applied.
@@ -291,6 +305,9 @@ func (aa *autoAdmin) heuristicMergeIndexes(
 		// create indexes for these DNF columns
 		newIndexes := s.NewSet[Index]()
 		for _, col := range dnfCols.ToList() {
+			if !aa.allIndexable(col) {
+				continue
+			}
 			idx := NewIndex(col.SchemaName, col.TableName, aa.tempIndexName(col), col.ColumnName)
 			contained := false
 			for _, existingIndex := range candidateIndexes.ToList() {
@@ -311,6 +328,9 @@ func (aa *autoAdmin) heuristicMergeIndexes(
 			cols = append(cols, orderByCols...)
 			if len(cols) > aa.option.MaxIndexWidth {
 				cols = cols[:aa.option.MaxIndexWidth]
+			}
+			if !aa.allIndexable(cols...) {
+				continue
 			}
 			idx = NewIndexWithColumns(aa.tempIndexName(cols...), cols...)
 			contained = false
