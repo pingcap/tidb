@@ -1096,6 +1096,8 @@ func TestSchemaReadOnlyBlockFKCascadeOnDuplicateKeyUpdateAndReplace(t *testing.T
 	// referenced key value, so the cascade would update the read-only child schema without this fix.
 	tk.MustExec("insert into ro_fk_parent.parent values (2, 200)")
 	tk.MustExec("insert into ro_fk_child.child values (1, 2)")
+	// A temporary table created before the schema becomes read only doesn't change the result.
+	tk.MustExec("create temporary table ro_fk_child.child(a int)")
 	tk.MustExec("alter schema ro_fk_child read only = 1")
 
 	tk.MustExec("use ro_fk_parent")
@@ -1110,7 +1112,7 @@ func TestSchemaReadOnlyBlockFKCascadeOnDuplicateKeyUpdateAndReplace(t *testing.T
 		"[schema:3989]Schema 'ro_fk_child' is in read only mode.")
 
 	tk.MustQuery("select * from ro_fk_parent.parent").Check(testkit.Rows("2 200"))
-	tk.MustQuery("select * from ro_fk_child.child").Check(testkit.Rows("1 2"))
+	testkit.NewTestKit(t, store).MustQuery("select * from ro_fk_child.child").Check(testkit.Rows("1 2"))
 
 	// Cover the REPLACE code path as well (p.IsReplace branch in foreign_key.go).
 	tk = testkit.NewTestKit(t, store)

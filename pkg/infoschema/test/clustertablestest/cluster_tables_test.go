@@ -46,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/store/mockstore/mockstorage"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
@@ -58,6 +59,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
+	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	pd "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -167,24 +169,46 @@ func TestTestDataLockWaits(t *testing.T) {
 
 	_, digest1 := parser.NormalizeDigest("select * from test_data_lock_waits for update")
 	_, digest2 := parser.NormalizeDigest("update test_data_lock_waits set f1=1 where id=2")
-	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits([]*deadlock.WaitForEntry{
-		{Txn: 1, WaitForTxn: 2, Key: []byte("key1"), ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest1).EncodeTagWithKey([]byte(""))},
-		{Txn: 3, WaitForTxn: 4, Key: []byte("key2"), ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest2).EncodeTagWithKey([]byte(""))},
+	waits := []*deadlock.WaitForEntry{
+		{Txn: 1, WaitForTxn: 2, Key: []byte("key1"), RequestedLockMode: deadlock.RequestedLockMode_Shared, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest1).EncodeTagWithKey([]byte(""))},
+		{Txn: 3, WaitForTxn: 4, Key: []byte("key2"), RequestedLockMode: deadlock.RequestedLockMode_Exclusive, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest2).EncodeTagWithKey([]byte(""))},
 		// Invalid digests
-		{Txn: 5, WaitForTxn: 6, Key: []byte("key3"), ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).EncodeTagWithKey([]byte(""))},
+		{Txn: 5, WaitForTxn: 6, Key: []byte("key3"), RequestedLockMode: deadlock.RequestedLockMode_Upgrade, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).EncodeTagWithKey([]byte(""))},
 		{Txn: 7, WaitForTxn: 8, Key: []byte("key4"), ResourceGroupTag: []byte("asdfghjkl")},
-	})
+	}
+	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits(waits)
 	tk := s.newTestKitWithRoot(t)
 
 	// Execute one of the query once, so it's stored into statements_summary.
 	tk.MustExec("create table test_data_lock_waits (id int primary key, f1 int)")
 	tk.MustExec("select * from test_data_lock_waits for update")
 
+	resolver := s.store.(helper.Storage).GetLockResolver()
+	token := resolver.RecordResolvingLocks([]*txnlock.Lock{
+		{Key: []byte("key1"), TxnID: 2}, // Also reported by TiKV.
+		{Key: []byte("key1"), TxnID: 3},
+		{Key: []byte("key2"), TxnID: 2},
+	}, 1)
+	defer resolver.ResolveLocksDone(1, token)
 	tk.MustQuery("select * from information_schema.DATA_LOCK_WAITS").Check(testkit.Rows(
-		"6B657931 <nil> 1 2 "+digest1.String()+" select * from `test_data_lock_waits` for update",
-		"6B657932 <nil> 3 4 "+digest2.String()+" <nil>",
-		"6B657933 <nil> 5 6 <nil> <nil>",
-		"6B657934 <nil> 7 8 <nil> <nil>"))
+		"6B657931 <nil> 1 2 "+digest1.String()+" select * from `test_data_lock_waits` for update S",
+		"6B657932 <nil> 3 4 "+digest2.String()+" <nil> X",
+		"6B657933 <nil> 5 6 <nil> <nil> S->X",
+		"6B657934 <nil> 7 8 <nil> <nil> <nil>",
+		"6B657931 <nil> 1 3 <nil> <nil> <nil>",
+		"6B657932 <nil> 1 2 <nil> <nil> <nil>"))
+
+	// Removing one overlap leaves a single resolver row in the second batch.
+	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits(waits[:2])
+	locks := make([]*txnlock.Lock, 1024)
+	for i := range locks {
+		locks[i] = &txnlock.Lock{Key: []byte("key1"), TxnID: uint64(i + 2)}
+	}
+	resolver.UpdateResolvingLocks(locks, 1, token)
+	rows := tk.MustQuery("select trx_id, current_holding_trx_id, sql_digest from information_schema.data_lock_waits").Rows()
+	require.Len(t, rows, 1025)
+	require.Equal(t, testkit.Rows("1 2 "+digest1.String(), "3 4 "+digest2.String()), rows[:2])
+	require.Equal(t, []any{"1", "1025", "<nil>"}, rows[1024])
 }
 
 func TestDataLockWaitsPrivilege(t *testing.T) {
@@ -970,7 +994,8 @@ func TestMDLViewWithNoPrivilege(t *testing.T) {
 	tk.MustExec("create user 'test'@'%' identified by '';")
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "test", Hostname: "%"}, nil, nil, nil))
 	_, err := tk.Exec("select * from mysql.tidb_mdl_view;")
-	require.ErrorContains(t, err, "view lack rights")
+	require.ErrorContains(t, err, "[planner:1142]")
+	require.ErrorContains(t, err, "for table 'tidb_mdl_view'")
 }
 
 func TestMDLViewWithPrivilege(t *testing.T) {
@@ -2074,4 +2099,79 @@ func TestPlanCacheView(t *testing.T) {
 		}
 		return true
 	}, time.Second*2, time.Millisecond*100)
+}
+
+func TestPlanCacheViewPrivilege(t *testing.T) {
+	s := new(clusterTablesSuite)
+	s.store, s.dom = testkit.CreateMockStoreAndDomain(t)
+	s.rpcserver, s.listenAddr = s.setUpRPCService(t, "127.0.0.1:0", nil)
+	s.httpServer, s.mockAddr = s.setUpMockPDHTTPServer()
+	s.startTime = time.Now()
+	defer s.httpServer.Close()
+	defer s.rpcserver.Stop()
+
+	root := s.newTestKitWithRoot(t)
+	root.MustExec(`set global tidb_enable_instance_plan_cache=1`)
+	defer root.MustExec(`set global tidb_enable_instance_plan_cache=0`)
+	root.MustExec(`create table t (a int)`)
+	executeAndWaitForPlan := func(tk *testkit.TestKit, executeSQL, sqlText string) {
+		require.Eventually(t, func() bool {
+			if err := tk.ExecToErr(executeSQL); err != nil {
+				return false
+			}
+			for _, row := range root.MustQuery(`select sql_text from information_schema.tidb_plan_cache`).Rows() {
+				if row[0] == sqlText {
+					return true
+				}
+			}
+			return false
+		}, time.Second*2, time.Millisecond*100)
+	}
+	root.MustExec(`prepare root_stmt from 'select a from t where a<?'`)
+	root.MustExec(`set @a=1`)
+	executeAndWaitForPlan(root, `execute root_stmt using @a`, `select a from t where a<?`)
+	root.MustExec(`create user 'plan_cache_user'@'localhost'`)
+	root.MustExec(`create user 'plan_cache_user'@'%'`)
+	root.MustExec(`grant select on test.t to 'plan_cache_user'@'localhost'`)
+	root.MustExec(`grant select on test.t to 'plan_cache_user'@'%'`)
+	defer root.MustExec(`drop user 'plan_cache_user'@'localhost'`)
+	defer root.MustExec(`drop user 'plan_cache_user'@'%'`)
+
+	user := s.newTestKitWithRoot(t)
+	require.NoError(t, user.Session().Auth(&auth.UserIdentity{
+		Username: "plan_cache_user",
+		Hostname: "localhost",
+	}, nil, nil, nil))
+	user.MustExec(`prepare user_stmt from 'select a from t where a>?'`)
+	user.MustExec(`set @a=1`)
+	executeAndWaitForPlan(user, `execute user_stmt using @a`, `select a from t where a>?`)
+
+	otherHostUser := s.newTestKitWithRoot(t)
+	require.NoError(t, otherHostUser.Session().Auth(&auth.UserIdentity{
+		Username: "plan_cache_user",
+		Hostname: "10.0.0.1",
+	}, nil, nil, nil))
+	otherHostUser.MustExec(`prepare user_stmt from 'select a from t where a=?'`)
+	otherHostUser.MustExec(`set @a=1`)
+	executeAndWaitForPlan(otherHostUser, `execute user_stmt using @a`, `select a from t where a=?`)
+
+	for _, tableName := range []string{"tidb_plan_cache", "cluster_tidb_plan_cache"} {
+		query := fmt.Sprintf(`select parse_user, sql_text from information_schema.%s where sql_text in ('select a from t where a<?', 'select a from t where a>?', 'select a from t where a=?') order by parse_user, sql_text`, tableName)
+		user.MustQuery(query).Check(testkit.Rows("plan_cache_user select a from t where a>?"))
+		otherHostUser.MustQuery(query).Check(testkit.Rows("plan_cache_user select a from t where a=?"))
+	}
+
+	root.MustExec(`grant process on *.* to 'plan_cache_user'@'localhost'`)
+	require.NoError(t, user.Session().Auth(&auth.UserIdentity{
+		Username: "plan_cache_user",
+		Hostname: "localhost",
+	}, nil, nil, nil))
+	for _, tableName := range []string{"tidb_plan_cache", "cluster_tidb_plan_cache"} {
+		query := fmt.Sprintf(`select parse_user, sql_text from information_schema.%s where sql_text in ('select a from t where a<?', 'select a from t where a>?', 'select a from t where a=?') order by parse_user, sql_text`, tableName)
+		user.MustQuery(query).Check(testkit.Rows(
+			"plan_cache_user select a from t where a=?",
+			"plan_cache_user select a from t where a>?",
+			"root select a from t where a<?",
+		))
+	}
 }

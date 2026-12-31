@@ -548,8 +548,9 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 		execDetails kvutil.ExecDetails
 	)
 
-	// Local ingest may trigger partial import/reset while the scan transaction is
-	// still open, so only the global-sort path can stream results immediately.
+	// Local ingest buffers the whole task so the scan transaction rolls back before
+	// sending chunks to writers. Otherwise, a partial import can stall the writers
+	// and keep the scan transaction open long enough to block TiKV GC.
 	enableStreaming := w.reorgMeta.UseCloudStorage
 	failpoint.InjectCall("checkEnableStreaming", enableStreaming)
 	sendResult := func(idxResult IndexRecordChunk) {
@@ -1299,9 +1300,13 @@ func (w *mergeTempIndexWorker) handleOneRange(
 			}
 
 			for i, idxRecord := range w.buffers.tmpIdxRecords {
-				// The index is already exists, we skip it, no needs to backfill it.
-				// The following update, delete, insert on these rows, TiDB can handle it correctly.
-				// If all batch are skipped, update first index key to make txn commit to release lock.
+				// Retire processed temp history even when the normal index needs no update.
+				// A surviving delete marker could hide a later normal entry for the same handle.
+				err = txn.GetMemBuffer().Delete(w.buffers.tmpIdxKeys[i])
+				if err != nil {
+					return err
+				}
+
 				if idxRecord.skip {
 					continue
 				}
@@ -1312,11 +1317,6 @@ func (w *mergeTempIndexWorker) handleOneRange(
 				} else {
 					err = txn.GetMemBuffer().Set(originIdxKey, idxRecord.vals)
 				}
-				if err != nil {
-					return err
-				}
-
-				err = txn.GetMemBuffer().Delete(w.buffers.tmpIdxKeys[i])
 				if err != nil {
 					return err
 				}

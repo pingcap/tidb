@@ -1385,6 +1385,11 @@ func TestWrapWithCastAsTime(t *testing.T) {
 			dt,
 		},
 		{
+			&Constant{RetType: types.NewFieldType(mysql.TypeDuration), Value: types.NewDatum(types.ZeroDuration)},
+			types.NewFieldType(mysql.TypeDate),
+			dt,
+		},
+		{
 			&Constant{RetType: types.NewFieldType(mysql.TypeDuration), Value: durationDatum},
 			types.NewFieldType(mysql.TypeDatetime),
 			tm,
@@ -1392,6 +1397,7 @@ func TestWrapWithCastAsTime(t *testing.T) {
 	}
 	for d, c := range cases {
 		expr := WrapWithCastAsTime(ctx, c.expr, c.tp)
+		require.IsType(t, &Constant{}, expr)
 		res, isNull, err := expr.EvalTime(ctx, chunk.Row{})
 		require.NoError(t, err)
 		require.Equal(t, false, isNull)

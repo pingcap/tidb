@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand"
 	"slices"
 	"testing"
 	"time"
@@ -32,16 +33,15 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 )
 
 func TestReadAllDataBasic(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
-	memSizeLimit := (rand.Intn(10) + 1) * 400
+	memSizeLimit := (rng.Intn(10) + 1) * 400
 
 	var summary *simplesst.WriterSummary
 	w := simplesst.NewWriterBuilder().
@@ -53,7 +53,7 @@ func TestReadAllDataBasic(t *testing.T) {
 		Build(memStore, "/test", "0")
 
 	writer := simplesst.NewEngineWriter(w)
-	kvCnt := rand.Intn(10) + 10000
+	kvCnt := rng.Intn(10) + 10000
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
 		kvs[i] = common.KvPair{
@@ -77,11 +77,11 @@ func TestReadAllDataBasic(t *testing.T) {
 
 func TestReadAllOneFile(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
-	memSizeLimit := (rand.Intn(10) + 1) * 400
+	memSizeLimit := (rng.Intn(10) + 1) * 400
 
 	var summary *simplesst.WriterSummary
 	w := simplesst.NewWriterBuilder().
@@ -93,7 +93,7 @@ func TestReadAllOneFile(t *testing.T) {
 
 	w.InitPartSizeAndLogger(ctx, int64(5*size.MB))
 
-	kvCnt := rand.Intn(10) + 10000
+	kvCnt := rng.Intn(10) + 10000
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
 		kvs[i] = common.KvPair{

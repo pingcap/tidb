@@ -1747,6 +1747,25 @@ func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
 	t.Run("string_collation", testMaterializedViewRefreshStringMinMax)
 	t.Run("bit", testMaterializedViewRefreshFastMinMaxBit)
 
+	for _, mode := range []string{"fast", "complete delta apply"} {
+		t.Run("text/"+mode, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_text (k int not null, v text, index(k)) charset=utf8mb4 collate=utf8mb4_bin")
+			tk.MustExec("create materialized view log on t_text (k, v)")
+			tk.MustExec("create materialized view mv_text (k, lo, hi, cnt) as select k, min(v), max(v), count(1) from t_text group by k")
+			tk.MustExec("create materialized view log on mv_text (k, lo, hi, cnt)")
+			tk.MustExec("insert into t_text values (1, 'a'), (1, 'b'), (1, '雪'), (2, null)")
+			tk.MustExec("refresh materialized view mv_text " + mode)
+			tk.MustQuery("select * from mv_text order by k").Check(testkit.Rows("1 a 雪 3", "2 <nil> <nil> 1"))
+			tk.MustQuery("select lo, hi from `$mlog$mv_text` where k = 1").Check(testkit.Rows("a 雪"))
+			tk.MustExec("delete from t_text where v in ('a', '雪')")
+			tk.MustExec("refresh materialized view mv_text " + mode)
+			tk.MustQuery("select * from mv_text order by k").Check(testkit.Rows("1 b b 1", "2 <nil> <nil> 1"))
+		})
+	}
+
 	t.Run("basic", func(t *testing.T) {
 		store, _ := testkit.CreateMockStoreAndDomain(t)
 		tk := newMViewTestKit(t, store)
@@ -2900,6 +2919,13 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverBasic(t *testing.T) {
 	mvTable, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
 	require.NoError(t, err)
 	oldMViewID := mvTable.Meta().ID
+	// The late ALTER event will refer to the old physical ID.
+	dom.DDLNotifier().Stop()
+	tk.MustExec("alter materialized view mv refresh next date_add(now(), interval 1 hour)")
+	const schedule = "select OBJECT_ID, DDL_JOB_ID, STATE from mysql.tidb_mvservice_schedule_sync_state"
+	applied := tk.MustQuery(schedule).Rows()
+	require.Len(t, applied, 1)
+	require.Equal(t, "APPLIED", applied[0][2])
 	tk.MustExec(fmt.Sprintf(
 		"insert into mysql.tidb_mview_refresh_alert (MVIEW_ID, MVIEW_SCHEMA, MVIEW_NAME, ALERT_LEVEL, LAST_SUCCESS_SNAPSHOT_TIME, UPDATE_TIME) values (%d, 'test', 'mv', 'warning', UTC_TIMESTAMP(), UTC_TIMESTAMP())",
 		oldMViewID,
@@ -2917,6 +2943,14 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverBasic(t *testing.T) {
 	require.NoError(t, err)
 	newMViewID := mvTable.Meta().ID
 	require.NotEqual(t, oldMViewID, newMViewID)
+	want := testkit.Rows(fmt.Sprintf("%d %v APPLIED", newMViewID, applied[0][1]))
+	tk.MustQuery(schedule).Check(want)
+	dom.DDLNotifier().OnBecomeOwner()
+	defer dom.DDLNotifier().Stop()
+	require.Eventually(t, func() bool {
+		return len(tk.MustQuery("select 1 from mysql.tidb_ddl_notifier limit 1").Rows()) == 0
+	}, 10*time.Second, 100*time.Millisecond)
+	tk.MustQuery(schedule).Check(want)
 
 	baseTable, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)

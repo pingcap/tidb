@@ -1818,9 +1818,9 @@ func sumPartitionTotals(hists []*Histogram) (totHistCount, totNull, totColSize i
 // default, treating any explicit size as a value the user wants
 // honored. Without this gate a partitioned table's global TopN would
 // drop singletons that an identical non-partitioned table keeps.
-func selectGlobalTopN(topNHeap *generic.BoundedMinHeap[topNCandidate], numTopN uint32, numCandidates int) (*TopN, map[hack.MutableString]struct{}, int64) {
+func selectGlobalTopN(topNHeap *generic.BoundedMinHeap[topNCandidate], opts HistogramOptions, numCandidates int) (*TopN, map[hack.MutableString]struct{}, int64) {
 	topNSlice := topNHeap.ToSortedSlice()
-	if isAnalyzeDefaultValue(int(numTopN), vardef.AnalyzeDefaultNumTopN.Load()) && numCandidates > int(numTopN) {
+	if opts.AllowTopNPruning && numCandidates > int(opts.NumTopN) {
 		filtered := topNSlice[:0]
 		for _, e := range topNSlice {
 			if e.totalCount >= 2 {
@@ -1834,7 +1834,7 @@ func selectGlobalTopN(topNHeap *generic.BoundedMinHeap[topNCandidate], numTopN u
 	globalTopNMap := make(map[hack.MutableString]struct{})
 	var promotedRepeats int64
 	if len(topNSlice) > 0 {
-		globalTopN = NewTopN(int(numTopN))
+		globalTopN = NewTopN(int(opts.NumTopN))
 		for _, e := range topNSlice {
 			globalTopN.AppendTopN(e.encoded, e.totalCount)
 			globalTopNMap[hack.String(e.encoded)] = struct{}{}
@@ -1921,10 +1921,10 @@ func MergePartTopNAndHistToGlobal(
 	killer *sqlkiller.SQLKiller,
 	topNs []*TopN,
 	hists []*Histogram,
-	numTopN uint32,
-	expBucketNumber int64,
+	opts HistogramOptions,
 	isIndex bool,
 ) (*TopN, *Histogram, error) {
+	expBucketNumber := int64(opts.NumBuckets)
 	// ANALYZE grammar requires WITH N BUCKETS > 0 (handleAnalyzeOptions
 	// validates this), and the default is 256, so this is only reachable
 	// via a programmer error in a caller.
@@ -2005,7 +2005,7 @@ func MergePartTopNAndHistToGlobal(
 	// A wide bucket [a, b] with count=100 repeat=5 only has 5 occurrences
 	// of the upper value b, the other 95 rows are some other values in
 	// [a, b).
-	topNHeap := generic.NewBoundedMinHeap(int(numTopN), func(a, b topNCandidate) int {
+	topNHeap := generic.NewBoundedMinHeap(int(opts.NumTopN), func(a, b topNCandidate) int {
 		return cmp.Compare(a.totalCount, b.totalCount)
 	})
 
@@ -2078,7 +2078,7 @@ func MergePartTopNAndHistToGlobal(
 	// 1d. Extract the global TopN from the candidate heap. The promoted
 	// values' rows leave the histogram: subtract their bucket Repeats
 	// (massAndRepeat performs the matching per-bucket subtraction).
-	globalTopN, globalTopNMap, promotedRepeats := selectGlobalTopN(topNHeap, numTopN, numCandidates)
+	globalTopN, globalTopNMap, promotedRepeats := selectGlobalTopN(topNHeap, opts, numCandidates)
 	totHistCount -= promotedRepeats
 
 	// 1e. Non-promoted TopN values enter the histogram instead, as

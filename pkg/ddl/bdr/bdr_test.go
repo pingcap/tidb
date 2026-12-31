@@ -512,6 +512,12 @@ func TestIsDenied(t *testing.T) {
 		{ast.BDRRoleSecondary, model.ActionAlterResourceGroup, false},
 		{ast.BDRRoleNone, model.ActionAlterResourceGroup, false},
 
+		// Roles for affinity table groups
+		{ast.BDRRolePrimary, model.ActionCreateAffinityTableGroup, false},
+		{ast.BDRRoleSecondary, model.ActionCreateAffinityTableGroup, false},
+		{ast.BDRRolePrimary, model.ActionDropAffinityTableGroup, false},
+		{ast.BDRRoleSecondary, model.ActionDropAffinityTableGroup, false},
+
 		// Roles for ActionDropResourceGroup
 		{ast.BDRRolePrimary, model.ActionDropResourceGroup, false},
 		{ast.BDRRoleSecondary, model.ActionDropResourceGroup, false},

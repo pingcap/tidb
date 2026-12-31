@@ -39,26 +39,36 @@ func checkStorageClassAdmission(engineAttribute string, tbInfo *model.TableInfo)
 	if config.GetGlobalConfig().EnableStorageClass {
 		return nil
 	}
-	hasStorageClass := false
-	if engineAttribute != "" {
-		attr, err := model.ParseEngineAttributeFromString(engineAttribute)
-		if err != nil {
-			return dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
-		}
-		hasStorageClass = attr.StorageClass != nil
+	has, err := hasStorageClass(engineAttribute, tbInfo)
+	if err != nil {
+		return err
 	}
-	if tbInfo != nil {
-		hasStorageClass = hasStorageClass || tbInfo.StorageClassTier != "" || len(tbInfo.StorageClassTransitions) > 0
-		if tbInfo.Partition != nil {
-			for _, part := range tbInfo.Partition.Definitions {
-				hasStorageClass = hasStorageClass || part.StorageClassTier != "" || len(part.StorageClassTransitions) > 0
-			}
-		}
-	}
-	if hasStorageClass {
+	if has {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("Storage class is disabled; set enable-storage-class = true in the TiDB configuration")
 	}
 	return nil
+}
+
+// hasStorageClass returns whether engineAttribute or tbInfo, which can be nil,
+// has storage class settings.
+func hasStorageClass(engineAttribute string, tbInfo *model.TableInfo) (bool, error) {
+	has := false
+	if engineAttribute != "" {
+		attr, err := model.ParseEngineAttributeFromString(engineAttribute)
+		if err != nil {
+			return false, dbterror.ErrEngineAttributeInvalidFormat.GenWithStackByArgs(fmt.Sprintf("'%v'", err))
+		}
+		has = attr.StorageClass != nil
+	}
+	if tbInfo != nil {
+		has = has || tbInfo.StorageClassTier != "" || len(tbInfo.StorageClassTransitions) > 0
+		if tbInfo.Partition != nil {
+			for _, part := range tbInfo.Partition.Definitions {
+				has = has || part.StorageClassTier != "" || len(part.StorageClassTransitions) > 0
+			}
+		}
+	}
+	return has, nil
 }
 
 func handleEngineAttributeForCreateTable(input string, tbInfo *model.TableInfo) error {
@@ -117,25 +127,52 @@ func rebuildStorageClassForPartitions(tbInfo *model.TableInfo, partitions []mode
 	return BuildStorageClassForPartitions(partitions, tbInfo, settings)
 }
 
-func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func precheckModifyEngineAttribute(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	_, _, _, err := checkEngineAttribute(jobCtx, job)
+	return false, err
+}
+
+func checkEngineAttribute(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *model.ModifyTableEngineAttributeArgs, *model.EngineAttribute, error) {
 	args, err := model.GetModifyTableEngineAttributeArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return nil, nil, nil, errors.Trace(err)
 	}
 	intervalRecalculation := job.Type == model.ActionRecalculateStorageClassInterval
 
 	attr, err := model.ParseEngineAttributeFromString(args.EngineAttribute)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return nil, nil, nil, errors.Trace(err)
 	}
 
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return nil, nil, nil, errors.Trace(err)
 	}
 
+	// An older SQL node submits a new rule without the admission checks, so the
+	// owner repeats them, as the schema read-only check does.
+	if !intervalRecalculation {
+		if err := checkStorageClassLessThanPartitionKey(args.EngineAttribute, tblInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return nil, nil, nil, err
+		}
+		if err := checkStorageClassIntervalCompatibility(jobCtx.ctx, args.EngineAttribute); err != nil {
+			job.State = model.JobStateCancelled
+			return nil, nil, nil, err
+		}
+	}
+
+	return tblInfo, args, attr, nil
+}
+
+func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	tblInfo, args, attr, err := checkEngineAttribute(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
+	intervalRecalculation := job.Type == model.ActionRecalculateStorageClassInterval
 	if intervalRecalculation && tblInfo.EngineAttribute != args.EngineAttribute {
 		logutil.BgLogger().Info("storage class interval recalculation skipped, engine attribute changed",
 			zap.Int64("tableID", tblInfo.ID), zap.String("table", tblInfo.Name.O))
@@ -153,23 +190,6 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 		return ver, nil
 	}
 
-	// An older SQL node submits a new rule without the admission checks, so the
-	// owner repeats them, as the schema read-only check does.
-	if !intervalRecalculation {
-		if err := checkStorageClassLessThanPartitionKey(args.EngineAttribute, tblInfo); err != nil {
-			job.State = model.JobStateCancelled
-			return ver, err
-		}
-		if err := checkStorageClassIntervalCompatibility(jobCtx.ctx, args.EngineAttribute); err != nil {
-			job.State = model.JobStateCancelled
-			return ver, err
-		}
-	}
-
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
 	oldState := snapshotPhysicalStorageClasses(tblInfo)
 
 	if intervalRecalculation {
@@ -318,8 +338,7 @@ func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *mod
 	return nil
 }
 
-// AlterTableEngineAttribute updates the table engine attribute.
-func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
+func (e *executor) alterTableEngineAttribute(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {
@@ -354,6 +373,6 @@ func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.I
 	args := &model.ModifyTableEngineAttributeArgs{
 		EngineAttribute: engineAttribute,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }

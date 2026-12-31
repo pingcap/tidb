@@ -28,6 +28,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -650,6 +651,18 @@ func TestModifyColumnWithSkipReorg(t *testing.T) {
 	require.Nil(t, newMeta.Columns[1].ChangingFieldType)
 	tk.MustExec("admin check table t")
 
+	tk.MustExec("create table t_varchar (c varchar(4))")
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck", func() {
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("insert into test.t_varchar values ('')")
+		if err := tk2.ExecToErr("insert into test.t_varchar values (' ')"); err == nil {
+			t.Error("expected VARCHAR(0) to reject a space after the length check")
+		}
+	})
+	tk.MustExec("alter table t_varchar modify c varchar(0)")
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck")
+	tk.MustQuery("select length(c) from t_varchar").Check(testkit.Rows("0"))
+
 	// insert should succeed before adding flag, and this will make modify column fail.
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck", func() {
 		tk2 := testkit.NewTestKit(t, store)
@@ -686,6 +699,48 @@ func TestModifyColumnWithSkipReorg(t *testing.T) {
 	tk.MustExec("alter table t modify column a char(5)")
 	tk.MustExec("admin check table t")
 	require.Equal(t, model.ModifyTypeNoReorgWithCheck, gotTp)
+}
+
+func testRenameWithPrimaryKeyRollback(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	observer := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_clustered_index = off")
+	tk.MustExec("create table t(a int, b int)")
+	tk.MustExec("insert into t values (1, 2)")
+
+	var observed atomic.Bool
+	const fp = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	testfailpoint.EnableCall(t, fp, func(job *model.Job) {
+		if job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		subs := job.MultiSchemaInfo.SubJobs
+		pk, rename := subs[0], subs[1]
+		// Cancel after both sub-jobs have staged, just before the atomic commit.
+		if job.IsRunning() && !pk.Revertible && !rename.Revertible {
+			job.State = model.JobStateCancelling
+			return
+		}
+		if !job.IsRollingback() || pk.SchemaState != model.StateWriteReorganization || !rename.IsFinished() {
+			return
+		}
+		observed.Store(true)
+		if rename.State != model.JobStateCancelled {
+			t.Errorf("expected rename to be cancelled directly, got %v", rename.State)
+		}
+		col := external.GetModifyColumn(t, observer, "test", "t", "b", false)
+		if col == nil || !mysql.HasPreventNullInsertFlag(col.GetFlag()) {
+			t.Error("rename cleared the primary key's PreventNullInsertFlag")
+		}
+	})
+	tk.MustGetErrCode("alter table t rename column b to x, add primary key(x)", int(dbterror.ErrCancelledDDLJob.Code()))
+	testfailpoint.Disable(t, fp)
+	require.True(t, observed.Load())
+	tk.MustExec("insert into t(b) values (null)")
+	tk.MustQuery("show index from t").Check(testkit.Rows())
+	tk.MustExec("admin check table t")
 }
 
 // TestModifyColumnRollbackKeepsOriginalNotNull covers issue #70787:
@@ -814,6 +869,31 @@ func TestGetModifyColumnType(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
+	for _, tc := range []struct {
+		source, target, value, wantHex string
+		wantType                       model.ModifyColumnType
+	}{
+		{"tinytext", "char(255)", "'a '", "61", model.ModifyTypeReorg},
+		{"tinyblob", "binary(255)", "'a'", "61" + strings.Repeat("00", 254), model.ModifyTypeReorg},
+		{"binary(4)", "binary(4)", "'a'", "61000000", model.ModifyTypeNoReorg},
+	} {
+		t.Run(tc.source+" to "+tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table padding (c " + tc.source + ")")
+			defer tk.MustExec("drop table padding")
+			tk.MustExec("insert into padding values (" + tc.value + ")")
+			var gotType model.ModifyColumnType
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
+				gotType = tp
+			})
+			tk.MustExec("alter table padding modify c " + tc.target)
+			require.Equal(t, tc.wantType, gotType)
+			tk.MustExec("insert into padding values (" + tc.value + ")")
+			tk.MustQuery("select hex(c) from padding").Check(testkit.Rows(tc.wantHex, tc.wantHex))
+		})
+	}
+
 	tcs := []testCase{
 		// integer
 		{
@@ -852,6 +932,23 @@ func TestGetModifyColumnType(t *testing.T) {
 			beforeType: "int unsigned",
 			afterType:  "bigint",
 			index:      true,
+			tp:         model.ModifyTypeReorg,
+		},
+		// floating point
+		{
+			beforeType: "float(5,2)",
+			afterType:  "float(6,4)",
+			index:      true,
+			tp:         model.ModifyTypeReorg,
+		},
+		{
+			beforeType: "double(5,2)",
+			afterType:  "double(7,4)",
+			tp:         model.ModifyTypeNoReorg,
+		},
+		{
+			beforeType: "double",
+			afterType:  "double(25,2)",
 			tp:         model.ModifyTypeReorg,
 		},
 		// string
@@ -990,6 +1087,11 @@ func TestGetModifyColumnType(t *testing.T) {
 	}
 
 	tk.MustExec("set sql_mode='STRICT_ALL_TABLES'")
+	tk.MustExec("create table d (v double(5,2))")
+	tk.MustExec("insert into d values (123.45)")
+	tk.MustGetErrCode("alter table d modify v double(5,4)", mysql.ErrDataOutOfRange)
+	tk.MustQuery("select v from d").Check(testkit.Rows("123.45"))
+
 	for _, tc := range tcs {
 		runSingle(t, tc)
 	}
@@ -1023,6 +1125,8 @@ func TestGetModifyColumnType(t *testing.T) {
 	}
 
 	tk.MustExec("set sql_mode=''")
+	tk.MustExec("alter table d modify v double(5,4)")
+	tk.MustQuery("select v from d").Check(testkit.Rows("9.9999"))
 	for _, tc := range tcsNonStrict {
 		runSingle(t, tc)
 	}
@@ -1124,6 +1228,22 @@ func TestParallelAlterTable(t *testing.T) {
 		)
 		require.NoError(t, err1)
 		require.Error(t, err2)
+	})
+
+	t.Run("add primary key then modify column", func(t *testing.T) {
+		err1, err2 := checkParallelDDL(t,
+			"create table t(a int)",
+			"alter table t add primary key(a) nonclustered",
+			"alter table t modify column a bigint",
+		)
+		require.NoError(t, err1)
+		require.NoError(t, err2)
+
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustQuery("select data_type, column_key, is_nullable from information_schema.columns " +
+			"where table_schema = 'test' and table_name = 't' and column_name = 'a'").Check(testkit.Rows("bigint PRI NO"))
+		tk.MustExec("admin check table t")
 	})
 
 	t.Run("add index with prefix length then modify column", func(t *testing.T) {
@@ -1702,6 +1822,8 @@ func TestModifyColumnReorgScheduling(t *testing.T) {
 			require.Equal(t, !rename && tc.fastReorg, fastReorg)
 			if tc.drift {
 				require.Equal(t, model.ModifyTypeReorg, gotType)
+			} else if rename {
+				require.Equal(t, model.ModifyTypeRenameOnly, gotType)
 			} else {
 				require.Equal(t, model.ModifyTypeNoReorg, gotType)
 			}
@@ -1766,25 +1888,98 @@ func TestModifyColumnPreserveOriginDefault(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
-	t.Run("indexReorgPreservesOriginDefault", func(t *testing.T) {
+	const charSource = "char(10) collate utf8mb4_bin"
+	for _, tc := range []struct {
+		source, target, wantHex string
+		indexed                 bool
+		wantType                model.ModifyColumnType
+	}{
+		{charSource, "varchar(20) collate utf8mb4_bin default 'future'", "7361766564", true, model.ModifyTypeIndexReorg},
+		{charSource, "tinytext collate utf8mb4_bin", "7361766564", false, model.ModifyTypeNoReorg},
+		{"binary(8)", "varbinary(10) default 'future'", "7361766564200000", true, model.ModifyTypeNoReorg},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (id int primary key)")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("alter table t add column c " + tc.source + " default 'saved '")
+			tk.MustExec("insert into t values (2, 'saved ')")
+			if tc.indexed {
+				tk.MustExec("alter table t add index idx(c)")
+			}
+			var gotType model.ModifyColumnType
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
+				gotType = tp
+			})
+			tk.MustExec("alter table t modify column c " + tc.target)
+			require.Equal(t, tc.wantType, gotType)
+			want := testkit.Rows("1 "+tc.wantHex, "2 "+tc.wantHex)
+			if tc.indexed {
+				tk.MustQuery("select id, hex(c) from t force index(idx) order by id").Check(want)
+				tk.MustQuery("select id, hex(c) from t ignore index(idx) order by id").Check(want)
+				tk.MustExec("insert into t (id) values (3)")
+				tk.MustQuery("select c from t where id=3").Check(testkit.Rows("future"))
+			} else {
+				tk.MustQuery("select id, hex(c) from t order by id").Check(want)
+			}
+			tk.MustExec("admin check table t")
+		})
+	}
+
+	for _, tc := range []struct{ source, target string }{
+		{"char(4)", "char(0)"},
+		{"char(4)", "varchar(0)"},
+		{"varchar(4)", "varchar(0)"},
+		{"binary(4)", "varbinary(0)"},
+		{"varbinary(4)", "varbinary(0)"},
+	} {
+		t.Run(tc.source+" to "+tc.target, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (id int primary key)")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("alter table t add c " + tc.source + " default 'a'")
+			tk.MustExec("insert into t values (2, 'a')")
+			before := tk.MustQuery("select id, hex(c) from t order by id").Rows()
+			tk.MustGetErrCode("alter table t modify c "+tc.target, mysql.WarnDataTruncated)
+			require.Equal(t, before, tk.MustQuery("select id, hex(c) from t order by id").Rows())
+		})
+	}
+
+	t.Run("emptyOriginDefaultFitsZeroLength", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
 		tk.MustExec("drop table if exists t")
-		tk.MustExec("create table t (id int)")
+		tk.MustExec("create table t (id int primary key)")
 		tk.MustExec("insert into t values (1)")
-		tk.MustExec("alter table t add column c char(10) collate utf8mb4_bin default 'saved'")
-		tk.MustExec("alter table t add index idx(c)")
+		tk.MustExec("alter table t add c varchar(4) default ''")
+		tk.MustExec("insert into t values (2, ''), (3, null)")
+		tk.MustExec("alter table t modify c varchar(0)")
+		tk.MustQuery("select id, length(c) from t order by id").Check(testkit.Rows("1 0", "2 0", "3 <nil>"))
+	})
 
-		var gotType model.ModifyColumnType
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", func(tp model.ModifyColumnType) {
-			gotType = tp
-		})
-		tk.MustExec("alter table t modify column c varchar(20) collate utf8mb4_bin")
-		require.Equal(t, model.ModifyTypeIndexReorg, gotType)
-
-		tk.MustExec("insert into t (id) values (2)")
-		tk.MustQuery("select id, c from t order by id").Check(testkit.Rows("1 saved", "2 <nil>"))
-		tk.MustExec("admin check table t")
+	t.Run("widenLegacyZeroLengthColumn", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key)")
+		tk.MustExec("insert into t values (1)")
+		tk.MustExec("alter table t add c varchar(0)")
+		// Older versions could narrow to VARCHAR(0) without updating the origin default.
+		info := external.GetTableByName(t, tk, "test", "t").Meta().Clone()
+		require.NoError(t, info.Columns[1].SetOriginDefaultValue("a"))
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).UpdateTable(info.DBID, info)
+		}))
+		tk.MustExec("alter table t comment = 'reload'")
+		require.Equal(t, "a", external.GetTableByName(t, tk, "test", "t").Meta().Columns[1].GetOriginDefaultValue())
+		tk.MustQuery("select length(c) from t where id=1").Check(testkit.Rows("0"))
+		tk.MustExec("alter table t modify c varchar(10)")
+		tk.MustQuery("select length(c) from t where id=1").Check(testkit.Rows("0"))
 	})
 
 	t.Run("emptyTableClearsOutOfRangeOriginDefault", func(t *testing.T) {
@@ -2128,4 +2323,197 @@ func TestModifyColumnCheckQuotedIdentifiers(t *testing.T) {
 		tk.MustQuery("select `c``int` from `t``int`").Check(testkit.Rows("42"))
 		tk.MustExec("admin check table `t``int`")
 	})
+}
+
+type staleUpgradeSyncer struct {
+	serverstate.Syncer
+	reads  atomic.Int32
+	cached atomic.Bool
+}
+
+func (s *staleUpgradeSyncer) IsUpgradingState() bool { return s.cached.Load() }
+
+func (s *staleUpgradeSyncer) GetGlobalState(ctx context.Context) (*serverstate.StateInfo, error) {
+	s.reads.Add(1)
+	return s.Syncer.GetGlobalState(ctx)
+}
+
+func TestRenameColumnDuringUpgrade(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	syncer := dom.DDL().StateSyncer()
+	normal := serverstate.NewStateInfo(serverstate.StateNormalRunning)
+	submitter := &staleUpgradeSyncer{Syncer: syncer}
+	ddl.SetExecutorStateSyncerForTest(t, dom.DDL(), submitter)
+	tk.MustExec("create table test.t_rename_upgrade (a int)")
+	tk.MustExec("create table mysql.t_rename_upgrade (a int)")
+	t.Cleanup(func() {
+		err := syncer.UpdateGlobalState(context.Background(), normal)
+		tk.MustExec("drop table if exists mysql.t_rename_upgrade")
+		require.NoError(t, err)
+	})
+
+	var submitted atomic.Pointer[model.ModifyColumnType]
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.TableName != "t_rename_upgrade" {
+			return
+		}
+		if job.Type == model.ActionMultiSchemaChange {
+			proxy := job.MultiSchemaInfo.SubJobs[0].ToProxyJob(job, 0)
+			job = &proxy
+		}
+		if job.Type != model.ActionModifyColumn {
+			return
+		}
+		args, err := model.GetModifyColumnArgs(job)
+		if err != nil {
+			t.Errorf("decode modify column args: %v", err)
+			return
+		}
+		modifyType := args.ModifyColumnType
+		submitted.CompareAndSwap(nil, &modifyType)
+	})
+
+	check := func(sql string, want model.ModifyColumnType, reads int32) {
+		t.Helper()
+		tk.MustExec(sql)
+		got := submitted.Swap(nil)
+		require.NotNil(t, got)
+		if *got != want {
+			t.Errorf("%s: got modify type %v, want %v", sql, *got, want)
+		}
+		if n := submitter.reads.Swap(0); n != reads {
+			t.Errorf("%s: got %d live state reads, want %d", sql, n, reads)
+		}
+	}
+
+	require.NoError(t, syncer.UpdateGlobalState(t.Context(), serverstate.NewStateInfo(serverstate.StateUpgrading)))
+	check("alter table mysql.t_rename_upgrade rename column a to b", model.ModifyTypeNone, 1)
+	submitter.cached.Store(true)
+	check("alter table mysql.t_rename_upgrade rename column b to c, add column d int", model.ModifyTypeRenameOnly, 0)
+
+	// Resume the user job only after jobsubmit has persisted it during the upgrade.
+	var resumed atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+		require.NoError(t, syncer.UpdateGlobalState(t.Context(), normal))
+		resumed.Store(true)
+	})
+	check("alter table test.t_rename_upgrade rename column a to b", model.ModifyTypeRenameOnly, 0)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+	require.True(t, resumed.Load())
+
+	check("alter table mysql.t_rename_upgrade rename column c to a", model.ModifyTypeRenameOnly, 1)
+}
+
+func TestRenameColumnRollbackFinishedArgs(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int)")
+	defer model.SetJobVerInUse(model.GetJobVerInUse())
+
+	for _, version := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
+		t.Run(version.String(), func(t *testing.T) {
+			model.SetJobVerInUse(version)
+			var jobID atomic.Int64
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionModifyColumn {
+					jobID.Store(job.ID)
+					job.State = model.JobStateRollingback
+					job.Error = dbterror.ErrCancelledDDLJob
+				}
+			})
+			tk.MustGetErrCode("alter table t rename column a to b", int(dbterror.ErrCancelledDDLJob.Code()))
+			finished, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+			require.NoError(t, err)
+			require.NotNil(t, finished)
+			require.Equal(t, version, finished.Version)
+			require.Equal(t, model.JobStateRollbackDone, finished.State)
+			args, err := model.GetFinishedModifyColumnArgs(finished)
+			require.NoError(t, err)
+			require.Equal(t, &model.ModifyColumnArgs{}, args)
+			require.Equal(t, model.StateNone, finished.SchemaState)
+			require.Zero(t, finished.BinlogInfo.SchemaVersion)
+			require.NotNil(t, finished.BinlogInfo.TableInfo)
+		})
+	}
+}
+
+func TestRenameColumnAfterConcurrentDDL(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, tc := range []struct {
+		name, definition, alter, expected string
+	}{
+		{"widen", "int", "modify column a bigint", "bigint"},
+		{"default", "int", "alter column a set default 42", "42"},
+		{"charset", "varchar(10) character set utf8", "convert to character set utf8mb4", "utf8mb4"},
+		{"reorg", "int", "modify column a varchar(20)", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			other := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			other.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a " + tc.definition + ")")
+			tk.MustExec("insert into t values (1)")
+
+			// Queue both jobs against the original schema, then hold the rename
+			// until the first DDL and any writes using its new schema finish.
+			const rename = "alter table t rename column a to b"
+			submitted := make(chan struct{}, 2)
+			runFirst, runRename := make(chan struct{}), make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() { submitted <- struct{}{} })
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Query == rename {
+					<-runRename
+				} else {
+					<-runFirst
+				}
+			})
+			releaseFirst := sync.OnceFunc(func() { close(runFirst) })
+			releaseRename := sync.OnceFunc(func() { close(runRename) })
+			defer releaseFirst()
+			defer releaseRename()
+			waitSubmitted := func(done <-chan error) {
+				t.Helper()
+				select {
+				case <-submitted:
+				case err := <-done:
+					t.Fatalf("DDL returned before submission: %v", err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out waiting for DDL submission")
+				}
+			}
+			firstDone, renameDone := make(chan error, 1), make(chan error, 1)
+			go func() { firstDone <- tk.ExecToErr("alter table t " + tc.alter) }()
+			waitSubmitted(firstDone)
+			go func() { renameDone <- other.ExecToErr(rename) }()
+			waitSubmitted(renameDone)
+			releaseFirst()
+			require.NoError(t, <-firstDone)
+			if tc.name == "widen" {
+				tk.MustExec("insert into t values (4294967296)")
+			}
+			releaseRename()
+			err := <-renameDone
+			if tc.name == "reorg" {
+				require.True(t, dbterror.ErrColumnInChange.Equal(err), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			field := "data_type"
+			switch tc.name {
+			case "default":
+				field = "column_default"
+			case "charset":
+				field = "character_set_name"
+			}
+			tk.MustQuery("select " + field + " from information_schema.columns where table_schema='test' and table_name='t' and column_name='b'").Check(testkit.Rows(tc.expected))
+			if tc.name == "widen" {
+				tk.MustQuery("select b from t order by b").Check(testkit.Rows("1", "4294967296"))
+			}
+			tk.MustExec("admin check table t")
+		})
+	}
 }
