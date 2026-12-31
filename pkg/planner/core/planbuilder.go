@@ -220,6 +220,8 @@ type PlanBuilder struct {
 	buildDepth int
 	// hasUnboundParams is set on the builder validating a parameterized PREPARE.
 	hasUnboundParams bool
+	// isPrepare is set on the builder validating a PREPARE. Its plan is never executed.
+	isPrepare bool
 	// maskingSources owns the sources recorded for the result expressions of
 	// the statement being built, see expressionRewriter.maskingSource.
 	maskingSources *expression.SubstituteSources
@@ -4502,6 +4504,9 @@ func genAuthErrForGrantStmt(sctx base.PlanContext, dbName string) error {
 }
 
 func (b *PlanBuilder) getDefaultValueForInsert(col *table.Column) (*expression.Constant, error) {
+	if val, err := buildMutableDefault(b.ctx.GetExprCtx(), col.ToInfo(), b.isPrepare); val != nil || err != nil {
+		return val, err
+	}
 	var (
 		value types.Datum
 		err   error
