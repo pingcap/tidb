@@ -40,20 +40,22 @@ IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetes
         └─TableRowIDScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ straight_join() */ * from t3, t2, t1, t where t.a = t1.a and t1.b=t2.b;
 id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t.a)]
+IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t.a, inner key:planner__core__casetest__rule__rule_join_reorder.t1.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t.a, planner__core__casetest__rule__rule_join_reorder.t1.a)
 ├─TableReader(Build)	root		data:Selection
 │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t.a))
 │   └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
 └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t1.b)]
-  ├─TableReader(Build)	root		data:Selection
-  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
-  │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-  └─HashJoin(Probe)	root		CARTESIAN inner join
-    ├─TableReader(Build)	root		data:Selection
-    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
-    │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-    └─TableReader(Probe)	root		data:TableFullScan
-      └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+  ├─HashJoin(Build)	root		CARTESIAN inner join
+  │ ├─TableReader(Build)	root		data:Selection
+  │ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
+  │ │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
+  │ └─TableReader(Probe)	root		data:TableFullScan
+  │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+  └─IndexLookUp(Probe)	root		
+    ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+    │ └─IndexRangeScan	cop[tikv]	table:t1, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t.a)], keep order:false, stats:pseudo
+    └─Selection(Probe)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
+      └─TableRowIDScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ straight_join() */ * from t3, t1, t, t2 where t.a = t1.a and t1.b=t2.b;
 id	task	access object	operator info
 HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.b)]
@@ -353,7 +355,7 @@ MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_re
     └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ straight_join() */ * from (t1 join t2 on t1.a=t2.a) join ((select t3.a, t3.b from t1, t3, t2, t where t.a = t1.a and t1.b=t2.b) t3 join t4 on t3.a=t4.a) on t2.a=t3.a;
 id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t3.a)]
+IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
 ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
 │ ├─TableReader(Build)	root		data:Selection
 │ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
@@ -376,37 +378,42 @@ HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_re
         ├─TableReader(Build)	root		data:Selection
         │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
         │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-        └─TableReader(Probe)	root		data:Selection
-          └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
-            └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+        └─IndexLookUp(Probe)	root		
+          ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
+          │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
+          └─TableRowIDScan(Probe)	cop[tikv]	table:t3	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ straight_join() */ * from (t1 join t2 on t1.a=t2.a) join ((select t3.a, t3.b from t3, t2, t1, t where t.a = t1.a and t1.b=t2.b) t3 join t4 on t3.a=t4.a) on t1.a=t4.a;
 id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
-├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
-│ ├─TableReader(Build)	root		data:Selection
-│ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-│ │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-│ └─TableReader(Probe)	root		data:Selection
-│   └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-│     └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
-  ├─TableReader(Build)	root		data:Selection
-  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
-  │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
-  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t.a)]
-    ├─IndexReader(Build)	root		index:IndexFullScan
-    │ └─IndexFullScan	cop[tikv]	table:t, index:a(a)	keep order:false, stats:pseudo
-    └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t1.b)]
-      ├─TableReader(Build)	root		data:Selection
-      │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
-      │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-      └─HashJoin(Probe)	root		CARTESIAN inner join
-        ├─TableReader(Build)	root		data:Selection
-        │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
-        │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-        └─TableReader(Probe)	root		data:Selection
-          └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
-            └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t1.a, right key:planner__core__casetest__rule__rule_join_reorder.t4.a
+├─IndexHashJoin(Build)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
+│ ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
+│ │ └─IndexLookUp	root		
+│ │   ├─IndexFullScan(Build)	cop[tikv]	table:t4, index:a(a)	keep order:true, stats:pseudo
+│ │   └─TableRowIDScan(Probe)	cop[tikv]	table:t4	keep order:false, stats:pseudo
+│ └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t.a)]
+│   ├─IndexReader(Build)	root		index:IndexFullScan
+│   │ └─IndexFullScan	cop[tikv]	table:t, index:a(a)	keep order:false, stats:pseudo
+│   └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t1.b)]
+│     ├─TableReader(Build)	root		data:Selection
+│     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
+│     │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+│     └─HashJoin(Probe)	root		CARTESIAN inner join
+│       ├─TableReader(Build)	root		data:Selection
+│       │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
+│       │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
+│       └─IndexLookUp(Probe)	root		
+│         ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
+│         │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+│         └─TableRowIDScan(Probe)	cop[tikv]	table:t3	keep order:false, stats:pseudo
+└─IndexHashJoin(Probe)	root		inner join, inner:IndexLookUp, outer key:planner__core__casetest__rule__rule_join_reorder.t1.a, inner key:planner__core__casetest__rule__rule_join_reorder.t2.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)
+  ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b
+  │ └─IndexLookUp	root		
+  │   ├─IndexFullScan(Build)	cop[tikv]	table:t1, index:a(a)	keep order:true, stats:pseudo
+  │   └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+  └─IndexLookUp(Probe)	root		
+    ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
+    │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)], keep order:false, stats:pseudo
+    └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ straight_join() */ * from ((select t3.a, t3.b from t1, t2, t, t3 where t.a = t1.a and t1.b=t2.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t2.a=t4.a;
 id	task	access object	operator info
 MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t4.a, right key:planner__core__casetest__rule__rule_join_reorder.t2.a
@@ -441,7 +448,7 @@ MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_re
       └─TableRowIDScan(Probe)	cop[tikv]	table:t3	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ straight_join() */ * from ((select t3.a, t3.b from t2, t1, t, t3 where t.a = t1.a and t1.b=t2.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t2.a=t3.a;
 id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
+IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
 ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
 │ ├─TableReader(Build)	root		data:Selection
 │ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
@@ -449,7 +456,7 @@ HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_re
 │ └─TableReader(Probe)	root		data:Selection
 │   └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
 │     └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-└─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
+└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
   │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
@@ -466,22 +473,25 @@ HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_re
     │   └─IndexFullScan	cop[tikv]	table:t, index:a(a)	keep order:false, stats:pseudo
     └─IndexLookUp(Probe)	root		
       ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
-      │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+      │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
       └─TableRowIDScan(Probe)	cop[tikv]	table:t3	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ straight_join() */ * from ((select t3.a, t3.b from t3, t2, t1, t where t.a = t1.a and t1.b=t2.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t1.a)]
-├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
-│ ├─TableReader(Build)	root		data:Selection
-│ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-│ │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-│ └─TableReader(Probe)	root		data:Selection
-│   └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-│     └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
-  ├─TableReader(Build)	root		data:Selection
-  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
-  │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
+MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t4.a, right key:planner__core__casetest__rule__rule_join_reorder.t1.a
+├─IndexHashJoin(Build)	root		inner join, inner:IndexLookUp, outer key:planner__core__casetest__rule__rule_join_reorder.t1.a, inner key:planner__core__casetest__rule__rule_join_reorder.t2.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)
+│ ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b
+│ │ └─IndexLookUp	root		
+│ │   ├─IndexFullScan(Build)	cop[tikv]	table:t1, index:a(a)	keep order:true, stats:pseudo
+│ │   └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+│ └─IndexLookUp(Probe)	root		
+│   ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
+│   │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)], keep order:false, stats:pseudo
+│   └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
+└─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
+  ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
+  │ └─IndexLookUp	root		
+  │   ├─IndexFullScan(Build)	cop[tikv]	table:t4, index:a(a)	keep order:true, stats:pseudo
+  │   └─TableRowIDScan(Probe)	cop[tikv]	table:t4	keep order:false, stats:pseudo
   └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t.a)]
     ├─IndexReader(Build)	root		index:IndexFullScan
     │ └─IndexFullScan	cop[tikv]	table:t, index:a(a)	keep order:false, stats:pseudo
@@ -493,9 +503,10 @@ HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_re
         ├─TableReader(Build)	root		data:Selection
         │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
         │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-        └─TableReader(Probe)	root		data:Selection
-          └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
-            └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+        └─IndexLookUp(Probe)	root		
+          ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
+          │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+          └─TableRowIDScan(Probe)	cop[tikv]	table:t3	keep order:false, stats:pseudo
 drop table if exists t1, t2, t3, t4;
 create table t1(a int, b int, key(a));
 create table t2(a int, b int, key(a));
@@ -880,20 +891,22 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t.a, planner__
 explain format='plan_tree' select /*+ leading(t2, t3) */ * from t, t1, t2, t3 where t.a = t1.a and t1.b=t2.b;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t.a, planner__core__casetest__rule__rule_join_reorder.t.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t.a, inner key:planner__core__casetest__rule__rule_join_reorder.t1.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t.a, planner__core__casetest__rule__rule_join_reorder.t1.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t.a))
   │   └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
   └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t1.b)]
-    ├─TableReader(Build)	root		data:Selection
-    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
-    │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-    └─HashJoin(Probe)	root		CARTESIAN inner join
-      ├─TableReader(Build)	root		data:Selection
-      │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
-      │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-      └─TableReader(Probe)	root		data:TableFullScan
-        └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+    ├─HashJoin(Build)	root		CARTESIAN inner join
+    │ ├─TableReader(Build)	root		data:Selection
+    │ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
+    │ │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
+    │ └─TableReader(Probe)	root		data:TableFullScan
+    │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+    └─IndexLookUp(Probe)	root		
+      ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+      │ └─IndexRangeScan	cop[tikv]	table:t1, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t.a)], keep order:false, stats:pseudo
+      └─Selection(Probe)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
+        └─TableRowIDScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t, t1, t2) */ * from t, t1, t2, t3 where t.a = t1.a and t1.b=t2.b;
 id	task	access object	operator info
 HashJoin	root		CARTESIAN inner join
@@ -1443,30 +1456,30 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner_
 explain format='plan_tree' select /*+ leading(t1, t3) */ * from (t1 join t2 on t1.a=t2.a) join (t3 join t4 on t3.a=t4.a) on t2.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a) eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t2.a), eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
   │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t1.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
     │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
     └─HashJoin(Probe)	root		CARTESIAN inner join
-      ├─TableReader(Build)	root		data:Selection
-      │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
-      │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
-      └─IndexLookUp(Probe)	root		
-        ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-        │ └─IndexRangeScan	cop[tikv]	table:t1, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
-        └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+      ├─IndexLookUp(Build)	root		
+      │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
+      │ │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+      │ └─TableRowIDScan(Probe)	cop[tikv]	table:t3	keep order:false, stats:pseudo
+      └─TableReader(Probe)	root		data:Selection
+        └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+          └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t4, t1) */ * from (t1 join t2 on t1.a=t2.a) join (t3 join t4 on t3.a=t4.a) on t2.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t3.a, inner key:planner__core__casetest__rule__rule_join_reorder.t4.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
   │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t4.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a), eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a) eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
     │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
@@ -1476,7 +1489,7 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner_
       │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
       └─IndexLookUp(Probe)	root		
         ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
-        │ └─IndexRangeScan	cop[tikv]	table:t4, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
+        │ └─IndexRangeScan	cop[tikv]	table:t4, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)], keep order:false, stats:pseudo
         └─TableRowIDScan(Probe)	cop[tikv]	table:t4	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t4, t2) */ * from (t1 join t2 on t1.a=t2.a) join (t3 join t4 on t3.a=t4.a) on t2.a=t4.a;
 id	task	access object	operator info
@@ -1499,22 +1512,22 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner_
 explain format='plan_tree' select /*+ leading(t3, t2) */ * from (t1 join t2 on t1.a=t2.a) join (t3 join t4 on t3.a=t4.a) on t2.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a) eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t2.a), eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
   │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t1.a, inner key:planner__core__casetest__rule__rule_join_reorder.t2.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)]
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
     │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
     └─HashJoin(Probe)	root		CARTESIAN inner join
-      ├─IndexLookUp(Build)	root		
-      │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-      │ │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)], keep order:false, stats:pseudo
-      │ └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
-      └─TableReader(Probe)	root		data:Selection
-        └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
-          └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
+      ├─TableReader(Build)	root		data:Selection
+      │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
+      │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
+      └─IndexLookUp(Probe)	root		
+        ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
+        │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+        └─TableRowIDScan(Probe)	cop[tikv]	table:t3	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t3, t4) */ * from (t1 join t2 on t1.a=t2.a) join (t3 join t4 on t3.a=t4.a) on t2.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
@@ -1544,32 +1557,32 @@ IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetes
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
   │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
   └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
-    ├─IndexLookUp(Build)	root		
-    │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-    │ │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
-    │ └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
-    └─TableReader(Probe)	root		data:Selection
-      └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-        └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+    ├─TableReader(Build)	root		data:Selection
+    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+    │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+    └─IndexLookUp(Probe)	root		
+      ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
+      │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+      └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t1, t4, t3) */ * from (t1 join t2 on t1.a=t2.a) join (t3 join t4 on t3.a=t4.a) on t2.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a) eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t1.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a), eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
   │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t3.a, inner key:planner__core__casetest__rule__rule_join_reorder.t4.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)]
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
     │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
     └─HashJoin(Probe)	root		CARTESIAN inner join
-      ├─IndexLookUp(Build)	root		
-      │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
-      │ │ └─IndexRangeScan	cop[tikv]	table:t4, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a)], keep order:false, stats:pseudo
-      │ └─TableRowIDScan(Probe)	cop[tikv]	table:t4	keep order:false, stats:pseudo
-      └─TableReader(Probe)	root		data:Selection
-        └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-          └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+      ├─TableReader(Build)	root		data:Selection
+      │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
+      │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
+      └─IndexLookUp(Probe)	root		
+        ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+        │ └─IndexRangeScan	cop[tikv]	table:t1, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
+        └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t4, t2, t3) */ * from (t1 join t2 on t1.a=t2.a) join (t3 join t4 on t3.a=t4.a) on t2.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
@@ -1599,13 +1612,13 @@ IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetes
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
   │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
   └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
-    ├─IndexLookUp(Build)	root		
-    │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-    │ │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
-    │ └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
-    └─TableReader(Probe)	root		data:Selection
-      └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-        └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+    ├─TableReader(Build)	root		data:Selection
+    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+    │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+    └─IndexLookUp(Probe)	root		
+      ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
+      │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+      └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t1) */ * from ((select t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t8.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
@@ -1757,18 +1770,19 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner_
 explain format='plan_tree' select /*+ leading(t2, t3) */ * from ((select t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t8.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a) eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t1.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t1.a, inner key:planner__core__casetest__rule__rule_join_reorder.t2.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a), eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t4.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
   │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t8.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t8.a)
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
     │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
     └─HashJoin(Probe)	root		CARTESIAN inner join
-      ├─TableReader(Build)	root		data:Selection
-      │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-      │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
+      ├─IndexLookUp(Build)	root		
+      │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
+      │ │ └─IndexRangeScan	cop[tikv]	table:t2, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)], keep order:false, stats:pseudo
+      │ └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
       └─HashJoin(Probe)	root		CARTESIAN inner join
         ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t5.a)]
         │ ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.b, planner__core__casetest__rule__rule_join_reorder.t7.b)]
@@ -1780,10 +1794,9 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner_
         │ │     └─TableFullScan	cop[tikv]	table:t6	keep order:false, stats:pseudo
         │ └─IndexReader(Probe)	root		index:IndexFullScan
         │   └─IndexFullScan	cop[tikv]	table:t5, index:a(a)	keep order:false, stats:pseudo
-        └─IndexLookUp(Probe)	root		
-          ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
-          │ └─IndexRangeScan	cop[tikv]	table:t8, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
-          └─TableRowIDScan(Probe)	cop[tikv]	table:t8	keep order:false, stats:pseudo
+        └─TableReader(Probe)	root		data:Selection
+          └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
+            └─TableFullScan	cop[tikv]	table:t8	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t4, t1) */ * from ((select t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t8.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
@@ -1816,18 +1829,19 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner_
 explain format='plan_tree' select /*+ leading(t3, t1) */ * from ((select t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t8.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t1.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
   │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t8.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t1.a), eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t8.a)
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a) eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
     │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
     └─HashJoin(Probe)	root		CARTESIAN inner join
-      ├─TableReader(Build)	root		data:Selection
-      │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-      │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+      ├─IndexLookUp(Build)	root		
+      │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+      │ │ └─IndexRangeScan	cop[tikv]	table:t1, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
+      │ └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
       └─HashJoin(Probe)	root		CARTESIAN inner join
         ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t5.a)]
         │ ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.b, planner__core__casetest__rule__rule_join_reorder.t7.b)]
@@ -1839,10 +1853,9 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner_
         │ │     └─TableFullScan	cop[tikv]	table:t6	keep order:false, stats:pseudo
         │ └─IndexReader(Probe)	root		index:IndexFullScan
         │   └─IndexFullScan	cop[tikv]	table:t5, index:a(a)	keep order:false, stats:pseudo
-        └─IndexLookUp(Probe)	root		
-          ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
-          │ └─IndexRangeScan	cop[tikv]	table:t8, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
-          └─TableRowIDScan(Probe)	cop[tikv]	table:t8	keep order:false, stats:pseudo
+        └─TableReader(Probe)	root		data:Selection
+          └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
+            └─TableFullScan	cop[tikv]	table:t8	keep order:false, stats:pseudo
 explain format='plan_tree' select * from ((select /*+ leading(t5) */ t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
 HashJoin	root		CARTESIAN inner join
@@ -1930,18 +1943,21 @@ HashJoin	root		CARTESIAN inner join
         └─IndexRangeScan	cop[tikv]	table:t5, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t5.a, planner__core__casetest__rule__rule_join_reorder.t6.a)], keep order:false, stats:pseudo
 explain format='plan_tree' select * from ((select /*+ leading(t6, t8, t7) */ t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-│   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t1.a)]
-  ├─TableReader(Build)	root		data:Selection
-  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-  │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
-    ├─TableReader(Build)	root		data:Selection
-    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
-    │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
+MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t1.a, right key:planner__core__casetest__rule__rule_join_reorder.t2.a
+├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
+│ └─IndexLookUp	root		
+│   ├─IndexFullScan(Build)	cop[tikv]	table:t2, index:a(a)	keep order:true, stats:pseudo
+│   └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
+└─MergeJoin(Probe)	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t4.a, right key:planner__core__casetest__rule__rule_join_reorder.t1.a
+  ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b
+  │ └─IndexLookUp	root		
+  │   ├─IndexFullScan(Build)	cop[tikv]	table:t1, index:a(a)	keep order:true, stats:pseudo
+  │   └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t8.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t8.a)
+    ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
+    │ └─IndexLookUp	root		
+    │   ├─IndexFullScan(Build)	cop[tikv]	table:t4, index:a(a)	keep order:true, stats:pseudo
+    │   └─TableRowIDScan(Probe)	cop[tikv]	table:t4	keep order:false, stats:pseudo
     └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t5.a)]
       ├─IndexReader(Build)	root		index:IndexFullScan
       │ └─IndexFullScan	cop[tikv]	table:t5, index:a(a)	keep order:false, stats:pseudo
@@ -1953,9 +1969,10 @@ HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_re
           ├─TableReader(Build)	root		data:Selection
           │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.b))
           │   └─TableFullScan	cop[tikv]	table:t6	keep order:false, stats:pseudo
-          └─TableReader(Probe)	root		data:Selection
-            └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
-              └─TableFullScan	cop[tikv]	table:t8	keep order:false, stats:pseudo
+          └─IndexLookUp(Probe)	root		
+            ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
+            │ └─IndexRangeScan	cop[tikv]	table:t8, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+            └─TableRowIDScan(Probe)	cop[tikv]	table:t8	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t3) */ * from ((select /*+ leading(t5) */ t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
 MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t1.a, right key:planner__core__casetest__rule__rule_join_reorder.t2.a
@@ -1991,21 +2008,51 @@ MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_re
 explain format='plan_tree' select /*+ leading(t3, t1) */ * from ((select /*+ leading(t7) */ t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t8.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t1.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
   │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t8.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t1.a), eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t8.a)
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a) eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
     │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
+    └─HashJoin(Probe)	root		CARTESIAN inner join
+      ├─IndexLookUp(Build)	root		
+      │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
+      │ │ └─IndexRangeScan	cop[tikv]	table:t1, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
+      │ └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+      └─HashJoin(Probe)	root		CARTESIAN inner join
+        ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t5.a)]
+        │ ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t7.b, planner__core__casetest__rule__rule_join_reorder.t6.b)]
+        │ │ ├─TableReader(Build)	root		data:Selection
+        │ │ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t7.b))
+        │ │ │   └─TableFullScan	cop[tikv]	table:t7	keep order:false, stats:pseudo
+        │ │ └─TableReader(Probe)	root		data:Selection
+        │ │   └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.b))
+        │ │     └─TableFullScan	cop[tikv]	table:t6	keep order:false, stats:pseudo
+        │ └─IndexReader(Probe)	root		index:IndexFullScan
+        │   └─IndexFullScan	cop[tikv]	table:t5, index:a(a)	keep order:false, stats:pseudo
+        └─TableReader(Probe)	root		data:Selection
+          └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
+            └─TableFullScan	cop[tikv]	table:t8	keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ leading(t3, t1, t2) */ * from ((select /*+ leading(t6, t7) */ t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
+id	task	access object	operator info
+Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t8.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t8.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t1.a), eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t8.a)
+  ├─TableReader(Build)	root		data:Selection
+  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
+  │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
+    ├─TableReader(Build)	root		data:Selection
+    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
+    │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
     └─HashJoin(Probe)	root		CARTESIAN inner join
       ├─TableReader(Build)	root		data:Selection
       │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
       │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
       └─HashJoin(Probe)	root		CARTESIAN inner join
         ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t5.a)]
-        │ ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t7.b, planner__core__casetest__rule__rule_join_reorder.t6.b)]
+        │ ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.b, planner__core__casetest__rule__rule_join_reorder.t7.b)]
         │ │ ├─TableReader(Build)	root		data:Selection
         │ │ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t7.b))
         │ │ │   └─TableFullScan	cop[tikv]	table:t7	keep order:false, stats:pseudo
@@ -2018,65 +2065,38 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner_
           ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
           │ └─IndexRangeScan	cop[tikv]	table:t8, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
           └─TableRowIDScan(Probe)	cop[tikv]	table:t8	keep order:false, stats:pseudo
-explain format='plan_tree' select /*+ leading(t3, t1, t2) */ * from ((select /*+ leading(t6, t7) */ t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
-id	task	access object	operator info
-Projection	root		planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t8.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a) eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
-  ├─TableReader(Build)	root		data:Selection
-  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
-  │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
-  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t2.a, inner key:planner__core__casetest__rule__rule_join_reorder.t1.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a)
-    ├─TableReader(Build)	root		data:Selection
-    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-    │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-    └─HashJoin(Probe)	root		CARTESIAN inner join
-      ├─IndexLookUp(Build)	root		
-      │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-      │ │ └─IndexRangeScan	cop[tikv]	table:t1, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)], keep order:false, stats:pseudo
-      │ └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
-      └─HashJoin(Probe)	root		CARTESIAN inner join
-        ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t5.a)]
-        │ ├─HashJoin(Build)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t6.b, planner__core__casetest__rule__rule_join_reorder.t7.b)]
-        │ │ ├─TableReader(Build)	root		data:Selection
-        │ │ │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t7.b))
-        │ │ │   └─TableFullScan	cop[tikv]	table:t7	keep order:false, stats:pseudo
-        │ │ └─TableReader(Probe)	root		data:Selection
-        │ │   └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.b))
-        │ │     └─TableFullScan	cop[tikv]	table:t6	keep order:false, stats:pseudo
-        │ └─IndexReader(Probe)	root		index:IndexFullScan
-        │   └─IndexFullScan	cop[tikv]	table:t5, index:a(a)	keep order:false, stats:pseudo
-        └─TableReader(Probe)	root		data:Selection
-          └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
-            └─TableFullScan	cop[tikv]	table:t8	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t3, t4) */ * from ((select /*+ leading(t5, t7, t8) */ t8.a, t8.b from t8, t7, t6, t5 where t5.a = t6.a and t6.b=t7.b) t3 join t4 on t3.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a;
 id	task	access object	operator info
-HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a)]
-├─TableReader(Build)	root		data:Selection
-│ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a))
-│   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-└─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t1.a)]
-  ├─TableReader(Build)	root		data:Selection
-  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
-  │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)]
-    ├─TableReader(Build)	root		data:Selection
-    │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a))
-    │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
-    └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t6.a, inner key:planner__core__casetest__rule__rule_join_reorder.t5.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t5.a), eq(planner__core__casetest__rule__rule_join_reorder.t6.b, planner__core__casetest__rule__rule_join_reorder.t7.b)
+MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t1.a, right key:planner__core__casetest__rule__rule_join_reorder.t2.a
+├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b
+│ └─IndexLookUp	root		
+│   ├─IndexFullScan(Build)	cop[tikv]	table:t2, index:a(a)	keep order:true, stats:pseudo
+│   └─TableRowIDScan(Probe)	cop[tikv]	table:t2	keep order:false, stats:pseudo
+└─MergeJoin(Probe)	root		inner join, left key:planner__core__casetest__rule__rule_join_reorder.t4.a, right key:planner__core__casetest__rule__rule_join_reorder.t1.a
+  ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b
+  │ └─IndexLookUp	root		
+  │   ├─IndexFullScan(Build)	cop[tikv]	table:t1, index:a(a)	keep order:true, stats:pseudo
+  │   └─TableRowIDScan(Probe)	cop[tikv]	table:t1	keep order:false, stats:pseudo
+  └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t8.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t8.a)
+    ├─Projection(Build)	root		planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b
+    │ └─IndexLookUp	root		
+    │   ├─IndexFullScan(Build)	cop[tikv]	table:t4, index:a(a)	keep order:true, stats:pseudo
+    │   └─TableRowIDScan(Probe)	cop[tikv]	table:t4	keep order:false, stats:pseudo
+    └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t7.b, planner__core__casetest__rule__rule_join_reorder.t6.b) eq(planner__core__casetest__rule__rule_join_reorder.t5.a, planner__core__casetest__rule__rule_join_reorder.t6.a)]
       ├─TableReader(Build)	root		data:Selection
       │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t6.b))
       │   └─TableFullScan	cop[tikv]	table:t6	keep order:false, stats:pseudo
       └─HashJoin(Probe)	root		CARTESIAN inner join
-        ├─TableReader(Build)	root		data:Selection
-        │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
-        │   └─TableFullScan	cop[tikv]	table:t8	keep order:false, stats:pseudo
+        ├─IndexLookUp(Build)	root		
+        │ ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t8.a))
+        │ │ └─IndexRangeScan	cop[tikv]	table:t8, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t8.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+        │ └─TableRowIDScan(Probe)	cop[tikv]	table:t8	keep order:false, stats:pseudo
         └─HashJoin(Probe)	root		CARTESIAN inner join
           ├─TableReader(Build)	root		data:Selection
           │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t7.b))
           │   └─TableFullScan	cop[tikv]	table:t7	keep order:false, stats:pseudo
-          └─IndexReader(Probe)	root		index:Selection
-            └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t5.a))
-              └─IndexRangeScan	cop[tikv]	table:t5, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t5.a, planner__core__casetest__rule__rule_join_reorder.t6.a)], keep order:false, stats:pseudo
+          └─IndexReader(Probe)	root		index:IndexFullScan
+            └─IndexFullScan	cop[tikv]	table:t5, index:a(a)	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(tx, t1, t3) */ * from t1, (select * from t2) tx, t3 where t1.a=tx.a and tx.a=t3.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b
@@ -6397,7 +6417,7 @@ Warning	1815	We can only use one leading hint at most, when multiple leading hin
 explain format='plan_tree' select /*+ leading(t3, t4, t5, t6) */ * from t2 right join (t1 join t3 on t1.a=t3.a join t4 on t3.b = t4.b) on t2.b=t1.b join t5 on t2.a = t5.a join t6 on t5.b=t6.b;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t5.a, planner__core__casetest__rule__rule_join_reorder.t5.b, planner__core__casetest__rule__rule_join_reorder.t6.a, planner__core__casetest__rule__rule_join_reorder.t6.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t1.a) eq(planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t1.b)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t1.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t3.a), eq(planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.b)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.b))
   │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
@@ -6415,11 +6435,13 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t2.a, planner_
         │   └─TableFullScan	cop[tikv]	table:t5	keep order:false, stats:pseudo
         └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.b, planner__core__casetest__rule__rule_join_reorder.t4.b)]
           ├─TableReader(Build)	root		data:Selection
-          │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.b))
-          │   └─TableFullScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
-          └─TableReader(Probe)	root		data:Selection
-            └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.b))
-              └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
+          │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.b))
+          │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
+          └─IndexLookUp(Probe)	root		
+            ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
+            │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t1.a)], keep order:false, stats:pseudo
+            └─Selection(Probe)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.b))
+              └─TableRowIDScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
 explain format='plan_tree' select /*+ leading(t2) hash_join(t2) */ * from t left join t1 on t.a = t1.a right join t2 on t1.b = t2.b join t3 on t2.b = t3.b ;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t.a, planner__core__casetest__rule__rule_join_reorder.t.b, planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b
@@ -7685,7 +7707,7 @@ HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_re
 explain format='plan_tree' select /*+ leading(sub) */ * from t1 join t2 on t1.a=t2.a join (select /*+ leading(t3, t5, t4) */ t3.a, t3.b from t3 join t4 on t3.a=t4.a join t5 on t4.b=t5.b) sub on t2.b=sub.b and t1.a=sub.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t1.b, planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t2.b, planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t3.b
-└─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t2.a, planner__core__casetest__rule__rule_join_reorder.t1.a) eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t1.a)]
+└─IndexHashJoin	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t1.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t2.a), eq(planner__core__casetest__rule__rule_join_reorder.t1.a, planner__core__casetest__rule__rule_join_reorder.t3.a)
   ├─TableReader(Build)	root		data:Selection
   │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t1.a))
   │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
@@ -7693,7 +7715,7 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner_
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t2.b))
     │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-    └─IndexHashJoin(Probe)	root		inner join, inner:HashJoin, outer key:planner__core__casetest__rule__rule_join_reorder.t4.a, inner key:planner__core__casetest__rule__rule_join_reorder.t3.a, equal cond:eq(planner__core__casetest__rule__rule_join_reorder.t4.a, planner__core__casetest__rule__rule_join_reorder.t3.a), eq(planner__core__casetest__rule__rule_join_reorder.t4.b, planner__core__casetest__rule__rule_join_reorder.t5.b)
+    └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a) eq(planner__core__casetest__rule__rule_join_reorder.t5.b, planner__core__casetest__rule__rule_join_reorder.t4.b)]
       ├─TableReader(Build)	root		data:Selection
       │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.a)), not(isnull(planner__core__casetest__rule__rule_join_reorder.t4.b))
       │   └─TableFullScan	cop[tikv]	table:t4	keep order:false, stats:pseudo
@@ -7703,7 +7725,7 @@ Projection	root		planner__core__casetest__rule__rule_join_reorder.t1.a, planner_
         │   └─TableFullScan	cop[tikv]	table:t5	keep order:false, stats:pseudo
         └─IndexLookUp(Probe)	root		
           ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.a))
-          │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t4.a)], keep order:false, stats:pseudo
+          │ └─IndexRangeScan	cop[tikv]	table:t3, index:a(a)	range: decided by [eq(planner__core__casetest__rule__rule_join_reorder.t3.a, planner__core__casetest__rule__rule_join_reorder.t1.a)], keep order:false, stats:pseudo
           └─Selection(Probe)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_join_reorder.t3.b))
             └─TableRowIDScan	cop[tikv]	table:t3	keep order:false, stats:pseudo
 drop table if exists t1, t2, t3, t4, tt;

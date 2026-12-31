@@ -766,9 +766,9 @@ CTE_1	root		Recursive CTE
 ├─CTEFullScan(Seed Part)	root	CTE:cte	data:CTE_0
 └─HashJoin(Recursive Part)	root		inner join, equal:[eq(Column, Column)]
   ├─Selection(Build)	root		not(isnull(Column))
-  │ └─CTEFullScan	root	CTE:cte	data:CTE_0
+  │ └─CTETable	root		Scan on CTE_1
   └─Selection(Probe)	root		not(isnull(Column))
-    └─CTETable	root		Scan on CTE_1
+    └─CTEFullScan	root	CTE:cte	data:CTE_0
 CTE_0	root		Non-Recursive CTE
 └─Union(Seed Part)	root		
   ├─Projection	root		1->Column
@@ -786,9 +786,9 @@ CTE_1	root		Recursive CTE
 ├─CTEFullScan(Seed Part)	root	CTE:cte	data:CTE_0
 └─HashJoin(Recursive Part)	root		inner join, equal:[eq(Column, Column)]
   ├─Selection(Build)	root		not(isnull(Column))
-  │ └─CTEFullScan	root	CTE:cte	data:CTE_0
+  │ └─CTETable	root		Scan on CTE_1
   └─Selection(Probe)	root		not(isnull(Column))
-    └─CTETable	root		Scan on CTE_1
+    └─CTEFullScan	root	CTE:cte	data:CTE_0
 CTE_0	root		Non-Recursive CTE
 └─Union(Seed Part)	root		
   ├─Projection	root		1->Column
@@ -838,9 +838,9 @@ CTE_1	root		Recursive CTE
 │ └─TableFullScan	cop[tikv]	table:test	keep order:false, stats:pseudo
 └─HashJoin(Recursive Part)	root		inner join, equal:[eq(planner__core__casetest__physicalplantest__physical_plan.test.a, planner__core__casetest__physicalplantest__physical_plan.test.a)]
   ├─Selection(Build)	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
-  │ └─CTEFullScan	root	CTE:cte	data:CTE_0
+  │ └─CTETable	root		Scan on CTE_1
   └─Selection(Probe)	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
-    └─CTETable	root		Scan on CTE_1
+    └─CTEFullScan	root	CTE:cte	data:CTE_0
 CTE_0	root		Non-Recursive CTE
 └─TableReader(Seed Part)	root		data:TableFullScan
   └─TableFullScan	cop[tikv]	table:test	keep order:false, stats:pseudo
