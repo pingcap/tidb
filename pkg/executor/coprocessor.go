@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/coprocessor"
+	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -70,6 +71,16 @@ func NewCoprocessorDAGHandler(sctx sessionctx.Context) *CoprocessorDAGHandler {
 
 // HandleRequest handles the coprocessor request.
 func (h *CoprocessorDAGHandler) HandleRequest(ctx context.Context, req *coprocessor.Request) (resp *coprocessor.Response) {
+	if req.GetTp() == kv.ReqTypeTiDBKill {
+		// The first attempt may already have interrupted the target query.
+		if req.GetContext().GetIsRetryRequest() {
+			return h.buildErrorResponse(errors.NewNoStackError("remote KILL retry is not supported; the first attempt's outcome is unknown"))
+		}
+		if err := handleRemoteKillRequest(ctx, h.sctx, req.GetData()); err != nil {
+			return h.buildErrorResponse(err)
+		}
+		return &coprocessor.Response{}
+	}
 	ctx = copHandlerCtx(ctx, req)
 
 	e, err := h.buildDAGExecutor(ctx, req)
@@ -166,6 +177,8 @@ func (h *CoprocessorDAGHandler) buildResponseAndSendToStream(chk *chunk.Chunk, t
 	return nil
 }
 
+var errLegacyKill = errors.NewNoStackError("legacy KILL is unsupported across versions. Run KILL on the target TiDB instance")
+
 func (h *CoprocessorDAGHandler) buildDAGExecutor(ctx context.Context, req *coprocessor.Request) (exec.Executor, error) {
 	if req.GetTp() != kv.ReqTypeDAG {
 		return nil, errors.Errorf("unsupported request type %d", req.GetTp())
@@ -175,6 +188,9 @@ func (h *CoprocessorDAGHandler) buildDAGExecutor(ctx context.Context, req *copro
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	if len(req.Ranges) == 0 && len(dagReq.Executors) == 1 && dagReq.Executors[0].GetTp() == tipb.ExecType_TypeKill {
+		return nil, errLegacyKill
+	}
 
 	if dagReq.User != nil {
 		pm := privilege.GetPrivilegeManager(h.sctx)
@@ -183,12 +199,17 @@ func (h *CoprocessorDAGHandler) buildDAGExecutor(ctx context.Context, req *copro
 				Username: dagReq.User.UserName,
 				Hostname: dagReq.User.UserHost,
 			}
-			authName, authHost, success := pm.MatchIdentity(ctx, dagReq.User.UserName, dagReq.User.UserHost, false)
-			if success && pm.GetAuthWithoutVerification(authName, authHost) {
-				h.sctx.GetSessionVars().User.AuthUsername = authName
-				h.sctx.GetSessionVars().User.AuthHostname = authHost
-				h.sctx.GetSessionVars().ActiveRoles = pm.GetDefaultRoles(ctx, authName, authHost)
+			// UserHost keeps the legacy client-host wire semantics. Resolve it to
+			// the authenticated account before loading the destination session.
+			// GetAuthWithoutVerification must use the matched account host, rather
+			// than the client host, to avoid a spurious error for wildcard users.
+			authName, authHost, matched := pm.MatchIdentity(ctx, dagReq.User.UserName, dagReq.User.UserHost, false)
+			if !matched || !pm.GetAuthWithoutVerification(authName, authHost) {
+				return nil, errors.Errorf("cannot resolve identity %s@%s for cluster request", dagReq.User.UserName, dagReq.User.UserHost)
 			}
+			h.sctx.GetSessionVars().User.AuthUsername = authName
+			h.sctx.GetSessionVars().User.AuthHostname = authHost
+			h.sctx.GetSessionVars().ActiveRoles = pm.GetDefaultRoles(ctx, authName, authHost)
 		}
 	}
 
@@ -268,6 +289,11 @@ func (h *CoprocessorDAGHandler) buildStreamResponse(chunk *tipb.Chunk) *coproces
 }
 
 func (*CoprocessorDAGHandler) buildErrorResponse(err error) *coprocessor.Response {
+	if err == errLegacyKill {
+		// TiDB v8.5.6 panics when logging OtherError for a task without ranges.
+		// A message-only RegionError is returned to the TiDB caller without retries.
+		return &coprocessor.Response{RegionError: &errorpb.Error{Message: err.Error()}}
+	}
 	return &coprocessor.Response{
 		OtherError: errors.ErrorStack(err),
 	}

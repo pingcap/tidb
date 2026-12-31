@@ -582,7 +582,7 @@ drop view if exists seq1;
 create sequence seq1;
 create temporary table seq1 (a int);
 show create sequence seq1;
-Table	Create Table
+Sequence	Create Sequence
 seq1	CREATE SEQUENCE `seq1` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
 drop sequence seq1;
 show create sequence seq1;
@@ -891,6 +891,7 @@ vec_l2_distance
 vec_l2_norm
 vec_negative_inner_product
 version
+version_with_update
 vitess_hash
 week
 weekday

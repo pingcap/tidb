@@ -210,6 +210,9 @@ func (e *PurgeMaterializedViewLogExec) executePurgeMaterializedViewLog(
 ) (err error) {
 	purgeStart := time.Now()
 	vars := e.Ctx().GetSessionVars()
+	if err := checkWriteAllowed(vars); err != nil {
+		return err
+	}
 	isInternalSQL := vars.InRestrictedSQL
 	purgeMethod, err := validatePurgeMaterializedViewLogStmt(stmt, isInternalSQL)
 	if err != nil {
@@ -272,6 +275,9 @@ func (e *PurgeMaterializedViewLogExec) executePurgeMaterializedViewLog(
 		}
 	}()
 
+	if !vardef.IsMDLEnabled() {
+		return errors.New("PURGE MATERIALIZED VIEW LOG requires tidb_enable_metadata_lock to be ON")
+	}
 	// The purge-info row lock and checkpoint are kept in this transaction.
 	purgeSctx, err := e.GetSysSession()
 	if err != nil {

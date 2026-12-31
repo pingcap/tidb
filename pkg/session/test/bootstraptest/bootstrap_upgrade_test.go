@@ -1390,13 +1390,16 @@ func TestUpgradeMaterializedViewBootstrap(t *testing.T) {
 		t.Skip("Skip this case because there is no upgrade in the first release of next-gen kernel")
 	}
 
-	for _, previousVersion := range []int{315, 320} {
+	for _, previousVersion := range []int{315, 320, 323, 324} {
 		t.Run(fmt.Sprintf("from_%d", previousVersion), func(t *testing.T) {
 			store, dom := session.CreateStoreAndBootstrap(t)
 			defer func() { require.NoError(t, store.Close()) }()
 
 			tk := testkit.NewTestKit(t, store)
-			tables := []string{"tidb_mview_fast_refresh_source_info"}
+			tables := []string{"tidb_mvservice_schedule_sync_state"}
+			if previousVersion < 321 {
+				tables = append(tables, "tidb_mview_fast_refresh_source_info")
+			}
 			if previousVersion < 316 {
 				tables = append(tables,
 					"tidb_mview_refresh_info",
@@ -1939,41 +1942,6 @@ func TestUpgradeVersion284EnableTxnFile(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestDefaultAnalyzeBackgroundOnlyAffectsFreshBootstrap(t *testing.T) {
-	store, dom := session.CreateStoreAndBootstrap(t)
-	defer func() { require.NoError(t, store.Close()) }()
-
-	defaultGroup, ok := dom.InfoSchema().ResourceGroupByName(ast.NewCIStr("default"))
-	require.True(t, ok)
-	require.NotNil(t, defaultGroup.Background)
-	require.Equal(t, []string{kv.InternalTxnStats}, defaultGroup.Background.JobTypes)
-	require.Zero(t, defaultGroup.Background.ResourceUtilLimit)
-
-	// Next-gen has no upgrade path in its first release; skip the upgrade-only check below.
-	if kerneltype.IsNextGen() {
-		dom.Close()
-		return
-	}
-
-	upgradeFromVersion := session.CurrentBootstrapVersion - 1
-	txn, err := store.Begin()
-	require.NoError(t, err)
-	m := meta.NewMutator(txn)
-	require.NoError(t, m.DropResourceGroup(meta.DefaultGroupMeta4Test().ID))
-	require.NoError(t, m.FinishBootstrap(upgradeFromVersion))
-	require.NoError(t, txn.Commit(context.Background()))
-	store.SetOption(session.StoreBootstrappedKey, nil)
-	dom.Close()
-
-	domUpgraded, err := session.BootstrapSession(store)
-	require.NoError(t, err)
-	defer domUpgraded.Close()
-	defaultGroup, ok = domUpgraded.InfoSchema().ResourceGroupByName(ast.NewCIStr("default"))
-	require.True(t, ok)
-	// The upgrade path should not backfill the fresh-bootstrap background setting.
-	require.Nil(t, defaultGroup.Background)
 }
 
 func testMaskingPolicyUpgrade(t *testing.T) {

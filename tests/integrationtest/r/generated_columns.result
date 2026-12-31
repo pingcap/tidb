@@ -262,6 +262,17 @@ EXPLAIN format = 'plan_tree' SELECT c, a FROM tu WHERE c in(1, 2, 3);
 id	task	access object	operator info
 Projection	root		generated_columns.tu.c, generated_columns.tu.a
 └─Batch_Point_Get	root	table:tu, index:uk(c)	keep order:false, desc:false
+DROP TABLE IF EXISTS tzero;
+CREATE TABLE tzero (id INT PRIMARY KEY, a DOUBLE, g DOUBLE AS (ATAN2(a, -1)) VIRTUAL, KEY idx(g));
+INSERT INTO tzero (id, a) VALUES (1, -0.0e0);
+SELECT id FROM tzero FORCE INDEX(idx) WHERE g = PI();
+id
+1
+SELECT id FROM tzero IGNORE INDEX(idx) WHERE g = PI();
+id
+1
+ADMIN CHECK TABLE tzero;
+DROP TABLE tzero;
 set @@sql_mode=default;
 drop table if exists t1;
 create table t1(a int);

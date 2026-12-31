@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
@@ -421,7 +422,7 @@ func OptimizeForForeignKeyCascade(ctx context.Context, sctx planctx.PlanContext,
 	if err != nil {
 		return nil, err
 	}
-	if err := core.CheckTableLock(sctx, is, builder.GetVisitInfo()); err != nil {
+	if err := core.CheckTableLock(sctx, temptable.DetachLocalTemporaryTableInfoSchema(is), builder.GetVisitInfo()); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -544,7 +545,7 @@ func buildAndOptimizeLogicalPlanRound(
 			return nil, nil, false, err
 		}
 
-		if err := core.CheckTableMode(node); err != nil {
+		if err := core.CheckTableMode(node, builder.GetTableModeCheckTables()...); err != nil {
 			return nil, nil, false, err
 		}
 		*checked = true
@@ -891,10 +892,13 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	// which are not reset by restoreLogicalPlanBuildCtx. Evaluating enabled()
 	// upfront ensures each round's eligibility is determined solely by the
 	// original build's signals.
-	enabledRounds := make([]alternativeRound, 0, len(alternativeRounds))
-	for _, round := range alternativeRounds {
-		if round.enabled(sessVars) {
-			enabledRounds = append(enabledRounds, round)
+	var enabledRounds []alternativeRound
+	if !sessVars.StmtCtx.SkipAlternativeLogicalPlans {
+		enabledRounds = make([]alternativeRound, 0, len(alternativeRounds))
+		for _, round := range alternativeRounds {
+			if round.enabled(sessVars) {
+				enabledRounds = append(enabledRounds, round)
+			}
 		}
 	}
 	var lastAltRoundErr error
@@ -1022,6 +1026,11 @@ func setVarHintChecker(varName, hint string) (ok bool, warning error) {
 	sysVar := variable.GetSysVar(varName)
 	if sysVar == nil { // no such a variable
 		return false, plannererrors.ErrUnresolvedHintName.FastGenByArgs(varName, hint)
+	}
+	// SET_VAR applies after Preprocess, so toggling FOR SHARE mode variables here
+	// would desynchronize statement lock mode from Preprocess validation and privileges.
+	if sysVar.Name == vardef.TiDBEnableSelectForShare || sysVar.Name == vardef.TiDBEnableSharedLockPromotion {
+		return false, plannererrors.ErrNotHintUpdatable.FastGenByArgs(varName)
 	}
 	if !sysVar.IsHintUpdatableVerified {
 		warning = plannererrors.ErrNotHintUpdatable.FastGenByArgs(varName)

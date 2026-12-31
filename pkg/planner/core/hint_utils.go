@@ -24,6 +24,24 @@ import (
 	h "github.com/pingcap/tidb/pkg/util/hint"
 )
 
+func hasHintedSkipScan(plan base.PhysicalPlan) bool {
+	switch p := plan.(type) {
+	case nil:
+		return false
+	case *physicalop.PhysicalIndexScan:
+		return p.SkipScanHinted
+	case *physicalop.PhysicalTableScan:
+		return p.SkipScanHinted
+	case *physicalop.PhysicalIndexReader:
+		return hasHintedSkipScan(p.IndexPlan)
+	case *physicalop.PhysicalTableReader:
+		return hasHintedSkipScan(p.TablePlan)
+	case *physicalop.PhysicalCTE:
+		return hasHintedSkipScan(p.SeedPlan) || hasHintedSkipScan(p.RecurPlan)
+	}
+	return slices.ContainsFunc(plan.Children(), hasHintedSkipScan)
+}
+
 // GenHintsFromFlatPlan generates hints from a FlatPhysicalPlan.
 func GenHintsFromFlatPlan(flat *FlatPhysicalPlan) []*ast.TableOptimizerHint {
 	if len(flat.Main) == 0 {

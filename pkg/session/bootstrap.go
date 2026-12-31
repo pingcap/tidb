@@ -30,7 +30,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -45,7 +44,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
-	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -350,6 +348,9 @@ var (
 	systemTablesOfMaterializedViewRefreshSourceNextGenVersion = []TableBasicInfo{
 		{ID: metadef.TiDBMViewFastRefreshSourceInfoTableID, Name: metadef.TiDBMViewFastRefreshSourceInfoTableName, SQL: metadef.CreateTiDBMViewFastRefreshSourceInfoTable},
 	}
+	systemTablesOfMVServiceScheduleSyncStateNextGenVersion = []TableBasicInfo{
+		{ID: metadef.TiDBMVServiceScheduleSyncStateTableID, Name: metadef.TiDBMVServiceScheduleSyncStateTableName, SQL: metadef.CreateTiDBMVServiceScheduleSyncStateTable},
+	}
 	// systemTablesOfStorageClassTransitionNextGenVersion contains the durable
 	// operation table used by the NextGen storage-class transition poller.
 	systemTablesOfStorageClassTransitionNextGenVersion = []TableBasicInfo{
@@ -383,6 +384,9 @@ var versionedBootstrapSchemas = []versionedBootstrapSchema{
 	{ver: meta.MaterializedViewRefreshSourceNextGenBootTableVersion, databases: []DatabaseBasicInfo{
 		{ID: metadef.SystemDatabaseID, Name: mysql.SystemDB, Tables: systemTablesOfMaterializedViewRefreshSourceNextGenVersion},
 	}},
+	{ver: meta.MVServiceScheduleSyncStateNextGenBootTableVersion, databases: []DatabaseBasicInfo{
+		{ID: metadef.SystemDatabaseID, Name: mysql.SystemDB, Tables: systemTablesOfMVServiceScheduleSyncStateNextGenVersion},
+	}},
 }
 
 // checkBootstrapSchemaDeployment validates the system schema layout and reports
@@ -401,9 +405,6 @@ func checkBootstrapSchemaDeployment(m meta.Reader) (classicBootstrapped bool, er
 		return false, errors.Trace(err)
 	}
 
-	if systemDB == nil && bootstrapVer > notBootstrapped && !deploymode.IsStarter() {
-		return false, errors.Errorf("the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode=\"starter\"); bootstrap version is %d, configured deploy-mode is %q", bootstrapVer, deploymode.Get())
-	}
 	if classicMySQLDBID != 0 && systemDB != nil {
 		return false, errors.Errorf("both reserved-ID and legacy-ID mysql databases exist: reserved ID %d, legacy ID %d; resolve the mixed system schema layout before starting NextGen TiDB", systemDB.ID, classicMySQLDBID)
 	}
@@ -482,10 +483,6 @@ func doDDLWorks(s sessionapi.Session) {
 	mustExecute(s, metadef.CreateSchemaUnusedIndexesView)
 	// Create a test database.
 	mustExecute(s, "CREATE DATABASE IF NOT EXISTS test")
-	// Only mark stats requests as background here; the effective background CPU cap is controlled
-	// by bg-cpu-throttle-threshold and fg-cpu-throttle-threshold.
-	mustExecute(s, "ALTER RESOURCE GROUP %n BACKGROUND=(TASK_TYPES=%?)",
-		resourcegroup.DefaultResourceGroupName, kv.InternalTxnStats)
 }
 
 func checkSystemTableConstraint(tblInfo *model.TableInfo) error {

@@ -92,6 +92,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
 	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze"
+	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	handleutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	kvstore "github.com/pingcap/tidb/pkg/store"
@@ -249,6 +250,10 @@ type Domain struct {
 	// extWorkloadMgr coordinates background workloads such as TTL with the
 	// external workload controller in Starter deployments.
 	extWorkloadMgr extworkload.Manager
+
+	// newAutoAnalyzeDispatcher creates the dispatcher that the stats handle uses to run
+	// auto-analyze statements as DXF tasks. It is nil when the statements run on this node only.
+	newAutoAnalyzeDispatcher exec.NewDispatcherFunc
 }
 
 var _ sqlsvrapi.Server = (*Domain)(nil)
@@ -457,6 +462,7 @@ func (*Domain) GetScope(string) vardef.ScopeFlag {
 // Reload reloads InfoSchema.
 // It's public in order to do the test.
 func (do *Domain) Reload() error {
+	failpoint.InjectCall("beforeDomainReload")
 	return do.isSyncer.Reload()
 }
 
@@ -935,7 +941,7 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	sysFac := func() (pools.Resource, error) {
 		return do.sysExecutorFactory(do)
 	}
-	sysCtxPool := pools.NewResourcePool(sysFac, 512, 512, resourceIdleTimeout)
+	sysCtxPool := pools.NewResourcePool(sysFac, 1024, 1024, resourceIdleTimeout)
 
 	// start the ddl after the domain reload, avoiding some internal sql running before infoSchema construction.
 	err := do.ddl.Start(startMode, sysCtxPool)
@@ -1045,6 +1051,15 @@ func (do *Domain) GetKSGlobalVarAccessor(targetKS string) (variable.GlobalVarAcc
 	return mgr.GlobalVarAccessor(), nil
 }
 
+// GetKSServerInfoSyncer returns the syncer of the server info in the given keyspace.
+func (do *Domain) GetKSServerInfoSyncer(targetKS string) (*serverinfo.Syncer, error) {
+	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return mgr.ServerInfoSyncer(), nil
+}
+
 // GetKSSessPool returns the session pool for the given keyspace.
 func (do *Domain) GetKSSessPool(targetKS string) (util.DestroyableSessionPool, error) {
 	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
@@ -1084,6 +1099,12 @@ func (do *Domain) SetOnClose(onClose func()) {
 // background components that coordinate work with an external controller.
 func (do *Domain) SetExternalWorkloadManager(manager extworkload.Manager) {
 	do.extWorkloadMgr = manager
+}
+
+// SetAutoAnalyzeDispatcher installs the function that creates the dispatcher of the auto-analyze
+// statements. Call it before the stats handle is created.
+func (do *Domain) SetAutoAnalyzeDispatcher(newDispatcher exec.NewDispatcherFunc) {
+	do.newAutoAnalyzeDispatcher = newDispatcher
 }
 
 // ExternalWorkloadManager returns the external workload manager for this domain.
@@ -1436,6 +1457,20 @@ func (do *Domain) AdvancedSysSessionPool() syssession.Pool {
 // SysProcTracker returns the system processes tracker.
 func (do *Domain) SysProcTracker() sysproctrack.Tracker {
 	return &do.sysProcesses
+}
+
+// HasSysProcess reports whether the internal process is currently tracked.
+func (do *Domain) HasSysProcess(id uint64) bool {
+	s := &do.sysProcesses
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.procMap[id]
+	return ok
+}
+
+// KillSysProcessWithContext reports whether a tracked process was signaled.
+func (do *Domain) KillSysProcessWithContext(ctx context.Context, id uint64) (bool, error) {
+	return do.sysProcesses.killSysProcess(ctx, id)
 }
 
 // DDLNotifier returns the DDL notifier.
@@ -2063,6 +2098,7 @@ func (do *Domain) CreateStatsHandle(ctx context.Context) error {
 		do.ddlNotifier,
 		do.NextConnID,
 		do.ReleaseConnID,
+		do.newAutoAnalyzeDispatcher,
 	)
 	if err != nil {
 		return err
@@ -2107,6 +2143,7 @@ func (do *Domain) UpdateTableStatsLoop() error {
 		do.ddlNotifier,
 		do.NextConnID,
 		do.ReleaseConnID,
+		do.newAutoAnalyzeDispatcher,
 	)
 	if err != nil {
 		return err
@@ -3098,6 +3135,12 @@ func (do *Domain) StopAutoAnalyze() {
 	do.stopAutoAnalyze.Store(true)
 }
 
+// AutoAnalyzeStopped reports whether StopAutoAnalyze was called. A graceful shutdown calls
+// StopAutoAnalyze before it kills the sys processes, so a killed process can see the shutdown.
+func (do *Domain) AutoAnalyzeStopped() bool {
+	return do.stopAutoAnalyze.Load()
+}
+
 // InitInstancePlanCache initializes the instance level plan cache for this Domain.
 func (do *Domain) InitInstancePlanCache() {
 	hardLimit := vardef.InstancePlanCacheMaxMemSize.Load()
@@ -3270,11 +3313,21 @@ func (s *SysProcesses) GetSysProcessList() map[uint64]*sessmgr.ProcessInfo {
 
 // KillSysProcess kills sys process with specified ID
 func (s *SysProcesses) KillSysProcess(id uint64) {
+	_, _ = s.killSysProcess(context.Background(), id)
+}
+
+func (s *SysProcesses) killSysProcess(ctx context.Context, id uint64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A remote KILL can expire while waiting for the process lock.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if proc, ok := s.procMap[id]; ok {
 		proc.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+		return true, nil
 	}
+	return false, nil
 }
 
 // StartMVService starts background MV maintenance and cross-server DDL notifications.

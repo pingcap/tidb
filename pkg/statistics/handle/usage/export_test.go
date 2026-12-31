@@ -25,3 +25,9 @@ func GetDumpStatsMaxDurationForTest() time.Duration {
 func SetDumpStatsMaxDurationForTest(d time.Duration) {
 	dumpStatsMaxDuration = d
 }
+
+// UpdateStatsMetaVerForSlowDumpForTest runs the version update that follows a slow stats delta dump.
+func (s *Tracker) UpdateStatsMetaVerForSlowDumpForTest(tableIDs []int64) error {
+	_, err := s.updateStatsMetaVerForSlowDump(tableIDs)
+	return err
+}

@@ -266,6 +266,7 @@ const (
 	SystemUser           = "system_user"
 	User                 = "user"
 	Version              = "version"
+	VersionWithUpdate    = "version_with_update"
 	TiDBVersion          = "tidb_version"
 	TiDBIsDDLOwner       = "tidb_is_ddl_owner"
 	TiDBDecodePlan       = "tidb_decode_plan"
@@ -637,6 +638,15 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 		_, isSequenceName := n.Args[0].(*TableNameExpr)
 		isGeneric = isGeneric || !isSequenceName
 	}
+	specialForm := n.FnName.L
+	if specialForm == Trim && len(n.Args) == 3 {
+		// A quoted `trim` call can have an ordinary expression in place of
+		// the direction. Keep its quoted name and comma-separated arguments.
+		if _, ok := n.Args[2].(*TrimDirectionExpr); !ok {
+			isGeneric = true
+			specialForm = ""
+		}
+	}
 	if isGeneric {
 		ctx.WriteName(n.FnName.O)
 	} else {
@@ -644,7 +654,7 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 	}
 
 	ctx.WritePlain("(")
-	switch n.FnName.L {
+	switch specialForm {
 	case "convert":
 		if err := n.Args[0].Restore(ctx); err != nil {
 			return errors.Annotatef(err, "An error occurred while restore FuncCastExpr.Expr")
@@ -691,13 +701,10 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			ctx.WritePlain(" ")
 			fallthrough
 		case 2:
-			if expr, isValue := n.Args[1].(ValueExpr); !isValue || expr.GetValue() != nil {
-				if err := n.Args[1].Restore(ctx); err != nil {
-					return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.Args[1]")
-				}
-				ctx.WritePlain(" ")
+			if err := n.Args[1].Restore(ctx); err != nil {
+				return errors.Annotatef(err, "An error occurred while restore FuncCallExpr.Args[1]")
 			}
-			ctx.WriteKeyWord("FROM ")
+			ctx.WriteKeyWord(" FROM ")
 			fallthrough
 		case 1:
 			if err := n.Args[0].Restore(ctx); err != nil {

@@ -215,6 +215,332 @@ func TestStreamAggSkipScan(t *testing.T) {
 	require.NotContains(t, plan, "skip scan:true")
 }
 
+func TestSkipScanHints(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set sql_mode = 'ONLY_FULL_GROUP_BY'")
+	tk.MustExec("set tidb_opt_enable_skip_scan = ON")
+	tk.MustExec("create table skip_hints (g int, n int, primary key(g, n) clustered, key idx(g, n), key wrong_idx(n, g))")
+	values := make([]string, 0, 120)
+	for i := range 120 {
+		values = append(values, fmt.Sprintf("(%d,%d)", i%3, i))
+	}
+	tk.MustExec("insert into skip_hints values " + strings.Join(values, ","))
+	tk.MustExec("analyze table skip_hints")
+
+	t.Run("partitioned index availability", func(t *testing.T) {
+		defaultPruneMode := tk.MustQuery("select @@tidb_partition_prune_mode").Rows()[0][0].(string)
+		t.Cleanup(func() {
+			tk.MustExec("set tidb_partition_prune_mode = '" + defaultPruneMode + "', tidb_opt_use_invisible_indexes = default")
+		})
+		tk.MustExec("create table skip_partitioned (g int, n int, key idx(g, n) invisible, unique key global_idx(n) global) partition by hash(g) partitions 2")
+		tk.MustExec("insert into skip_partitioned select g, n from skip_hints")
+		tk.MustExec("analyze table skip_partitioned")
+		explain := func(index string) string {
+			t.Helper()
+			return tk.MustQuery("explain format='brief' select /*+ skip_scan(s, " + index + ") */ g, n from skip_partitioned s").String()
+		}
+		warnings := func() string {
+			t.Helper()
+			return tk.MustQuery("show warnings").String()
+		}
+		const unavailable = "is inapplicable because the named index is unavailable"
+		for _, tc := range []struct{ mode, operator string }{
+			{"static", "PartitionUnion"},
+			{"dynamic", "partition:all"},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				tk.MustExec("set tidb_partition_prune_mode = '" + tc.mode + "', tidb_opt_use_invisible_indexes = OFF")
+				plan := explain("idx")
+				require.Contains(t, plan, tc.operator)
+				require.Equal(t, 1, strings.Count(warnings(), "skip_scan(test.s, idx) "+unavailable))
+
+				tk.MustExec("set tidb_opt_use_invisible_indexes = ON")
+				explain("idx")
+				require.NotContains(t, warnings(), "skip_scan")
+			})
+		}
+		t.Run("unavailable in both static partitions", func(t *testing.T) {
+			tk.MustExec("set tidb_partition_prune_mode = 'static'")
+			require.Contains(t, explain("global_idx"), "PartitionUnion")
+			require.Equal(t, 1, strings.Count(warnings(), "skip_scan(test.s, global_idx) "+unavailable))
+		})
+	})
+
+	const query = " g, min(n) from skip_hints group by g"
+	explain := func(hints string) string {
+		t.Helper()
+		return tk.MustQuery("explain format='brief' select " + hints + query).String()
+	}
+	warnings := func() string {
+		t.Helper()
+		return tk.MustQuery("show warnings").String()
+	}
+
+	tk.MustExec("set tidb_opt_index_scan_cost_factor=1000")
+	require.Contains(t, explain("/*+ stream_agg() */"), "TableFullScan")
+	tk.MustExec("set tidb_opt_stream_agg_cost_factor=10000")
+	plan := explain("/*+ skip_scan(skip_hints, idx) */")
+	require.Contains(t, plan, "index:idx")
+	require.Contains(t, plan, "skip scan:true")
+	require.NotContains(t, warnings(), "skip_scan")
+
+	plan = explain("/*+ skip_scan(skip_hints, wrong_idx) */")
+	require.Contains(t, plan, "HashAgg")
+	require.NotContains(t, plan, "skip scan:true")
+	require.Contains(t, warnings(), "skip_scan is inapplicable because the index cannot match the skip scan query pattern")
+
+	tk.MustExec("set tidb_opt_stream_agg_cost_factor=default")
+	plan = explain("/*+ stream_agg() skip_scan(skip_hints, missing) */")
+	require.Contains(t, plan, "TableFullScan")
+	require.Contains(t, plan, "skip scan:true")
+	require.Contains(t, warnings(), "skip_scan(test.skip_hints, missing) is inapplicable because the named index is unavailable")
+	for _, hint := range []string{"no_skip_scan()", "no_skip_scan(skip_hints)", "no_skip_scan(skip_hints, primary, idx)"} {
+		require.NotContains(t, explain("/*+ stream_agg() "+hint+" */"), "skip scan:true", hint)
+	}
+	tk.MustExec("set tidb_opt_index_scan_cost_factor=0.001")
+	plan = explain("/*+ stream_agg() no_skip_scan(skip_hints, primary) */")
+	require.Contains(t, plan, "IndexFullScan")
+	require.Contains(t, plan, "skip scan:true")
+	tk.MustExec("set tidb_opt_index_scan_cost_factor=1000")
+	plan = explain("/*+ stream_agg() skip_scan(skip_hints, idx) no_skip_scan() */")
+	require.Contains(t, plan, "TableFullScan")
+	require.NotContains(t, plan, "skip scan:true")
+	require.Contains(t, warnings(), "skip_scan(test.skip_hints, idx) conflicts with no_skip_scan()")
+	plan = explain("/*+ stream_agg() skip_scan(skip_hints, idx) skip_scan(skip_hints, primary) */")
+	require.Contains(t, plan, "TableFullScan")
+	require.Contains(t, warnings(), "conflicting SKIP_SCAN")
+
+	t.Run("Skip Scan hint scope conflicts", func(t *testing.T) {
+		baseline := explain("/*+ stream_agg() */")
+		for _, disable := range []string{"no_skip_scan(skip_hints)", "no_skip_scan(skip_hints, idx, wrong_idx)"} {
+			require.Equal(t, baseline, explain("/*+ stream_agg() skip_scan(skip_hints, idx) "+disable+" */"))
+			require.Contains(t, warnings(), "skip_scan(test.skip_hints, idx) conflicts with no_skip_scan(test.skip_hints")
+		}
+		disjoint := explain("/*+ stream_agg() skip_scan(skip_hints, idx) no_skip_scan(skip_hints, primary) */")
+		require.Contains(t, disjoint, "index:idx")
+		require.Contains(t, disjoint, "skip scan:true")
+
+		outerDisable := "explain format='brief' select /*+ no_skip_scan() */ * from"
+		innerForce := " (select /*+ stream_agg() skip_scan(skip_hints, idx) */" + query + ") q"
+		plan := tk.MustQuery(outerDisable + innerForce).String()
+		require.NotContains(t, plan, "skip scan:true")
+	})
+
+	plan = tk.MustQuery("explain format='brief' select /*+ skip_scan(s, idx) */ g, max(n) from skip_hints s group by g order by g").String()
+	require.Contains(t, plan, "index:idx")
+	require.Contains(t, plan, "skip scan:true")
+	require.Contains(t, plan, "keep order:true, desc")
+	require.Contains(t, plan, "Sort")
+	require.NotContains(t, warnings(), "skip_scan")
+	plan = tk.MustQuery("explain format='brief' select /*+ skip_scan(s, idx) */ g, max(n) from skip_hints s group by g order by g limit 1").String()
+	require.Contains(t, plan, "index:idx")
+	require.Contains(t, plan, "skip scan:true")
+	require.NotContains(t, warnings(), "skip_scan")
+
+	t.Run("continue alternative rounds after applying hint", func(t *testing.T) {
+		t.Cleanup(func() { tk.MustExec("set tidb_opt_enable_alternative_logical_plans=default") })
+		const sql = "select q.g, q.n from (select /*+ skip_scan(skip_hints, idx) */ g, min(n) as n " +
+			"from skip_hints group by g) q cross join (select 1 as x) d order by q.g limit 1000"
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=off")
+		plan := tk.MustQuery("explain format='brief' " + sql).String()
+		require.Contains(t, plan, "index:idx")
+		require.Contains(t, plan, "skip scan:true")
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=on")
+		const roundHook = "github.com/pingcap/tidb/pkg/planner/failIfAlternativeLogicalPlanRoundTriggered"
+		require.NoError(t, failpoint.Enable(roundHook, fmt.Sprintf("return(%q)", "order-aware-reorder:"+sql)))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(roundHook)) })
+		require.ErrorContains(t, tk.ExecToErr(sql), "unexpected alternative logical plan round")
+	})
+
+	t.Run("conflicting index hints", func(t *testing.T) {
+		baseline := explain("/*+ stream_agg() */")
+		for _, tc := range []struct{ hints, warning string }{
+			{"skip_scan(skip_hints, idx) use_index(skip_hints, wrong_idx)", "skip_scan(test.skip_hints, idx) conflicts with use_index(test.skip_hints, wrong_idx)"},
+			{"force_index(skip_hints, wrong_idx) skip_scan(skip_hints, idx)", "skip_scan(test.skip_hints, idx) conflicts with force_index(test.skip_hints, wrong_idx)"},
+			{"skip_scan(skip_hints, primary) ignore_index(skip_hints, primary)", "skip_scan(test.skip_hints, primary) conflicts with ignore_index(test.skip_hints, primary)"},
+		} {
+			require.Equal(t, baseline, explain("/*+ stream_agg() "+tc.hints+" */"), tc.hints)
+			require.Contains(t, warnings(), tc.warning)
+		}
+		plan := explain("/*+ skip_scan(skip_hints, idx) use_index(skip_hints, idx, wrong_idx) */")
+		require.Contains(t, plan, "index:idx")
+		require.Contains(t, plan, "skip scan:true")
+		require.NotContains(t, warnings(), "skip_scan")
+		plan = explain("/*+ stream_agg() skip_scan(skip_hints, idx) use_index(skip_hints, id) */")
+		require.Equal(t, baseline, plan)
+		require.Contains(t, warnings(), "skip_scan(test.skip_hints, idx) conflicts with use_index(test.skip_hints, id)")
+	})
+
+	t.Run("grouping order", func(t *testing.T) {
+		tk.MustExec("set tidb_opt_index_scan_cost_factor=default")
+		t.Cleanup(func() { tk.MustExec("set tidb_opt_index_scan_cost_factor=1000") })
+		tk.MustExec("create table skip_order(a int, b int, c int, d int, " +
+			"key idx_ab(a,b,c), key idx_ba(b,a,c), key idx_gap(b,a,d,c), key idx_wrong(a,c,b))")
+		tk.MustExec("insert into skip_order select g, n % 5, n, n % 2 from skip_hints")
+		tk.MustExec("analyze table skip_order")
+		ordered := func(hint, agg, orderBy string) string {
+			t.Helper()
+			return tk.MustQuery("explain format='brief' select /*+ stream_agg() " + hint + " */ a,b," + agg +
+				"(c) from skip_order group by a,b" + orderBy).String()
+		}
+		for _, index := range []string{"idx_ab", "idx_ba"} {
+			for _, hint := range []string{"use_index", "skip_scan"} {
+				plan := ordered(hint+"(skip_order, "+index+")", "min", "")
+				require.Contains(t, plan, "StreamAgg")
+				require.Contains(t, plan, "index:"+index+"(")
+				require.Contains(t, plan, "skip scan:true, prefix column count:2")
+				require.NotContains(t, warnings(), "skip_scan")
+			}
+		}
+		plan := ordered("use_index(skip_order, idx_gap)", "min", "")
+		require.Contains(t, plan, "StreamAgg")
+		require.Contains(t, plan, "IndexFullScan")
+		require.Contains(t, plan, "index:idx_gap(")
+		require.Contains(t, plan, "keep order:true")
+		require.NotContains(t, plan, "skip scan:true")
+		require.NotContains(t, ordered("use_index(skip_order, idx_wrong)", "min", ""), "skip scan:true")
+		for _, index := range []string{"idx_gap", "idx_wrong"} {
+			plan := ordered("skip_scan(skip_order, "+index+")", "min", "")
+			for _, line := range strings.Split(plan, "\n") {
+				if strings.Contains(line, "index:"+index+"(") {
+					require.NotContains(t, line, "skip scan:true")
+				}
+			}
+			require.Contains(t, warnings(), "skip_scan is inapplicable because the index cannot match the skip scan query pattern")
+		}
+
+		plan = ordered("use_index(skip_order, idx_ba)", "max", " order by b desc,a desc")
+		require.Contains(t, plan, "index:idx_ba(")
+		require.Contains(t, plan, "keep order:true, desc")
+		require.Contains(t, plan, "skip scan:true, prefix column count:2")
+		plan = ordered("use_index(skip_order, idx_ba)", "max", " order by b,a")
+		if strings.Contains(plan, "skip scan:true") {
+			require.Contains(t, plan, "keep order:true, desc")
+			require.Contains(t, plan, "Sort")
+		}
+	})
+
+	t.Run("removed data source", func(t *testing.T) {
+		for _, predicate := range []string{"false", "g = 1 and g = 2"} {
+			plan := tk.MustQuery("explain format='brief' select /*+ skip_scan(s, idx) */ g from skip_hints as s where " + predicate).String()
+			require.Contains(t, plan, "TableDual", predicate)
+			require.NotContains(t, warnings(), "skip_scan", predicate)
+		}
+	})
+
+	t.Run("honor hint without estimated row reduction", func(t *testing.T) {
+		tk.MustExec("create table skip_unique_group(a int, n int, key idx(a,n))")
+		tk.MustExec("insert into skip_unique_group select n, g from skip_hints")
+		tk.MustExec("analyze table skip_unique_group")
+		plan := tk.MustQuery("explain format='brief' select /*+ skip_scan(s, idx) */ a,min(n) from skip_unique_group s group by a").String()
+		require.Regexp(t, `IndexFullScan[[:space:]]+120[.]00[[:space:]]`, plan)
+		require.Contains(t, plan, "index:idx(a, n)")
+		require.Contains(t, plan, "skip scan:true, prefix column count:1")
+		require.NotContains(t, warnings(), "skip_scan")
+	})
+
+	const inner = " (select /*+ stream_agg() skip_scan(skip_hints, primary) */" + query + ") q"
+	require.Contains(t, tk.MustQuery("explain format='brief' select * from"+inner).String(), "skip scan:true")
+	const innerWithoutHint = " (select /*+ stream_agg() */" + query + ") q"
+	require.NotContains(t, tk.MustQuery("explain format='brief' select /*+ no_skip_scan() */ * from"+innerWithoutHint).String(), "skip scan:true")
+	require.Contains(t, tk.MustQuery("explain format='brief' select /*+ no_skip_scan(skip_hints) */ * from"+inner).String(), "skip scan:true")
+
+	tk.MustExec("set tidb_opt_enable_skip_scan=OFF")
+	require.NotContains(t, explain("/*+ skip_scan(skip_hints, idx) */"), "skip scan:true")
+	require.NotContains(t, warnings(), "skip_scan")
+
+	tk.MustExec("set tidb_opt_enable_skip_scan=ON")
+	for _, hint := range []string{"skip_scan(skip_hints)", "skip_scan(skip_hints, idx, primary)"} {
+		require.Contains(t, explain("/*+ stream_agg() "+hint+" */"), "TableFullScan")
+		require.Contains(t, warnings(), "specify exactly one index")
+	}
+
+	t.Run("pruned index falls back", func(t *testing.T) {
+		tk.MustExec("set tidb_opt_index_prune_threshold=1, tidb_opt_index_scan_cost_factor=0.001")
+		t.Cleanup(func() {
+			tk.MustExec("set tidb_opt_index_prune_threshold=default, tidb_opt_index_scan_cost_factor=1000")
+		})
+		tk.MustExec("create table skip_prune(g int, n int, a int, b int, key idx1(g, n, a), key idx2(g, n, b))")
+		tk.MustExec("insert into skip_prune select g, n, n, n from skip_hints")
+		tk.MustExec("analyze table skip_prune")
+		const pruneHook = "github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune"
+		var sawPruning, keptNamedIndex bool
+		require.NoError(t, failpoint.EnableCall(pruneHook, func(paths []*util.AccessPath) {
+			for _, path := range paths {
+				if path.Index == nil {
+					continue
+				}
+				sawPruning = sawPruning || path.Index.Name.L == "idx1"
+				keptNamedIndex = keptNamedIndex || path.Index.Name.L == "idx2"
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(pruneHook)) })
+		pruneExplain := func(hint string) string {
+			return tk.MustQuery("explain format='brief' select /*+ stream_agg() " + hint + " */ g, min(n) from skip_prune group by g").String()
+		}
+		baseline := pruneExplain("")
+		require.Contains(t, baseline, "index:idx1")
+		require.Contains(t, baseline, "skip scan:true")
+		sawPruning, keptNamedIndex = false, false
+		const hint = "skip_scan(skip_prune, idx2)"
+		tk.MustExec("set tidb_opt_enable_skip_scan=OFF")
+		planWithoutSkipScan := pruneExplain(hint)
+		require.NotContains(t, planWithoutSkipScan, "skip scan:true")
+		require.NotContains(t, warnings(), "skip_scan")
+		tk.MustExec("set tidb_opt_enable_skip_scan=ON")
+		sawPruning, keptNamedIndex = false, false
+		plan := pruneExplain(hint)
+		require.True(t, sawPruning)
+		require.False(t, keptNamedIndex)
+		require.Equal(t, baseline, plan)
+		require.Equal(t, 1, strings.Count(warnings(), "skip_scan is inapplicable because the named index is missing from the remaining access paths"))
+
+		tk.MustExec("set tidb_opt_index_prune_threshold=-1")
+		plan = pruneExplain(hint)
+		require.Contains(t, plan, "index:idx2")
+		require.Contains(t, plan, "skip scan:true")
+		require.NotContains(t, warnings(), "skip_scan")
+	})
+
+	tk.MustExec("set tidb_enable_prepared_plan_cache=ON")
+	tk.MustExec("prepare forced_scan from 'select /*+ skip_scan(skip_hints, idx) */" + query + "'")
+	tk.MustExec("prepare missing_scan from 'select /*+ skip_scan(skip_hints, missing) */" + query + "'")
+	tk.MustExec("prepare wrong_scan from 'select /*+ stream_agg() skip_scan(skip_hints, wrong_idx) */" + query + "'")
+	checkPreparedSkipScan := func(enabled bool, fromCache bool) {
+		t.Helper()
+		tk.MustQuery("execute forced_scan").Sort().Check(testkit.Rows("0 0", "1 1", "2 2"))
+		require.Equal(t, fromCache, tk.Session().GetSessionVars().FoundInPlanCache)
+		plan := tk.Session().ShowProcess().Plan.(base.Plan)
+		var foundSkipScan bool
+		for _, op := range core.FlattenPhysicalPlan(plan, false).Main {
+			if scan, ok := op.Origin.(*physicalop.PhysicalIndexScan); ok && scan.Index.Name.L == "idx" && scan.SkipScan {
+				foundSkipScan = true
+			}
+		}
+		require.Equal(t, enabled, foundSkipScan)
+	}
+	checkPreparedSkipScan(true, false)
+	checkPreparedSkipScan(true, true)
+	tk.MustExec("set tidb_opt_enable_skip_scan=OFF")
+	checkPreparedSkipScan(false, false)
+	tk.MustExec("set tidb_opt_enable_skip_scan=ON")
+	checkPreparedSkipScan(true, true)
+	t.Run("warnings on plan cache miss", func(t *testing.T) {
+		for _, tc := range []struct{ statement, warning string }{
+			{"missing_scan", "skip_scan(test.skip_hints, missing)"},
+			{"wrong_scan", "skip_scan is inapplicable because the index cannot match the skip scan query pattern"},
+		} {
+			tk.MustQuery("execute " + tc.statement).Sort().Check(testkit.Rows("0 0", "1 1", "2 2"))
+			require.False(t, tk.Session().GetSessionVars().FoundInPlanCache)
+			require.Contains(t, warnings(), tc.warning)
+			tk.MustQuery("execute " + tc.statement).Sort().Check(testkit.Rows("0 0", "1 1", "2 2"))
+			require.True(t, tk.Session().GetSessionVars().FoundInPlanCache)
+			require.NotContains(t, warnings(), tc.warning)
+		}
+	})
+}
+
 func TestEncodeDecodePlan(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

@@ -51,6 +51,61 @@ func makeTempDirForBackup(t *testing.T) string {
 	return d
 }
 
+func TestRestoreReadOnlyDatabaseWithGlobalIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		interrupt bool
+	}{
+		{name: "initial_restore"},
+		{name: "checkpoint_retry", interrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := initTestKit(t)
+			cleanupRestoreRegistry(tk)
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+			db := "br_read_only_" + tc.name
+			table := db + ".t"
+			tk.MustExec("CREATE DATABASE " + db)
+			t.Cleanup(func() {
+				cleanupRestoreRegistry(tk)
+				if len(tk.MustQuery("SELECT 1 FROM information_schema.schemata WHERE schema_name = '"+db+"'").Rows()) > 0 {
+					tk.MustExec("ALTER DATABASE " + db + " READ ONLY = 0")
+					tk.MustExec("DROP DATABASE " + db)
+				}
+			})
+			tk.MustExec("CREATE TABLE " + table + ` (id INT PRIMARY KEY CLUSTERED, a INT, KEY idx(a) GLOBAL)
+				PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)`)
+			tk.MustExec("INSERT INTO " + table + " VALUES (1, 1), (11, 2)")
+			tk.MustExec("ALTER DATABASE " + db + " READ ONLY = 1")
+
+			storage := "'local://" + strings.ReplaceAll(makeTempDirForBackup(t), "'", "''") + "'"
+			tk.MustQuery("BACKUP DATABASE " + db + " TO " + storage)
+			tk.MustExec("ALTER DATABASE " + db + " READ ONLY = 0")
+			tk.MustExec("DROP DATABASE " + db)
+
+			restoreSQL := "RESTORE DATABASE " + db + " FROM " + storage
+			if tc.interrupt {
+				const failBeforeCreate = "github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-create-ingest-index"
+				testfailpoint.Enable(t, failBeforeCreate, "return(true)")
+				rs, err := tk.Exec(restoreSQL)
+				require.NoError(t, err)
+				_, err = session.GetRows4Test(context.Background(), tk.Session(), rs)
+				require.NoError(t, rs.Close())
+				require.ErrorContains(t, err, "failed before create ingest index")
+				testfailpoint.Disable(t, failBeforeCreate)
+				tk.MustQuery("SHOW CREATE DATABASE " + db).CheckContain("READ ONLY = 1")
+				tk.MustQuery("SHOW INDEX FROM " + table + " WHERE Key_name = 'idx'").Check(testkit.Rows())
+			}
+			tk.MustQuery(restoreSQL)
+			tk.MustQuery("SHOW CREATE DATABASE " + db).CheckContain("READ ONLY = 1")
+			tk.MustGetErrCode("INSERT INTO "+table+" VALUES (2, 3)", 3989)
+			tk.MustExec("SET tidb_enable_fast_table_check=0")
+			tk.MustExec("ADMIN CHECK TABLE " + table)
+			tk.MustQuery("SELECT id, a FROM " + table + " FORCE INDEX(idx) ORDER BY id").Check(testkit.Rows("1 1", "11 2"))
+		})
+	}
+}
+
 func TestShowBackupQuery(t *testing.T) {
 	tk := initTestKit(t)
 	executor.ResetGlobalBRIEQueueForTest()

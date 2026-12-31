@@ -57,6 +57,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
@@ -325,8 +326,8 @@ func (e *IndexReaderExecutor) Open(ctx context.Context) error {
 			return err
 		}
 		// Rebuild groupedRanges if it was originally set
-		if len(is.GroupByColIdxs) != 0 {
-			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, is.GroupByColIdxs)
+		if len(is.GroupByColIdxs) != 0 || len(is.NullsHighColIdxs) != 0 {
+			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, is.GroupByColIdxs, is.NullsHighColIdxs)
 			if err != nil {
 				return err
 			}
@@ -459,6 +460,10 @@ func (e *IndexReaderExecutor) open(ctx context.Context, kvRanges []kv.KeyRange) 
 		for _, kvReq := range kvReqs {
 			result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
 			if err != nil {
+				// e.result is not set yet, so Close cannot release these.
+				for _, r := range results {
+					_ = r.Close()
+				}
 				return err
 			}
 			results = append(results, result)
@@ -630,8 +635,8 @@ func (e *IndexLookUpExecutor) Open(ctx context.Context) error {
 			return err
 		}
 		// Rebuild groupedRanges if it was originally set
-		if len(is.GroupByColIdxs) != 0 {
-			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, is.GroupByColIdxs)
+		if len(is.GroupByColIdxs) != 0 || len(is.NullsHighColIdxs) != 0 {
+			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, is.GroupByColIdxs, is.NullsHighColIdxs)
 			if err != nil {
 				return err
 			}
@@ -876,8 +881,10 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	}
 
 	// When len(kvrange) = 1, no sorting is required,
-	// so remove byItems and non-necessary output columns
-	if len(kvRanges) == 1 {
+	// so remove byItems and non-necessary output columns.
+	// Keep them when the ranges depend on correlated columns: Apply reopens this executor
+	// and the rebuilt ranges may form several groups that need the merge sort.
+	if len(kvRanges) == 1 && !e.corColInAccess {
 		e.dagPB.OutputOffsets = e.dagPB.OutputOffsets[len(e.byItems):]
 		e.byItems = nil
 	}
@@ -905,7 +912,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	e.idxWorkerWg.Add(1)
 	e.pool.submit(func() {
 		defer trace.StartRegion(ctx, "IndexLookUpIndexTask").End()
-		growWorkerStack16K()
+		hack.GrowStack16K()
 		defer func() {
 			close(e.resultCh)
 			e.idxWorkerWg.Done()
@@ -1794,7 +1801,7 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 				case <-e.finished:
 					return
 				default:
-					growWorkerStack16K()
+					hack.GrowStack16K()
 					execTableTask(e, tableLookUpTask)
 				}
 			})

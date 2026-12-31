@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/partitionpruning"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
@@ -80,13 +81,13 @@ type PhysicalIndexScan struct {
 	IsPartition bool
 	Desc        bool
 	KeepOrder   bool
-	// SkipScan enables storage-side skipping of duplicate index prefixes. The
-	// property is copied into the IndexScan request when the tipb protocol
-	// provides the corresponding fields.
+	// SkipScan asks TiKV to skip repeated leading index-key prefixes.
 	SkipScan bool
 	// SkipScanPrefixColumnCount is the number of leading index columns that
 	// form the prefix used by SkipScan.
 	SkipScanPrefixColumnCount int
+	// SkipScanHinted marks the selected index of an explicit Skip Scan request.
+	SkipScanHinted bool
 	// ByItems only for partition table with orderBy + pushedLimit
 	ByItems []*util.ByItems
 
@@ -115,6 +116,8 @@ type PhysicalIndexScan struct {
 
 	GroupedRanges  [][]*ranger.Range `plan-cache-clone:"shallow"`
 	GroupByColIdxs []int             `plan-cache-clone:"shallow"`
+	// NullsHighColIdxs, see comments in struct AccessPath.
+	NullsHighColIdxs []int `plan-cache-clone:"shallow"`
 }
 
 // FullRange represent used all partitions.
@@ -587,6 +590,9 @@ func (p *PhysicalIndexScan) ToPB(_ *base.BuildPBContext, _ kv.StoreType) (*tipb.
 		Desc:             p.Desc,
 		PrimaryColumnIds: pkColIDs,
 	}
+	if p.SkipScan {
+		idxExec.SkipScan = &tipb.SkipScan{PrefixColumnCount: uint32(p.SkipScanPrefixColumnCount)}
+	}
 	if p.IsPartition {
 		idxExec.TableId = p.PhysicalTableID
 	}
@@ -691,6 +697,10 @@ func GetOriginalPhysicalIndexScan(ds *logicalop.DataSource, prop *property.Physi
 	// and (2) there exists an index whose selectivity is smaller than or equal to the threshold,
 	// and (3) there is Selection on the IndexScan, we don't use the ExpectedCnt to
 	// adjust the estimated row count of the IndexScan.
+	if (isMatchProp || prop.IsSortItemEmpty()) && prop.ExpectedCnt < ds.StatsInfo().RowCount &&
+		len(path.IndexFilters)+len(path.TableFilters) > 0 {
+		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptOrderingIdxSelThresh)
+	}
 	ignoreExpectedCnt := ds.SCtx().GetSessionVars().OptOrderingIdxSelThresh != 0 &&
 		ds.AccessPathMinSelectivity <= ds.SCtx().GetSessionVars().OptOrderingIdxSelThresh &&
 		len(path.IndexFilters)+len(path.TableFilters) > 0

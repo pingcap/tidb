@@ -50,6 +50,47 @@ func TestGrammar(t *testing.T) {
 	tk.MustGetErrCode("set session_states 1", errno.ErrParse)
 }
 
+func TestSessionStatesQueryDiagnostic(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	reader := testkit.NewTestKit(t, store)
+	restored := testkit.NewTestKit(t, store)
+	reader.MustExec(`set session_states '{"query-info":{"start_ts":101,"for_update_ts":102,"ru_consumption":3,"ru_v2_consumption":4,"error":"old diagnostic"}}'`)
+	info := reader.Session().GetSessionVars().LastQueryInfo
+	require.Empty(t, info.ErrMsg)
+	require.Equal(t, uint64(101), info.StartTS)
+	require.Equal(t, uint64(102), info.ForUpdateTS)
+	require.Equal(t, float64(3), info.RUConsumption)
+	require.Equal(t, float64(4), info.RUV2Consumption)
+
+	// Seed the diagnostic as it would be recorded by an executor on the current node.
+	info.ErrMsg = "current diagnostic"
+	reader.Session().GetSessionVars().LastQueryInfo = info
+	showSessionStatesAndSet(t, reader, restored)
+	require.Equal(t, info, restored.Session().GetSessionVars().LastQueryInfo)
+
+	t.Run("legacy warnings", func(t *testing.T) {
+		const state = `{"warnings":[
+			{"level":"Warning","err":{"code":1406,"message":"Data Too Long, field len 5, data len 17","rfccode":"types:1406"}},
+			{"level":"Error","err":{"code":1406,"message":"Data too long for column 'c' at row 1","rfccode":"types:1406"}},
+			{"level":"Note","msg":"ordinary note"}
+		]}`
+		restored.MustExec("set session_states " + strconv.Quote(state))
+		restored.MustQuery("show warnings").Check(testkit.Rows(
+			"Warning 1406 Data Too Long, field len 5, data len ?",
+			"Error 1406 Data too long for column 'c' at row 1",
+			"Note 1105 ordinary note",
+		))
+	})
+
+	t.Run("current warnings", func(t *testing.T) {
+		reader.MustQuery("select cast('sample' as char(2))").Check(testkit.Rows("sa"))
+		want := testkit.Rows("Warning 1406 Data Too Long, field len 2, data len 6")
+		reader.MustQuery("show warnings").Check(want)
+		showSessionStatesAndSet(t, reader, restored)
+		restored.MustQuery("show warnings").Check(want)
+	})
+}
+
 func TestUserVars(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -103,6 +144,38 @@ func TestSystemVars(t *testing.T) {
 // TestSessionStatesReadTimestamps checks both the restored timestamp and whether
 // it applies to one read or remains active across subsequent reads.
 func TestSessionStatesReadTimestamps(t *testing.T) {
+	t.Run("snapshot schema after table recreation", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		writer := testkit.NewTestKit(t, store)
+		writer.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', '20160102-15:04:05 -0700', '') on duplicate key update variable_value='20160102-15:04:05 -0700'")
+		writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null)")
+		writer.MustExec("insert into test.migration_snapshot_schema values (1, 11), (2, 22)")
+		writer.MustExec("begin")
+		writer.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		snapshotTS := writer.MustQuery("select @@tidb_current_ts").Rows()[0][0].(string)
+		writer.MustExec("commit")
+		require.NotEqual(t, "0", snapshotTS)
+
+		src := testkit.NewTestKit(t, store)
+		src.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+		state := src.MustQuery("show session_states").Rows()[0][0].(string)
+		writer.MustExec("drop table test.migration_snapshot_schema")
+		writer.MustExec("create table test.migration_snapshot_schema (id int primary key, old_value int not null, new_only int not null)")
+		writer.MustExec("insert into test.migration_snapshot_schema values (99, 999, 777)")
+
+		src.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		control := testkit.NewTestKit(t, store)
+		control.MustExec("set tidb_snapshot=" + strconv.Quote(snapshotTS))
+		control.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+
+		dst := testkit.NewTestKit(t, store)
+		dst.MustExec("set session_states " + strconv.Quote(state))
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		dst.MustExec(`set session_states '{"status":2}'`)
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("1 11", "2 22"))
+		dst.MustExec(`set session_states '{"sys-vars":{"tidb_snapshot":"0"},"status":2}'`)
+		dst.MustQuery("select * from test.migration_snapshot_schema order by id").Check(testkit.Rows("99 999 777"))
+	})
 	t.Run("destination DST gap", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		src := testkit.NewTestKit(t, store)

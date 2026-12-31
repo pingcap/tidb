@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/diagnosticspb"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -97,7 +96,6 @@ var optRuleList = []base.LogicalOptRule{
 	&ProjectionEliminator{},
 	&rule.MaxMinEliminator{},
 	&rule.ConstantPropagationSolver{},
-	&FullTextIndexResolverWhere{},
 	&PPDSolver{},
 	&rule.JoinKeyTypeCastRewriter{},
 	&OuterJoinEliminator{},
@@ -134,7 +132,6 @@ var optRuleFlags = []uint64{
 	rule.FlagEliminateProjection,
 	rule.FlagMaxMinEliminate,
 	rule.FlagConstantPropagation,
-	rule.FlagFullTextIndexResolveWhere,
 	rule.FlagPredicatePushDown,
 	rule.FlagJoinKeyTypeCast,
 	rule.FlagEliminateOuterJoin,
@@ -252,21 +249,34 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 				}
 			}
 		}
-	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt:
-		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
-		privVisitInfo = vs
-	default:
+	case *ast.ExplainStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.TraceStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.SelectStmt, *ast.SetOprStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.LoadDataStmt,
+		*ast.ImportIntoStmt, *ast.DoStmt, *ast.SetStmt, *ast.SetConfigStmt, *ast.TruncateTableStmt, *ast.AnalyzeTableStmt,
+		*ast.DropStatsStmt, *ast.CompactTableStmt, *ast.CreateIndexStmt, *ast.DropIndexStmt, *ast.LockTablesStmt,
+		*ast.AlterTableStmt, *ast.RenameTableStmt, *ast.ShowStmt, *ast.AdminStmt:
+		// The table names in these statements can refer to local temporary tables. Some of the statements don't support
+		// local temporary tables, and the executors report it. The names that always refer to normal tables, such as the
+		// new name of a renamed table, are marked with ignoreLocalTempTable.
 		privVisitInfo = make([]visitInfo, 0, len(vs))
 		for _, v := range vs {
 			if needCheckTmpTablePriv(ctx, is, v) {
 				privVisitInfo = append(privVisitInfo, v)
 			}
 		}
+	default:
+		// The other statements ignore local temporary tables, so they should check the privileges on normal tables.
+		privVisitInfo = vs
 	}
 	return
 }
 
 func needCheckTmpTablePriv(ctx context.Context, is infoschema.InfoSchema, v visitInfo) bool {
+	if v.ignoreLocalTempTable {
+		return true
+	}
 	if v.db != "" && v.table != "" {
 		// Other statements on local temporary tables except `CREATE` do not check any privileges.
 		tb, err := is.TableByName(ctx, ast.NewCIStr(v.db), ast.NewCIStr(v.table))
@@ -299,7 +309,7 @@ func CheckTableLock(ctx tablelock.TableLockReadContext, is infoschema.InfoSchema
 }
 
 // CheckTableMode checks if the table is accessible by table mode, only TableModeNormal can be accessed.
-func CheckTableMode(node *resolve.NodeW) error {
+func CheckTableMode(node *resolve.NodeW, extraTables ...*model.TableInfo) error {
 	// First make exceptions for stmt that only visit table meta;
 	// For example, `describe <table_name>` and `show create table <table_name>`;
 	switch node.Node.(type) {
@@ -314,6 +324,14 @@ func CheckTableMode(node *resolve.NodeW) error {
 		}
 		for _, tblNameW := range node.GetResolveContext().GetTableNames() {
 			if err := dbutil.CheckTableModeIsNormal(tblNameW.Name, tblNameW.TableInfo.Mode); err != nil {
+				return err
+			}
+		}
+		for _, tblInfo := range extraTables {
+			if tblInfo == nil {
+				continue
+			}
+			if err := dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode); err != nil {
 				return err
 			}
 		}
@@ -404,8 +422,7 @@ func adjustOptimizationFlags(flag uint64, logic base.LogicalPlan) uint64 {
 		// When we use the straight Join Order hint, we should disable the join reorder optimization.
 		flag &= ^rule.FlagJoinReOrder
 	}
-	if logic.SCtx().GetSessionVars().StmtCtx.FTSFunctionIsUsed && deploymode.IsStarter() {
-		flag |= rule.FlagFullTextIndexResolveWhere
+	if logic.SCtx().GetSessionVars().StmtCtx.FTSFunctionIsUsed {
 		flag |= rule.FlagFullTextIndexResolveTopN
 		flag |= rule.FlagFullTextIndexResolveProjection
 		flag |= rule.FlagFullTextIndexResolveReject
@@ -1077,8 +1094,11 @@ func normalizeOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan)
 }
 
 func logicalOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan) (base.LogicalPlan, error) {
+	// A rule that fails returns a nil plan, which replaces logic, so the session
+	// variables must be taken before the rules run.
+	sessVars := logic.SCtx().GetSessionVars()
 	defer func(begin time.Time) {
-		logic.SCtx().GetSessionVars().DurationOptimizer.LogicalOpt = time.Since(begin)
+		sessVars.DurationOptimizer.LogicalOpt = time.Since(begin)
 	}(time.Now())
 
 	var err error
@@ -1203,14 +1223,12 @@ func eliminateUnionScanAndLock(sctx base.PlanContext, p base.PhysicalPlan) base.
 		return p
 	}
 	if physLock != nil {
-		lock, waitTime := getLockWaitTime(sctx, physLock.Lock)
+		lock, waitTime, inShareMode := getPointGetLockInfo(sctx, physLock.Lock)
 		if lock {
 			if pointGet != nil {
-				pointGet.Lock = lock
-				pointGet.LockWaitTime = waitTime
+				pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = lock, waitTime, inShareMode
 			} else {
-				batchPointGet.Lock = lock
-				batchPointGet.LockWaitTime = waitTime
+				batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = lock, waitTime, inShareMode
 			}
 		}
 	}
