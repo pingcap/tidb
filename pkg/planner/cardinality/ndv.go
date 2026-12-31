@@ -53,6 +53,10 @@ func getTotalRowCount(statsTbl *statistics.Table, colHist *statistics.Column) in
 	totCount := int64(0)
 	stop := false
 	statsTbl.ForEachIndexImmutable(func(_ int64, idx *statistics.Index) bool {
+		if idx.Info != nil && (idx.Info.MVIndex || idx.Info.HasCondition()) {
+			// These indexes do not have one entry for each row of the table.
+			return false
+		}
 		if idx.IsFullLoad() && idx.LastUpdateVersion == colHist.LastUpdateVersion {
 			totCount = int64(idx.TotalRowCount())
 			stop = true

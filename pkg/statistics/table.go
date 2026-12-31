@@ -17,6 +17,7 @@ package statistics
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -248,6 +249,8 @@ type HistColl struct {
 	// Idx2ColUniqueIDs maps the index id to its column UniqueIDs. It's used to calculate the selectivity in planner.
 	Idx2ColUniqueIDs map[int64][]int64
 	// ColUniqueID2IdxIDs maps the column UniqueID to a list index ids whose first column is it.
+	// Partial indexes are left out: the statistics of these indexes are used to estimate the
+	// column over the whole table, and a partial index does not have every row.
 	// It's used to calculate the selectivity in planner.
 	ColUniqueID2IdxIDs map[int64][]int64
 	// UniqueID2colInfoID maps the column UniqueID to its ID in the metadata.
@@ -772,7 +775,8 @@ func (coll *HistColl) GetAnalyzeRowCount() float64 {
 		if idx == nil {
 			continue
 		}
-		if idx.Info != nil && idx.Info.MVIndex {
+		if idx.Info != nil && (idx.Info.MVIndex || idx.Info.HasCondition()) {
+			// These indexes do not have one entry for each row of the table.
 			continue
 		}
 		if idx.IsFullLoad() {
@@ -783,7 +787,8 @@ func (coll *HistColl) GetAnalyzeRowCount() float64 {
 }
 
 // GetScaledRealtimeAndModifyCnt scale the RealtimeCount and ModifyCount for some special indexes where the total row
-// count is different from the total row count of the table. Currently, only the mv index is this case.
+// count is different from the total row count of the table: an mv index, which has an entry for each array element, and
+// a partial index, which has entries only for the rows its condition accepts.
 // Because we will use the RealtimeCount and ModifyCount during the estimation for ranges on this index (like the upper
 // bound for the out-of-range estimation logic and the IncreaseFactor logic), we can't directly use the RealtimeCount and
 // ModifyCount of the table. Instead, we should scale them before using.
@@ -794,10 +799,18 @@ func (coll *HistColl) GetAnalyzeRowCount() float64 {
 func (coll *HistColl) GetScaledRealtimeAndModifyCnt(idxStats *Index) (realtimeCnt, modifyCnt int64) {
 	// In theory, we can apply this scale logic on all indexes. But currently, we only apply it on the mv index to avoid
 	// any unexpected changes caused by factors like precision difference.
-	if idxStats == nil || idxStats.Info == nil || !idxStats.Info.MVIndex || !idxStats.IsFullLoad() {
+	if idxStats == nil || idxStats.Info == nil || !(idxStats.Info.MVIndex || idxStats.Info.HasCondition()) || !idxStats.IsFullLoad() {
 		return coll.RealtimeCount, coll.ModifyCount
 	}
 	analyzeRowCount := coll.GetAnalyzeRowCount()
+	if analyzeRowCount <= 0 {
+		// No statistics that count every row of the table are loaded yet, for example
+		// when histograms are loaded asynchronously and only this index has arrived.
+		// Returning the table's counts as they are would scale the estimates on this
+		// index by the ratio between the table and the index. Assume the table had
+		// its current row count when it was analyzed, which is off only by its growth.
+		analyzeRowCount = float64(coll.RealtimeCount)
+	}
 	if analyzeRowCount <= 0 {
 		return coll.RealtimeCount, coll.ModifyCount
 	}
@@ -806,7 +819,22 @@ func (coll *HistColl) GetScaledRealtimeAndModifyCnt(idxStats *Index) (realtimeCn
 		return coll.RealtimeCount, coll.ModifyCount
 	}
 	scale := idxTotalRowCount / analyzeRowCount
-	return int64(float64(coll.RealtimeCount) * scale), int64(float64(coll.ModifyCount) * scale)
+	if !idxStats.Info.MVIndex {
+		// A partial index has at most one entry for each row of the table. The scale exceeds 1
+		// only when the row count used above is too small, for example when the table has
+		// shrunk since it was analyzed and no statistics that count its rows are loaded.
+		scale = min(scale, 1)
+	}
+	if idxStats.Info.MVIndex {
+		return int64(float64(coll.RealtimeCount) * scale), int64(float64(coll.ModifyCount) * scale)
+	}
+	// The scale of a partial index can be far below 1. Truncating would leave an index of a few
+	// rows with no row at all once the table has lost some, and every estimate on it would be 0.
+	realtimeCnt = int64(math.Round(float64(coll.RealtimeCount) * scale))
+	if coll.RealtimeCount > 0 {
+		realtimeCnt = max(realtimeCnt, 1)
+	}
+	return realtimeCnt, int64(math.Round(float64(coll.ModifyCount) * scale))
 }
 
 // GetStatsHealthy calculates stats healthy if the table stats is not pseudo.
@@ -991,7 +1019,11 @@ func (coll *HistColl) GenerateHistCollFromColumnInfo(tblInfo *model.TableInfo, c
 		if len(ids) == 0 {
 			continue
 		}
-		colID2IdxIDs[ids[0]] = append(colID2IdxIDs[ids[0]], idxHist.ID)
+		if !idxInfo.HasCondition() {
+			// A partial index has only the rows its condition accepts, so its statistics
+			// can't stand in for those of its first column.
+			colID2IdxIDs[ids[0]] = append(colID2IdxIDs[ids[0]], idxHist.ID)
+		}
 		newIdxHistMap[idxHist.ID] = idxHist
 		idx2Columns[idxHist.ID] = ids
 		if idxInfo.MVIndex {
