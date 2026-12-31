@@ -235,6 +235,12 @@ func (a *MaxMinEliminator) eliminateMaxMin(p base.LogicalPlan) base.LogicalPlan 
 				return agg
 			}
 		}
+		// The rewrite changes how many times the args are evaluated, so all of them must be immutable.
+		for _, aggFunc := range agg.AggFuncs {
+			if !expression.IsImmutableFunc(aggFunc.Args[0]) {
+				return agg
+			}
+		}
 		// Limit+Sort operators are sorted by value, but ENUM/SET field types are sorted by name.
 		cols := agg.GetUsedCols()
 		for _, col := range cols {
