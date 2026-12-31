@@ -1827,14 +1827,14 @@ impl TxnEvents {
     /// transaction's budget holds it.
     /// `shared` is the statement's SQL as its observation holds it: the
     /// event shares it when it is the same text.
-    pub(crate) fn on_stmt_start(&mut self, sql: &str, shared: Option<&std::sync::Arc<str>>, mode: &str) {
+    pub(crate) fn on_stmt_start(&mut self, sql: &[u8], shared: Option<&std::sync::Arc<str>>, mode: &str) {
         if std::mem::replace(&mut self.stmt_started, true) {
             return;
         }
         let deferred_sql_bytes = self.deferred_sql_bytes;
         let text = match shared {
-            Some(shared) if **shared == *sql => EventText::Shared(std::sync::Arc::clone(shared)),
-            _ => EventText::Owned(sql.to_owned()),
+            Some(shared) if shared.as_bytes() == sql => EventText::Shared(std::sync::Arc::clone(shared)),
+            _ => EventText::Owned(String::from_utf8_lossy(sql).into_owned()),
         };
         let event = self.record_event(text);
         if mode.is_empty() || mode == tidb_vardef::tidb_vars::OFF {
@@ -1843,7 +1843,7 @@ impl TxnEvents {
         if sql.len() > MAX_DEFERRED_SQL_BYTES - deferred_sql_bytes {
             // Normalized eagerly once the budget cannot fit the statement;
             // an empty mode keeps MARKER output from being normalized again.
-            event.event = normalize_for_redact(sql, mode).into();
+            event.event = normalize_for_redact(&String::from_utf8_lossy(sql), mode).into();
         } else {
             event.redact_mode = mode.to_owned();
             self.deferred_sql_bytes += sql.len();
