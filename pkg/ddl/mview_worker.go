@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -220,6 +221,28 @@ func isCreateMaterializedViewBaseCheckCancelledErr(err error) bool {
 		dbterror.ErrInvalidDDLState.Equal(err) || dbterror.ErrGeneralUnsupportedDDL.Equal(err)
 }
 
+func (w *worker) checkMaterializedViewMaskingPolicies(jobCtx *jobContext, job *model.Job, info *model.MaterializedViewInfo) error {
+	deps, err := mviewutil.ViewColumnDependencies(ast.NewCIStr(job.SchemaName), info, func(id int64) (*model.TableInfo, error) {
+		return getTableInfo(jobCtx.metaMut, id, job.SchemaID)
+	})
+	if err != nil {
+		return err
+	}
+	// A reorg step may have opened its transaction before the build began.
+	// Read policies in a fresh tenant session to validate publication.
+	sctx, err := w.sessPool.Get()
+	if err != nil {
+		return err
+	}
+	defer w.sessPool.Put(sctx)
+	ctx := jobCtx.stepCtx
+	if ctx == nil {
+		ctx = w.workCtx
+	}
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
+	return deps.CheckMaskingPolicies(ctx, sctx.GetSQLExecutor())
+}
+
 func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	args, err := model.GetCreateMaterializedViewArgs(job)
 	if err != nil || args == nil {
@@ -262,6 +285,10 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 				return ver, errors.Trace(err)
 			}
 		}
+		if err := w.checkMaterializedViewMaskingPolicies(jobCtx, job, mviewTableInfo.MaterializedView); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
 		mviewTableInfo.State = model.StateNone
 		mviewTableInfo, err = createTable(w, jobCtx, job, jobCtx.getAutoIDRequirement(), &model.CreateTableArgs{TableInfo: mviewTableInfo, FKCheck: false})
 		if err != nil {
@@ -290,6 +317,9 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 	case model.StateWriteReorganization:
 		var buildReadTS uint64
 		if w.getReorgCtx(job.ID) == nil {
+			if err := w.checkMaterializedViewMaskingPolicies(jobCtx, job, mviewTableInfo.MaterializedView); err != nil {
+				return ver, handleCreateMaterializedViewMaskingCheckError(jobCtx, job, err)
+			}
 			buildReadTS, err = w.loadCreateMaterializedViewBuildResult(jobCtx.stepCtx, job.ID, job.TableID)
 			if err != nil {
 				return ver, errors.Trace(err)
@@ -337,6 +367,9 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 		if job.SnapshotVer == 0 {
 			job.State = model.JobStateRollingback
 			return ver, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("create materialized view: invalid build read tso")
+		}
+		if err := w.checkMaterializedViewMaskingPolicies(jobCtx, job, mviewTableInfo.MaterializedView); err != nil {
+			return ver, handleCreateMaterializedViewMaskingCheckError(jobCtx, job, err)
 		}
 		// The source/MLog DDL dependencies keep these bindings stable throughout build.
 		finished := make([]*model.TableInfo, 0, len(baseTableIDs)+1)
@@ -388,6 +421,17 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 	default:
 		return ver, dbterror.ErrInvalidDDLState.GenWithStack("invalid create materialized view schema state %s", job.SchemaState)
 	}
+}
+
+func handleCreateMaterializedViewMaskingCheckError(jobCtx *jobContext, job *model.Job, err error) error {
+	if dbterror.ErrPausedDDLJob.Equal(err) || isCreateMaterializedViewPausedErr(jobCtx, err) {
+		return nil
+	}
+	job.State = model.JobStateRollingback
+	if isCreateMaterializedViewCancelledErr(jobCtx, err) {
+		return nil
+	}
+	return err
 }
 
 func isCreateMaterializedViewCancelledErr(jobCtx *jobContext, err error) bool {

@@ -1851,18 +1851,7 @@ func extractSingleTableNameFromSelect(sel *ast.SelectStmt) (*ast.TableName, erro
 }
 
 func extractSingleTableNameAndAliasFromSelect(sel *ast.SelectStmt) (*ast.TableName, ast.CIStr, error) {
-	if sel.From == nil || sel.From.TableRefs == nil || sel.From.TableRefs.Left == nil || sel.From.TableRefs.Right != nil {
-		return nil, ast.CIStr{}, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW only supports a single base table")
-	}
-	ts, ok := sel.From.TableRefs.Left.(*ast.TableSource)
-	if !ok {
-		return nil, ast.CIStr{}, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW only supports a single base table")
-	}
-	tbl, ok := ts.Source.(*ast.TableName)
-	if !ok {
-		return nil, ast.CIStr{}, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW only supports a single base table")
-	}
-	return tbl, ts.AsName, nil
+	return mviewutil.SingleSelectSource(sel)
 }
 
 type mviewExprBuildContext struct {

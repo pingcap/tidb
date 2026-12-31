@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -1221,4 +1222,63 @@ func TestCreateMaterializedViewIfNotExists(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaterializedViewMaskingPolicyCreateGuard(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table masking_src (g int not null, v int not null, f int not null, spare int, derived int as (v+1))")
+	tk.MustExec("create materialized view log on masking_src (g, v, f, derived)")
+	const simple = "create materialized view masking_mv (g, c) refresh fast as select g, count(*) from masking_src group by g"
+	tk.MustExec(simple)
+	tk.MustExec("drop materialized view masking_mv")
+	tk.MustExec("create masking policy p_spare on masking_src(spare) as spare")
+	tk.MustExec("create masking policy p_g on masking_src(g) as g disable")
+	tk.MustExec("create masking policy p_v on masking_src(v) as v disable")
+	tk.MustExec("create masking policy p_f on masking_src(f) as f disable")
+	tk.MustExec(simple)
+	tk.MustExec("create materialized view log on masking_mv (g, c)")
+
+	for _, tc := range []struct {
+		name, policy, columns, definition string
+	}{
+		{"group key", "p_g", "g, c", "select s.g, count(*) as c from test.masking_src as s group by s.g"},
+		{"aggregate argument", "p_v", "g, cv, c", "select g, count(v) as cv, count(*) as c from masking_src group by g"},
+		{"filter", "p_f", "g, c", "select g, count(*) as c from masking_src where f > 0 group by g"},
+		{"generated column", "p_v", "g, c", "select derived, count(*) as c from masking_src group by derived"},
+		{"nested source", "p_g", "g, c", "select g, count(*) as c from masking_mv group by g"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Legacy policy state is introduced only in this mock store.
+			tk.MustExec("update mysql.tidb_masking_policy set status='ENABLED' where policy_name=?", tc.policy)
+			t.Cleanup(func() {
+				tk.MustExec("update mysql.tidb_masking_policy set status='DISABLED' where policy_name=?", tc.policy)
+			})
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return")
+			err := tk.ExecToErr("create materialized view masking_denied (" + tc.columns + ") refresh fast as " + tc.definition)
+			require.ErrorContains(t, err, "enabled masking policy")
+			tk.MustQuery("show tables like 'masking_denied'").Check(testkit.Rows())
+		})
+	}
+
+	t.Run("before publish", func(t *testing.T) {
+		injector := newMViewTestKit(t, store)
+		injector.MustExec("use test")
+		var injected atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit", func(_ int64, _ uint64, err *error) {
+			if *err == nil && injected.CompareAndSwap(false, true) {
+				_, *err = injector.Exec("update mysql.tidb_masking_policy set status='ENABLED' where policy_name='p_g'")
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
+			if job.Type == model.ActionCreateMaterializedView && job.SchemaState == model.StateWriteReorganization && !job.IsRollingback() {
+				*err = dbterror.ErrInvalidDDLJob.GenWithStackByArgs("unexpected materialized view publication")
+			}
+		})
+		err := tk.ExecToErr("create materialized view masking_publish (g, c) refresh fast as select g, count(*) from masking_src group by g")
+		require.True(t, injected.Load())
+		require.ErrorContains(t, err, "enabled masking policy")
+		tk.MustQuery("show tables like 'masking_publish'").Check(testkit.Rows())
+	})
 }

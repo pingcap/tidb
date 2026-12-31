@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/filter"
+	"github.com/pingcap/tidb/pkg/util/mviewutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.uber.org/zap"
 )
@@ -61,7 +62,8 @@ func (w *worker) onCreateMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver 
 	// reschedule step persists, and the next run needs the submitted column
 	// name to bind the expression to a renamed column.
 	target := policyInfo.Clone()
-	if err := validateMaskingPolicyTarget(jobCtx.stepCtx, jobCtx.infoCache, target); err != nil {
+	tblInfo, err := validateMaskingPolicyTarget(jobCtx.stepCtx, jobCtx.infoCache, target)
+	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
@@ -76,9 +78,8 @@ func (w *worker) onCreateMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver 
 		policyInfo.Expression, err = normalizeMaskingPolicyExprColumnNames(policyInfo.Expression)
 	}
 	if err == nil {
-		tbl, _ := jobCtx.infoCache.GetLatest().TableByID(jobCtx.stepCtx, policyInfo.TableID)
-		col := findColumnInfoByID(tbl.Meta().Columns, policyInfo.ColumnID)
-		err = validateMaskingPolicyExpression(w.sess.Context, tbl.Meta(), col, policyInfo.Expression)
+		col := findColumnInfoByID(tblInfo.Columns, policyInfo.ColumnID)
+		err = validateMaskingPolicyExpression(w.sess.Context, tblInfo, col, policyInfo.Expression)
 	}
 	if err != nil {
 		job.State = model.JobStateCancelled
@@ -115,6 +116,10 @@ func (w *worker) onCreateMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver 
 			replacePolicy.MaskingType = policyInfo.MaskingType
 			replacePolicy.RestrictOps = policyInfo.RestrictOps
 			replacePolicy.UpdatedAt = policyInfo.UpdatedAt
+			if err = checkMaskingPolicyMaterializedViewDependencies(jobCtx, tblInfo.DBID, replacePolicy); err != nil {
+				job.State = model.JobStateCancelled
+				return ver, err
+			}
 			if err = w.updateMaskingPolicyInSysTable(jobCtx, replacePolicy); err != nil {
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
@@ -132,6 +137,10 @@ func (w *worker) onCreateMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver 
 
 	switch policyInfo.State {
 	case model.StateNone:
+		if err = checkMaskingPolicyMaterializedViewDependencies(jobCtx, tblInfo.DBID, policyInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
 		policyInfo.State = model.StatePublic
 		if err = w.insertMaskingPolicyIntoSysTable(jobCtx, policyInfo); err != nil {
 			job.State = model.JobStateCancelled
@@ -175,7 +184,8 @@ func (w *worker) onAlterMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver i
 		return ver, meta.ErrMaskingPolicyNotExists.GenWithStackByArgs(policyName.O)
 	}
 
-	if err := validateMaskingPolicyTarget(jobCtx.stepCtx, jobCtx.infoCache, oldPolicy); err != nil {
+	tblInfo, err := validateMaskingPolicyTarget(jobCtx.stepCtx, jobCtx.infoCache, oldPolicy)
+	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
@@ -185,6 +195,7 @@ func (w *worker) onAlterMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver i
 
 	newPolicy := oldPolicy.Clone()
 	submittedColumn := newPolicy.ColumnName
+	checkDependencies := oldPolicy.Status != model.MaskingPolicyStatusEnable
 	switch args.AlterAction {
 	case model.MaskingPolicyAlterEnable, model.MaskingPolicyAlterDisable:
 		newPolicy.Status = args.Policy.Status
@@ -195,6 +206,7 @@ func (w *worker) onAlterMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver i
 		newPolicy.RestrictOps = args.Policy.RestrictOps
 	default:
 		// Jobs written before AlterAction was introduced contain a full replacement.
+		checkDependencies = true
 		newPolicy.Expression = args.Policy.Expression
 		newPolicy.Status = args.Policy.Status
 		newPolicy.MaskingType = args.Policy.MaskingType
@@ -213,22 +225,19 @@ func (w *worker) onAlterMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver i
 				return ver, errors.Trace(err)
 			}
 		}
-		tbl, ok := jobCtx.infoCache.GetLatest().TableByID(jobCtx.stepCtx, newPolicy.TableID)
-		if !ok {
-			job.State = model.JobStateCancelled
-			return ver, infoschema.ErrTableNotExists.GenWithStackByArgs(newPolicy.DBName, newPolicy.TableName)
-		}
-		col := findColumnInfoByID(tbl.Meta().Columns, newPolicy.ColumnID)
-		if col == nil {
-			job.State = model.JobStateCancelled
-			return ver, infoschema.ErrColumnNotExists.GenWithStackByArgs(newPolicy.ColumnName, newPolicy.TableName)
-		}
-		if err := validateMaskingPolicyExpression(w.sess.Context, tbl.Meta(), col, newPolicy.Expression); err != nil {
+		col := findColumnInfoByID(tblInfo.Columns, newPolicy.ColumnID)
+		if err := validateMaskingPolicyExpression(w.sess.Context, tblInfo, col, newPolicy.Expression); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
 	}
 	rebindMaskingPolicyJob(job, newPolicy, submittedColumn)
+	if checkDependencies {
+		if err = checkMaskingPolicyMaterializedViewDependencies(jobCtx, tblInfo.DBID, newPolicy); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
+	}
 	newPolicy.UpdatedAt = args.Policy.UpdatedAt
 	if err = w.updateMaskingPolicyInSysTable(jobCtx, newPolicy); err != nil {
 		job.State = model.JobStateCancelled
@@ -345,22 +354,57 @@ func (w *worker) queryMaskingPoliciesFromSysTable(ctx context.Context, query str
 	return policies, nil
 }
 
-func validateMaskingPolicyTarget(ctx context.Context, infoCache *infoschema.InfoCache, policy *model.MaskingPolicyInfo) error {
+func checkMaskingPolicyMaterializedViewDependencies(jobCtx *jobContext, schemaID int64, policy *model.MaskingPolicyInfo) error {
+	if policy.Status != model.MaskingPolicyStatusEnable {
+		return nil
+	}
+	loadTable := func(id int64) (*model.TableInfo, error) {
+		return getTableInfo(jobCtx.metaMut, id, schemaID)
+	}
+	source, err := loadTable(policy.TableID)
+	if err != nil {
+		return err
+	}
+	if source.MaterializedViewBase == nil {
+		return nil
+	}
+	for _, id := range source.MaterializedViewBase.MViewIDs {
+		view, err := loadTable(id)
+		if err != nil {
+			return err
+		}
+		if view.MaterializedView == nil {
+			return dbterror.ErrInvalidDDLJob.GenWithStack("materialized view dependency %d has no definition", id)
+		}
+		deps, err := mviewutil.ViewColumnDependencies(policy.DBName, view.MaterializedView, loadTable)
+		if err != nil {
+			return err
+		}
+		if _, referenced := deps[policy.TableID][policy.ColumnID]; referenced {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+				"materialized view %s.%s depends on masking policy target %s.%s.%s",
+				policy.DBName.O, view.Name.O, policy.DBName.O, source.Name.O, policy.ColumnName.O)
+		}
+	}
+	return nil
+}
+
+func validateMaskingPolicyTarget(ctx context.Context, infoCache *infoschema.InfoCache, policy *model.MaskingPolicyInfo) (*model.TableInfo, error) {
 	is := infoCache.GetLatest()
 	tbl, ok := is.TableByID(ctx, policy.TableID)
 	if !ok {
-		return infoschema.ErrTableNotExists.GenWithStackByArgs(policy.DBName, policy.TableName)
+		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(policy.DBName, policy.TableName)
 	}
 	tblInfo := tbl.Meta()
 
 	dbInfo, ok := is.SchemaByID(tblInfo.DBID)
 	if !ok {
-		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(policy.DBName)
+		return nil, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(policy.DBName)
 	}
 
 	col := findColumnInfoByID(tblInfo.Columns, policy.ColumnID)
 	if col == nil {
-		return infoschema.ErrColumnNotExists.GenWithStackByArgs(policy.ColumnName, tblInfo.Name)
+		return nil, infoschema.ErrColumnNotExists.GenWithStackByArgs(policy.ColumnName, tblInfo.Name)
 	}
 
 	// Keep names in system table synced after table/column rename.
@@ -369,9 +413,9 @@ func validateMaskingPolicyTarget(ctx context.Context, infoCache *infoschema.Info
 	policy.ColumnName = col.Name
 
 	if err := checkMaskingPolicyTable(dbInfo, tblInfo); err != nil {
-		return err
+		return nil, err
 	}
-	return checkMaskingPolicyColumn(col)
+	return tblInfo, checkMaskingPolicyColumn(col)
 }
 
 func findColumnInfoByID(cols []*model.ColumnInfo, columnID int64) *model.ColumnInfo {

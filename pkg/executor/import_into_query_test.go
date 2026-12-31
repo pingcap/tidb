@@ -289,3 +289,55 @@ func TestImportQueryPlanExecution(t *testing.T) {
 		require.Equal(t, []string{"[1 42]"}, runImportQuery(t, newWorkerSession(t, store), q, sql, 2))
 	})
 }
+
+func TestImportQueryMaterializedViewMaskingPolicyGuard(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table masking_src (g int, v int)")
+	tk.MustExec("create table masking_dst (g int, s bigint)")
+	tk.MustExec("insert into masking_src values (1, 2)")
+	tk.MustExec("create masking policy p on masking_src(v) as v disable")
+	const sql = "import into masking_dst from select g, sum(v) from masking_src group by g"
+	require.NoError(t, tk.Session().PrepareTxnCtx(context.Background(), nil))
+	q := captureImportQuery(t, tk, sql)
+	q.InMViewMaintenance = true
+	require.Len(t, q.Tables, 1)
+	require.Equal(t, []string{"[1 2]"}, runImportQuery(t, newWorkerSession(t, store), q, sql, 2))
+
+	t.Run("other internal SELECT shapes", func(t *testing.T) {
+		tk.MustExec("create table masking_other (g int)")
+		tk.MustExec("insert into masking_other values (3)")
+		for _, query := range []string{
+			"import into masking_dst from select 1, 2",
+			"import into masking_dst from select * from masking_src",
+			"import into masking_dst from select s.g, o.g from masking_src s join masking_other o on true",
+		} {
+			require.NoError(t, tk.Session().PrepareTxnCtx(context.Background(), nil))
+			source := captureImportQuery(t, tk, query)
+			source.InMViewMaintenance = true
+			require.Len(t, runImportQuery(t, newWorkerSession(t, store), source, query, 2), 1)
+		}
+	})
+
+	for _, tc := range []struct{ name, status, reason string }{
+		{"enabled", "ENABLED", "enabled masking policy"},
+		{"unreadable policy", "INVALID", "unknown masking policy status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Update after capture. The query snapshot still sees the disabled policy.
+			tk.MustExec("update mysql.tidb_masking_policy set status=? where policy_name='p'", tc.status)
+			compiles := 0
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/afterImportQueryOptimize", func(base.PhysicalPlan) {
+				compiles++
+			})
+			for range 2 {
+				output := make(chan importer.QueryChunk, 1)
+				err := executor.RunImportQuery(context.Background(), newWorkerSession(t, store), q, sql, 2, importQueryMemQuota, output)
+				assert.ErrorContains(t, err, tc.reason)
+				assert.Empty(t, output)
+			}
+			require.Zero(t, compiles)
+		})
+	}
+}
