@@ -932,3 +932,14 @@ execute _ldbstmt;
 drop database if exists lock_db1;
 drop database if exists lock_db2;
 deallocate prepare _ldbstmt;
+
+# A projection must not be pushed below an IndexLookUp that reads extra handle columns
+drop table if exists tproj;
+create table tproj (id varchar(20) primary key clustered, a varchar(20), b varchar(20), c int, key ia(a), key ib(b));
+insert into tproj values ('1','x','x',null),('2','y','z',1),('3',null,null,null),('4','z','y',null);
+explain format='brief' select a from tproj t1 intersect select /*+ use_index(t2, ib) */ b from tproj t2 where c is null;
+--sorted_result
+select a from tproj t1 intersect select /*+ use_index(t2, ib) */ b from tproj t2 where c is null;
+--sorted_result
+select a from tproj t1 except select /*+ use_index(t2, ib) */ b from tproj t2 where c is null;
+drop table tproj;

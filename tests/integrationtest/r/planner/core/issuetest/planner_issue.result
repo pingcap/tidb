@@ -1293,3 +1293,28 @@ execute _ldbstmt;
 drop database if exists lock_db1;
 drop database if exists lock_db2;
 deallocate prepare _ldbstmt;
+drop table if exists tproj;
+create table tproj (id varchar(20) primary key clustered, a varchar(20), b varchar(20), c int, key ia(a), key ib(b));
+insert into tproj values ('1','x','x',null),('2','y','z',1),('3',null,null,null),('4','z','y',null);
+explain format='brief' select a from tproj t1 intersect select /*+ use_index(t2, ib) */ b from tproj t2 where c is null;
+id	estRows	task	access object	operator info
+IndexJoin	6400.00	root		semi join, inner:Projection, left side:StreamAgg, outer key:test.tproj.a, inner key:test.tproj.b, equal cond:nulleq(test.tproj.a, test.tproj.b)
+├─StreamAgg(Build)	8000.00	root		group by:test.tproj.a, funcs:firstrow(test.tproj.a)->test.tproj.a
+│ └─IndexReader	8000.00	root		index:StreamAgg
+│   └─StreamAgg	8000.00	cop[tikv]		group by:test.tproj.a, 
+│     └─IndexFullScan	10000.00	cop[tikv]	table:t1, index:ia(a)	keep order:true, stats:pseudo
+└─Projection(Probe)	10.00	root		test.tproj.b
+  └─Projection	10.00	root		test.tproj.b, test.tproj.c
+    └─IndexLookUp	10.00	root		
+      ├─IndexRangeScan(Build)	10000.00	cop[tikv]	table:t2, index:ib(b)	range: decided by [eq(test.tproj.b, test.tproj.a)], keep order:false, stats:pseudo
+      └─Selection(Probe)	10.00	cop[tikv]		isnull(test.tproj.c)
+        └─TableRowIDScan	10000.00	cop[tikv]	table:t2	keep order:false, stats:pseudo
+select a from tproj t1 intersect select /*+ use_index(t2, ib) */ b from tproj t2 where c is null;
+a
+NULL
+x
+y
+select a from tproj t1 except select /*+ use_index(t2, ib) */ b from tproj t2 where c is null;
+a
+z
+drop table tproj;
