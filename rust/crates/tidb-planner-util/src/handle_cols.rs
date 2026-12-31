@@ -15,6 +15,8 @@
 //! Go `pkg/planner/util/handle_cols.go`: the columns a table's row handle is
 //! read from, and how the handle is built from them.
 
+use std::ops::ControlFlow;
+
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NOT_NIL_FLAG};
 
 /// Go `HandleCols`: the handle columns of a table read, and how a row's
@@ -141,7 +143,12 @@ impl CommonHandleCols {
         let encoder = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled());
         let mut handle_bytes = Vec::new();
         let idx_info = self.idx_info.read();
-        if idx_info.columns.iter_deref().all(|ic| ic.read().length == tidb_datatype::UNSPECIFIED_LENGTH) {
+        // Visited in place, for every row written: a handle of a key column
+        // counts where all sessions of the table do.
+        let whole = idx_info.columns.visit_deref(|_, ic| {
+            if ic.length == tidb_datatype::UNSPECIFIED_LENGTH { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+        });
+        if whole.is_continue() {
             encoder.append_key_refs_in_timezone(zone, &mut handle_bytes, datum_buf)?;
         } else {
             let tbl_info = self.tbl_info.read();
