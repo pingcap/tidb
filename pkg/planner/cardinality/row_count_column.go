@@ -282,7 +282,7 @@ func getPseudoRowCountWithPartialStats(sctx planctx.PlanContext, coll *statistic
 		if err != nil {
 			return 0, 0, err
 		}
-		return countEst.Est, max(countEst.MaxEst, countEst.Est), nil
+		return countEst.Est, countEst.MaxEst, nil
 	}
 	tmpRan := []*ranger.Range{
 		{
@@ -339,13 +339,15 @@ func getPseudoRowCountWithPartialStats(sctx planctx.PlanContext, coll *statistic
 			selectivity *= tempSelectivity
 			// A conjunction cannot return more rows than its least-qualifying column, so the
 			// smallest single-column worst case bounds the combined worst case.
-			corrSelectivity = min(corrSelectivity, max(countEst.MaxEst, count)/tableRowCount)
+			corrSelectivity = min(corrSelectivity, countEst.MaxEst/tableRowCount)
 		}
 		totalCount += selectivity * tableRowCount
 		maxCount += corrSelectivity * tableRowCount
 	}
 	totalCount = mathutil.Clamp(totalCount, 1, tableRowCount)
-	// Disjoint ranges can share a histogram bucket's skew allowance.
+	// Disjoint ranges can share a histogram bucket's skew allowance, so the sum can exceed the table.
+	// The lower bound matters when there are no ranges: totalCount is raised to 1 above while
+	// maxCount is still 0.
 	maxCount = mathutil.Clamp(maxCount, totalCount, tableRowCount)
 	return totalCount, maxCount, nil
 }

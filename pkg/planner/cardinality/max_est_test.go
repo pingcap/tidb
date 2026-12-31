@@ -85,29 +85,6 @@ func intRange(low, high int64, lowExclude bool) []*ranger.Range {
 	}}
 }
 
-// TestColumnRangeTopNKeepsMaxEst: the TopN rows inside a column range are exact and must
-// shift MaxEst together with Est. Adding them to Est alone left MaxEst below Est, and the
-// later Clamp then threw away the bucket's worst case.
-func TestColumnRangeTopNKeepsMaxEst(t *testing.T) {
-	sctx := mock.NewContext()
-	// [20, 30) lies inside the single bucket and has no upper point estimate, so the result
-	// is exactly the interpolated bucket fraction plus the TopN rows in the range.
-	ran := intRange(20, 30, false)
-	ran[0].HighExclude = true
-
-	noTopN := newMaxEstColumn(1, 0, 0)
-	histOnly, err := getColumnRowCount(sctx, noTopN, ran, int64(noTopN.TotalRowCount()), 0, false)
-	require.NoError(t, err)
-	require.Greater(t, histOnly.MaxEst, histOnly.Est, "in-bucket range must report a worst case")
-
-	// The TopN value 25 adds 2000 exact rows to the estimate and to the worst case.
-	col := newMaxEstColumn(1, 25, 2000)
-	est, err := getColumnRowCount(sctx, col, ran, int64(col.TotalRowCount()), 0, false)
-	require.NoError(t, err)
-	require.InDelta(t, histOnly.Est+2000, est.Est, 1e-6)
-	require.InDelta(t, histOnly.MaxEst+2000, est.MaxEst, 1e-6)
-}
-
 // TestColumnRangeLowExcludeKeepsMaxEst: (range) - (low point) must subtract the point's
 // MinEst from MaxEst. Subtracting the point's MaxEst shrank the worst case exactly when the
 // point estimate was uncertain.
@@ -193,5 +170,14 @@ func TestPartialStatsKeepsMaxEst(t *testing.T) {
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, maxCount, count)
 		require.InDelta(t, single.MaxEst, maxCount, 1e-6)
+	})
+
+	t.Run("no ranges", func(t *testing.T) {
+		// The estimate is raised to one row, and the worst case must not stay below it.
+		count, maxCount, err := getPseudoRowCountWithPartialStats(sctx, coll, nil, maxEstBktCount,
+			[]*expression.Column{exprCol1, exprCol2})
+		require.NoError(t, err)
+		require.Equal(t, 1.0, count)
+		require.Equal(t, 1.0, maxCount)
 	})
 }

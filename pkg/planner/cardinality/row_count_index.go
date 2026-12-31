@@ -567,7 +567,7 @@ func expBackoffEstimationByColIDs(sctx planctx.PlanContext, coll *statistics.His
 		// With a single usable column there is nothing to back off, but its worst case
 		// (tracked in maxSel) still applies.
 		sel = singleColumnEstResults[0]
-		return sel, sel, max(maxSel, sel), true, nil
+		return sel, sel, maxSel, true, nil
 	} else if l == 0 {
 		return 0, 0, 0, false, nil
 	}
