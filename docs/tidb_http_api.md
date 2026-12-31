@@ -909,6 +909,8 @@ methods return HTTP 405.
     does not exist. Returns HTTP 409 if the whole cluster has at most one account
     that is not locked (this check applies even when the account being deleted
     is itself locked), or if another delete request holds the delete lock.
+    Concurrent delete requests are serialized with an internal lock on
+    `mysql.tidb`, independent of SQL `GET_LOCK()` advisory locks.
 
     ```shell
     curl --cacert ca.pem --cert client.pem --key client-key.pem \

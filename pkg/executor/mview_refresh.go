@@ -347,7 +347,11 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		mviewID               int64
 		refreshMode           ast.RefreshMaterializedViewMode
 	)
-	isInternalSQL := e.Ctx().GetSessionVars().InRestrictedSQL
+	vars := e.Ctx().GetSessionVars()
+	if err := checkWriteAllowed(vars); err != nil {
+		return err
+	}
+	isInternalSQL := vars.InRestrictedSQL
 	defer func() {
 		if refreshMode == ast.RefreshMaterializedViewModeCompleteOutOfPlace {
 			return

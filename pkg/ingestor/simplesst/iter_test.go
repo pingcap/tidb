@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/rand"
 	"runtime"
 	"testing"
 	"time"
@@ -32,7 +33,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
-	"golang.org/x/exp/rand"
 )
 
 func readerMemoryForConcurrency(concurrency int) int64 {
@@ -288,24 +288,24 @@ func TestCorruptContent(t *testing.T) {
 
 func TestMergeIterSwitchMode(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 
-	testMergeIterSwitchMode(t, func(key []byte, i int) []byte {
-		_, err := rand.Read(key)
+	testMergeIterSwitchMode(t, rng, func(key []byte, i int) []byte {
+		_, err := rng.Read(key)
 		require.NoError(t, err)
 		return key
 	})
 	t.Log("success one case")
-	testMergeIterSwitchMode(t, func(key []byte, i int) []byte {
-		_, err := rand.Read(key)
+	testMergeIterSwitchMode(t, rng, func(key []byte, i int) []byte {
+		_, err := rng.Read(key)
 		require.NoError(t, err)
 		binary.BigEndian.PutUint64(key, uint64(i))
 		return key
 	})
 	t.Log("success two cases")
-	testMergeIterSwitchMode(t, func(key []byte, i int) []byte {
-		_, err := rand.Read(key)
+	testMergeIterSwitchMode(t, rng, func(key []byte, i int) []byte {
+		_, err := rng.Read(key)
 		require.NoError(t, err)
 		if (i/100000)%2 == 0 {
 			binary.BigEndian.PutUint64(key, uint64(i)<<40)
@@ -314,7 +314,7 @@ func TestMergeIterSwitchMode(t *testing.T) {
 	})
 }
 
-func testMergeIterSwitchMode(t *testing.T, f func([]byte, int) []byte) {
+func testMergeIterSwitchMode(t *testing.T, rng *rand.Rand, f func([]byte, int) []byte) {
 	st, clean := NewS3WithBucketAndPrefix(t, "test", "prefix/")
 	defer clean()
 
@@ -336,7 +336,7 @@ func testMergeIterSwitchMode(t *testing.T, f func([]byte, int) []byte) {
 	}
 	for i := range kvCount {
 		kvs[0].Key = f(kvs[0].Key, i)
-		_, err := rand.Read(kvs[0].Val[0:])
+		_, err := rng.Read(kvs[0].Val[0:])
 		require.NoError(t, err)
 		err = writer.WriteRow(context.Background(), kvs[0].Key, kvs[0].Val, nil)
 		require.NoError(t, err)

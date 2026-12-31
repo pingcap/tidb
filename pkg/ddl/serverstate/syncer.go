@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -91,6 +92,8 @@ type etcdSyncer struct {
 	prompt             string
 	etcdCli            *clientv3.Client
 	session            *concurrency.Session
+	clusterStateMu     sync.Mutex
+	clusterStateRev    int64
 	clusterState       *atomicutil.Pointer[StateInfo]
 	globalStateWatcher util.Watcher
 }
@@ -120,11 +123,10 @@ func (s *etcdSyncer) Init(ctx context.Context) error {
 		return errors.Trace(err)
 	}
 
-	clusterState, err := s.GetGlobalState(ctx)
+	_, err = s.GetGlobalState(ctx)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	s.clusterState.Store(clusterState)
 	s.globalStateWatcher.Watch(ctx, s.etcdCli, s.etcdPath)
 
 	return errors.Trace(err)
@@ -145,14 +147,14 @@ func (s *etcdSyncer) IsUpgradingState() bool {
 	return s.clusterState.Load().State == StateUpgrading
 }
 
-func (*etcdSyncer) getKeyValue(ctx context.Context, etcdCli *clientv3.Client, key string, retryCnt int, timeout time.Duration, opts ...clientv3.OpOption) ([]*mvccpb.KeyValue, error) {
+func (*etcdSyncer) getKeyValue(ctx context.Context, etcdCli *clientv3.Client, key string, retryCnt int, timeout time.Duration, opts ...clientv3.OpOption) ([]*mvccpb.KeyValue, int64, error) {
 	var err error
 	var resp *clientv3.GetResponse
 	for range retryCnt {
 		select {
 		case <-ctx.Done():
 			err = errors.Trace(ctx.Err())
-			return nil, err
+			return nil, 0, err
 		default:
 		}
 
@@ -164,18 +166,25 @@ func (*etcdSyncer) getKeyValue(ctx context.Context, etcdCli *clientv3.Client, ke
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
-		if len(resp.Kvs) == 0 {
-			return nil, nil
-		}
-		return resp.Kvs, nil
+		return resp.Kvs, resp.Header.GetRevision(), nil
 	}
-	return nil, errors.Trace(err)
+	return nil, 0, errors.Trace(err)
+}
+
+// Concurrent etcd reads can finish out of revision order.
+func (s *etcdSyncer) storeClusterState(state *StateInfo, rev int64) {
+	s.clusterStateMu.Lock()
+	defer s.clusterStateMu.Unlock()
+	if rev >= s.clusterStateRev {
+		s.clusterStateRev = rev
+		s.clusterState.Store(state)
+	}
 }
 
 // GetGlobalState implements Syncer.GetGlobalState interface.
 func (s *etcdSyncer) GetGlobalState(ctx context.Context) (*StateInfo, error) {
 	startTime := time.Now()
-	kvs, err := s.getKeyValue(ctx, s.etcdCli, s.etcdPath, keyOpDefaultRetryCnt, keyOpDefaultTimeout)
+	kvs, rev, err := s.getKeyValue(ctx, s.etcdCli, s.etcdPath, keyOpDefaultRetryCnt, keyOpDefaultTimeout)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -184,7 +193,7 @@ func (s *etcdSyncer) GetGlobalState(ctx context.Context) (*StateInfo, error) {
 		if len(kvs) > 0 {
 			return nil, errors.Errorf("get key value count:%d wrong", len(kvs))
 		}
-		s.clusterState.Store(state)
+		s.storeClusterState(state, rev)
 		return state, nil
 	}
 	err = state.Unmarshal(kvs[0].Value)
@@ -192,7 +201,7 @@ func (s *etcdSyncer) GetGlobalState(ctx context.Context) (*StateInfo, error) {
 		logutil.DDLLogger().Warn("get global state failed", zap.String("key", s.etcdPath), zap.ByteString("value", kvs[0].Value), zap.Error(err))
 		return nil, errors.Trace(err)
 	}
-	s.clusterState.Store(state)
+	s.storeClusterState(state, rev)
 	metrics.OwnerHandleSyncerHistogram.WithLabelValues(metrics.UpdateGlobalState, metrics.RetLabel(err)).Observe(time.Since(startTime).Seconds())
 	return state, nil
 }
