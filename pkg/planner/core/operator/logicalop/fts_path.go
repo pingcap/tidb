@@ -747,6 +747,16 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 	table *model.TableInfo,
 	index *model.IndexInfo,
 ) (expression.Expression, bool, error) {
+	return bindings.rebuildFTSPredicate(ctx, expr, table, index, false)
+}
+
+func (bindings ftsIndexBindings) rebuildFTSPredicate(
+	ctx expression.BuildContext,
+	expr expression.Expression,
+	table *model.TableInfo,
+	index *model.IndexInfo,
+	negated bool,
+) (expression.Expression, bool, error) {
 	e, ok := expr.(*expression.ScalarFunction)
 	if !ok {
 		return nil, false, nil
@@ -755,7 +765,7 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 	case ast.LogicAnd, ast.LogicOr:
 		childExprs := make([]expression.Expression, 0, len(e.GetArgs()))
 		for _, child := range e.GetArgs() {
-			innerExpr, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, child, table, index)
+			innerExpr, ok, err := bindings.rebuildFTSPredicate(ctx, child, table, index, negated)
 			if !ok {
 				return nil, false, err
 			}
@@ -764,7 +774,10 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 		rebuilt, ok := rebuildFTSScalarFunction(ctx, e, childExprs...)
 		return rebuilt, ok, nil
 	case ast.UnaryNot, ast.IsTruthWithNull:
-		child, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, e.GetArgs()[0], table, index)
+		if e.FuncName.L == ast.UnaryNot {
+			negated = !negated
+		}
+		child, ok, err := bindings.rebuildFTSPredicate(ctx, e.GetArgs()[0], table, index, negated)
 		if !ok {
 			return nil, false, err
 		}
@@ -779,7 +792,7 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 			return nil, false, nil
 		}
 		_, comparisonCollation := e.CharsetAndCollation()
-		rebuilt, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
+		rebuilt, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index, negated)
 		return rebuilt, ok, nil
 	case ast.Like:
 		_, collation := e.CharsetAndCollation()
@@ -811,7 +824,7 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 			if !ok {
 				return nil, false, nil
 			}
-			equality, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
+			equality, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index, negated)
 			if !ok {
 				return nil, false, nil
 			}
@@ -862,7 +875,13 @@ func (bindings ftsIndexBindings) rebuildFTSExactComparison(
 	comparisonCollation string,
 	table *model.TableInfo,
 	index *model.IndexInfo,
+	negated bool,
 ) (expression.Expression, bool) {
+	// An EXACT term treats NULL as a non-match. Under an odd number of NOTs
+	// the index complement includes that row, while SQL still yields UNKNOWN.
+	if negated && (column.RetType == nil || !mysql.HasNotNullFlag(column.RetType.GetFlag())) {
+		return nil, false
+	}
 	field, ok := findFTSIndexField(table, index, column.ID, ast.FullTextParserTypeExactV1)
 	if !ok || retType == nil {
 		return nil, false

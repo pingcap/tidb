@@ -786,6 +786,30 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.False(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], mismatchPB))
 	})
 
+	t.Run("nullable NOT IN remains a table filter", func(t *testing.T) {
+		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		ctx := ds.SCtx().GetExprCtx()
+		body := ds.Schema().Columns[1]
+		body.Index = 1
+		in := expression.NewFunctionInternal(ctx, ast.In, types.NewFieldType(mysql.TypeTiny),
+			body, expression.NewStrConst("tenant"), expression.NewStrConst("other"))
+		notIn := expression.NewFunctionInternal(ctx, ast.UnaryNot, types.NewFieldType(mysql.TypeTiny), in)
+		ds.AllConds = []expression.Expression{newFTSExpr(ds, "hello"), notIn}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		filters := ds.PossibleAccessPaths[0].TableFilters
+		requireExpressionSliceIdentity(t, []expression.Expression{notIn}, filters)
+		for _, tc := range []struct {
+			body any
+			want bool
+		}{{nil, false}, {"tenant", false}, {"allowed", true}} {
+			row := chunk.MutRowFromValues("hello", tc.body).ToRow()
+			matched, _, err := expression.EvalBool(ctx.GetEvalCtx(), filters, row)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, matched, tc.body)
+		}
+	})
+
 	t.Run("marks the leaves of absorbed predicates as filters", func(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
 		anchor := expression.NewFunctionInternal(
@@ -1987,11 +2011,18 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 
 	t.Run("logical trees are rebuilt only when every leaf is covered", func(t *testing.T) {
 		exact := newScalar(ast.EQ, exactColumn, expression.NewStrConst("hello"))
-		numeric := newScalar(ast.EQ, numberColumn, expression.NewInt64Const(42))
-		input := newScalar(ast.LogicAnd, exact, newScalar(ast.UnaryNot, numeric))
+		notNullColumn := column(numberInfo, 44)
+		notNullColumn.RetType.AddFlag(mysql.NotNullFlag)
+		in := newScalar(ast.In, notNullColumn, expression.NewInt64Const(1), expression.NewInt64Const(2))
+		input := newScalar(ast.LogicAnd, exact, newScalar(ast.UnaryNot, in))
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		require.NotSame(t, input, rebuilt)
+
+		input = newScalar(ast.UnaryNot, newScalar(ast.LogicOr, exact, in))
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
+		require.False(t, ok)
+		require.Nil(t, rebuilt)
 
 		unsupported := newScalar(ast.GT, exactColumn, expression.NewStrConst("hello"))
 		input = newScalar(ast.LogicAnd, exact, unsupported)

@@ -142,6 +142,19 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		require.NotContains(t, plan, " IN test.t_multi.d", predicate)
 		require.NotContains(t, plan, "ftsIndex:top10", predicate)
 	}
+	t.Run("nullable NOT IN", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		const query = "explain format='brief' select id from t_multi where "
+		const match = "fts_match_word('apple', a)"
+		const notIn = "d not in ('tenant', 'other')"
+		plan := tk.MustQuery(query + match + " and " + notIn + " order by " + match + " desc limit 1").String()
+		require.Contains(t, plan, "not(in(test.t_multi.d")
+		require.NotContains(t, plan, "ftsIndex:top1")
+
+		// A global IS NOT NULL check would discard NULL rows that match the other branch.
+		tk.MustContainErrMsg(query+"fts_match_word('berry', b with parser ngram) or "+notIn,
+			"matching current TiFlash full-text index path")
+	})
 	tk.MustExec("create table t2(id int primary key, title text, fulltext key (title))")
 	testkit.SetTiFlashReplica(t, dom, "test", "t2")
 	tk.MustExec("create table t_common(a int, b int, title text, primary key(a,b) clustered, fulltext key (title))")
