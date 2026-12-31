@@ -102,6 +102,7 @@ go_test(
     shard_count = 49,
     deps = [
         "//pkg/config",
+        "//pkg/domain/infosync",
         "//pkg/kv",
         "//pkg/resourcegroup",
         "//pkg/store/driver/backoff",

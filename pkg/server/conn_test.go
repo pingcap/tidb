@@ -451,6 +451,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	tk.MustExec("create user u_rg resource group rg_test")
 	require.NoError(t, changeUser("u_rg", ""))
 	requireCounter(1, 0)
+	require.Equal(t, "u_rg", cc.getCtx().authenticatedUser.AuthUsername)
 	require.NoError(t, changeUser("u_rg", ""))
 	requireCounter(1, 0)
 
@@ -467,6 +468,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 
 	require.Error(t, changeUser("no_such_user", ""))
 	require.Equal(t, "u_rg", cc.user)
+	require.Equal(t, "u_rg", cc.getCtx().authenticatedUser.AuthUsername)
 	requireCounter(1, 0)
 
 	// Restore the database while the privilege cache still references a dropped group.
@@ -501,6 +503,7 @@ func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
 	tk.MustExec("CREATE USER 'reset_host'@'localhost'")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.Equal(t, "%", conn.Context().GetSessionVars().User.AuthHostname)
+	require.Equal(t, "%", conn.Context().authenticatedUser.AuthHostname)
 
 	tk.MustExec("DROP USER 'reset_host'@'%'")
 	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
@@ -671,6 +674,7 @@ func newRunningResetTestConn(t *testing.T, store kv.Storage, user string) (*Serv
 	tc.Session.SetSessionManager(srv)
 	tc.Session.GetSessionVars().ConnectionInfo = cc.connectInfo()
 	require.NoError(t, tc.Auth(&auth.UserIdentity{Username: user, Hostname: "localhost"}, nil, nil, nil))
+	tc.authenticatedUser = *tc.GetSessionVars().User
 	require.True(t, srv.registerConn(cc))
 	cc.pkt.StartReadLoop()
 
@@ -747,6 +751,116 @@ func requireConnClosedAndRemoved(t *testing.T, srv *Server, connID uint64, clien
 	_, exists := srv.clients[connID]
 	srv.rwlock.RUnlock()
 	require.False(t, exists, "expected connection %d to be removed from server clients", connID)
+}
+
+func TestKillConnectionDuringChangeUser(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'holder'@'%', 'replacement'@'%', 'operator'@'%'")
+	tk.MustExec("GRANT RESTRICTED_USER_ADMIN ON *.* TO 'holder'@'%'")
+	tk.MustExec("GRANT CONNECTION_ADMIN ON *.* TO 'operator'@'%'")
+	tk.MustExec("CREATE ROLE 'restricted_killer'")
+	tk.MustExec("GRANT RESTRICTED_CONNECTION_ADMIN ON *.* TO 'restricted_killer'")
+	tk.MustExec("GRANT 'restricted_killer' TO 'operator'@'%'")
+
+	startChangeUser := func(t *testing.T) (*Server, *clientConn, net.Conn, <-chan struct{}, *TiDBContext) {
+		t.Helper()
+		srv, cc, client := newRunningResetTestConn(t, store, "holder")
+		original := cc.getCtx()
+		holder := testkit.NewTestKitWithSession(t, store, original.Session)
+		holder.MustQuery("SELECT GET_LOCK('change_user_kill', 0)").Check(testkit.Rows("1"))
+		cc.capability |= mysql.ClientPluginAuth
+		done := startResetTestRun(t.Context(), t, cc, client)
+		// Omit the plugin name so the server waits for the client's auth switch response.
+		writeMySQLCommandPacket(t, client, append([]byte{mysql.ComChangeUser}, "replacement\x00\x00\x00\x00\x00"...))
+		require.Equal(t, mysql.AuthSwitchRequest, readMySQLPacket(t, client)[0])
+		return srv, cc, client, done, original
+	}
+
+	killAsOperator := func(t *testing.T, srv *Server, id uint64) {
+		t.Helper()
+		issuer := testkit.NewTestKit(t, store)
+		issuer.Session().SetSessionManager(srv)
+		require.NoError(t, issuer.Session().Auth(&auth.UserIdentity{Username: "operator", Hostname: "localhost"}, nil, nil, nil))
+		kill := fmt.Sprintf("KILL CONNECTION %d", id)
+		if sem.IsEnabled() {
+			require.ErrorContains(t, issuer.ExecToErr(kill), "RESTRICTED_CONNECTION_ADMIN")
+			issuer.MustExec("SET ROLE 'restricted_killer'")
+		}
+		issuer.MustExec(kill)
+	}
+	killWhileWaiting := func(t *testing.T) {
+		srv, cc, client, done, _ := startChangeUser(t)
+		id := cc.connectionID
+		allow := func(*auth.UserIdentity) error { return nil }
+		require.ErrorContains(t, srv.KillRemote(t.Context(), id, true, allow), "no authenticated session")
+		require.ErrorContains(t, srv.KillLocalSQL(id, true, allow), "no authenticated session")
+
+		killAsOperator(t, srv, id)
+		requireConnClosedAndRemoved(t, srv, id, client, done)
+	}
+	t.Run("connection admin", killWhileWaiting)
+	t.Run("remote connection kill releases original lock", func(t *testing.T) {
+		srv, cc, client, done, _ := startChangeUser(t)
+		id := cc.connectionID
+		probe := testkit.NewTestKit(t, store)
+		probe.MustQuery("SELECT IS_FREE_LOCK('change_user_kill')").Check(testkit.Rows("0"))
+		require.NoError(t, srv.KillRemote(t.Context(), id, false, func(owner *auth.UserIdentity) error {
+			require.Equal(t, "holder", owner.AuthUsername)
+			require.Equal(t, "%", owner.AuthHostname)
+			return nil
+		}))
+		requireConnClosedAndRemoved(t, srv, id, client, done)
+		probe.MustQuery("SELECT IS_FREE_LOCK('change_user_kill')").Check(testkit.Rows("1"))
+	})
+	sem.Enable()
+	t.Cleanup(sem.Disable)
+	t.Run("SEM protected owner", killWhileWaiting)
+
+	t.Run("authentication completes during authorization", func(t *testing.T) {
+		srv, cc, client, done, _ := startChangeUser(t)
+		target := cc.getCtx()
+		err := srv.KillLocalSQL(cc.connectionID, false, func(owner *auth.UserIdentity) error {
+			require.Equal(t, "holder", owner.AuthUsername)
+			require.Equal(t, "%", owner.AuthHostname)
+			// Complete the switch on the same TiDBContext before KILL rechecks it.
+			_, err := client.Write([]byte{0, 0, 0, 2})
+			require.NoError(t, err)
+			require.Equal(t, mysql.OKHeader, readMySQLPacket(t, client)[0])
+			return nil
+		})
+		require.ErrorContains(t, err, "target session changed")
+		require.Same(t, target, cc.getCtx())
+		require.Equal(t, "replacement", target.authenticatedUser.AuthUsername)
+		writeMySQLCommandPacket(t, client, []byte{mysql.ComPing})
+		require.Equal(t, mysql.OKHeader, readMySQLPacket(t, client)[0])
+		writeMySQLCommandPacket(t, client, []byte{mysql.ComQuit})
+		waitForRunDone(t, done)
+	})
+
+	t.Run("authentication fails during authorization", func(t *testing.T) {
+		srv, cc, client, done, original := startChangeUser(t)
+		id := cc.connectionID
+		require.NotSame(t, original, cc.getCtx())
+		err := srv.KillLocalSQL(id, false, func(owner *auth.UserIdentity) error {
+			require.Equal(t, "holder", owner.AuthUsername)
+			require.Equal(t, "%", owner.AuthHostname)
+			// A nonempty response for the passwordless account forces rollback before KILL rechecks the target.
+			_, err := client.Write([]byte{1, 0, 0, 2, 'x'})
+			require.NoError(t, err)
+			pkt := readMySQLPacket(t, client)
+			require.GreaterOrEqual(t, len(pkt), 3)
+			require.Equal(t, mysql.ErrHeader, pkt[0])
+			require.Equal(t, uint16(mysql.ErrAccessDenied), binary.LittleEndian.Uint16(pkt[1:3]))
+			return nil
+		})
+		require.ErrorContains(t, err, "target session changed")
+		require.Same(t, original, cc.getCtx())
+		writeMySQLCommandPacket(t, client, []byte{mysql.ComPing})
+		require.Equal(t, mysql.OKHeader, readMySQLPacket(t, client)[0])
+		killAsOperator(t, srv, id)
+		requireConnClosedAndRemoved(t, srv, id, client, done)
+	})
 }
 
 func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {

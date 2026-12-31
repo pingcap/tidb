@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core"
@@ -63,6 +64,9 @@ func NewTiDBDriver(store kv.Storage) *TiDBDriver {
 type TiDBContext struct {
 	sessionapi.Session
 	stmts map[int]*TiDBStatement
+	// Published once under clientConn.ctx or before SetCtx. A successful
+	// CHANGE USER or RESET CONNECTION always installs a fresh TiDBContext.
+	authenticatedUser auth.UserIdentity
 }
 
 // TiDBStatement implements PreparedStatement.

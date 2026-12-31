@@ -3058,24 +3058,17 @@ func (e *SimpleExec) executeSetPwd(ctx context.Context, s *ast.SetPwdStmt) error
 func (e *SimpleExec) executeKillStmt(ctx context.Context, s *ast.KillStmt) error {
 	if x, ok := s.Expr.(*ast.FuncCallExpr); ok {
 		if x.FnName.L == ast.ConnectionID {
-			sm := e.Ctx().GetSessionManager()
-			killBySQLStmt(sm, e.Ctx().GetSessionVars().ConnectionID, s.Query, false)
-			return nil
+			return killLocalConn(ctx, e.Ctx(), e.Ctx().GetSessionVars().ConnectionID, s.Query)
 		}
 		return errors.New("Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
 	}
 	if !config.GetGlobalConfig().EnableGlobalKill {
 		conf := config.GetGlobalConfig()
 		if s.TiDBExtension || conf.CompatibleKillQuery {
-			sm := e.Ctx().GetSessionManager()
-			if sm == nil {
-				return nil
-			}
-			killBySQLStmt(sm, s.ConnectionID, s.Query, false)
-		} else {
-			err := errors.NewNoStackError("Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
-			e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err)
+			return killLocalConn(ctx, e.Ctx(), s.ConnectionID, s.Query)
 		}
+		err := errors.NewNoStackError("Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
+		e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err)
 		return nil
 	}
 
@@ -3083,13 +3076,6 @@ func (e *SimpleExec) executeKillStmt(ctx context.Context, s *ast.KillStmt) error
 	if sm == nil {
 		return nil
 	}
-	if e.IsFromRemote {
-		logutil.BgLogger().Info("Killing connection in current instance redirected from remote TiDB", zap.Uint64("conn", s.ConnectionID), zap.Bool("query", s.Query),
-			zap.String("sourceAddr", e.Ctx().GetSessionVars().SourceAddr.IP.String()))
-		killBySQLStmt(sm, s.ConnectionID, s.Query, true)
-		return nil
-	}
-
 	gcid, isTruncated, err := globalconn.ParseConnID(s.ConnectionID)
 	if err != nil {
 		err1 := errors.NewNoStackError("Parse ConnectionID failed: " + err.Error())
@@ -3106,27 +3092,87 @@ func (e *SimpleExec) executeKillStmt(ctx context.Context, s *ast.KillStmt) error
 		return nil
 	}
 
-	if gcid.ServerID != sm.ServerID() {
-		if err := killRemoteConn(ctx, e.Ctx(), &gcid, s.Query); err != nil {
-			err1 := errors.NewNoStackError("KILL remote connection failed: " + err.Error())
-			e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err1)
-		}
-	} else {
-		killBySQLStmt(sm, s.ConnectionID, s.Query, false)
+	if gcid.ServerID == sm.ServerID() {
+		return killLocalConn(ctx, e.Ctx(), s.ConnectionID, s.Query)
 	}
-
+	if err := killRemoteConn(ctx, e.Ctx(), &gcid, s.Query); err != nil {
+		err1 := errors.NewNoStackError("KILL remote connection failed: " + err.Error())
+		e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err1)
+	}
 	return nil
 }
 
-func killBySQLStmt(sm sessmgr.Manager, connectionID uint64, query bool, fromRemote bool) {
+func killLocalConn(ctx context.Context, sctx sessionctx.Context, connectionID uint64, query bool) error {
+	sm := sctx.GetSessionManager()
+	if sm == nil {
+		return nil
+	}
+	if killer, ok := sm.(sessmgr.LocalSQLKiller); ok {
+		authorization := currentKillAuthorization(sctx, connectionID, query)
+		return killer.KillLocalSQL(connectionID, query, func(target *auth.UserIdentity) error {
+			return authorization.authorizeTarget(ctx, sctx, target)
+		})
+	}
+
+	// Session managers without execution-time authorization use the planner's check.
 	normalCloseMsg := ""
 	if !query {
 		normalCloseMsg = sessmgr.NormalCloseMsgKillStmt
-		if fromRemote {
-			normalCloseMsg = sessmgr.NormalCloseMsgKillStmtFromRemote
-		}
 	}
 	sessmgr.KillWithNormalCloseMsg(sm, connectionID, query, false, false, normalCloseMsg)
+	return nil
+}
+
+func executeRemoteKill(ctx context.Context, sctx sessionctx.Context, authorization remoteKillAuthorization) error {
+	killer, ok := sctx.GetSessionManager().(sessmgr.RemoteKiller)
+	if !ok {
+		return errors.New("remote KILL is unavailable")
+	}
+	err := killer.KillRemote(ctx, authorization.ConnID, authorization.Query, func(target *auth.UserIdentity) error {
+		return authorization.authorizeTarget(ctx, sctx, target)
+	})
+	if err != nil {
+		return err
+	}
+	logger := logutil.Logger(ctx)
+	if ip := sctx.GetSessionVars().SourceAddr.IP; len(ip) != 0 {
+		logger = logger.With(zap.String("sourceAddr", ip.String()))
+	}
+	logger.Info("Processed remote KILL request", zap.Uint64("conn", authorization.ConnID), zap.Bool("query", authorization.Query))
+	return nil
+}
+
+func (authorization remoteKillAuthorization) authorizeTarget(ctx context.Context, sctx sessionctx.Context, target *auth.UserIdentity) error {
+	if target != nil && target.AuthUsername == authorization.IssuerAuthUsername && target.AuthHostname == authorization.IssuerAuthHostname {
+		return nil
+	}
+	if !authorization.ConnectionAdmin {
+		return plannererrors.ErrSpecificAccessDenied.FastGenByArgs("SUPER or CONNECTION_ADMIN")
+	}
+	if target != nil && sem.IsEnabled() && !authorization.RestrictedConnectionAdmin {
+		checker := privilege.GetPrivilegeManager(sctx)
+		if checker == nil || checker.RequestDynamicVerificationWithUser(ctx, "RESTRICTED_USER_ADMIN", false, target) {
+			return plannererrors.ErrSpecificAccessDenied.FastGenByArgs("RESTRICTED_CONNECTION_ADMIN")
+		}
+	}
+	return nil
+}
+
+func currentKillAuthorization(sctx sessionctx.Context, connectionID uint64, query bool) remoteKillAuthorization {
+	vars := sctx.GetSessionVars()
+	authorization := remoteKillAuthorization{ConnID: connectionID, Query: query}
+	if vars.User != nil {
+		authorization.IssuerAuthUsername = vars.User.AuthUsername
+		authorization.IssuerAuthHostname = vars.User.AuthHostname
+	}
+	if checker := privilege.GetPrivilegeManager(sctx); checker != nil {
+		roles := vars.ActiveRoles
+		authorization.ConnectionAdmin = checker.RequestDynamicVerification(roles, "CONNECTION_ADMIN", false)
+		// SUPER may satisfy restricted privileges when the issuer has SEM disabled.
+		authorization.RestrictedConnectionAdmin = checker.HasExplicitlyGrantedDynamicPrivilege(roles, "RESTRICTED_CONNECTION_ADMIN", false) &&
+			checker.RequestDynamicVerification(roles, "RESTRICTED_CONNECTION_ADMIN", false)
+	}
+	return authorization
 }
 
 func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalconn.GCID, query bool) error {
@@ -3134,24 +3180,30 @@ func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalco
 		return errors.New("Unexpected ZERO ServerID. Please file a bug to the TiDB Team")
 	}
 
-	killExec := &tipb.Executor{
-		Tp:   tipb.ExecType_TypeKill,
-		Kill: &tipb.Kill{ConnID: gcid.ToConnID(), Query: query},
+	vars := sctx.GetSessionVars()
+	checker := privilege.GetPrivilegeManager(sctx)
+	if checker == nil || vars.User == nil || (vars.User.AuthUsername == "" && vars.User.AuthHostname == "") {
+		return errors.New("remote KILL requires an authenticated account")
 	}
-
-	dagReq := &tipb.DAGRequest{}
-	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(sctx.GetSessionVars().Location())
-	sc := sctx.GetSessionVars().StmtCtx
-	if sc.RuntimeStatsColl != nil {
-		collExec := true
-		dagReq.CollectExecutionSummaries = &collExec
+	keyspaceID, ok := remoteKillKeyspaceID(sctx)
+	if !ok {
+		return errors.New("remote KILL requires a keyspace ID")
 	}
-	dagReq.Flags = sc.PushDownFlags()
-	dagReq.Executors = []*tipb.Executor{killExec}
+	ctx, cancel := context.WithTimeout(ctx, remoteKillTimeout)
+	defer cancel()
+	data, err := json.Marshal(remoteKillRequest{
+		Version:       remoteKillRequestVersion,
+		KeyspaceID:    &keyspaceID,
+		Authorization: currentKillAuthorization(sctx, gcid.ToConnID(), query),
+	})
+	if err != nil {
+		return err
+	}
 
 	var builder distsql.RequestBuilder
+	builder.Request.Tp = kv.ReqTypeTiDBKill
+	builder.Request.Data = data
 	kvReq, err := builder.
-		SetDAGRequest(dagReq).
 		SetFromSessionVars(sctx.GetDistSQLCtx()).
 		SetFromInfoSchema(sctx.GetInfoSchema()).
 		SetStoreType(kv.TiDB).
@@ -3171,13 +3223,17 @@ func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalco
 	defer func() {
 		_ = resp.Close()
 	}()
-	if _, err := resp.Next(ctx); err != nil {
+	result, err := resp.Next(ctx)
+	if err != nil {
 		return errors.Trace(err)
 	}
+	if result == nil {
+		return errors.New("remote KILL target TiDB is unavailable")
+	}
 
-	logutil.BgLogger().Info("Killed remote connection", zap.Uint64("serverID", gcid.ServerID),
+	logutil.BgLogger().Info("Remote KILL request processed", zap.Uint64("serverID", gcid.ServerID),
 		zap.Uint64("conn", gcid.ToConnID()), zap.Bool("query", query))
-	return err
+	return nil
 }
 
 func (e *SimpleExec) executeRefreshStats(ctx context.Context, s *ast.RefreshStatsStmt) error {

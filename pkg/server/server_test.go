@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -48,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	uatomic "go.uber.org/atomic"
 )
@@ -69,6 +71,80 @@ func (*testStandbyController) PrepareForActivation(StandbyReadyServer) error { r
 func (*testStandbyController) OnServerCreated(*Server) {}
 
 func (*testStandbyController) OnServerShutdown(StandbyShutdownServer) {}
+
+func TestRemoteKillDoesNotInterruptReplacementSession(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	original := &TiDBContext{Session: testkit.NewTestKit(t, store).Session()}
+	replacement := &TiDBContext{Session: testkit.NewTestKit(t, store).Session()}
+	original.authenticatedUser = auth.UserIdentity{AuthUsername: "app", AuthHostname: "%"}
+	conn := &clientConn{connectionID: 1}
+	conn.SetCtx(original)
+	server := &Server{clients: map[uint64]*clientConn{conn.connectionID: conn}}
+	require.Error(t, server.KillRemote(t.Context(), conn.connectionID, true, nil))
+
+	err := server.KillRemote(t.Context(), conn.connectionID, false, func(account *auth.UserIdentity) error {
+		require.Equal(t, "%", account.AuthHostname)
+		conn.SetCtx(replacement)
+		return nil
+	})
+	require.ErrorContains(t, err, "target session changed")
+	require.NotEqual(t, int32(connStatusWaitShutdown), conn.getStatus())
+	require.NoError(t, original.GetSessionVars().SQLKiller.HandleSignal())
+	require.NoError(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+
+	require.ErrorContains(t, server.KillRemote(t.Context(), conn.connectionID, true, func(*auth.UserIdentity) error {
+		t.Fatal("authorization ran before login completed")
+		return nil
+	}), "no authenticated session")
+	replacement.authenticatedUser = auth.UserIdentity{AuthUsername: "app", AuthHostname: "localhost"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, server.KillRemote(ctx, conn.connectionID, true, func(*auth.UserIdentity) error {
+		cancel()
+		return nil
+	}), context.Canceled)
+	require.NoError(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+
+	require.NoError(t, server.KillRemote(t.Context(), conn.connectionID, true, func(account *auth.UserIdentity) error {
+		require.Equal(t, "localhost", account.AuthHostname)
+		return nil
+	}))
+	require.NoError(t, original.GetSessionVars().SQLKiller.HandleSignal())
+	require.Error(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+}
+
+func TestRemoteKillInternalProcess(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	server := CreateMockServer(t, store)
+	defer server.Close()
+	proc := testkit.NewTestKit(t, store).Session()
+	const id = 123
+	deny := func(account *auth.UserIdentity) error {
+		require.Nil(t, account)
+		return context.Canceled
+	}
+	kills := metrics.ServerEventCounter.WithLabelValues(metrics.EventKill)
+	before := promtestutil.ToFloat64(kills)
+	require.NoError(t, server.KillRemote(t.Context(), id, true, deny))
+	tracker := server.dom.SysProcTracker()
+	require.NoError(t, tracker.Track(id, proc))
+	defer tracker.UnTrack(id)
+	require.ErrorIs(t, server.KillRemote(t.Context(), id, true, deny), context.Canceled)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, server.KillRemote(ctx, id, true, func(*auth.UserIdentity) error {
+		cancel()
+		return nil
+	}), context.Canceled)
+	require.NoError(t, proc.GetSessionVars().SQLKiller.HandleSignal())
+	require.Equal(t, before, promtestutil.ToFloat64(kills))
+	require.NoError(t, server.KillRemote(t.Context(), id, true, func(account *auth.UserIdentity) error {
+		require.Nil(t, account)
+		return nil
+	}))
+	require.Error(t, proc.GetSessionVars().SQLKiller.HandleSignal())
+	require.Equal(t, before+1, promtestutil.ToFloat64(kills))
+}
 
 func TestIssue46197(t *testing.T) {
 	ctx := context.Background()

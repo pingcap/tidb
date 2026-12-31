@@ -9,7 +9,7 @@ go_test(
     ],
     embed = [":globalkilltest"],
     flaky = True,
-    shard_count = 11,
+    shard_count = 12,
     deps = [
         "//pkg/testkit/testsetup",
         "//pkg/util/logutil",
@@ -31,9 +31,9 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/server",
-        "//pkg/util",
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_log//:log",
+        "@com_github_stretchr_testify//require",
         "@org_uber_go_zap//:zap",
     ],
 )

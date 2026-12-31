@@ -15,6 +15,7 @@
 package sessmgr
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -256,6 +257,19 @@ const (
 // NormalCloseKiller is implemented by session managers that can record why a killed connection is treated as normally closed.
 type NormalCloseKiller interface {
 	KillWithNormalCloseMsg(connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string)
+}
+
+// RemoteKiller authorizes and interrupts the same authenticated session.
+// The required callback runs without connection or process locks. A nil
+// account asks whether the caller can interrupt internal processes.
+type RemoteKiller interface {
+	KillRemote(ctx context.Context, connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
+}
+
+// LocalSQLKiller applies SQL KILL authorization to the current local session.
+// The authorization callback has the same contract as RemoteKiller.
+type LocalSQLKiller interface {
+	KillLocalSQL(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
 }
 
 // KillWithNormalCloseMsg kills a connection and records a normal-close reason when the session manager supports it.
