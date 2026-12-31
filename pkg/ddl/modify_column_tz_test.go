@@ -280,3 +280,38 @@ func TestModifyColumnDatetimeToTimestampZeroDate(t *testing.T) {
 		"alter table ev modify column ts timestamp")
 	tk.MustQuery("select id, ts from ev").Check(testkit.Rows("1 0000-00-00 00:00:00"))
 }
+
+// A row the writer touches must get the same value as a backfilled one when the
+// cast depends on the time zone: rounding at a DST gap, an explicit offset in a
+// string, or the current date for TIME.
+func TestModifyColumnCastInJobTimeZone(t *testing.T) {
+	const ny = "America/New_York"
+	for _, c := range []struct {
+		name, srcType, dstType, value, alterTZ, writerTZ string
+	}{
+		{"timestamp/writer gap", "timestamp(6)", "datetime", "2026-03-08 01:59:59.600000", "+00:00", ny},
+		{"datetime/writer gap", "datetime(6)", "datetime", "2026-03-08 01:59:59.600000", "+00:00", ny},
+		{"datetime/job gap", "datetime(6)", "datetime", "2026-03-08 01:59:59.600000", ny, "+00:00"},
+		{"string offset", "varchar(40)", "datetime", "2026-01-01 10:00:00+05:00", "+00:00", "+08:00"},
+		// 26 hours apart, so the two zones are never on the same date.
+		{"time", "time", "datetime", "10:00:00", "-12:00", "+14:00"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tk := runModifyColumnWithWriter(t, false,
+				[]string{
+					fmt.Sprintf("set time_zone = '%s'", c.alterTZ),
+					fmt.Sprintf("create table ev (id int primary key, ts %s, hits int)", c.srcType),
+					fmt.Sprintf("insert into ev values (1, '%[1]s', 0), (2, '%[1]s', 0)", c.value),
+				},
+				[]string{
+					fmt.Sprintf("set time_zone = '%s'", c.writerTZ),
+					"update ev set hits = 1 where id = 1",
+				},
+				"alter table ev modify column ts "+c.dstType)
+			// Row 1 is written by the writer, row 2 by the backfill.
+			rows := tk.MustQuery("select ts, hits from ev order by id").Rows()
+			require.Equal(t, "1", rows[0][1])
+			require.Equal(t, rows[1][0], rows[0][0])
+		})
+	}
+}

@@ -402,15 +402,15 @@ func CastChangingColumnValue(ctx expression.BuildContext, val types.Datum, col *
 		}
 		val.SetMysqlTime(t)
 	}
-	if !dstIsTS || srcIsTS {
-		casted, err := CastColumnValue(ctx, val, col.ColumnInfo, false, false)
-		return casted, errors.Trace(err)
-	}
-	// Non-TIMESTAMP to TIMESTAMP: the backfill reads the wall clock in the job's zone.
+	// The backfill casts in the job's zone, and the result can depend on it: rounding
+	// at a DST gap, an explicit offset in a string, the current date for TIME.
 	tc := evalCtx.TypeCtx()
 	res, err := castColumnValueWithTypeCtx(ctx, tc.WithLocation(jobLoc), val, col.ColumnInfo, false, false)
 	if err != nil {
 		return res, errors.Trace(err)
+	}
+	if !dstIsTS {
+		return res, nil
 	}
 	if res.Kind() == types.KindMysqlTime {
 		// The row encoder converts a TIMESTAMP to UTC with the writer's zone.
