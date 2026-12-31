@@ -1,3 +1,4 @@
+set @@tidb_default_string_match_selectivity = 0.8;
 drop table if exists t1, t2;
 create table t1(a int primary key, b int not null);
 create table t2(a int primary key, b int not null);
