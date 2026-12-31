@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/executor/aggfuncs"
+	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/util"
@@ -90,6 +92,29 @@ func TestGroupConcat(t *testing.T) {
 		results:  []types.Datum{types.NewDatum(nil), types.NewDatum("C a b")},
 		orderBy:  true,
 	})
+
+	// GROUP_CONCAT(DISTINCT) keeps the separator next to an empty string in
+	// whatever order the distinct values are visited.
+	strTp := types.NewFieldType(mysql.TypeString)
+	distinctArgs := []expression.Expression{
+		&expression.Column{RetType: strTp, Index: 0},
+		&expression.Constant{Value: types.NewStringDatum("|"), RetType: strTp},
+	}
+	distinctDesc, err := aggregation.NewAggFuncDesc(ctx, ast.AggFuncGroupConcat, distinctArgs, true)
+	require.NoError(t, err)
+	distinctFunc := aggfuncs.Build(ctx, distinctDesc, 0)
+	distinctPr, _ := distinctFunc.AllocPartialResult()
+	srcChk := chunk.NewChunkWithCapacity([]*types.FieldType{strTp}, 2)
+	srcChk.AppendString(0, "")
+	srcChk.AppendString(0, "x")
+	_, err = distinctFunc.UpdatePartialResult(ctx, []chunk.Row{srcChk.GetRow(0), srcChk.GetRow(1)}, distinctPr)
+	require.NoError(t, err)
+	resultChk := chunk.NewChunkWithCapacity([]*types.FieldType{distinctDesc.RetTp}, 1)
+	for range 64 {
+		resultChk.Reset()
+		require.NoError(t, distinctFunc.AppendFinalResult2Chunk(ctx, distinctPr, resultChk))
+		require.Contains(t, []string{"|x", "x|"}, resultChk.GetRow(0).GetString(0))
+	}
 
 	defer func() {
 		err := ctx.GetSessionVars().SetSystemVar(vardef.GroupConcatMaxLen, "1024")
