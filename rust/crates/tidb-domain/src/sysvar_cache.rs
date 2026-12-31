@@ -281,9 +281,9 @@ mod tests {
     #[test]
     fn a_config_value_beats_the_table_which_beats_the_default() {
         let globals = GlobalSysvars::new();
-        globals.set_instance_var("max_connections", "77".to_owned());
-        globals.load_from_cluster(rows(&[("max_connections", "5"), ("wait_timeout", "123")]));
-        assert_eq!(globals.get_global_var("max_connections").unwrap(), "77");
+        globals.set_instance_var("net_write_timeout", "77".to_owned());
+        globals.load_from_cluster(rows(&[("net_write_timeout", "5"), ("wait_timeout", "123")]));
+        assert_eq!(globals.get_global_var("net_write_timeout").unwrap(), "77");
         assert_eq!(globals.get_global_var("wait_timeout").unwrap(), "123");
         assert_eq!(globals.get_global_var("interactive_timeout").unwrap(), "28800");
     }

@@ -95,7 +95,6 @@ again	statement did not request a client-local file	2	a trait's default for a se
 again	statistics statements run on the session's node	2	a trait's default for a session or store without the service, one per method
 again	status endpoint claim operations are unavailable	3	a trait's default for a session or store without the service, one per method
 again	store is not initialized	2	the guard of two entry points of one object
-again	storeless global variables reader only executes fetchTableValues	2	a debug guard of an internal contract, at each entry point
 again	sync load stats channel closed unexpectedly	2	Go logs it at both places
 again	syntax error: unexpected EOF	2	two readers with different ends of input
 again	system clock exceeds the UUID time domain	2	two conversions of the system clock
@@ -584,7 +583,7 @@ fill	tidb-br::Schema@encode_to_schema	6	the protobuf message of a backed-up tabl
 fill	tidb-copr::TaskMeta@cancel_task_meta	9	the protobuf message of a cancelled task
 fill	tidb-datatype::MyDecimal@unmarshal_json	5	a decimal from its JSON
 fill	tidb-ddl::ReorgOutcome@run_add_index_reorg	6	what a reorganization reports, which outlives its request
-fill	tidb-domain-core::Consumption@list_resource_groups_with_ru_stats	13	the protobuf message of a consumption
+fill	tidb-domain-core::Consumption@fetch_resource_group_stats	13	the protobuf message of a consumption
 fill	tidb-domain-core::MLogStats@get_non_pseudo_physical_table_stats	6	the statistics Go's MV service reads
 fill	tidb-domain::SingleSqlRecord@dump_sql_record	6	the JSON output of a plan replayer's record
 fill	tidb-dxf-execute::SubtaskSummaryJson@serialize	6	the JSON output of a subtask's summary
@@ -777,7 +776,6 @@ idle	tidb-domain-core::get_ks_info_cache	10	a thin wrapper over the shared imple
 idle	tidb-domain-infosync::close_status_server	5	only tests call it, in Go too
 idle	tidb-domain-infosync::is_rule_match	12	called from a closure or macro the checker does not follow
 idle	tidb-domain::check_plan_replayer_task_exists	10	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-domain::set_schema_out_of_date_retry_interval	4	test support
 idle	tidb-dxf-example::clean_up	4	a library port: only its tests and unported callers use it
 idle	tidb-dxf-example::get_next_step	9	a library port: only its tests and unported callers use it
 idle	tidb-dxf-example::init	7	a library port: only its tests and unported callers use it
@@ -1246,7 +1244,6 @@ name	encode_uint_desc	2	read: same name, different job
 name	encode_uvarint	3	read: same name, different job
 name	encode_varint	2	read: same name, different job
 name	engine_error	2	different functions that share a name
-name	entry_by_code	2	Go has two such functions as well
 name	error_equal	2	read: same name, different job
 name	error_text	2	different functions that share a name
 name	eval_expire_time	2	one calls the other and turns its error or session into this layer's type
@@ -1310,7 +1307,6 @@ name	log_info	2	read: same name, different job
 name	lookup_addr	2	one calls the other and turns its error or session into this layer's type
 name	low_resolution_tso_update_interval	2	one calls the other and turns its error or session into this layer's type
 name	make_mut	2	read: same name, different job
-name	message_by_code	2	Go has two such functions as well
 name	mkdir_all	2	read: same name, different job
 name	multierr_append	2	read: same name, different job
 name	new_obj_store_with_recording	2	read: same name, different job
@@ -1578,10 +1574,8 @@ port	tidb-ddl::split_context tidb-dxf-operator::new	4	two contexts of their own
 port	tidb-ddl::stop_workers tidb-session::close	13	the schema syncer's, and the cross-keyspace sessions'
 port	tidb-domain-core::get_all_ddl_jobs tidb-server::get_all_ddl_jobs	4	over a pooled session, and over BR's own
 port	tidb-domain-core::session_factory tidb-session::init_pooled_session	13	makes a session for the pool, and readies one
-port	tidb-domain-core::with_executor tidb-domain::rebuild	11	the layers of one rebuild of the variable cache
 port	tidb-domain-core::with_executor tidb-domain::rebuild_sys_var_cache	5	the layers of one rebuild of the variable cache
 port	tidb-domain-core::with_executor tidb-domain::replace_from	5	the layers of one rebuild of the variable cache
-port	tidb-domain::rebuild tidb-domain::replace_from	5	the layers of one rebuild of the variable cache
 port	tidb-dxf-handle::get_cloud_storage_uri tidb-variable::get_cloud_storage_uri	10	the framework's prefix, over the variable's getter
 port	tidb-dxf-handle::new_obj_store_with_recording tidb-dxf-importinto::new_obj_store_with_recording	8	IMPORT INTO's error, over the framework's
 port	tidb-executor-mviewdeltamergeagg::next tidb-executor::next	4	the merge of a materialized view, and an executor of the driver
@@ -1776,10 +1770,7 @@ seam	tidb-domain::ExtractSchemaSource	4
 seam	tidb-domain::ExtractViewParser	1
 seam	tidb-domain::PlanReplayerSessionContext	3
 seam	tidb-domain::PresignSource	2
-seam	tidb-domain::RetrySleeper	1
-seam	tidb-domain::RuStatsDeps	7
 seam	tidb-domain::StatsDumpSource	2
-seam	tidb-domain::SysVarCacheDeps	7
 seam	tidb-domain::TiFlashReplicaSource	1
 seam	tidb-domain::VariablesDumpSource	4
 seam	tidb-dxf-metering::MeteringWriter	2
@@ -1874,6 +1865,7 @@ seam	tikv-client-rs::Reconnect	2
 seam	tikv-client-rs::RequestAttemptLimiter	1
 seam	tikv-client-rs::ResourceGroupController	7
 seam	tikv-client-rs::RoundTripper	1
+seam	tikv-client-rs::SchemaVersion	1	client-go's interface SchemaVer: TiDB implements it
 seam	tikv-client-rs::SnapshotVisibilityValidator	1
 seam	tikv-client-rs::WatchStream	1
 std	encoding/json null tidb-model	1	a receiver-mutating seed: the value goes into the shared atomic, not a field
@@ -1994,7 +1986,6 @@ tiny	tidb-dxf-example::fmt tidb-dxf-taskexecutor::fmt	16	read: one-line accessor
 tiny	tidb-dxf-scheduler::get_task tidb-dxf-taskexecutor::get_task	18	read: one-line accessors of different types
 tiny	tidb-dxf-scheduler::set_extension tidb-dxf-taskexecutor::set_extension	21	read: one-line accessors of different types
 tiny	tidb-dxf-scheduler::store_task tidb-dxf-taskexecutor::store_task	21	read: one-line accessors of different types
-tiny	tidb-errno::message_by_code tidb-mysql::message_by_code	17	read: one-line accessors of different types
 tiny	tidb-executor-aggfuncs::keys tidb-set::to_list	15	read: one-line accessors of different types
 tiny	tidb-executor-aggfuncs::keys tidb-ttl-metrics::labels	15	read: one-line accessors of different types
 tiny	tidb-executor-mviewdeltamergeagg::stmt_message tidb-executor::stmt_message	18	read: one-line accessors of different types
@@ -2164,7 +2155,6 @@ words	tidb-cteutil::new tidb-executor-join::track_build_side	10	Go writes it twi
 words	tidb-datatype::extract_duration_num_with_error tidb-expr::composite_spec	16	different outputs
 words	tidb-datatype::memory_usage tidb-planner-core-operator-physicalop::ci_str_memory_usage	3	two names of two types
 words	tidb-datatype::parse_time tidb-expr::parse	5	calls the first
-words	tidb-datatype::truncated_wrong_value_error tidb-store-driver-error::catalog_error	7	one error and a table of them
 words	tidb-ddl-build::convert tidb-table::convert_column_value	11	a partition bound's strict conversion and a column value's; other flags and errors
 words	tidb-ddl-build::convert_in tidb-ddl::convert_to	3	two contexts over one conversion
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3	two containers
@@ -2175,7 +2165,6 @@ words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	44	two jobs
 words	tidb-disjointset::write tidb-set::hash	9	unrelated code of the same shape
 words	tidb-domain-core::get_non_pseudo_physical_table_stats tidb-stats::stats_healthy	6	one copies fields into the service's row, the other computes the health percentage
 words	tidb-domain-core::load_privilege_in_loop tidb-domain-core::load_sys_var_cache_in_loop	17	Go writes both loops (loadPrivilegeInLoop, LoadSysVarCacheLoop), each with its own failpoint, metric and log level
-words	tidb-domain-core::persist_ru_stats tidb-session::mutate_meta_in_new_txn	7	both only call the one RunInNewTxn with a meta mutator
 words	tidb-domain-core::reload_interval tidb-session::async_stats_load_interval	5	two intervals
 words	tidb-domain-core::with_physical_table_stats tidb-stats-handle::with_physical_table_stats	4	two contexts
 words	tidb-domain-infosync::new tikv-client-rs::default_resource_group	10	the client is a library of its own
@@ -2185,7 +2174,6 @@ words	tidb-dxf-importinto::serialize tidb-model::serialize_shared_int_bool_map	4
 words	tidb-dxf-importinto::serialize tidb-stats-handle-autoanalyze-priorityqueue::serialize_partition_index_ids	4	two fields over one helper
 words	tidb-dxf-storage::get_local_time tidb-dxf-testutil::local_time	6	two row types
 words	tidb-dxf-testutil::local_time tidb-meta-masking::get_utc_time	6	two zones
-words	tidb-dxf-testutil::reduce_check_interval_for_test tidb-session::shorten_waits_for_test	8	Go's ReduceCheckInterval, and the waits a session test shortens beside it
 words	tidb-execdetails::merge_scan_detail tikv-client-rs::merge	14	the client is a library of its own
 words	tidb-executor-aggfuncs::append_final@func_avg.rs tidb-executor-aggfuncs::append_final@func_sum.rs	9	two aggregates, as Go
 words	tidb-executor-aggfuncs::decode tidb-executor-aggfuncs::decode_value	23	partial results of different functions

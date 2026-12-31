@@ -6808,7 +6808,6 @@ dependencies = [
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
- "tidb-meta",
  "tidb-metrics",
  "tidb-model",
  "tidb-mysql",
@@ -6844,7 +6843,6 @@ dependencies = [
  "tidb-variable",
  "tikv-client",
  "toml",
- "tracing",
 ]
 
 [[package]]

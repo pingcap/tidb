@@ -126,10 +126,7 @@ pkg/domain	plan_replayer_dump.go	Warn	Closing zip file failed
 pkg/domain	plan_replayer_dump.go	Warn	Closing zip writer failed
 pkg/domain	plan_replayer_dump.go	Warn	failed to find table info
 pkg/domain	plan_replayer_dump.go	Warn	failed to get plan replayer presigned URL
-pkg/domain	ru_stats.go	Info	[ru_stats] ru data is already inserted, skip
 pkg/domain	runaway.go	Warn	cannot setup up resource controller, not using tikv storage
-pkg/domain	sysvar_cache.go	Warn	could not find key in global cache
-pkg/domain	sysvar_cache.go	Warn	sysvar cache is empty, triggering rebuild
 pkg/domain/crossks	cross_ks.go	Info	close cross keyspace session manager
 pkg/domain/crossks	cross_ks.go	Info	create cross keyspace session manager
 pkg/domain/crossks	cross_ks.go	Warn	failed to close etcd client

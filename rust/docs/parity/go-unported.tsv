@@ -146,7 +146,7 @@ func	pkg/store/driver/txn	5
 func	pkg/store/helper	3
 func	pkg/structure	5
 func	pkg/table	13
-func	pkg/table/tables	44
+func	pkg/table/tables	43
 func	pkg/table/tblctx	2
 func	pkg/table/temptable	2
 func	pkg/tablecodec	16

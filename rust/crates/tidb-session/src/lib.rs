@@ -1919,6 +1919,7 @@ impl Session {
         // the statement was found to use is bound before planning. One only
         // the planner reaches has not been refreshed: at 0 it holds back
         // every DDL, and the next statement that names it refreshes it.
+        let takes_mdl = self.takes_mdl();
         let refreshes = self.latest_info_schema_for_mdl().is_some();
         let sink = self.mdl_related_tables.clone()?;
         let locked = self.mdl_statement_tables.clone();
@@ -1928,6 +1929,12 @@ impl Session {
             .as_ref()
             .map(tidb_sessmgr::ProcessGuard::transaction_updater);
         Some(std::sync::Arc::new(move |table_id: i64| {
+            if !takes_mdl {
+                if let Some(process) = &process {
+                    process.transaction_related_table(table_id);
+                }
+                return;
+            }
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
             if mode.skips_lock(|| is_ddl_system_table_id(table_id), || sink.related_table(table_id).is_some(), |read_only| {
@@ -1946,13 +1953,16 @@ impl Session {
     }
 
     /// The latest schema Go `tryLockMDLAndUpdateSchemaIfNecessary` refreshes
-    /// a table from, past its early returns: no MDL, a `tidb_snapshot`
-    /// schema, a staleness transaction.
+    /// a table from, past its early returns ([`Self::takes_mdl`]).
     pub(crate) fn latest_info_schema_for_mdl(&self) -> Option<&std::sync::Arc<dyn LatestInfoSchema>> {
-        self.latest_info_schema
-            .as_ref()
-            .filter(|_| self.txn_writes.enable_mdl())
-            .filter(|_| self.reads_current_schema())
+        self.latest_info_schema.as_ref().filter(|_| self.takes_mdl())
+    }
+
+    /// Whether the transaction's tables take the metadata lock: Go
+    /// `TxnCtx.EnableMDL`, and neither a `tidb_snapshot` schema nor a
+    /// staleness transaction.
+    pub(crate) fn takes_mdl(&self) -> bool {
+        self.txn_writes.enable_mdl() && self.reads_current_schema()
     }
 
     /// Go's `SnapshotInfoschema == nil && !TxnCtx.IsStaleness`.

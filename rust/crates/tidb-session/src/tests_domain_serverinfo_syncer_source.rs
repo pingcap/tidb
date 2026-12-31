@@ -392,7 +392,7 @@ fn assumed_server_info_syncer_current_keyspace_arm() {
     assert_eq!(assumed.assumed_keyspace, "ks1");
 }
 
-// Go Domain.TestCheckReplicaRead and infoschema's component retriever contract.
+// Go `TestClosestReplicaReadChecker` and infoschema's component retriever contract.
 #[derive(Default)]
 struct TopologyDiscovery {
     stores: Mutex<Vec<tidb_domain::cluster_topology::ClusterStore>>,

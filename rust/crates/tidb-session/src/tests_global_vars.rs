@@ -237,6 +237,10 @@ fn register_switch_mdl(globals: &tidb_domain::global_sysvars::GlobalSysvars) {
 /// on.
 #[test]
 fn enable_mdl_global_hook_updates_the_process_switch() {
+    // "MDL is always enabled and read only in nextgen"
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serialised = process_switch_tests();
     struct RestoreEnableMdl(bool);
     impl Drop for RestoreEnableMdl {

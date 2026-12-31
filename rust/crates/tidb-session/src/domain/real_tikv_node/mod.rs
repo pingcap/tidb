@@ -403,7 +403,8 @@ mod tests {
     /// sysvar row -- and stores `true` when the key is missing.
     #[test]
     fn startup_mdl_state_is_the_metadata_lock_meta_key_as_go() {
-        if tidb_intest::isolate_process_globals() {
+        // "MDL is always enabled and read only in nextgen"
+        if tidb_config_kerneltype::is_next_gen() || tidb_intest::isolate_process_globals() {
             return;
         }
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();

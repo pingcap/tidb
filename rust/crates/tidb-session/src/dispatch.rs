@@ -366,6 +366,16 @@ impl MdlTableLocks<'_> {
         table_id: i64,
         follow_rename: bool,
     ) -> Result<Option<bool>, DriverError> {
+        // Go's branch without MDL: the table is not bound, or a DDL would
+        // wait for this transaction once the lock is switched on.
+        if !self.session.takes_mdl() {
+            self.first_access_for_read_only(catalog, db, table_id)?;
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/planner/core/afterCheckSchemaReadOnlyWithoutMDL",
+                &mut tidb_hack::go_to_lower(db),
+            );
+            return Ok(None);
+        }
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session skips
         // (fd418040e3b).
         let mut skipped_read_only = false;
@@ -385,20 +395,11 @@ impl MdlTableLocks<'_> {
         if !self.session.mdl_statement_tables.write().insert(table_id) {
             return Ok(None);
         }
-        if self.latest.is_some() {
-            // Go publishes the access before it reads the latest schema:
-            // "Either the DDL sees this transaction, or this access sees its
-            // published flag."
-            self.publish_for_read_only(table_id);
-            self.store_for_read_only(catalog, db);
-        } else {
-            // Go's branch without MDL.
-            self.first_access_for_read_only(catalog, db, table_id)?;
-            tidb_failpoint::inject_call(
-                "github.com/pingcap/tidb/pkg/planner/core/afterCheckSchemaReadOnlyWithoutMDL",
-                &mut tidb_hack::go_to_lower(db),
-            );
-        }
+        // Go publishes the access before it reads the latest schema: "Either
+        // the DDL sees this transaction, or this access sees its published
+        // flag."
+        self.publish_for_read_only(table_id);
+        self.store_for_read_only(catalog, db);
         let bound = self.sink.reserve_table(table_id);
         let (table_id, version, changed) = match self.latest {
             Some(latest) if bound.is_none() => {
