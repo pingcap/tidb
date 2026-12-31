@@ -339,13 +339,12 @@ impl BasePlan {
     pub fn ret_types(&self) -> Option<&Arc<[tidb_datatype::FieldType]>> {
         self.ret_types
             .get_or_init(|| {
-                let schema = self.schema.as_deref()?;
-                schema
-                    .columns
-                    .iter()
-                    .map(|column| column.ret_type.as_deref().cloned())
-                    .collect::<Option<Vec<_>>>()
-                    .map(Arc::from)
+                let columns = &self.schema.as_deref()?.columns;
+                // Asked first: a collect that can stop at a column without a
+                // type does not know its length and grows step by step.
+                columns.iter().all(|column| column.ret_type.is_some()).then(|| {
+                    columns.iter().map(|column| column.ret_type.as_deref().cloned().expect("checked above")).collect()
+                })
             })
             .as_ref()
     }
