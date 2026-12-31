@@ -373,7 +373,10 @@ func (v *visibleChecker) Enter(in ast.Node) (skipChildren bool) {
 		if schema == "" {
 			schema = v.defaultDB
 		}
-		if !v.is.TableExists(ast.NewCIStr(schema), x.Name) {
+		// Skip the privilege check only when the table really does not exist.
+		// Any other error (e.g. loading the table info failed) must not hide
+		// the binding from the check: the check needs only the names.
+		if _, err := v.is.TableByName(context.Background(), ast.NewCIStr(schema), x.Name); infoschema.ErrTableNotExists.Equal(err) {
 			return true
 		}
 		activeRoles := v.ctx.GetSessionVars().ActiveRoles
