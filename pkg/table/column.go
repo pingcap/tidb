@@ -344,7 +344,7 @@ func CastColumnValueWithStrictMode(val types.Datum, tp *types.FieldType) (casted
 // CastChangingColumnValue derives a changing column without modifying the original
 // value, which must remain available to concurrent readers and rollback.
 func CastChangingColumnValue(ctx expression.BuildContext, val types.Datum, col *model.ColumnInfo) (types.Datum, error) {
-	if val.IsNull() && col.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(col.GetFlag()) {
+	if val.IsNull() && col.IsChanging() && col.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(col.GetFlag()) {
 		if col.ChangeStateInfo != nil && col.NullTimestamp != "" {
 			t, err := types.ParseTime(strictCtx, col.NullTimestamp, col.GetType(), col.GetDecimal())
 			if err != nil {

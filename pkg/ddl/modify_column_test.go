@@ -820,6 +820,38 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
+	t.Run("RemovingTimestampUniqueAllowsNulls", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, c timestamp not null, unique key kc(c))")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tableID := external.GetTableByName(t, tk, "test", "t").Meta().ID
+		var fired atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.TableID != tableID || job.Type != model.ActionModifyColumn || job.SchemaState != model.StatePublic {
+				return
+			}
+			tbl, ok := dom.InfoSchema().TableByID(context.Background(), tableID)
+			if !ok {
+				t.Error("missing table after publication")
+				return
+			}
+			for _, col := range tbl.Meta().Columns {
+				if col.IsRemoving() && col.State == model.StateWriteOnly && !fired.Swap(true) {
+					if _, err := tk2.Exec("insert into t values (1, null), (2, null)"); err != nil {
+						t.Errorf("insert during cleanup failed: %v", err)
+					}
+				}
+			}
+		})
+		tk.MustExec("alter table t modify column c datetime null")
+		require.True(t, fired.Load())
+		tk.MustQuery("select id, c from t order by id").Check(testkit.Rows("1 <nil>", "2 <nil>"))
+		tk.MustExec("admin check table t")
+	})
+
 	updateBeforeBackfill := func(t *testing.T, tk *testkit.TestKit, alter string, statements ...string) {
 		t.Helper()
 		tk2 := testkit.NewTestKit(t, store)
