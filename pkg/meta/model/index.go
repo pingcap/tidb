@@ -199,6 +199,7 @@ const (
 	FullTextParserTypeInvalid        = ast.FullTextParserTypeInvalid
 	FullTextParserTypeStandardV1     = ast.FullTextParserTypeStandardV1
 	FullTextParserTypeMultilingualV1 = ast.FullTextParserTypeMultilingualV1
+	FullTextParserTypeNgramV1        = ast.FullTextParserTypeNgramV1
 )
 
 // GetFullTextParserTypeBySQLName resolves a SQL parser name.
