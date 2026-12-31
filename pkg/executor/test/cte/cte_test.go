@@ -340,13 +340,16 @@ func TestCTEReuseHashTableAcrossIterations(t *testing.T) {
 		sql := fmt.Sprintf("with recursive w(id, d) as (select id, 0 from seed union all select /*+ hash_join_build(g) */ g.id, w.d + 1 from %s g join w on g.parent = w.id where w.d < 100) "+
 			"select count(*), sum(id), sum(d), max(d) from w", volatile)
 		rows := tk.MustQuery("explain analyze " + sql).Rows()
+		hasHashJoin := false
 		for i, row := range rows {
 			if strings.Contains(row[0].(string), "HashJoin") {
+				hasHashJoin = true
 				require.Contains(t, rows[i+1][0], "(Build)", volatile)
 				// 51 iterations read the 150 rows of g.
 				require.Equal(t, "7650", rows[i+1][2], "%s\n%v", volatile, rows)
 			}
 		}
+		require.True(t, hasHashJoin, "%s\n%v", volatile, rows)
 		tk.MustQuery(sql).Check(testkit.Rows("153 11781 3825 50"))
 	}
 	// Each of the 51 iterations of each of the two executions took 150 values of the sequence.
@@ -358,16 +361,18 @@ func TestCTEReuseHashTableAcrossIterations(t *testing.T) {
 		"select /*+ merge_join(h), hash_join_build(g) */ g.id, w.d + 1 from g join w on g.parent = w.id join g h on h.id = g.id where w.d < 100) " +
 		"select count(*), sum(id), sum(d), max(d) from w"
 	rows := tk.MustQuery("explain analyze " + shuffled).Rows()
-	hasShuffle := false
+	hasShuffle, hasHashJoin := false, false
 	for i, row := range rows {
 		hasShuffle = hasShuffle || strings.Contains(row[0].(string), "Shuffle")
 		if strings.Contains(row[0].(string), "HashJoin") {
+			hasHashJoin = true
 			require.True(t, hasShuffle, "%v", rows)
 			require.Contains(t, rows[i+1][0], "(Build)")
 			require.Equal(t, "150", rows[i+1][2], "%v", rows)
 		}
 	}
 	require.True(t, hasShuffle, "%v", rows)
+	require.True(t, hasHashJoin, "%v", rows)
 	tk.MustQuery(shuffled).Check(testkit.Rows("153 11781 3825 50"))
 	tk.MustExec("set @@tidb_merge_join_concurrency = default")
 
