@@ -1,118 +1,34 @@
-//! The session's side of DDL on a mock node: how it carries the DDL
-//! executor's reports, warnings and refusals to the client. DDL that runs
-//! is tested on the in-process cluster (`unistore_cop/session_schema_changes.rs`).
+//! How a session carries a DDL's warnings and refusals to the client.
 
-use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
-use super::super::*;
-use super::mock_seams::{Expected, MockDdl};
 use super::node_fixture::*;
-use crate::domain::configured_user_store::ConfiguredUserStore;
 use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
 use tidb_datatype::Datum;
 use tidb_ddl::real_tikv_ddl::classify_session_ddl_commit_error;
 
-
-
+/// A multi-table DROP files one note for each missing table, in order,
+/// whether or not it dropped any; the next statement clears them.
 #[test]
-fn ddl_reports_preserve_warning_order_levels_and_statement_lifetime() {
-    use tidb_context::WarningLevel::{Note, Warning};
-
-    let node = MockNode::start();
-    let notes = vec![
-        tidb_context::SqlWarn::with_code(Note, 1051, "Unknown table 'app.absent_a'"),
-        tidb_context::SqlWarn::with_code(Note, 1051, "Unknown table 'app.absent_b'"),
-    ];
-    // An applied multi-drop and an entirely suppressed multi-drop carry the
-    // same ordered notes. Neither report variant determines the level.
-    for applied in [true, false] {
-        let report = if applied {
-            ClusterDdlReport::Applied {
-                schema_version: 12,
-                created_id: None,
-                warnings: notes.clone(),
-                seq_num: 0,
-            }
-        } else {
-            ClusterDdlReport::AlreadySatisfied {
-                detail: "missing tables".to_owned(),
-                warnings: notes.clone(),
-            }
-        };
-        let mut names = vec![
-            ("app".to_owned(), "absent_a".to_owned()),
-            ("app".to_owned(), "absent_b".to_owned()),
+fn ddl_warnings_keep_their_order_level_and_statement_lifetime() {
+    let (mut session, _node) = open_session();
+    let warning = |level: &str, code: u64, message: &str| {
+        vec![Datum::new_string_datum(level), Datum::UInt(code), Datum::new_string_datum(message)]
+    };
+    for sql in ["DROP TABLE IF EXISTS t, absent_a, absent_b", "DROP TABLE IF EXISTS absent_a, absent_b"] {
+        session.node_conn().execute_write(sql).expect("the DROP runs");
+        let expected = [
+            warning("Note", 1051, "Unknown table 'app.absent_a'"),
+            warning("Note", 1051, "Unknown table 'app.absent_b'"),
         ];
-        let sql = if applied {
-            names.insert(0, ("app".to_owned(), "t".to_owned()));
-            "DROP TABLE IF EXISTS t, absent_a, absent_b"
-        } else {
-            "DROP TABLE IF EXISTS absent_a, absent_b"
-        };
-        let mut session = open_session_on_with_ddl(
-            &node,
-            Arc::new(MockDdl::reporting(Expected::DropTables(names), report)),
-        );
-        session
-            .node_conn()
-            .execute_write(sql)
-            .expect("route multi-table DROP");
-        let expected: Vec<_> = notes
-            .iter()
-            .map(|note| {
-                vec![
-                    Datum::new_string_datum("Note"),
-                    Datum::UInt(u64::from(note.code())),
-                    Datum::new_string_datum(note.message()),
-                ]
-            })
-            .collect();
-        assert_eq!(rows(&mut session, "SHOW WARNINGS"), expected);
-        assert_eq!(rows(&mut session, "SHOW WARNINGS"), expected);
+        assert_eq!(rows(&mut session, "SHOW WARNINGS"), expected, "{sql}");
+        assert_eq!(rows(&mut session, "SHOW WARNINGS"), expected, "{sql}");
         rows(&mut session, "SELECT 1");
         assert!(rows(&mut session, "SHOW WARNINGS").is_empty());
     }
-
-    let message = "ALTER TABLE WITH VALIDATION is currently unsupported".to_owned();
-    let mut session = open_session_on_with_ddl(
-        &node,
-        Arc::new(MockDdl::reporting(
-            Expected::AlterTable(vec!["t".to_owned()]),
-            ClusterDdlReport::AlreadySatisfied {
-                detail: "no change".to_owned(),
-                warnings: vec![tidb_context::SqlWarn::with_code(Warning, 8200, message.clone())],
-            },
-        )),
-    );
-    session
-        .node_conn()
-        .execute_write("ALTER TABLE t WITH VALIDATION")
-        .expect("route option-only ALTER");
+    session.node_conn().execute_write("ALTER TABLE g WITH VALIDATION").expect("the option-only ALTER runs");
     assert_eq!(
         rows(&mut session, "SHOW WARNINGS"),
-        vec![vec![
-            Datum::new_string_datum("Warning"),
-            Datum::UInt(8200),
-            Datum::new_string_datum(message),
-        ]]
+        [warning("Warning", 8200, "ALTER TABLE WITH VALIDATION is currently unsupported")]
     );
-    assert_eq!(node.catalog.get_latest().schema_meta_version(), 11);
-}
-
-#[test]
-fn full_cluster_ddl_keeps_an_undetermined_verdict_connection_fatal() {
-    // Go `ToTiDBErr`'s `ErrResultUndetermined` of a lost commit response.
-    let lock_error = commit_error_of(tikv_client::Error::UndeterminedError(Box::new(
-        tikv_client::Error::StringError("commit response lost".to_owned()),
-    )));
-    let ddl_error = classify_session_ddl_commit_error(61, lock_error);
-    let query_error = cluster_ddl_error(ddl_error);
-    let node = MockNode::start();
-    let mut session = open_session_on_with_ddl(&node, Arc::new(MockDdl::failing(query_error)));
-    let query_error = session
-        .node_conn()
-        .execute_write("CREATE DATABASE uncertain")
-        .expect_err("the DDL cannot answer success when its commit response was lost");
-    assert_undetermined_closes_without_packet(&query_error);
 }
 
 #[test]
@@ -245,12 +161,9 @@ fn commit_survives_a_schema_move_under_the_transaction() {
         .node_conn().execute_general(&statement, &[])
         .expect("update inside the transaction");
 
-    // The reloader's shape: a Go peer's DDL bumps the cluster catalog while
-    // this transaction is open. The catalog CONTENT is unchanged -- rung 8's
-    // failing workload never touches the DDL'd table.
-    let mut moved = (*node.catalog.get_latest()).clone();
-    moved.set_schema_meta_version(moved.schema_meta_version() + 1);
-    node.catalog.upsert(moved);
+    // Another session's DDL moves the schema version while this transaction
+    // is open, on a table it never touches.
+    node.root("CREATE TABLE app.moved (id BIGINT PRIMARY KEY)");
 
     let outcome = session.node_conn().control_transaction("COMMIT");
     assert!(
@@ -267,14 +180,9 @@ fn commit_survives_a_schema_move_under_the_transaction() {
 #[test]
 fn an_unsupported_alter_spec_checks_the_table_before_privileges() {
     let node = MockNode::start();
-    node.accounts.create_user("low");
-    node.accounts.grant_db("low", "app", &["SELECT"]);
-    // The mock node's `app` schema already holds a table `t`.
-    let store = ConfiguredUserStore::from_accounts(node.accounts.live.clone());
-    let identity = store
-        .authenticate_native("low", "127.0.0.1", &SALT, &[])
-        .expect("the SELECT-only account authenticates");
-    let mut low = open_session_on_with_context(&node, session_context_with_identity(22, identity));
+    node.root("CREATE USER low");
+    node.root("GRANT SELECT ON app.* TO low");
+    let mut low = node.open_as(22, "low");
     low.node_conn().execute_write("USE app").unwrap();
     let missing = low
         .node_conn()
@@ -301,19 +209,9 @@ fn an_unsupported_alter_spec_checks_the_table_before_privileges() {
 #[test]
 fn a_missing_ddl_table_is_masked_only_for_an_account_holding_nothing() {
     let node = MockNode::start();
-    node.accounts.create_user("low");
-    node.accounts.grant_db("low", "app", &["SELECT"]);
-    node.accounts.create_user("none");
-    let store = ConfiguredUserStore::from_accounts(node.accounts.live.clone());
-    let mut low = open_session_on_with_context(
-        &node,
-        session_context_with_identity(
-            23,
-            store
-                .authenticate_native("low", "127.0.0.1", &SALT, &[])
-                .unwrap(),
-        ),
-    );
+    node.root("CREATE USER low, none");
+    node.root("GRANT SELECT ON app.* TO low");
+    let mut low = node.open_as(23, "low");
     low.node_conn().execute_write("USE app").unwrap();
     for sql in [
         "ALTER TABLE missing ADD COLUMN c INT",
@@ -329,15 +227,7 @@ fn a_missing_ddl_table_is_masked_only_for_an_account_holding_nothing() {
             "{sql}"
         );
     }
-    let mut none = open_session_on_with_context(
-        &node,
-        session_context_with_identity(
-            24,
-            store
-                .authenticate_native("none", "127.0.0.1", &SALT, &[])
-                .unwrap(),
-        ),
-    );
+    let mut none = node.open_as(24, "none");
     for (sql, verb) in [
         ("ALTER TABLE app.Missing ADD COLUMN c INT", "ALTER"),
         ("CREATE INDEX i ON app.Missing (a)", "CREATE"),

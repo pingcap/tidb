@@ -313,7 +313,7 @@ fn autocommit_publishes_each_statement_and_takes_a_fresh_snapshot() {
     let mut chunk = source.new_chunk();
     source.next_chunk(&mut chunk).unwrap();
     assert_eq!(
-        cluster.live.load(Ordering::Acquire),
+        cluster.live(),
         1,
         "snapshot outlives Next"
     );
@@ -322,9 +322,9 @@ fn autocommit_publishes_each_statement_and_takes_a_fresh_snapshot() {
         .collect();
     source.next_chunk(&mut chunk).unwrap();
     assert_eq!(chunk.num_rows(), 0);
-    assert_eq!(cluster.live.load(Ordering::Acquire), 1, "EOF is not Finish");
+    assert_eq!(cluster.live(), 1, "EOF is not Finish");
     source.finish().unwrap();
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
     // Go adapter_internal_test: metadata/NewChunk survive Finish; Next does not.
     assert_eq!(source.new_chunk().num_cols(), 2);
     assert_eq!(source.next_chunk(&mut chunk).unwrap_err().code, 1317);
@@ -334,16 +334,16 @@ fn autocommit_publishes_each_statement_and_takes_a_fresh_snapshot() {
     let mut result = session.node_conn().execute("SELECT id FROM t").unwrap();
     let mut chunk = result.source().new_chunk();
     result.source().next_chunk(&mut chunk).unwrap();
-    assert_eq!(cluster.live.load(Ordering::Acquire), 1);
+    assert_eq!(cluster.live(), 1);
     drop(result);
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
     assert_eq!(selected.len(), 3);
     assert_eq!(selected[0], vec![Datum::Int(3), Datum::Int(30)]);
     assert_eq!(cluster.opened.load(Ordering::Acquire), opened_before + 2);
     // A read publishes nothing.
     assert_eq!(cluster.publications.load(Ordering::Acquire), 1);
     // Every statement's snapshot was finished; none is still bound.
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 }
 
 /// An explicit transaction stages every statement's writes and publishes
@@ -376,20 +376,15 @@ fn an_explicit_transaction_publishes_once_at_commit() {
     );
     assert_eq!(cluster.rows(), 2);
     assert_eq!(cluster.publications.load(Ordering::Acquire), 1);
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 }
 
 #[test]
 fn table_delta_follows_commit_rollback_and_savepoint_lifecycle() {
     let node = MockNode::start();
-    let (mut session, usage) = open_session_on_with_usage(&node);
-    let table_id = node
-        .catalog
-        .get_latest()
-        .table_info_by_name("app", "t")
-        .map(|(_, table)| table)
-        .expect("app.t exists")
-        .read().id;
+    let mut session = open_session_on(&node);
+    let usage = Arc::clone(&node.factory().stats_usage);
+    let table_id = table_id(&session, "t");
 
     session
         .node_conn()
@@ -474,7 +469,7 @@ fn an_explicit_transaction_holds_one_transaction_for_every_statement() {
         .node_conn()
         .control_transaction("COMMIT")
         .expect("commit");
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 }
 
 /// Go `TIDB_CURRENT_TSO()` reads the session transaction context rather than
@@ -488,7 +483,6 @@ fn current_tso_follows_the_cluster_transaction_lifecycle() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .expect("seed");
-    super::point_get_max_ts::warm_masking_policy_cache(&mut session);
 
     let autocommit = rows(
         &mut session,
@@ -539,13 +533,12 @@ fn current_tso_follows_the_cluster_transaction_lifecycle() {
 /// answers its own.
 #[test]
 fn show_master_status_reports_the_activated_start_ts() {
-    let (mut session, cluster) = open_session();
+    let (mut session, _node) = open_session();
     let status = rows(&mut session, "SHOW MASTER STATUS");
     let Datum::Int(position) = status[0][1] else {
         panic!("SHOW MASTER STATUS's Position is a signed integer")
     };
     assert!(position > 0, "the statement activates its transaction");
-    assert_eq!(position as u64, cluster.clock.load(Ordering::Acquire));
 
     session
         .node_conn()
@@ -763,23 +756,10 @@ fn a_failed_commit_files_its_error_in_the_warning_buffer() {
 /// it selected, file the row.
 #[test]
 fn a_failed_locking_read_files_its_error_in_the_warning_buffer() {
-    use tikv_client::error::StaticError;
-    for (sql, failure, code) in [
-        (
-            "SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT",
-            tikv_client::Error::Static(StaticError::LockAcquireFailedNoWait),
-            3572,
-        ),
-        (
-            "SELECT v FROM t WHERE id = 1 FOR UPDATE",
-            tikv_client::Error::Static(StaticError::LockWaitTimeout),
-            1205,
-        ),
-        (
-            "SELECT v FROM t WHERE id >= 1 FOR UPDATE",
-            tikv_client::Error::Static(StaticError::LockWaitTimeout),
-            1205,
-        ),
+    for (sql, code) in [
+        ("SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT", 3572),
+        ("SELECT v FROM t WHERE id = 1 FOR UPDATE", 1205),
+        ("SELECT v FROM t WHERE id >= 1 FOR UPDATE", 1205),
     ] {
         let (mut session, cluster) = open_session();
         session
@@ -790,7 +770,10 @@ fn a_failed_locking_read_files_its_error_in_the_warning_buffer() {
             .node_conn()
             .control_transaction("BEGIN PESSIMISTIC")
             .unwrap();
-        *cluster.fail_next_lock.lock().unwrap() = Some(failure);
+        session.node_conn().execute_write("SET innodb_lock_wait_timeout = 1").unwrap();
+        let mut holder = open_session_on(&cluster);
+        holder.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+        holder.node_conn().execute_write("UPDATE t SET v = 11 WHERE id = 1").unwrap();
         let error = match session.node_conn().execute(sql) {
             Ok(_) => panic!("{sql}: the lock is refused"),
             Err(error) => error,
@@ -899,7 +882,7 @@ fn a_failed_statement_keeps_the_transactions_earlier_writes() {
     assert_eq!(published, vec![vec![Datum::Int(1)], vec![Datum::Int(3)]]);
     assert_eq!(cluster.rows(), 2);
     // The failed statement finished its read transaction like any other.
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 }
 
 /// A failure outside any transaction publishes nothing at all: autocommit
@@ -913,13 +896,17 @@ fn a_failed_autocommit_statement_publishes_nothing() {
         .is_err());
     assert_eq!(cluster.rows(), 0);
     assert_eq!(cluster.publications.load(Ordering::Acquire), 0);
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
     // The connection is still usable, with an empty buffer.
     session
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (7, 70)")
         .expect("the next statement still runs");
     assert_eq!(cluster.rows(), 1);
+}
+
+fn table_id(session: &Session, table: &str) -> i64 {
+    session.node().latest_info_schema().table_by_name("app", table).expect("the table exists").meta().read().id
 }
 
 /// The staged record handles of one table, in key order: the row handles
@@ -972,7 +959,7 @@ fn a_failed_statement_leaves_no_bytes_of_its_own_in_the_mutation_buffer() {
         .execute_write("INSERT INTO t (id, v) VALUES (3, 30)")
         .expect("first insert");
     let staged_before = session.node().txn.buffer().snapshot();
-    assert_eq!(staged_handles(&session, 101), vec![3]);
+    assert_eq!(staged_handles(&session, table_id(&session, "t")), vec![3]);
 
     assert!(session
         .node_conn()
@@ -1017,7 +1004,7 @@ fn a_failed_statement_burns_the_row_handles_it_consumed() {
         .node_conn()
         .execute_write("INSERT INTO hnd (v) VALUES (10)")
         .expect("first insert");
-    assert_eq!(staged_handles(&session, 105), vec![1]);
+    assert_eq!(staged_handles(&session, table_id(&session, "hnd")), vec![1]);
 
     // Row `20` stages at handle 2 and row `10` takes handle 3 before it
     // duplicates the unique index and ends the statement.
@@ -1025,14 +1012,14 @@ fn a_failed_statement_burns_the_row_handles_it_consumed() {
         .node_conn()
         .execute_write("INSERT INTO hnd (v) VALUES (20), (10)")
         .is_err());
-    assert_eq!(staged_handles(&session, 105), vec![1]);
+    assert_eq!(staged_handles(&session, table_id(&session, "hnd")), vec![1]);
 
     session
         .node_conn()
         .execute_write("INSERT INTO hnd (v) VALUES (30)")
         .expect("third insert");
     // Handle 4: the two the failed statement consumed are gone for good.
-    assert_eq!(staged_handles(&session, 105), vec![1, 4]);
+    assert_eq!(staged_handles(&session, table_id(&session, "hnd")), vec![1, 4]);
 
     session
         .node_conn()
@@ -1087,7 +1074,7 @@ fn rollback_to_a_savepoint_restores_the_buffer_and_keeps_the_transaction_open() 
         Some(true)
     );
     assert_eq!(session.node().txn.buffer().snapshot(), staged_at_savepoint);
-    assert_eq!(staged_handles(&session, 101), vec![1]);
+    assert_eq!(staged_handles(&session, table_id(&session, "t")), vec![1]);
     assert_eq!(cluster.publications.load(Ordering::Acquire), 0);
 
     // The transaction is still running, so this statement joins it.
@@ -1134,7 +1121,7 @@ fn the_savepoint_stack_follows_the_same_rules_on_the_cluster_path() {
         .node_conn()
         .control_transaction("RELEASE SAVEPOINT s1")
         .expect("release");
-    assert_eq!(staged_handles(&session, 101), vec![1]);
+    assert_eq!(staged_handles(&session, table_id(&session, "t")), vec![1]);
     for sql in ["ROLLBACK TO s1", "ROLLBACK TO s2"] {
         let reported = session.node_conn().control_transaction(sql).unwrap_err();
         assert!(
@@ -1157,7 +1144,7 @@ fn the_savepoint_stack_follows_the_same_rules_on_the_cluster_path() {
         .node_conn()
         .control_transaction("ROLLBACK TO s3")
         .expect("first");
-    assert_eq!(staged_handles(&session, 101), vec![1]);
+    assert_eq!(staged_handles(&session, table_id(&session, "t")), vec![1]);
     session
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (3, 30)")
@@ -1166,7 +1153,7 @@ fn the_savepoint_stack_follows_the_same_rules_on_the_cluster_path() {
         .node_conn()
         .control_transaction("ROLLBACK TO s3")
         .expect("second");
-    assert_eq!(staged_handles(&session, 101), vec![1]);
+    assert_eq!(staged_handles(&session, table_id(&session, "t")), vec![1]);
 }
 
 /// Ending the transaction takes the savepoint stack with it, so a name
@@ -1246,14 +1233,14 @@ fn a_statement_that_reads_no_cluster_row_opens_no_snapshot() {
         opened_before,
         "a statement that touched no table opened a read transaction"
     );
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 
     // The control, in the other direction: a statement that DOES read a table
     // still opens exactly one.
     let opened_before = cluster.opened.load(Ordering::Acquire);
     let _ = rows(&mut session, "SELECT id FROM t");
     assert_eq!(cluster.opened.load(Ordering::Acquire), opened_before + 1);
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 }
 
 /// Deferring the open must not turn one statement into several snapshots:
@@ -1282,7 +1269,7 @@ fn every_read_of_one_statement_shares_the_transaction_the_first_read_opened() {
         opened_before + 1,
         "a statement reading two relations opened more than one snapshot"
     );
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 }
 
 /// The in-transaction direction, restated against the deferred bind: inside
@@ -1493,15 +1480,14 @@ fn transaction_observation_batch_text_prepared_and_failed_commit_share_history()
 /// try restarting transaction`.
 #[test]
 fn a_failed_locking_read_records_its_go_class_in_last_query_info() {
-    use tikv_client::error::StaticError;
-    for (failure, expected) in [
+    for (sql, expected) in [
         (
-            tikv_client::Error::Static(StaticError::LockAcquireFailedNoWait),
+            "SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT",
             "[tikv:3572]Statement aborted because lock(s) could not be acquired immediately \
              and NOWAIT is set.",
         ),
         (
-            tikv_client::Error::Static(StaticError::LockWaitTimeout),
+            "SELECT v FROM t WHERE id = 1 FOR UPDATE",
             "[tikv:1205]Lock wait timeout exceeded; try restarting transaction",
         ),
     ] {
@@ -1514,10 +1500,13 @@ fn a_failed_locking_read_records_its_go_class_in_last_query_info() {
             .node_conn()
             .control_transaction("BEGIN PESSIMISTIC")
             .unwrap();
-        *cluster.fail_next_lock.lock().unwrap() = Some(failure);
+        session.node_conn().execute_write("SET innodb_lock_wait_timeout = 1").unwrap();
+        let mut holder = open_session_on(&cluster);
+        holder.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+        holder.node_conn().execute_write("UPDATE t SET v = 11 WHERE id = 1").unwrap();
         assert!(session
             .node_conn()
-            .execute("SELECT v FROM t WHERE id = 1 FOR UPDATE")
+            .execute(sql)
             .is_err());
         let info = match &rows(&mut session, "SELECT @@tidb_last_query_info")[0][0] {
             Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),

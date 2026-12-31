@@ -571,9 +571,12 @@ fn a_region_unavailable_commit_is_reported_without_replaying_the_statement() {
     let opened_before = cluster.opened.load(Ordering::Acquire);
     let publications_before = cluster.publications.load(Ordering::Acquire);
 
-    cluster
-        .fail_next_region_commit
-        .store(true, Ordering::Release);
+    // The region never becomes available within the prewrite's budget.
+    tikv_client::PREWRITE_MAX_BACKOFF.store(20, Ordering::Release);
+    *cluster.region_error.lock().unwrap() = Some(tikv_client::proto::errorpb::Error {
+        region_not_found: Some(Default::default()),
+        ..Default::default()
+    });
     let error = session
         .node_conn()
         .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")
@@ -611,9 +614,10 @@ fn a_generic_region_commit_keeps_its_detail_and_is_not_replayed() {
     let opened_before = cluster.opened.load(Ordering::Acquire);
     let publications_before = cluster.publications.load(Ordering::Acquire);
 
-    cluster
-        .fail_next_generic_region_commit
-        .store(true, Ordering::Release);
+    *cluster.region_error.lock().unwrap() = Some(tikv_client::proto::errorpb::Error {
+        flashback_in_progress: Some(Default::default()),
+        ..Default::default()
+    });
     let error = session
         .node_conn()
         .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")

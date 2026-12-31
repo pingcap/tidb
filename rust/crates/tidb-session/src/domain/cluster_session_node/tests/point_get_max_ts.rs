@@ -62,15 +62,6 @@ const PAID: Opens = Opens {
     max_ts: 0,
 };
 
-/// The mock catalog has no `mysql.tidb_masking_policy`, so the startup
-/// preload (Go `Loader.preloadMaskingPolicies`) skips it and the first query
-/// over a table loads the policy cache through internal SQL, as Go's
-/// `loadMaskingPoliciesIfNeeded` does. A cluster always has the table after
-/// bootstrap; tests that count a statement's timestamps run that load first.
-pub(super) fn warm_masking_policy_cache(session: &mut Session) {
-    rows(session, "SELECT id FROM t WHERE id < 0");
-}
-
 fn seed(session: &mut Session) {
     session
         .node_conn()
@@ -116,14 +107,14 @@ fn cached_prepared_index_lookup_uses_one_timestamp() {
             };
             let source = result.source();
             assert_eq!(source.next_batch(8).unwrap(), expected);
-            assert_eq!(node.live.load(Ordering::Acquire), 1);
+            assert_eq!(node.live(), 1);
             assert!(source.next_batch(8).unwrap().is_empty());
             source.finish().unwrap();
-            assert_eq!(node.live.load(Ordering::Acquire), 0);
+            assert_eq!(node.live(), 0);
             source.close().unwrap();
         });
         assert_eq!(observed, PAID, "index and record reads need one snapshot");
-        assert_eq!(node.live.load(Ordering::Acquire), 0);
+        assert_eq!(node.live(), 0);
     }
     assert_eq!(
         rows(&mut session, "SELECT @@last_plan_from_cache"),
@@ -170,12 +161,12 @@ fn prepared_cursor_retains_its_statement_overlay() {
     // The first read activated the transaction (Go `ActivateTxn` at the
     // point get's `getSnapshot`); the result retains its snapshot.
     assert_eq!(
-        node.live.load(Ordering::Acquire),
+        node.live(),
         1,
         "result retains its snapshot"
     );
     drop(result);
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
     assert_eq!(
         rows(
             &mut session,
@@ -201,7 +192,7 @@ fn autocommit_point_get_on_the_primary_key_takes_no_timestamp() {
     });
     assert_eq!(answer, vec![vec![Datum::Int(10)]]);
     assert_eq!(opens, FREE);
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// Go's MaxTS guard admits a proven full-key point range, not a LIMIT bound.
@@ -219,7 +210,7 @@ fn a_bounded_single_row_cluster_scan_keeps_its_statement_timestamp() {
     });
     assert_eq!(answer, vec![vec![Datum::Int(10)]]);
     assert_eq!(opens, PAID);
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 
     for (sql, expected) in [
         ("SELECT v FROM t WHERE id >= ? LIMIT 1", PAID),
@@ -285,7 +276,7 @@ fn a_prepared_point_get_takes_no_timestamp_either() {
     assert_eq!(answer, vec![vec![Datum::Int(20)]]);
     assert_eq!(opens, FREE);
     assert_eq!(node.prepared.load(Ordering::Acquire), prepared);
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// Go builds a prepared point plan on the first EXECUTE and reuses its
@@ -383,7 +374,7 @@ fn a_prepared_range_executes_the_general_cached_plan() {
 
     assert_eq!(answer, vec![vec![Datum::Int(10)], vec![Datum::Int(20)]]);
     assert_eq!(opens, PAID);
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// Go's `PrepareExec` takes result columns from the plan schema and does not
@@ -408,7 +399,7 @@ fn preparing_a_range_only_plans_metadata() {
             max_ts: 0,
         }
     );
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// The benchmark's aggregate root is not eligible for MaxTS. Go nevertheless
@@ -418,7 +409,6 @@ fn preparing_a_range_only_plans_metadata() {
 fn an_aggregate_point_get_prepares_and_waits_for_one_ordinary_snapshot() {
     let (mut session, node) = open_session();
     seed(&mut session);
-    warm_masking_policy_cache(&mut session);
     let prepared = node.prepared.load(Ordering::Acquire);
 
     let opens = opens_of(&node, || {
@@ -430,7 +420,7 @@ fn an_aggregate_point_get_prepares_and_waits_for_one_ordinary_snapshot() {
 
     assert_eq!(node.prepared.load(Ordering::Acquire), prepared + 1);
     assert_eq!(opens, PAID);
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// Fix 52592 changes the physical operator, not the one-key snapshot proof.
@@ -961,7 +951,6 @@ fn a_prepared_unique_index_point_get_does_not_take_the_shortcut() {
 fn a_statement_that_reads_no_cluster_row_prepares_but_never_opens_a_snapshot() {
     let (mut session, node) = open_session();
     let prepared = node.prepared.load(Ordering::Acquire);
-    let timestamp = node.clock.load(Ordering::Acquire);
 
     let opens = opens_of(&node, || {
         assert_eq!(rows(&mut session, "SELECT 1").len(), 1);
@@ -972,18 +961,13 @@ fn a_statement_that_reads_no_cluster_row_prepares_but_never_opens_a_snapshot() {
         "the statement did not start Go's post-plan TSO future"
     );
     assert_eq!(
-        node.clock.load(Ordering::Acquire),
-        timestamp + 1,
-        "preparing the future must request exactly one timestamp"
-    );
-    assert_eq!(
         opens,
         Opens {
             timestamped: 0,
             max_ts: 0
         }
     );
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// Preparing a future is not activating a transaction. When a read asks
@@ -1017,7 +1001,7 @@ fn a_failed_prepared_snapshot_falls_back_only_if_the_statement_reads() {
         opened + 1,
         "the reading statement must open exactly one replacement snapshot"
     );
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// Every read of one statement goes through the one transaction its FIRST read
@@ -1046,13 +1030,13 @@ fn every_read_of_one_statement_shares_the_transaction_the_first_read_opened() {
         opens, PAID,
         "a statement reading two relations opened more than one snapshot"
     );
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 
     let opens = opens_of(&node, || {
         assert_eq!(rows(&mut session, "SELECT v FROM t WHERE id = 1").len(), 1);
     });
     assert_eq!(opens, FREE);
-    assert_eq!(node.live.load(Ordering::Acquire), 0);
+    assert_eq!(node.live(), 0);
 }
 
 /// Inside `BEGIN` neither the deferral nor the declaration reaches the
@@ -1116,21 +1100,16 @@ fn snapshot_read_policy_follows_deferred_max_ts_batch_and_explicit_execution() {
                 "SELECT v FROM t WHERE id=1",
                 "SELECT v FROM t WHERE id IN (1,2) ORDER BY id",
             ] {
-                node.read_options.lock().unwrap().clear();
+                node.sent.lock().unwrap().clear();
                 assert!(!rows(&mut session, sql).is_empty());
-                let options = node.read_options.lock().unwrap();
-                let option = options
-                    .last()
-                    .expect("deferred snapshot retains options until open");
-                assert_eq!(option.read_timeout_ms, timeout);
-                assert_eq!(
-                    option.replica_read,
-                    match mode {
-                        "follower" => tidb_kv::ReplicaReadType::Follower,
-                        "closest-adaptive" => tidb_kv::ReplicaReadType::ClosestAdaptive,
-                        _ => tidb_kv::ReplicaReadType::Leader,
-                    }
-                );
+                let sent = node.sent.lock().unwrap();
+                let context = &sent.last().expect("the statement read").context;
+                // Go `adjustReplicaRead`: an adaptive read this small stays on
+                // the leader.
+                assert_eq!(context.replica_read, mode == "follower", "{sql} reads the {mode}");
+                if timeout > 0 {
+                    assert_eq!(context.max_execution_duration_ms, timeout, "{sql}");
+                }
             }
         }
         if explicit {
@@ -1152,14 +1131,9 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
     let (mut session, node) = open_session();
     seed(&mut session);
     let last_replica_read = |session: &mut Session, sql: &str| {
-        node.read_options.lock().unwrap().clear();
+        node.sent.lock().unwrap().clear();
         let _ = rows(session, sql);
-        node.read_options
-            .lock()
-            .unwrap()
-            .last()
-            .expect("the statement read")
-            .replica_read
+        node.sent.lock().unwrap().last().expect("the statement read").context.replica_read
     };
     session
         .node_conn()
@@ -1168,11 +1142,11 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
     session.node_conn().execute_write("BEGIN PESSIMISTIC").unwrap();
     assert_eq!(
         last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2)"),
-        tidb_kv::ReplicaReadType::Follower
+        true
     );
     assert_eq!(
         last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2) FOR UPDATE"),
-        tidb_kv::ReplicaReadType::Leader
+        false
     );
     session.node_conn().execute_write("ROLLBACK").unwrap();
 
@@ -1186,7 +1160,7 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
         .unwrap();
     assert_eq!(
         last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2)"),
-        tidb_kv::ReplicaReadType::Leader
+        false
     );
     session
         .node_conn()

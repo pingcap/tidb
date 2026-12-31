@@ -21,7 +21,6 @@
 use super::super::*;
 use super::node_fixture::*;
 use super::unistore_cop::{cop_backed_stack, displayed};
-use crate::domain::configured_user_store::ConfiguredUserStore;
 
 /// The salt every unistore login in this module answers with.
 const LOGIN_SALT: &[u8; 20] = b"01234567890123456789";
@@ -151,14 +150,17 @@ fn an_undetermined_implicit_commit_is_connection_fatal_and_runs_no_job() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .unwrap();
-    node.fail_next_commit_undetermined
-        .store(true, std::sync::atomic::Ordering::Release);
+    let lost = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult",
+        r#"return("undeterminedResult")"#,
+    );
     let error = session
         .node_conn()
         .execute_write("CREATE TABLE after_lost (id BIGINT PRIMARY KEY)")
         .unwrap_err();
+    drop(lost);
     assert_undetermined_closes_without_packet(&error);
-    assert_eq!(node.catalog.get_latest().schema_meta_version(), 11);
+    assert!(node.root("SHOW TABLES FROM app LIKE 'after_lost'").is_empty());
 }
 
 /// Restores the process-wide REPAIR MODE flag a test switched on.
@@ -184,17 +186,8 @@ impl Drop for RepairModeOn {
 #[test]
 fn repair_table_is_refused_by_the_preprocessor() {
     let node = MockNode::start();
-    node.accounts.create_user("low");
-    let store = ConfiguredUserStore::from_accounts(node.accounts.live.clone());
-    let mut low = open_session_on_with_context(
-        &node,
-        session_context_with_identity(
-            31,
-            store
-                .authenticate_native("low", "127.0.0.1", &SALT, &[])
-                .unwrap(),
-        ),
-    );
+    node.root("CREATE USER low");
+    let mut low = node.open_as(31, "low");
     let repair = "ADMIN REPAIR TABLE app.t CREATE TABLE app.t (id BIGINT PRIMARY KEY)";
     let refused = low.node_conn().execute_write(repair).unwrap_err();
     assert_eq!(

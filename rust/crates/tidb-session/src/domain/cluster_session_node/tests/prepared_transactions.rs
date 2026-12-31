@@ -426,7 +426,7 @@ fn prepared_and_text_transaction_control_describe_the_same_transaction() {
     assert_eq!(cluster.rows(), 1, "staged, not published");
     prepared(&mut session, "COMMIT");
     assert_eq!(cluster.rows(), 2);
-    assert_eq!(cluster.live.load(Ordering::Acquire), 0);
+    assert_eq!(cluster.live(), 0);
 }
 
 /// The explicit transaction is OPTIMISTIC, which `FOR UPDATE` and locking

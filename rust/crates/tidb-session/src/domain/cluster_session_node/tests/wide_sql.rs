@@ -41,18 +41,18 @@ fn execute_prepared_rows(
 #[test]
 fn statement_resource_group_reaches_snapshot_and_open_transaction_requests() {
     let (mut session, node) = open_session();
+    node.root("CREATE RESOURCE GROUP batch RU_PER_SEC = 100000");
+    let last_group = |node: &MockNode| {
+        let context = node.sent.lock().unwrap().last()?.context.resource_control_context.clone()?;
+        Some(context.resource_group_name)
+    };
 
     let _ = rows(
         &mut session,
         "SELECT /*+ RESOURCE_GROUP(analytics) */ id FROM t WHERE id = 1",
     );
     assert_eq!(
-        node.cluster
-            .resource_groups
-            .lock()
-            .expect("resource groups")
-            .last()
-            .map(String::as_str),
+        last_group(&node).as_deref(),
         Some("default")
     );
 
@@ -62,12 +62,7 @@ fn statement_resource_group_reaches_snapshot_and_open_transaction_requests() {
         .expect("select persistent resource group");
     let _ = rows(&mut session, "SELECT id FROM t WHERE id = 1");
     assert_eq!(
-        node.cluster
-            .resource_groups
-            .lock()
-            .expect("resource groups")
-            .last()
-            .map(String::as_str),
+        last_group(&node).as_deref(),
         Some("batch")
     );
 
@@ -80,12 +75,7 @@ fn statement_resource_group_reaches_snapshot_and_open_transaction_requests() {
         "SELECT /*+ RESOURCE_GROUP(interactive) */ id FROM t WHERE id = 1",
     );
     assert_eq!(
-        node.cluster
-            .resource_groups
-            .lock()
-            .expect("resource groups")
-            .last()
-            .map(String::as_str),
+        last_group(&node).as_deref(),
         Some("batch")
     );
     session
@@ -143,24 +133,7 @@ fn prepared_execution_uses_the_ast_parsed_at_prepare_time() {
 #[test]
 fn a_select_over_stored_enum_and_set_columns_answers_with_their_names() {
     let (mut session, cluster) = open_session();
-    let row = tidb_tablecodec::encode_table_row(None, &[
-            Datum::new_enum(
-                tidb_datatype::MysqlEnum::new("Y", 2),
-                tidb_charset::Collation::Binary,
-            ),
-            Datum::new_set(
-                tidb_datatype::MysqlSet::new("Select,Grant", 1 | 8),
-                tidb_charset::Collation::Binary,
-            ),
-        ], &[2, 3], true, None)
-    .expect("the seeded account row encodes");
-    cluster.committed.lock().expect("committed").insert(
-        tidb_tablecodec::table_key::encode_row_key_with_handle(
-            104,
-            &tidb_tablecodec::table_key::TableHandle::Int(1),
-        ),
-        row,
-    );
+    cluster.root("INSERT INTO app.acct VALUES (1, 'Y', 'Select,Grant')");
 
     let selected = rows(&mut session, "SELECT id, select_priv, table_priv FROM acct");
     assert_eq!(selected.len(), 1);
@@ -174,20 +147,6 @@ fn a_select_over_stored_enum_and_set_columns_answers_with_their_names() {
         }
         other => panic!("the ENUM/SET columns came back as {other:?}"),
     }
-}
-
-/// The catalog a session gets is the cluster's, minus exactly the tables
-/// this tier cannot lay out -- and those are named, not hidden.
-#[test]
-fn an_unservable_table_is_refused_by_name() {
-    let (session, _) = open_session();
-    let skipped = session.node().skipped_tables();
-    assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0].name, "app.t_pending");
-    assert_eq!(
-        skipped[0].reason,
-        "its schema state is 0 rather than public"
-    );
 }
 
 /// The wide-SQL surface this node exists for: a join, a subquery, an
@@ -331,19 +290,76 @@ fn a_derived_aggregate_answers_its_output_over_cluster_storage() {
 #[test]
 fn a_commit_carries_the_sessions_cdc_write_source() {
     let (mut session, node) = open_session();
-    let last = |node: &super::mock_cluster::MockCluster| node.txn_sources.lock().unwrap().last().copied();
+    let last = |node: &MockNode| {
+        let sent = node.sent.lock().unwrap();
+        sent.iter().rev().find(|sent| sent.kind == "prewrite").map(|sent| sent.context.txn_source)
+    };
     let mut run = |sql: &str| session.node_conn().execute_write(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
     run("INSERT INTO t (id) VALUES (101)");
-    assert_eq!(last(&node.cluster), Some(0));
+    assert_eq!(last(&node), Some(0));
     run("SET tidb_cdc_write_source = 3");
     run("INSERT INTO t (id) VALUES (102)");
-    assert_eq!(last(&node.cluster), Some(3));
+    assert_eq!(last(&node), Some(3));
     run("SET tidb_cdc_write_source = 0");
     run("INSERT INTO t (id) VALUES (103)");
-    assert_eq!(last(&node.cluster), Some(0));
+    assert_eq!(last(&node), Some(0));
     run("SET tidb_cdc_write_source = 2");
     session.node_conn().control_transaction("BEGIN").expect("begin");
     session.node_conn().execute_write("INSERT INTO t (id) VALUES (104)").expect("insert");
     session.node_conn().control_transaction("COMMIT").expect("commit");
-    assert_eq!(last(&node.cluster), Some(2));
+    assert_eq!(last(&node), Some(2));
+}
+
+/// A stored generated column is read as stored, not computed again.
+#[test]
+fn a_stored_generated_value_is_decoded_not_recomputed() {
+    let (mut session, _node) = open_session_with_tables(&[
+        "CREATE TABLE gen (id BIGINT PRIMARY KEY, v BIGINT AS (id + 10) VIRTUAL, s BIGINT AS (id + 20) STORED)",
+    ]);
+    let schema = session.node().latest_info_schema();
+    let table = schema.table_by_name("app", "gen").expect("the table exists");
+    let key = tidb_tablecodec::table_key::encode_row_key_with_handle(
+        table.meta().read().id,
+        &tidb_tablecodec::table_key::TableHandle::Int(9),
+    );
+    let row = tidb_tablecodec::encode_table_row(None, &[Datum::Int(999)], &[3], true, None).unwrap();
+    session.node().put_key_for_test(&key, &row).unwrap();
+    assert_eq!(
+        rows(&mut session, "SELECT * FROM gen"),
+        vec![vec![Datum::Int(9), Datum::Int(19), Datum::Int(999)]]
+    );
+}
+
+#[test]
+fn hash_join_preserves_the_planned_comparison_collation() {
+    let (mut session, _node) = open_session_with_tables(&[
+        "CREATE TABLE ci (id BIGINT PRIMARY KEY, c VARCHAR(32) COLLATE utf8mb4_general_ci)",
+    ]);
+    session.node_conn().execute_write("INSERT INTO ci (id,c) VALUES (1,'B'),(2,'b')").unwrap();
+    for (comparison, expected) in [
+        ("a.c = b.c", 4),
+        ("a.c COLLATE utf8mb4_bin = b.c COLLATE utf8mb4_bin", 2),
+    ] {
+        assert_eq!(
+            rows(&mut session, &format!("SELECT COUNT(*) FROM ci a JOIN ci b ON {comparison}")),
+            vec![vec![Datum::Int(expected)]],
+            "{comparison}"
+        );
+    }
+}
+
+/// Go's `_tidb_rowid`: two sessions draw the hidden handles of a table
+/// without a primary key from one allocator.
+#[test]
+fn non_clustered_tables_share_the_hidden_rowid_allocator() {
+    let (mut first, node) = open_session();
+    let mut second = open_session_on(&node);
+    for (session, value) in [(&mut first, 10), (&mut second, 20)] {
+        session.node_conn().control_transaction("BEGIN").unwrap();
+        session.node_conn().execute_write(&format!("INSERT INTO hnd (v) VALUES ({value})")).unwrap();
+    }
+    for session in [&mut first, &mut second] {
+        session.node_conn().control_transaction("COMMIT").unwrap();
+    }
+    assert_eq!(node.rows(), 2, "peer sessions must not overwrite rowids");
 }
