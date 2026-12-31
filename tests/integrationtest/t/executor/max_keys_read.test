@@ -26,6 +26,10 @@ select @@session.tidb_max_keys_read;
 # SET_VAR hint only affects the hinted statement.
 select /*+ SET_VAR(tidb_max_keys_read=999) */ @@tidb_max_keys_read;
 select @@session.tidb_max_keys_read;
+--disable_result_log
+trace select /*+ SET_VAR(tidb_max_keys_read=999) */ @@tidb_max_keys_read;
+--enable_result_log
+select @@session.tidb_max_keys_read;
 
 # SET_VAR with 0 disables the limit for one statement.
 set @@session.tidb_max_keys_read = 50;

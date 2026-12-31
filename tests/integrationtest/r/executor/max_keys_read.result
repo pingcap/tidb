@@ -33,6 +33,10 @@ select /*+ SET_VAR(tidb_max_keys_read=999) */ @@tidb_max_keys_read;
 select @@session.tidb_max_keys_read;
 @@session.tidb_max_keys_read
 0
+trace select /*+ SET_VAR(tidb_max_keys_read=999) */ @@tidb_max_keys_read;
+select @@session.tidb_max_keys_read;
+@@session.tidb_max_keys_read
+0
 set @@session.tidb_max_keys_read = 50;
 select /*+ SET_VAR(tidb_max_keys_read=0) */ @@tidb_max_keys_read;
 @@tidb_max_keys_read
