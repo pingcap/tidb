@@ -8396,6 +8396,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-etcd-integration"
+version = "0.0.0"
+dependencies = [
+ "tidb-dev-unify",
+ "tidb-gocontext",
+ "tidb-goruntime",
+ "tidb-jemalloc",
+ "tidb-pd-client",
+ "tidb-proto",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
+
+[[package]]
 name = "tidb-execdetails"
 version = "0.0.0"
 dependencies = [

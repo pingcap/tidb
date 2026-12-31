@@ -11,6 +11,7 @@ resolver = "2"
 members = [
     "crates/tidb-go-http",
     "crates/tidb-grpc-transport",
+    "crates/tidb-etcd-integration",
     "crates/tidb-dev-unify",
     "crates/tidb-metering-sdk",
     "crates/tidb-oss-sdk",
