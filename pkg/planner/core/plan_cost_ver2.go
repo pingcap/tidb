@@ -451,6 +451,12 @@ func GetPlanCostVer24PhysicalIndexMergeReader(pp base.PhysicalPlan, taskType pro
 
 	netFactor := getTaskNetFactorVer2(p, taskType)
 	distConcurrency := float64(p.SCtx().GetSessionVars().DistSQLScanConcurrency())
+	// The partial and table plans are costed with the task type of the reader, which is the
+	// root task type for a reader in a root task. A Limit or TopN left on them would then take
+	// itself for a root one and apply tidb_opt_limit_cost_factor or tidb_opt_topn_cost_factor, on
+	// top of the factor applied to PushedLimit below or at the root Limit or TopN above the reader.
+	childOption := *option
+	childOption.CostFlag |= costusage.CostFlagUnderIndexMerge
 
 	var tableSideCost costusage.CostVer2
 	if tablePath := p.TablePlan; tablePath != nil {
@@ -458,7 +464,7 @@ func GetPlanCostVer24PhysicalIndexMergeReader(pp base.PhysicalPlan, taskType pro
 		rowSize := getAvgRowSize(tablePath.StatsInfo(), tablePath.Schema().Columns)
 
 		tableNetCost := netCostVer2(option, rows, rowSize, netFactor)
-		tableChildCost, err := tablePath.GetPlanCostVer2(taskType, option, true)
+		tableChildCost, err := tablePath.GetPlanCostVer2(taskType, &childOption, true)
 		if err != nil {
 			return costusage.ZeroCostVer2, err
 		}
@@ -471,7 +477,7 @@ func GetPlanCostVer24PhysicalIndexMergeReader(pp base.PhysicalPlan, taskType pro
 		rowSize := getAvgRowSize(indexPath.StatsInfo(), indexPath.Schema().Columns)
 
 		indexNetCost := netCostVer2(option, rows, rowSize, netFactor)
-		indexChildCost, err := indexPath.GetPlanCostVer2(taskType, option)
+		indexChildCost, err := indexPath.GetPlanCostVer2(taskType, &childOption)
 		if err != nil {
 			return costusage.ZeroCostVer2, err
 		}
@@ -600,9 +606,51 @@ func getPlanCostVer24PhysicalTopN(pp base.PhysicalPlan, taskType property.TaskTy
 
 	p.PlanCostVer2 = costusage.SumCostVer2(childCost, topNCPUCost, topNMemCost)
 	p.PlanCostInit = true
-	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
-	p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TopNCostFactor)
-	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptTopNCostFactor)
+	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model.
+	// Apply it once per query TopN: attach2Task4PhysicalTopN keeps the original TopN at the root and
+	// pushes copies into cop/mpp tasks, and the root cost already includes the copies, so scaling the
+	// copies as well would compound the factor. A TopN derived from a window function (PARTITION BY)
+	// has no root TopN, so its pushed-down copy carries the factor instead. A copy below an IndexMerge
+	// reader is costed with the task type of the reader, so the reader marks it with
+	// CostFlagUnderIndexMerge and it is skipped like the other copies.
+	if (taskType == property.RootTaskType && !hasCostFlag(option.CostFlag, costusage.CostFlagUnderIndexMerge)) ||
+		len(p.GetPartitionBy()) > 0 {
+		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TopNCostFactor)
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptTopNCostFactor)
+	}
+	return p.PlanCostVer2, nil
+}
+
+// getPlanCostVer24PhysicalLimit returns the plan-cost of this sub-plan, which is:
+// plan-cost = child-cost
+// A Limit adds no cost of its own; it only lowers its children's row counts through
+// ExpectedCnt. tidb_opt_limit_cost_factor is applied here so that every logical Limit is
+// adjusted exactly once:
+//   - the original Limit always ends up in the root task (attach2Task4PhysicalLimit converts
+//     its child to a root task first), so the factor applies at RootTaskType;
+//   - the copies pushed down into cop or MPP tasks sit below that root Limit and are skipped;
+//   - a Limit sunk into an IndexLookUp or IndexMerge reader leaves no root Limit behind, so
+//     the reader applies the factor to its PushedLimit instead;
+//   - the Limits below an IndexMerge reader are costed with the task type of the reader, so
+//     the reader marks them with CostFlagUnderIndexMerge and they are skipped.
+func getPlanCostVer24PhysicalLimit(pp base.PhysicalPlan, taskType property.TaskType, option *costusage.PlanCostOption, isChildOfINL ...bool) (costusage.CostVer2, error) {
+	p := pp.(*physicalop.PhysicalLimit)
+	if p.PlanCostInit && !hasCostFlag(option.CostFlag, costusage.CostFlagRecalculate) {
+		return p.PlanCostVer2, nil
+	}
+
+	childCost, err := p.Children()[0].GetPlanCostVer2(taskType, option, isChildOfINL...)
+	if err != nil {
+		return costusage.ZeroCostVer2, err
+	}
+
+	p.PlanCostVer2 = costusage.SumCostVer2(childCost)
+	p.PlanCostInit = true
+	if taskType == property.RootTaskType && !hasCostFlag(option.CostFlag, costusage.CostFlagUnderIndexMerge) {
+		// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().LimitCostFactor)
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptLimitCostFactor)
+	}
 	return p.PlanCostVer2, nil
 }
 

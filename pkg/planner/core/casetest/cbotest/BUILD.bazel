@@ -6,11 +6,12 @@ go_test(
     srcs = [
         "cbo_test.go",
         "clustered_index_test.go",
+        "cost_factor_test.go",
         "main_test.go",
     ],
     data = glob(["testdata/**"]),
     flaky = True,
-    shard_count = 20,
+    shard_count = 22,
     deps = [
         "//pkg/domain",
         "//pkg/executor",

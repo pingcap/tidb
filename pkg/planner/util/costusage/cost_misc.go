@@ -43,6 +43,11 @@ const (
 
 	// CostFlagTrace indicates whether to trace the cost calculation.
 	CostFlagTrace
+
+	// CostFlagUnderIndexMerge marks the plans below an IndexMerge reader. A Limit or TopN there
+	// is a copy of one that is adjusted by its cost factor at or above the reader, so it must
+	// not apply the factor again.
+	CostFlagUnderIndexMerge
 )
 
 // CostVer2 is a structure  of cost basic of version2
