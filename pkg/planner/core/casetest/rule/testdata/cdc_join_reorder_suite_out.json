@@ -1263,21 +1263,21 @@
       {
         "SQL": "explain select * from t1 where exists (select 1 from t2 inner join t3 on t2.id=t3.id left join t4 on t4.id=t3.id join t5 on t2.id=t5.id where (t3.name like 'test3' or t4.name like 'test4') and t2.id = t1.id)",
         "Plan": [
-          "MergeJoin_25 2.40 root  semi join, left key:test.t1.id, right key:test.t2.id",
-          "├─MergeJoin_28(Build) 2.40 root  inner join, left key:test.t2.id, right key:test.t5.id",
-          "│ ├─TableReader_63(Build) 3.00 root  data:TableFullScan_62",
-          "│ │ └─TableFullScan_62 3.00 cop[tikv] table:t5 keep order:true",
-          "│ └─Selection_38(Probe) 2.40 root  or(like(test.t3.name, \"test3\", 92), like(test.t4.name, \"test4\", 92))",
-          "│   └─IndexJoin_44 3.00 root  left outer join, inner:TableReader_41, outer key:test.t3.id, inner key:test.t4.id, equal cond:eq(test.t3.id, test.t4.id)",
-          "│     ├─MergeJoin_48(Build) 3.00 root  inner join, left key:test.t2.id, right key:test.t3.id",
-          "│     │ ├─TableReader_61(Build) 3.00 root  data:TableFullScan_60",
-          "│     │ │ └─TableFullScan_60 3.00 cop[tikv] table:t3 keep order:true",
-          "│     │ └─TableReader_59(Probe) 3.00 root  data:TableFullScan_58",
-          "│     │   └─TableFullScan_58 3.00 cop[tikv] table:t2 keep order:true",
-          "│     └─TableReader_41(Probe) 3.00 root  data:TableRangeScan_40",
-          "│       └─TableRangeScan_40 3.00 cop[tikv] table:t4 range: decided by [test.t3.id], keep order:false",
-          "└─TableReader_27(Probe) 3.00 root  data:TableFullScan_26",
-          "  └─TableFullScan_26 3.00 cop[tikv] table:t1 keep order:true"
+          "HashJoin_24 2.40 root  semi join, equal:[eq(test.t1.id, test.t2.id)]",
+          "├─HashJoin_66(Build) 2.40 root  inner join, equal:[eq(test.t2.id, test.t5.id)]",
+          "│ ├─TableReader_131(Build) 3.00 root  data:TableFullScan_130",
+          "│ │ └─TableFullScan_130 3.00 cop[tikv] table:t5 keep order:false",
+          "│ └─Selection_78(Probe) 2.40 root  or(like(test.t3.name, \"test3\", 92), like(test.t4.name, \"test4\", 92))",
+          "│   └─MergeJoin_81 3.00 root  left outer join, left key:test.t3.id, right key:test.t4.id",
+          "│     ├─TableReader_102(Build) 3.00 root  data:TableFullScan_101",
+          "│     │ └─TableFullScan_101 3.00 cop[tikv] table:t4 keep order:true",
+          "│     └─MergeJoin_91(Probe) 3.00 root  inner join, left key:test.t2.id, right key:test.t3.id",
+          "│       ├─TableReader_61(Build) 3.00 root  data:TableFullScan_60",
+          "│       │ └─TableFullScan_60 3.00 cop[tikv] table:t3 keep order:true",
+          "│       └─TableReader_59(Probe) 3.00 root  data:TableFullScan_58",
+          "│         └─TableFullScan_58 3.00 cop[tikv] table:t2 keep order:true",
+          "└─TableReader_65(Probe) 3.00 root  data:TableFullScan_64",
+          "  └─TableFullScan_64 3.00 cop[tikv] table:t1 keep order:false"
         ]
       },
       {
