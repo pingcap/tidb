@@ -2398,6 +2398,29 @@ func collectMLogScanPlanIDs(plan plannercorebase.PhysicalPlan, mlogTableID int64
 	}
 }
 
+// Use the statement timestamp used by NEXT so crossing a second boundary
+// during evaluation cannot disable a valid short interval.
+func evalMaterializedScheduleNextUnixSeconds(
+	kctx context.Context,
+	evalSctx sessionctx.Context,
+	nextExpr string,
+	scheduleSQLMode mysql.SQLMode,
+) (next *int64, evalUnixSeconds int64, err error) {
+	nextAt, now, err := expression.EvalMaterializedScheduleNextWithNow(kctx, evalSctx, nextExpr, scheduleSQLMode)
+	if err != nil || nextAt == nil {
+		return nil, 0, err
+	}
+	next, err = expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
+	if err != nil {
+		return nil, 0, errors.Trace(err)
+	}
+	evalTime, err := now.GoTime(time.UTC)
+	if err != nil {
+		return nil, 0, errors.Trace(err)
+	}
+	return next, evalTime.Unix(), nil
+}
+
 func deriveRuntimeMaterializedScheduleNextUnixSeconds(
 	kctx context.Context,
 	evalSctx sessionctx.Context,
@@ -2409,33 +2432,23 @@ func deriveRuntimeMaterializedScheduleNextUnixSeconds(
 		return nil, false, nil
 	}
 	mv := tblInfo.MaterializedView
-	nextAt, now, err := expression.EvalMaterializedScheduleNextWithNow(
+	nextUnixSeconds, evalUnixSeconds, err := evalMaterializedScheduleNextUnixSeconds(
 		kctx, evalSctx, mv.RefreshNext, mv.RefreshScheduleSQLMode,
 	)
 	if err != nil {
 		return nil, false, err
 	}
-	if nextAt == nil {
+	if nextUnixSeconds == nil {
 		logRuntimeMaterializedViewRefreshNextUnixSecondsUpdateNull(schemaName, tblInfo.Name.O, mv.RefreshNext)
 		return nil, true, nil
 	}
-	nextUnixSeconds, err := expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
-	if err != nil {
-		return nil, false, errors.Trace(err)
-	}
-	// Reuse the statement timestamp used by NEXT so crossing a second
-	// boundary during evaluation cannot disable a valid short interval.
-	evalTime, err := now.GoTime(time.UTC)
-	if err != nil {
-		return nil, false, errors.Trace(err)
-	}
-	if *nextUnixSeconds <= evalTime.Unix() {
+	if *nextUnixSeconds <= evalUnixSeconds {
 		logutil.BgLogger().Warn("refresh materialized view: disabling automatic refresh because NEXT is not in the future",
 			zap.Int64("mviewID", tblInfo.ID),
 			zap.String("schemaName", schemaName),
 			zap.String("tableName", tblInfo.Name.O),
 			zap.Int64("nextUnixSeconds", *nextUnixSeconds),
-			zap.Int64("evalUnixSeconds", evalTime.Unix()))
+			zap.Int64("evalUnixSeconds", evalUnixSeconds))
 		return nil, true, nil
 	}
 	return nextUnixSeconds, true, nil

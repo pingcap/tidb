@@ -97,6 +97,9 @@ func TestCreateMaterializedViewLogPreSplitOptions(t *testing.T) {
 func TestCreateMaterializedViewLogPurgeInfoNextUnixSecondsUsesUTC(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
+	// Keep the fixed UTC and DST test dates in the future.
+	const injectNowFailpoint = "github.com/pingcap/tidb/pkg/expression/injectNow"
+	testfailpoint.Enable(t, injectNowFailpoint, "return(1609459200)")
 	tk.MustExec("use test")
 	tk.MustExec("set time_zone = '+08:00'")
 
@@ -138,9 +141,7 @@ func TestCreateMaterializedViewLogPurgeInfoNextUnixSecondsUsesUTC(t *testing.T) 
 		getMLogID("t_purge_utc_now"),
 	)).Check(testkit.Rows("1 1"))
 
-	const injectNowFailpoint = "github.com/pingcap/tidb/pkg/expression/injectNow"
 	require.NoError(t, failpoint.Enable(injectNowFailpoint, "return(1636275480)"))
-	defer func() { require.NoError(t, failpoint.Disable(injectNowFailpoint)) }()
 	tk.MustExec("set time_zone = 'America/Los_Angeles'")
 	tk.MustExec("create table t_purge_dst_fallback (a int)")
 	tk.MustExec("create materialized view log on t_purge_dst_fallback (a) purge next date_add(now(), interval 5 minute)")

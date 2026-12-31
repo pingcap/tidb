@@ -1481,6 +1481,37 @@ func TestPurgeMaterializedViewLogUpdatesStatsMetaRowCount(t *testing.T) {
 		Check(testkit.Rows("10 0"))
 }
 
+func TestPurgeMaterializedViewLogExpiredNext(t *testing.T) {
+	for _, delay := range []int64{0, 60} {
+		t.Run(fmt.Sprintf("delay_%d", delay), func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t (a int not null)")
+			tk.MustExec("create materialized view log on t (a) purge next cast('2099-01-01' as datetime)")
+			due := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", fmt.Sprintf("return(%d)", due+delay))
+
+			core, recorded := observer.New(zap.WarnLevel)
+			restoreLog := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.WarnLevel)})
+			defer restoreLog()
+			const message = "purge materialized view log: disabling automatic purge because NEXT is not in the future"
+			tk.MustExec("purge materialized view log on t")
+			tk.MustQuery("select NEXT_PURGE_UNIX_SECONDS from mysql.tidb_mlog_purge_info").Check(testkit.Rows(fmt.Sprint(due)))
+			require.Zero(t, recorded.FilterMessage(message).Len())
+
+			tk.MustExec("insert into t values (1), (2), (3)")
+			tk.MustExec("set @@session.tidb_mlog_purge_batch_size = 2")
+			mustExecMViewPurgeInternal(t, tk, "purge materialized view log on t")
+			tk.MustQuery("select PURGE_STATUS, PURGE_ROWS from mysql.tidb_mlog_purge_hist where PURGE_METHOD='auto'").Check(testkit.Rows("success 3"))
+			tk.MustQuery("select NEXT_PURGE_UNIX_SECONDS is null from mysql.tidb_mlog_purge_info").Check(testkit.Rows("1"))
+			entries := recorded.FilterMessage(message).All()
+			require.Len(t, entries, 1)
+			require.Equal(t, zap.WarnLevel, entries[0].Level)
+		})
+	}
+}
+
 func TestPurgeMaterializedViewLogNextUnixSecondsOnlyUpdatesForInternalSQL(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
@@ -1516,6 +1547,7 @@ func TestPurgeMaterializedViewLogNextUnixSecondsOnlyUpdatesForInternalSQL(t *tes
 	)).Check(testkit.Rows("auto"))
 
 	// DATE schedule expressions are evaluated at midnight UTC.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", "return(1609459200)")
 	mlogTable.Meta().MaterializedViewLog.PurgeNext = "CAST('2030-01-02' AS DATE)"
 	wantNextUnixSeconds := time.Date(2030, 1, 2, 0, 0, 0, 0, time.UTC).Unix()
 	tk.MustExec(fmt.Sprintf("update mysql.tidb_mlog_purge_info set NEXT_PURGE_UNIX_SECONDS = null where MLOG_ID = %d", mlogID))

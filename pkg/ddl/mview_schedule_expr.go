@@ -109,7 +109,7 @@ func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNod
 
 // Validate both clauses before submitting DDL. A future or NULL START WITH
 // can skip NEXT when the worker computes the first run.
-func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode, requireFutureNext bool) error {
+func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode, nextClause string) error {
 	if startExpr == "" && nextExpr == "" {
 		return nil
 	}
@@ -142,14 +142,14 @@ func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if requireFutureNext && next != nil {
-		// Compare at the same precision as NEXT_REFRESH_UNIX_SECONDS.
+	if next != nil {
+		// Both refresh and purge schedules are persisted in whole seconds.
 		evalTime, err := now.GoTime(time.UTC)
 		if err != nil {
 			return errors.Trace(err)
 		}
 		if *next <= evalTime.Unix() {
-			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REFRESH NEXT expression that evaluates to the current time or earlier")
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(nextClause + " expression that evaluates to the current time or earlier")
 		}
 	}
 	return nil
