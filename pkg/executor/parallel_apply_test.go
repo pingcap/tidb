@@ -535,6 +535,28 @@ func TestParallelApplyCorrectness(t *testing.T) {
 			tk.MustExec("drop table apply_inner")
 		})
 	}
+
+	// An outer row without a match can fill the output chunk. The worker must
+	// hand that chunk over before it takes the next outer row; otherwise the
+	// next row is reported as unmatched without reading its inner side.
+	tk.MustExec("set cte_max_recursion_depth=4000")
+	tk.MustExec("create table full_chunk_outer(id int primary key, k int)")
+	tk.MustExec("create table full_chunk_inner(id int primary key, k int, key(k))")
+	tk.MustExec("insert into full_chunk_outer with recursive n(i) as (select 1 union all select i+1 from n where i<4000) select i, i from n")
+	tk.MustExec("insert into full_chunk_inner select id, k from full_chunk_outer where id%3=0")
+	tk.MustExec("set tidb_max_chunk_size=32")
+	for _, query := range []string{
+		"select o.id from full_chunk_outer o where not exists (select /*+ NO_DECORRELATE() */ 1 from full_chunk_inner i where i.k=o.k)",
+		"select o.id, (select /*+ NO_DECORRELATE() */ i.id from full_chunk_inner i where i.k=o.k) from full_chunk_outer o",
+		"select o.id, o.k in (select /*+ NO_DECORRELATE() */ i.k from full_chunk_inner i where i.k=o.k) from full_chunk_outer o",
+		"select o.id, o.k not in (select /*+ NO_DECORRELATE() */ i.k from full_chunk_inner i where i.k=o.k) from full_chunk_outer o",
+	} {
+		tk.MustExec("set tidb_enable_parallel_apply=false")
+		expected := tk.MustQuery(query).Sort().Rows()
+		tk.MustExec("set tidb_enable_parallel_apply=true")
+		checkApplyPlan(t, tk, query, 2)
+		tk.MustQuery(query).Sort().Check(expected)
+	}
 }
 
 func TestParallelApplyCancelInflight(t *testing.T) {
