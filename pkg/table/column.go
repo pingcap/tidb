@@ -415,10 +415,35 @@ func CastChangingColumnValue(ctx expression.BuildContext, val types.Datum, col *
 	if res.Kind() == types.KindMysqlTime {
 		// The row encoder converts a TIMESTAMP to UTC with the writer's zone.
 		t := res.GetMysqlTime()
-		if err = t.ConvertTimeZone(jobLoc, writerLoc); err != nil {
-			return res, errors.Trace(err)
+		if !t.IsZero() {
+			instant, err := t.GoTime(jobLoc)
+			if err != nil {
+				return res, errors.Trace(err)
+			}
+			if err = t.ConvertTimeZone(jobLoc, writerLoc); err != nil {
+				return res, errors.Trace(err)
+			}
+			back, err := t.GoTime(writerLoc)
+			if err != nil {
+				return res, errors.Trace(err)
+			}
+			if !back.Equal(instant) {
+				// The row encoder can't express this instant in the writer's zone, and
+				// any other value could end up under another row's unique key.
+				str, err := val.ToString()
+				if err != nil {
+					return res, errors.Trace(err)
+				}
+				name := col.GetRemovingOriginName()
+				if col.IsChanging() {
+					name = col.GetChangingOriginName()
+				}
+				return res, types.ErrTimestampInDSTTransition.GenWithStack(
+					"Timestamp '%s' for column '%s' can't be represented in session time zone '%s' during the column type change",
+					str, name, writerLoc)
+			}
+			res.SetMysqlTime(t)
 		}
-		res.SetMysqlTime(t)
 	}
 	return res, nil
 }

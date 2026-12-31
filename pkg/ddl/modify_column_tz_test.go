@@ -15,11 +15,14 @@
 package ddl_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/stretchr/testify/require"
 )
 
 // runModifyColumnWithWriter runs alter in a +00:00 session. At the hook, a
@@ -27,6 +30,17 @@ import (
 // failpoint after the backfill and before the column swap, otherwise it is the
 // step just before the backfill starts.
 func runModifyColumnWithWriter(t *testing.T, afterBackfill bool, setupSQLs, writerSQLs []string, alterSQL string) *testkit.TestKit {
+	tk, _ := runModifyColumnWithWriterFunc(t, afterBackfill, setupSQLs, alterSQL, func(tk2 *testkit.TestKit) {
+		for _, sql := range writerSQLs {
+			tk2.MustExec(sql)
+		}
+	})
+	return tk
+}
+
+// runModifyColumnWithWriterFunc is runModifyColumnWithWriter with the writer's
+// statements in a callback. It also returns the writer's session.
+func runModifyColumnWithWriterFunc(t *testing.T, afterBackfill bool, setupSQLs []string, alterSQL string, write func(*testkit.TestKit)) (*testkit.TestKit, *testkit.TestKit) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -45,9 +59,7 @@ func runModifyColumnWithWriter(t *testing.T, afterBackfill bool, setupSQLs, writ
 			return
 		}
 		done = true
-		for _, sql := range writerSQLs {
-			tk2.MustExec(sql)
-		}
+		write(tk2)
 	}
 	if afterBackfill {
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", runWriter)
@@ -59,7 +71,8 @@ func runModifyColumnWithWriter(t *testing.T, afterBackfill bool, setupSQLs, writ
 		})
 	}
 	tk.MustExec(alterSQL)
-	return tk
+	require.True(t, done)
+	return tk, tk2
 }
 
 // Issue #74205: rows written by another session during the reorg must be
@@ -169,4 +182,101 @@ func TestModifyColumnTimestampToTimestampWriterTimeZone(t *testing.T) {
 			tk.MustExec("admin check table ev")
 		})
 	}
+}
+
+// The writer's zone repeats 01:00 to 02:00 on 2026-11-01, so its wall clock can
+// only express the first of those two instants (05:xx UTC). A write that needs
+// the second one (06:xx UTC) fails until the ALTER is done.
+func TestModifyColumnDatetimeToTimestampRepeatedHour(t *testing.T) {
+	setup := []string{
+		"create table ev (id int primary key, ts datetime, v int, unique key uk(ts))",
+		"insert into ev values (1, '2026-11-01 05:30:00', 0), (2, '2026-11-01 06:30:00', 0)",
+	}
+	writes := []string{
+		"insert into ev values (3, '2026-11-01 06:45:00', 0)",
+		"insert ignore into ev values (3, '2026-11-01 06:45:00', 0)",
+		"replace into ev values (3, '2026-11-01 06:45:00', 0)",
+		"replace into ev values (3, '2026-11-01 06:30:00', 0)",
+		"insert into ev values (3, '2026-11-01 06:45:00', 0) on duplicate key update v = 9",
+		"insert into ev values (1, '2026-11-01 08:00:00', 0) on duplicate key update ts = '2026-11-01 06:45:00'",
+		"update ev set ts = '2026-11-01 06:45:00' where id = 1",
+		"update ev set v = v + 1 where id = 2",
+	}
+	for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
+		for _, afterBackfill := range []bool{false, true} {
+			name := fmt.Sprintf("sql_mode=%s/afterBackfill=%v", mode, afterBackfill)
+			t.Run(name, func(t *testing.T) {
+				tk, _ := runModifyColumnWithWriterFunc(t, afterBackfill, setup,
+					"alter table ev modify column ts timestamp",
+					func(tk2 *testkit.TestKit) {
+						tk2.MustExec("set time_zone = 'America/New_York'")
+						tk2.MustExec(fmt.Sprintf("set sql_mode = '%s'", mode))
+						for _, sql := range writes {
+							err := tk2.ExecToErr(sql)
+							require.True(t, types.ErrTimestampInDSTTransition.Equal(err), "%s: %v", sql, err)
+							require.ErrorContains(t, err, "for column 'ts' can't be represented in session time zone 'America/New_York'", sql)
+						}
+					})
+				tk.MustQuery("select id, ts, v from ev order by id").Check(testkit.Rows(
+					"1 2026-11-01 05:30:00 0", "2 2026-11-01 06:30:00 0"))
+				tk.MustExec("admin check table ev")
+			})
+		}
+	}
+
+	// A row that isn't backfilled yet can still be deleted.
+	t.Run("delete/before-backfill", func(t *testing.T) {
+		tk, _ := runModifyColumnWithWriterFunc(t, false, setup,
+			"alter table ev modify column ts timestamp",
+			func(tk2 *testkit.TestKit) {
+				tk2.MustExec("set time_zone = 'America/New_York'")
+				tk2.MustExec("delete from ev where id = 2")
+			})
+		tk.MustQuery("select id, ts, v from ev order by id").Check(testkit.Rows("1 2026-11-01 05:30:00 0"))
+		tk.MustExec("admin check table ev")
+	})
+
+	// The statements that write a new value go through once the column is a
+	// TIMESTAMP. Rewriting the stored second occurrence, the last one, is #60861.
+	for _, sql := range writes[:len(writes)-1] {
+		t.Run("after alter/"+sql, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+			tk.MustExec("use test")
+			tk.MustExec("set time_zone = '+00:00'")
+			for _, s := range setup {
+				tk.MustExec(s)
+			}
+			tk.MustExec("alter table ev modify column ts timestamp")
+			tk.MustExec("set time_zone = 'America/New_York'")
+			tk.MustExec(sql)
+			tk.MustExec("admin check table ev")
+		})
+	}
+}
+
+// Values the writer's wall clock can express keep the job's zone.
+func TestModifyColumnDatetimeToTimestampAroundRepeatedHour(t *testing.T) {
+	tk := runModifyColumnWithWriter(t, true,
+		[]string{"create table ev (id int primary key, ts datetime, unique key uk(ts))"},
+		[]string{
+			"set time_zone = 'America/New_York'",
+			"insert into ev values (1, '2026-11-01 05:59:59'), (2, '2026-11-01 07:00:00')",
+		},
+		"alter table ev modify column ts timestamp")
+	tk.MustQuery("select id, ts from ev order by id").Check(testkit.Rows(
+		"1 2026-11-01 05:59:59", "2 2026-11-01 07:00:00"))
+	tk.MustExec("admin check table ev")
+}
+
+// A zero date has no instant to convert.
+func TestModifyColumnDatetimeToTimestampZeroDate(t *testing.T) {
+	tk := runModifyColumnWithWriter(t, true,
+		[]string{"create table ev (id int primary key, ts datetime)"},
+		[]string{
+			"set time_zone = 'America/New_York'",
+			"set sql_mode = ''",
+			"insert into ev values (1, '0000-00-00 00:00:00')",
+		},
+		"alter table ev modify column ts timestamp")
+	tk.MustQuery("select id, ts from ev").Check(testkit.Rows("1 0000-00-00 00:00:00"))
 }
