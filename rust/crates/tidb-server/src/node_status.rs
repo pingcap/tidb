@@ -193,13 +193,10 @@ pub(crate) mod tests {
             crate::domain_test_support::ABC_HASH
         ))
         .unwrap());
-        let keyspace=tidb_config_kerneltype::is_next_gen().then(|| {
-            config.global_config.keyspace_name="SYSTEM".into();
-            tikv_client::proto::keyspacepb::KeyspaceMeta {
-                name:"SYSTEM".into(),keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(0x00ff_fffe)),..Default::default()
-            }
-        });
-        tidb_session::domain::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config, &users, None, None,None,0,keyspace).unwrap()
+        if tidb_config_kerneltype::is_next_gen() {
+            config.global_config.keyspace_name = tidb_keyspace::SYSTEM.to_owned();
+        }
+        tidb_session::domain::unistore_node::unistore_cluster_session_stack(&config, &users, None, None).unwrap()
     }
 
     /// [`stack`] whose status port is served, as a running tidb-server's is.
@@ -226,7 +223,7 @@ pub(crate) mod tests {
         ))
         .unwrap());
         let stack =
-            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
+            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, &tidb_ddl::embedded_store::MockOptions::default())
                 .unwrap();
         // Another process looking for a free port must not have been given
         // this one while the node was built.
@@ -1012,7 +1009,7 @@ pub(crate) mod tests {
         );
         // Go `mockstore.WithMockTiFlash(2)`.
         let stack =
-            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 2)
+            tidb_session::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, &tidb_ddl::embedded_store::MockOptions::default().with_mock_tiflash(2))
                 .unwrap();
         let factory = &stack.factory;
         let handler = crate::node_status::flash_replica_deprecated(factory);
@@ -1479,15 +1476,16 @@ pub(crate) mod tests {
             keys.sort();
             keys
         };
-        prewrite(b"x_gc_old", ts());
+        prewrite(b"t_gc_old", ts());
         let safe_point = ts();
-        prewrite(b"x_gc_new", ts());
+        prewrite(b"t_gc_new", ts());
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
-        assert_eq!(locks(), [b"x_gc_new".to_vec(), b"x_gc_old".to_vec()]);
-        let deps = tidb_gcworker::node::gc_worker_deps(&stack.factory, stack.opener.store(), Arc::new(stack.opener.clone()));
-        assert_eq!(deps.store.keyspace_meta().as_ref(), stack.opener.store().store().keyspace_meta());
-        tidb_gcworker::run_resolve_locks(deps, safe_point, "testGCWorker", 3).unwrap();
-        assert_eq!(locks(), [b"x_gc_new".to_vec()]);
+        assert_eq!(locks(), [b"t_gc_new".to_vec(), b"t_gc_old".to_vec()]);
+        // Go's worker has no `store` here, so it resolves the null keyspace's
+        // locks: everything but the keyspace prefixes `r` and `x`.
+        let ctx = tidb_gocontext::Context::background();
+        tidb_gcworker::run_resolve_locks(&ctx, stack.opener.store(), safe_point, "testGCWorker", 3).unwrap();
+        assert_eq!(locks(), [b"t_gc_new".to_vec()]);
     }
 
     /// Go `DDLHookHandler`: `ctc_hook` holds each reorganizing state of a

@@ -169,9 +169,8 @@ impl RealTiKV {
 
     /// Go `gcworker.RunResolveLocks` using this domain's shared storage authority.
     pub(crate) fn run_resolve_locks(&self, safe_point: u64) {
-        let deps = tidb_gcworker::node::gc_worker_deps(&self.stack.factory, &self.tikv_store,
-            std::sync::Arc::new(self.authority.transaction_opener()));
-        tidb_gcworker::run_resolve_locks(deps, safe_point, "gc-worker-test-batch-resolve-locks", 1).unwrap();
+        let ctx = tidb_gocontext::Context::background();
+        tidb_gcworker::run_resolve_locks(&ctx, &self.tikv_store, safe_point, "gc-worker-test-batch-resolve-locks", 1).unwrap();
     }
 
     /// Go `startTiDBServer` / `openDB`: a real TCP connection over this domain.

@@ -2816,7 +2816,7 @@ impl SystemSqlExecutor {
 
 impl SystemSqlExecutor {
     /// The session itself, for its non-statement API (transactions).
-    pub(crate) fn with_session<T>(&self, run: impl FnOnce(&mut Session) -> T) -> T {
+    pub fn with_session<T>(&self, run: impl FnOnce(&mut Session) -> T) -> T {
         run(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 

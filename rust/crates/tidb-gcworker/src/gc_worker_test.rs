@@ -12,52 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/store/gcworker/gc_worker_test.go`. As Go's `createGCWorkerSuite`
-//! does, the worker runs on the embedded store (`tidb-unistore`, three
-//! stores) through client-rust: its PD answers the GC-state calls, and a
-//! hijacking client over the store's own (Go's `mockGCWorkerClient`)
-//! records `UnsafeDestroyRange`, `DeleteRange` and `ScanLock`. `mysql.tidb`
-//! and the delete-range tables live in a fake session; the store's oracle
-//! is client-go's `MockOracle`, which tests move forward.
+//! Go `pkg/store/gcworker/gc_worker_test.go` and `gc_affinity_test.go`: a
+//! bootstrapped embedded store of three TiKV stores, whose client offers each
+//! request to the test's handlers first and whose oracle is client-go's
+//! `MockOracle`, which tests move forward.
 
-use tikv_client::request::NULL_KEYSPACE_ID;
-use tidb_goruntime::proc::GoBlockOn as _;
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
+use tidb_goruntime::proc::GoBlockOn as _;
+use tidb_goruntime::sync::Mutex;
 
-use tidb_ddl::ddl_delete_range::DelRangeTask;
-use tidb_unistore::cluster::{bootstrap_with_multi_stores, Cluster};
+use tidb_ddl::ddl_delete_range::{load_delete_ranges, load_done_delete_ranges, DelRangeTask};
+use tidb_ddl::embedded_store::MockOptions;
+use tidb_domain_infosync::{label_manager, placement_manager, tiflash_manager};
+use tidb_gocontext::Context;
+use tidb_kv::driver::gc::{AdvanceTxnSafePointResult, GcState};
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::pd_client::PdClient as _;
+use tidb_session::domain::cluster_session_node::SystemSqlExecutor;
+use tidb_session::domain::mock_store::MockStoreDomain;
+use tidb_session::testkit::TestKit;
 use tidb_unistore::mock::StorePdClient;
-use tidb_kv::driver::gc::GcState;
+use tidb_unistore_tikv::region_manager::MockRegionManager;
 use tikv_client::oracle::oracles::MockOracle;
 use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta};
 use tikv_client::proto::{kvrpcpb, metapb};
-use tikv_client::tikv::{KvStore, MockSafePointKv};
-
-use crate::tikv_store::TikvStoreClient;
+use tikv_client::request::{MAX_KEYSPACE_ID, NULL_KEYSPACE_ID};
 use tikv_client::transaction::gc::{
-    new_gc_resolve_lock_max_backoffer, resolve_locks_for_range, BaseRegionLockResolver, KeyLocation,
-    RegionLockResolver, SharedBackoffer,
+    new_gc_resolve_lock_max_backoffer, resolve_locks_for_range, BaseRegionLockResolver,
+    KeyLocation, RegionLockResolver, SharedBackoffer,
 };
 
 use crate::gc_worker::*;
-use crate::seams::*;
 use tikv_client::pd_keyspace::{
     KEYSPACE_CONFIG_GC_MANAGEMENT_TYPE, KEYSPACE_CONFIG_GC_MANAGEMENT_TYPE_KEYSPACE_LEVEL,
     KEYSPACE_CONFIG_GC_MANAGEMENT_TYPE_UNIFIED,
 };
 
-fn keyspace_id(meta: &KeyspaceMeta) -> u32 {
-    match meta.keyspace {
-        Some(keyspace_meta::Keyspace::Id(id)) => id,
-        _ => 0,
-    }
-}
-
-type DestroyHandler = Box<dyn Fn(&str, &[u8], &[u8]) -> GcResult<Option<String>> + Send + Sync>;
+type DestroyHandler = Box<
+    dyn Fn(&str, &kvrpcpb::UnsafeDestroyRangeRequest) -> tikv_client::Result<Box<dyn Any>>
+        + Send
+        + Sync,
+>;
 /// One sent `UnsafeDestroyRange`: (address, start, end).
 type DestroyRequest = (String, Vec<u8>, Vec<u8>);
 /// One scan-lock request: (start, end, txn safe point).
@@ -65,217 +64,46 @@ type ScanLockRequest = (Vec<u8>, Vec<u8>, u64);
 /// The failing (start key, store address) of `test_delete_ranges_failure`.
 type FailingRequest = Arc<Mutex<Option<(Vec<u8>, String)>>>;
 
-/// Go `mockGCWorkerClient`: the store's own TiKV client, with handlers that
-/// record `UnsafeDestroyRange` (and may answer it) and `DeleteRange`; the
-/// `ScanLock` requests it records come from the RPC client's send hook.
-struct FakeKv {
-    inner: Arc<TikvStoreClient<StorePdClient>>,
-    destroy_handler: Mutex<Option<DestroyHandler>>,
+/// Go `mockGCWorkerClient`: records the GC requests, and answers
+/// `UnsafeDestroyRange` where a test sets a handler.
+#[derive(Default)]
+struct MockGcWorkerClient {
+    unsafe_destroy_range_handler: Mutex<Option<DestroyHandler>>,
     destroy_requests: Mutex<Vec<DestroyRequest>>,
     delete_range_requests: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
-    /// One `(start, end, txn safe point)` per scan-lock request, as Go's
-    /// `scanLockRequestHandler` collects them.
-    scan_lock_requests: Arc<Mutex<Vec<ScanLockRequest>>>,
+    scan_lock_requests: Mutex<Vec<ScanLockRequest>>,
 }
 
-impl GcKvClient for FakeKv {
-    fn unsafe_destroy_range(
+impl MockGcWorkerClient {
+    /// Go `SendRequest`; `None` passes the request on to the store.
+    fn send_request(
         &self,
         address: &str,
-        start: &[u8],
-        end: &[u8],
-        timeout: Duration,
-    ) -> GcResult<Option<String>> {
-        self.destroy_requests.lock().unwrap().push((
-            address.to_owned(),
-            start.to_vec(),
-            end.to_vec(),
-        ));
-        match &*self.destroy_handler.lock().unwrap() {
-            Some(handler) => handler(address, start, end),
-            None => self
-                .inner
-                .unsafe_destroy_range(address, start, end, timeout),
+        request: &dyn Any,
+    ) -> Option<tikv_client::Result<Box<dyn Any>>> {
+        if let Some(request) = request.downcast_ref::<kvrpcpb::UnsafeDestroyRangeRequest>() {
+            self.destroy_requests.lock().unwrap().push((
+                address.to_owned(),
+                request.start_key.clone(),
+                request.end_key.clone(),
+            ));
+            let handler = self.unsafe_destroy_range_handler.lock().unwrap();
+            return handler.as_ref().map(|handler| handler(address, request));
         }
-    }
-
-    fn delete_range_task(&self, start: &[u8], end: &[u8], concurrency: usize) -> GcResult<()> {
-        self.delete_range_requests
-            .lock()
-            .unwrap()
-            .push((start.to_vec(), end.to_vec()));
-        self.inner.delete_range_task(start, end, concurrency)
-    }
-
-    fn resolve_locks_runner(
-        &self,
-        name: &str,
-        concurrency: usize,
-        max_version: u64,
-        scan_limit: u32,
-    ) -> Box<dyn ResolveLocksRunner + '_> {
-        self.inner
-            .resolve_locks_runner(name, concurrency, max_version, scan_limit)
-    }
-
-    fn gc_region(
-        &self,
-        region: &tikv_client::RegionVerId,
-        safe_point: u64,
-    ) -> GcResult<Option<tikv_client::proto::errorpb::Error>> {
-        self.inner.gc_region(region, safe_point)
-    }
-}
-
-/// `mysql.tidb`, `mysql.gc_delete_range` and `mysql.gc_delete_range_done`.
-#[derive(Default)]
-struct SysState {
-    tidb: BTreeMap<String, (String, String)>,
-    /// Rows in insertion order, as an un-clustered table scans them.
-    delete_ranges: Vec<(DelRangeTask, u64)>,
-    done_ranges: Vec<(DelRangeTask, u64)>,
-    raft_kv2: bool,
-    /// `mysql.tidb_ddl_history`, for the tests that do not mock it through
-    /// Go's `mockHistoryJobForGC` and `mockHistoryJob` failpoints.
-    history_jobs: Vec<tidb_model::Job>,
-}
-
-#[derive(Default)]
-struct FakeSessions {
-    state: Mutex<SysState>,
-}
-
-struct FakeSession<'a> {
-    sessions: &'a FakeSessions,
-}
-
-impl GcSession for FakeSession<'_> {
-    fn begin(&mut self) -> GcResult<()> {
-        Ok(())
-    }
-
-    fn commit(&mut self) -> GcResult<()> {
-        Ok(())
-    }
-
-    fn rollback(&mut self) {}
-
-    fn load_value(&mut self, key: &str) -> GcResult<Option<String>> {
-        Ok(self
-            .sessions
-            .state
-            .lock()
-            .unwrap()
-            .tidb
-            .get(key)
-            .map(|(value, _)| value.clone()))
-    }
-
-    fn save_value(&mut self, key: &str, value: &str, comment: &str) -> GcResult<()> {
-        self.sessions
-            .state
-            .lock()
-            .unwrap()
-            .tidb
-            .insert(key.to_owned(), (value.to_owned(), comment.to_owned()));
-        Ok(())
-    }
-
-    fn load_delete_ranges(&mut self, done: bool, safe_point: u64) -> GcResult<Vec<DelRangeTask>> {
-        let state = self.sessions.state.lock().unwrap();
-        let rows = if done {
-            &state.done_ranges
-        } else {
-            &state.delete_ranges
-        };
-        Ok(rows
-            .iter()
-            .filter(|(_, ts)| *ts < safe_point)
-            .map(|(range, _)| range.clone())
-            .collect())
-    }
-
-    fn complete_delete_range(&mut self, range: &DelRangeTask, record_done: bool) -> GcResult<()> {
-        let mut state = self.sessions.state.lock().unwrap();
-        let position = state
-            .delete_ranges
-            .iter()
-            .position(|(row, _)| row.job_id == range.job_id && row.element_id == range.element_id);
-        if let Some(position) = position {
-            let row = state.delete_ranges.remove(position);
-            if record_done {
-                state.done_ranges.push(row);
-            }
+        if let Some(request) = request.downcast_ref::<kvrpcpb::DeleteRangeRequest>() {
+            let range = (request.start_key.clone(), request.end_key.clone());
+            self.delete_range_requests.lock().unwrap().push(range);
         }
-        Ok(())
-    }
-
-    fn delete_done_record(&mut self, range: &DelRangeTask) -> GcResult<()> {
-        self.sessions
-            .state
-            .lock()
-            .unwrap()
-            .done_ranges
-            .retain(|(row, _)| !(row.job_id == range.job_id && row.element_id == range.element_id));
-        Ok(())
-    }
-
-    fn is_raft_kv2(&mut self) -> GcResult<bool> {
-        Ok(self.sessions.state.lock().unwrap().raft_kv2)
-    }
-
-    fn history_job(&mut self, job_id: i64) -> GcResult<Option<tidb_model::Job>> {
-        let state = self.sessions.state.lock().unwrap();
-        Ok(state.history_jobs.iter().find(|job| job.id == job_id).cloned())
-    }
-}
-
-impl GcSessionFactory for FakeSessions {
-    fn create_session(&self) -> Box<dyn GcSession + '_> {
-        Box::new(FakeSession { sessions: self })
-    }
-}
-
-/// `infosync`'s rule services, recording the calls.
-#[derive(Default)]
-struct FakeRules {
-    deleted_tiflash_rules: Mutex<Vec<Vec<i64>>>,
-    put_bundles: Mutex<Vec<Vec<String>>>,
-    label_rules: Mutex<HashMap<String, tidb_ddl_label::Rule>>,
-    deleted_label_rules: Mutex<Vec<Vec<String>>>,
-}
-
-impl GcRuleClient for FakeRules {
-    fn delete_tiflash_placement_rules(&self, physical_table_ids: &[i64]) -> GcResult<()> {
-        self.deleted_tiflash_rules
-            .lock()
-            .unwrap()
-            .push(physical_table_ids.to_vec());
-        Ok(())
-    }
-
-    fn put_rule_bundles(&self, bundles: Vec<tidb_placement::Bundle>) -> GcResult<()> {
-        self.put_bundles
-            .lock()
-            .unwrap()
-            .push(bundles.into_iter().map(|bundle| bundle.id).collect());
-        Ok(())
-    }
-
-    fn get_label_rules(
-        &self,
-        rule_ids: &[String],
-    ) -> GcResult<HashMap<String, tidb_ddl_label::Rule>> {
-        let rules = self.label_rules.lock().unwrap();
-        Ok(rule_ids
-            .iter()
-            .filter_map(|id| rules.get(id).map(|rule| (id.clone(), rule.clone())))
-            .collect())
-    }
-
-    fn delete_label_rules(&self, rule_ids: Vec<String>) -> GcResult<()> {
-        self.deleted_label_rules.lock().unwrap().push(rule_ids);
-        Ok(())
+        if let Some(request) = request.downcast_ref::<kvrpcpb::ScanLockRequest>() {
+            // Resolving locks scans at txn safe point - 1.
+            let range = (
+                request.start_key.clone(),
+                request.end_key.clone(),
+                request.max_version + 1,
+            );
+            self.scan_lock_requests.lock().unwrap().push(range);
+        }
+        None
     }
 }
 
@@ -290,149 +118,80 @@ struct GcProbe {
 struct Suite {
     /// Go `s.oracle`, installed as the store's oracle.
     oracle: MockOracle,
-    /// The worker's store, PD and TiKV halves over the embedded store.
-    tikv: Arc<TikvStoreClient<StorePdClient>>,
-    /// Go `s.pdClient`'s embedded-store half: unistore's PD client.
-    pd: Arc<tidb_unistore::pd::PdClient>,
-    cluster: Arc<Cluster>,
-    /// Go `s.initRegion.regionID`.
-    init_region_id: u64,
-    kv: Arc<FakeKv>,
-    sessions: Arc<FakeSessions>,
-    rules: Arc<FakeRules>,
-    worker: GcWorker,
+    /// Go `s.dom`.
+    domain: Arc<MockStoreDomain>,
+    /// Go `s.tikvStore`.
+    tikv: TikvStore<StorePdClient>,
+    cluster: Arc<MockRegionManager>,
+    client: Arc<MockGcWorkerClient>,
+    worker: GcWorker<StorePdClient>,
+}
+
+/// Go `config.DefSchemaLease`.
+const DEF_SCHEMA_LEASE: Duration = Duration::from_secs(45);
+
+/// Go `gcContext()`.
+fn gc_context() -> Context {
+    tidb_kv::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_TXN_GC)
 }
 
 /// Go `createGCWorkerSuite`: three stores, the worker created and ticked
 /// once (Go's `Start` ticks immediately, then the suite closes it).
 fn create_gc_worker_suite() -> Suite {
-    create_gc_worker_suite_with(None, Vec::new())
+    create_gc_worker_suite_with(DEF_SCHEMA_LEASE, MockOptions::default())
 }
 
-fn create_gc_worker_suite_with(
-    current_keyspace: Option<KeyspaceMeta>,
-    keyspaces: Vec<KeyspaceMeta>,
-) -> Suite {
-    create_gc_worker_suite_full(current_keyspace, keyspaces, None)
-}
-
-fn create_gc_worker_suite_full(
-    current_keyspace: Option<KeyspaceMeta>,
-    keyspaces: Vec<KeyspaceMeta>,
-    gcv2: Option<Arc<dyn tidb_extworkload::Manager>>,
-) -> Suite {
-    let runtime = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
-    let (rpc, pd, cluster) = tidb_unistore::mock::new(keyspaces).unwrap();
-    let (_, _, init_region_id, _) = bootstrap_with_multi_stores(&cluster, 3);
-    let scan_lock_requests: Arc<Mutex<Vec<ScanLockRequest>>> = Arc::default();
-    let recorded = Arc::clone(&scan_lock_requests);
-    rpc.set_send_hook(Some(Arc::new(move |request| {
-        if let Some(scan_lock) = request.as_any().downcast_ref::<kvrpcpb::ScanLockRequest>() {
-            // Resolving locks scans at txn safe point - 1.
-            recorded.lock().unwrap().push((
-                scan_lock.start_key.clone(),
-                scan_lock.end_key.clone(),
-                scan_lock.max_version + 1,
-            ));
-        }
-    })));
-    // Go `NewTestKeyspaceTiKVStore` with a current keyspace, else
-    // `NewTestTiKVStore`.
-    let mut config = tikv_client::Config::default();
-    config.keyspace = current_keyspace.as_ref().map(|meta| meta.name.clone());
-    let store_pd = runtime
-        .go_block_on(tidb_unistore::mock::store_pd_client(
-            &rpc,
-            Arc::clone(&pd),
-            config.clone(),
-        ))
-        .unwrap();
-    let kv_store = runtime
-        .go_block_on(KvStore::new_with_pd_client(
-            Arc::new(store_pd),
-            Arc::new(MockSafePointKv::new()),
-            config,
-        ))
-        .unwrap();
+/// `createGCWorkerSuite(t, withSchemaLease(lease), withMockStoreOptions(options))`.
+fn create_gc_worker_suite_with(lease: Duration, mut options: MockOptions) -> Suite {
+    options.tikv_stores = 3;
+    let domain = MockStoreDomain::create_with_options(lease, &options).unwrap();
+    let stack = domain.stack();
+    let client = Arc::new(MockGcWorkerClient::default());
+    let hijacker = Arc::clone(&client);
+    stack
+        .rpc
+        .set_client_hijacker(Some(Arc::new(move |address, request| {
+            hijacker.send_request(address, request.as_any())
+        })));
+    let tikv = stack.opener.store().clone();
     // Go: `store.GetOracle().Close(); store.SetOracle(s.oracle)`.
     let oracle = MockOracle::new();
-    kv_store.set_oracle(Arc::new(oracle.clone()));
-    let tikv = Arc::new(TikvStoreClient::new(
-        runtime,
-        kv_store,
-        current_keyspace.clone(),
-    ));
-    let kv = Arc::new(FakeKv {
-        inner: Arc::clone(&tikv),
-        destroy_handler: Mutex::new(None),
-        destroy_requests: Mutex::new(Vec::new()),
-        delete_range_requests: Mutex::new(Vec::new()),
-        scan_lock_requests,
-    });
-    let sessions = Arc::new(FakeSessions::default());
-    let rules = Arc::new(FakeRules::default());
-    let mut worker = GcWorker::new(GcWorkerDeps {
-        store: tikv.clone(),
-        pd: tikv.clone(),
-        kv: kv.clone(),
-        sessions: sessions.clone(),
-        rules: rules.clone(),
-        gcv2,
-    })
-    .unwrap();
-    worker.tick();
+    tikv.store().set_oracle(Arc::new(oracle.clone()));
+    let mut worker = GcWorker::new(&stack.factory, &tikv).unwrap();
+    worker.tick(&gc_context());
     Suite {
         oracle,
         tikv,
-        pd,
-        cluster,
-        init_region_id,
-        kv,
-        sessions,
-        rules,
+        cluster: Arc::clone(&stack.mock_region_manager),
+        client,
         worker,
+        domain,
     }
 }
 
 impl Suite {
-    fn job(&self) -> &GcJobContext {
+    fn job(&self) -> &GcJobContext<StorePdClient> {
         &self.worker.job
     }
 
     /// The embedded store's PD.
     fn mock_pd(&self) -> Arc<tidb_unistore_tikv::mock_pd::MockPd> {
-        Arc::clone(self.pd.mock_pd())
+        Arc::clone(self.domain.stack().pd_client.mock_pd())
     }
 
     /// Go `s.pdClient.GetGCStatesClient(keyspace).GetGCState`.
     fn gc_state(&self) -> GcState {
-        let keyspace = self
-            .tikv
-            .keyspace_meta()
-            .as_ref()
-            .map_or(NULL_KEYSPACE_ID, keyspace_id);
         self.mock_pd()
             .gc_states()
-            .get_gc_states_client(keyspace)
+            .get_gc_states_client(self.job().keyspace_id)
             .get_gc_state(false)
     }
 
     /// Go `s.pdClient.GetGCInternalController(keyspace).AdvanceTxnSafePoint`.
     fn advance_txn_safe_point(&self, target: u64) -> AdvanceTxnSafePointResult {
-        let keyspace = self
-            .tikv
-            .keyspace_meta()
-            .as_ref()
-            .map_or(NULL_KEYSPACE_ID, keyspace_id);
         self.mock_pd()
             .gc_states()
-            .get_gc_internal_controller(keyspace)
+            .get_gc_internal_controller(self.job().keyspace_id)
             .advance_txn_safe_point(target)
             .unwrap()
     }
@@ -443,20 +202,45 @@ impl Suite {
             .add_offset_milliseconds(i64::try_from(offset.as_millis()).unwrap());
     }
 
-    /// The worker's collaborators, for the package-level job APIs.
-    fn deps(&self) -> GcWorkerDeps {
-        GcWorkerDeps {
-            store: self.tikv.clone(),
-            pd: self.tikv.clone(),
-            kv: self.kv.clone(),
-            sessions: self.sessions.clone(),
-            rules: self.rules.clone(),
-            gcv2: None,
-        }
+    fn block_on<F: std::future::Future + Send>(&self, future: F) -> F::Output
+    where
+        F::Output: Send,
+    {
+        self.tikv.runtime().go_block_on(future)
     }
 
-    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.tikv.runtime().go_block_on(future)
+    /// Go `meta.NewMutator(txn).AddHistoryDDLJob(job, true)` in a transaction
+    /// of its own.
+    fn add_history_ddl_job(&self, mut job: tidb_model::Job) {
+        let store = self
+            .domain
+            .stack()
+            .factory
+            .store
+            .get()
+            .expect("the domain's store");
+        tidb_kv::run_in_new_txn(&gc_context(), &**store, false, |_, txn| {
+            tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn))
+                .add_history_ddl_job(&mut job, true)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Go `createSession(s.store)`.
+    fn create_session(&self) -> SystemSqlExecutor {
+        create_session(&Arc::downgrade(&self.domain.stack().factory)).unwrap()
+    }
+
+    /// The region that holds the empty key: Go `s.initRegion` before a split.
+    fn init_region(&self) -> tikv_client::RegionVerId {
+        let pd = self.tikv.store().pd_client();
+        self.block_on(tikv_client::PdClient::region_for_key(
+            pd.as_ref(),
+            &tikv_client::Key::from(Vec::new()),
+        ))
+        .unwrap()
+        .ver_id()
     }
 
     /// Go `mustPut`.
@@ -541,7 +325,7 @@ impl Suite {
 
     /// Go `leaderTick`, then waiting for the job it starts.
     fn leader_tick_and_wait(&mut self) {
-        self.worker.leader_tick().unwrap();
+        self.worker.leader_tick(&gc_context()).unwrap();
         self.worker
             .done_rx
             .recv_timeout(Duration::from_secs(10))
@@ -570,36 +354,52 @@ impl Suite {
 
     /// Go `mustAllocTs`.
     fn must_alloc_ts(&self) -> u64 {
-        self.tikv.current_version().unwrap()
+        self.tikv.current_timestamp().unwrap()
     }
 
-    /// Go `INSERT INTO mysql.gc_delete_range VALUES (...)`.
+    /// Go `INSERT INTO mysql.gc_delete_range VALUES (...)`, whose keys are
+    /// hex.
     fn insert_delete_ranges(&self, rows: &[(i64, i64, &str, &str, u64)]) {
-        let mut state = self.sessions.state.lock().unwrap();
+        let se = self.create_session();
         for &(job_id, element_id, start_key, end_key, ts) in rows {
-            state.delete_ranges.push((
-                DelRangeTask {
-                    job_id,
-                    element_id,
-                    start_key: start_key.as_bytes().to_vec(),
-                    end_key: end_key.as_bytes().to_vec(),
-                },
-                ts,
-            ));
+            tidb_sqlexec::exec_sql(
+                &gc_context(),
+                &se,
+                "INSERT INTO mysql.gc_delete_range VALUES (%?, %?, %?, %?, %?)",
+                &[
+                    job_id.into(),
+                    element_id.into(),
+                    start_key.into(),
+                    end_key.into(),
+                    ts.into(),
+                ],
+            )
+            .unwrap();
         }
     }
 
+    /// Go `util.LoadDeleteRanges` or, for `done`, `LoadDoneDeleteRanges`.
     fn load_delete_ranges(&self, done: bool, safe_point: u64) -> Vec<DelRangeTask> {
-        self.sessions
-            .create_session()
-            .load_delete_ranges(done, safe_point)
-            .unwrap()
+        let load = if done {
+            load_done_delete_ranges
+        } else {
+            load_delete_ranges
+        };
+        load(&gc_context(), &self.create_session(), safe_point).unwrap()
+    }
+
+    /// `range` as a request carries it: with the store's keyspace prefix.
+    fn encoded(&self, range: &DelRangeTask) -> (Vec<u8>, Vec<u8>) {
+        self.tikv
+            .store()
+            .keyspace()
+            .encode_range(&range.start_key, &range.end_key)
     }
 
     /// Go `checkDestroyRangeReq`: every range sent to every store, sorted by
     /// start key then address.
     fn check_destroy_range_req(&self, expected_ranges: &[DelRangeTask], stores: &[metapb::Store]) {
-        let mut sent = std::mem::take(&mut *self.kv.destroy_requests.lock().unwrap());
+        let mut sent = std::mem::take(&mut *self.client.destroy_requests.lock().unwrap());
         sent.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
         let mut sorted_ranges = expected_ranges.to_vec();
         sorted_ranges.sort_by(|left, right| left.start_key.cmp(&right.start_key));
@@ -608,22 +408,20 @@ impl Suite {
             for (store_index, store) in stores.iter().enumerate() {
                 let request = &sent[range_index * stores.len() + store_index];
                 assert_eq!(store.address, request.0);
-                assert_eq!(range.start_key, request.1);
-                assert_eq!(range.end_key, request.2);
+                assert_eq!(self.encoded(range), (request.1.clone(), request.2.clone()));
             }
         }
     }
 
     /// Go `checkDestroyRangeReqV2`.
     fn check_destroy_range_req_v2(&self, expected_ranges: &[DelRangeTask]) {
-        let mut sent = std::mem::take(&mut *self.kv.delete_range_requests.lock().unwrap());
+        let mut sent = std::mem::take(&mut *self.client.delete_range_requests.lock().unwrap());
         sent.sort();
         let mut sorted_ranges = expected_ranges.to_vec();
         sorted_ranges.sort_by(|left, right| left.start_key.cmp(&right.start_key));
         assert_eq!(sent.len(), sorted_ranges.len());
         for (request, range) in sent.iter().zip(&sorted_ranges) {
-            assert_eq!(range.start_key, request.0);
-            assert_eq!(range.end_key, request.1);
+            assert_eq!(self.encoded(range), *request);
         }
     }
 }
@@ -643,13 +441,14 @@ fn time_equal(
 const MINUTE: Duration = Duration::from_secs(60);
 const MINUTE_NANOS: i64 = 60 * 1_000_000_000;
 
-
-
 /// Go's tests over delete ranges: `mockHistoryJobForGC` (`return(1)`) and
 /// `mockHistoryJob` (`return("schema/d1/t1")`).
 fn mock_delete_range_history_jobs() -> [tidb_failpoint::Guard; 2] {
     [
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC", "return(1)"),
+        tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+            "return(1)",
+        ),
         tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob",
             r#"return("schema/d1/t1")"#,
@@ -659,16 +458,8 @@ fn mock_delete_range_history_jobs() -> [tidb_failpoint::Guard; 2] {
 
 impl Suite {
     /// Go `newTestGCWorker(t, s.store, s.pdClient)`.
-    fn new_test_gc_worker(&self) -> GcWorker {
-        GcWorker::new(GcWorkerDeps {
-            store: self.tikv.clone(),
-            pd: self.tikv.clone(),
-            kv: self.kv.clone(),
-            sessions: self.sessions.clone(),
-            rules: self.rules.clone(),
-            gcv2: None,
-        })
-        .unwrap()
+    fn new_test_gc_worker(&self) -> GcWorker<StorePdClient> {
+        GcWorker::new(&self.domain.stack().factory, &self.tikv).unwrap()
     }
 }
 
@@ -689,44 +480,147 @@ fn set_disable_gc(disable_gc: bool) {
     tidb_config::config_tree::config::update_global(|conf| conf.disable_gc = disable_gc);
 }
 
-// Go TestCheckGCEnableWithDisableGC (3a30ff20633). The SQL setting is the
-// `tikv_gc_enable` row `SET GLOBAL tidb_gc_enable` writes.
+/// Restores the deploy mode when dropped (Go `deploymode.Set(mode)`).
+struct RestoreDeployMode(tidb_config_deploymode::Mode);
+
+impl Drop for RestoreDeployMode {
+    fn drop(&mut self) {
+        let _ = tidb_config_deploymode::set(self.0);
+    }
+}
+
+/// Go `TestCheckGCEnableWithDisableGC` (3a30ff20633).
 #[test]
 fn test_check_gc_enable_with_disable_gc() {
+    // Starter can schedule a GC job on the first tick in a normal build.
+    let _mode = tidb_config_kerneltype::is_next_gen().then(|| {
+        let mode = RestoreDeployMode(tidb_config_deploymode::get());
+        tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
+        mode
+    });
     let _restore = restore_config();
     set_disable_gc(true);
     let s = create_gc_worker_suite();
+    let mut tk = TestKit::from_session(s.domain.new_session().unwrap());
     for (name, disable_gc, sql_enable, want) in [
-        ("config overrides SQL on", true, BOOLEAN_TRUE, false),
-        ("config with SQL off", true, BOOLEAN_FALSE, false),
-        ("SQL on without config override", false, BOOLEAN_TRUE, true),
-        ("SQL off without config override", false, BOOLEAN_FALSE, false),
+        ("config overrides SQL on", true, "ON", false),
+        ("config with SQL off", true, "OFF", false),
+        ("SQL on without config override", false, "ON", true),
+        ("SQL off without config override", false, "OFF", false),
     ] {
         set_disable_gc(disable_gc);
         let worker = s.new_test_gc_worker();
         // A live worker retains the configuration it started with.
         set_disable_gc(!disable_gc);
-        s.job().save_value_to_sys_table(GC_ENABLE_KEY, sql_enable).unwrap();
+        tk.must_exec(&format!("SET GLOBAL tidb_gc_enable = {sql_enable}"));
         assert_eq!(worker.job.check_gc_enable().unwrap(), want, "{name}");
-        assert_eq!(s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(), sql_enable, "{name}");
+        let enable = tk.must_query("SHOW GLOBAL VARIABLES LIKE 'tidb_gc_enable'");
+        assert_eq!(enable.rows()[0][1], sql_enable, "{name}");
     }
 }
 
-// Go TestDisableGCDoesNotInitializeEnable (3a30ff20633).
+/// Go `TestDisableGCDoesNotInitializeEnable` (3a30ff20633).
 #[test]
 fn test_disable_gc_does_not_initialize_enable() {
     let _restore = restore_config();
     set_disable_gc(true);
     let s = create_gc_worker_suite();
-    s.sessions.state.lock().unwrap().tidb.remove(GC_ENABLE_KEY);
+    let se = s.create_session();
+    let delete = "DELETE FROM mysql.tidb WHERE variable_name = %?";
+    tidb_sqlexec::exec_sql(&gc_context(), &se, delete, &[GC_ENABLE_KEY.into()]).unwrap();
 
     assert!(!s.job().check_gc_enable().unwrap());
-    assert_eq!(s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(), "");
+    assert_eq!(
+        s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(),
+        ""
+    );
 
     set_disable_gc(false);
     let worker = s.new_test_gc_worker();
     assert!(worker.job.check_gc_enable().unwrap());
-    assert_eq!(s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(), BOOLEAN_TRUE);
+    assert_eq!(
+        s.job().load_value_from_sys_table(GC_ENABLE_KEY).unwrap(),
+        BOOLEAN_TRUE
+    );
+}
+
+/// Go `TestDisableGCAcrossWorkerRestart`: a frozen worker keeps the leader
+/// lease but moves no safe point; the next worker, started without
+/// `disable-gc`, moves them up to a barrier. Go also wraps the PD client to
+/// see that a keyspace's worker writes no other keyspace's safe point.
+#[test]
+fn test_disable_gc_across_worker_restart() {
+    let _restore = restore_config();
+    set_disable_gc(true);
+    let s = create_gc_worker_suite();
+    s.set_sync_wait_time(Duration::ZERO);
+    let job = s.job();
+
+    let now = job.get_oracle_time().unwrap();
+    let old_safe_point_time = now - chrono::Duration::hours(2);
+    let old_safe_point = go_time_to_ts(old_safe_point_time);
+    let old_last_run = now - chrono::Duration::hours(1);
+    job.save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_TRUE)
+        .unwrap();
+    job.save_time(GC_LAST_RUN_TIME_KEY, old_last_run).unwrap();
+    job.save_time(GC_SAFE_POINT_KEY, old_safe_point_time)
+        .unwrap();
+    let old_last_run = job.load_time(GC_LAST_RUN_TIME_KEY).unwrap().unwrap();
+    s.advance_txn_safe_point(old_safe_point);
+    let pd = s.mock_pd();
+    pd.gc_states()
+        .get_gc_internal_controller(job.keyspace_id)
+        .advance_gc_safe_point(old_safe_point)
+        .unwrap();
+    let barrier = go_time_to_ts(now - chrono::Duration::minutes(5));
+    pd.gc_states()
+        .get_gc_states_client(job.keyspace_id)
+        .set_gc_barrier("backup", barrier, Duration::MAX)
+        .unwrap();
+
+    for frozen in [true, false] {
+        set_disable_gc(frozen);
+        let mut worker = s.new_test_gc_worker();
+        // The first tick with an expired leader lease and startup cooldown.
+        let expired = chrono::Local::now().fixed_offset()
+            - chrono::Duration::from_std(GC_WORKER_LEASE).unwrap();
+        worker.job.save_time(GC_LEADER_LEASE_KEY, expired).unwrap();
+        worker.last_finish = Instant::now() - GC_WAIT_TIME;
+        worker.tick(&gc_context());
+        if worker.gc_is_running {
+            worker
+                .done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("waiting for GC")
+                .unwrap();
+        }
+        assert_eq!(!frozen, worker.gc_is_running);
+        assert_eq!(
+            worker.job.uuid,
+            worker
+                .job
+                .load_value_from_sys_table(GC_LEADER_UUID_KEY)
+                .unwrap()
+        );
+
+        let last_run = worker.job.load_time(GC_LAST_RUN_TIME_KEY).unwrap().unwrap();
+        let sql_safe_point = worker.job.load_time(GC_SAFE_POINT_KEY).unwrap().unwrap();
+        let state = s.gc_state();
+        if frozen {
+            assert_eq!(old_last_run, last_run);
+            assert_eq!(old_safe_point, state.gc_safe_point);
+        } else {
+            assert!(last_run > old_last_run);
+            assert!(state.gc_safe_point > old_safe_point);
+        }
+        assert_eq!(state.gc_safe_point, state.txn_safe_point);
+        assert_eq!(state.gc_safe_point, go_time_to_ts(sql_safe_point));
+        assert!(state
+            .gc_barriers
+            .iter()
+            .flatten()
+            .any(|kept| kept.barrier_id == "backup" && kept.barrier_ts == barrier));
+    }
 }
 
 #[test]
@@ -750,7 +644,7 @@ fn test_get_oracle_time() {
 
 #[test]
 fn test_prepare_gc() {
-    let s = create_gc_worker_suite();
+    let s = create_gc_worker_suite_with(220 * MINUTE, MockOptions::default());
     let job = s.job();
 
     let now = job.get_oracle_time().unwrap();
@@ -762,7 +656,7 @@ fn test_prepare_gc() {
         Duration::from_secs(2),
     );
 
-    let (ok, _) = job.prepare().unwrap();
+    let (ok, _) = job.prepare(&gc_context()).unwrap();
     assert!(!ok);
     let last_run = job.load_time(GC_LAST_RUN_TIME_KEY).unwrap().unwrap();
     let safe_point = job.load_time(GC_SAFE_POINT_KEY).unwrap().unwrap();
@@ -778,17 +672,17 @@ fn test_prepare_gc() {
     job.save_duration(GC_RUN_INTERVAL_KEY, 5 * MINUTE_NANOS)
         .unwrap();
     s.add_offset(4 * MINUTE);
-    assert!(!job.prepare().unwrap().0);
+    assert!(!job.prepare(&gc_context()).unwrap().0);
     s.add_offset(2 * MINUTE);
-    assert!(job.prepare().unwrap().0);
+    assert!(job.prepare(&gc_context()).unwrap().0);
 
     // Change the GC life time.
     job.save_duration(GC_LIFE_TIME_KEY, 30 * MINUTE_NANOS)
         .unwrap();
     s.add_offset(5 * MINUTE);
-    assert!(!job.prepare().unwrap().0);
+    assert!(!job.prepare(&gc_context()).unwrap().0);
     s.add_offset(40 * MINUTE);
-    assert!(job.prepare().unwrap().0);
+    assert!(job.prepare(&gc_context()).unwrap().0);
     let last_run = job.load_time(GC_LAST_RUN_TIME_KEY).unwrap().unwrap();
     let safe_point = job.load_time(GC_SAFE_POINT_KEY).unwrap().unwrap();
     time_equal(
@@ -824,22 +718,22 @@ fn test_prepare_gc() {
     s.add_offset(40 * MINUTE);
     job.save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_FALSE)
         .unwrap();
-    assert!(!job.prepare().unwrap().0);
+    assert!(!job.prepare(&gc_context()).unwrap().0);
     job.save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_TRUE)
         .unwrap();
-    assert!(job.prepare().unwrap().0);
+    assert!(job.prepare(&gc_context()).unwrap().0);
 
     // A GC life time below the minimum.
     s.add_offset(40 * MINUTE);
     job.save_duration(GC_LIFE_TIME_KEY, MINUTE_NANOS).unwrap();
-    assert!(job.prepare().unwrap().0);
+    assert!(job.prepare(&gc_context()).unwrap().0);
     let life_time = job.load_duration(GC_LIFE_TIME_KEY).unwrap().unwrap();
     assert_eq!(GC_MIN_LIFE_TIME, life_time);
 
     s.add_offset(40 * MINUTE);
     job.save_duration(GC_LIFE_TIME_KEY, 30 * MINUTE_NANOS)
         .unwrap();
-    assert!(job.prepare().unwrap().0);
+    assert!(job.prepare(&gc_context()).unwrap().0);
     let life_time = job.load_duration(GC_LIFE_TIME_KEY).unwrap().unwrap();
     assert_eq!(30 * MINUTE_NANOS, life_time);
 
@@ -860,7 +754,7 @@ fn test_prepare_gc() {
         .set_gc_barrier("a", last_txn_safe_point, Duration::MAX)
         .unwrap();
     s.add_offset(40 * MINUTE);
-    let (ok, safe_point) = job.prepare().unwrap();
+    let (ok, safe_point) = job.prepare(&gc_context()).unwrap();
     assert!(!ok);
     assert_eq!(0, safe_point);
 }
@@ -896,13 +790,16 @@ fn test_get_gc_concurrency() {
 
     job.save_value_to_sys_table(GC_AUTO_CONCURRENCY_KEY, BOOLEAN_FALSE)
         .unwrap();
-    assert_eq!(concurrency_config, job.get_gc_concurrency().unwrap().v);
+    assert_eq!(
+        concurrency_config,
+        job.get_gc_concurrency(&gc_context()).unwrap().v
+    );
 
     job.save_value_to_sys_table(GC_AUTO_CONCURRENCY_KEY, BOOLEAN_TRUE)
         .unwrap();
     assert_eq!(
         s.cluster.get_all_stores().len(),
-        job.get_gc_concurrency().unwrap().v
+        job.get_gc_concurrency(&gc_context()).unwrap().v
     );
 }
 
@@ -992,15 +889,14 @@ const FAIL_ERR_RESP: usize = 2;
 
 #[test]
 fn test_delete_ranges_failure() {
+    let s = create_gc_worker_suite();
+    let _history = mock_delete_range_history_jobs();
     for fail_type in [FAIL_RPC_ERR, FAIL_NIL_RESP, FAIL_ERR_RESP] {
-        let s = create_gc_worker_suite();
-        let _history = mock_delete_range_history_jobs();
-
         // Some delete range tasks.
         s.insert_delete_ranges(&[
-            (1, 2, "1", "2", 10),
-            (3, 4, "3", "4", 10),
-            (5, 6, "5", "6", 10),
+            (1, 2, "31", "32", 10),
+            (3, 4, "33", "34", 10),
+            (5, 6, "35", "36", 10),
         ]);
         let task = |job_id, element_id, start: &str, end: &str| DelRangeTask {
             job_id,
@@ -1015,28 +911,35 @@ fn test_delete_ranges_failure() {
         ];
         assert_eq!(ranges, s.load_delete_ranges(false, 20));
 
-        let mut stores = s.job().get_stores_for_gc().unwrap();
+        let mut stores = s.job().get_stores_for_gc(&gc_context()).unwrap();
         assert_eq!(3, stores.len());
         stores.sort_by(|left, right| left.address.cmp(&right.address));
 
         // The request for one key on one store fails.
         let fail: FailingRequest = Arc::new(Mutex::new(None));
         let handler_fail = Arc::clone(&fail);
-        *s.kv.destroy_handler.lock().unwrap() = Some(Box::new(move |address, start, _| {
-            let fail = handler_fail.lock().unwrap();
-            if fail
-                .as_ref()
-                .is_some_and(|(key, store)| key.as_slice() == start && store == address)
-            {
-                return match fail_type {
-                    FAIL_RPC_ERR => Err(GcError::new("error")),
-                    FAIL_NIL_RESP => Ok(None),
-                    FAIL_ERR_RESP => Ok(Some("error".to_owned())),
-                    _ => unreachable!(),
-                };
-            }
-            Ok(Some(String::new()))
-        }));
+        let keyspace = s.tikv.store().keyspace();
+        *s.client.unsafe_destroy_range_handler.lock().unwrap() =
+            Some(Box::new(move |address, request| {
+                let fails = handler_fail
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(key, store)| {
+                        keyspace.encode_range(key, b"").0 == request.start_key && store == address
+                    });
+                Ok(Box::new(match fail_type {
+                    FAIL_RPC_ERR if fails => {
+                        return Err(tikv_client::Error::StringError("error".to_owned()))
+                    }
+                    FAIL_NIL_RESP if fails => return Ok(Box::new(())),
+                    FAIL_ERR_RESP if fails => kvrpcpb::UnsafeDestroyRangeResponse {
+                        error: "error".to_owned(),
+                        ..Default::default()
+                    },
+                    _ => kvrpcpb::UnsafeDestroyRangeResponse::default(),
+                }))
+            }));
 
         let concurrency = GcConcurrency {
             v: 1,
@@ -1045,9 +948,11 @@ fn test_delete_ranges_failure() {
         let check = |redo: bool, ranges: &[DelRangeTask]| {
             let delete = |safe_point| {
                 if redo {
-                    s.job().redo_delete_ranges(safe_point, concurrency)
+                    s.job()
+                        .redo_delete_ranges(&gc_context(), safe_point, concurrency)
                 } else {
-                    s.job().delete_ranges(safe_point, concurrency)
+                    s.job()
+                        .delete_ranges(&gc_context(), safe_point, concurrency)
                 }
             };
             // The first request fails.
@@ -1089,12 +994,13 @@ fn test_concurrent_delete_ranges() {
     let ranges = s.load_delete_ranges(false, 20);
     assert_eq!(5, ranges.len());
 
-    let mut stores = s.job().get_stores_for_gc().unwrap();
+    let mut stores = s.job().get_stores_for_gc(&gc_context()).unwrap();
     assert_eq!(3, stores.len());
     stores.sort_by(|left, right| left.address.cmp(&right.address));
 
     s.job()
         .delete_ranges(
+            &gc_context(),
             20,
             GcConcurrency {
                 v: 3,
@@ -1109,16 +1015,16 @@ fn test_concurrent_delete_ranges() {
 #[test]
 fn test_unsafe_destroy_range_for_raftkv2() {
     let s = create_gc_worker_suite();
-    {
-        let mut state = s.sessions.state.lock().unwrap();
-        state.raft_kv2 = true;
-    }
+    let _raft_kv2 = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/util/IsRaftKv2",
+        "return(true)",
+    );
     let _history = mock_delete_range_history_jobs();
     s.insert_delete_ranges(&[
-        (1, 2, "1", "2", 5),
-        (3, 4, "3", "4", 10),
-        (5, 6, "5", "6", 15),
-        (7, 8, "7", "8", 15),
+        (1, 2, "31", "32", 5),
+        (3, 4, "33", "34", 10),
+        (5, 6, "35", "36", 15),
+        (7, 8, "37", "38", 15),
     ]);
     let ranges = s.load_delete_ranges(false, 20);
     assert_eq!(4, ranges.len());
@@ -1127,11 +1033,15 @@ fn test_unsafe_destroy_range_for_raftkv2() {
         v: 1,
         is_auto: false,
     };
-    s.job().delete_ranges(8, concurrency).unwrap();
+    s.job()
+        .delete_ranges(&gc_context(), 8, concurrency)
+        .unwrap();
     s.check_destroy_range_req_v2(&ranges[..1]);
     assert_eq!(ranges[1..].to_vec(), s.load_delete_ranges(false, 20));
 
-    s.job().delete_ranges(20, concurrency).unwrap();
+    s.job()
+        .delete_ranges(&gc_context(), 20, concurrency)
+        .unwrap();
     s.check_destroy_range_req_v2(&ranges[1..]);
 
     // raft-kv2 records no done range.
@@ -1140,7 +1050,7 @@ fn test_unsafe_destroy_range_for_raftkv2() {
 
 #[test]
 fn test_leader_tick() {
-    let mut s = create_gc_worker_suite();
+    let mut s = create_gc_worker_suite_with(60 * MINUTE, MockOptions::default());
     s.set_sync_wait_time(Duration::ZERO);
 
     let very_long = Duration::from_nanos((GC_DEFAULT_LIFE_TIME * 10) as u64);
@@ -1162,7 +1072,7 @@ fn test_leader_tick() {
     // Skipped while GC is running.
     let before = gc_safe_point(&s);
     s.worker.gc_is_running = true;
-    s.worker.leader_tick().unwrap();
+    s.worker.leader_tick(&gc_context()).unwrap();
     assert!(s.worker.done_rx.try_recv().is_err());
     s.check_not_collected(&p);
     s.worker.gc_is_running = false;
@@ -1172,7 +1082,7 @@ fn test_leader_tick() {
     s.job()
         .save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_FALSE)
         .unwrap();
-    s.worker.leader_tick().unwrap();
+    s.worker.leader_tick(&gc_context()).unwrap();
     assert!(!s.worker.gc_is_running);
     s.check_not_collected(&p);
     s.job()
@@ -1182,7 +1092,7 @@ fn test_leader_tick() {
 
     // Skipped when gcWaitTime has not passed.
     s.worker.last_finish = Instant::now();
-    s.worker.leader_tick().unwrap();
+    s.worker.leader_tick(&gc_context()).unwrap();
     assert!(!s.worker.gc_is_running);
     s.check_not_collected(&p);
     s.worker.last_finish = Instant::now() - very_long;
@@ -1193,7 +1103,7 @@ fn test_leader_tick() {
     assert_eq!(before, gc_safe_point(&s));
 
     // GC runs once every check passes.
-    s.worker.leader_tick().unwrap();
+    s.worker.leader_tick(&gc_context()).unwrap();
     assert!(s.worker.gc_is_running);
     s.worker
         .done_rx
@@ -1210,7 +1120,7 @@ fn test_leader_tick() {
     s.worker.last_finish = Instant::now() - very_long;
     let p = s.create_gc_probe(b"k1");
     s.add_offset(Duration::from_nanos((GC_DEFAULT_LIFE_TIME * 2) as u64));
-    s.worker.leader_tick().unwrap();
+    s.worker.leader_tick(&gc_context()).unwrap();
     s.worker
         .done_rx
         .recv_timeout(Duration::from_secs(10))
@@ -1236,7 +1146,7 @@ fn test_gc_with_pending_txn() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let mut s = create_gc_worker_suite();
+    let mut s = create_gc_worker_suite_with(30 * MINUTE, MockOptions::default());
     s.set_sync_wait_time(Duration::ZERO);
     s.job()
         .save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_FALSE)
@@ -1259,11 +1169,6 @@ fn test_gc_with_pending_txn() {
     s.job()
         .save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_TRUE)
         .unwrap();
-    // Go's SQL writes since the begin take milliseconds, which puts the
-    // job's millisecond-truncated safe point (oracle now - life time) past
-    // the txn's start ts. The in-memory session takes none; wait one.
-    tidb_goruntime::proc::sleep(Duration::from_millis(2));
-
     // Trigger the tick let the gc job start.
     s.leader_tick_and_wait();
 
@@ -1275,7 +1180,7 @@ fn test_gc_with_pending_txn() {
 /// safe point survive it, and both transactions commit.
 #[test]
 fn test_gc_with_pending_txn2() {
-    let mut s = create_gc_worker_suite();
+    let mut s = create_gc_worker_suite_with(10 * MINUTE, MockOptions::default());
     s.set_sync_wait_time(Duration::ZERO);
     s.job()
         .save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_FALSE)
@@ -1314,14 +1219,18 @@ fn test_gc_with_pending_txn2() {
 /// and the last run time stays.
 #[test]
 fn test_skip_gc_and_only_resolve_lock() {
-    let mut s = create_gc_worker_suite();
+    let mut s = create_gc_worker_suite_with(10 * MINUTE, MockOptions::default());
     s.set_sync_wait_time(Duration::ZERO);
     let job = s.job();
     job.save_value_to_sys_table(GC_ENABLE_KEY, BOOLEAN_FALSE)
         .unwrap();
     let now = s.must_alloc_ts();
 
-    assert_eq!(now, job.set_gc_worker_service_safe_point(now).unwrap());
+    assert_eq!(
+        now,
+        job.set_gc_worker_service_safe_point(&gc_context(), now)
+            .unwrap()
+    );
     let very_long = chrono::Duration::nanoseconds(GC_DEFAULT_LIFE_TIME * 100);
     let last_run_time = get_time_from_ts(s.must_alloc_ts()) - very_long;
     let new_gc_life_time: i64 = 24 * 60 * 60 * 1_000_000_000;
@@ -1344,7 +1253,7 @@ fn test_skip_gc_and_only_resolve_lock() {
 
     // Trigger the tick let the gc job start.
     s.add_offset(5 * MINUTE);
-    s.worker.leader_tick().unwrap();
+    s.worker.leader_tick(&gc_context()).unwrap();
 
     // The lock has not been resolved.
     s.block_on(txn.commit()).unwrap();
@@ -1432,7 +1341,9 @@ impl<PdC: tikv_client::PdClient> RegionLockResolver for MockGcWorkerLockResolver
 
 /// Go `tikv.NewGcResolveLockMaxBackoffer` with a budget that ends at once.
 fn small_budget_backoffer(cancellation: tikv_client::async_util::Cancellation) -> SharedBackoffer {
-    SharedBackoffer::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::new(cancellation, 1)))
+    SharedBackoffer::new(tokio::sync::Mutex::new(
+        tikv_client::retry::RetryBackoffer::new(cancellation, 1),
+    ))
 }
 
 /// Go `tikv.NewRegionVerID(id, confVer, ver)` as a location with no bounds.
@@ -1503,7 +1414,7 @@ fn test_resolve_lock_range_meet_region_cache_miss() {
         "test",
         (**s.tikv.store()).clone(),
     ));
-    let region_id = s.init_region_id;
+    let region_id = s.init_region().id;
     let scans = Arc::clone(&scan_cnt);
     *resolver.scan_locks.lock().unwrap() = Some(Arc::new(move |_, _| {
         scans.fetch_add(1, Ordering::AcqRel);
@@ -1683,7 +1594,9 @@ fn test_resolve_locks_near_txn_safe_point() {
         }));
     }
 
-    s.job().resolve_locks(txn_safe_point, 1).unwrap();
+    s.job()
+        .resolve_locks(&gc_context(), txn_safe_point, 1)
+        .unwrap();
 
     // Prevent amending lock behavior by making new write to the keys.
     let (results_tx, results_rx) = tidb_goruntime::chan::unbounded();
@@ -1796,7 +1709,11 @@ impl tidb_extworkload::Manager for StubGcV2Manager {
         &self.meta
     }
 
-    fn register_gcv2(&self, _safe_point: u64, _life_time: Duration) -> Result<(), tidb_extworkload::client::ClientError> {
+    fn register_gcv2(
+        &self,
+        _safe_point: u64,
+        _life_time: Duration,
+    ) -> Result<(), tidb_extworkload::client::ClientError> {
         *self.register_count.lock().unwrap() += 1;
         Ok(())
     }
@@ -1804,7 +1721,9 @@ impl tidb_extworkload::Manager for StubGcV2Manager {
     fn recycle_gcv2(&self, safe_point: u64) -> Result<(), tidb_extworkload::client::ClientError> {
         self.recycle.lock().unwrap().push(safe_point);
         if self.fail_recycle {
-            return Err(tidb_extworkload::client::ClientError::Other("mock recycle GCV2 failure".to_owned()));
+            return Err(tidb_extworkload::client::ClientError::Other(
+                "mock recycle GCV2 failure".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -1818,10 +1737,17 @@ impl tidb_extworkload::Manager for StubGcV2Manager {
     fn abort_gcv2(&self) -> Result<(), tidb_extworkload::client::ClientError> {
         unreachable!()
     }
-    fn update_gc_life_time(&self, _: Duration) -> Result<(), tidb_extworkload::client::ClientError> {
+    fn update_gc_life_time(
+        &self,
+        _: Duration,
+    ) -> Result<(), tidb_extworkload::client::ClientError> {
         unreachable!()
     }
-    fn register_ttl_table_info(&self, _: i64, _: bool) -> Result<(), tidb_extworkload::client::ClientError> {
+    fn register_ttl_table_info(
+        &self,
+        _: i64,
+        _: bool,
+    ) -> Result<(), tidb_extworkload::client::ClientError> {
         unreachable!()
     }
     fn delete_ttl_table_info(&self, _: i64) -> Result<(), tidb_extworkload::client::ClientError> {
@@ -1856,8 +1782,21 @@ fn test_notify_gcv2_after_gc_for_dedicated_worker() {
             register_count: Mutex::new(0),
             recycle: Mutex::new(Vec::new()),
         });
-        let s = create_gc_worker_suite_full(None, Vec::new(), Some(manager.clone()));
-        s.job().notify_gcv_2_after_gc(SAFE_POINT);
+        let options = MockOptions::default().with_current_keyspace_meta(Some(manager.meta.clone()));
+        let stack = tidb_ddl::embedded_store::in_process_stack_from_image(
+            &tidb_pd_client::ClusterSecurity::plaintext(),
+            None,
+            &options,
+        )
+        .unwrap();
+        tidb_extworkload::set_manager_for_store(Some(manager.clone()));
+        job_without_store(
+            new_region_lock_resolver(String::new(), &stack.tikv_store),
+            &stack.tikv_store,
+            "",
+        )
+        .notify_gcv_2_after_gc(SAFE_POINT);
+        tidb_extworkload::set_manager_for_store(None);
         assert_eq!(0, *manager.register_count.lock().unwrap(), "{name}");
         let recycle = manager.recycle.lock().unwrap();
         assert_eq!(want_recycle, recycle.len(), "{name}");
@@ -1877,7 +1816,7 @@ fn make_key(id: u32, key: &str) -> Vec<u8> {
 
 /// Go `collectAndMergeRanges`: the scan-lock ranges merged where they touch;
 /// an empty key stands for the unbounded end.
-fn collect_and_merge_ranges(kv: &FakeKv) -> Vec<(Vec<u8>, Vec<u8>, u64)> {
+fn collect_and_merge_ranges(kv: &MockGcWorkerClient) -> Vec<(Vec<u8>, Vec<u8>, u64)> {
     let mut ranges = kv.scan_lock_requests.lock().unwrap().clone();
     ranges.sort_by(|left, right| left.0.cmp(&right.0));
     let mut merged: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
@@ -1894,8 +1833,17 @@ fn collect_and_merge_ranges(kv: &FakeKv) -> Vec<(Vec<u8>, Vec<u8>, u64)> {
     merged
 }
 
-fn scan_lock_count(kv: &FakeKv) -> usize {
+fn scan_lock_count(kv: &MockGcWorkerClient) -> usize {
     kv.scan_lock_requests.lock().unwrap().len()
+}
+
+/// Go `createSuiteForTestResolveLocks` with `WithKeyspacesAndCurrentKeyspaceID`.
+fn create_gc_worker_suite_with_keyspaces(
+    keyspaces: Vec<KeyspaceMeta>,
+    current: Option<u32>,
+) -> Suite {
+    let options = MockOptions::default().with_keyspaces_and_current_keyspace_id(keyspaces, current);
+    create_gc_worker_suite_with(DEF_SCHEMA_LEASE, options)
 }
 
 fn req(start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>, u64) {
@@ -1907,11 +1855,11 @@ fn test_resolve_locks_with_keyspaces_null_keyspace_only() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let s = create_gc_worker_suite_with(None, Vec::new());
-    s.job().resolve_locks(100, 1).unwrap();
+    let s = create_gc_worker_suite_with_keyspaces(Vec::new(), None);
+    s.job().resolve_locks(&gc_context(), 100, 1).unwrap();
     // With no keyspace in the cluster at all, nothing is excluded.
-    assert_eq!(vec![req(b"", b"")], collect_and_merge_ranges(&s.kv));
-    assert_eq!(1, scan_lock_count(&s.kv));
+    assert_eq!(vec![req(b"", b"")], collect_and_merge_ranges(&s.client));
+    assert_eq!(1, scan_lock_count(&s.client));
 }
 
 #[test]
@@ -1919,11 +1867,11 @@ fn test_resolve_locks_with_keyspaces_null_keyspace_only_multi_region() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let s = create_gc_worker_suite_with(None, Vec::new());
+    let s = create_gc_worker_suite_with_keyspaces(Vec::new(), None);
     s.split_at_keys(&[b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-    s.job().resolve_locks(100, 1).unwrap();
-    assert_eq!(vec![req(b"", b"")], collect_and_merge_ranges(&s.kv));
-    assert_eq!(4, scan_lock_count(&s.kv));
+    s.job().resolve_locks(&gc_context(), 100, 1).unwrap();
+    assert_eq!(vec![req(b"", b"")], collect_and_merge_ranges(&s.client));
+    assert_eq!(4, scan_lock_count(&s.client));
 }
 
 #[test]
@@ -1931,9 +1879,9 @@ fn test_resolve_locks_with_keyspaces_null_keyspace_in_multi_keyspace_environment
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let s = create_gc_worker_suite_with(
-        None,
+    let s = create_gc_worker_suite_with_keyspaces(
         vec![make_keyspace(1, "ks1", true), make_keyspace(3, "ks3", true)],
+        None,
     );
     let mut splits = Vec::new();
     for id in 1..=4 {
@@ -1942,13 +1890,13 @@ fn test_resolve_locks_with_keyspaces_null_keyspace_in_multi_keyspace_environment
     }
     splits.extend([b"t1".to_vec(), b"t2".to_vec(), b"m".to_vec()]);
     s.split_at_keys(&splits);
-    s.job().resolve_locks(100, 2).unwrap();
+    s.job().resolve_locks(&gc_context(), 100, 2).unwrap();
     // The ranges outside every keyspace.
     assert_eq!(
         vec![req(b"", b"r"), req(b"s", b"x"), req(b"y", b"")],
-        collect_and_merge_ranges(&s.kv)
+        collect_and_merge_ranges(&s.client)
     );
-    assert_eq!(6, scan_lock_count(&s.kv));
+    assert_eq!(6, scan_lock_count(&s.client));
 }
 
 #[test]
@@ -1956,33 +1904,35 @@ fn test_resolve_locks_with_keyspaces_non_null_keyspace_in_multi_keyspace_environ
     if !tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let system = make_keyspace(MAX_KEYSPACE_ID_FOR_TEST - 1, "SYSTEM", true);
-    let s = create_gc_worker_suite_with(
-        Some(system.clone()),
+    let system = make_keyspace(MAX_KEYSPACE_ID - 1, "SYSTEM", true);
+    let s = create_gc_worker_suite_with_keyspaces(
         vec![
             make_keyspace(1, "ks1", true),
             make_keyspace(3, "ks3", true),
             system,
         ],
+        Some(MAX_KEYSPACE_ID - 1),
     );
-    s.split_at_keys(&[make_key(MAX_KEYSPACE_ID_FOR_TEST - 1, "a")]);
-    s.job().resolve_locks(100, 2).unwrap();
+    s.split_at_keys(&[make_key(MAX_KEYSPACE_ID - 1, "a")]);
+    s.job().resolve_locks(&gc_context(), 100, 2).unwrap();
     // Go's test documents these physical bounds as the intended wire result;
     // its mock strips prefixes, while this native fixture retains them.
-    assert_eq!(vec![req(&make_key(MAX_KEYSPACE_ID_FOR_TEST - 1, ""),
-        &make_key(MAX_KEYSPACE_ID_FOR_TEST, ""))], collect_and_merge_ranges(&s.kv));
-    assert_eq!(2, scan_lock_count(&s.kv));
+    assert_eq!(
+        vec![req(
+            &make_key(MAX_KEYSPACE_ID - 1, ""),
+            &make_key(MAX_KEYSPACE_ID, "")
+        )],
+        collect_and_merge_ranges(&s.client)
+    );
+    assert_eq!(2, scan_lock_count(&s.client));
 }
-
-const MAX_KEYSPACE_ID_FOR_TEST: u32 = 0x00ff_ffff;
 
 #[test]
 fn test_resolve_locks_with_keyspaces_unified_gc_in_mixed_usage() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let s = create_gc_worker_suite_with(
-        None,
+    let s = create_gc_worker_suite_with_keyspaces(
         vec![
             make_keyspace(0, "DEFAULT", false),
             make_keyspace(1, "ks1", true),
@@ -1991,6 +1941,7 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_mixed_usage() {
             make_keyspace(5, "ks5", false),
             make_keyspace(8, "ks8", true),
         ],
+        None,
     );
     let mut splits = vec![b"t1".to_vec(), b"t2".to_vec(), b"m".to_vec()];
     for id in 0..8 {
@@ -1998,7 +1949,7 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_mixed_usage() {
         splits.push(make_key(id, "a"));
     }
     s.split_at_keys(&splits);
-    s.job().resolve_locks(100, 2).unwrap();
+    s.job().resolve_locks(&gc_context(), 100, 2).unwrap();
     assert_eq!(
         vec![
             req(b"", b"r"),
@@ -2008,9 +1959,9 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_mixed_usage() {
             req(b"x\x00\x00\x05", b"x\x00\x00\x06"),
             req(b"y", b""),
         ],
-        collect_and_merge_ranges(&s.kv)
+        collect_and_merge_ranges(&s.client)
     );
-    assert_eq!(12, scan_lock_count(&s.kv));
+    assert_eq!(12, scan_lock_count(&s.client));
 }
 
 #[test]
@@ -2018,26 +1969,26 @@ fn test_resolve_locks_with_keyspaces_unified_gc_with_max_keyspace_id() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let s = create_gc_worker_suite_with(
+    let s = create_gc_worker_suite_with_keyspaces(
+        vec![make_keyspace(MAX_KEYSPACE_ID, "max", false)],
         None,
-        vec![make_keyspace(MAX_KEYSPACE_ID_FOR_TEST, "max", false)],
     );
     s.split_at_keys(&[
         b"t1".to_vec(),
         b"t2".to_vec(),
         b"m".to_vec(),
-        make_key(MAX_KEYSPACE_ID_FOR_TEST, ""),
-        make_key(MAX_KEYSPACE_ID_FOR_TEST, "a"),
+        make_key(MAX_KEYSPACE_ID, ""),
+        make_key(MAX_KEYSPACE_ID, "a"),
         b"y".to_vec(),
         b"y\x00\x00\x00".to_vec(),
     ]);
-    s.job().resolve_locks(100, 2).unwrap();
+    s.job().resolve_locks(&gc_context(), 100, 2).unwrap();
     assert_eq!(
         vec![req(b"", b"r"), req(b"s", b"x"), req(b"x\xff\xff\xff", b"")],
-        collect_and_merge_ranges(&s.kv)
+        collect_and_merge_ranges(&s.client)
     );
     // The range ["y", "y\x00\x00\x00") is handled twice, as in Go.
-    assert_eq!(10, scan_lock_count(&s.kv));
+    assert_eq!(10, scan_lock_count(&s.client));
 }
 
 fn test_unified_gc_in_multi_batches_of_keyspaces(
@@ -2074,7 +2025,7 @@ fn test_unified_gc_in_multi_batches_of_keyspaces(
         expected.push(req(b"y", b""));
     }
 
-    let s = create_gc_worker_suite_with(None, keyspaces);
+    let s = create_gc_worker_suite_with_keyspaces(keyspaces, None);
     let _batch_size = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize",
         &format!("return({load_batch_size})"),
@@ -2084,13 +2035,16 @@ fn test_unified_gc_in_multi_batches_of_keyspaces(
     let _batch_count = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount",
         move |count| {
-            observed.store(*count.downcast_mut::<usize>().expect("the batch count"), Ordering::Release);
+            observed.store(
+                *count.downcast_mut::<usize>().expect("the batch count"),
+                Ordering::Release,
+            );
         },
     );
     s.split_at_keys(&splits);
-    s.job().resolve_locks(100, 10).unwrap();
-    assert_eq!(expected, collect_and_merge_ranges(&s.kv));
-    assert_eq!(count as usize * 2 + 6, scan_lock_count(&s.kv));
+    s.job().resolve_locks(&gc_context(), 100, 10).unwrap();
+    assert_eq!(expected, collect_and_merge_ranges(&s.client));
+    assert_eq!(count as usize * 2 + 6, scan_lock_count(&s.client));
     assert_eq!(expected_batch_count, batch_count.load(Ordering::Acquire));
 }
 
@@ -2103,7 +2057,7 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_multi_batches_of_keyspaces_8(
 #[test]
 fn test_resolve_locks_with_keyspaces_unified_gc_in_multi_batches_of_keyspaces_last8_step2() {
     // Batches: [max-14, -12, -10], [-8, -6, -4], [-2, max].
-    test_unified_gc_in_multi_batches_of_keyspaces(MAX_KEYSPACE_ID_FOR_TEST - 14, 8, 2, 3, 3);
+    test_unified_gc_in_multi_batches_of_keyspaces(MAX_KEYSPACE_ID - 14, 8, 2, 3, 3);
 }
 
 #[test]
@@ -2117,7 +2071,7 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_multi_batches_of_keyspaces_mu
 fn test_resolve_locks_with_keyspaces_unified_gc_in_multi_batches_of_keyspaces_multiple_of_batch_size_to_end(
 ) {
     // Batches: [max-5, -4, -3], [-2, -1, max].
-    test_unified_gc_in_multi_batches_of_keyspaces(MAX_KEYSPACE_ID_FOR_TEST - 5, 6, 1, 3, 2);
+    test_unified_gc_in_multi_batches_of_keyspaces(MAX_KEYSPACE_ID - 5, 6, 1, 3, 2);
 }
 
 /// Go `runGCJob`'s `mockRunGCJobFail`: the job fails before it starts.
@@ -2125,11 +2079,23 @@ fn test_resolve_locks_with_keyspaces_unified_gc_in_multi_batches_of_keyspaces_mu
 fn mock_run_gc_job_fail_fails_the_job() {
     let s = create_gc_worker_suite();
     s.set_sync_wait_time(Duration::ZERO);
-    let concurrency = GcConcurrency { v: 1, is_auto: false };
+    let concurrency = GcConcurrency {
+        v: 1,
+        is_auto: false,
+    };
     let safe_point = s.must_alloc_ts();
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail", "return");
-    let error = s.job().run_gc_job(safe_point, concurrency).unwrap_err();
-    assert!(error.to_string().contains("mock failure of runGCJoB"), "{error}");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail",
+        "return",
+    );
+    let error = s
+        .job()
+        .run_gc_job(&gc_context(), safe_point, concurrency)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("mock failure of runGCJoB"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2147,7 +2113,8 @@ fn test_run_gc_job() {
     // runGCJob does not advance the txn safe point itself.
     let new = s.advance_txn_safe_point(safe_point).new_txn_safe_point;
     assert_eq!(safe_point, new);
-    job.run_gc_job(safe_point, concurrency).unwrap();
+    job.run_gc_job(&gc_context(), safe_point, concurrency)
+        .unwrap();
     assert_eq!(safe_point, s.gc_state().gc_safe_point);
 
     job.save_time(GC_SAFE_POINT_KEY, get_time_from_ts(safe_point))
@@ -2159,7 +2126,9 @@ fn test_run_gc_job() {
     assert_eq!(safe_point, s.gc_state().txn_safe_point);
 
     // A regressing safe point fails.
-    assert!(job.run_gc_job(safe_point - 1, concurrency).is_err());
+    assert!(job
+        .run_gc_job(&gc_context(), safe_point - 1, concurrency)
+        .is_err());
 
     // Central mode falls back to distributed mode.
     job.save_value_to_sys_table(GC_MODE_KEY, GC_MODE_CENTRAL)
@@ -2170,65 +2139,57 @@ fn test_run_gc_job() {
     let safe_point = s.must_alloc_ts();
     let new = s.advance_txn_safe_point(safe_point).new_txn_safe_point;
     assert_eq!(safe_point, new);
-    job.run_gc_job(safe_point, concurrency).unwrap();
+    job.run_gc_job(&gc_context(), safe_point, concurrency)
+        .unwrap();
     s.check_collected(&p);
     assert_eq!(safe_point, s.load_txn_safe_point());
 }
 
-/// Go `TestDoGCForOneRegion`, its first arm: `CmdGC` to the region with a
-/// safe point past the probe. The remaining arms inject send failures
-/// through client-go's `tikvStoreSendReqResult` failpoint, which the client
-/// has no counterpart for.
+/// Go `TestDoGCForOneRegion`.
 #[test]
 fn test_do_gc_for_one_region() {
     let s = create_gc_worker_suite();
-    let region = s
-        .tikv
-        .runtime()
-        .go_block_on(tikv_client::PdClient::region_for_key(
-            s.tikv.store().pd_client().as_ref(),
-            &tikv_client::Key::from(Vec::new()),
-        ))
-        .unwrap()
-        .ver_id();
+    let region = s.init_region();
+    // Go `tikv.NewBackofferWithVars(ctx, gcOneRegionMaxBackoff, nil)`.
+    let do_gc = || {
+        let backoffer = tikv_client::retry::RetryBackoffer::new(Default::default(), 20_000);
+        let bo = SharedBackoffer::new(tokio::sync::Mutex::new(backoffer));
+        s.job().do_gc_for_region(bo, s.must_alloc_ts(), &region)
+    };
 
     let p = s.create_gc_probe(b"k1");
-    let region_error = s
-        .job()
-        .do_gc_for_region(s.must_alloc_ts(), &region)
-        .unwrap();
+    let region_error = do_gc().unwrap();
     assert_eq!(None, region_error);
     s.check_collected(&p);
 
     // Go `failpoint.Enable("tikvclient/tikvStoreSendReqResult", ...)`.
     let scenario = fail::FailScenario::setup();
     fail::cfg("tikvStoreSendReqResult", "return(timeout)").unwrap();
-    assert!(s
-        .job()
-        .do_gc_for_region(s.must_alloc_ts(), &region)
-        .is_err());
+    assert!(do_gc().is_err());
     fail::remove("tikvStoreSendReqResult");
 
     fail::cfg("tikvStoreSendReqResult", "return(GCNotLeader)").unwrap();
-    let region_error = s
-        .job()
-        .do_gc_for_region(s.must_alloc_ts(), &region)
-        .unwrap();
+    let region_error = do_gc().unwrap();
     assert!(region_error.unwrap().not_leader.is_some());
     fail::remove("tikvStoreSendReqResult");
 
     fail::cfg("tikvStoreSendReqResult", "return(GCServerIsBusy)").unwrap();
-    let region_error = s
-        .job()
-        .do_gc_for_region(s.must_alloc_ts(), &region)
-        .unwrap();
+    let region_error = do_gc().unwrap();
     assert!(region_error.unwrap().server_is_busy.is_some());
     fail::remove("tikvStoreSendReqResult");
     scenario.teardown();
 }
 
-/// Go `TestRunGCJobAPI`: the store has no locks, so the store's own lock
-/// resolver stands in for Go's lock-free mock.
+/// Go's lock resolver without locks: `mockGCWorkerLockResolver` whose scans
+/// find none.
+fn lockless_resolver(s: &Suite) -> Arc<dyn RegionLockResolver> {
+    Arc::new(MockGcWorkerLockResolver::new(BaseRegionLockResolver::new(
+        "test",
+        (**s.tikv.store()).clone(),
+    )))
+}
+
+/// Go `TestRunGCJobAPI`.
 #[test]
 fn test_run_gc_job_api() {
     if tidb_config_kerneltype::is_next_gen() {
@@ -2237,9 +2198,16 @@ fn test_run_gc_job_api() {
     let s = create_gc_worker_suite();
     let p = s.create_gc_probe(b"k1");
     let safe_point = s.must_alloc_ts();
-    let deps = s.deps();
     s.set_sync_wait_time(Duration::ZERO);
-    run_gc_job(deps, safe_point, "mock", 1).unwrap();
+    run_gc_job(
+        &gc_context(),
+        lockless_resolver(&s),
+        &s.tikv,
+        safe_point,
+        "mock",
+        1,
+    )
+    .unwrap();
     s.check_collected(&p);
     assert_eq!(safe_point, s.load_txn_safe_point());
 }
@@ -2252,9 +2220,16 @@ fn test_run_dist_gc_job_api() {
     }
     let s = create_gc_worker_suite();
     let safe_point = s.must_alloc_ts();
-    let deps = s.deps();
     s.set_sync_wait_time(Duration::ZERO);
-    run_distributed_gc_job(deps, safe_point, "mock", 1).unwrap();
+    run_distributed_gc_job(
+        &gc_context(),
+        lockless_resolver(&s),
+        &s.tikv,
+        safe_point,
+        "mock",
+        1,
+    )
+    .unwrap();
     assert_eq!(safe_point, s.gc_state().gc_safe_point);
     assert_eq!(safe_point, s.load_txn_safe_point());
 }
@@ -2266,15 +2241,20 @@ fn test_set_service_safe_point() {
     let must_set_tidb = |safe_point: u64, expected_min: u64| {
         assert_eq!(
             expected_min,
-            job.set_gc_worker_service_safe_point(safe_point).unwrap()
+            job.set_gc_worker_service_safe_point(&gc_context(), safe_point)
+                .unwrap()
         );
     };
-    let min_service_safe_point = || s.tikv.update_service_gc_safe_point("test", 0, 0).unwrap();
+    let min_service_safe_point = || {
+        s.tikv
+            .update_service_gc_safe_point(&gc_context(), "test", 0, 0)
+            .unwrap()
+    };
     let must_update = |service: &str, safe_point: u64, expected_min: u64| {
         assert_eq!(
             expected_min,
             s.tikv
-                .update_service_gc_safe_point(service, i64::MAX, safe_point)
+                .update_service_gc_safe_point(&gc_context(), service, i64::MAX, safe_point)
                 .unwrap()
         );
     };
@@ -2282,7 +2262,7 @@ fn test_set_service_safe_point() {
         assert_eq!(
             expected_min,
             s.tikv
-                .update_service_gc_safe_point(service, 0, safe_point)
+                .update_service_gc_safe_point(&gc_context(), service, 0, safe_point)
                 .unwrap()
         );
     };
@@ -2337,46 +2317,73 @@ fn test_start_with_run_gc_job_failures() {
     drop(handle);
 }
 
+/// Go `infosync.PutRuleBundles` of a non-empty bundle for each table.
+fn put_rule_bundles(table_ids: &[i64]) {
+    let settings = tidb_model::PlacementSettings {
+        primary_region: "r1".into(),
+        regions: "r1, r2".into(),
+        ..Default::default()
+    };
+    let bundles: Vec<_> = table_ids
+        .iter()
+        .map(|&id| {
+            let mut bundle = tidb_placement::new_bundle_from_options(Some(&settings)).unwrap();
+            bundle.id = tidb_placement::group_id(id);
+            bundle
+        })
+        .collect();
+    placement_manager::put_rule_bundles(&bundles).unwrap();
+    for &id in table_ids {
+        assert!(has_rule_bundle(id));
+    }
+}
+
+/// Go `!infosync.GetRuleBundle(ctx, placement.GroupID(id)).IsEmpty()`.
+fn has_rule_bundle(table_id: i64) -> bool {
+    !placement_manager::get_rule_bundle(&tidb_placement::group_id(table_id))
+        .unwrap()
+        .is_empty()
+}
+
+fn del_range(job_id: i64, element_id: i64) -> DelRangeTask {
+    DelRangeTask {
+        job_id,
+        element_id,
+        start_key: Vec::new(),
+        end_key: Vec::new(),
+    }
+}
+
+/// Go `TestGCPlacementRules`. Go counts the deletions with a failpoint its
+/// product code no longer has; putting the bundle back shows the second call
+/// deletes nothing.
 #[test]
 fn test_gc_placement_rules() {
     let s = create_gc_worker_suite();
-    let _history =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC", "return(10)");
+    let _history = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+        "return(10)",
+    );
+    put_rule_bundles(&[10]);
 
     let cache = Mutex::new(std::collections::HashSet::new());
-    let range = DelRangeTask {
-        job_id: 1,
-        element_id: 10,
-        start_key: Vec::new(),
-        end_key: Vec::new(),
-    };
-    let mut session = s.sessions.create_session();
-    do_gc_placement_rules(session.as_mut(), s.rules.as_ref(), 1, &range, &cache).unwrap();
+    let range = del_range(1, 10);
+    s.job().do_gc_placement_rules(&range, &cache).unwrap();
     assert!(cache.lock().unwrap().contains(&10));
-    // The table's rules go: one empty bundle per physical id. Go's mock job
-    // names table 10 as both the table and its old partition.
-    assert_eq!(
-        vec![vec!["TiDB_DDL_10".to_owned(), "TiDB_DDL_10".to_owned()]],
-        *s.rules.put_bundles.lock().unwrap()
-    );
+    assert!(!has_rule_bundle(10));
 
     // The same table id again is skipped.
-    do_gc_placement_rules(session.as_mut(), s.rules.as_ref(), 1, &range, &cache).unwrap();
+    put_rule_bundles(&[10]);
+    s.job().do_gc_placement_rules(&range, &cache).unwrap();
     assert!(cache.lock().unwrap().contains(&10));
-    assert_eq!(1, s.rules.put_bundles.lock().unwrap().len());
+    assert!(has_rule_bundle(10));
 }
 
 #[test]
 fn test_gc_label_rules() {
     let s = create_gc_worker_suite();
     let _history = mock_delete_range_history_jobs();
-    let range = DelRangeTask {
-        job_id: 1,
-        element_id: 1,
-        start_key: Vec::new(),
-        end_key: Vec::new(),
-    };
-    s.job().do_gc_label_rules(&range).unwrap();
+    s.job().do_gc_label_rules(&del_range(1, 1)).unwrap();
 }
 
 /// Go `doGCLabelRules` deletes the label rules of a dropped table and of a
@@ -2384,14 +2391,15 @@ fn test_gc_label_rules() {
 #[test]
 fn the_label_rules_of_a_dropped_materialized_view_are_deleted() {
     use tidb_model::ActionType;
-    for (action, deletes) in [
+    let s = create_gc_worker_suite();
+    let manager = label_manager::label_rule_manager();
+    for (job_id, (action, deletes)) in (9001..).zip([
         (ActionType::ACTION_DROP_TABLE, true),
         (ActionType::ACTION_DROP_MATERIALIZED_VIEW, true),
         (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, true),
         (ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW, true),
         (ActionType::ACTION_TRUNCATE_TABLE, false),
-    ] {
-        let s = create_gc_worker_suite();
+    ]) {
         let mut rule = tidb_ddl_label::Rule::new();
         rule.labels = vec![tidb_ddl_label::RegionLabel {
             key: "merge_option".to_owned(),
@@ -2401,29 +2409,23 @@ fn the_label_rules_of_a_dropped_materialized_view_are_deleted() {
         .into();
         rule.reset(&tidb_ddl_label::CodecV1, "db", "mv", "", &[30]);
         let rule_id = rule.id.clone();
-        s.rules.label_rules.lock().unwrap().insert(rule_id.clone(), rule);
+        manager.put_label_rule(&rule).unwrap();
         let mut job = tidb_model::Job::default();
         job.version = tidb_model::job_enums::get_job_ver_in_use();
-        job.id = 7;
+        job.id = job_id;
         job.type_ = action;
         job.table_id = 30;
         job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
             old_rule_ids: vec![rule_id.clone()],
             ..Default::default()
         })));
-        let bytes = job.encode(true).unwrap();
-        let mut history = tidb_model::Job::default();
-        history.decode(&bytes).unwrap();
-        s.sessions.state.lock().unwrap().history_jobs.push(history);
-        let range = DelRangeTask {
-            job_id: 7,
-            element_id: 1,
-            start_key: Vec::new(),
-            end_key: Vec::new(),
-        };
-        s.job().do_gc_label_rules(&range).unwrap();
-        let expected = if deletes { vec![vec![rule_id]] } else { Vec::new() };
-        assert_eq!(*s.rules.deleted_label_rules.lock().unwrap(), expected, "{action:?}");
+        s.add_history_ddl_job(job);
+        s.job().do_gc_label_rules(&del_range(job_id, 1)).unwrap();
+        assert_eq!(
+            manager.get_label_rules(&[rule_id]).unwrap().is_empty(),
+            deletes,
+            "{action:?}"
+        );
     }
 }
 
@@ -2481,102 +2483,125 @@ fn leader_desc_renders_the_start_time_as_go_time_string() {
 /// destruction carries API V2 physical bounds, including the keyspace end.
 #[test]
 fn test_named_gc_requests() {
-    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
-    let meta = make_keyspace(7, "tenant", true);
-    let (rpc, pd, cluster) = tidb_unistore::mock::new(vec![meta.clone()]).unwrap();
-    bootstrap_with_multi_stores(&cluster, 1);
-    let address = cluster.get_all_stores()[0].address.clone();
-    rpc.set_send_hook(Some(Arc::new(move |request| {
-        if let Some(request) = request.as_any().downcast_ref::<kvrpcpb::UnsafeDestroyRangeRequest>() {
+    let options =
+        MockOptions::default().with_current_keyspace_meta(Some(make_keyspace(7, "tenant", true)));
+    let stack = tidb_ddl::embedded_store::in_process_stack_from_image(
+        &tidb_pd_client::ClusterSecurity::plaintext(),
+        None,
+        &options,
+    )
+    .unwrap();
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        if let Some(request) = request
+            .as_any()
+            .downcast_ref::<kvrpcpb::UnsafeDestroyRangeRequest>()
+        {
             captured.lock().unwrap().push(request.clone());
         }
     })));
-    let mut config = tikv_client::Config::default();
-    config.keyspace = Some("tenant".into());
-    let store_pd = runtime.go_block_on(tidb_unistore::mock::store_pd_client(&rpc, pd, config.clone())).unwrap();
-    let store = runtime.go_block_on(KvStore::new_with_pd_client(
-        Arc::new(store_pd), Arc::new(MockSafePointKv::new()), config,
-    )).unwrap();
-    let client = TikvStoreClient::new(runtime, store, Some(meta));
+    let job = job_without_store(
+        new_region_lock_resolver(String::new(), &stack.tikv_store),
+        &stack.tikv_store,
+        "",
+    );
     for end in [b"z".as_slice(), b""] {
-        client.unsafe_destroy_range(&address, b"a", end, Duration::from_secs(1)).unwrap();
+        job.do_unsafe_destroy_range_request(&gc_context(), b"a", end)
+            .unwrap();
     }
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    for (request, end) in requests.iter().zip([b"x\x00\x00\x07z".as_slice(), b"x\x00\x00\x08"]) {
+    for (request, end) in requests
+        .iter()
+        .zip([b"x\x00\x00\x07z".as_slice(), b"x\x00\x00\x08"])
+    {
         assert_eq!(request.start_key, b"x\x00\x00\x07a");
         assert_eq!(request.end_key, end);
         let context = request.context.as_ref().unwrap();
         assert_eq!(context.api_version, kvrpcpb::ApiVersion::V2 as i32);
-        assert_eq!(context.keyspace, Some(kvrpcpb::context::Keyspace::KeyspaceId(7)));
+        assert_eq!(
+            context.keyspace,
+            Some(kvrpcpb::context::Keyspace::KeyspaceId(7))
+        );
     }
 }
 
-
-/// Go master `TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover`.
+/// Go `TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover`'s table
+/// cases.
 #[test]
 fn test_gc_placement_rules_for_materialized_view_out_of_place_cutover() {
     let cases: [(&str, &str, Vec<i64>, Vec<i64>); 3] = [
         ("without log", "mview-cutover:20:30", vec![20], vec![30, 50]),
-        ("with log", "mview-cutover:20:30:40", vec![20, 40], vec![30, 50]),
-        ("cancelled", "mview-cutover:20:30:40:50", vec![50], vec![20, 30, 40]),
+        (
+            "with log",
+            "mview-cutover:20:30:40",
+            vec![20, 40],
+            vec![30, 50],
+        ),
+        (
+            "cancelled",
+            "mview-cutover:20:30:40:50",
+            vec![50],
+            vec![20, 30, 40],
+        ),
     ];
+    let s = create_gc_worker_suite();
     for (name, history_job, retired, preserved) in cases {
-        let s = create_gc_worker_suite();
+        let tiflash = Arc::new(tiflash_manager::MockTiFlash::new());
+        tiflash_manager::set_mock_tiflash(Arc::clone(&tiflash));
         let _history = tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
             &format!("return({history_job:?})"),
         );
+        let tables = [retired.as_slice(), preserved.as_slice()].concat();
+        put_rule_bundles(&tables);
+        for &id in &tables {
+            tiflash_manager::configure_tiflash_pd_for_table(id, 1, &[]).unwrap();
+        }
         let cache = Mutex::new(std::collections::HashSet::new());
-        let range = DelRangeTask { job_id: 1, element_id: retired[0], start_key: Vec::new(), end_key: Vec::new() };
-        let mut session = s.sessions.create_session();
-        do_gc_placement_rules(session.as_mut(), s.rules.as_ref(), 1, &range, &cache).unwrap();
+        s.job()
+            .do_gc_placement_rules(&del_range(1, retired[0]), &cache)
+            .unwrap();
         let cache = cache.lock().unwrap();
-        let put: Vec<String> = s.rules.put_bundles.lock().unwrap().concat();
-        let tiflash: Vec<i64> = s.rules.deleted_tiflash_rules.lock().unwrap().concat();
-        for id in &retired {
-            assert!(cache.contains(id), "{name}: {id}");
-            assert!(put.contains(&format!("TiDB_DDL_{id}")), "{name}: {id}");
-            assert!(tiflash.contains(id), "{name}: {id}");
+        for (ids, kept) in [(&retired, false), (&preserved, true)] {
+            for &id in ids {
+                assert_eq!(cache.contains(&id), !kept, "{name}: {id}");
+                assert_eq!(has_rule_bundle(id), kept, "{name}: {id}");
+                let rule = tiflash.get_placement_rule(&tiflash_manager::make_rule_id(id));
+                assert_eq!(rule.is_some(), kept, "{name}: {id}");
+            }
         }
-        for id in &preserved {
-            assert!(!cache.contains(id), "{name}: {id}");
-            assert!(!put.contains(&format!("TiDB_DDL_{id}")), "{name}: {id}");
-            assert!(!tiflash.contains(id), "{name}: {id}");
-        }
+        tiflash.close_status_server();
     }
 }
 
-/// Go master `TestGCPlacementRulesForCreateMaterializedViewRollback`: a
-/// rolled-back CREATE MATERIALIZED VIEW, a dropped materialized view or log,
-/// and an out-of-place cutover each empty the retired table's bundle (the
-/// fake rule client records each bundle the GC replaces with an empty one);
-/// a cutover keeps its shadow table's.
+/// Go `TestGCPlacementRulesForCreateMaterializedViewRollback`: a rolled-back
+/// CREATE MATERIALIZED VIEW, a dropped materialized view or log, and an
+/// out-of-place cutover each empty the retired table's bundle; a cutover
+/// keeps its shadow table's.
 #[test]
 fn test_gc_placement_rules_for_create_materialized_view_rollback() {
+    let s = create_gc_worker_suite();
     for (history_job, table_id, shadow_table_id) in [
-        ("create-mv-rollback:20", 20, 0),
-        ("drop-mview:20", 20, 0),
-        ("drop-mlog:30", 30, 0),
-        ("mview-cutover:40:41", 40, 41),
+        ("create-mv-rollback:20", 20, None),
+        ("drop-mview:20", 20, None),
+        ("drop-mlog:30", 30, None),
+        ("mview-cutover:40:41", 40, Some(41)),
     ] {
-        let s = create_gc_worker_suite();
         let _history = tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
             &format!("return({history_job:?})"),
         );
+        put_rule_bundles(&[table_id]);
+        put_rule_bundles(shadow_table_id.as_slice());
         let cache = Mutex::new(std::collections::HashSet::new());
-        let range = DelRangeTask { job_id: 1, element_id: table_id, start_key: Vec::new(), end_key: Vec::new() };
-        let mut session = s.sessions.create_session();
-        do_gc_placement_rules(session.as_mut(), s.rules.as_ref(), 1, &range, &cache).unwrap();
+        s.job()
+            .do_gc_placement_rules(&del_range(1, table_id), &cache)
+            .unwrap();
         assert!(cache.lock().unwrap().contains(&table_id), "{history_job}");
-        let put: Vec<String> = s.rules.put_bundles.lock().unwrap().concat();
-        assert!(put.contains(&format!("TiDB_DDL_{table_id}")), "{history_job}: {put:?}");
-        if shadow_table_id != 0 {
-            assert!(!put.contains(&format!("TiDB_DDL_{shadow_table_id}")), "{history_job}: {put:?}");
-        }
+        assert!(!has_rule_bundle(table_id), "{history_job}");
+        assert!(shadow_table_id.is_none_or(has_rule_bundle), "{history_job}");
     }
 }
 
@@ -2588,6 +2613,7 @@ struct GcAffinityMockPdClient {
     prefix_err: Mutex<Option<tidb_domain_affinity::PdHttpError>>,
     delete_hook: Mutex<Option<Arc<dyn Fn(&[String]) + Send + Sync>>>,
     delete_calls: AtomicUsize,
+    prefix_calls: AtomicUsize,
 }
 
 impl GcAffinityMockPdClient {
@@ -2600,7 +2626,10 @@ impl GcAffinityMockPdClient {
     fn has(&self, id: &str) -> bool {
         self.groups.lock().unwrap().contains_key(id)
     }
-    fn states(&self, ids: impl Iterator<Item = String>) -> tidb_domain_affinity::AffinityGroupStates {
+    fn states(
+        &self,
+        ids: impl Iterator<Item = String>,
+    ) -> tidb_domain_affinity::AffinityGroupStates {
         let groups = self.groups.lock().unwrap();
         ids.filter_map(|id| {
             groups.get(&id).map(|count| {
@@ -2629,14 +2658,28 @@ impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
         }
         Ok(self.states(groups.keys().cloned()))
     }
-    fn get_affinity_groups(&self, ids: &[String]) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+    fn get_affinity_groups(
+        &self,
+        ids: &[String],
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         Ok(self.states(ids.iter().cloned()))
     }
-    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+        self.prefix_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = self.prefix_err.lock().unwrap().clone() {
             return Err(error);
         }
-        let ids: Vec<String> = self.groups.lock().unwrap().keys().filter(|id| id.starts_with(prefix)).cloned().collect();
+        let ids: Vec<String> = self
+            .groups
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect();
         Ok(self.states(ids.into_iter()))
     }
     /// Go's embedded nil `pdhttp.Client`: never called.
@@ -2647,10 +2690,18 @@ impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
         unreachable!("GetRegionLabelRulesByIDs")
     }
 
-    fn update_affinity_group_policies(&self, ids: &[String], _: &str) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        _: &str,
+    ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         Ok(self.states(ids.iter().cloned()))
     }
-    fn batch_delete_affinity_groups(&self, ids: &[String], _: bool) -> Result<(), tidb_domain_affinity::PdHttpError> {
+    fn batch_delete_affinity_groups(
+        &self,
+        ids: &[String],
+        _: bool,
+    ) -> Result<(), tidb_domain_affinity::PdHttpError> {
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
         let hook = self.delete_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -2667,8 +2718,27 @@ impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
     }
 }
 
+/// Go `encodeDecodeJob`: the job as the history stores it.
+fn encode_decode_job(mut job: tidb_model::Job) -> tidb_model::Job {
+    let mut decoded = tidb_model::Job::default();
+    decoded.decode(&job.encode(true).unwrap()).unwrap();
+    decoded
+}
+
+/// Go `fmt.Errorf("request pd http api failed with status: ...")`.
+fn pd_http_error(status: &str, body: &str) -> tidb_domain_affinity::PdHttpError {
+    tidb_domain_affinity::PdHttpError::Message(format!(
+        "request pd http api failed with status: '{status}', body: '{body}'"
+    ))
+}
+
 /// A finished DROP TABLE history job of `table_id` with `affinity`.
-fn drop_table_history_job(job_id: i64, table_id: i64, affinity: Option<&str>, old_partition_ids: Vec<i64>) -> tidb_model::Job {
+fn drop_table_history_job(
+    job_id: i64,
+    table_id: i64,
+    affinity: Option<&str>,
+    old_partition_ids: Vec<i64>,
+) -> tidb_model::Job {
     let mut job = tidb_model::Job::default();
     job.version = tidb_model::JobVersion::V2;
     job.id = job_id;
@@ -2677,18 +2747,22 @@ fn drop_table_history_job(job_id: i64, table_id: i64, affinity: Option<&str>, ol
     job.binlog_info = Some(tidb_model::GoShared::new(tidb_model::HistoryInfo::default()));
     let info = tidb_model::TableInfo {
         id: table_id,
-        affinity: affinity.and_then(|level| tidb_model::new_table_affinity_info_with_level(level).unwrap()).map(tidb_model::GoShared::new),
+        affinity: affinity
+            .and_then(|level| tidb_model::new_table_affinity_info_with_level(level).unwrap())
+            .map(tidb_model::GoShared::new),
         ..Default::default()
     };
-    job.finish_table_job(tidb_model::JobState::DONE, tidb_model::SchemaState::NONE, 1, Some(tidb_model::GoShared::new(info)));
+    job.finish_table_job(
+        tidb_model::JobState::DONE,
+        tidb_model::SchemaState::NONE,
+        1,
+        Some(tidb_model::GoShared::new(info)),
+    );
     job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
         old_partition_ids,
         ..Default::default()
     })));
-    let bytes = job.encode(true).unwrap();
-    let mut decoded = tidb_model::Job::default();
-    decoded.decode(&bytes).unwrap();
-    decoded
+    encode_decode_job(job)
 }
 
 /// Go master `TestDoGCAffinityGroups` (6cc48a0c639): a retired job's groups
@@ -2699,36 +2773,52 @@ fn drop_table_history_job(job_id: i64, table_id: i64, affinity: Option<&str>, ol
 fn test_do_gc_affinity_groups() {
     let s = create_gc_worker_suite();
     let cli = Arc::new(GcAffinityMockPdClient::default());
-    tidb_domain_affinity::init_manager(Some(Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>));
+    tidb_domain_affinity::init_manager(Some(
+        Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>
+    ));
     let current_job = Arc::new(Mutex::new(None::<tidb_model::Job>));
     let _history = {
         let current_job = Arc::clone(&current_job);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", move |arg| {
-            let (_, dst) = arg.downcast_mut::<(i64, Option<tidb_model::Job>)>().expect("(job id, job)");
-            *dst = current_job.lock().unwrap().clone();
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob",
+            move |arg| {
+                let (_, dst) = arg
+                    .downcast_mut::<(i64, Option<tidb_model::Job>)>()
+                    .expect("(job id, job)");
+                *dst = current_job.lock().unwrap().clone();
+            },
+        )
     };
-    let mut session = s.sessions.create_session();
-    let range = |job_id: i64, element_id: i64| DelRangeTask { job_id, element_id, start_key: Vec::new(), end_key: Vec::new() };
-    let codec = tidb_ddl_label::CodecV1;
+    let range = del_range;
+    let codec = s.tikv.store().keyspace();
     let table_group = |id| tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, id);
-    let partition_group = |id, part| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, id, part);
+    let partition_group =
+        |id, part| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, id, part);
 
     // A non-affinity table makes zero PD calls.
     *current_job.lock().unwrap() = Some(drop_table_history_job(101, 10, None, vec![11]));
     let cache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &codec, &range(101, 1), &cache).unwrap();
+    s.job()
+        .do_gc_affinity_groups(&range(101, 1), &cache)
+        .unwrap();
     assert_eq!(cli.delete_calls.load(Ordering::SeqCst), 0);
     assert!(cache.lock().unwrap().contains_key(&101));
 
     // A dropped partitioned table, deduplicated by job across its ranges.
     let (g1, g2) = (partition_group(20, 21), partition_group(20, 22));
     cli.seed(&[&g1, &g2]);
-    *current_job.lock().unwrap() = Some(drop_table_history_job(102, 20, Some("partition"), vec![21, 22]));
+    *current_job.lock().unwrap() = Some(drop_table_history_job(
+        102,
+        20,
+        Some("partition"),
+        vec![21, 22],
+    ));
     let cache = Mutex::new(HashMap::new());
     let before = cli.delete_calls.load(Ordering::SeqCst);
     for element_id in 1..=8 {
-        do_gc_affinity_groups(session.as_mut(), &codec, &range(102, element_id), &cache).unwrap();
+        s.job()
+            .do_gc_affinity_groups(&range(102, element_id), &cache)
+            .unwrap();
     }
     assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1);
     assert!(!cli.has(&g1) && !cli.has(&g2));
@@ -2737,34 +2827,57 @@ fn test_do_gc_affinity_groups() {
     let g40 = table_group(40);
     cli.seed(&[&g40]);
     *current_job.lock().unwrap() = Some(drop_table_history_job(107, 40, Some("table"), Vec::new()));
-    *cli.delete_err.lock().unwrap() = Some(tidb_domain_affinity::PdHttpError::Message(
-        "request pd http api failed with status: '503 Service Unavailable', body: 'busy'".to_owned(),
-    ));
+    *cli.delete_err.lock().unwrap() = Some(pd_http_error("503 Service Unavailable", "busy"));
     let before = cli.delete_calls.load(Ordering::SeqCst);
     let same_round: GcAffinityJobCache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &codec, &range(107, 1), &same_round).unwrap_err();
-    assert!(same_round.lock().unwrap()[&107].lock().unwrap().as_ref().unwrap().is_err());
+    s.job()
+        .do_gc_affinity_groups(&range(107, 1), &same_round)
+        .unwrap_err();
+    assert!(same_round.lock().unwrap()[&107]
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .is_err());
     assert!(cli.has(&g40));
-    do_gc_affinity_groups(session.as_mut(), &codec, &range(107, 2), &same_round).unwrap_err();
-    assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1, "the cached failure issues no other PD call");
+    s.job()
+        .do_gc_affinity_groups(&range(107, 2), &same_round)
+        .unwrap_err();
+    assert_eq!(
+        cli.delete_calls.load(Ordering::SeqCst),
+        before + 1,
+        "the cached failure issues no other PD call"
+    );
     *cli.delete_err.lock().unwrap() = None;
     let next_round: GcAffinityJobCache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &codec, &range(107, 1), &next_round).unwrap();
-    assert!(next_round.lock().unwrap()[&107].lock().unwrap().as_ref().unwrap().is_ok());
+    s.job()
+        .do_gc_affinity_groups(&range(107, 1), &next_round)
+        .unwrap();
+    assert!(next_round.lock().unwrap()[&107]
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .is_ok());
     assert!(!cli.has(&g40));
 
     // An older PD without the affinity API (404) does not block GC.
-    let not_found = tidb_domain_affinity::PdHttpError::Message(
-        "request pd http api failed with status: '404 Not Found', body: '404 page not found'".to_owned(),
-    );
+    let not_found = pd_http_error("404 Not Found", "404 page not found");
     let g41 = table_group(41);
     cli.seed(&[&g41]);
     *current_job.lock().unwrap() = Some(drop_table_history_job(108, 41, Some("table"), Vec::new()));
     *cli.delete_err.lock().unwrap() = Some(not_found.clone());
     let cache: GcAffinityJobCache = Mutex::new(HashMap::new());
-    do_gc_affinity_groups(session.as_mut(), &codec, &range(108, 1), &cache).unwrap();
+    s.job()
+        .do_gc_affinity_groups(&range(108, 1), &cache)
+        .unwrap();
     *cli.delete_err.lock().unwrap() = None;
-    assert!(cache.lock().unwrap()[&108].lock().unwrap().as_ref().unwrap().is_ok());
+    assert!(cache.lock().unwrap()[&108]
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .is_ok());
 
     // DROP DATABASE lists the namespace's groups; an older PD's 404 there too.
     let mut drop_db = tidb_model::Job::default();
@@ -2772,48 +2885,24 @@ fn test_do_gc_affinity_groups() {
     drop_db.id = 1080;
     drop_db.type_ = tidb_model::ActionType::ACTION_DROP_SCHEMA;
     drop_db.state = tidb_model::JobState::DONE;
-    drop_db.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropSchemaArgs {
-        all_dropped_table_ids: tidb_model::GoField::new(vec![41_i64].into()),
-        has_affinity_tables: tidb_model::GoField::new(Some(true)),
-        ..Default::default()
-    })));
-    let bytes = drop_db.encode(true).unwrap();
-    let mut decoded = tidb_model::Job::default();
-    decoded.decode(&bytes).unwrap();
-    *current_job.lock().unwrap() = Some(decoded.clone());
+    drop_db.fill_finished_args(Some(tidb_model::GoShared::new(
+        tidb_model::DropSchemaArgs {
+            all_dropped_table_ids: tidb_model::GoField::new(vec![41_i64].into()),
+            has_affinity_tables: tidb_model::GoField::new(Some(true)),
+            ..Default::default()
+        },
+    )));
+    *current_job.lock().unwrap() = Some(encode_decode_job(drop_db));
     *cli.prefix_err.lock().unwrap() = Some(not_found);
-    do_gc_affinity_groups(session.as_mut(), &codec, &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
+    s.job()
+        .do_gc_affinity_groups(&range(1080, 1), &Mutex::new(HashMap::new()))
+        .unwrap();
     *cli.prefix_err.lock().unwrap() = None;
     // With PD answering, the dropped table's group goes.
-    do_gc_affinity_groups(session.as_mut(), &codec, &range(1080, 1), &Mutex::new(HashMap::new())).unwrap();
+    s.job()
+        .do_gc_affinity_groups(&range(1080, 1), &Mutex::new(HashMap::new()))
+        .unwrap();
     assert!(!cli.has(&g41));
-
-    // Exercise the worker's store codec through delete_ranges. The same IDs
-    // can be present in the classic namespace and in different keyspaces.
-    {
-        let meta = make_keyspace(7, "ks7", true);
-        let keyed = create_gc_worker_suite_with(Some(meta.clone()), vec![meta]);
-        let _rules = mock_delete_range_history_jobs();
-        let concurrency = GcConcurrency { v: 1, is_auto: false };
-        let partitioned = drop_table_history_job(1081, 42, Some("partition"), vec![43]);
-        for (suite, scoped) in [(&s, false), (&keyed, tidb_config_kerneltype::is_next_gen())] {
-            *suite.kv.destroy_handler.lock().unwrap() = Some(Box::new(|_, _, _| Ok(Some(String::new()))));
-            // DROP TABLE reconstructs the ID. DROP DATABASE lists by prefix.
-            for (job, suffix) in [(&partitioned, "pt_42_p43"), (&decoded, "t_41")] {
-                let classic = format!("_tidb_{suffix}");
-                let own = format!("_tidb_ks7_{suffix}");
-                let other = format!("_tidb_ks8_{suffix}");
-                cli.seed(&[&classic, &own, &other]);
-                suite.insert_delete_ranges(&[(job.id, 1, "1", "2", 10)]);
-                *current_job.lock().unwrap() = Some(job.clone());
-                suite.job().delete_ranges(20, concurrency).unwrap();
-                assert!(suite.load_delete_ranges(false, 20).is_empty());
-                assert_eq!(cli.has(&classic), scoped, "{classic}");
-                assert_eq!(cli.has(&own), !scoped, "{own}");
-                assert!(cli.has(&other), "{other}");
-            }
-        }
-    }
 
     // Per-job locking (matching Go's `sync.Map` of `*gcAffinityJobState`):
     // concurrent delete-range workers for different jobs do not block one
@@ -2823,8 +2912,14 @@ fn test_do_gc_affinity_groups() {
     cli.seed(&[&g50, &g60]);
     let jobs_by_id: Arc<HashMap<i64, tidb_model::Job>> = Arc::new(
         [
-            (201, drop_table_history_job(201, 50, Some("table"), Vec::new())),
-            (202, drop_table_history_job(202, 60, Some("table"), Vec::new())),
+            (
+                201,
+                drop_table_history_job(201, 50, Some("table"), Vec::new()),
+            ),
+            (
+                202,
+                drop_table_history_job(202, 60, Some("table"), Vec::new()),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -2832,10 +2927,15 @@ fn test_do_gc_affinity_groups() {
     drop(_history);
     let _history_by_id = {
         let jobs_by_id = Arc::clone(&jobs_by_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", move |arg| {
-            let (job_id, dst) = arg.downcast_mut::<(i64, Option<tidb_model::Job>)>().expect("(job id, job)");
-            *dst = jobs_by_id.get(job_id).cloned();
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob",
+            move |arg| {
+                let (job_id, dst) = arg
+                    .downcast_mut::<(i64, Option<tidb_model::Job>)>()
+                    .expect("(job id, job)");
+                *dst = jobs_by_id.get(job_id).cloned();
+            },
+        )
     };
     let rendezvous = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
     {
@@ -2851,32 +2951,450 @@ fn test_do_gc_affinity_groups() {
             let (arrived, timeout) = cvar
                 .wait_timeout_while(arrived, Duration::from_secs(2), |count| *count < 2)
                 .unwrap();
-            assert!(!timeout.timed_out() && *arrived >= 2, "second job was blocked by global cache lock");
+            assert!(
+                !timeout.timed_out() && *arrived >= 2,
+                "second job was blocked by global cache lock"
+            );
         }));
     }
     let concurrent_cache: GcAffinityJobCache = Mutex::new(HashMap::new());
     let before = cli.delete_calls.load(Ordering::SeqCst);
-    let sessions = &s.sessions;
+    let job = s.job();
     std::thread::scope(|scope| {
         let cache = &concurrent_cache;
-        let t1 = scope.spawn(move || {
-            let mut s1 = sessions.create_session();
-            do_gc_affinity_groups(s1.as_mut(), &codec, &range(201, 1), cache)
-        });
-        let t2 = scope.spawn(move || {
-            let mut s2 = sessions.create_session();
-            do_gc_affinity_groups(s2.as_mut(), &codec, &range(202, 1), cache)
-        });
-        let t3 = scope.spawn(move || {
-            let mut s3 = sessions.create_session();
-            do_gc_affinity_groups(s3.as_mut(), &codec, &range(201, 2), cache)
-        });
+        let t1 = scope.spawn(move || job.do_gc_affinity_groups(&range(201, 1), cache));
+        let t2 = scope.spawn(move || job.do_gc_affinity_groups(&range(202, 1), cache));
+        let t3 = scope.spawn(move || job.do_gc_affinity_groups(&range(201, 2), cache));
         t1.join().unwrap().unwrap();
         t2.join().unwrap().unwrap();
         t3.join().unwrap().unwrap();
     });
     *cli.delete_hook.lock().unwrap() = None;
-    assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 2, "exactly one PD delete per distinct job");
+    assert_eq!(
+        cli.delete_calls.load(Ordering::SeqCst),
+        before + 2,
+        "exactly one PD delete per distinct job"
+    );
     assert!(!cli.has(&g50) && !cli.has(&g60));
+    tidb_domain_affinity::init_manager(None);
+}
+
+/// The history a GC affinity test hands the worker (Go's `currentJob`).
+fn mock_affinity_history_job(job: tidb_model::Job) -> impl Drop {
+    tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob",
+        move |arg| {
+            let (_, dst) = arg
+                .downcast_mut::<(i64, Option<tidb_model::Job>)>()
+                .expect("(job id, job)");
+            *dst = Some(job.clone());
+        },
+    )
+}
+
+/// Go `decodeStoredJob`: a history job of the given raw arguments.
+fn stored_job(
+    version: tidb_model::JobVersion,
+    id: i64,
+    type_: tidb_model::ActionType,
+    state: tidb_model::JobState,
+    table_id: i64,
+    raw_args: &str,
+) -> tidb_model::Job {
+    let mut job = tidb_model::Job::default();
+    (job.version, job.id, job.type_, job.state, job.table_id) =
+        (version, id, type_, state, table_id);
+    job.raw_args = Some(tidb_model::PersistedRawJson::from_string(raw_args.to_owned()).unwrap());
+    let mut decoded = tidb_model::Job::default();
+    decoded.decode(&job.encode(false).unwrap()).unwrap();
+    decoded
+}
+
+/// Go `TestDoGCAffinityGroups`' "mview cutover V1 slot 12 and V2
+/// compatibility": only a finished cutover that recorded
+/// `OldMViewHasAffinity` retires a group, and only the old view's.
+#[test]
+fn test_do_gc_affinity_groups_of_a_materialized_view_cutover() {
+    use tidb_model::{JobState, JobVersion};
+    let s = create_gc_worker_suite();
+    let cli = Arc::new(GcAffinityMockPdClient::default());
+    tidb_domain_affinity::init_manager(Some(
+        Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>
+    ));
+    let codec = s.tikv.store().keyspace();
+    let group = |id| tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, id);
+    let (old_mview, shadow, old_mlog) = (group(3301), group(3302), group(3303));
+    let cutover = tidb_model::ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER;
+    let job = |version, id, state, raw_args: &str| {
+        stored_job(version, id, cutover, state, 3301, raw_args)
+    };
+    let gc = |id| {
+        s.job()
+            .do_gc_affinity_groups(&del_range(id, 1), &Mutex::new(HashMap::new()))
+    };
+
+    // The 12-slot V1 layout; PD fails once.
+    cli.seed(&[&old_mview, &shadow, &old_mlog]);
+    let raw = "[3301,3302,1,0,false,null,false,null,null,3303,0,true]";
+    let history = mock_affinity_history_job(job(JobVersion::V1, 109, JobState::DONE, raw));
+    *cli.delete_err.lock().unwrap() = Some(pd_http_error("503 Service Unavailable", "busy"));
+    gc(109).unwrap_err();
+    assert!(cli.has(&old_mview));
+    *cli.delete_err.lock().unwrap() = None;
+    gc(109).unwrap();
+    assert!(!cli.has(&old_mview));
+    assert!(cli.has(&shadow) && cli.has(&old_mlog));
+    drop(history);
+
+    // V2, twice.
+    cli.seed(&[&old_mview]);
+    let raw = r#"{"old_mview_id":3301,"shadow_table_id":3302,"build_read_tso":1,"build_sources":null,"old_mview_has_affinity":true}"#;
+    let history = mock_affinity_history_job(job(JobVersion::V2, 1090, JobState::DONE, raw));
+    gc(1090).unwrap();
+    assert!(!cli.has(&old_mview));
+    gc(1090).unwrap();
+    drop(history);
+
+    // Neither a view without affinity nor a cancelled cutover asks PD.
+    cli.seed(&[&old_mview]);
+    let before = cli.delete_calls.load(Ordering::SeqCst);
+    for (id, state, has_affinity) in [
+        (110, JobState::DONE, false),
+        (111, JobState::CANCELLED, true),
+    ] {
+        let raw = format!("[3301,3302,1,0,false,null,false,null,null,0,0,{has_affinity}]");
+        let _history = mock_affinity_history_job(job(JobVersion::V1, id, state, &raw));
+        gc(id).unwrap();
+        assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before);
+        assert!(cli.has(&old_mview));
+    }
+    tidb_domain_affinity::init_manager(None);
+}
+
+/// Go `TestDoGCAffinityGroups`' "drop schema tri-state HasAffinityTables and
+/// old-owner history rewrite".
+#[test]
+fn test_do_gc_affinity_groups_of_a_dropped_schema() {
+    use tidb_model::{JobState, JobVersion};
+    let s = create_gc_worker_suite();
+    let cli = Arc::new(GcAffinityMockPdClient::default());
+    tidb_domain_affinity::init_manager(Some(
+        Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>
+    ));
+    let codec = s.tikv.store().keyspace();
+    let table = tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, 101);
+    let partition = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, 202, 203);
+    // A group an earlier partition of a dropped table left behind.
+    let orphan = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, 202, 1103);
+    let unrelated = tidb_ddl::ddl_affinity::get_table_affinity_group_id(&codec, 999_001);
+    let drop_schema = tidb_model::ActionType::ACTION_DROP_SCHEMA;
+    let calls = || {
+        (
+            cli.prefix_calls.load(Ordering::SeqCst),
+            cli.delete_calls.load(Ordering::SeqCst),
+        )
+    };
+    let unavailable = || Some(pd_http_error("503 Service Unavailable", "busy"));
+
+    for (version, base, unknown) in [
+        (JobVersion::V1, 120, "[[101,202,203]]"),
+        (
+            JobVersion::V2,
+            130,
+            r#"{"all_dropped_table_ids":[101,202,203]}"#,
+        ),
+    ] {
+        let finished = |id, has_affinity_tables| {
+            let mut job = tidb_model::Job::default();
+            (job.version, job.id, job.type_, job.state) =
+                (version, id, drop_schema, JobState::SYNCED);
+            job.fill_finished_args(Some(tidb_model::GoShared::new(
+                tidb_model::DropSchemaArgs {
+                    all_dropped_table_ids: tidb_model::GoField::new(vec![101_i64, 202, 203].into()),
+                    has_affinity_tables: tidb_model::GoField::new(Some(has_affinity_tables)),
+                    ..Default::default()
+                },
+            )));
+            encode_decode_job(job)
+        };
+        let gc = |id, element_id, cache: &GcAffinityJobCache| {
+            s.job()
+                .do_gc_affinity_groups(&del_range(id, element_id), cache)
+        };
+        let new_round = || GcAffinityJobCache::new(HashMap::new());
+
+        // 1. A schema known to have no affinity asks PD nothing.
+        *cli.prefix_err.lock().unwrap() = unavailable();
+        let before = calls();
+        let history = mock_affinity_history_job(finished(base + 1, false));
+        gc(base + 1, 1, &new_round()).unwrap();
+        assert_eq!(calls(), before);
+        drop(history);
+
+        // 2. One known to have some fails while PD does, then drops every
+        // group of its tables.
+        cli.seed(&[&table, &partition, &orphan, &unrelated]);
+        let history = mock_affinity_history_job(finished(base + 2, true));
+        gc(base + 2, 1, &new_round()).unwrap_err();
+        assert!(cli.has(&table) && cli.has(&partition) && cli.has(&orphan));
+        *cli.prefix_err.lock().unwrap() = None;
+        gc(base + 2, 1, &new_round()).unwrap();
+        assert!(!cli.has(&table) && !cli.has(&partition) && !cli.has(&orphan));
+        assert!(cli.has(&unrelated));
+        drop(history);
+
+        // 3. An old owner rewrote the job without `HasAffinityTables`: PD is
+        // asked, once per round.
+        cli.seed(&[&table, &partition, &unrelated]);
+        *cli.prefix_err.lock().unwrap() = unavailable();
+        let _history = mock_affinity_history_job(stored_job(
+            version,
+            base + 3,
+            drop_schema,
+            JobState::SYNCED,
+            0,
+            unknown,
+        ));
+        let before = calls();
+        let round = new_round();
+        gc(base + 3, 1, &round).unwrap_err();
+        gc(base + 3, 2, &round).unwrap_err();
+        assert_eq!(calls().0, before.0 + 1);
+        assert!(cli.has(&table) && cli.has(&partition));
+        *cli.prefix_err.lock().unwrap() = None;
+        gc(base + 3, 1, &new_round()).unwrap();
+        assert!(!cli.has(&table) && !cli.has(&partition));
+        assert!(cli.has(&unrelated));
+    }
+    tidb_domain_affinity::init_manager(None);
+}
+
+/// Go `TestDeleteRangesGCAffinityEndToEnd`: dropped, truncated and
+/// partitioned tables keep their groups until the delete ranges run, a PD
+/// failure keeps the ranges for the next round, and a job whose history an
+/// old owner rewrote without `HasAffinityTables` still looks for its groups.
+#[test]
+fn test_delete_ranges_gc_affinity_end_to_end() {
+    tidb_ddl_util::emulator_gc_disable();
+    let s = create_gc_worker_suite_with(220 * MINUTE, MockOptions::default());
+    let cli = Arc::new(GcAffinityMockPdClient::default());
+    tidb_domain_affinity::init_manager(Some(
+        Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>
+    ));
+    let mut tk = TestKit::from_session(s.domain.new_session().unwrap());
+    let partitions = "partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)";
+    for sql in [
+        "use test",
+        "create table t_drop(a int) affinity='table'",
+        &format!("create table tp_drop(a int) affinity='partition' {partitions}"),
+        "create table t_trunc(a int) affinity='table'",
+        &format!("create table tp_trunc(a int) affinity='partition' {partitions}"),
+        "create database db_drop_aff",
+        "create table db_drop_aff.td1(a int) affinity='table'",
+        "create database db_drop_rewritten",
+        "create table db_drop_rewritten.tr1(a int) affinity='table'",
+        "create database db_drop_plain",
+        "create table db_drop_plain.tp1(a int)",
+    ] {
+        tk.must_exec(sql);
+    }
+    let codec = s.tikv.store().keyspace();
+    let catalog = &s.domain.stack().factory.catalog;
+    let groups = |db: &str, table: &str| -> Vec<String> {
+        let (_, info) = catalog
+            .get_latest()
+            .table_info_by_name(db, table)
+            .expect(table);
+        let info = info.read();
+        match info.get_partition_info() {
+            None => vec![tidb_ddl::ddl_affinity::get_table_affinity_group_id(
+                &codec, info.id,
+            )],
+            Some(partition) => partition
+                .read()
+                .definitions
+                .snapshot()
+                .iter()
+                .map(|definition| {
+                    tidb_ddl::ddl_affinity::get_partition_affinity_group_id(
+                        &codec,
+                        info.id,
+                        definition.id,
+                    )
+                })
+                .collect(),
+        }
+    };
+    let schema_id = |db: &str| {
+        let row = tk_schema_id(&s, db);
+        assert_ne!(row, 0, "{db}");
+        row
+    };
+    let mut retired = groups("test", "t_drop");
+    retired.extend(groups("test", "tp_drop"));
+    retired.extend(groups("test", "t_trunc"));
+    retired.push(groups("test", "tp_trunc")[0].clone());
+    retired.extend(groups("db_drop_aff", "td1"));
+    retired.extend(groups("db_drop_rewritten", "tr1"));
+    let (plain_db, rewritten_db) = (schema_id("db_drop_plain"), schema_id("db_drop_rewritten"));
+
+    for sql in [
+        "drop table t_drop",
+        "drop table tp_drop",
+        "truncate table t_trunc",
+        "alter table tp_trunc truncate partition p0",
+        "drop database db_drop_aff",
+        "drop database db_drop_rewritten",
+        "drop database db_drop_plain",
+    ] {
+        tk.must_exec(sql);
+    }
+    let all = |kept: bool| retired.iter().all(|id| cli.has(id) == kept);
+    assert!(all(true), "the groups stay until the safe point passes");
+
+    *s.client.unsafe_destroy_range_handler.lock().unwrap() = Some(Box::new(|_, _| {
+        Ok(Box::new(kvrpcpb::UnsafeDestroyRangeResponse::default()))
+    }));
+    let future = s.must_alloc_ts() + 1000;
+    let (mut plain_job, mut rewritten_job) = (0, 0);
+    let mut rewritten_history = None;
+    for range in s.load_delete_ranges(false, future) {
+        let job = s.job().get_history_job(range.job_id).unwrap();
+        if job.type_ != tidb_model::ActionType::ACTION_DROP_SCHEMA {
+            continue;
+        }
+        if job.schema_id == plain_db {
+            plain_job = range.job_id;
+        } else if job.schema_id == rewritten_db {
+            rewritten_job = range.job_id;
+            let args = tidb_model::get_finished_drop_schema_args(&mut job.clone())
+                .unwrap()
+                .expect("arguments");
+            let mut rewritten = tidb_model::Job::default();
+            rewritten.version = job.version;
+            rewritten.id = job.id;
+            rewritten.type_ = job.type_;
+            rewritten.schema_id = job.schema_id;
+            rewritten.schema_name = job.schema_name.clone();
+            rewritten.state = tidb_model::JobState::SYNCED;
+            rewritten.fill_finished_args(Some(tidb_model::GoShared::new(
+                tidb_model::DropSchemaArgs {
+                    all_dropped_table_ids: args.read().all_dropped_table_ids.clone(),
+                    ..Default::default()
+                },
+            )));
+            rewritten_history = Some(encode_decode_job(rewritten));
+        }
+    }
+    assert_ne!(plain_job, 0);
+    assert_ne!(rewritten_job, 0);
+    let _history = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob",
+        move |arg| {
+            let (job_id, dst) = arg
+                .downcast_mut::<(i64, Option<tidb_model::Job>)>()
+                .expect("(job id, job)");
+            if *job_id == rewritten_job {
+                dst.clone_from(&rewritten_history);
+            }
+        },
+    );
+
+    let unavailable = pd_http_error("503 Service Unavailable", "temporary");
+    *cli.prefix_err.lock().unwrap() = Some(unavailable.clone());
+    *cli.delete_err.lock().unwrap() = Some(unavailable);
+    let concurrency = GcConcurrency {
+        v: 1,
+        is_auto: false,
+    };
+    s.job()
+        .delete_ranges(&gc_context(), future, concurrency)
+        .unwrap();
+    assert!(all(true));
+    let pending: Vec<i64> = s
+        .load_delete_ranges(false, future)
+        .iter()
+        .map(|range| range.job_id)
+        .collect();
+    assert!(
+        !pending.contains(&plain_job),
+        "a database without affinity completes though PD fails"
+    );
+    assert!(
+        pending.contains(&rewritten_job),
+        "the rewritten job's range waits for PD"
+    );
+
+    *cli.prefix_err.lock().unwrap() = None;
+    *cli.delete_err.lock().unwrap() = None;
+    s.job()
+        .delete_ranges(&gc_context(), future, concurrency)
+        .unwrap();
+    assert!(all(false));
+    assert!(s.load_delete_ranges(false, future).is_empty());
+
+    // The groups of the tables that took their place stay.
+    for id in groups("test", "t_trunc")
+        .iter()
+        .chain(&groups("test", "tp_trunc"))
+    {
+        assert!(cli.has(id), "{id}");
+    }
+    tidb_domain_affinity::init_manager(None);
+}
+
+/// Go `dom.InfoSchema().SchemaByName(db)`'s ID.
+fn tk_schema_id(s: &Suite, db: &str) -> i64 {
+    s.domain
+        .stack()
+        .factory
+        .catalog
+        .get_latest()
+        .schema_by_name(db)
+        .map_or(0, |schema| schema.read().id)
+}
+
+/// Go `TestDeleteRangesDedupsSameJobAffinityFailurePerRound`: the ranges of
+/// one job ask PD once per round, whether it fails or answers.
+#[test]
+fn test_delete_ranges_dedups_same_job_affinity_failure_per_round() {
+    const TABLE_COUNT: usize = 4;
+    tidb_ddl_util::emulator_gc_disable();
+    let s = create_gc_worker_suite_with(220 * MINUTE, MockOptions::default());
+    let cli = Arc::new(GcAffinityMockPdClient::default());
+    tidb_domain_affinity::init_manager(Some(
+        Arc::clone(&cli) as Arc<dyn tidb_domain_affinity::PdAffinityClient>
+    ));
+    *s.client.unsafe_destroy_range_handler.lock().unwrap() = Some(Box::new(|_, _| {
+        Ok(Box::new(kvrpcpb::UnsafeDestroyRangeResponse::default()))
+    }));
+    let mut tk = TestKit::from_session(s.domain.new_session().unwrap());
+    tk.must_exec("create database db_drop_dedup");
+    for i in 0..TABLE_COUNT {
+        tk.must_exec(&format!(
+            "create table db_drop_dedup.t{i}(a int) affinity='table'"
+        ));
+    }
+    let groups: Vec<String> = cli.groups.lock().unwrap().keys().cloned().collect();
+    assert_eq!(groups.len(), TABLE_COUNT);
+    tk.must_exec("drop database db_drop_dedup");
+
+    let future = s.must_alloc_ts() + 1000;
+    assert_eq!(s.load_delete_ranges(false, future).len(), TABLE_COUNT);
+    let unavailable = pd_http_error("503 Service Unavailable", "temporary");
+    for (error, left) in [(Some(unavailable), TABLE_COUNT), (None, 0)] {
+        *cli.delete_err.lock().unwrap() = error;
+        let before = cli.delete_calls.load(Ordering::SeqCst);
+        let concurrency = GcConcurrency {
+            v: TABLE_COUNT * CONCURRENCY_DIVISOR,
+            is_auto: false,
+        };
+        s.job()
+            .delete_ranges(&gc_context(), future, concurrency)
+            .unwrap();
+        assert_eq!(cli.delete_calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(s.load_delete_ranges(false, future).len(), left);
+        assert_eq!(groups.iter().filter(|id| cli.has(id)).count(), left);
+    }
     tidb_domain_affinity::init_manager(None);
 }

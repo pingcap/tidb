@@ -32,7 +32,7 @@ use tidb_unistore_tikv::mvcc_store::MvccStore;
 #[cfg(test)]
 use tidb_unistore_tikv::tso::InProcessPd;
 
-use tidb_ddl::embedded_store::{InProcessStack, IN_PROCESS_TIMEOUT};
+use tidb_ddl::embedded_store::{InProcessStack, MockOptions, IN_PROCESS_TIMEOUT};
 #[cfg(test)]
 use tidb_ddl::embedded_store::{
     embedded_tikv_store, in_process_write_stack, InProcessOpener,
@@ -64,8 +64,8 @@ mod transaction_buffer_tests {
             MvccStore::with_pd(pd.oracle()),
             Arc::clone(&regions),
         ));
-        let (store, _rpc) =
-            embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext(), None).unwrap();
+        let (store, _rpc, _pd_client) =
+            embedded_tikv_store(handler, regions, &pd, &ClusterSecurity::plaintext(), &MockOptions::default()).unwrap();
         let visibility = store.visibility();
         assert!(visibility(1).is_ok());
 
@@ -189,6 +189,8 @@ pub struct UnistoreClusterStack {
     /// Go `kv.Storage` of the store: the transaction opener the bootstrap
     /// and upgrade's meta transactions run on.
     pub opener: tidb_ddl::embedded_store::InProcessOpener,
+    /// See [`InProcessStack::pd_client`].
+    pub pd_client: Arc<tidb_unistore::pd::PdClient>,
 }
 
 /// Builds the wide cluster-session factory over the embedded store:
@@ -200,7 +202,7 @@ pub fn unistore_cluster_session_stack(
     spill_storage: Option<Arc<tidb_spill_storage::SpillStorage>>,
     memory_arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
 ) -> Result<UnistoreClusterStack, crate::domain::real_tikv_node::RunConfiguredNodeError> {
-    unistore_cluster_session_stack_from(config, users, spill_storage, memory_arbitrator, None, 0)
+    unistore_cluster_session_stack_from(config, users, spill_storage, memory_arbitrator, None, &MockOptions::default())
 }
 
 /// Go `mockstore.WithMockTiFlash(nodes)`: `nodes` stores labelled
@@ -246,7 +248,7 @@ impl BootstrapImage {
     /// Bootstraps a fresh embedded store and takes its image.
     pub fn make(security: &tidb_pd_client::ClusterSecurity) -> Result<Self, String> {
         let stack = tidb_ddl::embedded_store::in_process_stack_from_image(
-            security, None, default_mock_keyspace(),
+            security, None, &MockOptions::default(),
         ).map_err(|error| error.message)?;
         // The image is a fresh bootstrap's store: Go `bootstrap(s)` commits
         // the legacy ECDSA session-token gate first, as a stack's own
@@ -359,34 +361,8 @@ pub fn unistore_cluster_session_stack_from(
     spill_storage: Option<Arc<tidb_spill_storage::SpillStorage>>,
     memory_arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     image: Option<&BootstrapImage>,
-    mock_tiflash: usize,
+    mock_options: &MockOptions,
 ) -> Result<UnistoreClusterStack, crate::domain::real_tikv_node::RunConfiguredNodeError> {
-    // Go `mockstore.NewMockStore`: nextgen defaults to SYSTEM unless the
-    // caller explicitly selects a keyspace (including an unprefixed store).
-    unistore_cluster_session_stack_from_for_keyspace(config,users,spill_storage,memory_arbitrator,image,mock_tiflash,default_mock_keyspace())
-}
-
-/// Go `mockstore.NewMockStore`: default nextgen mock keyspace metadata.
-fn default_mock_keyspace() -> Option<tikv_client::proto::keyspacepb::KeyspaceMeta> {
-    tidb_config_kerneltype::is_next_gen().then(|| {
-        tikv_client::proto::keyspacepb::KeyspaceMeta {
-            keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(0x00ff_fffe)),
-            name: tidb_keyspace::SYSTEM.to_owned(),
-            ..Default::default()
-        }
-    })
-}
-
-/// Go `CreateMockStoreAndDomainForKS`: boot the explicitly selected mock codec.
-pub fn unistore_cluster_session_stack_from_for_keyspace(
-    config:&tidb_domain_core::node_config::NodeConfig,
-    users:&Arc<crate::domain::configured_user_store::ConfiguredUserStore>,
-    spill_storage:Option<Arc<tidb_spill_storage::SpillStorage>>,
-    memory_arbitrator:Option<Arc<tidb_memory::MemArbitrator>>,
-    image:Option<&BootstrapImage>,
-    mock_tiflash:usize,
-    keyspace:Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
-)->Result<UnistoreClusterStack,crate::domain::real_tikv_node::RunConfiguredNodeError> {
     use crate::domain::real_tikv_node::RunConfiguredNodeError;
 
     let engine = RunConfiguredNodeError::Engine;
@@ -397,13 +373,14 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         tikv_store,
         rpc,
         handler: _handler,
+        pd_client,
     } = tidb_ddl::embedded_store::in_process_stack_from_image(
         &config.cluster_security,
         image.map(|image| image.data.as_slice()),
-        keyspace,
+        mock_options,
     )
     .map_err(engine)?;
-    let mock_tiflash_stores = with_mock_tiflash(&regions, mock_tiflash);
+    let mock_tiflash_stores = with_mock_tiflash(&regions, mock_options.mock_tiflash);
     // The store's regions as `SPLIT`, `SHOW TABLE ... REGIONS` and
     // `TABLESAMPLE REGIONS()` reach them: client-go's `SplitRegions` and
     // `LoadRegionsInKeyRange` over the store, as Go's mockstore runs them.
@@ -516,6 +493,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         leases: domain.leases,
         rpc,
         opener: options.opener,
+        pd_client,
     })
 }
 

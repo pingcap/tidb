@@ -70,7 +70,7 @@ pub fn run_unistore_cluster_session(
     // Go `repository.SetupRepository(dom)` in the server's main.
     let workload_repository = tidb_workloadrepo::node::setup_repository(&factory);
     // Go `TestHandler`'s `gcworker.RunResolveLocks` over the embedded store.
-    let gc_deps = tidb_gcworker::node::gc_worker_deps(&factory, opener.store(), Arc::new(opener.clone()));
+    let tikv_store = opener.store().clone();
     let (result, _status_server) = crate::session_node::serve(crate::session_node::SessionNode {
         config: &config,
         factory: &factory,
@@ -83,7 +83,7 @@ pub fn run_unistore_cluster_session(
         regions: None,
         auto_id: None,
         gc_resolve_locks: Arc::new(move |safe_point| {
-            tidb_gcworker::run_resolve_locks(gc_deps.clone(), safe_point, "testGCWorker", 3)
+            tidb_gcworker::run_resolve_locks(&tidb_gocontext::Context::background(), &tikv_store, safe_point, "testGCWorker", 3)
                 .map_err(|error| error.to_string())
         }),
     });

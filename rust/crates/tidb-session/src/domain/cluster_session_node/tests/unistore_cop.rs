@@ -316,7 +316,7 @@ pub(super) fn cop_backed_stack_with_config(
     // Go testkit's `CreateMockStore` over the bootstrapped image
     // (`tryMakeImage`), as every mock store here starts: the bootstrap's
     // dozens of DDL jobs run once per test binary, not once per test.
-    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
+    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, &tidb_ddl::embedded_store::MockOptions::default())
         .expect("unistore stack");
     start_dist_task_loop_on_next_gen(&mut stack);
     (stack, users)
@@ -7087,7 +7087,7 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
             .expect("configured user store")
             .with_global_vars(globals),
     );
-    let stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack");
+    let stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, &tidb_ddl::embedded_store::MockOptions::default()).expect("unistore stack");
     let mut session = stack.factory.open_session(session_context(1154)).unwrap();
     for sql in [
         "USE test",

@@ -140,17 +140,12 @@ pub(crate) fn run_cluster_session_node(
     // Go `store/driver` -> `gcworker.NewGCWorker` + `Start`: the GC leader
     // lease, safe points, lock resolution and delete ranges on TiKV. It
     // retires with the stack's workers, right after the replica-read checker.
-    let gc_worker = tidb_gcworker::node::start_gc_worker(
-        &stack.factory,
-        authority.tikv_store(),
-        Arc::new(authority.transaction_opener()),
-    )
-    .map_err(|error| {
+    let gc_worker = tidb_gcworker::GcWorker::new(&stack.factory, authority.tikv_store()).map_err(|error| {
         RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
             "start gc worker failed: {error}"
         )))
     })?;
-    stack.workers.insert(1, Box::new(gc_worker));
+    stack.workers.insert(1, Box::new(gc_worker.start()));
     install_import_node(&stack, &authority, &config);
     install_brie_node(&stack, &authority);
     // Go `main`: `if deploymode.IsStarter() { externalWorkloadManager :=
@@ -169,13 +164,9 @@ pub(crate) fn run_cluster_session_node(
     stack.workers.insert(1, Box::new(dist_task_loop));
     // Go `TestHandler`'s `gcworker.RunResolveLocks(ctx, h.Store,
     // h.RegionCache.PDClient(), safePoint, "testGCWorker", 3)`.
-    let gc_deps = tidb_gcworker::node::gc_worker_deps(
-        &stack.factory,
-        authority.tikv_store(),
-        Arc::new(authority.transaction_opener()),
-    );
+    let tikv_store = authority.tikv_store().clone();
     let gc_resolve_locks: crate::http_status::GcResolveLocks = Arc::new(move |safe_point| {
-        tidb_gcworker::run_resolve_locks(gc_deps.clone(), safe_point, "testGCWorker", 3).map_err(|error| error.to_string())
+        tidb_gcworker::run_resolve_locks(&tidb_gocontext::Context::background(), &tikv_store, safe_point, "testGCWorker", 3).map_err(|error| error.to_string())
     });
     // Go `repository.SetupRepository(dom)` in the server's main; the worker
     // retires last of the workers, and `StopRepository` stops it first.

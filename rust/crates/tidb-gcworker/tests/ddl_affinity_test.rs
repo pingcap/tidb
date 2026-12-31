@@ -1,7 +1,5 @@
 //! Go `pkg/ddl/affinity_test.go`'s test that runs the GC worker.
 
-use std::sync::Arc;
-
 use tidb_session::testkit::{TestKit, affinity_policies};
 
 /// Go `affinityGroupIDsOf`: a table's group IDs in partition order.
@@ -87,8 +85,10 @@ fn test_affinity_deferred_gc_and_recover_preserves_policy() {
     let _ignore =
         tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed", "return");
     let (factory, opener) = tk.session().gc_worker_parts_for_test();
-    let deps = tidb_gcworker::node::gc_worker_deps(&factory, opener.store(), Arc::new(opener.clone()));
-    tidb_gcworker::MockGcWorker::new(deps).unwrap().delete_ranges(u64::MAX).unwrap();
+    tidb_gcworker::MockGcWorker::new(&factory, opener.store())
+        .unwrap()
+        .delete_ranges(&tidb_gocontext::Context::background(), u64::MAX)
+        .unwrap();
     assert!(
         tidb_domain_affinity::get_groups(&all_groups).unwrap().is_empty(),
         "GC after safe point must delete both current database groups and earlier truncated partition groups"

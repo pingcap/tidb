@@ -845,13 +845,13 @@ fn test_manager_etcd() {
     let empty = tidb_ddl::embedded_store::in_process_stack_from_image(
         &tidb_pd_client::ClusterSecurity::plaintext(),
         None,
-        Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
+        &tidb_ddl::embedded_store::MockOptions::default().with_current_keyspace_meta(Some(tikv_client::proto::keyspacepb::KeyspaceMeta {
             name: "ks-bootstrap".into(),
             keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(
                 87,
             )),
             ..Default::default()
-        }),
+        })),
     )
     .unwrap();
     let mut info = target
