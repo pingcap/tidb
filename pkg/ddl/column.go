@@ -1047,35 +1047,42 @@ func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	_, err = checkAutoRandomMigration(ids, tblInfo, oldCol, args, uint64(current)+1)
+	_, err = checkAutoRandomMigration(ids, tblInfo, oldCol, args, current)
 	return err
 }
 
 func checkAutoRandomMigration(
-	ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64,
+	ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, current int64,
 ) (rebase bool, err error) {
-	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, next); err != nil {
+	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, current); err != nil {
 		return false, err
 	}
+	unsigned := mysql.HasUnsignedFlag(args.Column.GetFlag())
 	if !mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
-		return false, nil
+		return !unsigned && current < 0, nil
 	}
 	currentRand, err := ids.RandomID().Get()
 	if err != nil {
 		return false, errors.Trace(err)
 	}
 	// During validation the table still has the old column and may have no AUTO_RANDOM bits.
-	if mysql.HasUnsignedFlag(args.Column.GetFlag()) {
-		if uint64(currentRand) < next {
+	if unsigned {
+		if uint64(currentRand) <= uint64(current) {
 			return true, nil
 		}
-	} else if currentRand < int64(next) {
+	} else if currentRand < 0 || currentRand <= current {
 		return true, nil
 	}
-	return false, checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(currentRand)+1)
+	return false, checkAutoRandomOverflow(tblInfo, oldCol, args, currentRand)
 }
 
-func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64) error {
+func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, current int64) error {
+	// FORCE AUTO_INCREMENT can leave a negative signed counter. Its next
+	// value needs no positive incremental bits, even when it reaches zero.
+	if current < 0 && !mysql.HasUnsignedFlag(args.Column.GetFlag()) {
+		return nil
+	}
+	next := uint64(current) + 1
 	newShardBits := args.NewShardBits
 	shardFmt := autoid.NewShardIDFormat(&args.Column.FieldType, newShardBits, tblInfo.AutoRandomRangeBits)
 	usedBits := uint64(bits.Len64(next))
@@ -1127,13 +1134,15 @@ func applyNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 			return errors.Trace(err)
 		}
 	}
-	rebase, err := checkAutoRandomMigration(ids, tblInfo, oldCol, args, uint64(next))
+	rebase, err := checkAutoRandomMigration(ids, tblInfo, oldCol, args, next-1)
 	if err != nil {
 		return err
 	}
 	tblInfo.AutoRandomBits = args.NewShardBits
 	if rebase {
-		return errors.Trace(ids.RandomID().Put(next))
+		// A fresh signed allocator needs a nonnegative base to start at 1.
+		// Valid unsigned AUTO_RANDOM bases also fit in int64 after the bit check.
+		return errors.Trace(ids.RandomID().Put(max(next, 0)))
 	}
 	return nil
 }

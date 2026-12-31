@@ -724,19 +724,17 @@ func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, ke
 		if (tp == RowIDAllocType || tp == AutoIncrementType) && kept.SepAutoInc != desired.SepAutoInc {
 			continue
 		}
-		if old := kept.Get(tp); canReuseAllocator(old, want, tblInfo) {
-			desired.Allocs[i] = old
-		}
+		desired.Allocs[i] = reconcileAllocator(kept.Get(tp), want, tblInfo)
 	}
 	return desired
 }
 
-func canReuseAllocator(old, want Allocator, tblInfo *model.TableInfo) bool {
+func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator {
 	switch a := old.(type) {
 	case *allocator:
 		b, ok := want.(*allocator)
 		if !ok {
-			return false
+			return want
 		}
 		// Alloc adjusts the default step under a.mu. Transfer updates dbID and tbID
 		// without this lock, so it must finish before we rebuild the allocators.
@@ -744,35 +742,40 @@ func canReuseAllocator(old, want Allocator, tblInfo *model.TableInfo) bool {
 		defer a.mu.Unlock()
 		if a.allocType != b.allocType || a.dbID != b.dbID || a.tbID != b.tbID ||
 			a.tbVersion != b.tbVersion || a.customStep != b.customStep || (a.customStep && a.step != b.step) {
-			return false
+			return want
 		}
 		if a.isUnsigned != b.isUnsigned && a.allocType == RowIDAllocType {
 			col := tblInfo.GetAutoIncrementColInfo()
 			if col == nil && a.isUnsigned && a.end < 0 {
 				// After removing AUTO_INCREMENT, hidden handles may still need
 				// unsigned arithmetic for a shared counter above MaxInt64.
-				return true
+				return old
 			}
 			if col != nil && col.GetType() != mysql.TypeLonglong && a.base >= 0 && a.end >= 0 {
 				// Skipping a reserved batch can exhaust a narrow column. Give the
 				// new allocator its own signedness but share the locked cursor so
 				// concurrent schema versions cannot issue the same ID.
+				// Non-BIGINT integer columns stay well below MaxInt64, so signed
+				// and unsigned arithmetic agree on the shared cursor.
 				b.allocatorBatch = a.allocatorBatch
 			}
 		}
-		return a.isUnsigned == b.isUnsigned &&
-			(a.sequence == b.sequence || (a.sequence != nil && b.sequence != nil && *a.sequence == *b.sequence))
+		if a.isUnsigned == b.isUnsigned &&
+			(a.sequence == b.sequence || (a.sequence != nil && b.sequence != nil && *a.sequence == *b.sequence)) {
+			return old
+		}
 	case *singlePointAlloc:
 		b, ok := want.(*singlePointAlloc)
 		if !ok {
-			return false
+			return want
 		}
 		a.stateMu.RLock()
 		defer a.stateMu.RUnlock()
-		return a.dbID == b.dbID && a.tblID == b.tblID && a.isUnsigned == b.isUnsigned && a.keyspaceID == b.keyspaceID
-	default:
-		return false
+		if a.dbID == b.dbID && a.tblID == b.tblID && a.isUnsigned == b.isUnsigned && a.keyspaceID == b.keyspaceID {
+			return old
+		}
 	}
+	return want
 }
 
 // Alloc implements autoid.Allocator Alloc interface.
