@@ -102,7 +102,7 @@ func TestGetKeptAllocators(t *testing.T) {
 		{
 			diff: &model.SchemaDiff{
 				Type:           model.ActionMultiSchemaChange,
-				SubActionTypes: []model.ActionType{model.ActionRebaseAutoID, model.ActionRebaseAutoRandomBase},
+				SubActionTypes: []model.ActionType{model.ActionRebaseAutoRandomBase, model.ActionRebaseAutoID},
 			},
 		},
 	}
@@ -644,6 +644,9 @@ func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
 	ntDB := internal.MockDBInfo(t, store, "nt_db")
 	pt := internal.MockTableInfo(t, store, "pt")
 	nt := internal.MockTableInfo(t, store, "nt")
+	for _, tbl := range []*model.TableInfo{pt, nt} {
+		tbl.Columns[0].FieldType.AddFlag(mysql.AutoIncrementFlag | mysql.UnsignedFlag)
+	}
 	partID, err := internal.GenGlobalID(store)
 	require.NoError(t, err)
 	pt.Partition = &model.PartitionInfo{
@@ -677,11 +680,15 @@ func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
 	require.NoError(t, m.GetAutoIDAccessors(ptDB.ID, pt.ID).Put(model.AutoIDGroup{
 		RowID:       100,
 		IncrementID: 20,
+		RandomID:    300,
 	}))
 	require.NoError(t, m.GetAutoIDAccessors(ntDB.ID, partID).Put(model.AutoIDGroup{
-		RowID:       10,
-		IncrementID: 200,
+		RowID:       math.MinInt64,
+		IncrementID: 30,
 	}))
+	// A concurrent allocation can still reserve IDs under the pre-swap table ID.
+	oldIDs := model.AutoIDGroup{IncrementID: 200}
+	require.NoError(t, m.GetAutoIDAccessors(ntDB.ID, oldNTID).Put(oldIDs))
 	require.NoError(t, txn.Commit(ctx))
 
 	builder = NewBuilder(re, 0, nil, NewData(), false)
@@ -710,10 +717,11 @@ func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
 		require.Equal(t, want, got, "db %d table %d", dbID, tableID)
 	}
 	want := model.AutoIDGroup{
-		RowID:       100,
+		RowID:       math.MinInt64,
 		IncrementID: 200,
+		RandomID:    300,
 	}
 	checkIDs(ntDB.ID, partID, want)
 	checkIDs(ptDB.ID, pt.ID, want)
-	checkIDs(ntDB.ID, oldNTID, model.AutoIDGroup{})
+	checkIDs(ntDB.ID, oldNTID, oldIDs)
 }

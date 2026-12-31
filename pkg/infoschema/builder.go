@@ -494,8 +494,16 @@ func applyExchangeTablePartition(b *Builder, m meta.Reader, diff *model.SchemaDi
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	// After the swap, the non-partitioned table stores its auto IDs under partID.
-	err = updateAutoIDForExchangePartition(b.Requirement.Store(), ptSchemaID, ptID, ntSchemaID, partID)
+	var is InfoSchema = b.infoSchema
+	if b.enableV2 {
+		is = &b.infoschemaV2
+	}
+	pt, ok := is.TableByID(context.Background(), ptID)
+	if !ok {
+		return nil, ErrTableNotExists.FastGenByArgs(
+			fmt.Sprintf("(Schema ID %d)", ptSchemaID), fmt.Sprintf("(Table ID %d)", ptID))
+	}
+	err = updateAutoIDForExchangePartition(b.Requirement.Store(), pt.Meta(), ptSchemaID, ntSchemaID, ntID, partID)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -527,38 +535,37 @@ func applyMaskingPolicyChange(b *Builder, m meta.Reader, diff *model.SchemaDiff)
 	return nil, nil
 }
 
-func updateAutoIDForExchangePartition(store kv.Storage, ptSchemaID, ptID, ntSchemaID, ntID int64) error {
-	err := kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(ctx context.Context, txn kv.Transaction) error {
+func updateAutoIDForExchangePartition(store kv.Storage, pt *model.TableInfo, ptSchemaID, ntSchemaID, ntID, partID int64) error {
+	return kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(ctx context.Context, txn kv.Transaction) error {
 		t := meta.NewMutator(txn)
-		ptAutoIDs, err := t.GetAutoIDAccessors(ptSchemaID, ptID).Get()
+		ptIDs := t.GetAutoIDAccessors(ptSchemaID, pt.ID)
+		ntIDs := t.GetAutoIDAccessors(ntSchemaID, partID)
+		ptAutoIDs, err := ptIDs.Get()
 		if err != nil {
 			return err
 		}
-
-		// non-partition table auto IDs.
-		ntAutoIDs, err := t.GetAutoIDAccessors(ntSchemaID, ntID).Get()
+		ntAutoIDs, err := ntIDs.Get()
 		if err != nil {
 			return err
 		}
-
-		// Set both tables to the maximum auto IDs between normal table and partitioned table.
-		newAutoIDs := model.AutoIDGroup{
-			RowID:       max(ptAutoIDs.RowID, ntAutoIDs.RowID),
-			IncrementID: max(ptAutoIDs.IncrementID, ntAutoIDs.IncrementID),
-			RandomID:    max(ptAutoIDs.RandomID, ntAutoIDs.RandomID),
-		}
-		err = t.GetAutoIDAccessors(ptSchemaID, ptID).Put(newAutoIDs)
+		// The non-partitioned table now uses partID, but a concurrent insert
+		// may have reserved IDs under ntID before the swap committed.
+		oldAutoIDs, err := t.GetAutoIDAccessors(ntSchemaID, ntID).Get()
 		if err != nil {
 			return err
 		}
-		err = t.GetAutoIDAccessors(ntSchemaID, ntID).Put(newAutoIDs)
-		if err != nil {
-			return err
+		merged := model.MaxAutoIDGroup(pt, ptAutoIDs, ntAutoIDs)
+		merged = model.MaxAutoIDGroup(pt, merged, oldAutoIDs)
+		if merged != ptAutoIDs {
+			if err := ptIDs.Put(merged); err != nil {
+				return err
+			}
+		}
+		if merged != ntAutoIDs {
+			return ntIDs.Put(merged)
 		}
 		return nil
 	})
-
-	return err
 }
 
 func (b *Builder) applyAffectedOpts(m meta.Reader, tblIDs []int64, diff *model.SchemaDiff, tp model.ActionType) ([]int64, error) {

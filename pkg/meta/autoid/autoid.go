@@ -729,6 +729,14 @@ func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, ke
 	return desired
 }
 
+func isNarrowIntCol(col *model.ColumnInfo) bool {
+	switch col.GetType() {
+	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong:
+		return true
+	}
+	return false
+}
+
 func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator {
 	switch a := old.(type) {
 	case *allocator:
@@ -736,28 +744,30 @@ func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator
 		if !ok {
 			return want
 		}
-		// Alloc adjusts the default step under a.mu. Transfer updates dbID and tbID
-		// without this lock, so it must finish before we rebuild the allocators.
-		a.mu.Lock()
-		defer a.mu.Unlock()
+		// Only custom steps are immutable. Transfer must finish before reconciliation.
 		if a.allocType != b.allocType || a.dbID != b.dbID || a.tbID != b.tbID ||
 			a.tbVersion != b.tbVersion || a.customStep != b.customStep || (a.customStep && a.step != b.step) {
 			return want
 		}
 		if a.isUnsigned != b.isUnsigned && a.allocType == RowIDAllocType {
 			col := tblInfo.GetAutoIncrementColInfo()
-			if col == nil && a.isUnsigned && a.end < 0 {
-				// After removing AUTO_INCREMENT, hidden handles may still need
-				// unsigned arithmetic for a shared counter above MaxInt64.
+			if col == nil && a.isUnsigned {
+				// Even a cold cache may have a persisted counter above MaxInt64
+				// after AUTO_INCREMENT is removed.
 				return old
 			}
-			if col != nil && col.GetType() != mysql.TypeLonglong && a.base >= 0 && a.end >= 0 {
-				// Skipping a reserved batch can exhaust a narrow column. Give the
-				// new allocator its own signedness but share the locked cursor so
-				// concurrent schema versions cannot issue the same ID.
-				// Non-BIGINT integer columns stay well below MaxInt64, so signed
-				// and unsigned arithmetic agree on the shared cursor.
-				b.allocatorBatch = a.allocatorBatch
+			if col != nil && isNarrowIntCol(col) {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if a.isUnsigned && a.end < 0 {
+					// Hidden row IDs already need unsigned arithmetic.
+					return old
+				}
+				if a.base >= 0 && a.end >= 0 {
+					// Skipping a reserved batch can exhaust a narrow column.
+					// Share the cursor so concurrent schemas cannot issue the same ID.
+					b.allocatorBatch = a.allocatorBatch
+				}
 			}
 		}
 		if a.isUnsigned == b.isUnsigned &&

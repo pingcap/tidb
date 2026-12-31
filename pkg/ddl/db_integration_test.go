@@ -3343,6 +3343,27 @@ func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
 			isV2, _ := infoschema.IsV2(dom.InfoSchema())
 			require.Equal(t, useV2, isV2)
 
+			t.Run("narrow_auto_inc_signedness", func(t *testing.T) {
+				subTK := testkit.NewTestKit(t, store)
+				subTK.MustExec("use test")
+				subTK.MustExec("set tidb_opt_write_row_id = 1")
+				subTK.MustExec("create table t (b tinyint unsigned auto_increment unique) auto_id_cache=300")
+				t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+				subTK.MustExec("insert into t (_tidb_rowid, b) values (4, 1), (9223372036854775800, 2)")
+
+				alloc := external.GetTableByName(t, subTK, "test", "t").
+					Allocators(subTK.Session().GetTableCtx()).Get(autoid.RowIDAllocType)
+				before, err := alloc.NextGlobalAutoID()
+				require.NoError(t, err)
+				require.Negative(t, before, "the reserved batch must cross MaxInt64")
+
+				subTK.MustExec("alter table t modify column b tinyint auto_increment")
+				subTK.MustExec("insert into t (b) values (3)")
+				after, err := alloc.NextGlobalAutoID()
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, uint64(after), uint64(before))
+			})
+
 			t.Run("auto_inc_to_auto_random", func(t *testing.T) {
 				for _, cache := range []int{0, 1} {
 					for _, tc := range []struct {
@@ -3471,17 +3492,25 @@ func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
 			})
 
 			t.Run("remove_large_unsigned_auto_inc_keeps_rowid_working", func(t *testing.T) {
-				subTK := testkit.NewTestKit(t, store)
-				subTK.MustExec("use test")
-				subTK.MustExec("set @@tidb_allow_remove_auto_inc = true")
-				subTK.MustExec("create table t (a bigint unsigned auto_increment unique)")
-				t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
-				subTK.MustExec("alter table t auto_increment = 12345678901234567890")
-				subTK.MustExec("insert into t values ()")
-				subTK.MustExec("alter table t modify column a bigint unsigned not null")
-				subTK.MustExec("insert into t values (7)")
-				subTK.MustQuery("select a from t order by a").Check(testkit.Rows("7", "12345678901234567890"))
-				subTK.MustExec("admin check table t")
+				for _, warm := range []bool{false, true} {
+					t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+						subTK := testkit.NewTestKit(t, store)
+						subTK.MustExec("use test")
+						subTK.MustExec("set @@tidb_allow_remove_auto_inc = true")
+						subTK.MustExec("create table t (a bigint unsigned auto_increment unique)")
+						t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+						subTK.MustExec("alter table t auto_increment = 12345678901234567890")
+						want := testkit.Rows("7")
+						if warm {
+							subTK.MustExec("insert into t values ()")
+							want = testkit.Rows("7", "12345678901234567890")
+						}
+						subTK.MustExec("alter table t modify column a bigint unsigned not null")
+						subTK.MustExec("insert into t values (7)")
+						subTK.MustQuery("select a from t order by a").Check(want)
+						subTK.MustExec("admin check table t")
+					})
+				}
 			})
 		})
 	}

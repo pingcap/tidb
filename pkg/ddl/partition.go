@@ -3192,11 +3192,7 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 	// Set both tables to the maximum auto IDs between normal table and partitioned table.
 	// TODO: Fix the issue of big transactions during EXCHANGE PARTITION with AutoID.
 	// Similar to https://github.com/pingcap/tidb/issues/46904
-	newAutoIDs := model.AutoIDGroup{
-		RowID:       max(ptAutoIDs.RowID, ntAutoIDs.RowID),
-		IncrementID: max(ptAutoIDs.IncrementID, ntAutoIDs.IncrementID),
-		RandomID:    max(ptAutoIDs.RandomID, ntAutoIDs.RandomID),
-	}
+	newAutoIDs := model.MaxAutoIDGroup(pt, ptAutoIDs, ntAutoIDs)
 	err = metaMut.GetAutoIDAccessors(ptSchemaID, pt.ID).Put(newAutoIDs)
 	if err != nil {
 		return ver, errors.Trace(err)

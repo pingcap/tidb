@@ -783,11 +783,17 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 			}
 			// Simulate a name conflict when the worker resumes after publishing the flags.
 			args, err := model.GetModifyColumnArgs(job)
-			require.NoError(t, err)
+			if err != nil {
+				t.Errorf("failed to decode modify column arguments: %v", err)
+				return
+			}
 			args.Column.Name = id.Name
 			job.FillArgs(args)
 			_, err = job.Encode(true)
-			require.NoError(t, err)
+			if err != nil {
+				t.Errorf("failed to encode modified job: %v", err)
+				return
+			}
 		})
 		err := tk.ExecToErr("alter table t modify column c tinyint not null")
 		require.Equal(t, int32(2), steps.Load())
