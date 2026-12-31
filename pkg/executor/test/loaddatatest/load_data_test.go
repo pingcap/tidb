@@ -610,6 +610,20 @@ func TestLoadDataReplace(t *testing.T) {
 	deleteSQL := "DO 1"
 	selectSQL := "TABLE load_data_replace;"
 	checkCases(tests, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
+
+	// A row replaced through a conflict on a unique secondary index is counted as deleted too.
+	tk.MustExec("DROP TABLE IF EXISTS load_data_replace_uk;")
+	tk.MustExec("CREATE TABLE load_data_replace_uk (p INT, u INT NOT NULL, w INT, UNIQUE KEY gu(u), UNIQUE KEY gw(w))")
+	tk.MustExec("INSERT INTO load_data_replace_uk VALUES(0,10,100),(0,20,200),(0,30,300),(0,40,400)")
+	loadSQL = "LOAD DATA LOCAL INFILE '/tmp/nonexistence.csv' REPLACE INTO TABLE load_data_replace_uk FIELDS TERMINATED BY ','"
+	tests = []testCase{
+		{[]byte("1,10,101\n"), []string{"1|10|101", "0|20|200", "0|30|300", "0|40|400"}, "Records: 1  Deleted: 1  Skipped: 0  Warnings: 0"},
+		{[]byte("2,20,202\n5,50,500\n"), []string{"1|10|101", "2|20|202", "0|30|300", "0|40|400", "5|50|500"}, "Records: 2  Deleted: 1  Skipped: 0  Warnings: 0"},
+		// The new row conflicts with two rows, one on each unique index.
+		{[]byte("3,30,400\n"), []string{"1|10|101", "2|20|202", "3|30|400", "5|50|500"}, "Records: 1  Deleted: 2  Skipped: 0  Warnings: 0"},
+	}
+	selectSQL = "SELECT * FROM load_data_replace_uk ORDER BY u;"
+	checkCases(tests, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
 }
 
 // TestLoadDataOverflowBigintUnsigned related to issue 6360
