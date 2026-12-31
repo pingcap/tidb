@@ -7,6 +7,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/expression",
+        "//pkg/expression/aggregation",
         "//pkg/meta/model",
         "//pkg/parser/mysql",
         "//pkg/planner/core/base",
