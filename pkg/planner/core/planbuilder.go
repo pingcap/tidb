@@ -374,6 +374,10 @@ type PlanBuilder struct {
 	// resolveCtx is set when calling Build, it's only effective in the current Build call.
 	resolveCtx *resolve.Context
 
+	// useInfoSchemaAsIs keeps table metadata on the infoschema chosen by the
+	// caller, instead of upgrading tables to the latest domain schema through MDL.
+	useInfoSchemaAsIs bool
+
 	// SavedViews is a stack that saves all views when traversing the AST. We depend on it to:
 	// 1. know whether the AST node is under a view
 	// 2. report precise error in appendColNamesToVisitInfo.
@@ -654,6 +658,15 @@ type PlanBuilderOptAllowCastArray struct{}
 // Apply implements the interface PlanBuilderOpt.
 func (PlanBuilderOptAllowCastArray) Apply(builder *PlanBuilder) {
 	builder.allowBuildCastArray = true
+}
+
+// planBuilderOptUseProvidedInfoSchemaAsIs keeps the provided infoschema when
+// building a plan against a historical snapshot.
+type planBuilderOptUseProvidedInfoSchemaAsIs struct{}
+
+// Apply implements the interface PlanBuilderOpt.
+func (planBuilderOptUseProvidedInfoSchemaAsIs) Apply(builder *PlanBuilder) {
+	builder.useInfoSchemaAsIs = true
 }
 
 // NewPlanBuilder creates a new PlanBuilder.
@@ -6248,9 +6261,62 @@ func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (st
 	return
 }
 
+// checkExplorePrivileges builds only the logical plan in the caller's session.
+// Leaving TargetPlan unset keeps EXPLAIN ANALYZE from executing an extra plan.
+func (e *Explain) checkExplorePrivileges(stmt ast.StmtNode, db string) error {
+	sctx, err := AsSctx(e.SCtx())
+	if err != nil {
+		return err
+	}
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("EXPLAIN EXPLORE")
+	}
+	vars := sctx.GetSessionVars()
+	savedDB := vars.CurrentDB
+	defer func() { vars.CurrentDB = savedDB }()
+	vars.CurrentDB = db
+	defer vars.PlannerSelectBlockAsName.Store(vars.PlannerSelectBlockAsName.Load())
+	defer e.SCtx().SetReadonlyUserVarMap(e.SCtx().GetReadonlyUserVarMap())
+
+	// The pool cannot see the caller's local temporary tables. Resolve the
+	// same persistent objects that the pool will use, even for shadowed names.
+	is := sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
+	ctx := sctx.GetTraceCtx()
+	node := resolve.NewNodeW(stmt)
+	// A stored binding may contain parameter markers.
+	if err := Preprocess(ctx, sctx, node, InPrepare, useProvidedInfoSchemaAsIs,
+		WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: is})); err != nil {
+		return err
+	}
+	processor := hint.NewQBHintHandler(nil)
+	ast.Walk(stmt, processor)
+	// Do not evaluate uncorrelated subqueries while collecting privileges.
+	builder := NewPlanBuilder(PlanBuilderOptNoExecution{}, planBuilderOptUseProvidedInfoSchemaAsIs{})
+	builder.Init(e.SCtx(), is, processor)
+	if _, err := builder.Build(ctx, node); err != nil {
+		return err
+	}
+	return CheckPrivilege(vars.ActiveRoles, pm, VisitInfo4PrivCheck(ctx, is, stmt, builder.GetVisitInfo()))
+}
+
 func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt) (base.Plan, error) {
 	if show, ok := explain.Stmt.(*ast.ShowStmt); ok {
 		return b.buildShow(ctx, show)
+	}
+
+	if explain.ReplayerFile != "" {
+		if semv1.IsEnabled() {
+			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("EXPLAIN EXPLORE REPLAYER")
+		}
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
+		// Restoring the archive disables global auto-analyze, so require the same privileges as SET GLOBAL.
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
+		if semv2.IsInvisibleSysVar(vardef.TiDBEnableAutoAnalyze) || semv2.IsReadOnlyVariable(vardef.TiDBEnableAutoAnalyze) {
+			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
+		}
 	}
 
 	if explain.PlanDigest != "" { // explain [analyze] <SQLDigest>
@@ -6300,7 +6366,14 @@ func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) 
 		return nil, err
 	}
 	nodeW := resolve.NewNodeWWithCtx(sel, b.resolveCtx)
-	targetPlan, _, err := OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
+	var targetPlan base.Plan
+	if b.disableSubQueryPreprocessing {
+		// Keep the SELECT privileges on this builder. A nested optimization
+		// would use a fresh builder that can evaluate subqueries.
+		targetPlan, err = b.Build(ctx, nodeW)
+	} else {
+		targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
+	}
 	if err != nil {
 		return nil, err
 	}
