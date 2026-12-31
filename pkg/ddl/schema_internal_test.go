@@ -762,16 +762,29 @@ func TestOwnerFKSchemaStaleBackoff(t *testing.T) {
 	defer vardef.SetDDLErrorCountLimit(vardef.GetDDLErrorCountLimit())
 	vardef.SetDDLErrorCountLimit(1)
 
-	for _, action := range []model.ActionType{model.ActionCreateTable, model.ActionCreateTables} {
-		job := &model.Job{Type: action, State: model.JobStateRunning}
-		staleErr := errors.Trace(errOwnerFKSchemaStale)
-		retryable := isRetryableJobError(staleErr, job.ErrorCount)
-		require.False(t, retryable)
-		require.True(t, shouldWaitBeforeRetry(job, staleErr, retryable, false), action.String())
+	for _, action := range []model.ActionType{
+		model.ActionCreateTable, model.ActionCreateTables,
+		model.ActionDropTable, model.ActionTruncateTable, model.ActionAddForeignKey,
+	} {
+		t.Run(action.String(), func(t *testing.T) {
+			job := &model.Job{Type: action, State: model.JobStateRunning}
+			if action == model.ActionDropTable {
+				job.SchemaState = model.StatePublic
+			}
+			staleErr := errors.Trace(errOwnerFKSchemaStale)
+			retryable := isRetryableJobError(staleErr, job.ErrorCount)
+			require.False(t, retryable)
+			require.True(t, shouldWaitBeforeRetry(job, staleErr, retryable, false))
 
-		retryable = isRetryableJobError(kv.ErrTxnRetryable, job.ErrorCount)
-		require.False(t, retryable)
-		require.False(t, shouldWaitBeforeRetry(job, kv.ErrTxnRetryable, retryable, false))
+			w := &worker{ddlCtx: &ddlCtx{}}
+			require.ErrorIs(t, w.countForError(&jobContext{}, job, staleErr), errOwnerFKSchemaStale)
+			require.Zero(t, job.ErrorCount)
+			require.Equal(t, model.JobStateRunning, job.State)
+
+			retryable = isRetryableJobError(kv.ErrTxnRetryable, job.ErrorCount)
+			require.False(t, retryable)
+			require.False(t, shouldWaitBeforeRetry(job, kv.ErrTxnRetryable, retryable, false))
+		})
 	}
 }
 

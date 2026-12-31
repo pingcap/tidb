@@ -897,15 +897,13 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job, entryState mo
 }
 
 func isOwnerFKSchemaStaleWait(job *model.Job, err error) bool {
-	return job.IsRunning() &&
-		(job.Type == model.ActionCreateTable || job.Type == model.ActionCreateTables) &&
-		errors.Cause(err) == errOwnerFKSchemaStale
+	return job.IsRunning() && errors.Cause(err) == errOwnerFKSchemaStale
 }
 
 // countForError records the error count for DDL job.
 func (w *worker) countForError(jobCtx *jobContext, job *model.Job, err error) error {
 	job.Error = toTError(err)
-	// Concurrent creates can repeatedly outrun schema reload. Waiting for the
+	// Concurrent DDL can repeatedly outrun schema reload. Waiting for the
 	// owner cache to catch up should not exhaust the job's error limit.
 	if isOwnerFKSchemaStaleWait(job, err) {
 		return err
