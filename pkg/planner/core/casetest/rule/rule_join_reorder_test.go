@@ -313,11 +313,14 @@ func TestGreedyOutputRowsAlternativeRound(t *testing.T) {
 		hinted := strings.Replace(small, "select ", "select /*+ SET_VAR(tidb_opt_enable_alternative_logical_plans=ON) */ ", 1)
 		require.Equal(t, alternative, plan("off", hinted))
 
-		// Group 0 has 50,000 members, so members is read in full in either order.
+		// Group 0 has 50,000 members. By default the aggregation is still joined last and members is read
+		// in full. The round joins it to the 1,500 principals first, as the inner side of an index join:
+		// the hash table of the memberships is built once and members is looked up for each batch.
 		big := query(0)
-		for _, alternative := range []string{"off", "on"} {
-			require.Contains(t, plan(alternative, big), "TableFullScan cop[tikv] table:m keep order:true")
-		}
+		require.Contains(t, plan("off", big), "TableFullScan cop[tikv] table:m keep order:true")
+		alternativeBig := plan("on", big)
+		require.Contains(t, alternativeBig, "inner:HashAgg")
+		require.NotContains(t, alternativeBig, "TableFullScan")
 
 		// Only greedy join reorder of the advanced implementation arms the round.
 		tk.MustExec("set tidb_opt_join_reorder_threshold = 10")

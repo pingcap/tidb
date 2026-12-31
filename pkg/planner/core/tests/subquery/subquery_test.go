@@ -378,11 +378,21 @@ func TestInSubqueryRewrite(t *testing.T) {
 		// Correlated index lookups can stop at the first match even when DISTINCT is unsafe.
 		tk.MustExec("create table probe (s varchar(10) collate utf8mb4_general_ci not null, f int, key(s))")
 		tk.MustExec("insert into probe values ('a', 1), ('A', 2), ('b', 2)")
+		// On tables this small an index join costs less than the requests of an Apply, so the join cost
+		// factors are raised to check the Apply form.
 		tk.MustExec("set tidb_opt_enable_alternative_logical_plans = on")
+		joinCostFactors := []string{"tidb_opt_hash_join_cost_factor", "tidb_opt_merge_join_cost_factor", "tidb_opt_index_join_cost_factor"}
+		for _, factor := range joinCostFactors {
+			tk.MustExec("set " + factor + " = 1000")
+		}
 		query := "select s from probe where f = 1 and s in (select s from probe)"
 		plan = tk.MustQuery("explain format='brief' " + query)
 		plan.CheckContain("Apply")
 		plan.CheckContain("Limit")
+		tk.MustQuery(query).Check(testkit.Rows("a"))
+		for _, factor := range joinCostFactors {
+			tk.MustExec("set " + factor + " = default")
+		}
 		tk.MustQuery(query).Check(testkit.Rows("a"))
 
 		// Re-evaluating volatile operands per outer row could change their results.
