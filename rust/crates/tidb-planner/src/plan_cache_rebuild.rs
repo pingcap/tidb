@@ -280,6 +280,33 @@ impl<'a> CachedPlanRebuildContext<'a> {
         self
     }
 
+    /// Whether `expression` has one value for these parameters, whatever
+    /// statement evaluates it.
+    fn determines(&self, expression: &Expression) -> bool {
+        match expression {
+            Expression::Constant(constant) => {
+                constant.deferred_expr.as_deref().is_none_or(|deferred| self.determines(deferred))
+            }
+            Expression::ScalarFunction(function) => {
+                matches!(function.func_name.lowercase(), "eq" | "ne" | "lt" | "le" | "gt" | "ge")
+                    && function.args.iter().all(|arg| self.is_integer(arg))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `expression` is a literal or a parameter that holds an integer.
+    fn is_integer(&self, expression: &Expression) -> bool {
+        let Expression::Constant(constant) = expression else {
+            return false;
+        };
+        let value = match constant.param_marker {
+            Some(marker) => usize::try_from(marker.order).ok().and_then(|order| self.parameters.get(order)),
+            None => constant.deferred_expr.is_none().then_some(&constant.value),
+        };
+        matches!(value, Some(Datum::Int(_) | Datum::UInt(_)))
+    }
+
     /// Go `convertConstant2Datum` over one parameter: the key value it makes
     /// for `field_type`, under the statement's type context.
     fn convert_constant_to_datum(
@@ -1418,12 +1445,13 @@ impl CachedPlanBindFailure {
     }
 }
 
-/// One evaluation during a cached plan's rebuild. A bound parameter or a
-/// literal is its own value, so a context-free probe rebuilds the same
-/// ranges the statement would. Anything else -- a deferred expression
-/// (`NOW()`) or a function of a parameter (`FROM_UNIXTIME(?)`, which reads
-/// the session time zone) -- is evaluated in the executing statement, and
-/// the probe reports `NeedsStatement` instead of building from a value
+/// One evaluation during a cached plan's rebuild. A bound parameter, a
+/// literal and a comparison of two integers (`c_w_id = w_id AND w_id = ?`
+/// leaves `? = ?`) have one value in every statement, so a context-free
+/// probe rebuilds the same ranges the statement would. Anything else -- a
+/// deferred `NOW()` or a function of a parameter (`FROM_UNIXTIME(?)`, which
+/// reads the session time zone) -- is evaluated in the executing statement,
+/// and the probe reports `NeedsStatement` instead of building from a value
 /// computed without it.
 pub fn rebuild_evaluate(
     expression: &tidb_expr::expression::Expression,
@@ -1434,19 +1462,11 @@ pub fn rebuild_evaluate(
     if let Some(statement) = statement {
         return tidb_expr::eval_expression_once(expression, statement);
     }
-    match expression {
-        tidb_expr::expression::Expression::Constant(constant)
-            if constant.deferred_expr.is_none() =>
-        {
-            tidb_expr::eval_expression_once(expression, parameters)
-        }
-        _ => {
-            needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
-            Err(tidb_exprctx::EvalError::Unsupported(
-                "the expression needs the executing statement",
-            ))
-        }
+    if parameters.determines(expression) {
+        return tidb_expr::eval_expression_once(expression, parameters);
     }
+    needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+    Err(tidb_exprctx::EvalError::Unsupported("the expression needs the executing statement"))
 }
 
 /// The context a cached plan's rebuild evaluates a deferred expression in:

@@ -1156,6 +1156,30 @@ fn a_cached_range_over_a_function_of_parameters_counts_one_hit() {
     }
 }
 
+/// TPC-C's NEW_ORDER join: `c_w_id = w_id` over `w_id = ?` becomes a
+/// comparison of the parameter with itself. Its cached plan answers each
+/// execution's parameters.
+#[test]
+fn a_cached_join_on_a_parameter_answers_each_execution() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table warehouse (w_id int primary key, w_tax int)");
+    tk.must_exec("create table customer (c_id int, c_d_id int, c_w_id int, c_last varchar(16), primary key (c_w_id, c_d_id, c_id))");
+    tk.must_exec("insert into warehouse values (1, 10), (2, 20)");
+    tk.must_exec("insert into customer values (3, 2, 1, 'a'), (3, 2, 2, 'b')");
+    let (id, _, _, err) = tk.prepare_stmt(
+        "select c_last, w_tax from customer, warehouse where w_id = ? and c_w_id = w_id and c_d_id = ? and c_id = ?",
+    );
+    assert!(err.is_none());
+    for (round, (warehouse, rows)) in [(1, &["a 10"][..]), (2, &["b 20"]), (3, &[]), (1, &["a 10"])].into_iter().enumerate() {
+        let (result, err) =
+            tk.execute_prepared_stmt(id, &[SignedLongLong(warehouse), SignedLongLong(2), SignedLongLong(3)]);
+        assert!(err.is_none());
+        result.check(rows);
+        tk.must_query("select @@last_plan_from_cache").check([if round == 0 { "0" } else { "1" }]);
+    }
+}
+
 #[test]
 fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};
