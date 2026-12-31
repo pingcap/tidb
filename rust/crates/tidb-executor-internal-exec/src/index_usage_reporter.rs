@@ -86,20 +86,6 @@ impl<'a> IndexUsageReporter<'a> {
         );
     }
 
-    /// Go `ReportPointGetIndexUsageForHandle`.
-    pub fn report_point_get_index_usage_for_handle(
-        &self,
-        table: &TableCommon,
-        stats: Option<&SharedUsedStatsInfo>,
-        kv_requests: u64,
-        rows: u64,
-    ) {
-        let Some(index_id) = get_cluster_index_id(table) else {
-            return;
-        };
-        self.report_point_get_index_usage(table.table_id(), stats, index_id, kv_requests, rows);
-    }
-
     /// Go `ReportPointGetIndexUsage`: reporting owns IDs and counters, not
     /// a copy of the table or its storage handle.
     pub fn report_point_get_index_usage(
@@ -179,8 +165,8 @@ pub struct PointIndexUsageExec {
     store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     stats: Option<SharedUsedStatsInfo>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
-    /// The index read, a handle read's being `getClusterIndexID`; `None`
-    /// reports nothing.
+    /// The index read, a handle read's being `getClusterIndexID` as in Go
+    /// `ReportPointGetIndexUsageForHandle`; `None` reports nothing.
     index_id: Option<i64>,
     command: CmdType,
     snapshot_stats: Option<PointSnapshotStats>,
@@ -571,9 +557,10 @@ mod tests {
         let mut table = TableCommon::new(1, vec![handle_column()]);
         table.set_common_handle_offsets(vec![0]);
 
-        reporter.report_point_get_index_usage_for_handle(
-            &table,
+        reporter.report_point_get_index_usage(
+            table.table_id(),
             Some(&stats_with_count(100, false)),
+            get_cluster_index_id(&table).expect("a common handle is a clustered index"),
             1,
             1,
         );
