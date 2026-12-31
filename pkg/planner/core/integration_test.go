@@ -3404,3 +3404,21 @@ func TestUnionAllCorrelatedQuantifiedPredicate(t *testing.T) {
 	tk.MustQuery("select t1.id from v_union_fd as t1 where (t1.id <= all (select 1)) in (select t1.id)").Check(testkit.Rows("1", "1"))
 	tk.MustQuery(corrAllQuery).Sort().Check(testkit.Rows("-1", "-1", "0", "0", "1", "1", "2", "2"))
 }
+
+func TestIssue73892PartialIndexOnNotNullColumn(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int not null, b int, index idx1 (a) where a is not null)")
+	tk.MustQuery("select * from t").Check(testkit.Rows())
+	tk.MustExec("insert into t values (1, 1)")
+	tk.MustQuery("select * from t").Check(testkit.Rows("1 1"))
+
+	tk.MustExec("create table tp (a int primary key, b int, index idx1 (a) where a is not null)")
+	tk.MustExec("insert into tp values (1, 1)")
+	tk.MustQuery("select * from tp").Check(testkit.Rows("1 1"))
+
+	tk.MustExec("create table tn (a int not null, b int, index idx1 (a) where a is null)")
+	tk.MustExec("insert into tn values (1, 1)")
+	tk.MustQuery("select * from tn").Check(testkit.Rows("1 1"))
+}
