@@ -1526,6 +1526,8 @@ github.com/bmatcuk/doublestar/v2 v2.0.4 h1:6I6oUiT/sU27eE2OFcWqBhL1SwjyvQuOssxT4
 github.com/bmatcuk/doublestar/v2 v2.0.4/go.mod h1:QMmcs3H2AUQICWhfzLXz+IYln8lRQmTZRptLie8RgRw=
 github.com/boombuler/barcode v1.0.0/go.mod h1:paBWMcWSl3LHKBqUq+rly7CNSldXjb2rDl3JlRe0mD8=
 github.com/boombuler/barcode v1.0.1/go.mod h1:paBWMcWSl3LHKBqUq+rly7CNSldXjb2rDl3JlRe0mD8=
+github.com/bufferflies/pd/client v0.0.0-20261231021042-3e9641ab3c2f h1:zMy7IAPE1XVgjUQ3z1dzsKJSTV/vGPb8uCEVOFfrJ8I=
+github.com/bufferflies/pd/client v0.0.0-20261231021042-3e9641ab3c2f/go.mod h1:U8Va+DX4JNzl3Yfu3KoEVwd7EoJA6jIqzfnqIixyUYw=
 github.com/butuzov/mirror v1.3.3 h1:v0RsWBhfFc1RQqE/f3sHpSttKDtodFn0gFmtYyD4/hA=
 github.com/butuzov/mirror v1.3.3/go.mod h1:h9BzzwYnTiHO0GzgvaTqIg7VSsOUhdIv51cHFFBmX1w=
 github.com/cakturk/go-netstat v0.0.0-20200220111822-e5b49efee7a5 h1:BjkPE3785EwPhhyuFkbINB+2a1xATwk8SNDWnJiD41g=
@@ -2420,8 +2422,6 @@ github.com/tidwall/sjson v1.2.5 h1:kLy8mja+1c9jlljvWTlSazM7cKDRfJuR/bOJhcY5NcY=
 github.com/tidwall/sjson v1.2.5/go.mod h1:Fvgq9kS/6ociJEDnK0Fk1cpYF4FIW6ZF7LAe+6jwd28=
 github.com/tikv/client-go/v2 v2.0.8-0.20261222063527-2acc03cda986 h1:tFRUwVCvbQdDC3+Ssn1PmEqwgiaAj2yjYSFVuMCCX4M=
 github.com/tikv/client-go/v2 v2.0.8-0.20261222063527-2acc03cda986/go.mod h1:I9iRAd//OCwKDMRinkq4r/N5I2oN88hy+vUyQWVlKrA=
-github.com/tikv/pd/client v0.0.0-20261228114637-ef26a3149eb6 h1:Dghbpz8ttaMoxKF2IiaqQHDTr1Lp2D269/gh0n1dRgs=
-github.com/tikv/pd/client v0.0.0-20261228114637-ef26a3149eb6/go.mod h1:YEfyMAxCzLYM0Ej9Ot5Ot2jILo1oZ2wfUJBafU6Nf50=
 github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c h1:d/FUP8GD4QiY/rdFzZmBu3KqL9eBNVzMu7W/5pGkaMM=
 github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c/go.mod h1:sDHLK7rb/59v/ZxZ7KtymgcoxuUMxjXq8gtu9VMOK8M=
 github.com/tjfoc/gmsm v1.3.2/go.mod h1:HaUcFuY0auTiaHB9MHFGCPx5IaLhTUd2atbCFBQXn9w=

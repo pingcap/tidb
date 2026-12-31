@@ -374,6 +374,8 @@ replace (
 	github.com/go-ldap/ldap/v3 => github.com/YangKeao/ldap/v3 v3.4.5-0.20230421065457-369a3bab1117
 	github.com/jfcg/sorty/v2 => github.com/D3Hunter/sorty/v2 v2.1.4-0.20261214052534-fd8350814444
 	github.com/pingcap/tidb/pkg/parser => ./pkg/parser
+	// Use the TSO failover fix until tikv/pd#12151 is merged.
+	github.com/tikv/pd/client v0.0.0-20261228114637-ef26a3149eb6 => github.com/bufferflies/pd/client v0.0.0-20261231021042-3e9641ab3c2f
 	// etcd 3.5 uses the interceptors removed in otelgrpc v0.60.0.
 	// Remove this compatibility pin when etcd is upgraded to v3.6.1 or later.
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc => go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.59.0
