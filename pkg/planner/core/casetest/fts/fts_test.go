@@ -196,12 +196,14 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		tk.MustQuery("execute fts_path_parameter using @fts_path_value").Rows(),
 	), "\n")
 	require.Contains(t, preparedPlan, "/first/path/ IN test.t_multi.c")
+	require.Contains(t, preparedPlan, "like(test.t_multi.c,")
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
 	tk.MustExec("set @fts_path_value = '/second/path/%'")
 	preparedPlan = strings.Join(testdata.ConvertRowsToStrings(
 		tk.MustQuery("execute fts_path_parameter using @fts_path_value").Rows(),
 	), "\n")
 	require.Contains(t, preparedPlan, "/second/path/ IN test.t_multi.c")
+	require.Contains(t, preparedPlan, "like(test.t_multi.c,")
 	require.NotContains(t, preparedPlan, "/first/path/ IN test.t_multi.c")
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
 	tk.MustExec("deallocate prepare fts_path_parameter")
@@ -325,6 +327,31 @@ func TestTiFlashFTSLikePrefilterExplain(t *testing.T) {
 	const mismatch = "'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE"
 	tk.MustContainErrMsg(query+"char_ngram like '%abcd%' order by fts_match_word('abcd', char_ngram) desc limit 10", mismatch)
 	tk.MustContainErrMsg(query+"path like '/path/to/prefix%' order by fts_match_word('/path/to/', path) desc limit 10", mismatch)
+
+	// Every row matches the anchor. Even if the index returns all candidates,
+	// the residual LIKE must distinguish the parent, its child and a relative path.
+	tk.MustExec("insert into t (id, anchor, path) values (1, 'foo', '/src'), (2, 'foo', '/src/file'), (3, 'foo', 'relative')")
+	for _, tc := range []struct {
+		pattern string
+		ids     []string
+	}{
+		{"/src/%", []string{"2"}},
+		{"/%", []string{"1", "2"}},
+	} {
+		like := "path like '" + tc.pattern + "'"
+		sql := "select id from t where fts_match_word('foo', anchor) and " + like
+		plan := tk.MustQuery("explain format='brief' " + sql + " order by fts_match_word('foo', anchor) desc limit 1").String()
+		require.Contains(t, plan, "like(test.t.path,")
+		require.NotContains(t, plan, "ftsIndex:top1")
+		if tc.pattern == "/%" {
+			require.NotContains(t, plan, " IN test.t.path")
+		} else {
+			require.Contains(t, plan, "filter(/src/ IN test.t.path)")
+		}
+		tk.MustQuery(sql + " order by id").Check(testkit.Rows(tc.ids...))
+		tk.MustContainErrMsg("explain select id from t where fts_match_word('foo', anchor) or "+like,
+			"matching current TiFlash full-text index path")
+	}
 }
 
 func TestTiFlashFTSOrderByWithMultipleCoveredConditions(t *testing.T) {

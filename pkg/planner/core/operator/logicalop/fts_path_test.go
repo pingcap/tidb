@@ -702,7 +702,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Empty(t, expression.InterpretFullTextSearchExpr(matchWord).Clause.Fields[0].IndexField)
 	})
 
-	t.Run("absorbs covered CNF predicates into the match tree", func(t *testing.T) {
+	t.Run("absorbs exact predicates but rechecks path prefixes", func(t *testing.T) {
 		ds, indexInfo, titleInfo, bodyInfo := newMultiColumnFTSDataSource("", "NGRAM")
 		titleColumn := ds.Schema().Columns[0]
 		bodyColumn := ds.Schema().Columns[1]
@@ -731,7 +731,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		ds.PushedDownConds = []expression.Expression{anchor, pathFilter, exactFilter}
 
 		require.NoError(t, resolveFTS(ds))
-		require.Empty(t, ds.PossibleAccessPaths[0].TableFilters)
+		requireExpressionSliceIdentity(t, []expression.Expression{pathFilter}, ds.PossibleAccessPaths[0].TableFilters)
 		require.NotEmpty(t, ds.PossibleAccessPaths[0].AccessConds)
 		require.Equal(t, indexInfo.ID, ds.FTSQueryInfo().IndexId)
 		require.Equal(t, tipb.ScalarFuncSig_FTSMatchExpression, ds.FTSQueryInfo().QueryFunc)
@@ -828,8 +828,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			expression.NewStrConst("foo"), ds.Schema().Columns[0], mustFTSParserArg(t),
 		)
 		covered := expression.NewFunctionInternal(
-			ds.SCtx().GetExprCtx(), ast.Like, types.NewFieldType(mysql.TypeTiny),
-			ds.Schema().Columns[2], expression.NewStrConst("/path/to/%"), expression.NewInt64Const('\\'),
+			ds.SCtx().GetExprCtx(), ast.EQ, types.NewFieldType(mysql.TypeTiny),
+			ds.Schema().Columns[1], expression.NewStrConst("document-id"),
 		)
 		residual := expression.NewFunctionInternal(
 			ds.SCtx().GetExprCtx(), ast.EQ, types.NewFieldType(mysql.TypeTiny),
@@ -1794,16 +1794,19 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		}
 	})
 
-	t.Run("like binds path hierarchy with its configured delimiter", func(t *testing.T) {
+	t.Run("path hierarchy LIKE is only a prefilter even at a delimiter", func(t *testing.T) {
 		input := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child>%"), expression.NewInt64Const('\\'))
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
+		require.False(t, ok)
+		require.Nil(t, rebuilt)
+
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
 		require.True(t, ok)
 		require.NotSame(t, input, rebuilt)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypePathHierarchyV1)
 		require.Equal(t, "root>child>", boundClause(rebuilt).Query)
 
-		invalid := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child%"), expression.NewInt64Const('\\'))
-		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, invalid, table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.UnaryNot, input), table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})
@@ -1833,19 +1836,19 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 
 		pattern, input := newParameterizedLike(types.NewStringDatum("root>child>%"))
 
-		rebuilt, ok := bindings.rebuildCoveredPredicate(paramCtx, input, table, index)
+		rebuilt, ok := bindings.buildColumnarFTSPrefilter(paramCtx, input, table, index)
 		require.True(t, ok)
 		require.NotNil(t, pattern.ParamMarker, "the source expression must remain parameterized")
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypePathHierarchyV1)
 		require.Equal(t, "root>child>", boundClause(rebuilt).Query)
 
-		_, invalid := newParameterizedLike(types.NewStringDatum("root>child%"))
-		rebuilt, ok = bindings.rebuildCoveredPredicate(paramCtx, invalid, table, index)
+		_, invalid := newParameterizedLike(types.NewStringDatum(">%"))
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(paramCtx, invalid, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 
 		_, nullInput := newParameterizedLike(types.NewDatum(nil))
-		rebuilt, ok = bindings.rebuildCoveredPredicate(paramCtx, nullInput, table, index)
+		rebuilt, ok = bindings.buildColumnarFTSPrefilter(paramCtx, nullInput, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 	})

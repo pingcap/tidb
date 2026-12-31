@@ -83,31 +83,33 @@ func LikeMandatoryLiterals(pattern string, escape byte) ([]string, bool) {
 	return literals, true
 }
 
-// PathHierarchyLikePrefilterLiteral extracts a complete hierarchy prefix from
-// a prefix LIKE pattern whose literal ends in a partial path component. For
-// example, with delimiter "/", "/a/b/prefix%" becomes "/a/b/". A root-only
-// prefix is rejected because it would lower to an unselective match-all query.
+// PathHierarchyLikePrefilterLiteral extracts a hierarchy prefix for a LIKE
+// prefilter. Both "/a/b/%" and "/a/b/prefix%" can use "/a/b/". The index
+// looks up "/a/b", so even the first pattern needs a residual boundary check.
 func PathHierarchyLikePrefilterLiteral(pattern string, escape byte, delimiter string) (string, bool) {
 	if delimiter == "" {
 		return "", false
 	}
 	literal, ok := PathHierarchyLikeLiteral(pattern, escape)
-	if !ok || strings.HasSuffix(literal, delimiter) {
+	if !ok {
 		return "", false
 	}
-	boundary := strings.LastIndex(literal, delimiter)
-	if boundary < 0 {
-		return "", false
+	// Match the tokenizer's left-to-right, non-overlapping delimiter scan.
+	// Skip the root and boundaries where query normalization would strip
+	// another delimiter and potentially look up a different term.
+	var prefix string
+	for offset := 0; offset < len(literal); {
+		i := strings.Index(literal[offset:], delimiter)
+		if i < 0 {
+			break
+		}
+		boundary := offset + i
+		offset = boundary + len(delimiter)
+		if boundary > 0 && !strings.HasSuffix(literal[:boundary], delimiter) {
+			prefix = literal[:offset]
+		}
 	}
-	prefix := literal[:boundary+len(delimiter)]
-	queryLiteral := prefix
-	for strings.HasSuffix(queryLiteral, delimiter) {
-		queryLiteral = strings.TrimSuffix(queryLiteral, delimiter)
-	}
-	if queryLiteral == "" {
-		return "", false
-	}
-	return prefix, true
+	return prefix, prefix != ""
 }
 
 func tokenizeLikePattern(pattern string, escape byte) ([]likePatternToken, bool) {

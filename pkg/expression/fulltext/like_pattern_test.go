@@ -89,7 +89,13 @@ func TestPathHierarchyLikePrefilterLiteral(t *testing.T) {
 		{pattern: "/prefix%", delimiter: "/", ok: false},
 		{pattern: "//prefix%", delimiter: "/", ok: false},
 		{pattern: "prefix%", delimiter: "/", ok: false},
-		{pattern: "/path/to/%", delimiter: "/", ok: false},
+		{pattern: "/path/to/%", delimiter: "/", literal: "/path/to/", ok: true},
+		{pattern: "/%", delimiter: "/", ok: false},
+		{pattern: "//%", delimiter: "/", ok: false},
+		{pattern: "root::child::%", delimiter: "::", literal: "root::child::", ok: true},
+		{pattern: "root:::%", delimiter: "::", literal: "root::", ok: true},
+		{pattern: "/src//%", delimiter: "/", literal: "/src/", ok: true},
+		{pattern: "ababaaba%", delimiter: "aba", ok: false},
 		{pattern: "/path/_/prefix%", delimiter: "/", ok: false},
 	} {
 		literal, ok := PathHierarchyLikePrefilterLiteral(test.pattern, '\\', test.delimiter)
