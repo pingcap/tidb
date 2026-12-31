@@ -38,7 +38,6 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
-	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
@@ -49,11 +48,10 @@ import (
 // InsertExec represents an insert executor.
 type InsertExec struct {
 	*InsertValues
-	OnDuplicate        []*expression.Assignment
-	schema4OnDuplicate *expression.Schema
-	evalBuffer4Dup     chunk.MutRow
-	curInsertVals      chunk.MutRow
-	row4Update         []types.Datum
+	OnDuplicate    []*expression.Assignment
+	evalBuffer4Dup chunk.MutRow
+	curInsertVals  chunk.MutRow
+	row4Update     []types.Datum
 
 	Priority mysql.PriorityEnum
 }
@@ -449,9 +447,6 @@ func (e *InsertExec) initEvalBuffer4Dup() {
 		evalBufferTypes = append(evalBufferTypes, e.SelectExec.RetFieldTypes()[e.rowLen:]...)
 	}
 	evalBufferTypes = append(evalBufferTypes, evalBufferTypes[:numCols]...)
-	intest.AssertFunc(func() bool {
-		return e.SelectExec == nil || len(evalBufferTypes) == e.schema4OnDuplicate.Len()
-	}, "duplicate key evaluation buffer does not match Schema4OnDuplicate")
 	if e.hasExtraHandle {
 		evalBufferTypes = append(evalBufferTypes, types.NewFieldType(mysql.TypeLonglong))
 	}

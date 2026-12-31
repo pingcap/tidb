@@ -1393,10 +1393,16 @@ func (b *executorBuilder) buildInsert(v *physicalop.Insert) exec.Executor {
 		return b.buildReplace(ivs)
 	}
 	insert := &InsertExec{
-		InsertValues:       ivs,
-		OnDuplicate:        append(v.OnDuplicate, v.GenCols.OnDuplicates...),
-		schema4OnDuplicate: v.Schema4OnDuplicate,
+		InsertValues: ivs,
+		OnDuplicate:  append(v.OnDuplicate, v.GenCols.OnDuplicates...),
 	}
+	intest.AssertFunc(func() bool {
+		if len(insert.OnDuplicate) == 0 || insert.SelectExec == nil {
+			return true
+		}
+		extraLen := insert.SelectExec.Schema().Len() - ivs.rowLen
+		return 2*len(ivs.Table.Cols())+extraLen == v.Schema4OnDuplicate.Len()
+	}, "duplicate key evaluation buffer does not match Schema4OnDuplicate")
 	return insert
 }
 
