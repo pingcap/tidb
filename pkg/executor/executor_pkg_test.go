@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -38,9 +39,11 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/table"
@@ -52,6 +55,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/ranger"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/tableutil"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -63,6 +67,101 @@ var (
 	InspectionSummaryRules = inspectionSummaryRules
 	InspectionRules        = inspectionRules
 )
+
+func TestLastQueryInfoRedactsMaskedErrors(t *testing.T) {
+	const fixtureValue = "private-fixture"
+	const redactedConversion = "Truncated incorrect INTEGER value: '?'"
+	ctx := context.Background()
+	conversionErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", fixtureValue)
+	annotatedErr := errors.Annotate(table.ErrColumnCantNull.GenWithStackByArgs("c"), fixtureValue)
+	lengthErr := types.ErrDataTooLong.FastGen("Data Too Long, field len %d, data len %d", 5, 17)
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantMsg string
+		masked  bool
+	}{
+		{name: "ordinary statement", err: conversionErr, wantMsg: conversionErr.Error()},
+		{name: "protected statement", err: conversionErr, wantMsg: redactedConversion, masked: true},
+		{
+			name:    "protected statement with joined errors",
+			err:     errors.Join(errors.Join(conversionErr), annotatedErr, fmt.Errorf("another %s", fixtureValue), lengthErr),
+			wantMsg: redactedConversion,
+			masked:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContextDeprecated()
+			vars := sctx.GetSessionVars()
+			stmt := &ExecStmt{Ctx: sctx, GoCtx: ctx, StmtNode: &ast.SelectStmt{}}
+			if tc.masked {
+				vars.StmtCtx.SetRedactDiagnostics()
+			}
+			stmt.recordLastQueryInfo(tc.err, 0)
+			info, err := vars.GetSessionOrGlobalSystemVar(ctx, vardef.TiDBLastQueryInfo)
+			require.NoError(t, err)
+			require.Contains(t, info, `"error":`)
+			require.Contains(t, vars.LastQueryInfo.ErrMsg, tc.wantMsg)
+			if tc.masked {
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1292]")
+				require.NotContains(t, info, fixtureValue)
+			}
+			if tc.name == "protected statement with joined errors" {
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1048]")
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, "the error message is hidden because the statement reads a column masked by a masking policy")
+				require.Contains(t, vars.LastQueryInfo.ErrMsg, ":1406]")
+				require.NotContains(t, vars.LastQueryInfo.ErrMsg, "data len 17")
+			}
+		})
+	}
+}
+
+type traceStatementObserver struct {
+	*mock.Context
+	onExecute func()
+}
+
+func (s *traceStatementObserver) ExecuteStmt(context.Context, ast.StmtNode) (sqlexec.RecordSet, error) {
+	s.onExecute()
+	return nil, fmt.Errorf("synthetic statement error")
+}
+
+func TestTraceChildMaskingAndAuditClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		internal           bool
+		restrictedAtFetch  bool
+		inTraceStmtAtFetch bool
+	}{
+		{name: "user TRACE"},
+		{name: "internal TRACE", internal: true, restrictedAtFetch: true},
+		{name: "internal TRACE drained after session flags were restored", internal: true},
+		{name: "internal TRACE drained in another TRACE", internal: true, restrictedAtFetch: true, inTraceStmtAtFetch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContextDeprecated()
+			vars := sctx.GetSessionVars()
+			vars.InRestrictedSQL = tc.internal
+			b := &executorBuilder{sctx: sctx}
+			trace := b.buildTrace(&plannercore.Trace{StmtNode: &ast.SelectStmt{}}).(*TraceExec)
+			vars.InRestrictedSQL = tc.restrictedAtFetch
+			vars.InTraceStmt = tc.inTraceStmtAtFetch
+			called := false
+			se := &traceStatementObserver{
+				Context: sctx,
+				onExecute: func() {
+					called = true
+					require.True(t, vars.InRestrictedSQL, "the TRACE child should not emit a separate audit entry")
+					require.Equal(t, tc.internal, vars.SkipMaskingPolicy())
+				},
+			}
+			trace.executeChild(context.Background(), se)
+			require.True(t, called)
+			require.Equal(t, tc.restrictedAtFetch, vars.InRestrictedSQL)
+			require.Equal(t, tc.inTraceStmtAtFetch, vars.InTraceStmt)
+		})
+	}
+}
 
 func TestPrefetchUniqueIndicesWithRetainedTempPuts(t *testing.T) {
 	ctx := context.Background()

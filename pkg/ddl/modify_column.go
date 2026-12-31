@@ -207,6 +207,19 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		args.Column = newCol
 	}
 
+	// A partial index referencing oldCol may have been added after this job was submitted.
+	// Check at StateNone before any reorg, flag mutation, allocator migration, or non-revertible mark.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err = checkColumnReferencedByPartialCondition(tblInfo, oldCol.Name); err != nil {
+			if args.ModifyColumnType != model.ModifyTypeRenameOnly && hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		if err := checkGeometryModify(oldCol, args.Column); err != nil {
@@ -339,11 +352,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			}
 			return ver, errors.Trace(err)
 		}
-	}
-
-	if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
-		cancelOrRollbackModifyColumn(job, oldCol)
-		return ver, errors.Trace(err)
 	}
 
 	if args.ChangingColumn == nil {
@@ -1072,11 +1080,12 @@ func (c *mvExprChangeChecker) checkPredicate(
 		}
 	}
 	// Preserve dependencies such as IS NULL on a previously NOT NULL column.
-	oldExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, before, sel.Where, expression.WithDisableConstantFolding())
+	ctx := sctx.GetExprCtx()
+	oldExpr, err := expression.BuildSimpleExpr(ctx, sel.Where, mviewExprInput(ctx, baseName, alias, before), expression.WithDisableConstantFolding())
 	if err != nil {
 		return err
 	}
-	newExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, base, sel.Where, expression.WithDisableConstantFolding())
+	newExpr, err := expression.BuildSimpleExpr(ctx, sel.Where, mviewExprInput(ctx, baseName, alias, base), expression.WithDisableConstantFolding())
 	if err != nil {
 		return err
 	}

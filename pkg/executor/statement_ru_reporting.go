@@ -111,6 +111,21 @@ type statementRUFullReport struct {
 	overflow []statementRUReportEntry
 }
 
+var statementRUReportPool = &sync.Pool{New: func() any { return new(statementRUFullReport) }}
+
+func (report *statementRUFullReport) release() {
+	report.reset()
+	statementRUReportPool.Put(report)
+}
+
+func (report *statementRUFullReport) reset() {
+	// Entries are numeric and add overwrites each new slot in full. The
+	// engine/operator domain bounds how much overflow storage we retain.
+	clear(report.slots[:])
+	report.count = 0
+	report.overflow = report.overflow[:0]
+}
+
 func (report *statementRUFullReport) at(i uint8) *statementRUReportEntry {
 	if i < uint8(len(report.inline)) {
 		return &report.inline[i]
@@ -240,16 +255,23 @@ func (report statementRUFullReport) freeze(units ruv2.StmtUnits) *statementRUFul
 		overflow := make([]statementRUReportEntry, len(report.overflow), overflowCount)
 		copy(overflow, report.overflow)
 		report.overflow = overflow
+	} else {
+		// Even an empty slice can alias a previous use's overflow storage.
+		report.overflow = nil
 	}
 
+	report.addStatementUnits(units)
+	return &report
+}
+
+func (report *statementRUFullReport) addStatementUnits(units ruv2.StmtUnits) {
 	report.add(statementRUTiDB, statementRUFrontend, ruv2.StmtUnits{FrontendCompileBytes: units.FrontendCompileBytes})
-	if hasWrite {
+	if units.WriteStatement != 0 {
 		report.add(statementRUTiDB, statementRUWrite, ruv2.StmtUnits{WriteStatement: units.WriteStatement})
 	}
-	if hasKVWrite {
+	if units.WriteKeys != 0 || units.WriteBytes != 0 {
 		report.add(statementRUTiKV, statementRUKVWrite, ruv2.StmtUnits{WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes})
 	}
-	return &report
 }
 
 type statementRUUnitCounter struct {

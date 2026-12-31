@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
@@ -421,7 +422,7 @@ func OptimizeForForeignKeyCascade(ctx context.Context, sctx planctx.PlanContext,
 	if err != nil {
 		return nil, err
 	}
-	if err := core.CheckTableLock(sctx, is, builder.GetVisitInfo()); err != nil {
+	if err := core.CheckTableLock(sctx, temptable.DetachLocalTemporaryTableInfoSchema(is), builder.GetVisitInfo()); err != nil {
 		return nil, err
 	}
 	return p, nil

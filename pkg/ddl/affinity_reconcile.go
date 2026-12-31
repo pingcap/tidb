@@ -136,12 +136,13 @@ func hasUnmatchedPDGroups(
 	return false
 }
 
+// hasAffinityTables returns whether any table has PD affinity groups of its own.
 func hasAffinityTables(is infoschema.InfoSchema) bool {
 	if is == nil {
 		return false
 	}
 	for _, res := range is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute) {
-		if len(res.TableInfos) > 0 {
+		if slices.ContainsFunc(res.TableInfos, func(t *model.TableInfo) bool { return !t.IsAffinityTableGroupMember() }) {
 			return true
 		}
 	}

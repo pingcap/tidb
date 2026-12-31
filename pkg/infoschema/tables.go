@@ -2516,7 +2516,9 @@ func GetDataFromSessionVariables(ctx context.Context, sctx sessionctx.Context) (
 			continue
 		}
 		var value string
-		value, err := sessionVars.GetSessionOrGlobalSystemVar(ctx, v.Name)
+		// This memtable may be scanned concurrently with other operators (e.g. HashJoin/UNION)
+		// sharing the same SessionVars, so avoid lazily mutating SessionVars.systems.
+		value, err := sessionVars.GetSessionOrGlobalSystemVarReadOnly(ctx, v.Name)
 		if err != nil {
 			return nil, err
 		}

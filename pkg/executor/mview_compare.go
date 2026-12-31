@@ -111,6 +111,11 @@ func (e *CompareMaterializedViewExec) Next(ctx context.Context, req *chunk.Chunk
 	}
 	e.done = true
 
+	if e.stmt.OutputTable != nil {
+		if err := checkWriteAllowed(e.Ctx().GetSessionVars()); err != nil {
+			return err
+		}
+	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMViewMaintenance)
 
 	compareSnapshotTS, err := e.resolveCompareMaterializedViewSnapshotTS(ctx)
