@@ -211,23 +211,17 @@ func (e *VecGroupChecker) getFirstAndLastRowDatum(
 			return err
 		}
 		if !firstRowIsNull {
-			// make a copy to avoid DATA RACE
-			firstDatum := types.MyDecimal{}
-			err := firstDatum.FromString(firstRowVal.ToString())
-			if err != nil {
-				return err
-			}
+			// Copy and trim trailing zeros to avoid DATA RACE and ensure numerically equal
+			// decimals with different scales encode to the same group key across chunks.
+			firstDatum := firstRowVal.TrimTrailingZeros()
 			firstRowDatum.SetMysqlDecimal(&firstDatum)
 		} else {
 			firstRowDatum.SetNull()
 		}
 		if !lastRowIsNull {
-			// make a copy to avoid DATA RACE
-			lastDatum := types.MyDecimal{}
-			err := lastDatum.FromString(lastRowVal.ToString())
-			if err != nil {
-				return err
-			}
+			// Copy and trim trailing zeros to avoid DATA RACE and ensure numerically equal
+			// decimals with different scales encode to the same group key across chunks.
+			lastDatum := lastRowVal.TrimTrailingZeros()
 			lastRowDatum.SetMysqlDecimal(&lastDatum)
 		} else {
 			lastRowDatum.SetNull()

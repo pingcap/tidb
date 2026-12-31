@@ -564,8 +564,15 @@ func TestHashGroupKey(t *testing.T) {
 		for j := range input.NumRows() {
 			d, err := colExpr.Eval(ctx, input.GetRow(j))
 			require.NoError(t, err)
-			buf, err = codec.EncodeValue(sc.TimeZone(), buf[:0], d)
-			require.NoError(t, err)
+			if eTypes[i] == types.ETDecimal && !d.IsNull() {
+				hk, err := d.GetMysqlDecimal().ToHashKey()
+				require.NoError(t, err)
+				buf = append(buf[:0], 6 /* decimalFlag */, byte(len(hk)))
+				buf = append(buf, hk...)
+			} else {
+				buf, err = codec.EncodeValue(sc.TimeZone(), buf[:0], d)
+				require.NoError(t, err)
+			}
 			require.Equal(t, string(bufs[j]), string(buf))
 		}
 	}
