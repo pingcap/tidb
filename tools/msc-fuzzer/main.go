@@ -98,6 +98,7 @@ type colMeta struct {
 	Name     string `json:"name"`
 	Pos      int    `json:"pos"`
 	DataType string `json:"data_type"`
+	MaxLen   int64  `json:"max_len,omitempty"`
 	Nullable string `json:"nullable"`
 	Default  string `json:"default"`
 	Charset  string `json:"charset"`
@@ -184,7 +185,11 @@ func run(cfg config) error {
 	for round := 1; round <= cfg.rounds; round++ {
 		cat, f, err := runRound(round, rng, mdb, tdb)
 		if err != nil {
-			return fmt.Errorf("round %d: %w", round, err)
+			roundErr := fmt.Errorf("round %d: %w", round, err)
+			if len(findings) > 0 {
+				return errors.Join(roundErr, printAndSaveSummary(cfg, stats, findings))
+			}
+			return roundErr
 		}
 		stats[cat]++
 		if f != nil {
@@ -353,21 +358,32 @@ func classifyOutcome(
 		if diff := diffSnapshots(tidbBefore, tidbAfter); diff != "" {
 			return newFinding("DIRTY_ROLLBACK", diff)
 		}
-		if isExpectedTiDBUnsupported(terr) {
+		if isExpectedTiDBUnsupported(alterSQL, terr) {
 			return "EXPECTED_TIDB_UNSUPPORTED", nil
 		}
 		return newFinding("UNEXPECTED_TIDB_ERR", "")
 	}
 }
 
-func isExpectedTiDBUnsupported(err error) bool {
+func isExpectedTiDBUnsupported(alterSQL string, err error) bool {
 	var me *mysql.MySQLError
 	if !errors.As(err, &me) {
 		return false
 	}
 	switch me.Number {
-	case 8200, // Unsupported DDL or conflicting multi-schema changes
-		3106, // Unsupported operation on a generated column
+	case 8200:
+		// Non-clustered primary key replacements should not trigger index conflicts.
+		stmt := strings.ToUpper(alterSQL)
+		if strings.Contains(stmt, "ADD PRIMARY KEY") &&
+			(strings.Contains(stmt, "DROP PRIMARY KEY") || strings.Contains(stmt, "DROP INDEX `PRIMARY`")) {
+			msg := strings.ToLower(me.Message)
+			if strings.Contains(msg, "operate same index") ||
+				(strings.Contains(msg, "primary") && !strings.Contains(msg, "dependent primary key")) {
+				return false
+			}
+		}
+		return true
+	case 3106, // Unsupported operation on a generated column
 		3837, // Column referenced by a functional index
 		1060: // Duplicate column in a DROP + ADD combination
 		return true
@@ -902,7 +918,7 @@ func captureSnapshot(db *sql.DB, schema, table string) (tableSnapshot, error) {
 
 func queryColumns(db *sql.DB, schema, table string) ([]colMeta, error) {
 	rows, err := db.Query(
-		"SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, CHARACTER_SET_NAME, COLLATION_NAME "+
+		"SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE, COLUMN_DEFAULT, CHARACTER_SET_NAME, COLLATION_NAME "+
 			"FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION",
 		schema, table,
 	)
@@ -914,12 +930,16 @@ func queryColumns(db *sql.DB, schema, table string) ([]colMeta, error) {
 	var cols []colMeta
 	for rows.Next() {
 		var c colMeta
+		var maxLen sql.NullInt64
 		var def, cs, col sql.NullString
-		if err := rows.Scan(&c.Name, &c.DataType, &c.Nullable, &def, &cs, &col); err != nil {
+		if err := rows.Scan(&c.Name, &c.DataType, &maxLen, &c.Nullable, &def, &cs, &col); err != nil {
 			return nil, err
 		}
 		// Normalize visible column ordinal; MySQL counts hidden expression-index columns in ORDINAL_POSITION.
 		c.Pos = len(cols) + 1
+		if maxLen.Valid {
+			c.MaxLen = maxLen.Int64
+		}
 		if def.Valid {
 			c.Default = def.String
 		} else {
