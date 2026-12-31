@@ -2033,6 +2033,17 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 
+		// IsTruthWithNull must preserve the outer NOT on the nullable second operand.
+		wrapped := newScalar(ast.IsTruthWithNull, exact)
+		input = newScalar(ast.UnaryNot, newScalar(ast.LogicAnd, in, wrapped))
+		_, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
+		require.False(t, ok)
+
+		wrapped = newScalar(ast.IsTruthWithNull, newScalar(ast.UnaryNot, exact))
+		input = newScalar(ast.UnaryNot, newScalar(ast.LogicAnd, in, wrapped))
+		_, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
+		require.True(t, ok)
+
 		unsupported := newScalar(ast.GT, exactColumn, expression.NewStrConst("hello"))
 		input = newScalar(ast.LogicAnd, exact, unsupported)
 		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)

@@ -618,6 +618,23 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 		tk.MustQuery("execute fts_not_in using @fts_value").Check(testkit.Rows())
 		tk.MustExec("deallocate prepare fts_not_in")
 	})
+	t.Run("mixed FTS OR rebinds NOT IN after a NULL parameter", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		tk.MustExec(`prepare fts_or from "explain format='brief' select k2 from t_common force index(ft_cover)
+			where fts_match_word('foo', body) or k2 not in (1, ?)"`)
+		const execute = "execute fts_or using @fts_value"
+		tk.MustExec("set @fts_value = 2")
+		require.Contains(t, tk.MustQuery(execute).String(), "2 IN test.t_common.k2")
+
+		// A mixed OR needs a single index path covering both branches.
+		tk.MustExec("set @fts_value = null")
+		tk.MustMatchErrMsg(execute, `1221.*matching current TiFlash full-text index path`)
+		tk.MustExec("set @fts_value = 3")
+		plan := tk.MustQuery(execute).String()
+		require.Contains(t, plan, "3 IN test.t_common.k2")
+		require.NotContains(t, plan, "2 IN test.t_common.k2")
+		tk.MustExec("deallocate prepare fts_or")
+	})
 }
 
 func setupStarterFTSTest(t *testing.T) {
