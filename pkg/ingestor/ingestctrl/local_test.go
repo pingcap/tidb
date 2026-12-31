@@ -895,6 +895,185 @@ func (f *mockImportClientFactory) create(_ context.Context, storeID uint64) (sst
 
 func (f *mockImportClientFactory) close() {}
 
+type mockPartitionRangeClient struct {
+	sst.ImportSSTClient
+	add    func(context.Context, *sst.AddPartitionRangeRequest) error
+	remove func(context.Context, *sst.RemovePartitionRangeRequest) error
+}
+
+func (c *mockPartitionRangeClient) AddForcePartitionRange(ctx context.Context, req *sst.AddPartitionRangeRequest, _ ...grpc.CallOption) (*sst.AddPartitionRangeResponse, error) {
+	return nil, c.add(ctx, req)
+}
+
+func (c *mockPartitionRangeClient) RemoveForcePartitionRange(ctx context.Context, req *sst.RemovePartitionRangeRequest, _ ...grpc.CallOption) (*sst.RemovePartitionRangeResponse, error) {
+	return nil, c.remove(ctx, req)
+}
+
+func TestForceTableSplitRange(t *testing.T) {
+	synctest.Test(t, testForceTableSplitRange)
+}
+
+func testForceTableSplitRange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stores := []*metapb.Store{
+		{Id: 1, StatusAddress: "tikv-1"},
+		{Id: 2},
+		{Id: 3, StatusAddress: "tiflash", Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tiflash"}}},
+		{Id: 4, StatusAddress: "unavailable"},
+		{Id: 5, StatusAddress: "tikv-5"},
+		{Id: 6, StatusAddress: "tiflash-compute", Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tiflash_compute"}}},
+	}
+	type call struct {
+		storeID  uint64
+		ctx      context.Context
+		keyRange *sst.Range
+		ttl      uint64
+	}
+	addCalls, removeCalls := make(chan call, len(stores)), make(chan call, len(stores))
+	var createdStores []uint64
+	releaseAdds, releaseRemovals := make(chan struct{}), make(chan struct{})
+	local := &Ingestor{importClientFactory: &mockImportClientFactory{
+		// Store 4 simulates a client creation failure.
+		stores: []*metapb.Store{stores[0], stores[1], stores[2], stores[4], stores[5]},
+		createClientFn: func(store *metapb.Store) sst.ImportSSTClient {
+			createdStores = append(createdStores, store.Id)
+			var rpcErr error
+			if store.Id == 1 {
+				rpcErr = errors.New("partition range RPC failed")
+			}
+			return &mockPartitionRangeClient{
+				add: func(ctx context.Context, req *sst.AddPartitionRangeRequest) error {
+					addCalls <- call{store.Id, ctx, req.Range, req.TtlSeconds}
+					<-releaseAdds
+					return rpcErr
+				},
+				remove: func(ctx context.Context, req *sst.RemovePartitionRangeRequest) error {
+					removeCalls <- call{store.Id, ctx, req.Range, 0}
+					<-releaseRemovals
+					return rpcErr
+				},
+			}
+		},
+	}}
+	wantRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
+	// With zero concurrency only one add may start until we release it.
+	var lease *partitionRangeLease
+	go func() {
+		lease = startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency, wantRange, stores)
+	}()
+	synctest.Wait()
+	startedAdds := len(addCalls)
+	close(releaseAdds)
+	synctest.Wait()
+	require.Equal(t, 1, startedAdds)
+	require.NotNil(t, lease)
+	require.Equal(t, []uint64{1, 5}, createdStores)
+	require.Len(t, addCalls, 2)
+	addContexts := make([]context.Context, 0, 2)
+	addedStores := make([]uint64, 0, 2)
+	for range 2 {
+		call := <-addCalls
+		require.Equal(t, wantRange, call.keyRange)
+		require.Equal(t, uint64(3600), call.ttl)
+		require.NoError(t, call.ctx.Err())
+		addContexts = append(addContexts, call.ctx)
+		addedStores = append(addedStores, call.storeID)
+	}
+	require.ElementsMatch(t, []uint64{1, 5}, addedStores)
+	// Removal must reload concurrency so both calls can start together.
+	local.WorkerConcurrency.Store(2)
+	go lease.close(ctx)
+	synctest.Wait()
+	startedRemovals := len(removeCalls)
+	close(releaseRemovals)
+	synctest.Wait()
+	require.Equal(t, 2, startedRemovals)
+	require.NoError(t, ctx.Err())
+	for _, addCtx := range addContexts {
+		require.ErrorIs(t, addCtx.Err(), context.Canceled)
+	}
+	require.Len(t, removeCalls, 2)
+	removedStores := make([]uint64, 0, 2)
+	for range 2 {
+		call := <-removeCalls
+		require.Same(t, ctx, call.ctx)
+		require.NoError(t, call.ctx.Err())
+		require.Equal(t, wantRange, call.keyRange)
+		removedStores = append(removedStores, call.storeID)
+	}
+	require.ElementsMatch(t, []uint64{1, 5}, removedStores)
+}
+
+func TestPartitionRangeLeaseRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		start := time.Now()
+		var adds []*sst.AddPartitionRangeRequest
+		var renewedAfter time.Duration
+		var removed bool
+		releaseRenewal := make(chan struct{})
+		client := &mockPartitionRangeClient{
+			add: func(ctx context.Context, req *sst.AddPartitionRangeRequest) error {
+				adds = append(adds, req)
+				if len(adds) == 2 {
+					renewedAfter = time.Since(start)
+					<-ctx.Done()
+					<-releaseRenewal
+					return ctx.Err()
+				}
+				return nil
+			},
+			remove: func(context.Context, *sst.RemovePartitionRangeRequest) error {
+				removed = true
+				return nil
+			},
+		}
+		// With one worker, the second store waits behind the in-flight renewal.
+		var secondAdds, secondRemovals int
+		second := &mockPartitionRangeClient{
+			add: func(context.Context, *sst.AddPartitionRangeRequest) error {
+				secondAdds++
+				return nil
+			},
+			remove: func(context.Context, *sst.RemovePartitionRangeRequest) error {
+				secondRemovals++
+				return nil
+			},
+		}
+		factory := &mockImportClientFactory{
+			stores: []*metapb.Store{{Id: 1, StatusAddress: "tikv-1"}, {Id: 2, StatusAddress: "tikv-2"}},
+			createClientFn: func(store *metapb.Store) sst.ImportSSTClient {
+				if store.Id == 1 {
+					return client
+				}
+				return second
+			},
+		}
+		keyRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
+		lease := startPartitionRangeLease(ctx, factory, atomic2.NewInt32(1), keyRange, factory.stores)
+		time.Sleep(12 * time.Minute)
+		synctest.Wait()
+
+		// After cancellation, removal must wait for the in-flight renewal RPC to return.
+		go lease.close(ctx)
+		synctest.Wait()
+		removedWhileRenewing := removed
+		close(releaseRenewal)
+		synctest.Wait()
+
+		require.Len(t, adds, 2)
+		require.Equal(t, 12*time.Minute, renewedAfter)
+		require.Equal(t, keyRange, adds[1].Range)
+		require.Equal(t, uint64(3600), adds[1].TtlSeconds)
+		require.False(t, removedWhileRenewing)
+		require.True(t, removed)
+		require.Equal(t, 1, secondAdds, "a queued renewal must not start after cancellation")
+		require.Equal(t, 1, secondRemovals)
+	})
+}
+
 func TestUnsafeImportAndResetTS(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("skip this test on next-gen kernel")

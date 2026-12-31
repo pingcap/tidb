@@ -43,7 +43,6 @@ import (
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestcli"
 	"github.com/pingcap/tidb/pkg/keyspace"
-	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
 	backendkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
@@ -833,141 +832,6 @@ func (local *Backend) CloseEngine(ctx context.Context, cfg *backend.EngineConfig
 	return local.engineMgr.closeEngine(ctx, cfg, engineUUID)
 }
 
-// forceTableSplitRange turns on force_partition_range for importing.
-// See https://github.com/tikv/tikv/pull/18866 for detail.
-// It returns a resetter to turn off.
-func (local *Ingestor) forceTableSplitRange(ctx context.Context,
-	startKey, endKey kv.Key, stores []*metapb.Store) (resetter func()) {
-	subctx, cancel := context.WithCancel(ctx)
-	var wg util.WaitGroupWrapper
-	clients := make([]sst.ImportSSTClient, 0, len(stores))
-	storeAddrs := make([]string, 0, len(stores))
-	const ttlSecond = uint64(3600) // default 1 hour
-	addReq := &sst.AddPartitionRangeRequest{
-		Range: &sst.Range{
-			Start: startKey,
-			End:   endKey,
-		},
-		TtlSeconds: ttlSecond,
-	}
-	removeReq := &sst.RemovePartitionRangeRequest{
-		Range: &sst.Range{
-			Start: startKey,
-			End:   endKey,
-		},
-	}
-
-	for _, store := range stores {
-		if store.StatusAddress == "" || engine.IsTiFlash(store) {
-			continue
-		}
-		importCli, err := local.importClientFactory.create(subctx, store.Id)
-		if err != nil {
-			tidblogutil.Logger(subctx).Warn("create import client failed", zap.Error(err), zap.String("store", store.StatusAddress))
-			continue
-		}
-		clients = append(clients, importCli)
-		storeAddrs = append(storeAddrs, store.StatusAddress)
-	}
-
-	addTableSplitRange := func() {
-		var (
-			firstErr      error
-			mu            sync.Mutex
-			successStores = make([]string, 0, len(clients))
-			failedStores  = make([]string, 0, len(clients))
-		)
-		concurrency := int(local.WorkerConcurrency.Load())
-		if concurrency <= 0 {
-			concurrency = 1
-		}
-		eg, _ := util.NewErrorGroupWithRecoverWithCtx(subctx)
-		eg.SetLimit(concurrency)
-		for i, c := range clients {
-			client, addr := c, storeAddrs[i]
-			eg.Go(func() error {
-				failpoint.InjectCall("AddPartitionRangeForTable")
-				_, err := client.AddForcePartitionRange(subctx, addReq)
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					successStores = append(successStores, addr)
-				} else {
-					failedStores = append(failedStores, addr)
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
-				return nil
-			})
-		}
-		_ = eg.Wait()
-		tidblogutil.Logger(subctx).Info("call AddForcePartitionRange",
-			zap.Strings("success stores", successStores),
-			zap.Strings("failed stores", failedStores),
-			zap.Error(firstErr),
-		)
-	}
-
-	addTableSplitRange()
-	wg.Run(func() {
-		timeout := time.Duration(ttlSecond) * time.Second / 5 // 12min
-		ticker := time.NewTicker(timeout)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-subctx.Done():
-				return
-			case <-ticker.C:
-				addTableSplitRange()
-			}
-		}
-	})
-
-	resetter = func() {
-		cancel()
-		wg.Wait()
-
-		var (
-			firstErr      error
-			mu            sync.Mutex
-			successStores = make([]string, 0, len(clients))
-			failedStores  = make([]string, 0, len(clients))
-		)
-		concurrency := int(local.WorkerConcurrency.Load())
-		if concurrency <= 0 {
-			concurrency = 1
-		}
-		eg, _ := util.NewErrorGroupWithRecoverWithCtx(ctx)
-		eg.SetLimit(concurrency)
-		for i, c := range clients {
-			client, addr := c, storeAddrs[i]
-			eg.Go(func() error {
-				failpoint.InjectCall("RemovePartitionRangeRequest")
-				_, err := client.RemoveForcePartitionRange(ctx, removeReq)
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					successStores = append(successStores, addr)
-				} else {
-					failedStores = append(failedStores, addr)
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
-				return nil
-			})
-		}
-		_ = eg.Wait()
-		tidblogutil.Logger(ctx).Info("call RemoveForcePartitionRange",
-			zap.Strings("success stores", successStores),
-			zap.Strings("failed stores", failedStores),
-			zap.Error(firstErr),
-		)
-	}
-	return resetter
-}
-
 func getRegionSplitKeys(
 	ctx context.Context,
 	engine engineapi.Engine,
@@ -1353,8 +1217,9 @@ func (local *Ingestor) ingestEngine(
 		if err != nil {
 			return err
 		}
-		removeTableSplitRange := local.forceTableSplitRange(ctx, startKey, endKey, stores)
-		defer removeTableSplitRange()
+		lease := startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency,
+			&sst.Range{Start: startKey, End: endKey}, stores)
+		defer lease.close(ctx)
 	}
 
 	if local.PausePDSchedulerScope == config.PausePDSchedulerScopeTable {
