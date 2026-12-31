@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"strings"
 
-	osscredentials "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -34,6 +33,7 @@ import (
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/log"
 	berrors "github.com/pingcap/tidb/br/pkg/errors"
+	"github.com/pingcap/tidb/pkg/objstore/ossstore/ecsmeta"
 	"github.com/pingcap/tidb/pkg/objstore/recording"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
@@ -108,7 +108,7 @@ func NewS3Storage(ctx context.Context, backend *backuppb.S3, opts *storeapi.Opti
 	if strings.Contains(qs.Endpoint, domainAliyun) {
 		cfg.Credentials = aws.NewCredentialsCache(&fallbackCredentialsProvider{
 			primary:  cfg.Credentials,
-			fallback: newOssRAMCredentialsProvider(),
+			fallback: &ossRAMCredentialsProvider{fetch: ecsmeta.NewClient().RAMRoleCredentials},
 		})
 	}
 
@@ -389,30 +389,24 @@ func (p *fallbackCredentialsProvider) Retrieve(ctx context.Context) (aws.Credent
 // instance metadata service. It is kept behind fallbackCredentialsProvider so
 // metadata is queried only after the complete AWS credential chain fails.
 type ossRAMCredentialsProvider struct {
-	provider osscredentials.CredentialsProvider
-}
-
-func newOssRAMCredentialsProvider() aws.CredentialsProvider {
-	// The outer AWS CredentialsCache refreshes this provider based on Expires,
-	// so avoid adding a second credential cache here.
-	return &ossRAMCredentialsProvider{provider: osscredentials.NewEcsRoleCredentialsProviderWithoutRefresh()}
+	fetch func(context.Context) (ecsmeta.Credentials, error)
 }
 
 func (p *ossRAMCredentialsProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
-	cred, err := p.provider.GetCredentials(ctx)
+	cred, err := p.fetch(ctx)
 	if err != nil {
-		log.Warn("failed to get aliyun ram credential", zap.Error(err))
+		// SendCredentials is best-effort. Keep a diagnostic without logging
+		// the provider error, which may contain sensitive metadata.
+		log.Warn("failed to get aliyun ram credential", zap.String("reason", ecsmeta.FailureReason(err)))
 		return aws.Credentials{}, errors.Trace(err)
 	}
-	awsCred := aws.Credentials{
+	// The outer AWS CredentialsCache refreshes this provider based on Expires.
+	return aws.Credentials{
 		AccessKeyID:     cred.AccessKeyID,
 		SecretAccessKey: cred.AccessKeySecret,
 		SessionToken:    cred.SecurityToken,
 		Source:          "AlibabaCloudECSRAMRole",
-	}
-	if cred.Expires != nil {
-		awsCred.CanExpire = true
-		awsCred.Expires = *cred.Expires
-	}
-	return awsCred, nil
+		CanExpire:       true,
+		Expires:         cred.Expiration,
+	}, nil
 }

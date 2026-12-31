@@ -242,7 +242,7 @@ type StatementContext struct {
 	// this cache is set on `StatementContext` because it has to be updated after each statement.
 	distSQLCtxCache struct {
 		init sync.Once
-		dctx *distsqlctx.DistSQLContext
+		dctx atomic.Pointer[distsqlctx.DistSQLContext]
 	}
 
 	// rangerCtxCache is used to persist all variables and tools needed by the `ranger`
@@ -1177,6 +1177,7 @@ func (sc *StatementContext) ResetForRetry() {
 
 	// `TaskID` is reset, we'll need to reset distSQLCtx
 	sc.distSQLCtxCache.init = sync.Once{}
+	sc.distSQLCtxCache.dctx.Store(nil)
 }
 
 // GetExecDetails gets the execution details for the statement.
@@ -1356,10 +1357,16 @@ func (sc *StatementContext) TypeCtxOrDefault() types.Context {
 // the `create` function.
 func (sc *StatementContext) GetOrInitDistSQLFromCache(create func() *distsqlctx.DistSQLContext) *distsqlctx.DistSQLContext {
 	sc.distSQLCtxCache.init.Do(func() {
-		sc.distSQLCtxCache.dctx = create()
+		sc.distSQLCtxCache.dctx.Store(create())
 	})
 
-	return sc.distSQLCtxCache.dctx
+	return sc.distSQLCtxCache.dctx.Load()
+}
+
+// HasCachedDistSQLCtx reports whether this attempt has initialized DistSQL
+// without triggering initialization itself.
+func (sc *StatementContext) HasCachedDistSQLCtx() bool {
+	return sc.distSQLCtxCache.dctx.Load() != nil
 }
 
 // GetOrInitRangerCtxFromCache returns the `RangerContext` inside cache. If it didn't exist, return a new one created by
