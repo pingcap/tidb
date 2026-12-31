@@ -1,0 +1,664 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ddl
+
+import (
+	"context"
+	goerrors "errors"
+	"fmt"
+	"slices"
+
+	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/infoschema"
+	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/metabuild"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
+)
+
+type fkValidator struct {
+	fkGraph
+	job *model.Job
+}
+
+var errOwnerFKSchemaStale = errors.Cause(kv.ErrTxnRetryable.FastGenByArgs("owner FK schema is stale"))
+
+// A stale reverse FK index can omit a new child or point to its old database.
+// Version allocation commits separately, so gaps without a schema diff are safe.
+func ownerFKInfoSchema(jobCtx *jobContext) (infoschemactx.MetaOnlyInfoSchema, error) {
+	is := jobCtx.infoCache.GetLatest()
+	if is == nil {
+		return nil, kv.ErrTxnRetryable.GenWithStackByArgs("owner FK schema unavailable")
+	}
+	if jobCtx.metaMut == nil {
+		return is, nil
+	}
+	metaVer, err := jobCtx.metaMut.GetSchemaVersion()
+	if err != nil {
+		return nil, err
+	}
+	for v := metaVer; v > is.SchemaMetaVersion(); v-- {
+		diff, err := jobCtx.metaMut.GetSchemaDiff(v)
+		if err != nil {
+			return nil, err
+		}
+		if diff != nil {
+			return nil, errors.Trace(errOwnerFKSchemaStale)
+		}
+	}
+	return is, nil
+}
+
+func validateOwnerFK(jobCtx *jobContext, job *model.Job, op fkOp) error {
+	is, err := ownerFKInfoSchema(jobCtx)
+	if err != nil {
+		return err
+	}
+	return validateFK(is, job, op)
+}
+
+func validateFK(is infoschemactx.MetaOnlyInfoSchema, job *model.Job, op fkOp) error {
+	return fkValidator{
+		fkGraph: fkGraph{is},
+		job:     job,
+	}.validate(op)
+}
+
+// fkLookupError carries a retryable metadata failure to the validation boundary.
+type fkLookupError struct {
+	error
+}
+
+// fkError marks a permanent owner-side FK failure so runOneJobStep can cancel
+// or route the job through its action-specific rollback converter.
+type fkError struct {
+	err error
+}
+
+func (e fkError) Error() string { return e.err.Error() }
+func (e fkError) Unwrap() error { return e.err }
+func (e fkError) Cause() error  { return e.err }
+
+func isFKError(err error) bool {
+	var fkErr fkError
+	return goerrors.As(err, &fkErr)
+}
+
+func handleFKError(job *model.Job, entrySchemaState model.SchemaState, err error) error {
+	var fkErr fkError
+	if !goerrors.As(err, &fkErr) {
+		return err
+	}
+	if !job.IsRollingback() && !job.IsCancelled() && !job.IsCancelling() {
+		// Recovery uses StateWriteOnly as a GC checkpoint with no staged schema metadata to undo.
+		staged := entrySchemaState != model.StateNone && entrySchemaState != model.StatePublic &&
+			job.Type != model.ActionRecoverTable && job.Type != model.ActionRecoverSchema
+		if staged {
+			job.SchemaState = entrySchemaState
+		}
+		if staged && job.IsRollbackable() {
+			job.State = model.JobStateCancelling
+		} else {
+			job.State = model.JobStateCancelled
+		}
+	}
+	return fkErr.err
+}
+
+type fkOp interface {
+	isFKOp()
+}
+
+type fkOpAdd struct {
+	schema        string
+	tbl           *model.TableInfo
+	edge          *model.FKInfo // nil checks all outgoing and incoming edges on CREATE TABLE.
+	fkCheck       bool
+	checkChildIdx bool
+}
+
+type fkOpDrop struct {
+	action  model.ActionType
+	ctx     context.Context // Used to expand schema for DROP DATABASE.
+	schema  ast.CIStr
+	targets []ast.Ident
+	fkCheck bool
+}
+
+type fkOpIsolate struct {
+	action model.ActionType
+	schema string
+	tbl    *model.TableInfo
+}
+
+type fkOpRecover struct {
+	schema string
+	info   *model.RecoverTableInfo
+	snap   meta.Reader
+}
+
+type fkOpDropCol struct {
+	schema string
+	tbl    *model.TableInfo
+	col    string
+}
+
+type fkOpDropIdx struct {
+	schema      string
+	tbl         *model.TableInfo
+	idx         *model.IndexInfo
+	projectCols func([]ast.CIStr)
+}
+
+func (fkOpAdd) isFKOp()     {}
+func (fkOpDrop) isFKOp()    {}
+func (fkOpIsolate) isFKOp() {}
+func (fkOpRecover) isFKOp() {}
+func (fkOpDropCol) isFKOp() {}
+func (fkOpDropIdx) isFKOp() {}
+
+func (v fkValidator) validate(op fkOp) error {
+	var err error
+	switch op := op.(type) {
+	case fkOpAdd:
+		err = v.validateAdd(op)
+	case fkOpDrop:
+		err = v.validateDrop(op)
+	case fkOpIsolate:
+		err = v.validateLifecycle(op.schema, op.tbl, op.action)
+	case fkOpRecover:
+		err = v.validateRecovery(op.schema, op.info, op.snap)
+	case fkOpDropCol:
+		err = v.validateDropColumn(op.schema, op.tbl, op.col)
+	case fkOpDropIdx:
+		err = v.validateDropIndex(op.schema, op.tbl, op.idx, op.projectCols)
+	default:
+		err = errors.Errorf("unknown foreign key operation %T", op)
+	}
+	var lookup fkLookupError
+	if goerrors.As(err, &lookup) {
+		return lookup.error
+	}
+	if err == nil || v.job == nil {
+		return err
+	}
+	return fkError{err: err}
+}
+
+func (v fkValidator) validateAdd(op fkOpAdd) error {
+	if op.edge == nil {
+		if vardef.EnableForeignKey.Load() {
+			for _, fk := range op.tbl.ForeignKeys {
+				if fk.Version < model.FKVersion1 {
+					continue
+				}
+				if err := v.validateEdge(op.schema, op.tbl, fk, op.fkCheck); err != nil {
+					return err
+				}
+			}
+		}
+		return v.validateIncoming(op.schema, op.tbl)
+	}
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	if err := v.validateEdge(op.schema, op.tbl, op.edge, op.fkCheck); err != nil {
+		return err
+	}
+	if op.checkChildIdx &&
+		!hasSupportingIndex(op.tbl, op.tbl.Indices, op.edge.Cols, fkIndexMatchForJob(v.job)) {
+		return errors.Errorf(
+			"Failed to add the foreign key constraint. Missing index for '%s' foreign key columns "+
+				"in the table '%s'", op.edge.Name, op.tbl.Name,
+		)
+	}
+	return nil
+}
+
+func (v fkValidator) validateIncoming(schema string, t *model.TableInfo) error {
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	for _, ref := range v.incomingRefs(schema, t.Name.L) {
+		child, fk, err := v.childConstraint(ref)
+		if err != nil {
+			return err
+		}
+		if fk == nil {
+			continue
+		}
+		if err := checkTableForeignKey(t, child, fk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v fkValidator) validateRecovery(
+	schema string, recoverInfo *model.RecoverTableInfo, snapshotMeta meta.Reader,
+) error {
+	tbInfo := recoverInfo.TableInfo
+	for _, fk := range tbInfo.ForeignKeys {
+		if fk.Version < model.FKVersion1 {
+			continue
+		}
+		// A legacy submitter may already have renamed the table in the job.
+		// Only the original metadata can distinguish a rewritten self-reference
+		// from an external reference to the new name.
+		if recoverInfo.OldSchemaName == "" || recoverInfo.OldTableName == "" || recoverInfo.SnapshotTS == 0 {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				"recover/flashback table without original table metadata")
+		}
+		if recoverInfo.OldTableName == tbInfo.Name.L {
+			break
+		}
+		originalTable, err := snapshotMeta.GetTable(recoverInfo.SchemaID, tbInfo.ID)
+		if err != nil {
+			if meta.ErrDBNotExists.Equal(err) {
+				return err
+			}
+			return fkLookupError{err}
+		}
+		if originalTable == nil {
+			return infoschema.ErrTableNotExists.GenWithStackByArgs(recoverInfo.OldSchemaName, recoverInfo.OldTableName)
+		}
+		if originalTable.Name.L != recoverInfo.OldTableName {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				"recover/flashback table with mismatched original table metadata")
+		}
+		for _, originalFK := range originalTable.ForeignKeys {
+			if originalFK.Version >= model.FKVersion1 &&
+				(originalFK.RefSchema.L != recoverInfo.OldSchemaName || originalFK.RefTable.L != originalTable.Name.L) {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+					"recover/flashback table with foreign keys")
+			}
+		}
+		break
+	}
+	// A standalone recovery cannot prove that an external FK endpoint still
+	// identifies the same table or that rows on both sides still match.
+	for _, fk := range tbInfo.ForeignKeys {
+		if fk.Version >= model.FKVersion1 &&
+			(fk.RefSchema.L != schema || fk.RefTable.L != tbInfo.Name.L) {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				"recover/flashback table with foreign keys")
+		}
+	}
+	live, err := v.hasLiveIncomingRef(schema, tbInfo.Name.L)
+	if err != nil {
+		return err
+	}
+	if live {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("recover/flashback table referenced by foreign keys")
+	}
+	return nil
+}
+
+func (v fkValidator) validateEdge(
+	schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool,
+) error {
+	var referTblInfo *model.TableInfo
+	if fk.RefSchema.L == schema && fk.RefTable.L == tbInfo.Name.L {
+		same := true
+		for i, col := range fk.Cols {
+			if col.L != fk.RefCols[i].L {
+				same = false
+				break
+			}
+		}
+		if same {
+			// A self-reference must use different columns.
+			return infoschema.ErrCannotAddForeign
+		}
+		referTblInfo = tbInfo
+	} else {
+		referTable, err := v.relatedTable(fk.RefSchema, fk.RefTable)
+		if err != nil {
+			if !isFKTableMissing(err) {
+				return err
+			}
+			if !fkCheck {
+				return nil
+			}
+			return infoschema.ErrForeignKeyCannotOpenParent.GenWithStackByArgs(fk.RefTable.O)
+		}
+		referTblInfo = referTable
+	}
+	return checkTableForeignKey(referTblInfo, tbInfo, fk)
+}
+
+func checkFKTableEligibility(tbl *model.TableInfo, asParent bool) error {
+	if tbl.TempTableType != model.TempTableNone {
+		return infoschema.ErrCannotAddForeign
+	}
+	if asParent && tbl.TTLInfo != nil {
+		return dbterror.ErrUnsupportedTTLReferencedByFK
+	}
+	if tbl.GetPartitionInfo() != nil {
+		return infoschema.ErrForeignKeyOnPartitioned
+	}
+	return nil
+}
+
+func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.FKInfo) error {
+	if err := checkFKTableEligibility(referTblInfo, true); err != nil {
+		return err
+	}
+	if err := checkFKTableEligibility(tblInfo, false); err != nil {
+		return err
+	}
+
+	for i := range fkInfo.RefCols {
+		refCol := model.FindColumnInfo(referTblInfo.Columns, fkInfo.RefCols[i].L)
+		if refCol == nil {
+			return infoschema.ErrForeignKeyNoColumnInParent.GenWithStackByArgs(
+				fkInfo.RefCols[i], fkInfo.Name, fkInfo.RefTable,
+			)
+		}
+		if refCol.IsVirtualGenerated() {
+			return infoschema.ErrForeignKeyCannotUseVirtualColumn.GenWithStackByArgs(fkInfo.Name, fkInfo.RefCols[i])
+		}
+		col := model.FindColumnInfo(tblInfo.Columns, fkInfo.Cols[i].L)
+		if col == nil {
+			return dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(fkInfo.Cols[i])
+		}
+		if col.GetType() != refCol.GetType() || mysql.HasUnsignedFlag(col.GetFlag()) != mysql.HasUnsignedFlag(refCol.GetFlag()) ||
+			col.GetCharset() != refCol.GetCharset() || col.GetCollate() != refCol.GetCollate() {
+			return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(col.Name, refCol.Name, fkInfo.Name)
+		}
+	}
+	if !hasSupportingIndex(referTblInfo, referTblInfo.Indices, fkInfo.RefCols, fkIndexPublic) {
+		return infoschema.ErrForeignKeyNoIndexInParent.GenWithStackByArgs(fkInfo.Name, fkInfo.RefTable)
+	}
+	return nil
+}
+
+func isAcceptableForeignKeyColumnChange(newCol, originalCol, relatedCol *model.ColumnInfo) bool {
+	switch newCol.GetType() {
+	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
+		// For integer data types, value from GetFlen indicates the minimum display width and is unrelated to the range of values a type can store.
+		// We don't have to prevent the length change. See: https://dev.mysql.com/doc/refman/8.0/en/numeric-type-syntax.html
+		return true
+	}
+
+	if newCol.GetFlen() < relatedCol.GetFlen() {
+		return false
+	}
+	if newCol.GetFlen() < originalCol.GetFlen() {
+		return false
+	}
+	if newCol.GetType() == mysql.TypeNewDecimal {
+		if newCol.GetFlen() != originalCol.GetFlen() || newCol.GetDecimal() != originalCol.GetDecimal() {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (v fkValidator) validateDropIndex(
+	schema string,
+	t *model.TableInfo,
+	idx *model.IndexInfo,
+	projectCols func([]ast.CIStr),
+) error {
+	// Rollback can remove a staged index that was never available for enforcement.
+	if !vardef.EnableForeignKey.Load() || idx.State != model.StatePublic {
+		return nil
+	}
+	remaining := slices.DeleteFunc(slices.Clone(t.Indices), func(other *model.IndexInfo) bool {
+		return other.ID == idx.ID
+	})
+	edges, err := v.liveTableEdges(schema, t.Name.L, t.ForeignKeys)
+	if err != nil {
+		return err
+	}
+	for _, edge := range edges {
+		cols := edge.cols
+		if edge.child != nil && projectCols != nil {
+			cols = slices.Clone(cols)
+			projectCols(cols)
+		}
+		if model.IsIndexPrefixCoveredForForeignKey(t, idx, cols...) &&
+			!hasSupportingIndex(t, remaining, cols, fkIndexPublic) {
+			return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idx.Name)
+		}
+	}
+	return nil
+}
+
+func (v fkValidator) validateDropColumn(schema string, t *model.TableInfo, col string) error {
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	edges, err := v.liveTableEdges(schema, t.Name.L, t.ForeignKeys)
+	if err != nil {
+		return err
+	}
+	for _, edge := range edges {
+		for _, c := range edge.cols {
+			if c.L != col {
+				continue
+			}
+			if edge.child != nil {
+				return dbterror.ErrFkColumnCannotDropChild.GenWithStackByArgs(
+					col, edge.name, edge.child.ChildTable,
+				)
+			}
+			return dbterror.ErrFkColumnCannotDrop.GenWithStackByArgs(col, edge.name)
+		}
+	}
+	return nil
+}
+
+func (v fkValidator) validateLifecycle(schema string, t *model.TableInfo, action model.ActionType) error {
+	var violation error
+	switch action {
+	case model.ActionExchangeTablePartition:
+		// Exchange also rejects legacy, syntax-only foreign keys.
+		violation = dbterror.ErrPartitionExchangeForeignKey.GenWithStackByArgs(t.Name)
+		if len(t.ForeignKeys) > 0 {
+			return violation
+		}
+	case model.ActionAlterTablePartitioning:
+		violation = infoschema.ErrForeignKeyOnPartitioned
+		if slices.ContainsFunc(t.ForeignKeys, func(f *model.FKInfo) bool {
+			return f.Version >= model.FKVersion1
+		}) {
+			return violation
+		}
+	case model.ActionAlterTTLInfo:
+		violation = dbterror.ErrUnsupportedTTLReferencedByFK
+	}
+	live, err := v.hasLiveIncomingRef(schema, t.Name.L)
+	if err != nil {
+		return err
+	}
+	if live {
+		return violation
+	}
+	return nil
+}
+
+func (v fkValidator) validateDrop(op fkOpDrop) error {
+	if !op.fkCheck || !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	if op.schema.L != "" {
+		tables, err := v.is.SchemaSimpleTableInfos(op.ctx, op.schema)
+		if err != nil {
+			return fkLookupError{err}
+		}
+		op.targets = make([]ast.Ident, 0, len(tables))
+		for _, t := range tables {
+			op.targets = append(op.targets, ast.Ident{Schema: op.schema, Name: t.Name})
+		}
+	}
+	name, ref, err := v.firstExternalIncoming(op.targets)
+	if err != nil {
+		return fkLookupError{err}
+	}
+	if ref == nil {
+		return nil
+	}
+	if op.action == model.ActionTruncateTable {
+		constraint := fmt.Sprintf("`%s`.`%s` CONSTRAINT `%s`",
+			ref.ChildSchema, ref.ChildTable, ref.ChildFKName)
+		return dbterror.ErrTruncateIllegalForeignKey.GenWithStackByArgs(constraint)
+	}
+	return dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(name, ref.ChildFKName, ref.ChildTable)
+}
+
+func checkFKDupName(tbInfo *model.TableInfo, fkName ast.CIStr) error {
+	for _, fkInfo := range tbInfo.ForeignKeys {
+		if fkName.L == fkInfo.Name.L {
+			return dbterror.ErrFkDupName.GenWithStackByArgs(fkName.O)
+		}
+	}
+	return nil
+}
+
+func buildFKInfo(
+	fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef, cols []*table.Column,
+) (*model.FKInfo, error) {
+	if len(keys) != len(refer.IndexPartSpecifications) {
+		return nil, infoschema.ErrForeignKeyNotMatch.GenWithStackByArgs(
+			fkName, "Key reference and table reference don't match",
+		)
+	}
+	if err := checkTooLongForeignKey(fkName); err != nil {
+		return nil, err
+	}
+	if err := checkTooLongSchema(refer.Table.Schema); err != nil {
+		return nil, err
+	}
+	if err := checkTooLongTable(refer.Table.Name); err != nil {
+		return nil, err
+	}
+
+	baseCols := make(map[string]struct{})
+	for _, col := range cols {
+		if col.IsGenerated() && col.GeneratedStored {
+			for name := range col.Dependences {
+				baseCols[name] = struct{}{}
+			}
+		}
+	}
+
+	fkInfo := &model.FKInfo{
+		Name:      fkName,
+		RefSchema: refer.Table.Schema,
+		RefTable:  refer.Table.Name,
+		Cols:      make([]ast.CIStr, len(keys)),
+	}
+	if vardef.EnableForeignKey.Load() {
+		fkInfo.Version = model.FKVersion1
+	}
+
+	for i, key := range keys {
+		col := table.FindCol(cols, key.Column.Name.O)
+		if col == nil {
+			return nil, dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(key.Column.Name)
+		}
+		if col.IsGenerated() {
+			if !col.GeneratedStored {
+				return nil, infoschema.ErrForeignKeyCannotUseVirtualColumn.GenWithStackByArgs(
+					fkInfo.Name.O, col.Name.O,
+				)
+			}
+
+			switch refer.OnUpdate.ReferOpt {
+			case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				//nolint: gosec
+				opt := "ON UPDATE " + refer.OnUpdate.ReferOpt.String()
+				err := dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
+				return nil, err
+			}
+			switch refer.OnDelete.ReferOpt {
+			case ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				//nolint: gosec
+				opt := "ON DELETE " + refer.OnDelete.ReferOpt.String()
+				err := dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
+				return nil, err
+			}
+		} else if _, ok := baseCols[col.Name.L]; ok {
+			switch refer.OnUpdate.ReferOpt {
+			case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				return nil, infoschema.ErrCannotAddForeign
+			}
+			switch refer.OnDelete.ReferOpt {
+			case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				return nil, infoschema.ErrCannotAddForeign
+			}
+		}
+		if mysql.HasNotNullFlag(col.GetFlag()) &&
+			(refer.OnDelete.ReferOpt == ast.ReferOptionSetNull ||
+				refer.OnUpdate.ReferOpt == ast.ReferOptionSetNull) {
+			return nil, infoschema.ErrForeignKeyColumnNotNull.GenWithStackByArgs(col.Name.O, fkName)
+		}
+		fkInfo.Cols[i] = key.Column.Name
+	}
+
+	fkInfo.RefCols = make([]ast.CIStr, len(refer.IndexPartSpecifications))
+	for i, key := range refer.IndexPartSpecifications {
+		if err := checkTooLongColumn(key.Column.Name); err != nil {
+			return nil, err
+		}
+		fkInfo.RefCols[i] = key.Column.Name
+	}
+
+	fkInfo.OnDelete = int(refer.OnDelete.ReferOpt)
+	fkInfo.OnUpdate = int(refer.OnUpdate.ReferOpt)
+
+	return fkInfo, nil
+}
+
+func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) error {
+	for _, fk := range tbInfo.ForeignKeys {
+		if fk.Version < model.FKVersion1 {
+			continue
+		}
+		if hasSupportingIndex(tbInfo, tbInfo.Indices, fk.Cols, fkIndexAny) {
+			continue
+		}
+		idxName := fk.Name
+		if tbInfo.FindIndexByName(idxName.L) != nil {
+			return dbterror.ErrDupKeyName.GenWithStack("duplicate key name %s", fk.Name.O)
+		}
+		keys := make([]*ast.IndexPartSpecification, 0, len(fk.Cols))
+		for _, col := range fk.Cols {
+			keys = append(keys, &ast.IndexPartSpecification{
+				Column: &ast.ColumnName{Name: col},
+				Length: types.UnspecifiedLength,
+			})
+		}
+		idxInfo, err := BuildIndexInfo(
+			ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, nil, model.StatePublic,
+		)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		idxInfo.ID = AllocateIndexID(tbInfo)
+		tbInfo.Indices = append(tbInfo.Indices, idxInfo)
+	}
+	return nil
+}

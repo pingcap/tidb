@@ -138,7 +138,14 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
-			err = checkDropTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, args)
+			err = validateOwnerFK(jobCtx, job, fkOpDrop{
+				action:  job.Type,
+				fkCheck: args.FKCheck,
+				targets: []ast.Ident{{
+					Schema: ast.NewCIStr(job.SchemaName),
+					Name:   ast.NewCIStr(job.TableName),
+				}},
+			})
 			if err != nil {
 				return ver, err
 			}
@@ -291,11 +298,11 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	}
 	var snapshotMeta meta.Reader = meta.NewReader(w.store.GetSnapshot(kv.NewVersion(recoverInfo.SnapshotTS)))
 	failpoint.InjectCall("recoverTableForeignKeySnapshot", recoverInfo, &snapshotMeta)
-	if err = checkRecoverTableForeignKeys(jobCtx.infoCache.GetLatest(), job.SchemaName, recoverInfo, snapshotMeta); err != nil {
-		// Keep transient snapshot failures retryable by the owner.
-		if isPermanentRecoverTableForeignKeyError(err) {
-			job.State = model.JobStateCancelled
-		}
+	if err = validateOwnerFK(jobCtx, job, fkOpRecover{
+		schema: job.SchemaName,
+		info:   recoverInfo,
+		snap:   snapshotMeta,
+	}); err != nil {
 		return ver, errors.Trace(err)
 	}
 
@@ -764,7 +771,14 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	}
 	// Copy the old tableInfo for later usage.
 	oldTblInfo := tblInfo.Clone()
-	err = checkTruncateTableHasForeignKeyReferredInOwner(jobCtx.infoCache, job, tblInfo, args.FKCheck)
+	err = validateOwnerFK(jobCtx, job, fkOpDrop{
+		action:  job.Type,
+		fkCheck: args.FKCheck,
+		targets: []ast.Ident{{
+			Schema: ast.NewCIStr(job.SchemaName),
+			Name:   tblInfo.Name,
+		}},
+	})
 	if err != nil {
 		return ver, err
 	}
@@ -1095,7 +1109,6 @@ func (w *worker) onShardRowID(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	}
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)

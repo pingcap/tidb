@@ -757,3 +757,44 @@ func TestCreateExistingReadOnlySchemaWithMixedVersions(t *testing.T) {
 	require.True(t, infoschema.ErrDatabaseExists.Equal(err), "%v", err)
 	require.Equal(t, model.JobStateCancelled, job.State)
 }
+
+func TestOwnerFKSchemaStaleBackoff(t *testing.T) {
+	defer vardef.SetDDLErrorCountLimit(vardef.GetDDLErrorCountLimit())
+	vardef.SetDDLErrorCountLimit(1)
+
+	for _, action := range []model.ActionType{
+		model.ActionCreateTable, model.ActionCreateTables,
+		model.ActionDropTable, model.ActionTruncateTable, model.ActionAddForeignKey,
+	} {
+		t.Run(action.String(), func(t *testing.T) {
+			job := &model.Job{Type: action, State: model.JobStateRunning}
+			if action == model.ActionDropTable {
+				job.SchemaState = model.StatePublic
+			}
+			staleErr := errors.Trace(errOwnerFKSchemaStale)
+			retryable := isRetryableJobError(staleErr, job.ErrorCount)
+			require.False(t, retryable)
+			require.True(t, shouldWaitBeforeRetry(job, staleErr, retryable, false))
+
+			w := &worker{ddlCtx: &ddlCtx{}}
+			require.ErrorIs(t, w.countForError(&jobContext{}, job, staleErr), errOwnerFKSchemaStale)
+			require.Zero(t, job.ErrorCount)
+			require.Equal(t, model.JobStateRunning, job.State)
+
+			retryable = isRetryableJobError(kv.ErrTxnRetryable, job.ErrorCount)
+			require.False(t, retryable)
+			require.False(t, shouldWaitBeforeRetry(job, kv.ErrTxnRetryable, retryable, false))
+		})
+	}
+}
+
+// OnCreateTablesForTest runs the batch create step with a controlled owner schema cache.
+func OnCreateTablesForTest(cache *infoschema.InfoCache, m *meta.Mutator, job *model.Job) error {
+	w := &worker{ddlCtx: &ddlCtx{}}
+	jobCtx := &jobContext{infoCache: cache, metaMut: m}
+	_, err := w.onCreateTables(jobCtx, job)
+	if err != nil && job.IsRunning() {
+		return w.countForError(jobCtx, job, err)
+	}
+	return err
+}
