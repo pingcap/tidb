@@ -45,6 +45,9 @@ start go-sizeof-audit python3 -I scripts/go-sizeof-audit.py $master
 start go-blocking-audit python3 -I scripts/go-blocking-audit.py --check
 start go-lock-audit env -C crates python3 ../scripts/go-lock-audit.py --check
 start go-shape-audit python3 -I scripts/go-shape-audit.py $master
+start go-size-audit python3 -I scripts/go-size-audit.py $master
+start go-size-audit-test python3 -I scripts/tests/test_go_size_audit.py
+start generate-errno python3 -I scripts/generate-errno.py $master --check
 start go-copy-audit python3 -I scripts/go-copy-audit.py $master
 start go-copy-audit-test python3 -I scripts/tests/test_go_copy_audit.py
 start go-metric-audit python3 -I scripts/go-metric-audit.py $master --check
