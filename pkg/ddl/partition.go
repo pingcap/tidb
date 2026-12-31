@@ -4274,6 +4274,16 @@ func (w *reorgPartitionWorker) BackfillData(_ context.Context, handleRange reorg
 				// OK to only do txn.Set() for the new partition, and defer creating the indexes,
 				// since any DML changes the record it will also update or create the indexes,
 				// by doing RemoveRecord+UpdateRecord
+				//
+				// AddRecord may encode the row differently than it was read. Copy the exact
+				// bytes, so that this row is recognized as already backfilled if it is read
+				// again, either by a later batch of the same scan (SHARD_ROW_ID_BITS can place
+				// the new _tidb_rowid ahead of it) or when a batch is redone.
+				newRow, err := txn.GetMemBuffer().Get(ctx, tablecodec.EncodeRecordKey(pt.RecordPrefix(), h))
+				if err != nil {
+					return errors.Trace(err)
+				}
+				prr.vals = newRow.Value
 			}
 			err = txn.Set(key, prr.vals)
 			if err != nil {

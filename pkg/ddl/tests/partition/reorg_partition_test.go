@@ -1338,3 +1338,62 @@ func TestReorgPartitionGlobalIndexNonTouchedAfterDropped(t *testing.T) {
 	// A missing global index entry would also stop the unique constraint from being enforced.
 	tk.MustContainErrMsg(`insert into t values (31,300)`, "Duplicate entry")
 }
+
+func TestReorgPartitionRescansReallocatedRowID(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	setup := testkit.NewTestKit(t, store)
+	for name, value := range map[string]int{"tidb_ddl_reorg_batch_size": 32, "tidb_ddl_reorg_worker_cnt": 1} {
+		old := setup.MustQuery("select @@global." + name).Rows()[0][0]
+		t.Cleanup(func() { setup.MustExec(fmt.Sprintf("set global %s = %v", name, old)) })
+		setup.MustExec(fmt.Sprintf("set global %s = %d", name, value))
+	}
+
+	oldChecksum := setup.MustQuery("select @@global.tidb_enable_row_level_checksum").Rows()[0][0]
+	t.Cleanup(func() { setup.MustExec(fmt.Sprintf("set global tidb_enable_row_level_checksum = %v", oldChecksum)) })
+	for _, tc := range []struct {
+		name      string
+		checksum  bool
+		addColumn bool
+	}{
+		{name: "checksum off"},
+		{name: "checksum on", checksum: true},
+		{name: "add column", addColumn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The DDL worker uses the global setting. A fresh session also picks it up for DML.
+			testkit.NewTestKitWithSession(t, store, setup.Session()).MustExec(
+				fmt.Sprintf("set global tidb_enable_row_level_checksum = %t", tc.checksum))
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_opt_write_row_id = 1")
+			require.Equal(t, tc.checksum, tk.Session().GetSessionVars().IsRowLevelChecksumEnabled())
+			tk.MustExec("drop table if exists t, tx")
+			tk.MustExec("create table t (a int, b int, key ia(a)) shard_row_id_bits = 4 partition by range (b) " +
+				"(partition p0 values less than (10), partition p1 values less than (20))")
+			tk.MustExec("create table tx (a int, b int, key ia(a)) shard_row_id_bits = 4")
+			tk.MustExec("insert into t (_tidb_rowid, a, b) values (1, 0, 1)")
+
+			// The first batch in p1 contains handles 1..32. Only handle 1 collides with p0.
+			for i := 1; i <= 32; i++ {
+				tk.MustExec("insert into tx (_tidb_rowid, a, b) values (?, ?, 11)", i, i)
+			}
+			// Put the last row in shard 1. With sharding disabled for future allocations,
+			// the replacement handle will be after 32 but before this last row. This
+			// forces the next batch to read the reallocated row again.
+			tk.MustExec("insert into tx (_tidb_rowid, a, b) values (?, 33, 11)", int64(1)<<59|33)
+			tk.MustExec("alter table t exchange partition p1 with table tx with validation")
+			tk.MustExec("alter table t shard_row_id_bits = 0")
+			if tc.addColumn {
+				// Re-encoding materializes the default even when checksums are disabled.
+				tk.MustExec("alter table t add column c int not null default 7")
+			}
+			const allRows = "select * from t use index() order by a, b"
+			before := tk.MustQuery(allRows).Rows()
+			require.Len(t, before, 34)
+			tk.MustExec("alter table t reorganize partition p0, p1 into (partition p01 values less than (20))")
+			require.Equal(t, before, tk.MustQuery("select * from t partition(p01) use index() order by a, b").Rows())
+			require.Equal(t, before, tk.MustQuery("select * from t force index(ia) order by a, b").Rows())
+			tk.MustExec("admin check table t")
+		})
+	}
+}
