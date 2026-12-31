@@ -8403,6 +8403,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-grpc-transport",
  "tidb-jemalloc",
  "tidb-pd-client",
  "tidb-proto",

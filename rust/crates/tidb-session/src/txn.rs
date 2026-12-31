@@ -1103,15 +1103,21 @@ impl Session {
         self.txn_info_schema_version()
     }
 
-    /// Go `TxnManager.GetTxnInfoSchema`: the active transaction's schema.
+    /// `GetTxnInfoSchema().SchemaMetaVersion()`.
     pub fn txn_info_schema_version(&self) -> Result<i64, DriverError> {
+        self.with_txn_info_schema(SessionExtendedInfoSchema::schema_meta_version)
+    }
+
+    /// `f` over Go `TxnManager.GetTxnInfoSchema()`: the active transaction's
+    /// schema.
+    pub(crate) fn with_txn_info_schema<T>(&self, f: impl FnOnce(&SessionExtendedInfoSchema) -> T) -> Result<T, DriverError> {
         if let Some((_, schema)) = &self.snapshot_schema {
-            return Ok(schema.schema_meta_version());
+            return Ok(f(schema));
         }
         if let Some((_, read)) = self.txn_ctx.as_ref().and_then(|ctx| ctx.stale.as_ref()) {
-            return Ok(read.catalog.schema_meta_version());
+            return Ok(f(&read.catalog));
         }
-        Ok(self.lock_catalog()?.schema_meta_version())
+        Ok(f(&*self.lock_catalog()?))
     }
 
     /// Go `vars.SnapshotTS = ts` and `vars.SnapshotInfoschema = schema`.

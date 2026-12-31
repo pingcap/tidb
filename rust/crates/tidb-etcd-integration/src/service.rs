@@ -60,22 +60,6 @@ pub enum Call<'a> {
 /// serves it; its error is the member's answer.
 pub(crate) type Interceptor = Arc<dyn Fn(Call<'_>, Option<Duration>) -> Result<(), Status> + Send + Sync>;
 
-/// The time a caller gives a request: gRPC's `grpc-timeout` header.
-fn timeout(metadata: &MetadataMap) -> Option<Duration> {
-    let header = metadata.get("grpc-timeout")?.to_str().ok()?;
-    let (value, unit) = header.split_at_checked(header.len().checked_sub(1)?)?;
-    let value = value.parse().ok()?;
-    Some(match unit {
-        "H" => Duration::from_secs(value * 3600),
-        "M" => Duration::from_secs(value * 60),
-        "S" => Duration::from_secs(value),
-        "m" => Duration::from_millis(value),
-        "u" => Duration::from_micros(value),
-        "n" => Duration::from_nanos(value),
-        _ => return None,
-    })
-}
-
 impl Member {
     pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|error| error.into_inner())
@@ -96,7 +80,7 @@ impl Member {
     fn intercept(&self, call: Call<'_>, metadata: &MetadataMap) -> Result<(), Status> {
         let interceptor = self.interceptor.lock().unwrap_or_else(|error| error.into_inner()).clone();
         // An interceptor may block, or be a client of this member.
-        interceptor.map_or(Ok(()), |intercept| tokio::task::block_in_place(|| intercept(call, timeout(metadata))))
+        interceptor.map_or(Ok(()), |intercept| tokio::task::block_in_place(|| intercept(call, tidb_grpc_transport::grpc_timeout(metadata.as_ref()))))
     }
 
     /// etcd's lessor loop.

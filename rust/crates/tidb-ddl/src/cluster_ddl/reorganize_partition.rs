@@ -122,7 +122,7 @@ impl<E: ExecutorStore> StatementRun<'_, E> {
         self.reorganize_partition_job(
             ActionType::ACTION_ALTER_TABLE_PARTITIONING,
             (&schema, &meta),
-            partition_names(&old),
+            old.partition_names(),
             part_info,
         )?;
         self.append_statistics_outdated("new");
@@ -174,7 +174,7 @@ impl<E: ExecutorStore> StatementRun<'_, E> {
                 return Err(tidb_dbterror::ERR_DROP_LAST_PARTITION.gen_with_stack_by_args(&[]).into());
             }
         }
-        self.reorganize_partitions(ident, &partition_names(partition), &PartitionSpec { num, ..*spec })
+        self.reorganize_partitions(ident, &partition.partition_names(), &PartitionSpec { num, ..*spec })
     }
 
     /// Go `executor.ReorganizePartitions`: the partitions `names` replaced by
@@ -237,7 +237,7 @@ impl<E: ExecutorStore> StatementRun<'_, E> {
         };
         let mut partition = partition.read().clone();
         refuse_affinity(&meta, "REMOVE PARTITIONING")?;
-        let part_names = partition_names(&partition);
+        let part_names = partition.partition_names();
         partition.partition_type = tidb_ast::PartitionType::NONE;
         meta.partition = Some(GoShared::new(partition));
         let collapsed = [tidb_ast::PartitionDefinition {
@@ -290,16 +290,6 @@ impl<E: ExecutorStore> StatementRun<'_, E> {
             ),
         );
     }
-}
-
-/// The names of every partition of `partition`.
-fn partition_names(partition: &PartitionInfo) -> Vec<String> {
-    partition
-        .definitions
-        .snapshot()
-        .iter()
-        .map(|definition| definition.name.lowercase().to_owned())
-        .collect()
 }
 
 /// Go `checkReorgPartitionNames`.

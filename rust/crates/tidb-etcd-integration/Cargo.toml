@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+tidb-grpc-transport = { path = "../tidb-grpc-transport" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-proto = { path = "../tidb-proto" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

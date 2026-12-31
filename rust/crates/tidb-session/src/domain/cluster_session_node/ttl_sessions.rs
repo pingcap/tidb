@@ -38,9 +38,7 @@ impl tidb_ttl::session::SessionContext for ClusterStatsSessionContext {
             if !session.session.in_transaction() {
                 return Ok(session.node.domain().catalog.get_latest());
             }
-            let catalog = session.session.shared_catalog();
-            let catalog = catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(Arc::new(catalog.clone()))
+            Ok(Arc::new(session.session.with_txn_info_schema(Clone::clone)?))
         })
         .expect("a pooled system session is open")
     }

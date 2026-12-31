@@ -52,7 +52,7 @@ pub(crate) fn midnight(day: NaiveDate) -> DateTime<Local> {
 /// `pi == nil || pi.Definitions == nil`.
 pub(crate) fn partition_names(tb_info: &TableInfo) -> Vec<String> {
     tb_info.get_partition_info().map_or_else(Vec::new, |pi| {
-        pi.read().definitions.map_visible(|definition| definition.name.lowercase().to_owned())
+        pi.read().partition_names()
     })
 }
 

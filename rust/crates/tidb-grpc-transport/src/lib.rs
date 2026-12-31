@@ -357,8 +357,9 @@ impl Slot {
 
 /// Tonic encodes per-RPC deadlines in the gRPC timeout header. Enforce
 /// the same response-header deadline locally even if the peer is silent.
-fn grpc_timeout(req: &Request<Body>) -> Option<Duration> {
-    let value = req.headers().get("grpc-timeout")?.to_str().ok()?;
+#[must_use]
+pub fn grpc_timeout(headers: &hyper::HeaderMap) -> Option<Duration> {
+    let value = headers.get("grpc-timeout")?.to_str().ok()?;
     if !(2..=9).contains(&value.len()) {
         return None;
     }
@@ -395,7 +396,7 @@ fn channel(slot: Slot) -> Channel {
         call: Arc::new(move |req| {
             let slot = Arc::clone(&calls);
             Box::pin(async move {
-                let response = match grpc_timeout(&req) {
+                let response = match grpc_timeout(req.headers()) {
                     None => slot.send(req).await,
                     Some(timeout) => tokio::select! {
                         biased;
