@@ -40,6 +40,8 @@ type fkValidator struct {
 	job *model.Job
 }
 
+var errOwnerFKSchemaStale = errors.Cause(kv.ErrTxnRetryable.FastGenByArgs("owner FK schema is stale"))
+
 // A stale reverse FK index can omit a new child or point to its old database.
 // Version allocation commits separately, so gaps without a schema diff are safe.
 func ownerFKInfoSchema(jobCtx *jobContext) (infoschemactx.MetaOnlyInfoSchema, error) {
@@ -60,7 +62,7 @@ func ownerFKInfoSchema(jobCtx *jobContext) (infoschemactx.MetaOnlyInfoSchema, er
 			return nil, err
 		}
 		if diff != nil {
-			return nil, kv.ErrTxnRetryable.GenWithStackByArgs("owner FK schema is stale")
+			return nil, errors.Trace(errOwnerFKSchemaStale)
 		}
 	}
 	return is, nil

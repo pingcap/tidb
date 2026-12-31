@@ -1288,7 +1288,6 @@ func (e *executor) createTableWithInfoJob(
 		}); err != nil {
 			return nil, err
 		}
-
 	}
 	var involvingSchemas []model.InvolvingSchemaInfo
 	sharedInvolvingFromTableInfo := getSharedInvolvingSchemaInfo(tbInfo)

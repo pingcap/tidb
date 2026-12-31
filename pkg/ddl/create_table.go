@@ -413,7 +413,9 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 				autoidCli: w.autoidCli,
 			}, tblArgs)
 			if err != nil {
-				job.State = model.JobStateCancelled
+				if stubJob.IsCancelled() {
+					job.State = model.JobStateCancelled
+				}
 				return ver, errors.Trace(err)
 			}
 			tableInfos = append(tableInfos, tbInfo)

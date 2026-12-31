@@ -566,6 +566,38 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 			tk.MustQuery("select * from " + table).Check(testkit.Rows("1"))
 		}
 	})
+	t.Run("BatchCreateStaleSchemaRetry", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int)")
+		cache := infoschema.NewCache(nil, 1)
+		require.True(t, cache.Insert(dom.InfoSchema(), 0))
+		db, ok := cache.GetLatest().SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		// Commit a schema diff while keeping the owner's cache at the previous version.
+		tk.MustExec("create table c(id int)")
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback()) }()
+		run := func(name string) (*model.Job, error) {
+			job := &model.Job{
+				Type: model.ActionCreateTables, Version: model.JobVersion2,
+				SchemaID: db.ID, SchemaName: "test", State: model.JobStateRunning,
+			}
+			job.FillArgs(&model.BatchCreateTableArgs{Tables: []*model.CreateTableArgs{
+				{TableInfo: &model.TableInfo{Name: ast.NewCIStr(name)}},
+			}})
+			return job, ddl.OnCreateTablesForTest(cache, meta.NewMutator(txn), job)
+		}
+		job, err := run("tmp")
+		require.ErrorIs(t, err, kv.ErrTxnRetryable)
+		require.ErrorContains(t, err, "owner FK schema is stale")
+		require.Equal(t, model.JobStateRunning, job.State)
+		require.Zero(t, job.ErrorCount)
+
+		job, err = run("p")
+		require.ErrorIs(t, err, infoschema.ErrTableExists)
+		require.True(t, job.IsCancelled())
+	})
 	t.Run("Partial index rollback", func(t *testing.T) {
 		tk, other := newSession(t), testkit.NewTestKit(t, store)
 		tk.MustExec("create table p(id int primary key)")

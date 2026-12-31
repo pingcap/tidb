@@ -891,6 +891,12 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job, entryState mo
 // countForError records the error count for DDL job.
 func (w *worker) countForError(jobCtx *jobContext, job *model.Job, err error) error {
 	job.Error = toTError(err)
+	// Concurrent creates can repeatedly outrun schema reload. Waiting for the
+	// owner cache to catch up should not exhaust the job's error limit.
+	if job.IsRunning() && (job.Type == model.ActionCreateTable || job.Type == model.ActionCreateTables) &&
+		errors.Cause(err) == errOwnerFKSchemaStale {
+		return err
+	}
 	// Refresh lock contention is an expected wait for an already-started
 	// MLog ADD COLUMN, including its multi-schema parent.
 	if isMLogAddColumnRefreshLockWait(job, err) {

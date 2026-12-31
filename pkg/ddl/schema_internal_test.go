@@ -757,3 +757,14 @@ func TestCreateExistingReadOnlySchemaWithMixedVersions(t *testing.T) {
 	require.True(t, infoschema.ErrDatabaseExists.Equal(err), "%v", err)
 	require.Equal(t, model.JobStateCancelled, job.State)
 }
+
+// OnCreateTablesForTest runs the batch create step with a controlled owner schema cache.
+func OnCreateTablesForTest(cache *infoschema.InfoCache, m *meta.Mutator, job *model.Job) error {
+	w := &worker{ddlCtx: &ddlCtx{}}
+	jobCtx := &jobContext{infoCache: cache, metaMut: m}
+	_, err := w.onCreateTables(jobCtx, job)
+	if err != nil && job.IsRunning() {
+		return w.countForError(jobCtx, job, err)
+	}
+	return err
+}
