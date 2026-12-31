@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/types"
@@ -418,6 +419,16 @@ func (c *hashRowContainer) matchJoinKey(buildRow, probeRow chunk.Row, probeHCtx 
 		return codec.EqualChunkRow(c.sc.TypeCtx(),
 			buildRow, c.hCtx.AllTypes, c.hCtx.NaKeyColIdx,
 			probeRow, probeHCtx.AllTypes, probeHCtx.NaKeyColIdx)
+	}
+	// Same-signed integer keys have identical encodings exactly when their values match.
+	if len(c.hCtx.KeyColIdx) == 1 && len(probeHCtx.KeyColIdx) == 1 {
+		b, p := c.hCtx.AllTypes[0], probeHCtx.AllTypes[0]
+		if mysql.IsIntegerType(b.GetType()) && mysql.IsIntegerType(p.GetType()) &&
+			mysql.HasUnsignedFlag(b.GetFlag()) == mysql.HasUnsignedFlag(p.GetFlag()) {
+			bi, pi := c.hCtx.KeyColIdx[0], probeHCtx.KeyColIdx[0]
+			bn, pn := buildRow.IsNull(bi), probeRow.IsNull(pi)
+			return bn == pn && (bn || buildRow.GetInt64(bi) == probeRow.GetInt64(pi)), nil
+		}
 	}
 	return codec.EqualChunkRow(c.sc.TypeCtx(),
 		buildRow, c.hCtx.AllTypes, c.hCtx.KeyColIdx,
