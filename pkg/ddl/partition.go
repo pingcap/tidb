@@ -2129,6 +2129,9 @@ func dropLabelRules(ctx context.Context, schemaName, tableName string, partNames
 	}
 	// delete batch rules
 	patch := label.NewRulePatch([]*label.Rule{}, deleteRules)
+	failpoint.Inject("dropPartitionLabelRulesError", func() {
+		failpoint.Return(infosync.ErrHTTPServiceError.FastGen("mock label rule service error"))
+	})
 	return infosync.UpdateLabelRules(ctx, patch)
 }
 
@@ -2275,6 +2278,7 @@ func (w *worker) onDropTablePartition(jobCtx *jobContext, job *model.Job) (ver i
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	case model.StateWriteOnly:
 		// Since the previous state do not use the dropping partitions,
+<<<<<<< HEAD
 		// we can now actually remove them, allowing to write into the overlapping range
 		// of the higher range partition or LIST default partition.
 		updateDroppingPartitionInfo(tblInfo, partNames)
@@ -2314,6 +2318,16 @@ func (w *worker) onDropTablePartition(jobCtx *jobContext, job *model.Job) (ver i
 		if err = infosync.PutRuleBundlesWithDefaultRetry(context.TODO(), bundles); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, err
+=======
+		// we can now remove them from the active definitions, allowing writes into
+		// the overlapping range of the higher range partition or LIST default partition.
+		// Their physical data and standalone placement bundles remain until delete-range GC.
+		tblInfo.Partition.Definitions, tblInfo.Partition.DroppingDefinitions = splitPartitionDefinitions(tblInfo.Partition.Definitions, partNames)
+		if err = applyDropPartitionLabelAndPlacementRules(jobCtx, job, tblInfo, partNames); err != nil {
+			// WriteOnly is already committed. Cancelling would leave the
+			// dropping partitions inaccessible, so let the worker retry.
+			return ver, errors.Trace(err)
+>>>>>>> e8950d5ec9f (ddl: retry PD errors during the write-only step of DROP PARTITION (#76070))
 		}
 
 		job.SchemaState = model.StateDeleteOnly
@@ -2368,6 +2382,27 @@ func (w *worker) onDropTablePartition(jobCtx *jobContext, job *model.Job) (ver i
 	return ver, errors.Trace(err)
 }
 
+<<<<<<< HEAD
+=======
+// applyDropPartitionLabelAndPlacementRules removes partition labels, updates the
+// table label, then publishes placement bundles. Earlier effects remain if a later
+// step fails. Standalone bundles for dropped data are retained until delete-range GC.
+func applyDropPartitionLabelAndPlacementRules(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, partNames []string) error {
+	// Resolve placement policies before making any changes in PD.
+	bundles, err := buildDropPartitionBundles(jobCtx.metaMut, tblInfo, tblInfo.Partition.DroppingDefinitions)
+	if err != nil {
+		return err
+	}
+	if err := dropLabelRules(jobCtx.stepCtx, jobCtx.store.GetCodec(), job.SchemaName, tblInfo.Name.L, partNames); err != nil {
+		return errors.Wrapf(err, "failed to notify PD the label rules")
+	}
+	if _, err := alterTableLabelRule(jobCtx.store.GetCodec(), job.SchemaName, tblInfo, getIDs([]*model.TableInfo{tblInfo})); err != nil {
+		return err
+	}
+	return infosync.PutRuleBundlesWithDefaultRetry(context.TODO(), bundles)
+}
+
+>>>>>>> e8950d5ec9f (ddl: retry PD errors during the write-only step of DROP PARTITION (#76070))
 func removeTiFlashAvailablePartitionIDs(tblInfo *model.TableInfo, pids []int64) {
 	if tblInfo.TiFlashReplica == nil {
 		return
