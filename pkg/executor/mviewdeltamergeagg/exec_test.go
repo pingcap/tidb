@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -192,6 +193,42 @@ func (w *collectWriter) WriteChunk(_ context.Context, result *ChunkResult) error
 	}
 	w.results = append(w.results, clone)
 	return nil
+}
+
+type oomWriter struct{}
+
+func (oomWriter) WriteChunk(context.Context, *ChunkResult) error {
+	panic(exeerrors.ErrMemoryExceedForQuery.GenWithStackByArgs(0))
+}
+
+func TestMergePipelineWriterPanic(t *testing.T) {
+	sctx := mock.NewContext()
+	ftInt := types.NewFieldType(mysql.TypeLonglong)
+	fts := []*types.FieldType{ftInt, ftInt}
+	chk := chunk.NewChunkWithCapacity(fts, 1)
+	chk.AppendInt64(0, 1)
+	chk.AppendNull(1)
+	// Exhaust both input buffers so the reader needs cancellation when the writer panics.
+	src := newMockSource(sctx, fts, []*chunk.Chunk{chk, chk.CopyConstruct()})
+	count, err := aggregation.NewAggFuncDesc(sctx.GetExprCtx(), ast.AggFuncCount, []expression.Expression{expression.NewOne()}, false)
+	require.NoError(t, err)
+	mergeExec := &Exec{
+		BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0, src),
+		AggMappings: []Mapping{
+			{AggFunc: count, ColID: []int{1}, DependencyColID: []int{0}},
+		},
+		DeltaAggColCount: 1,
+		WorkerCnt:        1,
+		Writer:           oomWriter{},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, mergeExec.Open(ctx))
+	err = mergeExec.Next(ctx, exec.NewFirstChunk(mergeExec))
+	require.True(t, exeerrors.ErrMemoryExceedForQuery.Equal(err), "%v", err)
+	require.NoError(t, ctx.Err())
+	require.NoError(t, mergeExec.Close())
 }
 
 type mockSingleRowRecomputeExec struct {
