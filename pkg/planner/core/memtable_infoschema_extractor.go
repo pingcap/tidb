@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/set"
 	"go.uber.org/zap"
@@ -210,8 +211,15 @@ func (e *InfoSchemaBaseExtractor) Extract(
 	e.ColPredicates = make(map[string]set.StringSet)
 	e.LikePatterns = make(map[string][]string, len(e.colNames))
 	e.colsRegexp = make(map[string][]*regexp.Regexp, len(e.colNames))
-	remained = predicates
+	remained = make([]expression.Expression, 0, len(predicates))
 	var namePredicates []expression.Expression
+	for _, predicate := range predicates {
+		if canPrefilterByName(predicate) {
+			remained = append(remained, predicate)
+		} else {
+			namePredicates = append(namePredicates, predicate)
+		}
+	}
 	for _, colName := range e.colNames {
 		beforeExtraction := remained
 		var resultSet set.StringSet
@@ -261,6 +269,7 @@ func (e *InfoSchemaBaseExtractor) Extract(
 	if !e.SkipRequest {
 		// Case-insensitive name lookup only selects candidates. Restore its predicates
 		// after pattern extraction so they retain their original SQL collation semantics.
+		// Predicates that cannot be used as a prefilter are restored here as well.
 		// Numeric ID predicates are already enforced exactly by the extractor.
 		for _, predicate := range predicates {
 			if slices.Contains(namePredicates, predicate) {
@@ -269,6 +278,26 @@ func (e *InfoSchemaBaseExtractor) Extract(
 		}
 	}
 	return remained
+}
+
+// canPrefilterByName returns whether the extracted names or patterns of the predicate
+// can select all the matching objects. They are only matched case-insensitively, so a
+// predicate whose collation treats more strings as equal, for example 'cafe' and 'café'
+// in utf8mb4_general_ci, can only be evaluated on the full rows.
+func canPrefilterByName(predicate expression.Expression) bool {
+	fn, ok := predicate.(*expression.ScalarFunction)
+	if !ok || !collate.NewCollationEnabled() {
+		return true
+	}
+	switch fn.FuncName.L {
+	case ast.LogicOr:
+		args := fn.GetArgs()
+		return canPrefilterByName(args[0]) && canPrefilterByName(args[1])
+	case ast.EQ, ast.In, ast.Like:
+		_, collation := fn.CharsetAndCollation()
+		return collate.IsBinCollation(collation)
+	}
+	return true
 }
 
 // ExplainInfo implements base.MemTablePredicateExtractor interface.

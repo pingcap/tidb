@@ -1097,6 +1097,26 @@ func TestInfoSchemaConditionWorks(t *testing.T) {
 		}
 	}
 
+	// Test the predicates whose collation ignores accents.
+	tk.MustExec("set global tidb_enable_check_constraint = on;")
+	defer tk.MustExec("set global tidb_enable_check_constraint = off;")
+	tk.MustExec("create database db_accent;")
+	tk.MustExec("create table db_accent.`café` (a int, constraint cafe check (a > 0), constraint `café` check (a < 10));")
+	for _, pred := range []string{
+		"constraint_name = 'cafe' collate utf8mb4_general_ci",
+		"lower(constraint_name) = 'cafe' collate utf8mb4_general_ci",
+		"constraint_name in ('cafe' collate utf8mb4_general_ci, 'x')",
+		"(constraint_name = 'cafe' collate utf8mb4_general_ci or constraint_name = 'x')" +
+			" and (constraint_name = 'café' collate utf8mb4_general_ci or constraint_name = 'y')",
+		"table_name = 'cafe' collate utf8mb4_general_ci",
+		"table_name like 'cafe%' collate utf8mb4_general_ci",
+	} {
+		tk.MustQuery("select constraint_name from information_schema.table_constraints where table_schema = 'db_accent' and " + pred).
+			Sort().Check(testkit.Rows("cafe", "café"))
+	}
+	tk.MustQuery("select constraint_name from information_schema.table_constraints where table_schema = 'db_accent' and constraint_name = 'cafe'").
+		Check(testkit.Rows("cafe"))
+
 	// Test the `partition_name` filter
 	tk.MustExec("create database if not exists db_no_partition;")
 	tk.MustExec("create table db_no_partition.t_no_partition (id int primary key, data0 varchar(255), data1 varchar(255));")

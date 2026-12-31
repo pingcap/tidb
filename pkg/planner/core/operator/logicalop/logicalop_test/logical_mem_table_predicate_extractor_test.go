@@ -2254,6 +2254,12 @@ func TestInfoSchemaTableExtract(t *testing.T) {
 			remained:      "[like(cast(Column#3, varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin), T%, 92)]",
 		},
 		{
+			// The case-insensitive prefilter is narrower than general_ci, so the predicates are not extracted.
+			sql:           `select * from information_schema.tables where table_name like 'cafe%' collate utf8mb4_general_ci and table_name = 'cafe' collate utf8mb4_general_ci;`,
+			colPredicates: map[string]set.StringSet{},
+			remained:      "[like(Column#3, cafe%, 92) eq(Column#3, cafe)]",
+		},
+		{
 			sql:           `select * from information_schema.tables where table_name ilike 'T%';`,
 			colPredicates: map[string]set.StringSet{},
 			likePatterns:  []string{"t%"},
