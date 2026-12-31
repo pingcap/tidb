@@ -2442,11 +2442,11 @@ where
         Ok(merged)
     }
 
-    /// client-go sends a one-region request as the request it built: the
-    /// shard goes on the caller's plan in place.
-    fn apply_only_shard(plan: &mut P, shard: P::Shard, backoff: &R) {
+    /// The shard the caller runs itself goes on its own plan in place:
+    /// client-go sends a one-region request as the request it built.
+    fn apply_own_shard(plan: &mut P, shard: P::Shard, backoff: &R, record_async_batch_get_metric: bool) {
         plan.apply_shard(shard);
-        plan.set_async_batch_get_metrics(false);
+        plan.set_async_batch_get_metrics(record_async_batch_get_metric);
         if let Some(owner) = backoff.snapshot_retry_owner() {
             plan.set_snapshot_retry_owner(owner);
         }
@@ -2496,7 +2496,7 @@ where
                 .expect("single shard must exist")
                 .expect("all shard lookups were validated before dispatch");
             let plan = current_plan;
-            Self::apply_only_shard(plan, shard, backoff);
+            Self::apply_own_shard(plan, shard, backoff, false);
             // Get, one-region BatchGet, and scanner refills use their owning
             // backoffer directly in client-go. Forking is fanout-only.
             return Self::traced_single_shard_handler(
@@ -2642,7 +2642,7 @@ where
                 .expect("single shard must exist")
                 .expect("all shard lookups were validated before dispatch");
             let plan = current_plan;
-            Self::apply_only_shard(plan, shard, backoff);
+            Self::apply_own_shard(plan, shard, backoff, false);
             // Get, one-region BatchGet, and scanner refills use their owning
             // backoffer directly in client-go. Forking is fanout-only.
             return Self::run_shard_blocking(
@@ -2668,18 +2668,19 @@ where
         let cancels_others = !snapshot && current_plan.failure_cancels_others();
         let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
         let mut join_set = GoSet::new();
-        // The first shard runs on this goroutine once the others are
-        // spawned: the caller would only wait for them, and one goroutine
-        // (its stack, its boxed future, its join) is saved per fan-out.
-        let mut inline = None;
+        // The first shard runs on this goroutine, on the caller's plan, once
+        // the others are cloned from it and spawned: the caller would only
+        // wait for them, and one goroutine (its stack, its boxed future, its
+        // join) and one copy of the plan are saved per fan-out.
+        let mut own = None;
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
             let mut backoff = backoffs.next(idx);
-            let mut clone = Self::fanout_plan(current_plan, shard, &backoff, record_async_batch_get_metric);
             if idx == 0 {
-                inline = Some((clone, region, backoff));
+                own = Some((shard, region, backoff));
                 continue;
             }
+            let mut clone = Self::fanout_plan(current_plan, shard, &backoff, record_async_batch_get_metric);
             let pd_client = Arc::clone(pd_client);
             let permits = permits.clone();
             let cancel = cancel.clone();
@@ -2708,10 +2709,11 @@ where
         }
 
         let mut state = Self::shard_results(shards_len, snapshot_region_scope);
-        if let Some((mut clone, region, mut backoff)) = inline {
+        if let Some((shard, region, mut backoff)) = own {
+            Self::apply_own_shard(current_plan, shard, &backoff, record_async_batch_get_metric);
             let result = Self::run_shard_blocking(
                 pd_client,
-                &mut clone,
+                current_plan,
                 region,
                 &mut backoff,
                 permits.as_ref(),
@@ -2720,7 +2722,7 @@ where
                 one_region,
                 record_async_batch_get_metric,
             );
-            join_set.finish(Self::shard_done(0, &clone, result, backoff, &cancel, cancels_others));
+            join_set.finish(Self::shard_done(0, current_plan, result, backoff, &cancel, cancels_others));
         }
         while let Some(joined) = crate::go::block_on(join_set.join_next()) {
             Self::record_shard_result(&mut state, current_plan, joined?);
@@ -3051,7 +3053,7 @@ where
                 .pop()
                 .expect("single shard must exist")
                 .expect("all shard lookups were validated before dispatch");
-            Self::apply_only_shard(plan, shard, backoff);
+            Self::apply_own_shard(plan, shard, backoff, false);
             return Ok(ControlFlow::Continue(region));
         }
         Self::fan_out(pd_client, plan, shards, backoff, permits, in_flight, preserve_region_results, one_region, None, false)
@@ -8542,13 +8544,16 @@ mod test {
         assert!(plan.execute().await.is_err())
     }
 
-    /// A one-region plan that counts its copies.
-    struct RunOnceCountingPlan(Arc<AtomicUsize>);
+    /// A plan over `regions` regions that counts its copies.
+    struct RunOnceCountingPlan {
+        clones: Arc<AtomicUsize>,
+        regions: usize,
+    }
 
     impl Clone for RunOnceCountingPlan {
         fn clone(&self) -> Self {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Self(Arc::clone(&self.0))
+            self.clones.fetch_add(1, Ordering::SeqCst);
+            Self { clones: Arc::clone(&self.clones), regions: self.regions }
         }
     }
 
@@ -8568,7 +8573,7 @@ mod test {
             &self,
             _: &'a Arc<impl crate::pd::PdClient>,
         ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
-            Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
+            Box::pin(stream::iter((0..self.regions).map(|_| Ok(((), MockPdClient::region1()))).collect::<Vec<_>>()))
         }
 
         fn apply_shard(&mut self, _: Self::Shard) {}
@@ -8585,7 +8590,7 @@ mod test {
     async fn a_plan_run_once_is_not_copied_by_its_retry_layer() {
         let clones = Arc::new(AtomicUsize::new(0));
         let plan = || RetryableMultiRegion {
-            inner: RunOnceCountingPlan(Arc::clone(&clones)),
+            inner: RunOnceCountingPlan { clones: Arc::clone(&clones), regions: 1 },
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
             preserve_region_results: false,
@@ -8598,6 +8603,31 @@ mod test {
         let run_once = clones.swap(0, Ordering::SeqCst);
         assert_eq!(plan().execute().await.unwrap().len(), 1);
         assert_eq!(clones.load(Ordering::SeqCst), run_once + 1);
+    }
+
+    /// The caller of a fan-out sends one region's shard on the plan it holds:
+    /// each other region costs one copy of the plan, that one none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fan_out_copies_the_plan_for_the_other_regions_only() {
+        let mut copies = Vec::new();
+        for regions in 1..=3 {
+            let clones = Arc::new(AtomicUsize::new(0));
+            let plan = RetryableMultiRegion {
+                inner: RunOnceCountingPlan { clones: Arc::clone(&clones), regions },
+                pd_client: Arc::new(MockPdClient::default()),
+                backoff: Backoff::no_backoff(),
+                preserve_region_results: false,
+                in_flight: InFlight::Committer,
+                one_region: None,
+                snapshot_region_scope: None,
+                snapshot_async_batch_get: false,
+            };
+            let results = tokio::task::spawn_blocking(move || plan.execute_once_blocking()).await.unwrap().unwrap();
+            assert_eq!(results.len(), regions);
+            copies.push(clones.load(Ordering::SeqCst));
+        }
+        let sends = copies[0];
+        assert_eq!(copies, [sends, 2 * sends + 1, 3 * sends + 2]);
     }
 
     /// A one-region plan of `N` bytes.
@@ -8658,7 +8688,7 @@ mod test {
     async fn a_one_region_request_applies_its_shard_without_copying_the_plan() {
         let clones = Arc::new(AtomicUsize::new(0));
         let plan = RetryableMultiRegion {
-            inner: RunOnceCountingPlan(Arc::clone(&clones)),
+            inner: RunOnceCountingPlan { clones: Arc::clone(&clones), regions: 1 },
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
             preserve_region_results: false,
