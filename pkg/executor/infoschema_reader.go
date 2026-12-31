@@ -1305,6 +1305,15 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		}
 		columnType := ft.InfoSchemaStr()
 		columnDesc := table.NewColDesc(table.ToColumn(col))
+		if tbl.IsView() {
+			// The column info stored for a view carries no NOT NULL flag,
+			// so take the nullability from the view's output type like SHOW COLUMNS does.
+			if mysql.HasNotNullFlag(ft.GetFlag()) {
+				columnDesc.Null = "NO"
+			} else {
+				columnDesc.Null = "YES"
+			}
+		}
 		var columnDefault any
 		if columnDesc.DefaultValue != nil {
 			columnDefault = fmt.Sprintf("%v", columnDesc.DefaultValue)
