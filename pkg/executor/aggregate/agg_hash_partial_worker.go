@@ -193,6 +193,18 @@ func (w *HashAggPartialWorker) shouldStop() bool {
 	return w.checkFinishChClosed() || w.spillHelper.checkError()
 }
 
+func (w *HashAggPartialWorker) checkSpillStop() (bool, error) {
+	if w.shouldStop() {
+		return true, nil
+	}
+	if w.ctx != nil {
+		if err := w.ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
 func (w *HashAggPartialWorker) finalizeWorkerProcess(needShuffle bool, finalConcurrency int, hasError bool) {
 	// Consume all chunks to avoid hang of fetcher
 	for chk := range w.inputCh {
@@ -365,8 +377,8 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 		w.partialResultsMapMem.Store(0)
 	}()
 
-	if w.shouldStop() {
-		return nil
+	if stop, err := w.checkSpillStop(); stop {
+		return err
 	}
 
 	w.prepareForSpill()
@@ -377,8 +389,8 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 		}
 
 		for partitionNum, keys := range w.partitionedKeysBuf {
-			if w.shouldStop() {
-				return nil
+			if stop, err := w.checkSpillStop(); stop {
+				return err
 			}
 			for _, key := range keys {
 				partialResults := partialResultsMap.M[key]
@@ -393,8 +405,8 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 
 				// Spill data when the tmp chunk is full or its memory usage exceeds the threshold.
 				if CheckChunkSpill(w.tmpChkForSpill) {
-					if w.shouldStop() {
-						return nil
+					if stop, err := w.checkSpillStop(); stop {
+						return err
 					}
 					if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
 						return err
@@ -416,7 +428,10 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 
 // The tmp chunk may not be full, so we need to manually trigger the spill action.
 func (w *HashAggPartialWorker) spillRemainingDataToDisk(partitionNum int) error {
-	if w.tmpChkForSpill.NumRows() > 0 && !w.shouldStop() {
+	if w.tmpChkForSpill.NumRows() > 0 {
+		if stop, err := w.checkSpillStop(); stop {
+			return err
+		}
 		if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
 			return err
 		}

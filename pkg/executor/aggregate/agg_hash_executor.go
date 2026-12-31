@@ -468,8 +468,13 @@ func (e *HashAggExec) shouldStop() bool {
 	case <-e.finishCh:
 		return true
 	default:
-		return false
 	}
+	if err := e.HandleSQLKillerSignal(); err != nil {
+		e.spillHelper.setError()
+		sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
+		return true
+	}
+	return false
 }
 
 func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGroup) {

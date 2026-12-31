@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/murmur3"
 )
@@ -392,19 +393,20 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 		name           string
 		midSpill       bool
 		expectedChunks int
-		trigger        func(finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
+		expectErrMsg   string
+		trigger        func(ctx *mock.Context, finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
 	}{
 		{
 			name:           "finishCh_closed_before_start",
 			expectedChunks: 0,
-			trigger: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
+			trigger: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
 				close(finishCh)
 			},
 		},
 		{
 			name:           "peer_error_before_start",
 			expectedChunks: 0,
-			trigger: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
+			trigger: func(_ *mock.Context, _ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
 				spillHelper.setError()
 			},
 		},
@@ -412,7 +414,7 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 			name:           "finishCh_closed_mid_spill",
 			midSpill:       true,
 			expectedChunks: 1,
-			trigger: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
+			trigger: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
 				close(finishCh)
 			},
 		},
@@ -420,8 +422,17 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 			name:           "peer_error_mid_spill",
 			midSpill:       true,
 			expectedChunks: 1,
-			trigger: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
+			trigger: func(_ *mock.Context, _ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
 				spillHelper.setError()
+			},
+		},
+		{
+			name:           "sql_killer_mid_spill",
+			midSpill:       true,
+			expectedChunks: 1,
+			expectErrMsg:   "Query execution was interrupted",
+			trigger: func(ctx *mock.Context, _ chan struct{}, _ *parallelHashAggSpillHelper) {
+				ctx.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 			},
 		},
 	}
@@ -442,6 +453,8 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 				conf.TempStoragePath = t.TempDir()
 			})
 
+			ctx := mock.NewContext()
+			ctx.GetSessionVars().SQLKiller.ConnID.Store(1)
 			memTracker := memory.NewTracker(-1, -1)
 			spillFieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeString)}
 			spillHelper, err := newSpillHelper(memTracker, nil, nil, func() *chunk.Chunk {
@@ -457,7 +470,7 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 				diskTracker.SetActionOnExceed(&testCallbackAction{onExceed: func() {
 					writes.Add(1)
 					triggerOnce.Do(func() {
-						tc.trigger(finishCh, spillHelper)
+						tc.trigger(ctx, finishCh, spillHelper)
 					})
 				}})
 			} else {
@@ -474,6 +487,7 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 
 			worker := HashAggPartialWorker{
 				baseHashAggWorker: newBaseHashAggWorker(finishCh, nil, 1, memTracker),
+				ctx:               ctx,
 				partialResultsMap: []aggfuncs.AggPartialResultMapper{partialMap},
 				spillHelper:       spillHelper,
 			}
@@ -488,9 +502,14 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 			})
 
 			if !tc.midSpill {
-				tc.trigger(finishCh, spillHelper)
+				tc.trigger(ctx, finishCh, spillHelper)
 			}
-			require.NoError(t, worker.spillDataToDiskImpl())
+			err = worker.spillDataToDiskImpl()
+			if tc.expectErrMsg != "" {
+				require.ErrorContains(t, err, tc.expectErrMsg)
+			} else {
+				require.NoError(t, err)
+			}
 
 			totalChunks := 0
 			for _, io := range worker.spilledChunksIO {
@@ -510,19 +529,27 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 
 func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
+		name         string
+		expectErrMsg string
+		setup        func(ctx *mock.Context, finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
 	}{
 		{
 			name: "finishCh_closed",
-			setup: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
+			setup: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
 				close(finishCh)
 			},
 		},
 		{
 			name: "worker_error_set",
-			setup: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
+			setup: func(_ *mock.Context, _ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
 				spillHelper.setError()
+			},
+		},
+		{
+			name:         "sql_killer_signaled",
+			expectErrMsg: "Query execution was interrupted",
+			setup: func(ctx *mock.Context, _ chan struct{}, _ *parallelHashAggSpillHelper) {
+				ctx.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 			},
 		},
 	}
@@ -530,6 +557,7 @@ func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := mock.NewContext()
+			ctx.GetSessionVars().SQLKiller.ConnID.Store(1)
 			memTracker := memory.NewTracker(-1, -1)
 			spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
 			require.NoError(t, err)
@@ -554,7 +582,7 @@ func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
 			memTracker.Consume(inputChk.MemoryUsage())
 			e.inputCh <- &HashAggInput{chk: inputChk, giveBackCh: e.partialInputChs[0]}
 
-			tc.setup(e.finishCh, spillHelper)
+			tc.setup(ctx, e.finishCh, spillHelper)
 
 			var wg sync.WaitGroup
 			wg.Add(1)
@@ -569,6 +597,12 @@ func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
 
 			require.Zero(t, child.calls.Load())
 			require.Zero(t, memTracker.BytesConsumed())
+			if tc.expectErrMsg != "" {
+				require.True(t, spillHelper.checkError())
+				require.Equal(t, 1, len(e.finalOutputCh))
+				res := <-e.finalOutputCh
+				require.ErrorContains(t, res.err, tc.expectErrMsg)
+			}
 		})
 	}
 
