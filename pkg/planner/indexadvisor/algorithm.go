@@ -288,6 +288,18 @@ func (aa *autoAdmin) heuristicMergeIndexes(
 			return nil, err
 		}
 
+		// These columns are collected by name, so they might be aliases instead of table columns.
+		notTableColumn := func(c Column) bool {
+			_, err := aa.optimizer.ColumnType(c)
+			return err != nil
+		}
+		if slices.ContainsFunc(dnfCols.ToList(), notTableColumn) {
+			continue
+		}
+		if i := slices.IndexFunc(orderByCols, notTableColumn); i >= 0 {
+			orderByCols = orderByCols[:i]
+		}
+
 		// create indexes for these DNF columns
 		newIndexes := s.NewSet[Index]()
 		for _, col := range dnfCols.ToList() {
