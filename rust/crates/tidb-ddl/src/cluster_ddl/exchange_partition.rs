@@ -22,14 +22,14 @@
 use tidb_sqlescape::SqlArg;
 use super::add_index::{reorg_step, action_step, AddIndexReorg, ReorgOutcome};
 use super::add_index::{ReorgResult, ReorgStageRequest};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 use tidb_table::partition_metadata::PARTITION_MAX_VALUE;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.ExchangeTablePartition`.
     pub(super) fn exchange_table_partition(
         &mut self,

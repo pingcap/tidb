@@ -21,7 +21,7 @@
 
 use super::add_index::action_step;
 use super::table::{finish_table_job, update_version_and_table_info};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 
@@ -39,7 +39,7 @@ fn invalid_table_mode_set(
     )
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.AlterTableMode`.
     pub(crate) fn alter_table_mode(
         &mut self,

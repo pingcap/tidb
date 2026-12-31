@@ -18,7 +18,7 @@
 //! `onRepairTable` writes the table back in one step.
 
 use super::add_index::action_step;
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
@@ -100,7 +100,7 @@ fn get_index_info_by_name_and_column(
     })
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.RepairTable`.
     pub(crate) fn repair_table(&mut self, statement: &tidb_ast::RepairTableStmt) -> ExecutorResult {
         // Existence of DB and table has been checked in the preprocessor,

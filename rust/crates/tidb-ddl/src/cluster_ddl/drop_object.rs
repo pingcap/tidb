@@ -17,7 +17,7 @@
 //! owner steps through `onDropTableOrView`
 //! -- write-only, delete-only, gone -- leaving the rows to the delete range.
 
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::*;
 use crate::executor::{ident_of, ExecutorStore};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use tidb_infoschema::infoschema_errors::{
 };
 use tidb_terror::MysqlError;
 
-/// Go `objectType`: what [`Executor::drop_table_object`] drops.
+/// Go `objectType`: what [`StatementRun::drop_table_object`] drops.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjectType {
     /// Go `tableObject`.
@@ -44,7 +44,7 @@ pub(crate) enum ObjectType {
     MaterializedViewShadow,
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// The names a DROP statement writes, each under its schema or the
     /// current one.
     pub(crate) fn drop_targets(&self, paths: &[tidb_ast::NamePath]) -> ExecutorResult<Vec<(String, String)>> {

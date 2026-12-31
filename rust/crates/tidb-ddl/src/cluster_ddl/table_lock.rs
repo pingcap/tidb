@@ -21,7 +21,7 @@
 
 use super::add_index::action_step;
 use super::table::{job_args, update_version_and_table_info};
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 
@@ -54,7 +54,7 @@ fn err_nonuniq_table(table: &TableInfo) -> ExecutorError {
         .into()
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go's `SessionInfo{ServerID: e.uuid, SessionID: ConnectionID}`; the
     /// DDL's uuid is its owner manager's id.
     fn table_lock_session_info(&self) -> tidb_model::SessionInfo {

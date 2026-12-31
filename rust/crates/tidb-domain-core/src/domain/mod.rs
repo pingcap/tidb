@@ -49,7 +49,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_table::table_from_meta::TableAutoIds;
-use tidb_ddl::ClusterDdl;
+use tidb_ddl::Ddl;
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_stats_handle_syncload::stats_watch::{LoadedItem, SharedStats};
 use tidb_sessmgr::ProcessRegistry;
@@ -737,7 +737,7 @@ pub struct Domain {
     /// Storage-backed wait-for graph exposed by `DATA_LOCK_WAITS`.
     pub data_lock_waits: Arc<ClusterDataLockWaits>,
     /// The route a stored-schema change this node can express takes.
-    pub ddl: Arc<dyn ClusterDdl>,
+    pub ddl: Arc<dyn Ddl>,
     /// The cluster catalog, republished whole by the reload thread and by a
     /// DDL's own inline reload. A connection takes one `Arc` per statement, so
     /// no session ever sees a half-updated catalog.
@@ -1086,7 +1086,7 @@ impl Domain {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         transactions: Arc<dyn ClusterTransactions>,
-        ddl: Arc<dyn ClusterDdl>,
+        ddl: Arc<dyn Ddl>,
         catalog: Arc<InfoCache>,
         privileges: PrivilegeRegistry,
         global_vars: GlobalSysvars,

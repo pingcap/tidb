@@ -19,7 +19,7 @@
 //! job's outcome (warnings, the last-DDL record, a dropped current database)
 //! back onto the session. Here the statement kinds that reach the cluster's
 //! stored schema call their Go-named executor methods through
-//! [`tidb_ddl::ClusterDdl`]; `DDLExec.Next` around that call is
+//! [`tidb_ddl::Executor`]; `DDLExec.Next` around that call is
 //! `tidb_executor::ddl_exec::DdlExecSession`, whose session state this module
 //! implements.
 

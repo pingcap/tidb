@@ -103,7 +103,7 @@
 //! spellings are not run by the session driver against
 //! its own in-memory catalog -- that copy is a *read* of the cluster's schema,
 //! so changing it alone would be a silently wrong answer. They are routed to
-//! the [`ClusterDdl`] seam, which publishes the meta-key mutations through the
+//! the [`Executor`], which publishes the meta-key mutations through the
 //! same optimistic 2PC the DML path uses ([`tidb_ddl::real_tikv_ddl`]), and a
 //! Go TiDB then sees the object.
 //!
@@ -230,7 +230,7 @@ mod statistics;
 mod test_session;
 use tidb_domain_core::cluster_transactions as transactions;
 
-pub use ddl::{ClusterDdl, RealClusterDdl};
+pub use ddl::{Ddl, RealClusterDdl};
 pub use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 pub use transactions::{ClusterTransactions, RealClusterTransactions};
 
@@ -1636,7 +1636,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         }
     }
 
-    fn ddl_executor(&self) -> Arc<dyn ClusterDdl> {
+    fn ddl_executor(&self) -> Arc<dyn Ddl> {
         Arc::clone(&self.domain_services().ddl)
     }
 
@@ -1644,7 +1644,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         &mut self,
         sql: &str,
         parsed: &Stmt,
-        execute: impl FnOnce(&dyn ClusterDdl, &tidb_sessionctx::StmtContext) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, MysqlError>,
+        execute: impl FnOnce(&dyn Ddl, &tidb_sessionctx::StmtContext) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, MysqlError>,
     ) -> Result<(), tidb_driver_error::DriverError> {
         let ddl = self.ddl_executor();
         tidb_executor::ddl_exec::DdlExecSession::run_executor_call(&mut *self.session, sql, parsed, |context| {

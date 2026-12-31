@@ -28,7 +28,7 @@ use super::table::update_version_and_table_info;
 use super::*;
 use tidb_model::{GoAny, JobArgs, MultiSchemaInfo, SubJob};
 
-impl<E: crate::executor::ExecutorStore> super::Executor<'_, E> {
+impl<E: crate::executor::ExecutorStore> super::StatementRun<'_, E> {
     /// Go `executor.submitMultiSchemaChange` of the collected sub-jobs, if a
     /// multi-schema change is being built.
     pub(super) fn submit_multi_schema_change(

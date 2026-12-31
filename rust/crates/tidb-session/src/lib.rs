@@ -2976,7 +2976,7 @@ impl Session {
 
     /// Go `dom.DDL()` of this session's mock store.
     #[doc(hidden)]
-    pub fn ddl_for_test(&self) -> Arc<dyn tidb_ddl::ClusterDdl> {
+    pub fn ddl_for_test(&self) -> Arc<dyn tidb_ddl::Ddl> {
         self.node().ddl()
     }
 

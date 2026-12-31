@@ -15,7 +15,7 @@
 //! Go `pkg/executor/brie_utils.go`: the DDL calls a BR restore makes, each
 //! under the `SHOW CREATE` text of what it restores as the job's query.
 
-use tidb_ddl::{ClusterDdl, CreateTableConfig, OnExist};
+use tidb_ddl::{Executor, CreateTableConfig, OnExist};
 use tidb_model::{DBInfo, PolicyInfo, TableInfo};
 use tidb_sessionctx::StmtContext;
 use tidb_terror::MysqlError;
@@ -53,7 +53,7 @@ fn show_restored_create_database(vars: &StmtContext, db: &DBInfo, br_comment: &s
 /// # Errors
 /// The DDL error.
 pub fn brie_create_database(
-    ddl: &dyn ClusterDdl,
+    ddl: &dyn Executor,
     vars: StmtContext,
     schema: &DBInfo,
     br_comment: &str,
@@ -122,7 +122,7 @@ fn show_restored_create_table(
 /// # Errors
 /// The DDL error.
 pub fn brie_create_table(
-    ddl: &dyn ClusterDdl,
+    ddl: &dyn Executor,
     vars: StmtContext,
     db_name: &str,
     table: TableInfo,
@@ -146,7 +146,7 @@ pub fn brie_create_table(
 /// The DDL error; `ErrInvalidDDLJob` when the cluster cannot create tables
 /// in batches.
 pub fn brie_create_tables(
-    ddl: &dyn ClusterDdl,
+    ddl: &dyn Executor,
     vars: StmtContext,
     tables: &[(String, Vec<TableInfo>)],
     br_comment: &str,
@@ -184,7 +184,7 @@ fn merge_querys(queries: &[String]) -> String {
 /// Go `splitBatchCreateTable`: halves a batch whose job exceeds the raft
 /// entry limit.
 fn split_batch_create_table(
-    ddl: &dyn ClusterDdl,
+    ddl: &dyn Executor,
     vars: &StmtContext,
     schema: &str,
     infos: &[TableInfo],
@@ -257,7 +257,7 @@ pub fn construct_result_of_show_create_placement_policy(policy: &PolicyInfo) -> 
 /// # Errors
 /// The DDL error.
 pub fn brie_create_placement_policy(
-    ddl: &dyn ClusterDdl,
+    ddl: &dyn Executor,
     vars: StmtContext,
     policy: &PolicyInfo,
 ) -> Result<(), MysqlError> {
@@ -275,7 +275,7 @@ pub fn brie_create_placement_policy(
 /// # Errors
 /// The DDL error.
 pub fn brie_alter_table_mode(
-    ddl: &dyn ClusterDdl,
+    ddl: &dyn Executor,
     vars: StmtContext,
     schema_id: i64,
     table_id: i64,

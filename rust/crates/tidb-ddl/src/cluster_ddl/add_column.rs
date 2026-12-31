@@ -20,12 +20,12 @@
 
 use super::add_index::action_step;
 use super::table::{finish_table_job, job_args, update_version_and_table_info};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.AddColumn`; `built_type` is the type of a column that is
     /// not written as SQL.
     pub(super) fn add_column(

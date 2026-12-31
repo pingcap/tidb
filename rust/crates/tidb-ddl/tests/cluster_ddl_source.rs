@@ -30,7 +30,7 @@ use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, Me
 
 use tidb_ddl::cluster_ddl::{MdlInfoUpdate, PersistedDdlJobPlan, PersistedDdlJobStep};
 use crate::fixture_ddl::{Ddl, DdlPlan, FixtureDdl};
-use tidb_ddl::ClusterDdl as _;
+use tidb_ddl::Executor as _;
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_ddl::cluster_ddl::DdlJobSchemaState;
@@ -2766,7 +2766,7 @@ fn committed_table(store: &MetaStore, table_id: i64) -> tidb_model::TableInfo {
     .expect("committed table metadata decodes")
 }
 
-/// Runs `ddl` through Go's DDL executor (`ClusterDdl::execute_ddl`) over
+/// Runs `ddl` through Go's DDL executor (`Executor::execute_ddl`) over
 /// `store`, its job run to completion as the owner would. The write answered
 /// carries every committed step's mutations in order (already applied;
 /// applying them again changes nothing), the last schema version published
@@ -4224,9 +4224,7 @@ fn tiflash_batch_partition_status_updates_containing_table() {
         (9001, false, false),
     ] {
         let ddl = FixtureDdl::new(&mut store, 5000);
-        let report = tidb_ddl::executor::update_table_replica_info(
-            &ddl,
-            physical,
+        let report = ddl.update_table_replica_info(physical,
             available,
             &tidb_sessionctx::StmtContext::for_query(),
         );
@@ -4687,9 +4685,7 @@ fn plan_view(
         },
     );
     let ddl = FixtureDdl::new(store, start_ts);
-    let report = tidb_ddl::executor::create_view(
-        &ddl,
-        schema,
+    let report = ddl.create_view(schema,
         name,
         or_replace,
         &info,

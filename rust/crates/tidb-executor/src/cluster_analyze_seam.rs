@@ -15,7 +15,7 @@
 //! The route an `ANALYZE TABLE` takes when the statistics live in the
 //! cluster, not in this process.
 //!
-//! This is `ClusterDdl`'s shape rather than
+//! This is `tidb_ddl::Executor`'s shape rather than
 //! `ClusterAccountWriter`'s, and the difference says something real. An
 //! account statement runs *through the session driver* against a scratch
 //! registry, because the driver is what knows that `GRANT SELECT ON *.*`

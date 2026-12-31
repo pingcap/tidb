@@ -34,7 +34,7 @@ pub type StatementService<S> = Arc<dyn Fn(&Session) -> Box<S> + Send + Sync>;
 #[derive(Clone)]
 pub struct DomainServices {
     /// Go `domain.DDLExecutor()`.
-    pub ddl: Arc<dyn tidb_ddl::ClusterDdl>,
+    pub ddl: Arc<dyn tidb_ddl::Ddl>,
     /// Go `Handle.AnalyzeHandle()`.
     pub analyze: AnalyzeStatsHandle,
     /// The statistics handle's statement surface: LOAD STATS, FLUSH

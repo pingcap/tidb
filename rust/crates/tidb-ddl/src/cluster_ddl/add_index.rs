@@ -24,7 +24,7 @@
 //! `reorgCtx.doneCh` -- from the job's in-memory schema state.
 
 use tidb_meta::element::Element;
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -495,7 +495,7 @@ pub(super) fn modify_index_args(arg: tidb_model::IndexArg, op_type: tidb_model::
     })))
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateIndex` / `createIndex`.
     pub(crate) fn create_index(&mut self, statement: &CreateIndexStmt) -> ExecutorResult {
         // Go `checkCreateIndexGrammar` / `checkConstraintGrammar` in the

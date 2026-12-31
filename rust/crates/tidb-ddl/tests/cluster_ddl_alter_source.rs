@@ -8,6 +8,7 @@
 #![allow(missing_docs)]
 
 use crate::cluster_ddl_source::plan_ddl;
+use tidb_ddl::Executor as _;
 use crate::fixture_ddl::{Ddl, DdlPlan, FixtureDdl};
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_context::WarningLevel;
@@ -659,9 +660,7 @@ fn create_table_like_copies_the_definition_and_resets_the_identity() {
         ..tidb_model::TableInfo::default()
     };
     let ddl = FixtureDdl::new(&mut store, 300);
-    let report = tidb_ddl::executor::create_view(
-        &ddl,
-        "u6",
+    let report = ddl.create_view("u6",
         "v",
         false,
         &view,

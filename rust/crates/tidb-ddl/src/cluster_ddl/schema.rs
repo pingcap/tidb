@@ -18,7 +18,7 @@
 
 use tidb_gocontext::GoContext as _;
 use super::add_index::action_step;
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
@@ -123,7 +123,7 @@ pub fn resolve_schema_options(
     })
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateSchema`.
     pub(crate) fn create_schema(
         &mut self,

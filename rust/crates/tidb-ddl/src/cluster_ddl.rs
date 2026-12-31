@@ -928,4 +928,4 @@ use table::{
     update_table, update_version_and_table_info_with_check, update_version_and_table_infos,
 };
 use ttl::check_drop_column_with_ttl_config;
-pub(crate) use executor_alter::Executor;
+pub(crate) use executor_alter::StatementRun;

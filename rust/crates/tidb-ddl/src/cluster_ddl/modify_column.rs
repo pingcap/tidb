@@ -31,14 +31,14 @@ use tidb_model::job_enums::modify_type;
 
 use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, run_reorg_job, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, ReorgRun, ReorgWork, ReorgOutcome, ReorgStageRequest};
 use super::table::{job_args, revertible_point_with_table, update_version_and_table_info, update_version_and_table_info_with_check};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 use tidb_mysql::types::TypeNull;
 
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.ModifyColumn`.
     pub(super) fn modify_column(
         &mut self,

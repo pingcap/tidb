@@ -4,253 +4,13 @@
 
 use crate::cluster_ddl::recover_table;
 use crate::cluster_ddl::drop_object::ObjectType;
-use crate::cluster_ddl::Executor;
+use crate::cluster_ddl::StatementRun;
 use super::*;
 use crate::cluster_ddl::split_name;
-use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
+use tidb_infoschema::cluster_catalog::MetaSnapshot;
 use crate::real_tikv_ddl::ddl_transaction_options;
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
-
-/// Go `executor.CreateTable`.
-pub fn create_table<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::CreateTableStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.create_table(statement))
-}
-
-/// Go `executor.CreateSequence`.
-pub fn create_sequence<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::CreateSequenceStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.create_sequence(statement))
-}
-
-/// Go `executor.AlterSequence`.
-pub fn alter_sequence<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::AlterSequenceStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.alter_sequence(statement))
-}
-
-/// Go `executor.TruncateTable`.
-pub fn truncate_table<E: ExecutorStore>(
-    executor: &E,
-    name: &[tidb_ast::Name],
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| {
-        let (schema, table) = split_name(name, current_db)?;
-        executor.truncate_table(&ident_of(&schema, &table))
-    })
-}
-
-/// Go `executor.RepairTable`.
-pub(super) fn repair_table<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    statement: &tidb_ast::RepairTableStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.repair_table(statement))
-}
-
-/// Go master `executor.CreateMaterializedViewLog`: the job, then
-/// `createTableWithInfoPost` for the log table.
-pub fn create_materialized_view_log<E: ExecutorStore>(
-    executor: &E,
-    stmt: &tidb_ast::CreateMaterializedViewLogStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| {
-        let submitted = executor.info_schema().and_then(|catalog| {
-            let (job, _) =
-                super::executor_mview::create_materialized_view_log_job(&catalog, stmt, current_db, context)?;
-            executor.submit_create_table(job)
-        });
-        executor.note_table_exists(stmt.if_not_exists, submitted)
-    })
-}
-
-/// Go master `executor.DropMaterializedViewLog`: the log's checks, then
-/// `dropTableObject` of the log table (`materializedViewLogObject`).
-pub fn drop_materialized_view_log<E: ExecutorStore>(
-    executor: &E,
-    stmt: &tidb_ast::DropMaterializedViewLogStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| {
-        let catalog = executor.info_schema()?;
-        match super::executor_mview::drop_materialized_view_log_target(&catalog, stmt, current_db)? {
-            Ok(target) => {
-                executor.drop_table_object(vec![target], stmt.if_exists, ObjectType::MaterializedViewLog)
-            }
-            Err(missing) => {
-                append_drop_materialized_view_not_exists_note(context, &missing);
-                Ok(())
-            }
-        }
-    })
-}
-
-/// Go master `executor.AlterMaterializedViewLog`: the checks, then each
-/// action's job; a purge action then stores the log's next purge time
-/// (`alterMaterializedViewLogPurge`).
-pub(super) fn alter_materialized_view_log<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    stmt: &tidb_ast::AlterMaterializedViewLogStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let catalog = executor.latest_schema();
-    let steps = super::executor_mview::alter_materialized_view_log_steps(&catalog, stmt, current_db, context)?;
-    let mut last = None;
-    let mut warnings = Vec::new();
-    for step in steps {
-        let report = match step {
-            super::executor_mview::AlterMaterializedViewLogStep::Purge { job, start_with, next, sql_mode, mlog_id, names } => {
-                let report = do_ddl_job_wrapper(executor, context, job)?;
-                // Go keeps the metadata change and the schedule row
-                // decoupled: an error below does not undo the finished job.
-                let (next_unix_seconds, should_update) =
-                    tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
-                        &start_with,
-                        &next,
-                        sql_mode,
-                        chrono::Utc::now(),
-                        &|clause, start, next| {
-                            crate::cluster_ddl::materialized_view::log_next_unix_seconds_update_null(
-                                (
-                                    "alter materialized view log purge: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
-                                    "alter materialized view log purge: schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
-                                ),
-                                ("purgeStartWith", "purgeNext"),
-                                (&names.0, &names.1),
-                                clause,
-                                start,
-                                next,
-                            );
-                        },
-                    )?;
-                if should_update {
-                    super::executor_mview::best_effort_update_materialized_schedule_info_next_unix_seconds(
-                        executor.scheduler.session_pool.as_ref(),
-                        &super::executor_mview::MLOG_PURGE_INFO_UPDATE_SPEC,
-                        mlog_id,
-                        next_unix_seconds,
-                        &mut warnings,
-                    )?;
-                }
-                report
-            }
-            super::executor_mview::AlterMaterializedViewLogStep::AddColumns { schema, mlog, base_columns, after } => {
-                Executor::run(executor, current_db, context, |executor| {
-                    executor.add_materialized_view_log_columns(&ident_of(&schema, &mlog), &base_columns, after.as_deref())
-                })?
-            }
-        };
-        last = Some(report);
-    }
-    let mut report = last.expect("a statement has at least one action");
-    match &mut report {
-        ClusterDdlReport::Applied { warnings: report_warnings, .. }
-        | ClusterDdlReport::AlreadySatisfied { warnings: report_warnings, .. } => report_warnings.extend(warnings),
-    }
-    Ok(report)
-}
-
-/// Go master `executor.CreateMaterializedView`: the checks, the SELECT's
-/// output types, the job, then `createTableWithInfoPost` for the view.
-pub(super) fn create_materialized_view<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    stmt: &tidb_ast::CreateMaterializedViewStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let session_pool = executor.scheduler.session_pool.as_ref();
-    Executor::run(executor, current_db, context, |executor| {
-        let submitted = executor.info_schema().and_then(|catalog| {
-            let plan = super::executor_mview::create_materialized_view_plan(&catalog, stmt, current_db, context)?;
-            let field_types =
-                super::executor_mview::materialized_view_query_output_types(session_pool, &plan.select_sql, context)?;
-            executor.submit_create_table(super::executor_mview::create_materialized_view_job(
-                plan,
-                stmt,
-                field_types,
-                context,
-            )?)
-        });
-        executor.note_table_exists(stmt.if_not_exists, submitted)
-    })
-}
-
-/// Go master `executor.CreateMaterializedViewShadowTable`: the shadow
-/// table's job, then `createTableWithInfoPost` for it.
-pub(super) fn create_materialized_view_shadow_table<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    schema_id: i64,
-    schema_name: &str,
-    shadow: tidb_model::TableInfo,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, schema_name, context, |executor| {
-        let catalog = executor.info_schema()?;
-        executor.submit_create_table(super::executor_mview::create_materialized_view_shadow_table_job(
-            &catalog,
-            schema_id,
-            schema_name,
-            shadow,
-            context,
-        )?)
-    })
-}
-
-/// Go master `executor.DropMaterializedViewShadowTable`: `dropTableObject`
-/// of the shadow table (`materializedViewShadowObject`, IF EXISTS). The
-/// caller's context carries Go's query, `DROP TABLE IF EXISTS
-/// <schema>.<shadow>`.
-pub fn drop_materialized_view_shadow_table<E: ExecutorStore>(
-    executor: &E,
-    schema_name: &str,
-    shadow_name: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, schema_name, context, |executor| {
-        executor.drop_table_object(
-            vec![(schema_name.to_owned(), shadow_name.to_owned())],
-            true,
-            ObjectType::MaterializedViewShadow,
-        )
-    })
-}
-
-/// Go master `executor.RefreshMaterializedViewCompleteOutOfPlaceCutover`.
-pub(super) fn refresh_materialized_view_complete_out_of_place_cutover<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    schema_id: i64,
-    schema_name: &str,
-    view_name: &str,
-    args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let catalog = executor.latest_schema();
-    let job = super::executor_mview::refresh_materialized_view_complete_out_of_place_cutover_job(
-        &catalog, schema_id, schema_name, view_name, args, context,
-    )?;
-    do_ddl_job_wrapper(executor, context, job)
-}
 
 /// Go `appendDropMaterializedViewNotExistsNote`.
 fn append_drop_materialized_view_not_exists_note(context: &dyn DdlSessionContext, qualified: &str) {
@@ -259,165 +19,1230 @@ fn append_drop_materialized_view_not_exists_note(context: &dyn DdlSessionContext
     ));
 }
 
-/// Go master `executor.DropMaterializedView`: the view's checks, then
-/// `dropTableObject` of the view (`materializedViewObject`).
-pub fn drop_materialized_view<E: ExecutorStore>(
-    executor: &E,
-    stmt: &tidb_ast::DropMaterializedViewStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| {
-        let catalog = executor.info_schema()?;
-        match super::executor_mview::drop_materialized_view_target(&catalog, stmt, current_db)? {
-            Ok(target) => executor.drop_table_object(vec![target], stmt.if_exists, ObjectType::MaterializedView),
-            Err(missing) => {
-                append_drop_materialized_view_not_exists_note(context, &missing);
-                Ok(())
-            }
+/// Go `ddl.Executor`: the statements a DDL runs, each until its job is done.
+pub trait Executor {
+    /// Go `executor.UpdateTableReplicaInfo`.
+    fn update_table_replica_info(
+        &self,
+        table_id: i64,
+        available: bool,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.AlterTable`.
+    fn alter_table(
+        &self,
+        statement: &tidb_ast::AlterTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.RecoverSchema`.
+    fn recover_schema(
+        &self,
+        name: &str,
+        new_name: &str,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.RecoverTable`.
+    fn recover_table(
+        &self,
+        table: &Option<tidb_ast::NamePath>,
+        job_id: i64,
+        new_name: &str,
+        flashback: bool,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropIndex`.
+    fn drop_index(
+        &self,
+        statement: &tidb_ast::DropIndexStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateIndex`.
+    fn create_index(
+        &self,
+        statement: &tidb_ast::CreateIndexStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.AlterTableSetTiFlashReplica`.
+    fn alter_table_set_tiflash_replica(
+        &self,
+        schema: &str,
+        table: &str,
+        count: u64,
+        labels: &[String],
+        reset_available: bool,
+        hypo: bool,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.AlterSchema`.
+    fn alter_schema(
+        &self,
+        name: &str,
+        options: &[tidb_ast::DatabaseOption],
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropPlacementPolicy`.
+    fn drop_placement_policy(
+        &self,
+        statement: &tidb_ast::DropPlacementPolicyStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.AlterPlacementPolicy`.
+    fn alter_placement_policy(
+        &self,
+        statement: &tidb_ast::AlterPlacementPolicyStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateAffinityTableGroup`.
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropAffinityTableGroup`.
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreatePlacementPolicy`.
+    fn create_placement_policy(
+        &self,
+        statement: &tidb_ast::CreatePlacementPolicyStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.RefreshMeta`.
+    fn refresh_meta(
+        &self,
+        schema_id: i64,
+        table_id: i64,
+        involved_db: &str,
+        involved_table: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.AlterTableMode`.
+    fn alter_table_mode(
+        &self,
+        table_mode: tidb_model::TableMode,
+        schema_id: i64,
+        table_id: i64,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.LockTables`: the session's locks change through
+    /// `context.table_lock_context()`.
+    fn lock_tables(
+        &self,
+        locks: &[tidb_ast::TableLock],
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.UnlockTables` over the session's held locks.
+    fn unlock_tables(
+        &self,
+        unlock_tables: Vec<tidb_model::TableLockTpInfo>,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CleanupTableLock`.
+    fn cleanup_table_lock(
+        &self,
+        tables: &[tidb_ast::NamePath],
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateMaskingPolicy`.
+    fn create_masking_policy(
+        &self,
+        stmt: &tidb_ast::CreateMaskingPolicyStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.CreateMaterializedViewLog`.
+    fn create_materialized_view_log(
+        &self,
+        stmt: &tidb_ast::CreateMaterializedViewLogStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateView` after `DDLExec.executeCreateView` resolves its body.
+    fn create_view(
+        &self,
+        schema: &str,
+        name: &str,
+        or_replace: bool,
+        info: &tidb_model::TableInfo,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DoDDLJobWrapper` for an executor's already-built job.
+    fn do_ddl_job_wrapper(
+        &self,
+        context: &dyn DdlSessionContext,
+        job: crate::JobWrapper,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateSchemaWithInfo`.
+    fn create_schema_with_info(
+        &self,
+        info: tidb_model::DBInfo,
+        on_exist: crate::OnExist,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateTableWithInfo` (BR restore's entry point).
+    fn create_table_with_info(
+        &self,
+        db_name: &str,
+        info: tidb_model::TableInfo,
+        involving_ref: &[tidb_model::InvolvingSchemaInfo],
+        config: crate::CreateTableConfig,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.BatchCreateTableWithInfo` (BR restore's entry point).
+    fn batch_create_table_with_info(
+        &self,
+        db_name: &str,
+        infos: Vec<tidb_model::TableInfo>,
+        config: crate::CreateTableConfig,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreatePlacementPolicyWithInfo` (BR restore's entry point).
+    fn create_placement_policy_with_info(
+        &self,
+        policy: tidb_model::PolicyInfo,
+        on_exist: crate::OnExist,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateSchema`.
+    fn create_schema(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        options: &[tidb_ast::DatabaseOption],
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateTable`.
+    fn create_table(
+        &self,
+        statement: &tidb_ast::CreateTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.CreateSequence`.
+    fn create_sequence(
+        &self,
+        statement: &tidb_ast::CreateSequenceStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.AlterSequence`.
+    fn alter_sequence(
+        &self,
+        statement: &tidb_ast::AlterSequenceStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.RepairTable`.
+    fn repair_table(
+        &self,
+        statement: &tidb_ast::RepairTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.TruncateTable`.
+    fn truncate_table(
+        &self,
+        statement: &[tidb_ast::Name],
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropTable`.
+    fn drop_table(
+        &self,
+        statement: &tidb_ast::DropTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.DropMaterializedViewLog`.
+    fn drop_materialized_view_log(
+        &self,
+        statement: &tidb_ast::DropMaterializedViewLogStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.AlterMaterializedView`.
+    fn alter_materialized_view(
+        &self,
+        statement: &tidb_ast::AlterMaterializedViewStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.DropMaterializedView`.
+    fn drop_materialized_view(
+        &self,
+        statement: &tidb_ast::DropMaterializedViewStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.CreateMaterializedViewShadowTable`.
+    fn create_materialized_view_shadow_table(
+        &self,
+        schema_id: i64,
+        schema_name: &str,
+        shadow: tidb_model::TableInfo,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.DropMaterializedViewShadowTable`.
+    fn drop_materialized_view_shadow_table(
+        &self,
+        schema_name: &str,
+        shadow_name: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.RefreshMaterializedViewCompleteOutOfPlaceCutover`.
+    fn refresh_materialized_view_complete_out_of_place_cutover(
+        &self,
+        schema_id: i64,
+        schema_name: &str,
+        view_name: &str,
+        args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.CreateMaterializedView`.
+    fn create_materialized_view(
+        &self,
+        statement: &tidb_ast::CreateMaterializedViewStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go master `executor.AlterMaterializedViewLog`.
+    fn alter_materialized_view_log(
+        &self,
+        statement: &tidb_ast::AlterMaterializedViewLogStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropSequence`.
+    fn drop_sequence(
+        &self,
+        statement: &tidb_ast::DropSequenceStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.RenameTable`.
+    fn rename_table(
+        &self,
+        statement: &tidb_ast::RenameTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropView`.
+    fn drop_view(
+        &self,
+        names: &[tidb_ast::NamePath],
+        if_exists: bool,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropSchema`.
+    fn drop_schema(
+        &self,
+        name: &str,
+        if_exists: bool,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `DDLExec.Next`: dispatch the AST to the owning executor method.
+    fn execute_ddl(
+        &self,
+        statement: &tidb_ast::Stmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        if let tidb_ast::Stmt::Ddl(ddl) = statement {
+            return match &**ddl {
+                tidb_ast::DdlStmt::AlterTable(statement) => {
+                    self.alter_table(statement, current_db, context)
+                }
+                // Go `DDLExec.executeLockTables` / `executeUnlockTables` /
+                // `executeCleanupTableLock`: the executor changes the
+                // session's locks through `context.table_lock_context()`.
+                tidb_ast::DdlStmt::LockTables(locks) => {
+                    self.lock_tables(locks, current_db, context)
+                }
+                tidb_ast::DdlStmt::UnlockTables => self.unlock_tables(
+                    context
+                        .table_lock_context()
+                        .map(|locks| locks.get_all_table_locks())
+                        .unwrap_or_default(),
+                    context,
+                ),
+                tidb_ast::DdlStmt::CleanupTableLock(statement) => {
+                    self.cleanup_table_lock(&statement.tables, current_db, context)
+                }
+                tidb_ast::DdlStmt::CreateMaskingPolicy(statement) => {
+                    self.create_masking_policy(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::CreateMaterializedViewLog(statement) => {
+                    self.create_materialized_view_log(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::DropMaterializedViewLog(statement) => {
+                    self.drop_materialized_view_log(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::AlterMaterializedViewLog(statement) => {
+                    self.alter_materialized_view_log(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::CreateMaterializedView(statement) => {
+                    self.create_materialized_view(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::DropMaterializedView(statement) => {
+                    self.drop_materialized_view(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::AlterMaterializedView(statement) => {
+                    self.alter_materialized_view(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::RecoverTable(statement) => self.recover_table(
+                    &statement.table,
+                    statement.job_id,
+                    "",
+                    false,
+                    current_db,
+                    context,
+                ),
+                tidb_ast::DdlStmt::FlashbackTable(statement) => self.recover_table(
+                    &statement.table,
+                    0,
+                    &statement.new_name,
+                    true,
+                    current_db,
+                    context,
+                ),
+                tidb_ast::DdlStmt::FlashbackDatabase(statement) => self.recover_schema(
+                    &statement.name,
+                    statement.new_name.as_deref().unwrap_or(""),
+                    current_db,
+                    context,
+                ),
+
+                tidb_ast::DdlStmt::DropIndex(statement) => {
+                    self.drop_index(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::CreateIndex(statement) => {
+                    self.create_index(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::AlterDatabase { name, options } => {
+                    self.alter_schema(name.as_deref().unwrap_or(current_db), options, context)
+                }
+                tidb_ast::DdlStmt::DropPlacementPolicy(statement) => {
+                    self.drop_placement_policy(statement, context)
+                }
+                tidb_ast::DdlStmt::AlterPlacementPolicy(statement) => {
+                    self.alter_placement_policy(statement, context)
+                }
+                tidb_ast::DdlStmt::CreatePlacementPolicy(statement) => {
+                    self.create_placement_policy(statement, context)
+                }
+                tidb_ast::DdlStmt::CreateAffinityTableGroup(stmt) => self.create_affinity_table_group(stmt, context),
+                tidb_ast::DdlStmt::DropAffinityTableGroup(stmt) => self.drop_affinity_table_group(stmt, context),
+                tidb_ast::DdlStmt::CreateDatabase {
+                    name,
+                    if_not_exists,
+                    options,
+                } => self.create_schema(name, *if_not_exists, options, context),
+                tidb_ast::DdlStmt::CreateTable(statement) => {
+                    self.create_table(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::CreateSequence(statement) => {
+                    self.create_sequence(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::AlterSequence(statement) => {
+                    self.alter_sequence(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::RepairTable(statement) => {
+                    self.repair_table(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::TruncateTable(statement) => {
+                    self.truncate_table(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::DropTable(statement) => {
+                    self.drop_table(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::DropSequence(statement) => {
+                    self.drop_sequence(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::RenameTable(statement) => {
+                    self.rename_table(statement, current_db, context)
+                }
+                tidb_ast::DdlStmt::DropView { names, if_exists } => {
+                    self.drop_view(names, *if_exists, current_db, context)
+                }
+                tidb_ast::DdlStmt::DropDatabase { name, if_exists } => {
+                    self.drop_schema(name, *if_exists, context)
+                }
+                _ => Err(MysqlError::unknown(
+                    "statement has no DDL executor method",
+                )),
+            };
         }
-    })
+        Err(MysqlError::unknown(
+            "statement has no DDL executor method",
+        ))
+    }
 }
 
-/// Go master `executor.AlterMaterializedView`: the view's checks, every
-/// action validated, then each in order (COMMENT as the view's ALTER TABLE,
-/// REFRESH and ATTRIBUTES as their jobs, a refresh followed by its schedule
-/// row).
-pub(super) fn alter_materialized_view<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    stmt: &tidb_ast::AlterMaterializedViewStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let catalog = executor.latest_schema();
-    let steps = super::executor_mview::alter_materialized_view_steps(&catalog, stmt, current_db, context)?;
-    let mut last = None;
-    let mut warnings = Vec::new();
-    for step in steps {
-        let report = match step {
-            super::executor_mview::AlterMaterializedViewStep::Comment(alter) => {
-                Executor::run(executor, current_db, context, |executor| executor.alter_table(&alter, true))?
+impl<E: ExecutorStore> Executor for E {
+    fn update_table_replica_info(
+        &self,
+        table_id: i64,
+        available: bool,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.update_table_replica_info(table_id, available))
+    }
+
+    fn alter_table(
+        &self,
+        statement: &tidb_ast::AlterTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.alter_table(statement, false))
+    }
+
+    /// Go `executor.RecoverSchema` through its snapshot history lookup.
+    fn recover_schema(
+        &self,
+        name: &str,
+        new_name: &str,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let (store, session_pool) = (self.store()?, self.session_pool()?);
+        StatementRun::run(self, current_db, context, |executor| {
+            let catalog = executor.info_schema()?;
+            let safe_point = recover_table::get_gc_safe_point(session_pool)?;
+            let job = recover_table::recover_schema(
+                executor.snapshot()?,
+                &catalog,
+                &name.to_owned(),
+                &new_name.to_owned(),
+                context,
+                safe_point,
+                store,
+            )?;
+            executor.do_ddl_job_wrapper(job)
+        })
+    }
+
+    /// Go `executor.RecoverTable` through its snapshot history lookup.
+    fn recover_table(
+        &self,
+        table: &Option<tidb_ast::NamePath>,
+        job_id: i64,
+        new_name: &str,
+        flashback: bool,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let (store, session_pool) = (self.store()?, self.session_pool()?);
+        StatementRun::run(self, current_db, context, |executor| {
+            let table = table
+                .as_ref()
+                .map(|path| split_name(path, current_db))
+                .transpose()?;
+            let catalog = executor.info_schema()?;
+            let source = recover_table::RecoverSource {
+                catalog: &catalog,
+                gc_safe_point: &|| recover_table::get_gc_safe_point(session_pool),
+                store,
+            };
+            let snapshot = executor.snapshot()?;
+            let job = match &table {
+                Some(table) if flashback => {
+                    recover_table::execute_flashback_table(snapshot, &source, table, new_name, context)?
+                }
+                table => recover_table::execute_recover_table(snapshot, &source, table.as_ref(), job_id, context)?,
+            };
+            executor.do_ddl_job_wrapper(job)
+        })
+    }
+
+    fn drop_index(
+        &self,
+        statement: &tidb_ast::DropIndexStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| {
+            let (schema, table) = split_name(&statement.table, current_db)?;
+            executor.drop_index(&ident_of(&schema, &table), &statement.name, statement.if_exists, statement.is_hypo)
+        })
+    }
+
+    fn create_index(
+        &self,
+        statement: &tidb_ast::CreateIndexStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.create_index(statement))
+    }
+
+    fn alter_table_set_tiflash_replica(
+        &self,
+        schema: &str,
+        table: &str,
+        count: u64,
+        labels: &[String],
+        reset_available: bool,
+        hypo: bool,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let ident = ident_of(schema, table);
+        StatementRun::run(self, schema, context, |executor| {
+            executor.alter_table_set_ti_flash_replica(&ident, count, labels, hypo, reset_available)
+        })
+    }
+
+    /// Go `executor.AlterSchema`: charset, then placement; the session runs the TiFlash loop.
+    fn alter_schema(
+        &self,
+        name: &str,
+        options: &[tidb_ast::DatabaseOption],
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.alter_schema(name, options))
+    }
+
+    fn drop_placement_policy(
+        &self,
+        statement: &tidb_ast::DropPlacementPolicyStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.drop_placement_policy(statement))
+    }
+
+    fn alter_placement_policy(
+        &self,
+        statement: &tidb_ast::AlterPlacementPolicyStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.alter_placement_policy(statement))
+    }
+
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.create_affinity_table_group(stmt))
+    }
+
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.drop_affinity_table_group(stmt))
+    }
+
+    fn create_placement_policy(
+        &self,
+        statement: &tidb_ast::CreatePlacementPolicyStmt,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.create_placement_policy(statement))
+    }
+
+    fn refresh_meta(
+        &self,
+        schema_id: i64,
+        table_id: i64,
+        involved_db: &str,
+        involved_table: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, involved_db, context, |executor| {
+            executor.refresh_meta(schema_id, table_id, involved_db, involved_table)
+        })
+    }
+
+    fn alter_table_mode(
+        &self,
+        table_mode: tidb_model::TableMode,
+        schema_id: i64,
+        table_id: i64,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.alter_table_mode(table_mode, schema_id, table_id))
+    }
+
+    fn lock_tables(
+        &self,
+        locks: &[tidb_ast::TableLock],
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.lock_tables(locks))
+    }
+
+    /// Go `executor.UnlockTables`: none to unlock submits no job.
+    fn unlock_tables(
+        &self,
+        unlock_tables: Vec<tidb_model::TableLockTpInfo>,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.unlock_tables(unlock_tables))
+    }
+
+    /// Go `executor.CleanupTableLock`: no job when every named table is
+    /// unlocked.
+    fn cleanup_table_lock(
+        &self,
+        tables: &[tidb_ast::NamePath],
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.cleanup_table_lock(tables))
+    }
+
+    /// Go `executor.CreateMaskingPolicy`. An `IF NOT EXISTS` that loses the race
+    /// to another creator answers the job's "exists" error as a note.
+    fn create_masking_policy(
+        &self,
+        stmt: &tidb_ast::CreateMaskingPolicyStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let sess_pool = self.sess_pool();
+        StatementRun::run(self, current_db, context, |executor| {
+            let catalog = executor.info_schema()?;
+            let job =
+                super::executor_masking::create_masking_policy_job(&catalog, sess_pool, stmt, current_db, context)?;
+            let Some(job) = job else {
+                return Ok(());
+            };
+            let submitted = executor.do_ddl_job_wrapper(job);
+            executor.ignore_job_error(
+                submitted,
+                stmt.if_not_exists,
+                &tidb_meta::meta_errors::ERR_MASKING_POLICY_EXISTS,
+            )
+        })
+    }
+
+    /// Go master `executor.CreateMaterializedViewLog`: the job, then
+    /// `createTableWithInfoPost` for the log table.
+    fn create_materialized_view_log(
+        &self,
+        stmt: &tidb_ast::CreateMaterializedViewLogStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| {
+            let submitted = executor.info_schema().and_then(|catalog| {
+                let (job, _) =
+                    super::executor_mview::create_materialized_view_log_job(&catalog, stmt, current_db, context)?;
+                executor.submit_create_table(job)
+            });
+            executor.note_table_exists(stmt.if_not_exists, submitted)
+        })
+    }
+
+    /// Go `executor.CreateView` after its body has been preprocessed.
+    fn create_view(
+        &self,
+        schema: &str,
+        name: &str,
+        or_replace: bool,
+        info: &tidb_model::TableInfo,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        debug_assert_eq!(info.name.original(), name);
+        StatementRun::run(self, schema, context, |executor| executor.create_view(schema, or_replace, info))
+    }
+
+    /// Go `executor.DoDDLJobWrapper`: admit the built job, submit, and wait.
+    fn do_ddl_job_wrapper(
+        &self,
+        context: &dyn DdlSessionContext,
+        job: crate::JobWrapper,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.do_ddl_job_wrapper(job))
+    }
+
+    fn create_schema_with_info(
+        &self,
+        info: tidb_model::DBInfo,
+        on_exist: crate::OnExist,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.create_schema_with_info(info, on_exist))
+    }
+
+    fn create_table_with_info(
+        &self,
+        db_name: &str,
+        info: tidb_model::TableInfo,
+        involving_ref: &[tidb_model::InvolvingSchemaInfo],
+        config: crate::CreateTableConfig,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, db_name, context, |executor| {
+            executor.create_table_with_info(db_name, info, involving_ref, config)
+        })
+    }
+
+    fn batch_create_table_with_info(
+        &self,
+        db_name: &str,
+        infos: Vec<tidb_model::TableInfo>,
+        config: crate::CreateTableConfig,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, db_name, context, |executor| {
+            executor.batch_create_table_with_info(db_name, infos, config)
+        })
+    }
+
+    fn create_placement_policy_with_info(
+        &self,
+        policy: tidb_model::PolicyInfo,
+        on_exist: crate::OnExist,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.create_placement_policy_with_info(policy, on_exist))
+    }
+
+    fn create_schema(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        options: &[tidb_ast::DatabaseOption],
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.create_schema(name, if_not_exists, options))
+    }
+
+    fn create_table(
+        &self,
+        statement: &tidb_ast::CreateTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.create_table(statement))
+    }
+
+    fn create_sequence(
+        &self,
+        statement: &tidb_ast::CreateSequenceStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.create_sequence(statement))
+    }
+
+    fn alter_sequence(
+        &self,
+        statement: &tidb_ast::AlterSequenceStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.alter_sequence(statement))
+    }
+
+    fn repair_table(
+        &self,
+        statement: &tidb_ast::RepairTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| executor.repair_table(statement))
+    }
+
+    fn truncate_table(
+        &self,
+        name: &[tidb_ast::Name],
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| {
+            let (schema, table) = split_name(name, current_db)?;
+            executor.truncate_table(&ident_of(&schema, &table))
+        })
+    }
+
+    fn drop_table(
+        &self,
+        statement: &tidb_ast::DropTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        drop_table_object(self, &statement.names, statement.if_exists, ObjectType::Table, current_db, context)
+    }
+
+    /// Go master `executor.DropMaterializedViewLog`: the log's checks, then
+    /// `dropTableObject` of the log table (`materializedViewLogObject`).
+    fn drop_materialized_view_log(
+        &self,
+        stmt: &tidb_ast::DropMaterializedViewLogStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| {
+            let catalog = executor.info_schema()?;
+            match super::executor_mview::drop_materialized_view_log_target(&catalog, stmt, current_db)? {
+                Ok(target) => {
+                    executor.drop_table_object(vec![target], stmt.if_exists, ObjectType::MaterializedViewLog)
+                }
+                Err(missing) => {
+                    append_drop_materialized_view_not_exists_note(context, &missing);
+                    Ok(())
+                }
             }
-            super::executor_mview::AlterMaterializedViewStep::Attributes(job) => {
-                do_ddl_job_wrapper(executor, context, job)?
-            }
-            super::executor_mview::AlterMaterializedViewStep::Refresh { job, start_with, next, sql_mode, mview_id, names } => {
-                let report = do_ddl_job_wrapper(executor, context, job)?;
-                let (next_unix_seconds, should_update) =
-                    tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
-                        &start_with,
-                        &next,
-                        sql_mode,
-                        chrono::Utc::now(),
-                        &|clause, start, next| {
-                            crate::cluster_ddl::materialized_view::log_next_unix_seconds_update_null(
-                                (
-                                    "alter materialized view refresh: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
-                                    "alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
-                                ),
-                                ("refreshStartWith", "refreshNext"),
-                                (&names.0, &names.1),
-                                clause,
-                                start,
-                                next,
-                            );
-                        },
-                    )?;
-                if should_update {
-                    let updated = super::executor_mview::best_effort_update_materialized_schedule_info_next_unix_seconds(
-                        executor.scheduler.session_pool.as_ref(),
-                        &super::executor_mview::MVIEW_REFRESH_INFO_UPDATE_SPEC,
-                        mview_id,
-                        next_unix_seconds,
-                        &mut warnings,
-                    )?;
-                    if updated && next_unix_seconds.is_none() {
-                        // A failure is only logged.
-                        if let Err(error) = super::executor_mview::delete_materialized_view_refresh_alert(
-                            executor.scheduler.session_pool.as_ref(),
+        })
+    }
+
+    /// Go master `executor.AlterMaterializedView`: the view's checks, every
+    /// action validated, then each in order (COMMENT as the view's ALTER TABLE,
+    /// REFRESH and ATTRIBUTES as their jobs, a refresh followed by its schedule
+    /// row).
+    fn alter_materialized_view(
+        &self,
+        stmt: &tidb_ast::AlterMaterializedViewStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let catalog = self.latest_schema();
+        let steps = super::executor_mview::alter_materialized_view_steps(&catalog, stmt, current_db, context)?;
+        let mut last = None;
+        let mut warnings = Vec::new();
+        for step in steps {
+            let report = match step {
+                super::executor_mview::AlterMaterializedViewStep::Comment(alter) => {
+                    StatementRun::run(self, current_db, context, |executor| executor.alter_table(&alter, true))?
+                }
+                super::executor_mview::AlterMaterializedViewStep::Attributes(job) => {
+                    self.do_ddl_job_wrapper(context, job)?
+                }
+                super::executor_mview::AlterMaterializedViewStep::Refresh { job, start_with, next, sql_mode, mview_id, names } => {
+                    let report = self.do_ddl_job_wrapper(context, job)?;
+                    let (next_unix_seconds, should_update) =
+                        tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
+                            &start_with,
+                            &next,
+                            sql_mode,
+                            chrono::Utc::now(),
+                            &|clause, start, next| {
+                                crate::cluster_ddl::materialized_view::log_next_unix_seconds_update_null(
+                                    (
+                                        "alter materialized view refresh: automatic refresh schedule disabled because schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
+                                        "alter materialized view refresh: schedule expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
+                                    ),
+                                    ("refreshStartWith", "refreshNext"),
+                                    (&names.0, &names.1),
+                                    clause,
+                                    start,
+                                    next,
+                                );
+                            },
+                        )?;
+                    if should_update {
+                        let updated = super::executor_mview::best_effort_update_materialized_schedule_info_next_unix_seconds(
+                            self.session_pool()?,
+                            &super::executor_mview::MVIEW_REFRESH_INFO_UPDATE_SPEC,
                             mview_id,
-                        ) {
-                            tidb_ddl_logutil::ddl_logger().warn(
-                                "alter materialized view refresh: failed to delete refresh alert after disabling schedule",
-                                &[
-                                    tidb_log::Field::string("schemaName", names.0.as_str()),
-                                    tidb_log::Field::string("tableName", names.1.as_str()),
-                                    tidb_log::Field::new("mviewID", tidb_log::Value::I64(mview_id)),
-                                    tidb_logutil::zap_error(error.to_string()),
-                                ],
-                            );
+                            next_unix_seconds,
+                            &mut warnings,
+                        )?;
+                        if updated && next_unix_seconds.is_none() {
+                            // A failure is only logged.
+                            if let Err(error) = super::executor_mview::delete_materialized_view_refresh_alert(
+                                self.session_pool()?,
+                                mview_id,
+                            ) {
+                                tidb_ddl_logutil::ddl_logger().warn(
+                                    "alter materialized view refresh: failed to delete refresh alert after disabling schedule",
+                                    &[
+                                        tidb_log::Field::string("schemaName", names.0.as_str()),
+                                        tidb_log::Field::string("tableName", names.1.as_str()),
+                                        tidb_log::Field::new("mviewID", tidb_log::Value::I64(mview_id)),
+                                        tidb_logutil::zap_error(error.to_string()),
+                                    ],
+                                );
+                            }
                         }
                     }
+                    report
                 }
-                report
+            };
+            last = Some(report);
+        }
+        let mut report = last.expect("a statement has at least one action");
+        match &mut report {
+            ClusterDdlReport::Applied { warnings: report_warnings, .. }
+            | ClusterDdlReport::AlreadySatisfied { warnings: report_warnings, .. } => report_warnings.extend(warnings),
+        }
+        Ok(report)
+    }
+
+    /// Go master `executor.DropMaterializedView`: the view's checks, then
+    /// `dropTableObject` of the view (`materializedViewObject`).
+    fn drop_materialized_view(
+        &self,
+        stmt: &tidb_ast::DropMaterializedViewStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| {
+            let catalog = executor.info_schema()?;
+            match super::executor_mview::drop_materialized_view_target(&catalog, stmt, current_db)? {
+                Ok(target) => executor.drop_table_object(vec![target], stmt.if_exists, ObjectType::MaterializedView),
+                Err(missing) => {
+                    append_drop_materialized_view_not_exists_note(context, &missing);
+                    Ok(())
+                }
             }
-        };
-        last = Some(report);
+        })
     }
-    let mut report = last.expect("a statement has at least one action");
-    match &mut report {
-        ClusterDdlReport::Applied { warnings: report_warnings, .. }
-        | ClusterDdlReport::AlreadySatisfied { warnings: report_warnings, .. } => report_warnings.extend(warnings),
+
+    /// Go master `executor.CreateMaterializedViewShadowTable`: the shadow
+    /// table's job, then `createTableWithInfoPost` for it.
+    fn create_materialized_view_shadow_table(
+        &self,
+        schema_id: i64,
+        schema_name: &str,
+        shadow: tidb_model::TableInfo,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, schema_name, context, |executor| {
+            let catalog = executor.info_schema()?;
+            executor.submit_create_table(super::executor_mview::create_materialized_view_shadow_table_job(
+                &catalog,
+                schema_id,
+                schema_name,
+                shadow,
+                context,
+            )?)
+        })
     }
-    Ok(report)
-}
 
-/// Go `executor.CreateSchema`.
-pub fn create_schema<E: ExecutorStore>(
-    executor: &E,
-    name: &str,
-    if_not_exists: bool,
-    options: &[tidb_ast::DatabaseOption],
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.create_schema(name, if_not_exists, options))
-}
+    /// Go master `executor.DropMaterializedViewShadowTable`: `dropTableObject`
+    /// of the shadow table (`materializedViewShadowObject`, IF EXISTS). The
+    /// caller's context carries Go's query, `DROP TABLE IF EXISTS
+    /// <schema>.<shadow>`.
+    fn drop_materialized_view_shadow_table(
+        &self,
+        schema_name: &str,
+        shadow_name: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, schema_name, context, |executor| {
+            executor.drop_table_object(
+                vec![(schema_name.to_owned(), shadow_name.to_owned())],
+                true,
+                ObjectType::MaterializedViewShadow,
+            )
+        })
+    }
 
-/// Go `executor.CreateTableWithInfo`.
-pub fn create_table_with_info<E: ExecutorStore>(
-    executor: &E,
-    db_name: &str,
-    info: tidb_model::TableInfo,
-    involving_ref: &[tidb_model::InvolvingSchemaInfo],
-    config: crate::CreateTableConfig,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, db_name, context, |executor| {
-        executor.create_table_with_info(db_name, info, involving_ref, config)
-    })
-}
+    fn refresh_materialized_view_complete_out_of_place_cutover(
+        &self,
+        schema_id: i64,
+        schema_name: &str,
+        view_name: &str,
+        args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let catalog = self.latest_schema();
+        let job = super::executor_mview::refresh_materialized_view_complete_out_of_place_cutover_job(
+            &catalog, schema_id, schema_name, view_name, args, context,
+        )?;
+        self.do_ddl_job_wrapper(context, job)
+    }
 
-/// Go `executor.BatchCreateTableWithInfo`.
-pub fn batch_create_table_with_info<E: ExecutorStore>(
-    executor: &E,
-    db_name: &str,
-    infos: Vec<tidb_model::TableInfo>,
-    config: crate::CreateTableConfig,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, db_name, context, |executor| {
-        executor.batch_create_table_with_info(db_name, infos, config)
-    })
-}
+    /// Go master `executor.CreateMaterializedView`: the checks, the SELECT's
+    /// output types, the job, then `createTableWithInfoPost` for the view.
+    fn create_materialized_view(
+        &self,
+        stmt: &tidb_ast::CreateMaterializedViewStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let session_pool = self.session_pool()?;
+        StatementRun::run(self, current_db, context, |executor| {
+            let submitted = executor.info_schema().and_then(|catalog| {
+                let plan = super::executor_mview::create_materialized_view_plan(&catalog, stmt, current_db, context)?;
+                let field_types =
+                    super::executor_mview::materialized_view_query_output_types(session_pool, &plan.select_sql, context)?;
+                executor.submit_create_table(super::executor_mview::create_materialized_view_job(
+                    plan,
+                    stmt,
+                    field_types,
+                    context,
+                )?)
+            });
+            executor.note_table_exists(stmt.if_not_exists, submitted)
+        })
+    }
 
-/// Go `executor.CreatePlacementPolicyWithInfo`.
-pub fn create_placement_policy_with_info<E: ExecutorStore>(
-    executor: &E,
-    policy: tidb_model::PolicyInfo,
-    on_exist: crate::OnExist,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.create_placement_policy_with_info(policy, on_exist))
-}
+    /// Go master `executor.AlterMaterializedViewLog`: the checks, then each
+    /// action's job; a purge action then stores the log's next purge time
+    /// (`alterMaterializedViewLogPurge`).
+    fn alter_materialized_view_log(
+        &self,
+        stmt: &tidb_ast::AlterMaterializedViewLogStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let catalog = self.latest_schema();
+        let steps = super::executor_mview::alter_materialized_view_log_steps(&catalog, stmt, current_db, context)?;
+        let mut last = None;
+        let mut warnings = Vec::new();
+        for step in steps {
+            let report = match step {
+                super::executor_mview::AlterMaterializedViewLogStep::Purge { job, start_with, next, sql_mode, mlog_id, names } => {
+                    let report = self.do_ddl_job_wrapper(context, job)?;
+                    // Go keeps the metadata change and the schedule row
+                    // decoupled: an error below does not undo the finished job.
+                    let (next_unix_seconds, should_update) =
+                        tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
+                            &start_with,
+                            &next,
+                            sql_mode,
+                            chrono::Utc::now(),
+                            &|clause, start, next| {
+                                crate::cluster_ddl::materialized_view::log_next_unix_seconds_update_null(
+                                    (
+                                        "alter materialized view log purge: automatic purge schedule disabled because schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
+                                        "alter materialized view log purge: schedule expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
+                                    ),
+                                    ("purgeStartWith", "purgeNext"),
+                                    (&names.0, &names.1),
+                                    clause,
+                                    start,
+                                    next,
+                                );
+                            },
+                        )?;
+                    if should_update {
+                        super::executor_mview::best_effort_update_materialized_schedule_info_next_unix_seconds(
+                            self.session_pool()?,
+                            &super::executor_mview::MLOG_PURGE_INFO_UPDATE_SPEC,
+                            mlog_id,
+                            next_unix_seconds,
+                            &mut warnings,
+                        )?;
+                    }
+                    report
+                }
+                super::executor_mview::AlterMaterializedViewLogStep::AddColumns { schema, mlog, base_columns, after } => {
+                    StatementRun::run(self, current_db, context, |executor| {
+                        executor.add_materialized_view_log_columns(&ident_of(&schema, &mlog), &base_columns, after.as_deref())
+                    })?
+                }
+            };
+            last = Some(report);
+        }
+        let mut report = last.expect("a statement has at least one action");
+        match &mut report {
+            ClusterDdlReport::Applied { warnings: report_warnings, .. }
+            | ClusterDdlReport::AlreadySatisfied { warnings: report_warnings, .. } => report_warnings.extend(warnings),
+        }
+        Ok(report)
+    }
 
-/// Go `executor.CreateSchemaWithInfo`.
-pub fn create_schema_with_info<E: ExecutorStore>(
-    executor: &E,
-    info: tidb_model::DBInfo,
-    on_exist: crate::OnExist,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.create_schema_with_info(info, on_exist))
+    fn drop_sequence(
+        &self,
+        statement: &tidb_ast::DropSequenceStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        drop_table_object(self, &statement.names, statement.if_exists, ObjectType::Sequence, current_db, context)
+    }
+
+    fn rename_table(
+        &self,
+        statement: &tidb_ast::RenameTableStmt,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, current_db, context, |executor| {
+            let mut pairs = Vec::with_capacity(statement.pairs.len());
+            for (from, to) in &statement.pairs {
+                let (from_schema, from_table) = split_name(from, current_db)?;
+                let (to_schema, to_table) = split_name(to, current_db)?;
+                pairs.push((ident_of(&from_schema, &from_table), ident_of(&to_schema, &to_table)));
+            }
+            match pairs.as_slice() {
+                [(old, new)] => executor.rename_table(old, new, false),
+                pairs => executor.rename_tables(pairs),
+            }
+        })
+    }
+
+    fn drop_view(
+        &self,
+        names: &[tidb_ast::NamePath],
+        if_exists: bool,
+        current_db: &str,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        drop_table_object(self, names, if_exists, ObjectType::View, current_db, context)
+    }
+
+    fn drop_schema(
+        &self,
+        name: &str,
+        if_exists: bool,
+        context: &dyn DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        StatementRun::run(self, "", context, |executor| executor.drop_schema(name, if_exists))
+    }
 }
 
 /// Go's `if ErrXxx.Equal(err) { AppendNote(err) }` around `DoDDLJobWrapper`:
@@ -445,8 +1270,8 @@ pub struct StatementMeta<Snapshot> {
 /// What Go's `executor` statement methods read and call beyond the
 /// statement: a metadata snapshot to check it against followed by the job
 /// submission (`DoDDLJobWrapper`), the latest schema (`infoCache`), the
-/// store's TiKV and TiFlash store counts, the NOT NULL data check (its
-/// `sessPool`) and the DDL's `uuid`. [`RealClusterDdl`] is the server's; a
+/// store, its TiKV and TiFlash store counts, the NOT NULL data check, the
+/// `sessPool` and the DDL's `uuid`. [`RealClusterDdl`] is the server's; a
 /// test supplies one over its own meta store.
 pub trait ExecutorStore {
     /// The metadata snapshot a statement is checked against.
@@ -529,118 +1354,40 @@ pub trait ExecutorStore {
     /// Go `e.uuid`, the DDL's owner-manager id.
     fn uuid(&self) -> &str;
 
+    /// Go `e.sessPool`.
+    ///
+    /// # Errors
+    ///
+    /// The store has no sessions.
+    fn session_pool(&self) -> Result<&dyn tidb_ddl_build::session_pool::DdlSessionPool, MysqlError> {
+        Err(MysqlError::unknown("the DDL has no session pool"))
+    }
+
     /// The internal sessions the executor's own restricted SQL runs on (Go
     /// `ctx.GetRestrictedSQLExecutor()`); `None` where no node is bound.
     fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
-        None
-    }
-}
-
-/// An [`ExecutorStore`] over one metadata snapshot that keeps the job a
-/// statement submits instead of running it: the bootstrap runs its jobs
-/// itself, before the node has a DDL.
-pub struct JobCapture<'a, S> {
-    snapshot: std::rc::Rc<std::cell::RefCell<&'a mut S>>,
-    start_ts: u64,
-    job: std::cell::RefCell<Option<crate::JobWrapper>>,
-}
-
-impl<'a, S: MetaSnapshot> JobCapture<'a, S> {
-    /// A store whose statements read `snapshot` at `start_ts`.
-    pub fn new(snapshot: &'a mut S, start_ts: u64) -> Self {
-        Self {
-            snapshot: std::rc::Rc::new(std::cell::RefCell::new(snapshot)),
-            start_ts,
-            job: std::cell::RefCell::default(),
-        }
+        self.session_pool().ok()?.sess_pool()
     }
 
-    /// The submitted job, `None` when the statement submitted none.
-    pub fn into_job(self) -> Option<crate::JobWrapper> {
-        self.job.into_inner()
-    }
-}
-
-/// [`JobCapture`]'s snapshot, lent to the running statement.
-pub struct CaptureSnapshot<'a, S>(std::rc::Rc<std::cell::RefCell<&'a mut S>>);
-
-impl<S: MetaSnapshot> MetaSnapshot for CaptureSnapshot<'_, S> {
-    fn start_ts(&self) -> u64 {
-        self.0.borrow().start_ts()
-    }
-
-    fn schema_commit_ts(&mut self, version: i64) -> Result<u64, ClusterCatalogError> {
-        self.0.borrow_mut().schema_commit_ts(version)
-    }
-
-    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-        self.0.borrow_mut().get(key)
-    }
-
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        self.0.borrow_mut().scan_prefix(prefix)
-    }
-
-    fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        self.0.borrow_mut().scan_range(start, end)
-    }
-}
-
-impl<'a, S: MetaSnapshot> ExecutorStore for JobCapture<'a, S> {
-    type Snapshot = CaptureSnapshot<'a, S>;
-
-    fn open_meta(&self) -> Result<StatementMeta<Self::Snapshot>, MysqlError> {
-        Ok(StatementMeta {
-            snapshot: CaptureSnapshot(std::rc::Rc::clone(&self.snapshot)),
-            transaction: None,
-        })
-    }
-
-    fn submit_job(
-        &self,
-        _context: &dyn DdlSessionContext,
-        mut job: crate::JobWrapper,
-    ) -> Result<ClusterDdlReport, MysqlError> {
-        tidb_ddl_jobsubmit::prepare_spec_for_submit(&mut job, self.start_ts, b"", false)
-            .map_err(|error| self.refuse(error.into()))?;
-        *self.job.borrow_mut() = Some(job);
-        Ok(ClusterDdlReport::AlreadySatisfied {
-            detail: "the job is kept for its caller".to_owned(),
-            warnings: Vec::new(),
-        })
-    }
-
-    fn latest_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-        Arc::new(tidb_infoschema::SessionExtendedInfoSchema::new())
-    }
-
-    fn store_count(&self) -> usize {
-        0
-    }
-
-    fn get_tiflash_store_count(&self) -> Result<u64, String> {
-        Ok(0)
-    }
-
-    fn has_null_value(
-        &self,
-        _schema: &str,
-        _table: &tidb_model::TableInfo,
-        _column_id: i64,
-    ) -> Result<bool, DdlPlanError> {
-        Ok(false)
-    }
-
-    fn uuid(&self) -> &str {
-        ""
+    /// Go `e.store`.
+    ///
+    /// # Errors
+    ///
+    /// The executor runs over bare metadata.
+    fn store(&self) -> Result<&dyn tidb_kv::kv_storage::Storage, MysqlError> {
+        Err(MysqlError::unknown("the DDL has no store"))
     }
 }
 
 impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     type Snapshot = SnapshotMetaSnapshot;
 
-    fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
-        self.scheduler.session_pool.sess_pool()
+    fn session_pool(&self) -> Result<&dyn tidb_ddl_build::session_pool::DdlSessionPool, MysqlError> {
+        Ok(self.scheduler.session_pool.as_ref())
+    }
+
+    fn store(&self) -> Result<&dyn tidb_kv::kv_storage::Storage, MysqlError> {
+        Ok(&*self.opener)
     }
 
     fn open_meta(&self) -> Result<StatementMeta<SnapshotMetaSnapshot>, MysqlError> {
@@ -777,70 +1524,8 @@ fn drop_table_object<E: ExecutorStore>(
     current_db: &str,
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| {
+    StatementRun::run(executor, current_db, context, |executor| {
         executor.drop_table_object(executor.drop_targets(names)?, if_exists, object_type)
-    })
-}
-
-/// Go `executor.DropTable`.
-pub fn drop_table<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::DropTableStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    drop_table_object(executor, &statement.names, statement.if_exists, ObjectType::Table, current_db, context)
-}
-
-/// Go `executor.DropView`.
-pub fn drop_view<E: ExecutorStore>(
-    executor: &E,
-    names: &[tidb_ast::NamePath],
-    if_exists: bool,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    drop_table_object(executor, names, if_exists, ObjectType::View, current_db, context)
-}
-
-/// Go `executor.DropSequence`.
-pub fn drop_sequence<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::DropSequenceStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    drop_table_object(executor, &statement.names, statement.if_exists, ObjectType::Sequence, current_db, context)
-}
-
-/// Go `executor.DropSchema`.
-pub fn drop_schema<E: ExecutorStore>(
-    executor: &E,
-    name: &str,
-    if_exists: bool,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.drop_schema(name, if_exists))
-}
-
-/// Go `executor.RenameTable`.
-pub fn rename_table<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::RenameTableStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| {
-        let mut pairs = Vec::with_capacity(statement.pairs.len());
-        for (from, to) in &statement.pairs {
-            let (from_schema, from_table) = split_name(from, current_db)?;
-            let (to_schema, to_table) = split_name(to, current_db)?;
-            pairs.push((ident_of(&from_schema, &from_table), ident_of(&to_schema, &to_table)));
-        }
-        match pairs.as_slice() {
-            [(old, new)] => executor.rename_table(old, new, false),
-            pairs => executor.rename_tables(pairs),
-        }
     })
 }
 
@@ -866,126 +1551,6 @@ pub(crate) fn check_user_ddl_job_allowed(
     Ok(())
 }
 
-/// Go `executor.DoDDLJobWrapper`: admit the built job, submit, and wait.
-pub fn do_ddl_job_wrapper<E: ExecutorStore>(
-    executor: &E,
-    context: &dyn DdlSessionContext,
-    job: crate::JobWrapper,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.do_ddl_job_wrapper(job))
-}
-
-/// Go `executor.CreateView` after its body has been preprocessed.
-pub fn create_view<E: ExecutorStore>(
-    executor: &E,
-    schema: &str,
-    name: &str,
-    or_replace: bool,
-    info: &tidb_model::TableInfo,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    debug_assert_eq!(info.name.original(), name);
-    Executor::run(executor, schema, context, |executor| executor.create_view(schema, or_replace, info))
-}
-
-/// Go `executor.AlterTableMode`.
-pub fn alter_table_mode<E: ExecutorStore>(
-    executor: &E,
-    table_mode: tidb_model::TableMode,
-    schema_id: i64,
-    table_id: i64,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.alter_table_mode(table_mode, schema_id, table_id))
-}
-
-/// Go `executor.RefreshMeta`.
-pub fn refresh_meta<E: ExecutorStore>(
-    executor: &E,
-    schema_id: i64,
-    table_id: i64,
-    involved_db: &str,
-    involved_table: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, involved_db, context, |executor| {
-        executor.refresh_meta(schema_id, table_id, involved_db, involved_table)
-    })
-}
-
-/// Go `executor.CreatePlacementPolicy`.
-pub fn create_placement_policy<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::CreatePlacementPolicyStmt,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.create_placement_policy(statement))
-}
-
-/// Go `executor.AlterPlacementPolicy`.
-pub fn alter_placement_policy<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::AlterPlacementPolicyStmt,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.alter_placement_policy(statement))
-}
-
-/// Go `executor.DropPlacementPolicy`.
-pub fn drop_placement_policy<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::DropPlacementPolicyStmt,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.drop_placement_policy(statement))
-}
-
-/// Go `executor.CreateAffinityTableGroup`.
-pub fn create_affinity_table_group<E: ExecutorStore>(
-    executor: &E,
-    stmt: &tidb_ast::CreateAffinityTableGroupStmt,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.create_affinity_table_group(stmt))
-}
-
-/// Go `executor.DropAffinityTableGroup`.
-pub fn drop_affinity_table_group<E: ExecutorStore>(
-    executor: &E,
-    stmt: &tidb_ast::DropAffinityTableGroupStmt,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.drop_affinity_table_group(stmt))
-}
-
-/// Go `executor.AlterSchema`: charset, then placement; the session runs the TiFlash loop.
-pub fn alter_schema<E: ExecutorStore>(
-    executor: &E,
-    name: &str,
-    options: &[tidb_ast::DatabaseOption],
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.alter_schema(name, options))
-}
-
-/// Go `executor.AlterTableSetTiFlashReplica`.
-#[allow(clippy::too_many_arguments)]
-pub fn alter_table_set_tiflash_replica<E: ExecutorStore>(
-    executor: &E,
-    schema: &str,
-    table: &str,
-    count: u64,
-    labels: &[String],
-    reset_available: bool,
-    hypo: bool,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let ident = ident_of(schema, table);
-    Executor::run(executor, schema, context, |executor| {
-        executor.alter_table_set_ti_flash_replica(&ident, count, labels, hypo, reset_available)
-    })
-}
-
 /// Runs `build` with what an index's reorganization settings read from the
 /// store.
 pub(crate) fn with_reorg_store<E: ExecutorStore, T>(
@@ -1006,107 +1571,6 @@ pub(crate) fn ident_of(schema: &str, name: &str) -> tidb_model::Ident {
     }
 }
 
-/// Go `executor.CreateIndex`.
-pub fn create_index<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::CreateIndexStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.create_index(statement))
-}
-
-/// Go `executor.DropIndex`.
-pub fn drop_index<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::DropIndexStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| {
-        let (schema, table) = split_name(&statement.table, current_db)?;
-        executor.drop_index(&ident_of(&schema, &table), &statement.name, statement.if_exists, statement.is_hypo)
-    })
-}
-
-/// Go `executor.RecoverTable` through its snapshot history lookup.
-pub(super) fn recover_table<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    table: &Option<tidb_ast::NamePath>,
-    job_id: i64,
-    new_name: &str,
-    flashback: bool,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let (opener, session_pool) = (Arc::clone(&executor.opener), executor.scheduler.session_pool.as_ref());
-    Executor::run(executor, current_db, context, |executor| {
-        let table = table
-            .as_ref()
-            .map(|path| split_name(path, current_db))
-            .transpose()?;
-        let catalog = executor.info_schema()?;
-        let source = recover_table::RecoverSource {
-            catalog: &catalog,
-            gc_safe_point: &|| recover_table::get_gc_safe_point(session_pool),
-            store: &*opener,
-        };
-        let snapshot = executor.snapshot()?;
-        let job = match &table {
-            Some(table) if flashback => {
-                recover_table::execute_flashback_table(snapshot, &source, table, new_name, context)?
-            }
-            table => recover_table::execute_recover_table(snapshot, &source, table.as_ref(), job_id, context)?,
-        };
-        executor.do_ddl_job_wrapper(job)
-    })
-}
-
-/// Go `executor.RecoverSchema` through its snapshot history lookup.
-pub(super) fn recover_schema<S: StoreClient>(
-    executor: &RealClusterDdl<S>,
-    name: &str,
-    new_name: &str,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let (opener, session_pool) = (Arc::clone(&executor.opener), executor.scheduler.session_pool.as_ref());
-    Executor::run(executor, current_db, context, |executor| {
-        let catalog = executor.info_schema()?;
-        let safe_point = recover_table::get_gc_safe_point(session_pool)?;
-        let job = recover_table::recover_schema(
-            executor.snapshot()?,
-            &catalog,
-            &name.to_owned(),
-            &new_name.to_owned(),
-            context,
-            safe_point,
-            &*opener,
-        )?;
-        executor.do_ddl_job_wrapper(job)
-    })
-}
-
-/// Go `executor.AlterTable`.
-pub fn alter_table<E: ExecutorStore>(
-    executor: &E,
-    statement: &tidb_ast::AlterTableStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.alter_table(statement, false))
-}
-
-/// Go `executor.UpdateTableReplicaInfo`.
-pub fn update_table_replica_info<E: ExecutorStore>(
-    executor: &E,
-    table_id: i64,
-    available: bool,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.update_table_replica_info(table_id, available))
-}
-
 /// Go `executor.getSchemaAndTableByIdent` over the latest schema.
 pub(crate) fn get_schema_and_table_by_ident(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
@@ -1120,61 +1584,6 @@ pub(crate) fn get_schema_and_table_by_ident(
     catalog
         .table_info_by_name(schema, table)
         .ok_or_else(|| tidb_infoschema::err_table_not_exists(schema, table))
-}
-
-/// Go `executor.LockTables`.
-pub fn lock_tables<E: ExecutorStore>(
-    executor: &E,
-    locks: &[tidb_ast::TableLock],
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.lock_tables(locks))
-}
-
-/// Go `executor.UnlockTables`: none to unlock submits no job.
-pub fn unlock_tables<E: ExecutorStore>(
-    executor: &E,
-    unlock_tables: Vec<tidb_model::TableLockTpInfo>,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, "", context, |executor| executor.unlock_tables(unlock_tables))
-}
-
-/// Go `executor.CleanupTableLock`: no job when every named table is
-/// unlocked.
-pub fn cleanup_table_lock<E: ExecutorStore>(
-    executor: &E,
-    tables: &[tidb_ast::NamePath],
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    Executor::run(executor, current_db, context, |executor| executor.cleanup_table_lock(tables))
-}
-
-/// Go `executor.CreateMaskingPolicy`. An `IF NOT EXISTS` that loses the race
-/// to another creator answers the job's "exists" error as a note.
-pub fn create_masking_policy<E: ExecutorStore>(
-    executor: &E,
-    stmt: &tidb_ast::CreateMaskingPolicyStmt,
-    current_db: &str,
-    context: &dyn DdlSessionContext,
-) -> Result<ClusterDdlReport, MysqlError> {
-    let sess_pool = executor.sess_pool();
-    Executor::run(executor, current_db, context, |executor| {
-        let catalog = executor.info_schema()?;
-        let job =
-            super::executor_masking::create_masking_policy_job(&catalog, sess_pool, stmt, current_db, context)?;
-        let Some(job) = job else {
-            return Ok(());
-        };
-        let submitted = executor.do_ddl_job_wrapper(job);
-        executor.ignore_job_error(
-            submitted,
-            stmt.if_not_exists,
-            &tidb_meta::meta_errors::ERR_MASKING_POLICY_EXISTS,
-        )
-    })
 }
 
 thread_local! {
@@ -1256,6 +1665,7 @@ fn mark_check_schema_read_only(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: 
 #[cfg(test)]
 mod concurrent_if_not_exists_tests {
     use super::*;
+    use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs};
     use std::sync::Arc;
 
     /// A store whose database `test` holds `t1` and where every job fails
@@ -1398,12 +1808,12 @@ mod concurrent_if_not_exists_tests {
         };
         let ctx = tidb_sessionctx::StmtContext::default();
         let stmt = parse_create_table("CREATE TABLE IF NOT EXISTS txn0 (id INT PRIMARY KEY)");
-        create_table(&exec, &stmt, "test", &ctx)
+        exec.create_table(&stmt, "test", &ctx)
             .expect("CREATE TABLE IF NOT EXISTS must ignore concurrent ErrTableExists");
         assert_eq!(noted(&ctx), [("Note".to_owned(), EXISTS)]);
 
         let strict_stmt = parse_create_table("CREATE TABLE txn0 (id INT PRIMARY KEY)");
-        let err = create_table(&exec, &strict_stmt, "test", &ctx)
+        let err = exec.create_table(&strict_stmt, "test", &ctx)
             .expect_err("CREATE TABLE without IF NOT EXISTS must still fail");
         assert_eq!(err.code, tidb_errno::errcode::ErrTableExists);
     }
@@ -1418,12 +1828,12 @@ mod concurrent_if_not_exists_tests {
         };
         let ctx = tidb_sessionctx::StmtContext::default();
         let like_stmt = parse_create_table("CREATE TABLE IF NOT EXISTS t2 LIKE t1");
-        create_table(&exec, &like_stmt, "test", &ctx)
+        exec.create_table(&like_stmt, "test", &ctx)
             .expect("CREATE TABLE IF NOT EXISTS ... LIKE must ignore concurrent ErrTableExists");
         assert_eq!(noted(&ctx), [("Note".to_owned(), EXISTS)]);
 
         let seq_stmt = parse_create_sequence("CREATE SEQUENCE IF NOT EXISTS s1");
-        create_sequence(&exec, &seq_stmt, "test", &ctx)
+        exec.create_sequence(&seq_stmt, "test", &ctx)
             .expect("CREATE SEQUENCE IF NOT EXISTS must ignore concurrent ErrTableExists");
         assert_eq!(noted(&ctx), [("Note".to_owned(), EXISTS)]);
     }
@@ -1437,10 +1847,10 @@ mod concurrent_if_not_exists_tests {
             ),
         };
         let ctx = tidb_sessionctx::StmtContext::default();
-        let report = drop_schema(&drop_exec, "test", true, &ctx)
+        let report = drop_exec.drop_schema("test", true, &ctx)
             .expect("DROP DATABASE IF EXISTS must ignore concurrent ErrDatabaseDropExists");
         assert!(matches!(report, ClusterDdlReport::AlreadySatisfied { .. }));
-        let err = drop_schema(&drop_exec, "test", false, &ctx)
+        let err = drop_exec.drop_schema("test", false, &ctx)
             .expect_err("DROP DATABASE without IF EXISTS must fail");
         assert_eq!(err.code, tidb_errno::errcode::ErrDBDropExists);
     }

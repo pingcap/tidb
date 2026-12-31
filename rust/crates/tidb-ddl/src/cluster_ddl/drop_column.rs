@@ -20,12 +20,12 @@
 
 use super::add_index::{waiting_step, action_step, get_partition_ids};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.DropColumn`.
     pub(super) fn drop_column(&mut self, ident: &Ident, if_exists: bool, column: &str) -> ExecutorResult {
         let (schema, table) = self.get_schema_and_table_by_ident(ident)?;

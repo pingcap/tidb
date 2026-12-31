@@ -26,7 +26,7 @@ use tidb_infoschema::infoschema_errors::{ERR_AFFINITY_TABLE_GROUP_EXISTS, ERR_AF
 use tidb_model::{AffinityTableGroupArgs, AffinityTableGroupInfo};
 
 use super::add_index::action_step;
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::placement_policy::versioned_object_write;
 use super::table::job_args;
 use super::*;
@@ -41,7 +41,7 @@ const AFFINITY_TABLE_GROUP_BATCH_SIZE: usize = 60;
 /// error.
 const MAX_REPORTED_AFFINITY_GROUP_IDS: usize = 10;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// The `action` job on `group` (Go's `model.Job` literal).
     fn affinity_table_group_job(
         &mut self,

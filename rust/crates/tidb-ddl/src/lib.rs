@@ -77,11 +77,10 @@ pub mod testutil;
 mod index_auto_presplit;
 mod index_presplit;
 
-pub use worker::{ClusterDdl, RealClusterDdl};
+pub use worker::{Ddl, RealClusterDdl};
 /// Go `ddl.DefaultAnalyzeCheckInterval`.
 pub use cluster_ddl::analyze::DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS;
-/// Go `executor`'s statement methods, over any [`ExecutorStore`].
-pub use worker::{executor, ExecutorStore};
+pub use worker::executor::{self, Executor, ExecutorStore};
 
 /// Go `JobWrapper`: a job, typed arguments and its ID-allocation ownership.
 pub use tidb_ddl_jobsubmit::JobSpec as JobWrapper;

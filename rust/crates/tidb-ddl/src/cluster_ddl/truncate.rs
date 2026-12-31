@@ -17,13 +17,13 @@
 //! `onTruncateTable` swaps the table under the new identity in one step,
 //! leaving the old rows to the delete range.
 
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.TruncateTable`.
     pub(crate) fn truncate_table(&mut self, ident: &Ident) -> ExecutorResult {
         let (schema, table) = self.get_schema_and_table_by_ident(ident)?;

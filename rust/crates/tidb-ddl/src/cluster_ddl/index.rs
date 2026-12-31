@@ -81,7 +81,7 @@ pub(super) fn check_rename_index(
             |position| args.index_args.get(position).map(|arg| arg.read().index_name.clone()).unwrap_or_default();
         (name(0), name(1))
     };
-    // Double check. See `Executor::rename_index`.
+    // Double check. See `StatementRun::rename_index`.
     let duplicate = validate_rename_index(&from, &to, &info).map_err(|error| cancel_ddl_job(active, error))?;
     Ok((!duplicate).then_some((info, from, to)))
 }

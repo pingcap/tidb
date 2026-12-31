@@ -35,7 +35,7 @@ use super::partition::{
     update_adding_partition_info, PartitionRules, TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL,
 };
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use crate::executor::ExecutorStore;
 use tidb_ddl_build::ddl_executor::{
     build_added_partition_info, check_and_normalize_reorg_partition_definitions, get_reorganized_definitions,
@@ -68,7 +68,7 @@ fn get_partition_info_type_none() -> PartitionInfo {
     }
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.AlterTablePartitioning`.
     pub(super) fn alter_table_partitioning(
         &mut self,

@@ -7,7 +7,7 @@
 //! temporary tables, which it answers before (or instead of) a job.
 
 use std::sync::Arc;
-use tidb_ddl::ClusterDdl;
+use tidb_ddl::Ddl;
 use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
 use tidb_hack::GoCaseCompare as _;
 use tidb_sessionctx::StmtContext;
@@ -68,13 +68,13 @@ pub trait DdlExec: Sized {
     /// Go `DDLExec.Next`'s deferred `StmtCtx.IsDDLJobInQueue.Store(false)`.
     fn clear_ddl_job_in_queue(&mut self);
     /// Go `domain.GetDomain(ctx).DDLExecutor()`.
-    fn ddl_executor(&self) -> Arc<dyn ClusterDdl>;
+    fn ddl_executor(&self) -> Arc<dyn Ddl>;
     /// See [`DdlExecSession::run_executor_call`].
     fn run_executor_call(
         &mut self,
         sql: &str,
         parsed: &Stmt,
-        execute: impl FnOnce(&dyn ClusterDdl, &StmtContext) -> Result<ClusterDdlReport, MysqlError>,
+        execute: impl FnOnce(&dyn Ddl, &StmtContext) -> Result<ClusterDdlReport, MysqlError>,
     ) -> Result<(), DriverError>;
 
     /// Go `DDLExec.Next`'s statement checks before `NewTxnInStmt`.

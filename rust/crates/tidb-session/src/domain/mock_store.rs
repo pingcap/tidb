@@ -500,7 +500,7 @@ impl NodeConn {
     }
 
     /// Go `dom.DDL()` of this mock store's domain.
-    pub(crate) fn ddl(&self) -> Arc<dyn tidb_ddl::ClusterDdl> {
+    pub(crate) fn ddl(&self) -> Arc<dyn tidb_ddl::Ddl> {
         Arc::clone(&self.mock_store().stack.factory.ddl)
     }
 
