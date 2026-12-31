@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,16 +27,21 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
+	"github.com/pingcap/tidb/pkg/ddl/testargsv1"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/tests/v3/integration"
@@ -234,6 +240,400 @@ func TestMaintainAffectColumns(t *testing.T) {
 	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)
 	require.Equal(t, 1, tbl.Meta().Indices[0].AffectColumn[0].Offset)
+}
+
+func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
+	t.Run("single-session", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		t.Cleanup(func() { tk.MustExec("drop table if exists t") })
+		tk.MustExec("create table t (id int primary key, a int, v int, index idx_partial(v) where a > 0)")
+		tk.MustExec("insert into t values (1, 1, 10), (2, -1, 20)")
+
+		for _, sql := range []string{
+			"alter table t rename column a to b",
+			"alter table t change column a b varchar(20)",
+			"alter table t modify column a varchar(20)",
+			"alter table t drop column a",
+		} {
+			tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
+		}
+
+		// Same-name and case-only RENAME COLUMN remain no-ops.
+		tk.MustExec("alter table t rename column a to a")
+		tk.MustExec("alter table t rename column a to A")
+
+		// Renaming a non-predicate column succeeds.
+		tk.MustExec("alter table t rename column v to v2")
+		tk.MustQuery("show create table t").CheckContain("idx_partial")
+		tk.MustExec("set tidb_enable_fast_table_check = on")
+		tk.MustExec("admin check table t")
+
+		// Constant-folded partial predicates on NOT NULL columns still keep column dependencies.
+		dropFoldedTable := func() {
+			_, _ = tk.Exec("alter table t_folded drop index idx_partial")
+			tk.MustExec("drop table if exists t_folded")
+		}
+		dropFoldedTable()
+		t.Cleanup(dropFoldedTable)
+		for _, cond := range []string{"a is not null", "a is null"} {
+			dropFoldedTable()
+			tk.MustExec("create table t_folded (id int primary key, a int not null, v int, index idx_partial(v) where " + cond + ")")
+			for _, sql := range []string{
+				"alter table t_folded rename column a to b",
+				"alter table t_folded change column a b varchar(20)",
+				"alter table t_folded modify column a varchar(20)",
+				"alter table t_folded drop column a",
+			} {
+				tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
+			}
+			tk.MustExec("alter table t_folded drop index idx_partial")
+		}
+	})
+
+	t.Run("concurrent with add partial index", func(t *testing.T) {
+		if *testkit.WithTiKV == "" {
+			if kerneltype.IsClassic() && testargsv1.ForceV1 {
+				t.Skip("standalone TiDB uses DDL job v2")
+			}
+			standalone := kv.StandAloneTiDB
+			fastReorg := vardef.EnableFastReorg.Swap(true)
+			kv.StandAloneTiDB = true
+			t.Cleanup(func() {
+				kv.StandAloneTiDB = standalone
+				vardef.EnableFastReorg.Store(fastReorg)
+			})
+		}
+
+		const defaultAddPartialSQL = "alter table t add index idx_partial(v) where a > 0"
+		const defaultInsertSQL = "insert into t values (1, 1, 10, 'x'), (2, 0, 20, 'y')"
+		cases := []struct {
+			name           string
+			createSQL      string
+			insertSQL      string
+			addPartialSQL  string
+			secondSQL      string
+			forbidSub      string
+			skipAdminCheck bool
+		}{
+			{
+				name:      "reorg change column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t change column a b varchar(20)",
+			},
+			{
+				name:          "folded predicate reorg change column",
+				createSQL:     "create table t (id int primary key, a int not null, v int, pad varchar(64))",
+				addPartialSQL: "alter table t add index idx_partial(v) where a is not null",
+				secondSQL:     "alter table t change column a b varchar(20)",
+				// Pre-existing planner/fast-check-table bugs panic on constant-folded
+				// IS NOT NULL partial indexes on NOT NULL columns
+				// (partidx.canBeImpliedFromExprs / quickPassGlobalChecksum).
+				skipAdminCheck: true,
+			},
+			{
+				name:          "index-reorg change column",
+				createSQL:     "create table t (id int primary key, a char(10) collate utf8mb4_bin, v int, pad varchar(64), index idx_a(a))",
+				insertSQL:     "insert into t values (1, 'x', 10, 'p'), (2, null, 20, 'q')",
+				addPartialSQL: "alter table t add index idx_partial(v) where a is not null",
+				secondSQL:     "alter table t change column a b varchar(20) collate utf8mb4_bin",
+			},
+			{
+				name:      "no-reorg change column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t change column a b bigint",
+			},
+			{
+				name:      "no-reorg-with-check change column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t change column a b int not null",
+			},
+			{
+				name:      "rename column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t rename column a to b",
+			},
+			{
+				name:      "multi-schema change",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t add index idx_pad(pad), change column a b varchar(20)",
+				forbidSub: "idx_pad",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				addPartialSQL := tc.addPartialSQL
+				if addPartialSQL == "" {
+					addPartialSQL = defaultAddPartialSQL
+				}
+				insertSQL := tc.insertSQL
+				if insertSQL == "" {
+					insertSQL = defaultInsertSQL
+				}
+
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				other := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				other.MustExec("use test")
+				if tc.skipAdminCheck {
+					_, _ = tk.Exec("alter table t drop index idx_partial")
+				}
+				tk.MustExec("drop table if exists t")
+				t.Cleanup(func() {
+					cleanupTK := testkit.NewTestKit(t, store)
+					cleanupTK.MustExec("use test")
+					if tc.skipAdminCheck {
+						_, _ = cleanupTK.Exec("alter table t drop index idx_partial")
+					}
+					cleanupTK.MustExec("drop table if exists t")
+				})
+				tk.MustExec(tc.createSQL)
+				tk.MustExec(insertSQL)
+
+				submitted := make(chan struct{}, 2)
+				runAddPartial, runSecond := make(chan struct{}), make(chan struct{})
+				releaseAddPartial := sync.OnceFunc(func() { close(runAddPartial) })
+				releaseSecond := sync.OnceFunc(func() { close(runSecond) })
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				defer releaseAddPartial()
+				defer releaseSecond()
+
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+					submitted <- struct{}{}
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+					if job.Query == addPartialSQL {
+						<-runAddPartial
+					} else if job.Query == tc.secondSQL {
+						<-runSecond
+					}
+				})
+
+				waitSubmitted := func(done <-chan error) {
+					t.Helper()
+					select {
+					case <-submitted:
+					case err := <-done:
+						t.Fatalf("DDL returned before submission: %v", err)
+					case <-time.After(10 * time.Second):
+						t.Fatal("timed out waiting for DDL submission")
+					}
+				}
+
+				addDone, secondDone := make(chan error, 1), make(chan error, 1)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					addDone <- tk.ExecToErr(addPartialSQL)
+				}()
+				waitSubmitted(addDone)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					secondDone <- other.ExecToErr(tc.secondSQL)
+				}()
+				waitSubmitted(secondDone)
+
+				releaseAddPartial()
+				require.NoError(t, <-addDone)
+				releaseSecond()
+				err := <-secondDone
+				require.True(t, dbterror.ErrModifyColumnReferencedByPartialCondition.Equal(err), "got error: %v", err)
+
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+				showRes := tk.MustQuery("show create table t")
+				showRes.CheckContain("`a`")
+				showRes.CheckContain("idx_partial")
+				if tc.forbidSub != "" {
+					require.NotContains(t, showRes.Rows()[0][1], tc.forbidSub)
+				}
+				tbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+				require.NoError(t, err)
+				idx := tbl.Meta().FindIndexByName("idx_partial")
+				require.NotNil(t, idx)
+				require.Len(t, idx.AffectColumn, 1)
+				require.Equal(t, "a", idx.AffectColumn[0].Name.L)
+				if !tc.skipAdminCheck {
+					tk.MustQuery("select count(*) from t").Check(testkit.Rows("2"))
+					tk.MustExec("set tidb_enable_fast_table_check = on")
+					tk.MustExec("admin check table t")
+				}
+			})
+		}
+	})
+
+	t.Run("unrelated column reorg with partial index", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		t.Cleanup(func() { tk.MustExec("drop table if exists t") })
+		tk.MustExec("create table t (id int primary key, a int, v int, pad int, index idx_partial(v) where a > 0)")
+		tk.MustExec("insert into t values (1, 1, 10, 5)")
+
+		tk.MustExec("alter table t change column pad pad2 varchar(20)")
+		tk.MustQuery("show create table t").CheckContain("idx_partial")
+		tk.MustExec("set tidb_enable_fast_table_check = on")
+		tk.MustExec("admin check table t")
+		tk.MustQuery("select id, a, v, pad2 from t").Check(testkit.Rows("1 1 10 5"))
+	})
+
+	t.Run("legacy empty affect column", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		dropLegacyTable := func() {
+			_, _ = tk.Exec("alter table t_legacy drop index p")
+			tk.MustExec("drop table if exists t_legacy")
+		}
+		dropLegacyTable()
+		t.Cleanup(dropLegacyTable)
+
+		tk.MustExec("create table t_legacy (id int primary key, a int not null, v int, unique index p(v) where a is not null)")
+		tk.MustExec("insert into t_legacy values (1, 1, 10)")
+
+		// Simulate legacy metadata where constant folding persisted an empty AffectColumn.
+		dom := domain.GetDomain(tk.Session())
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_legacy"))
+		require.NoError(t, err)
+		info := tbl.Meta().Clone()
+		idx := info.FindIndexByName("p")
+		require.NotNil(t, idx)
+		idx.AffectColumn = nil
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).UpdateTable(info.DBID, info)
+		}))
+		tk.MustExec("alter table t_legacy comment = 'reload'")
+		tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_legacy"))
+		require.NoError(t, err)
+		idx = tbl.Meta().FindIndexByName("p")
+		require.NotNil(t, idx)
+		require.Empty(t, idx.AffectColumn)
+		require.NotEmpty(t, idx.ConditionExprString)
+
+		for _, sql := range []string{
+			"alter table t_legacy modify column a int null",
+			"alter table t_legacy change column a b varchar(20)",
+			"alter table t_legacy rename column a to b",
+			"alter table t_legacy drop column a",
+		} {
+			tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
+		}
+	})
+
+	t.Run("folded predicate backfill scan excludes folded column", func(t *testing.T) {
+		if *testkit.WithTiKV == "" {
+			if kerneltype.IsClassic() && testargsv1.ForceV1 {
+				t.Skip("standalone TiDB uses DDL job v2")
+			}
+			standalone := kv.StandAloneTiDB
+			fastReorg := vardef.EnableFastReorg.Swap(true)
+			kv.StandAloneTiDB = true
+			t.Cleanup(func() {
+				kv.StandAloneTiDB = standalone
+				vardef.EnableFastReorg.Store(fastReorg)
+			})
+		}
+
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		dropFoldedScanTable := func() {
+			_, _ = tk.Exec("alter table t_folded_scan drop index idx_folded")
+			_, _ = tk.Exec("alter table t_folded_scan drop index idx_folded_false")
+			tk.MustExec("drop table if exists t_folded_scan")
+		}
+		dropFoldedScanTable()
+		t.Cleanup(dropFoldedScanTable)
+
+		tk.MustExec("create table t_folded_scan (id int primary key, payload longblob not null, v int, b int)")
+		tk.MustExec("insert into t_folded_scan values (1, 'big-payload', 10, 5)")
+		tk.MustExec("alter table t_folded_scan add index idx_folded(v) where payload is not null")
+		tk.MustExec("alter table t_folded_scan add index idx_folded_false(v) where payload is null")
+		tk.MustExec("alter table t_folded_scan add index idx_unfolded(v) where b > 0")
+
+		tbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_folded_scan"))
+		require.NoError(t, err)
+		tblInfo := tbl.Meta()
+		payloadCol := model.FindColumnInfo(tblInfo.Columns, "payload")
+		require.NotNil(t, payloadCol)
+		idxFolded := tblInfo.FindIndexByName("idx_folded")
+		idxFoldedFalse := tblInfo.FindIndexByName("idx_folded_false")
+		idxUnfolded := tblInfo.FindIndexByName("idx_unfolded")
+		require.NotNil(t, idxFolded)
+		require.NotNil(t, idxFoldedFalse)
+		require.NotNil(t, idxUnfolded)
+
+		require.Len(t, idxFolded.AffectColumn, 1)
+		require.Equal(t, "payload", idxFolded.AffectColumn[0].Name.L)
+		require.Len(t, idxFoldedFalse.AffectColumn, 1)
+		require.Equal(t, "payload", idxFoldedFalse.AffectColumn[0].Name.L)
+		tk.MustGetDBError("alter table t_folded_scan rename column payload to payload2", dbterror.ErrModifyColumnReferencedByPartialCondition)
+
+		exprCtx := tk.Session().GetExprCtx()
+		pushDownFlags := tk.Session().GetSessionVars().StmtCtx.PushDownFlags()
+		scanColNames := func(base *copr.CopContextBase) []string {
+			names := make([]string, 0, len(base.ScanColumnInfos))
+			for _, col := range base.ScanColumnInfos {
+				names = append(names, col.Name.L)
+			}
+			return names
+		}
+
+		singleCtx, err := copr.NewCopContextSingleIndex(exprCtx, pushDownFlags, tblInfo, idxFolded, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v"}, scanColNames(singleCtx.GetBase()))
+		cond, err := singleCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		require.Empty(t, expression.ExtractColumns(cond))
+		val, isNull, err := cond.EvalInt(exprCtx.GetEvalCtx(), chunk.Row{})
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, int64(1), val)
+
+		singleFalseCtx, err := copr.NewCopContextSingleIndex(exprCtx, pushDownFlags, tblInfo, idxFoldedFalse, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v"}, scanColNames(singleFalseCtx.GetBase()))
+		cond, err = singleFalseCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		require.Empty(t, expression.ExtractColumns(cond))
+		val, isNull, err = cond.EvalInt(exprCtx.GetEvalCtx(), chunk.Row{})
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, int64(0), val)
+
+		multiCtx, err := copr.NewCopContextMultiIndex(exprCtx, pushDownFlags, tblInfo, []*model.IndexInfo{idxFolded, idxUnfolded}, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v", "b"}, scanColNames(multiCtx.GetBase()))
+		cond, err = multiCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		for _, c := range expression.ExtractColumns(cond) {
+			require.NotEqual(t, payloadCol.ID, c.ID)
+		}
+
+		multiFoldedCtx, err := copr.NewCopContextMultiIndex(exprCtx, pushDownFlags, tblInfo, []*model.IndexInfo{idxFolded, idxFoldedFalse}, "")
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "v"}, scanColNames(multiFoldedCtx.GetBase()))
+		cond, err = multiFoldedCtx.GetCondition()
+		require.NoError(t, err)
+		require.NotNil(t, cond)
+		require.Empty(t, expression.ExtractColumns(cond))
+		val, isNull, err = cond.EvalInt(exprCtx.GetEvalCtx(), chunk.Row{})
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, int64(1), val)
+	})
 }
 
 func TestJobVersionAndGlobalIndexV1SupportForNextGen(t *testing.T) {
