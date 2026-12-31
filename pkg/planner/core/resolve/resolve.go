@@ -66,6 +66,10 @@ func (n *NodeW) GetResolveContext() *Context {
 
 // Context is used to store the context and result of resolving AST tree.
 type Context struct {
+	// IgnoreLocalTemporaryTables limits name resolution to persistent objects
+	// for internally generated foreign key cascades. MDL still uses the transaction schema.
+	IgnoreLocalTemporaryTables bool
+
 	tableNames map[*ast.TableName]*TableNameW
 }
 

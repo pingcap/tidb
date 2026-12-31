@@ -96,6 +96,7 @@ go_library(
         "//pkg/statistics",
         "//pkg/table",
         "//pkg/table/tables",
+        "//pkg/table/temptable",
         "//pkg/tablecodec",
         "//pkg/telemetry",
         "//pkg/types",
