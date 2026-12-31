@@ -93,7 +93,6 @@ func (w *HashAggPartialWorker) getChildInput() (*chunk.Chunk, bool) {
 
 func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasError *bool, needShuffle *bool) bool {
 	if w.shouldStop() {
-		*hasError = w.spillHelper.checkError()
 		return false
 	}
 
@@ -104,7 +103,6 @@ func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasE
 	}
 
 	if w.shouldStop() {
-		*hasError = w.spillHelper.checkError()
 		w.memTracker.Consume(-chk.MemoryUsage())
 		w.inflightChunkSync.Done()
 		return false
@@ -405,18 +403,14 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 
 				// Spill data when the tmp chunk is full or its memory usage exceeds the threshold.
 				if CheckChunkSpill(w.tmpChkForSpill) {
-					if stop, err := w.checkSpillStop(); stop {
+					if stop, err := w.spillTmpChkToDisk(partitionNum); stop {
 						return err
 					}
-					if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
-						return err
-					}
-					w.tmpChkForSpill.Reset()
 				}
 			}
 
 			// Flush before reusing the tmp chunk for another partition.
-			if err := w.spillRemainingDataToDisk(partitionNum); err != nil {
+			if stop, err := w.spillTmpChkToDisk(partitionNum); stop {
 				return err
 			}
 			clear(keys)
@@ -426,18 +420,18 @@ func (w *HashAggPartialWorker) spillDataToDiskImpl() (err error) {
 	return nil
 }
 
-// The tmp chunk may not be full, so we need to manually trigger the spill action.
-func (w *HashAggPartialWorker) spillRemainingDataToDisk(partitionNum int) error {
-	if w.tmpChkForSpill.NumRows() > 0 {
-		if stop, err := w.checkSpillStop(); stop {
-			return err
-		}
-		if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
-			return err
-		}
-		w.tmpChkForSpill.Reset()
+func (w *HashAggPartialWorker) spillTmpChkToDisk(partitionNum int) (bool, error) {
+	if w.tmpChkForSpill.NumRows() == 0 {
+		return false, nil
 	}
-	return nil
+	if stop, err := w.checkSpillStop(); stop {
+		return true, err
+	}
+	if err := w.spilledChunksIO[partitionNum].Add(w.tmpChkForSpill); err != nil {
+		return true, err
+	}
+	w.tmpChkForSpill.Reset()
+	return false, nil
 }
 
 func (w *HashAggPartialWorker) processError(err error) {

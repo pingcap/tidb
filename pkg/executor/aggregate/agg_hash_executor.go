@@ -524,9 +524,6 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 	}()
 
 	for {
-		if e.shouldStop() {
-			return
-		}
 		select {
 		case <-e.finishCh:
 			return

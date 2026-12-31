@@ -43,13 +43,8 @@ type testCallbackAction struct {
 	onExceed func()
 }
 
-func (a *testCallbackAction) Action(*memory.Tracker) {
-	a.onExceed()
-}
-
-func (*testCallbackAction) GetPriority() int64 {
-	return memory.DefPanicPriority
-}
+func (a *testCallbackAction) Action(*memory.Tracker) { a.onExceed() }
+func (*testCallbackAction) GetPriority() int64       { return memory.DefPanicPriority }
 
 type errChildExec struct {
 	exec.BaseExecutor
@@ -62,41 +57,47 @@ func (e *errChildExec) Next(_ context.Context, _ *chunk.Chunk) error {
 	return e.err
 }
 
+func newTestHashAggExec(t *testing.T, ctx *mock.Context, memTracker *memory.Tracker, children ...exec.Executor) *HashAggExec {
+	t.Helper()
+	spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
+	require.NoError(t, err)
+	return &HashAggExec{
+		BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0, children...),
+		memTracker:        memTracker,
+		inputCh:           make(chan *HashAggInput, 1),
+		finishCh:          make(chan struct{}, 1),
+		finalOutputCh:     make(chan *AfFinalResult, 2),
+		partialInputChs:   []chan *chunk.Chunk{make(chan *chunk.Chunk, 1)},
+		partialOutputChs:  []chan aggfuncs.AggPartialResultMapper{make(chan aggfuncs.AggPartialResultMapper, 1)},
+		inflightChunkSync: &sync.WaitGroup{},
+		spillHelper:       spillHelper,
+	}
+}
+
+func requireNotReady[T any](t *testing.T, ch <-chan T, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+		require.Fail(t, msg)
+	default:
+	}
+}
+
 func TestHashAggCloseUnblocksFullFinalOutputCh(t *testing.T) {
 	ctx := mock.NewContext()
 	synctest.Test(t, func(t *testing.T) {
-		memTracker := memory.NewTracker(-1, -1)
-		spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
-		require.NoError(t, err)
-
-		child := &errChildExec{
-			BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0),
-			err:          errors.New("child err"),
-		}
-		e := &HashAggExec{
-			BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0, child),
-			memTracker:        memTracker,
-			inputCh:           make(chan *HashAggInput, 1),
-			finishCh:          make(chan struct{}, 1),
-			finalOutputCh:     make(chan *AfFinalResult, 2),
-			partialInputChs:   []chan *chunk.Chunk{make(chan *chunk.Chunk, 1)},
-			partialOutputChs:  []chan aggfuncs.AggPartialResultMapper{make(chan aggfuncs.AggPartialResultMapper, 1)},
-			inflightChunkSync: &sync.WaitGroup{},
-			spillHelper:       spillHelper,
-			parallelExecValid: true,
-		}
+		child := &errChildExec{BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0), err: errors.New("child err")}
+		e := newTestHashAggExec(t, ctx, memory.NewTracker(-1, -1), child)
+		e.parallelExecValid = true
 		e.prepared.Store(true)
 
-		fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
-		inputChk := chunk.NewChunkWithCapacity(fieldTypes, 1)
+		inputChk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 1)
 		e.memTracker.Consume(inputChk.MemoryUsage())
 		e.inputCh <- &HashAggInput{chk: inputChk, giveBackCh: e.partialInputChs[0]}
 
-		// Fill finalOutputCh completely so subsequent sends must block until Close() runs.
 		for range cap(e.finalOutputCh) {
 			e.finalOutputCh <- &AfFinalResult{err: errors.New("filled")}
 		}
-		require.Equal(t, cap(e.finalOutputCh), len(e.finalOutputCh))
 
 		var fetcherWG, partialWG sync.WaitGroup
 		fetcherWG.Add(1)
@@ -111,9 +112,9 @@ func TestHashAggCloseUnblocksFullFinalOutputCh(t *testing.T) {
 		synctest.Wait()
 
 		worker := HashAggPartialWorker{
-			baseHashAggWorker: newBaseHashAggWorker(e.finishCh, nil, 32, memTracker),
+			baseHashAggWorker: newBaseHashAggWorker(e.finishCh, nil, 32, e.memTracker),
 			globalOutputCh:    e.finalOutputCh,
-			spillHelper:       spillHelper,
+			spillHelper:       e.spillHelper,
 		}
 		workerExited := make(chan struct{})
 		go func() {
@@ -127,25 +128,12 @@ func TestHashAggCloseUnblocksFullFinalOutputCh(t *testing.T) {
 		go e.waitPartialWorkerAndCloseOutputChs(&partialWG)
 		go e.waitAllWorkersAndCloseFinalOutputCh(&fetcherWG, &partialWG)
 
-		// Wait until all goroutines are durably blocked (fetcher & worker on full finalOutputCh,
-		// waiters on WaitGroups).
 		synctest.Wait()
-
-		select {
-		case <-fetcherExited:
-			require.Fail(t, "fetcher should remain blocked on full finalOutputCh before Close")
-		default:
-		}
-		select {
-		case <-workerExited:
-			require.Fail(t, "worker should remain blocked on full finalOutputCh before Close")
-		default:
-		}
+		requireNotReady(t, fetcherExited, "fetcher should remain blocked on full finalOutputCh before Close")
+		requireNotReady(t, workerExited, "worker should remain blocked on full finalOutputCh before Close")
 
 		closeDone := make(chan error, 1)
-		go func() {
-			closeDone <- e.Close()
-		}()
+		go func() { closeDone <- e.Close() }()
 
 		deadline := time.After(5 * time.Second)
 		for _, ch := range []chan struct{}{fetcherExited, workerExited} {
@@ -170,42 +158,21 @@ func TestHashAggSpillIfNeedRechecksAfterInflightWait(t *testing.T) {
 	t.Run("finishCh_closed_during_wait", func(t *testing.T) {
 		ctx := mock.NewContext()
 		synctest.Test(t, func(t *testing.T) {
-			spillHelper, err := newSpillHelper(memory.NewTracker(-1, -1), nil, nil, nil, nil)
-			require.NoError(t, err)
-			spillHelper.lock.status = needSpill
-
-			e := &HashAggExec{
-				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0),
-				finishCh:          make(chan struct{}, 1),
-				inflightChunkSync: &sync.WaitGroup{},
-				spillHelper:       spillHelper,
-			}
+			e := newTestHashAggExec(t, ctx, memory.NewTracker(-1, -1))
+			e.spillHelper.lock.status = needSpill
 			e.inflightChunkSync.Add(1)
 
 			resCh := make(chan bool, 1)
-			go func() {
-				resCh <- e.spillIfNeed()
-			}()
+			go func() { resCh <- e.spillIfNeed() }()
 
-			// Wait until spillIfNeed() has passed the initial check and is durably blocked in inflightChunkSync.Wait().
 			synctest.Wait()
-			select {
-			case <-resCh:
-				require.Fail(t, "spillIfNeed should wait for inflightChunkSync before proceeding")
-			default:
-			}
+			requireNotReady(t, resCh, "spillIfNeed should wait for inflightChunkSync before proceeding")
 
 			close(e.finishCh)
 			e.inflightChunkSync.Done()
 			synctest.Wait()
 
-			select {
-			case shouldStop := <-resCh:
-				require.True(t, shouldStop)
-			default:
-				require.Fail(t, "spillIfNeed did not return after inflightChunkSync.Done()")
-			}
-			// Status must remain needSpill, proving e.spill() was not started.
+			require.True(t, <-resCh)
 			require.True(t, e.spillHelper.checkNeedSpill())
 		})
 	})
@@ -217,44 +184,25 @@ func TestHashAggSpillIfNeedRechecksAfterInflightWait(t *testing.T) {
 			memTracker.SetActionOnExceed(&testCallbackAction{onExceed: func() {
 				panic("oom during partial worker")
 			}})
-
-			spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
-			require.NoError(t, err)
-			spillHelper.lock.status = needSpill
-
-			inflightSync := &sync.WaitGroup{}
-			inflightSync.Add(1)
+			e := newTestHashAggExec(t, ctx, memTracker)
+			e.spillHelper.lock.status = needSpill
+			e.inflightChunkSync.Add(1)
 
 			fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
-			inputCh := make(chan *chunk.Chunk, 1)
-			giveBackCh := make(chan *HashAggInput, 1)
-			finishCh := make(chan struct{}, 1)
-
 			worker := HashAggPartialWorker{
-				baseHashAggWorker: newBaseHashAggWorker(finishCh, nil, 32, memTracker),
+				baseHashAggWorker: newBaseHashAggWorker(e.finishCh, nil, 32, memTracker),
 				ctx:               ctx,
-				inputCh:           inputCh,
-				giveBackCh:        giveBackCh,
+				inputCh:           e.partialInputChs[0],
+				giveBackCh:        e.inputCh,
 				partialResultsMap: []aggfuncs.AggPartialResultMapper{aggfuncs.NewAggPartialResultMapper()},
-				groupByItems: []expression.Expression{
-					&expression.Column{Index: 0, RetType: types.NewFieldType(mysql.TypeLonglong)},
-				},
+				groupByItems:      []expression.Expression{&expression.Column{Index: 0, RetType: fieldTypes[0]}},
 				chk:               chunk.NewChunkWithCapacity(fieldTypes, 32),
-				spillHelper:       spillHelper,
-				inflightChunkSync: inflightSync,
-			}
-
-			e := &HashAggExec{
-				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0),
-				finishCh:          finishCh,
-				inflightChunkSync: inflightSync,
-				spillHelper:       spillHelper,
+				spillHelper:       e.spillHelper,
+				inflightChunkSync: e.inflightChunkSync,
 			}
 
 			resCh := make(chan bool, 1)
-			go func() {
-				resCh <- e.spillIfNeed()
-			}()
+			go func() { resCh <- e.spillIfNeed() }()
 
 			// Pause the outer recover handler so we verify spillHelper.setError() runs before inflightChunkSync.Done().
 			allowOuterRecover := make(chan struct{})
@@ -264,42 +212,25 @@ func TestHashAggSpillIfNeedRechecksAfterInflightWait(t *testing.T) {
 					<-allowOuterRecover
 					recoveredCh <- recover()
 				}()
-				hasError := false
-				needShuffle := false
+				var hasError, needShuffle bool
 				worker.fetchChunkAndProcess(ctx, &hasError, &needShuffle)
 			}()
 
-			// Wait until spillIfNeed() is blocked in inflightChunkSync.Wait() and worker is blocked in getChildInput().
 			synctest.Wait()
-			select {
-			case <-resCh:
-				require.Fail(t, "spillIfNeed should wait for inflightChunkSync before proceeding")
-			default:
-			}
+			requireNotReady(t, resCh, "spillIfNeed should wait for inflightChunkSync before proceeding")
 
 			chk := chunk.NewChunkWithCapacity(fieldTypes, 1)
 			chk.AppendInt64(0, 42)
-			inputCh <- chk
+			e.partialInputChs[0] <- chk
 			synctest.Wait()
 
-			select {
-			case shouldStop := <-resCh:
-				require.True(t, shouldStop)
-			default:
-				require.Fail(t, "spillIfNeed did not return after partial worker panic")
-			}
-			require.True(t, spillHelper.checkError())
-			// Status must remain needSpill, proving e.spill() was not started with incomplete partial results.
-			require.True(t, spillHelper.checkNeedSpill())
+			require.True(t, <-resCh)
+			require.True(t, e.spillHelper.checkError())
+			require.True(t, e.spillHelper.checkNeedSpill())
 
 			close(allowOuterRecover)
 			synctest.Wait()
-			select {
-			case r := <-recoveredCh:
-				require.Equal(t, "oom during partial worker", r)
-			default:
-				require.Fail(t, "partial worker outer recover did not complete")
-			}
+			require.Equal(t, "oom during partial worker", <-recoveredCh)
 		})
 	})
 }
@@ -334,23 +265,13 @@ func TestHashAggFinalWorkerNoDuplicateSendOnClose(t *testing.T) {
 			worker.sendFinalResult(ctx)
 		}()
 
-		// Wait until the first full chunk is sent and sendFinalResult blocks in receiveFinalResultHolder().
 		synctest.Wait()
 		require.Equal(t, 1, len(outputCh))
-		select {
-		case <-done:
-			require.Fail(t, "sendFinalResult should wait for finalResultHolderCh before exiting")
-		default:
-		}
+		requireNotReady(t, done, "sendFinalResult should wait for finalResultHolderCh before exiting")
 
-		// Close finishCh; sendFinalResult must exit without publishing a duplicate trailing chunk.
 		close(finishCh)
 		synctest.Wait()
-		select {
-		case <-done:
-		default:
-			require.Fail(t, "sendFinalResult did not exit after finishCh closed")
-		}
+		<-done
 		require.Equal(t, 1, len(outputCh))
 	})
 }
@@ -360,27 +281,22 @@ func TestHashAggPartialWorkerFinalizeReleasesDrainedChunkMem(t *testing.T) {
 	spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
 	require.NoError(t, err)
 
-	fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
-	chk := chunk.NewChunkWithCapacity(fieldTypes, 4)
+	chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 4)
 	chk.AppendInt64(0, 1)
-	chkMem := chk.MemoryUsage()
-	require.Greater(t, chkMem, int64(0))
-
-	memTracker.Consume(chkMem)
-	require.Equal(t, chkMem, memTracker.BytesConsumed())
+	require.Greater(t, chk.MemoryUsage(), int64(0))
+	memTracker.Consume(chk.MemoryUsage())
 
 	inputCh := make(chan *chunk.Chunk, 1)
 	inputCh <- chk
 	close(inputCh)
 
-	inflightSync := &sync.WaitGroup{}
+	var inflightSync sync.WaitGroup
 	inflightSync.Add(1)
-
 	worker := HashAggPartialWorker{
 		baseHashAggWorker: newBaseHashAggWorker(make(chan struct{}, 1), nil, 4, memTracker),
 		inputCh:           inputCh,
 		spillHelper:       spillHelper,
-		inflightChunkSync: inflightSync,
+		inflightChunkSync: &inflightSync,
 	}
 
 	worker.finalizeWorkerProcess(false, 1, true)
@@ -397,34 +313,24 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 		trigger        func(ctx *mock.Context, finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
 	}{
 		{
-			name:           "finishCh_closed_before_start",
-			expectedChunks: 0,
-			trigger: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
-				close(finishCh)
-			},
+			name:    "finishCh_closed_before_start",
+			trigger: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) { close(finishCh) },
 		},
 		{
-			name:           "peer_error_before_start",
-			expectedChunks: 0,
-			trigger: func(_ *mock.Context, _ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
-				spillHelper.setError()
-			},
+			name:    "peer_error_before_start",
+			trigger: func(_ *mock.Context, _ chan struct{}, h *parallelHashAggSpillHelper) { h.setError() },
 		},
 		{
 			name:           "finishCh_closed_mid_spill",
 			midSpill:       true,
 			expectedChunks: 1,
-			trigger: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
-				close(finishCh)
-			},
+			trigger:        func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) { close(finishCh) },
 		},
 		{
 			name:           "peer_error_mid_spill",
 			midSpill:       true,
 			expectedChunks: 1,
-			trigger: func(_ *mock.Context, _ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
-				spillHelper.setError()
-			},
+			trigger:        func(_ *mock.Context, _ chan struct{}, h *parallelHashAggSpillHelper) { h.setError() },
 		},
 		{
 			name:           "sql_killer_mid_spill",
@@ -440,8 +346,7 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 	// Collect 3 keys hashing to partition 0 so maxChunkSize=1 produces 3 full batches in one partition.
 	samePartitionKeys := make([]string, 0, 3)
 	for i := 0; len(samePartitionKeys) < 3; i++ {
-		k := fmt.Sprintf("k%d", i)
-		if int(murmur3.Sum32([]byte(k)))%spilledPartitionNum == 0 {
+		if k := fmt.Sprintf("k%d", i); int(murmur3.Sum32([]byte(k)))%spilledPartitionNum == 0 {
 			samePartitionKeys = append(samePartitionKeys, k)
 		}
 	}
@@ -449,9 +354,7 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(config.RestoreFunc())
-			config.UpdateGlobal(func(conf *config.Config) {
-				conf.TempStoragePath = t.TempDir()
-			})
+			config.UpdateGlobal(func(conf *config.Config) { conf.TempStoragePath = t.TempDir() })
 
 			ctx := mock.NewContext()
 			ctx.GetSessionVars().SQLKiller.ConnID.Store(1)
@@ -469,9 +372,7 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 			if tc.midSpill {
 				diskTracker.SetActionOnExceed(&testCallbackAction{onExceed: func() {
 					writes.Add(1)
-					triggerOnce.Do(func() {
-						tc.trigger(ctx, finishCh, spillHelper)
-					})
+					triggerOnce.Do(func() { tc.trigger(ctx, finishCh, spillHelper) })
 				}})
 			} else {
 				diskTracker.SetActionOnExceed(&testCallbackAction{onExceed: func() {
@@ -484,7 +385,6 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 			for _, k := range samePartitionKeys {
 				partialMap.Set(k, nil)
 			}
-
 			worker := HashAggPartialWorker{
 				baseHashAggWorker: newBaseHashAggWorker(finishCh, nil, 1, memTracker),
 				ctx:               ctx,
@@ -534,16 +434,12 @@ func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
 		setup        func(ctx *mock.Context, finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
 	}{
 		{
-			name: "finishCh_closed",
-			setup: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
-				close(finishCh)
-			},
+			name:  "finishCh_closed",
+			setup: func(_ *mock.Context, finishCh chan struct{}, _ *parallelHashAggSpillHelper) { close(finishCh) },
 		},
 		{
-			name: "worker_error_set",
-			setup: func(_ *mock.Context, _ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
-				spillHelper.setError()
-			},
+			name:  "worker_error_set",
+			setup: func(_ *mock.Context, _ chan struct{}, h *parallelHashAggSpillHelper) { h.setError() },
 		},
 		{
 			name:         "sql_killer_signaled",
@@ -558,50 +454,31 @@ func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := mock.NewContext()
 			ctx.GetSessionVars().SQLKiller.ConnID.Store(1)
-			memTracker := memory.NewTracker(-1, -1)
-			spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
-			require.NoError(t, err)
+			child := &errChildExec{BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0), err: errors.New("child should not be called")}
+			e := newTestHashAggExec(t, ctx, memory.NewTracker(-1, -1), child)
 
-			child := &errChildExec{
-				BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0),
-				err:          errors.New("child should not be called"),
-			}
-			e := &HashAggExec{
-				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0, child),
-				memTracker:        memTracker,
-				inputCh:           make(chan *HashAggInput, 1),
-				finishCh:          make(chan struct{}, 1),
-				finalOutputCh:     make(chan *AfFinalResult, 2),
-				partialInputChs:   []chan *chunk.Chunk{make(chan *chunk.Chunk, 1)},
-				inflightChunkSync: &sync.WaitGroup{},
-				spillHelper:       spillHelper,
-			}
-
-			fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
-			inputChk := chunk.NewChunkWithCapacity(fieldTypes, 1)
-			memTracker.Consume(inputChk.MemoryUsage())
+			inputChk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 1)
+			e.memTracker.Consume(inputChk.MemoryUsage())
 			e.inputCh <- &HashAggInput{chk: inputChk, giveBackCh: e.partialInputChs[0]}
 
-			tc.setup(ctx, e.finishCh, spillHelper)
+			tc.setup(ctx, e.finishCh, e.spillHelper)
 
 			var wg sync.WaitGroup
 			wg.Add(1)
 			e.fetchChildData(context.Background(), &wg)
 			wg.Wait()
 
-			// Drain any unpopped inputCh item (matching waitPartialWorkerAndCloseOutputChs).
 			close(e.inputCh)
 			for input := range e.inputCh {
-				memTracker.Consume(-input.chk.MemoryUsage())
+				e.memTracker.Consume(-input.chk.MemoryUsage())
 			}
 
 			require.Zero(t, child.calls.Load())
-			require.Zero(t, memTracker.BytesConsumed())
+			require.Zero(t, e.memTracker.BytesConsumed())
 			if tc.expectErrMsg != "" {
-				require.True(t, spillHelper.checkError())
+				require.True(t, e.spillHelper.checkError())
 				require.Equal(t, 1, len(e.finalOutputCh))
-				res := <-e.finalOutputCh
-				require.ErrorContains(t, res.err, tc.expectErrMsg)
+				require.ErrorContains(t, (<-e.finalOutputCh).err, tc.expectErrMsg)
 			}
 		})
 	}
@@ -609,41 +486,22 @@ func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
 	t.Run("worker_error_while_waiting_in_select", func(t *testing.T) {
 		ctx := mock.NewContext()
 		synctest.Test(t, func(t *testing.T) {
-			memTracker := memory.NewTracker(-1, -1)
-			spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
-			require.NoError(t, err)
-
-			child := &errChildExec{
-				BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0),
-				err:          errors.New("child should not be called"),
-			}
-			e := &HashAggExec{
-				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0, child),
-				memTracker:        memTracker,
-				inputCh:           make(chan *HashAggInput, 1),
-				finishCh:          make(chan struct{}, 1),
-				finalOutputCh:     make(chan *AfFinalResult, 2),
-				partialInputChs:   []chan *chunk.Chunk{make(chan *chunk.Chunk, 1)},
-				inflightChunkSync: &sync.WaitGroup{},
-				spillHelper:       spillHelper,
-			}
+			child := &errChildExec{BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0), err: errors.New("child should not be called")}
+			e := newTestHashAggExec(t, ctx, memory.NewTracker(-1, -1), child)
 
 			var wg sync.WaitGroup
 			wg.Add(1)
 			go e.fetchChildData(context.Background(), &wg)
-
-			// Wait until fetchChildData is durably blocked in select waiting for inputCh.
 			synctest.Wait()
 
-			fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
-			inputChk := chunk.NewChunkWithCapacity(fieldTypes, 1)
-			memTracker.Consume(inputChk.MemoryUsage())
-			spillHelper.setError()
+			inputChk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 1)
+			e.memTracker.Consume(inputChk.MemoryUsage())
+			e.spillHelper.setError()
 			e.inputCh <- &HashAggInput{chk: inputChk, giveBackCh: e.partialInputChs[0]}
 
 			wg.Wait()
 			require.Zero(t, child.calls.Load())
-			require.Zero(t, memTracker.BytesConsumed())
+			require.Zero(t, e.memTracker.BytesConsumed())
 		})
 	})
 }
