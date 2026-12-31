@@ -1383,7 +1383,7 @@ func (b *PlanBuilder) coalesceCommonColumns(p *logicalop.LogicalJoin, leftPlan, 
 					Table:  fieldName.OrigTblName,
 					Schema: fieldName.DBName,
 				}
-				if b.is != nil && infoschema.TableIsView(b.is, fieldName.DBName, fieldName.TblName) {
+				if b.isView(fieldName.DBName, fieldName.TblName) {
 					colName.Name = fieldName.ColName
 					colName.Table = fieldName.TblName
 				}
@@ -5306,6 +5306,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 			selectErr = plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", user, host, tableInfo.Name.L)
 		}
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "*", selectErr)
+		b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = len(b.buildingViewStack) > 0
 	}
 
 	if tbl.Type().IsVirtualTable() {
@@ -5995,7 +5996,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	}
 
 	if stmtCtx.InExplainStmt {
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, plannererrors.ErrViewNoExplain)
 	}
 
 	if len(tableInfo.Columns) != selectLogicalPlan.Schema().Len() {
@@ -6003,6 +6004,19 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName pmodel
 	}
 
 	return b.buildProjUponView(ctx, dbName, tableInfo, selectLogicalPlan)
+}
+
+// isView returns true if the name refers to a view in the query block that is being built.
+func (b *PlanBuilder) isView(dbName, tblName pmodel.CIStr) bool {
+	if b.is == nil {
+		return false
+	}
+	is := b.is
+	if len(b.buildingViewStack) > 0 {
+		// The names in a view always refer to normal tables and views.
+		is = temptable.DetachLocalTemporaryTableInfoSchema(is)
+	}
+	return infoschema.TableIsView(is, dbName, tblName)
 }
 
 // finishViewVisitInfo verifies and folds back the view body's visitInfo after
@@ -8314,6 +8328,18 @@ func appendMultiColumns2VisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, 
 		})
 	}
 	return ret
+}
+
+// appendNormalTableVisitInfo is used when the name always refers to a normal table, view or sequence, even if there is
+// a local temporary table with the same name.
+func appendNormalTableVisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl string, err error) []visitInfo {
+	return append(vi, visitInfo{
+		privilege:            priv,
+		db:                   db,
+		table:                tbl,
+		err:                  err,
+		ignoreLocalTempTable: true,
+	})
 }
 
 func getInnerFromParenthesesAndUnaryPlus(expr ast.ExprNode) ast.ExprNode {

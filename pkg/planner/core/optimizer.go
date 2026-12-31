@@ -198,17 +198,26 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 				}
 			}
 		}
-	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt, *ast.PlanReplayerStmt,
-		*ast.LockStatsStmt, *ast.UnlockStatsStmt, *ast.FlushStmt:
-		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
-		privVisitInfo = vs
-	default:
+	case *ast.ExplainStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.TraceStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.SelectStmt, *ast.SetOprStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.LoadDataStmt,
+		*ast.ImportIntoStmt, *ast.DoStmt, *ast.SetStmt, *ast.SetConfigStmt, *ast.TruncateTableStmt, *ast.AnalyzeTableStmt,
+		*ast.DropStatsStmt, *ast.CompactTableStmt, *ast.CreateIndexStmt, *ast.DropIndexStmt, *ast.LockTablesStmt,
+		*ast.AlterTableStmt, *ast.RenameTableStmt, *ast.ShowStmt, *ast.AdminStmt:
+		// The table names in these statements can refer to local temporary tables. Some of the statements don't support
+		// local temporary tables, and the executors report it. The names that always refer to normal tables, such as the
+		// new name of a renamed table, are marked with ignoreLocalTempTable.
 		privVisitInfo = make([]visitInfo, 0, len(vs))
 		for _, v := range vs {
 			if needCheckTmpTablePriv(ctx, is, v) {
 				privVisitInfo = append(privVisitInfo, v)
 			}
 		}
+	default:
+		// The other statements ignore local temporary tables, so they should check the privileges on normal tables.
+		privVisitInfo = vs
 	}
 	return
 }

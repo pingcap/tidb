@@ -1528,8 +1528,8 @@ func testNormalVisitInfo(t *testing.T) {
 			ans: []visitInfo{
 				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
 				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
-				{mysql.CreatePriv, "test", "t_new", "", nil, false, false, nil, false},
-				{mysql.InsertPriv, "test", "t_new", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
 			},
 		},
 		{
@@ -1537,8 +1537,8 @@ func testNormalVisitInfo(t *testing.T) {
 			ans: []visitInfo{
 				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
 				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
-				{mysql.CreatePriv, "test", "t_new", "", nil, false, false, nil, false},
-				{mysql.InsertPriv, "test", "t_new", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
 			},
 		},
 		{
@@ -1900,9 +1900,9 @@ func testColumnPrivilegeVisitInfo(t *testing.T) {
 		{
 			sql: `select * from v2 where b = 1`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "t", "b", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "c", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "d", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "b", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
+				{mysql.SelectPriv, "test", "t", "c", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
+				{mysql.SelectPriv, "test", "t", "d", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
 				{mysql.SelectPriv, "test", "v2", "b", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "b", "v2"), false, false, nil, false},
 				{mysql.SelectPriv, "test", "v2", "b", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "v2"), false, false, nil, false},
 				{mysql.SelectPriv, "test", "v2", "c", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "v2"), false, false, nil, false},
@@ -1912,9 +1912,9 @@ func testColumnPrivilegeVisitInfo(t *testing.T) {
 		{
 			sql: `select c from v2 where b = 1`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "t", "b", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "c", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "d", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "b", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
+				{mysql.SelectPriv, "test", "t", "c", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
+				{mysql.SelectPriv, "test", "t", "d", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
 				{mysql.SelectPriv, "test", "v2", "b", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "b", "v2"), false, false, nil, false},
 				{mysql.SelectPriv, "test", "v2", "c", plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", "", "", "c", "v2"), false, false, nil, false},
 			},
@@ -2476,9 +2476,9 @@ func testColumnPrivilegeVisitInfo(t *testing.T) {
 				{mysql.SelectPriv, "test", "t2", "a", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t2"), false, false, nil, false},
 				{mysql.SelectPriv, "test", "t2", "b", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t2"), false, false, nil, false},
 				{mysql.SelectPriv, "test", "t2", "c", plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", "", "", "t2"), false, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "b", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "c", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "d", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "b", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
+				{mysql.SelectPriv, "test", "t", "c", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
+				{mysql.SelectPriv, "test", "t", "d", plannererrors.ErrViewInvalid.FastGenByArgs("", "v2"), false, true, nil, false},
 			},
 		},
 		{
