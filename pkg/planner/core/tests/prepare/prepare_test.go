@@ -468,6 +468,42 @@ func TestPrepareCacheNow(t *testing.T) {
 	tk.MustExec("set global tidb_sysdate_is_now=1;")
 	t2 := tk.MustQuery("execute s").Rows()
 	require.NotEqual(t, t1, t2)
+
+	// LOCALTIME, LOCALTIMESTAMP and TIDB_CURRENT_TSO() are evaluated on each execution of a cached plan.
+	tk.MustExec("set @@tidb_enable_prepared_plan_cache=1;")
+	tk.MustExec("create table events (ts datetime(6) primary key, payload int)")
+	tk.MustExec("create table jobs (id int primary key, expire_at datetime(6), status varchar(16), key (expire_at))")
+	for _, fn := range []string{"localtime(6)", "localtimestamp(6)", "now(6)"} {
+		tk.MustExec("delete from events")
+		tk.MustExec(fmt.Sprintf("prepare p_rep from 'replace into events values (%s, ?)'", fn))
+		tk.MustExec("delete from jobs")
+		tk.MustExec(fmt.Sprintf("prepare p_del from 'delete from jobs where expire_at <= %s and status = ?'", fn))
+		tk.MustExec("set @s = 'pending'")
+		for i := 1; i <= 3; i++ {
+			tk.MustExec(fmt.Sprintf("set @v = %d", i))
+			tk.MustExec("execute p_rep using @v")
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(strconv.Itoa(min(i-1, 1))))
+
+			tk.MustExec(fmt.Sprintf("insert into jobs values (%d, now(6), 'pending')", i))
+			time.Sleep(10 * time.Millisecond)
+			tk.MustExec("execute p_del using @s")
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(strconv.Itoa(min(i-1, 1))))
+			tk.MustQuery("select count(*) from jobs").Check(testkit.Rows("0"))
+		}
+		tk.MustQuery("select count(*), count(distinct ts), group_concat(payload order by payload) from events").Check(testkit.Rows("3 3 1,2,3"))
+	}
+
+	tk.MustExec("create table tso_log (tso bigint primary key, payload int)")
+	tk.MustExec("prepare p_tso from 'replace into tso_log values (tidb_current_tso(), ?)'")
+	for i := 1; i <= 3; i++ {
+		tk.MustExec("begin")
+		tk.MustExec(fmt.Sprintf("set @v = %d", i))
+		tk.MustExec("execute p_tso using @v")
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(strconv.Itoa(min(i-1, 1))))
+		tk.MustQuery("select tso = @@tidb_current_ts from tso_log where payload = @v").Check(testkit.Rows("1"))
+		tk.MustExec("commit")
+	}
+	tk.MustQuery("select count(*), count(distinct tso), group_concat(payload order by payload) from tso_log").Check(testkit.Rows("3 3 1,2,3"))
 }
 
 func TestPrepareOverMaxPreparedStmtCount(t *testing.T) {
