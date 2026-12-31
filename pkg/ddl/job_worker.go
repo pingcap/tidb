@@ -798,17 +798,25 @@ func (w *worker) commitActiveJobStep(
 	}
 	jobCtx.addUnSynced(job.ID)
 
-	// If error is non-retryable, we can ignore the sleep unless the job panicked
-	// and must retry, or is rolling back / in a non-rollbackable state.
 	retryableErr := runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount)
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	if retryableErr || panicked || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
+	if shouldWaitBeforeRetry(job, runJobErr, retryableErr, panicked) {
 		w.waitBeforeRetry(jobCtx, job.ID, runJobErr, panicked)
 	}
 
 	return schemaVer, nil
+}
+
+func shouldWaitBeforeRetry(job *model.Job, runJobErr error, retryableErr, panicked bool) bool {
+	// Waiting for the owner schema cache does not consume the retry budget,
+	// so back off even when the error count limit rules out ordinary retries.
+	if retryableErr || panicked {
+		return true
+	}
+	return runJobErr != nil && (isOwnerFKSchemaStaleWait(job, runJobErr) ||
+		job.IsRollingback() || (job.IsRunning() && !job.IsRollbackable()))
 }
 
 func (w *worker) checkJobMetaUnchanged(jobCtx *jobContext, jobW *model.JobW) error {
@@ -888,13 +896,18 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job, entryState mo
 	}
 }
 
+func isOwnerFKSchemaStaleWait(job *model.Job, err error) bool {
+	return job.IsRunning() &&
+		(job.Type == model.ActionCreateTable || job.Type == model.ActionCreateTables) &&
+		errors.Cause(err) == errOwnerFKSchemaStale
+}
+
 // countForError records the error count for DDL job.
 func (w *worker) countForError(jobCtx *jobContext, job *model.Job, err error) error {
 	job.Error = toTError(err)
 	// Concurrent creates can repeatedly outrun schema reload. Waiting for the
 	// owner cache to catch up should not exhaust the job's error limit.
-	if job.IsRunning() && (job.Type == model.ActionCreateTable || job.Type == model.ActionCreateTables) &&
-		errors.Cause(err) == errOwnerFKSchemaStale {
+	if isOwnerFKSchemaStaleWait(job, err) {
 		return err
 	}
 	// Refresh lock contention is an expected wait for an already-started

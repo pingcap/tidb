@@ -758,6 +758,23 @@ func TestCreateExistingReadOnlySchemaWithMixedVersions(t *testing.T) {
 	require.Equal(t, model.JobStateCancelled, job.State)
 }
 
+func TestOwnerFKSchemaStaleBackoff(t *testing.T) {
+	defer vardef.SetDDLErrorCountLimit(vardef.GetDDLErrorCountLimit())
+	vardef.SetDDLErrorCountLimit(1)
+
+	for _, action := range []model.ActionType{model.ActionCreateTable, model.ActionCreateTables} {
+		job := &model.Job{Type: action, State: model.JobStateRunning}
+		staleErr := errors.Trace(errOwnerFKSchemaStale)
+		retryable := isRetryableJobError(staleErr, job.ErrorCount)
+		require.False(t, retryable)
+		require.True(t, shouldWaitBeforeRetry(job, staleErr, retryable, false), action.String())
+
+		retryable = isRetryableJobError(kv.ErrTxnRetryable, job.ErrorCount)
+		require.False(t, retryable)
+		require.False(t, shouldWaitBeforeRetry(job, kv.ErrTxnRetryable, retryable, false))
+	}
+}
+
 // OnCreateTablesForTest runs the batch create step with a controlled owner schema cache.
 func OnCreateTablesForTest(cache *infoschema.InfoCache, m *meta.Mutator, job *model.Job) error {
 	w := &worker{ddlCtx: &ddlCtx{}}
