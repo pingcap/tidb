@@ -8,7 +8,11 @@ go_test(
         "main_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 27,
+=======
+    shard_count = 29,
+>>>>>>> 43e39b1d6e6 (planner: enforce foreign keys on ON UPDATE CURRENT_TIMESTAMP columns (#75068))
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",
