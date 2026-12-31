@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/plugin"
@@ -42,7 +43,9 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/stretchr/testify/require"
@@ -1157,6 +1160,38 @@ func TestValidateSetVar(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
+	t.Run("instance scope privileges", func(t *testing.T) {
+		const name = "executor_test_instance_var"
+		var value string
+		variable.RegisterSysVar(&variable.SysVar{
+			Name: name, Scope: vardef.ScopeInstance, Type: vardef.TypeStr,
+			SetGlobal: func(_ context.Context, _ *variable.SessionVars, val string) error {
+				value = val
+				return nil
+			},
+		})
+		t.Cleanup(func() { variable.UnregisterSysVar(name) })
+
+		admin := testkit.NewTestKit(t, store)
+		admin.MustExec("create user 'set_var'@'localhost'")
+		t.Cleanup(func() { admin.MustExec("drop user 'set_var'@'localhost'") })
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "set_var", Hostname: "localhost"}, nil, nil, nil))
+		const assignment = "set " + name + " = 'updated'"
+		user.MustGetErrCode(assignment, errno.ErrSpecificAccessDenied)
+		user.MustGetErrCode("set session "+name+" = 'updated'", errno.ErrSpecificAccessDenied)
+		require.Empty(t, value)
+
+		admin.MustExec("grant SYSTEM_VARIABLES_ADMIN on *.* to 'set_var'@'localhost'")
+		user.MustExec(assignment)
+		require.Equal(t, "updated", value)
+
+		internal := testkit.NewTestKit(t, store)
+		privilege.BindPrivilegeManager(internal.Session(), nil)
+		internal.MustExec("set " + name + " = 'internal'")
+		require.Equal(t, "internal", value)
+	})
+
 	err := tk.ExecToErr("set global tidb_analyze_distsql_scan_concurrency='fff';")
 	require.True(t, terror.ErrorEqual(err, variable.ErrWrongTypeForVar), fmt.Sprintf("err %v", err))
 
@@ -1976,6 +2011,53 @@ func TestSetTiDBServiceScopeCaseInsensitive(t *testing.T) {
 	require.Equal(t, "background", vardef.ServiceScope.Load())
 	require.Equal(t, "background", config.GetGlobalConfig().Instance.TiDBServiceScope)
 	tk.MustQuery("select role from mysql.dist_framework_meta where host=':4000'").Check(testkit.Rows("background"))
+}
+
+func TestSetCloudStorageURICredentialsFilePrivilege(t *testing.T) {
+	// Stop at validation so an allowed assignment never opens a file or connects to GCS.
+	reachedValidation := errors.New("reached storage validation")
+	original := variable.ValidateCloudStorageURI
+	variable.ValidateCloudStorageURI = func(context.Context, string) error { return reachedValidation }
+	t.Cleanup(func() { variable.ValidateCloudStorageURI = original })
+
+	const setURI = "SET GLOBAL tidb_cloud_storage_uri = "
+	const withFile = setURI + "'gcs://sort?Credentials_File=private-credentials.json'"
+	for _, mode := range []string{"disabled", "v1", "v2"} {
+		t.Run(mode, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			admin := testkit.NewTestKit(t, store)
+			admin.MustExec("create user 'setter'@'localhost'")
+			admin.MustExec("grant SYSTEM_VARIABLES_ADMIN on *.* to 'setter'@'localhost'")
+			tk := testkit.NewTestKit(t, store)
+			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "setter", Hostname: "localhost"}, nil, nil, nil))
+
+			switch mode {
+			case "v1":
+				admin.MustExec("grant RESTRICTED_VARIABLES_ADMIN, FILE on *.* to 'setter'@'localhost'")
+				semv1.Enable()
+				t.Cleanup(semv1.Disable)
+			case "v2":
+				require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0"}))
+				t.Cleanup(semv2.Disable)
+			}
+			require.ErrorIs(t, tk.ExecToErr(setURI+"'gs://sort?credentials-file='"), reachedValidation)
+			require.ErrorIs(t, tk.ExecToErr(setURI+"'s3://sort?credentials-file=ignored'"), reachedValidation)
+			tk.MustExec(setURI + "''")
+
+			err := tk.ExecToErr(withFile)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "private-credentials.json")
+			if mode == "v1" {
+				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+				require.ErrorContains(t, err, "with credentials-file")
+				return
+			}
+			require.ErrorIs(t, err, plannererrors.ErrSpecificAccessDenied)
+			require.ErrorContains(t, err, "FILE")
+			admin.MustExec("grant FILE on *.* to 'setter'@'localhost'")
+			require.ErrorIs(t, tk.ExecToErr(withFile), reachedValidation)
+		})
+	}
 }
 
 func TestSetVariableWithoutPrivilegeManager(t *testing.T) {

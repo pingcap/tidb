@@ -248,6 +248,12 @@ func (e *memtableRetriever) retrieve(ctx context.Context, sctx sessionctx.Contex
 			err = e.setDataFromPlanCache(ctx, sctx, true)
 		case infoschema.TableKeyspaceMeta:
 			err = e.setDataForKeyspaceMeta(sctx)
+		case infoschema.TableColumnPrivileges:
+			err = e.setDataFromColumnPrivileges(sctx)
+		case infoschema.TableTablePrivileges:
+			err = e.setDataFromTablePrivileges(sctx)
+		case infoschema.TableSchemaPrivileges:
+			err = e.setDataFromSchemaPrivileges(sctx)
 		}
 		if err != nil {
 			return nil, err
@@ -392,10 +398,14 @@ func (e *memtableRetriever) setDataForUserAttributes(ctx context.Context, sctx s
 	var filter privileges.UserAttrFilter
 	viewer := sctx.GetSessionVars().User
 	if viewer != nil {
+		user, host := viewer.Username, viewer.Hostname
+		if viewer.AuthUsername != "" || viewer.AuthHostname != "" {
+			user, host = viewer.AuthUsername, viewer.AuthHostname
+		}
 		filter = privileges.NewUserAttrFilter(
 			sctx.GetSessionVars().ActiveRoles,
-			viewer.Username,
-			viewer.Hostname,
+			user,
+			host,
 			privilege.GetPrivilegeManager(sctx),
 		)
 	}
@@ -1988,7 +1998,14 @@ func (e *memtableRetriever) setDataForProcessList(ctx sessionctx.Context) {
 func (e *memtableRetriever) setDataFromUserPrivileges(ctx sessionctx.Context) {
 	pm := privilege.GetPrivilegeManager(ctx)
 	// The results depend on the user querying the information.
-	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, ctx.GetSessionVars().User.Username, ctx.GetSessionVars().User.Hostname)
+	var user, host string
+	if u := ctx.GetSessionVars().User; u != nil {
+		user, host = u.Username, u.Hostname
+		if u.AuthUsername != "" || u.AuthHostname != "" {
+			user, host = u.AuthUsername, u.AuthHostname
+		}
+	}
+	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, user, host)
 }
 
 func (e *memtableRetriever) setDataForMetricTables() {
@@ -4237,6 +4254,21 @@ func (e *memtableRetriever) setDataFromPlanCache(_ context.Context, sctx session
 	return nil
 }
 
+func (e *memtableRetriever) setDataFromColumnPrivileges(sctx sessionctx.Context) error {
+	user := sctx.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return nil
+	}
+	rows, err := pm.FetchColumnPrivileges(sctx, user)
+	if err != nil {
+		return err
+	}
+
+	e.rows = rows
+	return nil
+}
+
 func (e *memtableRetriever) setDataForKeyspaceMeta(sctx sessionctx.Context) (err error) {
 	meta := sctx.GetStore().GetCodec().GetKeyspaceMeta()
 	var (
@@ -4272,6 +4304,36 @@ func (e *memtableRetriever) setDataForKeyspaceMeta(sctx sessionctx.Context) (err
 	row[2] = types.NewJSONDatum(bj)
 	e.rows = [][]types.Datum{row}
 	return
+}
+
+func (e *memtableRetriever) setDataFromTablePrivileges(sctx sessionctx.Context) error {
+	user := sctx.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return nil
+	}
+	rows, err := pm.FetchTablePrivileges(sctx, user)
+	if err != nil {
+		return err
+	}
+
+	e.rows = rows
+	return nil
+}
+
+func (e *memtableRetriever) setDataFromSchemaPrivileges(sctx sessionctx.Context) error {
+	user := sctx.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return nil
+	}
+	rows, err := pm.FetchSchemaPrivileges(sctx, user)
+	if err != nil {
+		return err
+	}
+
+	e.rows = rows
+	return nil
 }
 
 func checkRule(rule *label.Rule) (dbName, tableName string, partitionName string, err error) {

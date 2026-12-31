@@ -89,11 +89,109 @@ func TestSecurityEnhancedMode(t *testing.T) {
 				fns[1](t, tk)
 			})
 
-			// When SEM is enabled these features are restricted to all users
-			// regardless of what privileges they have available.
+			// SEM v1 and the SEM v2 import_from_local rule restrict server-side files.
 			tk.MustMatchErrMsg("IMPORT INTO test.t FROM '/file.csv'", `(?i).*Feature 'IMPORT INTO .*from.*' is not supported when security enhanced mode is enabled`)
+			require.ErrorIs(t, tk.ExecToErr("EXPLAIN EXPLORE REPLAYER 'replayer.zip'"), plannererrors.ErrNotSupportedWithSem)
 		})
 	}
+
+	for name, restriction := range map[string]semv2.VariableRestriction{
+		"hidden":    {Name: vardef.TiDBEnableAutoAnalyze, Hidden: true},
+		"read-only": {Name: vardef.TiDBEnableAutoAnalyze, Readonly: true},
+	} {
+		t.Run("replayer with "+name+" auto-analyze", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+			require.NoError(t, semv2.EnableBy(&semv2.Config{
+				TiDBVersion:         "v0.0.0",
+				RestrictedVariables: []semv2.VariableRestriction{restriction},
+			}))
+			t.Cleanup(semv2.Disable)
+			tk.MustContainErrMsg("EXPLAIN EXPLORE REPLAYER 'replayer.zip'", "RESTRICTED_VARIABLES_ADMIN")
+		})
+	}
+}
+
+func TestImportCredentialsFilePrivilege(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create table test.t (id int)")
+	admin.MustExec("create user 'loader'@'localhost'")
+	admin.MustExec("grant select, insert, update, delete, alter on test.t to 'loader'@'localhost'")
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "loader", Hostname: "localhost"}, nil, nil, nil))
+
+	// Compile only, so accepted statements never open a file or connect to storage.
+	compile := func(sql string) error {
+		node, err := parser.New().ParseOneStmt(sql, "", "")
+		if err != nil {
+			return err
+		}
+		compiler := executor.Compiler{Ctx: tk.Session()}
+		_, err = compiler.Compile(context.Background(), node)
+		return err
+	}
+	const source = "gs://bucket/data.csv?credentials-file=private-credentials.json"
+	statements := []string{
+		"LOAD DATA INFILE '" + source + "' INTO TABLE test.t",
+		"IMPORT INTO test.t FROM 'gcs://bucket/data.csv?%43redentials_File=private-credentials.json'",
+		"IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + source + "'",
+		"IMPORT INTO test.t FROM 'gs://bucket/data.csv?credentials-file=&CREDENTIALS_FILE=private-credentials.json'",
+	}
+	require.NoError(t, compile("LOAD DATA LOCAL INFILE '"+source+"' INTO TABLE test.t"))
+	require.NoError(t, compile("LOAD DATA INFILE 'gs://bucket/data.csv' INTO TABLE test.t"))
+	require.NoError(t, compile("IMPORT INTO test.t FROM 'gs://bucket/data.csv?credentials-file=' WITH cloud_storage_uri='gcs://sort'"))
+	require.NoError(t, compile("IMPORT INTO test.t FROM 's3://bucket/data.csv?credentials-file=ignored'"))
+
+	checkUnusedLoadDataOption := func(t *testing.T) {
+		t.Helper()
+		const option = " INTO TABLE test.t WITH cloud_storage_uri='" + source + "'"
+		require.NoError(t, compile("LOAD DATA INFILE 'gs://bucket/data.csv'"+option))
+		require.NoError(t, compile("LOAD DATA LOCAL INFILE 'data.csv'"+option))
+	}
+
+	grantFile := func(t *testing.T) {
+		t.Helper()
+		admin := testkit.NewTestKitWithSession(t, store, admin.Session())
+		admin.MustExec("grant file on *.* to 'loader'@'localhost'")
+		t.Cleanup(func() { admin.MustExec("revoke file on *.* from 'loader'@'localhost'") })
+	}
+	for _, mode := range []string{"disabled", "v2"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "v2" {
+				// The import_from_local rule only considers the data source.
+				require.NoError(t, semv2.EnableBy(&semv2.Config{
+					TiDBVersion:   "v0.0.0",
+					RestrictedSQL: semv2.SQLRestriction{Rule: []string{"import_from_local"}},
+				}))
+				t.Cleanup(semv2.Disable)
+			}
+			checkUnusedLoadDataOption(t)
+			for _, sql := range statements {
+				err := compile(sql)
+				require.ErrorIs(t, err, plannererrors.ErrSpecificAccessDenied, sql)
+				require.ErrorContains(t, err, "FILE")
+				require.NotContains(t, err.Error(), "private-credentials.json")
+			}
+			grantFile(t)
+			for _, sql := range statements {
+				require.NoError(t, compile(sql), sql)
+			}
+		})
+	}
+	t.Run("v1", func(t *testing.T) {
+		grantFile(t)
+		semv1.Enable()
+		t.Cleanup(semv1.Disable)
+		checkUnusedLoadDataOption(t)
+		require.ErrorContains(t, compile("IMPORT INTO test.t FROM '/file.csv'"), "IMPORT INTO from server disk")
+		for _, sql := range statements {
+			err := compile(sql)
+			require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem, sql)
+			require.ErrorContains(t, err, "with credentials-file", sql)
+			require.NotContains(t, err.Error(), "private-credentials.json")
+		}
+	})
 }
 
 func TestImportIntoEndpointDomains(t *testing.T) {

@@ -23,9 +23,12 @@ import (
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,6 +114,88 @@ func TestExplainExploreBasic(t *testing.T) {
 
 	tk.MustExecToErr("explain explore 'xxx'", "")
 	tk.MustExecToErr("explain explore SELECT A FROM", "")
+}
+
+func TestExplainExplorePrivileges(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	root := testkit.NewTestKit(t, store)
+	root.MustExec("use test")
+	root.MustExec("create table t (a int, b int, key(a))")
+	root.MustExec("create table t2 (a int)")
+	root.MustExec("insert into t2 values (1), (2)")
+	root.MustExec("create global binding using select a from t where b=1")
+	root.MustExec("create user explorer")
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "explorer", Hostname: "%"}, nil, nil, nil))
+
+	const query = "select a from test.t where b=1"
+	digest := root.MustQuery("show global bindings").Rows()[0][9].(string)
+	denied := func(target string, want *terror.Error) {
+		t.Helper()
+		for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+			err := tk.QueryToErr(prefix + target)
+			require.Truef(t, want.Equal(err), "%s%s: %v", prefix, target, err)
+		}
+	}
+	tk.MustGetDBError(query, plannererrors.ErrColumnaccessDenied)
+	denied(query, plannererrors.ErrColumnaccessDenied)
+	denied("'"+query+"'", plannererrors.ErrColumnaccessDenied)
+	denied("'"+digest+"'", plannererrors.ErrColumnaccessDenied)
+	// An invalid view hint must be ignored even when the privilege check collects no warnings.
+	denied("'select /*+ QB_NAME(vqb, v), LEADING(t@vqb, t2@other) */ * from test.t, test.t2'", plannererrors.ErrTableaccessDenied)
+
+	t.Run("replayer", func(t *testing.T) {
+		root.MustExec("create user replayer")
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "replayer", Hostname: "%"}, nil, nil, nil))
+		const stmt = "explain explore replayer 'replayer.zip'"
+		// Both checks must run during planning, before the first row is requested.
+		user.MustGetErrMsg(stmt, plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE").Error())
+		root.MustExec("grant file on *.* to replayer")
+		user.MustGetErrMsg(stmt, plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN").Error())
+		root.MustExec("grant system_variables_admin on *.* to replayer")
+		user.MustExec(stmt) // Close the result without opening an archive.
+		root.MustExec("revoke file on *.* from replayer")
+		user.MustGetErrMsg(stmt, plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE").Error())
+	})
+
+	root.MustExec("create role reader")
+	root.MustExec("grant select on test.t to reader")
+	root.MustExec("grant reader to explorer")
+	tk.MustExec("set role reader")
+	denied("select t.a from test.t join test.t2 using (a)", plannererrors.ErrColumnaccessDenied)
+	// A scalar subquery with two rows would error if run during the check.
+	denied("select (select a from test.t2) from test.t", plannererrors.ErrColumnaccessDenied)
+	outfile := t.TempDir() + "/result"
+	into := fmt.Sprintf(" into outfile %q", outfile)
+	denied("select (select a from test.t2)"+into, plannererrors.ErrColumnaccessDenied)
+	for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+		// The role grants SELECT on t, but not FILE. Checking the latter
+		// must not evaluate the subquery or change the caller's session.
+		tk.MustExec("set @evaluated = 0")
+		err := tk.QueryToErr(prefix + "select (select @evaluated := 1) from test.t" + into)
+		require.Truef(t, plannererrors.ErrSpecificAccessDenied.Equal(err), "%s: %v", prefix, err)
+		tk.MustQuery("select @evaluated").Check(testkit.Rows("0"))
+		require.NoFileExists(t, outfile)
+
+		require.NotEmpty(t, tk.MustQuery(prefix+query).Rows())
+		require.NotEmpty(t, tk.MustQuery(prefix+"'"+digest+"'").Rows())
+	}
+	tk.MustExec("set role none")
+	denied(query, plannererrors.ErrColumnaccessDenied)
+	root.MustExec("grant select (a) on test.t to explorer")
+	denied(query, plannererrors.ErrColumnaccessDenied)
+
+	root.MustExec("grant create temporary tables on test.* to explorer")
+	tk.MustExec("create temporary table test.t (a int, b int)")
+	tk.MustQuery(query).Check(testkit.Rows())
+	denied(query, plannererrors.ErrColumnaccessDenied)
+
+	root.MustExec("grant select on mysql.tidb to explorer")
+	tk.MustQuery("select * from mysql.tidb limit 0")
+	sem.Enable()
+	defer sem.Disable()
+	denied("select * from mysql.tidb", plannererrors.ErrTableaccessDenied)
 }
 
 func TestExplainExploreIndexHints(t *testing.T) {
