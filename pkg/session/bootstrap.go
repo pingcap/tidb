@@ -371,7 +371,7 @@ var versionedBootstrapSchemas = []versionedBootstrapSchema{
 
 // checkBootstrapSchemaDeployment validates the system schema layout and reports
 // whether Classic bootstrap has already completed.
-func checkBootstrapSchemaDeployment(m meta.Reader) (classicBootstrapped bool, err error) {
+func checkBootstrapSchemaDeployment(m meta.Reader, premiumStarterRestore bool) (classicBootstrapped bool, err error) {
 	systemDB, err := m.GetDatabase(metadef.SystemDatabaseID)
 	if err != nil {
 		return false, errors.Trace(err)
@@ -385,7 +385,11 @@ func checkBootstrapSchemaDeployment(m meta.Reader) (classicBootstrapped bool, er
 		return false, errors.Trace(err)
 	}
 
-	if systemDB == nil && bootstrapVer > notBootstrapped && !deploymode.IsStarter() {
+	if premiumStarterRestore && (systemDB != nil || classicMySQLDBID == 0 ||
+		bootstrapVer <= notBootstrapped || bootstrapVer > currentBootstrapVersion) {
+		return false, errors.New("Starter v1 restore into Premium requires a bootstrapped legacy mysql layout supported by this TiDB version")
+	}
+	if systemDB == nil && bootstrapVer > notBootstrapped && !deploymode.IsStarter() && !premiumStarterRestore {
 		return false, errors.Errorf("the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode=\"starter\"); bootstrap version is %d, configured deploy-mode is %q", bootstrapVer, deploymode.Get())
 	}
 	if classicMySQLDBID != 0 && systemDB != nil {
@@ -398,10 +402,14 @@ func checkBootstrapSchemaDeployment(m meta.Reader) (classicBootstrapped bool, er
 }
 
 func bootstrapNextGenSchemas(store kv.Storage) error {
+	restoreID, err := getPremiumStarterRestoreID(store)
+	if err != nil {
+		return err
+	}
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	return kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
 		m := meta.NewMutator(txn)
-		classicBootstrapped, err := checkBootstrapSchemaDeployment(m)
+		classicBootstrapped, err := checkBootstrapSchemaDeployment(m, restoreID != 0)
 		if err != nil {
 			return err
 		}
@@ -438,6 +446,138 @@ func bootstrapNextGenSchemas(store kv.Storage) error {
 		}
 		return nil
 	})
+}
+
+const premiumStarterRestoreIDKey = "starter-v1-to-premium-restore-id"
+
+func getPremiumStarterRestoreID(store kv.Storage) (uint64, error) {
+	keyspace := store.GetCodec().GetKeyspaceMeta()
+	if keyspace == nil || keyspace.GetConfig()[premiumStarterRestoreIDKey] == "" {
+		return 0, nil
+	}
+	if deploymode.Get() != deploymode.Premium || !kv.IsUserKS(store) || store.GetKeyspace() == "" || keyspace.GetName() != store.GetKeyspace() {
+		return 0, errors.New("Starter v1 restore authorization requires a Premium user keyspace")
+	}
+	taskID, err := strconv.ParseUint(keyspace.GetConfig()[premiumStarterRestoreIDKey], 10, 64)
+	if err != nil || taskID == 0 {
+		return 0, errors.New("invalid Starter v1 restore task ID in PD keyspace configuration")
+	}
+	return taskID, nil
+}
+
+func reconcilePremiumStarterRestore(ctx context.Context, s *session) error {
+	store := s.GetStore()
+	taskID, err := getPremiumStarterRestoreID(store)
+	if err != nil || taskID == 0 {
+		return err
+	}
+	// A native backup can copy TiDB metadata. Bind completion to the destination
+	// so that a restored source checkpoint cannot skip target reconciliation.
+	target := fmt.Sprintf("%d/%s/%d", store.GetClusterID(), store.GetKeyspace(), taskID)
+	isComplete := func() (bool, error) {
+		var completed string
+		err := kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+			var err error
+			completed, err = meta.NewMutator(txn).GetPremiumStarterRestore()
+			return err
+		})
+		return completed == target, err
+	}
+	complete, err := isComplete()
+	if err != nil || complete {
+		return err
+	}
+	release, err := acquireLock(store)
+	if err != nil {
+		return errors.Annotate(err, "acquire Premium restore bootstrap lock")
+	}
+	defer release()
+
+	complete, err = isComplete()
+	if err != nil || complete {
+		return err
+	}
+	storeWithPD, ok := store.(kv.StorageWithPD)
+	if !ok || storeWithPD.GetPDClient() == nil {
+		return errors.New("PD client is required for Premium restore bootstrap")
+	}
+	keyspace, err := storeWithPD.GetPDClient().LoadKeyspace(ctx, store.GetKeyspace())
+	if err != nil {
+		return errors.Annotate(err, "refresh Premium restore authorization")
+	}
+	if keyspace.GetName() != store.GetKeyspace() ||
+		keyspace.GetConfig()[premiumStarterRestoreIDKey] != store.GetCodec().GetKeyspaceMeta().GetConfig()[premiumStarterRestoreIDKey] {
+		return errors.New("Premium restore authorization changed before bootstrap")
+	}
+
+	path := config.GetGlobalConfig().PremiumStarterRestoreSQLFile
+	if path == "" {
+		return errors.New("premium-starter-restore-sql-file is required for a pending Starter v1 restore")
+	}
+	data, err := os.ReadFile(path) //nolint:gosec
+	if err != nil {
+		return errors.Annotate(err, "read Premium restore bootstrap SQL file")
+	}
+	return applyPremiumRestoreSQL(ctx, s, string(data), target)
+}
+
+func applyPremiumRestoreSQL(ctx context.Context, s *session, sql string, target string) error {
+	if err := s.loadCommonGlobalVariablesIfNeeded(); err != nil {
+		return err
+	}
+	vars := s.GetSessionVars()
+	redactLog := vars.EnableRedactLog
+	vars.EnableRedactLog = errors.RedactLogEnable
+	defer func() {
+		vars.EnableRedactLog = redactLog
+	}()
+	// Session.Parse logs the input at debug level. This file can carry
+	// authentication material, so parse it without the session log hook.
+	p := parser.New()
+	p.SetSQLMode(vars.SQLMode)
+	stmts, _, err := p.ParseSQL(sql, vars.GetParseParams()...)
+	if err != nil {
+		return errors.New("cannot parse Premium restore bootstrap SQL")
+	}
+	if len(stmts) == 0 {
+		return errors.New("Premium restore bootstrap SQL file is empty")
+	}
+	if err := validateBootstrapStmts(stmts); err != nil {
+		return err
+	}
+	if _, err := s.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
+		return errors.Annotate(err, "begin Premium restore bootstrap transaction")
+	}
+	defer s.RollbackTxn(ctx)
+
+	for i, stmt := range stmts {
+		rs, err := s.ExecuteStmt(ctx, stmt)
+		if err != nil {
+			// The SQL can contain managed credentials. Report the location
+			// without echoing a database error that may include its values.
+			return errors.Errorf("Premium restore bootstrap statement %d failed", i+1)
+		}
+		if rs != nil {
+			if err := rs.Close(); err != nil {
+				return errors.Errorf("cannot close result of Premium restore bootstrap statement %d", i+1)
+			}
+		}
+	}
+	rows, err := sqlexec.ExecSQL(ctx, s, "SELECT 1 FROM mysql.user WHERE User = 'root' AND Host = '%' AND (Account_locked = 'Y' OR authentication_string != '') LIMIT 1")
+	if err != nil {
+		return errors.Annotate(err, "verify Premium managed root")
+	}
+	if len(rows) == 0 {
+		return errors.New("Premium restore bootstrap must provision root@% with authentication or lock the account")
+	}
+	txn, err := s.Txn(true)
+	if err != nil {
+		return err
+	}
+	if err := meta.NewMutator(txn).FinishPremiumStarterRestore(target); err != nil {
+		return err
+	}
+	return s.CommitTxn(ctx)
 }
 
 // doDDLWorks executes DDL statements in bootstrap stage.

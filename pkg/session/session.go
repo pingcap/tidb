@@ -4687,6 +4687,17 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 		return nil, err
 	}
 
+	if kerneltype.IsNextGen() {
+		if err = reconcilePremiumStarterRestore(ctx, ses[9]); err != nil {
+			for _, s := range ses {
+				s.Close()
+			}
+			dom.Close()
+			domap.Delete(store)
+			return nil, err
+		}
+	}
+
 	// To deal with the location partition failure caused by inconsistent NewCollationEnabled values(see issue #32416).
 	rebuildAllPartitionValueMapAndSorted(ctx, ses[0])
 

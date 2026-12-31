@@ -90,6 +90,7 @@ var (
 	mRandomIDPrefix        = "TARID"
 	mBootstrapKey          = []byte("BootstrapKey")
 	mStarterBootstrapKey   = []byte("StarterBootstrapKey")
+	mPremiumStarterRestore = []byte("PremiumStarterRestore")
 	mSchemaDiffPrefix      = "Diff"
 	mPolicies              = []byte("Policies")
 	mPolicyPrefix          = "Policy"
@@ -2122,6 +2123,17 @@ func (m *Mutator) GetStarterBootstrapVersion() (int64, error) {
 func (m *Mutator) FinishStarterBootstrap(version int64) error {
 	err := m.txn.Set(mStarterBootstrapKey, []byte(strconv.FormatInt(version, 10)))
 	return errors.Trace(err)
+}
+
+// GetPremiumStarterRestore returns the target and operation recorded by restore bootstrap.
+func (m *Mutator) GetPremiumStarterRestore() (string, error) {
+	value, err := m.txn.Get(mPremiumStarterRestore)
+	return string(value), errors.Trace(err)
+}
+
+// FinishPremiumStarterRestore records completion in the account reconciliation transaction.
+func (m *Mutator) FinishPremiumStarterRestore(target string) error {
+	return errors.Trace(m.txn.Set(mPremiumStarterRestore, []byte(target)))
 }
 
 // IsLegacyNextGen implements Reader.

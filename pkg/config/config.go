@@ -336,6 +336,9 @@ type Config struct {
 	// InitializeSQLFile is a file that will be executed after first bootstrap only.
 	// It can be used to set GLOBAL system variable values
 	InitializeSQLFile string `toml:"initialize-sql-file" json:"initialize-sql-file"`
+	// PremiumStarterRestoreSQLFile contains the target's managed account and setting
+	// reconciliation DML for an authorized Starter v1 restore.
+	PremiumStarterRestoreSQLFile string `toml:"premium-starter-restore-sql-file" json:"premium-starter-restore-sql-file"`
 	// KeyspaceActivateMode indicates whether TiDB should exit after activating the keyspace.
 	KeyspaceActivateMode bool `toml:"keyspace-activate" json:"keyspace-activate"`
 	// MaintenanceMode rejects new user DDL jobs and IMPORT INTO submissions in NextGen.
