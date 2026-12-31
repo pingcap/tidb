@@ -5041,7 +5041,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	}
 
 	is := b.is
-	if len(b.buildingViewStack) > 0 {
+	if len(b.buildingViewStack) > 0 || (b.resolveCtx != nil && b.resolveCtx.IgnoreLocalTemporaryTables) {
 		// For tables in view, always ignore local temporary table, considering the below case:
 		// If a user created a normal table `t1` and a view `v1` referring `t1`, and then a local temporary table with a same name `t1` is created.
 		// At this time, executing 'select * from v1' should still return all records from normal table `t1` instead of temporary table `t1`.
