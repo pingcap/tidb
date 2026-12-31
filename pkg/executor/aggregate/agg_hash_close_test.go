@@ -52,10 +52,12 @@ func (*testCallbackAction) GetPriority() int64 {
 
 type errChildExec struct {
 	exec.BaseExecutor
-	err error
+	err   error
+	calls atomic.Int32
 }
 
 func (e *errChildExec) Next(_ context.Context, _ *chunk.Chunk) error {
+	e.calls.Add(1)
 	return e.err
 }
 
@@ -104,6 +106,8 @@ func TestHashAggCloseUnblocksFullFinalOutputCh(t *testing.T) {
 			defer close(fetcherExited)
 			e.fetchChildData(context.Background(), &fetcherWG)
 		}()
+		// Let fetchChildData call child.Next() and block on full finalOutputCh before worker.processError sets spillHelper's error flag.
+		synctest.Wait()
 
 		worker := HashAggPartialWorker{
 			baseHashAggWorker: newBaseHashAggWorker(e.finishCh, nil, 32, memTracker),
@@ -502,4 +506,110 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 			require.Zero(t, worker.partialResultsMapMem.Load())
 		})
 	}
+}
+
+func TestHashAggFetchChildDataStopsBeforeNextWhenSignaled(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
+	}{
+		{
+			name: "finishCh_closed",
+			setup: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
+				close(finishCh)
+			},
+		},
+		{
+			name: "worker_error_set",
+			setup: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
+				spillHelper.setError()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := mock.NewContext()
+			memTracker := memory.NewTracker(-1, -1)
+			spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			child := &errChildExec{
+				BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0),
+				err:          errors.New("child should not be called"),
+			}
+			e := &HashAggExec{
+				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0, child),
+				memTracker:        memTracker,
+				inputCh:           make(chan *HashAggInput, 1),
+				finishCh:          make(chan struct{}, 1),
+				finalOutputCh:     make(chan *AfFinalResult, 2),
+				partialInputChs:   []chan *chunk.Chunk{make(chan *chunk.Chunk, 1)},
+				inflightChunkSync: &sync.WaitGroup{},
+				spillHelper:       spillHelper,
+			}
+
+			fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+			inputChk := chunk.NewChunkWithCapacity(fieldTypes, 1)
+			memTracker.Consume(inputChk.MemoryUsage())
+			e.inputCh <- &HashAggInput{chk: inputChk, giveBackCh: e.partialInputChs[0]}
+
+			tc.setup(e.finishCh, spillHelper)
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			e.fetchChildData(context.Background(), &wg)
+			wg.Wait()
+
+			// Drain any unpopped inputCh item (matching waitPartialWorkerAndCloseOutputChs).
+			close(e.inputCh)
+			for input := range e.inputCh {
+				memTracker.Consume(-input.chk.MemoryUsage())
+			}
+
+			require.Zero(t, child.calls.Load())
+			require.Zero(t, memTracker.BytesConsumed())
+		})
+	}
+
+	t.Run("worker_error_while_waiting_in_select", func(t *testing.T) {
+		ctx := mock.NewContext()
+		synctest.Test(t, func(t *testing.T) {
+			memTracker := memory.NewTracker(-1, -1)
+			spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			child := &errChildExec{
+				BaseExecutor: exec.NewBaseExecutor(ctx, nil, 0),
+				err:          errors.New("child should not be called"),
+			}
+			e := &HashAggExec{
+				BaseExecutor:      exec.NewBaseExecutor(ctx, nil, 0, child),
+				memTracker:        memTracker,
+				inputCh:           make(chan *HashAggInput, 1),
+				finishCh:          make(chan struct{}, 1),
+				finalOutputCh:     make(chan *AfFinalResult, 2),
+				partialInputChs:   []chan *chunk.Chunk{make(chan *chunk.Chunk, 1)},
+				inflightChunkSync: &sync.WaitGroup{},
+				spillHelper:       spillHelper,
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go e.fetchChildData(context.Background(), &wg)
+
+			// Wait until fetchChildData is durably blocked in select waiting for inputCh.
+			synctest.Wait()
+
+			fieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+			inputChk := chunk.NewChunkWithCapacity(fieldTypes, 1)
+			memTracker.Consume(inputChk.MemoryUsage())
+			spillHelper.setError()
+			e.inputCh <- &HashAggInput{chk: inputChk, giveBackCh: e.partialInputChs[0]}
+
+			wg.Wait()
+			require.Zero(t, child.calls.Load())
+			require.Zero(t, memTracker.BytesConsumed())
+		})
+	})
 }

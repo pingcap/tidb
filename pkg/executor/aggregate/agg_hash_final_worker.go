@@ -158,7 +158,7 @@ func (w *HashAggFinalWorker) sendFinalResult(sctx sessionctx.Context) {
 	waitStart := time.Now()
 	result, finished := w.receiveFinalResultHolder()
 	updateWaitTime(w.stats, waitStart)
-	if finished {
+	if finished || w.checkFinishChClosed() {
 		return
 	}
 

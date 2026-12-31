@@ -519,6 +519,9 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 	}()
 
 	for {
+		if e.shouldStop() {
+			return
+		}
 		select {
 		case <-e.finishCh:
 			return
@@ -530,6 +533,10 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		}
 
 		mSize := chk.MemoryUsage()
+		if e.shouldStop() {
+			e.memTracker.Consume(-mSize)
+			return
+		}
 		err = exec.Next(ctx, e.Children(0), chk)
 		if err != nil {
 			e.spillHelper.setError()
@@ -538,7 +545,7 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 			return
 		}
 
-		if chk.NumRows() == 0 {
+		if chk.NumRows() == 0 || e.shouldStop() {
 			e.memTracker.Consume(-mSize)
 			return
 		}

@@ -92,14 +92,21 @@ func (w *HashAggPartialWorker) getChildInput() (*chunk.Chunk, bool) {
 }
 
 func (w *HashAggPartialWorker) fetchChunkAndProcess(ctx sessionctx.Context, hasError *bool, needShuffle *bool) bool {
-	if w.spillHelper.checkError() {
-		*hasError = true
+	if w.shouldStop() {
+		*hasError = w.spillHelper.checkError()
 		return false
 	}
 
 	waitStart := time.Now()
 	chk, ok := w.getChildInput()
 	if !ok {
+		return false
+	}
+
+	if w.shouldStop() {
+		*hasError = w.spillHelper.checkError()
+		w.memTracker.Consume(-chk.MemoryUsage())
+		w.inflightChunkSync.Done()
 		return false
 	}
 
