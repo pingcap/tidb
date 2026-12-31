@@ -234,7 +234,7 @@ func tableIndexKeyRanges(tableInfo *model.TableInfo, indexInfo *model.IndexInfo)
 
 // dupeDetector provides methods to collect and decode duplicated KV pairs into
 // row data. The results are stored into the errorMgr. This object can only be
-// used once, either for local or remote deduplication.
+// used once for one table, either for local or remote deduplication.
 type dupeDetector struct {
 	tbl               table.Table
 	tableName         string

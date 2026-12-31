@@ -89,6 +89,37 @@ func SetGetSplitConfFromStoreFunc(
 	getSplitConfFromStoreFunc = fn
 }
 
+func TestEncodeSplitKeyRange(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		keys       [][]byte
+		start, end string
+	}{
+		{"bounded", [][]byte{[]byte("a"), []byte("m"), []byte("z")}, "a", "z"},
+		{"unbounded", [][]byte{nil, nil}, "", ""},
+		{"empty bounds", [][]byte{{}, {}}, "", ""},
+		{"lower only", [][]byte{[]byte("012345678"), nil}, "012345678", ""},
+		{"upper only", [][]byte{nil, []byte("z")}, "", "z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyRange := encodeSplitKeyRange(tc.keys)
+			for _, bound := range []struct {
+				encoded []byte
+				raw     string
+			}{{keyRange.Start, tc.start}, {keyRange.End, tc.end}} {
+				if bound.raw == "" {
+					require.Nil(t, bound.encoded)
+					continue
+				}
+				rest, decoded, err := codec.DecodeBytes(bound.encoded, nil)
+				require.NoError(t, err)
+				require.Empty(t, rest)
+				require.Equal(t, bound.raw, string(decoded))
+			}
+		})
+	}
+}
+
 func TestNextKey(t *testing.T) {
 	require.Equal(t, []byte{}, nextKey([]byte{}))
 
@@ -895,6 +926,102 @@ func (f *mockImportClientFactory) create(_ context.Context, storeID uint64) (sst
 
 func (f *mockImportClientFactory) close() {}
 
+type mockPartitionRangeClient struct {
+	sst.ImportSSTClient
+	add    func(context.Context, *sst.AddPartitionRangeRequest) error
+	remove func(context.Context, *sst.RemovePartitionRangeRequest) error
+}
+
+func (c *mockPartitionRangeClient) AddForcePartitionRange(ctx context.Context, req *sst.AddPartitionRangeRequest, _ ...grpc.CallOption) (*sst.AddPartitionRangeResponse, error) {
+	return nil, c.add(ctx, req)
+}
+
+func (c *mockPartitionRangeClient) RemoveForcePartitionRange(ctx context.Context, req *sst.RemovePartitionRangeRequest, _ ...grpc.CallOption) (*sst.RemovePartitionRangeResponse, error) {
+	return nil, c.remove(ctx, req)
+}
+
+func TestForceTableSplitRange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stores := []*metapb.Store{
+		{Id: 1, StatusAddress: "tikv-1"},
+		{Id: 2},
+		{Id: 3, StatusAddress: "tiflash", Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tiflash"}}},
+		{Id: 4, StatusAddress: "unavailable"},
+		{Id: 5, StatusAddress: "tikv-5"},
+		{Id: 6, StatusAddress: "tiflash-compute", Labels: []*metapb.StoreLabel{{Key: "engine", Value: "tiflash_compute"}}},
+	}
+	type call struct {
+		storeID  uint64
+		ctx      context.Context
+		keyRange *sst.Range
+		ttl      uint64
+	}
+	addCalls, removeCalls := make(chan call, len(stores)), make(chan call, len(stores))
+	var createdStores []uint64
+	var removeCount atomic.Int32
+	removalsStarted := make(chan struct{})
+	local := &Ingestor{importClientFactory: &mockImportClientFactory{
+		// Store 4 simulates a client creation failure.
+		stores: []*metapb.Store{stores[0], stores[1], stores[2], stores[4], stores[5]},
+		createClientFn: func(store *metapb.Store) sst.ImportSSTClient {
+			createdStores = append(createdStores, store.Id)
+			var rpcErr error
+			if store.Id == 1 {
+				rpcErr = errors.New("partition range RPC failed")
+			}
+			return &mockPartitionRangeClient{
+				add: func(ctx context.Context, req *sst.AddPartitionRangeRequest) error {
+					addCalls <- call{store.Id, ctx, req.Range, req.TtlSeconds}
+					return rpcErr
+				},
+				remove: func(ctx context.Context, req *sst.RemovePartitionRangeRequest) error {
+					removeCalls <- call{store.Id, ctx, req.Range, 0}
+					if removeCount.Add(1) == 2 {
+						close(removalsStarted)
+					}
+					select {
+					case <-removalsStarted:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					return rpcErr
+				},
+			}
+		},
+	}}
+	wantRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
+	// Zero concurrency must fall back to one and still attempt both stores.
+	lease := startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency, wantRange, stores)
+	require.Equal(t, []uint64{1, 5}, createdStores)
+	require.Len(t, addCalls, 2)
+	addContexts := make([]context.Context, 0, 2)
+	for range 2 {
+		call := <-addCalls
+		require.Equal(t, wantRange, call.keyRange)
+		require.Equal(t, uint64(3600), call.ttl)
+		require.NoError(t, call.ctx.Err())
+		addContexts = append(addContexts, call.ctx)
+	}
+	// Removal must reload concurrency: both calls meet at the barrier above.
+	local.WorkerConcurrency.Store(2)
+	lease.close(ctx)
+	require.NoError(t, ctx.Err())
+	for _, addCtx := range addContexts {
+		require.ErrorIs(t, addCtx.Err(), context.Canceled)
+	}
+	require.Len(t, removeCalls, 2)
+	removedStores := make([]uint64, 0, 2)
+	for range 2 {
+		call := <-removeCalls
+		require.Same(t, ctx, call.ctx)
+		require.NoError(t, call.ctx.Err())
+		require.Equal(t, wantRange, call.keyRange)
+		removedStores = append(removedStores, call.storeID)
+	}
+	require.ElementsMatch(t, []uint64{1, 5}, removedStores)
+}
+
 func TestUnsafeImportAndResetTS(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("skip this test on next-gen kernel")
@@ -1441,7 +1568,7 @@ func TestCheckPeersBusy(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	retryJob := &regionJob{
 		keyRange: engineapi.Range{Start: []byte("a"), End: []byte("b")},
@@ -1567,7 +1694,7 @@ func TestNotLeaderErrorNeedUpdatePeers(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	data := mockIngestData{{[]byte("a"), []byte("a")}}
 
@@ -1624,7 +1751,7 @@ func TestPartialWriteIngestErrorWontPanic(t *testing.T) {
 		t.Skip("skip this test on next-gen kernel")
 	}
 
-	// let lightning meet any error that will call convertStageTo(needRescan)
+	// let lightning meet any error that will request a rescan
 	apiInvokeRecorder := map[string][]uint64{}
 	notLeaderResp := &sst.IngestResponse{
 		Error: &errorpb.Error{
@@ -1666,7 +1793,7 @@ func TestPartialWriteIngestErrorWontPanic(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	partialWriteJob := &regionJob{
 		keyRange: engineapi.Range{Start: []byte("a"), End: []byte("c")},
@@ -1780,7 +1907,7 @@ func TestPartialWriteIngestBusy(t *testing.T) {
 		jobToWorkerCh        = make(chan *regionJob, 10)
 		jobFromWorkerCh      = make(chan *regionJob)
 	)
-	pool := getRegionJobWorkerPool(workerCtx, &sync.WaitGroup{}, local, nil, jobToWorkerCh, jobFromWorkerCh, 0)
+	pool := local.newRegionJobWorkerFactory(0).newPool(workerCtx, &sync.WaitGroup{}, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency())
 
 	partialWriteJob := &regionJob{
 		keyRange: engineapi.Range{Start: []byte("a"), End: []byte("c")},
@@ -1924,7 +2051,7 @@ func TestSplitRangeAgain4BigRegion(t *testing.T) {
 
 	jobCh := make(chan *regionJob, 10)
 	jobWg := sync.WaitGroup{}
-	err := local.generateAndSendJob(
+	err := local.newRegionJobProducer().generateAndSend(
 		ctx,
 		f,
 		10*units.GB,
@@ -1996,7 +2123,7 @@ func TestSplitRangeAgain4BigRegionExternalEngine(t *testing.T) {
 
 	jobCh := make(chan *regionJob, 9)
 	jobWg := sync.WaitGroup{}
-	err = local.generateAndSendJob(
+	err = local.newRegionJobProducer().generateAndSend(
 		ctx,
 		extEngine,
 		10*units.GB,
@@ -2931,7 +3058,7 @@ func TestBackendCloseWithoutTiKVClient(t *testing.T) {
 
 		importClientFactory: &mockImportClientFactory{},
 	}, engineMgr: &engineManager{
-		BackendConfig: BackendConfig{
+		localStorageConfig: localStorageConfig{
 			LocalStoreDir: localStoreDir,
 		},
 		bufferPool: pool,
@@ -3483,7 +3610,7 @@ func TestRefAllJobsBeforeSending(t *testing.T) {
 			if job.writeResult != nil && job.writeResult.emptyJob {
 				// Empty job finishes quickly - this simulates the bug scenario
 				// where empty jobs finish before other jobs are processed
-				job.convertStageTo(ingested)
+				job.completeIngest()
 				job.done(&jobWg)
 			} else {
 				// For non-empty jobs, verify that ingestData is still accessible
@@ -3492,7 +3619,7 @@ func TestRefAllJobsBeforeSending(t *testing.T) {
 				require.False(t, data.IsCleaned(), "ingestData should not be cleaned while non-empty jobs are still processing")
 
 				// Simulate processing the non-empty job
-				job.convertStageTo(ingested)
+				job.completeIngest()
 				job.done(&jobWg)
 			}
 		}
@@ -3500,7 +3627,7 @@ func TestRefAllJobsBeforeSending(t *testing.T) {
 
 	// Generate and send jobs
 	// The fix ensures all jobs are ref'd before sending to jobToWorkerCh
-	err := local.generateAndSendJob(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
+	err := local.newRegionJobProducer().generateAndSend(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
 	require.NoError(t, err)
 
 	// Wait for all jobs to be processed
@@ -3569,7 +3696,7 @@ func TestGenerateAndSendJobDoneAllRefedJobsOnCancel(t *testing.T) {
 		close(firstJobDone)
 	}()
 
-	err := local.generateAndSendJob(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
+	err := local.newRegionJobProducer().generateAndSend(ctx, mockEngine, int64(config.SplitRegionSize), int64(config.SplitRegionKeys), jobToWorkerCh, &jobWg)
 	require.NoError(t, err)
 	<-firstJobDone
 

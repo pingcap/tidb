@@ -440,9 +440,9 @@ func TestSplitAndScatterRegionInBatchesTwoLevel(t *testing.T) {
 
 	t.Run("large split keys trigger coarse and fine layers", func(t *testing.T) {
 		splitCli := &testSplitClient{}
-		local := &Ingestor{splitCli: splitCli}
+		splitter := &regionSplitter{splitCli: splitCli}
 
-		err := local.splitAndScatterRegionInBatches(context.Background(), makeSplitKeys(121), 50, 0)
+		err := splitter.splitAndScatterRegionInBatches(context.Background(), makeSplitKeys(121), 50, 0)
 		require.NoError(t, err)
 		// 121 keys => coarse pass(11 keys, 1 batch) + fine pass(121 keys, 3 batches) = 4 calls.
 		require.Equal(t, int32(4), splitCli.splitCount.Load())
@@ -450,9 +450,9 @@ func TestSplitAndScatterRegionInBatchesTwoLevel(t *testing.T) {
 
 	t.Run("small split keys only use fine layer", func(t *testing.T) {
 		splitCli := &testSplitClient{}
-		local := &Ingestor{splitCli: splitCli}
+		splitter := &regionSplitter{splitCli: splitCli}
 
-		err := local.splitAndScatterRegionInBatches(context.Background(), makeSplitKeys(coarseGrainedSplitKeysThreshold), 50, 0)
+		err := splitter.splitAndScatterRegionInBatches(context.Background(), makeSplitKeys(coarseGrainedSplitKeysThreshold), 50, 0)
 		require.NoError(t, err)
 		require.Equal(t, int32(2), splitCli.splitCount.Load())
 	})
@@ -470,22 +470,22 @@ func TestSplitAndScatterRegionInBatchesTwoLevel(t *testing.T) {
 				}, nil
 			},
 		}
-		local := &Ingestor{splitCli: splitCli}
+		splitter := &regionSplitter{splitCli: splitCli}
 
-		err := local.splitAndScatterRegionInBatches(context.Background(), makeSplitKeys(121), 50, 0)
+		err := splitter.splitAndScatterRegionInBatches(context.Background(), makeSplitKeys(121), 50, 0)
 		require.ErrorContains(t, err, "mock split error")
 		require.Equal(t, int32(1), splitCli.splitCount.Load())
 	})
 
 	t.Run("limiter is still enforced after restoring two levels", func(t *testing.T) {
 		splitCli := &testSplitClient{}
-		local := &Ingestor{splitCli: splitCli}
+		splitter := &regionSplitter{splitCli: splitCli}
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
 
 		// maxCntPerSec=0.5 => burstPerSec=1, so after first batch, limiter blocks
 		// and should hit context deadline before entering fine-grained stage.
-		err := local.splitAndScatterRegionInBatches(ctx, makeSplitKeys(121), 50, 0.5)
+		err := splitter.splitAndScatterRegionInBatches(ctx, makeSplitKeys(121), 50, 0.5)
 		require.ErrorContains(t, err, "context deadline")
 		require.Equal(t, int32(1), splitCli.splitCount.Load())
 	})
