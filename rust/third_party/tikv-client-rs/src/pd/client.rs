@@ -1606,7 +1606,7 @@ where
         }
         let leader = leader.clone();
         let (store_id, endpoint_type, address) =
-            (target.store_id, target.endpoint_type, target.address.clone());
+            (target.store_id, target.endpoint_type, target.address);
         Ok(Self::route_through(
             region,
             kv_client,
@@ -1680,10 +1680,10 @@ where
                         proxy.id,
                         crate::store::EndpointType::from_store(&proxy),
                         crate::store::StoreAddr::new(&proxy.address),
-                        Some(target.address.clone()),
+                        Some(target.address),
                     )
                 }
-                None => (target.store_id, target.endpoint_type, target.address.clone(), None),
+                None => (target.store_id, target.endpoint_type, target.address, None),
             };
         let kv_client = self
             .rpc_client

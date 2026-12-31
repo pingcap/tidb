@@ -836,7 +836,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             (Err(error), _) => Err(error),
             (Ok(()), None) => {
                 if let Some(slot) = dispatched_target {
-                    *slot = Some(self.target.clone());
+                    *slot = Some(self.target);
                 }
                 send()
             }
@@ -849,7 +849,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 let result = interceptor.dispatch_blocking(&self.target, request, &next);
                 if reached_transport.load(std::sync::atomic::Ordering::Relaxed) {
                     if let Some(slot) = dispatched_target {
-                        *slot = Some(self.target.clone());
+                        *slot = Some(self.target);
                     }
                 }
                 result
@@ -1088,7 +1088,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             (Err(error), _) => Err(error),
             (Ok(()), None) => {
                 if let Some(slot) = dispatched_target {
-                    *slot = Some(self.target.clone());
+                    *slot = Some(self.target);
                 }
                 send().await
             }
@@ -1101,7 +1101,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 let result = interceptor.dispatch(&self.target, request, next).await;
                 if reached_transport.load(std::sync::atomic::Ordering::Relaxed) {
                     if let Some(slot) = dispatched_target {
-                        *slot = Some(self.target.clone());
+                        *slot = Some(self.target);
                     }
                 }
                 result
@@ -4667,7 +4667,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             plan.apply_store(&store);
             let permits = permits.clone();
             let timeout = self.timeout;
-            let (store_id, store_addr) = (store.id, store.target.clone());
+            let (store_id, store_addr) = (store.id, store.target);
             join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
                 crate::trace::inherit_client_spans(Box::pin(async move {
                     let _permit = permits.acquire_owned().await;

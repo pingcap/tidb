@@ -771,7 +771,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             request_shard_identity: self.request_shard_identity.clone(),
             decorated_shard_identity,
             kv_client: self.kv_client.clone(),
-            target: self.target.clone(),
+            target: self.target,
             forwarded_host: self.forwarded_host.clone(),
             replica_read_config: self.replica_read_config.clone(),
             snapshot_replica_read_base_config: self.snapshot_replica_read_base_config.clone(),
@@ -807,7 +807,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.region_with_leader = Some(store.region_with_leader.clone());
         self.kv_client = Some(store.client.clone());
-        self.target = store.target.clone();
+        self.target = store.target;
         self.forwarded_host = store.forwarded_host.clone();
         self.store_health = store.health_status.clone();
         self.record_client_side_slow_score = store.measures_slow_score_with(&self.request);
