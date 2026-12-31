@@ -81,6 +81,17 @@ pub enum LeaderUpdate {
 pub trait PdClient: Send + Sync + 'static {
     type KvClient: KvClient + Send + Sync + 'static;
 
+    /// This client behind a reference count of its own, for one thread's
+    /// requests: each holds the client several times over, and with one
+    /// count every thread would write the same line. A client that cannot
+    /// be split shares its one count.
+    fn separate_handle(self: &Arc<Self>) -> Arc<Self>
+    where
+        Self: Sized,
+    {
+        Arc::clone(self)
+    }
+
     /// In transactional API, `region` is decoded (keys in raw format).
     async fn map_region_to_store(&self, region: RegionWithLeader) -> Result<RegionStore>;
 
@@ -1284,7 +1295,7 @@ pub struct PdRpcClient<
 > {
     pd: Arc<P>,
     rpc_client: Arc<RpcClient<KvC>>,
-    close_complete: tokio::sync::OnceCell<()>,
+    close_complete: Arc<tokio::sync::OnceCell<()>>,
     keyspace_meta: Option<keyspacepb::KeyspaceMeta>,
     enable_forwarding: bool,
     zone_label: String,
@@ -1801,6 +1812,19 @@ where
     P: RetryClientTrait + Send + Sync + 'static,
 {
     type KvClient = KvC::KvClient;
+
+    fn separate_handle(self: &Arc<Self>) -> Arc<Self> {
+        Arc::new(PdRpcClient {
+            pd: Arc::clone(&self.pd),
+            rpc_client: Arc::clone(&self.rpc_client),
+            close_complete: Arc::clone(&self.close_complete),
+            keyspace_meta: self.keyspace_meta.clone(),
+            enable_forwarding: self.enable_forwarding,
+            zone_label: self.zone_label.clone(),
+            security_mgr: Arc::clone(&self.security_mgr),
+            region_cache: Arc::clone(&self.region_cache),
+        })
+    }
 
     fn store_cache_refresher(
         &self,
@@ -2886,7 +2910,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         let client = PdRpcClient {
             pd: pd.clone(),
             rpc_client: Arc::new(RpcClient::new(kv_connect, region_cache.client_event_listener())),
-            close_complete: tokio::sync::OnceCell::new(),
+            close_complete: Arc::default(),
             keyspace_meta,
             enable_forwarding: config.enable_forwarding,
             zone_label: config.zone_label,
@@ -3916,6 +3940,22 @@ pub mod test {
             client.kv_client("store-a").await,
             Err(crate::Error::StringError(message)) if message == "rpc client is closed"
         ));
+    }
+
+    /// A thread's separate handle is the same client under another count:
+    /// closing one closes both.
+    #[tokio::test]
+    async fn a_separate_handle_is_the_same_client_under_its_own_count() {
+        let client = Arc::new(pd_rpc_client().await);
+        let separate = client.separate_handle();
+        assert!(!Arc::ptr_eq(&client, &separate));
+        assert_eq!((Arc::strong_count(&client), Arc::strong_count(&separate)), (1, 1));
+        assert!(Arc::ptr_eq(&client.region_cache, &separate.region_cache));
+        separate.kv_client("foo").await.unwrap();
+        assert!(client.rpc_client.ver("foo").is_some());
+        client.close().await;
+        assert!(separate.kv_client("foo").await.is_err());
+        separate.close().await;
     }
 
     #[tokio::test]

@@ -99,8 +99,8 @@ pub struct Client<PdC: PdClient = PdRpcClient> {
 
 /// client-go `KVSnapshot.store` for a client's snapshots, one handle per
 /// thread: every statement of every session opens a snapshot, and with one
-/// handle each would write its count, its validator's and its visibility
-/// check's, lines every thread of the process shares.
+/// handle each would write its count, its PD client's, its validator's and
+/// its visibility check's, lines every thread of the process shares.
 struct SnapshotStores<PdC: PdClient> {
     threads: Box<[crate::async_util::CachePadded<ThreadSnapshotStore<PdC>>]>,
 }
@@ -132,7 +132,7 @@ fn snapshot_stores<PdC: PdClient>(
 ) -> Arc<SnapshotStores<PdC>> {
     let store = || ThreadSnapshotStore {
         store: Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
-            rpc: Arc::clone(pd),
+            rpc: pd.separate_handle(),
             keyspace,
             keyspace_name: keyspace_name.clone(),
             lock_resolver_context: lock_resolver_context.clone(),
@@ -878,7 +878,7 @@ impl<PdC: PdClient> Client<PdC> {
     /// transaction client. This remains available in ordinary builds so an
     /// embedded TiDB/UniStore owner can reuse the authoritative region cache.
     pub fn pd_client(&self) -> Arc<PdC> {
-        self.pd.clone()
+        Arc::clone(&self.snapshot_stores.mine().store.rpc)
     }
 
     /// The store-owned lock-resolution context (client-go `store.GetLockResolver()`).
