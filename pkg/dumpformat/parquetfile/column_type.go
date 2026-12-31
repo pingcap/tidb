@@ -38,12 +38,12 @@ func toColumnType(columnInfo *ColumnInfo) columnType {
 	dbTypeName := strings.ToUpper(strings.TrimSpace(columnInfo.DatabaseTypeName))
 	switch dbTypeName {
 	case "CHAR", "VARCHAR", "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT",
-		"DATE", "TIME", "SET", "JSON", "ENUM", "NULL", "GEOMETRY":
+		"DATE", "TIME", "SET", "JSON", "ENUM", "NULL":
 		// "NULL" in DatabaseTypeName() means the server reported the column
 		// metadata type as MySQL protocol MYSQL_TYPE_NULL.
 		// Typical case: SELECT NULL AS c -> DatabaseTypeName() for c is "NULL".
 		return columnType{Physical: parquet.Types.ByteArray, Logical: schema.StringLogicalType{}, TypeLength: -1}
-	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY", "BIT":
+	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY", "BIT", "GEOMETRY":
 		return columnType{Physical: parquet.Types.ByteArray, TypeLength: -1}
 	case "TIMESTAMP", "DATETIME":
 		return columnType{Physical: parquet.Types.Int64, Logical: schema.NewTimestampLogicalType(false, schema.TimeUnitMicros), TypeLength: -1}

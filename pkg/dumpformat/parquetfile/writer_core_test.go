@@ -125,6 +125,44 @@ func TestParquetWriterWritesArrowReadableRows(t *testing.T) {
 	})
 }
 
+func TestParquetWriterPreservesBinaryGeometry(t *testing.T) {
+	// MySQL stores POINT(1 -1) and POINT(0 0) as an SRID followed by WKB.
+	const pointHeader = "\x00\x00\x00\x00\x01\x01\x00\x00\x00"
+	const pointOne = pointHeader + "\x00\x00\x00\x00\x00\x00\xf0\x3f" + "\x00\x00\x00\x00\x00\x00\xf0\xbf"
+	const pointZero = pointHeader + "\x00\x00\x00\x00\x00\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00"
+	const label = "点"
+
+	var buf bytes.Buffer
+	pw, err := NewWriter(&buf, []*ColumnInfo{
+		{Name: "geometry", DatabaseTypeName: "GEOMETRY", Nullable: true},
+		{Name: "blob", DatabaseTypeName: "BLOB", Nullable: true},
+		{Name: "label", DatabaseTypeName: "TEXT", Nullable: true},
+	})
+	require.NoError(t, err)
+	for _, point := range []string{pointOne, pointZero} {
+		require.NoError(t, pw.Write([]sql.RawBytes{sql.RawBytes(point), sql.RawBytes(point), sql.RawBytes(label)}))
+	}
+	require.NoError(t, pw.Write([]sql.RawBytes{nil, nil, nil}))
+	require.NoError(t, pw.Close())
+
+	reader, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	defer reader.Close()
+
+	require.EqualValues(t, 3, reader.NumRows())
+	require.Equal(t, 1, reader.NumRowGroups())
+	metaSchema := reader.MetaData().Schema
+	for _, idx := range []int{0, 1} {
+		column := metaSchema.Column(idx)
+		require.Equal(t, parquet.Types.ByteArray, column.PhysicalType(), column.Name())
+		require.Equal(t, schema.ConvertedTypes.None, column.ConvertedType(), column.Name())
+		require.True(t, column.LogicalType().IsNone(), column.Name())
+		readByteArrayColumn(t, reader.RowGroup(0), idx, 3, []string{pointOne, pointZero}, []int16{1, 1, 0}, 2)
+	}
+	require.Equal(t, schema.ConvertedTypes.UTF8, metaSchema.Column(2).ConvertedType())
+	readByteArrayColumn(t, reader.RowGroup(0), 2, 3, []string{label, label}, []int16{1, 1, 0}, 2)
+}
+
 func TestParquetWriterMapsUnsignedBigIntAsFixedDecimal(t *testing.T) {
 	var buf bytes.Buffer
 	pw, err := NewWriter(&buf, []*ColumnInfo{
