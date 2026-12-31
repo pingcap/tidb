@@ -20,9 +20,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,6 +76,55 @@ func TestRevokeGlobal(t *testing.T) {
 		tk.MustQuery(`SELECT Select_priv, Grant_priv FROM mysql.user WHERE User = 'revoke_all' AND Host = 'localhost'`).Check(testkit.Rows("N N"))
 		tk.MustQuery(`SELECT Priv FROM mysql.global_grants WHERE User = 'revoke_all'`).Check(testkit.Rows())
 	})
+
+	for _, policy := range []struct {
+		name string
+		semv2.Config
+		wantErr int
+	}{
+		{
+			name: "restricted table",
+			Config: semv2.Config{
+				RestrictedTables: []semv2.TableRestriction{{Schema: "test", Name: "revoke_policy", Hidden: true}},
+			},
+			wantErr: errno.ErrPrivilegeCheckFail,
+		},
+		{
+			name:    "restricted privilege",
+			Config:  semv2.Config{RestrictedPrivileges: []string{"UPDATE"}},
+			wantErr: errno.ErrSpecificAccessDenied,
+		},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec(`CREATE TABLE IF NOT EXISTS test.revoke_policy (a INT)`)
+			tk.MustExec(`CREATE USER 'revoke_actor'@'localhost', 'revoke_first'@'localhost', 'revoke_target'@'localhost'`)
+			defer tk.MustExec(`DROP USER 'revoke_actor'@'localhost', 'revoke_first'@'localhost', 'revoke_target'@'localhost'`)
+			tk.MustExec(`GRANT ALL ON *.* TO 'revoke_actor'@'localhost' WITH GRANT OPTION`)
+			tk.MustExec(`GRANT SELECT ON *.* TO 'revoke_first'@'localhost', 'revoke_target'@'localhost' WITH GRANT OPTION`)
+			tk.MustExec(`GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'revoke_first'@'localhost', 'revoke_target'@'localhost'`)
+			tk.MustExec(`GRANT INSERT ON test.* TO 'revoke_first'@'localhost', 'revoke_target'@'localhost'`)
+			tk.MustExec(`GRANT SELECT ON test.revoke_policy TO 'revoke_target'@'localhost' WITH GRANT OPTION`)
+			tk.MustExec(`GRANT UPDATE(a) ON test.revoke_policy TO 'revoke_target'@'localhost'`)
+			grantSnapshot := func() [][][]any {
+				var snapshot [][][]any
+				for _, table := range []string{"user", "global_grants", "db", "tables_priv", "columns_priv"} {
+					rows := tk.MustQuery("SELECT * FROM mysql." + table + " WHERE User IN ('revoke_first', 'revoke_target')").Sort().Rows()
+					require.NotEmpty(t, rows)
+					snapshot = append(snapshot, rows)
+				}
+				return snapshot
+			}
+			before := grantSnapshot()
+			actor := testkit.NewTestKit(t, store)
+			require.NoError(t, actor.Session().Auth(&auth.UserIdentity{Username: "revoke_actor", Hostname: "localhost"}, nil, nil, nil))
+			policy.TiDBVersion = "v0.0.0"
+			require.NoError(t, semv2.EnableBy(&policy.Config))
+			defer semv2.Disable()
+			actor.MustGetErrCode(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'revoke_first'@'localhost', 'revoke_target'@'localhost'`, policy.wantErr)
+			require.Equal(t, before, grantSnapshot())
+		})
+	}
 }
 
 func TestRevokeDBScope(t *testing.T) {
