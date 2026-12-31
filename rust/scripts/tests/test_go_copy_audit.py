@@ -532,6 +532,18 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         # A type that has no such value, and a namesake in another crate.
         self.assertEqual(hidden({"a/src/lib.rs": trait, "b/src/lib.rs": "pub struct Context(usize);\n" + given.format(""), "c/src/lib.rs": field}), {})
 
+    def test_a_trait_only_a_fake_shares(self):
+        def seam(rust, go={}):
+            return {key: (size, where) for (kind, key), (size, where) in self.copies(rust, go).items() if kind == "seam"}
+        trait = "pub trait StatsDeps {\n    fn now(&self) -> u64;\n    fn rows(&self) -> u64;\n}\n"
+        real = "impl<S> StatsDeps\n    for Cluster<S>\nwhere\n    S: Send,\n{\n    fn now(&self) -> u64 {\n        self.now\n    }\n}\n"
+        fake = "#[cfg(test)]\nmod tests {\n    impl StatsDeps for Fake {\n        fn now(&self) -> u64 {\n            1\n        }\n    }\n}\n"
+        self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real}), {"a::StatsDeps": (2, "a/src/lib.rs:1 fakes: 1")})
+        # No fake, two product types, or a Go interface.
+        self.assertEqual(seam({"a/src/lib.rs": trait, "b/src/lib.rs": real}), {})
+        self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real + real.replace("Cluster", "Local")}), {})
+        self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real}, {"pkg/a/a.go": "package a\ntype statsDeps interface {\n}\n"}), {})
+
     def test_files_about_generated_columns_are_product_code(self):
         rust = {"a/src/generated_column.rs": COMPARE.format(name="compare", trim="trim", decode="decode", weigh="weigh", order="Ordering"),
                 "a/src/lib.rs": "mod generated_column;\n"}

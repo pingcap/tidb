@@ -130,6 +130,12 @@ hidden  an `impl` keeps the default of a trait's method, which answers without
         that name: a reader of the trait does not see the value (the evaluator
         found no clock in a context that holds one). Override the method, or give
         it no default. The size is the number of such methods.
+seam    a trait with one implementation in the product and another in tests,
+        and no Go interface of its name: Go calls the one type, and its tests
+        run that type over a mock store or a fake at the edge. The fake decides
+        what the test sees, so a wrong product implementation passes. Call the
+        type; keep a trait only where Go has the interface or the crate below
+        cannot name the type. The size is the number of the trait's methods.
 double  a function or `impl` of 50 tokens or more in test code, most of which (60%
         in runs of 20) is written in another test file too: a helper, a mock or
         a whole test. A test stays beside the code it tests; a helper moves to the
@@ -167,7 +173,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "double")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "double")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -981,6 +987,38 @@ def hidden():
         kept = defaults[trait].get(crate) if crate in defaults[trait] else set().union(*defaults[trait].values())
         if missed := [method for method in kept - set(given) if plain(method) in held[crate, name]]:
             yield f"{crate}::{name}/{trait}", len(missed), f"{place} {' '.join(sorted(missed))}"
+
+
+GO_INTERFACE = re.compile(r'^\s*(?:type\s+)?(\w+)(?:\[[^\]\n]*\])?\s+interface\s*\{', re.M)
+
+
+def seams(tree):
+    """(trait, number of methods, place and fakes) of the traits that one product type and some fakes implement."""
+    interfaces = set()
+    for root in (*go_parts(tree), *client_go(tree)):
+        for path in shape.files(root, ".go", {"testdata"}):
+            if not path.endswith("_test.go"):
+                interfaces.update(name.lower() for name in GO_INTERFACE.findall(shape.blank(shape.read(path), shape.GO_TOKEN)))
+    declared, real, alias = collections.defaultdict(list), collections.Counter(), {}
+    for path, _, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        alias.update((other, trait) for line in IMPORT.findall(code) for trait, other in re.findall(r'(\w+)\s+as\s+([A-Z]\w*)', line))
+        if FOR_TESTS.search(path):
+            continue
+        for m in TRAIT.finditer(code):
+            declared[m.group(1)].append((path, code, m.start(1), m.end() - 1))
+        real.update(implemented(m.group(0)) for m in TRAIT_IMPL.finditer(code))
+    every = collections.Counter()
+    for root in (CRATES, CLIENT):
+        for path in shape.files(root, ".rs", {"target", "generated"}):
+            every.update(implemented(m.group(0)) for m in TRAIT_IMPL.finditer(shape.blank(shape.read(path), shape.RUST_TOKEN)))
+    for counts in (real, every):
+        for other, trait in alias.items():
+            counts[trait] += counts.pop(other, 0) if other != trait else 0
+    for trait, places in declared.items():
+        path, code, name, start = places[0]
+        if len(places) == 1 and real[trait] == 1 and every[trait] > 1 and trait.lower() not in interfaces:
+            yield f"{path.split(os.sep)[0]}::{trait}", sum(1 for _ in methods(code, start)), \
+                f"{path}:{code.count(chr(10), 0, name) + 1} fakes: {every[trait] - 1}"
 
 
 # As `HAND`, for the helpers of test code: (helper, home, code).
@@ -1871,6 +1909,8 @@ def copies(tree):
         found["relay", name] = size_so_far + size, f"{where} {place}".strip()
     for name, size, place in hidden():
         found["hidden", name] = size, place
+    for name, size, place in seams(tree):
+        found["seam", name] = size, place
 
     for name, size, places in doubles():
         found["double", name] = size, " ".join(places)
@@ -1892,7 +1932,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "double"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "double"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

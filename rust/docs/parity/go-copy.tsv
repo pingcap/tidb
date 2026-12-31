@@ -563,7 +563,6 @@ enum	HandleColumn HandleType	3	how a table's handle is read, and Go's keydecoder
 enum	Kind OptionValue	3	the values of a slow log rule, and of an IMPORT INTO option
 enum	Kind Threshold	5	the kind of a slow log threshold, and its value
 enum	MLogSourceStmt QuerySqlType	4	Go's materialized view log statement, and its metric labels
-enum	MLogSourceStmt StatementClass	4	Go's materialized view log statement, and the statement context's class
 enum	MinMaxKind ValueKind	8	the kinds of a merged MIN or MAX, and of an aggregate's value
 enum	OptionValue Threshold	3	the values of an IMPORT INTO option, and of a slow log rule
 enum	PartitionKind PartitionType	5	the partitioning with its expressions, and Go's type of it
@@ -1740,6 +1739,143 @@ same	tikv-client-rs::collect@metrics.rs tikv-client-rs::collect@metrics.rs	46	tw
 same	tikv-client-rs::encode_mutations tikv-client-rs::encode_pairs	45	two messages of one codec
 same	tikv-client-rs::set_resource_control_priority_if_unset@request.rs tikv-client-rs::set_resource_control_priority_if_unset@request.rs	31	the trait's default, and the generated messages'
 same	tikv-client-rs::with_label_values@stats.rs tikv-client-rs::with_label_values@stats.rs	42	a counter's labels, and a histogram's
+seam	tidb-autoid::AutoIdLeader	1
+seam	tidb-bindinfo::BindingSessionPool	3
+seam	tidb-bindinfo::ClusterBindings	6
+seam	tidb-br::Domain	13
+seam	tidb-br::FlushEventStream	1
+seam	tidb-br::GlobalIdAllocator	2
+seam	tidb-br::LabelRuleClient	2
+seam	tidb-br::LogBackupClient	2
+seam	tidb-br::MetaWriter	1
+seam	tidb-br::SnapshotMetaManager	8
+seam	tidb-copr::CopTaskSource	11
+seam	tidb-copr::CopWorkerSource	5
+seam	tidb-copr::MppAliveClient	1
+seam	tidb-copr::NativeCopStore	14
+seam	tidb-ddl-ingest::IngestEngine	3
+seam	tidb-ddl-notifier::NotifierSession	4
+seam	tidb-ddl::ClusterDdl	53
+seam	tidb-ddl::DdlJobHistoryStore	4
+seam	tidb-ddl::DdlSchemaSync	5
+seam	tidb-ddl::FlashbackCurrentMeta	3
+seam	tidb-ddl::TiFlashReplicaControl	4
+seam	tidb-domain-affinity::PdAffinityClient	6
+seam	tidb-domain-core::ClusterAccountWriter	3
+seam	tidb-domain-core::ClusterSysvarWriter	1
+seam	tidb-domain-core::MdlRelatedTableSink	6
+seam	tidb-domain-core::PendingClusterSnapshot	1
+seam	tidb-domain-crossks::SessionManager	2
+seam	tidb-domain-globalconfigsync::GlobalConfigStore	1
+seam	tidb-domain-infosync::PdHttpClient	5
+seam	tidb-domain-infosync::PrometheusEtcd	2
+seam	tidb-domain-serverinfo::EtcdOps	11
+seam	tidb-domain::DumpArchiveWriter	1
+seam	tidb-domain::DumpFileStorage	2
+seam	tidb-domain::ExtractSchemaSource	4
+seam	tidb-domain::ExtractViewParser	1
+seam	tidb-domain::PlanReplayerSessionContext	3
+seam	tidb-domain::PresignSource	2
+seam	tidb-domain::RetrySleeper	1
+seam	tidb-domain::RuStatsDeps	7
+seam	tidb-domain::StatsDumpSource	2
+seam	tidb-domain::SysVarCacheDeps	7
+seam	tidb-domain::TiFlashReplicaSource	1
+seam	tidb-domain::VariablesDumpSource	4
+seam	tidb-dxf-metering::MeteringWriter	2
+seam	tidb-dxf-scheduler::CleanUpRoutine	2
+seam	tidb-execdetails::ExecutorRuntimeStats	3
+seam	tidb-execdetails::ExecutorRuntimeStatsSource	12
+seam	tidb-executor-importer::ChecksumSession	5
+seam	tidb-executor-join::IndexJoinReaderBuilder	1
+seam	tidb-executor-mviewdeltamergeagg::TargetTable	10
+seam	tidb-executor::AnalyzeService	3
+seam	tidb-executor::BrieNode	3
+seam	tidb-expropt::KvStorage	2
+seam	tidb-expropt::SessionVars	21
+seam	tidb-gcworker::GcKvClient	4
+seam	tidb-gcworker::GcRuleClient	4
+seam	tidb-gcworker::GcSession	10
+seam	tidb-gcworker::GcSessionFactory	1
+seam	tidb-infoschema-perfschema::PerfSchemaContext	9
+seam	tidb-infoschema::MaskingPolicySession	2
+seam	tidb-infoschema::TableLoader	2
+seam	tidb-infoschema::TableSource	24
+seam	tidb-ingestor-ingestctrl::ChecksumPdClient	1
+seam	tidb-ingestor-ingestctrl::PdSafePointClient	1
+seam	tidb-kv::CounterStorage	2
+seam	tidb-kv::DataLockWaitsProvider	1
+seam	tidb-kv::HelperStorage	4
+seam	tidb-kv::MppStreamResponse	2
+seam	tidb-meta::DdlJobCodec	3
+seam	tidb-mvservice::MVServiceSessionContext	6
+seam	tidb-mvservice::MVServiceStatsHandle	1
+seam	tidb-owner::OwnerStore	7
+seam	tidb-planner-core-operator-logicalop::AccessPathResolver	2
+seam	tidb-planner-core-operator-logicalop::DataSourceStatsDeriver	1
+seam	tidb-planner-core-operator-logicalop::HintWarningSink	2
+seam	tidb-planner-core-operator-logicalop::PredicateSimplifier	2
+seam	tidb-planner-core-operator-logicalop::PushDownWarningSink	1
+seam	tidb-planner-core-operator-logicalop::StatisticsLoadRequester	3
+seam	tidb-planner-core-operator-physicalop::ForeignKeyCatalog	4
+seam	tidb-planner-core-operator-physicalop::MppTaskGeneratorContext	9
+seam	tidb-planner-core-operator-physicalop::MppWarningSink	9
+seam	tidb-planner::PlanCacheValue	3
+seam	tidb-planner::PreprocessContext	17
+seam	tidb-planner::TaskCoster	1
+seam	tidb-resourcegroup-runaway::DdlOwner	1
+seam	tidb-resourcegroup-runaway::InfoCache	2
+seam	tidb-resourcegroup-runaway::ResourceGroupsController	4
+seam	tidb-resourcegroup-runaway::SqlSession	2
+seam	tidb-schemaver::EtcdWatchOps	4
+seam	tidb-selection::Selectable	3
+seam	tidb-server::ProcessReadAuthority	1
+seam	tidb-server::QuerySession	66
+seam	tidb-server::QuerySessionFactory	8
+seam	tidb-session::AccountService	3
+seam	tidb-session::ActiveQueryCancellation	3
+seam	tidb-session::AnalyzePlanService	3
+seam	tidb-session::LatestInfoSchema	5
+seam	tidb-session::StarterBootstrapStore	6
+seam	tidb-session::SysvarService	1
+seam	tidb-sessionexpr::PropSessionContext	13
+seam	tidb-sessiontxn::TxnContext	14
+seam	tidb-sessmgr::ProcessKillTarget	4
+seam	tidb-standby::IdleServer	4
+seam	tidb-standby::StandbyServer	5
+seam	tidb-stats-handle-autoanalyze-exec::AutoAnalyzeSessionContext	1
+seam	tidb-stats-handle-autoanalyze-priorityqueue::AnalysisJobContext	5
+seam	tidb-stats-handle-autoanalyze-priorityqueue::PriorityQueueSource	8
+seam	tidb-stats-handle-autoanalyze-refresher::WorkerJob	2
+seam	tidb-stats-handle-cache::StatsRefreshSource	4
+seam	tidb-stats-handle-lockstats::StatsLockTransaction	5
+seam	tidb-stats-handle-storage::TableStorageStatsProvider	1
+seam	tidb-stats-handle-syncload::StatisticsItemLoader	1
+seam	tidb-stats-handle-usage-predicatecolumn::ColumnStatsUsageProvider	1
+seam	tidb-stats-handle-util::StatsSessionContext	4
+seam	tidb-stats::RowSampleRng	2
+seam	tidb-stmtsummary::StmtLogWriter	2
+seam	tidb-store-driver-txn::MemBufferBackend	23
+seam	tidb-store-driver-txn::OpenClusterTransaction	23
+seam	tidb-store-driver-txn::TransactionBuffer	4
+seam	tidb-temptable::TemporaryTableContext	3
+seam	tidb-timer-tablestore::NotifyEtcd	1
+seam	tidb-ttl::RegionCache	1
+seam	tidb-unistore-cophandler::MppRpcClient	1
+seam	tidb-workloadrepo::RepositorySession	3
+seam	tidb-workloadrepo::RepositoryStore	4
+seam	tikv-client-rs::AttemptCapacity	1
+seam	tikv-client-rs::ConstructionOwner	1
+seam	tikv-client-rs::GcController	3
+seam	tikv-client-rs::PdTimestampSource	5
+seam	tikv-client-rs::PriorityItem	2
+seam	tikv-client-rs::ProbeClient	1
+seam	tikv-client-rs::Reconnect	2
+seam	tikv-client-rs::RequestAttemptLimiter	1
+seam	tikv-client-rs::ResourceGroupController	7
+seam	tikv-client-rs::RoundTripper	1
+seam	tikv-client-rs::SnapshotVisibilityValidator	1
+seam	tikv-client-rs::WatchStream	1
 std	encoding/json null tidb-model	1	a receiver-mutating seed: the value goes into the shared atomic, not a field
 std	encoding/json scanner tidb-goruntime	1	the one copy; it replaced the ones of tidb-model and tidb-datatype
 text	/sys/kernel/mm/transparent_hugepage/enabled	2	read: the same text for different jobs
@@ -1959,7 +2095,6 @@ type	tidb-planner::Form tidb-planner::SubQueryCtx	4	read: different types with a
 type	tidb-planner::PhysicalPlanCacheKey tidb-planner::PhysicalPlanCacheKeyRef	8	read: different types with alike fields
 type	tidb-resourcegroup-runaway::QuarantineColumns tidb-resourcegroup-runaway::QuarantineRecord	10	read: different types with alike fields
 type	tidb-resourcegroup-ruv2::CompiledFormula tidb-resourcegroup-ruv2::StatementRu	4	a formula per kind of RU, and the RUs
-type	tidb-server::QuerySqlType tidb-stmtctx::StatementClass	5	Go's querySQLTypes metric labels, and the statement context's class
 type	tidb-session::StatementLifecycle tidb-session::StoreTxnOps	4	read: different types with alike fields
 type	tidb-stats-util::JsonColumn tidb-stats-util::JsonColumnWire	8	the JSON statistics, and their wire form
 type	tidb-store-driver-txn::UnionIter tikv-client-rs::UnionIterator	7	read: different types with alike fields
