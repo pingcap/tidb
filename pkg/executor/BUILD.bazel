@@ -195,6 +195,7 @@ go_library(
         "//pkg/meta/metadef",
         "//pkg/meta/model",
         "//pkg/metrics",
+        "//pkg/mvservice",
         "//pkg/objstore",
         "//pkg/objstore/compressedio",
         "//pkg/objstore/storeapi",
