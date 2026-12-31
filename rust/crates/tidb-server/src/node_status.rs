@@ -1138,7 +1138,7 @@ pub(crate) mod tests {
             tidb_objstore::LocalStorage::new(&base.to_string_lossy()).unwrap(),
         )));
         let stack = stack();
-        tidb_session::domain::cluster_session_node::setup_extract_handle(&stack.factory);
+        stack.factory.setup_extract_handle();
         let routes = StatusRoutes { extract_handle: stack.factory.get_extract_handle(), ..StatusRoutes::default() };
         let answer = |path: &str| {
             let response = crate::http_status::route_response(path, "GET / HTTP/1.1\r\n\r\n", &Default::default(), "v", "h", &routes);

@@ -1504,14 +1504,28 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         start_ts: u64,
         is_continues_capture: bool,
     ) {
+        // Go `[]ast.StmtNode{stmtNode}`, an EXECUTE's being the prepared
+        // statement: the statement's original text either way.
+        let exec_stmt = match self.parse_plan_replayer_sql(&observation.source.text.to_string()) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                tidb_logutil::with_category(&tidb_logutil::bg_logger(), "plan-replayer-capture").warn(
+                    "fail to find prepared ast for dumping plan replayer",
+                    &[
+                        tidb_log::Field::string("sqlDigest", key.sql_digest),
+                        tidb_log::Field::string("planDigest", key.plan_digest),
+                        tidb_logutil::zap_error(error),
+                    ],
+                );
+                return;
+            }
+        };
         self.send_task(tidb_domain::plan_replayer::PlanReplayerDumpTask {
             key,
             start_ts,
             session_bindings: self.session_binding_records(),
             session_vars: self.plan_replayer_session_vars(),
-            // Go `[]ast.StmtNode{stmtNode}`, an EXECUTE's being the prepared
-            // statement: the statement's original text either way.
-            exec_stmts: vec![observation.source.text.to_string()],
+            exec_stmts: vec![exec_stmt],
             // Go `getEncodedPlan(stmtCtx, false)`.
             encoded_plan: plan.plan_source.as_ref().map(tidb_stmtctx::PlanSource::render).unwrap_or_default().0,
             analyze: false,

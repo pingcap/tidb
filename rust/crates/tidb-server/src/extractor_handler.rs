@@ -17,7 +17,7 @@
 //! name, or streams the file with `isDump`.
 
 use chrono::{DateTime, FixedOffset};
-use tidb_domain::extract::{ExtractTask, ExtractType};
+use tidb_domain_core::domain::extract::{ExtractTask, ExtractType};
 
 use crate::http_status::{respond, write_error, zip_attachment};
 
@@ -67,7 +67,7 @@ pub(crate) fn extract_task_serve_response(r: &crate::http_status::Request<'_>) -
 
 /// Go `streamExtractResponse`: the extract file from the global storage.
 fn stream_extract_response(name: &str) -> Result<Vec<u8>, String> {
-    let path = format!("{}/{name}", tidb_domain::extract::get_extract_task_dir_name());
+    let path = format!("{}/{name}", tidb_domain_core::domain::extract::get_extract_task_dir_name());
     let storage = tidb_planner_extstore::get_global_ext_storage()?;
     storage.read_file(&tidb_gocontext::Context::background(), &path).map_err(|error| error.to_string())
 }

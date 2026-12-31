@@ -20,7 +20,9 @@
 pub mod ddl_notifier;
 pub mod ru_stats;
 pub mod workload_learning;
-pub mod plan_replayer_owner;
+pub mod extract;
+pub mod plan_replayer;
+pub mod plan_replayer_dump;
 pub mod runaway_owner;
 pub mod ttl_owner;
 pub mod mv_service;
@@ -870,9 +872,13 @@ pub struct Domain {
     /// creates with `Domain.newAutoAnalyzeDispatcher`.
     auto_analyze_dispatcher: std::sync::OnceLock<Arc<dyn tidb_stats_handle_autoanalyze_exec::Dispatcher>>,
     /// Go `planReplayerHandle` and the dump-file GC loop.
-    plan_replayer: std::sync::OnceLock<plan_replayer_owner::PlanReplayerRuntime>,
+    plan_replayer: std::sync::OnceLock<plan_replayer::PlanReplayerRuntime>,
+    /// Go `Domain.dumpFileGcChecker`.
+    dump_file_gc_checker: std::sync::OnceLock<Arc<plan_replayer::DumpFileGcChecker>>,
+    /// Go `DumpFileGcCheckerLoop`'s goroutine.
+    dump_file_gc_loop: std::sync::OnceLock<DomainWorker>,
     /// Go `Domain.extractTaskHandle`.
-    extract_task_handle: std::sync::OnceLock<Arc<tidb_domain::extract::ExtractHandle>>,
+    extract_task_handle: std::sync::OnceLock<Arc<extract::ExtractHandle>>,
     /// Go `runawayManager` and its loops.
     runaway: std::sync::OnceLock<runaway_owner::RunawayRuntime>,
     /// Go `ttlJobManager`.
@@ -1266,6 +1272,8 @@ impl Domain {
             stop_auto_analyze: std::sync::atomic::AtomicBool::new(false),
             auto_analyze_dispatcher: std::sync::OnceLock::new(),
             plan_replayer: std::sync::OnceLock::new(),
+            dump_file_gc_checker: std::sync::OnceLock::new(),
+            dump_file_gc_loop: std::sync::OnceLock::new(),
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
             ttl_job_manager: std::sync::OnceLock::new(),

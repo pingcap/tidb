@@ -80,6 +80,9 @@ pub trait DomainSysSession:
     /// `pkg/workloadlearning`'s view of this session.
     fn workload_learning_session(&self) -> &(dyn tidb_workloadlearning::Session + 'static);
 
+    /// Go `infoschema.SysVarHiddenForSem(sctx, name)`.
+    fn sys_var_hidden_for_sem(&self, name: &str) -> bool;
+
     /// The session package's own view of this session, which only it
     /// downcasts.
     fn as_any(&self) -> &dyn std::any::Any;

@@ -106,6 +106,17 @@ pub trait WriteCloser {
     fn close(&mut self) -> io::Result<()>;
 }
 
+/// The archive's `zip.NewWriter(zf)`.
+impl io::Write for Box<dyn WriteCloser + Send> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        (**self).write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct FileWriter<W> {
     writer: W,
 }

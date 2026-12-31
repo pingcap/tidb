@@ -134,7 +134,7 @@ pub struct StatusRoutes {
     /// Go `FlashReplicaDeprecatedHandler`'s store.
     pub flash_replica_deprecated: Option<crate::tikv_handler::FlashReplicaDeprecated>,
     /// Go `s.dom.GetExtractHandle()` for `/extract_task/dump`.
-    pub extract_handle: Option<Arc<tidb_domain::extract::ExtractHandle>>,
+    pub extract_handle: Option<Arc<tidb_domain_core::domain::extract::ExtractHandle>>,
     /// Go `ProfileHandler`'s session for `/metrics/profile`.
     pub metrics_profile: Option<crate::tikv_handler::MetricsProfileSession>,
     /// Go `TestHandler`'s `gcworker.RunResolveLocks` over the node's store,
@@ -1024,7 +1024,7 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
     let config = tidb_config::config_tree::config::get_global_config();
     let address = config.advertise_address.clone();
     let status_port = config.status.status_port;
-    let local_addr = tidb_domain::plan_replayer::join_host_port(&address, status_port as u64);
+    let local_addr = tidb_go_net::join_host_port(&address, status_port as u64);
     let storage = match tidb_planner_extstore::get_global_ext_storage() {
         Ok(storage) => storage,
         Err(error) => return write_error(error),
@@ -1080,7 +1080,7 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
         if topo.ip == address && topo.status_port as usize == status_port {
             continue;
         }
-        let remote_addr = tidb_domain::plan_replayer::join_host_port(&topo.ip, topo.status_port as u64);
+        let remote_addr = tidb_go_net::join_host_port(&topo.ip, topo.status_port as u64);
         let url = format!("{scheme}://{remote_addr}/{}?forward=true", file.url_path);
         let response = match client.get(&url).send() {
             Ok(response) => response,

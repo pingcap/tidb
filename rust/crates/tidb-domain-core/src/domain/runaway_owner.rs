@@ -82,7 +82,7 @@ impl RunawayRuntime {
             .server_info()
             .map(|syncer| {
                 let info = syncer.get_local_server_info();
-                tidb_domain::plan_replayer::join_host_port(&info.static_info.ip, info.static_info.port as u64)
+                tidb_go_net::join_host_port(&info.static_info.ip, info.static_info.port as u64)
             })
             .unwrap_or_default();
         let exit = Arc::new(runaway::ExitSignal::default());

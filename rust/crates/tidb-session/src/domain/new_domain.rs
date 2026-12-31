@@ -765,9 +765,12 @@ pub fn start_server_loops(
     if tidb_config::config_tree::config::get_global_config().enable_telemetry {
         factory.telemetry_loop();
     }
-    cluster_session_node::start_plan_replayer_handle(factory);
+    factory.setup_plan_replayer_handle();
+    factory.start_plan_replayer_handle();
+    factory.setup_dump_file_gc_checker();
+    factory.dump_file_gc_checker_loop();
     cluster_session_node::bootstrap_sql_file(factory);
-    cluster_session_node::setup_extract_handle(factory);
+    factory.setup_extract_handle();
     factory.setup_workload_based_learning_worker();
     Ok(ServerLoops {
         _ttl_job_manager: factory.start_ttl_job_manager(),

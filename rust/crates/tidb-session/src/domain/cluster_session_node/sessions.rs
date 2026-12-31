@@ -813,12 +813,13 @@ impl tidb_sqlexec::SqlExecutor for ClusterStatsSqlExecutor {
 impl tidb_sqlexec::RestrictedSqlExecutor for ClusterStatsSqlExecutor {
     fn parse_with_params(
         &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
+        context: &dyn tidb_sqlexec::ExecutionContext,
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<tidb_ast::Stmt, tidb_sqlexec::SqlExecError> {
-        let escaped = super::sql_with_params(sql, arguments)?;
-        tidb_parser::parse(&escaped).map_err(|error| stats_session_error(format!("{error:?}")))
+        self.state.with_open_session(|session| {
+            session.get_restricted_sql_executor().parse_with_params(context, sql, arguments)
+        })
     }
 
     fn exec_restricted_stmt(
@@ -1269,6 +1270,13 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
     fn workload_learning_session(&self) -> &(dyn tidb_workloadlearning::Session + 'static) {
         self
     }
+
+    fn sys_var_hidden_for_sem(&self, name: &str) -> bool {
+        self.state
+            .with_open_session(|session| Ok(tidb_executor::sessionctx::sys_var_hidden_for_sem(session, name)))
+            .unwrap_or(true)
+    }
+
     fn ddl_statement_context(&self)->Result<tidb_sessionctx::StmtContext,String> {
         self.with_session(|session|Ok(session.session.ddl_statement_context())).map_err(|error|error.to_string())
     }
@@ -1415,23 +1423,6 @@ pub fn open_pool_session(
     Ok(Arc::new(ClusterStatsSessionContext::new(session)))
 }
 
-/// The system session a plan replayer or extract worker dumps on, under Go's
-/// `kv.WithInternalSourceType(ctx, kv.InternalTxnStatsForegroundPriority)`.
-fn dump_session(domain: &std::sync::Weak<Domain>) -> Result<crate::Session, String> {
-    let domain = domain.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-    let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-    session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-    Ok(session)
-}
-
-/// Go `BootstrapSession`'s `SetupPlanReplayerHandle` + `StartPlanReplayerHandle`
-/// and `SetupDumpFileGCChecker` + `DumpFileGcCheckerLoop`: the dump workers
-/// run `DumpPlanReplayerInfo` on the domain's system sessions.
-pub fn start_plan_replayer_handle(domain: &Arc<Domain>) {
-    let sessions = Arc::downgrade(domain);
-    domain.start_plan_replayer_handle(Arc::new(crate::plan_replayer::PlanReplayerWorkerDumper::new(move || dump_session(&sessions))));
-}
-
 /// Go `BootstrapSession`'s `executor.LoadExprPushdownBlacklist` and
 /// `executor.LoadOptRuleBlacklist`: the server's two blacklists are read from
 /// `mysql.*` at start, before any connection plans.
@@ -1440,13 +1431,6 @@ pub fn load_pushdown_blacklists(domain: &Arc<Domain>) -> Result<(), String> {
     let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
     session.reload_expr_pushdown_blacklist().map_err(|error| error.to_string())?;
     session.reload_opt_rule_blacklist().map_err(|error| error.to_string())
-}
-
-/// Go `SetupExtractHandle(sctxs)` in `BootstrapSession`: the extract
-/// worker runs on system sessions.
-pub fn setup_extract_handle(domain: &Arc<Domain>) {
-    let sessions = Arc::downgrade(domain);
-    domain.setup_extract_handle(Box::new(crate::plan_replayer::ExtractWorkerSession::new(move || dump_session(&sessions))));
 }
 
 /// The schema image of `snapshot`: the info cache's `load_with_ts` over its

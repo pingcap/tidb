@@ -25,7 +25,6 @@ use tidb_jemalloc as _;
 pub mod domain_errors;
 pub mod cluster_discovery;
 pub mod cluster_topology;
-pub mod extract;
 pub mod optimize_trace;
 pub mod plan_replayer;
 pub mod schema_checker;

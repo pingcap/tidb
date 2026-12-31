@@ -291,7 +291,7 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
 #[test]
 fn a_failed_collection_of_capture_tasks_is_only_logged() {
     let (stack, _users) = cop_backed_stack();
-    crate::domain::cluster_session_node::start_plan_replayer_handle(&stack.factory);
+    stack.factory.setup_plan_replayer_handle();
     let mut session = stack.factory.open_session(session_context(78)).expect("session opens");
     let mut captured = |sql: &str| assert!(matches!(session.run(sql).unwrap(), crate::StmtResult::Affected(0)), "{sql}");
     captured("PLAN REPLAYER CAPTURE '12' '34'");
@@ -500,12 +500,12 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
     )));
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    crate::domain::cluster_session_node::setup_extract_handle(&stack.factory);
+    stack.factory.setup_extract_handle();
     let handle = stack.factory.get_extract_handle().expect("the extract handle is set up");
     let now = || chrono::Local::now().fixed_offset();
 
     // Without the history view an empty range still dumps a package.
-    let mut task = tidb_domain::extract::new_extract_plan_task(now(), now());
+    let mut task = tidb_domain_core::domain::extract::new_extract_plan_task(now(), now());
     task.use_history_view = false;
     let name = handle.extract_task(&task).unwrap();
     assert!(name.starts_with("extract_") && name.ends_with(".zip"), "{name}");
@@ -526,7 +526,7 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
     rows(&mut session, "SELECT * FROM extracted");
     rows(&mut session, "SELECT * FROM extracted_v");
     let end = now() + chrono::Duration::seconds(1);
-    let mut task = tidb_domain::extract::new_extract_plan_task(start, end);
+    let mut task = tidb_domain_core::domain::extract::new_extract_plan_task(start, end);
     task.use_history_view = false;
     let name = handle.extract_task(&task).unwrap();
     let archive = std::fs::read(base.join("extract").join(&name)).expect("the package is written");
@@ -574,7 +574,7 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
         "SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_HISTORY WHERE QUERY_SAMPLE_TEXT = 'SELECT id FROM extracted WHERE id = 42'",
     ));
     assert_eq!(expired, [["1"]]);
-    let mut current = tidb_domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
+    let mut current = tidb_domain_core::domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
     current.use_history_view = false;
     let name = handle.extract_task(&current).unwrap();
     let archive = std::fs::read(base.join("extract").join(&name)).unwrap();
@@ -587,7 +587,7 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
         .collect();
     assert!(!sqls.iter().any(|sql| sql.contains("id = 42")), "{sqls:?}");
     rows(&mut session, "SET GLOBAL tidb_stmt_summary_refresh_interval = DEFAULT");
-    let mut task = tidb_domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
+    let mut task = tidb_domain_core::domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
     task.use_history_view = false;
 
     // SkipStats leaves the statistics out.
@@ -626,7 +626,10 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
     tidb_vardef::set_plan_replayer_gc_lease(200_000_000);
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    crate::domain::cluster_session_node::start_plan_replayer_handle(&stack.factory);
+    stack.factory.setup_plan_replayer_handle();
+    stack.factory.start_plan_replayer_handle();
+    stack.factory.setup_dump_file_gc_checker();
+    stack.factory.dump_file_gc_checker_loop();
     let mut session = stack.factory.open_session(session_context(78)).expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE captured (a INT, b INT, INDEX ia(a))");
@@ -636,9 +639,9 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
     let digest = digest.as_str().to_owned();
     session.run(&format!("PLAN REPLAYER CAPTURE '{digest}' '*'")).unwrap();
     // Go `registerCaptureTask` reloads the handle's tasks at once.
-    let handle = stack.factory.plan_replayer_handle().expect("the handle started");
+    let handle = stack.factory.get_plan_replayer_handle().expect("the handle started");
     assert_eq!(
-        handle.collector.get_tasks(),
+        handle.get_tasks(),
         [tidb_replayer::PlanReplayerTaskKey { sql_digest: digest.clone(), plan_digest: "*".to_owned() }]
     );
     // The capturing session's own value reaches the dump.

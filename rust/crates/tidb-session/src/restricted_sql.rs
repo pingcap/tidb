@@ -35,7 +35,7 @@ use tidb_driver_error::DriverError;
 use crate::Session;
 
 use tidb_executor::memtable_reader::{exec_restricted_sql_over, RestrictedSql};
-use tidb_sqlexec::RestrictedSqlExecutor;
+use tidb_sqlexec::{RecordSet, RestrictedSqlExecutor, SimpleRecordSet, SqlExecutor};
 
 /// The session a restricted statement is issued from, as Go's
 /// `getInternalSession` reads and writes it (`s` beside the internal `se`):
@@ -166,9 +166,6 @@ impl Session {
     }
 }
 
-impl Session {
-}
-
 /// Go `session.GetRestrictedSQLExecutor`: a borrow of the issuing session.
 /// Keeping this loan scoped lets nested executors use the session itself
 /// without a self pointer or a second session/transaction.
@@ -229,25 +226,97 @@ impl Session {
                 let crate::StmtOutput::Rows { columns, rows } = output else {
                     return Ok((Vec::new(), Vec::new()));
                 };
-                let fields = columns
-                    .into_iter()
-                    .map(|(name, field_type)| {
-                        tidb_model::GoShared::new(tidb_resolve::ResultField {
-                            column: Some(tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                                name: tidb_ast::CiString::new(name.clone()),
-                                field_type,
-                                ..Default::default()
-                            })),
-                            column_as_name: tidb_ast::CiString::new(name),
-                            ..Default::default()
-                        })
-                    })
-                    .collect();
-                Ok((rows, fields))
+                Ok((rows, result_fields(columns)))
             })()
         };
         self.vars.restricted_sql = restricted;
         result
+    }
+}
+
+/// A result's columns as Go's `resolve.ResultField`s.
+fn result_fields(columns: Vec<(String, tidb_datatype::FieldType)>) -> Vec<tidb_resolve::ResultFieldRef> {
+    columns
+        .into_iter()
+        .map(|(name, field_type)| {
+            let name = tidb_ast::CiString::new(name);
+            tidb_model::GoShared::new(tidb_resolve::ResultField {
+                column: Some(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    name: name.clone(),
+                    field_type,
+                    ..Default::default()
+                })),
+                column_as_name: name,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+impl SessionRestrictedSql<'_> {
+    /// Go `infoschema.SysVarHiddenForSem(sctx, name)`.
+    pub(crate) fn sys_var_hidden_for_sem(&self, name: &str) -> bool {
+        let session = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tidb_executor::sessionctx::sys_var_hidden_for_sem(&**session, name)
+    }
+
+    fn record_set(&self, statement: tidb_ast::Stmt, sql: &str) -> tidb_sqlexec::Result<Option<Box<dyn RecordSet>>> {
+        let mut session = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let output = session.execute_statement_owned(statement, sql).map_err(|error| -> tidb_sqlexec::SqlExecError {
+            // Go's nested `Execute` leaves the error in the session's warnings.
+            session.append_driver_error(tidb_context::WarningLevel::Error, &error);
+            Box::new(error.to_mysql_error())
+        })?;
+        let crate::StmtOutput::Rows { columns, rows } = output else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(SimpleRecordSet::new(result_fields(columns), rows, 1024))))
+    }
+}
+
+/// Go `session.GetSQLExecutor`: a statement run inside another one of the
+/// same session.
+impl SqlExecutor for SessionRestrictedSql<'_> {
+    fn execute(
+        &self,
+        context: &dyn tidb_sqlexec::ExecutionContext,
+        sql: &str,
+    ) -> tidb_sqlexec::Result<Vec<Box<dyn RecordSet>>> {
+        let statement = self.parse_with_params(context, sql, &[])?;
+        Ok(self.record_set(statement, sql)?.into_iter().collect())
+    }
+
+    fn execute_internal(
+        &self,
+        context: &dyn tidb_sqlexec::ExecutionContext,
+        sql: &str,
+        arguments: &[tidb_sqlescape::SqlArg<'_>],
+    ) -> tidb_sqlexec::Result<Option<Box<dyn RecordSet>>> {
+        let sql = tidb_sqlexec::sql_with_params(sql, arguments)?;
+        let mut session = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (rows, fields) = session.execute_internal_sql(context, &sql)?;
+        Ok((!fields.is_empty()).then(|| Box::new(SimpleRecordSet::new(fields, rows, 1024)) as Box<dyn RecordSet>))
+    }
+
+    fn execute_stmt(
+        &self,
+        _context: &dyn tidb_sqlexec::ExecutionContext,
+        statement: &tidb_ast::Stmt,
+    ) -> tidb_sqlexec::Result<Option<Box<dyn RecordSet>>> {
+        let sql = String::from_utf8(statement.original_text().to_vec())?;
+        self.record_set(statement.clone(), &sql)
+    }
+}
+
+/// Go `sctx.GetSessionVars()`.
+impl tidb_syssession::SessionVarsProvider for SessionRestrictedSql<'_> {
+    fn affected_rows(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).affected_rows()
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> tidb_sqlexec::Result<()> {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner).vars);
+        Ok(())
     }
 }
 

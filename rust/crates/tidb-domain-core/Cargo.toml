@@ -97,6 +97,7 @@ tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-privilege = { path = "../tidb-privilege" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-stats = { path = "../tidb-stats" }
+tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-stats-handle-autoanalyze-exec = { path = "../tidb-stats-handle-autoanalyze-exec" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
@@ -112,12 +113,19 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 tikv-client.workspace = true
 chrono.workspace = true
+tidb-go-net = { path = "../tidb-go-net" }
+tidb-printer = { path = "../tidb-printer" }
+tidb-stringutil = { path = "../tidb-stringutil" }
+base64.workspace = true
+getrandom.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+toml.workspace = true
 prometheus = { version = "0.14", default-features = false }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

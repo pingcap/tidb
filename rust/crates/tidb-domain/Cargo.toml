@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-ddl-util = { path = "../tidb-ddl-util" }
-tidb-model = { path = "../tidb-model" }
 tidb-util = { path = "../tidb-util" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-go-http = { path = "../tidb-go-http" }
@@ -33,27 +32,21 @@ tidb-globalconn = { path = "../tidb-globalconn" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-memory = { path = "../tidb-memory" }
-tidb-printer = { path = "../tidb-printer" }
 tidb-redact = { path = "../tidb-redact" }
 tidb-tls = { path = "../tidb-tls" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
-tidb-resolve = { path = "../tidb-resolve" }
-tidb-sqlescape = { path = "../tidb-sqlescape" }
 tikv-client.workspace = true
 tidb-fixcontrol = { path = "../tidb-fixcontrol" }
-prometheus = { version = "0.14", default-features = false }
 toml.workspace = true
 tidb-proto = { path = "../tidb-proto" }
 tidb-ast = { path = "../tidb-ast" }
-tidb-mysql = { path = "../tidb-mysql" }
 # `serverinfo`'s `getServerInfo` reads the global config, exactly as Go's
 # `pkg/domain/serverinfo` imports `pkg/config`.
 tidb-config = { path = "../tidb-config" }
 tidb-log = { path = "../tidb-log" }
 tidb-planner-extstore = { path = "../tidb-planner-extstore" }
-tidb-stringutil = { path = "../tidb-stringutil" }
 # The node id Go mints with `uuid.New()` for its DDL owner and publishes as
 # `TIDB_SERVERS_INFO.DDL_ID`.
 getrandom.workspace = true
@@ -64,7 +57,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 # session installs answers from the domain's sysvar cache over its registry.
 tidb-variable = { path = "../tidb-variable" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 # `ru_stats.go` computes interval buckets from local midnight and documents
 # DST as load-bearing; chrono replaces Go's time.Time/time.Location.
 chrono.workspace = true
