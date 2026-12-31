@@ -668,6 +668,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             prewrite_lock_conflict: None,
             max_timestamp_point_get: false,
             record_async_batch_get_metric: false,
+            retry_owner: None,
             env: Arc::new(crate::request::plan::ResolveLockEnv {
                 backoff,
                 pd_client: Arc::clone(pd_client),
