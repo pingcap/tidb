@@ -1752,6 +1752,34 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 }
 
 func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
+	t.Run("concurrent invisible index rolls back staged index", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("create database test_db_state")
+		const sql = "alter table t drop primary key, add index ia(a)"
+		var published atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate", func(job, proxy *model.Job) {
+			if job.Query == sql && proxy.Type == model.ActionAddIndex && proxy.Error == nil {
+				published.Store(true)
+			}
+		})
+		testControlParallelExecSQL(t, tk, store, dom,
+			"alter table t add primary key(d) nonclustered, add unique index ud(d)",
+			"alter table t alter index ud invisible",
+			sql,
+			func(err1, err2 error) {
+				require.NoError(t, err1)
+				require.ErrorContains(t, err2, "3522")
+				require.True(t, published.Load())
+				rows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test_db_state' and table_name='t'").Rows()
+				id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+				require.NoError(t, err)
+				meta := testGetTable(t, dom, id).Meta()
+				require.Nil(t, meta.FindIndexByName("ia"))
+				require.Equal(t, model.StatePublic, meta.FindIndexByName("primary").State)
+				tk.MustExec("admin check table t")
+			})
+	})
 	t.Run("rename after concurrent add primary key", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := testkit.NewTestKit(t, store)
@@ -1770,6 +1798,22 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	t.Run("implicit primary key visibility", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(a int not null, b int not null, unique key ua(a), unique key ub(b) invisible)")
+		tk.MustExec("insert into t values(1,2)")
+		const indexes = "select index_name from information_schema.statistics where table_schema='test' and table_name='t' order by index_name"
+		tk.MustGetErrCode("alter table t drop index ua, add column c int", errno.ErrPKIndexCantBeInvisible)
+		tk.MustQuery(indexes).Check(testkit.Rows("ua", "ub"))
+		tk.MustQuery("show columns from t like 'c'").Check(testkit.Rows())
+		tk.MustExec("admin check table t")
+
+		tk.MustExec("alter table t add primary key(a) nonclustered, drop index ua")
+		tk.MustQuery(indexes).Check(testkit.Rows("PRIMARY", "ub"))
+		tk.MustExec("admin check table t")
+		tk.MustExec("drop table t")
+	})
 	for _, sql := range []string{
 		"alter table t add column c int not null default 1, add primary key(a,c)",
 		"alter table t add primary key(a,c) nonclustered, add column c int not null default 1",

@@ -1133,8 +1133,10 @@ func checkAndBuildIndexInfo(
 	// Here we need do this check before set state to `DeleteOnly`,
 	// because if hidden columns has been set to `DeleteOnly`,
 	// the `DeleteOnly` columns are missing when we do this check.
-	if err := checkInvisibleIndexOnPK(tblInfo); err != nil {
-		return nil, err
+	if job.MultiSchemaInfo == nil {
+		if err := checkInvisibleIndexOnPK(tblInfo); err != nil {
+			return nil, err
+		}
 	}
 	logutil.DDLLogger().Info("[ddl] run add index job", zap.String("job", job.String()), zap.Reflect("indexInfo", indexInfo))
 	return indexInfo, nil
@@ -2402,6 +2404,12 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 	originalState := allIndexInfos[0].State
 	switch allIndexInfos[0].State {
 	case model.StatePublic:
+		if job.MultiSchemaInfo == nil {
+			if err := checkInvisibleIndexesOnPK(tblInfo, allIndexInfos); err != nil {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(err)
+			}
+		}
 		// public -> write only
 		for _, indexInfo := range allIndexInfos {
 			indexInfo.State = model.StateWriteOnly
@@ -2437,8 +2445,11 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 				isColumnarIndex = true
 			}
 			indexInfo.State = model.StateNone
-			// Set column index flag.
-			DropIndexColumnFlag(tblInfo, indexInfo)
+			// A cancelled ADD never published flags. In particular, clearing
+			// them here can erase the surviving primary key's overlapping parts.
+			if !job.IsRollingback() {
+				DropIndexColumnFlag(tblInfo, indexInfo)
+			}
 			RemoveDependentHiddenColumns(tblInfo, indexInfo)
 			removeIndexInfo(tblInfo, indexInfo)
 			indexIDs = append(indexIDs, indexInfo.ID)
@@ -2594,13 +2605,6 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist", idxArg.IndexName)
 		}
 
-		if !job.IsRollingback() && indexInfo.State == model.StatePublic {
-			if err := checkInvisibleIndexesOnPK(tblInfo, indexInfo); err != nil {
-				job.State = model.JobStateCancelled
-				return nil, nil, false, errors.Trace(err)
-			}
-		}
-
 		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
 		// Check the supporting index when its drop starts, skipping cancellation.
 		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
@@ -2687,10 +2691,12 @@ func checkBaseTableDependentMViewMinMaxIndexConstraintsInOwner(
 	return nil
 }
 
-func checkInvisibleIndexesOnPK(tblInfo *model.TableInfo, dropped *model.IndexInfo) error {
+func checkInvisibleIndexesOnPK(tblInfo *model.TableInfo, indexInfos []*model.IndexInfo) error {
 	newTbl := tblInfo.Clone()
 	newTbl.Indices = slices.DeleteFunc(newTbl.Indices, func(idx *model.IndexInfo) bool {
-		return idx.State != model.StatePublic || idx.ID == dropped.ID
+		return idx.State != model.StatePublic || slices.ContainsFunc(indexInfos, func(dropped *model.IndexInfo) bool {
+			return idx.ID == dropped.ID
+		})
 	})
 	return checkInvisibleIndexOnPK(newTbl)
 }

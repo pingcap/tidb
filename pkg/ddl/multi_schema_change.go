@@ -323,19 +323,28 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			actionTypes = append(actionTypes, sub.Type)
 		}
 		// Only the complete batch reflects both removed and replacement indexes.
-		if hasMaterializedViewDependsOnBaseTable(tblInfo) {
-			effectiveTblInfo, err := metaMut.GetTable(job.SchemaID, job.TableID)
-			if err != nil {
-				return discardBatch(err)
+		effectiveTblInfo, err := getTableInfo(metaMut, job.TableID, job.SchemaID)
+		if err != nil {
+			return discardBatch(err)
+		}
+		public := *effectiveTblInfo
+		public.Indices = make([]*model.IndexInfo, 0, len(effectiveTblInfo.Indices))
+		for _, idx := range effectiveTblInfo.Indices {
+			if idx.State == model.StatePublic {
+				public.Indices = append(public.Indices, idx)
 			}
-			if err := checkMViewMinMaxIndexes(jobCtx.infoCache.GetLatest(), w.sess.Session(),
-				ast.NewCIStr(job.SchemaName), tblInfo, effectiveTblInfo, job.MultiSchemaInfo, job); err != nil {
-				// Roll back staged changes from the restored pre-batch states.
-				jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
-					markMultiSchemaRollingback(restored, toTError(err))
-				})
-				return 0, err
-			}
+		}
+		err = checkInvisibleIndexOnPK(&public)
+		if err == nil && hasMaterializedViewDependsOnBaseTable(tblInfo) {
+			err = checkMViewMinMaxIndexes(jobCtx.infoCache.GetLatest(), w.sess.Session(),
+				ast.NewCIStr(job.SchemaName), tblInfo, effectiveTblInfo, job.MultiSchemaInfo, job)
+		}
+		if err != nil {
+			// Roll back staged changes from the restored pre-batch states.
+			jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
+				markMultiSchemaRollingback(restored, toTError(err))
+			})
+			return 0, err
 		}
 		jobCtx.deferStorageClassTransitionStaging = false
 		if len(actionTypes) > 1 {
