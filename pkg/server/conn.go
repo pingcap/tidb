@@ -113,6 +113,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	tlsutil "github.com/pingcap/tidb/pkg/util/tls"
 	"github.com/pingcap/tidb/pkg/util/topsql"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
@@ -1298,7 +1299,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 				txnMode = ctx.GetSessionVars().GetReadableTxnMode()
 			}
 			vars := cc.getCtx().GetSessionVars()
-			for _, dbName := range session.GetDBNames(vars) {
+			for _, dbName := range metricsutil.GetDBNames(vars) {
 				metrics.ExecuteErrorCounter.WithLabelValues(metrics.ExecuteErrorToLabel(err), dbName, vars.ResourceGroupName).Inc()
 			}
 
@@ -1337,6 +1338,30 @@ func (cc *clientConn) Run(ctx context.Context) {
 			}
 			err1 := cc.writeError(ctx, err)
 			terror.Log(err1)
+			if data[0] == mysql.ComResetConnection {
+				cc.addQueryMetrics(data[0], startTime, err)
+				server_metrics.DisconnectByClientWithError.Inc()
+				// Connection pools send COM_RESET_CONNECTION to clear session state
+				// before reuse—on return (mysql-connector-python, node-mysql2 with
+				// resetOnRelease, Rust mysql_async, MariaDB Connector/J with
+				// useResetConnection) or on checkout (.NET MySqlConnector). Unlike
+				// MySQL's in-place reset, TiDB creates a replacement session that
+				// re-verifies the account and re-runs USE <db> after resetting roles to
+				// defaults, so reset can fail with account errors or error 1044/1049.
+				//
+				// Close the connection after sending the ERR packet so defer cc.Close()
+				// runs the canonical oldCtx.Close() cleanup (releasing active
+				// transactions, row/table/advisory locks, prepared statements, temp
+				// tables, and other state) instead of leaving them on a reused socket
+				// or maintaining a parallel in-place copy of session.Close().
+				//
+				// This is safe for pools while keeping the real error visible to
+				// clients: node-mysql2, mysql_async, MariaDB Connector/J, and .NET
+				// MySqlConnector discard the connection on reset error anyway, and
+				// mysql-connector-python detects the closed socket via is_connected()
+				// ping on the next get_connection() and reconnects.
+				return
+			}
 		}
 		cc.addQueryMetrics(data[0], startTime, err)
 		cc.pkt.SetSequence(0)
@@ -1414,10 +1439,16 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	if stmtType != "" {
 		sqlType = stmtType
 	}
+	commandSQLType := sqlType
+	if cmd == mysql.ComQuery && vars.InMultiStmts {
+		// The duration covers the whole command, not just its last statement.
+		// Other commands must not inherit the previous COM_QUERY's multi-statement flag.
+		commandSQLType = "MultiStmt"
+	}
 	execDetails := vars.StmtCtx.GetExecDetails()
 
-	for _, dbName := range session.GetDBNames(vars) {
-		metrics.QueryDurationHistogram.WithLabelValues(sqlType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
+	for _, dbName := range metricsutil.GetDBNames(vars) {
+		metrics.CommandDurationHistogram.WithLabelValues(commandSQLType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
 		metrics.QueryRPCHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.RequestCount))
 		if execDetails.ScanDetail != nil {
 			metrics.QueryProcessedKeyHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.ScanDetail.ProcessedKeys))
@@ -1858,6 +1889,8 @@ func (cc *clientConn) audit(ctx context.Context, eventType plugin.GeneralEvent) 
 func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	defer trace.StartRegion(ctx, "handleQuery").End()
 	sessVars := cc.ctx.GetSessionVars()
+	// Reset before parsing so empty queries and parse errors cannot reuse the last request's flag.
+	sessVars.InMultiStmts = false
 	sc := sessVars.StmtCtx
 	prevWarns := sc.GetWarnings()
 	var stmts []ast.StmtNode
@@ -1881,8 +1914,8 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	parserWarns := warns[len(prevWarns):]
 
 	var pointPlans []base.Plan
-	cc.ctx.GetSessionVars().InMultiStmts = false
-	if len(stmts) > 1 {
+	sessVars.InMultiStmts = len(stmts) > 1
+	if sessVars.InMultiStmts {
 		// The client gets to choose if it allows multi-statements, and
 		// probably defaults OFF. This helps prevent against SQL injection attacks
 		// by early terminating the first statement, and then running an entirely
@@ -1903,7 +1936,6 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 				parserWarns = append(parserWarns, warn)
 			}
 		}
-		cc.ctx.GetSessionVars().InMultiStmts = true
 
 		// Only pre-build point plans for multi-statement query
 		pointPlans, err = cc.prefetchPointPlanKeys(ctx, stmts, sql)
@@ -2821,7 +2853,9 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Keep the old session until both account and database restoration succeed.
+	// Keep the old session until the new one is fully initialized so Run can still
+	// log, record metrics, and send the error before closing the connection
+	// (and defer cc.Close() cleans up the old session).
 	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
 		tidbCtx.CloseForReset()
 		return err
