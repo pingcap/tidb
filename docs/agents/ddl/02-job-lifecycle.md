@@ -155,6 +155,19 @@ themselves:
   cancelled while the group is public. Its second step runs in the delete-only state: it deletes the PD groups by ID,
   checks that they are gone, and removes the metadata. Errors in this state are
   retried until the job finishes.
+- `RECOVER TABLE`, `FLASHBACK TABLE`, and `FLASHBACK DATABASE` check each
+  historical member table by its `GroupID` on the owner (`recoverTable`).
+  `RecoverTable` takes a shared dependency on the table's group name, while
+  `RecoverSchema` takes a shared wildcard dependency (`AffinityTableGroup: "*"`)
+  so it serializes against concurrent `DROP AFFINITY TABLE GROUP` jobs even
+  when `LoadTablesOnExecute` defers loading table definitions until execution.
+  If the group is still `StatePublic`, the table is recovered as a member with
+  its original physical partition IDs (verified per ordinal against `NextSlot`,
+  without requiring all partitions to share one slot and without consuming a new
+  slot). If the group is missing or `StateDeleteOnly`, `TableInfo.Affinity` is
+  cleared so the table is recovered as a regular HASH-partitioned table with its
+  physical IDs and data intact, and a bounded `job.Warning` is propagated to the
+  submitting session.
 
 ## Schema version + diff and cluster-wide synchronization
 

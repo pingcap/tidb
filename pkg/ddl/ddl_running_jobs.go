@@ -158,7 +158,7 @@ func (j *runningJobs) checkRunnable(jobID int64, involves []model.InvolvingSchem
 			}
 
 			if info.AffinityTableGroup != "" {
-				if _, ok := checkingObj.affinityTableGroups[info.AffinityTableGroup]; ok {
+				if hasNamedObjectConflict(info.AffinityTableGroup, checkingObj.affinityTableGroups) {
 					return false
 				}
 				intest.Assert(
@@ -213,6 +213,20 @@ func hasSchemaConflict(
 		return true
 	}
 	return false
+}
+
+func hasNamedObjectConflict(name string, objects map[string]int) bool {
+	if len(objects) == 0 {
+		return false
+	}
+	if name == model.InvolvingAll {
+		return true
+	}
+	if _, ok := objects[model.InvolvingAll]; ok {
+		return true
+	}
+	_, ok := objects[name]
+	return ok
 }
 
 // addRunning should only add the argument that passed the last checkRunnable.

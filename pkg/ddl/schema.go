@@ -725,6 +725,7 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 
+		var degraded recoveredDegradedMemberTables
 		for _, recoverInfo := range recoverTbls {
 			if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
 				return ver, err
@@ -733,7 +734,7 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 				// force disable TTL job schedule for recovered table
 				recoverInfo.TableInfo.TTLInfo.Enable = false
 			}
-			ver, err = w.recoverTable(jobCtx, jobCtx.metaMut, job, recoverInfo)
+			ver, err = w.recoverTable(jobCtx, jobCtx.metaMut, job, recoverInfo, &degraded)
 			if err != nil {
 				return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 			}
@@ -753,6 +754,9 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 		ver, err = updateSchemaVersion(jobCtx, job)
 		if err != nil {
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
+		}
+		if warn := degraded.warning(); warn != nil {
+			job.Warning = warn
 		}
 		// Finish this job.
 		job.FinishDBJob(model.JobStateDone, model.StatePublic, ver, schemaInfo)
