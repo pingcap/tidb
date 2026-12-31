@@ -128,11 +128,10 @@ fn assert_point_chunks(
     );
     let mut source = tidb_executor::batch_point_get::BatchPointGetExec::new_by_handles(
         tidb_executor_internal_exec::BaseExecutorV2::new(schema, 0, 8, 8),
-        std::sync::Arc::new(table.clone()),
         std::sync::Arc::from(storage.clone_box()),
         rows.iter().map(|(handle, _, _)| handle.clone()).collect(),
         std::sync::Arc::new(tidb_executor::point_get::PointOutput::new(
-            &table,
+            std::sync::Arc::new(table.clone()),
             (0..table.columns().len()).map(tidb_executor::access_path::HandleOutputColumn::Stored).collect(),
         )),
         query_context(zone),
