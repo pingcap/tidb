@@ -2790,7 +2790,11 @@ impl Session {
         // after binding selection.  Activating the original tree first can
         // leak its group (and warning) when a binding supplies another hint.
         self.activate_statement_resource_group();
-        self.bind_variables(&mut stmt)?;
+        // A cached plan's statement reads no variable (Go's
+        // `cacheableChecker` refuses `*ast.VariableExpr`).
+        if dml_plan.is_none() {
+            self.bind_variables(&mut stmt)?;
+        }
         self.try_add_extra_limit(&mut stmt);
         // Only an allocating INSERT sets it; every other statement reports 0.
         self.vars.statement_insert_id = 0;
