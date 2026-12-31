@@ -1289,19 +1289,33 @@ func testNormalVisitInfo(t *testing.T) {
 		{
 			sql: "rename table t_old to t_new",
 			ans: []visitInfo{
+<<<<<<< HEAD
 				{mysql.AlterPriv, "test", "t_old", "", nil, false, nil, false},
 				{mysql.DropPriv, "test", "t_old", "", nil, false, nil, false},
 				{mysql.CreatePriv, "test", "t_new", "", nil, false, nil, false},
 				{mysql.InsertPriv, "test", "t_new", "", nil, false, nil, false},
+=======
+				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
+>>>>>>> 4ccbef0fb50 (planner: ignore local temporary tables for statements on normal objects (#75753))
 			},
 		},
 		{
 			sql: "alter table t_old rename to t_new",
 			ans: []visitInfo{
+<<<<<<< HEAD
 				{mysql.AlterPriv, "test", "t_old", "", nil, false, nil, false},
 				{mysql.DropPriv, "test", "t_old", "", nil, false, nil, false},
 				{mysql.CreatePriv, "test", "t_new", "", nil, false, nil, false},
 				{mysql.InsertPriv, "test", "t_new", "", nil, false, nil, false},
+=======
+				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
+>>>>>>> 4ccbef0fb50 (planner: ignore local temporary tables for statements on normal objects (#75753))
 			},
 		},
 		{

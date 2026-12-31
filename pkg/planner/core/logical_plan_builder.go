@@ -5003,6 +5003,11 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		}
 		b.anyColumnSelectVisitInfo = appendVisitInfo(b.anyColumnSelectVisitInfo, mysql.SelectPriv, dbName.L, tableInfo.Name.L, privilege.AnyColumn, authErr)
 	}
+<<<<<<< HEAD
+=======
+	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)
+	b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = len(b.buildingViewStack) > 0
+>>>>>>> 4ccbef0fb50 (planner: ignore local temporary tables for statements on normal objects (#75753))
 
 	if tbl.Type().IsVirtualTable() {
 		if tn.TableSample != nil {
@@ -5680,8 +5685,13 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 	b.visitInfo = append(originalVisitInfo, b.visitInfo...)
 	b.anyColumnSelectVisitInfo = append(originalAnyColumnSelectVisitInfo, b.anyColumnSelectVisitInfo...)
 
+<<<<<<< HEAD
 	if stmtCtx.InExplainStmt {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
+=======
+	if b.ctx.GetSessionVars().StmtCtx.InExplainStmt {
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, plannererrors.ErrViewNoExplain)
+>>>>>>> 4ccbef0fb50 (planner: ignore local temporary tables for statements on normal objects (#75753))
 	}
 
 	if len(tableInfo.Columns) != selectLogicalPlan.Schema().Len() {
@@ -7783,6 +7793,7 @@ func appendVisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl, col stri
 	})
 }
 
+<<<<<<< HEAD
 func appendMultiColumns2VisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl string, cols []*table.Column, err error) []visitInfo {
 	ret := vi
 	for _, col := range cols {
@@ -7795,6 +7806,18 @@ func appendMultiColumns2VisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, 
 		})
 	}
 	return ret
+=======
+// appendNormalTableVisitInfo is used when the name always refers to a normal table, view or sequence, even if there is
+// a local temporary table with the same name.
+func appendNormalTableVisitInfo(vi []visitInfo, priv mysql.PrivilegeType, db, tbl string, err error) []visitInfo {
+	return append(vi, visitInfo{
+		privilege:            priv,
+		db:                   db,
+		table:                tbl,
+		err:                  err,
+		ignoreLocalTempTable: true,
+	})
+>>>>>>> 4ccbef0fb50 (planner: ignore local temporary tables for statements on normal objects (#75753))
 }
 
 func getInnerFromParenthesesAndUnaryPlus(expr ast.ExprNode) ast.ExprNode {
