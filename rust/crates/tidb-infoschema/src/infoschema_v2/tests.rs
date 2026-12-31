@@ -1541,6 +1541,30 @@ fn readers_share_the_schema_image_and_a_mutation_copies_it() {
     assert!(reader.table_info_by_name("testDB", "test").is_some());
 }
 
+/// The statements over one image render their plans from one copy of it. A
+/// changed image, or one with a statement's own tables attached, never hands
+/// out a copy of what it was.
+#[test]
+fn an_image_shares_one_copy_until_it_changes() {
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut image = crate::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], vec![], vec![], 2);
+    image.set_schema_ts(42);
+    let copy = image.shared_copy();
+    assert!(Arc::ptr_eq(&copy, &image.shared_copy()));
+    assert!(!Arc::ptr_eq(&copy, &image.clone().shared_copy()));
+
+    image.set_schema_ts(43);
+    let later = image.shared_copy();
+    assert_eq!((copy.schema_ts(), later.schema_ts()), (42, 43));
+    assert!(Arc::ptr_eq(&later, &image.shared_copy()));
+
+    image.set_foreign_key_table_gone(10);
+    let attached = image.shared_copy();
+    assert!(!Arc::ptr_eq(&later, &attached));
+    assert!(attached.has_attached_parts() && !later.has_attached_parts());
+}
+
 /// Go `SessionExtendedInfoSchema.UpdateTableInfo` (`MdlTables`): the
 /// transaction's image reads the table it is given from then on, while its
 /// schema version -- the one the transaction pinned -- stays.

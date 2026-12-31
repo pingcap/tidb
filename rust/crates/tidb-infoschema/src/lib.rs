@@ -475,6 +475,19 @@ pub struct SessionExtendedInfoSchema {
     /// The foreign-key tables of this image the latest schema has no more
     /// ([`Self::set_foreign_key_table_gone`]).
     gone_foreign_key_tables: Vec<i64>,
+    /// [`Self::shared_copy`]'s.
+    shared_copy: SharedCopy,
+}
+
+/// The copy of an image its statements' plan renderings share. A clone of
+/// the image starts without one.
+#[derive(Debug, Default)]
+struct SharedCopy(std::sync::OnceLock<Arc<SessionExtendedInfoSchema>>);
+
+impl Clone for SharedCopy {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl SessionExtendedInfoSchema {
@@ -578,6 +591,58 @@ impl SessionExtendedInfoSchema {
         self.schema_mut().table_modes_present |= loaded.schema.table_modes_present;
     }
 
+    /// This image, for a reader that outlives the statement: every statement
+    /// keeps one to render its plan, so they share one copy, which counts
+    /// one reference where a clone counts each part all sessions share. An
+    /// image with parts attached for one statement is cloned.
+    #[must_use]
+    pub fn shared_copy(&self) -> Arc<Self> {
+        if self.has_attached_parts() {
+            return Arc::new(self.clone());
+        }
+        let copy = self.shared_copy.0.get_or_init(|| Arc::new(self.clone()));
+        if self.is_same_image(copy) { Arc::clone(copy) } else { Arc::new(self.clone()) }
+    }
+
+    /// Whether this image has more than the parts [`Self::is_same_image`]
+    /// compares.
+    fn has_attached_parts(&self) -> bool {
+        !(self.v2_steps.is_empty()
+            && self.local_temporary.is_empty()
+            && self.overlay_versions.is_none()
+            && self.mdl_policy_schemas.is_empty()
+            && self.mdl_tables.is_empty()
+            && self.gone_foreign_key_tables.is_empty())
+    }
+
+    /// Whether two images without attached parts read the same.
+    fn is_same_image(&self, other: &Self) -> bool {
+        // Every field is named: a new one belongs here or in
+        // `has_attached_parts`.
+        let Self {
+            v2_pins: _, // which tables were read, not what they are
+            v2_origin,
+            v2_steps: _,
+            schema,
+            names,
+            planner_view,
+            table_id_names,
+            local_temporary: _,
+            overlay_versions: _,
+            statistics_schemas,
+            mdl_policy_schemas: _,
+            mdl_tables: _,
+            gone_foreign_key_tables: _,
+            shared_copy: _,
+        } = self;
+        v2_origin.as_ref().map(Arc::as_ptr) == other.v2_origin.as_ref().map(Arc::as_ptr)
+            && Arc::ptr_eq(schema, &other.schema)
+            && Arc::ptr_eq(names, &other.names)
+            && Arc::ptr_eq(planner_view, &other.planner_view)
+            && Arc::ptr_eq(table_id_names, &other.table_id_names)
+            && Arc::ptr_eq(statistics_schemas, &other.statistics_schemas)
+    }
+
     #[cfg(test)]
     pub(crate) fn shares_schema_image_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.schema, &other.schema)
@@ -598,6 +663,9 @@ impl SessionExtendedInfoSchema {
 
     /// [`Self::schema_mut`] for a change no name's resolution depends on.
     fn same_names_schema_mut(&mut self) -> &mut InfoSchema {
+        // Released first: a copy that shares the schema would make this
+        // change copy it.
+        self.shared_copy = SharedCopy::default();
         let schema = Arc::make_mut(&mut self.schema);
         schema
     }
@@ -1099,6 +1167,7 @@ impl SessionExtendedInfoSchema {
             mdl_policy_schemas: Vec::new(),
             mdl_tables: Vec::new(),
             gone_foreign_key_tables: Vec::new(),
+            shared_copy: SharedCopy::default(),
         };
         catalog
     }

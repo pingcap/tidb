@@ -262,7 +262,7 @@ struct StatementPlanRenderer {
     /// that observation in place.
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
-    catalog: SessionExtendedInfoSchema,
+    catalog: std::sync::Arc<SessionExtendedInfoSchema>,
     /// The subqueries evaluated while the plan was built.
     scalar_subqueries: Vec<std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>>,
     /// The brief plan without runtime statistics, and with them.
@@ -320,7 +320,7 @@ fn process_plan_info_over(
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
         ctx: statement_context.for_deferred_rendering(),
         plan: std::sync::Arc::clone(&stored),
-        catalog: catalog.clone(),
+        catalog: catalog.shared_copy(),
         scalar_subqueries: statement_context
             .take_scalar_subqueries()
             .iter()

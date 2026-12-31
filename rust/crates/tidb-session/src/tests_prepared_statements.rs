@@ -1182,6 +1182,28 @@ fn a_cached_join_on_a_parameter_answers_each_execution() {
     }
 }
 
+/// The statements of a session keep one copy of its schema for their plan
+/// renderings, whatever they read or write, until a DDL gives it another.
+#[test]
+fn statements_share_the_schema_copy_their_plans_render_from() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int, key (k))");
+    tk.must_exec("insert into t values (1, 1), (2, 2)");
+    fn copy(tk: &mut crate::testkit::TestKit) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        tk.session().shared_catalog().lock().unwrap().shared_copy()
+    }
+    let first = copy(&mut tk);
+    for sql in ["begin", "update t set k = k + 1 where id = 1", "insert into t values (3, 3)", "delete from t where k = 3", "commit"] {
+        tk.must_exec(sql);
+        assert!(std::sync::Arc::ptr_eq(&first, &copy(&mut tk)), "{sql}");
+    }
+    tk.must_query("select k from t order by id").check(["2", "2"]);
+    assert!(std::sync::Arc::ptr_eq(&first, &copy(&mut tk)));
+    tk.must_exec("alter table t add column c int");
+    tk.must_query("select c from t where id = 1").check(["<nil>"]);
+    assert!(!std::sync::Arc::ptr_eq(&first, &copy(&mut tk)));
+}
+
 #[test]
 fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};
