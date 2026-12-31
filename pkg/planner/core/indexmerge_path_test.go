@@ -523,7 +523,12 @@ func TestIndexMergeRowCountBoundedByPartialPaths(t *testing.T) {
 		values = append(values, fmt.Sprintf("(%d,%d,%d,%d,'%s')", i, a, i, i, strings.Repeat("x", 200)))
 	}
 	tk.MustExec("insert into t values " + strings.Join(values, ","))
-	tk.MustExec("analyze table t")
+	// The insert returns once its primary key is committed, the other keys are committed in the
+	// background. ANALYZE skips the rows that are still locked, so repeat it until it sees them all.
+	require.Eventually(t, func() bool {
+		tk.MustExec("analyze table t")
+		return tk.MustQuery("show stats_meta where table_name = 't'").Rows()[0][5] == "2000"
+	}, 30*time.Second, 100*time.Millisecond)
 
 	// Each branch matches a single row out of the 1800 rows with a = 0, so the rows to look up
 	// can't be more than what the two partial paths read in total. The hint keeps IndexMerge in

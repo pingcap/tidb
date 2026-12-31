@@ -874,8 +874,9 @@ func (p *preprocessor) tableByName(tn *ast.TableName) (table.Table, error) {
 	sName := pmodel.NewCIStr(currentDB)
 	is := p.ensureInfoSchema()
 
-	// for 'SHOW CREATE VIEW/SEQUENCE ...' statement, ignore local temporary tables.
-	if p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence) {
+	// Cascades and some SHOW statements must resolve names without local temporary tables.
+	ignoreLocal := p.resolveCtx != nil && p.resolveCtx.IgnoreLocalTemporaryTables
+	if ignoreLocal || p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence) {
 		is = temptable.DetachLocalTemporaryTableInfoSchema(is)
 	}
 
