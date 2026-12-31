@@ -376,6 +376,8 @@ const (
 	ReqTypeDAG      = 103
 	ReqTypeAnalyze  = 104
 	ReqTypeChecksum = 105
+	// ReqTypeTiDBKill consumes a remote KILL authorization on a TiDB node.
+	ReqTypeTiDBKill = 106
 
 	ReqSubTypeBasic      = 0
 	ReqSubTypeDesc       = 10000

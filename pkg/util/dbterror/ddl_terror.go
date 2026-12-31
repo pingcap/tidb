@@ -557,6 +557,21 @@ var (
 	ErrForbiddenDDL = ClassDDL.NewStd(mysql.ErrForbiddenDDL)
 	// ErrAccessSystemDBRejected is returned when access system database is rejected.
 	ErrAccessSystemDBRejected = ClassDDL.NewStd(mysql.ErrAccessSysDBRejected)
+
+	// ErrAffinityTableGroupUnavailable is returned when affinity table groups cannot be used in this cluster.
+	ErrAffinityTableGroupUnavailable = ClassDDL.NewStd(mysql.ErrAffinityTableGroupUnavailable)
+	// ErrInvalidAffinityTableGroup is returned when the definition of an affinity table group is invalid.
+	ErrInvalidAffinityTableGroup = ClassDDL.NewStd(mysql.ErrInvalidAffinityTableGroup)
+	// ErrAffinityTableGroupIDBudget is returned when creating an affinity table group would exceed tidb_affinity_table_group_max_global_id.
+	ErrAffinityTableGroupIDBudget = ClassDDL.NewStd(mysql.ErrAffinityTableGroupIDBudget)
+	// ErrAffinityTableGroupInconsistent is returned when PD holds unexpected state for an affinity table group.
+	ErrAffinityTableGroupInconsistent = ClassDDL.NewStd(mysql.ErrAffinityTableGroupInconsistent)
+	// ErrAffinityTableGroupInUse is returned when dropping an affinity table group that has member tables.
+	ErrAffinityTableGroupInUse = ClassDDL.NewStd(mysql.ErrAffinityTableGroupInUse)
+	// ErrAffinityTableGroupSlotsUsedUp is returned when an affinity table group has no member slot left.
+	ErrAffinityTableGroupSlotsUsedUp = ClassDDL.NewStd(mysql.ErrAffinityTableGroupSlotsUsedUp)
+	// ErrAffinityTableGroupMember is returned when a definition or an operation is not allowed for a member table of an affinity table group.
+	ErrAffinityTableGroupMember = ClassDDL.NewStd(mysql.ErrAffinityTableGroupMember)
 )
 
 // ReorgRetryableErrCodes are the error codes that are retryable for reorganization.

@@ -604,6 +604,16 @@ func (*Checker) AlterPlacementPolicy(_ sessionctx.Context, _ *ast.AlterPlacement
 	panic("implement me")
 }
 
+// CreateAffinityTableGroup implements the DDL interface.
+func (d *Checker) CreateAffinityTableGroup(ctx sessionctx.Context, stmt *ast.CreateAffinityTableGroupStmt) error {
+	return d.realExecutor.CreateAffinityTableGroup(ctx, stmt)
+}
+
+// DropAffinityTableGroup implements the DDL interface.
+func (d *Checker) DropAffinityTableGroup(ctx sessionctx.Context, stmt *ast.DropAffinityTableGroupStmt) error {
+	return d.realExecutor.DropAffinityTableGroup(ctx, stmt)
+}
+
 // AddResourceGroup implements the DDL interface.
 // ResourceGroup do not affect the transaction.
 func (*Checker) AddResourceGroup(_ sessionctx.Context, _ *ast.CreateResourceGroupStmt) error {

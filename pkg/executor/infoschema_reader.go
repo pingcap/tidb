@@ -83,6 +83,7 @@ import (
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/servermemorylimit"
 	"github.com/pingcap/tidb/pkg/util/set"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/tikv/client-go/v2/tikv"
@@ -364,7 +365,9 @@ func (e *memtableRetriever) setDataForVariablesInfo(ctx sessionctx.Context) erro
 		if infoschema.SysVarHiddenForSem(ctx, sv.Name) {
 			continue
 		}
-		currentVal, err := ctx.GetSessionVars().GetSessionOrGlobalSystemVar(context.Background(), sv.Name)
+		// This memtable may be scanned concurrently with other operators (e.g. HashJoin/UNION)
+		// sharing the same SessionVars, so avoid lazily mutating SessionVars.systems.
+		currentVal, err := ctx.GetSessionVars().GetSessionOrGlobalSystemVarReadOnly(context.Background(), sv.Name)
 		if err != nil {
 			currentVal = ""
 		}
@@ -415,10 +418,14 @@ func (e *memtableRetriever) setDataForUserAttributes(ctx context.Context, sctx s
 	var filter privileges.UserAttrFilter
 	viewer := sctx.GetSessionVars().User
 	if viewer != nil {
+		user, host := viewer.Username, viewer.Hostname
+		if viewer.AuthUsername != "" || viewer.AuthHostname != "" {
+			user, host = viewer.AuthUsername, viewer.AuthHostname
+		}
 		filter = privileges.NewUserAttrFilter(
 			sctx.GetSessionVars().ActiveRoles,
-			viewer.Username,
-			viewer.Hostname,
+			user,
+			host,
 			privilege.GetPrivilegeManager(sctx),
 		)
 	}
@@ -2019,7 +2026,14 @@ func (e *memtableRetriever) setDataForProcessList(ctx sessionctx.Context) {
 func (e *memtableRetriever) setDataFromUserPrivileges(ctx sessionctx.Context) {
 	pm := privilege.GetPrivilegeManager(ctx)
 	// The results depend on the user querying the information.
-	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, ctx.GetSessionVars().User.Username, ctx.GetSessionVars().User.Hostname)
+	var user, host string
+	if u := ctx.GetSessionVars().User; u != nil {
+		user, host = u.Username, u.Hostname
+		if u.AuthUsername != "" || u.AuthHostname != "" {
+			user, host = u.AuthUsername, u.AuthHostname
+		}
+	}
+	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, user, host)
 }
 
 func (e *memtableRetriever) setDataForMetricTables() {
@@ -2631,6 +2645,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		return nil, err
 	}
 	checker := privilege.GetPrivilegeManager(sctx)
+	// Hide the address as TIDB_SERVERS_INFO does. On next-gen it can also be the address of a
+	// service node that all keyspaces share.
+	hideInstance := sem.IsEnabled() &&
+		(checker == nil || !checker.RequestDynamicVerification(sctx.GetSessionVars().ActiveRoles, "RESTRICTED_TABLES_ADMIN", false))
 
 	for _, chunkRow := range chunkRows {
 		dbName := chunkRow.GetString(0)
@@ -2666,7 +2684,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		if !chunkRow.IsNull(8) {
 			failReason = chunkRow.GetString(8)
 		}
-		instance := chunkRow.GetString(9)
+		var instance any
+		if !hideInstance {
+			instance = chunkRow.GetString(9)
+		}
 		var procID any
 		if !chunkRow.IsNull(10) {
 			procID = chunkRow.GetUint64(10)
@@ -3308,6 +3329,21 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 			return nil, err
 		}
 
+		// Prefer TiKV's tagged wait when the two snapshots overlap.
+		if len(r.lockWaits) > 0 && len(r.resolvingLocks) > 0 {
+			type waitEdge struct {
+				key            string
+				waiter, holder uint64
+			}
+			waits := make(map[waitEdge]struct{}, len(r.lockWaits))
+			for _, w := range r.lockWaits {
+				waits[waitEdge{string(w.Key), w.Txn, w.WaitForTxn}] = struct{}{}
+			}
+			r.resolvingLocks = slices.DeleteFunc(r.resolvingLocks, func(l txnlock.ResolvingLock) bool {
+				_, found := waits[waitEdge{string(l.Key), l.TxnID, l.LockTxnID}]
+				return found
+			})
+		}
 		r.batchRetrieverHelper.totalRows = len(r.lockWaits) + len(r.resolvingLocks)
 		r.batchRetrieverHelper.batchSize = 1024
 	}
@@ -3315,7 +3351,12 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 	var res [][]types.Datum
 
 	err := r.nextBatch(func(start, end int) error {
-		// Before getting rows, collect the SQL digests that needs to be retrieved first.
+		// TiKV waits precede resolver rows. Only TiKV waits in this batch have digests.
+		lockWaitsStart := min(start, len(r.lockWaits))
+		lockWaitsEnd := min(end, len(r.lockWaits))
+		lockWaits := r.lockWaits[lockWaitsStart:lockWaitsEnd]
+		resolvingLocks := r.resolvingLocks[start-lockWaitsStart : end-lockWaitsEnd]
+
 		var needDigest bool
 		var needSQLText bool
 		for _, c := range r.columns {
@@ -3328,8 +3369,8 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 
 		var digests []string
 		if needDigest || needSQLText {
-			digests = make([]string, end-start)
-			for i, lockWait := range r.lockWaits {
+			digests = make([]string, len(lockWaits))
+			for i, lockWait := range lockWaits {
 				digest, err := resourcegrouptag.DecodeResourceGroupTag(lockWait.ResourceGroupTag)
 				if err != nil {
 					// Ignore the error if failed to decode the digest from resource_group_tag. We still want to show
@@ -3360,15 +3401,7 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 
 		// Calculate rows.
 		res = make([][]types.Datum, 0, end-start)
-		// data_lock_waits contains both lockWaits (pessimistic lock waiting)
-		// and resolving (optimistic lock "waiting") info
-		// first we'll return the lockWaits, and then resolving, so we need to
-		// do some index calculation here
-		lockWaitsStart := min(start, len(r.lockWaits))
-		resolvingStart := start - lockWaitsStart
-		lockWaitsEnd := min(end, len(r.lockWaits))
-		resolvingEnd := end - lockWaitsEnd
-		for rowIdx, lockWait := range r.lockWaits[lockWaitsStart:lockWaitsEnd] {
+		for rowIdx, lockWait := range lockWaits {
 			row := make([]types.Datum, 0, len(r.columns))
 
 			for _, col := range r.columns {
@@ -3394,6 +3427,17 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 					row = append(row, types.NewDatum(lockWait.Txn))
 				case infoschema.DataLockWaitsColumnCurrentHoldingTrxID:
 					row = append(row, types.NewDatum(lockWait.WaitForTxn))
+				case infoschema.DataLockWaitsColumnRequestedLockMode:
+					var mode any
+					switch lockWait.GetRequestedLockMode() {
+					case deadlock.RequestedLockMode_Shared:
+						mode = "S"
+					case deadlock.RequestedLockMode_Exclusive:
+						mode = "X"
+					case deadlock.RequestedLockMode_Upgrade:
+						mode = "S->X"
+					}
+					row = append(row, types.NewDatum(mode))
 				case infoschema.DataLockWaitsColumnSQLDigest:
 					digest := digests[rowIdx]
 					if len(digest) == 0 {
@@ -3415,7 +3459,7 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 
 			res = append(res, row)
 		}
-		for _, resolving := range r.resolvingLocks[resolvingStart:resolvingEnd] {
+		for _, resolving := range resolvingLocks {
 			row := make([]types.Datum, 0, len(r.columns))
 
 			for _, col := range r.columns {
@@ -3706,7 +3750,41 @@ var tiflashTargetTableName = map[string]string{
 	"tiflash_indexes":  "dt_local_indexes",
 }
 
-func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases string, tidbTables string) ([][]types.Datum, error) {
+// escapeTiFlashStringLiteral escapes value as a SQL string literal for queries sent to TiFlash.
+// TiFlash's parser does not recognize MySQL's \Z escape for ASCII SUB (0x1a) and decodes it
+// as a literal 'Z', so rewrite that escape to \x1a.
+func escapeTiFlashStringLiteral(value string) string {
+	escaped := sqlescape.MustEscapeSQL("%?", value)
+	if !strings.ContainsRune(value, '\x1a') {
+		return escaped
+	}
+	var b strings.Builder
+	b.Grow(len(escaped) + 2)
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] == '\\' && i+1 < len(escaped) {
+			if escaped[i+1] == 'Z' {
+				b.WriteString(`\x1a`)
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(escaped[i+1])
+			}
+			i++
+			continue
+		}
+		b.WriteByte(escaped[i])
+	}
+	return b.String()
+}
+
+func escapeTiFlashStringList(values []string) string {
+	escaped := make([]string, len(values))
+	for i, value := range values {
+		escaped[i] = escapeTiFlashStringLiteral(value)
+	}
+	return strings.Join(escaped, ",")
+}
+
+func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases set.StringSet, tidbTables set.StringSet) ([][]types.Datum, error) {
 	maxCount := 1024
 	targetTable := tiflashTargetTableName[e.table.Name.L]
 
@@ -3714,13 +3792,23 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 	// Add filter for keyspace_id if tidb is running in the keyspace mode.
 	if keyspace.GetKeyspaceNameBySettings() != "" {
 		keyspaceID := uint32(sctx.GetStore().GetCodec().GetKeyspaceID())
-		filters = append(filters, fmt.Sprintf("keyspace_id=%d", keyspaceID))
+		filters = append(filters, sqlescape.MustEscapeSQL("keyspace_id=%?", keyspaceID))
 	}
 	if len(tidbDatabases) > 0 {
-		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", strings.ReplaceAll(tidbDatabases, "\"", "'")))
+		dbNames := make([]string, 0, len(tidbDatabases))
+		for db := range tidbDatabases {
+			dbNames = append(dbNames, db)
+		}
+		slices.Sort(dbNames)
+		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", escapeTiFlashStringList(dbNames)))
 	}
 	if len(tidbTables) > 0 {
-		filters = append(filters, fmt.Sprintf("tidb_table IN (%s)", strings.ReplaceAll(tidbTables, "\"", "'")))
+		tableNames := make([]string, 0, len(tidbTables))
+		for table := range tidbTables {
+			tableNames = append(tableNames, table)
+		}
+		slices.Sort(tableNames)
+		filters = append(filters, fmt.Sprintf("tidb_table IN (%s)", escapeTiFlashStringList(tableNames)))
 	}
 	sql := fmt.Sprintf("SELECT * FROM system.%s", targetTable)
 	if len(filters) > 0 {
@@ -4223,8 +4311,28 @@ func (e *memtableRetriever) setDataFromClusterIndexUsage(ctx context.Context, sc
 func (e *memtableRetriever) setDataFromPlanCache(_ context.Context, sctx sessionctx.Context, cluster bool) (err error) {
 	values := domain.GetDomain(sctx).GetInstancePlanCache().All()
 	rows := make([][]types.Datum, 0, len(values))
+	loginUser := sctx.GetSessionVars().User
+	hasProcessPriv := hasPriv(sctx, mysql.ProcessPriv)
+	userName, userHost := "", ""
+	if loginUser != nil {
+		userName = loginUser.AuthUsername
+		if userName == "" {
+			userName = loginUser.Username
+		}
+		userHost = loginUser.AuthHostname
+		if userHost == "" {
+			userHost = loginUser.Hostname
+		}
+	}
 	for _, v := range values {
 		pcv := v.(*plannercore.PlanCacheValue)
+		// A plan cache entry may contain the SQL text and parameter values of
+		// another user. Users without PROCESS should only see their own entries.
+		if !hasProcessPriv && loginUser != nil {
+			if pcv.ParseUser != userName || pcv.ParseHost != userHost {
+				continue
+			}
+		}
 
 		row := make([]types.Datum, 0, 16)
 		row = append(row, types.NewStringDatum(pcv.SQLDigest))

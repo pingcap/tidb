@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -805,4 +806,12 @@ func TestMaterializedViewShadowTableExpiration(t *testing.T) {
 			require.Equal(t, tc.expired, isMaterializedViewShadowTableExpired(tc.name, now))
 		})
 	}
+}
+
+// SetExecutorStateSyncerForTest isolates the submitting executor from the owner's state cache.
+func SetExecutorStateSyncerForTest(t *testing.T, d DDL, syncer serverstate.Syncer) {
+	e := d.(*ddl).executor
+	original := e.serverStateSyncer
+	e.serverStateSyncer = syncer
+	t.Cleanup(func() { e.serverStateSyncer = original })
 }

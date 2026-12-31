@@ -76,6 +76,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/txninfo"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -982,19 +983,40 @@ func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
 	if !vardef.EnableConnectionEventLog.Load() {
 		return
 	}
+	connType, _ := cc.connTypeAndTLSState()
+	var tlsVersion, cipherSuite string
+	// Read the TLS state even for a Unix socket connection: in Starter mode the
+	// gateway forwards its TLS state over the socket, and Ssl_version and
+	// Ssl_cipher report it as well.
+	if tlsState := cc.getTLSState(); tlsState != nil {
+		tlsVersion = tlsutil.VersionName(tlsState.Version)
+		cipherSuite = tlsutil.CipherSuiteName(tlsState.CipherSuite)
+	}
 	logutil.Logger(ctx).Info("connection event",
 		zap.String("event", event),
 		zap.Stringer("user", cc.getCtx().GetSessionVars().User),
-		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()))
+		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()),
+		zap.String("connectionType", connType),
+		zap.String("tlsVersion", tlsVersion),
+		zap.String("cipherSuite", cipherSuite))
+}
+
+// connTypeAndTLSState returns the connection type, and the TLS state when the
+// connection uses TLS (nil otherwise).
+func (cc *clientConn) connTypeAndTLSState() (string, *tls.ConnectionState) {
+	if cc.isUnixSocket {
+		return variable.ConnTypeUnixSocket, nil
+	}
+	if tlsState := cc.getTLSState(); tlsState != nil {
+		return variable.ConnTypeTLS, tlsState
+	}
+	return variable.ConnTypeSocket, nil
 }
 
 func (cc *clientConn) connectInfo() *variable.ConnectionInfo {
-	connType := variable.ConnTypeSocket
+	connType, tlsState := cc.connTypeAndTLSState()
 	sslVersion := ""
-	if cc.isUnixSocket {
-		connType = variable.ConnTypeUnixSocket
-	} else if tlsState := cc.getTLSState(); tlsState != nil {
-		connType = variable.ConnTypeTLS
+	if tlsState != nil {
 		sslVersionNum := tlsState.Version
 		switch sslVersionNum {
 		case tls.VersionTLS12:
@@ -1045,8 +1067,7 @@ func (s *Server) checkConnectionCount() error {
 
 // ShowProcessList implements the SessionManager interface.
 func (s *Server) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
-	maps.Copy(rs, s.GetUserProcessList())
+	rs := s.GetUserProcessList()
 	if s.dom != nil {
 		maps.Copy(rs, s.dom.SysProcTracker().GetSysProcessList())
 	}
@@ -1055,11 +1076,20 @@ func (s *Server) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
 
 // GetUserProcessList returns all process info that are created by user.
 func (s *Server) GetUserProcessList() map[uint64]*sessmgr.ProcessInfo {
+	// The first ShowProcess after a statement may compress its plan. Take a
+	// snapshot of the sessions so that work doesn't block connection changes.
 	s.rwlock.RLock()
-	defer s.rwlock.RUnlock()
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
+	sessions := make([]*TiDBContext, 0, len(s.clients))
 	for _, client := range s.clients {
-		if pi := client.ctx.ShowProcess(); pi != nil {
+		if ctx := client.getCtx(); ctx != nil {
+			sessions = append(sessions, ctx)
+		}
+	}
+	s.rwlock.RUnlock()
+
+	rs := make(map[uint64]*sessmgr.ProcessInfo, len(sessions))
+	for _, ctx := range sessions {
+		if pi := ctx.ShowProcess(); pi != nil {
 			rs[pi.ID] = pi
 		}
 	}
@@ -1143,6 +1173,23 @@ func (s *Server) GetProcessInfo(id uint64) (*sessmgr.ProcessInfo, bool) {
 	return conn.ctx.ShowProcess(), ok
 }
 
+// Metadata scans hold the connection registry lock. Avoid publishing a plan
+// for every session while connections are waiting to register or close.
+func (ctx *TiDBContext) processInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool) {
+	if ctx == nil || ctx.Session == nil {
+		return 0, nil, false
+	}
+	if provider, ok := ctx.Session.(interface {
+		ProcessInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool)
+	}); ok {
+		return provider.ProcessInfoIDAndStmtCtx()
+	}
+	if pi := ctx.ShowProcess(); pi != nil {
+		return pi.ID, pi.StmtCtx, true
+	}
+	return 0, nil, false
+}
+
 // GetConAttrs returns the connection attributes
 func (s *Server) GetConAttrs(user *auth.UserIdentity) map[uint64]map[string]string {
 	s.rwlock.RLock()
@@ -1157,8 +1204,8 @@ func (s *Server) GetConAttrs(user *auth.UserIdentity) map[uint64]map[string]stri
 				continue
 			}
 		}
-		if pi := client.ctx.ShowProcess(); pi != nil {
-			rs[pi.ID] = client.attrs
+		if id, _, ok := client.getCtx().processInfoIDAndStmtCtx(); ok {
+			rs[id] = client.attrs
 		}
 	}
 	return rs
@@ -1174,6 +1221,85 @@ func (s *Server) KillWithNormalCloseMsg(connectionID uint64, query bool, maxExec
 	s.kill(connectionID, query, maxExecutionTime, runaway, normalCloseMsg)
 }
 
+// KillRemote authorizes the target session and interrupts it if it is still current.
+func (s *Server) KillRemote(ctx context.Context, connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
+	return s.killAuthorizedSession(ctx, connectionID, query, sessmgr.NormalCloseMsgKillStmtFromRemote, authorize)
+}
+
+// KillLocalSQL authorizes and interrupts the target of a local SQL KILL.
+func (s *Server) KillLocalSQL(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
+	return s.killAuthorizedSession(context.Background(), connectionID, query, sessmgr.NormalCloseMsgKillStmt, authorize)
+}
+
+func (s *Server) killAuthorizedSession(ctx context.Context, connectionID uint64, query bool, normalCloseMsg string, authorize func(*auth.UserIdentity) error) error {
+	if authorize == nil {
+		return errors.New("KILL requires authorization")
+	}
+	s.rwlock.RLock()
+	conn := s.clients[connectionID]
+	s.rwlock.RUnlock()
+	if conn == nil {
+		if s.dom == nil || !s.dom.HasSysProcess(connectionID) {
+			return nil
+		}
+		if err := authorize(nil); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		killed, err := s.dom.KillSysProcessWithContext(ctx, connectionID)
+		if killed {
+			metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
+		}
+		return err
+	}
+
+	conn.ctx.RLock()
+	target := conn.ctx.TiDBContext
+	previous := conn.ctx.changeUserFrom
+	var identity auth.UserIdentity
+	if !query && previous != nil {
+		// KILL CONNECTION can interrupt the handshake. Check the last
+		// authenticated account, including its SEM restrictions.
+		identity = previous.authenticatedUser
+	} else if target != nil {
+		identity = target.authenticatedUser
+	}
+	conn.ctx.RUnlock()
+	if identity.AuthUsername == "" && identity.AuthHostname == "" {
+		return errors.New("KILL target has no authenticated session")
+	}
+
+	// Checking the target's privileges can load account data from the store.
+	if err := authorize(&identity); err != nil {
+		return err
+	}
+	killer, err := s.interruptAuthorizedSession(ctx, connectionID, conn, target, previous, query, normalCloseMsg)
+	if err != nil {
+		return err
+	}
+	killer.FinishResultSet()
+	return nil
+}
+
+func (s *Server) interruptAuthorizedSession(ctx context.Context, connectionID uint64, conn *clientConn, target, previous *TiDBContext, query bool, normalCloseMsg string) (*sqlkiller.SQLKiller, error) {
+	s.rwlock.RLock()
+	defer s.rwlock.RUnlock()
+	conn.ctx.RLock()
+	defer conn.ctx.RUnlock()
+	// CHANGE USER can finish authentication without replacing target again.
+	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target || conn.ctx.changeUserFrom != previous {
+		return nil, errors.New("KILL target session changed")
+	}
+	// The RPC can expire during authorization or while waiting for these locks.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
+	return s.signalKillLocked(conn, query, false, false, normalCloseMsg), nil
+}
+
 func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, runaway bool, normalCloseMsg string) {
 	logutil.BgLogger().Info("kill", zap.Uint64("conn", connectionID),
 		zap.Bool("query", query), zap.Bool("maxExecutionTime", maxExecutionTime), zap.Bool("runawayExceed", runaway))
@@ -1182,15 +1308,25 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	conn, ok := s.clients[connectionID]
-	if !ok && s.dom != nil {
-		s.dom.SysProcTracker().KillSysProcess(connectionID)
+	if !ok {
+		if s.dom != nil {
+			s.dom.SysProcTracker().KillSysProcess(connectionID)
+		}
 		return
 	}
 
+	conn.ctx.RLock()
+	killer := s.signalKillLocked(conn, query, maxExecutionTime, runaway, normalCloseMsg)
+	conn.ctx.RUnlock()
+	killer.FinishResultSet()
+}
+
+// signalKillLocked requires conn.ctx.RLock. Finish the result set after releasing it.
+func (s *Server) signalKillLocked(conn *clientConn, query, maxExecutionTime, runaway bool, normalCloseMsg string) *sqlkiller.SQLKiller {
 	if !query {
 		// Mark the client connection status as WaitShutdown, when clientConn.Run detect
 		// this, it will end the dispatch loop and exit.
-		conn.setStatus(connStatusWaitShutdown)
+		conn.setStatusLocked(connStatusWaitShutdown)
 		if conn.bufReadConn != nil {
 			// When attempting to 'kill connection' and TiDB is stuck in the network stack while writing packets,
 			// we can quickly exit the network stack and terminate the SQL execution by setting WriteDeadline.
@@ -1204,7 +1340,7 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			s.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, normalCloseMsg)
 		}
 	}
-	killQuery(conn, maxExecutionTime, runaway)
+	return signalQueryKill(conn, maxExecutionTime, runaway)
 }
 
 // UpdateTLSConfig implements the SessionManager interface.
@@ -1217,7 +1353,7 @@ func (s *Server) GetTLSConfig() *tls.Config {
 	return (*tls.Config)(atomic.LoadPointer(&s.tlsConfig))
 }
 
-func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
+func signalQueryKill(conn *clientConn, maxExecutionTime, runaway bool) *sqlkiller.SQLKiller {
 	sessVars := conn.ctx.GetSessionVars()
 	if runaway {
 		sessVars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
@@ -1227,7 +1363,7 @@ func killQuery(conn *clientConn, maxExecutionTime, runaway bool) {
 		sessVars.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 	}
 	conn.cancelDispatch()
-	sessVars.SQLKiller.FinishResultSet()
+	return &sessVars.SQLKiller
 }
 
 // KillSysProcesses kill sys processes such as auto analyze.
@@ -1249,11 +1385,13 @@ func (s *Server) KillAllConnections() {
 	s.rwlock.Lock()
 	defer s.rwlock.Unlock()
 	for _, conn := range s.clients {
-		conn.setStatus(connStatusShutdown)
+		conn.ctx.RLock()
+		conn.setStatusLocked(connStatusShutdown)
+		conn.ctx.RUnlock()
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
 		}
-		killQuery(conn, false, false)
+		signalQueryKill(conn, false, false).FinishResultSet()
 	}
 
 	s.KillSysProcesses()
@@ -1451,19 +1589,18 @@ func (s *Server) KillNonFlashbackClusterConn() {
 	s.rwlock.RLock()
 	connIDs := make([]uint64, 0, len(s.clients))
 	for _, client := range s.clients {
-		if client.ctx.Session != nil {
-			processInfo := client.ctx.Session.ShowProcess()
-			ddl, ok := processInfo.StmtCtx.GetPlan().(*core.DDL)
-			if !ok {
-				connIDs = append(connIDs, client.connectionID)
-				continue
-			}
-			_, ok = ddl.Statement.(*ast.FlashBackToTimestampStmt)
-			if !ok {
-				connIDs = append(connIDs, client.connectionID)
-				continue
+		ctx := client.getCtx()
+		if ctx == nil || ctx.Session == nil {
+			continue
+		}
+		if _, sc, _ := ctx.processInfoIDAndStmtCtx(); sc != nil {
+			if ddl, ok := sc.GetPlan().(*core.DDL); ok {
+				if _, flashback := ddl.Statement.(*ast.FlashBackToTimestampStmt); flashback {
+					continue
+				}
 			}
 		}
+		connIDs = append(connIDs, client.connectionID)
 	}
 	s.rwlock.RUnlock()
 	for _, id := range connIDs {
@@ -1477,9 +1614,9 @@ func (s *Server) GetStatusVars() map[uint64]map[string]string {
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]map[string]string)
 	for _, client := range s.clients {
-		if pi := client.ctx.ShowProcess(); pi != nil {
-			if connState := client.getTLSState(); connState != nil {
-				rs[pi.ID] = map[string]string{
+		if connState := client.getTLSState(); connState != nil {
+			if id, _, ok := client.getCtx().processInfoIDAndStmtCtx(); ok {
+				rs[id] = map[string]string{
 					"Ssl_cipher":  tlsutil.CipherSuiteName(connState.CipherSuite),
 					"Ssl_version": tlsutil.VersionName(connState.Version),
 				}

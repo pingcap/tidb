@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/ddl/resourcegroup"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/errctx"
@@ -169,6 +170,8 @@ type Executor interface {
 	AddResourceGroup(ctx sessionctx.Context, stmt *ast.CreateResourceGroupStmt) error
 	AlterResourceGroup(ctx sessionctx.Context, stmt *ast.AlterResourceGroupStmt) error
 	DropResourceGroup(ctx sessionctx.Context, stmt *ast.DropResourceGroupStmt) error
+	CreateAffinityTableGroup(ctx sessionctx.Context, stmt *ast.CreateAffinityTableGroupStmt) error
+	DropAffinityTableGroup(ctx sessionctx.Context, stmt *ast.DropAffinityTableGroupStmt) error
 	FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error
 	// RefreshMeta can only be called by BR during the log restore phase.
 	RefreshMeta(ctx sessionctx.Context, args *model.RefreshMetaArgs) error
@@ -194,6 +197,7 @@ type Executor interface {
 		cs ...CreateTableOption) error
 
 	// BatchCreateTableWithInfo is like CreateTableWithInfo, but can handle multiple tables.
+	// Member tables of an affinity table group are rejected; use CreateTableWithInfo instead.
 	BatchCreateTableWithInfo(ctx sessionctx.Context,
 		schema ast.CIStr,
 		info []*model.TableInfo,
@@ -217,8 +221,9 @@ type ExecutorForTest interface {
 
 // all fields are shared with ddl now.
 type executor struct {
-	sessPool    *sess.Pool
-	statsHandle *handle.Handle
+	serverStateSyncer serverstate.Syncer
+	sessPool          *sess.Pool
+	statsHandle       *handle.Handle
 
 	// startMode stores the start mode of the ddl executor, it's used to indicate
 	// whether the executor is responsible for auto ID rebase.
@@ -1254,6 +1259,12 @@ func (e *executor) createTableWithInfoJob(
 		}
 	}
 
+	// The general checks reject some of the definitions with less specific errors.
+	if tbInfo.IsAffinityTableGroupMember() {
+		if err := e.prepareAffinityTableGroupMember(ctx, schema, tbInfo, cfg.IDAllocated); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkTableInfoValidExtra(ctx.GetSessionVars().StmtCtx.ErrCtx(), ctx.GetStore(), dbName, tbInfo); err != nil {
 		return nil, err
 	}
@@ -1321,6 +1332,12 @@ func getSharedInvolvingSchemaInfo(info *model.TableInfo) []model.InvolvingSchema
 			Mode:   model.SharedInvolving,
 		})
 	}
+	if info.IsAffinityTableGroupMember() {
+		ret = append(ret, model.InvolvingSchemaInfo{
+			AffinityTableGroup: strings.ToLower(info.Affinity.GroupName),
+			Mode:               model.SharedInvolving,
+		})
+	}
 	return ret
 }
 
@@ -1373,6 +1390,9 @@ func (e *executor) createTableWithInfoPost(
 			return errors.Trace(err)
 		}
 		return nil
+	}
+	if tbInfo.IsAffinityTableGroupMember() {
+		e.warnFewAffinityTableGroupSlots(ctx, tbInfo)
 	}
 	preSplitAndScatterTable(ctx, e.store, tbInfo, scatterScope)
 	return nil
@@ -1430,6 +1450,9 @@ func (e *executor) BatchCreateTableWithInfo(ctx sessionctx.Context,
 		}
 		if jobItem == nil {
 			continue
+		}
+		if err := checkNotAffinityTableGroupMember(info, "batch creation"); err != nil {
+			return err
 		}
 
 		// if jobW.Type == model.ActionCreateTables, it is initialized
@@ -1534,7 +1557,8 @@ func (e *executor) CreatePlacementPolicyWithInfo(ctx sessionctx.Context, policy 
 // If `pi` is not nil, will only split region for `pi`, this is used when add partition.
 func preSplitAndScatter(ctx sessionctx.Context, store kv.Storage, tbInfo *model.TableInfo, parts []model.PartitionDefinition, scatterScope string) {
 	failpoint.InjectCall("preSplitAndScatter", scatterScope)
-	if tbInfo.TempTableType != model.TempTableNone {
+	// PD keeps the partitions of a group that have the same ordinal in one Region.
+	if tbInfo.TempTableType != model.TempTableNone || tbInfo.IsAffinityTableGroupMember() {
 		return
 	}
 	sp, ok := store.(kv.SplittableStore)
@@ -3375,6 +3399,9 @@ func (e *executor) TruncateTablePartition(ctx sessionctx.Context, ident ast.Iden
 	if meta.GetPartitionInfo() == nil {
 		return errors.Trace(dbterror.ErrPartitionMgmtOnNonpartitioned)
 	}
+	if err := checkNotAffinityTableGroupMember(meta, "TRUNCATE PARTITION"); err != nil {
+		return err
+	}
 
 	getTruncatedParts := func(pi *model.PartitionInfo) (*model.PartitionInfo, error) {
 		if spec.OnAllPartitions {
@@ -4098,6 +4125,10 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 	if err != nil {
 		return errors.Trace(err)
 	}
+	err = checkColumnReferencedByPartialCondition(tbl.Meta(), oldCol.Name)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	newCol := oldCol.Clone()
 	newCol.Name = newColName
@@ -4117,10 +4148,23 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 		return err
 	}
 
+	modifyType := model.ModifyTypeRenameOnly
+	if bctx == nil && metadef.IsSystemRelatedDB(ident.Schema.L) && e.serverStateSyncer != nil {
+		// Older DDL owners route ModifyTypeRenameOnly to reorg. Read live state
+		// because the submitting non-owner's upgrade cache can be stale.
+		stateInfo, err := e.serverStateSyncer.GetGlobalState(e.ctx)
+		if err != nil {
+			return err
+		}
+		if stateInfo.State == serverstate.StateUpgrading {
+			modifyType = model.ModifyTypeNone
+		}
+	}
 	args := &model.ModifyColumnArgs{
-		Column:        newCol,
-		OldColumnName: oldColName,
-		Position:      spec.Position,
+		Column:           newCol,
+		ModifyColumnType: modifyType,
+		OldColumnName:    oldColName,
+		Position:         spec.Position,
 	}
 	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
@@ -4564,6 +4608,9 @@ func (e *executor) AlterTableAffinity(ctx sessionctx.Context, ident ast.Ident, a
 	}
 
 	tblInfo := tb.Meta()
+	if err = checkNotAffinityTableGroupMember(tblInfo, "ALTER TABLE ... AFFINITY"); err != nil {
+		return err
+	}
 	if err = validateTableAffinity(tblInfo, affinity); err != nil {
 		return err
 	}
@@ -5360,6 +5407,9 @@ func (e *executor) TruncateTable(ctx sessionctx.Context, ti ast.Ident) error {
 	if tblInfo.IsView() || tblInfo.IsSequence() {
 		return infoschema.ErrTableNotExists.GenWithStackByArgs(schema.Name.O, tblInfo.Name.O)
 	}
+	if err := checkNotAffinityTableGroupMember(tblInfo, "TRUNCATE TABLE"); err != nil {
+		return err
+	}
 	if err := checkTableMaterializedViewConstraints(ctx.GetSessionVars(), tblInfo, "TRUNCATE TABLE"); err != nil {
 		return errors.Trace(err)
 	}
@@ -5786,7 +5836,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		IndexArgs: []*model.IndexArg{{
 			Unique:                  true,
 			IndexName:               indexName,
-			IndexPartSpecifications: indexPartSpecifications,
+			IndexPartSpecifications: bctx.resolvePreRenameIndexParts(indexPartSpecifications),
 			IndexOption:             indexOption,
 			SQLMode:                 sqlMode,
 			Global:                  false,
@@ -6662,6 +6712,8 @@ func validateTableAffinity(tblInfo *model.TableInfo, affinity *model.TableAffini
 	isPartitionTable := tblInfo.Partition != nil
 
 	switch affinity.Level {
+	case ast.TableAffinityLevelPartitionGroup:
+		// prepareAffinityTableGroupMember checks the definition against the group.
 	case ast.TableAffinityLevelTable:
 		if isPartitionTable {
 			return dbterror.ErrCannotSetAffinityOnTable.FastGenByArgs(
@@ -8633,6 +8685,9 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 					}
 				}
 			}
+			if historyJob.Warning != nil && (historyJob.Type == model.ActionAlterMaterializedViewRefresh || historyJob.Type == model.ActionAlterMaterializedViewLogPurge) {
+				sessVars.StmtCtx.AppendWarning(historyJob.Warning)
+			}
 			appendMultiChangeWarningsToOwnerCtx(ctx, historyJob)
 
 			logutil.DDLLogger().Info("DDL job is finished", zap.Int64("jobID", jobID))
@@ -8846,6 +8901,22 @@ func checkColumnReferencedByPartialCondition(t *model.TableInfo, colName ast.CIS
 		_, ic := model.FindIndexColumnByName(idx.AffectColumn, colName.L)
 		if ic != nil {
 			return dbterror.ErrModifyColumnReferencedByPartialCondition.GenWithStackByArgs(colName.O, idx.Name.O)
+		}
+		// Older versions folded constant partial predicates (such as IS [NOT] NULL on a NOT NULL
+		// column) when building AffectColumn, leaving it empty while ConditionExprString still
+		// references the column. Fall back to the condition AST so legacy metadata cannot bypass
+		// this check (for example, making the column nullable without rebuilding AffectColumn, or
+		// renaming/dropping it).
+		if idx.HasCondition() && len(idx.AffectColumn) == 0 {
+			expr, err := idx.ConditionExpr()
+			if err != nil {
+				return errors.Trace(err)
+			}
+			for _, col := range FindColumnNamesInExpr(expr) {
+				if col.Name.L == colName.L {
+					return dbterror.ErrModifyColumnReferencedByPartialCondition.GenWithStackByArgs(colName.O, idx.Name.O)
+				}
+			}
 		}
 	}
 

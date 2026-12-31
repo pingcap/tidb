@@ -91,7 +91,7 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	}
 
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.releaseResultEncoder()
 	if len(params) > 0 {
 		for i := range params {
 			data = data[0:4]
@@ -131,6 +131,23 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	return cc.flush(ctx)
 }
 
+// queryMetricSQLType returns statement's SQL type for metrics purposes.
+func queryMetricSQLType(stmt ast.StmtNode, stmtLabel string) string {
+	if _, ok := stmt.(*ast.SetOprStmt); ok {
+		return "Select"
+	}
+	return stmtLabel
+}
+
+// preparedQuerySQLType returns the SQL type of the prepared statement.
+func preparedQuerySQLType(stmt any) string {
+	prepared, ok := stmt.(*plannercore.PlanCacheStmt)
+	if !ok || prepared.PreparedAst == nil {
+		return ""
+	}
+	return queryMetricSQLType(prepared.PreparedAst.Stmt, prepared.PreparedAst.StmtType)
+}
+
 func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err error) {
 	defer trace.StartRegion(ctx, "HandleStmtExecute").End()
 	if len(data) < 9 {
@@ -140,11 +157,13 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	stmtID := binary.LittleEndian.Uint32(data[0:4])
 	pos += 4
 
-	stmt := cc.ctx.GetStatement(int(stmtID))
+	stmt := cc.ctx.stmts[int(stmtID)]
 	if stmt == nil {
 		return mysql.NewErr(mysql.ErrUnknownStmtHandler,
 			strconv.FormatUint(uint64(stmtID), 10), "stmt_execute")
 	}
+	prepared, _ := cc.ctx.GetSessionVars().GetPreparedStmtByID(stmtID)
+	cc.querySQLType = preparedQuerySQLType(prepared)
 
 	flag := data[pos]
 	pos++
@@ -177,7 +196,6 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 		paramTypes  []byte
 		paramValues []byte
 	)
-	cc.initInputEncoder(ctx)
 	numParams := stmt.NumParams()
 	args := make([]param.BinaryParam, numParams)
 	if numParams > 0 {
@@ -207,6 +225,7 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 
 		err = stmt.CheckLongDataSize()
 		if err == nil {
+			cc.initInputEncoder(ctx)
 			err = parseBinaryParams(args, stmt.BoundParams(), nullBitmaps, stmt.GetParamsType(), paramValues, cc.inputDecoder)
 		}
 		// This `.Reset` resets the arguments, so it's fine to just ignore the error (and the it'll be reset again in the following routine)
@@ -234,7 +253,7 @@ func (cc *clientConn) executePlanCacheStmt(ctx context.Context, stmt any, args [
 	cc.ctx.GetSessionVars().DurationParse = 0
 	ctx = execdetails.ContextWithInitializedExecDetails(ctx)
 
-	return cc.runStmtWithRetry(ctx, func(tiFlashErr error) (stmtRetrySafety, error) {
+	return cc.runStmtWithRetry(ctx, func(ctx context.Context, tiFlashErr error) (stmtRetrySafety, error) {
 		//nolint:forcetypeassert
 		safety, err := cc.executePreparedStmtAndWriteResult(ctx, stmt.(PreparedStatement), args, useCursor)
 		if tiFlashErr != nil {
@@ -351,8 +370,6 @@ func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatem
 	failpoint.Inject("avoidEagerCursorFetch", func() {
 		failpoint.Return(false, errors.New("failpoint avoids eager cursor fetch"))
 	})
-	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
 	// fetch all results of the resultSet, and stored them locally, so that the future `FETCH` command can read
 	// the rows directly to avoid running executor and accessing shared params/variables in the session
 	// NOTE: chunk should not be allocated from the connection allocator, which will reset after executing this command
@@ -435,6 +452,9 @@ func (cc *clientConn) writeExecuteResultWithCursor(ctx context.Context, stmt Pre
 	stmt.StoreResultSet(rs)
 	stmt.SetCursorActive(true)
 
+	// Both lazy and eager cursors need the current result charset.
+	cc.initResultEncoder(ctx)
+	defer cc.releaseResultEncoder()
 	if err = cc.writeColumnInfo(rs.Columns()); err != nil {
 		return err
 	}

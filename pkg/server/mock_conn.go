@@ -131,13 +131,12 @@ func CreateMockConn(t *testing.T, server *Server) MockConn {
 		extensions:   tc.GetExtensions(),
 	}
 	cc.SetCtx(tc)
-	cc.server.rwlock.Lock()
-	server.clients[cc.connectionID] = cc
-	cc.server.rwlock.Unlock()
 	tc.Session.SetSessionManager(server)
 	tc.Session.GetSessionVars().ConnectionInfo = cc.connectInfo()
 	err = tc.Session.Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil)
 	require.NoError(t, err)
+	tc.authenticatedUser = *tc.GetSessionVars().User
+	require.True(t, server.registerConn(cc))
 	return &mockConn{
 		clientConn: cc,
 		t:          t,

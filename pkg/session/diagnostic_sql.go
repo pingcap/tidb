@@ -244,6 +244,9 @@ func (c *diagnosticSQLChecker) Leave(node ast.Node) (proceed bool) {
 }
 
 var diagnosticSQLSideEffectFunctions = map[string]bool{
+	// Even checking an advisory lock can attempt an INSERT into mysql.advisory_locks in a pessimistic transaction.
+	ast.IsFreeLock:      true,
+	ast.IsUsedLock:      true,
 	ast.GetLock:         true,
 	ast.ReleaseLock:     true,
 	ast.ReleaseAllLocks: true,
