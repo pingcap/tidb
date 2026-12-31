@@ -12,24 +12,25 @@
 #   build             cargo build -p tidb-server --features nextgen --profile gate
 #   integrationtest   the cases split into 4 shards that run in parallel,
 #                     each on a cluster of its own (~30 min per shard)
-#   rust-pd           builds siddontang/rust-pd; the same 4 shards then also run
-#                     with it as the PD (pushes to the branch and manual runs)
+#   rust-pd           only when another repository calls this workflow
 #   report            one summary of all shards: passed, failed, why
 #
 # A case that fails, or gives no result, fails its shard and the run; the summary
-# lists the failed cases. Nothing on the rust-pd side fails the run.
+# lists the failed cases.
+#
+# rust-pd's repository calls this workflow with `tidb_ref`. Then the calling
+# repository is the one that is tested: its pd-server is built, the 4 shards run
+# with Go PD and again with it, and the run fails if a case that passes with Go PD
+# does not pass with rust-pd. All of that happens in the caller's repository, so
+# this one needs no access to it, and no secret. Only the job rust-pd has access to
+# the contents of the caller, and it runs nothing of this repository. The other jobs
+# get its binary.
 #
 # PD, TiKV and tikv-worker come from PingCAP's public OCI registry (anonymous,
 # no secret, so pull requests from forks run this too). The newest next-gen
 # builds there are from late 2025, older than the code under test, and the
 # recorded results were made with the classic kernel, so some cases cannot
 # pass here.
-#
-# siddontang/rust-pd is private and this repository is public, so:
-#   - the checkout needs the secret RUST_PD_DEPLOY_KEY, the private half of a
-#     read-only deploy key of siddontang/rust-pd. Without it only Go PD runs.
-#   - its source, cache, logs and compiler output (which quotes source) are not
-#     published, and the binary is encrypted before it becomes an artifact.
 name: multi-keyspace-nextgen-it
 
 on:
@@ -63,9 +64,16 @@ on:
       setup_sql:
         description: extra SQL run once before the cases (e.g. set global tidb_server_memory_limit = '4GB')
         default: ""
-      rust_pd_ref:
-        description: siddontang/rust-pd branch, tag or commit
-        default: main
+  workflow_call:
+    inputs:
+      tidb_ref:
+        description: siddontang/tidb branch, tag or commit whose tidb-server and tests run
+        type: string
+        required: true
+      tests:
+        description: cases to run, space-separated (empty = all)
+        type: string
+        default: ""
 
 concurrency:
   # A new push to a pull request replaces its running tests; manual runs never
@@ -73,8 +81,9 @@ concurrency:
   group: multi-keyspace-nextgen-it-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
+# Each job gets a token of the calling repository, so none may read there but rust-pd.
+# What the others check out is public.
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -82,7 +91,6 @@ env:
   OCI_HUB: https://us-docker.pkg.dev/v2/pingcap-testing-account/hub
   PD_TAG: ${{ inputs.pd_tag || 'master-next-gen_linux_amd64' }}
   TIKV_TAG: ${{ inputs.tikv_tag || 'v8.5.4-nextgen.202510.10_linux_amd64' }}
-  RUST_PD_REF: ${{ inputs.rust_pd_ref || 'main' }}
 
 jobs:
   build:
@@ -90,14 +98,20 @@ jobs:
     timeout-minutes: 90
     outputs:
       corpus: ${{ steps.corpus.outputs.pin }}
+      sha: ${{ steps.corpus.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.tidb_ref && 'siddontang/tidb' || github.repository }}
+          ref: ${{ inputs.tidb_ref }}
+          persist-credentials: false
       - name: Go commit whose tests run
         id: corpus
         run: |
           pin=$(cat rust/difftests/result-tests/testdata/gomaster/PIN)
           [[ "$pin" =~ ^[0-9a-f]{11,40}$ ]] || { echo "::error::PIN holds no commit: $pin"; exit 1; }
           echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
@@ -128,86 +142,58 @@ jobs:
           retention-days: 1
 
   rust-pd:
-    if: github.event_name != 'pull_request'
+    if: inputs.tidb_ref
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    continue-on-error: true
     outputs:
-      # Empty, so that only Go PD runs, unless the binary was built and uploaded.
-      impls: ${{ steps.upload.outputs.artifact-id && '["go", "rust"]' || '' }}
       sha: ${{ steps.build.outputs.sha }}
     steps:
-      - name: Access to siddontang/rust-pd
-        id: access
-        env:
-          DEPLOY_KEY: ${{ secrets.RUST_PD_DEPLOY_KEY }}
-        run: |
-          if [ -n "$DEPLOY_KEY" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice title=rust-pd skipped::the secret RUST_PD_DEPLOY_KEY (a read-only deploy key of siddontang/rust-pd) is not set; only Go PD runs"
-          fi
+      # The calling repository, at the commit that called.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.access.outputs.ready
         with:
-          repository: siddontang/rust-pd
-          ref: ${{ env.RUST_PD_REF }}
-          ssh-key: ${{ secrets.RUST_PD_DEPLOY_KEY }}
           persist-credentials: false
       - name: System packages
-        if: steps.access.outputs.ready
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       - name: Build pd-server
-        if: steps.access.outputs.ready
         id: build
-        env:
-          CARGO_TERM_COLOR: never # the grep below
         run: |
           rustup show active-toolchain || rustup toolchain install
           PD_GIT_HASH=$(git rev-parse HEAD)
-          export PD_GIT_HASH PD_GIT_BRANCH="$RUST_PD_REF"
-          if ! cargo build --release --locked --bin pd-server > "$RUNNER_TEMP/build.log" 2>&1; then
-            grep -E '^error' "$RUNNER_TEMP/build.log" | head -20 || true
-            echo "::error::rust-pd $PD_GIT_HASH does not build"
-            exit 1
-          fi
+          export PD_GIT_HASH PD_GIT_BRANCH="$GITHUB_REF_NAME"
+          cargo build --release --locked --bin pd-server
           target/release/pd-server -V
           echo "sha=$PD_GIT_HASH" >> "$GITHUB_OUTPUT"
-      - name: Encrypt pd-server
-        if: steps.access.outputs.ready
-        env:
-          DEPLOY_KEY: ${{ secrets.RUST_PD_DEPLOY_KEY }}
-        run: |
-          PASS=$(printf %s "$DEPLOY_KEY" | sha256sum | cut -d' ' -f1)
-          echo "::add-mask::$PASS"
-          export PASS
-          gzip -1 -c target/release/pd-server \
-            | openssl enc -aes-256-cbc -pbkdf2 -pass env:PASS -out "$RUNNER_TEMP/pd-server.gz.enc"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.access.outputs.ready
-        id: upload
         with:
-          name: rust-pd-server-encrypted
-          path: ${{ runner.temp }}/pd-server.gz.enc
+          name: rust-pd-server
+          path: target/release/pd-server
           retention-days: 1
 
   integrationtest:
     name: integrationtest${{ matrix.pd == 'rust' && '-rust-pd' || '' }} (${{ matrix.shard }})
     needs: [build, rust-pd]
-    # rust-pd is skipped on pull requests.
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    # rust-pd is skipped unless another repository calls.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.rust-pd.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
-    continue-on-error: ${{ matrix.pd == 'rust' }}
+    # For a caller, the report compares the two and decides.
+    continue-on-error: ${{ inputs.tidb_ref != '' }}
     strategy:
       fail-fast: false
       matrix:
-        pd: ${{ fromJSON(needs.rust-pd.outputs.impls || '["go"]') }}
+        pd: ${{ fromJSON(inputs.tidb_ref && '["go", "rust"]' || '["go"]') }}
         shard: [1, 2, 3, 4]
     env:
       PD_IMPL: ${{ matrix.pd }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.tidb_ref && 'siddontang/tidb' || github.repository }}
+          # What the job build built: `tidb_ref` may have moved since.
+          ref: ${{ inputs.tidb_ref && needs.build.outputs.sha }}
+          persist-credentials: false
       - name: System packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends psmisc mysql-client
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -240,19 +226,13 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: matrix.pd == 'rust'
         with:
-          name: rust-pd-server-encrypted
+          name: rust-pd-server
           path: ${{ runner.temp }}/rust-pd
-      - name: Decrypt rust-pd's pd-server
+      - name: rust-pd's pd-server
         if: matrix.pd == 'rust'
-        env:
-          DEPLOY_KEY: ${{ secrets.RUST_PD_DEPLOY_KEY }}
         run: |
-          PASS=$(printf %s "$DEPLOY_KEY" | sha256sum | cut -d' ' -f1)
-          echo "::add-mask::$PASS"
-          export PASS
           mkdir -p bin
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:PASS -in "$RUNNER_TEMP/rust-pd/pd-server.gz.enc" \
-            | gunzip > bin/pd-server.rust
+          mv "$RUNNER_TEMP/rust-pd/pd-server" bin/pd-server.rust
           chmod +x bin/pd-server.rust
           bin/pd-server.rust -V
       - name: Download PD, TiKV and tikv-worker
@@ -319,6 +299,10 @@ jobs:
           mine = sorted(shards[me])
           main = [c for c in mine if c not in last]
           tail = [c for c in mine if c in last]
+          # The report asks for a result of each of these.
+          result = pathlib.Path(os.environ["RUNNER_TEMP"], "result")
+          result.mkdir()
+          (result / f"plan-{os.environ['PD_IMPL']}-{me + 1}.txt").write_text("".join(c + "\n" for c in mine))
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"IT_CASES={' '.join(main)}\nIT_LAST={' '.join(tail)}\n")
           print(f"shard {me + 1}/{n}: {len(mine)} of {len(cases)} cases, ~{load[me]} s")
@@ -443,13 +427,12 @@ jobs:
           if [ "$PD_IMPL" = rust ]; then
             # rust-pd takes Go PD's flags but refuses this one, which a new cluster
             # does not need. It keeps its state in the bucket and reads the S3 identity
-            # from the environment; the wrapper gives it to rust-pd alone. What rust-pd
-            # prints stays on the runner.
+            # from the environment; the wrapper gives it to rust-pd alone.
             sed -i 's/ --force-new-cluster//' "$bootstrap"
             printf '\n[object-store]\nbucket = "next-gen-test"\nendpoint = "http://127.0.0.1:9000"\nregion = "us-east-1"\nprefix = "rust-pd"\nallow-http = true\n' \
               >> "$rt/configs/next-gen/pd.toml"
             (umask 077; printf 'export AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s\n' "$id" "$secret" > "$RUNNER_TEMP/rust-pd.env")
-            printf '#!/bin/sh\n. "%s"\nexec "%s" "$@" >> "%s" 2>&1\n' "$RUNNER_TEMP/rust-pd.env" "$GITHUB_WORKSPACE/bin/pd-server.rust" "$RUNNER_TEMP/rust-pd.txt" \
+            printf '#!/bin/sh\n. "%s"\nexec "%s" "$@" >> "%s" 2>&1\n' "$RUNNER_TEMP/rust-pd.env" "$GITHUB_WORKSPACE/bin/pd-server.rust" "$RUNNER_TEMP/rust-pd.log" \
               > "$GITHUB_WORKSPACE/bin/pd-server"
             chmod +x "$GITHUB_WORKSPACE/bin/pd-server"
           fi
@@ -544,8 +527,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/logs"
           cp "$RUNNER_TEMP"/*.out "$RUNNER_TEMP/rustfs.log" tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
           if [ "$PD_IMPL" = rust ]; then
-            rm -f "$RUNNER_TEMP"/logs/pd[0-9]*.log
-            grep -E '^\[FATAL\]|panicked at' "$RUNNER_TEMP/rust-pd.txt" | sort | uniq -c | head -5 | sed 's/^ */::warning title=rust-pd::/' || true
+            cp "$RUNNER_TEMP/rust-pd.log" "$RUNNER_TEMP/logs/" || true
+            grep -E '^\[FATAL\]|panicked at' "$RUNNER_TEMP/rust-pd.log" | sort | uniq -c | head -5 | sed 's/^ */::warning title=rust-pd::/' || true
           fi
           # Profiles tidb-server writes when its memory use crosses the alarm ratio.
           # (tarred: their directory names contain ':', which artifacts refuse).
@@ -583,7 +566,6 @@ jobs:
           merge-multiple: true
       - name: Summary
         env:
-          RUST_PD: ${{ contains(needs.rust-pd.outputs.impls, 'rust') }}
           RUST_PD_SHA: ${{ needs.rust-pd.outputs.sha }}
           CORPUS: ${{ needs.build.outputs.corpus }}
         run: |
@@ -591,9 +573,9 @@ jobs:
           import glob, os
           env = os.environ
           pds = {"go": f"Go PD `{env['PD_TAG']}`"}
-          if env["RUST_PD"] == "true":
-              pds["rust"] = f"rust-pd `{env['RUST_PD_SHA'][:10]}` ({env['RUST_PD_REF']})"
-          s, result, short = [], {}, {}
+          if env["RUST_PD_SHA"]:
+              pds["rust"] = f"rust-pd `{env['RUST_PD_SHA'][:10]}`"
+          s, result, faults, worse = [], {}, [], []
           for pd, label in pds.items():
               rows, shards = [], []
               for path in sorted(glob.glob(f"result/shard-{pd}-*.tsv")):
@@ -609,9 +591,14 @@ jobs:
                     "",
                     "| shard | cases | seconds |", "|---|---|---|"]
               s += [f"| {n} | {c} | {t} |" for n, c, t in shards]
-              if len(shards) < 4:
-                  short[pd] = len(shards)
-                  s += ["", f"**Only {len(shards)} of 4 shards produced results.**"]
+              # A shard that could not start has no plan.
+              plans = [open(path).read().split() for path in glob.glob(f"result/plan-{pd}-*.txt")]
+              lost = sorted({c for plan in plans for c in plan} - result[pd].keys())
+              if len(shards) < 4 or len(plans) < 4:
+                  faults.append(f"{pd}: only {min(len(shards), len(plans))} of 4 shards ran")
+              if lost:
+                  faults.append(f"{pd}: {len(lost)} cases without a result: {' '.join(lost)}")
+              s += [line for fault in faults if fault.startswith(f"{pd}:") for line in ("", f"**{fault}**")]
               if bad:
                   s += ["", f"<details><summary>{len(bad)} failed cases</summary>", "",
                         "| case | first error |", "|---|---|"]
@@ -621,17 +608,21 @@ jobs:
               name = "Go PD" if pd == "go" else "rust-pd"
               print(f"::notice title=next-gen integrationtest with {name}::{ok} of {len(rows)} cases passed ({len(bad)} failed)")
           if "rust" in pds:
-              both = sorted(result["go"].keys() & result["rust"].keys())
-              diff = [(c, result["go"][c], result["rust"][c]) for c in both if result["go"][c][1] != result["rust"][c][1]]
-              s += [f"### rust-pd against Go PD: {len(diff)} of {len(both)} cases differ", ""]
+              none = ["", "no result", "0", ""]
+              cases = sorted(result["go"].keys() | result["rust"].keys())
+              pairs = [(c, result["go"].get(c, none), result["rust"].get(c, none)) for c in cases]
+              diff = [p for p in pairs if p[1][1] != p[2][1]]
+              worse = [c for c, g, r in diff if g[1] == "ok"]
+              s += [f"### rust-pd against Go PD: {len(diff)} of {len(cases)} cases differ", ""]
               if diff:
                   s += ["| case | Go PD | rust-pd | first error |", "|---|---|---|---|"]
                   s += [f"| {c} | {g[1]} | {r[1]} | {(g[3] or r[3])[:200].replace('|', '/')} |" for c, g, r in diff]
           with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("\n".join(s) + "\n")
-          if "rust" in short:
-              print(f"::warning::rust-pd: only {short['rust']} of 4 shards produced results")
-          if "go" in short:
-              print(f"::error::only {short['go']} of 4 shards produced results")
+          for fault in faults:
+              print(f"::error::{fault}")
+          if worse:
+              print(f"::error title=Pass with Go PD, not with rust-pd::{len(worse)}: {' '.join(worse)}")
+          if faults or worse:
               raise SystemExit(1)
           PY
