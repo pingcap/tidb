@@ -767,9 +767,15 @@ func (cc *clientConn) handleAuthPlugin(ctx context.Context, resp *handshake.Resp
 	} else {
 		// MySQL 5.1 and older clients don't support authentication plugins.
 		logutil.Logger(ctx).Warn("Client without Auth Plugin support; Please upgrade client")
-		_, err := cc.checkAuthPlugin(ctx, resp)
+		newAuth, err := cc.checkAuthPlugin(ctx, resp)
 		if err != nil {
 			return err
+		}
+		if resp.AuthPlugin == mysql.AuthSocket {
+			// auth_socket needs nothing from the client: checkAuthPlugin returns
+			// the OS user of the Unix socket peer.
+			resp.Auth = newAuth
+			return nil
 		}
 		resp.AuthPlugin = mysql.AuthNativePassword
 	}
