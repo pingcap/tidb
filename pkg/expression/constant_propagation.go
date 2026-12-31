@@ -273,7 +273,7 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 	}
 	replaced := false
 	var args []Expression
-	if _, ok := unFoldableFunctions[sf.FuncName.L]; ok {
+	if isUnFoldableFunction(sf) {
 		return false, true, cond
 	}
 	if _, ok := inequalFunctions[sf.FuncName.L]; ok {

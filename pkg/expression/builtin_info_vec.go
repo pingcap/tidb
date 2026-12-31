@@ -351,25 +351,11 @@ func (b *builtinLastInsertIDSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk,
 }
 
 func (b *builtinLastInsertIDWithIDSig) vectorized() bool {
-	return true
+	return false
 }
 
 func (b *builtinLastInsertIDWithIDSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
-	vars, err := b.GetSessionVars(ctx)
-	if err != nil {
-		return err
-	}
-	if err := b.args[0].VecEvalInt(ctx, input, result); err != nil {
-		return err
-	}
-	i64s := result.Int64s()
-	for i := len(i64s) - 1; i >= 0; i-- {
-		if !result.IsNull(i) {
-			vars.SetLastInsertID(uint64(i64s[i]))
-			break
-		}
-	}
-	return nil
+	return errors.Errorf("not implemented")
 }
 
 func (b *builtinVersionSig) vectorized() bool {

@@ -1537,7 +1537,7 @@ func BuildNotNullExpr(ctx BuildContext, expr Expression) Expression {
 func IsRuntimeConstExpr(expr Expression) bool {
 	switch x := expr.(type) {
 	case *ScalarFunction:
-		if _, ok := unFoldableFunctions[x.FuncName.L]; ok {
+		if isUnFoldableFunction(x) {
 			return false
 		}
 		for _, arg := range x.GetArgs() {
@@ -1560,7 +1560,7 @@ func CheckNonDeterministic(e Expression) bool {
 	case *Constant, *Column, *CorrelatedColumn:
 		return false
 	case *ScalarFunction:
-		if _, ok := unFoldableFunctions[x.FuncName.L]; ok {
+		if isUnFoldableFunction(x) {
 			return true
 		}
 		if slices.ContainsFunc(x.GetArgs(), CheckNonDeterministic) {
@@ -1612,7 +1612,7 @@ func IsMutableEffectsExpr(expr Expression) bool {
 func IsImmutableFunc(expr Expression) bool {
 	switch x := expr.(type) {
 	case *ScalarFunction:
-		if _, ok := unFoldableFunctions[x.FuncName.L]; ok {
+		if isUnFoldableFunction(x) {
 			return false
 		}
 		if _, ok := mutableEffectsFunctions[x.FuncName.L]; ok {

@@ -79,6 +79,10 @@ var unFoldableFunctions = map[string]struct{}{
 	ast.ReleaseAllLocks: {},
 	ast.IsFreeLock:      {},
 	ast.IsUsedLock:      {},
+	// LAST_INSERT_ID(expr) mutates session state; folding it at plan time would
+	// overwrite the session value prematurely. The read-only 0-arg form
+	// LAST_INSERT_ID() is still folded, see isUnFoldableFunction.
+	ast.LastInsertId: {},
 }
 
 // DisableFoldFunctions stores functions which prevent child scope functions from being constant folded.
@@ -291,8 +295,22 @@ var mutableEffectsFunctions = map[string]struct{}{
 	ast.ReleaseAllLocks: {},
 	ast.IsFreeLock:      {},
 	ast.IsUsedLock:      {},
+	ast.LastInsertId:    {},
 	ast.AnyValue:        {},
 	ast.EmbedText:       {},
+}
+
+// isUnFoldableFunction reports whether the scalar function x cannot be folded
+// during constant folding. It is arity-aware for LAST_INSERT_ID: the 1-arg form
+// LAST_INSERT_ID(expr) has a side effect and must not be folded, while the 0-arg
+// form LAST_INSERT_ID() only reads the session value, which is fixed for the
+// statement, so it can be folded into a constant. Folding it keeps predicates
+// like `id = LAST_INSERT_ID()` usable for index range / point get access.
+func isUnFoldableFunction(x *ScalarFunction) bool {
+	if _, ok := unFoldableFunctions[x.FuncName.L]; !ok {
+		return false
+	}
+	return x.FuncName.L != ast.LastInsertId || len(x.GetArgs()) > 0
 }
 
 // IsFunctionSafeToReuse reports whether a lower-case function name can be reused
