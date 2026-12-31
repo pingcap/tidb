@@ -188,7 +188,8 @@ func buildMViewCompleteDeltaCompareMappings(target table.Table, groupKeyOffsets,
 				col.Name.O, col.Offset, len(publicCols),
 			)
 		}
-		if !isKey[col.Offset] {
+		// Match buildCompleteDiffPayloadEqExpr: a collation match does not imply identical key bytes.
+		if !isKey[col.Offset] || types.IsNonBinaryStr(&col.FieldType) {
 			compareIdx = append(compareIdx, writableIdx)
 			currentCompare = append(currentCompare, currentIDs[writableIdx])
 			recomputedCompare = append(recomputedCompare, recomputedIDs[writableIdx])

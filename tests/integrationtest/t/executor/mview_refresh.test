@@ -461,4 +461,37 @@ from t_mv_added_string group by g order by g;
 drop materialized view mv_added_string;
 drop materialized view log on t_mv_added_string;
 drop table t_mv_added_string;
+
+# FAST keeps the stored bytes for a matched group, including in the parent MLog.
+create table t_mv_key (id int primary key, g varchar(16) collate utf8mb4_bin);
+insert into t_mv_key values (1, 'a'), (2, null);
+create materialized view log on t_mv_key (g);
+create materialized view mv_key (g, cnt) as select g, count(*) from t_mv_key group by g;
+create materialized view log on mv_key (g, cnt);
+create materialized view mv_key_leaf (g, cnt) as select g, count(*) from mv_key where hex(g) = '61' group by g;
+insert into t_mv_key values (3, 'a '), (4, null), (5, 'b');
+refresh materialized view mv_key fast;
+select hex(g), cnt from mv_key order by hex(g);
+select hex(g), cnt, `_MLOG$_OLD_NEW` from `$mlog$mv_key` where g = 'a' order by `_MLOG$_OLD_NEW`;
+refresh materialized view mv_key_leaf fast;
+select hex(g), cnt from mv_key_leaf;
+
+# The final removal comes from 'a ', but the parent actually deletes 'a'.
+delete from t_mv_key where id = 1;
+refresh materialized view mv_key fast;
+delete from t_mv_key where id = 3;
+refresh materialized view mv_key fast;
+select hex(g), cnt from `$mlog$mv_key` where `_MLOG$_DML_TYPE` = 'D';
+refresh materialized view mv_key_leaf fast;
+select count(*) from mv_key_leaf;
+
+# COMPLETE DELTA APPLY also updates a nullable string key when only its bytes change.
+update t_mv_key set g = 'b ' where id = 5;
+refresh materialized view mv_key complete delta apply;
+select hex(g), cnt from mv_key order by hex(g);
+drop materialized view mv_key_leaf;
+drop materialized view log on mv_key;
+drop materialized view mv_key;
+drop materialized view log on t_mv_key;
+drop table t_mv_key;
 set tidb_mview_enable = off;

@@ -2649,6 +2649,37 @@ func TestMaterializedViewRefreshWithAsyncModeComplete(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshCompleteDeltaApply(t *testing.T) {
+	t.Run("string_group_key", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t (g varchar(16) collate utf8mb4_general_ci not null, n int not null)")
+		tk.MustExec("insert into t values ('a', 10)")
+		tk.MustExec("create materialized view log on t (g, n)")
+		tk.MustExec("create materialized view mv (g, c, s) as select g, count(*), sum(n) from t group by g")
+		tk.MustExec("create index idx_c on mv (c)")
+		tk.MustExec("create materialized view log on mv (g, c, s)")
+		tk.MustExec("create materialized view leaf (g, c) as select g, count(*) from mv where hex(g) = '61' group by g")
+
+		// Only the bytes of the group key change. The aggregate values stay the same.
+		tk.MustExec("update t set g = 'A'")
+		tk.MustExec("refresh materialized view mv complete delta apply")
+		tk.MustQuery("select hex(g), c, s from mv").Check(testkit.Rows("41 1 10"))
+		tk.MustQuery("select hex(g) from mv use index (idx_c) where c = 1").Check(testkit.Rows("41"))
+		tk.MustQuery("select hex(g), `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `$mlog$mv` order by `_MLOG$_OLD_NEW`").
+			Check(testkit.Rows("61 D -1", "41 I 1"))
+		tk.MustExec("refresh materialized view leaf fast")
+		tk.MustQuery("select count(*) from leaf").Check(testkit.Rows("0"))
+
+		tk.MustExec("refresh materialized view mv complete delta apply")
+		tk.MustQuery("select count(*) from `$mlog$mv`").Check(testkit.Rows("2"))
+
+		// FAST retains the existing key for 'a' and takes the delta key for the new group.
+		tk.MustExec("insert into t values ('a', 20), ('b', 30)")
+		tk.MustExec("refresh materialized view mv fast")
+		tk.MustQuery("select hex(g), c, s from mv order by g").Check(testkit.Rows("41 2 30", "62 1 30"))
+	})
+
 	t.Run("basic", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := newMViewTestKit(t, store)

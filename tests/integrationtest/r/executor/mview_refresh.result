@@ -558,4 +558,47 @@ g	count(*)	hex(min(v))	hex(max(v))	hex(min(padded))	hex(max(padded))
 drop materialized view mv_added_string;
 drop materialized view log on t_mv_added_string;
 drop table t_mv_added_string;
+create table t_mv_key (id int primary key, g varchar(16) collate utf8mb4_bin);
+insert into t_mv_key values (1, 'a'), (2, null);
+create materialized view log on t_mv_key (g);
+create materialized view mv_key (g, cnt) as select g, count(*) from t_mv_key group by g;
+create materialized view log on mv_key (g, cnt);
+create materialized view mv_key_leaf (g, cnt) as select g, count(*) from mv_key where hex(g) = '61' group by g;
+insert into t_mv_key values (3, 'a '), (4, null), (5, 'b');
+refresh materialized view mv_key fast;
+select hex(g), cnt from mv_key order by hex(g);
+hex(g)	cnt
+NULL	2
+61	2
+62	1
+select hex(g), cnt, `_MLOG$_OLD_NEW` from `$mlog$mv_key` where g = 'a' order by `_MLOG$_OLD_NEW`;
+hex(g)	cnt	_MLOG$_OLD_NEW
+61	1	-1
+61	2	1
+refresh materialized view mv_key_leaf fast;
+select hex(g), cnt from mv_key_leaf;
+hex(g)	cnt
+61	1
+delete from t_mv_key where id = 1;
+refresh materialized view mv_key fast;
+delete from t_mv_key where id = 3;
+refresh materialized view mv_key fast;
+select hex(g), cnt from `$mlog$mv_key` where `_MLOG$_DML_TYPE` = 'D';
+hex(g)	cnt
+61	1
+refresh materialized view mv_key_leaf fast;
+select count(*) from mv_key_leaf;
+count(*)
+0
+update t_mv_key set g = 'b ' where id = 5;
+refresh materialized view mv_key complete delta apply;
+select hex(g), cnt from mv_key order by hex(g);
+hex(g)	cnt
+NULL	2
+6220	1
+drop materialized view mv_key_leaf;
+drop materialized view log on mv_key;
+drop materialized view mv_key;
+drop materialized view log on t_mv_key;
+drop table t_mv_key;
 set tidb_mview_enable = off;
