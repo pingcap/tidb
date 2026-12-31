@@ -137,9 +137,22 @@ func TestTopNCostFactorAppliedOnce(t *testing.T) {
 		require.InEpsilon(t, baseRoot*0.1, root, 0.01, query)
 	}
 
+	// The copy below an IndexMerge reader is costed with the task type of the reader. It is still
+	// a copy of the root TopN above the reader.
+	tk.MustExec("create table tm(a int, b int, c int, d int, primary key (a), key(b), key(c))")
+	tk.MustExec("insert into tm values (1,1,1,1),(2,2,2,2),(3,3,3,3),(4,4,4,4),(5,5,5,5)")
+	tk.MustExec("analyze table tm")
+	const mergeQuery = "select /*+ use_index_merge(tm, b, c) */ * from tm where b = 1 or c = 2 order by d limit 1"
+	tk.MustHavePlan(mergeQuery, "IndexMerge")
+	mergeRoot, mergeCop := costs(mergeQuery, "1")
+	require.Positive(t, mergeRoot, "expected a root TopN above the IndexMerge reader")
+	root, cop := costs(mergeQuery, "10")
+	require.InEpsilon(t, mergeRoot*10, root, 0.01)
+	require.InEpsilon(t, mergeCop, cop, 0.01)
+
 	const windowQuery = "select * from (select a, row_number() over (partition by a order by c) rn from t) x where rn <= 1"
 	baseRoot, baseCop := costs(windowQuery, "1")
 	require.Equal(t, float64(-1), baseRoot, "a derived TopN must not have a root TopN")
-	_, cop := costs(windowQuery, "10")
+	_, cop = costs(windowQuery, "10")
 	require.InEpsilon(t, baseCop*10, cop, 0.01)
 }
