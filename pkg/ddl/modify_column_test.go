@@ -884,11 +884,13 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		// A recast using the updating session's clock must be distinguishable from backfill.
 		tk2.MustExec("set time_zone = '+08:00'")
 		tk2.MustExec("set timestamp = 1234567890")
+		var updateErr error
 		var fired atomic.Bool
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", func() {
 			if fired.Swap(true) {
 				return
 			}
+			_, updateErr = tk2.Exec("update t set c = null, n = n + 1 where id = 1")
 			for _, sql := range []string{"update t set n = 1 where id = 1", "update ignore t set n = 2 where id = 1"} {
 				if _, err := tk2.Exec(sql); err != nil {
 					t.Errorf("%s failed: %v", sql, err)
@@ -897,6 +899,7 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		})
 		tk.MustExec("alter table t modify column c timestamp not null")
 		require.True(t, fired.Load())
+		require.EqualError(t, updateErr, "[table:1048]Column 'c' cannot be null")
 		tk.MustExec("admin check table t")
 		tk.MustQuery("select n, c between @start and current_timestamp from t where id = 1").Check(testkit.Rows("2 1"))
 	})

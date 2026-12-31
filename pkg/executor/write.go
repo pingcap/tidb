@@ -102,9 +102,8 @@ func updateRecord(
 
 	// changed, handleChanged indicated whether row/handle is changed
 	changed, handleChanged := false, false
-	// onUpdateNeedModify is for "UPDATE SET ts_field = old_value".
-	// If the on-update-now timestamp field is explicitly set, we don't need to update it again.
-	onUpdateNeedModify := make(map[int]bool)
+	// ON UPDATE and NULL checks need to distinguish explicit assignments from untouched columns.
+	explicitlyAssigned := make(map[int]bool)
 
 	// We can iterate on public columns not writable columns,
 	// because all of them are sorted by their `Offset`, which
@@ -118,15 +117,13 @@ func updateRecord(
 			return nil
 		}
 
-		// modified[i] == false means this on-update-now field is not explicited set.
-		if mysql.HasOnUpdateNowFlag(col.GetFlag()) {
-			onUpdateNeedModify[i] = !modified[i]
-		}
-
 		// We should use binary collation to compare datum, otherwise the result will be incorrect.
 		cmp, err := newData[i].Compare(sc.TypeCtx(), &oldData[i], collate.GetBinaryCollator())
 		if err != nil {
 			return err
+		}
+		if modified[i] && (cmp == 0 || mysql.HasOnUpdateNowFlag(col.GetFlag())) {
+			explicitlyAssigned[i] = true
 		}
 		modified[i] = cmp != 0
 		if cmp != 0 {
@@ -189,7 +186,7 @@ func updateRecord(
 	// Step 3: fill values into on-update-now fields.
 	for i, col := range t.Cols() {
 		var err error
-		if mysql.HasOnUpdateNowFlag(col.GetFlag()) && onUpdateNeedModify[i] {
+		if mysql.HasOnUpdateNowFlag(col.GetFlag()) && !explicitlyAssigned[i] {
 			newData[i], err = expression.GetTimeValue(sctx.GetExprCtx(), strings.ToUpper(ast.CurrentTimestamp), col.GetType(), col.GetDecimal(), nil)
 			modified[i] = true
 			// For update statement, evalBuffer is initialized on demand.
@@ -261,7 +258,7 @@ func updateRecord(
 
 	for i, col := range t.Cols() {
 		// PreventNullInsertFlag allows an existing NULL to survive an unrelated update.
-		if !modified[i] && !mysql.HasNotNullFlag(col.GetFlag()) {
+		if !modified[i] && !explicitlyAssigned[i] && !mysql.HasNotNullFlag(col.GetFlag()) {
 			continue
 		}
 		wasNull := newData[i].IsNull()
