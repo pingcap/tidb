@@ -1678,7 +1678,7 @@ func inheritStatsFromBottomElemForIndexJoinInner(p base.PhysicalPlan, indexJoinI
 	// indexJoinInfo != nil means the child Task comes from an index join inner side.
 	// !isIndexJoin means the childTask only be passed through to indexJoin as an END.
 	if !isIndexJoin && indexJoinInfo != nil {
-		switch p.(type) {
+		switch v := p.(type) {
 		case *physicalop.PhysicalSelection:
 			// todo: for simplicity, we can just inherit it from child.
 			// scale(1) means a cloned stats information same as the input stats.
@@ -1686,9 +1686,18 @@ func inheritStatsFromBottomElemForIndexJoinInner(p base.PhysicalPlan, indexJoinI
 		case *physicalop.PhysicalProjection:
 			// mainly about the rowEst, proj doesn't change that.
 			p.SetStats(stats.Scale(p.SCtx().GetSessionVars(), 1))
-		case *physicalop.PhysicalHashAgg, *physicalop.PhysicalStreamAgg:
-			// todo: for simplicity, we can just inherit it from child.
-			p.SetStats(stats.Scale(p.SCtx().GetSessionVars(), 1))
+		case *physicalop.PhysicalHashAgg:
+			factor := 1.0
+			if v.IndexJoinReductionFactor > 0 {
+				factor = v.IndexJoinReductionFactor
+			}
+			p.SetStats(stats.Scale(p.SCtx().GetSessionVars(), factor))
+		case *physicalop.PhysicalStreamAgg:
+			factor := 1.0
+			if v.IndexJoinReductionFactor > 0 {
+				factor = v.IndexJoinReductionFactor
+			}
+			p.SetStats(stats.Scale(p.SCtx().GetSessionVars(), factor))
 		case *physicalop.PhysicalUnionScan:
 			// todo: for simplicity, we can just inherit it from child.
 			p.SetStats(stats.Scale(p.SCtx().GetSessionVars(), 1))

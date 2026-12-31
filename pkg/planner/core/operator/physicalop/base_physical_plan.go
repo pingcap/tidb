@@ -411,6 +411,13 @@ func admitIndexJoinProp(child, prop *property.PhysicalProperty) *property.Physic
 	return child
 }
 
+func aggIndexJoinReductionFactor(la *logicalop.LogicalAggregation) float64 {
+	if la != nil && la.StatsInfo() != nil && la.StatsInfo().RowCount > 0 && la.InputCount > la.StatsInfo().RowCount {
+		return la.StatsInfo().RowCount / la.InputCount
+	}
+	return 0
+}
+
 // admitIndexJoinPropForAgg is admitIndexJoinProp for an aggregation on the inner side of an
 // index join. The join's other conditions in IndexJoinProp are only used to build runtime
 // ranges (e.g. `a.c2 > t1.c2` on index(c1, c2)). A range on a column that is not a direct
@@ -419,7 +426,16 @@ func admitIndexJoinProp(child, prop *property.PhysicalProperty) *property.Physic
 // aggregation, and equality-only access paths remain available.
 func admitIndexJoinPropForAgg(child, prop *property.PhysicalProperty, la *logicalop.LogicalAggregation) *property.PhysicalProperty {
 	child = admitIndexJoinProp(child, prop)
-	if child == nil || child.IndexJoinProp == nil || len(child.IndexJoinProp.OtherConditions) == 0 {
+	if child == nil || child.IndexJoinProp == nil {
+		return child
+	}
+	// AvgInnerRowCnt above the aggregation reflects post-aggregation rows per outer
+	// row. Scale it up by the aggregation reduction ratio so probe-side scans and
+	// pre-aggregation operators estimate pre-aggregation row counts.
+	if factor := aggIndexJoinReductionFactor(la); factor > 0 && child.IndexJoinProp.AvgInnerRowCnt > 0 {
+		child.IndexJoinProp.AvgInnerRowCnt /= factor
+	}
+	if len(child.IndexJoinProp.OtherConditions) == 0 {
 		return child
 	}
 	groupByCols := make(map[int64]struct{}, len(la.GroupByItems))
