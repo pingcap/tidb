@@ -36,6 +36,23 @@ show create table t;
 alter table t partition by key(a) partitions 5;
 show create table t;
 
+# Issue #74862: Reject unsupported SYSTEM_TIME partitioning in ALTER TABLE.
+DROP TABLE IF EXISTS t_system_time_alter;
+
+CREATE TABLE t_system_time_alter (
+    a INT PRIMARY KEY
+) PARTITION BY HASH(a) PARTITIONS 2;
+
+SHOW CREATE TABLE t_system_time_alter;
+
+--error 8200
+ALTER TABLE t_system_time_alter
+PARTITION BY SYSTEM_TIME (PARTITION p0 CURRENT);
+
+SHOW CREATE TABLE t_system_time_alter;
+
+DROP TABLE t_system_time_alter;
+
 # Related issue TiDB#50972, partition expression should ignore schema and table name when restore
 drop table if exists test.issue50972_1, test.issue50972_2, test.issue50972_3;
 CREATE TABLE test.issue50972_1 (id1 int) PARTITION BY HASH( test.issue50972_1.id1 ) PARTITIONS 4;

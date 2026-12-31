@@ -3013,6 +3013,11 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	if err = checkBaseTableMaterializedViewDependencyConstraints(t.Meta(), "ALTER TABLE ... PARTITION BY"); err != nil {
 		return err
 	}
+	if spec.Partition != nil && spec.Partition.Tp == ast.PartitionTypeSystemTime {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			"ALTER TABLE ... PARTITION BY SYSTEM_TIME is not supported",
+		)
+	}
 
 	meta := t.Meta().Clone()
 	if isSystemTableInNextGen(schema.Name.L, meta.Name.L) {
