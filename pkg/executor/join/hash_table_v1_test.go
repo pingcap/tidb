@@ -182,6 +182,8 @@ func BenchmarkGetMatchedRowsAndPtrs(b *testing.B) {
 				chk.AppendInt64(0, 1)
 			}
 			h := &HashContext{AllTypes: fields, KeyColIdx: []int{0}}
+			h.useIntKey = canCompareIntKeys(fields, fields)
+			require.True(b, h.useIntKey)
 			rc := newHashRowContainer(mock.NewContext(), h, fields)
 			b.Cleanup(func() { require.NoError(b, rc.Close()) })
 			require.NoError(b, rc.PutChunk(chk, nil))
@@ -270,6 +272,8 @@ func TestMatchSingleIntegerJoinKey(t *testing.T) {
 		rc := &hashRowContainer{sc: sc, hCtx: build}
 		for pi, p := range fields {
 			probe := &HashContext{AllTypes: fields[pi : pi+1], KeyColIdx: []int{pi}}
+			build.useIntKey = canCompareIntKeys(build.AllTypes, probe.AllTypes)
+			require.Equal(t, (bi == 2) == (pi == 2), build.useIntKey)
 			for i := range chk.NumRows() {
 				for j := range chk.NumRows() {
 					br, pr := chk.GetRow(i), chk.GetRow(j)
