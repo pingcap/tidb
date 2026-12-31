@@ -71,6 +71,7 @@ func TestOptimizerPrefixContainIndex(t *testing.T) {
 	tk.MustExec(`use test`)
 	tk.MustExec(`create table t1 (a int, b int, c int, d int, key(a), key(b, c))`)
 	tk.MustExec(`create table t2 (a int, b int, c int, d int, key(a, b, c, d), key(d, c, b, a))`)
+	tk.MustExec(`create table t3 (a varchar(64), b varchar(64), c varchar(64), d int, key(a(1)), key(b(64)), key(d, c(6)))`)
 	opt := indexadvisor.NewOptimizer(tk.Session())
 
 	check := func(expected bool, tableName string, columns ...string) {
@@ -94,6 +95,11 @@ func TestOptimizerPrefixContainIndex(t *testing.T) {
 	check(false, "t2", "b")
 	check(false, "t2", "b", "a")
 	check(false, "t2", "b", "a", "c")
+	// An index on a column prefix doesn't contain an index on the full column.
+	check(false, "t3", "a")
+	check(true, "t3", "b")
+	check(true, "t3", "d")
+	check(false, "t3", "d", "c")
 }
 
 func TestOptimizerPossibleColumns(t *testing.T) {

@@ -143,7 +143,9 @@ func (opt *optimizerImpl) PrefixContainIndex(idx Index) (bool, error) {
 		}
 		prefixMatched := true
 		for i, idxCol := range idx.Columns {
-			if tblIndex.Meta().Columns[i].Name.L != strings.ToLower(idxCol.ColumnName) {
+			tblIdxCol := tblIndex.Meta().Columns[i]
+			// An index on a column prefix can't replace an index on the full column.
+			if tblIdxCol.Name.L != strings.ToLower(idxCol.ColumnName) || tblIdxCol.Length != types.UnspecifiedLength {
 				prefixMatched = false
 				break
 			}
