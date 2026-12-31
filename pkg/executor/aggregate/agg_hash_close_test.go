@@ -17,11 +17,14 @@ package aggregate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/executor/aggfuncs"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -31,18 +34,19 @@ import (
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/murmur3"
 )
 
-type testPanicAction struct {
+type testCallbackAction struct {
 	memory.BaseOOMAction
-	msg string
+	onExceed func()
 }
 
-func (a *testPanicAction) Action(*memory.Tracker) {
-	panic(a.msg)
+func (a *testCallbackAction) Action(*memory.Tracker) {
+	a.onExceed()
 }
 
-func (*testPanicAction) GetPriority() int64 {
+func (*testCallbackAction) GetPriority() int64 {
 	return memory.DefPanicPriority
 }
 
@@ -205,7 +209,9 @@ func TestHashAggSpillIfNeedRechecksAfterInflightWait(t *testing.T) {
 		ctx := mock.NewContext()
 		synctest.Test(t, func(t *testing.T) {
 			memTracker := memory.NewTracker(-1, 1)
-			memTracker.SetActionOnExceed(&testPanicAction{msg: "oom during partial worker"})
+			memTracker.SetActionOnExceed(&testCallbackAction{onExceed: func() {
+				panic("oom during partial worker")
+			}})
 
 			spillHelper, err := newSpillHelper(memTracker, nil, nil, nil, nil)
 			require.NoError(t, err)
@@ -379,43 +385,91 @@ func TestHashAggPartialWorkerFinalizeReleasesDrainedChunkMem(t *testing.T) {
 
 func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
+		name           string
+		midSpill       bool
+		expectedChunks int
+		trigger        func(finishCh chan struct{}, spillHelper *parallelHashAggSpillHelper)
 	}{
 		{
-			name: "finishCh_closed",
-			setup: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
+			name:           "finishCh_closed_before_start",
+			expectedChunks: 0,
+			trigger: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
 				close(finishCh)
 			},
 		},
 		{
-			name: "peer_error_set",
-			setup: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
+			name:           "peer_error_before_start",
+			expectedChunks: 0,
+			trigger: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
+				spillHelper.setError()
+			},
+		},
+		{
+			name:           "finishCh_closed_mid_spill",
+			midSpill:       true,
+			expectedChunks: 1,
+			trigger: func(finishCh chan struct{}, _ *parallelHashAggSpillHelper) {
+				close(finishCh)
+			},
+		},
+		{
+			name:           "peer_error_mid_spill",
+			midSpill:       true,
+			expectedChunks: 1,
+			trigger: func(_ chan struct{}, spillHelper *parallelHashAggSpillHelper) {
 				spillHelper.setError()
 			},
 		},
 	}
 
+	// Collect 3 keys hashing to partition 0 so maxChunkSize=1 produces 3 full batches in one partition.
+	samePartitionKeys := make([]string, 0, 3)
+	for i := 0; len(samePartitionKeys) < 3; i++ {
+		k := fmt.Sprintf("k%d", i)
+		if int(murmur3.Sum32([]byte(k)))%spilledPartitionNum == 0 {
+			samePartitionKeys = append(samePartitionKeys, k)
+		}
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.TempStoragePath = t.TempDir()
+			})
+
 			memTracker := memory.NewTracker(-1, -1)
 			spillFieldTypes := []*types.FieldType{types.NewFieldType(mysql.TypeString)}
 			spillHelper, err := newSpillHelper(memTracker, nil, nil, func() *chunk.Chunk {
-				return chunk.New(spillFieldTypes, 4, 4)
+				return chunk.New(spillFieldTypes, 1, 1)
 			}, spillFieldTypes)
 			require.NoError(t, err)
 
+			finishCh := make(chan struct{}, 1)
+			var writes atomic.Int32
+			var triggerOnce sync.Once
 			diskTracker := memory.NewTracker(-1, 1)
-			diskTracker.SetActionOnExceed(&testPanicAction{msg: "unexpected disk write after stop"})
+			if tc.midSpill {
+				diskTracker.SetActionOnExceed(&testCallbackAction{onExceed: func() {
+					writes.Add(1)
+					triggerOnce.Do(func() {
+						tc.trigger(finishCh, spillHelper)
+					})
+				}})
+			} else {
+				diskTracker.SetActionOnExceed(&testCallbackAction{onExceed: func() {
+					panic("unexpected disk write after stop")
+				}})
+			}
 			spillHelper.diskTracker = diskTracker
 
-			finishCh := make(chan struct{}, 1)
 			partialMap := aggfuncs.NewAggPartialResultMapper()
-			partialMap.Set("k1", nil)
-			partialMap.Set("k2", nil)
+			for _, k := range samePartitionKeys {
+				partialMap.Set(k, nil)
+			}
 
 			worker := HashAggPartialWorker{
-				baseHashAggWorker: newBaseHashAggWorker(finishCh, nil, 4, memTracker),
+				baseHashAggWorker: newBaseHashAggWorker(finishCh, nil, 1, memTracker),
 				partialResultsMap: []aggfuncs.AggPartialResultMapper{partialMap},
 				spillHelper:       spillHelper,
 			}
@@ -429,12 +483,20 @@ func TestHashAggPartialWorkerSpillStopsOnShutdownOrError(t *testing.T) {
 				}
 			})
 
-			tc.setup(finishCh, spillHelper)
+			if !tc.midSpill {
+				tc.trigger(finishCh, spillHelper)
+			}
 			require.NoError(t, worker.spillDataToDiskImpl())
+
+			totalChunks := 0
 			for _, io := range worker.spilledChunksIO {
 				if io != nil {
-					require.Zero(t, io.NumChunks())
+					totalChunks += io.NumChunks()
 				}
+			}
+			require.Equal(t, tc.expectedChunks, totalChunks)
+			if tc.midSpill {
+				require.Equal(t, int32(1), writes.Load())
 			}
 			require.Zero(t, memTracker.BytesConsumed())
 			require.Zero(t, worker.partialResultsMapMem.Load())
