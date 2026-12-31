@@ -342,6 +342,11 @@ func calculateDecimal4RoundAndTruncate(ctx BuildContext, args []Expression, retT
 	if !secondIsConst {
 		return args[0].GetType(ctx.GetEvalCtx()).GetDecimal()
 	}
+	// The returned scale caps the number of decimals at execution, so a plan built for
+	// the current parameter value can't be reused for another one.
+	if MaybeOverOptimized4PlanCache(ctx, secondConst) {
+		ctx.SetSkipPlanCache("the result scale of ROUND/TRUNCATE depends on a mutable argument")
+	}
 	argDec, isNull, err := secondConst.EvalInt(ctx.GetEvalCtx(), chunk.Row{})
 	if err != nil || isNull || argDec < 0 {
 		return 0
