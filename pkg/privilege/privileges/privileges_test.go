@@ -3637,6 +3637,7 @@ func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
 	}
 
 	// Non-promoted FOR SHARE requires SELECT only; promoted FOR SHARE requires locking privileges.
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 0`)
 	roTk.MustExec(`SET @@tidb_enable_noop_functions = 1`)
 	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1 FOR SHARE`).Check(testkit.Rows("1 10 100"))
 	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 1`)
@@ -3648,7 +3649,7 @@ func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
 		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql=%s err=%v", sql, err)
 		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
 	}
-	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 0`)
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = DEFAULT`)
 	roTk.MustExec(`SET @@tidb_enable_noop_functions = 0`)
 
 	roTk.MustExec(`BEGIN`)
