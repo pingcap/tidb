@@ -736,6 +736,33 @@ func TestTiFlashCostFactors(t *testing.T) {
 
 	// Reset table scan cost factor to default
 	tk.MustExec("set @@session.tidb_opt_table_full_scan_cost_factor=1")
+
+	// The TiFlash factor also applies to a TiFlash scan over a range of a clustered primary key,
+	// and the TiKV range scan factor does not.
+	tk.MustExec("drop table if exists tr;")
+	tk.MustExec("create table tr (a int, b int, c int, primary key (a, b) clustered)")
+	tk.MustExec("insert into tr values (1,1,1),(1,2,2),(1,3,3),(2,4,4),(2,5,5)")
+	tk.MustExec("analyze table tr;")
+	testkit.SetTiFlashReplica(t, dom, "test", "tr")
+	rangeScanCost := func() float64 {
+		rs := tk.MustQuery("explain format=verbose select /*+ READ_FROM_STORAGE(TIFLASH[tr]) */ * from tr where a = 1").Rows()
+		last := rs[len(rs)-1]
+		require.Contains(t, last[0].(string), "TableRangeScan")
+		require.Contains(t, last[3].(string), "tiflash")
+		cost, err := strconv.ParseFloat(last[2].(string), 64)
+		require.NoError(t, err)
+		return cost
+	}
+	rangeCost1 := rangeScanCost()
+	tk.MustExec("set @@session.tidb_opt_table_tiflash_scan_cost_factor=10")
+	require.InDelta(t, rangeCost1*10, rangeScanCost(), rangeCost1*0.001)
+	tk.MustExec("set @@session.tidb_opt_table_tiflash_scan_cost_factor=0.1")
+	require.InDelta(t, rangeCost1*0.1, rangeScanCost(), rangeCost1*0.001)
+	tk.MustExec("set @@session.tidb_opt_table_tiflash_scan_cost_factor=1")
+	tk.MustExec("set @@session.tidb_opt_table_range_scan_cost_factor=10")
+	require.InDelta(t, rangeCost1, rangeScanCost(), rangeCost1*0.001)
+	tk.MustExec("set @@session.tidb_opt_table_range_scan_cost_factor=1")
+
 	// Reset TiFlash cop to default
 	tk.MustExec("set @@session.tidb_allow_tiflash_cop=OFF")
 }
