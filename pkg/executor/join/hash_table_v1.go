@@ -46,7 +46,7 @@ type HashContext struct {
 	HasNull         []bool
 	naHasNull       []bool
 	naColNullBitMap []*bitmap.ConcurrentBitmap
-	useIntKey       bool // Set once on the build side before starting probe workers.
+	useOneIntKey    bool // Set once on the build side before starting probe workers.
 }
 
 // InitHash init HashContext
@@ -415,7 +415,7 @@ func (c *hashRowContainer) GetNullBucketRows(probeHCtx *HashContext, probeSideRo
 }
 
 // Same-signed integer keys have identical encodings exactly when their values match.
-func canCompareIntKeys(build, probe []*types.FieldType) bool {
+func canCompareOneIntKey(build, probe []*types.FieldType) bool {
 	if len(build) != 1 || len(probe) != 1 {
 		return false
 	}
@@ -431,7 +431,7 @@ func (c *hashRowContainer) matchJoinKey(buildRow, probeRow chunk.Row, probeHCtx 
 			buildRow, c.hCtx.AllTypes, c.hCtx.NaKeyColIdx,
 			probeRow, probeHCtx.AllTypes, probeHCtx.NaKeyColIdx)
 	}
-	if c.hCtx.useIntKey {
+	if c.hCtx.useOneIntKey {
 		bi, pi := c.hCtx.KeyColIdx[0], probeHCtx.KeyColIdx[0]
 		bn, pn := buildRow.IsNull(bi), probeRow.IsNull(pi)
 		return bn == pn && (bn || buildRow.GetInt64(bi) == probeRow.GetInt64(pi)), nil
