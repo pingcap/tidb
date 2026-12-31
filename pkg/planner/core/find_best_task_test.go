@@ -20,11 +20,18 @@ import (
 
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
+	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -275,4 +282,148 @@ func TestHintCannotFitProperty(t *testing.T) {
 	mockPhysicalPlan, ok = task.Plan().(*mockPhysicalPlan4Test)
 	require.True(t, ok)
 	require.Equal(t, 1, mockPhysicalPlan.planType)
+}
+
+func TestRangeCountComparison(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		threshold            int64
+		lhsRanges, rhsRanges int
+		lhsCount, rhsCount   int
+		want                 int
+	}{
+		{"disabled", 0, 1001, 1, 3, 2, 1},
+		{"below threshold", 1000, 999, 1, 3, 2, 1},
+		{"at threshold", 1000, 1000, 1, 3, 2, 1},
+		{"above threshold", 1000, 1001, 1, 3, 2, 0},
+		{"both above threshold", 1000, 1001, 1002, 3, 2, 0},
+		{"only weaker candidate above threshold", 1000, 1, 1001, 3, 2, 1},
+		{"equal predicate counts", 1000, 1001, 1, 2, 2, 0},
+		{"single range", 1, 1, 1, 3, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lhs := &candidatePath{path: &util.AccessPath{Ranges: make(ranger.Ranges, tc.lhsRanges)}, eqOrInCount: tc.lhsCount}
+			rhs := &candidatePath{path: &util.AccessPath{Ranges: make(ranger.Ranges, tc.rhsRanges)}, eqOrInCount: tc.rhsCount}
+			require.Equal(t, tc.want, compareEqOrIn(lhs, rhs, tc.threshold))
+			require.Equal(t, -tc.want, compareEqOrIn(rhs, lhs, tc.threshold))
+			// IndexMerge's predicate counts remain incomparable, even with the threshold disabled.
+			lhs.path.PartialIndexPaths = []*util.AccessPath{{}}
+			require.Zero(t, compareEqOrIn(lhs, rhs, tc.threshold))
+			require.Zero(t, compareEqOrIn(rhs, lhs, tc.threshold))
+		})
+	}
+}
+
+func TestRangeCountSkyline(t *testing.T) {
+	ctx := mock.NewContext()
+	prop := property.NewPhysicalProperty(property.RootTaskType, nil, false, 0, false)
+	newCandidate := func(id int64, eqCount, rangeCount int) *candidatePath {
+		return &candidatePath{
+			path: &util.AccessPath{
+				Index:            &model.IndexInfo{ID: id},
+				Ranges:           make(ranger.Ranges, rangeCount),
+				IsSingleScan:     true,
+				CountAfterAccess: 10,
+			},
+			accessCondsColMap: map[int64]int{1: -1},
+			eqOrInCount:       eqCount,
+		}
+	}
+	for _, pseudo := range []bool{false, true} {
+		stats := &statistics.Table{
+			HistColl:              statistics.HistColl{Pseudo: pseudo},
+			ColAndIdxExistenceMap: statistics.NewColAndIndexExistenceMapWithoutSize(),
+		}
+		if !pseudo {
+			stats.ColAndIdxExistenceMap.InsertIndex(1, true)
+			stats.ColAndIdxExistenceMap.InsertIndex(2, true)
+		}
+		lhs, rhs := newCandidate(1, 3, 1001), newCandidate(2, 2, 1)
+		for _, tc := range []struct {
+			threshold int64
+			want      int
+		}{{0, 1}, {1001, 1}, {1000, 0}} {
+			ctx.GetSessionVars().RangeMaxCount = tc.threshold
+			result, _ := compareCandidates(ctx.GetPlanCtx(), stats, prop, lhs, rhs, ctx.GetSessionVars().GetAllowPreferRangeScan())
+			require.Equal(t, tc.want, result, "pseudo=%v threshold=%d", pseudo, tc.threshold)
+			result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, rhs, lhs, ctx.GetSessionVars().GetAllowPreferRangeScan())
+			require.Equal(t, -tc.want, result, "reversed: pseudo=%v threshold=%d", pseudo, tc.threshold)
+		}
+	}
+
+	// A missing-statistics index must not retain its extra equality/IN preference above the threshold.
+	stats := &statistics.Table{ColAndIdxExistenceMap: statistics.NewColAndIndexExistenceMapWithoutSize()}
+	stats.ColAndIdxExistenceMap.InsertIndex(2, true)
+	lhs, rhs := newCandidate(1, 3, 1001), newCandidate(2, 2, 1)
+	for _, tc := range []struct {
+		threshold int64
+		want      int
+	}{{0, 1}, {1001, 1}, {1000, -1}} {
+		ctx.GetSessionVars().RangeMaxCount = tc.threshold
+		result, _ := compareCandidates(ctx.GetPlanCtx(), stats, prop, lhs, rhs, ctx.GetSessionVars().GetAllowPreferRangeScan())
+		require.Equal(t, tc.want, result)
+		result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, rhs, lhs, ctx.GetSessionVars().GetAllowPreferRangeScan())
+		require.Equal(t, -tc.want, result)
+	}
+}
+
+func TestMPPProjectionPreservesHashKeys(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.Store = &mock.Store{Client: &mock.Client{}}
+	fieldType := types.NewFieldType(mysql.TypeVarchar)
+	a := &expression.Column{UniqueID: 1, RetType: fieldType}
+	b := &expression.Column{UniqueID: 2, RetType: fieldType}
+	alias := &expression.Column{UniqueID: 3, RetType: fieldType}
+	keys := []*property.MPPPartitionColumn{
+		{Col: a, CollateID: mysql.UTF8MB4DefaultCollationID},
+		{Col: b, CollateID: mysql.BinaryDefaultCollationID},
+	}
+	required := &property.PhysicalProperty{
+		TaskTp:           property.MppTaskType,
+		MPPPartitionTp:   property.HashType,
+		MPPPartitionCols: keys,
+	}
+	scan := (PhysicalTableScan{}).Init(ctx, 0)
+	scan.SetSchema(expression.NewSchema(a, b))
+	child := &MppTask{p: scan, partTp: property.HashType, hashCols: keys}
+
+	for _, tc := range []struct {
+		name      string
+		exprs     []expression.Expression
+		schema    *expression.Schema
+		parentKey *expression.Column
+		preserves bool
+	}{
+		{"reordered", []expression.Expression{b, a}, expression.NewSchema(b, a), b, true},
+		{"renamed", []expression.Expression{a, b}, expression.NewSchema(a, alias), alias, false},
+		{"pruned", []expression.Expression{a}, expression.NewSchema(a), b, false},
+		{"replaced", []expression.Expression{a, a}, expression.NewSchema(a, b), b, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logical := (logicalop.LogicalProjection{Exprs: tc.exprs}).Init(ctx, 0)
+			logical.SetSchema(tc.schema)
+			parentProp := required.CloneEssentialFields()
+			parentProp.MPPPartitionCols = []*property.MPPPartitionColumn{
+				keys[0], {Col: tc.parentKey, CollateID: keys[1].CollateID},
+			}
+			_, ok := logical.TryToGetChildProp(parentProp)
+			require.Equal(t, tc.preserves, ok)
+
+			project := func(prop *property.PhysicalProperty) base.Task {
+				p := (PhysicalProjection{Exprs: tc.exprs}).Init(ctx, nil, 0, prop)
+				p.SetSchema(tc.schema)
+				return p.Attach2Task(child)
+			}
+			mpp := project(&property.PhysicalProperty{TaskTp: property.MppTaskType}).(*MppTask)
+			if tc.preserves {
+				require.Equal(t, property.HashType, mpp.partTp)
+				require.Equal(t, keys, mpp.hashCols)
+			} else {
+				require.Equal(t, property.AnyType, mpp.partTp)
+				require.Empty(t, mpp.hashCols)
+				require.True(t, project(required).Invalid())
+			}
+			require.Equal(t, keys, child.hashCols)
+		})
+	}
 }

@@ -467,6 +467,8 @@ type StatementContext struct {
 	UseDynamicPruneMode bool
 	// ColRefFromPlan mark the column ref used by assignment in update statement.
 	ColRefFromUpdatePlan intset.FastIntSet
+	// SkipAlternativeLogicalPlans prevents re-evaluating unsafe expressions during plan rebuilds.
+	SkipAlternativeLogicalPlans bool
 	// AlternativeLogicalPlanDecorrelatedApply indicates whether the current logical
 	// optimization round decorrelated at least one Apply into Join.
 	AlternativeLogicalPlanDecorrelatedApply bool
@@ -477,6 +479,13 @@ type StatementContext struct {
 	// build round encountered a non-correlated IN subquery eligible for the
 	// correlate-to-Apply alternative.
 	AlternativeLogicalPlanPreferCorrelate bool
+	// AlternativeLogicalPlanGreedyOutputRows is the state of the
+	// "greedy-output-rows" alternative round. The first round makes it eligible
+	// when it finds a greedy join group of at least three inputs with an input
+	// costed above its output rows. The round makes it active while it builds
+	// its plan, and greedy join reorder then costs each join group input by its
+	// estimated output rows only.
+	AlternativeLogicalPlanGreedyOutputRows AlternativeRoundState
 
 	// IsExplainAnalyzeDML is true if the statement is "explain analyze DML executors", before responding the explain
 	// results to the client, the transaction should be committed first. See issue #37373 for more details.
@@ -641,12 +650,28 @@ func (sc *StatementContext) RestoreLogicalPlanBuildState(state LogicalPlanBuildS
 	sc.RangeFallbackHandler = contextutil.NewRangeFallbackHandler(&sc.PlanCacheTracker, sc)
 }
 
+// AlternativeRoundState is the state of an alternative logical plan round that
+// the first round arms and that changes how the plan is built while it runs.
+type AlternativeRoundState uint8
+
+const (
+	// AlternativeRoundNone means the first round did not arm the round.
+	AlternativeRoundNone AlternativeRoundState = iota
+	// AlternativeRoundEligible means the first round armed the round, so it runs
+	// after the first round.
+	AlternativeRoundEligible
+	// AlternativeRoundActive means the round is building its plan.
+	AlternativeRoundActive
+)
+
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
 func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
+	sc.SkipAlternativeLogicalPlans = false
 	sc.AlternativeLogicalPlanDecorrelatedApply = false
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanPreferCorrelate = false
+	sc.AlternativeLogicalPlanGreedyOutputRows = AlternativeRoundNone
 }
 
 // MarkAlternativeLogicalPlanDecorrelatedApply records that at least one Apply has
@@ -666,6 +691,15 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanSameOrderIndexJoin() {
 // the correlate-to-Apply alternative.
 func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 	sc.AlternativeLogicalPlanPreferCorrelate = true
+}
+
+// MarkAlternativeLogicalPlanGreedyOutputRows records that the current build
+// found a greedy join group for the greedy-output-rows round. An active round
+// stays active.
+func (sc *StatementContext) MarkAlternativeLogicalPlanGreedyOutputRows() {
+	if sc.AlternativeLogicalPlanGreedyOutputRows == AlternativeRoundNone {
+		sc.AlternativeLogicalPlanGreedyOutputRows = AlternativeRoundEligible
+	}
 }
 
 // CtxID returns the context id of the statement

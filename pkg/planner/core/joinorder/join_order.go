@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/intset"
@@ -354,7 +355,7 @@ func (j *joinOrderDP) optimize() (base.LogicalPlan, error) {
 	}
 
 	detector := newConflictDetector(j.ctx)
-	nodes, err := detector.Build(j.group)
+	nodes, err := detector.Build(j.group, LegacyLeafCost)
 	if err != nil {
 		return nil, err
 	}
@@ -545,17 +546,47 @@ func checkConnectionAndMakeJoin(detector *ConflictDetector, leftPlan, rightPlan 
 	return checkResult, newNode, nil
 }
 
+// armGreedyOutputRowsRound makes the greedy-output-rows alternative round
+// eligible when a group of at least three inputs has an input costed above its
+// output rows, as LegacyLeafCost also counts the rows below it. Otherwise both
+// costings rank the inputs the same way and build the same order, and with only
+// two inputs the physical optimizer already tries both sides of the join.
+func armGreedyOutputRowsRound(ctx base.PlanContext, nodes []*Node) {
+	if len(nodes) < 3 {
+		return
+	}
+	for _, node := range nodes {
+		if node.cumCost > outputRowsLeafCost(node.p) {
+			vars := ctx.GetSessionVars()
+			if vars.EnableAlternativeLogicalPlans {
+				vars.StmtCtx.MarkAlternativeLogicalPlanGreedyOutputRows()
+			}
+			return
+		}
+	}
+}
+
 func (j *joinOrderGreedy) optimize() (base.LogicalPlan, error) {
 	group := j.group
 	detector := newConflictDetector(j.ctx)
-	nodes, err := detector.Build(group)
+	outputRows := j.ctx.GetSessionVars().StmtCtx.AlternativeLogicalPlanGreedyOutputRows == stmtctx.AlternativeRoundActive
+	costLeaf := LegacyLeafCost
+	if outputRows {
+		costLeaf = outputRowsLeafCost
+	}
+	nodes, err := detector.Build(group, costLeaf)
 	if err != nil {
 		return nil, err
 	}
-	nodeWithHint, nodes, err := j.buildJoinByHint(detector, nodes)
+	nodeWithHint, rest, err := j.buildJoinByHint(detector, nodes)
 	if err != nil {
 		return nil, err
 	}
+	// A LEADING hint that leaves at most one other input fixes the order.
+	if !outputRows && (nodeWithHint == nil || len(rest) >= 2) {
+		armGreedyOutputRowsRound(j.ctx, nodes)
+	}
+	nodes = rest
 	if len(nodes) < 1 {
 		return nodeWithHint.p, nil
 	}
@@ -920,13 +951,9 @@ func buildBushyTreeFromDP(ctx base.PlanContext, detector *ConflictDetector, leav
 	return makeBushyTree(ctx, detector, forest, vertexHints, false)
 }
 
-// makeJoinWithDetector is for the final bushy-tree stitching stage.
-//
-// We keep it separate from checkConnectionAndMakeJoin() because that helper is
-// designed for search-time candidate enumeration, where nil means "skip this
-// candidate". Here we are no longer searching: we must connect the remaining
-// groups deterministically, preferring real edges and otherwise creating an
-// explicit cartesian edge through ConflictDetector.
+// makeJoinWithDetector joins two fragments during final bushy-tree construction.
+// It returns (nil, nil) if no edge connects them and the detector cannot add
+// a cartesian edge. The caller must abandon this candidate in that case.
 func makeJoinWithDetector(detector *ConflictDetector, left, right *Node, vertexHints map[int]*JoinMethodHint) (*Node, error) {
 	checkResult, err := detector.CheckConnection(left, right)
 	if err != nil {
@@ -935,7 +962,7 @@ func makeJoinWithDetector(detector *ConflictDetector, left, right *Node, vertexH
 	if !checkResult.Connected() {
 		checkResult = detector.TryCreateCartesianCheckResult(left, right)
 		if checkResult == nil {
-			return nil, errors.New("failed to construct bushy tree: no valid join edge found")
+			return nil, nil
 		}
 	}
 
@@ -943,19 +970,11 @@ func makeJoinWithDetector(detector *ConflictDetector, left, right *Node, vertexH
 }
 
 // makeBushyTree connects the remaining nodes into a bushy tree.
-//
-// `fastPath` controls how each pairwise merge is performed:
-//   - true: build a pure cartesian join directly with newCartesianJoin(),
-//     without consulting the ConflictDetector. In this mode, only Node.p is
-//     valid; the other fields are not initialized. This should be used only
-//     in the final step of bushy-tree construction.
-//   - false: use makeJoinWithDetector(), which prefers a real edge selected
-//     through the ConflictDetector and falls back to an explicit cartesian
-//     edge only if no real edge exists. This path returns a fully initialized
-//     *Node.
-//
-// Callers that compare candidate costs or reuse bitSet/usedEdges must pass
-// false so the returned Node has complete metadata.
+// With fastPath enabled, it builds cartesian joins directly and only Node.p
+// is valid. Otherwise it uses the detector and preserves the node metadata.
+// If a pair cannot be legally joined, it returns (nil, nil) so the caller
+// can try another candidate or fall back to the original join order.
+// Errors from checking or building a join are propagated.
 func makeBushyTree(ctx base.PlanContext, detector *ConflictDetector, cartesianNodes []*Node, vertexHints map[int]*JoinMethodHint, fastPath bool) (*Node, error) {
 	var iterNodes []*Node
 	var err error
@@ -975,6 +994,9 @@ func makeBushyTree(ctx base.PlanContext, detector *ConflictDetector, cartesianNo
 			}
 			if err != nil {
 				return nil, err
+			}
+			if newJoin == nil {
+				return nil, nil
 			}
 			iterNodes = append(iterNodes, newJoin)
 		}

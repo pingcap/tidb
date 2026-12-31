@@ -1605,6 +1605,53 @@
           "1 10 1 100 1 1000 1 10000",
           "3 30 <nil> <nil> 3 3000 <nil> <nil>"
         ]
+      },
+      {
+        "SQL": "SELECT t1.a FROM (SELECT 1 AS a FROM t1, t2) v0, t2 LEFT JOIN t1 ON t2.a = t1.a ORDER BY t1.a",
+        "Plan": [
+          "Sort_14 27.00 root  test.t1.a",
+          "└─HashJoin_17 27.00 root  CARTESIAN inner join",
+          "  ├─HashJoin_25(Build) 3.00 root  left outer join, equal:[eq(test.t2.a, test.t1.a)]",
+          "  │ ├─TableReader_31(Build) 3.00 root  data:Selection_30",
+          "  │ │ └─Selection_30 3.00 cop[tikv]  not(isnull(test.t1.a))",
+          "  │ │   └─TableFullScan_29 3.00 cop[tikv] table:t1 keep order:false",
+          "  │ └─TableReader_28(Probe) 3.00 root  data:TableFullScan_27",
+          "  │   └─TableFullScan_27 3.00 cop[tikv] table:t2 keep order:false",
+          "  └─HashJoin_19(Probe) 9.00 root  CARTESIAN inner join",
+          "    ├─TableReader_24(Build) 3.00 root  data:TableFullScan_23",
+          "    │ └─TableFullScan_23 3.00 cop[tikv] table:t2 keep order:false",
+          "    └─TableReader_22(Probe) 3.00 root  data:TableFullScan_21",
+          "      └─TableFullScan_21 3.00 cop[tikv] table:t1 keep order:false"
+        ],
+        "Result": [
+          "<nil>",
+          "<nil>",
+          "<nil>",
+          "<nil>",
+          "<nil>",
+          "<nil>",
+          "<nil>",
+          "<nil>",
+          "<nil>",
+          "1",
+          "1",
+          "1",
+          "1",
+          "1",
+          "1",
+          "1",
+          "1",
+          "1",
+          "2",
+          "2",
+          "2",
+          "2",
+          "2",
+          "2",
+          "2",
+          "2",
+          "2"
+        ]
       }
     ]
   }

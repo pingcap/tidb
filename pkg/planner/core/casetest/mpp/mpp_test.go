@@ -865,3 +865,24 @@ func TestIssue52828(t *testing.T) {
 	tk.MustQuery("explain SELECT MAX( OUTR . col_int ) AS X FROM C AS OUTR2 INNER JOIN B AS OUTR ON ( OUTR2 . col_decimal_not_null = OUTR . col_decimal_not_null AND OUTR2 . pk = OUTR . col_int_not_null ) " +
 		"WHERE OUTR . col_decimal_not_null IN ( SELECT INNR . col_int_not_null + 1 AS Y FROM DD AS INNR WHERE INNR . pk > INNR . pk OR INNR . col_varchar_10_not_null >= INNR . col_varchar_10 ) GROUP BY OUTR . col_datetime_not_null")
 }
+
+func TestMPPProjectionDropsShuffleKey(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table b (d decimal(10,0) not null)")
+	tk.MustExec("create table c (d decimal(10,0) not null)")
+	tk.MustExec("create table dd (i bigint not null)")
+	tk.MustExec("insert into b values (10)")
+	tk.MustExec("insert into c values (10), (20)")
+	tk.MustExec("insert into dd values (10), (20), (30)")
+	for _, table := range []string{"b", "c", "dd"} {
+		testkit.SetTiFlashReplica(t, dom, "test", table)
+	}
+	tk.MustExec("analyze table b, c, dd")
+	tk.MustExec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+	const query = "select b.d from c join b on c.d = b.d where exists (select 1 from dd where dd.i = b.d)"
+	plan := tk.MustQuery("explain format = 'brief' " + query)
+	plan.MultiCheckContain([]string{"mpp[tiflash]", "semi join", "cast(test.b.d,"})
+}

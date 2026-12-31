@@ -70,6 +70,25 @@ func newFunctionWithType(ctx BuildContext, funcName string, tp *types.FieldType,
 }
 
 func TestConstantPropagation(t *testing.T) {
+	t.Run("decimal_cast", func(t *testing.T) {
+		ctx := mock.NewContext()
+		decimalKey := func(id, precision, scale int) *Column {
+			tp := types.NewFieldType(mysql.TypeNewDecimal)
+			tp.SetFlen(precision)
+			tp.SetDecimal(scale)
+			return newColumnWithType(id, tp)
+		}
+		src := decimalKey(1, 4, 2)
+		cast := BuildCastFunction(ctx, src, types.NewFieldTypeWithCollation(mysql.TypeVarString, "binary", 6)).(*ScalarFunction)
+		require.False(t, canSubstituteJoinKey(src, decimalKey(2, 4, 2), cast, 0))
+		for _, op := range []string{ast.EQ, ast.GT, ast.In} {
+			pred := newFunction(ctx, op, src, newLonglong(1)).(*ScalarFunction)
+			require.True(t, canSubstituteJoinKey(src, decimalKey(2, 4, 2), pred, 0))
+		}
+		require.False(t, canSubstituteJoinKey(src, decimalKey(2, 4, 1), cast, 0))
+		require.False(t, canSubstituteJoinKey(src, decimalKey(2, 5, 2), cast, 0))
+	})
+
 	tests := []struct {
 		solver     []PropagateConstantSolver
 		conditions []Expression

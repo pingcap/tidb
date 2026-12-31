@@ -1229,6 +1229,20 @@ func (p *PhysicalProjection) Attach2Task(tasks ...base.Task) base.Task {
 		if expression.CanExprsPushDown(util.GetPushDownCtx(p.SCtx()), p.Exprs, kv.TiFlash) {
 			p.SetChildren(mpp.p)
 			mpp.p = p
+			if mpp.partTp == property.HashType {
+				for _, key := range mpp.hashCols {
+					if key.IsProjectedUnchanged(p.Schema(), p.Exprs) {
+						continue
+					}
+					// A join may satisfy the requirement with an equivalent key
+					// that the projection drops. Enforce it above the projection.
+					if p.RequiresHashPartition(0) {
+						return base.InvalidTask
+					}
+					mpp.partTp, mpp.hashCols = property.AnyType, nil
+					break
+				}
+			}
 			return mpp
 		}
 	}

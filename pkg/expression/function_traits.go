@@ -282,3 +282,38 @@ var booleanFunctions = map[string]struct{}{
 	ast.JSONValid:          {},
 	ast.RegexpLike:         {},
 }
+
+// IsFunctionSafeToReuse reports whether a lower-case function name can be reused
+// within one statement before rewriting and constant folding. It classifies only
+// the function itself; callers must also check its arguments.
+func IsFunctionSafeToReuse(name string) bool {
+	return IsFunctionSupported(name) && isImmutableFunction(name)
+}
+
+// hasImmutableSignature checks the function itself. Callers check its arguments.
+// Extension callbacks can have side effects. Check the signature directly so
+// internal functions such as CAST need not appear in the SQL function registry.
+func (sf *ScalarFunction) hasImmutableSignature() bool {
+	_, extension := sf.Function.(*extensionFuncSig)
+	return !extension && isImmutableFunction(sf.FuncName.L)
+}
+
+func isImmutableFunction(name string) bool {
+	if _, ok := mutableEffectsFunctions[name]; ok {
+		return false
+	}
+	if _, ok := unFoldableFunctions[name]; ok {
+		return false
+	}
+	return !isSessionStateFunction(name)
+}
+
+// These functions read or modify session state and can return different
+// values even for identical arguments within a statement.
+func isSessionStateFunction(name string) bool {
+	switch name {
+	case ast.LastInsertId, ast.GetLock, ast.ReleaseLock, ast.ReleaseAllLocks, ast.IsFreeLock, ast.IsUsedLock:
+		return true
+	}
+	return false
+}

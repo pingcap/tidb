@@ -610,16 +610,16 @@ create table t1 (c_int int, c_decimal decimal(12, 6), primary key (c_int) nonclu
 create table t2 like t1;
 explain format = 'brief' select /*+ agg_to_cop() */ * from t1 where c_decimal in (select c_decimal from t2 where t2.c_int + 1 = 8 + 1);
 id	estRows	task	access object	operator info
-HashJoin	9.99	root		inner join, equal:[eq(explain_generate_column_substitute.t2.c_decimal, explain_generate_column_substitute.t1.c_decimal)]
-├─HashAgg(Build)	7.99	root		group by:explain_generate_column_substitute.t2.c_decimal, funcs:firstrow(explain_generate_column_substitute.t2.c_decimal)->explain_generate_column_substitute.t2.c_decimal
-│ └─IndexLookUp	7.99	root		
-│   ├─IndexRangeScan(Build)	10.00	cop[tikv]	table:t2, index:expression_index(`c_int` + 1)	range:[9,9], keep order:false, stats:pseudo
-│   └─HashAgg(Probe)	7.99	cop[tikv]		group by:explain_generate_column_substitute.t2.c_decimal, 
-│     └─Selection	9.99	cop[tikv]		not(isnull(explain_generate_column_substitute.t2.c_decimal))
-│       └─TableRowIDScan	10.00	cop[tikv]	table:t2	keep order:false, stats:pseudo
-└─TableReader(Probe)	9990.00	root		data:Selection
-  └─Selection	9990.00	cop[tikv]		not(isnull(explain_generate_column_substitute.t1.c_decimal))
-    └─TableFullScan	10000.00	cop[tikv]	table:t1	keep order:false, stats:pseudo
+HashAgg	12.49	root		group by:explain_generate_column_substitute.t1._tidb_rowid, funcs:firstrow(explain_generate_column_substitute.t1.c_int)->explain_generate_column_substitute.t1.c_int, funcs:firstrow(explain_generate_column_substitute.t1.c_decimal)->explain_generate_column_substitute.t1.c_decimal
+└─HashJoin	12.49	root		inner join, equal:[eq(explain_generate_column_substitute.t2.c_decimal, explain_generate_column_substitute.t1.c_decimal)]
+  ├─Projection(Build)	9.99	root		explain_generate_column_substitute.t2.c_decimal, plus(explain_generate_column_substitute.t2.c_int, 1)
+  │ └─IndexLookUp	9.99	root		
+  │   ├─IndexRangeScan(Build)	10.00	cop[tikv]	table:t2, index:expression_index(`c_int` + 1)	range:[9,9], keep order:false, stats:pseudo
+  │   └─Selection(Probe)	9.99	cop[tikv]		not(isnull(explain_generate_column_substitute.t2.c_decimal))
+  │     └─TableRowIDScan	10.00	cop[tikv]	table:t2	keep order:false, stats:pseudo
+  └─TableReader(Probe)	9990.00	root		data:Selection
+    └─Selection	9990.00	cop[tikv]		not(isnull(explain_generate_column_substitute.t1.c_decimal))
+      └─TableFullScan	10000.00	cop[tikv]	table:t1	keep order:false, stats:pseudo
 drop table t1;
 drop table t2;
 set @@tidb_enable_unsafe_substitute=1;

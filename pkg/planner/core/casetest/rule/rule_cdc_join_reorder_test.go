@@ -201,6 +201,8 @@ func TestDPJoinReorder(t *testing.T) {
 		tk.MustQuery("EXPLAIN " + sql).Check(testkit.Rows(output[i].Plan...))
 
 		dpResult := testdata.ConvertRowsToStrings(tk.MustQuery(sql).Rows())
+		// Both algorithms share the final tree construction, so also check the expected rows.
+		require.Equalf(t, output[i].Result, dpResult, "unexpected result for case[%d]: %s", i, sql)
 		require.Equalf(t, greedyResults[i], dpResult,
 			"DP result differs from greedy baseline for case[%d]: %s", i, sql)
 	}
