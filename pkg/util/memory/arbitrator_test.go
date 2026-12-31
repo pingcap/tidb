@@ -1866,7 +1866,7 @@ func TestMemArbitrator(t *testing.T) {
 		m.setBufferSize(0)
 
 		m.SetLimit(10000)
-		require.Equal(t, PoolAllocProfile{10, 20, 100}, m.poolAllocStats.PoolAllocProfile)
+		require.Equal(t, PoolAllocProfile{SmallPoolLimit: 20, PoolAllocUnit: 20, MaxPoolAllocUnit: 100, MaxInitCap: 1000}, m.poolAllocStats.PoolAllocProfile)
 
 		_, ok := m.GetDigestProfileCache(InvalidDigestID, 1)
 		require.False(t, ok)
@@ -1931,7 +1931,7 @@ func TestMemArbitrator(t *testing.T) {
 		m.cleanDigestProfileForTest()
 
 		m.SetLimit(5000 * 1000)
-		require.Equal(t, PoolAllocProfile{5000, 10000, 50000}, m.poolAllocStats.PoolAllocProfile)
+		require.Equal(t, PoolAllocProfile{SmallPoolLimit: 10000, PoolAllocUnit: 10000, MaxPoolAllocUnit: 50000, MaxInitCap: 500000}, m.poolAllocStats.PoolAllocProfile)
 
 		type dataType struct {
 			v     int64

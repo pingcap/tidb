@@ -1747,7 +1747,7 @@ const (
 	DefTiDBGCMaxWaitTime                              = 24 * 60 * 60
 	DefMaxAllowedPacket                        uint64 = config.DefMaxAllowedPacket
 	DefTiDBEnableBatchDML                             = false
-	DefTiDBMemQuotaQuery                              = memory.DefMemQuotaQuery // 1GB
+	TiDBMemQuotaQueryAuto                             = -2 // Use half of the nonzero server limit, at least 1 GiB, when arbitration is enabled.
 	DefTiDBStatsCacheMemQuota                         = 0
 	MaxTiDBStatsCacheMemQuota                         = 1024 * 1024 * 1024 * 1024 // 1TB
 	DefTiDBQueryLogMaxLen                             = 4096
@@ -1914,7 +1914,7 @@ const (
 	DefTiDBEnableBindingUsage                         = true
 	DefTiDBAdvancerCheckPointLagLimit                 = 48 * time.Hour
 	DefTiDBMemArbitratorSoftLimitText                 = memory.ArbitratorSoftLimitModDisableName
-	DefTiDBMemArbitratorModeText                      = memory.ArbitratorModeDisableName
+	DefTiDBMemArbitratorModeText                      = memory.ArbitratorModePriorityName
 	DefTiDBMemArbitratorQueryReservedText             = "0"
 	DefTiDBMemArbitratorWaitAverse                    = "0"
 	DefTiDBIndexLookUpPushDownPolicy                  = IndexLookUpPushDownPolicyHintOnly
@@ -1923,6 +1923,8 @@ const (
 	// This corresponds to performance_schema_session_connect_attrs_size. In TiDB, -1 means no limit up to 64KB.
 	DefConnectAttrsSize             int64 = 4096
 	DefTiDBEnableConnectionEventLog       = false
+	// Deprecated: Avoid using DefTiDBMemQuotaQuery in new code.
+	DefTiDBMemQuotaQuery = memory.DefMemQuotaQuery // 1GB
 	// DefTiDBEnableTxnFile is the default value of `tidb_enable_txn_file`.
 	// Leaving `tikv-client.txn-chunk-writer-addr` empty disables file-based transactions for this TiDB instance.
 	// Apply it to every TiDB instance to disable the feature cluster-wide.
@@ -2031,7 +2033,7 @@ var (
 	EnableRowLevelChecksum         = atomic.NewBool(DefTiDBEnableRowLevelChecksum)
 	LowResolutionTSOUpdateInterval = atomic.NewUint32(DefTiDBLowResolutionTSOUpdateInterval)
 
-	// DefTiDBServerMemoryLimit indicates the default value of TiDBServerMemoryLimit(TotalMem * 80%).
+	// DefTiDBServerMemoryLimit indicates the default value of TiDBServerMemoryLimit(TotalMem * 95%).
 	// It should be a const and shouldn't be modified after tidb is started.
 	DefTiDBServerMemoryLimit           = serverMemoryLimitDefaultValue()
 	GOGCTunerThreshold                 = atomic.NewFloat64(DefTiDBGOGCTunerThreshold)
@@ -2122,7 +2124,7 @@ var SysVarCacheLoaded = atomic.NewBool(false)
 func serverMemoryLimitDefaultValue() string {
 	total, err := memory.MemTotal()
 	if err == nil && total != 0 {
-		return "80%"
+		return "95%"
 	}
 	return "0"
 }
