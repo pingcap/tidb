@@ -468,7 +468,7 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 		if col.State == model.StateDeleteOnly || col.State == model.StateDeleteReorganization {
 			if col.ChangeStateInfo != nil {
 				// TODO: Check overflow or ignoreTruncate.
-				value, err = table.CastColumnValue(sctx.GetExprCtx(), oldData[col.DependencyColumnOffset], col.ColumnInfo, false, false)
+				value, err = table.CastChangingColumnValue(sctx.GetExprCtx(), oldData[col.DependencyColumnOffset], col.ColumnInfo)
 				if err != nil {
 					logutil.BgLogger().Info("update record cast value failed", zap.Any("col", col), zap.Uint64("txnStartTS", txn.StartTS()),
 						zap.String("handle", h.String()), zap.Any("val", oldData[col.DependencyColumnOffset]), zap.Error(err))
@@ -485,13 +485,16 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 			// TODO: Use newData directly.
 			value = oldData[col.Offset]
 			if col.ChangeStateInfo != nil {
-				// TODO: Check overflow or ignoreTruncate.
-				value, err = table.CastColumnValue(sctx.GetExprCtx(), newData[col.DependencyColumnOffset], col.ColumnInfo, false, false)
-				if err != nil {
-					return err
+				// Recasting an unchanged NULL would replace the backfilled timestamp
+				// while leaving its index untouched.
+				touched[col.Offset] = touched[col.DependencyColumnOffset]
+				if touched[col.Offset] {
+					value, err = table.CastChangingColumnValue(sctx.GetExprCtx(), newData[col.DependencyColumnOffset], col.ColumnInfo)
+					if err != nil {
+						return err
+					}
 				}
 				newData[col.Offset] = value
-				touched[col.Offset] = touched[col.DependencyColumnOffset]
 			}
 		} else {
 			value = newData[col.Offset]
@@ -840,7 +843,7 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 		// for the new insert statement, we should use the casted value of relative column to insert.
 		if col.ChangeStateInfo != nil && col.State != model.StatePublic {
 			// TODO: Check overflow or ignoreTruncate.
-			value, err = table.CastColumnValue(sctx.GetExprCtx(), r[col.DependencyColumnOffset], col.ColumnInfo, false, false)
+			value, err = table.CastChangingColumnValue(sctx.GetExprCtx(), r[col.DependencyColumnOffset], col.ColumnInfo)
 			if err != nil {
 				return nil, err
 			}
@@ -1158,7 +1161,7 @@ func GetChangingColVal(ctx exprctx.BuildContext, cols []*table.Column, col *tabl
 	relativeCol := cols[col.ChangeStateInfo.DependencyColumnOffset]
 	idxColumnVal, ok := rowMap[relativeCol.ID]
 	if ok {
-		idxColumnVal, err = table.CastColumnValue(ctx, idxColumnVal, col.ColumnInfo, false, false)
+		idxColumnVal, err = table.CastChangingColumnValue(ctx, idxColumnVal, col.ColumnInfo)
 		// TODO: Consider sql_mode and the error msg(encounter this error check whether to rollback).
 		if err != nil {
 			return idxColumnVal, false, errors.Trace(err)
@@ -1208,7 +1211,7 @@ func (t *TableCommon) removeRecord(ctx table.MutateContext, txn kv.Transaction, 
 		// The changing column datum derived from related column should be casted here.
 		// Otherwise, the existed changing indexes will not be deleted.
 		relatedColDatum := r[t.Columns[len(r)].ChangeStateInfo.DependencyColumnOffset]
-		value, err := table.CastColumnValue(ctx.GetExprCtx(), relatedColDatum, t.Columns[len(r)].ColumnInfo, false, false)
+		value, err := table.CastChangingColumnValue(ctx.GetExprCtx(), relatedColDatum, t.Columns[len(r)].ColumnInfo)
 		if err != nil {
 			logutil.BgLogger().Info("remove record cast value failed", zap.Any("col", t.Columns[len(r)]),
 				zap.String("handle", h.String()), zap.Any("val", relatedColDatum), zap.Error(err))

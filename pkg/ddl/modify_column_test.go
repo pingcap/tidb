@@ -819,6 +819,35 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		tk.MustQuery("select count(*) from t where c between @start and current_timestamp").Check(testkit.Rows("32"))
 		tk.MustExec("admin check table t")
 	})
+
+	t.Run("UpdateAfterTimestampBackfill", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, c datetime null, n int, key kc(c))")
+		tk.MustExec("insert into t values (1, null, 0)")
+		tk.MustExec("set @start = current_timestamp")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tk2.MustExec("set session sql_mode = 'STRICT_TRANS_TABLES'")
+		// A recast using the updating session's clock must be distinguishable from backfill.
+		tk2.MustExec("set timestamp = 1234567890")
+		var fired atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", func() {
+			if fired.Swap(true) {
+				return
+			}
+			for _, sql := range []string{"update t set n = 1 where id = 1", "update ignore t set n = 2 where id = 1"} {
+				if _, err := tk2.Exec(sql); err != nil {
+					t.Errorf("%s failed: %v", sql, err)
+				}
+			}
+		})
+		tk.MustExec("alter table t modify column c timestamp not null")
+		require.True(t, fired.Load())
+		tk.MustExec("admin check table t")
+		tk.MustQuery("select n, c between @start and current_timestamp from t where id = 1").Check(testkit.Rows("2 1"))
+	})
 }
 
 func TestModifyColumnIndexReorgAllowsNull(t *testing.T) {

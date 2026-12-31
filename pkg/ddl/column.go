@@ -806,15 +806,7 @@ func (w *updateColumnWorker) getRowRecord(handle kv.Handle, recordKey []byte, ra
 		oldWarn = oldWarn[:0]
 	}
 	w.warnings.SetWarnings(oldWarn)
-	val := w.rowMap[w.oldColInfo.ID]
-	col := w.newColInfo
-	if val.Kind() == types.KindNull && col.FieldType.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(col.GetFlag()) {
-		if v, err := expression.GetTimeCurrentTimestamp(w.exprCtx.GetEvalCtx(), col.GetType(), col.GetDecimal()); err == nil {
-			// Preserve the old column for concurrent readers and rollback.
-			val = v
-		}
-	}
-	newColVal, err := table.CastColumnValue(w.exprCtx, val, col, false, false)
+	newColVal, err := table.CastChangingColumnValue(w.exprCtx, w.rowMap[w.oldColInfo.ID], w.newColInfo)
 	if err != nil {
 		return w.reformatErrors(err)
 	}

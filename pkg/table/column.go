@@ -341,6 +341,19 @@ func CastColumnValueWithStrictMode(val types.Datum, tp *types.FieldType) (casted
 	return castColumnValue(strictCtx, errctx.StrictNoWarningContext, mysql.ModeNone, val, tp, "", 0, true, false)
 }
 
+// CastChangingColumnValue derives a changing column without modifying the original
+// value, which must remain available to concurrent readers and rollback.
+func CastChangingColumnValue(ctx expression.BuildContext, val types.Datum, col *model.ColumnInfo) (types.Datum, error) {
+	if val.IsNull() && col.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(col.GetFlag()) {
+		var err error
+		val, err = expression.GetTimeCurrentTimestamp(ctx.GetEvalCtx(), col.GetType(), col.GetDecimal())
+		if err != nil {
+			return types.Datum{}, err
+		}
+	}
+	return CastColumnValue(ctx, val, col, false, false)
+}
+
 // CastColumnValue casts a value based on column type with expression BuildContext
 func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.ColumnInfo, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
 	evalCtx := ctx.GetEvalCtx()

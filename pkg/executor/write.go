@@ -260,9 +260,16 @@ func updateRecord(
 	}
 
 	for i, col := range t.Cols() {
-		var err error
-		if err = col.HandleBadNull(sc.ErrCtx(), &newData[i], 0); err != nil {
+		// PreventNullInsertFlag allows an existing NULL to survive an unrelated update.
+		if !modified[i] && oldData[i].IsNull() && !mysql.HasNotNullFlag(col.GetFlag()) && mysql.HasPreventNullInsertFlag(col.GetFlag()) {
+			continue
+		}
+		wasNull := newData[i].IsNull()
+		if err := col.HandleBadNull(sc.ErrCtx(), &newData[i], 0); err != nil {
 			return false, false, err
+		}
+		if wasNull && !newData[i].IsNull() {
+			modified[i] = true
 		}
 	}
 
