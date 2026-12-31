@@ -1097,6 +1097,7 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 		return OutOfRangeShape{Empty: true}
 	}
 
+<<<<<<< HEAD
 	// Calculate a default of "one value".
 	// oneValue assumes "one value qualifies", and is used as a lower bound.
 	histNDV = max(histNDV, 1)
@@ -1106,6 +1107,29 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 	}
 
 	// Calculate how much of the statistics share a common prefix.
+=======
+	// Step 1: Calculate a default of "one value"
+	// oneValue assumes "one value qualifies", and is used as a lower bound.
+	histNDV = max(histNDV, 1)
+	oneValue := hg.NotNullCount() / float64(histNDV)
+
+	// Step 2: If modifications are not allowed, return the one value.
+	// In OptObjectiveDeterminate mode, we can't rely on real time statistics, so default to assuming
+	// one value qualifies.
+	allowUseModifyCount := sctx.GetSessionVars().GetOptObjective() != vardef.OptObjectiveDeterminate
+	if !allowUseModifyCount {
+		return RowEstimate{Est: oneValue, MinEst: oneValue, MaxEst: oneValue}
+	}
+
+	// Step 3: Adjust oneValue if the NDV is low
+	// If NDV is low, it may no longer be representative of the data since ANALYZE
+	// was last run. Use a default value against realtimeRowCount.
+	// If NDV is not representitative, then hg.NotNullCount may not be either.
+	if float64(histNDV) < outOfRangeBetweenRate {
+		oneValue = max(min(oneValue, float64(realtimeRowCount)/outOfRangeBetweenRate), 1.0)
+	}
+	// Step 4: Calculate how much of the statistics share a common prefix.
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	// For bytes and string type, we need to cut the common prefix when converting them to scalar value.
 	// Here we calculate the length of common prefix.
 	// TODO: If the common prefix is large, we may underestimate the out-of-range
@@ -1119,7 +1143,7 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 			rDatum.GetBytes())
 	}
 
-	// Convert the range we want to estimate to scalar value(float64)
+	// Step 5:Convert the range we want to estimate to scalar value(float64)
 	l := convertDatumToScalar(lDatum, commonPrefix)
 	r := convertDatumToScalar(rDatum, commonPrefix)
 	unsigned := mysql.HasUnsignedFlag(hg.Tp.GetFlag())
@@ -1140,12 +1164,20 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 		// If both bounds collapsed to 0 due to clamping negative values, this is
 		// an impossible range (e.g., unsigned_col < 0). Return 0 estimate.
 		if l == 0 && r == 0 && (leftClamped || rightClamped) {
+<<<<<<< HEAD
 			shape.Impossible = true
 			return shape
 		}
 	}
 
 	// Convert the lower and upper bound of the histogram to scalar value(float64)
+=======
+			return DefaultRowEst(0)
+		}
+	}
+
+	// Step 6: Convert the lower and upper bound of the histogram to scalar value(float64)
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	histL := convertDatumToScalar(hg.GetLower(0), commonPrefix)
 	histR := convertDatumToScalar(hg.GetUpper(hg.Len()-1), commonPrefix)
 	histWidth := histR - histL
@@ -1160,7 +1192,11 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 	boundL := histL - histWidth
 	boundR := histR + histWidth
 
+<<<<<<< HEAD
 	// Calculate the width of the predicate
+=======
+	// Step 7: Calculate the width of the predicate
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	// TODO: If predWidth == 0, it may be because the common prefix is too large.
 	// In future - out of range for equal predicates should also use this logic
 	// for consistency. We need to handle both "equal" and "large common prefix".
@@ -1169,20 +1205,29 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 		// This should never happen.
 		intest.Assert(false, "Right bound should not be less than left bound")
 
+<<<<<<< HEAD
 		shape.Impossible = true
 		return shape
+=======
+		return DefaultRowEst(0)
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	} else if predWidth == 0 {
 		// Set histWidth to 0 so that we can still return a minimum of oneValue,
 		// and return the max as worst case.
 		histWidth = 0
 	}
 
+<<<<<<< HEAD
 	// Calculate the out of range percentages
+=======
+	// Step 8: Calculate the out of range percentages
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	// Calculate left overlap percentage if the range overlaps with (boundL, histL)
 	leftPercent := calculateLeftOverlapPercent(l, r, boundL, histL, histWidth)
 	// Calculate right overlap percentage if the range overlaps with (histR, boundR)
 	rightPercent := calculateRightOverlapPercent(l, r, histR, boundR, histWidth)
 
+<<<<<<< HEAD
 	shape.TotalPercent = min(leftPercent*0.5+rightPercent*0.5, 1.0)
 	shape.MaxTotalPercent = min(leftPercent+rightPercent, 1.0)
 	return shape
@@ -1222,17 +1267,31 @@ func (hg *Histogram) ScaleOutOfRangeShape(
 	}
 
 	// Calculate the added rows
+=======
+	totalPercent := min(leftPercent*0.5+rightPercent*0.5, 1.0)
+	maxTotalPercent := min(leftPercent+rightPercent, 1.0)
+
+	// Step 9: Calculate the added rows
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	// Use absolute value to account for the case where rows may have been added on one side,
 	// but deleted from the other, resulting in qualifying out of range rows even though
 	// realtimeRowCount is less than histogram count
 	addedRows := hg.AbsRowCountDifference(realtimeRowCount)
 	maxAddedRows := addedRows
 
+<<<<<<< HEAD
 	// Calculate the estimated rows
 	estRows := oneValue
 	skewRatio := sctx.GetSessionVars().RiskRangeSkewRatio
 	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRiskRangeSkewRatio)
 	if shape.TotalPercent > 0 {
+=======
+	// Step 10: Calculate the estimated rows
+	estRows := oneValue
+	skewRatio := sctx.GetSessionVars().RiskRangeSkewRatio
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRiskRangeSkewRatio)
+	if totalPercent > 0 {
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 		// Multiplying addedRows by 0.5 provides the assumption that 50% "addedRows" are inside
 		// the histogram range, and 50% (0.5) are out-of-range. Users can adjust this
 		// magic number by setting the session variable `tidb_opt_risk_range_skew_ratio`.
@@ -1244,10 +1303,17 @@ func (hg *Histogram) ScaleOutOfRangeShape(
 		if skewRatio > 0 {
 			addedRowMultiplier = skewRatio
 		}
+<<<<<<< HEAD
 		estRows = (addedRows * addedRowMultiplier) * shape.TotalPercent
 	}
 
 	// Calculate a potential worst case for use in final MaxEst
+=======
+		estRows = (addedRows * addedRowMultiplier) * totalPercent
+	}
+
+	// Step 11: Calculate a potential worst case for use in final MaxEst
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	// We may have missed the true lowest/highest values due to sampling OR there could be a delay in
 	// updates to modifyCount (meaning modifyCount is incorrectly set to 0). So ensure we always
 	// account for at least 1% of the total row count as a worst case for "addedRows".
@@ -1260,12 +1326,21 @@ func (hg *Histogram) ScaleOutOfRangeShape(
 		// modifyCount (since outOfRangeBetweenRate has a default value of 100).
 		maxAddedRows = max(maxAddedRows, float64(realtimeRowCount)/outOfRangeBetweenRate)
 	}
+<<<<<<< HEAD
 	if shape.MaxTotalPercent > 0 {
 		// Always apply MaxTotalPercent to maxAddedRows to limit scaling when the predicate has an upper bound
 		maxAddedRows *= shape.MaxTotalPercent
 	}
 
 	// Calculate the final min/max/est rows including the skew ratio adjustment
+=======
+	if maxTotalPercent > 0 {
+		// Always apply maxTotalPercent to maxAddedRows to limit scaling when the predicate has an upper bound
+		maxAddedRows *= maxTotalPercent
+	}
+
+	// Step 12: Calculate the final min/max/est rows including the skew ratio adjustment
+>>>>>>> 229a104ba41 (planner: bound the max out of range estimate (#65888))
 	result.MinEst = min(estRows, oneValue)
 	// NOTE: Skew ratio is used twice in this function.
 	// This second usage scales the estimate from the base estimate to the max estimate.
