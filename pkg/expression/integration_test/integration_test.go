@@ -3111,6 +3111,39 @@ func TestTimeBuiltin(t *testing.T) {
 	require.True(t, terror.ErrorEqual(err, types.ErrWrongValue))
 	_, err = tk.Exec(`delete from t where a = week("aa", 1)`)
 	require.Equal(t, types.ErrWrongValue.Code(), errors.Cause(err).(*terror.Error).Code(), "err %v", err)
+	// week without mode uses default_week_format, also when it is pushed down
+	tk.MustExec(`drop table if exists t`)
+	tk.MustExec(`create table t(id int primary key, d date)`)
+	tk.MustExec(`insert into t values (1, '2023-01-01'), (2, '2021-01-01'), (3, '2023-12-25'), (4, '2023-06-15'), (5, null), (6, '2023-01-08')`)
+	tk.MustExec(`prepare week_stmt from 'select id from t where week(d) = ?'`)
+	tk.MustExec(`set @w = 1`)
+	tk.MustQuery(`explain select id from t where week(d) = 1`).CheckContain("cop[tikv]")
+	for range 2 { // the plan can be cached, so it must follow the changes of the variable
+		tk.MustExec(`set default_week_format = 0`)
+		tk.MustQuery(`select id from t where week(d) = 1 order by id`).Check(testkit.Rows("1"))
+		tk.MustQuery(`execute week_stmt using @w`).Check(testkit.Rows("1"))
+		tk.MustExec(`set default_week_format = 3`)
+		tk.MustQuery(`select id from t where week(d) = 52 order by id`).Check(testkit.Rows("1", "3"))
+		tk.MustQuery(`select id from t where week(d) = 1 order by id`).Check(testkit.Rows("6"))
+		tk.MustQuery(`select id from t where week(d, 3) = 1 order by id`).Check(testkit.Rows("6"))
+		tk.MustQuery(`execute week_stmt using @w`).Check(testkit.Rows("6"))
+	}
+	tk.MustQuery(`select @@last_plan_from_cache`).Check(testkit.Rows("1"))
+	// it is sent with a mode, so it must not be pushed down if that signature is disabled
+	tk.MustExec(`insert into mysql.expr_pushdown_blacklist values ('week.weekwithmode', 'tikv', '')`)
+	tk.MustExec(`admin reload expr_pushdown_blacklist`)
+	defer func() {
+		tk.MustExec(`delete from mysql.expr_pushdown_blacklist where name = 'week.weekwithmode'`)
+		tk.MustExec(`admin reload expr_pushdown_blacklist`)
+	}()
+	tk.MustExec(`prepare week_stmt from 'select id from t where week(d) = ?'`)
+	for _, tc := range []struct{ mode, id string }{{"0", "1"}, {"3", "6"}} { // the second execution uses the cached plan
+		tk.MustExec(`set default_week_format = ` + tc.mode)
+		require.Contains(t, tk.MustQuery(`explain select id from t where week(d) = 1`).Rows()[1][0], "Selection")
+		tk.MustQuery(`execute week_stmt using @w`).Check(testkit.Rows(tc.id))
+	}
+	tk.MustQuery(`select @@last_plan_from_cache`).Check(testkit.Rows("1"))
+	tk.MustExec(`set default_week_format = default`)
 
 	// for weekofyear
 	result = tk.MustQuery(`select weekofyear("2012-12-22"), weekofyear("2008-02-20"), weekofyear("aa"), weekofyear(null), weekofyear(11), weekofyear(12.99);`)

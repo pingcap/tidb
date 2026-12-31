@@ -285,6 +285,18 @@ func (pc PbConverter) scalarFuncToPBExpr(expr *ScalarFunction) *tipb.Expr {
 		children = append(children, pbArg)
 	}
 
+	if pbCode == tipb.ScalarFuncSig_WeekWithoutMode {
+		// The storage does not know default_week_format and always uses mode 0, so send other modes explicitly.
+		if mode, err := strconv.Atoi(pc.ctx.GetDefaultWeekFormatMode()); err == nil && mode != 0 {
+			pbMode := pc.ExprToPB(&Constant{Value: types.NewIntDatum(int64(mode)), RetType: types.NewFieldType(mysql.TypeLonglong)})
+			if pbMode == nil {
+				return nil
+			}
+			pbCode = tipb.ScalarFuncSig_WeekWithMode
+			children = append(children, pbMode)
+		}
+	}
+
 	var encoded []byte
 	if metadata := expr.Function.metadata(); metadata != nil {
 		var err error
