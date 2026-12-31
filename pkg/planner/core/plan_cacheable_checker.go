@@ -477,7 +477,11 @@ func (checker *nonPreparedPlanCacheableChecker) Enter(in ast.Node) (out ast.Node
 		return in, !checker.cacheable
 	case *ast.FuncCallExpr:
 		if node.FnName.L == ast.Coalesce && slices.Contains(checker.coalesceAssignments, node) {
+<<<<<<< HEAD
 			return in, false
+=======
+			return false
+>>>>>>> e953a09d9d5 (planner: cache numeric COALESCE updates with matching column types (#71710))
 		}
 		if _, found := expression.UnCacheableFunctions[node.FnName.L]; found {
 			checker.cacheable = false

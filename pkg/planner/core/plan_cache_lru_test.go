@@ -46,8 +46,23 @@ func randomPlanCacheValue(types []*types.FieldType) *PlanCacheValue {
 	}
 }
 
+<<<<<<< HEAD
 func TestLRUPCPut(t *testing.T) {
 	t.Run("ExactDecimalPrecision", testPlanCacheExactDecimalPrecision)
+=======
+func TestLRUPlanCacheSuite(t *testing.T) {
+	t.Run("ExactDecimalPrecision", testPlanCacheExactDecimalPrecision)
+	t.Run("TestLRUPCPut", testLRUPCPut)
+	t.Run("TestLRUPCGet", testLRUPCGet)
+	t.Run("TestLRUPCDelete", testLRUPCDelete)
+	t.Run("TestLRUPCDeleteAll", testLRUPCDeleteAll)
+	t.Run("TestLRUPCSetCapacity", testLRUPCSetCapacity)
+	t.Run("TestLRUPlanCacheRegressionCases", testLRUPlanCacheRegressionCases)
+	t.Run("TestLRUPlanCacheMemoryUsage", testLRUPlanCacheMemoryUsage)
+}
+
+func testLRUPCPut(t *testing.T) {
+>>>>>>> e953a09d9d5 (planner: cache numeric COALESCE updates with matching column types (#71710))
 	// test initialize
 	mockCtx := coretestsdk.MockContext()
 	mockCtx.GetSessionVars().EnablePlanCacheForParamLimit = true

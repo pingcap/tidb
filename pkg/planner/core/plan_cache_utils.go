@@ -77,11 +77,19 @@ type paramMarkerExtractor struct {
 	coalesceDepth   int
 }
 
+<<<<<<< HEAD
 func (e *paramMarkerExtractor) Enter(in ast.Node) (ast.Node, bool) {
 	if fn, ok := in.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Coalesce {
 		e.coalesceDepth++
 	}
 	return in, false
+=======
+func (e *paramMarkerExtractor) Enter(node ast.Node) bool {
+	if fn, ok := node.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Coalesce {
+		e.coalesceDepth++
+	}
+	return false
+>>>>>>> e953a09d9d5 (planner: cache numeric COALESCE updates with matching column types (#71710))
 }
 
 func (e *paramMarkerExtractor) Leave(in ast.Node) (ast.Node, bool) {
@@ -90,6 +98,12 @@ func (e *paramMarkerExtractor) Leave(in ast.Node) (ast.Node, bool) {
 		if e.coalesceDepth > 0 {
 			e.coalesceMarkers = append(e.coalesceMarkers, x)
 		}
+<<<<<<< HEAD
+=======
+	}
+	if fn, ok := in.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Coalesce {
+		e.coalesceDepth--
+>>>>>>> e953a09d9d5 (planner: cache numeric COALESCE updates with matching column types (#71710))
 	}
 	if fn, ok := in.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Coalesce {
 		e.coalesceDepth--
