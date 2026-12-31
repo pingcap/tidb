@@ -24,6 +24,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
 use tidb_log::Field;
 use tidb_logutil::{bg_logger, zap_error};
+use tidb_pd_client::EtcdClient;
 use tidb_util::etcd::format_lease_id;
 
 use crate::serverinfo::ServerInfo;
@@ -123,7 +124,7 @@ impl StatusEndpointClaim {
     /// Tries to acquire or safely reattach this claim.
     pub fn acquire(
         &self,
-        etcd: &dyn crate::serverinfo_syncer::EtcdOps,
+        etcd: &EtcdClient,
         lease: i64,
     ) -> StatusEndpointClaimResult {
         let mut result = StatusEndpointClaimResult {
@@ -139,7 +140,7 @@ impl StatusEndpointClaim {
             return result;
         }
 
-        let first = match etcd.status_claim_try_create(&self.key, &self.local_id, lease) {
+        let first = match self.try_create(etcd, lease) {
             Ok(outcome) => outcome,
             Err(error) => {
                 result.state = StatusEndpointClaimState::CheckFailed;
@@ -155,7 +156,7 @@ impl StatusEndpointClaim {
             StatusEndpointClaimCreate::Existing(observed) => observed,
             StatusEndpointClaimCreate::Created => unreachable!("created result returned above"),
         };
-        match etcd.status_claim_reattach(&self.key, &observed.id, observed.mod_revision, lease) {
+        match etcd.compare_and_put_with_lease(self.key.as_bytes(), observed.mod_revision, observed.id.as_bytes(), lease) {
             Ok(true) => {
                 result.state = StatusEndpointClaimState::Acquired;
                 return result;
@@ -163,12 +164,12 @@ impl StatusEndpointClaim {
             Ok(false) => {}
             Err(error) => {
                 result.state = StatusEndpointClaimState::CheckFailed;
-                result.error = Some(error);
+                result.error = Some(error.to_string());
                 return result;
             }
         }
 
-        match etcd.status_claim_try_create(&self.key, &self.local_id, lease) {
+        match self.try_create(etcd, lease) {
             Ok(StatusEndpointClaimCreate::Created) => {
                 result.state = StatusEndpointClaimState::Acquired;
             }
@@ -257,13 +258,35 @@ impl StatusEndpointClaim {
     /// Removes this claim only when both owner ID and lease still match.
     pub fn remove(
         &self,
-        etcd: &dyn crate::serverinfo_syncer::EtcdOps,
+        etcd: &EtcdClient,
         lease: i64,
     ) -> Result<(), String> {
         if self.key.is_empty() {
             return Ok(());
         }
-        etcd.status_claim_remove(&self.key, &self.local_id, lease)
+        match etcd.get_key_value(self.key.as_bytes())? {
+            Some(claim) if claim.value == self.local_id.as_bytes() && claim.lease == lease => {
+                // Another owner's claim, should the key have changed since.
+                Ok(etcd.delete_if_mod_revision(self.key.as_bytes(), claim.mod_revision).map(drop)?)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Creates the claim under `lease`, or reads the one that is there.
+    fn try_create(&self, etcd: &EtcdClient, lease: i64) -> Result<StatusEndpointClaimCreate, String> {
+        let outcome = etcd.create_or_get_with_lease(self.key.as_bytes(), self.local_id.as_bytes(), lease)?;
+        if outcome.created {
+            return Ok(StatusEndpointClaimCreate::Created);
+        }
+        let entry = outcome
+            .existing
+            .ok_or("advertised status endpoint claim disappeared while reading its owner")?;
+        Ok(StatusEndpointClaimCreate::Existing(ObservedStatusEndpointClaim {
+            id: String::from_utf8_lossy(&entry.value).into_owned(),
+            lease: entry.lease,
+            mod_revision: entry.mod_revision,
+        }))
     }
 }
 
@@ -303,107 +326,7 @@ pub fn build_status_endpoint_claim(info: &ServerInfo, claim_enabled: bool) -> (S
 mod tests {
     use super::*;
     use crate::serverinfo::StaticInfo;
-    use crate::serverinfo_syncer::EtcdOps;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use tidb_goruntime::sync::Mutex;
-
-    #[derive(Default)]
-    struct FakeClaims {
-        entries: Mutex<HashMap<String, (String, i64, i64)>>,
-        next_revision: Mutex<i64>,
-        next_lease: Mutex<i64>,
-    }
-
-    impl FakeClaims {
-        fn revision(&self) -> i64 {
-            let mut revision = self.next_revision.lock().unwrap();
-            *revision += 1;
-            *revision
-        }
-    }
-
-    impl tidb_util::etcd::LeaseClient for FakeClaims {
-        fn lease_grant(&self, _: i64) -> Result<i64, String> {
-            let mut lease = self.next_lease.lock().unwrap();
-            *lease += 1;
-            Ok(*lease)
-        }
-        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
-            Ok(1)
-        }
-        fn lease_revoke(&self, _: i64) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    impl EtcdOps for FakeClaims {
-        fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
-            Ok(())
-        }
-        fn get_prefix(&self, _: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-            Ok(Vec::new())
-        }
-        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            Ok(())
-        }
-        fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
-            Ok(())
-        }
-        fn delete_prefix(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            Ok(())
-        }
-        fn status_claim_try_create(
-            &self,
-            key: &str,
-            value: &str,
-            lease: i64,
-        ) -> Result<StatusEndpointClaimCreate, String> {
-            let mut entries = self.entries.lock().unwrap();
-            if entries.contains_key(key) {
-                let (id, current_lease, revision) = entries.get(key).unwrap();
-                return Ok(StatusEndpointClaimCreate::Existing(
-                    ObservedStatusEndpointClaim {
-                        id: id.clone(),
-                        lease: *current_lease,
-                        mod_revision: *revision,
-                    },
-                ));
-            }
-            entries.insert(key.to_owned(), (value.to_owned(), lease, self.revision()));
-            Ok(StatusEndpointClaimCreate::Created)
-        }
-        fn status_claim_reattach(
-            &self,
-            key: &str,
-            value: &str,
-            expected_mod_revision: i64,
-            lease: i64,
-        ) -> Result<bool, String> {
-            let mut entries = self.entries.lock().unwrap();
-            let Some((current_value, current_lease, revision)) = entries.get_mut(key) else {
-                return Ok(false);
-            };
-            if current_value != value || *revision != expected_mod_revision {
-                return Ok(false);
-            }
-            *revision = self.revision();
-            *current_lease = lease;
-            Ok(true)
-        }
-        fn status_claim_remove(&self, key: &str, value: &str, lease: i64) -> Result<(), String> {
-            let mut entries = self.entries.lock().unwrap();
-            if entries
-                .get(key)
-                .is_some_and(|(current_value, current_lease, _)| {
-                    current_value == value && *current_lease == lease
-                })
-            {
-                entries.remove(key);
-            }
-            Ok(())
-        }
-    }
+    use tidb_etcd_integration::ClusterV3;
 
     fn info(host: &str, port: usize, assumed_keyspace: &str) -> ServerInfo {
         ServerInfo {
@@ -457,18 +380,21 @@ mod tests {
 
     #[test]
     fn claim_conflicts_reattaches_and_removes_only_the_matching_lease() {
-        let fake = Arc::new(FakeClaims::default());
+        let cluster = ClusterV3::new();
+        let etcd = cluster.client();
+        let lease = || etcd.lease_grant(60).unwrap().0;
+        let first = lease();
         let claim = StatusEndpointClaim::new(&info("127.0.0.1", 10080, ""), true);
         assert_eq!(
-            claim.acquire(fake.as_ref(), 10).state,
+            claim.acquire(&etcd, first).state,
             StatusEndpointClaimState::Acquired
         );
 
-        let restarted = claim.acquire(fake.as_ref(), 20);
+        let restarted = claim.acquire(&etcd, lease());
         assert_eq!(restarted.state, StatusEndpointClaimState::Acquired);
-        claim.remove(fake.as_ref(), 10).unwrap();
+        claim.remove(&etcd, first).unwrap();
         assert_eq!(
-            claim.acquire(fake.as_ref(), 30).state,
+            claim.acquire(&etcd, lease()).state,
             StatusEndpointClaimState::Acquired
         );
 
@@ -480,12 +406,13 @@ mod tests {
             ..ServerInfo::default()
         };
         let other = StatusEndpointClaim::new(&other_info, true);
-        let conflict = other.acquire(fake.as_ref(), 40);
+        let others = lease();
+        let conflict = other.acquire(&etcd, others);
         assert_eq!(conflict.state, StatusEndpointClaimState::Conflict);
         assert_eq!(conflict.existing_id, "server");
-        other.remove(fake.as_ref(), 40).unwrap();
+        other.remove(&etcd, others).unwrap();
         assert_eq!(
-            claim.acquire(fake.as_ref(), 50).state,
+            claim.acquire(&etcd, lease()).state,
             StatusEndpointClaimState::Acquired
         );
     }
@@ -494,8 +421,9 @@ mod tests {
     fn a_conflict_warns_but_does_not_block_server_registration() {
         use crate::serverinfo_syncer::Syncer;
 
-        let fake = Arc::new(FakeClaims::default());
-        let first = Syncer::new(info("127.0.0.1", 10080, ""), Some(fake.clone()));
+        let cluster = ClusterV3::new();
+        let etcd = cluster.client();
+        let first = Syncer::new(info("127.0.0.1", 10080, ""), Some(etcd.clone()));
         first.new_session_and_store_server_info().unwrap();
         assert_eq!(
             first.last_endpoint_claim().unwrap().state,
@@ -504,14 +432,14 @@ mod tests {
 
         let mut second_info = info("127.0.0.1", 10080, "");
         second_info.static_info.id = "other".to_owned();
-        let second = Syncer::new(second_info, Some(fake.clone()));
+        let second = Syncer::new(second_info, Some(etcd.clone()));
         second.new_session_and_store_server_info().unwrap();
         let conflict = second.last_endpoint_claim().unwrap();
         assert_eq!(conflict.state, StatusEndpointClaimState::Conflict);
         assert_eq!(conflict.existing_id, "server");
 
         let disabled =
-            Syncer::new_with_status_endpoint_claim(info("127.0.0.2", 10080, ""), Some(fake), false);
+            Syncer::new_with_status_endpoint_claim(info("127.0.0.2", 10080, ""), Some(etcd), false);
         disabled.new_session_and_store_server_info().unwrap();
         assert_eq!(
             disabled.last_endpoint_claim().unwrap().state,

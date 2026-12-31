@@ -31,7 +31,7 @@ pub struct ClusterUpgrade {
     /// Go `dom.DDL().StateSyncer()`.
     pub state_syncer: Arc<dyn tidb_ddl_serverstate::Syncer>,
     /// Go `dom.GetEtcdClient()`; `None` without etcd.
-    pub etcd_cli: Option<Arc<dyn tidb_owner::OwnerStore>>,
+    pub etcd_cli: Option<Arc<tidb_pd_client::EtcdClient>>,
     /// Go `session.CreateSession(h.store)` for the job commands.
     pub sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     /// Go `infosync.GetAllServerInfo`.

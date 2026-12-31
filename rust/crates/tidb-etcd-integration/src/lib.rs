@@ -34,6 +34,10 @@ use tidb_proto::etcdserverpb::kv_server::KvServer;
 use tidb_proto::etcdserverpb::lease_server::LeaseServer;
 use tidb_proto::etcdserverpb::watch_server::WatchServer;
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::service::Routes;
+
+pub use crate::service::Call;
+pub use tonic::Status;
 
 use crate::service::{Member, Service};
 
@@ -63,10 +67,16 @@ impl ClusterV3 {
         listener.set_nonblocking(true).expect("the listener is a socket");
         let endpoint = listener.local_addr().expect("a bound listener has an address").to_string();
         let member = Arc::new(Member::default());
-        let server = tonic::transport::Server::builder()
-            .add_service(KvServer::new(Service(Arc::clone(&member))))
+        let handlers = Arc::clone(&member);
+        let services = Routes::new(KvServer::new(Service(Arc::clone(&member))))
             .add_service(WatchServer::new(Service(Arc::clone(&member))))
-            .add_service(LeaseServer::new(Service(Arc::clone(&member))));
+            .add_service(LeaseServer::new(Service(Arc::clone(&member))))
+            .into_axum_router()
+            .fallback(move |uri: axum::http::Uri| {
+                let page = handlers.page(uri.path());
+                async move { page.ok_or(axum::http::StatusCode::NOT_FOUND) }
+            });
+        let server = tonic::transport::Server::builder().accept_http1(true).add_routes(Routes::from(services));
         runtime.spawn(async move {
             let listener = tokio::net::TcpListener::from_std(listener).expect("the runtime drives sockets");
             let _ = server.serve_with_incoming(TcpListenerStream::new(listener)).await;
@@ -100,6 +110,19 @@ impl ClusterV3 {
     #[must_use]
     pub fn watchers(&self) -> usize {
         self.member.store().watchers()
+    }
+
+    /// Shows `interceptor` each request before the member serves it, with the
+    /// time its caller gives it. An error is the member's answer. It may block,
+    /// and may itself be a client of the member.
+    pub fn intercept(&self, interceptor: impl Fn(Call<'_>, Option<Duration>) -> Result<(), Status> + Send + Sync + 'static) {
+        self.member.set_interceptor(Some(Arc::new(interceptor)));
+    }
+
+    /// Go `embed.Config.UserHandlers`: the member answers HTTP requests of
+    /// `path` with `page`, as PD's member serves PD's API.
+    pub fn handle(&self, path: &str, page: &str) {
+        self.member.set_page(path, page);
     }
 
     /// Go `cluster.Terminate(t)`: the member stops serving, its connections

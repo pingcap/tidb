@@ -27,7 +27,7 @@ use tidb_goruntime::testify::eventually;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_kv::INTERNAL_TXN_OTHERS;
 use tidb_mysql::consts::WorkloadSchema;
-use tidb_owner::{Manager, OwnerManager, OwnerStore};
+use tidb_owner::{Manager, OwnerManager};
 use tidb_session::domain::mock_store::MockStoreDomain;
 use tidb_session::testkit::TestKit;
 
@@ -88,7 +88,7 @@ impl Suite {
     fn setup_worker_on(&self, etcd: &ClusterV3, id: &'static str, test_worker: bool) -> TestWorker {
         tidb_owner::MANAGER_SESSION_TTL.store(3, Ordering::Release);
         let client = etcd.client();
-        let store = Arc::clone(&client) as Arc<dyn OwnerStore>;
+        let store = Arc::clone(&client);
         let new_owner = move |prompt: &str, key: &str| {
             Arc::new(OwnerManager::new(Context::background(), Arc::clone(&store), prompt, id, key)) as Arc<dyn Manager>
         };

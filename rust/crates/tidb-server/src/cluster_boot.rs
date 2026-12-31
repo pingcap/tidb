@@ -104,7 +104,7 @@ fn setup_auto_id_service(
         .unwrap_or(tikv_client::tikv::NULLSPACE_ID);
     match tidb_autoid_service::Service::new(
         &self_addr,
-        etcd as Arc<dyn tidb_owner::OwnerStore>,
+        etcd,
         Arc::new(authority.transaction_opener()),
         keyspace_id,
     ) {

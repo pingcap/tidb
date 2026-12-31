@@ -198,6 +198,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 serde = { workspace = true }
 
 [dev-dependencies]
+tidb-etcd-integration = { path = "../tidb-etcd-integration" }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 rand = "0.10"

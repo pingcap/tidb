@@ -129,6 +129,12 @@ pub enum EtcdError {
     },
 }
 
+impl From<EtcdError> for String {
+    fn from(error: EtcdError) -> Self {
+        error.to_string()
+    }
+}
+
 impl std::fmt::Display for EtcdError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -315,7 +321,7 @@ enum EtcdCommand {
     Get {
         key: Vec<u8>,
         timeout: Duration,
-        reply: mpsc::Sender<Result<Option<Vec<u8>>, EtcdError>>,
+        reply: mpsc::Sender<Result<Option<EtcdKeyValue>, EtcdError>>,
     },
     Close {
         reply: mpsc::Sender<()>,
@@ -886,11 +892,24 @@ impl EtcdClient {
         key: &[u8],
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, EtcdError> {
-        self.call(|reply| EtcdCommand::Get {
+        Ok(self.get_key_value_with_timeout(key, timeout)?.map(|kv| kv.value))
+    }
+
+    /// Reads one key with its MVCC fields.
+    pub fn get_key_value(&self, key: &[u8]) -> Result<Option<EtcdKeyValue>, EtcdError> {
+        self.get_key_value_with_timeout(key, self.shared.timeout)
+    }
+
+    fn get_key_value_with_timeout(&self, key: &[u8], timeout: Duration) -> Result<Option<EtcdKeyValue>, EtcdError> {
+        let mut found = self.call(|reply| EtcdCommand::Get {
             key: self.namespace_key(key),
             timeout,
             reply,
-        })
+        })?;
+        if let Some(kv) = &mut found {
+            self.strip_namespace(&mut kv.key);
+        }
+        Ok(found)
     }
 }
 
@@ -1218,7 +1237,7 @@ impl KvWorker {
             EtcdCommand::Get { key, timeout: operation_timeout, reply } => {
                 let result = self.call(operation_timeout, |conn| {
                     block_on(conn.kv().range(conn.request(etcd_rpc::range(key.clone(), Vec::new(), 1))))
-                        .map(|response| response.into_inner().kvs.into_iter().next().map(|kv| kv.value))
+                        .map(|response| response.into_inner().kvs.into_iter().next().map(etcd_key_value))
                 });
                 let _ = reply.send(result);
             }

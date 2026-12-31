@@ -1934,7 +1934,7 @@ where
             (Some(manager), _) => manager.owner_manager(),
             (None, Some(etcd)) => Arc::new(tidb_owner::OwnerManager::new(
                 tidb_owner::Context::background(),
-                Arc::clone(etcd) as Arc<dyn tidb_owner::OwnerStore>,
+                Arc::clone(etcd),
                 "ddl",
                 owner_id.clone(),
                 DDL_OWNER_KEY,
@@ -4185,7 +4185,7 @@ where
             return Ok(());
         };
         tidb_domain_serverinfo::serverinfo_syncer::delete_keys_with_prefix_from_etcd(
-            &crate::etcd_ops::EtcdClientOps::new(Arc::clone(etcd)),
+            etcd,
             tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_RETRY_CNT,
             tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT,
             &format!("{}/{ddl_job_id}/", tidb_ddl_util::DDL_ALL_SCHEMA_VERSIONS_BY_JOB),

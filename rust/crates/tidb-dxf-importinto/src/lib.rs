@@ -91,7 +91,7 @@ pub trait ImportStore: Send + Sync {
     ///
     /// # Errors
     /// The client could not be made.
-    fn etcd(&self) -> Result<Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>, String>;
+    fn etcd(&self) -> Result<Option<Arc<tidb_pd_client::EtcdClient>>, String>;
     /// Go `infosync.GetServerInfo()`: this instance's server info JSON.
     fn local_server_info(&self) -> Option<serde_json::Value>;
     /// Go `GetPDClient().GetClusterID(ctx)`.

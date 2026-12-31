@@ -22,6 +22,10 @@ fn client_with_worker(
 }
 
 /// Go `TestSetEtcdCliByNamespace`: the unprefixed client sees prefix + key.
+fn key_value(key: &[u8], value: &[u8]) -> EtcdKeyValue {
+    EtcdKeyValue { key: key.to_vec(), value: value.to_vec(), create_revision: 1, mod_revision: 1, lease: 0 }
+}
+
 #[test]
 fn test_set_etcd_cli_by_namespace() {
     let raw = client_with_worker(|commands| {
@@ -35,7 +39,8 @@ fn test_set_etcd_cli_by_namespace() {
                     reply.send(Ok(())).unwrap();
                 }
                 EtcdCommand::Get { key, reply, .. } => {
-                    reply.send(Ok(values.get(&key).cloned())).unwrap();
+                    let value = values.get(&key).cloned();
+                    reply.send(Ok(value.map(|value| key_value(&key, &value)))).unwrap();
                 }
                 EtcdCommand::Close { reply } => {
                     let _ = reply.send(());
@@ -94,7 +99,7 @@ fn test_namespace_operations() {
                 }
                 EtcdCommand::Get { key, reply, .. } => {
                     assert_eq!(key, physical);
-                    reply.send(Ok(Some(b"v2".to_vec()))).unwrap();
+                    reply.send(Ok(Some(key_value(&key, b"v2")))).unwrap();
                 }
                 EtcdCommand::GetPrefix { prefix, reply } => {
                     assert_eq!(prefix, b"/keyspaces/tidb/42/");

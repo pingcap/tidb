@@ -806,8 +806,6 @@ pub struct Session {
     /// `tryLockMDLAndUpdateSchemaIfNecessary` reads a changed table from.
     /// Absent on a tier whose catalog is not a cluster's.
     latest_info_schema: Option<std::sync::Arc<dyn LatestInfoSchema>>,
-    /// Go `executor.TakeSnapshot`, which the workload repository installs.
-    take_snapshot: Option<tidb_executor::admin::TakeSnapshot>,
     /// Go Domain's node-global index-usage collector, read by
     /// `information_schema.TIDB_INDEX_USAGE`.
     index_usage_collector: Arc<tidb_stats_handle_usage_indexusage::Collector>,
@@ -1302,7 +1300,6 @@ impl Session {
             server_id_getter: Arc::new(|| tidb_globalconn::SERVER_ID_FOR_STANDALONE),
             cluster_schema_version: None,
             latest_info_schema: None,
-            take_snapshot: None,
             index_usage_collector: Arc::new(tidb_stats_handle_usage_indexusage::Collector::new()),
             session_index_usage_collector: None,
             data_lock_waits: None,
@@ -2073,12 +2070,6 @@ impl Session {
         source: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     ) {
         self.cluster_schema_version = Some(source);
-    }
-
-    /// Binds Go `executor.TakeSnapshot`, which `ADMIN CREATE WORKLOAD
-    /// SNAPSHOT` runs.
-    pub fn set_take_snapshot(&mut self, take_snapshot: tidb_executor::admin::TakeSnapshot) {
-        self.take_snapshot = Some(take_snapshot);
     }
 
     /// Installs the Domain-owned index-usage collector shared by every

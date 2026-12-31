@@ -17,7 +17,11 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_etcd_integration::ClusterV3;
+use std::io::{Read as _, Write as _};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tidb_etcd_integration::{Call, ClusterV3, Status};
 use tidb_gocontext::Context;
 use tidb_pd_client::WatchOptions;
 
@@ -89,4 +93,49 @@ fn a_terminated_member_answers_no_one() {
     client.put(b"/a", b"1").unwrap();
     cluster.terminate();
     assert!(client.get_with_timeout(b"/a", std::time::Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn an_interceptor_sees_each_request_and_may_refuse_it() {
+    let cluster = ClusterV3::new();
+    let (client, own) = (cluster.client(), cluster.client());
+    let gets = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&gets);
+    cluster.intercept(move |call, timeout| match call {
+        Call::Range(request) => {
+            seen.lock().unwrap().push((request.key.clone(), timeout));
+            Ok(())
+        }
+        Call::Put(request) if request.key == b"/refused" => Err(Status::unavailable("not now")),
+        // It may be a client of the member itself.
+        Call::DeleteRange(_) => {
+            own.put(b"/deleting", b"1").unwrap();
+            Ok(())
+        }
+        _ => Ok(()),
+    });
+    assert_eq!(client.get_with_timeout(b"/a", Duration::from_secs(1)).unwrap(), None);
+    assert_eq!(*gets.lock().unwrap(), [(b"/a".to_vec(), Some(Duration::from_secs(1)))]);
+    let refused = client.put(b"/refused", b"1").unwrap_err().to_string();
+    assert!(refused.contains("not now"), "{refused}");
+    client.put(b"/a", b"1").unwrap();
+    client.delete(b"/a").unwrap();
+    assert!(client.get(b"/deleting").unwrap().is_some());
+}
+
+#[test]
+fn a_member_serves_pages_beside_grpc() {
+    let cluster = ClusterV3::new();
+    cluster.handle("/pd/api/v1/config", "{}");
+    let get = |path: &str| {
+        let mut stream = std::net::TcpStream::connect(cluster.endpoint()).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: pd\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let page = get("/pd/api/v1/config");
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n") && page.ends_with("\r\n\r\n{}"), "{page}");
+    assert!(get("/other").starts_with("HTTP/1.1 404 "));
+    assert_eq!(cluster.client().get(b"/a").unwrap(), None);
 }

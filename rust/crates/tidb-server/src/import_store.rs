@@ -118,8 +118,8 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         allocator.0.rebase(base as u64).map_err(|e| e.to_string())
     }
 
-    fn etcd(&self) -> Result<Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>, String> {
-        Ok(self.etcd_client()?.map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as _))
+    fn etcd(&self) -> Result<Option<Arc<tidb_pd_client::EtcdClient>>, String> {
+        self.etcd_client()
     }
 
     fn local_server_info(&self) -> Option<serde_json::Value> {

@@ -2,7 +2,7 @@
 //! checks before it submits its task.
 
 use crate::DriverError;
-use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
+use tidb_pd_client::EtcdClient;
 use tidb_sqlexec::{ExecutionContext, SqlExecutor};
 
 use super::LoadDataController;
@@ -19,7 +19,7 @@ pub struct PrecheckSession<'a> {
     /// Go `se.GetSQLExecutor()`.
     pub conn: &'a dyn SqlExecutor,
     /// Go `GetEtcdClient(se.GetStore())`; `None` when the store has no etcd.
-    pub etcd: Option<&'a dyn EtcdOps>,
+    pub etcd: Option<&'a EtcdClient>,
 }
 
 /// Go `streamhelper.PrefixOfTask`.
@@ -146,7 +146,7 @@ impl LoadDataController {
 /// Go `checkCDCPiTRTasks`: no PiTR log task and no running changefeed.
 fn check_cdc_pitr_tasks(se: &PrecheckSession<'_>) -> Result<(), DriverError> {
     let Some(etcd) = se.etcd else { return Ok(()) };
-    let tasks = etcd.get_prefix(PITR_TASK_PREFIX).map_err(super::import::plain)?;
+    let tasks = etcd.get_prefix(PITR_TASK_PREFIX.as_bytes()).map_err(|e| super::import::plain(e.to_string()))?;
     if !tasks.is_empty() {
         let mut names = Vec::with_capacity(tasks.len());
         for (_, value) in &tasks {

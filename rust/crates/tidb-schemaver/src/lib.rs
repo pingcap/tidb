@@ -27,15 +27,6 @@
 //! owns the two syncer implementations and their exact contracts; process
 //! bootstrap remains the consuming server package's responsibility.
 //!
-//! # Integration boundary
-//!
-//! Go constructs a syncer from DDL/domain bootstrap, outside this package.
-//! Rust keeps the same boundary: [`etcd_syncer::EtcdWatchOps`] is the native
-//! transport seam and [`AllServerInfo`] is the native server-info seam. The
-//! server's catalog-reload/MDL loop is a separate Go package translation and
-//! must bind those seams; this crate does not introduce a second bootstrap or
-//! a cache-specific execution path.
-//!
 //! # Mapping
 //!
 //! | Go file | Rust module |

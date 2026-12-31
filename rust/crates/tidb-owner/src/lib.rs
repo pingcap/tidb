@@ -38,11 +38,8 @@ use tidb_metrics::owner::{
     CAMPAIGN_OWNER_TOTAL, CANCELLED, CTX_DONE, DELETED, NO_LONGER_OWNER, PUT_VALUE, SESSION_DONE, WATCHER_CLOSED,
     WATCH_OWNER_TOTAL,
 };
-use tidb_pd_client::{EtcdClient, EtcdKeyValue};
-use tidb_pd_client::KEY_OP_RETRY_INTERVAL;
-use tidb_util::etcd::{
-    new_session, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT, NEW_SESSION_RETRY_UNLIMITED,
-};
+use tidb_pd_client::{EtcdClient, EtcdKeyValue, EtcdWatcher, KEY_OP_RETRY_INTERVAL};
+use tidb_util::etcd::{new_session, Session, NEW_SESSION_DEFAULT_RETRY_CNT, NEW_SESSION_RETRY_UNLIMITED};
 
 const KEY_OP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -123,46 +120,9 @@ impl Listener for ListenersWrapper {
     }
 }
 
-/// The etcd calls of the election and lock recipes
-/// (`clientv3/concurrency`), beside those of their session.
-pub trait OwnerStore: LeaseClient {
-    /// Creates a leased key if absent.
-    fn create_with_lease(&self, key: &[u8], value: &[u8], lease: i64) -> Result<bool, String>;
-    /// Reads a creation-revision ordered prefix.
-    fn get_prefix_metadata(&self, prefix: &[u8]) -> Result<Vec<EtcdKeyValue>, String>;
-    /// Reads a creation-revision ordered prefix together with the response's
-    /// MVCC header revision -- Go's `WithFirstCreate` range-then-watch handoff
-    /// (`pkg/owner/manager.go` `getOwnerInfo` returns `resp.Header.Revision`
-    /// as the watch base).
-    fn get_prefix_metadata_with_revision(
-        &self,
-        prefix: &[u8],
-    ) -> Result<(Vec<EtcdKeyValue>, i64), String>;
-    /// Deletes one key.
-    fn delete(&self, key: &[u8]) -> Result<(), String>;
-    /// Compare-and-swaps a leased key.
-    fn compare_and_put_with_lease(
-        &self,
-        key: &[u8],
-        expected_mod_revision: i64,
-        value: &[u8],
-        lease: i64,
-    ) -> Result<bool, String>;
-    /// Atomically retires candidates and installs one campaign key.
-    fn delete_keys_and_put_with_lease(
-        &self,
-        delete_keys: Vec<Vec<u8>>,
-        key: &[u8],
-        value: &[u8],
-        lease: i64,
-    ) -> Result<(), String>;
-    /// Watches one key from an MVCC revision.
-    fn watch(&self, key: &[u8], start_revision: i64) -> Result<OwnerWatch, String>;
-}
-
 /// What a watch reports of its key.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OwnerWatchEvent {
+enum OwnerWatchEvent {
     /// The key was deleted.
     Deleted,
     /// etcd canceled the watch, with this error.
@@ -171,74 +131,22 @@ pub enum OwnerWatchEvent {
 
 /// One active owner-key watch: its events, whose channel disconnects when
 /// the watcher closes, and what keeps it running.
-pub struct OwnerWatch {
+struct OwnerWatch {
     events: Receiver<OwnerWatchEvent>,
-    _watcher: Box<dyn std::any::Any + Send>,
+    _watcher: EtcdWatcher,
 }
 
-impl OwnerWatch {
-    /// A watch reporting `events` for as long as `watcher` lives.
-    pub fn new(events: Receiver<OwnerWatchEvent>, watcher: impl std::any::Any + Send) -> Self {
-        Self { events, _watcher: Box::new(watcher) }
-    }
-}
-
-impl OwnerStore for EtcdClient {
-    fn create_with_lease(&self, key: &[u8], value: &[u8], lease: i64) -> Result<bool, String> {
-        EtcdClient::create_with_lease(self, key, value, lease).map_err(|error| error.to_string())
-    }
-
-    fn get_prefix_metadata(&self, prefix: &[u8]) -> Result<Vec<EtcdKeyValue>, String> {
-        EtcdClient::get_prefix_metadata(self, prefix).map_err(|error| error.to_string())
-    }
-
-    fn get_prefix_metadata_with_revision(
-        &self,
-        prefix: &[u8],
-    ) -> Result<(Vec<EtcdKeyValue>, i64), String> {
-        EtcdClient::get_prefix_metadata_with_revision(self, prefix)
-            .map_err(|error| error.to_string())
-    }
-
-    fn delete(&self, key: &[u8]) -> Result<(), String> {
-        EtcdClient::delete(self, key).map_err(|error| error.to_string())
-    }
-
-    fn compare_and_put_with_lease(
-        &self,
-        key: &[u8],
-        expected_mod_revision: i64,
-        value: &[u8],
-        lease: i64,
-    ) -> Result<bool, String> {
-        EtcdClient::compare_and_put_with_lease(self, key, expected_mod_revision, value, lease)
-            .map_err(|error| error.to_string())
-    }
-
-    fn delete_keys_and_put_with_lease(
-        &self,
-        delete_keys: Vec<Vec<u8>>,
-        key: &[u8],
-        value: &[u8],
-        lease: i64,
-    ) -> Result<(), String> {
-        EtcdClient::delete_keys_and_put_with_lease(self, delete_keys, key, value, lease)
-            .map_err(|error| error.to_string())
-    }
-
-    fn watch(&self, key: &[u8], start_revision: i64) -> Result<OwnerWatch, String> {
-        let (sender, events) = tidb_goruntime::chan::unbounded();
-        let watcher = self
-            .watch_key_responses(key.to_vec(), start_revision, || false, move |response| {
-                if response.canceled {
-                    let _ = sender.send(OwnerWatchEvent::Canceled(response.cancel_error()));
-                } else if response.events.iter().any(|event| event.deleted) {
-                    let _ = sender.send(OwnerWatchEvent::Deleted);
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(OwnerWatch::new(events, watcher))
-    }
+/// Watches the deletion of one key from an MVCC revision.
+fn watch_key(store: &EtcdClient, key: &[u8], start_revision: i64) -> Result<OwnerWatch, String> {
+    let (sender, events) = tidb_goruntime::chan::unbounded();
+    let watcher = store.watch_key_responses(key.to_vec(), start_revision, || false, move |response| {
+        if response.canceled {
+            let _ = sender.send(OwnerWatchEvent::Canceled(response.cancel_error()));
+        } else if response.events.iter().any(|event| event.deleted) {
+            let _ = sender.send(OwnerWatchEvent::Deleted);
+        }
+    })?;
+    Ok(OwnerWatch { events, _watcher: watcher })
 }
 
 /// Owner manager interface.
@@ -285,7 +193,7 @@ impl<T: Manager + ?Sized> DdlOwnerChecker for T {
 /// one with an empty value): the session's key under `prefix/`, held by the
 /// key that was created first.
 struct Election {
-    store: Arc<dyn OwnerStore>,
+    store: Arc<EtcdClient>,
     prefix: String,
     key: String,
     lease: i64,
@@ -293,7 +201,7 @@ struct Election {
 
 impl Election {
     /// `concurrency.NewElection`.
-    fn new(store: &Arc<dyn OwnerStore>, lease: i64, prefix: &str) -> Self {
+    fn new(store: &Arc<EtcdClient>, lease: i64, prefix: &str) -> Self {
         Self {
             store: Arc::clone(store),
             prefix: format!("{prefix}/"),
@@ -350,7 +258,7 @@ impl Election {
             let Some(earlier) = entries.iter().rfind(|entry| entry.create_revision < own_rev) else {
                 return Ok(waited);
             };
-            let watch = self.store.watch(&earlier.key, revision)?;
+            let watch = watch_key(&self.store, &earlier.key, revision)?;
             let done = ctx.done();
             tidb_goruntime::select! {
                 recv(watch.events) -> event => match event {
@@ -377,7 +285,7 @@ impl Election {
 
     /// `Election.Resign`: lets a leader start a new election.
     fn resign(&self) -> Result<(), String> {
-        self.store.delete(self.key.as_bytes())
+        Ok(self.store.delete(self.key.as_bytes())?)
     }
 }
 
@@ -387,7 +295,7 @@ struct OwnerInner {
     ctx: Context,
     prompt: String,
     logger: Logger,
-    etcd_cli: Arc<dyn OwnerStore>,
+    etcd_cli: Arc<EtcdClient>,
     elec: Mutex<Option<Arc<Election>>>,
     session_lease: AtomicI64,
     /// Go `campaignCancel` and `wg`.
@@ -406,7 +314,7 @@ impl OwnerManager {
     /// Go `NewOwnerManager`.
     pub fn new(
         ctx: Context,
-        etcd_cli: Arc<dyn OwnerStore>,
+        etcd_cli: Arc<EtcdClient>,
         prompt: impl Into<String>,
         id: impl Into<String>,
         key: impl Into<String>,
@@ -563,8 +471,7 @@ impl OwnerInner {
     fn refresh_session(&self, retry_cnt: u64, ttl: i64) -> Result<(), String> {
         self.close_session();
         let log_prefix = format!("[{}] {} ownerManager {}", self.prompt, self.key, self.id);
-        let etcd_cli: Arc<dyn LeaseClient> = Arc::clone(&self.etcd_cli) as Arc<dyn LeaseClient>;
-        let sess = new_session(&self.ctx, &log_prefix, &etcd_cli, retry_cnt, ttl)?;
+        let sess = new_session(&self.ctx, &log_prefix, &self.etcd_cli, retry_cnt, ttl)?;
         self.session_lease.store(sess.lease(), Ordering::Release);
         *lock(&self.etcd_ses) = Some(Arc::new(sess));
         Ok(())
@@ -577,7 +484,7 @@ impl OwnerInner {
             .with_fields(&[tidb_log::Field::string("ownerKey", key), Field::new("currRev", Value::I64(curr_rev))]);
         let count = |result: &str| WATCH_OWNER_TOTAL.with_label_values(&[&self.prompt, result]).inc();
         logger.info("watching owner key", &[]);
-        let watch = self.etcd_cli.watch(key.as_bytes(), curr_rev + 1)?;
+        let watch = watch_key(&self.etcd_cli, key.as_bytes(), curr_rev + 1)?;
         let (session_done, ctx_done) = (etcd_session.done(), ctx.done());
         tidb_goruntime::select! {
             recv(watch.events) -> event => match event {
@@ -653,6 +560,7 @@ impl Manager for OwnerManager {
         let put = m
             .etcd_cli
             .compare_and_put_with_lease(&owner.key, owner.mod_revision, &new_owner_val, lease)
+            .map_err(String::from)
             .and_then(|succeeded| {
                 succeeded.then_some(()).ok_or_else(|| "put owner key failed, cmp is false".to_owned())
             });
@@ -820,7 +728,7 @@ fn manager_session_ttl() -> i64 {
 /// from which the campaign's watch starts.
 fn get_owner_info(
     context: &Context,
-    store: &dyn OwnerStore,
+    store: &EtcdClient,
     owner_path: &str,
 ) -> Result<(EtcdKeyValue, i64), String> {
     let logger = bg_logger().with_fields(&[tidb_log::Field::string("key", owner_path)]);
@@ -834,7 +742,7 @@ fn get_owner_info(
                 let entry = entries.into_iter().next().ok_or_else(|| "election: no leader".to_owned())?;
                 return Ok((entry, revision));
             }
-            Err(error) => last_error = error,
+            Err(error) => last_error = error.to_string(),
         }
         logger.info(
             "etcd-cli get owner info failed",
@@ -850,7 +758,7 @@ fn get_owner_info(
 /// etcd client, the mock managers' one.
 pub fn get_owner_op_value(
     context: &Context,
-    store: Option<&dyn OwnerStore>,
+    store: Option<&EtcdClient>,
     owner_path: &str,
 ) -> Result<OpType, String> {
     let Some(store) = store else {
@@ -872,7 +780,7 @@ pub fn get_owner_op_value(
 /// that revision + 1 so no event past the read is missed.
 pub fn get_owner_key_info(
     context: &Context,
-    store: &dyn OwnerStore,
+    store: &EtcdClient,
     owner_path: &str,
     id: &str,
 ) -> Result<(String, i64), String> {
@@ -990,11 +898,11 @@ fn lock<T>(mutex: &Mutex<T>) -> tidb_goruntime::sync::MutexGuard<'_, T> {
 /// function that releases it.
 pub fn acquire_distributed_lock(
     context: &Context,
-    store: Arc<dyn OwnerStore>,
+    store: Arc<EtcdClient>,
     key: &str,
     ttl_seconds: i64,
 ) -> Result<Box<dyn FnOnce() + Send>, String> {
-    let se = Session::new(&Context::background(), Arc::clone(&store) as Arc<dyn LeaseClient>, ttl_seconds)?;
+    let se = Session::new(&Context::background(), Arc::clone(&store), ttl_seconds)?;
     let mu = Election::new(&store, se.lease(), key);
     let max_retry_cnt = 10;
     let mut err = tidb_util::misc::run_with_retry(max_retry_cnt, tidb_util::misc::RETRY_INTERVAL, || {

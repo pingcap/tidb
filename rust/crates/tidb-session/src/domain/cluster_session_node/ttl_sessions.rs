@@ -31,18 +31,16 @@ impl tidb_ttl::session::SessionContext for ClusterStatsSessionContext {
         self.with_session(|session| Ok(session.node.domain().catalog.get_latest())).expect("a pooled system session is open")
     }
 
-    /// Go `SessionInfoSchema()`: the schema the session's statements run
-    /// against.
+    /// Go `txnManager.GetTxnInfoSchema()`: the transaction's schema, and the
+    /// domain's latest where none is open.
     fn get_txn_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {
         self.with_session(|session| {
-            Ok(Arc::new(
-                session
-                    .session
-                    .shared_catalog()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-            ))
+            if !session.session.in_transaction() {
+                return Ok(session.node.domain().catalog.get_latest());
+            }
+            let catalog = session.session.shared_catalog();
+            let catalog = catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(Arc::new(catalog.clone()))
         })
         .expect("a pooled system session is open")
     }

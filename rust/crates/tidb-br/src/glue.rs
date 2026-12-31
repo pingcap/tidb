@@ -147,7 +147,7 @@ pub trait Domain: Send + Sync {
     /// The notification error.
     fn notify_update_all_users_privilege(&self) -> Result<()>;
     /// Go `GetEtcdClient()`: PD's etcd, `None` without one.
-    fn etcd_client(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
+    fn etcd_client(&self) -> Option<Arc<tidb_pd_client::EtcdClient>> {
         None
     }
     /// Go `Store().GetCodec()`, as the region label rules encode ranges.

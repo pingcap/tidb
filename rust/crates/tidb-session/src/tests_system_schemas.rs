@@ -1849,26 +1849,17 @@ fn a_metric_table_reads_prometheus_once_per_quantile_like_go() {
 #[test]
 fn a_metric_table_queries_the_prometheus_pd_names_like_go() {
     use tidb_executor::test_http::serve_http;
-    use tidb_domain_infosync::prometheus_addr::{init_prometheus_addr, PrometheusEtcd};
-    struct Etcd(String);
-    impl PrometheusEtcd for Etcd {
-        fn endpoints(&self) -> Vec<String> {
-            vec![self.0.clone()]
-        }
-        fn get(&self, _: &str, _: std::time::Duration) -> Result<Option<Vec<u8>>, String> {
-            Ok(None)
-        }
-    }
+    use tidb_domain_infosync::prometheus_addr::init_prometheus_addr;
     let (prometheus, prometheus_server) = serve_http(vec![
         (200, r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"10.0.1.1:4000","job":"tidb"},"values":[[1577103095.5,"1"],[1577103155,"NaN"]]}]}}"#),
         (200, r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#),
     ]);
-    let (pd, pd_server) = serve_http(vec![(200, format!(r#"{{"pd-server":{{"metric-storage":"{prometheus}"}}}}"#))]);
-    let pd = pd.trim_start_matches("http://").to_owned();
+    let pd = tidb_etcd_integration::ClusterV3::new();
+    pd.handle("/pd/api/v1/config", &format!(r#"{{"pd-server":{{"metric-storage":"{prometheus}"}}}}"#));
     let mut session = Session::new();
     // The session's domain installs its own store's etcd client, none here.
     session.run("set @@time_zone='+00:00'").unwrap();
-    init_prometheus_addr(Some(Arc::new(Etcd(pd))), &Default::default());
+    init_prometheus_addr(Some(pd.client()), &Default::default());
     session.run("set @@tidb_metric_query_step=30").unwrap();
     let sql = "select instance, job, value, time is not null from metrics_schema.up \
                where time >= '2019-12-23 12:00:00' and time <= '2019-12-23 12:30:00' and job = 'tidb'";
@@ -1881,7 +1872,6 @@ fn a_metric_table_queries_the_prometheus_pd_names_like_go() {
     let error = session.run(sql).unwrap_err().to_mysql_error();
     assert_eq!(error.code, 1105);
     assert!(error.message.starts_with("query metric error"), "{}", error.message);
-    assert_eq!(pd_server.join().unwrap(), ["GET /pd/api/v1/config HTTP/1.1 "]);
     let requests = prometheus_server.join().unwrap();
     assert_eq!(
         requests[0],

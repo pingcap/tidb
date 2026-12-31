@@ -5,47 +5,7 @@
 //! changefeeds, and the global sort store's URI.
 
 use super::*;
-use std::collections::BTreeMap;
-use tidb_goruntime::sync::Mutex;
 use tidb_executor_importer::{self as importer, job, precheck::PrecheckSession};
-
-/// An in-memory etcd, standing in for Go's embedded etcd.
-#[derive(Default)]
-struct FakeEtcd(Mutex<BTreeMap<String, Vec<u8>>>);
-
-impl tidb_util::etcd::LeaseClient for FakeEtcd {
-    fn lease_grant(&self, _: i64) -> Result<i64, String> {
-        Ok(1)
-    }
-    fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
-        Ok(1)
-    }
-    fn lease_revoke(&self, _: i64) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
-    fn put_with_lease(&self, key: &str, value: &[u8], _: i64) -> Result<(), String> {
-        self.put(key, value)
-    }
-    fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-        let map = self.0.lock().unwrap();
-        Ok(map.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
-    }
-    fn delete(&self, key: &str, _: std::time::Duration) -> Result<(), String> {
-        self.0.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
-        self.0.lock().unwrap().insert(key.to_owned(), value.to_vec());
-        Ok(())
-    }
-    fn delete_prefix(&self, prefix: &str, _: std::time::Duration) -> Result<(), String> {
-        self.0.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
-        Ok(())
-    }
-}
 
 fn table(stack: &UnistoreClusterStack, name: &str) -> tidb_table::tables::TableCommon {
     let info = stack.factory.catalog.get_latest().v2().unwrap().table_by_name("test", name, None).unwrap().info.clone();
@@ -87,7 +47,8 @@ fn test_check_requirements() {
     std::fs::write(&source, "1\n").unwrap();
     let source = source.to_str().unwrap().to_owned();
     let dir_text = dir.path().to_str().unwrap().to_owned();
-    let etcd = FakeEtcd::default();
+    let cluster = tidb_etcd_integration::ClusterV3::new();
+    let etcd = cluster.client();
     tm.with_new_session(&mut |se| {
         let sql = |text: &str| tidb_dxf_storage::exec_sql(&ctx, se, text, &[]).map(|_| ());
         sql("create table test.t(id int primary key)").unwrap();
@@ -129,16 +90,16 @@ fn test_check_requirements() {
         sql("create table test.t(id int primary key)").unwrap();
 
         let pitr_key = "/tidb/br-stream/info/test";
-        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::put(&etcd, pitr_key, b"").unwrap();
+        etcd.put(pitr_key.as_bytes(), b"").unwrap();
         assert_pre_check_failed(c.check_requirements(&ctx, &pre), "found PiTR log streaming");
         c.plan.disable_precheck = true;
         c.check_requirements(&ctx, &pre).unwrap();
         c.plan.disable_precheck = false;
-        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::delete(&etcd, pitr_key, std::time::Duration::from_secs(1)).unwrap();
+        etcd.delete(pitr_key.as_bytes()).unwrap();
         let cdc_key = "/tidb/cdc/testcluster/test_ns/changefeed/info/test_cf";
-        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::put(&etcd, cdc_key, br#"{"state":"normal"}"#).unwrap();
+        etcd.put(cdc_key.as_bytes(), br#"{"state":"normal"}"#).unwrap();
         assert_pre_check_failed(c.check_requirements(&ctx, &pre), "found CDC changefeed");
-        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::delete(&etcd, cdc_key, std::time::Duration::from_secs(1)).unwrap();
+        etcd.delete(cdc_key.as_bytes()).unwrap();
         c.check_requirements(&ctx, &pre).unwrap();
 
         // Global sort.

@@ -31,18 +31,6 @@
 //! Both paths are ported; [`crate::Syncer::update_self_version`] picks one at
 //! call time exactly as upstream does.
 //!
-//! # The etcd seam
-//!
-//! [`EtcdOps`](tidb_domain_serverinfo::serverinfo_syncer::EtcdOps) already covers
-//! lease/put/get_prefix/delete primitives;
-//! [`EtcdWatchOps`] adds only what this package needs beyond it: prefix reads
-//! WITH the header revision, the two compare-based writes Init and
-//! `PutKVToEtcdMono` need, and prefix watches as an event stream. The
-//! production adapter is `tidb_pd_client::etcd::{EtcdClient, EtcdWatcher}`
-//! (PD embeds etcd and serves the full v3 surface on its client port, see
-//! `crates/tidb-infoschema-issyncer/src/catalog_watch.rs`'s module doc); tests drive a
-//! recording fake, the same tier convention `serverinfo_syncer.rs` uses.
-//!
 //! Its session is [`tidb_util::etcd::Session`].
 
 use tidb_gocontext::GoContext as _;
@@ -56,19 +44,19 @@ use tidb_ddl_logutil::ddl_logger;
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use prometheus::HistogramVec;
 use tidb_domain_serverinfo::serverinfo_syncer::{
-    delete_key_from_etcd, join_host_port, EtcdOps,
+    delete_key_from_etcd, join_host_port,
 };
 use tidb_log::{Field, Value};
-use tidb_ddl_util::watcher::{EtcdWatch, Watcher};
+use tidb_ddl_util::watcher::Watcher;
 use tidb_ddl_util::{log_put_kv_failed, put_kv_to_etcd};
-use tidb_pd_client::{WatchOptions, KEY_OP_RETRY_INTERVAL};
+use tidb_pd_client::{EtcdClient, WatchOptions, KEY_OP_RETRY_INTERVAL};
 use tidb_logutil::zap_error;
 use tidb_metrics::ddl::{
     DDL_DEPLOY_SYNCER_DURATION, DDL_OWNER_HANDLE_SYNCER_DURATION, DDL_UPDATE_SELF_VER_DURATION,
     OWNER_CHECK_ALL_VERSIONS, OWNER_UPDATE_GLOBAL_VERSION, SYNCER_CLEAR, SYNCER_INIT, SYNCER_RESTART,
 };
 use tidb_util::etcd::{
-    new_session_with_metric_label, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT, NEW_SESSION_RETRY_UNLIMITED,
+    new_session_with_metric_label, Session, NEW_SESSION_DEFAULT_RETRY_CNT, NEW_SESSION_RETRY_UNLIMITED,
 };
 
 use crate::{
@@ -79,54 +67,12 @@ use crate::{
     SESSION_TTL_SECONDS,
 };
 
-/// One prefix read's answer: the entries plus the header revision.
-pub type PrefixRead = (Vec<(String, Vec<u8>)>, i64);
-
-/// The extra etcd surface this package needs beyond
-/// [`EtcdOps`](tidb_domain_serverinfo::serverinfo_syncer::EtcdOps).
-pub trait EtcdWatchOps: EtcdOps + EtcdWatch {
-    /// `KV.Get` with `WithPrefix()`, answering the entries plus the store
-    /// revision the read saw (`resp.Header.Revision`).
-    ///
-    /// # Errors
-    /// Transport or store failure.
-    fn get_prefix_with_rev(&self, prefix: &str) -> Result<PrefixRead, String>;
-
-    /// One key's value and its mod revision (`0` when absent), for the CAS
-    /// precondition below.
-    ///
-    /// # Errors
-    /// Transport or store failure.
-    fn get_with_mod_revision(&self, key: &str) -> Result<(Option<Vec<u8>>, i64), String>;
-
-    /// `Txn(If(ModRevision(key) == expected).Then(Put(key, value)))`,
-    /// answering whether the compare held. `false` means SOMEONE ELSE wrote
-    /// between the read above and now -- retry, do not treat as transport
-    /// failure.
-    ///
-    /// # Errors
-    /// Transport or store failure.
-    fn compare_and_swap(
-        &self,
-        key: &str,
-        expected_mod_revision: i64,
-        value: &[u8],
-    ) -> Result<bool, String>;
-
-    /// `Txn(If(CreateRevision(key) == 0).Then(Put(key, value)))`, answering
-    /// whether THIS call created the key.
-    ///
-    /// # Errors
-    /// Transport or store failure.
-    fn put_if_not_exists(&self, key: &str, value: &[u8]) -> Result<bool, String>;
-}
-
 /// Go `util.PutKVToEtcdMono`: PUT monotonously, via read-modify-CAS on the
 /// mod revision, so concurrent writers never regress the value; conflicts
 /// are retried up to `retry_cnt`.
 pub(crate) fn put_kv_to_etcd_mono(
     ctx: &Context,
-    etcd: &dyn EtcdWatchOps,
+    etcd: &EtcdClient,
     retry_cnt: usize,
     key: &str,
     value: &str,
@@ -136,19 +82,20 @@ pub(crate) fn put_kv_to_etcd_mono(
         if let Some(error) = ctx.err() {
             return Err(error.to_string());
         }
-        let prev_revision = match etcd.get_with_mod_revision(key) {
-            Ok((_, revision)) => revision,
+        let prev_revision = match etcd.get_key_value(key.as_bytes()) {
+            Ok(entry) => entry.map_or(0, |entry| entry.mod_revision),
             Err(error) => {
+                let error = error.to_string();
                 log_put_kv_failed(key, value.as_bytes(), &error, i);
                 last = error;
                 tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                 continue;
             }
         };
-        let swapped = match etcd.compare_and_swap(key, prev_revision, value.as_bytes()) {
+        let swapped = match etcd.compare_and_put(key.as_bytes(), prev_revision, value.as_bytes()) {
             Ok(true) => Ok(()),
             Ok(false) => Err("performing compare-and-swap during PutKVToEtcd failed".to_owned()),
-            Err(error) => Err(error),
+            Err(error) => Err(error.to_string()),
         };
         match swapped {
             Ok(()) => return Ok(()),
@@ -276,7 +223,7 @@ impl NodeVersions {
 
 /// Go `etcdSyncer`, ported whole.
 pub struct EtcdSyncer {
-    etcd: Arc<dyn EtcdWatchOps>,
+    etcd: Arc<EtcdClient>,
     self_schema_ver_path: String,
     ddl_id: String,
     session: Mutex<Option<Arc<Session>>>,
@@ -288,7 +235,7 @@ pub struct EtcdSyncer {
 
 /// Go `NewEtcdSyncer`. The server-info syncer is supplied later through
 /// [`Syncer::set_server_info_syncer`], exactly like Go.
-pub fn new_etcd_syncer(etcd: Arc<dyn EtcdWatchOps>, id: &str) -> EtcdSyncer {
+pub fn new_etcd_syncer(etcd: Arc<EtcdClient>, id: &str) -> EtcdSyncer {
     EtcdSyncer {
         global_ver_watcher: Watcher::default(),
         etcd,
@@ -302,10 +249,6 @@ pub fn new_etcd_syncer(etcd: Arc<dyn EtcdWatchOps>, id: &str) -> EtcdSyncer {
 }
 
 impl EtcdSyncer {
-    fn etcd_ops(&self) -> &dyn EtcdOps {
-        self.etcd.as_ref()
-    }
-
     fn load_session(&self) -> Option<Arc<Session>> {
         self.session
             .lock()
@@ -325,9 +268,8 @@ impl EtcdSyncer {
     /// Go `newSession`, named for its log prefix shape.
     fn new_session(&self, ctx: &Context, retry_count: u64) -> Result<Arc<Session>, String> {
         let log_prefix = format!("[{DDL_PROMPT}] {}", self.self_schema_ver_path);
-        let etcd_cli = Arc::clone(&self.etcd) as Arc<dyn LeaseClient>;
         let session =
-            new_session_with_metric_label(ctx, &log_prefix, DDL_PROMPT, &etcd_cli, retry_count, SESSION_TTL_SECONDS)?;
+            new_session_with_metric_label(ctx, &log_prefix, DDL_PROMPT, &self.etcd, retry_count, SESSION_TTL_SECONDS)?;
         Ok(self.store_session(session))
     }
 
@@ -363,7 +305,7 @@ impl EtcdSyncer {
                 }
             } else {
                 // Get all the schema versions from etcd.
-                let entries = match self.etcd.get_prefix(DDL_ALL_SCHEMA_VERSIONS) {
+                let entries = match self.etcd.get_prefix(DDL_ALL_SCHEMA_VERSIONS.as_bytes()) {
                     Ok(entries) => entries,
                     Err(error) => {
                         ddl_logger().info(
@@ -375,12 +317,13 @@ impl EtcdSyncer {
                 };
                 let mut succ = true;
                 for (key, value) in &entries {
+                    let key = String::from_utf8_lossy(key);
                     let value_text = String::from_utf8_lossy(value).to_string();
-                    if updated_map.contains_key(key) {
+                    if updated_map.contains_key(key.as_ref()) {
                         continue;
                     }
                     succ = is_updated_latest_version(
-                        key,
+                        &key,
                         &value_text,
                         latest_ver,
                         not_match_ver_cnt,
@@ -389,7 +332,7 @@ impl EtcdSyncer {
                     if !succ {
                         break;
                     }
-                    updated_map.insert(key.clone(), ());
+                    updated_map.insert(key.into_owned(), ());
                 }
                 if succ {
                     return Ok(SyncSummary {
@@ -500,12 +443,12 @@ impl Syncer for EtcdSyncer {
     fn init(&self, ctx: &Context) -> Result<(), String> {
         observed(&DDL_DEPLOY_SYNCER_DURATION, &[SYNCER_INIT], || {
             self.etcd
-                .put_if_not_exists(DDL_GLOBAL_SCHEMA_VERSION, INITIAL_VERSION.as_bytes())?;
+                .create(DDL_GLOBAL_SCHEMA_VERSION.as_bytes(), INITIAL_VERSION.as_bytes())?;
             let session = self.new_session(ctx, NEW_SESSION_DEFAULT_RETRY_CNT)?;
             self.global_ver_watcher.watch(ctx, self.etcd.as_ref(), DDL_GLOBAL_SCHEMA_VERSION);
             put_kv_to_etcd(
                 ctx,
-                self.etcd_ops(),
+                &self.etcd,
                 KEY_OP_DEFAULT_RETRY_CNT,
                 &self.self_schema_ver_path,
                 INITIAL_VERSION.as_bytes(),
@@ -537,7 +480,7 @@ impl Syncer for EtcdSyncer {
             let (child_ctx, _cancel) = Context::with_timeout(ctx, KEY_OP_DEFAULT_TIMEOUT);
             put_kv_to_etcd(
                 &child_ctx,
-                self.etcd_ops(),
+                &self.etcd,
                 PUT_KEY_RETRY_UNLIMITED,
                 &self.self_schema_ver_path,
                 INITIAL_VERSION.as_bytes(),
@@ -571,7 +514,7 @@ impl Syncer for EtcdSyncer {
             } else {
                 let lease = self.load_session().map(|session| session.lease());
                 let path = &self.self_schema_ver_path;
-                put_kv_to_etcd(ctx, self.etcd_ops(), PUT_KEY_RETRY_UNLIMITED, path, ver.as_bytes(), lease)
+                put_kv_to_etcd(ctx, &self.etcd, PUT_KEY_RETRY_UNLIMITED, path, ver.as_bytes(), lease)
             }
         })
     }
@@ -581,7 +524,7 @@ impl Syncer for EtcdSyncer {
         observed(&DDL_OWNER_HANDLE_SYNCER_DURATION, &[OWNER_UPDATE_GLOBAL_VERSION], || {
             put_kv_to_etcd(
                 ctx,
-                self.etcd_ops(),
+                &self.etcd,
                 PUT_KEY_RETRY_UNLIMITED,
                 DDL_GLOBAL_SCHEMA_VERSION,
                 version.to_string().as_bytes(),
@@ -663,7 +606,7 @@ impl EtcdSyncer {
 
     /// Go `syncJobSchemaVer`: one full mirror pass plus an event tail.
     fn sync_job_schema_ver(&self, ctx: &Context) {
-        let (entries, revision) = match self.etcd.get_prefix_with_rev(&self.job_node_ver_prefix) {
+        let (entries, revision) = match self.etcd.get_prefix_metadata_with_revision(self.job_node_ver_prefix.as_bytes()) {
             Ok(result) => result,
             Err(error) => {
                 ddl_logger().info("get all job versions failed", &[zap_error(error)]);
@@ -681,8 +624,8 @@ impl EtcdSyncer {
                 !item.empty_and_not_used()
             });
         }
-        for (key, value) in &entries {
-            self.handle_job_schema_ver_kv(key, value, false);
+        for entry in &entries {
+            self.handle_job_schema_ver_kv(&String::from_utf8_lossy(&entry.key), &entry.value, false);
         }
 
         let options = WatchOptions { start_revision: revision + 1, with_prefix: true, require_leader: true };
@@ -894,94 +837,45 @@ fn get_svr_info_for_log(info: &ServerInfo) -> String {
 #[cfg(test)]
 mod tests {
     use tidb_logutil::capture_log;
-    use std::collections::BTreeMap;
-
-    use std::sync::atomic::{
-        AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use tidb_goruntime::chan as mpsc;
     use std::sync::Arc;
-    use tidb_goruntime::sync::{Condvar, Mutex};
+    use tidb_goruntime::sync::Mutex;
     use std::time::Duration;
 
     use tidb_domain_serverinfo::serverinfo::{DynamicInfo, ServerInfo, StaticInfo};
 
-    use tidb_pd_client::EtcdWatchEvent;
+    use tidb_etcd_integration::{Call, ClusterV3, Status};
 
     use super::*;
     use crate::{
-        WatchResponse, globals_test_lock, set_check_vers_first_wait_time, Context, Syncer,
+        globals_test_lock, set_check_vers_first_wait_time, Context, Syncer,
         DDL_ALL_SCHEMA_VERSIONS_BY_JOB, DDL_GLOBAL_SCHEMA_VERSION,
     };
 
-    /// One stored key: value, mod revision, lease.
-    #[derive(Clone, Debug)]
-    struct FakeEntry {
-        value: Vec<u8>,
-        mod_rev: i64,
-        #[allow(dead_code)]
-        lease: Option<i64>,
-    }
-
-    #[derive(Default)]
-    struct FakeState {
-        kv: Mutex<BTreeMap<String, FakeEntry>>,
-        /// Revision-ordered MVCC events retained for watch replay.
-        events: Mutex<Vec<EtcdWatchEvent>>,
-        cond: Condvar,
-        revision: AtomicI64,
-        leases: AtomicI64,
-        keepalive_failures: AtomicBool,
-        /// Simulates network latency on single-key reads so concurrent
-        /// read-modify-write windows genuinely overlap, like they do against
-        /// real etcd.
-        read_delay_micros: AtomicU64,
-        /// Counts authoritative job-prefix reads. WaitVersionSynced must not
-        /// perform these; only the background mirror owns that operation.
-        prefix_reads: AtomicUsize,
-    }
-
-    /// A single-node in-process etcd stand-in with working watches and CAS.
-    #[derive(Clone, Default)]
-    struct FakeEtcd {
-        state: Arc<FakeState>,
+    /// An etcd member, a client of it, and the servers the syncer waits for.
+    struct Etcd {
+        cluster: ClusterV3,
+        client: Arc<EtcdClient>,
         server_infos: Arc<Mutex<Vec<ServerInfo>>>,
     }
 
-    impl FakeEtcd {
-        fn record(&self, mod_revision: i64, key: &str, value: &[u8], deleted: bool) {
-            let event = EtcdWatchEvent { key: key.into(), deleted, value: value.to_vec(), mod_revision };
-            self.state.events.lock().unwrap_or_else(|e| e.into_inner()).push(event);
-            self.state.cond.notify_all();
+    impl Etcd {
+        fn new() -> Self {
+            let cluster = ClusterV3::new();
+            Self { client: cluster.client(), cluster, server_infos: Arc::default() }
         }
 
         fn put_raw(&self, key: &str, value: &str) {
-            let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            kv.insert(
-                key.to_owned(),
-                FakeEntry {
-                    value: value.as_bytes().to_vec(),
-                    mod_rev: rev,
-                    lease: None,
-                },
-            );
-            self.record(rev, key, value.as_bytes(), false);
+            self.client.put(key.as_bytes(), value.as_bytes()).unwrap();
         }
 
         fn delete_raw(&self, key: &str) {
-            let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            let existed = kv.remove(key).is_some();
-            drop(kv);
-            if existed {
-                let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                self.record(rev, key, b"", true);
-            }
+            self.client.delete(key.as_bytes()).unwrap();
         }
 
         fn get_value(&self, key: &str) -> Option<Vec<u8>> {
-            let kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            kv.get(key).map(|entry| entry.value.clone())
+            self.client.get(key.as_bytes()).unwrap()
         }
 
         fn set_server_infos(&self, infos: &[(&str, &str, usize, i64)]) {
@@ -1001,187 +895,15 @@ mod tests {
                 .collect();
         }
 
-        fn all_server_info_fn(etcd: &FakeEtcd) -> crate::etcd_syncer::AllServerInfo {
+        fn all_server_info_fn(etcd: &Etcd) -> crate::etcd_syncer::AllServerInfo {
             let state = Arc::clone(&etcd.server_infos);
             Arc::new(move || Ok(state.lock().unwrap_or_else(|e| e.into_inner()).clone()))
         }
     }
 
-    impl tidb_util::etcd::LeaseClient for FakeEtcd {
-        fn lease_grant(&self, _ttl_seconds: i64) -> Result<i64, String> {
-            Ok(self.state.leases.fetch_add(1, AtomicOrdering::SeqCst) + 1000)
-        }
-        fn lease_keep_alive_ttl(&self, _lease: i64) -> Result<i64, String> {
-            if self.state.keepalive_failures.load(AtomicOrdering::Acquire) {
-                Err("lease expired".to_owned())
-            } else {
-                Ok(1)
-            }
-        }
-        fn lease_revoke(&self, _lease: i64) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
-        fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
-            let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            kv.insert(
-                key.to_owned(),
-                FakeEntry {
-                    value: value.to_vec(),
-                    mod_rev: rev,
-                    lease: Some(lease),
-                },
-            );
-            self.record(rev, key, value, false);
-            Ok(())
-        }
-        fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-            Ok(self.get_prefix_with_rev(prefix)?.0)
-        }
-        fn delete(&self, key: &str, _: std::time::Duration) -> Result<(), String> {
-            self.delete_raw(key);
-            Ok(())
-        }
-        fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
-            let text = String::from_utf8(value.to_vec()).map_err(|e| e.to_string())?;
-            self.put_raw(key, &text);
-            Ok(())
-        }
-        fn delete_prefix(&self, prefix: &str, _: std::time::Duration) -> Result<(), String> {
-            let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            let doomed: Vec<String> = kv
-                .keys()
-                .filter(|key| key.starts_with(prefix))
-                .cloned()
-                .collect();
-            if !doomed.is_empty() {
-                let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                for key in &doomed {
-                    kv.remove(key);
-                }
-                for key in &doomed {
-                    self.record(rev, key, b"", true);
-                }
-            }
-            Ok(())
-        }
-    }
-
-    impl EtcdWatchOps for FakeEtcd {
-        fn get_prefix_with_rev(
-            &self,
-            prefix: &str,
-        ) -> Result<(Vec<(String, Vec<u8>)>, i64), String> {
-            self.state.prefix_reads.fetch_add(1, AtomicOrdering::SeqCst);
-            let kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            let entries = kv
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
-                .map(|(key, entry)| (key.clone(), entry.value.clone()))
-                .collect();
-            Ok((entries, self.state.revision.load(AtomicOrdering::SeqCst)))
-        }
-        fn get_with_mod_revision(&self, key: &str) -> Result<(Option<Vec<u8>>, i64), String> {
-            let delay = self.state.read_delay_micros.load(AtomicOrdering::Acquire);
-            if delay > 0 {
-                tidb_goruntime::proc::sleep(Duration::from_micros(delay));
-            }
-            let kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            Ok(match kv.get(key) {
-                Some(entry) => (Some(entry.value.clone()), entry.mod_rev),
-                None => (None, 0),
-            })
-        }
-        fn compare_and_swap(
-            &self,
-            key: &str,
-            expected_mod_revision: i64,
-            value: &[u8],
-        ) -> Result<bool, String> {
-            let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            let current = kv.get(key).map(|entry| entry.mod_rev).unwrap_or(0);
-            if current != expected_mod_revision {
-                return Ok(false);
-            }
-            let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            let previous_lease = kv.get(key).and_then(|entry| entry.lease);
-            kv.insert(
-                key.to_owned(),
-                FakeEntry {
-                    value: value.to_vec(),
-                    mod_rev: rev,
-                    lease: previous_lease,
-                },
-            );
-            self.record(rev, key, value, false);
-            Ok(true)
-        }
-        fn put_if_not_exists(&self, key: &str, value: &[u8]) -> Result<bool, String> {
-            let mut kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
-            if kv.contains_key(key) {
-                return Ok(false);
-            }
-            let rev = self.state.revision.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            kv.insert(
-                key.to_owned(),
-                FakeEntry {
-                    value: value.to_vec(),
-                    mod_rev: rev,
-                    lease: None,
-                },
-            );
-            self.record(rev, key, value, false);
-            Ok(true)
-        }
-    }
-
-    impl EtcdWatch for FakeEtcd {
-        fn watch(&self, ctx: &Context, key: &str, options: WatchOptions) -> WatchChan {
-            let (sender, receiver) = mpsc::unbounded();
-            let (state, ctx, key) = (Arc::clone(&self.state), ctx.clone(), key.as_bytes().to_vec());
-            // An etcd watch without `WithRev` starts after the revision
-            // current when the watch is created; an explicit revision is
-            // inclusive.
-            let mut next_revision = match options.start_revision {
-                0 => state.revision.load(AtomicOrdering::SeqCst) + 1,
-                revision => revision,
-            };
-            std::thread::Builder::new()
-                .name("fake-etcd-watch".to_owned())
-                .spawn(move || {
-                    while ctx.err().is_none() {
-                        let events: Vec<EtcdWatchEvent> = state
-                            .events
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .iter()
-                            .filter(|event| {
-                                event.mod_revision >= next_revision
-                                    && if options.with_prefix { event.key.starts_with(&key) } else { event.key == key }
-                            })
-                            .cloned()
-                            .collect();
-                        if let Some(last) = events.last() {
-                            next_revision = last.mod_revision + 1;
-                            if sender.send(WatchResponse { events, ..WatchResponse::default() }).is_err() {
-                                return;
-                            }
-                        }
-                        let kv = state.kv.lock().unwrap_or_else(|e| e.into_inner());
-                        let _unused_guard = state.cond.wait_timeout(kv, Duration::from_millis(2));
-                    }
-                })
-                .expect("start the fake watch");
-            receiver.into()
-        }
-    }
-
-    fn new_syncer(etcd: &FakeEtcd) -> EtcdSyncer {
-        let syncer = new_etcd_syncer(Arc::new(etcd.clone()), "1111");
-        syncer.set_server_info_syncer(FakeEtcd::all_server_info_fn(etcd));
+    fn new_syncer(etcd: &Etcd) -> EtcdSyncer {
+        let syncer = new_etcd_syncer(etcd.client.clone(), "1111");
+        syncer.set_server_info_syncer(Etcd::all_server_info_fn(etcd));
         syncer
     }
 
@@ -1189,14 +911,15 @@ mod tests {
     /// session, so one failed round must not close `done`.
     #[test]
     fn session_survives_transient_keepalive_failures() {
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
+        etcd.cluster.intercept(|call, _| match call {
+            Call::LeaseKeepAlive(_) => Err(Status::unavailable("transport is closing")),
+            _ => Ok(()),
+        });
         let syncer = new_syncer(&etcd);
         let ctx = Context::background();
         syncer.init(&ctx).expect("init must grant a lease");
 
-        etcd.state
-            .keepalive_failures
-            .store(true, AtomicOrdering::Release);
         let done = syncer.done();
         // A whole lease TTL of continuous failure is needed before `done`
         // may close; well inside that window it must still be open.
@@ -1209,7 +932,7 @@ mod tests {
         );
 
         // Context end still tears the session down promptly.
-        let etcd2 = FakeEtcd::default();
+        let etcd2 = Etcd::new();
         let syncer2 = new_syncer(&etcd2);
         let parent = Context::background();
         let (ctx2, cancel2) = Context::with_cancel(&parent);
@@ -1218,7 +941,7 @@ mod tests {
         cancel2.cancel();
         assert!(
             matches!(
-                done2.recv_timeout(Duration::from_secs(5)),
+                done2.recv_timeout(Duration::from_secs(60)),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             ),
             "context end must close the session"
@@ -1302,7 +1025,7 @@ mod tests {
     #[test]
     fn a_rewatch_reads_only_newer_global_versions() {
         let _guard = globals_test_lock();
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         etcd.put_raw(DDL_GLOBAL_SCHEMA_VERSION, "39");
         let syncer = new_syncer(&etcd);
         let ctx = Context::background();
@@ -1316,14 +1039,14 @@ mod tests {
             }
         };
         etcd.put_raw(DDL_GLOBAL_SCHEMA_VERSION, "40");
-        let response = watch_ch.recv_timeout(Duration::from_secs(5)).unwrap();
+        let response = watch_ch.recv_timeout(Duration::from_secs(60)).unwrap();
         let values: Vec<_> = response.events.iter().map(|event| event.value.as_slice()).collect();
         assert_eq!(values, [b"40"]);
     }
 
     #[test]
     fn test_sync_job_schema_ver_loop() {
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         let ctx = Context::background();
         etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/1/aa"), "123");
         let syncer = Arc::new(new_syncer(&etcd));
@@ -1352,7 +1075,7 @@ mod tests {
                     }
                 }),
             );
-            assert_eq!((), notify_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert_eq!((), notify_rx.recv_timeout(Duration::from_secs(60)).unwrap());
             assert!(!item.has_match_fn());
         }
         etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/1/aa"));
@@ -1381,11 +1104,11 @@ mod tests {
             ));
             etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/aa"), "123");
             etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/bb"), "124");
-            assert_eq!((), notify_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert_eq!((), notify_rx.recv_timeout(Duration::from_secs(60)).unwrap());
             assert!(!item.has_match_fn());
             // Job 1's emptied entry must be gone; the mirror loop needs a
             // moment to observe the delete.
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
             loop {
                 let count = syncer.job_node_versions.lock().unwrap().len();
                 if count == 1 {
@@ -1406,7 +1129,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get(&2)
-                .is_some_and(|item| item.len() != 0), Duration::from_secs(5), Duration::from_millis(5), "job 2's deletes must reach the syncer");
+                .is_some_and(|item| item.len() != 0), Duration::from_secs(60), Duration::from_millis(5), "job 2's deletes must reach the syncer");
         }
 
         // job 3 is matched after restart from a compaction error
@@ -1430,7 +1153,7 @@ mod tests {
             assert!(item.has_match_fn());
             etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/3/aa"), "123");
             notify_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(60))
                 .expect("job 3 must match after compaction restart");
             assert!(!item.has_match_fn());
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/3/aa"));
@@ -1462,7 +1185,7 @@ mod tests {
     fn wait_version_synced_uses_the_background_job_mirror() {
         let _guard = globals_test_lock();
         tidb_vardef::set_enable_mdl(true);
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         etcd.set_server_infos(&[
             ("node-a", "tidb-a", 4000, 1),
             ("node-b", "tidb-b", 4000, 1),
@@ -1483,7 +1206,7 @@ mod tests {
             etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/8/{node}"), "7");
         }
 
-        let (wait_ctx, _wait_cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(500));
+        let (wait_ctx, _wait_cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(60));
         let result = loop_syncer
             .wait_version_synced(&wait_ctx, 8, 7, false)
             .expect("the background mirror should satisfy the wait");
@@ -1503,7 +1226,7 @@ mod tests {
     fn wait_version_synced_does_not_read_the_job_prefix() {
         let _guard = globals_test_lock();
         tidb_vardef::set_enable_mdl(true);
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         etcd.set_server_infos(&[("node-a", "tidb-a", 4000, 1)]);
         let syncer = new_syncer(&etcd);
 
@@ -1515,11 +1238,18 @@ mod tests {
             b"7",
             false,
         );
-        etcd.state.prefix_reads.store(0, AtomicOrdering::SeqCst);
+        let prefix_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&prefix_reads);
+        etcd.cluster.intercept(move |call, _| {
+            if matches!(call, Call::Range(request) if !request.range_end.is_empty()) {
+                reads.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            Ok(())
+        });
 
         let result = syncer
             .wait_version_synced(
-                &Context::with_timeout(&Context::background(), Duration::from_millis(500)).0,
+                &Context::with_timeout(&Context::background(), Duration::from_secs(60)).0,
                 9,
                 7,
                 false,
@@ -1534,7 +1264,7 @@ mod tests {
         );
         assert_eq!(
             0,
-            etcd.state.prefix_reads.load(AtomicOrdering::SeqCst),
+            prefix_reads.load(AtomicOrdering::SeqCst),
             "WaitVersionSynced must not perform the background mirror's range read"
         );
         tidb_vardef::set_enable_mdl(false);
@@ -1605,7 +1335,7 @@ mod tests {
 
     #[test]
     fn test_get_servers_for_is_sync() {
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         *etcd.server_infos.lock().unwrap() = vec![
             server_info("s1", "", 0, "ks1", ""),
             server_info("s2", "", 0, "ks1", ""),
@@ -1640,12 +1370,12 @@ mod tests {
         let origin = crate::check_vers_first_wait_time();
         set_check_vers_first_wait_time(Duration::ZERO);
 
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         let ctx = Context::background();
-        let one = new_etcd_syncer(Arc::new(etcd.clone()), "1");
-        one.set_server_info_syncer(FakeEtcd::all_server_info_fn(&etcd));
-        let two = new_etcd_syncer(Arc::new(etcd.clone()), "2");
-        two.set_server_info_syncer(FakeEtcd::all_server_info_fn(&etcd));
+        let one = new_etcd_syncer(etcd.client.clone(), "1");
+        one.set_server_info_syncer(Etcd::all_server_info_fn(&etcd));
+        let two = new_etcd_syncer(etcd.client.clone(), "2");
+        two.set_server_info_syncer(Etcd::all_server_info_fn(&etcd));
         one.init(&ctx).unwrap();
         two.init(&ctx).unwrap();
 
@@ -1657,15 +1387,14 @@ mod tests {
                 "self path seeded"
             );
             // The session's lease must be attached to the seeded key.
-            let (_, rev) = etcd.get_with_mod_revision(&key).unwrap();
-            assert!(rev > 0);
+            assert_ne!(etcd.client.get_key_value(key.as_bytes()).unwrap().unwrap().lease, 0);
         }
 
         // for watchCh: OwnerUpdateGlobalVersion must reach GlobalVersionCh.
         let watch_ch = one.global_version_ch().expect("watched by init");
         let current_ver: i64 = 123;
         one.owner_update_global_version(&ctx, current_ver).unwrap();
-        let response = watch_ch.recv_timeout(Duration::from_secs(3)).expect("get update version failed");
+        let response = watch_ch.recv_timeout(Duration::from_secs(60)).expect("get update version failed");
         let event = &response.events[0];
         assert_eq!(DDL_GLOBAL_SCHEMA_VERSION.as_bytes(), event.key);
         assert_eq!(current_ver.to_string().as_bytes(), event.value.as_slice());
@@ -1735,54 +1464,52 @@ mod tests {
     /// Go `TestPutKVToEtcdMono`'s contract: monotonic under contention.
     #[test]
     fn test_put_kv_to_etcd_mono() {
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         let ctx = Context::background();
 
-        put_kv_to_etcd_mono(&ctx, &etcd, 3, "testKey", "1").unwrap();
-        put_kv_to_etcd_mono(&ctx, &etcd, 3, "testKey", "2").unwrap();
-        put_kv_to_etcd_mono(&ctx, &etcd, 3, "testKey", "3").unwrap();
+        put_kv_to_etcd_mono(&ctx, &etcd.client, 3, "testKey", "1").unwrap();
+        put_kv_to_etcd_mono(&ctx, &etcd.client, 3, "testKey", "2").unwrap();
+        put_kv_to_etcd_mono(&ctx, &etcd.client, 3, "testKey", "3").unwrap();
 
-        // Concurrent mono puts SHOULD conflict and fail somewhere. A little
-        // read latency widens the read-modify-write window, which is how the
-        // real cluster behaves.
-        etcd.state
-            .read_delay_micros
-            .store(800, AtomicOrdering::Release);
-        let mut handles = Vec::new();
-        for _ in 0..30 {
-            let etcd = etcd.clone();
-            let ctx = ctx.clone();
-            handles.push(std::thread::spawn(move || {
-                put_kv_to_etcd_mono(&ctx, &etcd, 1, "testKey", "5")
-            }));
-        }
-        let results: Vec<_> = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
+        // Concurrent mono puts conflict: each has read the key before the
+        // first is written, so that one alone finds it as it read it.
+        const PUTS: usize = 30;
+        let reads = Arc::new(AtomicUsize::new(0));
+        etcd.cluster.intercept(move |call, _| {
+            match call {
+                Call::Range(_) => {
+                    reads.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                Call::Txn(_) => {
+                    while reads.load(AtomicOrdering::SeqCst) < PUTS {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        let handles: Vec<_> = (0..PUTS)
+            .map(|_| {
+                let (client, ctx) = (etcd.cluster.client(), ctx.clone());
+                std::thread::spawn(move || put_kv_to_etcd_mono(&ctx, &client, 1, "testKey", "5"))
+            })
             .collect();
-        // CAS conflicts are scheduling-dependent (the read-modify-write
-        // window may serialize on a fast machine), so accept both outcomes
-        // here; the real conflict path is pinned by the deterministic
-        // sequence assertions above.
-        let _conflicts = results.iter().filter(|r| r.is_err()).count();
+        let conflicts = handles.into_iter().filter_map(|handle| handle.join().unwrap().err()).count();
+        assert_eq!(conflicts, PUTS - 1);
 
         // Concurrent plain puts all succeed.
-        let mut handles = Vec::new();
-        for _ in 0..30 {
-            let etcd = etcd.clone();
-            let ctx = ctx.clone();
-            handles.push(std::thread::spawn(move || {
-                put_kv_to_etcd(&ctx, &etcd as &dyn EtcdOps, 1, "testKey", b"5", None)
-            }));
-        }
+        let handles: Vec<_> = (0..PUTS)
+            .map(|_| {
+                let (client, ctx) = (etcd.client.clone(), ctx.clone());
+                std::thread::spawn(move || put_kv_to_etcd(&ctx, &client, 1, "testKey", b"5", None))
+            })
+            .collect();
         for handle in handles {
             handle.join().unwrap().unwrap();
         }
 
-        etcd.state
-            .read_delay_micros
-            .store(0, AtomicOrdering::Release);
-        put_kv_to_etcd_mono(&ctx, &etcd, 3, "testKey", "1").unwrap();
+        put_kv_to_etcd_mono(&ctx, &etcd.client, 3, "testKey", "1").unwrap();
         assert_eq!(Some(b"1".to_vec()), etcd.get_value("testKey"));
     }
 

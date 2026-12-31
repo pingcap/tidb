@@ -1672,9 +1672,7 @@ mod tests {
             tidb_pd_client::EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100))
                 .unwrap();
         let identity = tidb_domain::server_id::ServerIdAuthority::new(
-            Some(Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(
-                Arc::new(client),
-            ))),
+            Some(Arc::new(client)),
             true,
         );
         let users =

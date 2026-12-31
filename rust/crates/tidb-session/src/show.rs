@@ -294,7 +294,7 @@ impl tidb_executor::admin::AdminExec for Session {
     }
 
     fn take_snapshot(&self) -> Option<tidb_executor::admin::TakeSnapshot> {
-        self.take_snapshot.clone()
+        self.domain_handle()?.take_snapshot.get().cloned()
     }
 
     /// Go `BaseExecutor.GetSysSession` for `ADMIN CHECK`'s

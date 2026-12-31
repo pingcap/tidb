@@ -1790,7 +1790,7 @@ pub fn cluster_upgrade(factory: &Arc<Domain>) -> Option<crate::upgrade_handler::
         state_syncer: factory.ddl.state_syncer()?,
         etcd_cli: factory
             .etcd_client()
-            .map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
+            ,
         sess_pool,
         server_info: factory.server_info()?,
         ddl_owner: factory.ddl.owner_manager()?,

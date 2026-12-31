@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
-tidb-util = { path = "../tidb-util" }
 tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-go-http = { path = "../tidb-go-http" }
 tidb-go-net = { path = "../tidb-go-net" }
@@ -48,7 +47,6 @@ tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-cdcutil = { path = "../tidb-cdcutil" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
-tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
@@ -76,6 +74,7 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-stats-util = { path = "../tidb-stats-util" }
 
 [dev-dependencies]
+tidb-etcd-integration = { path = "../tidb-etcd-integration" }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

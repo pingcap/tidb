@@ -27,7 +27,6 @@
 //! * [`schema_sync`] is the non-owner's MDL loop (`MDLCheckLoop`): it
 //!   acknowledges each loaded schema version to the owner's
 //!   `WaitVersionSynced`, held back by the node's [`schema_sync::SchemaPinRegistry`].
-//! * [`etcd_ops`] binds the syncers' etcd surface to the real client.
 //! * [`embedded_store`] is `mockstore.NewMockStore` over unistore: the store
 //!   the bootstrap and every in-process test run the worker on.
 //!
@@ -70,7 +69,6 @@ pub mod foreign_key_build;
 pub mod real_tikv_ddl;
 pub mod tiflash_replica_manager;
 pub mod embedded_store;
-pub mod etcd_ops;
 pub mod owner_mgr;
 pub mod schema_sync;
 pub mod worker;

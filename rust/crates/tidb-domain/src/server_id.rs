@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
+use tidb_domain_serverinfo::serverinfo_syncer::Syncer;
 use tidb_ddl_util::put_kv_to_etcd;
 use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
 use tidb_gocontext::GoContext as _;
@@ -28,11 +28,13 @@ use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::sync::Mutex;
 use tidb_log::{Field, Value};
 use tidb_logutil::{bg_logger, zap_error};
-use tidb_util::etcd::{LeaseClient, Session};
+use tidb_pd_client::EtcdClient;
+use tidb_util::etcd::Session;
 
 const SERVER_ID_PATH: &str = "/tidb/server_id";
 /// Go `refreshServerIDRetryCnt`.
 const REFRESH_SERVER_ID_RETRY_CNT: usize = 3;
+const ACQUIRE_SERVER_ID_TIMEOUT: Duration = Duration::from_secs(10);
 /// Go `acquire32BitsServerIDRetryCnt`.
 const ACQUIRE_32BITS_SERVER_ID_RETRY_CNT: i64 = 3;
 
@@ -69,13 +71,13 @@ pub struct ServerIdAuthority {
     id: AtomicU64,
     lost: AtomicBool,
     enable_32bits: bool,
-    etcd: Option<Arc<dyn EtcdOps>>,
+    etcd: Option<Arc<EtcdClient>>,
     kill_connections: Mutex<Option<KillConnections>>,
 }
 impl ServerIdAuthority {
     /// A nil etcd client is Go's standalone mode, with numeric identity one.
     #[must_use]
-    pub fn new(etcd: Option<Arc<dyn EtcdOps>>, enable_32bits: bool) -> Arc<Self> {
+    pub fn new(etcd: Option<Arc<EtcdClient>>, enable_32bits: bool) -> Arc<Self> {
         let clustered = etcd.is_some();
         Arc::new(Self {
             id: AtomicU64::new(if clustered { 0 } else { 1 }),
@@ -132,7 +134,7 @@ fn lease_id_field(session: &Session) -> Field {
 /// What Go's `Domain` keeps for its server ID.
 struct ServerIdState {
     authority: Arc<ServerIdAuthority>,
-    etcd: Arc<dyn EtcdOps>,
+    etcd: Arc<EtcdClient>,
     syncer: Arc<Syncer>,
     session: Option<Arc<Session>>,
     last_succeed: Option<Instant>,
@@ -145,8 +147,7 @@ impl ServerIdState {
         if let Some(session) = &self.session {
             return Ok(Arc::clone(session));
         }
-        let etcd_cli = Arc::clone(&self.etcd) as Arc<dyn LeaseClient>;
-        let session = Session::new(&Context::background(), etcd_cli, self.policy.ttl.as_secs() as i64)
+        let session = Session::new(&Context::background(), Arc::clone(&self.etcd), self.policy.ttl.as_secs() as i64)
             .inspect_err(|error| {
                 bg_logger().error("retrieveServerIDSession.Grant fail", &[zap_error(error)]);
             })?;
@@ -172,7 +173,14 @@ impl ServerIdState {
             };
 
             let key = format!("{SERVER_ID_PATH}/{propose_server_id}");
-            if !self.etcd.create_if_absent_with_lease(&key, b"0", session.lease())? {
+            // Go's `childCtx` of `acquireServerIDTimeout`.
+            let claimed = self.etcd.create_or_get_with_lease_with_timeout(
+                key.as_bytes(),
+                b"0",
+                session.lease(),
+                ACQUIRE_SERVER_ID_TIMEOUT,
+            )?;
+            if !claimed.created {
                 bg_logger().info(
                     "propose serverID exists, try again",
                     &[Field::new("proposeServerID", Value::U64(propose_server_id))],
@@ -383,104 +391,56 @@ impl Drop for ServerIdKeeper {
 mod tests {
     use super::*;
     use tidb_domain_serverinfo::serverinfo::ServerInfo;
-    use std::collections::BTreeMap;
+    use tidb_etcd_integration::{Call, ClusterV3, Status};
+    use tidb_pd_client::EtcdKeyValue;
     use std::sync::atomic::{AtomicI64, AtomicUsize};
 
-    #[derive(Default)]
+    /// An etcd member and a client of it.
     struct Etcd {
-        keys: Mutex<BTreeMap<String, (Vec<u8>, i64)>>,
-        next: AtomicI64,
-        fail: AtomicBool,
-        /// The last lease that ends at its first keepalive.
-        expired: AtomicI64,
-        conflicts: AtomicUsize,
+        client: Arc<EtcdClient>,
+        cluster: ClusterV3,
     }
-    impl tidb_util::etcd::LeaseClient for Etcd {
-        fn lease_grant(&self, _: i64) -> Result<i64, String> {
-            Ok(self.next.fetch_add(1, Ordering::SeqCst) + 1)
+
+    impl Etcd {
+        fn new() -> Self {
+            let cluster = ClusterV3::new();
+            Self { client: cluster.client(), cluster }
         }
-        fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
-            Ok(if lease <= self.expired.load(Ordering::SeqCst) { 0 } else { 43200 })
+
+        fn value(&self, key: &str) -> Option<EtcdKeyValue> {
+            self.client.get_key_value(key.as_bytes()).unwrap()
         }
-        fn lease_revoke(&self, lease: i64) -> Result<(), String> {
-            self.keys
-                .lock()
-                .unwrap()
-                .retain(|_, (_, owner)| *owner != lease);
-            Ok(())
+
+        /// Whether the member takes puts.
+        fn set_writable(&self, writable: bool) {
+            self.cluster.intercept(move |call, _| match call {
+                Call::Put(_) if !writable => Err(Status::unavailable("unavailable")),
+                _ => Ok(()),
+            });
         }
     }
 
-    impl EtcdOps for Etcd {
-        fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
-            if self.fail.load(Ordering::SeqCst) {
-                return Err("unavailable".into());
-            }
-            self.keys
-                .lock()
-                .unwrap()
-                .insert(key.into(), (value.to_vec(), lease));
-            Ok(())
-        }
-        fn create_if_absent_with_lease(
-            &self,
-            key: &str,
-            value: &[u8],
-            lease: i64,
-        ) -> Result<bool, String> {
-            if self
-                .conflicts
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Ok(false);
-            }
-            let mut keys = self.keys.lock().unwrap();
-            if keys.contains_key(key) {
-                return Ok(false);
-            }
-            keys.insert(key.into(), (value.to_vec(), lease));
-            Ok(true)
-        }
-        fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-            Ok(self
-                .keys
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
-                .map(|(key, (value, _))| (key.clone(), value.clone()))
-                .collect())
-        }
-        fn delete(&self, key: &str, _: std::time::Duration) -> Result<(), String> {
-            self.keys.lock().unwrap().remove(key);
-            Ok(())
-        }
-        fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
-            self.put_with_lease(key, value, 0)
-        }
-        fn delete_prefix(&self, prefix: &str, _: std::time::Duration) -> Result<(), String> {
-            self.keys
-                .lock()
-                .unwrap()
-                .retain(|key, _| !key.starts_with(prefix));
-            Ok(())
-        }
+    fn eventually(condition: impl FnMut() -> bool) {
+        tidb_goruntime::testify::eventually(condition, Duration::from_secs(60), Duration::from_millis(5));
     }
-    fn fixture(etcd: &Arc<Etcd>, name: &str) -> (Arc<ServerIdAuthority>, Arc<Syncer>) {
-        let owner = ServerIdAuthority::new(Some(etcd.clone()), true);
+
+    fn fixture(etcd: &Etcd, name: &str) -> (Arc<ServerIdAuthority>, Arc<Syncer>) {
+        let owner = ServerIdAuthority::new(Some(etcd.client.clone()), true);
         let mut info = ServerInfo::default();
         info.static_info.id = name.into();
         let getter = owner.clone();
         info.static_info.server_id_getter = Some(Arc::new(move || getter.id()));
-        let syncer = Arc::new(Syncer::new_with_status_endpoint_claim(
-            info,
-            Some(etcd.clone()),
-            false,
-        ));
+        let syncer = Arc::new(Syncer::new_with_status_endpoint_claim(info, Some(etcd.client.clone()), false));
         syncer.new_session_and_store_server_info().unwrap();
         (owner, syncer)
     }
+
+    /// The `server_id` a server publishes in its server info.
+    fn published_id(etcd: &Etcd, syncer: &Syncer) -> serde_json::Value {
+        let published = etcd.value(syncer.server_info_path()).unwrap().value;
+        serde_json::from_slice::<serde_json::Value>(&published).unwrap()["server_id"].clone()
+    }
+
     fn policy() -> ServerIdIntervals {
         ServerIdIntervals {
             collision_retry: Duration::ZERO,
@@ -490,36 +450,42 @@ mod tests {
 
     #[test]
     fn cluster_lifecycle_batch_claim_collision_fallback_and_release() {
-        let etcd = Arc::new(Etcd::default());
+        let etcd = Etcd::new();
         let (first, first_info) = fixture(&etcd, "first");
         let first_keeper = ServerIdKeeper::start(first.clone(), first_info, policy()).unwrap();
         assert!((1..=MAX_SERVER_ID32).contains(&first.id()));
-        etcd.conflicts.store(3, Ordering::SeqCst);
         let (second, second_info) = fixture(&etcd, "second");
+        // Another server takes each of the first three IDs right before.
+        let (other, taken) = (etcd.cluster.client(), AtomicUsize::new(0));
+        etcd.cluster.intercept(move |call, _| {
+            if let Call::Txn(request) = call {
+                if taken.fetch_add(1, Ordering::SeqCst) < 3 {
+                    other.put(&request.compare[0].key, b"0").unwrap();
+                }
+            }
+            Ok(())
+        });
         let second_keeper =
             ServerIdKeeper::start(second.clone(), second_info.clone(), policy()).unwrap();
         assert!(second.id() > MAX_SERVER_ID32 && second.id() <= MAX_SERVER_ID64);
         assert_ne!(first.id(), second.id());
-        let published: serde_json::Value =
-            serde_json::from_slice(&etcd.keys.lock().unwrap()[second_info.server_info_path()].0)
-                .unwrap();
-        assert_eq!(published["server_id"], second.id());
+        assert_eq!(published_id(&etcd, &second_info), second.id());
         let key = format!("{SERVER_ID_PATH}/{}", second.id());
         drop(second_keeper);
         assert_eq!(second.id(), 0);
-        assert!(!etcd.keys.lock().unwrap().contains_key(&key));
+        assert!(etcd.value(&key).is_none());
         assert!(!first.is_lost());
         drop(first_keeper);
     }
 
-    fn state(etcd: &Arc<Etcd>, name: &str, policy: ServerIdIntervals) -> ServerIdState {
+    fn state(etcd: &Etcd, name: &str, policy: ServerIdIntervals) -> ServerIdState {
         let (authority, syncer) = fixture(etcd, name);
-        ServerIdState { authority, etcd: etcd.clone(), syncer, session: None, last_succeed: None, policy }
+        ServerIdState { authority, etcd: etcd.client.clone(), syncer, session: None, last_succeed: None, policy }
     }
 
     #[test]
     fn cluster_lifecycle_batch_loss_kills_once_then_recovers_and_republishes() {
-        let etcd = Arc::new(Etcd::default());
+        let etcd = Etcd::new();
         let mut state = state(&etcd, "recover", policy());
         let owner = state.authority.clone();
         let kills = Arc::new(AtomicUsize::new(0));
@@ -530,30 +496,27 @@ mod tests {
         state.acquire_server_id(&Context::background()).unwrap();
         owner.lost.store(false, Ordering::Release);
         // Nothing has succeeded yet, so one failure is already too old.
-        etcd.fail.store(true, Ordering::SeqCst);
+        etcd.set_writable(false);
         state.keep_alive();
         assert!(owner.is_lost());
         state.keep_alive();
         assert_eq!(kills.load(Ordering::SeqCst), 1);
-        etcd.fail.store(false, Ordering::SeqCst);
+        etcd.set_writable(true);
         state.check_restored(&Context::background());
         assert!(!owner.is_lost());
-        let published: serde_json::Value =
-            serde_json::from_slice(&etcd.keys.lock().unwrap()[state.syncer.server_info_path()].0)
-                .unwrap();
-        assert_eq!(published["server_id"], owner.id());
+        assert_eq!(published_id(&etcd, &state.syncer), owner.id());
     }
 
     #[test]
     fn a_recent_refresh_tolerates_a_failure_and_a_stop_cancels_acquire() {
-        let etcd = Arc::new(Etcd::default());
+        let etcd = Etcd::new();
         let policy = ServerIdIntervals { lost_timeout: Duration::from_millis(200), ..policy() };
         let mut state = state(&etcd, "transient", policy);
         let owner = state.authority.clone();
         state.acquire_server_id(&Context::background()).unwrap();
         owner.lost.store(false, Ordering::Release);
         state.last_succeed = Some(Instant::now() + Duration::from_secs(60));
-        etcd.fail.store(true, Ordering::SeqCst);
+        etcd.set_writable(false);
         state.keep_alive();
         assert!(!owner.is_lost());
         state.last_succeed = Some(Instant::now());
@@ -569,18 +532,85 @@ mod tests {
     /// under the lease of the next one.
     #[test]
     fn an_ended_session_is_replaced_on_the_next_refresh() {
-        let etcd = Arc::new(Etcd::default());
+        let etcd = Etcd::new();
         let (owner, syncer) = fixture(&etcd, "restart");
+        // The first session's lease ends at its first keepalive, once the
+        // server ID is taken under it.
+        let (info_lease, first) = (syncer.session_lease().unwrap(), Arc::new(AtomicI64::new(0)));
+        let (other, ended) = (etcd.cluster.client(), Arc::clone(&first));
+        etcd.cluster.intercept(move |call, _| {
+            if let Call::LeaseKeepAlive(request) = call {
+                let id = request.id;
+                if id != info_lease && ended.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    eventually(|| !other.get_prefix(SERVER_ID_PATH.as_bytes()).unwrap().is_empty());
+                    other.lease_revoke(id).unwrap();
+                }
+            }
+            Ok(())
+        });
         let policy = ServerIdIntervals { refresh: Duration::from_millis(10), ..policy() };
-        let first = etcd.next.load(Ordering::SeqCst) + 1;
-        etcd.expired.store(first, Ordering::SeqCst);
         let keeper = ServerIdKeeper::start(owner.clone(), syncer, policy).unwrap();
         let (id, key) = (owner.id(), format!("{SERVER_ID_PATH}/{}", owner.id()));
-        let lease = || etcd.keys.lock().unwrap().get(&key).map(|(_, lease)| *lease);
-        tidb_goruntime::testify::eventually(|| !lease().is_none_or(|lease| lease <= first), Duration::from_secs(10), Duration::from_millis(5));
+        let lease = || etcd.value(&key).map(|entry| entry.lease);
+        eventually(|| {
+            let first = first.load(Ordering::SeqCst);
+            first != 0 && lease().is_some_and(|lease| lease != first)
+        });
         assert_eq!(owner.id(), id);
         assert!(!owner.is_lost());
         drop(keeper);
         assert_eq!(lease(), None);
+    }
+
+    /// Two servers with their IDs, the minimum start timestamp under the
+    /// server info's lease, and one server's end, which frees its ID alone.
+    #[test]
+    fn cluster_lifecycle_batch_claims_recovery_and_minimum_lease() {
+        let cluster = ClusterV3::new();
+        let client = cluster.client();
+        let create = |name: &str| {
+            let identity = ServerIdAuthority::new(Some(client.clone()), true);
+            let get = identity.clone();
+            let mut info = ServerInfo::default();
+            info.static_info.id = name.into();
+            info.static_info.server_id_getter = Some(Arc::new(move || get.id()));
+            let syncer = Arc::new(Syncer::new_with_status_endpoint_claim(
+                info,
+                Some(client.clone()),
+                false,
+            ));
+            syncer.new_session_and_store_server_info().unwrap();
+            let keeper = ServerIdKeeper::start(
+                identity.clone(),
+                syncer.clone(),
+                ServerIdIntervals {
+                    refresh: Duration::from_millis(20),
+                    retry: Duration::from_millis(20),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (identity, syncer, keeper)
+        };
+        let (first, info, keeper) = create("first");
+        let (second, _, other_keeper) = create("second");
+        assert_ne!(first.id(), second.id());
+        info.store_min_start_ts(12345).unwrap();
+        let minimum = b"/tidb/server/minstartts/first";
+        assert_eq!(client.get(minimum).unwrap().unwrap(), b"12345");
+        client.lease_revoke(info.session_lease().unwrap()).unwrap();
+        assert!(client.get(minimum).unwrap().is_none());
+        info.restart().unwrap();
+        info.store_min_start_ts(23456).unwrap();
+        assert_eq!(client.get(minimum).unwrap().unwrap(), b"23456");
+        let retired = format!("/tidb/server_id/{}", first.id());
+        assert!(client.get(retired.as_bytes()).unwrap().is_some());
+        drop(keeper);
+        assert_eq!(first.id(), 0);
+        assert!(client.get(retired.as_bytes()).unwrap().is_none());
+        assert!(!second.is_lost());
+        drop(other_keeper);
+        info.remove_min_start_ts();
+        assert!(client.get(minimum).unwrap().is_none());
     }
 }

@@ -11,6 +11,7 @@ description = "Go pkg/autoid_service (the AUTO_ID_CACHE 1 allocation service) fo
 workspace = true
 
 [dependencies]
+tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-autoid = { path = "../tidb-autoid" }
 tidb-meta = { path = "../tidb-meta" }
@@ -27,8 +28,8 @@ tonic.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tidb-etcd-integration = { path = "../tidb-etcd-integration" }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
-tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-util = { path = "../tidb-util" }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

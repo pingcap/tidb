@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/executor/importer: IMPORT INTO's plan, controller, data-file discovery and table import (Rust rewrite)."
 
 [dependencies]
+tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
@@ -20,7 +21,6 @@ tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-dumpformat-parquetfile = { path = "../tidb-dumpformat-parquetfile" }
 tidb-dxf = { path = "../tidb-dxf" }

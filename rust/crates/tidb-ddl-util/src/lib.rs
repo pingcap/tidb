@@ -26,7 +26,7 @@ use tidb_terror::TerrorError;
 mod etcd;
 pub mod watcher;
 
-pub use etcd::{log_put_kv_failed, put_kv_to_etcd, EtcdPut};
+pub use etcd::{log_put_kv_failed, put_kv_to_etcd};
 
 /// Go `OnExist`: what creating an object does on a name collision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

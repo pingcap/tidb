@@ -37,6 +37,7 @@ tidb-ddl-logutil = { path = "../tidb-ddl-logutil" }
 tidb-log = { path = "../tidb-log" }
 
 [dev-dependencies]
+tidb-etcd-integration = { path = "../tidb-etcd-integration" }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

@@ -15,7 +15,9 @@
 //! Go `br/pkg/streamhelper/prefix_scanner.go`: a paged scan of every key
 //! under a prefix.
 
-use super::client::MetaStore;
+use tidb_pd_client::EtcdClient;
+
+use super::client::etcd_error;
 use crate::errors::{self, Result};
 
 /// Go `kv.Entry`.
@@ -35,13 +37,13 @@ pub trait Source {
 ///
 /// WARNING (Go's): pages may come from different revisions. That is
 /// acceptable for computing the min backup ts or the ranges to back up.
-pub struct EtcdSource<'a>(pub &'a dyn MetaStore);
+pub struct EtcdSource<'a>(pub &'a EtcdClient);
 
 impl Source for EtcdSource<'_> {
     fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<Entry>, bool)> {
-        self.0.scan(from, to, limit).map_err(|e| {
+        self.0.scan(from, to, i64::try_from(limit).unwrap_or(i64::MAX)).map_err(|e| {
             errors::annotate(
-                e,
+                etcd_error(e),
                 format!("failed to scan [{}, {})", tidb_redact::key(from), tidb_redact::key(to)),
             )
         })
@@ -67,7 +69,7 @@ pub fn scan_prefix<S: Source>(src: S, prefix: &str) -> PrefixScanner<S> {
 }
 
 /// Go `scanEtcdPrefix`.
-pub fn scan_etcd_prefix<'a>(cli: &'a dyn MetaStore, prefix: &str) -> PrefixScanner<EtcdSource<'a>> {
+pub fn scan_etcd_prefix<'a>(cli: &'a EtcdClient, prefix: &str) -> PrefixScanner<EtcdSource<'a>> {
     scan_prefix(EtcdSource(cli), prefix)
 }
 

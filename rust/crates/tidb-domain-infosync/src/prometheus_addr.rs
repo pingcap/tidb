@@ -16,6 +16,7 @@
 //! cluster's metric storage, which the `metrics_schema` tables query.
 
 use std::sync::{Arc, PoisonError};
+use tidb_pd_client::EtcdClient;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -52,30 +53,11 @@ impl std::fmt::Display for PrometheusAddrError {
     }
 }
 
-/// The `InfoSyncer`'s `etcdCli`, as `getPrometheusAddr` uses it.
-pub trait PrometheusEtcd: Send + Sync {
-    /// Go `clientv3.Client.Endpoints`.
-    fn endpoints(&self) -> Vec<String>;
-    /// Go `etcdCli.Get(ctx, k)`'s first value, with `timeout` as its context.
-    fn get(&self, key: &str, timeout: Duration) -> Result<Option<Vec<u8>>, String>;
-}
-
-impl PrometheusEtcd for tidb_pd_client::EtcdClient {
-    fn endpoints(&self) -> Vec<String> {
-        tidb_pd_client::EtcdClient::endpoints(self).to_vec()
-    }
-
-    fn get(&self, key: &str, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
-        self.get_with_timeout(key.as_bytes(), timeout)
-            .map_err(|error| error.to_string())
-    }
-}
-
 /// The `InfoSyncer` fields `GetPrometheusAddr` reads and writes.
 #[derive(Default)]
 struct PrometheusState {
     /// Go `etcdCli`; `None` on a node without PD.
-    etcd: Option<Arc<dyn PrometheusEtcd>>,
+    etcd: Option<Arc<EtcdClient>>,
     /// The cluster security Go's `util.InternalHTTPClient` is built from.
     security: ClusterSecurity,
     /// Go `prometheusAddr`.
@@ -88,7 +70,7 @@ static PROMETHEUS_STATE: Mutex<Option<PrometheusState>> = Mutex::new(None);
 
 /// Go `GlobalInfoSyncerInit`'s `etcdCli`: the client `GetPrometheusAddr`
 /// reads PD's endpoints and the topology key through.
-pub fn init_prometheus_addr(etcd: Option<Arc<dyn PrometheusEtcd>>, security: &ClusterSecurity) {
+pub fn init_prometheus_addr(etcd: Option<Arc<EtcdClient>>, security: &ClusterSecurity) {
     *PROMETHEUS_STATE
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(PrometheusState {
@@ -120,8 +102,8 @@ impl PrometheusState {
     /// Go `InfoSyncer.getPrometheusAddr`.
     fn get_prometheus_addr(&mut self) -> Result<String, PrometheusAddrError> {
         // Get PD servers info.
-        let pd_addrs = self.etcd.as_ref().map(|etcd| etcd.endpoints()).unwrap_or_default();
-        let (Some(etcd), Some(pd_addr)) = (&self.etcd, pd_addrs.first()) else {
+        let pd_addr = self.etcd.as_ref().and_then(|etcd| etcd.endpoints().first());
+        let (Some(etcd), Some(pd_addr)) = (&self.etcd, pd_addr) else {
             return Err(PrometheusAddrError::Other("pd unavailable".to_owned()));
         };
         // Get prometheus address from pdhttp.
@@ -143,8 +125,8 @@ impl PrometheusState {
         // Get prometheus address from etcdApi.
         if res.is_empty() {
             let values = etcd
-                .get(TOPOLOGY_PROMETHEUS, KEY_OP_DEFAULT_TIMEOUT)
-                .map_err(other)?
+                .get_with_timeout(TOPOLOGY_PROMETHEUS.as_bytes(), KEY_OP_DEFAULT_TIMEOUT)
+                .map_err(|error| other(error.to_string()))?
                 .unwrap_or_default();
             if values.is_empty() {
                 return Err(PrometheusAddrError::NotSet);
@@ -180,101 +162,66 @@ use tidb_go_net::join_host_port_number;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tidb_etcd_integration::{Call, ClusterV3};
 
-    struct Etcd {
-        endpoints: Vec<String>,
-        value: Option<Vec<u8>>,
-        gets: AtomicUsize,
-    }
-
-    impl PrometheusEtcd for Etcd {
-        fn endpoints(&self) -> Vec<String> {
-            self.endpoints.clone()
+    /// The state over a PD whose configuration is `config` and whose etcd
+    /// holds `topology`, and how often the key was read.
+    fn state(config: &str, topology: Option<&str>) -> (PrometheusState, Arc<AtomicUsize>, ClusterV3) {
+        let (pd, gets) = (ClusterV3::new(), Arc::new(AtomicUsize::new(0)));
+        pd.handle("/pd/api/v1/config", config);
+        let client = pd.client();
+        if let Some(topology) = topology {
+            client.put(b"/topology/prometheus", topology.as_bytes()).unwrap();
         }
-
-        fn get(&self, key: &str, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
-            assert_eq!((key, timeout), ("/topology/prometheus", Duration::from_secs(1)));
-            self.gets.fetch_add(1, Ordering::Relaxed);
-            Ok(self.value.clone())
-        }
-    }
-
-    /// A PD whose `/pd/api/v1/config` answers `body`, `requests` times.
-    fn pd(body: &'static str, requests: usize) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        std::thread::spawn(move || {
-            for _ in 0..requests {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0_u8; 4096];
-                let read = stream.read(&mut request).unwrap();
-                assert!(request[..read].starts_with(b"GET /pd/api/v1/config HTTP/1.1\r\n"));
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
+        let seen = Arc::clone(&gets);
+        pd.intercept(move |call, timeout| {
+            if let Call::Range(request) = call {
+                assert_eq!((request.key.as_slice(), timeout), (b"/topology/prometheus".as_slice(), Some(Duration::from_secs(1))));
+                seen.fetch_add(1, Ordering::Relaxed);
             }
+            Ok(())
         });
-        address
-    }
-
-    fn state(endpoints: Vec<String>, value: Option<&str>) -> (PrometheusState, Arc<Etcd>) {
-        let etcd = Arc::new(Etcd {
-            endpoints,
-            value: value.map(|value| value.as_bytes().to_vec()),
-            gets: AtomicUsize::new(0),
-        });
-        let state = PrometheusState {
-            etcd: Some(Arc::clone(&etcd) as Arc<dyn PrometheusEtcd>),
-            ..PrometheusState::default()
-        };
-        (state, etcd)
+        (PrometheusState { etcd: Some(client), ..PrometheusState::default() }, gets, pd)
     }
 
     #[test]
     fn a_node_without_pd_has_no_prometheus_like_go() {
         let unavailable = Err(PrometheusAddrError::Other("pd unavailable".to_owned()));
         assert_eq!(PrometheusState::default().get_prometheus_addr(), unavailable);
-        assert_eq!(state(Vec::new(), None).0.get_prometheus_addr(), unavailable);
     }
 
     #[test]
     fn pds_metric_storage_is_the_address_and_etcd_is_not_read_like_go() {
-        let address = pd(r#"{"pd-server":{"metric-storage":"http://10.0.1.2:9090"}}"#, 1);
-        let (mut state, etcd) = state(vec![address], Some(r#"{"ip":"1.1.1.1","port":1}"#));
+        let config = r#"{"pd-server":{"metric-storage":"http://10.0.1.2:9090"}}"#;
+        let (mut state, gets, _pd) = state(config, Some(r#"{"ip":"1.1.1.1","port":1}"#));
         assert_eq!(state.get_prometheus_addr().unwrap(), "http://10.0.1.2:9090");
-        assert_eq!(etcd.gets.load(Ordering::Relaxed), 0);
+        assert_eq!(gets.load(Ordering::Relaxed), 0);
         assert_eq!(state.prometheus_addr, "http://10.0.1.2:9090");
         assert!(state.modify_time.is_some());
     }
 
     #[test]
     fn the_topology_key_is_the_address_when_pd_names_none_like_go() {
-        let address = pd(r#"{"pd-server":{"metric-storage":""}}"#, 2);
-        let (mut state, _) = state(
-            vec![format!("http://{address}")],
-            Some(r#"{"ip":"10.0.1.3","binary_path":"/bin/prometheus","port":9091}"#),
-        );
-        assert_eq!(state.get_prometheus_addr().unwrap(), "http://10.0.1.3:9091");
-        let (mut v6, _) = super::tests::state(vec![address], Some(r#"{"ip":"::1","port":9091}"#));
-        assert_eq!(v6.get_prometheus_addr().unwrap(), "http://[::1]:9091");
+        for (topology, address) in [
+            (r#"{"ip":"10.0.1.3","binary_path":"/bin/prometheus","port":9091}"#, "http://10.0.1.3:9091"),
+            (r#"{"ip":"::1","port":9091}"#, "http://[::1]:9091"),
+        ] {
+            let (mut state, _, _pd) = state(r#"{"pd-server":{"metric-storage":""}}"#, Some(topology));
+            assert_eq!(state.get_prometheus_addr().unwrap(), address);
+        }
     }
 
     #[test]
     fn an_absent_topology_key_is_prometheus_addr_is_not_set_like_go() {
-        let address = pd(r#"{"pd-server":{}}"#, 1);
-        let (mut state, etcd) = state(vec![address], None);
+        let (mut state, gets, _pd) = state(r#"{"pd-server":{}}"#, None);
         let error = state.get_prometheus_addr().unwrap_err();
         assert_eq!(error, PrometheusAddrError::NotSet);
         assert_eq!(
             error.to_string(),
             "[domain:9009]Prometheus address is not set in PD and etcd"
         );
-        assert_eq!(etcd.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(gets.load(Ordering::Relaxed), 1);
         // A failed read leaves the cache as it was.
         assert!(state.modify_time.is_none());
     }

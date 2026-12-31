@@ -310,7 +310,7 @@ pub(crate) fn get_tidb_var(
 /// Go `acquireLock`: the etcd mutex the upgrading node holds; without etcd
 /// (uni-store) there is nothing to hold.
 pub fn acquire_lock(
-    etcd_cli: Option<Arc<dyn tidb_owner::OwnerStore>>,
+    etcd_cli: Option<Arc<tidb_pd_client::EtcdClient>>,
 ) -> Result<Box<dyn FnOnce() + Send>, String> {
     let Some(etcd_cli) = etcd_cli else {
         // Special handling for test.

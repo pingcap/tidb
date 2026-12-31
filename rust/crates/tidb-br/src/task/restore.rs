@@ -512,7 +512,7 @@ const LOG_BACKUP_TASK_PREFIX: &str = "/tidb/br-stream/info/";
 /// unencrypted task.
 fn check_conflicting_log_backup(
     cfg: &RestoreConfig,
-    etcd: &dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps,
+    etcd: &tidb_pd_client::EtcdClient,
 ) -> Result<()> {
     if cfg.config.pd.is_empty() {
         return Err(errors::annotatef(
@@ -521,8 +521,8 @@ fn check_conflicting_log_backup(
         ));
     }
     let kvs = etcd
-        .get_prefix(LOG_BACKUP_TASK_PREFIX)
-        .map_err(errors::errorf)?;
+        .get_prefix(LOG_BACKUP_TASK_PREFIX.as_bytes())
+        .map_err(|e| errors::errorf(e.to_string()))?;
     for (_, value) in kvs {
         let task =
             <tidb_proto::backup::StreamBackupTaskInfo as prost::Message>::decode(value.as_slice())
@@ -560,57 +560,11 @@ fn restore_operation_command_name(cmd_name: &str) -> &str {
     cmd_name
 }
 
-/// The server's etcd client as the reads of Go's `MetaDataClient` the PITR
-/// collector makes; the advancer's writes and watches are not needed here.
-struct EtcdOpsMetaStore(Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>);
-
-impl crate::streamhelper::MetaStore for EtcdOpsMetaStore {
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let key = String::from_utf8_lossy(key).into_owned();
-        Ok(self.0.get_prefix(&key).map_err(errors::errorf)?.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v))
-    }
-    fn get_prefix(&self, prefix: &[u8]) -> Result<crate::streamhelper::client::PrefixRead> {
-        let kvs = self.0.get_prefix(&String::from_utf8_lossy(prefix)).map_err(errors::errorf)?;
-        Ok((kvs.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect(), 0))
-    }
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
-        self.0.scan(from, to, limit).map_err(errors::errorf)
-    }
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.0.put(&String::from_utf8_lossy(key), value).map_err(errors::errorf)
-    }
-    // The collector makes none of the advancer's deadline-bounded metadata
-    // requests; the server's etcd client bounds each call itself.
-    fn get_with_timeout(&self, key: &[u8], _timeout: std::time::Duration) -> Result<Option<Vec<u8>>> {
-        self.get(key)
-    }
-    fn put_with_timeout(&self, key: &[u8], value: &[u8], _timeout: std::time::Duration) -> Result<()> {
-        self.put(key, value)
-    }
-    fn delete(&self, key: &[u8]) -> Result<()> {
-        self.0
-            .delete(
-                &String::from_utf8_lossy(key),
-                tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT,
-            )
-            .map_err(errors::errorf)
-    }
-    fn watch_prefix(
-        &self,
-        _prefix: &[u8],
-        _start_revision: i64,
-        _is_cancelled: Box<dyn Fn() -> bool + Send>,
-        _on_response: Box<dyn Fn(&tidb_pd_client::WatchResponse) + Send>,
-    ) -> Result<Box<dyn Send>> {
-        Err(errors::errorf("watching is not supported over the restore's etcd client"))
-    }
-}
-
 /// Go `checkIncompatibleChangefeed`. The threshold is BackupTS for snapshot
 /// restore and the target TS for PITR.
 fn check_incompatible_changefeed(
     restore_ts: u64,
-    etcd: &dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps,
+    etcd: &tidb_pd_client::EtcdClient,
 ) -> Result<()> {
     let names = tidb_cdcutil::get_incompatible_changefeeds_with_safe_ts(etcd, restore_ts)
         .map_err(errors::errorf)?;
@@ -629,7 +583,7 @@ fn check_incompatible_changefeed(
 /// Go `registerTaskToPD`: `/tidb/brie/import/restore/restore-<uuid>`, so
 /// TiCDC and log backup see the restore.
 fn register_task_to_pd(
-    etcd: Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>,
+    etcd: Arc<tidb_pd_client::EtcdClient>,
 ) -> Result<crate::utils::register::TaskRegister> {
     let mut register = crate::utils::register::TaskRegister::new(
         etcd,
@@ -2062,7 +2016,7 @@ pub fn run_snapshot_restore(
         ctx,
         crate::restore::snap_client::pitr_collector::PitrCollDep::new(
             Arc::clone(mgr.get_pd_client()),
-            crate::streamhelper::MetaDataClient::new(Arc::new(EtcdOpsMetaStore(etcd))),
+            crate::streamhelper::MetaDataClient::new(etcd),
             u.clone(),
             cfg.config.operation_context.clone(),
         ),

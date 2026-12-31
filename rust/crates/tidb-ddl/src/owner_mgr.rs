@@ -69,7 +69,7 @@ pub fn start_owner_manager(
     let id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
     let owner_mgr = Arc::new(tidb_owner::OwnerManager::new(
         tidb_owner::Context::background(),
-        Arc::clone(&etcd_cli) as Arc<dyn tidb_owner::OwnerStore>,
+        Arc::clone(&etcd_cli),
         PROMPT,
         id.clone(),
         DDL_OWNER_KEY,

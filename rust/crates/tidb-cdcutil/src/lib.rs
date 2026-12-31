@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 
 use serde::Deserialize;
 
-use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
+use tidb_pd_client::EtcdClient;
 
 /// Prefix of TiCDC information in etcd.
 pub const CDC_PREFIX: &str = "/tidb/cdc/";
@@ -164,9 +164,10 @@ fn valid_cluster_name(cluster: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
-fn load_changefeeds(etcd: &dyn EtcdOps) -> Result<Vec<Changefeed>, String> {
+fn load_changefeeds(etcd: &EtcdClient) -> Result<Vec<Changefeed>, String> {
     let mut output = Vec::new();
-    for (key, _) in etcd.get_prefix(CDC_PREFIX)? {
+    for (key, _) in etcd.get_prefix(CDC_PREFIX.as_bytes())? {
+        let key = String::from_utf8_lossy(&key);
         let Some(relative) = key.strip_prefix(CDC_PREFIX.trim_end_matches('/')) else {
             continue;
         };
@@ -201,15 +202,8 @@ fn load_changefeeds(etcd: &dyn EtcdOps) -> Result<Vec<Changefeed>, String> {
     Ok(output)
 }
 
-fn exact_value(etcd: &dyn EtcdOps, key: &str) -> Result<Option<Vec<u8>>, String> {
-    Ok(etcd
-        .get_prefix(key)?
-        .into_iter()
-        .find_map(|(candidate, value)| (candidate == key).then_some(value)))
-}
-
-fn checkpoint_ts_for(etcd: &dyn EtcdOps, changefeed: &Changefeed) -> Result<u64, String> {
-    let Some(info) = exact_value(etcd, &changefeed.info_key())? else {
+fn checkpoint_ts_for(etcd: &EtcdClient, changefeed: &Changefeed) -> Result<u64, String> {
+    let Some(info) = etcd.get(changefeed.info_key().as_bytes())? else {
         return Ok(INVALID_TS);
     };
     let info: ChangefeedInfoView =
@@ -217,7 +211,7 @@ fn checkpoint_ts_for(etcd: &dyn EtcdOps, changefeed: &Changefeed) -> Result<u64,
     match info.state.as_str() {
         "finished" => Ok(INVALID_TS),
         "failed" | "running" | "warning" | "normal" | "stopped" | "error" => {
-            let checkpoint = match exact_value(etcd, &changefeed.status_key())? {
+            let checkpoint = match etcd.get(changefeed.status_key().as_bytes())? {
                 None => 0,
                 Some(status) if status.is_empty() => 0,
                 Some(status) => {
@@ -235,7 +229,7 @@ fn checkpoint_ts_for(etcd: &dyn EtcdOps, changefeed: &Changefeed) -> Result<u64,
     }
 }
 
-fn incompatible_changefeeds(etcd: &dyn EtcdOps, safe_ts: u64) -> Result<CDCNameSet, String> {
+fn incompatible_changefeeds(etcd: &EtcdClient, safe_ts: u64) -> Result<CDCNameSet, String> {
     let mut names = CDCNameSet::default();
     for changefeed in load_changefeeds(etcd)? {
         let checkpoint = checkpoint_ts_for(etcd, &changefeed)
@@ -269,13 +263,13 @@ fn incompatible_changefeeds(etcd: &dyn EtcdOps, safe_ts: u64) -> Result<CDCNameS
 }
 
 /// Gets all running TiCDC changefeeds.
-pub fn get_running_changefeeds(etcd: &dyn EtcdOps) -> Result<CDCNameSet, String> {
+pub fn get_running_changefeeds(etcd: &EtcdClient) -> Result<CDCNameSet, String> {
     incompatible_changefeeds(etcd, INVALID_TS)
 }
 
 /// Gets TiCDC changefeeds whose checkpoint is older than `safe_ts`.
 pub fn get_incompatible_changefeeds_with_safe_ts(
-    etcd: &dyn EtcdOps,
+    etcd: &EtcdClient,
     safe_ts: u64,
 ) -> Result<CDCNameSet, String> {
     incompatible_changefeeds(etcd, safe_ts)
@@ -283,63 +277,31 @@ pub fn get_incompatible_changefeeds_with_safe_ts(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use tidb_goruntime::sync::Mutex;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tidb_etcd_integration::ClusterV3;
 
     use super::*;
 
-    #[derive(Default)]
-    struct FakeEtcd {
-        values: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// An etcd member and a client of it.
+    struct Etcd {
+        client: Arc<EtcdClient>,
+        _cluster: ClusterV3,
     }
 
-    impl FakeEtcd {
+    impl Etcd {
+        fn new() -> Self {
+            let cluster = ClusterV3::new();
+            Self { client: cluster.client(), _cluster: cluster }
+        }
+
         fn put_value(&self, key: &str, value: &str) {
-            self.values
-                .lock()
-                .unwrap()
-                .insert(key.to_owned(), value.as_bytes().to_vec());
+            self.client.put(key.as_bytes(), value.as_bytes()).unwrap();
         }
 
         fn clear(&self) {
-            self.values.lock().unwrap().clear();
-        }
-    }
-
-    impl tidb_util::etcd::LeaseClient for FakeEtcd {
-        fn lease_grant(&self, _: i64) -> Result<i64, String> {
-            unreachable!()
-        }
-        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
-            unreachable!()
-        }
-        fn lease_revoke(&self, _: i64) -> Result<(), String> {
-            unreachable!()
-        }
-    }
-
-    impl EtcdOps for FakeEtcd {
-        fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
-            unreachable!()
-        }
-        fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-            Ok(self
-                .values
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect())
-        }
-        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            unreachable!()
-        }
-        fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
-            unreachable!()
-        }
-        fn delete_prefix(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            unreachable!()
+            self.client.delete_prefix(b"/", Duration::from_secs(60)).unwrap();
         }
     }
 
@@ -352,24 +314,24 @@ mod tests {
     /// without a state is noise, and one without timestamps starts at 0.
     #[test]
     fn a_changefeed_without_a_state_is_ignored() {
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         for (name, info) in
             [("none", r#"{"start-ts":1}"#), ("null", r#"{"state":null}"#), ("null-ts", r#"{"state":"normal","start-ts":null}"#)]
         {
             etcd.put_value(&format!("/tidb/cdc/default/default/changefeed/info/{name}"), info);
             etcd.put_value(&format!("/tidb/cdc/default/default/changefeed/status/{name}"), r#"{"checkpoint-ts":null}"#);
         }
-        assert_eq!(get_running_changefeeds(&etcd).unwrap().changefeed_names(), ["default/default/null-ts"]);
+        assert_eq!(get_running_changefeeds(&etcd.client).unwrap().changefeed_names(), ["default/default/null-ts"]);
         assert_eq!(
-            get_incompatible_changefeeds_with_safe_ts(&etcd, 42).unwrap().changefeed_names(),
+            get_incompatible_changefeeds_with_safe_ts(&etcd.client, 42).unwrap().changefeed_names(),
             ["default/default/null-ts"]
         );
     }
 
     #[test]
     fn test_cdc_check_with_embed_etcd() {
-        let etcd = FakeEtcd::default();
-        assert!(get_running_changefeeds(&etcd).unwrap().is_empty());
+        let etcd = Etcd::new();
+        assert!(get_running_changefeeds(&etcd.client).unwrap().is_empty());
 
         etcd.put_value(
             "/tidb/cdc/default/default/changefeed/info/test",
@@ -381,17 +343,17 @@ mod tests {
         );
         etcd.put_value("/tidb/cdc/default/default/changefeed/status/test-1", "");
         assert_eq!(
-            get_running_changefeeds(&etcd).unwrap().changefeed_names(),
+            get_running_changefeeds(&etcd.client).unwrap().changefeed_names(),
             ["default/default/test"]
         );
 
         etcd.clear();
         etcd.put_value("/tidb/cdc/changefeed/info/test", r#"{"state":"stopped"}"#);
         assert_eq!(
-            get_running_changefeeds(&etcd).unwrap().changefeed_names(),
+            get_running_changefeeds(&etcd.client).unwrap().changefeed_names(),
             ["<nil>/test"]
         );
-        let incompatible = get_incompatible_changefeeds_with_safe_ts(&etcd, 42).unwrap();
+        let incompatible = get_incompatible_changefeeds_with_safe_ts(&etcd.client, 42).unwrap();
         assert!(
             incompatible.message_to_user().contains("<nil>/test: effective checkpointTS=0 < restoreTS=42"),
             "{}",
@@ -407,7 +369,7 @@ mod tests {
             "/tidb/cdc/5402613591834624000/changefeed/info/test",
             r#"{"state":"normal"}"#,
         );
-        assert!(get_running_changefeeds(&etcd).unwrap().is_empty());
+        assert!(get_running_changefeeds(&etcd.client).unwrap().is_empty());
 
         etcd.clear();
         for (name, state, start, checkpoint) in [
@@ -434,7 +396,7 @@ mod tests {
         }
         assert_eq!(
             sorted(
-                get_incompatible_changefeeds_with_safe_ts(&etcd, 42)
+                get_incompatible_changefeeds_with_safe_ts(&etcd.client, 42)
                     .unwrap()
                     .changefeed_names()
             ),
@@ -445,7 +407,7 @@ mod tests {
                 "default/default/st-fail"
             ]
         );
-        let message = get_incompatible_changefeeds_with_safe_ts(&etcd, 42).unwrap().message_to_user();
+        let message = get_incompatible_changefeeds_with_safe_ts(&etcd.client, 42).unwrap().message_to_user();
         assert!(message.contains("effective checkpointTS < restoreTS"), "{message}");
         for name in ["not-skipped", "nost-fail", "st-fail", "paused"] {
             assert!(
@@ -456,15 +418,15 @@ mod tests {
         for name in ["equal", "start-ahead", "skipped", "st-ok", "nost-ok"] {
             assert!(!message.contains(&format!("default/default/{name}:")), "{message}");
         }
-        let running = get_running_changefeeds(&etcd).unwrap().message_to_user();
+        let running = get_running_changefeeds(&etcd.client).unwrap().message_to_user();
         assert!(running.contains("found CDC changefeed(s): "), "{running}");
         assert!(!running.contains("restoreTS"), "{running}");
-        assert!(get_incompatible_changefeeds_with_safe_ts(&etcd, 40)
+        assert!(get_incompatible_changefeeds_with_safe_ts(&etcd.client, 40)
             .unwrap()
             .is_empty());
         assert_eq!(
             sorted(
-                get_incompatible_changefeeds_with_safe_ts(&etcd, 48)
+                get_incompatible_changefeeds_with_safe_ts(&etcd.client, 48)
                     .unwrap()
                     .changefeed_names()
             ),
@@ -479,7 +441,7 @@ mod tests {
                 "default/default/start-ahead"
             ]
         );
-        assert!(get_incompatible_changefeeds_with_safe_ts(&etcd, 48)
+        assert!(get_incompatible_changefeeds_with_safe_ts(&etcd.client, 48)
             .unwrap()
             .message_to_user()
             .contains("default/default/start-ahead: effective checkpointTS=43 < restoreTS=48"));

@@ -468,9 +468,6 @@ impl DomainSessions for Domain {
             Arc::clone(&self.schema_pins),
             connection_id,
         )));
-        if let Some(take_snapshot) = self.take_snapshot.get() {
-            session.set_take_snapshot(Arc::clone(take_snapshot));
-        }
         if let Some(spill_storage) = self.spill_storage.as_ref() {
             session.set_spill_storage(Arc::clone(spill_storage));
         }

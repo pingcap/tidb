@@ -447,10 +447,7 @@ impl SchemaSyncAck {
         // Go `NewDomain`: the etcd syncer when the store has etcd, else
         // `NewMemSyncer`; `mdlCheckLoop` runs over either.
         let syncer: Arc<dyn SchemaVersionSyncer> = match etcd {
-            Some(etcd) => {
-                let etcd_ops = Arc::new(crate::etcd_ops::EtcdClientOps::new(etcd));
-                Arc::new(new_etcd_syncer(etcd_ops, &ddl_id))
-            }
+            Some(etcd) => Arc::new(new_etcd_syncer(etcd, &ddl_id)),
             None => Arc::new(tidb_schemaver::mem_syncer::MemSyncer::new()),
         };
         syncer.set_server_info_syncer(Arc::new(move || {

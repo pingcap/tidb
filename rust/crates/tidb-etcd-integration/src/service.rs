@@ -1,7 +1,9 @@
 //! The member's gRPC services over its store.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tidb_proto::etcdserverpb::kv_server::Kv;
 use tidb_proto::etcdserverpb::lease_server::Lease;
@@ -11,10 +13,12 @@ use tidb_proto::etcdserverpb::{
     CompactionRequest, CompactionResponse, DeleteRangeRequest, DeleteRangeResponse, LeaseGrantRequest,
     LeaseGrantResponse, LeaseKeepAliveRequest, LeaseKeepAliveResponse, LeaseLeasesRequest, LeaseLeasesResponse,
     LeaseRevokeRequest, LeaseRevokeResponse, LeaseStatus, LeaseTimeToLiveRequest, LeaseTimeToLiveResponse,
-    PutRequest, PutResponse, RangeRequest, RangeResponse, TxnRequest, TxnResponse, WatchRequest, WatchResponse,
+    PutRequest, PutResponse, RangeRequest, RangeResponse, TxnRequest, TxnResponse, WatchCreateRequest, WatchRequest,
+    WatchResponse,
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::codegen::BoxStream;
+use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::store::Store;
@@ -26,11 +30,73 @@ pub(crate) struct Member {
     streams: AtomicU64,
     /// Told of a lease that may end before the ones known.
     granted: tokio::sync::Notify,
+    interceptor: Mutex<Option<Interceptor>>,
+    /// The HTTP pages beside gRPC, by path.
+    pages: Mutex<HashMap<String, String>>,
+}
+
+/// A request a member receives.
+#[derive(Clone, Copy, Debug)]
+pub enum Call<'a> {
+    /// `KV.Range`.
+    Range(&'a RangeRequest),
+    /// `KV.Put`.
+    Put(&'a PutRequest),
+    /// `KV.DeleteRange`.
+    DeleteRange(&'a DeleteRangeRequest),
+    /// `KV.Txn`.
+    Txn(&'a TxnRequest),
+    /// `Lease.LeaseGrant`.
+    LeaseGrant(&'a LeaseGrantRequest),
+    /// `Lease.LeaseRevoke`.
+    LeaseRevoke(&'a LeaseRevokeRequest),
+    /// One request of a `Lease.LeaseKeepAlive` stream.
+    LeaseKeepAlive(&'a LeaseKeepAliveRequest),
+    /// One watch created on a `Watch.Watch` stream.
+    Watch(&'a WatchCreateRequest),
+}
+
+/// Sees each request, and the time its caller gives it, before the member
+/// serves it; its error is the member's answer.
+pub(crate) type Interceptor = Arc<dyn Fn(Call<'_>, Option<Duration>) -> Result<(), Status> + Send + Sync>;
+
+/// The time a caller gives a request: gRPC's `grpc-timeout` header.
+fn timeout(metadata: &MetadataMap) -> Option<Duration> {
+    let header = metadata.get("grpc-timeout")?.to_str().ok()?;
+    let (value, unit) = header.split_at_checked(header.len().checked_sub(1)?)?;
+    let value = value.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(value * 3600),
+        "M" => Duration::from_secs(value * 60),
+        "S" => Duration::from_secs(value),
+        "m" => Duration::from_millis(value),
+        "u" => Duration::from_micros(value),
+        "n" => Duration::from_nanos(value),
+        _ => return None,
+    })
 }
 
 impl Member {
     pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn set_interceptor(&self, interceptor: Option<Interceptor>) {
+        *self.interceptor.lock().unwrap_or_else(|error| error.into_inner()) = interceptor;
+    }
+
+    pub(crate) fn set_page(&self, path: &str, page: &str) {
+        self.pages.lock().unwrap_or_else(|error| error.into_inner()).insert(path.to_owned(), page.to_owned());
+    }
+
+    pub(crate) fn page(&self, path: &str) -> Option<String> {
+        self.pages.lock().unwrap_or_else(|error| error.into_inner()).get(path).cloned()
+    }
+
+    fn intercept(&self, call: Call<'_>, metadata: &MetadataMap) -> Result<(), Status> {
+        let interceptor = self.interceptor.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        // An interceptor may block, or be a client of this member.
+        interceptor.map_or(Ok(()), |intercept| tokio::task::block_in_place(|| intercept(call, timeout(metadata))))
     }
 
     /// etcd's lessor loop.
@@ -54,10 +120,12 @@ pub(crate) struct Service(pub(crate) Arc<Member>);
 #[tonic::async_trait]
 impl Kv for Service {
     async fn range(&self, request: Request<RangeRequest>) -> Result<Response<RangeResponse>, Status> {
+        self.0.intercept(Call::Range(request.get_ref()), request.metadata())?;
         self.0.store().range(request.get_ref()).map(Response::new)
     }
 
     async fn put(&self, request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
+        self.0.intercept(Call::Put(request.get_ref()), request.metadata())?;
         self.0.store().put(request.into_inner()).map(Response::new)
     }
 
@@ -65,10 +133,12 @@ impl Kv for Service {
         &self,
         request: Request<DeleteRangeRequest>,
     ) -> Result<Response<DeleteRangeResponse>, Status> {
+        self.0.intercept(Call::DeleteRange(request.get_ref()), request.metadata())?;
         self.0.store().delete_range(request.get_ref()).map(Response::new)
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
+        self.0.intercept(Call::Txn(request.get_ref()), request.metadata())?;
         self.0.store().txn(request.into_inner()).map(Response::new)
     }
 
@@ -84,6 +154,7 @@ impl Kv for Service {
 #[tonic::async_trait]
 impl Lease for Service {
     async fn lease_grant(&self, request: Request<LeaseGrantRequest>) -> Result<Response<LeaseGrantResponse>, Status> {
+        self.0.intercept(Call::LeaseGrant(request.get_ref()), request.metadata())?;
         let LeaseGrantRequest { ttl, id } = *request.get_ref();
         let mut store = self.0.store();
         let id = store.lease_grant(id, ttl)?;
@@ -100,6 +171,7 @@ impl Lease for Service {
         &self,
         request: Request<LeaseRevokeRequest>,
     ) -> Result<Response<LeaseRevokeResponse>, Status> {
+        self.0.intercept(Call::LeaseRevoke(request.get_ref()), request.metadata())?;
         let mut store = self.0.store();
         store.lease_revoke(request.get_ref().id)?;
         Ok(Response::new(LeaseRevokeResponse {
@@ -112,11 +184,17 @@ impl Lease for Service {
         request: Request<Streaming<LeaseKeepAliveRequest>>,
     ) -> Result<Response<BoxStream<LeaseKeepAliveResponse>>, Status> {
         // One answer for each request, for as long as the client asks.
+        let metadata = request.metadata().clone();
         let mut requests = request.into_inner();
         let (sender, answers) = tokio::sync::mpsc::unbounded_channel();
         let member = Arc::clone(&self.0);
         tokio::spawn(async move {
-            while let Ok(Some(LeaseKeepAliveRequest { id })) = requests.message().await {
+            while let Ok(Some(request)) = requests.message().await {
+                if let Err(status) = member.intercept(Call::LeaseKeepAlive(&request), &metadata) {
+                    let _ = sender.send(Err(status));
+                    return;
+                }
+                let LeaseKeepAliveRequest { id } = request;
                 let answer = {
                     let mut store = member.store();
                     LeaseKeepAliveResponse {
@@ -165,12 +243,19 @@ impl Watch for Service {
         &self,
         request: Request<Streaming<WatchRequest>>,
     ) -> Result<Response<BoxStream<WatchResponse>>, Status> {
+        let metadata = request.metadata().clone();
         let mut requests = request.into_inner();
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         let stream = self.0.streams.fetch_add(1, Ordering::Relaxed);
         let member = Arc::clone(&self.0);
         tokio::spawn(async move {
             while let Ok(Some(WatchRequest { request_union })) = requests.message().await {
+                if let Some(RequestUnion::CreateRequest(create)) = &request_union {
+                    if let Err(status) = member.intercept(Call::Watch(create), &metadata) {
+                        let _ = sender.send(Err(status));
+                        break;
+                    }
+                }
                 let mut store = member.store();
                 match request_union {
                     Some(RequestUnion::CreateRequest(create)) => store.watch(stream, create, sender.clone()),

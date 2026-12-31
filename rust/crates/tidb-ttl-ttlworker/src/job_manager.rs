@@ -345,7 +345,7 @@ impl JobManager {
             if let Some(etcd_cli) = &etcd_cli {
                 let manager: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::OwnerManager::new(
                     tidb_owner::Context::background(),
-                    Arc::clone(etcd_cli) as Arc<dyn tidb_owner::OwnerStore>,
+                    Arc::clone(etcd_cli),
                     TTL_JOB_MANAGER_PROMPT,
                     id,
                     TTL_JOB_MANAGER_LEADER_PATH,

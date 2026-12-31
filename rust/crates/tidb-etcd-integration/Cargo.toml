@@ -11,6 +11,7 @@ description = "Go etcd's tests/v3/integration: an in-process etcd member for tes
 workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false }
 tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-proto = { path = "../tidb-proto" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

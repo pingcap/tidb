@@ -522,40 +522,17 @@ mod tests {
         }
     }
 
-    struct Discovery(Vec<(String, Vec<u8>)>);
-    impl tidb_util::etcd::LeaseClient for Discovery {
-        fn lease_grant(&self, _: i64) -> Result<i64, String> {
-            Err("read-only discovery".into())
+    /// An etcd member that `servers` registered with.
+    fn discovery(
+        servers: impl IntoIterator<Item = tidb_domain_serverinfo::serverinfo::ServerInfo>,
+    ) -> tidb_etcd_integration::ClusterV3 {
+        let cluster = tidb_etcd_integration::ClusterV3::new();
+        let client = cluster.client();
+        for mut info in servers {
+            let key = tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path(&info.static_info.id);
+            client.put(key.as_bytes(), &info.marshal().unwrap()).unwrap();
         }
-        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
-            Err("read-only discovery".into())
-        }
-        fn lease_revoke(&self, _: i64) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-    }
-
-    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for Discovery {
-        fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-        fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-            Ok(self
-                .0
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
-                .cloned()
-                .collect())
-        }
-        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-        fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-        fn delete_prefix(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
+        cluster
     }
 
     // Go infoschema_reader.go uses SQLDigestTextRetriever for all three readers.
@@ -1468,19 +1445,9 @@ mod tests {
             info
         };
         let owner = server("owner-node", 7, owner_addr);
-        let discovery = Arc::new(Discovery(
-            [owner.clone(), server("other-node", 9, other_addr)]
-                .into_iter()
-                .map(|mut info| {
-                    (
-                        tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path(&info.static_info.id),
-                        info.marshal().unwrap(),
-                    )
-                })
-                .collect(),
-        ));
+        let discovery = discovery([owner.clone(), server("other-node", 9, other_addr)]);
         session.set_server_info_syncer(Arc::new(
-            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(owner, Some(discovery)),
+            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(owner, Some(discovery.client())),
         ));
         session.set_cluster_peer_client(Arc::new(peer_client()));
         session.set_ddl_owner_manager(Arc::new(FixedOwner));
@@ -2056,10 +2023,7 @@ mod tests {
         // Exercise SQL -> discovered peer -> receiver, excluding an unpublished
         // local identity. This is a discovery fixture, not another RPC harness.
         address.static_info.id = "remote-summary".into();
-        let discovery = Arc::new(Discovery(vec![(
-            tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path("remote-summary"),
-            address.marshal().unwrap(),
-        )]));
+        let discovery = discovery([address.clone()]);
         let mut local = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         local.static_info.id = "unpublished-local".into();
         local.static_info.ip = "127.0.0.1".into();
@@ -2068,7 +2032,7 @@ mod tests {
         origin.attach_privileges(privileges.clone());
         origin.set_server_info_syncer(Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(
             local,
-            Some(discovery),
+            Some(discovery.client()),
         )));
         origin.set_cluster_peer_client(outbound.clone());
         for table in [
@@ -2734,17 +2698,14 @@ mod tests {
         remote.static_info.id = "slow-remote".into();
         remote.static_info.ip = addr.ip().to_string();
         remote.static_info.status_port = addr.port() as usize;
-        let discovery = Arc::new(Discovery(vec![(
-            tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path("slow-remote"),
-            remote.marshal().unwrap(),
-        )]));
+        let discovery = discovery([remote.clone()]);
         let mut local = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         local.static_info.id = "slow-local".into();
         local.static_info.ip = "127.0.0.1".into();
         let mut session = Session::with_catalog(store.shared_catalog());
         session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
         session.set_server_info_syncer(Arc::new(
-            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(local, Some(discovery)),
+            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(local, Some(discovery.client())),
         ));
         session.set_cluster_peer_client(Arc::new(peer_client()));
         session.run("SET @@time_zone='+00:00'").unwrap();

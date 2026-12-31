@@ -29,7 +29,7 @@ use tidb_kv::INTERNAL_TXN_OTHERS;
 use tidb_log::Field;
 use tidb_logutil::bg_logger;
 use tidb_mysql::consts::WorkloadSchema;
-use tidb_owner::{Manager, OwnerManager, OwnerStore};
+use tidb_owner::{Manager, OwnerManager};
 use tidb_pd_client::EtcdClient;
 use tidb_sqlescape::{must_escape_sql_text, SqlArg};
 use tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP;
@@ -234,7 +234,7 @@ pub fn setup_repository(dom: &Arc<Domain>) -> Repository {
             let etcd_client = etcd_client.clone().expect("a worker without etcd does not start");
             let server_info = dom.upgrade().and_then(|dom| dom.server_info());
             let id = server_info.map(|info| info.get_local_server_info().static_info.id.clone()).unwrap_or_default();
-            Arc::new(OwnerManager::new(Context::background(), etcd_client as Arc<dyn OwnerStore>, prompt, id, owner_key))
+            Arc::new(OwnerManager::new(Context::background(), etcd_client, prompt, id, owner_key))
                 as Arc<dyn Manager>
         })
     };

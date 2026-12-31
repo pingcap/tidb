@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use tidb_domain_core::domain::Domain;
 use tidb_domain_core::node_config::NodeConfig;
-use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, EtcdOps, Syncer, SyncerRunner};
+use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, Syncer, SyncerRunner};
 use tidb_pd_client::EtcdClient;
 use tidb_store_driver_txn::transaction::{StoreClient, TikvStorage};
 use tidb_terror::MysqlError;
@@ -162,7 +162,7 @@ fn new_owner_manager<S: StoreClient>(
     match &options.etcd {
         Some(client) => Arc::new(tidb_owner::OwnerManager::new(
             tidb_owner::Context::background(),
-            Arc::clone(client) as Arc<dyn tidb_owner::OwnerStore>,
+            Arc::clone(client),
             prompt,
             id,
             owner_key,
@@ -210,7 +210,7 @@ fn global_info_syncer_init<S: StoreClient>(
     // `GetPrometheusAddr` finds the `metrics_schema` tables' Prometheus
     // through etcd.
     prometheus_addr::init_prometheus_addr(
-        options.etcd.clone().map(|client| client as Arc<dyn prometheus_addr::PrometheusEtcd>),
+        options.etcd.clone(),
         &config.cluster_security,
     );
     // PD's schedule configuration, which FLASHBACK CLUSTER closes and
@@ -239,15 +239,11 @@ fn global_info_syncer_init<S: StoreClient>(
         options.unprefixed_etcd.as_ref()
     };
     let server_info = Arc::new(
-        Syncer::new_with_status_endpoint_claim(info, options.etcd.as_ref().map(etcd_ops), config.report_status)
-            .get_etcd_client_for_min_start_ts(min_start_ts_etcd.map(etcd_ops)),
+        Syncer::new_with_status_endpoint_claim(info, options.etcd.clone(), config.report_status)
+            .get_etcd_client_for_min_start_ts(min_start_ts_etcd.cloned()),
     );
     set_global_syncer(Some(Arc::clone(&server_info)));
     server_info
-}
-
-fn etcd_ops(client: &Arc<EtcdClient>) -> Arc<dyn EtcdOps> {
-    Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(Arc::clone(client)))
 }
 
 /// Go `InfoSyncer.infoCache`, the domain's `InfoCache` as `infoschemaMinTS`.
@@ -360,7 +356,7 @@ where
     // is `serverIDForStandalone`.
     let server_identity = (config.global_config.enable_global_kill && etcd.is_some()).then(|| {
         tidb_domain::server_id::ServerIdAuthority::new(
-            etcd.as_ref().map(etcd_ops),
+            etcd.clone(),
             config.global_config.enable_32bits_connection_id,
         )
     });

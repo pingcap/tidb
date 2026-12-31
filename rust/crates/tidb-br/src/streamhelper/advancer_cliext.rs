@@ -27,7 +27,7 @@ use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_proto::backup::StreamBackupTaskInfo;
 
-use super::client::{MetaDataClient, PauseTaskOption, RetryableMetaError};
+use super::client::{etcd_error, MetaDataClient, PauseTaskOption, RetryableMetaError};
 use super::models::{global_checkpoint_of, prefix_of_pause, prefix_of_task, Range};
 use crate::errors::{self, Result, ERR_INVALID_ARGUMENT, ERR_PITR_MALFORMED_METADATA};
 
@@ -265,19 +265,20 @@ impl AdvancerExt {
                 }
             }
         };
-        let cancelled = |ctx: Context, stopped: Arc<AtomicBool>| move || ctx.err().is_some() || stopped.load(Ordering::SeqCst);
-        let task_watch = self.meta.client.watch_prefix(
-            prefix_of_task().as_bytes(),
-            rev,
-            Box::new(cancelled(ctx.clone(), Arc::clone(&stopped))),
-            Box::new(handler(self.clone(), ch.clone(), Arc::clone(&stopped))),
-        )?;
-        let pause_watch = self.meta.client.watch_prefix(
-            prefix_of_pause().as_bytes(),
-            rev,
-            Box::new(cancelled(ctx.clone(), Arc::clone(&stopped))),
-            Box::new(handler(self.clone(), ch.clone(), Arc::clone(&stopped))),
-        )?;
+        let watch = |prefix: String| {
+            let (ctx, ended) = (ctx.clone(), Arc::clone(&stopped));
+            self.meta
+                .client
+                .watch_prefix_responses(
+                    prefix.into_bytes(),
+                    rev,
+                    move || ctx.err().is_some() || ended.load(Ordering::SeqCst),
+                    handler(self.clone(), ch.clone(), Arc::clone(&stopped)),
+                )
+                .map_err(etcd_error)
+        };
+        let task_watch = watch(prefix_of_task())?;
+        let pause_watch = watch(prefix_of_pause())?;
         let ctx = ctx.clone();
         // The watches live until the context ends; then the listener sees
         // the context's error, as Go's `ch <- errorEvent(ctx.Err())`.
@@ -344,7 +345,7 @@ impl AdvancerExt {
                 {
                     return Err(deadline_exceeded());
                 }
-                self.meta.client.get_with_timeout(key.as_bytes(), timeout)
+                self.meta.client.get_with_timeout(key.as_bytes(), timeout).map_err(etcd_error)
             },
         )?;
         value.map_or(Ok(0), |v| parse_global_checkpoint_value(&v))
@@ -384,7 +385,7 @@ impl AdvancerExt {
                 {
                     return Err(deadline_exceeded());
                 }
-                self.meta.client.put_with_timeout(key.as_bytes(), &checkpoint.to_be_bytes(), timeout)?;
+                self.meta.client.put_with_timeout(key.as_bytes(), &checkpoint.to_be_bytes(), timeout).map_err(etcd_error)?;
                 // The put landed, but its answer did not: the next attempt
                 // writes the same checkpoint again.
                 if tidb_failpoint::eval(
@@ -406,7 +407,7 @@ impl AdvancerExt {
     /// # Errors
     /// The delete error.
     pub fn clear_v3_global_checkpoint_for_task(&self, _ctx: &Context, task_name: &str) -> Result<()> {
-        self.meta.client.delete(global_checkpoint_of(task_name).as_bytes())
+        self.meta.client.delete(global_checkpoint_of(task_name).as_bytes()).map_err(etcd_error)
     }
 
     /// Go `MetaDataClient.PauseTask`.
@@ -420,90 +421,38 @@ impl AdvancerExt {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use tidb_etcd_integration::{ClusterV3, Status};
     use tidb_goruntime::sync::Mutex;
 
     use super::*;
-    use crate::streamhelper::client::{MetaStore, PrefixRead};
 
-    /// An etcd held in memory. The first `fail_next` requests time out, and
-    /// every request records the deadline it ran under.
+    /// What the member was asked. The first `fail_next` requests time out,
+    /// and every request records the deadline it ran under.
     #[derive(Default)]
-    struct MemMeta {
-        kvs: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    struct Seen {
         fail_next: Mutex<usize>,
         timeouts: Mutex<Vec<Duration>>,
     }
 
-    impl MemMeta {
-        fn attempt(&self, timeout: Duration) -> Result<()> {
-            self.timeouts.lock().unwrap().push(timeout);
-            let mut fail_next = self.fail_next.lock().unwrap();
+    fn ext() -> (AdvancerExt, Arc<Seen>, ClusterV3) {
+        let (cluster, seen) = (ClusterV3::new(), Arc::new(Seen::default()));
+        let member = Arc::clone(&seen);
+        cluster.intercept(move |_, timeout| {
+            member.timeouts.lock().unwrap().extend(timeout);
+            let mut fail_next = member.fail_next.lock().unwrap();
             if *fail_next > 0 {
                 *fail_next -= 1;
-                return Err(deadline_exceeded());
+                return Err(Status::deadline_exceeded("context deadline exceeded"));
             }
             Ok(())
-        }
-    }
-
-    impl MetaStore for MemMeta {
-        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-            Ok(self.kvs.lock().unwrap().get(key).cloned())
-        }
-
-        fn get_with_timeout(&self, key: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>> {
-            self.attempt(timeout)?;
-            self.get(key)
-        }
-
-        fn get_prefix(&self, prefix: &[u8]) -> Result<PrefixRead> {
-            let kvs = self.kvs.lock().unwrap();
-            Ok((kvs.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect(), 0))
-        }
-
-        fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
-            let kvs = self.kvs.lock().unwrap();
-            let mut in_range = kvs.iter().filter(|(k, _)| k.as_slice() >= from && k.as_slice() < to);
-            let page = in_range.by_ref().take(limit).map(|(k, v)| (k.clone(), v.clone())).collect();
-            Ok((page, in_range.next().is_some()))
-        }
-
-        fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-            self.kvs.lock().unwrap().insert(key.to_vec(), value.to_vec());
-            Ok(())
-        }
-
-        fn put_with_timeout(&self, key: &[u8], value: &[u8], timeout: Duration) -> Result<()> {
-            self.attempt(timeout)?;
-            self.put(key, value)
-        }
-
-        fn delete(&self, key: &[u8]) -> Result<()> {
-            self.kvs.lock().unwrap().remove(key);
-            Ok(())
-        }
-
-        fn watch_prefix(
-            &self,
-            _: &[u8],
-            _: i64,
-            _: Box<dyn Fn() -> bool + Send>,
-            _: Box<dyn Fn(&tidb_pd_client::WatchResponse) + Send>,
-        ) -> Result<Box<dyn Send>> {
-            Err(errors::errorf("no watch in memory"))
-        }
-    }
-
-    fn ext() -> (AdvancerExt, Arc<MemMeta>) {
-        let meta = Arc::new(MemMeta::default());
-        (AdvancerExt { meta: MetaDataClient::new(Arc::clone(&meta) as Arc<dyn MetaStore>) }, meta)
+        });
+        (AdvancerExt { meta: MetaDataClient::new(cluster.client()) }, seen, cluster)
     }
 
     /// Go `testGetGlobalCheckpointRetriesTimeout`.
     #[test]
     fn test_get_global_checkpoint_retries_timeout() {
-        let (ext, _) = ext();
+        let (ext, _, _cluster) = ext();
         let ctx = Context::background();
         ext.upload_v3_global_checkpoint_for_task(&ctx, "checkpoint_get_retry", 200).unwrap();
         let _fp = tidb_failpoint::enable_for_test(
@@ -516,7 +465,7 @@ mod tests {
     /// Go `testUploadGlobalCheckpointRetriesTimeout`.
     #[test]
     fn test_upload_global_checkpoint_retries_timeout() {
-        let (ext, _) = ext();
+        let (ext, _, _cluster) = ext();
         let ctx = Context::background();
         let _fp = tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/br/pkg/streamhelper/advancer_upload_global_checkpoint_request_timeout",
@@ -531,7 +480,7 @@ mod tests {
     /// back.
     #[test]
     fn test_upload_global_checkpoint_retries_commit_timeout() {
-        let (ext, _) = ext();
+        let (ext, _, _cluster) = ext();
         let ctx = Context::background();
         let task = "checkpoint_upload_commit_retry";
         {
@@ -550,7 +499,7 @@ mod tests {
     /// deadline, and a request that keeps timing out fails after three.
     #[test]
     fn metadata_requests_run_under_go_deadlines() {
-        let (ext, meta) = ext();
+        let (ext, meta, _cluster) = ext();
         let ctx = Context::background();
         *meta.fail_next.lock().unwrap() = 2;
         assert_eq!(ext.get_global_checkpoint_for_task(&ctx, "deadlines").unwrap(), 0);
@@ -566,7 +515,7 @@ mod tests {
 
     #[test]
     fn upload_global_checkpoint_updates_prometheus_metric() {
-        let (ext, _) = ext();
+        let (ext, _, _cluster) = ext();
         let ctx = Context::background();
         let task = "metric_update_task";
         let _ = tidb_metrics::log_backup::LAST_CHECKPOINT.remove_label_values(&[task]);

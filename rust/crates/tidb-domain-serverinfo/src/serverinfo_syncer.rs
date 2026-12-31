@@ -30,10 +30,8 @@
 //!
 //! `info.go` is ported whole in [`crate::serverinfo`]; `syncer.go` here.
 //!
-//! The current-master status-endpoint claim is implemented in
-//! [`crate::status_endpoint_claim`]. Its transport methods are optional on
-//! [`EtcdOps`] so non-serving and in-memory callers remain warning-free; the
-//! real server binding supplies the revision-guarded etcd operations.
+//! The status-endpoint claim is implemented in
+//! [`crate::status_endpoint_claim`].
 //!
 //! # What rides here and what does not
 //!
@@ -45,15 +43,6 @@
 //!
 //! `SyncerRunner::start_min_start_ts_reporter` retains the boot-supplied
 //! timestamp producer and publishes under the current server-info lease.
-//!
-//! # Testing
-//!
-//! Go's `syncer_test.go` runs an EMBEDDED etcd cluster
-//! (`integration.NewClusterV3`), which this tier has no counterpart for.
-//! The etcd surface is therefore taken through [`EtcdOps`], and the tests
-//! below drive a recording fake: the key paths, the lease lifecycle, the
-//! marshal round trip, and the stale-entry rule are pinned exactly; what
-//! a real etcd does with a revoked lease is etcd's own behavior.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,7 +55,7 @@ use tidb_goruntime::chan::Receiver;
 use tidb_log::{Field, Value};
 use tidb_logutil::{bg_logger, zap_error};
 use tidb_util::etcd::{
-    new_session, new_session_with_metric_label, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT,
+    new_session, new_session_with_metric_label, Session, NEW_SESSION_DEFAULT_RETRY_CNT,
 };
 
 use crate::serverinfo::{
@@ -75,10 +64,11 @@ use crate::serverinfo::{
     TOPOLOGY_SESSION_TTL,
 };
 use crate::status_endpoint_claim::{
-    StatusEndpointClaim, StatusEndpointClaimCreate, StatusEndpointClaimResult,
+    StatusEndpointClaim, StatusEndpointClaimResult,
 };
 
-use tidb_ddl_util::{put_kv_to_etcd, EtcdPut, DDL_OWNER_KEY};
+use tidb_pd_client::EtcdClient;
+use tidb_ddl_util::{put_kv_to_etcd, DDL_OWNER_KEY};
 
 /// Go `infosync.globalInfoSyncer`'s server-info half: the syncer of the
 /// process's node domain, installed as Go's `GlobalInfoSyncerInit` does.
@@ -124,8 +114,8 @@ pub fn get_server_info_global() -> Result<ServerInfo, String> {
 
 /// Go `owner.DeleteOwnerKeyByID`: scans the election keys under `owner_path`
 /// and deletes the one whose value (UUID) matches the given id.
-fn delete_owner_key_by_id(etcd: &dyn EtcdOps, owner_path: &str, id: &str) {
-    let entries = match etcd.get_prefix(&format!("{owner_path}/")) {
+fn delete_owner_key_by_id(etcd: &EtcdClient, owner_path: &str, id: &str) {
+    let entries = match etcd.get_prefix(format!("{owner_path}/").as_bytes()) {
         Ok(entries) => entries,
         Err(error) => {
             bg_logger().warn(
@@ -137,22 +127,23 @@ fn delete_owner_key_by_id(etcd: &dyn EtcdOps, owner_path: &str, id: &str) {
     };
     let stale = entries.iter().find(|(_, value)| tidb_owner::split_owner_values(value).0 == id.as_bytes());
     if let Some((key, _)) = stale {
-        bg_logger().info("deleting stale owner key", &[tidb_log::Field::string("key", key), tidb_log::Field::string("staleID", id)]);
-        if let Err(error) = etcd.delete(key, OWNER_KEY_OP_TIMEOUT) {
+        let key = String::from_utf8_lossy(key);
+        bg_logger().info("deleting stale owner key", &[tidb_log::Field::string("key", &*key), tidb_log::Field::string("staleID", id)]);
+        if let Err(error) = etcd.delete_with_timeout(key.as_bytes(), OWNER_KEY_OP_TIMEOUT) {
             bg_logger().warn("failed to delete stale owner key", &[tidb_log::Field::string("key", key), zap_error(&error)]);
         }
     }
 }
 
 /// Go `getInfo`: the entries under `key`, retried while the read fails.
-fn get_info(etcd: &dyn EtcdOps, key: &str, retry_cnt: usize) -> Result<HashMap<String, ServerInfo>, String> {
+fn get_info(etcd: &EtcdClient, key: &str, retry_cnt: usize) -> Result<HashMap<String, ServerInfo>, String> {
     let mut last_error = String::new();
     for _ in 0..retry_cnt {
-        let entries = match etcd.get_prefix(key) {
+        let entries = match etcd.get_prefix(key.as_bytes()) {
             Ok(entries) => entries,
             Err(error) => {
                 bg_logger().info("get key failed", &[tidb_log::Field::string("key", key), zap_error(&error)]);
-                last_error = error;
+                last_error = error.to_string();
                 tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
                 continue;
             }
@@ -163,7 +154,7 @@ fn get_info(etcd: &dyn EtcdOps, key: &str, retry_cnt: usize) -> Result<HashMap<S
             if let Err(error) = info.unmarshal(&value) {
                 bg_logger().info(
                     "get key failed",
-                    &[tidb_log::Field::string("key", &key), Field::new("value", Value::ByteString(value)), zap_error(&error)],
+                    &[tidb_log::Field::string("key", String::from_utf8_lossy(&key)), Field::new("value", Value::ByteString(value)), zap_error(&error)],
                 );
                 return Err(error.to_string());
             }
@@ -201,7 +192,7 @@ fn delete_with_retry(
 
 /// Go `etcd.DeleteKeyFromEtcd`.
 pub fn delete_key_from_etcd(
-    etcd: &dyn EtcdOps,
+    etcd: &EtcdClient,
     retry_cnt: usize,
     timeout: Duration,
     key: &str,
@@ -209,7 +200,7 @@ pub fn delete_key_from_etcd(
     delete_with_retry(
         &bg_logger(),
         retry_cnt,
-        |key| etcd.delete(key, timeout),
+        |key| Ok(etcd.delete_with_timeout(key.as_bytes(), timeout)?),
         "etcd-cli delete key failed",
         "key",
         key,
@@ -218,7 +209,7 @@ pub fn delete_key_from_etcd(
 
 /// Go `ddl/util.DeleteKeysWithPrefixFromEtcd`.
 pub fn delete_keys_with_prefix_from_etcd(
-    etcd: &dyn EtcdOps,
+    etcd: &EtcdClient,
     retry_cnt: usize,
     timeout: Duration,
     prefix: &str,
@@ -226,7 +217,7 @@ pub fn delete_keys_with_prefix_from_etcd(
     delete_with_retry(
         &tidb_ddl_logutil::ddl_logger(),
         retry_cnt,
-        |prefix| etcd.delete_prefix(prefix, timeout),
+        |prefix| Ok(etcd.delete_prefix(prefix.as_bytes(), timeout)?),
         "etcd-cli delete prefix failed",
         "prefix",
         prefix,
@@ -239,83 +230,6 @@ const OWNER_KEY_OP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Go `pkg/ddl/util.SessionTTL`: the server-info session's TTL, seconds.
 pub const SESSION_TTL_SECONDS: i64 = tidb_ddl_util::SESSION_TTL;
 
-impl EtcdPut for dyn EtcdOps {
-    fn put(&self, key: &str, value: &[u8], lease: Option<i64>, _timeout: Duration) -> Result<(), String> {
-        match lease {
-            Some(lease) => self.put_with_lease(key, value, lease),
-            None => EtcdOps::put(self, key, value),
-        }
-    }
-}
-
-/// The etcd calls this syncer makes, as a seam, beside those of its sessions.
-///
-/// Every method mirrors one `clientv3` call Go's syncer issues. The
-/// production implementation is `tidb_pd_client::etcd::EtcdClient`; the
-/// tests below use a fake.
-pub trait EtcdOps: LeaseClient {
-    /// Create-revision-zero transaction used to claim a numeric server ID.
-    fn create_if_absent_with_lease(
-        &self,
-        _key: &str,
-        _value: &[u8],
-        _lease: i64,
-    ) -> Result<bool, String> {
-        Err("leased create transaction is unavailable".to_owned())
-    }
-    /// `KV.Put` with a lease attached.
-    fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String>;
-    /// `KV.Range` over `[prefix, prefix+1)` -- `clientv3.WithPrefix()`.
-    fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String>;
-    /// `KV.Range` over `[from, to)` with at most `limit` pairs --
-    /// `clientv3.WithRange(to), clientv3.WithLimit(limit)`: the pairs in key
-    /// order and the response's `More`. A client without range reads (test
-    /// doubles) refuses.
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), String> {
-        let _ = (from, to, limit);
-        Err("this etcd client has no range reads".to_owned())
-    }
-    /// `KV.Get` of one key: `Some(lease)` when the key exists (zero when it
-    /// has no lease), `None` when it does not.
-    fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
-        let _ = key;
-        Err("this etcd client cannot read a key's lease".to_owned())
-    }
-    /// `KV.DeleteRange` of one key, once, within `timeout`.
-    fn delete(&self, key: &str, timeout: Duration) -> Result<(), String>;
-    /// `KV.Put` with NO lease -- the topology `/info` key's spelling.
-    fn put(&self, key: &str, value: &[u8]) -> Result<(), String>;
-    /// `KV.DeleteRange` over `[prefix, prefix+1)`.
-    fn delete_prefix(&self, prefix: &str, timeout: Duration) -> Result<(), String>;
-
-    /// Atomically creates a leased status-endpoint claim, or returns the
-    /// current owner and MVCC revision for a safe reattach attempt.
-    fn status_claim_try_create(
-        &self,
-        _key: &str,
-        _value: &str,
-        _lease: i64,
-    ) -> Result<StatusEndpointClaimCreate, String> {
-        Err("status endpoint claim operations are unavailable".to_owned())
-    }
-
-    /// Reattaches a same-ID claim only when its observed revision is current.
-    fn status_claim_reattach(
-        &self,
-        _key: &str,
-        _value: &str,
-        _expected_mod_revision: i64,
-        _lease: i64,
-    ) -> Result<bool, String> {
-        Err("status endpoint claim operations are unavailable".to_owned())
-    }
-
-    /// Removes a claim only when both its owner ID and lease still match.
-    fn status_claim_remove(&self, _key: &str, _value: &str, _lease: i64) -> Result<(), String> {
-        Err("status endpoint claim operations are unavailable".to_owned())
-    }
-}
-
 /// Go `serverInfoKeyPath`.
 #[must_use]
 pub fn server_info_key_path(id: &str) -> String {
@@ -324,8 +238,8 @@ pub fn server_info_key_path(id: &str) -> String {
 
 /// Go `Syncer`, the server-info half.
 pub struct Syncer {
-    etcd: Option<Arc<dyn EtcdOps>>,
-    min_start_ts_etcd: Option<Arc<dyn EtcdOps>>,
+    etcd: Option<Arc<EtcdClient>>,
+    min_start_ts_etcd: Option<Arc<EtcdClient>>,
     info: Mutex<ServerInfo>,
     server_info_path: String,
     session: Mutex<Option<Arc<Session>>>,
@@ -340,7 +254,7 @@ impl Syncer {
     /// etcd-touching method becomes a no-op and the reads answer from the
     /// local info alone, which is how a single-node deployment runs.
     #[must_use]
-    pub fn new(info: ServerInfo, etcd: Option<Arc<dyn EtcdOps>>) -> Self {
+    pub fn new(info: ServerInfo, etcd: Option<Arc<EtcdClient>>) -> Self {
         Self::new_with_status_endpoint_claim(info, etcd, true)
     }
 
@@ -348,7 +262,7 @@ impl Syncer {
     #[must_use]
     pub fn new_with_status_endpoint_claim(
         info: ServerInfo,
-        etcd: Option<Arc<dyn EtcdOps>>,
+        etcd: Option<Arc<EtcdClient>>,
         claim_enabled: bool,
     ) -> Self {
         // Go `NewSyncer`'s `metrics.ServerInfo`.
@@ -362,7 +276,7 @@ impl Syncer {
     }
 
     /// Go `newSyncer`.
-    fn new_syncer(info: ServerInfo, etcd: Option<Arc<dyn EtcdOps>>, claim_enabled: bool) -> Self {
+    fn new_syncer(info: ServerInfo, etcd: Option<Arc<EtcdClient>>, claim_enabled: bool) -> Self {
         let server_info_path = server_info_key_path(&info.static_info.id);
         let endpoint_claim = StatusEndpointClaim::new(&info, claim_enabled);
         Self {
@@ -378,14 +292,14 @@ impl Syncer {
     }
 
     /// Go `NewCrossKSSyncer`: a virtual server participating in target schema changes.
-    pub fn new_cross_ks_syncer(mut info: ServerInfo, etcd: Option<Arc<dyn EtcdOps>>, target_ks: &str) -> Self {
+    pub fn new_cross_ks_syncer(mut info: ServerInfo, etcd: Option<Arc<EtcdClient>>, target_ks: &str) -> Self {
         info.static_info.assumed_keyspace = target_ks.to_owned();
         Self::new_syncer(info, etcd, true)
     }
 
     /// Go `InfoSyncer.getEtcdClientForMinStartTS`: unified GC uses the
     /// unprefixed handle; keyspace-level GC uses the domain's namespaced handle.
-    pub fn get_etcd_client_for_min_start_ts(mut self, client: Option<Arc<dyn EtcdOps>>) -> Self {
+    pub fn get_etcd_client_for_min_start_ts(mut self, client: Option<Arc<EtcdClient>>) -> Self {
         self.min_start_ts_etcd = client;
         self
     }
@@ -429,7 +343,7 @@ impl Syncer {
 
     /// [`put_kv_to_etcd`] with this syncer's retries, once started never
     /// given up: Go's callers pass `context.Background()` here too.
-    fn put_kv(&self, etcd: &dyn EtcdOps, key: &str, value: &[u8], lease: Option<i64>) -> Result<(), String> {
+    fn put_kv(&self, etcd: &EtcdClient, key: &str, value: &[u8], lease: Option<i64>) -> Result<(), String> {
         put_kv_to_etcd(&Context::background(), etcd, KEY_OP_DEFAULT_RETRY_CNT, key, value, lease)
     }
 
@@ -482,12 +396,11 @@ impl Syncer {
         };
         self.cleanup_stale_server_and_owner_info();
         let log_prefix = format!("[Info-syncer] {}", self.server_info_path);
-        let etcd_cli = Arc::clone(etcd) as Arc<dyn LeaseClient>;
         let session = Arc::new(new_session_with_metric_label(
             &Context::background(),
             &log_prefix,
             "server-info-syncer",
-            &etcd_cli,
+            etcd,
             NEW_SESSION_DEFAULT_RETRY_CNT,
             SESSION_TTL_SECONDS,
         )?);
@@ -508,7 +421,7 @@ impl Syncer {
     }
 
     /// Go `cleanupFailedRegistration`.
-    fn cleanup_failed_registration(&self, etcd: &dyn EtcdOps, session: &Session) {
+    fn cleanup_failed_registration(&self, etcd: &EtcdClient, session: &Session) {
         let lease = session.lease();
         if let Err(error) = self.endpoint_claim.remove(etcd, lease) {
             let mut fields = self.endpoint_claim.cleanup_fields(lease);
@@ -615,15 +528,15 @@ impl Syncer {
             return Ok(Vec::new());
         };
         // infosync.KeyOpDefaultRetryCnt: retry transport failures, not invalid JSON.
-        let mut result = etcd.get_prefix(prefix);
+        let mut result = etcd.get_prefix(prefix.as_bytes());
         for _ in 1..5 {
             if result.is_ok() {
                 break;
             }
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
-            result = etcd.get_prefix(prefix);
+            result = etcd.get_prefix(prefix.as_bytes());
         }
-        result
+        Ok(result?.into_iter().map(|(key, value)| (String::from_utf8_lossy(&key).into_owned(), value)).collect())
     }
 
     /// Go `GetServerInfoByID`: the local info for this node's own id (no
@@ -705,10 +618,9 @@ impl Syncer {
             return Ok(());
         };
         let log_prefix = format!("[topology-syncer] {}", self.topology_prefix());
-        let etcd_cli = Arc::clone(etcd) as Arc<dyn LeaseClient>;
         let retry_cnt = NEW_SESSION_DEFAULT_RETRY_CNT;
         let session =
-            new_session(&Context::background(), &log_prefix, &etcd_cli, retry_cnt, TOPOLOGY_SESSION_TTL as i64)?;
+            new_session(&Context::background(), &log_prefix, etcd, retry_cnt, TOPOLOGY_SESSION_TTL as i64)?;
         *self.topology_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
         self.store_topology_info()
     }
@@ -755,13 +667,13 @@ impl Syncer {
             return Ok(Vec::new());
         };
         let mut topologies = Vec::new();
-        for (key, value) in etcd.get_prefix(TOPOLOGY_INFORMATION_PATH)? {
-            if !key.ends_with("/info") {
+        for (key, value) in etcd.get_prefix(TOPOLOGY_INFORMATION_PATH.as_bytes())? {
+            if !key.ends_with(b"/info") {
                 continue;
             }
             topologies.push(
                 serde_json::from_slice(&value)
-                    .map_err(|error| format!("[topology-syncer] decode {key} failed: {error}"))?,
+                    .map_err(|error| format!("[topology-syncer] decode {} failed: {error}", String::from_utf8_lossy(&key)))?,
             );
         }
         Ok(topologies)
@@ -1090,13 +1002,14 @@ mod tests {
     use crate::serverinfo::StaticInfo;
 
     use std::sync::atomic::{AtomicI64, Ordering};
+    use tidb_etcd_integration::{Call, ClusterV3, Status};
 
     #[test]
     fn cluster_lifecycle_batch_min_start_ts_uses_replaced_lease_and_is_removed() {
-        let etcd = Arc::new(FakeEtcd::default());
+        let etcd = Etcd::new();
         let mut info = ServerInfo::default();
         info.static_info.id = "minimum".into();
-        let syncer = Syncer::new_with_status_endpoint_claim(info, Some(etcd.clone()), false);
+        let syncer = Syncer::new_with_status_endpoint_claim(info, Some(etcd.client.clone()), false);
         assert!(syncer.store_min_start_ts(123).is_err());
         syncer.new_session_and_store_server_info().unwrap();
         syncer.store_min_start_ts(123).unwrap();
@@ -1112,141 +1025,102 @@ mod tests {
         assert!(etcd.value(key).is_none());
     }
 
+    /// An etcd member, a client of it, and what the member was asked.
+    struct Etcd {
+        client: Arc<EtcdClient>,
+        seen: Arc<Seen>,
+        _cluster: ClusterV3,
+    }
+
     #[derive(Default)]
-    struct FakeEtcd {
-        /// Leases the server no longer has.
-        expired: Mutex<Vec<i64>>,
+    struct Seen {
+        /// How many of the next keepalives fail.
         failing_keepalives: AtomicI64,
-        /// How many of the next reads, writes and grants fail.
+        /// How many of the next prefix reads, puts, deletes and grants fail.
         failures: AtomicI64,
         /// Every delete asked for, with its timeout.
         deletes: Mutex<Vec<(String, Duration)>>,
-        keys: Mutex<Vec<(String, Vec<u8>, i64)>>,
-        leases: Mutex<Vec<i64>>,
         revoked: Mutex<Vec<i64>>,
         keepalives: Mutex<Vec<i64>>,
-        next_lease: Mutex<i64>,
     }
 
-    impl FakeEtcd {
-        fn call(&self) -> Result<(), String> {
-            match self.failures.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| (left > 0).then(|| left - 1)) {
-                Ok(_) => Err("etcd is not ready".to_owned()),
-                Err(_) => Ok(()),
+    impl Seen {
+        fn call(&self, call: Call<'_>, timeout: Option<Duration>) -> Result<(), Status> {
+            let failing = match call {
+                Call::LeaseKeepAlive(_) => &self.failing_keepalives,
+                Call::DeleteRange(request) => {
+                    let key = String::from_utf8(request.key.clone()).unwrap();
+                    self.deletes.lock().unwrap().push((key, timeout.expect("a delete has a deadline")));
+                    &self.failures
+                }
+                Call::Range(request) if request.range_end.is_empty() => return Ok(()),
+                Call::Range(_) | Call::Put(_) | Call::LeaseGrant(_) => &self.failures,
+                Call::LeaseRevoke(request) => {
+                    self.revoked.lock().unwrap().push(request.id);
+                    return Ok(());
+                }
+                Call::Txn(_) | Call::Watch(_) => return Ok(()),
+            };
+            if failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| (left > 0).then(|| left - 1)).is_ok() {
+                return Err(Status::unavailable("etcd is not ready"));
             }
+            if let Call::LeaseKeepAlive(request) = call {
+                self.keepalives.lock().unwrap().push(request.id);
+            }
+            Ok(())
+        }
+    }
+
+    impl Etcd {
+        fn new() -> Self {
+            let (cluster, seen) = (ClusterV3::new(), Arc::new(Seen::default()));
+            let member = Arc::clone(&seen);
+            cluster.intercept(move |call, timeout| member.call(call, timeout));
+            Self { client: cluster.client(), seen, _cluster: cluster }
         }
 
         fn value(&self, key: &str) -> Option<(Vec<u8>, i64)> {
-            self.keys
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(stored, _, _)| stored == key)
-                .map(|(_, value, lease)| (value.clone(), *lease))
+            self.client.get_key_value(key.as_bytes()).unwrap().map(|entry| (entry.value, entry.lease))
         }
 
         fn seed(&self, key: &str, info: &mut ServerInfo) {
-            let bytes = info.marshal().unwrap();
-            self.keys.lock().unwrap().push((key.to_owned(), bytes, 0));
+            self.client.put(key.as_bytes(), &info.marshal().unwrap()).unwrap();
         }
     }
 
-    impl tidb_util::etcd::LeaseClient for FakeEtcd {
-        fn lease_grant(&self, _ttl_seconds: i64) -> Result<i64, String> {
-            self.call()?;
-            let mut next = self.next_lease.lock().unwrap();
-            *next += 1;
-            self.leases.lock().unwrap().push(*next);
-            Ok(*next)
-        }
-        fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
-            if self.failing_keepalives.fetch_sub(1, Ordering::SeqCst) > 0 {
-                return Err("transport is closing".to_owned());
-            }
-            self.keepalives.lock().unwrap().push(lease);
-            Ok(i64::from(!self.expired.lock().unwrap().contains(&lease)))
-        }
-        fn lease_revoke(&self, lease: i64) -> Result<(), String> {
-            self.revoked.lock().unwrap().push(lease);
-            Ok(())
-        }
+    fn eventually(condition: impl FnMut() -> bool) {
+        tidb_goruntime::testify::eventually(condition, Duration::from_secs(60), Duration::from_millis(5));
     }
 
     /// Go `etcd.DeleteKeyFromEtcd`: one delete an attempt, each within the
     /// caller's timeout, until one succeeds.
     #[test]
     fn a_key_is_deleted_in_as_many_attempts_as_asked() {
-        let etcd = FakeEtcd::default();
+        let etcd = Etcd::new();
         let attempt = ("k".to_owned(), KEY_OP_DEFAULT_TIMEOUT);
-        etcd.failures.store(2, Ordering::SeqCst);
-        delete_key_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap();
-        assert_eq!(*etcd.deletes.lock().unwrap(), vec![attempt.clone(); 3]);
-        etcd.failures.store(9, Ordering::SeqCst);
-        delete_key_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap_err();
-        assert_eq!(*etcd.deletes.lock().unwrap(), vec![attempt; 8]);
-        delete_key_from_etcd(&etcd, 0, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap();
+        etcd.seen.failures.store(2, Ordering::SeqCst);
+        delete_key_from_etcd(&etcd.client, 5, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap();
+        assert_eq!(*etcd.seen.deletes.lock().unwrap(), vec![attempt.clone(); 3]);
+        etcd.seen.failures.store(9, Ordering::SeqCst);
+        delete_key_from_etcd(&etcd.client, 5, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap_err();
+        assert_eq!(*etcd.seen.deletes.lock().unwrap(), vec![attempt; 8]);
+        delete_key_from_etcd(&etcd.client, 0, KEY_OP_DEFAULT_TIMEOUT, "k").unwrap();
     }
 
     /// Go `ddl/util.DeleteKeysWithPrefixFromEtcd`, which a finished DDL
     /// job's versions and a stopped server's topology are deleted with.
     #[test]
     fn a_prefix_is_deleted_in_as_many_attempts_as_asked() {
-        let etcd = FakeEtcd::default();
-        etcd.put("job/1/a", b"5").unwrap();
-        etcd.put("job/12/a", b"6").unwrap();
-        etcd.failures.store(4, Ordering::SeqCst);
-        delete_keys_with_prefix_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "job/1/").unwrap();
+        let etcd = Etcd::new();
+        etcd.client.put(b"job/1/a", b"5").unwrap();
+        etcd.client.put(b"job/12/a", b"6").unwrap();
+        etcd.seen.failures.store(4, Ordering::SeqCst);
+        delete_keys_with_prefix_from_etcd(&etcd.client, 5, KEY_OP_DEFAULT_TIMEOUT, "job/1/").unwrap();
         assert_eq!((etcd.value("job/1/a"), etcd.value("job/12/a")), (None, Some((b"6".to_vec(), 0))));
-        assert_eq!(*etcd.deletes.lock().unwrap(), vec![("job/1/".to_owned(), KEY_OP_DEFAULT_TIMEOUT); 5]);
-        etcd.failures.store(5, Ordering::SeqCst);
-        delete_keys_with_prefix_from_etcd(&etcd, 5, KEY_OP_DEFAULT_TIMEOUT, "job/12/").unwrap_err();
+        assert_eq!(*etcd.seen.deletes.lock().unwrap(), vec![("job/1/".to_owned(), KEY_OP_DEFAULT_TIMEOUT); 5]);
+        etcd.seen.failures.store(5, Ordering::SeqCst);
+        delete_keys_with_prefix_from_etcd(&etcd.client, 5, KEY_OP_DEFAULT_TIMEOUT, "job/12/").unwrap_err();
         assert!(etcd.value("job/12/a").is_some());
-    }
-
-    impl EtcdOps for FakeEtcd {
-        fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
-            self.call()?;
-            let mut keys = self.keys.lock().unwrap();
-            keys.retain(|(stored, _, _)| stored != key);
-            keys.push((key.to_owned(), value.to_vec(), lease));
-            Ok(())
-        }
-
-        fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-            self.call()?;
-            Ok(self
-                .keys
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(key, _, _)| key.starts_with(prefix))
-                .map(|(key, value, _)| (key.clone(), value.clone()))
-                .collect())
-        }
-
-        fn delete(&self, key: &str, timeout: std::time::Duration) -> Result<(), String> {
-            self.deletes.lock().unwrap().push((key.to_owned(), timeout));
-            self.call()?;
-            self.keys
-                .lock()
-                .unwrap()
-                .retain(|(stored, _, _)| stored != key);
-            Ok(())
-        }
-
-        fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
-            self.put_with_lease(key, value, 0)
-        }
-
-        fn delete_prefix(&self, prefix: &str, timeout: Duration) -> Result<(), String> {
-            self.deletes.lock().unwrap().push((prefix.to_owned(), timeout));
-            self.call()?;
-            self.keys
-                .lock()
-                .unwrap()
-                .retain(|(stored, _, _)| !stored.starts_with(prefix));
-            Ok(())
-        }
     }
 
     /// Go `TestCrossKeyspaceSyncerPreservesServerStartTime`.
@@ -1285,8 +1159,8 @@ mod tests {
     /// PUT under the session's lease -- never leaseless.
     #[test]
     fn a_session_publishes_the_info_under_its_lease() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         assert_eq!(syncer.server_info_path(), "/tidb/server/info/uuid-1");
         syncer.new_session_and_store_server_info().unwrap();
         let lease = syncer.session_lease().expect("a session was taken");
@@ -1302,18 +1176,20 @@ mod tests {
     /// would outlive the node it claims is running, so the store refuses.
     #[test]
     fn storing_without_a_session_refuses() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         assert!(syncer.store_server_info().is_err());
         assert!(etcd.value("/tidb/server/info/uuid-1").is_none());
     }
 
-    /// Go's stale rule: a previous instance at the SAME IP+Port is
-    /// deleted at startup; a peer at another address is untouched, and so
-    /// is an entry carrying this node's own id.
+    /// Go `TestCleanupStaleServerAndOwnerInfo`: a previous instance at the
+    /// same IP and port is deleted at startup, with its DDL owner key; a peer
+    /// at another address is untouched.
     #[test]
-    fn startup_cleans_only_the_stale_entry_at_this_address() {
-        let etcd = Arc::new(FakeEtcd::default());
+    fn test_cleanup_stale_server_and_owner_info() {
+        let etcd = Etcd::new();
+        let owner_key = format!("{}/12345", tidb_ddl_util::DDL_OWNER_KEY);
+        etcd.client.put(owner_key.as_bytes(), b"old-uuid").unwrap();
         etcd.seed(
             "/tidb/server/info/old-uuid",
             &mut info_at("old-uuid", "10.0.0.1", 4000),
@@ -1326,17 +1202,17 @@ mod tests {
             "/tidb/server/info/other-port",
             &mut info_at("other-port", "10.0.0.1", 4001),
         );
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
         assert!(etcd.value("/tidb/server/info/old-uuid").is_none());
+        assert!(etcd.value(&owner_key).is_none());
         assert!(etcd.value("/tidb/server/info/peer").is_some());
         assert!(etcd.value("/tidb/server/info/other-port").is_some());
         assert!(etcd.value("/tidb/server/info/uuid-1").is_some());
     }
 
-    /// Go `cleanupStaleServerAndOwnerInfo`'s two `IsAssumed` checks: an
-    /// assumed member at this address stays, and an assumed member deletes
-    /// nothing.
+    /// The same test's `assumed caller` cases: an assumed member at this
+    /// address stays with its owner key, and an assumed member deletes nothing.
     #[test]
     fn startup_cleans_no_assumed_member_and_an_assumed_member_cleans_nothing() {
         let assumed = |id: &str| {
@@ -1344,15 +1220,21 @@ mod tests {
             info.static_info.assumed_keyspace = "ks1".to_owned();
             info
         };
-        let etcd = Arc::new(FakeEtcd::default());
+        let etcd = Etcd::new();
         etcd.seed("/tidb/server/info/assumed", &mut assumed("assumed"));
         etcd.seed("/tidb/server/info/old-uuid", &mut info_at("old-uuid", "10.0.0.1", 4000));
-        let syncer = Syncer::new(assumed("uuid-2"), Some(etcd.clone()));
+        let owner_key = |id| format!("{}/{id}", tidb_ddl_util::DDL_OWNER_KEY);
+        for id in ["assumed", "old-uuid"] {
+            etcd.client.put(owner_key(id).as_bytes(), id.as_bytes()).unwrap();
+        }
+        let syncer = Syncer::new(assumed("uuid-2"), Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
         assert!(etcd.value("/tidb/server/info/old-uuid").is_some());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        assert!(etcd.value(&owner_key("old-uuid")).is_some());
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
         assert!(etcd.value("/tidb/server/info/assumed").is_some());
+        assert!(etcd.value(&owner_key("assumed")).is_some());
         assert!(etcd.value("/tidb/server/info/old-uuid").is_none());
     }
 
@@ -1361,12 +1243,12 @@ mod tests {
     /// is an error.
     #[test]
     fn reads_key_by_decoded_id_and_error_on_a_missing_peer() {
-        let etcd = Arc::new(FakeEtcd::default());
+        let etcd = Etcd::new();
         etcd.seed(
             "/tidb/server/info/peer",
             &mut info_at("peer", "10.0.0.2", 4000),
         );
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
 
         let all = syncer.get_all_server_info().unwrap();
@@ -1389,8 +1271,8 @@ mod tests {
     /// and only then updates the local copy.
     #[test]
     fn a_label_update_writes_only_when_it_changes_something() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
         let (published, _) = etcd.value("/tidb/server/info/uuid-1").unwrap();
 
@@ -1416,26 +1298,26 @@ mod tests {
         );
 
         // Re-applying the same value is not a change.
-        let before = etcd.keys.lock().unwrap().len();
+        let before = etcd.client.get_key_value(b"/tidb/server/info/uuid-1").unwrap();
         syncer
             .update_server_label(&HashMap::from([("zone".to_owned(), "east".to_owned())]))
             .unwrap();
-        assert_eq!(etcd.keys.lock().unwrap().len(), before);
+        assert_eq!(etcd.client.get_key_value(b"/tidb/server/info/uuid-1").unwrap(), before);
     }
 
     /// Shutdown deletes the entry and revokes the lease; a restart takes
     /// a NEW lease and republishes under it.
     #[test]
     fn shutdown_removes_the_entry_and_restart_takes_a_new_lease() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
         let first = syncer.session_lease().unwrap();
         syncer.remove_server_info();
         assert!(etcd.value("/tidb/server/info/uuid-1").is_none());
-        assert!(etcd.revoked.lock().unwrap().is_empty());
+        assert!(etcd.seen.revoked.lock().unwrap().is_empty());
         syncer.revoke_session();
-        assert_eq!(etcd.revoked.lock().unwrap().as_slice(), &[first]);
+        assert_eq!(etcd.seen.revoked.lock().unwrap().as_slice(), &[first]);
 
         syncer.restart().unwrap();
         let second = syncer.session_lease().unwrap();
@@ -1443,44 +1325,48 @@ mod tests {
         assert_eq!(etcd.value("/tidb/server/info/uuid-1").unwrap().1, second);
     }
 
-    /// The topology pair: `/info` carries the topology JSON with NO
-    /// lease, `/ttl` carries a nanosecond timestamp UNDER the topology
-    /// session's lease, and that session is distinct from the
-    /// server-info one.
+    /// Go `TestTopology`: the topology info is stored without a lease and the
+    /// `/ttl` beside it under the topology's own session; each comes back once
+    /// it is deleted.
     #[test]
-    fn topology_stores_a_leaseless_info_and_a_leased_ttl() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+    fn test_topology() {
+        let etcd = Etcd::new();
+        let _mock = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo", "return(true)");
+        let mut config = tidb_config::config_tree::config::Config::default();
+        config.advertise_address = "10.0.0.1".into();
+        let info = server_info_from_config("test", &config, "", Some(Arc::new(|| 1)), 0);
+        let syncer = Syncer::new(info, Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
-        let info_lease = syncer.session_lease().unwrap();
         syncer.new_topology_session_and_store_server_info().unwrap();
         let topology_lease = syncer.topology_session_lease().unwrap();
-        assert_ne!(
-            topology_lease, info_lease,
-            "the topology session is its own session"
-        );
+        assert_ne!(Some(topology_lease), syncer.session_lease());
 
-        let (info_value, stored_lease) = etcd.value("/topology/tidb/10.0.0.1:4000/info").unwrap();
-        assert_eq!(
-            stored_lease, 0,
-            "Go stores the topology info WITHOUT a lease"
-        );
-        let decoded: TopologyInfo = serde_json::from_slice(&info_value).unwrap();
-        // Go's TopologyInfo reports the STATUS port, not the SQL port
-        // the key is addressed by.
-        assert_eq!(decoded.ip, "10.0.0.1");
-        assert_eq!(
-            decoded.status_port, 10080,
-            "the topology record carries the STATUS port"
-        );
+        let (info_key, ttl_key) = ("/topology/tidb/10.0.0.1:4000/info", "/topology/tidb/10.0.0.1:4000/ttl");
+        let topology = || {
+            let (value, lease) = etcd.value(info_key).unwrap();
+            assert_eq!(lease, 0);
+            serde_json::from_slice::<TopologyInfo>(&value).unwrap()
+        };
+        assert_eq!(topology().start_timestamp, 1_282_967_700);
+        assert_eq!(topology().labels["foo"], "bar");
+        // The status port, where the key has the SQL port.
+        assert_eq!(topology().status_port, 10080);
+        assert_eq!(syncer.get_local_server_info().to_topology_info(), topology());
 
-        let (ttl_value, ttl_lease) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
-        assert_eq!(
-            ttl_lease, topology_lease,
-            "the ttl rides the topology lease"
-        );
-        let nanos: u128 = String::from_utf8(ttl_value).unwrap().parse().unwrap();
-        assert!(nanos > 0, "the ttl value is a nanosecond timestamp");
+        etcd.client.delete(info_key.as_bytes()).unwrap();
+        syncer.restart_topology().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        assert_eq!(topology().deploy_path, executable.parent().unwrap().to_string_lossy());
+        assert_eq!(topology().start_timestamp, 1_282_967_700);
+        assert_eq!(syncer.get_local_server_info().to_topology_info(), topology());
+
+        let ttl = || etcd.value(ttl_key);
+        assert!(ttl().is_some());
+        etcd.client.delete(ttl_key.as_bytes()).unwrap();
+        syncer.update_topology_aliveness().unwrap();
+        let (value, lease) = ttl().unwrap();
+        assert_eq!(Some(lease), syncer.topology_session_lease());
+        assert!(String::from_utf8(value).unwrap().parse::<u128>().unwrap() > 0);
     }
 
     /// A refresh rewrites only the `/ttl` key, and refuses outright when
@@ -1488,8 +1374,8 @@ mod tests {
     /// expire).
     #[test]
     fn a_ttl_refresh_needs_its_session_and_leaves_the_info_alone() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         assert!(syncer.update_topology_aliveness().is_err());
 
         syncer.new_topology_session_and_store_server_info().unwrap();
@@ -1507,10 +1393,10 @@ mod tests {
     /// sibling under the same prefix is not a topology record.
     #[test]
     fn topology_reads_skip_the_ttl_siblings() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_topology_session_and_store_server_info().unwrap();
-        let peer = Syncer::new(info_at("uuid-2", "10.0.0.2", 4000), Some(etcd.clone()));
+        let peer = Syncer::new(info_at("uuid-2", "10.0.0.2", 4000), Some(etcd.client.clone()));
         peer.new_topology_session_and_store_server_info().unwrap();
 
         let mut topologies = syncer.get_all_tidb_topology().unwrap();
@@ -1525,10 +1411,10 @@ mod tests {
     /// dead deployment forever. A peer's prefix is untouched.
     #[test]
     fn removing_topology_takes_the_whole_prefix() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_topology_session_and_store_server_info().unwrap();
-        let peer = Syncer::new(info_at("uuid-2", "10.0.0.2", 4000), Some(etcd.clone()));
+        let peer = Syncer::new(info_at("uuid-2", "10.0.0.2", 4000), Some(etcd.client.clone()));
         peer.new_topology_session_and_store_server_info().unwrap();
 
         syncer.remove_topology_info();
@@ -1544,8 +1430,8 @@ mod tests {
     fn an_ipv6_host_is_bracketed_in_the_topology_key() {
         assert_eq!(join_host_port("10.0.0.1", 4000), "10.0.0.1:4000");
         assert_eq!(join_host_port("::1", 4000), "[::1]:4000");
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "::1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "::1", 4000), Some(etcd.client.clone()));
         assert_eq!(syncer.topology_prefix(), "/topology/tidb/[::1]:4000");
         syncer.new_topology_session_and_store_server_info().unwrap();
         assert!(etcd.value("/topology/tidb/[::1]:4000/info").is_some());
@@ -1556,10 +1442,10 @@ mod tests {
     /// its own, and removes BOTH entries when dropped.
     #[test]
     fn the_runner_refreshes_both_halves_and_cleans_up_on_drop() {
-        let etcd = Arc::new(FakeEtcd::default());
+        let etcd = Etcd::new();
         let syncer = Arc::new(Syncer::new(
             info_at("uuid-1", "10.0.0.1", 4000),
-            Some(etcd.clone()),
+            Some(etcd.client.clone()),
         ));
         let runner =
             SyncerRunner::start_with_refresh(Arc::clone(&syncer), std::time::Duration::from_millis(20)).unwrap();
@@ -1567,17 +1453,16 @@ mod tests {
         assert!(etcd.value("/topology/tidb/10.0.0.1:4000/info").is_some());
         let (first_ttl, _) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
 
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(150));
-        assert!(
-            !etcd.keepalives.lock().unwrap().is_empty(),
-            "the server-info lease is kept alive"
-        );
-        let (later_ttl, topology_lease) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
-        assert!(
-            etcd.keepalives.lock().unwrap().contains(&topology_lease),
-            "Go topology concurrency.Session renews its lease independently of TTL key writes"
-        );
-        assert_ne!(first_ttl, later_ttl, "the topology stamp is refreshed");
+        // Go's topology `concurrency.Session` renews its lease independently
+        // of the writes of the ttl key.
+        let leases = [syncer.session_lease().unwrap(), syncer.topology_session_lease().unwrap()];
+        eventually(|| leases.iter().all(|lease| etcd.seen.keepalives.lock().unwrap().contains(lease)));
+        // The topology stamp is refreshed under the same lease.
+        eventually(|| {
+            let (ttl, lease) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
+            assert_eq!(lease, leases[1]);
+            ttl != first_ttl
+        });
 
         drop(runner);
         assert!(etcd.value("/tidb/server/info/uuid-1").is_none());
@@ -1590,26 +1475,25 @@ mod tests {
     /// leaving this node invisible to its peers.
     #[test]
     fn a_lost_lease_restarts_the_session_and_republishes() {
-        let etcd = Arc::new(FakeEtcd::default());
+        let etcd = Etcd::new();
         let syncer = Arc::new(Syncer::new(
             info_at("uuid-1", "10.0.0.1", 4000),
-            Some(etcd.clone()),
+            Some(etcd.client.clone()),
         ));
+        // Unanswered keepalives are sent again soon.
+        etcd.seen.failing_keepalives.store(i64::MAX, Ordering::SeqCst);
         let runner = SyncerRunner::start(Arc::clone(&syncer)).unwrap();
         let first = syncer.session_lease().unwrap();
 
-        // The lease is gone, and the entry with it -- what etcd does when
-        // a session expires.
-        etcd.expired.lock().unwrap().push(first);
-        etcd.delete("/tidb/server/info/uuid-1", KEY_OP_DEFAULT_TIMEOUT).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let lease = loop {
-            if let Some((_, lease)) = etcd.value("/tidb/server/info/uuid-1") {
-                break lease;
-            }
-            assert!(std::time::Instant::now() < deadline, "the entry is not republished");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
-        };
+        // The lease ends, and the entry with it.
+        etcd.client.lease_revoke(first).unwrap();
+        assert!(etcd.value("/tidb/server/info/uuid-1").is_none_or(|(_, lease)| lease != first));
+        etcd.seen.failing_keepalives.store(0, Ordering::SeqCst);
+        let mut lease = 0;
+        eventually(|| {
+            lease = etcd.value("/tidb/server/info/uuid-1").map_or(0, |(_, lease)| lease);
+            lease != 0
+        });
         assert_ne!(lease, first, "the restart takes a fresh lease");
         assert_eq!(syncer.session_lease(), Some(lease));
         drop(runner);
@@ -1619,33 +1503,33 @@ mod tests {
     /// `clientv3` keeps trying for a whole TTL.
     #[test]
     fn a_failed_keepalive_keeps_the_session() {
-        let etcd = Arc::new(FakeEtcd::default());
-        etcd.failing_keepalives.store(1, Ordering::Release);
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        let etcd = Etcd::new();
+        etcd.seen.failing_keepalives.store(1, Ordering::Release);
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
         syncer.new_session_and_store_server_info().unwrap();
-        tidb_goruntime::testify::eventually(|| !etcd.keepalives.lock().unwrap().is_empty(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(5));
+        eventually(|| !etcd.seen.keepalives.lock().unwrap().is_empty());
         assert_eq!(syncer.done().try_recv(), Err(tidb_goruntime::chan::TryRecvError::Empty));
     }
 
     /// Go retries each read, write and session of the syncer.
     #[test]
     fn every_etcd_call_is_retried() {
-        let etcd = Arc::new(FakeEtcd::default());
-        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
-        etcd.failures.store(1, Ordering::Release);
+        let etcd = Etcd::new();
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.client.clone()));
+        etcd.seen.failures.store(1, Ordering::Release);
         syncer.new_session_and_store_server_info().unwrap();
-        assert_eq!(etcd.failures.load(Ordering::Acquire), 0);
+        assert_eq!(etcd.seen.failures.load(Ordering::Acquire), 0);
         for call in [
             &(|| syncer.update_server_label(&HashMap::from([("zone".to_owned(), "east".to_owned())]))) as &dyn Fn() -> _,
             &|| syncer.get_all_server_info().map(drop),
             &|| syncer.new_topology_session_and_store_server_info(),
             &|| syncer.store_min_start_ts(1),
         ] {
-            etcd.failures.store(1, Ordering::Release);
+            etcd.seen.failures.store(1, Ordering::Release);
             call().unwrap();
-            assert_eq!(etcd.failures.load(Ordering::Acquire), 0);
+            assert_eq!(etcd.seen.failures.load(Ordering::Acquire), 0);
         }
-        etcd.failures.store(1, Ordering::Release);
+        etcd.seen.failures.store(1, Ordering::Release);
         syncer.remove_server_info();
         assert!(etcd.value("/tidb/server/info/uuid-1").is_none());
     }
@@ -1754,23 +1638,23 @@ mod tests {
     /// `crossks.TestManager`'s "close removes virtual server info" assertion.
     #[test]
     fn test_cross_ks_remove_and_revoke() {
-        let etcd=Arc::new(FakeEtcd::default());
-        let syncer=Arc::new(Syncer::new_cross_ks_syncer(info_at("virtual", "10.0.0.1",4000),Some(etcd.clone()),"target"));
+        let etcd = Etcd::new();
+        let syncer=Arc::new(Syncer::new_cross_ks_syncer(info_at("virtual", "10.0.0.1",4000),Some(etcd.client.clone()),"target"));
         syncer.new_session_and_store_server_info().unwrap();
         let lease=syncer.session_lease().unwrap();
         assert!(etcd.value("/tidb/server/info/virtual").is_some());
         syncer.remove_server_info();
         assert!(etcd.value("/tidb/server/info/virtual").is_none());
-        assert!(etcd.revoked.lock().unwrap().is_empty());
+        assert!(etcd.seen.revoked.lock().unwrap().is_empty());
         syncer.revoke_session();
-        assert_eq!(*etcd.revoked.lock().unwrap(),vec![lease]);
+        assert_eq!(*etcd.seen.revoked.lock().unwrap(),vec![lease]);
         syncer.restart().unwrap();
         let current=syncer.session_lease().unwrap();
         let runner=SyncerRunner::start_cross_ks(syncer.clone()).unwrap();
         assert!(syncer.topology_session_lease().is_none());
         drop(runner);
         assert!(etcd.value("/tidb/server/info/virtual").is_none());
-        assert_eq!(*etcd.revoked.lock().unwrap(),vec![lease,current]);
+        assert_eq!(*etcd.seen.revoked.lock().unwrap(),vec![lease,current]);
     }
 
     /// Go's `etcdCli == nil` deployment: nothing is published, and the
@@ -1837,24 +1721,28 @@ mod tests {
     /// captured by `zzprobe/o15_store.TestKeyspaceGCNamespace`.
     #[test]
     fn test_keyspace_gc_namespace() {
+        // One etcd, and a client of it that names the keyspace's keys only.
+        let cluster = ClusterV3::new();
+        let unprefixed = cluster.client();
+        let mut scoped = cluster.client();
+        Arc::get_mut(&mut scoped).unwrap().set_etcd_cli_by_namespace("/keyspaces/tidb/1");
+        let has = |client: &EtcdClient, key: &str| client.get(key.as_bytes()).unwrap().is_some();
         for keyspace_level in [false, true] {
-            let scoped = Arc::new(FakeEtcd::default());
-            let unprefixed = Arc::new(FakeEtcd::default());
             let mut info = ServerInfo::default();
             info.static_info.id = "minimum".into();
-            let client: Arc<dyn EtcdOps> = if keyspace_level { scoped.clone() } else { unprefixed.clone() };
-            let syncer = Syncer::new_with_status_endpoint_claim(info, Some(scoped.clone()), false)
+            let client = Arc::clone(if keyspace_level { &scoped } else { &unprefixed });
+            let syncer = Syncer::new_with_status_endpoint_claim(info, Some(Arc::clone(&scoped)), false)
                 .get_etcd_client_for_min_start_ts(Some(client));
             syncer.new_session_and_store_server_info().unwrap();
             syncer.store_min_start_ts(123).unwrap();
             let key = "/tidb/server/minstartts/minimum";
-            assert_eq!(scoped.value(key).is_some(), keyspace_level);
-            assert_eq!(unprefixed.value(key).is_some(), !keyspace_level);
-            assert!(scoped.value("/tidb/server/info/minimum").is_some());
-            assert!(unprefixed.value("/tidb/server/info/minimum").is_none());
+            assert_eq!(has(&scoped, key), keyspace_level);
+            assert_eq!(has(&unprefixed, key), !keyspace_level);
+            assert!(has(&scoped, "/tidb/server/info/minimum"));
+            assert!(!has(&unprefixed, "/tidb/server/info/minimum"));
             syncer.remove_min_start_ts();
-            assert!(scoped.value(key).is_none());
-            assert!(unprefixed.value(key).is_none());
+            assert!(!has(&scoped, key));
+            assert!(!has(&unprefixed, key));
         }
     }
 
