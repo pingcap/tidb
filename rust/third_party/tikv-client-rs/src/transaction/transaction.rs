@@ -5096,33 +5096,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         )
     }
 
-    /// [`Self::pessimistic_lock_retry_passes`] on the caller's goroutine, in
-    /// a frame of its own: inlined, its future was most of the frame under
-    /// which every lock's first send runs.
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn pessimistic_lock_retry_passes_blocking(
-        &self,
-        request: kvrpcpb::PessimisticLockRequest,
-        answered: Option<AnsweredFirstLock<PdC>>,
-        timing: PessimisticLockDispatchTiming,
-        decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
-        resource_group_tag: Vec<u8>,
-        resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
-        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
-    ) -> Result<PessimisticLockOutput> {
-        crate::go::block_on(Box::pin(self.pessimistic_lock_retry_passes(
-            request,
-            answered,
-            timing,
-            decorated_requests,
-            resource_group_tag,
-            resource_group_tagger,
-            source_retry_owner,
-        )))
-    }
-
     /// The plan one pass of [`Self::execute_pessimistic_lock_request`] sends
     /// `request` with.
     fn pessimistic_lock_plan(
@@ -5172,9 +5145,11 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// inline first send, through the lock resolver and the region retry:
     /// from the first send's `answered` plan and answer when there is one,
     /// else from `request`, until an answer that is not a
-    /// `PessimisticLockRetry`.
+    /// `PessimisticLockRetry`. In a frame of its own, which a one-key lock
+    /// answered cleanly does not pay for.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn pessimistic_lock_retry_passes(
+    fn pessimistic_lock_retry_passes_blocking(
         &self,
         mut request: kvrpcpb::PessimisticLockRequest,
         mut answered: Option<AnsweredFirstLock<PdC>>,
@@ -5229,10 +5204,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             )
             .preserve_region_results();
             let result = match first {
-                Some(first) => Box::pin(plan.plan().resume_once(first))
-                    .await
+                Some(first) => crate::go::block_on(Box::pin(plan.plan().resume_once(first)))
                     .and_then(|responses| CollectPessimisticLock.merge(responses)),
-                None => Box::pin(plan.merge(CollectPessimisticLock).plan().execute_once()).await,
+                None => plan.merge(CollectPessimisticLock).plan().execute_once_blocking(),
             };
             match result {
                 Err(Error::PessimisticLockRetry) => continue,
