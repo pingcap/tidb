@@ -7,7 +7,7 @@ func	pkg/ddl/jobsubmit	2
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	18
 func	pkg/distsql	8
-func	pkg/domain	25
+func	pkg/domain	20
 func	pkg/domain/crossks	1
 func	pkg/domain/infosync	12
 func	pkg/domain/serverinfo	7
@@ -229,7 +229,7 @@ test	pkg/ddl/session	3
 test	pkg/ddl/systable	1
 test	pkg/ddl/util	3
 test	pkg/distsql	5
-test	pkg/domain	34
+test	pkg/domain	31
 test	pkg/domain/affinity	1
 test	pkg/domain/crossks	2
 test	pkg/domain/infosync	6

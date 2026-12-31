@@ -20,8 +20,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError, Weak};
 
-use base64::engine::general_purpose::URL_SAFE;
-use base64::Engine as _;
 use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
 use tidb_datatype::DatumRow as _;
@@ -34,8 +32,8 @@ use tidb_terror::MysqlError;
 
 use super::plan_replayer::with_sctx;
 use super::plan_replayer_dump::{
-    create_file, dump_config, dump_global_bindings, dump_meta, dump_schemas, dump_stats, dump_tiflash_replica,
-    dump_variables, encode_toml, table_by_name, with_dump_session, Archive, DumpSession, TableNameExtractor,
+    dump_config, dump_global_bindings, dump_meta, dump_schemas, dump_stats, dump_tiflash_replica,
+    dump_variables, encode_toml, table_by_name, with_dump_session, write_file, Archive, DumpSession, TableNameExtractor,
     TableNamePair,
 };
 use super::Domain;
@@ -125,6 +123,7 @@ impl Domain {
     /// the first handle.
     pub fn setup_extract_handle(self: &Arc<Self>) {
         self.extract_task_handle.get_or_init(|| {
+            // Go `newExtractWorker`.
             let worker = ExtractWorker {
                 mu: Mutex::default(),
                 dom: Arc::downgrade(self),
@@ -453,7 +452,7 @@ fn dump_sql_record(
     let content = serde_json::to_string(&single_sql_record)
         .map_err(|error| MysqlError::unknown(error.to_string()))?;
     // Go `json.Marshal`'s HTML escaping.
-    create_file(
+    write_file(
         zw,
         path,
         tidb_stringutil::go_json_html_escape(&content).as_bytes(),
@@ -475,7 +474,7 @@ fn dump_extract_meta(
             task.skip_stats.to_string(),
         );
     }
-    create_file(zw, EXTRACT_META_FILE, encode_toml(&var_map).as_bytes())
+    write_file(zw, EXTRACT_META_FILE, encode_toml(&var_map).as_bytes())
 }
 
 /// Go `GenerateExtractFile` generates extract stmt file.
@@ -496,13 +495,8 @@ fn generate_extract_file(
 
 fn generate_extract_stmt_file() -> Result<String, MysqlError> {
     // Generate key and create zip file
-    let time = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i64,
-        Err(error) => -(error.duration().as_nanos() as i64),
-    };
-    let mut b = [0_u8; 16];
-    getrandom::fill(&mut b).map_err(|error| MysqlError::unknown(error.to_string()))?;
-    let key = URL_SAFE.encode(b);
+    let (key, time) =
+        tidb_replayer::file_name_key_and_time().map_err(|error| MysqlError::unknown(error.to_string()))?;
     Ok(format!("extract_{key}_{time}.zip"))
 }
 

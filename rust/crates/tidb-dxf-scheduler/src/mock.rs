@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/dxf/framework/mock`'s `MockTaskManager` (gomock) and the
-//! scheduler test's `MockServerInfo`: queued expectations, answered in
+//! Go `pkg/dxf/framework/mock`'s `MockTaskManager` (gomock): queued
+//! expectations, answered in
 //! order; an unexpected call panics.
 
 use std::any::Any;
@@ -21,14 +21,12 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use tidb_dxf::{ManagedNode, Step, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, TaskState};
 use tidb_dxf_execute::SubtaskSummary;
 use tidb_dxf_storage::{Result, SessionContext, SessionExecutor, SubtaskError};
 #[cfg(test)]
 pub(crate) use tidb_dxf_storage::mock::{new_session_pool_for_store, MockRuntime, MockRuntimeHandle, MockServer, MockSession};
 
-use crate::scheduler::ServerInfoSource;
 use crate::TaskManager;
 
 /// A gomock controller's queued expectations, by method.
@@ -306,41 +304,6 @@ impl TaskManager for MockTaskManager {
     }
     fn get_all_subtask_summary_by_step(&self, _ctx: &tidb_gocontext::Context, _: i64, _: Step) -> Result<Vec<SubtaskSummary>> {
         self.answer("GetAllSubtaskSummaryByStep")
-    }
-}
-
-/// Go `MockServerInfo` with the `mockTaskExecutorNodes` failpoint on: the
-/// live exec IDs a test stores.
-pub(crate) struct MockServerInfo(Mutex<Vec<String>>);
-
-impl MockServerInfo {
-    pub(crate) fn new(exec_ids: &[&str]) -> Self {
-        let source = Self(Mutex::new(Vec::new()));
-        source.store(exec_ids);
-        source
-    }
-
-    pub(crate) fn store(&self, exec_ids: &[&str]) {
-        *self.0.lock().unwrap() = exec_ids.iter().map(|id| (*id).to_owned()).collect();
-    }
-}
-
-impl ServerInfoSource for MockServerInfo {
-    fn get_all_server_info(&self) -> std::result::Result<HashMap<String, ServerInfo>, String> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|exec_id| {
-                let (ip, port) = exec_id.rsplit_once(':').expect("an exec ID is host:port");
-                let mut info = ServerInfo::default();
-                info.static_info.id = exec_id.clone();
-                info.static_info.ip = ip.to_owned();
-                info.static_info.port = port.parse().expect("a port");
-                (exec_id.clone(), info)
-            })
-            .collect())
     }
 }
 

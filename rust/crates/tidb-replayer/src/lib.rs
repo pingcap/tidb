@@ -148,21 +148,26 @@ pub fn generate_plan_replayer_file<S: Storage + ?Sized>(
     Ok((new_file_writer(writer), file_name))
 }
 
+/// The random key and the time in the name of a dump's file.
+pub fn file_name_key_and_time() -> io::Result<(String, i64)> {
+    let time = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i64,
+        Err(error) => -(error.duration().as_nanos() as i64),
+    };
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok((URL_SAFE.encode(bytes), time))
+}
+
 /// Go `GeneratePlanReplayerFileName`.
 pub fn generate_plan_replayer_file_name(
     is_capture: bool,
     is_continues_capture: bool,
 ) -> io::Result<String> {
-    let mut time = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i64,
-        Err(error) => -(error.duration().as_nanos() as i64),
-    };
+    let (key, mut time) = file_name_key_and_time()?;
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/replayer/InjectPlanReplayerFileNameTimeField", |value| {
         time = value.int();
     });
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
-    let key = URL_SAFE.encode(bytes);
     if is_capture || is_continues_capture {
         return Ok(format!("capture_normal_replayer_{key}_{time}.zip"));
     }

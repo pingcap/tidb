@@ -152,6 +152,7 @@ impl<'a> TableNameExtractor<'a> {
         Ok(())
     }
 
+    /// Go `handleIsView`, with `infoschema.TableIsView`.
     fn handle_is_view(&mut self, schema: &str, table: &str) -> Result<bool, MysqlError> {
         let Some((_, info)) = self.is.table_info_by_name(schema, table) else {
             return Ok(false);
@@ -302,14 +303,15 @@ fn dump_files(
     dump_stats_mem_status(dom, &is, zw, &pairs)?;
     dump_variables(sctx, &task.session_vars, zw)?;
     dump_sqls(sqls, zw)?;
-    // Dump session bindings
+    // Dump session bindings: Go `dumpSessionBindings` or `dumpSessionBindRecords`
     if task.session_bindings.is_empty() {
         dump_query(sctx, zw, dump_file::PLAN_REPLAYER_SESSION_BINDING_FILE, "show bindings", true)?;
     } else {
-        create_file(zw, dump_file::PLAN_REPLAYER_SESSION_BINDING_FILE, tab_lines(&task.session_bindings).as_bytes())?;
+        write_file(zw, dump_file::PLAN_REPLAYER_SESSION_BINDING_FILE, tab_lines(&task.session_bindings).as_bytes())?;
     }
     dump_global_bindings(sctx, zw)?;
-    // The presigned URL and the records come before the plan itself, so a
+    // Go `generateRecords`, or `dumpPlanReplayerExplain`'s records. The
+    // presigned URL and the records come before the plan itself, so a
     // failure below is recorded.
     set_task_presigned_url(task);
     let encoded = !task.encoded_plan.is_empty();
@@ -323,21 +325,23 @@ fn dump_files(
     }));
     let mut err_msgs = String::new();
     if encoded {
+        // Go `dumpEncodedPlan`.
         let sql = format!("select tidb_decode_plan('{}')", task.encoded_plan);
         dump_query(sctx, zw, "explain/sql.txt", &sql, false)?;
     } else if let Err(error) = dump_explain(sctx, zw, task.analyze, sqls) {
         err_msgs = format!("{}\n", error.error_string());
     }
-    // Go `dumpDebugTrace`: without a trace there is still one empty file for compatibility.
-    create_file(zw, "debug_trace/debug_trace0.json", b"")?;
+    // Go `dumpDebugTrace` and `dumpOneDebugTrace`: without a trace there is still one empty file for compatibility.
+    write_file(zw, "debug_trace/debug_trace0.json", b"")?;
+    // Go `dumpErrorMsgs`.
     if !err_msgs.is_empty() {
-        create_file(zw, dump_file::PLAN_REPLAYER_ERROR_MESSAGE_FILE, err_msgs.as_bytes())?;
+        write_file(zw, dump_file::PLAN_REPLAYER_ERROR_MESSAGE_FILE, err_msgs.as_bytes())?;
     }
     Ok(())
 }
 
 /// Go `zw.Create(name)` and the writes of `contents`.
-pub(super) fn create_file(zw: &mut Archive, name: &str, contents: &[u8]) -> Result<(), MysqlError> {
+pub(super) fn write_file(zw: &mut Archive, name: &str, contents: &[u8]) -> Result<(), MysqlError> {
     zw.create_file(name, contents).map_err(io_error)
 }
 
@@ -370,7 +374,7 @@ fn dump_sql_meta(zw: &mut Archive, task: &PlanReplayerDumpTask) -> Result<(), My
         (PLAN_REPLAYER_TASK_META_SQL_DIGEST.to_owned(), task.key.sql_digest.clone()),
         (PLAN_REPLAYER_TASK_META_PLAN_DIGEST.to_owned(), task.key.plan_digest.clone()),
     ]);
-    create_file(zw, dump_file::PLAN_REPLAYER_SQL_META_FILE, encode_toml(&var_map).as_bytes())
+    write_file(zw, dump_file::PLAN_REPLAYER_SQL_META_FILE, encode_toml(&var_map).as_bytes())
 }
 
 pub(super) fn dump_config(zw: &mut Archive) -> Result<(), MysqlError> {
@@ -378,11 +382,11 @@ pub(super) fn dump_config(zw: &mut Archive) -> Result<(), MysqlError> {
     // Exclude configured RU formulas from the exported plan replayer archive.
     cfg.ru_v2.ru_formula = tidb_config::config_tree::sections::RuFormula::default();
     let text = tidb_config::config_tree::to_toml(&cfg).map_err(|error| MysqlError::unknown(error.to_string()))?;
-    create_file(zw, dump_file::PLAN_REPLAYER_CONFIG_FILE, text.as_bytes())
+    write_file(zw, dump_file::PLAN_REPLAYER_CONFIG_FILE, text.as_bytes())
 }
 
 pub(super) fn dump_meta(zw: &mut Archive) -> Result<(), MysqlError> {
-    create_file(zw, dump_file::PLAN_REPLAYER_META_FILE, tidb_printer::get_tidb_info().as_bytes())
+    write_file(zw, dump_file::PLAN_REPLAYER_META_FILE, tidb_printer::get_tidb_info().as_bytes())
 }
 
 pub(super) fn dump_tiflash_replica(
@@ -409,7 +413,7 @@ pub(super) fn dump_tiflash_replica(
             }
         }
     }
-    create_file(zw, dump_file::PLAN_REPLAYER_TIFLASH_REPLICAS_FILE, rows.as_bytes())
+    write_file(zw, dump_file::PLAN_REPLAYER_TIFLASH_REPLICAS_FILE, rows.as_bytes())
 }
 
 pub(super) fn dump_schemas(
@@ -424,8 +428,9 @@ pub(super) fn dump_schemas(
             schema_meta.push_str(&format!("{}.{};", pair.db_name, pair.table_name));
         }
     }
+    // Go `dumpSchemaMeta`.
     let name = format!("schema/{}", dump_file::PLAN_REPLAYER_SCHEMA_META_FILE);
-    create_file(zw, &name, schema_meta.as_bytes())
+    write_file(zw, &name, schema_meta.as_bytes())
 }
 
 fn dump_stats_mem_status(
@@ -451,7 +456,7 @@ fn dump_stats_mem_status(
             lines.push_str(&format!("{name}={}\n", c.stats_loaded_status.status_to_string()));
             false
         });
-        create_file(zw, &format!("statsMem/{}.{}.txt", pair.db_name, pair.table_name), lines.as_bytes())?;
+        write_file(zw, &format!("statsMem/{}.{}.txt", pair.db_name, pair.table_name), lines.as_bytes())?;
     }
     Ok(())
 }
@@ -467,14 +472,14 @@ pub(super) fn dump_stats(
         let table = table_by_name(is, &pair.db_name, &pair.table_name)?.read().clone();
         let json = dom.dump_stats_to_json(&pair.db_name, &table, true).map_err(MysqlError::unknown)?;
         let data = serde_json::to_vec(&json).map_err(|error| MysqlError::unknown(error.to_string()))?;
-        create_file(zw, &format!("stats/{}.{}.json", pair.db_name, pair.table_name), &data)?;
+        write_file(zw, &format!("stats/{}.{}.json", pair.db_name, pair.table_name), &data)?;
     }
     Ok(())
 }
 
 fn dump_sqls(sqls: &[String], zw: &mut Archive) -> Result<(), MysqlError> {
     for (i, sql) in sqls.iter().enumerate() {
-        create_file(zw, &format!("sql/sql{i}.sql"), sql.as_bytes())?;
+        write_file(zw, &format!("sql/sql{i}.sql"), sql.as_bytes())?;
     }
     Ok(())
 }
@@ -493,7 +498,7 @@ pub(super) fn dump_variables(
         let value = session_vars.get_session_or_global_system_var(v.name).map_err(MysqlError::unknown)?;
         var_map.insert(v.name.to_owned(), value);
     }
-    create_file(zw, dump_file::PLAN_REPLAYER_VARIABLES_FILE, encode_toml(&var_map).as_bytes())
+    write_file(zw, dump_file::PLAN_REPLAYER_VARIABLES_FILE, encode_toml(&var_map).as_bytes())
 }
 
 pub(super) fn dump_global_bindings(sctx: &DumpSession<'_>, zw: &mut Archive) -> Result<(), MysqlError> {
@@ -509,7 +514,7 @@ fn dump_query(
     empty_as_nil: bool,
 ) -> Result<(), MysqlError> {
     let rows = execute(sctx, sql, empty_as_nil)?;
-    create_file(zw, name, tab_lines(&rows).as_bytes())
+    write_file(zw, name, tab_lines(&rows).as_bytes())
 }
 
 /// Go `dumpExplain`; no debug trace is collected here.

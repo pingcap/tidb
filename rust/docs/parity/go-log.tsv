@@ -103,8 +103,6 @@ pkg/domain	domain.go	Debug	loadSigningCertLoop exited.
 pkg/domain	domain.go	Debug	tiflash_compute store cache invalied, will update next query
 pkg/domain	domain.go	Error	WatchTiFlashComputeNodeChange watch channel closed
 pkg/domain	domain.go	Error	retrieveServerIDSession.NewSession fail
-pkg/domain	domain.go	Info	PlanReplayerTaskDumpHandle exited.
-pkg/domain	domain.go	Info	PlanReplayerTaskDumpHandle started
 pkg/domain	domain.go	Info	don't run ttl job manager
 pkg/domain	domain.go	Info	global_kill_test is enabled
 pkg/domain	domain.go	Info	instance plan eviction
@@ -120,12 +118,6 @@ pkg/domain	domain.go	Warn	LoadSysVarCacheLoop loop watch channel closed
 pkg/domain	domain.go	Warn	load privilege loop watch channel closed
 pkg/domain	domain.go	Warn	non tikv store, stop begin Advancer.
 pkg/domain	domain.go	Warn	notify update privilege message too large
-pkg/domain	plan_replayer_dump.go	Info	dump file failed
-pkg/domain	plan_replayer_dump.go	Info	start to dump plan replayer result
-pkg/domain	plan_replayer_dump.go	Warn	Closing zip file failed
-pkg/domain	plan_replayer_dump.go	Warn	Closing zip writer failed
-pkg/domain	plan_replayer_dump.go	Warn	failed to find table info
-pkg/domain	plan_replayer_dump.go	Warn	failed to get plan replayer presigned URL
 pkg/domain	runaway.go	Warn	cannot setup up resource controller, not using tikv storage
 pkg/domain/crossks	cross_ks.go	Info	close cross keyspace session manager
 pkg/domain/crossks	cross_ks.go	Info	create cross keyspace session manager
@@ -167,7 +159,6 @@ pkg/executor	adapter.go	Error	got error when reset cte storage, should check if 
 pkg/executor	adapter.go	Error	invalid executor type, not PointGetExecutor for point get path
 pkg/executor	adapter.go	Error	log audit log failure
 pkg/executor	adapter.go	Warn	execute sql panic
-pkg/executor	adapter.go	Warn	fail to find prepared ast for dumping plan replayer
 pkg/executor	adapter.go	Warn	fail to generate plan info
 pkg/executor	adapter.go	Warn	kill, this SQL might be stuck in the network stack while writing packets to the client.
 pkg/executor	analyze.go	Warn	Unknown partition ID in analyze task

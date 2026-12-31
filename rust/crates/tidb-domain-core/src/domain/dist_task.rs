@@ -243,16 +243,12 @@ impl Domain {
             if scheduler_manager.as_ref().is_some_and(|manager| manager.initialized()) {
                 return;
             }
-            let Some(server_info) = self.server_info() else {
-                return;
-            };
             let manager = tidb_dxf_scheduler::Manager::new(
                 &Context::background(),
                 Some(self.transactions.kv_storage()),
                 Arc::clone(&task_manager) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
                 server_id,
                 node_res,
-                server_info as Arc<dyn tidb_dxf_scheduler::ServerInfoSource>,
             );
             manager.start();
             *scheduler_manager = Some(manager);

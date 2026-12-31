@@ -20,19 +20,12 @@ use tidb_datatype::Datum;
 use tidb_domain::plan_replayer as replayer;
 use tidb_domain_core::domain::plan_replayer::check_plan_replayer_task_exists;
 use tidb_domain_core::domain::plan_replayer_dump::{dump_plan_replayer_info, DumpSession};
-use tidb_domain_core::domain::Domain;
 use tidb_driver_error::DriverError;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_terror::MysqlError;
 
+use crate::mview_session::running_domain;
 use crate::Session;
-
-impl Session {
-    /// Go `domain.GetDomain(sctx)`.
-    fn domain(&self) -> Option<std::sync::Arc<Domain>> {
-        self.domain_services()?.domain.upgrade()
-    }
-}
 
 /// Go `PlanReplayerExec`'s `sctx`.
 impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
@@ -59,7 +52,7 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
     }
 
     fn dump_plan_replayer_info(&mut self, task: &mut replayer::PlanReplayerDumpTask) -> Result<(), MysqlError> {
-        let dom = self.domain().ok_or_else(|| MysqlError::unknown("the session has no domain"))?;
+        let dom = running_domain(self).map_err(MysqlError::unknown)?;
         let session = self.get_restricted_sql_executor();
         let sctx = DumpSession {
             sql: &session,
@@ -85,7 +78,7 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
     /// Go `GetPlanReplayerHandle().CollectPlanReplayerTask()` after a
     /// capture task is added or removed.
     fn collect_plan_replayer_task(&self) -> Result<(), DriverError> {
-        match self.domain().as_ref().and_then(|dom| dom.get_plan_replayer_handle()) {
+        match self.domain_handle().as_ref().and_then(|dom| dom.get_plan_replayer_handle()) {
             Some(handle) => handle.collect_plan_replayer_task().map_err(DriverError::Mysql),
             None => Ok(()),
         }
@@ -99,11 +92,11 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
 impl tidb_executor::exec_stmt_observation::PlanReplayerCapture for Session {
     #[inline(never)] // seldom run: kept out of its hot caller
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>> {
-        self.domain()?.get_plan_replayer_handle().map(|handle| handle.get_tasks())
+        self.domain_handle()?.get_plan_replayer_handle().map(|handle| handle.get_tasks())
     }
 
     fn send_task(&self, task: replayer::PlanReplayerDumpTask) {
-        if let Some(handle) = self.domain().as_ref().and_then(|dom| dom.get_plan_replayer_handle()) {
+        if let Some(handle) = self.domain_handle().as_ref().and_then(|dom| dom.get_plan_replayer_handle()) {
             handle.send_task(task);
         }
     }

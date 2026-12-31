@@ -43,31 +43,15 @@ pub(crate) fn check_task_finished_interval() -> Duration {
     *CHECK_TASK_FINISHED_INTERVAL.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Go's `infosync.GetAllServerInfo`: the cluster's server infos, which the
-/// domain's server-info syncer answers (Go reads its global syncer).
-pub trait ServerInfoSource: Send + Sync {
-    /// Go `GetAllServerInfo`.
-    ///
-    /// # Errors
-    /// The infos cannot be read.
-    fn get_all_server_info(&self) -> Result<HashMap<String, ServerInfo>, String>;
-}
-
-impl ServerInfoSource for tidb_domain_serverinfo::serverinfo_syncer::Syncer {
-    fn get_all_server_info(&self) -> Result<HashMap<String, ServerInfo>, String> {
-        tidb_domain_serverinfo::serverinfo_syncer::Syncer::get_all_server_info(self)
-    }
-}
-
 /// Go `GetLiveExecIDs`: the IDs of all live executor nodes.
 ///
 /// # Errors
 /// The server infos cannot be read, or there are none.
-pub fn get_live_exec_ids(server_info: &dyn ServerInfoSource) -> Result<Vec<String>, String> {
+pub fn get_live_exec_ids() -> Result<Vec<String>, String> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes").is_some() {
         return Ok(MOCK_SERVER_INFO.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
     }
-    let server_infos = generate_task_executor_nodes(server_info)?;
+    let server_infos = generate_task_executor_nodes()?;
     Ok(server_infos.iter().map(tidb_util_disttask::generate_exec_id).collect())
 }
 
@@ -81,8 +65,8 @@ pub fn set_mock_server_info(exec_ids: Vec<String>) {
 }
 
 /// Go `generateTaskExecutorNodes`.
-fn generate_task_executor_nodes(server_info: &dyn ServerInfoSource) -> Result<Vec<ServerInfo>, String> {
-    let server_infos = server_info.get_all_server_info()?;
+fn generate_task_executor_nodes() -> Result<Vec<ServerInfo>, String> {
+    let server_infos = tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()?;
     if server_infos.is_empty() {
         return Err("not found instance".to_owned());
     }

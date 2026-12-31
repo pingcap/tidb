@@ -31,7 +31,7 @@ use crate::interface::{
     clear_cleaner_factory, register_cleaner_factory, register_scheduler_clean_up_factory, BatchCleaner, CleanUpRoutine,
     Cleaner, Error, };
 use crate::mock::{
-    new_session_pool_for_store, MockExtension, MockRuntime, MockRuntimeHandle, MockScheduler, MockServer, MockServerInfo,
+    new_session_pool_for_store, MockExtension, MockRuntime, MockRuntimeHandle, MockScheduler, MockServer,
     MockSession, MockTaskManager,
 };
 use crate::scheduler::plain;
@@ -39,7 +39,7 @@ use crate::{clear_scheduler_factory, register_scheduler_factory, BaseScheduler, 
 
 fn new_manager(ctx: &Context, task_mgr: Arc<MockTaskManager>) -> Arc<Manager> {
     crate::scheduler::nokit_tests::shorten_intervals();
-    Manager::new(ctx, None, task_mgr as Arc<dyn TaskManager>, "1", NODE_RESOURCE_FOR_TEST.clone(), Arc::new(MockServerInfo::new(&[])))
+    Manager::new(ctx, None, task_mgr as Arc<dyn TaskManager>, "1", NODE_RESOURCE_FOR_TEST.clone())
 }
 
 fn task(id: i64, tp: &TaskType) -> Task {

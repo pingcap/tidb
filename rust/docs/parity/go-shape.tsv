@@ -31,7 +31,6 @@ twice	constructmpptasks	2
 twice	createmaskingpolicywithinfo	2
 twice	createsessionmanager	2
 twice	dial	2
-twice	dumpplanreplayerinfo	2
 twice	establishmppconns	2
 twice	execbinaryparam	2
 twice	fetchchunksparallel	2

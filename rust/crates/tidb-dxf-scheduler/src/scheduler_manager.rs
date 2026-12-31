@@ -31,7 +31,7 @@ use tidb_log::{Field, Value};
 
 use crate::balancer::Balancer;
 use crate::interface::{get_cleaner_factory, get_scheduler_factory, BatchCleaner, Cleaner, Error, Param};
-use crate::scheduler::{on_task_finished, plain, BaseScheduler, ServerInfoSource};
+use crate::scheduler::{on_task_finished, plain, BaseScheduler};
 use crate::{NodeManager, Scheduler, SlotManager, TaskManager};
 
 /// Go `CheckTaskRunningInterval`: the interval of loading tasks. Exported
@@ -78,8 +78,6 @@ pub struct Manager {
     finish_ch: (tidb_goruntime::chan::Sender<()>, tidb_goruntime::chan::Receiver<()>),
     mu: RwLock<Schedulers>,
     node_res: tidb_dxf::NodeResource,
-    /// Go's `infosync` global: the cluster's server infos.
-    server_info: Arc<dyn ServerInfoSource>,
 }
 
 /// The task limit: `tidb_dxf_task_concurrency_limit` only raises Go
@@ -90,7 +88,7 @@ fn task_concurrency_limit() -> usize {
 }
 
 impl Manager {
-    /// Go `NewManager`; `server_info` stands for Go's `infosync` global.
+    /// Go `NewManager`.
     #[must_use]
     pub fn new(
         ctx: &Context,
@@ -98,8 +96,7 @@ impl Manager {
         task_mgr: Arc<dyn TaskManager>,
         server_id: &str,
         node_res: tidb_dxf::NodeResource,
-        server_info: Arc<dyn ServerInfoSource>,
-    ) -> Arc<Self> {
+        ) -> Arc<Self> {
         let mut logger = tidb_logutil::err_verbose_logger();
         if tidb_intest::in_test() {
             logger = logger.with_fields(&[tidb_log::Field::string("server-id", server_id)]);
@@ -132,7 +129,6 @@ impl Manager {
             finish_ch: tidb_goruntime::chan::bounded(MAX_CONCURRENT_TASK_UPPER_BOUND as usize),
             mu: RwLock::new(Schedulers::default()),
             node_res,
-            server_info,
         })
     }
 
@@ -235,7 +231,7 @@ impl Manager {
             loop {
                 tidb_goruntime::select! {
                     recv(done) -> _ => return,
-                    recv(ticker) -> _ => sm.node_mgr.maintain_live_nodes(&sm.ctx, sm.server_info.as_ref(), sm.task_mgr.as_ref()),
+                    recv(ticker) -> _ => sm.node_mgr.maintain_live_nodes(&sm.ctx, sm.task_mgr.as_ref()),
                 }
             }
         });

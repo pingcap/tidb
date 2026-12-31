@@ -40,7 +40,7 @@ big	pkg/planner/property	1696
 big	pkg/privilege/privileges/ldap	2554
 big	pkg/resourcegroup/ruv2	1058
 big	pkg/server/internal/packetio	1172
-big	pkg/session	65963
+big	pkg/session	70128
 big	pkg/session/sessmgr	4341
 big	pkg/session/syssession	2080
 big	pkg/sessionctx	1215

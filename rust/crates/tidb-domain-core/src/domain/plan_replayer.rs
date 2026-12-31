@@ -701,7 +701,7 @@ impl Domain {
             return;
         }
         self.dump_file_gc_loop.get_or_init(|| {
-            spawn("dumpFileGcChecker", move |stop| {
+            spawn("dumpFileGcCheckerLoop", move |stop| {
                 tidb_logutil::bg_logger().info("dumpFileGcChecker started", &[]);
                 while !stop.wait(checker.gc_lease) {
                     let retention = chrono::Duration::nanoseconds(tidb_vardef::plan_replayer_file_retention_time());

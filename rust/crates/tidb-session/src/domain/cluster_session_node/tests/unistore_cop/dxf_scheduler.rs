@@ -115,7 +115,6 @@ fn mock_scheduler_manager(
         Arc::clone(&mgr) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
         "host:port",
         *NODE_RESOURCE_FOR_TEST,
-        stack.factory.server_info().expect("the node publishes its server info"),
     );
     tidb_dxf_scheduler::register_scheduler_factory(
         TASK_TYPE_EXAMPLE,

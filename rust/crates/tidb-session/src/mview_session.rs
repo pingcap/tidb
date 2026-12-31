@@ -274,6 +274,6 @@ pub(crate) fn validate_snapshot_gc(session: &crate::Session, ts: u64) -> Result<
     crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
 }
 
-fn running_domain(session: &crate::Session) -> Result<std::sync::Arc<tidb_domain_core::domain::Domain>, String> {
+pub(crate) fn running_domain(session: &crate::Session) -> Result<std::sync::Arc<tidb_domain_core::domain::Domain>, String> {
     session.domain_handle().ok_or_else(|| "the session has no domain".to_owned())
 }

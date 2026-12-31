@@ -621,7 +621,6 @@ fn test_balance_multiple_tasks() {
         Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
         "1",
         tidb_dxf::NODE_RESOURCE_FOR_TEST.clone(),
-        Arc::new(crate::mock::MockServerInfo::new(&[])),
     );
     manager.slot_mgr().update_capacity(16);
     let node = |id: &str| ManagedNode { id: id.to_owned(), ..ManagedNode::default() };
@@ -726,7 +725,6 @@ fn run_balance_with_tasks(
         Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
         "1",
         tidb_dxf::NODE_RESOURCE_FOR_TEST.clone(),
-        Arc::new(crate::mock::MockServerInfo::new(&[])),
     );
     manager.slot_mgr().update_capacity(capacity);
     manager

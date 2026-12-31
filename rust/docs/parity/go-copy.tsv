@@ -585,7 +585,7 @@ fill	tidb-datatype::MyDecimal@unmarshal_json	5	a decimal from its JSON
 fill	tidb-ddl::ReorgOutcome@run_add_index_reorg	6	what a reorganization reports, which outlives its request
 fill	tidb-domain-core::Consumption@fetch_resource_group_stats	13	the protobuf message of a consumption
 fill	tidb-domain-core::MLogStats@get_non_pseudo_physical_table_stats	6	the statistics Go's MV service reads
-fill	tidb-domain::SingleSqlRecord@dump_sql_record	6	the JSON output of a plan replayer's record
+fill	tidb-domain-core::SingleSqlRecord@dump_sql_record	6	the JSON output of a plan replayer's record
 fill	tidb-dxf-execute::SubtaskSummaryJson@serialize	6	the JSON output of a subtask's summary
 fill	tidb-dxf-importinto::TaskMeta@task_meta	5	Go's LogicalPlan.ToTaskMeta
 fill	tidb-executor-importer::Chunk@make_engine_chunks	8	Go's toProtoChunk
@@ -775,7 +775,6 @@ idle	tidb-domain-core::exec_restricted_stmt	11	a shorthand of tests over live co
 idle	tidb-domain-core::get_ks_info_cache	10	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
 idle	tidb-domain-infosync::close_status_server	5	only tests call it, in Go too
 idle	tidb-domain-infosync::is_rule_match	12	called from a closure or macro the checker does not follow
-idle	tidb-domain::check_plan_replayer_task_exists	10	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
 idle	tidb-dxf-example::clean_up	4	a library port: only its tests and unported callers use it
 idle	tidb-dxf-example::get_next_step	9	a library port: only its tests and unported callers use it
 idle	tidb-dxf-example::init	7	a library port: only its tests and unported callers use it
@@ -1410,7 +1409,7 @@ name	wrong_value	2	read: same name, different job
 name	zap_error	2	read: same name, different job
 name	zero_time	3	read: same name, different job
 name	zone_name	2	different functions that share a name
-near	tidb-ast::format_double_quoted_string tidb-domain::toml_quoted	83	read: alike in text, different rules
+near	tidb-ast::format_double_quoted_string tidb-domain-core::toml_quoted	83	read: alike in text, different rules
 near	tidb-ast::sem_command tidb-ast::sql	72	read: alike in text, different rules
 near	tidb-ast::target_qb_name tidb-hint::set_hint_qb_name	97	read: alike in text, different rules
 near	tidb-autoid-service::alloc_auto_id tidb-autoid-service::rebase	68	read: alike in text, different rules
@@ -1424,7 +1423,6 @@ near	tidb-ddl::masking_policy_job tidb-ddl::resource_group_job	90	read: alike in
 near	tidb-distsql::fill_chunk tidb-distsql::next_row	68	read: alike in text, different rules
 near	tidb-domain-affinity::manager tidb-domain-affinity::set_pd_client_for_test	39	read: alike in text, different rules
 near	tidb-domain-crossks::close_entry tidb-domain-crossks::get	47	read: alike in text, different rules
-near	tidb-domain::generate_extract_stmt_file tidb-replayer::generate_plan_replayer_file_name	72	read: alike in text, different rules
 near	tidb-dxf-importinto::on_done tidb-dxf-scheduler::state_and_step	35	different log fields around the shared two
 near	tidb-dxf-importinto::run tidb-dxf-importinto::run_subtask	49	two step executors' RunSubtask in Go
 near	tidb-dxf-scheduler::schedule_task tidb-dxf-scheduler::state_and_step	37	different log fields around the shared two
@@ -1764,15 +1762,6 @@ seam	tidb-domain-globalconfigsync::GlobalConfigStore	1
 seam	tidb-domain-infosync::PdHttpClient	5
 seam	tidb-domain-infosync::PrometheusEtcd	2
 seam	tidb-domain-serverinfo::EtcdOps	11
-seam	tidb-domain::DumpArchiveWriter	1
-seam	tidb-domain::DumpFileStorage	2
-seam	tidb-domain::ExtractSchemaSource	4
-seam	tidb-domain::ExtractViewParser	1
-seam	tidb-domain::PlanReplayerSessionContext	3
-seam	tidb-domain::PresignSource	2
-seam	tidb-domain::StatsDumpSource	2
-seam	tidb-domain::TiFlashReplicaSource	1
-seam	tidb-domain::VariablesDumpSource	4
 seam	tidb-dxf-metering::MeteringWriter	2
 seam	tidb-dxf-scheduler::CleanUpRoutine	2
 seam	tidb-execdetails::ExecutorRuntimeStats	3
@@ -1940,7 +1929,6 @@ text	partitioned logical table is absent from the catalog	2	read: the same text 
 text	pessimistic lock not found	3	read: the same text for different jobs
 text	request pd http api failed with status	2	read: the same text for different jobs
 text	restricted SQL runs on the session's node	2	read: the same text for different jobs
-text	runtime error: index out of range [0] with length 0	2	read: the same text for different jobs
 text	runtime error: invalid memory address or nil pointer dereference	2	read: the same text for different jobs
 text	scanner iterator is invalid	2	read: the same text for different jobs
 text	select job_meta from mysql.tidb_ddl_job where job_id =	3	read: the same text for different jobs
@@ -1950,11 +1938,10 @@ text	storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints	2	G
 text	table ID should be greater than 0	2	read: the same text for different jobs
 text	table bytes failed to decode	2	read: the same text for different jobs
 text	the DDL session pool has no sessions	2	read: the same text for different jobs
-text	the domain is closed	3	read: the same text for different jobs
+text	the domain is closed	2	read: the same text for different jobs
 text	the node's domain is closed	3	read: the same text for different jobs
 text	the store has no etcd endpoints	2	a Rust-only condition: Go's etcd client is nil there
 text	the table has no TTL info	2	read: the same text for different jobs
-text	this node has no statistics to dump	2	read: the same text for different jobs
 text	tidb_constraint_check_in_place_pessimistic	2	read: the same text for different jobs
 text	tidb_enable_prepared_plan_cache_memory_monitor	2	read: the same text for different jobs
 text	tidb_prepared_plan_cache_memory_guard_ratio	2	read: the same text for different jobs

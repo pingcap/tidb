@@ -8289,7 +8289,6 @@ dependencies = [
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
- "tidb-domain-serverinfo",
  "tidb-dxf",
  "tidb-dxf-execute",
  "tidb-dxf-handle",
