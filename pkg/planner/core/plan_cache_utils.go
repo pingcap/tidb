@@ -792,7 +792,10 @@ func (f *planCacheStmtProcessor) Enter(in ast.Node) (skipChildren bool) {
 	case *ast.Limit:
 		f.stmt.limits = append(f.stmt.limits, node)
 	case *ast.SelectStmt:
-		if node.LockInfo.IsForShare() {
+		// Different query blocks can contain both forms in one statement.
+		if node.LockInfo != nil && node.LockInfo.LockType == ast.SelectLockForShareSkipLocked {
+			f.stmt.hasForShareSkipLocked = true
+		} else if node.LockInfo.IsForShare() {
 			f.stmt.hasForShare = true
 		}
 	case *ast.SubqueryExpr, *ast.ExistsSubqueryExpr:
@@ -866,9 +869,10 @@ type PlanCacheStmt struct {
 	// HasUsePlanCacheHint indicates whether this stmt contains the use_plan_cache() hint.
 	HasUsePlanCacheHint bool
 
-	limits      []*ast.Limit
-	hasSubquery bool
-	hasForShare bool
+	limits                []*ast.Limit
+	hasSubquery           bool
+	hasForShare           bool
+	hasForShareSkipLocked bool
 	// schemaReadOnlyTarget caches whether the statement has a node that may
 	// need a database read-only check. It depends only on the statement.
 	schemaReadOnlyTarget schemaReadOnlyTargetState

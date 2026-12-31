@@ -196,8 +196,13 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		if err := revalidateSQLCalcFoundRows(sctx, stmtAst.Stmt); err != nil {
 			return err
 		}
+		if !isNonPrepared && stmt.hasForShareSkipLocked {
+			if err := checkForShareMode(vars, ast.SelectLockForShareSkipLocked); err != nil {
+				return err
+			}
+		}
 		if !isNonPrepared && stmt.hasForShare {
-			if err := checkForShareMode(vars); err != nil {
+			if err := checkForShareMode(vars, ast.SelectLockForShare); err != nil {
 				return err
 			}
 		}

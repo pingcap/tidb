@@ -587,7 +587,7 @@ func (p *preprocessor) extractSchema(in ast.Node) []ast.CIStr {
 		if node.LockInfo != nil {
 			vars := p.sctx.GetSessionVars()
 			if logicalop.IsSelectForUpdateLockType(node.LockInfo.LockType) ||
-				(node.LockInfo.IsForShare() && (vars.EnableSelectForShare || vars.SharedLockPromotion)) {
+				(logicalop.IsSelectForShareLockType(node.LockInfo.LockType) && (vars.EnableSelectForShare || vars.SharedLockPromotion)) {
 				allTables := func(*ast.TableName, *resolve.TableNameW) bool { return true }
 				dbNames = append(dbNames, p.schemasForMatchingTables(node.LockInfo.Tables, allTables)...)
 				if len(dbNames) == 0 {
@@ -1519,8 +1519,11 @@ func (p *preprocessor) checkCreateViewWithSelect(stmt ast.Node) {
 			return
 		}
 		if s.LockInfo != nil && s.LockInfo.LockType != ast.SelectLockNone {
-			if p.rejectSkipLocked(s.LockInfo) {
-				return
+			if s.LockInfo.LockType == ast.SelectLockForShareSkipLocked {
+				if err := checkForShareMode(p.sctx.GetSessionVars(), s.LockInfo.LockType); err != nil {
+					p.err = err
+					return
+				}
 			}
 			s.LockInfo.LockType = ast.SelectLockNone
 			return
@@ -1831,25 +1834,21 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 	p.err = checkIndexSpecs(stmt.Option, stmt.Keys)
 }
 
-func (p *preprocessor) rejectSkipLocked(lock *ast.SelectLockInfo) bool {
-	if lock != nil && (lock.LockType == ast.SelectLockForUpdateSkipLocked || lock.LockType == ast.SelectLockForShareSkipLocked) {
-		p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SKIP LOCKED")
-		return true
-	}
-	return false
-}
-
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
-	if p.rejectSkipLocked(stmt.LockInfo) {
-		return
-	}
 	if stmt.LockInfo.IsForShare() {
-		p.err = checkForShareMode(p.sctx.GetSessionVars())
+		p.err = checkForShareMode(p.sctx.GetSessionVars(), stmt.LockInfo.LockType)
 	}
 }
 
 // Prepared statements must check the current mode again at EXECUTE.
-func checkForShareMode(vars *variable.SessionVars) error {
+func checkForShareMode(vars *variable.SessionVars, lockType ast.SelectLockType) error {
+	// Legacy SKIP LOCKED bypasses the noop check and does not acquire locks.
+	if lockType == ast.SelectLockForShareSkipLocked {
+		if vars.EnableSelectForShare {
+			return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SKIP LOCKED")
+		}
+		return nil
+	}
 	if vars.EnableSelectForShare {
 		vars.StmtCtx.HasNativeSelectForShare = true
 		return nil
