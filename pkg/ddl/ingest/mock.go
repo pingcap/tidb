@@ -83,11 +83,13 @@ func (*MockBackendCtx) CollectRemoteDuplicateRows(indexID int64, _ table.Table) 
 	return nil
 }
 
+// LockForWrite implements BackendCtx.
+func (*MockBackendCtx) LockForWrite(context.Context) (func(), error) {
+	return func() {}, nil
+}
+
 // IngestIfQuotaExceeded implements BackendCtx.IngestIfQuotaExceeded interface.
-func (m *MockBackendCtx) IngestIfQuotaExceeded(_ context.Context, taskID, cnt int) error {
-	if m.checkpointMgr != nil {
-		m.checkpointMgr.UpdateWrittenKeys(taskID, cnt)
-	}
+func (*MockBackendCtx) IngestIfQuotaExceeded(context.Context) error {
 	return nil
 }
 
@@ -161,13 +163,16 @@ func (m *MockBackendCtx) GetLocalBackend() *local.Backend {
 
 // Close implements BackendCtx.
 func (m *MockBackendCtx) Close() {
+	if m.checkpointMgr != nil {
+		m.checkpointMgr.stop()
+	}
 	logutil.DDLIngestLogger().Info("mock backend context close", zap.Int64("jobID", m.jobID))
 	BackendCounterForTest.Dec()
 }
 
-// GetDiskUsage returns current disk usage of underlying backend.
-func (bc *MockBackendCtx) GetDiskUsage() uint64 {
-	return 0
+// GetDiskUsage returns backend disk usage and estimated buffered output in bytes.
+func (bc *MockBackendCtx) GetDiskUsage() (diskSize, memSize uint64) {
+	return 0, 0
 }
 
 // MockWriteHook the hook for write in mock engine.
@@ -242,11 +247,6 @@ func (m *MockWriter) WriteRow(_ context.Context, key, idxVal []byte, _ kv.Handle
 	}
 	failpoint.InjectCall("afterMockWriterWriteRow")
 	return nil
-}
-
-// LockForWrite implements Writer.LockForWrite interface.
-func (*MockWriter) LockForWrite() func() {
-	return func() {}
 }
 
 // MockExecAfterWriteRow is only used for test.

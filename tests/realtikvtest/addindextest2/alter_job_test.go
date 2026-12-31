@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/ddl/ingest"
 	"github.com/pingcap/tidb/pkg/disttask/framework/proto"
 	"github.com/pingcap/tidb/pkg/disttask/framework/testutil"
 	"github.com/pingcap/tidb/pkg/disttask/operator"
@@ -30,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/tests/realtikvtest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -72,6 +74,7 @@ func TestAlterThreadRightAfterJobFinish(t *testing.T) {
 }
 
 func TestAlterJobOnDXF(t *testing.T) {
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize", "return(1099511627776)")
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", `return(16)`)
 	testutil.ReduceCheckInterval(t)
 	store := realtikvtest.CreateMockStoreAndSetup(t)
@@ -107,22 +110,31 @@ func TestAlterJobOnDXF(t *testing.T) {
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/disttask/framework/taskexecutor/afterDetectAndHandleParamModify", func(_ proto.Step) {
 		modified.Store(true)
 	})
+	var reorgMeta atomic.Pointer[model.DDLReorgMeta]
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/scanRecordExec", func(meta *model.DDLReorgMeta) {
+		reorgMeta.Store(meta)
+	})
+	// ResourceModified scales up workers before TaskMetaModified applies the new
+	// speed limit. Both must finish while the partial import is still paused.
+	defer ingest.ForceSyncFlagForTest.Store(ingest.ForceSyncFlagForTest.Load())
+	ingest.ForceSyncFlagForTest.Store(true)
 	var once sync.Once
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/scanRecordExec", func(reorgMeta *model.DDLReorgMeta) {
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/lightning/backend/local/ReadyForImportEngine", func() {
 		once.Do(func() {
+			ingest.ForceSyncFlagForTest.Store(false)
 			tk1 := testkit.NewTestKit(t, store)
 			rows := tk1.MustQuery("select job_id from mysql.tidb_ddl_job").Rows()
 			require.Len(t, rows, 1)
 			tk1.MustExec(fmt.Sprintf("admin alter ddl jobs %s thread = 8, batch_size = 256, max_write_speed=1024", rows[0][0]))
-			require.Eventually(t, func() bool {
+			assert.Eventually(t, func() bool {
 				return modified.Load()
-			}, 20*time.Second, 100*time.Millisecond)
-			require.Equal(t, 256, reorgMeta.GetBatchSizeOrDefault(int(variable.GetDDLReorgBatchSize())))
+			}, 20*time.Second, 100*time.Millisecond, "job parameters must change before import resumes")
 		})
 	})
 	tk.MustExec("alter table t1 add index idx(a);")
 	require.True(t, pipeClosed)
 	require.EqualValues(t, 1, finishedSubtasks)
 	require.True(t, modified.Load())
+	require.Equal(t, 256, reorgMeta.Load().GetBatchSizeOrDefault(int(variable.GetDDLReorgBatchSize())))
 	tk.MustExec("admin check index t1 idx;")
 }

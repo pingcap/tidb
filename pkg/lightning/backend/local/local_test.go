@@ -569,6 +569,12 @@ func makeRanges(input []string) []common.Range {
 }
 
 func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
+	getStorageSize := getSSTMergeStorageSize
+	getSSTMergeStorageSize = func(string) (common.StorageSize, error) {
+		return common.StorageSize{Capacity: 1 << 30, Available: 1 << 30}, nil
+	}
+	t.Cleanup(func() { getSSTMergeStorageSize = getStorageSize })
+
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,
 		MaxConcurrentCompactions: func() int { return 16 },
@@ -617,7 +623,8 @@ func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
 		err = w.writeKVs(kv)
 		require.NoError(t, err)
 
-		require.NoError(t, w.writer.Close())
+		_, err = w.close()
+		require.NoError(t, err)
 		metas = append(metas, w.sstMeta)
 	}
 

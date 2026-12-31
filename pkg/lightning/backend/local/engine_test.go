@@ -50,6 +50,79 @@ func makePebbleDB(t *testing.T, opt *pebble.Options) (*pebble.DB, string) {
 	return db, tmpPath
 }
 
+func TestMergeSSTsChecksDiskHeadroom(t *testing.T) {
+	dir := t.TempDir()
+	var capacity uint64
+	getStorageSize := getSSTMergeStorageSize
+	getSSTMergeStorageSize = func(string) (common.StorageSize, error) {
+		return common.StorageSize{Capacity: capacity, Available: capacity}, nil
+	}
+	t.Cleanup(func() { getSSTMergeStorageSize = getStorageSize })
+	metas := make([]*sstMeta, 0, 3)
+	for i, key := range []string{"a", "a", "b"} {
+		path := filepath.Join(dir, fmt.Sprintf("%d.sst", i))
+		writer, err := newSSTWriter(path, 16*1024)
+		require.NoError(t, err)
+		require.NoError(t, writer.Add(sstable.InternalKey{
+			UserKey: []byte(key),
+			Trailer: uint64(sstable.InternalKeyKindSet),
+		}, []byte("value")))
+		require.NoError(t, writer.Close())
+		fileMeta, err := writer.Metadata()
+		require.NoError(t, err)
+		capacity += fileMeta.Size
+		metas = append(metas, &sstMeta{path: path, minKey: []byte(key), maxKey: []byte(key), fileSize: int64(fileMeta.Size), totalSize: 6, totalCount: 1})
+	}
+	// The output estimate cannot fit while preserving the filesystem reserve.
+	_, err := (dbSSTIngester{e: &Engine{logger: log.L()}}).mergeSSTs(metas, dir, 16*1024)
+	require.ErrorContains(t, err, "insufficient disk space for SST merge")
+	for _, meta := range metas {
+		require.FileExists(t, meta.path)
+	}
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, len(metas))
+
+	// A second merge must not spend headroom already reserved by the first.
+	minFree := capacity - uint64(float64(capacity)*0.9)
+	halfHeadroom := (capacity - minFree + 1) / 2
+	release, err := reserveSSTMergeDiskSpace(dir, halfHeadroom)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	_, err = reserveSSTMergeDiskSpace(dir, halfHeadroom)
+	require.ErrorContains(t, err, "insufficient disk space for SST merge")
+
+	// A rejected merge must still let the engine flush so import/reset can reclaim space.
+	db, _ := makePebbleDB(t, &pebble.Options{DisableWAL: true})
+	defer func() { require.NoError(t, db.Close()) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e := &Engine{
+		ctx: ctx, cancel: cancel, sstDir: dir,
+		sstMetasChan: make(chan metaOrFlush, 2),
+		config:       backend.LocalEngineConfig{Compact: true, CompactThreshold: math.MaxInt64, CompactConcurrency: 1},
+		logger:       log.L(),
+	}
+	e.db.Store(db)
+	e.sstIngester = dbSSTIngester{e: e}
+	e.wg.Add(1)
+	go e.ingestSSTLoop()
+	for _, meta := range metas {
+		_, err = e.addSST(ctx, meta)
+		require.NoError(t, err)
+	}
+	close(e.sstMetasChan)
+	e.wg.Wait()
+	require.NoError(t, e.ingestErr.Get())
+	require.Zero(t, e.pendingFileSize.Load())
+	for _, key := range []string{"a", "b"} {
+		value, closer, err := db.Get([]byte(key))
+		require.NoError(t, err)
+		require.Equal(t, []byte("value"), value)
+		require.NoError(t, closer.Close())
+	}
+}
+
 func TestGetEngineSizeWhenImport(t *testing.T) {
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,

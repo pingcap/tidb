@@ -16,7 +16,6 @@ package ingest
 
 import (
 	"context"
-	"sync"
 
 	"github.com/google/uuid"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
@@ -40,11 +39,10 @@ type Writer interface {
 	// WriteRow writes one row into downstream.
 	// To enable uniqueness check, the handle should be non-empty.
 	WriteRow(ctx context.Context, idxKey, idxVal []byte, handle tidbkv.Handle) error
-	LockForWrite() (unlock func())
 }
 
-// engineInfo is the engine for one index reorg task, each task will create several new writers under the
-// Opened Engine. Note engineInfo is not thread safe.
+// engineInfo owns the writers for one index. Workers can create writers with
+// distinct IDs concurrently, but must not race with flush, reset, or close.
 type engineInfo struct {
 	ctx          context.Context
 	jobID        int64
@@ -56,7 +54,6 @@ type engineInfo struct {
 	cfg         *backend.EngineConfig
 	writerCache generic.SyncMap[int, backend.EngineWriter]
 	memRoot     MemRoot
-	flushLock   *sync.RWMutex
 }
 
 // newEngineInfo create a new engineInfo struct.
@@ -79,7 +76,6 @@ func newEngineInfo(
 		uuid:         uuid,
 		writerCache:  generic.NewSyncMap[int, backend.EngineWriter](4),
 		memRoot:      memRoot,
-		flushLock:    &sync.RWMutex{},
 	}
 }
 
@@ -132,7 +128,6 @@ func (ei *engineInfo) Close(cleanup bool) {
 type writerContext struct {
 	ctx    context.Context
 	lWrite backend.EngineWriter
-	fLock  *sync.RWMutex
 }
 
 // CreateWriter creates a new writerContext.
@@ -159,10 +154,8 @@ func (ei *engineInfo) CreateWriter(id int, writerCfg *backend.LocalWriterConfig)
 	return wCtx, err
 }
 
-// newWriterContext will get worker local writer from engine info writer cache first, if exists.
-// If local writer not exist, then create new one and store it into engine info writer cache.
-// note: operate ei.writeCache map is not thread safe please make sure there is sync mechanism to
-// make sure the safe.
+// newWriterContext reuses the worker's cached writer. Only one worker may use
+// a given ID because the cache lookup and creation are separate operations.
 func (ei *engineInfo) newWriterContext(workerID int, writerCfg *backend.LocalWriterConfig) (*writerContext, error) {
 	lWrite, exist := ei.writerCache.Load(workerID)
 	if !exist {
@@ -181,7 +174,6 @@ func (ei *engineInfo) newWriterContext(workerID int, writerCfg *backend.LocalWri
 	wc := &writerContext{
 		ctx:    ei.ctx,
 		lWrite: lWrite,
-		fLock:  ei.flushLock,
 	}
 	return wc, nil
 }
@@ -212,12 +204,4 @@ func (wCtx *writerContext) WriteRow(ctx context.Context, key, idxVal []byte, han
 	}
 	row := kv.MakeRowsFromKvPairs(kvs)
 	return wCtx.lWrite.AppendRows(ctx, nil, row)
-}
-
-// LockForWrite locks the local writer for write.
-func (wCtx *writerContext) LockForWrite() (unlock func()) {
-	wCtx.fLock.RLock()
-	return func() {
-		wCtx.fLock.RUnlock()
-	}
 }

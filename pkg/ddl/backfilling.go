@@ -829,8 +829,17 @@ func (dc *ddlCtx) addIndexWithLocalIngest(
 		}
 		defer bd.Close()
 	}
+	sctx, err := sessPool.Get()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer sessPool.Put(sctx)
+	avgRowSize := estimateTableRowSize(ctx, dc.store, sctx.GetRestrictedSQLExecutor(), t)
+
+	// Hand the coordinator session to the checkpoint updater before workers can
+	// exhaust the pool. Close the backend before returning the session.
 	bcCtx, err := ingest.NewBackendCtxBuilder(ctx, dc.store, job).
-		WithCheckpointManagerParam(sessPool, reorgInfo.PhysicalTableID).
+		WithCheckpointSession(sess.NewSession(sctx), reorgInfo.PhysicalTableID).
 		Build(cfg, bd)
 	if err != nil {
 		return errors.Trace(err)
@@ -843,13 +852,6 @@ func (dc *ddlCtx) addIndexWithLocalIngest(
 		reorgCtx:           reorgCtx,
 		counter:            metrics.GetBackfillTotalByLabel(metrics.LblAddIdxRate, job.SchemaName, job.TableName, indexNames.String()),
 	}
-
-	sctx, err := sessPool.Get()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	defer sessPool.Put(sctx)
-	avgRowSize := estimateTableRowSize(ctx, dc.store, sctx.GetRestrictedSQLExecutor(), t)
 
 	engines, err := bcCtx.Register(indexIDs, uniques, t)
 	if err != nil {
