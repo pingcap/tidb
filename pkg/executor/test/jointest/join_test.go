@@ -18,11 +18,14 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
@@ -990,4 +993,118 @@ func TestSingleTaskIncrementalIndexHashJoin(t *testing.T) {
 
 	tk.MustQuery("select /*+ inl_hash_join(t2,t1) */ * from t1 where t1.a not in (select t2.b from t2 where t2.b = t1.a)")
 	tk.MustQuery("select /*+ inl_hash_join(t2,t1) */ count(*) from t1 where t1.a not in (select t2.b from t2 where t2.b = t1.a)").Check(testkit.Rows("1"))
+}
+
+// TestHashJoinUnderApplyAndIndexJoin checks a hash join that is on the inner side of an index join, which is
+// itself on the inner side of an Apply. An executor is built for every batch of the index join, so the join
+// can not keep its hash table for the next outer row of the Apply. When the hash table that the batches share
+// spills, every batch builds its own and closes its build side.
+func TestHashJoinUnderApplyAndIndexJoin(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table o (x int)")
+	tk.MustExec("create table s (a int, c int)")
+	tk.MustExec("create table t1 (a int, b int, c int, key(a))")
+	tk.MustExec("create table t2 (a int, b int, pad varchar(200))")
+	tk.MustExec("insert into o values (1), (2), (3)")
+	tk.MustExec("insert into s values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)")
+	tk.MustExec("set @@cte_max_recursion_depth = 100000")
+	tk.MustExec("insert into t1 with recursive c(n) as (select 1 union all select n + 1 from c where n < 50000) select n, n, n from c")
+	tk.MustExec("insert into t2 with recursive c(n) as (select 1 union all select n + 1 from c where n < 20000) select n, n, repeat('x', 200) from c")
+	tk.MustExec("analyze table o, s, t1, t2 all columns")
+
+	const query = "select x, (select /*+ no_decorrelate() straight_join() hash_join_build(t2) */ count(*) from t2, t1, s " +
+		"where s.a = t1.a and t1.b = t2.b and t1.c > o.x) from o order by x"
+	expected := testkit.Rows("1 9", "2 8", "3 7")
+
+	var findHashJoin func(p base.PhysicalPlan, underApply, underIndexJoin bool) *physicalop.PhysicalHashJoin
+	findHashJoin = func(p base.PhysicalPlan, underApply, underIndexJoin bool) *physicalop.PhysicalHashJoin {
+		if hashJoin, ok := p.(*physicalop.PhysicalHashJoin); ok && underApply && underIndexJoin {
+			return hashJoin
+		}
+		for i, child := range p.Children() {
+			inApply, inIndexJoin := underApply, underIndexJoin
+			switch x := p.(type) {
+			case *physicalop.PhysicalApply:
+				inApply = inApply || i == 1
+			case *physicalop.PhysicalIndexJoin:
+				inIndexJoin = inIndexJoin || i == x.InnerChildIdx
+			}
+			if hashJoin := findHashJoin(child, inApply, inIndexJoin); hashJoin != nil {
+				return hashJoin
+			}
+		}
+		return nil
+	}
+	for _, quota := range []string{"0", "1000000"} {
+		tk.MustExec("set @@tidb_mem_quota_query = " + quota)
+		tk.MustQuery(query).Check(expected)
+		plan, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(base.PhysicalPlan)
+		require.True(t, ok)
+		hashJoin := findHashJoin(plan, false, false)
+		require.NotNil(t, hashJoin, "no hash join on the inner side of an index join under an Apply")
+		require.True(t, hashJoin.BuildsOnceInIndexJoin())
+		require.False(t, hashJoin.CanReuseHashTableUnderApply())
+
+		spilled, buildRows := false, ""
+		rows := tk.MustQuery("explain analyze " + query).Rows()
+		for i, row := range rows {
+			if strings.Contains(row[0].(string), "HashJoin") {
+				spilled = strings.Contains(row[5].(string), "spill:{round")
+				require.Contains(t, rows[i+1][0], "(Build)")
+				buildRows = rows[i+1][2].(string)
+			}
+		}
+		// Each of the 3 executions of the index join reads the 20000 rows of t2 once for the batches to
+		// share. A hash table that spilled is not shared: the only batch of each execution reads t2 again.
+		if quota == "0" {
+			require.Equal(t, "60000", buildRows)
+		} else {
+			require.Equal(t, "120000", buildRows)
+		}
+		require.Equal(t, quota != "0", spilled)
+	}
+
+	// The cost of the Apply holds the build of a hash join that keeps its hash table once, whatever the cost
+	// factor of the hash join is.
+	tk.MustExec("set @@tidb_mem_quota_query = default")
+	const applyQuery = "explain format = 'verbose' select x, (select /*+ no_decorrelate() hash_join_build(t2) */ count(*) " +
+		"from t2 join s on s.a = t2.b where s.c > o.x) from o"
+	// costs returns the cost of the Apply, of its outer side, of the hash join and of the build side of the hash join.
+	costs := func(factor string) (apply, outer, hashJoin, build float64) {
+		tk.MustExec("set @@tidb_opt_hash_join_cost_factor = " + factor)
+		rows := tk.MustQuery(applyQuery).Rows()
+		cost := func(i int) float64 {
+			c, err := strconv.ParseFloat(rows[i][2].(string), 64)
+			require.NoError(t, err)
+			return c
+		}
+		for i, row := range rows {
+			switch id := row[0].(string); {
+			case strings.Contains(id, "Apply"):
+				apply, outer = cost(i), cost(i+1)
+			case strings.Contains(id, "HashJoin"):
+				require.Contains(t, rows[i+1][0], "(Build)")
+				hashJoin, build = cost(i), cost(i+1)
+			}
+		}
+		require.Positive(t, outer, "%v", rows)
+		require.Positive(t, build, "%v", rows)
+		return apply, outer, hashJoin, build
+	}
+	apply1, outer, hashJoin1, build := costs("1")
+	// With a small factor, the build that is taken out of every execution is small as well.
+	applySmall, _, _, _ := costs("0.001")
+	require.Greater(t, applySmall, outer)
+	require.Less(t, applySmall, apply1)
+	// With a large factor, the executions after the first one do not pay for the build. o has 3 rows.
+	apply10, _, _, _ := costs("10")
+	require.Less(t, apply10-apply1, 9*3*hashJoin1-9*2*build*0.99)
+	// The aggregation between the Apply and the join multiplies the cost of the join by its own factor.
+	tk.MustExec("set @@tidb_opt_hash_agg_cost_factor = 0.001")
+	tk.MustExec("set @@tidb_opt_stream_agg_cost_factor = 0.001")
+	applySmallAgg, _, _, _ := costs("1")
+	require.Greater(t, applySmallAgg, outer)
+	require.Less(t, applySmallAgg, apply1)
 }

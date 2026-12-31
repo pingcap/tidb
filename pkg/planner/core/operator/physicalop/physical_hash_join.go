@@ -327,9 +327,11 @@ func (p *PhysicalHashJoin) CanReuseHashTableUnderApply() bool {
 		return false
 	}
 	build, probe := p.BuildAndProbeChildren()
-	for i, child := range p.Children() {
-		// A build side that looks up the outer rows of an index join changes with every batch.
-		if prop := p.childReqProp(i); child == build && prop != nil && prop.IndexJoinProp != nil {
+	for i := range p.Children() {
+		// A join on the inner side of an index join is executed by a new executor for every batch of the
+		// index join: no executor is there to keep the hash table for the next outer row of the Apply.
+		// The batches of one execution of the index join may share it (see CanShareHashTableInIndexJoin).
+		if prop := p.childReqProp(i); prop != nil && prop.IndexJoinProp != nil {
 			return false
 		}
 	}

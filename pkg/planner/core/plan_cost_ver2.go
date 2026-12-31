@@ -888,6 +888,9 @@ func getPlanCostVer24PhysicalHashJoin(pp base.PhysicalPlan, taskType property.Ta
 	p.PlanCostInit = true
 	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
 	p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().HashJoinCostFactor)
+	// The parent takes the build out of the cost of this join: record it as this cost holds it.
+	p.ReusableBuildCost = costusage.MulCostVer2(p.ReusableBuildCost, p.SCtx().GetSessionVars().HashJoinCostFactor)
+	p.AmortizedBuildCost = costusage.MulCostVer2(p.AmortizedBuildCost, p.SCtx().GetSessionVars().HashJoinCostFactor)
 	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptHashJoinCostFactor)
 	return p.PlanCostVer2, nil
 }
@@ -1209,11 +1212,13 @@ func getPlanCostVer24PhysicalCTE(pp base.PhysicalPlan, taskType property.TaskTyp
 const indexJoinBatchRatio = 6.0
 
 // buildOnceCost sums ReusableBuildCost and AmortizedBuildCost of the hash joins that build once on the
-// inner side of an Apply or an index join. It does not look below another Apply or the inner side of
-// another index join, which count their own executions, nor below the build side of such a hash
-// join, which runs once as a whole.
+// inner side of an Apply or an index join, as the cost of p holds them: an operator between p and such
+// a join may multiply the cost of its children (see childCostScale). It does not look below another
+// Apply or the inner side of another index join, which count their own executions, nor below the build
+// side of such a hash join, which runs once as a whole.
 func buildOnceCost(p base.PhysicalPlan) (reusable, amortized costusage.CostVer2) {
 	children := p.Children()
+	scale := childCostScale(p)
 	switch x := p.(type) {
 	case *physicalop.PhysicalApply:
 		return costusage.ZeroCostVer2, costusage.ZeroCostVer2
@@ -1227,14 +1232,44 @@ func buildOnceCost(p base.PhysicalPlan) (reusable, amortized costusage.CostVer2)
 		if x.ReusableBuildCost.GetCost() > 0 {
 			_, probe := x.BuildAndProbeChildren()
 			reusable, amortized = buildOnceCost(probe)
-			return costusage.SumCostVer2(x.ReusableBuildCost, reusable), costusage.SumCostVer2(x.AmortizedBuildCost, amortized)
+			return costusage.SumCostVer2(x.ReusableBuildCost, costusage.MulCostVer2(reusable, scale)),
+				costusage.SumCostVer2(x.AmortizedBuildCost, costusage.MulCostVer2(amortized, scale))
 		}
 	}
 	for _, child := range children {
 		r, a := buildOnceCost(child)
 		reusable, amortized = costusage.SumCostVer2(reusable, r), costusage.SumCostVer2(amortized, a)
 	}
+	if scale != 1 && reusable.GetCost() > 0 {
+		reusable, amortized = costusage.MulCostVer2(reusable, scale), costusage.MulCostVer2(amortized, scale)
+	}
 	return reusable, amortized
+}
+
+// childCostScale returns the factor by which the cost of p multiplies the cost of its children: the cost
+// factor of the operator, which applies to its whole cost, or the concurrency that a UnionAll divides by.
+// The other operators add the cost of their children as it is.
+func childCostScale(p base.PhysicalPlan) float64 {
+	vars := p.SCtx().GetSessionVars()
+	switch p.(type) {
+	case *physicalop.PhysicalSort:
+		return vars.SortCostFactor
+	case *physicalop.PhysicalTopN:
+		return vars.TopNCostFactor
+	case *physicalop.PhysicalStreamAgg:
+		return vars.StreamAggCostFactor
+	case *physicalop.PhysicalHashAgg:
+		return vars.HashAggCostFactor
+	case *physicalop.PhysicalMergeJoin:
+		return vars.MergeJoinCostFactor
+	case *physicalop.PhysicalHashJoin:
+		return vars.HashJoinCostFactor
+	case *physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin, *physicalop.PhysicalIndexMergeJoin:
+		return vars.IndexJoinCostFactor
+	case *physicalop.PhysicalUnionAll:
+		return 1 / float64(vars.UnionConcurrency())
+	}
+	return 1
 }
 
 // cteRecursiveIterations is the number of iterations assumed for the recursive part of a CTE. The real

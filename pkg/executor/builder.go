@@ -5614,6 +5614,11 @@ func (builder *dataReaderBuilder) buildHashJoinForIndexJoin(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if hashJoinV2, ok := pendingJoinExec.(*join.HashJoinV2Exec); ok {
+		// This executor serves one batch of the index join and opened its build side above: it has no
+		// later execution to keep the hash table for, and its Close must close both children.
+		hashJoinV2.ReuseHashTable = false
+	}
 	if err = openIndexJoinHashJoinExec(pendingJoinExec); err != nil {
 		return nil, err
 	}
