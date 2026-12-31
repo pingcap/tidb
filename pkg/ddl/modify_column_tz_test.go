@@ -157,6 +157,26 @@ func TestModifyColumnTimestampWriterTimeZoneUniqueCheck(t *testing.T) {
 		"1 2023-11-14 22:13:20 0", "2 2023-11-14 22:13:21 7"))
 }
 
+// Here the two TIMESTAMP values differ, so the old unique index lets the insert
+// through and only the check on the changing column can find the duplicate: both
+// are 01:30 in the ALTER session's zone.
+func TestModifyColumnTimestampUniqueCheckOnChangingColumn(t *testing.T) {
+	tk := runModifyColumnWithWriter(t, true,
+		[]string{
+			"create table ev (id int primary key, ts timestamp, hits int, unique key uk(ts))",
+			// 05:30 UTC.
+			"insert into ev values (1, '2026-11-01 05:30:00', 0)",
+			"set time_zone = 'America/New_York'",
+		},
+		[]string{
+			"set time_zone = '+00:00'",
+			"insert into ev values (2, '2026-11-01 06:30:00', 0) on duplicate key update hits = 7",
+		},
+		"alter table ev modify column ts datetime")
+	tk.MustQuery("select id, ts, hits from ev").Check(testkit.Rows("1 2026-11-01 01:30:00 7"))
+	tk.MustExec("admin check table ev")
+}
+
 // TIMESTAMP to TIMESTAMP is stored in UTC on both sides, so the writer's and
 // the ALTER session's time zones must not shift the value.
 func TestModifyColumnTimestampToTimestampWriterTimeZone(t *testing.T) {
