@@ -644,6 +644,7 @@ func GetTypeFlagsForInsert(baseFlags types.Flags, sqlMode mysql.SQLMode, ignoreE
 		WithIgnoreZeroInDate(!sqlMode.HasNoZeroInDateMode() ||
 			!sqlMode.HasNoZeroDateMode() || !strictSQLMode || ignoreErr ||
 			sqlMode.HasAllowInvalidDatesMode()).
+		WithIgnoreZeroDateErr(!sqlMode.HasNoZeroDateMode() || !strictSQLMode || ignoreErr).
 		WithAllowNegativeToUnsigned(false)
 }
 

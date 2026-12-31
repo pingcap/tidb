@@ -797,6 +797,8 @@ func TestParseTimeFromFloatString(t *testing.T) {
 		{"2011110859.1111", 4, true, "0000-00-00 00:00:00.0000"},
 		{"191203081.1111", 4, true, "0000-00-00 00:00:00.0000"},
 		{"43128.121105", 6, true, "0000-00-00 00:00:00.000000"},
+		{"0.0", 6, false, "0000-00-00 00:00:00"},
+		{"0.00", 6, false, "0000-00-00 00:00:00"},
 	}
 
 	for _, test := range table {
@@ -807,6 +809,43 @@ func TestParseTimeFromFloatString(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, test.Expect, v.String())
 		}
+	}
+}
+
+func TestParseTimeFromFloatStringZeroDateFraction(t *testing.T) {
+	// sql_mode='': zero dates are allowed, and a nonzero fraction keeps its microseconds.
+	typeCtx := types.NewContext(types.StrictFlags.WithIgnoreZeroInDate(true).WithIgnoreZeroDateErr(true), time.UTC, contextutil.IgnoreWarn)
+	table := []struct {
+		Input  string
+		Fsp    int
+		Expect string
+	}{
+		{"0.0", 6, "0000-00-00 00:00:00"},
+		{"0.00", 6, "0000-00-00 00:00:00"},
+		{"0.09", 6, "0000-00-00 00:00:00.090000"},
+		{"0.10", 6, "0000-00-00 00:00:00.100000"},
+		{"0.090000", 6, "0000-00-00 00:00:00.090000"},
+		{"0.09", 2, "0000-00-00 00:00:00.09"},
+	}
+	for _, test := range table {
+		v, err := types.ParseTimeFromFloatString(typeCtx, test.Input, mysql.TypeDatetime, test.Fsp)
+		require.NoError(t, err, test.Input)
+		require.Equal(t, test.Expect, v.String(), test.Input)
+	}
+
+	// A nonzero zero-date fraction is not a valid nonzero TIMESTAMP, so it
+	// fails validation just like 0.10 does.
+	for _, input := range []string{"0.09", "0.10"} {
+		_, err := types.ParseTimeFromFloatString(typeCtx, input, mysql.TypeTimestamp, 6)
+		require.Error(t, err, input)
+	}
+
+	// Without IGNORE, NO_ZERO_DATE rejects numeric zero-date fractions for
+	// DATETIME too.
+	strictCtx := types.NewContext(types.StrictFlags.WithIgnoreZeroInDate(true), time.UTC, contextutil.IgnoreWarn)
+	for _, input := range []string{"0.09", "0.10"} {
+		_, err := types.ParseTimeFromFloatString(strictCtx, input, mysql.TypeDatetime, 6)
+		require.Error(t, err, input)
 	}
 }
 

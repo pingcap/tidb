@@ -88,6 +88,35 @@ func TestImportIntoShouldHaveSameFlagsAsInsert(t *testing.T) {
 	}
 }
 
+func TestZeroDateFractionFlagsForInsertAndUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		ignoreErr bool
+		expect    bool
+	}{
+		{name: "no strict mode", mode: "NO_ZERO_DATE", expect: true},
+		{name: "non-strict", mode: "", expect: true},
+		{name: "strict no zero date", mode: "NO_ZERO_DATE,STRICT_TRANS_TABLES", expect: false},
+		{name: "strict no zero date ignore", mode: "NO_ZERO_DATE,STRICT_TRANS_TABLES", ignoreErr: true, expect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode, err := mysql.GetSQLMode(tc.mode)
+			require.NoError(t, err)
+			for _, stmt := range []ast.Stmt{
+				&ast.InsertStmt{IgnoreErr: tc.ignoreErr},
+				&ast.UpdateStmt{IgnoreErr: tc.ignoreErr},
+			} {
+				ctx := mock.NewContext()
+				ctx.BindDomainAndSchValidator(&domain.Domain{}, nil)
+				ctx.GetSessionVars().SQLMode = mode
+				require.NoError(t, executor.ResetContextOfStmt(ctx, stmt))
+				require.Equal(t, tc.expect, ctx.GetSessionVars().StmtCtx.TypeCtx().Flags().IgnoreZeroDateErr())
+			}
+		})
+	}
+}
+
 func TestFoundRowsAfterShowAndExplain(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
