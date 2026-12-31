@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
@@ -296,16 +297,61 @@ func tryFoldNullifiedConstant(
 			// through the same builtin signature after nullification.
 			retType := x.RetType.Clone()
 			retType.DelFlag(mysql.NotNullFlag)
-			return expression.NewNullWithFieldType(retType), true
+			return keepCollationOfNullifiedExpr(ctx, x, expression.NewNullWithFieldType(retType))
 		}
 	case *expression.Constant:
 		if x.ParamMarker == nil && x.DeferredExpr == nil {
 			return x, true
 		}
 	case *expression.ScalarFunction:
-		return tryFoldNullifiedScalarFunc(ctx, innerSchema, x)
+		cons, ok := tryFoldNullifiedScalarFunc(ctx, innerSchema, x)
+		if !ok {
+			return nil, false
+		}
+		return keepCollationOfNullifiedExpr(ctx, x, cons)
 	}
 	return nil, false
+}
+
+// keepCollationOfNullifiedExpr gives cons, the constant that replaces the string
+// expression expr, the collation information of expr.
+//
+// The parent function derives its collation from its arguments. A bare constant
+// has a weaker coercibility than a column, so the parent could be folded with
+// another collation than the one used at execution.
+//
+// Example:
+//
+//	COALESCE(t2.a, 'a') = 'A'
+//
+// is compared with the collation of t2.a. It must not become 'a' = 'A' compared
+// with the collation of the connection.
+func keepCollationOfNullifiedExpr(
+	ctx base.PlanContext,
+	expr expression.Expression,
+	cons *expression.Constant,
+) (*expression.Constant, bool) {
+	exprType := expr.GetType(ctx.GetNullRejectCheckExprCtx().GetEvalCtx())
+	if exprType.EvalType() != types.ETString {
+		return cons, true
+	}
+	retType := cons.RetType.Clone()
+	if cons.Value.IsNull() {
+		retType = exprType.Clone()
+		retType.DelFlag(mysql.NotNullFlag)
+	} else if retType.EvalType() != types.ETString {
+		return nil, false
+	}
+	retType.SetCharset(exprType.GetCharset())
+	retType.SetCollate(exprType.GetCollate())
+
+	result := cons.Clone().(*expression.Constant)
+	result.RetType = retType
+	result.SetCoercibility(expr.Coercibility())
+	result.SetRepertoire(expr.Repertoire())
+	result.SetCharsetAndCollation(expr.CharsetAndCollation())
+	result.SetExplicitCharset(expr.IsExplicitCharset())
+	return result, true
 }
 
 func tryFoldStaticConstant(ctx base.PlanContext, expr expression.Expression) (*expression.Constant, bool) {
