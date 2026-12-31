@@ -2320,8 +2320,10 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 		// (see property.SortItem.NullsHigh): they pass the property to the outer child unchanged.
 		// A merge join orders the rows itself and only knows the default NULL order.
 		// With a hint for another join method, the join is planned without the order and a Sort is added.
-		if prop.IndexJoinProp != nil || prop.IsFlashProp() || p.IsNAAJ() ||
-			p.PreferJoinType&(h.PreferMergeJoin|h.PreferHashJoin) != 0 {
+		// HASH_JOIN_BUILD and HASH_JOIN_PROBE ask for a hash join as well.
+		const otherJoinMethods = h.PreferMergeJoin | h.PreferHashJoin |
+			h.PreferLeftAsHJBuild | h.PreferRightAsHJBuild | h.PreferLeftAsHJProbe | h.PreferRightAsHJProbe
+		if prop.IndexJoinProp != nil || prop.IsFlashProp() || p.IsNAAJ() || p.PreferJoinType&otherJoinMethods != 0 {
 			return nil, true, nil
 		}
 		orderedJoins := make([]base.PhysicalPlan, 0, 4)

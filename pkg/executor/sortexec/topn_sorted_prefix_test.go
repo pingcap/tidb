@@ -87,4 +87,46 @@ func TestTopNOverSortedPrefix(t *testing.T) {
 			tk.MustQuery(sorted).Check(expected)
 		}
 	}
+
+	// A hint for a hash join is followed when the order has the NULLs last, which a hash join does not keep.
+	for _, hint := range []string{"hash_join(t, u)", "hash_join_build(u)", "hash_join_probe(u)", "hash_join_build(t)", "hash_join_probe(t)"} {
+		for _, orderBy := range []string{"isnull(t.a), t.a, t.b, t.id", "t.a, t.b, t.id"} {
+			hinted := fmt.Sprintf("select /*+ %s */ t.id, t.a, t.b from t join u on u.t_id = t.id order by %s limit 30", hint, orderBy)
+			tk.MustHavePlan(hinted, "HashJoin")
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+		}
+	}
+
+	// One value of the sorted prefix has most of the rows: all of them tie with the last needed row and
+	// are read, but only the rows of the result are kept.
+	tk.MustExec("create table skew (id int primary key, a int, b int, pad varchar(100), key ia(a))")
+	rows = rows[:0]
+	for id := 1; id <= 20000; id++ {
+		a := 0
+		if id%100 == 0 {
+			a = id
+		}
+		rows = append(rows, fmt.Sprintf("(%d, %d, %d, '%s')", id, a, id*7919%20011, strings.Repeat("x", 100)))
+	}
+	tk.MustExec("insert into skew values " + strings.Join(rows, ","))
+	tk.MustExec("analyze table skew all columns")
+	for _, query := range []string{
+		"select %s id, a, b, pad from skew order by a, b, id limit 10",
+		"select %s id, a, b, pad from skew order by a, b desc, id limit 10 offset 500",
+		"select %s id, a, b, pad from skew order by a, b, id desc limit 300 offset 100",
+	} {
+		sorted := fmt.Sprintf(query, "/*+ use_index(skew, ia) */")
+		tk.MustQuery(sorted).Check(tk.MustQuery(fmt.Sprintf(query, "/*+ ignore_index(skew, ia) */")).Rows())
+		found := false
+		for _, row := range tk.MustQuery("explain analyze " + sorted).Rows() {
+			if !strings.Contains(row[0].(string), "TopN") {
+				continue
+			}
+			found = true
+			require.Contains(t, row[6], "sorted_prefix", "%v", row)
+			// Keeping the 19800 rows of a = 0 takes more than 3 MB.
+			require.True(t, strings.HasSuffix(row[7].(string), " KB"), "%v", row)
+		}
+		require.True(t, found, sorted)
+	}
 }
