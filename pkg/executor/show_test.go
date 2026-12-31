@@ -189,9 +189,14 @@ func TestShow(t *testing.T) {
 }
 
 func TestAdminShowSlowIARemoteReadStats(t *testing.T) {
+	// A startup rollback can qualify under the previous threshold and reach
+	// the recent queue after the fixtures.
+	setSlowLogThreshold(t, 5*time.Minute)
+	t.Run("threshold before domain startup", func(t *testing.T) {
+		require.Equal(t, uint64(300000), slowLogThresholdMillis())
+	})
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("set tidb_slow_log_threshold=300000")
 
 	iaDetail := execdetails.ExecDetails{CopExecDetails: execdetails.CopExecDetails{
 		ScanDetail: &tikvutil.ScanDetail{
