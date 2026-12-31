@@ -1047,13 +1047,11 @@ pub struct Session {
     prepared_params: Option<Arc<[Datum]>>,
     /// Go's `sessionBindingHandle` (`pkg/bindinfo/session_handle.go`): the
     /// SQL bindings created with `CREATE [SESSION] BINDING`. Session-scoped
-    /// and unshared. Cluster GLOBAL bindings use the node cache below.
+    /// and unshared.
     session_bindings: binding::SessionBindings,
-    /// Where Go's global binding handle comes from (see
-    /// [`crate::binding_arm::GlobalBindingSource`]).
-    global_binding_source: crate::binding_arm::GlobalBindingSource,
-    /// Independent transaction owner for cluster global-binding commands.
-    global_binding_writer: Option<Arc<dyn crate::binding_arm::GlobalBindingWriter>>,
+    /// Go `domain.GetDomain(sctx).BindingHandle()`, read at each use: empty
+    /// while the domain starts, when no global binding matches.
+    global_binding_slot: tidb_domain_core::domain::BindingHandleSlot,
     /// Go's `DefaultExprPushDownBlacklist` and
     /// `DefaultDisabledLogicalRulesList`, published by `ADMIN RELOAD` and
     /// empty until then -- so an `INSERT` into `mysql.expr_pushdown_blacklist`
@@ -1373,8 +1371,7 @@ impl Session {
             protocol_session_states: Default::default(),
             prepared_params: None,
             session_bindings: binding::SessionBindings::default(),
-            global_binding_source: crate::binding_arm::GlobalBindingSource::Storage,
-            global_binding_writer: None,
+            global_binding_slot: Default::default(),
             pushdown_blacklists: blacklist::PushdownBlacklists::default(),
             client_local_file_reader: None,
             stmt_ctx_shared: Arc::default(),
@@ -1523,7 +1520,6 @@ mod tiflash_cluster;
 mod execute_prepared;
 mod field_list;
 mod prepare_build;
-pub use binding_arm::GlobalBindingWriter;
 use tidb_executor::blacklist;
 /// Go `pkg/testkit` for this crate's tests and its integration suites.
 #[cfg(any(test, feature = "testkit"))]

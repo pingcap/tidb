@@ -4232,13 +4232,10 @@ fn locking_point_reads_in_a_transaction_plan_as_point_get_with_lock() {
     session.node_conn().control_transaction("ROLLBACK").unwrap();
 }
 
-/// The binding maintenance loop commits its GC through a session on its own
-/// thread, waiting out a conflicting lock. On a default 2 MB thread stack that
-/// commit overflowed at the first GC tick (300 s) of the `imdbload` corpus
-/// topic, whose region-retry nesting this test does not reproduce; the topic
-/// is the reproducer, and this pins the GC path end to end on the worker.
+/// The bindings' GC waits out a transaction that holds a deleted binding's
+/// row.
 #[test]
-fn binding_gc_commits_on_the_maintenance_thread() {
+fn binding_gc_waits_for_a_held_row() {
     if tidb_intest::isolate_process_globals() {
         return;
     }
@@ -4262,32 +4259,17 @@ fn binding_gc_commits_on_the_maintenance_thread() {
         &mut holder,
         "SELECT * FROM mysql.bind_info WHERE status = 'deleted' FOR UPDATE",
     );
-    let bindings = Arc::clone(stack.factory.binding_handle().expect("binding cache"));
-    let long = Duration::from_secs(3600);
-    let worker = tidb_bindinfo::cluster_binding_seam::BindingReloader::spawn(
-        bindings,
-        [long, Duration::from_millis(1), long],
-        move || long,
-    )
-    .expect("binding worker");
-    tidb_goruntime::proc::sleep(Duration::from_millis(300));
-    holder.node_conn().control_transaction("COMMIT").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let left = rows(
-            &mut session,
-            "SELECT count(*) FROM mysql.bind_info WHERE status = 'deleted'",
-        );
-        if left == vec![vec![Datum::Int(0)]] {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the maintenance thread never collected the deleted binding: {left:?}"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
-    drop(worker);
+    let bindings = stack.factory.binding_handle().expect("binding handle");
+    tidb_goruntime::thread::scope(|scope| {
+        let gc = scope.spawn(|| bindings.gc_binding());
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
+        holder.node_conn().control_transaction("COMMIT").unwrap();
+        gc.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        rows(&mut session, "SELECT count(*) FROM mysql.bind_info WHERE status = 'deleted'"),
+        [[Datum::Int(0)]]
+    );
 }
 
 /// Go rolls back a transaction whose COMMIT fails: the client sees the

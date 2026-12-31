@@ -993,22 +993,20 @@ fn binding_maintenance_preserves_usage_and_collects_tombstones_without_writes() 
         "SELECT * FROM test.binding_maintenance WHERE v=10",
     );
     let bindings = stack.factory.binding_handle().unwrap();
-    let owner = bindings.cache().load();
-    let binding = owner
+    let binding = bindings
         .get_all_bindings()
         .into_iter()
-        .find(|b| b.usage_snapshot().last_used_at.is_some())
+        .find(|b| b.last_used_at().is_some())
         .expect("matching records shared usage");
-    let digest = binding.usage_snapshot().sql_digest;
-    bindings.reload(false).unwrap();
-    assert!(Arc::ptr_eq(&owner, &bindings.cache().load()));
-    assert!(Arc::ptr_eq(&binding, &owner.get_binding(&digest).unwrap()));
+    let digest = binding.sql_digest.clone();
+    bindings.load_from_storage_to_cache(false, false).unwrap();
+    assert!(Arc::ptr_eq(&binding, &bindings.get_binding(&digest).unwrap()));
     rows(&mut session, "SET GLOBAL tidb_enable_binding_usage=OFF");
-    bindings.write_usage().unwrap();
-    assert!(binding.usage_snapshot().last_saved_at.is_none());
+    bindings.update_binding_usage_info_to_storage().unwrap();
+    assert!(binding.last_saved_at().is_none());
     rows(&mut session, "SET GLOBAL tidb_enable_binding_usage=ON");
-    bindings.write_usage().expect("usage storage transaction");
-    assert!(binding.usage_snapshot().last_saved_at.is_some());
+    bindings.update_binding_usage_info_to_storage().expect("usage storage transaction");
+    assert!(binding.last_saved_at().is_some());
     assert_eq!(displayed(rows(&mut session, &format!("SELECT last_used_date IS NOT NULL FROM mysql.bind_info WHERE sql_digest='{digest}'"))), [["1"]]);
     rows(&mut session, "INSERT INTO mysql.bind_info (original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest) VALUES ('aged binding', 'SELECT 1', 'test', 'deleted', '2001-01-01 00:00:00', '2001-01-01 00:00:00', 'utf8mb4', 'utf8mb4_bin', 'manual', 'aged_binding_maintenance')");
     rows(&mut session, "INSERT INTO mysql.bind_info (original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest) VALUES ('young binding', 'SELECT 1', 'test', 'deleted', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'utf8mb4', 'utf8mb4_bin', 'manual', 'young_binding_maintenance')");
@@ -1019,7 +1017,7 @@ fn binding_maintenance_preserves_usage_and_collects_tombstones_without_writes() 
         )),
         [["1"]]
     );
-    bindings.gc().expect("owner GC independent of writes");
+    bindings.gc_binding().expect("owner GC independent of writes");
     assert_eq!(
         displayed(rows(
             &mut session,

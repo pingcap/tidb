@@ -12,86 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/bindinfo`, covering the single file `utils.go`.
+//! Go `pkg/bindinfo/utils.go`: how this package runs SQL on the domain's
+//! pooled sessions, the SQL text stored as a binding
+//! ([`generate_binding_sql`]), and the reads of `mysql.bind_info` and its
+//! last-used times' writes. Its `getBindingPlanDigest` is in
+//! [`crate::binding_auto`].
 //!
-//! This module supplies storage helpers, not complete-package acceptance of
-//! `pkg/bindinfo`. The maintained server binding owner calls these helpers
-//! through independent internal sessions.
+//! Where Go measures a restored `WITH` clause to find the query after it,
+//! [`generate_binding_sql`] looks for the first `SELECT` outside parentheses
+//! and quotes, which is the same place: every CTE body is parenthesised.
 //!
-//! # What this file is
-//!
-//! `utils.go` is the storage-facing half of the binding subsystem: it turns a
-//! statement plus a hint string into the SQL text that gets STORED as a
-//! binding ([`generate_binding_sql`]), reads bindings back out of
-//! `mysql.bind_info` ([`read_bindings_from_storage`],
-//! [`new_binding_from_storage`]), and writes each binding's last-used
-//! timestamp back ([`update_binding_usage_info_to_storage`]).
-//!
-//! The one genuinely tricky piece is [`generate_binding_sql`]: the hint has to
-//! be spliced into the RESTORED text at the right keyword, and for a `WITH`
-//! query the right keyword is the first `SELECT` *after* the CTE prefix, not
-//! the one inside it.
-//!
-//! # Boundaries
-//!
-//! Everything `utils.go` does against a session is funnelled through one
-//! narrow trait, [`InternalSqlRunner`], which stands in for four Go seams:
-//!
-//! * `// boundary:` `pkg/sessionctx.Context` -- its `GetSQLExecutor()`,
-//!   `GetRestrictedSQLExecutor()` and `StmtCtx.AffectedRows()`, which Go's
-//!   [`exec`] (line 74) and [`exec_rows`] (line 80) run on.
-//! * `// boundary:` `pkg/planner/core/resolve.ResultField` -- `execRows`
-//!   returns `(rows, fields, err)` and no caller in this file reads `fields`,
-//!   so the field list is dropped.
-//! * `// boundary:` `pkg/util/chunk.Row` -- a storage row becomes
-//!   `&[tidb_datatype::Datum]`, read through [`tidb_datatype::Datum::text`], which is
-//!   what [`crate::Session`]'s own `mysql.bind_info` reader already uses.
-//! * `// boundary:` `pkg/util.DestroyableSessionPool` -- `callWithSCtx`
-//!   (line 41) borrows a session, optionally wraps it in a pessimistic
-//!   transaction, and destroys rather than recycles it on error. This tier has
-//!   runner owns an independent server session, discarded after the operation;
-//!   [`call_with_runner`] supplies `BEGIN PESSIMISTIC` / `COMMIT` / `ROLLBACK`.
-//!
-//! # Narrowings
-//!
-//! * **`hint.HintsSet` / `hint.BindHint`** resolve to the canonical
-//!   [`tidb_hint`] package port rather than a session-owned copy.
-//! * **`RestoreDBForBinding` (`binding.go:464`)** is
-//!   [`crate::binding::restore_with_default_db`] -- already ported, reused
-//!   rather than duplicated. Go passes `node.Text()` so its `SimpleCases` fast
-//!   path can echo the user's own spelling; this AST does not retain raw text,
-//!   so the full-restore path always runs.
-//! * **The `WITH` branch of `GenerateBindingSQL` (lines 112-125).** Go
-//!   restores the `With` clause on its own to learn where it ends, then
-//!   replaces the first `SELECT` after that offset.
-//!   `tidb_ast::WithClause`'s restore is `pub(crate)` and unreachable from
-//!   here, so this port instead splices at the first `SELECT` that is at paren
-//!   depth zero and outside any quoted token -- the same position, since every
-//!   CTE body is parenthesised. The non-`WITH` branches keep Go's own naive
-//!   `strings.Index`, verbatim.
-//! * **`Binding.PlanDigest` and `Binding.UsageInfo`.** [`Binding`] retains the
-//!   plan digest and shared usage timestamps. The writer snapshots these into
-//!   [`UsageInfo`] records and acknowledges each committed batch; the
-//!   server owner applies acknowledgements back to the retained bindings.
-//! * **`Binding.Status` / `Binding.Source` are `&'static str`** in this crate,
-//!   so a storage row carrying an unrecognised status is SKIPPED (Go keeps the
-//!   raw text) and an unrecognised source falls back to `manual`. This matches
-//!   [`crate::Session`]'s existing `mysql.bind_info` loader.
-//! * **`time.Since`** becomes an explicit `now` parameter on
-//!   [`should_update_binding`] and [`update_binding_usage_info_to_storage`],
-//!   so the interval rule is testable without a clock.
-//! * **`%?`** is kept verbatim in the generated SQL, bound by the executor
-//!   as Go's `ParseWithParams` binds it.
-//! * **`bindingLogger()`** (line 87) and every `zap` call are dropped by name;
-//!   this workspace has no structured logger at this seam. `terror.Log` on the
-//!   rollback error is dropped with it.
-//! * **`intest.Assert`** is dropped; the assertion it makes (a batched usage
-//!   record always has a `LastUsedAt`) is a type invariant here instead.
-//!
-//! `getBindingPlanDigest` (lines 316-347) and `hasParam` (`binding.go:560`),
-//! reached only from `EXPLAIN EXPLORE`, are in [`crate::binding_auto`] and
-//! [`crate::binding_plan_generation`].
+//! `Binding.Status` and `Binding.Source` are `&'static str`: a stored row of
+//! an unknown status is skipped and an unknown source becomes `manual`,
+//! where Go keeps the text.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -99,53 +34,36 @@ use tidb_ast::{DmlStmt, QueryStmt, Stmt};
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use tidb_sqlescape::SqlArg;
-use tidb_sqlexec::{RestrictedSqlExecutor, SqlExecutor};
+use tidb_syssession::GetSessionVars as _;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tikv_client::trace::TraceContext;
 use tikv_client::util::with_internal_source_type;
 
 use crate::binding::{Binding, STATUS_DISABLED, STATUS_ENABLED, STATUS_USING};
+use crate::binding_handle::{BindingSessionContext, BindingSessionPool, BUILTIN_PSEUDO_SQL_4_BIND_LOCK};
 use tidb_hint::HintsSet;
 use tidb_hack::go_to_lower;
 
-/// Go `bindinfo.BuiltinPseudoSQL4BindLock` (`binding_handle.go:34`). Declared
-/// in another file of the package; inlined here because
-/// [`read_bindings_from_storage`] compares against it.
-pub const BUILTIN_PSEUDO_SQL_4_BIND_LOCK: &str = "builtin_pseudo_sql_for_bind_lock";
+/// Go `UpdateBindingUsageInfoBatchSize`: how many bindings' usage one
+/// transaction writes.
+static UPDATE_BINDING_USAGE_INFO_BATCH_SIZE: AtomicUsize = AtomicUsize::new(100);
 
-/// Go `bindinfo.LockBindInfoSQL` (`binding_handle.go:37`), issued by
-/// `lockBindInfoTable` (`binding_operator.go:267`) -- both in other files of
-/// the package, inlined here because this file's usage writer calls them.
-pub const LOCK_BIND_INFO_SQL: &str =
-    "UPDATE mysql.bind_info SET source= 'builtin' WHERE original_sql= 'builtin_pseudo_sql_for_bind_lock'";
+/// Go `MaxWriteInterval`, in microseconds: how long a binding may go unsaved
+/// before a use forces a write.
+static MAX_WRITE_INTERVAL: AtomicU64 = AtomicU64::new(6 * 60 * 60 * 1_000_000);
 
-/// Go `UpdateBindingUsageInfoBatchSize` (line 175).
-pub const UPDATE_BINDING_USAGE_INFO_BATCH_SIZE: usize = 100;
+/// Sets Go `UpdateBindingUsageInfoBatchSize`, as Go's tests do.
+pub fn set_update_binding_usage_info_batch_size(size: usize) {
+    UPDATE_BINDING_USAGE_INFO_BATCH_SIZE.store(size, Ordering::Relaxed);
+}
 
-/// Go `MaxWriteInterval` (line 177): how long a binding may go unsaved before
-/// a use forces a write.
-pub const MAX_WRITE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Sets Go `MaxWriteInterval`, as Go's tests do.
+pub fn set_max_write_interval(interval: Duration) {
+    MAX_WRITE_INTERVAL.store(interval.as_micros() as u64, Ordering::Relaxed);
+}
 
 /// The columns `readBindingsFromStorage` selects (line 146), in order.
 pub const BINDING_STORAGE_COLUMNS: &str = "original_sql, bind_sql, default_db, status, create_time,\n       update_time, charset, collation, source, sql_digest, plan_digest";
-
-/// Go `sessionctx.Context` as `utils.go` reaches it: its two SQL executors
-/// and `GetSessionVars().StmtCtx.AffectedRows()`.
-pub trait InternalSqlRunner {
-    /// Go `GetSQLExecutor()`.
-    fn get_sql_executor(&self) -> &dyn SqlExecutor;
-
-    /// Go `GetRestrictedSQLExecutor()`.
-    fn get_restricted_sql_executor(&self) -> &dyn RestrictedSqlExecutor;
-
-    /// Go `GetSessionVars().StmtCtx.AffectedRows()` of the last statement.
-    fn affected_rows(&self) -> u64;
-
-    /// Go `SessionVars.UsePlanBaselines`.
-    fn use_plan_baselines(&self) -> bool;
-
-    /// Sets `SessionVars.UsePlanBaselines`.
-    fn set_use_plan_baselines(&mut self, enabled: bool);
-}
 
 /// Go `bindingLogger`.
 pub(crate) fn binding_logger() -> tidb_logutil::Logger {
@@ -157,36 +75,31 @@ fn bind_info_ctx() -> TraceContext {
     with_internal_source_type(&TraceContext::new(), tidb_kv::INTERNAL_TXN_BIND_INFO)
 }
 
-/// Go `exec` (line 74): `GetSQLExecutor().ExecuteInternal(ctx, sql,
-/// args...)`. Its record set is drained and closed, and the statement's
-/// affected-row count -- what the callers read next -- answered.
+/// Go `exec`: `GetSQLExecutor().ExecuteInternal(ctx, sql, args...)`. Its
+/// record set is drained and closed, and the statement's affected-row count
+/// -- what the callers read next -- answered.
 ///
 /// # Errors
 ///
 /// The statement's error.
-pub fn exec<R: InternalSqlRunner + ?Sized>(
-    sctx: &R,
-    sql: &str,
-    args: &[SqlArg<'_>],
-) -> Result<u64, DriverError> {
-    tidb_sqlexec::exec_sql(&bind_info_ctx(), sctx.get_sql_executor(), sql, args)
+pub(crate) fn exec(sctx: &dyn BindingSessionContext, sql: &str, args: &[SqlArg<'_>]) -> Result<u64, DriverError> {
+    tidb_sqlexec::exec_sql(&bind_info_ctx(), &*sctx.sql_executor(), sql, args)
         .map_err(tidb_driver_error::sql_exec_driver_error)?;
     Ok(sctx.affected_rows())
 }
 
-/// Go `execRows` (line 80): `GetRestrictedSQLExecutor().ExecRestrictedSQL`
-/// with `ExecOptionUseCurSession`; no caller in this package reads the
-/// fields.
+/// Go `execRows`: `GetRestrictedSQLExecutor().ExecRestrictedSQL` with
+/// `ExecOptionUseCurSession`; no caller in this package reads the fields.
 ///
 /// # Errors
 ///
 /// The statement's error.
-pub fn exec_rows<R: InternalSqlRunner + ?Sized>(
-    sctx: &R,
+pub(crate) fn exec_rows(
+    sctx: &dyn BindingSessionContext,
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    sctx.get_restricted_sql_executor()
+    sctx.restricted_sql_executor()
         .exec_restricted_sql(
             &bind_info_ctx(),
             &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
@@ -197,33 +110,67 @@ pub fn exec_rows<R: InternalSqlRunner + ?Sized>(
         .map_err(tidb_driver_error::sql_exec_driver_error)
 }
 
-/// Go `callWithSCtx` (lines 41-71), minus the session pool.
+/// Go `callWithSCtx`: `f` on one of the pool's sessions, which goes back
+/// only when all succeeds. With `wrap_txn` it runs inside `BEGIN PESSIMISTIC`
+/// and is committed, or rolled back when it fails; the rollback's own error
+/// is dropped (Go `terror.Log`).
 ///
-/// With `wrap_txn` the body runs inside `BEGIN PESSIMISTIC` and is committed
-/// on success or rolled back on failure; the rollback's own error is
-/// swallowed, as Go swallows it into `terror.Log`.
-pub fn call_with_sctx<R, T>(
-    runner: &mut R,
+/// # Errors
+///
+/// No session could be got, the transaction's error, or `f`'s.
+pub(crate) fn call_with_sctx<T>(
+    s_pool: &BindingSessionPool,
     wrap_txn: bool,
-    body: impl FnOnce(&mut R) -> Result<T, DriverError>,
-) -> Result<T, DriverError>
-where
-    R: InternalSqlRunner + ?Sized,
-{
-    if !wrap_txn {
-        return body(runner);
-    }
-    exec(runner, "BEGIN PESSIMISTIC", &[])?;
-    match body(runner) {
-        Ok(value) => {
-            exec(runner, "COMMIT", &[])?;
-            Ok(value)
-        }
-        Err(err) => {
-            let _ = exec(runner, "ROLLBACK", &[]);
-            Err(err)
+    f: impl FnOnce(&dyn BindingSessionContext) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    struct Failed(DriverError);
+    impl From<tidb_syssession::SysSessionError> for Failed {
+        fn from(error: tidb_syssession::SysSessionError) -> Self {
+            Self(DriverError::Mysql(tidb_terror::MysqlError::unknown(String::from(error))))
         }
     }
+    let called = |sctx: &dyn BindingSessionContext| {
+        if !wrap_txn {
+            return f(sctx);
+        }
+        exec(sctx, "BEGIN PESSIMISTIC", &[])?;
+        match f(sctx) {
+            Ok(value) => exec(sctx, "COMMIT", &[]).map(|_| value),
+            Err(error) => {
+                let _ = exec(sctx, "ROLLBACK", &[]);
+                Err(error)
+            }
+        }
+    };
+    s_pool.call_or_destroy(|sctx| called(sctx).map_err(Failed)).map_err(|Failed(error)| error)
+}
+
+/// `f` with Go `vars.UsePlanBaselines = false`, which its `defer` puts back.
+pub(crate) fn without_plan_baselines<T>(sctx: &dyn BindingSessionContext, f: impl FnOnce() -> T) -> T {
+    let set = |enabled: bool| {
+        sctx.session_vars(|vars| {
+            let previous = vars.use_plan_baselines();
+            vars.set_use_plan_baselines(enabled);
+            Ok::<_, tidb_sqlexec::SqlExecError>(previous)
+        })
+        .unwrap_or(enabled)
+    };
+    let use_plan_baselines = set(false);
+    let answer = f();
+    set(use_plan_baselines);
+    answer
+}
+
+/// `f` with Go `vars.CurrentDB = db`, which its `defer` puts back.
+pub(crate) fn with_current_db<T>(sctx: &dyn BindingSessionContext, db: &str, f: impl FnOnce() -> T) -> T {
+    let set = |db: String| {
+        sctx.session_vars(|vars| Ok::<_, tidb_sqlexec::SqlExecError>(std::mem::replace(&mut vars.current_db, db)))
+            .unwrap_or_default()
+    };
+    let current_db = set(db.to_owned());
+    let answer = f();
+    set(current_db);
+    answer
 }
 
 /// Go `GenerateBindingSQL` (lines 91-143): the statement's own hints are
@@ -372,23 +319,17 @@ pub fn read_bindings_sql(condition: &str) -> String {
 /// # Errors
 ///
 /// The read's failure, or `check`'s of a binding that is not deleted.
-pub fn read_bindings_from_storage<R>(
-    runner: &mut R,
+pub(crate) fn read_bindings_from_storage(
+    s_pool: &BindingSessionPool,
     mut check: Option<&mut dyn FnMut(&Binding) -> Result<(), DriverError>>,
     condition: &str,
     args: &[SqlArg<'_>],
-) -> Result<Vec<Binding>, DriverError>
-where
-    R: InternalSqlRunner + ?Sized,
-{
-    let sql = read_bindings_sql(condition);
-    call_with_sctx(runner, false, |runner| {
-        let rows = exec_rows(runner, &sql, args)?;
+) -> Result<Vec<Binding>, DriverError> {
+    call_with_sctx(s_pool, false, |sctx| {
+        let rows = exec_rows(sctx, &read_bindings_sql(condition), args)?;
         let mut bindings = Vec::with_capacity(rows.len());
         for row in &rows {
-            if row.first().and_then(Datum::text).as_deref()
-                == Some(BUILTIN_PSEUDO_SQL_4_BIND_LOCK)
-            {
+            if row.first().and_then(Datum::text).as_deref() == Some(BUILTIN_PSEUDO_SQL_4_BIND_LOCK) {
                 continue;
             }
             let Some(mut binding) = new_binding_from_storage(row) else {
@@ -399,13 +340,11 @@ where
                 check(&binding)?;
             }
             let prepared = crate::binding_plan_generation::prepare_hints(&mut binding, &mut |sql| {
-                crate::binding_plan_generation::check_binding_validation(runner, sql)
+                crate::binding_plan_generation::check_binding_validation(sctx, sql)
             });
             if let Err(error) = prepared {
-                binding_logger().warn(
-                    "failed to generate bind record from data row",
-                    &[tidb_logutil::zap_error(error)],
-                );
+                binding_logger()
+                    .warn("failed to generate bind record from data row", &[tidb_logutil::zap_error(error)]);
                 continue;
             }
             bindings.push(binding);
@@ -459,24 +398,10 @@ pub fn binding_source(source: &str) -> &'static str {
     }
 }
 
-/// One binding's usage counters, Go's `Binding.UsageInfo` (`binding.go:117`)
-/// lifted out of the binding -- see the module narrowings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageInfo {
-    /// Go `Binding.SQLDigest`.
-    pub sql_digest: String,
-    /// Go `Binding.PlanDigest`; `""` means the stored column is `NULL`.
-    pub plan_digest: String,
-    /// Go `UsageInfo.LastUsedAt`: `None` when the binding was never used.
-    pub last_used_at: Option<DateTime<Utc>>,
-    /// Go `UsageInfo.LastSavedAt`: `None` when it was never written back.
-    pub last_saved_at: Option<DateTime<Utc>>,
-}
-
-/// Go `shouldUpdateBinding` (lines 216-224).
+/// Go `shouldUpdateBinding`.
 ///
 /// A binding that has never been saved is always written. Otherwise it is
-/// written only once [`MAX_WRITE_INTERVAL`] has passed since the last save AND
+/// written only once Go's `MaxWriteInterval` has passed since the last save AND
 /// it has been used in between.
 #[must_use]
 pub fn should_update_binding(
@@ -492,286 +417,119 @@ pub fn should_update_binding(
         .signed_duration_since(last_saved)
         .to_std()
         .unwrap_or_default();
-    elapsed >= MAX_WRITE_INTERVAL && last_used > last_saved
+    elapsed >= Duration::from_micros(MAX_WRITE_INTERVAL.load(Ordering::Relaxed)) && last_used > last_saved
 }
 
-/// One row of a usage-write batch: Go passes whole `*Binding`s, but the
-/// statements only ever read these three values off them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UsageWrite {
-    sql_digest: String,
-    plan_digest: String,
-    last_used: DateTime<Utc>,
-}
-
-/// Go `updateBindingUsageInfoToStorage` (lines 180-214): batches the bindings
-/// that are due a write and flushes every
-/// [`UPDATE_BINDING_USAGE_INFO_BATCH_SIZE`] of them.
+/// Go `updateBindingUsageInfoToStorage`: writes the last-used time of the
+/// bindings that are due a write, Go's `UpdateBindingUsageInfoBatchSize` in a
+/// transaction.
 ///
-/// Returns Go's `cnt`, which there only feeds a log line. Bindings that were
-/// written have their `last_saved_at` advanced to `now`, as Go's
-/// `UpdateLastSavedAt` does.
-pub fn update_binding_usage_info_to_storage<R>(
-    runner: &mut R,
-    usages: &mut [UsageInfo],
-    now: DateTime<Utc>,
-) -> Result<usize, DriverError>
-where
-    R: InternalSqlRunner + ?Sized,
-{
-    let mut to_write: Vec<usize> = Vec::with_capacity(UPDATE_BINDING_USAGE_INFO_BATCH_SIZE);
-    let mut count = 0usize;
-    for index in 0..usages.len() {
-        let Some(last_used) = usages[index].last_used_at else {
-            continue;
-        };
-        if should_update_binding(now, usages[index].last_saved_at, last_used) {
-            to_write.push(index);
-            count += 1;
-        }
-        if to_write.len() == UPDATE_BINDING_USAGE_INFO_BATCH_SIZE {
-            flush_usage_batch(runner, usages, &to_write, now)?;
-            for index in to_write.drain(..) {
-                usages[index].last_saved_at = Some(now);
+/// # Errors
+///
+/// The first failing batch's; the batches before it stay written.
+pub(crate) fn update_binding_usage_info_to_storage(
+    s_pool: &BindingSessionPool,
+    bindings: &[Arc<Binding>],
+) -> Result<(), DriverError> {
+    let (begin, now) = (std::time::Instant::now(), Utc::now());
+    let batch_size = UPDATE_BINDING_USAGE_INFO_BATCH_SIZE.load(Ordering::Relaxed);
+    let (mut to_write, mut count) = (Vec::with_capacity(batch_size), 0_i64);
+    let written = (|| {
+        for binding in bindings {
+            let Some(last_used) = binding.last_used_at() else {
+                continue;
+            };
+            if should_update_binding(now, binding.last_saved_at(), last_used) {
+                to_write.push(&**binding);
+                count += 1;
+            }
+            if to_write.len() == batch_size {
+                update_binding_usage_info_to_storage_internal(s_pool, &to_write)?;
+                to_write.clear();
             }
         }
-    }
-    if !to_write.is_empty() {
-        flush_usage_batch(runner, usages, &to_write, now)?;
-        for index in to_write.drain(..) {
-            usages[index].last_saved_at = Some(now);
+        if to_write.is_empty() {
+            return Ok(());
         }
+        update_binding_usage_info_to_storage_internal(s_pool, &to_write)
+    })();
+    if count > 0 {
+        binding_logger().info(
+            "update binding usage info to storage",
+            &[
+                tidb_log::Field::new("count", tidb_log::Value::I64(count)),
+                tidb_log::Field::duration("duration", begin.elapsed()),
+            ],
+        );
     }
-    Ok(count)
+    written
 }
 
-/// Go `updateBindingUsageInfoToStorageInternal` (lines 226-254).
-fn flush_usage_batch<R>(
-    runner: &mut R,
-    usages: &[UsageInfo],
-    batch: &[usize],
-    now: DateTime<Utc>,
-) -> Result<(), DriverError>
-where
-    R: InternalSqlRunner + ?Sized,
-{
-    let writes: Vec<UsageWrite> = batch
-        .iter()
-        .map(|&index| UsageWrite {
-            sql_digest: usages[index].sql_digest.clone(),
-            plan_digest: usages[index].plan_digest.clone(),
-            last_used: usages[index].last_used_at.unwrap_or(now),
-        })
-        .collect();
-    call_with_sctx(runner, true, |runner| {
-        exec(runner, LOCK_BIND_INFO_SQL, &[])?;
+/// Go `updateBindingUsageInfoToStorageInternal`.
+fn update_binding_usage_info_to_storage_internal(
+    s_pool: &BindingSessionPool,
+    bindings: &[&Binding],
+) -> Result<(), DriverError> {
+    call_with_sctx(s_pool, true, |sctx| {
+        crate::binding_operator::lock_bind_info_table(sctx)?;
         // "lockBindInfoTable is to prefetch the rows and lock them, it is good
         // for performance when there are many bindings to update with multi
         // tidb nodes."
-        exec(runner, &add_lock_for_binds_sql(&writes), &[])?;
-        for write in &writes {
-            let last_used = format_last_used(write.last_used);
-            exec(
-                runner,
-                &save_binding_usage_sql(&write.plan_digest),
-                &[SqlArg::from(last_used.as_str()), SqlArg::from(write.sql_digest.as_str())],
-            )?;
+        add_lock_for_binds(sctx, bindings)?;
+        for binding in bindings {
+            let last_used = binding.last_used_at().expect("a binding due a write was used");
+            save_binding_usage(sctx, &binding.sql_digest, &binding.plan_digest, last_used)?;
         }
         Ok(())
-    })
+    })?;
+    let now = Utc::now();
+    for binding in bindings {
+        binding.update_last_saved_at(now);
+    }
+    Ok(())
 }
 
-/// Go `addLockForBinds` (lines 256-276).
-///
-/// Note the tuple ORDER: the `IN` list names `(plan_digest, sql_digest)` but
-/// each literal is built as `('<sqlDigest>', <planDigest>)`. That inversion is
-/// Go's, reproduced verbatim rather than "fixed" -- the statement exists to
-/// take locks, and correcting it here would make this port stop matching what
-/// TiDB actually sends.
-fn add_lock_for_binds_sql(writes: &[UsageWrite]) -> String {
-    let condition: Vec<String> = writes
+/// Go `addLockForBinds`. The `IN` list names `(plan_digest, sql_digest)` but
+/// each literal is `('<sqlDigest>', <planDigest>)`: Go's, kept.
+fn add_lock_for_binds(sctx: &dyn BindingSessionContext, bindings: &[&Binding]) -> Result<(), DriverError> {
+    let condition: Vec<String> = bindings
         .iter()
-        .map(|write| {
-            if write.plan_digest.is_empty() {
-                format!("('{}',NULL)", write.sql_digest)
+        .map(|binding| {
+            if binding.plan_digest.is_empty() {
+                format!("('{}',NULL)", binding.sql_digest)
             } else {
-                format!("('{}','{}')", write.sql_digest, write.plan_digest)
+                format!("('{}','{}')", binding.sql_digest, binding.plan_digest)
             }
         })
         .collect();
-    format!(
+    let lock_sql = format!(
         "select 1 from mysql.bind_info use index(digest_index) where (plan_digest, sql_digest) in ({}) for update",
         condition.join(" , ")
-    )
+    );
+    exec(sctx, &lock_sql, &[]).map(drop)
 }
 
-/// Go `saveBindingUsage`'s statement (lines 278-292). The `plan_digest`
-/// predicate is `IS NULL` for an empty digest and an inline literal otherwise,
-/// exactly as Go builds it.
-#[must_use]
-pub fn save_binding_usage_sql(plan_digest: &str) -> String {
+/// Go `saveBindingUsage`.
+fn save_binding_usage(
+    sctx: &dyn BindingSessionContext,
+    sql_digest: &str,
+    plan_digest: &str,
+    ts: DateTime<Utc>,
+) -> Result<(), DriverError> {
+    // Go `types.TimeFormat`.
+    let last_used_time = ts.format("%Y-%m-%d %H:%M:%S").to_string();
     let mut sql = "UPDATE mysql.bind_info USE INDEX(digest_index) SET last_used_date = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE) WHERE sql_digest = %?".to_owned();
     if plan_digest.is_empty() {
         sql.push_str(" AND plan_digest IS NULL");
     } else {
         sql.push_str(&format!(" AND plan_digest = '{plan_digest}'"));
     }
-    sql
-}
-
-/// Go `ts.UTC().Format(types.TimeFormat)` (line 279); `types.TimeFormat` is
-/// `time.DateTime`, i.e. `2006-01-02 15:04:05`.
-#[must_use]
-pub fn format_last_used(ts: DateTime<Utc>) -> String {
-    ts.format("%Y-%m-%d %H:%M:%S").to_string()
+    exec(sctx, &sql, &[SqlArg::from(last_used_time.as_str()), SqlArg::from(sql_digest)]).map(drop)
 }
 
 #[cfg(test)]
 mod tests {
-    use tidb_goruntime::sync::Mutex;
-
     use super::*;
-
-    /// A recording runner for checking storage statements and transaction order.
-    #[derive(Default)]
-    struct RecordingRunner {
-        statements: Mutex<Vec<String>>,
-        rows: Vec<Vec<Datum>>,
-        /// The `exec` statements failing from this count on, when set.
-        fail_usage_from: Option<usize>,
-        usage_updates: Mutex<usize>,
-    }
-
-    fn rendered(sql: &str, args: &[SqlArg<'_>]) -> String {
-        let args: Vec<String> = args
-            .iter()
-            .map(|arg| match arg {
-                SqlArg::String(text) => String::from_utf8_lossy(text).into_owned(),
-                other => panic!("bindinfo binds strings, not {other:?}"),
-            })
-            .collect();
-        if args.is_empty() {
-            sql.to_owned()
-        } else {
-            format!("{sql} :: [{}]", args.join(", "))
-        }
-    }
-
-    impl InternalSqlRunner for RecordingRunner {
-        fn get_sql_executor(&self) -> &dyn SqlExecutor {
-            self
-        }
-
-        fn get_restricted_sql_executor(&self) -> &dyn RestrictedSqlExecutor {
-            self
-        }
-
-        fn affected_rows(&self) -> u64 {
-            1
-        }
-
-        fn use_plan_baselines(&self) -> bool {
-            true
-        }
-
-        fn set_use_plan_baselines(&mut self, _enabled: bool) {}
-    }
-
-    impl SqlExecutor for RecordingRunner {
-        fn execute(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            _sql: &str,
-        ) -> tidb_sqlexec::Result<Vec<Box<dyn tidb_sqlexec::RecordSet>>> {
-            unreachable!("bindinfo runs ExecuteInternal")
-        }
-
-        fn execute_internal(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            sql: &str,
-            arguments: &[SqlArg<'_>],
-        ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-            if sql.starts_with("EXPLAIN FORMAT='hint'") {
-                return if sql.contains("nosuch") { Err("no such table".into()) } else { Ok(None) };
-            }
-            if sql.starts_with("UPDATE mysql.bind_info USE INDEX(digest_index) SET last_used_date") {
-                let mut updates = self.usage_updates.lock().unwrap();
-                *updates += 1;
-                if self.fail_usage_from.is_some_and(|from| *updates >= from) {
-                    return Err("second batch failed".into());
-                }
-            }
-            self.statements.lock().unwrap().push(rendered(sql, arguments));
-            Ok(None)
-        }
-
-        fn execute_stmt(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            _statement: &Stmt,
-        ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-            unreachable!("bindinfo runs ExecuteInternal")
-        }
-    }
-
-    impl RestrictedSqlExecutor for RecordingRunner {
-        fn parse_with_params(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            _sql: &str,
-            _arguments: &[SqlArg<'_>],
-        ) -> tidb_sqlexec::Result<Stmt> {
-            unreachable!("bindinfo runs ExecRestrictedSQL")
-        }
-
-        fn exec_restricted_stmt(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            _statement: &Stmt,
-            _options: &[tidb_sqlexec::OptionFuncAlias],
-        ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-            unreachable!("bindinfo runs ExecRestrictedSQL")
-        }
-
-        fn exec_restricted_sql(
-            &self,
-            _context: &dyn tidb_sqlexec::ExecutionContext,
-            options: &[tidb_sqlexec::OptionFuncAlias],
-            sql: &str,
-            _arguments: &[SqlArg<'_>],
-        ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-            // Go `execRows`' `ExecOptionUseCurSession`.
-            assert!(tidb_sqlexec::get_exec_option(options).use_cur_session);
-            self.statements.lock().unwrap().push(sql.to_owned());
-            Ok((self.rows.clone(), Vec::new()))
-        }
-    }
-
-    #[test]
-    fn later_usage_batch_failure_keeps_committed_batch_acknowledged() {
-        let now = Utc::now();
-        let mut usages = (0..101)
-            .map(|index| UsageInfo {
-                sql_digest: index.to_string(),
-                plan_digest: String::new(),
-                last_used_at: Some(now),
-                last_saved_at: None,
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            update_binding_usage_info_to_storage(
-                &mut RecordingRunner { fail_usage_from: Some(101), ..RecordingRunner::default() },
-                &mut usages,
-                now,
-            )
-                .is_err()
-        );
-        assert!(usages[..100]
-            .iter()
-            .all(|usage| usage.last_saved_at == Some(now)));
-        assert!(usages[100].last_saved_at.is_none());
-    }
 
     fn parse(sql: &str) -> Stmt {
         tidb_parser::parse(sql).expect("test SQL parses")
@@ -962,53 +720,7 @@ mod tests {
         assert!(new_binding_from_storage(&broken).is_none());
     }
 
-    /// New coverage: `readBindingsFromStorage` builds Go's statement and skips
-    /// the builtin lock row and the rows `prepareHints` refuses: a statement
-    /// that does not plan, and hints that are all invalid.
-    #[test]
-    fn read_bindings_from_storage_skips_the_lock_row() {
-        let row = |original_sql: &str, bind_sql: &str| -> Vec<Datum> {
-            [
-                original_sql,
-                bind_sql,
-                "test",
-                "enabled",
-                "2026-01-01 00:00:00.000000",
-                "2026-01-01 00:00:00.000000",
-                "utf8mb4",
-                "utf8mb4_bin",
-                "manual",
-                "digest-1",
-                "",
-            ]
-            .into_iter()
-            .map(|text| Datum::new_string_datum(text.to_owned()))
-            .collect()
-        };
-        let mut runner = RecordingRunner {
-            rows: vec![
-                row(BUILTIN_PSEUDO_SQL_4_BIND_LOCK, BUILTIN_PSEUDO_SQL_4_BIND_LOCK),
-                row("select * from `test` . `nosuch`", "SELECT * FROM `test`.`nosuch`"),
-                row("select * from `test` . `t2`", "SELECT /*+ non_exist_hint() */ * FROM `test`.`t2`"),
-                row("select * from `test` . `t`", "SELECT * FROM `test`.`t`"),
-            ],
-            ..RecordingRunner::default()
-        };
-
-        let bindings =
-            read_bindings_from_storage(&mut runner, None, "ORDER BY update_time, create_time", &[])
-                .unwrap();
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings[0].original_sql, "select * from `test` . `t`");
-        assert_eq!(
-            runner.statements.lock().unwrap().as_slice(),
-            [read_bindings_sql("ORDER BY update_time, create_time")]
-        );
-        // No transaction: Go passes wrapTxn=false here.
-        assert!(!runner.statements.lock().unwrap()[0].contains("BEGIN"));
-    }
-
-    /// New coverage: `shouldUpdateBinding`'s three branches (lines 216-224).
+    /// New coverage: `shouldUpdateBinding`'s three branches.
     #[test]
     fn should_update_binding_follows_the_write_interval() {
         let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
@@ -1034,119 +746,5 @@ mod tests {
             Some(boundary),
             boundary + chrono::TimeDelta::seconds(1)
         ));
-    }
-
-    /// New coverage: the usage writer's statement sequence, including the
-    /// pessimistic transaction wrapper and the inverted lock tuple.
-    #[test]
-    fn update_binding_usage_info_writes_the_go_statement_sequence() {
-        let now = DateTime::from_timestamp(1_767_225_600, 0).unwrap();
-        let mut usages = vec![
-            UsageInfo {
-                sql_digest: "sd1".to_owned(),
-                plan_digest: String::new(),
-                last_used_at: Some(now),
-                last_saved_at: None,
-            },
-            UsageInfo {
-                sql_digest: "sd2".to_owned(),
-                plan_digest: "pd2".to_owned(),
-                last_used_at: Some(now),
-                last_saved_at: None,
-            },
-            // Never used -> never written.
-            UsageInfo {
-                sql_digest: "sd3".to_owned(),
-                plan_digest: String::new(),
-                last_used_at: None,
-                last_saved_at: None,
-            },
-            // Saved a minute ago -> not due.
-            UsageInfo {
-                sql_digest: "sd4".to_owned(),
-                plan_digest: String::new(),
-                last_used_at: Some(now),
-                last_saved_at: Some(now - chrono::TimeDelta::minutes(1)),
-            },
-        ];
-
-        let mut runner = RecordingRunner::default();
-        let count = update_binding_usage_info_to_storage(&mut runner, &mut usages, now).unwrap();
-        assert_eq!(count, 2);
-
-        let last_used = format_last_used(now);
-        assert_eq!(last_used, "2026-01-01 00:00:00");
-        assert_eq!(
-            runner.statements.lock().unwrap().as_slice(),
-            [
-                "BEGIN PESSIMISTIC".to_owned(),
-                LOCK_BIND_INFO_SQL.to_owned(),
-                "select 1 from mysql.bind_info use index(digest_index) where (plan_digest, sql_digest) in (('sd1',NULL) , ('sd2','pd2')) for update".to_owned(),
-                format!("{} :: [{last_used}, sd1]", save_binding_usage_sql("")),
-                format!("{} :: [{last_used}, sd2]", save_binding_usage_sql("pd2")),
-                "COMMIT".to_owned(),
-            ]
-        );
-
-        // Written bindings advance their last-saved watermark; the others do
-        // not, so a second pass writes nothing.
-        assert_eq!(usages[0].last_saved_at, Some(now));
-        assert_eq!(usages[1].last_saved_at, Some(now));
-        assert_eq!(usages[2].last_saved_at, None);
-        assert_eq!(
-            usages[3].last_saved_at,
-            Some(now - chrono::TimeDelta::minutes(1))
-        );
-        let mut second = RecordingRunner::default();
-        assert_eq!(
-            update_binding_usage_info_to_storage(&mut second, &mut usages, now).unwrap(),
-            0
-        );
-        assert!(second.statements.lock().unwrap().is_empty());
-    }
-
-    /// New coverage: the batch boundary at
-    /// [`UPDATE_BINDING_USAGE_INFO_BATCH_SIZE`] -- Go flushes mid-loop and
-    /// then again for the remainder.
-    #[test]
-    fn update_binding_usage_info_flushes_every_batch() {
-        let now = DateTime::from_timestamp(1_767_225_600, 0).unwrap();
-        let mut usages: Vec<UsageInfo> = (0..UPDATE_BINDING_USAGE_INFO_BATCH_SIZE + 1)
-            .map(|i| UsageInfo {
-                sql_digest: format!("sd{i}"),
-                plan_digest: String::new(),
-                last_used_at: Some(now),
-                last_saved_at: None,
-            })
-            .collect();
-
-        let mut runner = RecordingRunner::default();
-        let count = update_binding_usage_info_to_storage(&mut runner, &mut usages, now).unwrap();
-        assert_eq!(count, UPDATE_BINDING_USAGE_INFO_BATCH_SIZE + 1);
-        let statements = runner.statements.lock().unwrap();
-        // Two transactions: one full batch, then the single leftover.
-        assert_eq!(
-            statements
-                .iter()
-                .filter(|s| *s == "BEGIN PESSIMISTIC")
-                .count(),
-            2
-        );
-        assert_eq!(statements.iter().filter(|s| *s == "COMMIT").count(), 2);
-    }
-
-    /// New coverage: `callWithSCtx`'s rollback path (lines 59-66).
-    #[test]
-    fn call_with_runner_rolls_back_on_error() {
-        let mut runner = RecordingRunner::default();
-        let err = call_with_sctx(&mut runner, true, |_runner| {
-            Err::<(), _>(DriverError::unsupported("boom"))
-        })
-        .unwrap_err();
-        assert!(format!("{err}").contains("boom"), "{err}");
-        assert_eq!(
-            runner.statements.lock().unwrap().as_slice(),
-            ["BEGIN PESSIMISTIC".to_owned(), "ROLLBACK".to_owned()]
-        );
     }
 }

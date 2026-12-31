@@ -25,76 +25,11 @@ use tidb_driver_error::DriverError;
 use tidb_bindinfo::binding;
 use crate::Session;
 
-use tidb_bindinfo::binding::BIND_INFO_COLUMNS;
-
-/// Go `GetBindingHandle(sctx)`: the global binding handle a statement
-/// matches against.
-#[derive(Clone, Default)]
-pub enum GlobalBindingSource {
-    /// A session outside any domain (the in-process tier) reads
-    /// `mysql.bind_info` itself.
-    #[default]
-    Storage,
-    /// A fixed committed cache.
-    Cache(tidb_bindinfo::binding_cache::SharedBindingCache),
-    /// The domain's handle, read at match time as Go's `GetBindingHandle`
-    /// reads `domain.BindingHandle()`: none until the domain initializes it,
-    /// and then no global binding matches (Go's nil handle).
-    Domain(tidb_domain_core::domain::BindingHandleSlot),
-}
-
-impl GlobalBindingSource {
-    /// `None` reads storage; `Some(None)` is Go's nil handle.
-    fn cache(&self) -> Option<Option<tidb_bindinfo::binding_cache::SharedBindingCache>> {
-        match self {
-            Self::Storage => None,
-            Self::Cache(cache) => Some(Some(cache.clone())),
-            Self::Domain(slot) => Some(slot.get().map(|handle| handle.cache())),
-        }
-    }
-
-    /// [`Self::cache`] holds no binding (or is Go's nil handle), read in
-    /// place; `None` for a session that reads storage itself.
-    fn is_empty(&self) -> Option<bool> {
-        match self {
-            Self::Storage => None,
-            Self::Cache(cache) => Some(cache.is_empty()),
-            Self::Domain(slot) => Some(slot.get().is_none_or(|handle| handle.cache_is_empty())),
-        }
-    }
-}
-
 impl Session {
-    /// Install the node's committed global-binding cache.
-    pub fn set_global_binding_cache(&mut self, cache: tidb_bindinfo::binding_cache::SharedBindingCache) {
-        self.global_binding_source = GlobalBindingSource::Cache(cache);
-    }
-
     /// Match against the domain's binding handle, read at match time.
     pub fn set_global_binding_slot(&mut self, slot: tidb_domain_core::domain::BindingHandleSlot) {
-        self.global_binding_source = GlobalBindingSource::Domain(slot);
+        self.global_binding_slot = slot;
     }
-
-    /// Install the cluster's independent global-binding transaction owner.
-    pub fn set_global_binding_writer(&mut self, writer: std::sync::Arc<dyn GlobalBindingWriter>) {
-        self.global_binding_writer = Some(writer);
-    }
-
-    pub(crate) fn binding_writer(&self) -> Result<std::sync::Arc<dyn GlobalBindingWriter>, DriverError> {
-        self.global_binding_writer
-            .clone()
-            .ok_or_else(|| DriverError::unsupported("the session's node has no binding handle"))
-    }
-
-    /// Go `SQLBindExec.reloadBindings`; a session with no global binding
-    /// storage has no cache to refresh.
-    pub(crate) fn reload_global_bindings(&mut self) -> Result<(), DriverError> {
-        match self.global_binding_writer.clone() {
-            Some(writer) => writer.reload(),
-            None => Ok(()),
-        }
-    }
-
 
     /// Go `planner.optimize`'s binding step: replaces the statement's hints
     /// with the matched binding's and records the match for
@@ -261,77 +196,9 @@ impl Session {
             .get_system("collation_connection")
             .unwrap_or_else(|_| "utf8mb4_bin".to_owned())
     }
-
-    /// Materialize the published bindings for SHOW. Standalone in-memory
-    /// sessions without a node cache decode their local catalog instead.
-    pub(crate) fn load_global_bindings(&mut self) -> Result<binding::SessionBindings, DriverError> {
-        if let Some(Some(shared)) = self.global_binding_source.cache() {
-            let mut loaded = binding::SessionBindings::default();
-            for binding in shared.load().get_all_bindings() {
-                loaded.create(binding.as_ref().clone());
-            }
-            return Ok(loaded);
-        }
-        let ctx = self.statement_context(false);
-        let (_, rows) = self.with_catalog_mut(|catalog| {
-            tidb_executor::run_select_meta_in(
-                &format!("SELECT {BIND_INFO_COLUMNS}, plan_digest FROM mysql.bind_info"),
-                catalog,
-                "mysql",
-                &ctx,
-            )
-        })?;
-        let mut loaded = binding::SessionBindings::default();
-        for row in rows {
-            if let Some(mut binding) = tidb_bindinfo::binding_utils::new_binding_from_storage(&row) {
-                let prepared = tidb_bindinfo::binding_plan_generation::prepare_hints(&mut binding, &mut |_| Ok(()));
-                if prepared.is_ok() && binding.status != binding::STATUS_DELETED {
-                    loaded.create(binding);
-                }
-            }
-        }
-        Ok(loaded)
-    }
-}
-
-/// Executes one global-binding storage operation in an independent transaction.
-/// Validation and user variables remain on the caller; the supplied session owns
-/// only the internal storage transaction, as Go's binding session pool does.
-pub trait GlobalBindingWriter: Send + Sync {
-    /// Commit the complete operation or discard all its writes on error.
-    fn execute(
-        &self,
-        operation: &mut dyn FnMut(
-            &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
-        ) -> Result<u64, tidb_driver_error::DriverError>,
-    ) -> Result<u64, tidb_driver_error::DriverError>;
-
-    /// Go `BindingHandle().LoadFromStorageToCache(true, ...)`: the node's
-    /// binding cache refreshed in full from `mysql.bind_info`.
-    fn reload(&self) -> Result<(), tidb_driver_error::DriverError>;
-
-    /// Go `BindingHandle().ExplorePlansForSQL`: `EXPLAIN EXPLORE`'s plan
-    /// candidates, on the handle's own sessions.
-    fn explore_plans_for_sql(
-        &self,
-        current_db: &str,
-        charset: &str,
-        collation: &str,
-        sql_or_digest: &str,
-        analyze: bool,
-        redact_log: &str,
-        check: tidb_bindinfo::binding_auto::ExplorePrivilegeChecker<'_>,
-    ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError>;
 }
 
 impl Session {
-    /// The statement clock in the session's zone, at six fractional digits
-    /// (`bind_info.update_time` is a `TIMESTAMP(6)` column): the binding
-    /// operator's Go `time.Now()`.
-    pub(crate) fn binding_now_timestamp(&self, offset_micros: i64) -> String {
-        self.binding_clock(offset_micros).format("%Y-%m-%d %H:%M:%S%.6f").to_string()
-    }
-
     /// The statement clock in the session's zone.
     pub(crate) fn binding_clock(&self, offset_micros: i64) -> chrono::NaiveDateTime {
         let zone = self.session_time_zone();
@@ -349,16 +216,8 @@ impl binding::BindingMatchContext for Session {
         &self.session_bindings
     }
 
-    fn global_binding_cache(&self) -> Option<Option<tidb_bindinfo::binding_cache::SharedBindingCache>> {
-        self.global_binding_source.cache()
-    }
-
-    fn global_bindings_empty(&self) -> Option<bool> {
-        self.global_binding_source.is_empty()
-    }
-
-    fn load_global_bindings(&mut self) -> Result<binding::SessionBindings, DriverError> {
-        Session::load_global_bindings(self)
+    fn binding_handle(&self) -> Option<&tidb_bindinfo::binding_handle::BindingHandle> {
+        self.global_binding_slot.get().map(|handle| &**handle)
     }
 
     fn current_db(&self) -> &str {
@@ -367,14 +226,6 @@ impl binding::BindingMatchContext for Session {
 
     fn fuzzy_binding_enabled(&self) -> bool {
         self.session_bool("tidb_opt_enable_fuzzy_binding", false)
-    }
-
-    fn binding_usage_enabled(&self) -> bool {
-        self.vars
-            .global_sysvars()
-            .get("tidb_enable_binding_usage")
-            .ok()
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("ON"))
     }
 }
 

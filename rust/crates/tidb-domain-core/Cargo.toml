@@ -12,6 +12,7 @@ description = "TiDB domain: Go pkg/domain's Domain and the cluster services it o
 test-util = []
 
 [dependencies]
+rand = "0.10"
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-util = { path = "../tidb-util" }
 arc-swap = "1.9.2"

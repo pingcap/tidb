@@ -87,12 +87,6 @@ impl DomainSessions for Domain {
         // a session opened while the domain initializes (bootstrap, pooled
         // system sessions) matches no global binding until it exists.
         session.set_global_binding_slot(self.binding_handle_slot());
-        if let Some(bindings) = self.binding_handle() {
-            session.set_global_binding_writer(Arc::new(InternalBindingWriter {
-                factory: self.binding_session_factory.clone(),
-                bindings: Arc::clone(bindings),
-            }));
-        }
     }
 
     fn open_system_session(&self) -> Result<Session, MysqlError> {
@@ -528,7 +522,7 @@ impl ClusterStatsSessionState {
         self.with_open_session(|session| callback(&mut session.node_conn()))
     }
 
-    fn with_open_session<T>(
+    pub(super) fn with_open_session<T>(
         &self,
         callback: impl FnOnce(&mut Session) -> Result<T, tidb_sqlexec::SqlExecError>,
     ) -> Result<T, tidb_sqlexec::SqlExecError> {
@@ -1042,106 +1036,6 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 }
 
-
-pub(crate) struct InternalBindingWriter {
-    pub(crate) factory: Weak<Domain>,
-    pub(crate) bindings: Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>,
-}
-
-impl InternalBindingWriter {
-    /// The session the binding statements run on.
-    fn bind_info_session(
-        &self,
-    ) -> Result<super::binding_maintenance::BindingRunner, tidb_driver_error::DriverError> {
-        let factory = self.factory.upgrade().ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
-        })?;
-        let mut internal_session = factory.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
-        // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
-        internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
-        internal_session.set_global_binding_cache(self.bindings.cache());
-        internal_session.enable_privilege_bypass();
-        Ok(super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session)))
-    }
-}
-
-/// Go `bindingAuto`'s session pool: the handle's storage sessions.
-impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWriter {
-    /// A session of its own, not a pooled one, which ends with the call: Go's
-    /// `restoreExploredSettings` has nothing to put back here.
-    fn call_with_sctx(
-        &self,
-        body: &mut dyn FnMut(
-            &mut dyn tidb_bindinfo::binding_auto::PlanExploreSession,
-        ) -> Result<(), tidb_driver_error::DriverError>,
-    ) -> Result<(), tidb_driver_error::DriverError> {
-        let mut sctx = self.bind_info_session()?;
-        body(&mut sctx)
-    }
-}
-
-impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
-    fn explore_plans_for_sql(
-        &self,
-        current_db: &str,
-        charset: &str,
-        collation: &str,
-        sql_or_digest: &str,
-        analyze: bool,
-        redact_log: &str,
-        check: tidb_bindinfo::binding_auto::ExplorePrivilegeChecker<'_>,
-    ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError> {
-        tidb_bindinfo::binding_auto::explore_plans_for_sql(self, current_db, charset, collation, sql_or_digest, analyze, redact_log, check)
-    }
-
-    fn reload(&self) -> Result<(), tidb_driver_error::DriverError> {
-        self.bindings
-            .reload(true)
-            .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error)))
-    }
-
-    /// Go `bindingOperator`'s `callWithSCtx(sPool, true, ...)`: one pooled
-    /// session, `BEGIN PESSIMISTIC`, `lockBindInfoTable`, the operation's
-    /// statements, then `COMMIT` (`ROLLBACK` on its error), and the cache
-    /// reload Go defers.
-    fn execute(
-        &self,
-        operation: &mut dyn FnMut(
-            &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
-        ) -> Result<u64, tidb_driver_error::DriverError>,
-    ) -> Result<u64, tidb_driver_error::DriverError> {
-        let sctx = self.bind_info_session()?;
-        let run = |sql: &str| {
-            sctx.0
-                .with_session(|session| session.node_conn().execute_internal(sql).map(drop))
-                .map_err(tidb_driver_error::DriverError::from)
-        };
-        run("BEGIN PESSIMISTIC")?;
-        let result = (|| {
-            // Go `lockBindInfoTable`: binding writers on different nodes
-            // serialize through the same storage row.
-            run(tidb_bindinfo::binding_utils::LOCK_BIND_INFO_SQL)?;
-            let changed = operation(&sctx)?;
-            run("COMMIT")?;
-            Ok(changed)
-        })();
-        match result {
-            Ok(changed) => {
-                // Do not replay a successful commit if cache refresh fails.
-                if let Err(error) = self.bindings.reload(false) {
-                    eprintln!("committed binding cache reload failed: {error}");
-                }
-                Ok(changed)
-            }
-            Err(error) => {
-                let _ = run("ROLLBACK");
-                Err(error)
-            }
-        }
-    }
-}
-
-/// Go `createSessionFunc`'s session as the domain's workers use it.
 /// Go `pkg/ddl/session`'s `sessionctx.Context`: the node's pooled system
 /// session as the DDL packages' sessions see it.
 impl ClusterStatsSessionContext {
@@ -1246,6 +1140,10 @@ impl tidb_ddl_session::Transaction for NodeDdlTransaction {
 }
 
 impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionContext {
+    fn binding_session(&self) -> &(dyn tidb_bindinfo::binding_handle::BindingSessionContext + 'static) {
+        self
+    }
+
     fn mv_service_session(&self) -> &(dyn tidb_mvservice::MVServiceSessionContext + 'static) {
         self
     }

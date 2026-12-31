@@ -4610,7 +4610,6 @@ name = "tidb-bindinfo"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "rand",
  "serde",
  "serde_json",
  "tidb-ast",
@@ -4639,7 +4638,6 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-hint",
- "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -4653,7 +4651,6 @@ dependencies = [
  "tidb-metrics",
  "tidb-model",
  "tidb-mysql",
- "tidb-owner",
  "tidb-parser",
  "tidb-plancodec",
  "tidb-planner",
@@ -4685,10 +4682,8 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
- "tidb-util",
  "tidb-vardef",
  "tidb-variable",
- "tidb-worker-stack",
  "tikv-client",
 ]
 
@@ -6873,6 +6868,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "prometheus",
+ "rand",
  "serde",
  "serde_json",
  "tidb-ast",

@@ -74,6 +74,9 @@ pub trait DomainSysSession:
         event: &tidb_ddl_notifier::SchemaChangeEvent,
     ) -> Result<(), String>;
 
+    /// `pkg/bindinfo`'s view of this session.
+    fn binding_session(&self) -> &(dyn tidb_bindinfo::binding_handle::BindingSessionContext + 'static);
+
     /// Go master `pkg/mvservice`'s view of this session.
     fn mv_service_session(&self) -> &(dyn tidb_mvservice::MVServiceSessionContext + 'static);
 

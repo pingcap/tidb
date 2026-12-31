@@ -14,9 +14,10 @@
 
 
 //! Go `pkg/bindinfo`: SQL plan bindings -- their normalization and hint
-//! transfer (`binding`), the global binding cache (`binding_cache`), the
-//! global-binding writes (`binding_operator`) and the storage helpers
-//! (`binding_utils`).
+//! transfer (`binding`), the node's handle on the global ones
+//! (`binding_handle`) with their cache (`binding_cache`), their writes
+//! (`binding_operator`) and `EXPLAIN EXPLORE` (`binding_auto`), and the
+//! storage helpers (`binding_utils`).
 
 #![recursion_limit = "256"]
 
@@ -24,15 +25,14 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod binding_stat;
 pub mod binding;
 pub mod binding_cache;
+pub mod binding_handle;
 pub mod binding_operator;
 pub mod binding_utils;
 pub mod binding_auto;
 pub mod binding_plan_evolution;
 pub mod binding_plan_generation;
-pub mod cluster_binding_seam;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 #[cfg(test)]

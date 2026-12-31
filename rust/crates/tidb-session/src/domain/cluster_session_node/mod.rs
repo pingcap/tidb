@@ -213,9 +213,8 @@ pub const STATS_OWNER_KEY: &str = "/tidb/stats/owner";
 pub const STATS_OWNER_PROMPT: &str = "stats";
 
 pub(crate) mod advisory_locks;
-mod binding_maintenance;
+mod binding_sessions;
 mod catalog_follower;
-pub use binding_maintenance::init_binding_handle;
 use tidb_ddl::worker as ddl;
 use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
@@ -2772,12 +2771,6 @@ impl SystemSqlExecutor {
     /// The session itself, for its non-statement API (transactions).
     pub fn with_session<T>(&self, run: impl FnOnce(&mut Session) -> T) -> T {
         run(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-
-    /// Go `GetSessionVars().StmtCtx.AffectedRows()` of the session's last
-    /// statement.
-    pub(crate) fn affected_rows(&self) -> u64 {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).affected_rows()
     }
 
     /// Go `withRestrictedSQLExecutor`: the statement on this session under

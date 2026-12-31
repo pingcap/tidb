@@ -70,9 +70,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// # Errors
     /// The activation's.
     fn txn(&mut self) -> Result<std::sync::Arc<dyn tidb_kv::storage::TableStorage>, DriverError>;
-    /// Go `SQLBindExec.reloadBindings`: `BindingHandle().
-    /// LoadFromStorageToCache(true, false)`.
-    fn reload_bindings(&mut self) -> Result<(), DriverError>;
     /// Resolves a written table path against the current database.
     fn split_table_path(
         &self,
@@ -1035,7 +1032,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 Ok(Some(StmtOutput::Done(true)))
             }
             tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::Bindings) => {
-                self.reload_bindings()?;
+                // Go `SQLBindExec.reloadBindings`.
+                self.binding_handle()?.load_from_storage_to_cache(true, false)?;
                 Ok(Some(StmtOutput::Done(true)))
             }
             // Go `plugin.ChangeDisableFlagAndFlush`: no plugin is loaded
@@ -1047,7 +1045,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 None => Ok(Some(StmtOutput::Done(true))),
             },
             tidb_ast::AdminStmt::BindingControl(kind) => match kind {
-                tidb_ast::AdminBindingControlKind::Flush => Ok(Some(StmtOutput::Done(true))),
+                // Go `SQLBindExec.flushBindings`.
+                tidb_ast::AdminBindingControlKind::Flush => {
+                    self.binding_handle()?.load_from_storage_to_cache(false, false)?;
+                    Ok(Some(StmtOutput::Done(true)))
+                }
                 tidb_ast::AdminBindingControlKind::Capture => {
                     Err(DriverError::unsupported("Auto Capture is not supported"))
                 }

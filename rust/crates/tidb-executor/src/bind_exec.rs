@@ -56,14 +56,6 @@ pub(crate) fn truncated_sample_text(query: &str) -> bool {
 pub trait SqlBindExec:
     crate::show::exec::ShowExec
 {
-    /// Go `GlobalBindingHandle`'s storage write: one operation in an
-    /// independent internal transaction.
-    fn with_global_binding_storage(
-        &mut self,
-        operation: &mut dyn FnMut(
-            &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
-        ) -> Result<u64, DriverError>,
-    ) -> Result<u64, DriverError>;
     /// Go `checkBindingValidation`.
     fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError>;
     /// The statement clock as a binding's `create_time` / `update_time`.
@@ -108,11 +100,7 @@ pub trait SqlBindExec:
             tidb_ast::BindingStatus::Enabled => STATUS_ENABLED,
             tidb_ast::BindingStatus::Disabled => binding::STATUS_DISABLED,
         };
-        let changed = self.with_global_binding_storage(&mut |storage| {
-            tidb_bindinfo::binding_operator::set_binding_status(storage, new_status, &digest)
-                .map(u64::from)
-        })?;
-        if changed == 0 {
+        if !self.binding_handle()?.set_binding_status(new_status, &digest)? {
             // Go wraps `errors.NewNoStackError(...)` as an ordinary 1105.
             self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
                 "There are no bindings can be set the status. Please check the SQL text".to_owned(),
@@ -233,10 +221,7 @@ pub trait SqlBindExec:
             })?;
         }
         if scope == BindingScope::Global {
-            self.with_global_binding_storage(&mut |storage| {
-                tidb_bindinfo::binding_operator::create_binding(storage, &bindings)?;
-                Ok(0)
-            })?;
+            self.binding_handle()?.create_binding(&bindings)?;
         } else {
             for mut binding in bindings {
                 binding.db = go_to_lower(&binding.db);
@@ -502,10 +487,7 @@ pub trait SqlBindExec:
         if drop.scope == BindingScope::Global {
             // Go `bindingOperator.DropBinding`: a drop is an UPDATE to
             // `deleted`, and the affected count is the answer.
-            let dropped = self.with_global_binding_storage(&mut |storage| {
-                tidb_bindinfo::binding_operator::drop_binding(storage, &digests)
-            })?;
-            return Ok(StmtOutput::Affected(dropped));
+            return Ok(StmtOutput::Affected(self.binding_handle()?.drop_binding(&digests)?));
         }
         let dropped = digests
             .iter()

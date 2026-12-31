@@ -70,8 +70,11 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Session::with_catalog_scope(self, include_local, body)
     }
 
-    fn load_global_bindings(&mut self) -> Result<binding::SessionBindings, DriverError> {
-        Session::load_global_bindings(self)
+    fn binding_handle(&self) -> Result<std::sync::Arc<tidb_bindinfo::binding_handle::BindingHandle>, DriverError> {
+        self.global_binding_slot
+            .get()
+            .cloned()
+            .ok_or_else(|| DriverError::unsupported("the domain has not started its binding handle"))
     }
 
     fn session_bindings_mut(&mut self) -> &mut binding::SessionBindings {
@@ -167,18 +170,6 @@ impl tidb_executor::show::exec::ShowExec for Session {
 }
 
 impl tidb_executor::bind_exec::SqlBindExec for Session {
-    /// Go `bindingOperator`'s `callWithSCtx(sPool, true, ...)`: the
-    /// operation runs on a session of the node's binding pool.
-    fn with_global_binding_storage(
-        &mut self,
-        operation: &mut dyn FnMut(
-            &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
-        ) -> Result<u64, DriverError>,
-    ) -> Result<u64, DriverError> {
-        let writer = self.binding_writer()?;
-        writer.execute(operation)
-    }
-
     fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError> {
         Session::check_binding_validation(self, bind_sql)
     }
@@ -242,10 +233,6 @@ impl tidb_executor::index_advisor::RecommendIndexExec for Session {
 impl tidb_executor::admin::AdminExec for Session {
     fn brie_sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
         self.sql_killer()
-    }
-
-    fn reload_bindings(&mut self) -> Result<(), DriverError> {
-        self.reload_global_bindings()
     }
 
     fn command_ddl_jobs(

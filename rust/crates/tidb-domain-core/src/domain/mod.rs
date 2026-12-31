@@ -26,6 +26,7 @@ pub mod plan_replayer_dump;
 pub mod runaway_owner;
 pub mod ttl_owner;
 pub mod mv_service;
+pub mod binding_handle;
 mod telemetry;
 mod tiflash_compute_watch;
 mod masking_policy;
@@ -698,10 +699,6 @@ impl tidb_kv::lock_waits::DataLockWaitsProvider for ClusterDataLockWaits {
     }
 }
 
-/// Go `domain.Domain`: the node's schema image and its follower, the
-/// statistics handle, the DDL and transaction clients, the privilege and
-/// process registries and the background workers -- shared by every session
-/// it opens, one cluster-backed [`Session`] per authenticated connection.
 /// Go `createSessionFunc`: how the session package opens one internal
 /// session over this domain for its system-session pool.
 pub type SysSessionOpener =
@@ -709,8 +706,7 @@ pub type SysSessionOpener =
 
 /// Go `Domain.bindHandle` (an `atomic.Pointer`), shared with the sessions
 /// that read it later.
-pub type BindingHandleSlot =
-    Arc<std::sync::OnceLock<Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>>>;
+pub type BindingHandleSlot = Arc<std::sync::OnceLock<Arc<tidb_bindinfo::binding_handle::BindingHandle>>>;
 
 /// Go `domain.Domain`: one node's catalog, statistics and background
 /// workers, shared by its sessions.
@@ -724,7 +720,7 @@ pub struct Domain {
     pub(crate) sys_session_opener: SysSessionOpener,
     /// Go `Domain.globalCfgSyncer`.
     pub global_config_syncer: Option<Arc<tidb_domain_globalconfigsync::GlobalConfigSyncer>>,
-    /// Go `Domain.bindHandle`: stored once by [`Self::init_binding_handle`];
+    /// Go `Domain.bindHandle`: stored once by [`Self::load_binding_handle`];
     /// a session reads it when it needs it, so one opened earlier sees it.
     bindings: BindingHandleSlot,
     /// The domain itself, which the binding handle opens its sessions on.
@@ -878,7 +874,7 @@ pub struct Domain {
     /// Go master `mvService`, built on first use.
     mv_service: std::sync::OnceLock<mv_service::MvServiceState>,
     /// Go `Domain.LoadSigningCertLoop`'s reload thread.
-    signing_cert_loop: std::sync::OnceLock<SigningCertLoop>,
+    signing_cert_loop: std::sync::OnceLock<DomainLoop>,
     tiflash_compute_watch: std::sync::OnceLock<tiflash_compute_watch::TiFlashComputeWatch>,
     /// Go `Domain.expensiveQueryHandle`, built over the domain's exit
     /// (`expensivequery.NewExpensiveQueryHandle(do.exit)`).
@@ -1082,37 +1078,6 @@ impl Domain {
     #[must_use]
     pub fn cached_table_session_factory(&self) -> Box<crate::cluster_session::CachedTableSessionFactory> {
         cached_table_session_factory(Arc::clone(&self.schema_builder_domain))
-    }
-
-    /// Go `Domain.InitBindingHandle`'s `do.bindHandle.Store`: the node-owned
-    /// global-binding authority, stored once.
-    ///
-    /// # Panics
-    ///
-    /// A second store (Go stores it once, in `bootstrapSessionImpl`).
-    pub fn init_binding_handle(
-        &self,
-        bindings: Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>,
-    ) {
-        // Go `NewBindingHandle`: `variable.RegisterStatistics(h)`.
-        self.register_statistics(Arc::new(tidb_bindinfo::binding_stat::BindingStatistics(bindings.cache())));
-        assert!(
-            self.bindings.set(bindings).is_ok(),
-            "the binding handle is stored once"
-        );
-    }
-
-    /// Go `Domain.BindingHandle`.
-    #[must_use]
-    pub fn binding_handle(&self) -> Option<&Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>> {
-        self.bindings.get()
-    }
-
-    /// The slot [`Self::init_binding_handle`] fills, for a reader that
-    /// outlives a borrow of the domain (a session's commit hooks).
-    #[must_use]
-    pub fn binding_handle_slot(&self) -> BindingHandleSlot {
-        Arc::clone(&self.bindings)
     }
 
     /// Binds the factory to an authority that has already read the cluster's
@@ -1404,7 +1369,9 @@ impl Domain {
     pub fn load_signing_cert_loop(&self, signing_cert: &str, signing_key: &str) {
         tidb_sessionstates::set_cert_path(signing_cert);
         tidb_sessionstates::set_key_path(signing_key);
-        let _ = self.signing_cert_loop.get_or_init(SigningCertLoop::start);
+        let _ = self
+            .signing_cert_loop
+            .get_or_init(|| DomainLoop::spawn("load-signing-cert-loop", "LoadSigningCertLoop", load_signing_cert_loop));
     }
 
     /// Go `statsReadWriter.DumpStatsToJSON` without a history executor
@@ -2854,39 +2821,44 @@ impl ClusterStatsReadWriter {
     }
 }
 
-/// The thread of Go `Domain.LoadSigningCertLoop`, stopped when the node is
-/// (Go's `do.exit`).
-pub(crate) struct SigningCertLoop {
+/// A goroutine of the domain which `select`s on Go's `do.exit`: dropping
+/// this closes the channel and joins the goroutine.
+pub struct DomainLoop {
     exit: Option<tidb_goruntime::chan::Sender<()>>,
     thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-impl SigningCertLoop {
-    fn start() -> Self {
+impl DomainLoop {
+    /// Starts `run` with `do.exit`; `func_info` names it in Go's
+    /// `util.Recover`.
+    fn spawn(
+        name: &str,
+        func_info: &'static str,
+        run: impl FnOnce(tidb_goruntime::chan::Receiver<()>) + Send + 'static,
+    ) -> Self {
         let (exit, exited) = tidb_goruntime::chan::unbounded::<()>();
-        let thread = tidb_goruntime::go::Builder::new()
-            .name("load-signing-cert-loop".to_owned())
-            .spawn(tidb_util::misc::recovered("domain", "LoadSigningCertLoop", move || {
-                while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
-                    exited.recv_timeout(tidb_sessionstates::get_load_cert_interval())
-                {
-                    tidb_sessionstates::reload_signing_cert();
-                }
-            }))
-            .ok();
-        Self {
-            exit: Some(exit),
-            thread,
-        }
+        let thread = tidb_worker_stack::sql_worker_thread(name)
+            .spawn(tidb_util::misc::recovered("domain", func_info, move || run(exited)))
+            .expect("a domain loop spawns");
+        Self { exit: Some(exit), thread: Some(thread) }
     }
 }
 
-impl Drop for SigningCertLoop {
+impl Drop for DomainLoop {
     fn drop(&mut self) {
         drop(self.exit.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Go `Domain.LoadSigningCertLoop`'s goroutine.
+fn load_signing_cert_loop(exit: tidb_goruntime::chan::Receiver<()>) {
+    while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
+        exit.recv_timeout(tidb_sessionstates::get_load_cert_interval())
+    {
+        tidb_sessionstates::reload_signing_cert();
     }
 }
 

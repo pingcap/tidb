@@ -616,7 +616,7 @@ pub struct SessionLoops {
     /// Go `loadStatsWorker`.
     pub stats_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
     /// Go `globalBindHandleWorkerLoop`.
-    _binding_reloader: tidb_bindinfo::cluster_binding_seam::BindingReloader,
+    _global_bind_handle_worker_loop: Option<tidb_domain_core::domain::DomainLoop>,
     /// Go `asyncLoadHistogram`.
     pub async_stats_loader: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoader,
 }
@@ -655,22 +655,12 @@ where
     let sysvar_watcher = real_tikv_node::spawn_sysvar_watch(etcd.as_deref(), Some(&sysvar_reloader));
     // After the sysvar cache, which sizes the binding cache
     // (`tidb_mem_quota_binding_cache`).
-    let binding_reloader = crate::domain::cluster_session_node::init_binding_handle(
-        factory,
-        new_owner_manager(
-            options,
-            factory
-                .server_info()
-                .expect("a started domain has its server info")
-                .get_local_server_info()
-                .static_info
-                .id
-                .clone(),
-            "bindinfo",
-            "/tidb/bindinfo/owner",
-        ),
-    )
-    .map_err(engine_error)?;
+    let global_bind_handle_worker_loop = factory
+        .init_binding_handle(|prompt, owner_key| {
+            let server_info = factory.server_info().expect("a started domain has its server info");
+            new_owner_manager(options, server_info.get_local_server_info().static_info.id.clone(), prompt, owner_key)
+        })
+        .map_err(engine_error)?;
     let global_config = tidb_config::config_tree::config::get_global_config();
     if global_config.disaggregated_tiflash && !global_config.use_auto_scaler {
         // Weak: the loop must not hold the store past its close.
@@ -720,7 +710,7 @@ where
         _sysvar_watcher: sysvar_watcher,
         sysvar_reloader,
         stats_reloader,
-        _binding_reloader: binding_reloader,
+        _global_bind_handle_worker_loop: global_bind_handle_worker_loop,
         async_stats_loader,
     })
 }

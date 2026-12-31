@@ -12,18 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go bindingCache and its live incremental updater. The shared Ristretto
-//! implementation owns admission, publication, callbacks and shutdown. The
-//! digest bi-map and storage watermark remain binding-owner responsibilities.
-//! This is a finding repair, not whole-package acceptance of pkg/bindinfo.
+//! Go `pkg/bindinfo/binding_cache.go`: the cache of the global bindings,
+//! whose admission and eviction are ristretto's, and the updater that loads
+//! it from `mysql.bind_info` and writes the bindings' usage back.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tidb_goruntime::sync::RwLock;
+
+use tidb_goruntime::sync::{Mutex, RwLock};
+use tidb_log::{Field, Value};
 
 use tidb_driver_error::DriverError;
 
 use crate::binding::{cross_db_match_bindings, Binding};
+use crate::binding_handle::BindingSessionPool;
 
 /// Go `Binding.size()` (`pkg/bindinfo/binding.go:97`): the byte cost this
 /// cache charges for one binding.
@@ -44,39 +47,16 @@ pub fn binding_size(binding: &Binding) -> i64 {
         + binding.collation.len()) as i64
 }
 
-/// Go `digestBiMap` (lines 168-185): a bidirectional map between `noDBDigest`
-/// and `sqlDigest`, the index that makes cross-db binding lookup possible.
-///
-/// One `noDBDigest` maps to MANY `sqlDigest`s, but one `sqlDigest` maps to
-/// exactly one `noDBDigest`.
-pub trait DigestBiMap {
-    /// Go `Add`. `no_db_digest` is the digest computed after eliminating all
-    /// DB names (`select * from test.t` -> `select * from t` -> digest);
-    /// `sql_digest` is the digest with DB names kept.
-    fn add(&mut self, no_db_digest: &str, sql_digest: &str);
-
-    /// Go `Del`.
-    fn del(&mut self, sql_digest: &str);
-
-    /// Go `All`: every `sqlDigest`. Sorted here; see the module narrowings.
-    fn all(&self) -> Vec<String>;
-
-    /// Go `NoDBDigest2SQLDigest`.
-    fn no_db_digest_2_sql_digest(&self, no_db_digest: &str) -> &[String];
-
-    /// Go `SQLDigest2NoDBDigest`. Go returns `""` for an absent key; `None`
-    /// is that same answer without conflating it with a stored empty digest.
-    fn sql_digest_2_no_db_digest(&self, sql_digest: &str) -> Option<&str>;
-}
-
-/// Go `digestBiMapImpl` (lines 187-198), minus its `sync.RWMutex`.
+/// Go `digestBiMap`: "a bidirectional map between noDBDigest and sqlDigest,
+/// used to support cross-db binding. One noDBDigest can map to multiple
+/// sqlDigests, but one sqlDigest can only map to one noDBDigest."
 #[derive(Debug, Default)]
-pub struct DigestBiMapImpl {
+pub struct DigestBiMap {
     no_db_digest_to_sql_digest: HashMap<String, Vec<String>>,
     sql_digest_to_no_db_digest: HashMap<String, String>,
 }
 
-impl DigestBiMapImpl {
+impl DigestBiMap {
     /// Go `newDigestBiMap`.
     #[must_use]
     pub fn new() -> Self {
@@ -103,10 +83,11 @@ impl DigestBiMapImpl {
         keys.sort();
         keys
     }
-}
 
-impl DigestBiMap for DigestBiMapImpl {
-    fn add(&mut self, no_db_digest: &str, sql_digest: &str) {
+    /// Go `Add`. `no_db_digest` is the digest computed after eliminating all
+    /// DB names (`select * from test.t` -> `select * from t` -> digest);
+    /// `sql_digest` is the digest with DB names kept.
+    pub fn add(&mut self, no_db_digest: &str, sql_digest: &str) {
         // Go 8c05d01e496: a known sqlDigest keeps its place.
         if self.sql_digest_to_no_db_digest.contains_key(sql_digest) {
             return;
@@ -119,7 +100,8 @@ impl DigestBiMap for DigestBiMapImpl {
             .insert(sql_digest.to_owned(), no_db_digest.to_owned());
     }
 
-    fn del(&mut self, sql_digest: &str) {
+    /// Go `Del`.
+    pub fn del(&mut self, sql_digest: &str) {
         let Some(no_db_digest) = self.sql_digest_to_no_db_digest.remove(sql_digest) else {
             return;
         };
@@ -135,19 +117,22 @@ impl DigestBiMap for DigestBiMapImpl {
         }
     }
 
-    fn all(&self) -> Vec<String> {
+    /// Go `All`: every `sqlDigest`, sorted here.
+    pub fn all(&self) -> Vec<String> {
         let mut digests: Vec<String> = self.sql_digest_to_no_db_digest.keys().cloned().collect();
         digests.sort();
         digests
     }
 
-    fn no_db_digest_2_sql_digest(&self, no_db_digest: &str) -> &[String] {
+    /// Go `NoDBDigest2SQLDigest`.
+    pub fn no_db_digest_2_sql_digest(&self, no_db_digest: &str) -> &[String] {
         self.no_db_digest_to_sql_digest
             .get(no_db_digest)
             .map_or(&[][..], Vec::as_slice)
     }
 
-    fn sql_digest_2_no_db_digest(&self, sql_digest: &str) -> Option<&str> {
+    /// Go `SQLDigest2NoDBDigest`; `None` is Go's `""`.
+    pub fn sql_digest_2_no_db_digest(&self, sql_digest: &str) -> Option<&str> {
         self.sql_digest_to_no_db_digest
             .get(sql_digest)
             .map(String::as_str)
@@ -192,37 +177,11 @@ impl tidb_ristretto::Callback<Arc<Binding>> for BindingCallbacks {
     }
 }
 
-/// Every planner and refresh worker holds the same live cache owner.
-#[derive(Clone)]
-pub struct SharedBindingCache(Arc<BindingCache>);
-impl Default for SharedBindingCache {
-    fn default() -> Self {
-        Self(Arc::new(BindingCache::new(
-            tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_BINDING_CACHE,
-        )))
-    }
-}
-impl SharedBindingCache {
-    /// Retain the live owner. Individual binding Arcs survive replacement.
-    pub fn load(&self) -> Arc<BindingCache> {
-        Arc::clone(&self.0)
-    }
-
-    /// Whether the cache holds no binding, read in place: no count is
-    /// taken on the cache, which every connection shares.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.size() == 0
-    }
-}
-
-/// Go bindingCache and bindingCacheUpdater's shared state. The digest index
-/// deliberately may outlive entries evicted by Ristretto.
+/// Go `bindingCache`. The digest map may outlive entries ristretto evicted.
 pub struct BindingCache {
-    digest_bi_map: RwLock<DigestBiMapImpl>,
+    digest_bi_map: RwLock<DigestBiMap>,
     store: tidb_ristretto::Cache<Arc<Binding>>,
     callbacks: Arc<BindingCallbacks>,
-    last_update_time: tidb_goruntime::sync::Mutex<String>,
 }
 impl BindingCache {
     /// Go newBindingCache: independent budget, deferred Binding.size cost,
@@ -236,74 +195,17 @@ impl BindingCache {
         config.metrics = true;
         config.callback = callbacks.clone();
         Self {
-            digest_bi_map: RwLock::new(DigestBiMapImpl::new()),
+            digest_bi_map: RwLock::new(DigestBiMap::new()),
             store: tidb_ristretto::Cache::new(config).expect("binding cache configuration"),
             callbacks,
-            last_update_time: tidb_goruntime::sync::Mutex::new(String::new()),
         }
-    }
-    /// Initial load uses the same update path as subsequent refreshes.
-    pub fn from_storage_rows(rows: Vec<Binding>, max_cost: i64) -> Self {
-        let cache = Self::new(max_cost);
-        cache.update_storage_rows(rows, max_cost, true);
-        cache
-    }
-    /// Go's ten-second clock-skew tolerance, expressed in the loader session's
-    /// TIMESTAMP domain. None means the initial/full storage load.
-    pub fn update_time_boundary(&self) -> Option<String> {
-        let last = self.last_update_time.lock().unwrap();
-        binding_time(&last).map(|last| {
-            (last - chrono::Duration::seconds(10))
-                .format("%Y-%m-%d %H:%M:%S%.6f")
-                .to_string()
-        })
-    }
-    /// Highest update_time returned by the validated storage loader.
-    pub fn last_update_time(&self) -> String {
-        self.last_update_time.lock().unwrap().clone()
-    }
-    /// Apply the bindings `read_bindings_from_storage` answered without replacing the live cache or its
-    /// frequency sketch. Equal-version reloads preserve the old binding Arc,
-    /// including usage timestamps. A same-version live row beats a tombstone.
-    pub fn update_storage_rows(
-        &self,
-        mut rows: Vec<Binding>,
-        max_cost: i64,
-        full_load: bool,
-    ) {
-        self.set_mem_capacity(max_cost);
-        let mut last = self.last_update_time.lock().unwrap();
-        if full_load {
-            last.clear();
-        }
-        let boundary = if full_load {
-            None
-        } else {
-            binding_time(&last).map(|v| v - chrono::Duration::seconds(10))
-        };
-        rows.sort_by(|a, b| (&a.update_time, &a.create_time).cmp(&(&b.update_time, &b.create_time)));
-        let mut bindings = Vec::with_capacity(rows.len());
-        for binding in rows {
-            let updated = binding_time(&binding.update_time);
-            if boundary.is_some_and(|boundary| updated.is_some_and(|value| value <= boundary)) {
-                continue;
-            }
-            if updated > binding_time(&last) {
-                last.clone_from(&binding.update_time);
-            }
-            bindings.push(Arc::new(binding));
-        }
-        self.apply_bindings(bindings);
-        tidb_metrics::bindinfo::BINDING_CACHE_MEM_USAGE.set(self.mem_usage() as f64);
-        tidb_metrics::bindinfo::BINDING_CACHE_MEM_LIMIT.set(self.mem_capacity() as f64);
-        tidb_metrics::bindinfo::BINDING_CACHE_NUM_BINDINGS.set(self.get_all_bindings().len() as f64);
     }
     /// Install the original Go test observer.
     pub fn set_evict_callback(&self, callback: EvictCallback) {
         *self.callbacks.observer.write().unwrap() = Some(callback);
     }
     /// Read the Go digest index under its owner lock.
-    pub fn digest_bi_map(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, DigestBiMapImpl> {
+    pub fn digest_bi_map(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, DigestBiMap> {
         self.digest_bi_map.read().unwrap()
     }
     /// Retain candidates while matching, so eviction/reload cannot invalidate
@@ -466,6 +368,136 @@ impl Drop for BindingCache {
     }
 }
 
+/// Go `bindingCacheUpdater`: the cache with its loads from storage.
+pub struct BindingCacheUpdater {
+    cache: BindingCache,
+    /// Go `mu`: "serialize reloads, including their deferred removals".
+    mu: Mutex<()>,
+    s_pool: Arc<BindingSessionPool>,
+    /// Go `lastUpdateTime`, "used to avoid reload duplicated bindings from
+    /// storage"; empty for Go's zero timestamp.
+    last_update_time: Mutex<String>,
+}
+
+impl std::ops::Deref for BindingCacheUpdater {
+    type Target = BindingCache;
+
+    fn deref(&self) -> &BindingCache {
+        &self.cache
+    }
+}
+
+impl BindingCacheUpdater {
+    /// Go `NewBindingCacheUpdater`.
+    #[must_use]
+    pub fn new(s_pool: Arc<BindingSessionPool>) -> Self {
+        Self {
+            cache: BindingCache::new(tidb_vardef::MEM_QUOTA_BINDING_CACHE.load(Ordering::SeqCst)),
+            mu: Mutex::new(()),
+            s_pool,
+            last_update_time: Mutex::new(String::new()),
+        }
+    }
+
+    /// Go `sPool`.
+    #[must_use]
+    pub fn s_pool(&self) -> &Arc<BindingSessionPool> {
+        &self.s_pool
+    }
+
+    /// Go `LoadFromStorageToCache`: every binding when `full_load`, and
+    /// otherwise those updated since the last load; `from_remote` is only
+    /// logged.
+    ///
+    /// # Errors
+    ///
+    /// The read's failure, which leaves the cache as it was.
+    pub fn load_from_storage_to_cache(&self, full_load: bool, from_remote: bool) -> Result<(), DriverError> {
+        let _serialized = self.mu.lock().unwrap();
+        let latest_cache_size = tidb_vardef::MEM_QUOTA_BINDING_CACHE.load(Ordering::SeqCst);
+        let cache_size_change = self.mem_capacity() != latest_cache_size;
+        if cache_size_change {
+            self.set_mem_capacity(latest_cache_size);
+        }
+        let begin = std::time::Instant::now();
+        let loaded = self.load_since_last_update(full_load);
+        let has_new_binding = matches!(loaded, Ok(true));
+        if full_load || cache_size_change || has_new_binding {
+            let mut fields = vec![
+                Field::new("fullLoad", Value::Bool(full_load)),
+                Field::new("fromRemote", Value::Bool(from_remote)),
+                Field::new("cacheSizeChange", Value::Bool(cache_size_change)),
+                Field::new("hasNewBinding", Value::Bool(has_new_binding)),
+                Field::new("cacheCapacity", Value::I64(self.mem_capacity())),
+                Field::new("cacheUsage", Value::I64(self.mem_usage())),
+                Field::new("cachedBindingNum", Value::I64(self.size() as i64)),
+                Field::duration("duration", begin.elapsed()),
+            ];
+            fields.extend(loaded.as_ref().err().map(tidb_logutil::zap_error));
+            crate::binding_utils::binding_logger().info("load bindings", &fields);
+        }
+        loaded.map(drop)
+    }
+
+    /// The read of `LoadFromStorageToCache`; answers whether it found a newer
+    /// binding than the ones before.
+    fn load_since_last_update(&self, full_load: bool) -> Result<bool, DriverError> {
+        let mut last_update_time = if full_load { String::new() } else { self.last_update_time() };
+        // Go: "If multiple TiDBs are creating bindings simultaneously and
+        // their time are not synchronized, some bindings' update_time may be
+        // earlier than the lastUpdateTime of this TiDB. ... It's safe to load
+        // duplicated bindings, because we'll deduplicate them in
+        // `pickCachedBinding`."
+        let time_condition = binding_time(&last_update_time).map_or_else(String::new, |last| {
+            let boundary = last - chrono::TimeDelta::seconds(10);
+            format!("USE INDEX (time_index) WHERE update_time>'{}'", boundary.format("%Y-%m-%d %H:%M:%S%.6f"))
+        });
+        let condition = format!("{time_condition} ORDER BY update_time, create_time");
+        let bindings = crate::binding_utils::read_bindings_from_storage(&**self.s_pool(), None, &condition, &[])?;
+        let mut has_new_binding = false;
+        for binding in &bindings {
+            if binding_time(&binding.update_time) > binding_time(&last_update_time) {
+                last_update_time.clone_from(&binding.update_time);
+                has_new_binding = true;
+            }
+        }
+        self.apply_bindings(bindings.into_iter().map(Arc::new).collect());
+        *self.last_update_time.lock().unwrap() = last_update_time;
+        tidb_metrics::bindinfo::BINDING_CACHE_MEM_USAGE.set(self.mem_usage() as f64);
+        tidb_metrics::bindinfo::BINDING_CACHE_MEM_LIMIT.set(self.mem_capacity() as f64);
+        tidb_metrics::bindinfo::BINDING_CACHE_NUM_BINDINGS.set(self.get_all_bindings().len() as f64);
+        Ok(has_new_binding)
+    }
+
+    /// Go `UpdateBindingUsageInfoToStorage`, unless
+    /// `tidb_enable_binding_usage` is off.
+    ///
+    /// # Errors
+    ///
+    /// A batch's failure; a panic is only logged.
+    pub fn update_binding_usage_info_to_storage(&self) -> Result<(), DriverError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !tidb_vardef::ENABLE_BINDING_USAGE.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            crate::binding_utils::update_binding_usage_info_to_storage(&**self.s_pool(), &self.get_all_bindings())
+        }))
+        .unwrap_or_else(|panic| {
+            crate::binding_utils::binding_logger().warn(
+                "panic when update usage info for binding",
+                &[tidb_logutil::panic_field("recover", &*panic)],
+            );
+            Ok(())
+        })
+    }
+
+    /// Go `LastUpdateTime`; empty before the first binding.
+    #[must_use]
+    pub fn last_update_time(&self) -> String {
+        self.last_update_time.lock().unwrap().clone()
+    }
+}
+
 fn binding_time(value: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").ok()
 }
@@ -555,79 +587,6 @@ mod tests {
     }
 
     #[test]
-    fn stored_binding_versions_update_the_live_owner() {
-        use tidb_datatype::Datum;
-        let row = |status: &str, updated: &str| {
-            [
-                "select * from test.t",
-                "SELECT * FROM test.t",
-                "test",
-                status,
-                "2026-09-07 00:00:00",
-                updated,
-                "utf8mb4",
-                "utf8mb4_bin",
-                "manual",
-                "digest",
-            ]
-            .into_iter()
-            .map(|value| Datum::new_string_datum(value.to_owned()))
-            .collect::<Vec<_>>()
-        };
-        let row = |status: &str, updated: &str| crate::binding_utils::new_binding_from_storage(&row(status, updated)).unwrap();
-        let old = "2026-09-07 00:00:00";
-        let new = "2026-09-07 00:00:01";
-        for reversed in [false, true] {
-            for (versions, expected) in [
-                (vec![row("enabled", old), row("deleted", new)], None),
-                (
-                    vec![row("deleted", old), row("enabled", new)],
-                    Some("enabled"),
-                ),
-                (
-                    vec![row("deleted", new), row("enabled", new)],
-                    Some("enabled"),
-                ),
-                (
-                    vec![row("enabled", old), row("disabled", new)],
-                    Some("disabled"),
-                ),
-            ] {
-                let mut versions = versions;
-                if reversed {
-                    versions.reverse();
-                }
-                let cache = BindingCache::from_storage_rows(versions, 1_000_000);
-                assert_eq!(
-                    cache.get_binding("digest").map(|binding| binding.status),
-                    expected
-                );
-            }
-        }
-        let shared = SharedBindingCache::default();
-        shared
-            .load()
-            .update_storage_rows(vec![row("enabled", old)], 1_000_000, true);
-        let pinned = shared.load();
-        pinned.store.wait();
-        // The in-place emptiness check a statement makes agrees with the
-        // cache's size.
-        assert!(!shared.is_empty());
-        shared
-            .load()
-            .update_storage_rows(vec![row("deleted", new)], 1_000_000, true);
-        assert!(Arc::ptr_eq(&pinned, &shared.load()));
-        pinned.store.wait();
-        assert!(shared.is_empty());
-        assert_eq!(pinned.size(), 0);
-        assert_eq!(shared.load().size(), 0);
-        assert_eq!(
-            BindingCache::from_storage_rows(vec![row("enabled", old)], 1).size(),
-            0
-        );
-    }
-
-    #[test]
     fn frequently_read_binding_survives_cold_admission() {
         let one = binding("SELECT * FROM t1", "");
         let cache = BindingCache::new(binding_size(&one));
@@ -644,65 +603,26 @@ mod tests {
         assert!(cache.get_binding("cold").is_none());
     }
 
+    /// A binding loaded again as it was stays the object planners hold, with
+    /// its usage; a deleted one leaves the cache but not its holders.
     #[test]
-    fn incremental_refresh_keeps_references_watermark_and_read_history() {
-        use tidb_datatype::Datum;
-        let row = |digest: &str, status: &str, updated: &str| {
-            [
-                "select * from test.t",
-                "SELECT * FROM test.t",
-                "test",
-                status,
-                "2026-10-03 00:00:00.000000",
-                updated,
-                "utf8mb4",
-                "utf8mb4_bin",
-                "manual",
-                digest,
-                "plan",
-            ]
-            .into_iter()
-            .map(|value| Datum::new_string_datum(value.to_owned()))
-            .collect::<Vec<_>>()
+    fn a_reload_keeps_the_binding_and_its_usage() {
+        let versioned = |status: &'static str, update_time: &str| Binding {
+            status,
+            update_time: update_time.to_owned(),
+            ..binding("SELECT * FROM test.t", "one")
         };
-        let row = |digest: &str, status: &str, updated: &str| crate::binding_utils::new_binding_from_storage(&row(digest, status, updated)).unwrap();
-        let quota = 1_000_000;
-        let cache = BindingCache::from_storage_rows(
-            vec![row("one", "enabled", "2026-10-03 00:00:20.000000")],
-            quota,
-        );
+        let cache = BindingCache::new(1_000_000);
+        let enabled = versioned(crate::binding::STATUS_ENABLED, "2026-10-03 00:00:20.000000");
+        cache.apply_bindings(vec![Arc::new(enabled.clone())]);
         let pinned = cache.get_binding("one").unwrap();
-        pinned.mark_used();
-        assert_eq!(
-            cache.update_time_boundary().as_deref(),
-            Some("2026-10-03 00:00:10.000000")
-        );
-        cache.update_storage_rows(
-            vec![
-                row("one", "enabled", "2026-10-03 00:00:20.000000"),
-                row("skew", "enabled", "2026-10-03 00:00:11.000000"),
-                row("outside", "enabled", "2026-10-03 00:00:10.000000"),
-            ],
-            quota,
-            false,
-        );
+        pinned.update_last_used_at(chrono::Utc::now());
+        cache.apply_bindings(vec![Arc::new(enabled)]);
         assert!(Arc::ptr_eq(&pinned, &cache.get_binding("one").unwrap()));
-        assert!(cache
-            .get_binding("one")
-            .unwrap()
-            .usage_snapshot()
-            .last_used_at
-            .is_some());
-        assert!(cache.get_binding("skew").is_some());
-        assert!(cache.get_binding("outside").is_none());
-        cache.update_storage_rows(
-            vec![row("one", "deleted", "2026-10-03 00:00:21.000000")],
-            quota,
-            false,
-        );
+        assert!(cache.get_binding("one").unwrap().last_used_at().is_some());
+        cache.apply_bindings(vec![Arc::new(versioned(crate::binding::STATUS_DELETED, "2026-10-03 00:00:21.000000"))]);
         assert!(cache.get_binding("one").is_none());
         assert_eq!(pinned.status, "enabled");
-        assert_eq!(cache.last_update_time(), "2026-10-03 00:00:21.000000");
     }
 
     /// Go `TestCrossDBBindingCache`.
@@ -894,7 +814,7 @@ mod tests {
     /// `TestCrossDBBindingCache` never reaches that branch.
     #[test]
     fn deleting_the_last_sql_digest_drops_the_no_db_entry() {
-        let mut map = DigestBiMapImpl::new();
+        let mut map = DigestBiMap::new();
         map.add("no-db", "sql-a");
         map.add("no-db", "sql-b");
         assert_eq!(map.no_db_digest_count(), 1);

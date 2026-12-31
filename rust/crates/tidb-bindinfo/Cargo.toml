@@ -9,7 +9,6 @@ description = "TiDB SQL bindings: Go pkg/bindinfo (Rust rewrite)."
 
 [dependencies]
 tidb-go-strconv = { path = "../tidb-go-strconv" }
-tidb-util = { path = "../tidb-util" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
@@ -18,12 +17,8 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
-tidb-worker-stack = { path = "../tidb-worker-stack" }
-rand = "0.10"
-tidb-infoschema = { path = "../tidb-infoschema" }
-tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
+tidb-syssession = { path = "../tidb-syssession" }
 tidb-kv = { path = "../tidb-kv" }
-tidb-owner = { path = "../tidb-owner" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-ast = { path = "../tidb-ast" }

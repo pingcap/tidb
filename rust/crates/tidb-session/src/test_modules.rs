@@ -30,6 +30,7 @@ mod tests_auto_random;
 mod tests_bad_null;
 mod tests_bdr;
 mod tests_binding;
+mod tests_binding_handle;
 mod tests_builtin_survey;
 mod tests_calibrate_resource;
 mod tests_cardinality_truncated_handle_range;
