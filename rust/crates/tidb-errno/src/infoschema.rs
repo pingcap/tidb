@@ -87,100 +87,38 @@ pub fn host_stats() -> ScopedErrorStats {
     lock_statistics().hosts.clone()
 }
 
-fn init_counters(error_code: u16, user: &str, host: &str) {
+/// Go `initCounters` and the increment after it: one more error or warning
+/// of `error_code` in the global, the user's and the host's summaries, each
+/// made when it is first counted.
+fn increment(error_code: u16, user: &str, host: &str, warning: bool) {
     let seen = SystemTime::now();
-    let mut statistics = lock_statistics();
-    statistics
-        .global
-        .entry(error_code)
-        .or_insert_with(|| ErrorSummary::first_seen(seen));
-    statistics
-        .users
-        .entry(user.to_owned())
-        .or_default()
-        .entry(error_code)
-        .or_insert_with(|| ErrorSummary::first_seen(seen));
-    statistics
-        .hosts
-        .entry(host.to_owned())
-        .or_default()
-        .entry(error_code)
-        .or_insert_with(|| ErrorSummary::first_seen(seen));
+    let mut guard = lock_statistics();
+    let statistics = &mut *guard;
+    let users = scoped_stats(&mut statistics.users, user);
+    let hosts = scoped_stats(&mut statistics.hosts, host);
+    for stats in [&mut statistics.global, users, hosts] {
+        let summary = stats.entry(error_code).or_insert_with(|| ErrorSummary::first_seen(seen));
+        let count = if warning { &mut summary.warning_count } else { &mut summary.error_count };
+        *count = count.wrapping_add(1);
+        summary.last_seen = Some(seen);
+    }
 }
 
-fn increment_summary(summary: &mut ErrorSummary, seen: SystemTime, warning: bool) {
-    if warning {
-        summary.warning_count = summary.warning_count.wrapping_add(1);
-    } else {
-        summary.error_count = summary.error_count.wrapping_add(1);
+/// The statistics of one user or host, which has them already after its
+/// first error or warning.
+fn scoped_stats<'a>(stats: &'a mut ScopedErrorStats, name: &str) -> &'a mut ErrorStats {
+    if !stats.contains_key(name) {
+        stats.insert(name.to_owned(), ErrorStats::default());
     }
-    summary.last_seen = Some(seen);
+    stats.get_mut(name).expect("inserted above")
 }
 
 /// Increments global, user, and host error statistics for `error_code`.
 pub fn increment_error(error_code: u16, user: &str, host: &str) {
-    let seen = SystemTime::now();
-    init_counters(error_code, user, host);
-
-    let mut statistics = lock_statistics();
-    increment_summary(
-        statistics
-            .global
-            .get_mut(&error_code)
-            .expect("init_counters creates the global summary"),
-        seen,
-        false,
-    );
-    increment_summary(
-        statistics
-            .users
-            .get_mut(user)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the user summary"),
-        seen,
-        false,
-    );
-    increment_summary(
-        statistics
-            .hosts
-            .get_mut(host)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the host summary"),
-        seen,
-        false,
-    );
+    increment(error_code, user, host, false);
 }
 
 /// Increments global, user, and host warning statistics for `error_code`.
 pub fn increment_warning(error_code: u16, user: &str, host: &str) {
-    let seen = SystemTime::now();
-    init_counters(error_code, user, host);
-
-    let mut statistics = lock_statistics();
-    increment_summary(
-        statistics
-            .global
-            .get_mut(&error_code)
-            .expect("init_counters creates the global summary"),
-        seen,
-        true,
-    );
-    increment_summary(
-        statistics
-            .users
-            .get_mut(user)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the user summary"),
-        seen,
-        true,
-    );
-    increment_summary(
-        statistics
-            .hosts
-            .get_mut(host)
-            .and_then(|summaries| summaries.get_mut(&error_code))
-            .expect("init_counters creates the host summary"),
-        seen,
-        true,
-    );
+    increment(error_code, user, host, true);
 }

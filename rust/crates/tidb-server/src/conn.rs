@@ -720,6 +720,8 @@ pub(crate) struct ClientConn<'a, F: QuerySessionFactory> {
     /// Go `authPlugin`: the greeting's plugin, until a switch completes.
     auth_plugin: String,
     peer: PeerAddress,
+    /// Go `peerHost`.
+    peer_host: String,
     /// Go `getTLSState`.
     tls_conn_state: Option<tidb_variable::vars::TlsConnectionState>,
     /// The verdict on the connection's transport, which the account verifier
@@ -810,6 +812,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             attrs: Default::default(),
             auth_plugin: tidb_mysql::consts::AuthNativePassword.to_owned(),
             peer,
+            peer_host: peer.peer_host(),
             tls_conn_state: None,
             transport_admission: None,
             zstd_level: 0,
@@ -856,7 +859,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             return Err(error);
         }
         let ctx = self.ctx.as_mut().expect("an authenticated connection has a session");
-        if let Err(error) = crate::init_connect::init_connect(ctx, self.connection_id, &self.user, &self.peer.peer_host()) {
+        if let Err(error) = crate::init_connect::init_connect(ctx, self.connection_id, &self.user, &self.peer_host) {
             let error = MysqlConnectionError::Sql(error);
             if let Err(error) = self.write_error(&error) {
                 tidb_logutil::terror_log(error);
@@ -1289,7 +1292,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     pub(crate) fn increment_warnings(&self) {
         let Some(ctx) = &self.ctx else { return };
         for code in ctx.warning_codes() {
-            tidb_errno::infoschema::increment_warning(code, self.user_for_error_stats(), &self.peer.peer_host());
+            tidb_errno::infoschema::increment_warning(code, self.user_for_error_stats(), &self.peer_host);
         }
     }
 
@@ -1303,7 +1306,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     /// Go `clientConn.writeError`.
     fn write_error(&mut self, error: &MysqlConnectionError) -> Result<(), MysqlConnectionError> {
         let error = error.to_client_error();
-        tidb_errno::infoschema::increment_error(error.code, self.user_for_error_stats(), &self.peer.peer_host());
+        tidb_errno::infoschema::increment_error(error.code, self.user_for_error_stats(), &self.peer_host);
         self.pkt.write_packet(&error_payload(&error, self.capability & ClientProtocol41 != 0))?;
         self.flush()
     }
@@ -1468,7 +1471,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let could_not_reset = || MysqlError::unknown("Could not reset connection");
         let current = self.identity.as_ref().ok_or_else(could_not_reset)?;
         let identity = self.users.verify_reset_connection_account(current).map_err(|failure| {
-            let error = authentication_error(failure, &self.user, &self.peer.peer_host(), b"YES");
+            let error = authentication_error(failure, &self.user, &self.peer_host, b"YES");
             self.logger.warn(
                 "account verification failed during connection reset",
                 &[
