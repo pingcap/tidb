@@ -69,7 +69,7 @@ func TestFileScanner(t *testing.T) {
 	tmpDir := t.TempDir()
 	ctx := context.Background()
 
-	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1-schema-create.sql"), []byte("CREATE DATABASE db1;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1-schema-create.sql"), []byte("CREATE DATABASE db1 CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1.t1-schema.sql"), []byte("CREATE TABLE t1 (id INT);"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1.t1.001.csv"), []byte("1\n2"), 0644))
 
@@ -109,7 +109,7 @@ func TestFileScanner(t *testing.T) {
 
 	t.Run("CreateSchemasAndTables", func(t *testing.T) {
 		mock.ExpectQuery("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA.*").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}))
-		mock.ExpectExec(regexp.QuoteMeta("CREATE DATABASE IF NOT EXISTS `db1`")).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta("CREATE DATABASE IF NOT EXISTS `db1` CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci;")).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE IF NOT EXISTS `db1`.`t1`")).WillReturnResult(sqlmock.NewResult(0, 0))
 
 		err := scanner.CreateSchemasAndTables(ctx)
@@ -119,7 +119,7 @@ func TestFileScanner(t *testing.T) {
 
 	t.Run("CreateSchemaAndTableByName", func(t *testing.T) {
 		mock.ExpectQuery("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA.*").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}))
-		mock.ExpectExec(regexp.QuoteMeta("CREATE DATABASE IF NOT EXISTS `db1`")).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta("CREATE DATABASE IF NOT EXISTS `db1` CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci;")).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE IF NOT EXISTS `db1`.`t1`")).WillReturnResult(sqlmock.NewResult(0, 0))
 
 		err := scanner.CreateSchemaAndTableByName(ctx, "db1", "t1")
@@ -266,6 +266,32 @@ func TestFileScanner(t *testing.T) {
 		require.Equal(t, estimate.Tables[0].SourceSize, estimate.TotalSourceSize)
 		require.Equal(t, estimate.Tables[0].TiKVSize, estimate.TotalTiKVSize)
 	})
+}
+
+func TestCreateSchemaAndTableByNameSkipsViews(t *testing.T) {
+	tmpDir := t.TempDir()
+	ctx := context.Background()
+
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1-schema-create.sql"), []byte("CREATE DATABASE db1;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1.t1-schema.sql"), []byte("CREATE TABLE t1 (id INT);"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1.v1-schema.sql"), []byte("CREATE TABLE v1 (id INT);"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "db1.v1-schema-view.sql"), []byte("CREATE VIEW v1 AS SELECT 1;"), 0644))
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	scanner, err := NewFileScanner(ctx, "file://"+tmpDir, db, defaultSDKConfig())
+	require.NoError(t, err)
+	defer scanner.Close()
+
+	mock.ExpectQuery("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA.*").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}))
+	mock.ExpectExec(regexp.QuoteMeta("CREATE DATABASE IF NOT EXISTS `db1`")).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE IF NOT EXISTS `db1`.`t1`")).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	err = scanner.CreateSchemaAndTableByName(ctx, "db1", "t1")
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestFileScannerWithEstimateRealSize(t *testing.T) {
