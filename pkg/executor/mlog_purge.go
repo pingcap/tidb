@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
-	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
@@ -551,11 +550,22 @@ func (e *PurgeMaterializedViewLogExec) executePurgeMaterializedViewLog(
 	}
 
 	var nextUnixSeconds *int64
-	shouldUpdateNext := false
 	if isInternalSQL {
-		nextUnixSeconds, shouldUpdateNext, err = deriveMLogPurgeNextUnixSeconds(kctx, evalSctx, mlogInfo, schemaName.O, mlogName.O)
+		var evalUnixSeconds int64
+		nextUnixSeconds, evalUnixSeconds, err = deriveMLogPurgeNextUnixSeconds(kctx, evalSctx, mlogInfo, schemaName.O, mlogName.O)
 		if err != nil {
 			return finalizeFailure(err)
+		}
+		// Only disable an expired schedule on writeback. The throttle plan
+		// still needs the actual deadline to avoid slowing down a late purge.
+		if nextUnixSeconds != nil && *nextUnixSeconds <= evalUnixSeconds {
+			logutil.BgLogger().Warn("purge materialized view log: disabling automatic purge because NEXT is not in the future",
+				zap.Int64("mlogID", mlogID),
+				zap.String("schemaName", schemaName.O),
+				zap.String("tableName", mlogName.O),
+				zap.Int64("nextUnixSeconds", *nextUnixSeconds),
+				zap.Int64("evalUnixSeconds", evalUnixSeconds))
+			nextUnixSeconds = nil
 		}
 	}
 	var checkpoint *uint64
@@ -563,7 +573,7 @@ func (e *PurgeMaterializedViewLogExec) executePurgeMaterializedViewLog(
 		checkpoint = &safePurgeTSO
 	}
 	if err := updateMaterializedViewLogPurgeInfoOnSuccess(
-		kctx, purgeSQLExec, mlogID, checkpoint, nextUnixSeconds, shouldUpdateNext,
+		kctx, purgeSQLExec, mlogID, checkpoint, nextUnixSeconds, isInternalSQL,
 	); err != nil {
 		return finalizeFailure(err)
 	}
@@ -1110,11 +1120,11 @@ func deriveMLogPurgeThrottleDeadline(
 		if mlogInfo == nil || evalSctx == nil {
 			return nil, errors.New("purge materialized view log: schedule evaluation metadata is unavailable")
 		}
-		next, shouldUpdate, err := deriveMLogPurgeNextUnixSeconds(kctx, evalSctx, mlogInfo, schemaName, mlogName)
+		next, _, err := deriveMLogPurgeNextUnixSeconds(kctx, evalSctx, mlogInfo, schemaName, mlogName)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		if shouldUpdate && next != nil {
+		if next != nil {
 			nextTime := time.Unix(*next, 0).UTC()
 			if nextTime.Before(deadline) {
 				deadline = nextTime
@@ -1400,25 +1410,14 @@ func deriveMLogPurgeNextUnixSeconds(
 	evalSctx sessionctx.Context,
 	mlogInfo *model.MaterializedViewLogInfo,
 	schemaName, mlogName string,
-) (*int64, bool, error) {
-	if strings.TrimSpace(mlogInfo.PurgeNext) == "" {
-		return nil, true, nil
-	}
-	nextAt, shouldUpdate, err := expression.DeriveMaterializedScheduleNextTime(
-		kctx, evalSctx, mlogInfo.PurgeNext,
-		mlogInfo.PurgeScheduleSQLMode,
+) (next *int64, evalUnixSeconds int64, err error) {
+	next, evalUnixSeconds, err = evalMaterializedScheduleNextUnixSeconds(
+		kctx, evalSctx, mlogInfo.PurgeNext, mlogInfo.PurgeScheduleSQLMode,
 	)
-	if err != nil {
-		return nil, false, err
+	if err == nil && next == nil {
+		logRuntimeMaterializedViewLogPurgeNextUnixSecondsUpdateNull(schemaName, mlogName, mlogInfo.PurgeNext)
 	}
-	if nextAt == nil {
-		if shouldUpdate {
-			logRuntimeMaterializedViewLogPurgeNextUnixSecondsUpdateNull(schemaName, mlogName, mlogInfo.PurgeNext)
-		}
-		return nil, shouldUpdate, nil
-	}
-	nextUnixSeconds, err := expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
-	return nextUnixSeconds, shouldUpdate, errors.Trace(err)
+	return next, evalUnixSeconds, err
 }
 
 func logRuntimeMaterializedViewLogPurgeNextUnixSecondsUpdateNull(

@@ -181,7 +181,7 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexes(t *testing.
 	createMinMaxMV := func(baseTable, mvName, indexDDL string) {
 		tk.MustExec(fmt.Sprintf("create table %s (a int not null, b int not null, c int not null%s)", baseTable, indexDDL))
 		tk.MustExec(fmt.Sprintf("create materialized view log on %s (a, b, c)", baseTable))
-		tk.MustExec(fmt.Sprintf("create materialized view %s (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from %s group by a, b", mvName, baseTable))
+		tk.MustExec(fmt.Sprintf("create materialized view %s (a, b, minc, cnt) refresh fast next now() + interval 1 hour as select a, b, min(c), count(1) from %s group by a, b", mvName, baseTable))
 	}
 
 	createMinMaxMV("t_drop_idx", "mv_drop_idx", ", index idx_ab(a, b)")
@@ -200,12 +200,12 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexes(t *testing.
 	tk.MustExec("create table t_create_invisible_idx (a int not null, b int not null, c int not null, index idx_ab(a, b))")
 	tk.MustExec("create materialized view log on t_create_invisible_idx (a, b, c)")
 	tk.MustExec("alter table t_create_invisible_idx alter index idx_ab invisible")
-	err = tk.ExecToErr("create materialized view mv_create_invisible_idx (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from t_create_invisible_idx group by a, b")
+	err = tk.ExecToErr("create materialized view mv_create_invisible_idx (a, b, minc, cnt) refresh fast next now() + interval 1 hour as select a, b, min(c), count(1) from t_create_invisible_idx group by a, b")
 	require.ErrorContains(t, err, "requires base table index whose leading columns cover all GROUP BY columns")
 
 	tk.MustExec("create table t_drop_pk (a int not null primary key nonclustered, c int not null)")
 	tk.MustExec("create materialized view log on t_drop_pk (a, c)")
-	tk.MustExec("create materialized view mv_drop_pk (a, minc, cnt) refresh fast next now() as select a, min(c), count(1) from t_drop_pk group by a")
+	tk.MustExec("create materialized view mv_drop_pk (a, minc, cnt) refresh fast next now() + interval 1 hour as select a, min(c), count(1) from t_drop_pk group by a")
 	err = tk.ExecToErr("alter table t_drop_pk drop primary key")
 	require.ErrorContains(t, err, "required by materialized view mv_drop_pk")
 	require.ErrorContains(t, err, "MIN/MAX fast refresh")
@@ -219,7 +219,7 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexes(t *testing.
 	createMinMaxMVWithWhere := func(baseTable, mvName string) {
 		tk.MustExec(fmt.Sprintf("create table %s (a int not null, b int not null, c int not null, index idx_ab(a, b), index idx_ba(b, a))", baseTable))
 		tk.MustExec(fmt.Sprintf("create materialized view log on %s (a, b, c)", baseTable))
-		tk.MustExec(fmt.Sprintf("create materialized view %s (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from %s where c > 0 group by a, b", mvName, baseTable))
+		tk.MustExec(fmt.Sprintf("create materialized view %s (a, b, minc, cnt) refresh fast next now() + interval 1 hour as select a, b, min(c), count(1) from %s where c > 0 group by a, b", mvName, baseTable))
 	}
 
 	createMinMaxMVWithWhere("t_where_drop_idx", "mv_where_drop_idx")
@@ -252,7 +252,7 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcu
 	tk.MustExec("use test")
 	tk.MustExec("create table t_concurrent_drop_idx (a int not null, b int not null, c int not null, index idx_ab(a, b), index idx_ba(b, a))")
 	tk.MustExec("create materialized view log on t_concurrent_drop_idx (a, b, c)")
-	tk.MustExec("create materialized view mv_concurrent_drop_idx (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from t_concurrent_drop_idx group by a, b")
+	tk.MustExec("create materialized view mv_concurrent_drop_idx (a, b, minc, cnt) refresh fast next now() + interval 1 hour as select a, b, min(c), count(1) from t_concurrent_drop_idx group by a, b")
 
 	var pausedJobID atomic.Int64
 	pauseCh := make(chan struct{})
@@ -366,6 +366,8 @@ func TestAlterMaterializedViewRefreshDisableScheduleUpdatesAlert(t *testing.T) {
 func TestAlterMaterializedViewRefreshScheduleUTC(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
+	// Keep the fixed UTC and DST test dates in the future.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", "return(1609459200)")
 	tk.MustExec("use test")
 	tk.MustExec("set time_zone = '+00:00'")
 	tk.MustExec("create table t (a int not null, b int not null)")

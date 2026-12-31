@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 )
@@ -33,6 +34,7 @@ import (
 func TestCreateMaterializedViewLogBasic(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", "return(1609459200)")
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int, b int)")
 	expectedSQLMode := tk.Session().GetSessionVars().SQLMode
@@ -178,9 +180,17 @@ func TestCreateMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 		err = tk.ExecToErr("create materialized view log on t (a) purge " + schedule)
 		require.ErrorContains(t, err, "Invalid JSON text")
 	}
+	for _, schedule := range []string{
+		"next timestamp '2020-01-01 00:00:00'",
+		"next now()",
+		"start with now() + interval 1 hour next now(6)",
+	} {
+		err = tk.ExecToErr("create materialized view log on t (a) purge " + schedule)
+		require.ErrorContains(t, err, "PURGE NEXT expression that evaluates to the current time or earlier")
+	}
 	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='create materialized view log'").Rows())
 	tk.MustExec("create table t_date_schedule (a int)")
-	tk.MustExec("create materialized view log on t_date_schedule (a) purge next cast('2030-01-02' as date)")
+	tk.MustExec("create materialized view log on t_date_schedule (a) purge next cast('2099-01-02' as date)")
 	tk.MustExec("create table t_current_date_schedule (a int)")
 	tk.MustExec("create materialized view log on t_current_date_schedule (a) purge start with current_date next date_add(now(), interval 1 hour)")
 	tk.MustExec("create materialized view log on t (a) purge start with now() next date_add(now(), interval 1 hour)")
@@ -239,6 +249,11 @@ func TestAlterMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 
 	err = tk.ExecToErr("alter materialized view log on t purge next 300")
 	require.ErrorContains(t, err, "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP")
+	for _, next := range []string{"now()", "now() - interval 1 minute"} {
+		err = tk.ExecToErr("alter materialized view log on t purge next " + next)
+		require.ErrorContains(t, err, "PURGE NEXT expression that evaluates to the current time or earlier")
+	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='alter materialized view log purge'").Rows())
 
 	err = tk.ExecToErr("alter materialized view log on t purge next if(@@session.time_zone = 'UTC', now(), current_date)")
 	require.ErrorContains(t, err, "PURGE NEXT expression cannot reference variables")
@@ -261,7 +276,7 @@ func TestAlterMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 	err = tk.ExecToErr("alter materialized view log on t purge immediate")
 	require.ErrorContains(t, err, "PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG")
 
-	tk.MustExec("alter materialized view log on t purge next cast('2030-01-02' as date)")
+	tk.MustExec("alter materialized view log on t purge next cast('2099-01-02' as date)")
 	tk.MustExec("alter materialized view log on t purge start with current_date next date_add(now(), interval 1 hour)")
 	tk.MustExec("alter materialized view log on t purge start with now() next now() + interval 1 hour")
 }
@@ -316,10 +331,10 @@ func TestCreateMaterializedViewLogPurgeInfoNextUnixSecondsDerivation(t *testing.
 
 	tk.MustExec("set time_zone = '+08:00'")
 	tk.MustExec("create table t_purge_date (a int)")
-	tk.MustExec("create materialized view log on t_purge_date (a) purge next cast('2030-01-02' as date)")
+	tk.MustExec("create materialized view log on t_purge_date (a) purge next cast('2099-01-02' as date)")
 	mlogDateID := getMLogID("t_purge_date")
 	tk.MustQuery(fmt.Sprintf(
-		"select NEXT_PURGE_UNIX_SECONDS = TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', '2030-01-02 00:00:00') from mysql.tidb_mlog_purge_info where MLOG_ID = %d",
+		"select NEXT_PURGE_UNIX_SECONDS = TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', '2099-01-02 00:00:00') from mysql.tidb_mlog_purge_info where MLOG_ID = %d",
 		mlogDateID,
 	)).Check(testkit.Rows("1"))
 }
@@ -494,6 +509,8 @@ func TestAlterMaterializedViewLogDDL(t *testing.T) {
 func TestAlterMaterializedViewLogPurgeScheduleUTC(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
+	// Keep the fixed UTC and DST test dates in the future.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", "return(1609459200)")
 	tk.MustExec("use test")
 	tk.MustExec("set time_zone = '+00:00'")
 	tk.MustExec("create table t (a int)")

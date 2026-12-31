@@ -172,12 +172,24 @@ func DeriveMaterializedScheduleNextTime(
 	nextExpr string,
 	scheduleSQLMode mysql.SQLMode,
 ) (*types.Time, bool, error) {
+	next, _, err := EvalMaterializedScheduleNextWithNow(kctx, evalSctx, nextExpr, scheduleSQLMode)
+	return next, err == nil, err
+}
+
+// EvalMaterializedScheduleNextWithNow returns NEXT and the UTC statement time
+// used to evaluate it. An empty NEXT clears the schedule without evaluating NOW.
+func EvalMaterializedScheduleNextWithNow(
+	kctx context.Context,
+	evalSctx sessionctx.Context,
+	nextExpr string,
+	scheduleSQLMode mysql.SQLMode,
+) (next *types.Time, now types.Time, err error) {
 	if evalSctx == nil {
-		return nil, false, errors.New("runtime materialized schedule eval session is unavailable")
+		return nil, types.ZeroTime, errors.New("runtime materialized schedule eval session is unavailable")
 	}
 	nextExpr = strings.TrimSpace(nextExpr)
 	if nextExpr == "" {
-		return nil, true, nil
+		return nil, types.ZeroTime, nil
 	}
 
 	restore := SetMaterializedScheduleEvalSession(evalSctx, scheduleSQLMode)
@@ -186,17 +198,16 @@ func DeriveMaterializedScheduleNextTime(
 	// Execute a separate statement to refresh the statement timestamp cache.
 	// Schedule expressions can contain NOW(), which must use the current
 	// evaluation time instead of a timestamp left in the pooled session.
-	if _, err := sqlexec.ExecSQL(kctx, evalSctx.GetSQLExecutor(), "SELECT NOW(6)"); err != nil {
-		return nil, false, errors.Trace(err)
-	}
-	t, err := EvalMaterializedScheduleExpr(evalSctx, nextExpr, scheduleSQLMode)
+	rows, err := sqlexec.ExecSQL(kctx, evalSctx.GetSQLExecutor(), "SELECT NOW(6)")
 	if err != nil {
-		return nil, false, errors.Trace(err)
+		return nil, types.ZeroTime, errors.Trace(err)
 	}
-	if t == nil {
-		return nil, true, nil
+	if len(rows) != 1 || rows[0].IsNull(0) {
+		return nil, types.ZeroTime, errors.New("failed to read materialized schedule evaluation time")
 	}
-	return t, true, nil
+	now = rows[0].GetTime(0)
+	next, err = EvalMaterializedScheduleExpr(evalSctx, nextExpr, scheduleSQLMode)
+	return next, now, errors.Trace(err)
 }
 
 // IsValidCurrentTimestampExpr returns true if exprNode is a valid CurrentTimestamp expression.

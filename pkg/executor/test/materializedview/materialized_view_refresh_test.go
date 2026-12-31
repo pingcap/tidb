@@ -311,7 +311,7 @@ func TestMaterializedViewRefreshFastDryRun(t *testing.T) {
 		tk.MustExec("create table t_mv_fast_dry_run (a int not null, b int not null)")
 		tk.MustExec("insert into t_mv_fast_dry_run values (1, 10), (1, 5), (2, 7)")
 		tk.MustExec("create materialized view log on t_mv_fast_dry_run (a, b) purge next date_add(now(), interval 1 hour)")
-		tk.MustExec("create materialized view mv_fast_dry_run (a, s, cnt) refresh fast next now() as select a, sum(b), count(1) from t_mv_fast_dry_run group by a")
+		tk.MustExec("create materialized view mv_fast_dry_run (a, s, cnt) refresh fast next now() + interval 1 hour as select a, sum(b), count(1) from t_mv_fast_dry_run group by a")
 
 		rows := tk.MustQuery("refresh materialized view mv_fast_dry_run fast dry run").Rows()
 		requireRowsContainPrefix(t, rows, "[S04 DATA_CHANGE_FAST_MERGE]")
@@ -742,7 +742,7 @@ func TestMaterializedViewRefreshSessionVars(t *testing.T) {
 				tk.MustExec("create table t_mv_refresh_tiflash_vars (a int not null, b int not null)")
 				tk.MustExec("insert into t_mv_refresh_tiflash_vars values (1, 10), (2, 20)")
 				tk.MustExec("create materialized view log on t_mv_refresh_tiflash_vars (a, b) purge next date_add(now(), interval 1 hour)")
-				tk.MustExec("create materialized view mv_mv_refresh_tiflash_vars (a, s, cnt) refresh fast next now() as select a, sum(b), count(1) from t_mv_refresh_tiflash_vars group by a")
+				tk.MustExec("create materialized view mv_mv_refresh_tiflash_vars (a, s, cnt) refresh fast next now() + interval 1 hour as select a, sum(b), count(1) from t_mv_refresh_tiflash_vars group by a")
 				prepareRefreshTiFlashSessionVarsForTest(t, tk)
 				if tc.internal && tc.mode == "complete out of place" {
 					tk.MustExec("insert into t_mv_refresh_tiflash_vars values (3, 30)")
@@ -886,6 +886,26 @@ func TestMaterializedViewRefreshSessionVars(t *testing.T) {
 }
 
 func TestMaterializedViewRefreshScheduling(t *testing.T) {
+	for _, delay := range []int{0, 60} {
+		t.Run(fmt.Sprintf("fixed_next_delay_%d", delay), func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t (a int not null, b int not null)")
+			tk.MustExec("create materialized view log on t (a, b)")
+			tk.MustExec("create materialized view mv (a, s, cnt) refresh fast next cast('2099-01-01' as datetime) as select a, sum(b), count(*) from t group by a")
+			tk.MustExec("insert into t values (1, 10)")
+
+			// The fixed NEXT was valid at creation but is due when the refresh runs.
+			due := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", fmt.Sprintf("return(%d)", due+int64(delay)))
+			mustExecRefreshInternal(t, tk, "refresh materialized view mv fast")
+			tk.MustQuery("select * from mv").Check(testkit.Rows("1 10 1"))
+			tk.MustQuery("select REFRESH_STATUS from mysql.tidb_mview_refresh_hist where REFRESH_METHOD = 'fast auto'").Check(testkit.Rows("success"))
+			tk.MustQuery("select NEXT_REFRESH_UNIX_SECONDS is null from mysql.tidb_mview_refresh_info").Check(testkit.Rows("1"))
+		})
+	}
+
 	t.Run("next_refresh", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := newMViewTestKit(t, store)
@@ -3018,7 +3038,7 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 		tk.MustExec("create table t (a int not null, b int not null)")
 		tk.MustExec("insert into t values (1, 10), (1, 5), (2, 7)")
 		tk.MustExec("create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)")
-		tk.MustExec("create materialized view mv (a, s, cnt) refresh fast next now() as select a, sum(b), count(1) from t group by a")
+		tk.MustExec("create materialized view mv (a, s, cnt) refresh fast next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
 
 		is := dom.InfoSchema()
 		mvTable, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
@@ -3144,7 +3164,7 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 		tk.MustExec("create table t (a int not null, b int not null)")
 		tk.MustExec("insert into t values (1, 10), (1, 5), (2, 7)")
 		tk.MustExec("create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)")
-		tk.MustExec("create materialized view mv (a, s, cnt) refresh fast next now() as select a, sum(b), count(1) from t group by a")
+		tk.MustExec("create materialized view mv (a, s, cnt) refresh fast next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
 		tk.MustQuery("select a, s, cnt from mv order by a").Check(testkit.Rows("1 15 2", "2 7 1"))
 
 		is := dom.InfoSchema()
@@ -3211,7 +3231,7 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceShadowTableProtected(t *testin
 	tk.MustExec("create table t_shadow_guard (a int not null, b int not null)")
 	tk.MustExec("insert into t_shadow_guard values (1, 10), (1, 5), (2, 7)")
 	tk.MustExec("create materialized view log on t_shadow_guard (a, b) purge next date_add(now(), interval 1 hour)")
-	tk.MustExec("create materialized view mv_shadow_guard (a, s, cnt) refresh fast next now() as select a, sum(b), count(1) from t_shadow_guard group by a")
+	tk.MustExec("create materialized view mv_shadow_guard (a, s, cnt) refresh fast next now() + interval 1 hour as select a, sum(b), count(1) from t_shadow_guard group by a")
 	tk.MustExec("insert into t_shadow_guard values (2, 3), (3, 4)")
 
 	const pauseCreateShadowFailpoint = "github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewOutOfPlaceAfterCreateShadow"

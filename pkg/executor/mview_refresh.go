@@ -1001,14 +1001,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	}
 
 	nextRefreshUnixSeconds, shouldUpdateNextRefreshUnixSeconds, err := deriveRuntimeMaterializedScheduleNextUnixSeconds(
-		kctx,
-		scheduleEvalSctx,
-		tblInfo.MaterializedView.RefreshNext,
-		isInternalSQL,
-		tblInfo.MaterializedView.RefreshScheduleSQLMode,
-		func() {
-			logRuntimeMaterializedViewRefreshNextUnixSecondsUpdateNull(schemaName.O, tblInfo.Name.O, tblInfo.MaterializedView.RefreshNext)
-		},
+		kctx, scheduleEvalSctx, schemaName.O, tblInfo, isInternalSQL,
 	)
 	if err != nil {
 		return finalizeFailure(err)
@@ -1308,14 +1301,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 			}
 			defer e.ReleaseSysSession(releaseCtx, scheduleEvalSctx)
 			nextRefreshUnixSeconds, shouldUpdateNextRefreshUnixSeconds, scheduleErr = deriveRuntimeMaterializedScheduleNextUnixSeconds(
-				kctx,
-				scheduleEvalSctx,
-				tblInfo.MaterializedView.RefreshNext,
-				isInternalSQL,
-				tblInfo.MaterializedView.RefreshScheduleSQLMode,
-				func() {
-					logRuntimeMaterializedViewRefreshNextUnixSecondsUpdateNull(schemaName.O, tblInfo.Name.O, tblInfo.MaterializedView.RefreshNext)
-				},
+				kctx, scheduleEvalSctx, schemaName.O, tblInfo, isInternalSQL,
 			)
 			if scheduleErr != nil {
 				return scheduleErr
@@ -2412,34 +2398,60 @@ func collectMLogScanPlanIDs(plan plannercorebase.PhysicalPlan, mlogTableID int64
 	}
 }
 
-func deriveRuntimeMaterializedScheduleNextUnixSeconds(
+// Use the statement timestamp used by NEXT so crossing a second boundary
+// during evaluation cannot disable a valid short interval.
+func evalMaterializedScheduleNextUnixSeconds(
 	kctx context.Context,
 	evalSctx sessionctx.Context,
 	nextExpr string,
-	isInternalSQL bool,
 	scheduleSQLMode mysql.SQLMode,
-	logNullUpdate func(),
+) (next *int64, evalUnixSeconds int64, err error) {
+	nextAt, now, err := expression.EvalMaterializedScheduleNextWithNow(kctx, evalSctx, nextExpr, scheduleSQLMode)
+	if err != nil || nextAt == nil {
+		return nil, 0, err
+	}
+	next, err = expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
+	if err != nil {
+		return nil, 0, errors.Trace(err)
+	}
+	evalTime, err := now.GoTime(time.UTC)
+	if err != nil {
+		return nil, 0, errors.Trace(err)
+	}
+	return next, evalTime.Unix(), nil
+}
+
+func deriveRuntimeMaterializedScheduleNextUnixSeconds(
+	kctx context.Context,
+	evalSctx sessionctx.Context,
+	schemaName string,
+	tblInfo *model.TableInfo,
+	isInternalSQL bool,
 ) (*int64, bool, error) {
 	if !isInternalSQL {
 		return nil, false, nil
 	}
-	nextAt, shouldUpdate, err := expression.DeriveMaterializedScheduleNextTime(
-		kctx,
-		evalSctx,
-		nextExpr,
-		scheduleSQLMode,
+	mv := tblInfo.MaterializedView
+	nextUnixSeconds, evalUnixSeconds, err := evalMaterializedScheduleNextUnixSeconds(
+		kctx, evalSctx, mv.RefreshNext, mv.RefreshScheduleSQLMode,
 	)
 	if err != nil {
 		return nil, false, err
 	}
-	if shouldUpdate && nextAt == nil && logNullUpdate != nil {
-		logNullUpdate()
+	if nextUnixSeconds == nil {
+		logRuntimeMaterializedViewRefreshNextUnixSecondsUpdateNull(schemaName, tblInfo.Name.O, mv.RefreshNext)
+		return nil, true, nil
 	}
-	if nextAt == nil {
-		return nil, shouldUpdate, nil
+	if *nextUnixSeconds <= evalUnixSeconds {
+		logutil.BgLogger().Warn("refresh materialized view: disabling automatic refresh because NEXT is not in the future",
+			zap.Int64("mviewID", tblInfo.ID),
+			zap.String("schemaName", schemaName),
+			zap.String("tableName", tblInfo.Name.O),
+			zap.Int64("nextUnixSeconds", *nextUnixSeconds),
+			zap.Int64("evalUnixSeconds", evalUnixSeconds))
+		return nil, true, nil
 	}
-	nextUnixSeconds, err := expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
-	return nextUnixSeconds, shouldUpdate, errors.Trace(err)
+	return nextUnixSeconds, true, nil
 }
 
 func logRuntimeMaterializedViewRefreshNextUnixSecondsUpdateNull(
