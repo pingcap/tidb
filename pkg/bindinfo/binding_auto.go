@@ -45,6 +45,10 @@ var RecordRelevantOptVarsAndFixes func(sctx sessionctx.Context, stmt ast.StmtNod
 // PlanText is the results of EXPLAIN of the current plan.
 var GenBriefPlanWithSCtx func(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest, planHintStr string, planText [][]string, err error)
 
+// GetExecutedPlanDigest returns the digest of the plan that the last statement in this session ran
+// with, or an empty string if it is unknown.
+var GetExecutedPlanDigest func(sctx sessionctx.Context) (planDigest string)
+
 // BindingPlanInfo contains the binding info and its corresponding plan execution info, which is used by
 // "EXPLAIN EXPLORE <SQL>" to help users understand the historical plans for a specific SQL.
 type BindingPlanInfo struct {
@@ -148,6 +152,14 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 			_, _, err := execRows(sctx, plan.BindSQL)
 			if err != nil {
 				return err
+			}
+
+			// The hints cannot always reproduce the plan. Don't attribute the execution info of
+			// another plan to this candidate, leave it without execution info instead.
+			if digest := GetExecutedPlanDigest(sctx); digest != plan.PlanDigest {
+				bindingLogger().Info("skip the execution info of a generated plan since its hints lead to another plan",
+					zap.String("plan_digest", plan.PlanDigest), zap.String("executed_plan_digest", digest))
+				return nil
 			}
 
 			// get the execution info from the sctx.

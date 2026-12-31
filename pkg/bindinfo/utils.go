@@ -45,6 +45,7 @@ func callWithSCtx(sPool util.DestroyableSessionPool, wrapTxn bool, f func(sctx s
 	}
 	defer func() {
 		if err == nil { // only recycle when no error
+			restoreSetVarHints(resource.(sessionctx.Context))
 			sPool.Put(resource)
 		} else {
 			// Note: Otherwise, the session will be leaked.
@@ -68,6 +69,19 @@ func callWithSCtx(sPool util.DestroyableSessionPool, wrapTxn bool, f func(sctx s
 
 	err = f(sctx)
 	return
+}
+
+// restoreSetVarHints undoes the SET_VAR hints of the last statement. It's usually done when the next
+// statement starts, but the next user of a pooled session may call the optimizer directly.
+func restoreSetVarHints(sctx sessionctx.Context) {
+	vars := sctx.GetSessionVars()
+	for name, val := range vars.StmtCtx.SetVarHintRestore {
+		if err := vars.SetSystemVar(name, val); err != nil {
+			bindingLogger().Warn("failed to restore the variable after SET_VAR hint",
+				zap.String("variable", name), zap.String("value", val), zap.Error(err))
+		}
+	}
+	vars.StmtCtx.SetVarHintRestore = nil
 }
 
 // exec is a helper function to execute sql and return RecordSet.

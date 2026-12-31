@@ -18,6 +18,7 @@ import (
 	"container/list"
 	"fmt"
 	"maps"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,8 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -71,7 +74,11 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 
 		for _, genedPlan := range genedPlans {
 			// TODO: construct bindingSQL in a more strict way.
-			bindingSQL := sql[:len(prefix)] + " /*+ " + genedPlan.planHints + " */ " + sql[len(prefix):]
+			hints, body, err := mergeInlineHints(genedPlan.planHints, sql[len(prefix):])
+			if err != nil {
+				return err
+			}
+			bindingSQL := sql[:len(prefix)] + " /*+ " + hints + " */ " + body
 			binding := &Binding{
 				OriginalSQL: sql,
 				BindSQL:     bindingSQL,
@@ -91,6 +98,54 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 		return nil
 	})
 	return
+}
+
+// inlineHintBlock matches the optimizer hint block that directly follows the leading SELECT.
+var inlineHintBlock = regexp.MustCompile(`(?s)^\s*/\*\+.*?\*/`)
+
+// mergeInlineHints merges the hint block at the beginning of body, which is the SQL text after the
+// leading SELECT, into planHints, and returns the merged hints and the body without that block.
+// The parser only accepts one hint block after SELECT and ignores the others.
+//
+// planHints describe the whole plan, so they replace the inline hints of the same kind: repeating
+// some of them is harmful, for example two LEADING hints invalidate each other. Inline hints of
+// other kinds, such as SET_VAR and MAX_EXECUTION_TIME, cannot be derived from the plan and are kept.
+func mergeInlineHints(planHints, body string) (mergedHints, remainingBody string, err error) {
+	block := inlineHintBlock.FindString(body)
+	if block == "" {
+		return planHints, body, nil
+	}
+	body = body[len(block):]
+
+	parseHints := func(block string) []*ast.TableOptimizerHint {
+		// Invalid hints have no effect on the original statement either, so they can be skipped.
+		hints, _ := parser.ParseHint(block, mysql.ModeNone, parser.Pos{Line: 1})
+		return hints
+	}
+	generated := make(map[string]struct{})
+	for _, h := range parseHints("/*+ " + planHints + " */") {
+		generated[h.HintName.L] = struct{}{}
+	}
+	merged := make([]string, 0, 4)
+	if planHints != "" {
+		merged = append(merged, planHints)
+	}
+	for _, h := range parseHints(strings.TrimSpace(block)) {
+		if _, ok := generated[h.HintName.L]; ok {
+			continue
+		}
+		// hint.RestoreTableOptimizerHint is not used here because it lowercases the values of SET_VAR.
+		var sb strings.Builder
+		if err := h.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags|format.RestoreStringEscapeBackslash, &sb)); err != nil {
+			return "", "", err
+		}
+		// A few hints, such as WRITE_SLOW_LOG, are restored to an invalid text. Skip them since a
+		// syntax error invalidates the whole hint block.
+		if len(parseHints("/*+ "+sb.String()+" */")) == 1 {
+			merged = append(merged, sb.String())
+		}
+	}
+	return strings.Join(merged, ", "), body, nil
 }
 
 type tableName struct {

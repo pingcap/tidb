@@ -20,9 +20,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
@@ -370,7 +372,109 @@ func TestExplainExploreAnalyze(t *testing.T) {
 	checkExecInfo(`explain explore select * from t where b<10`, false)
 	checkExecInfo(`explain explore analyze select * from t where b<10`, true)
 	checkExecInfo(`explain explore select count(1) from t where b<10`, false)
-	checkExecInfo(`explain explore analyze select count(1) from t where b<10`, true)
+
+	// No hint can prevent an aggregation from being pushed down, so the statements of the plans
+	// without the push-down run another plan and can't provide the execution info of these plans.
+	numPushedDown, numNotPushedDown := 0, 0
+	for _, row := range tk.MustQuery(`explain explore analyze select count(1) from t where b<10`).Rows() {
+		if strings.Contains(row[1].(string), "agg_to_cop") {
+			numPushedDown++
+			require.Equal(t, "1", row[5], row[2])
+			require.NotEqual(t, "0", row[4], row[2])
+		} else {
+			numNotPushedDown++
+			require.Equal(t, "0", row[5], row[2])
+			require.Equal(t, "0", row[4], row[2])
+		}
+	}
+	require.Positive(t, numPushedDown)
+	require.Positive(t, numNotPushedDown)
+}
+
+func TestExplainExploreInlineHints(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("use test")
+	tk.MustExec(`create table ss (g int not null, n int not null, key ix(g, n))`)
+	for range 5 {
+		tk.MustExec(`insert into ss values (1,0),(1,1),(1,2),(1,3),(1,4),(1,5),(1,6)`)
+	}
+	tk.MustExec(`insert into ss values (2,1),(2,2),(2,1),(2,4),(3,7)`)
+	tk.MustExec(`analyze table ss all columns`)
+
+	planDigestOf := func(sql string) string {
+		tk.MustQuery(sql)
+		for _, row := range tk.MustQuery(`show warnings`).Rows() {
+			require.NotEqualf(t, "8066", row[1], "the hint block is ignored, sql: %s", sql)
+		}
+		tk.MustQuery(sql)
+		_, digest := tk.Session().GetSessionVars().StmtCtx.GetPlanDigest()
+		require.NotNilf(t, digest, "sql: %s", sql)
+		return digest.String()
+	}
+
+	// check verifies that a plan has execution info if and only if its statement runs that plan.
+	check := func(hints, keptHint string) (matched, mismatched int) {
+		rows := tk.MustQuery(`explain explore analyze select ` + hints + ` g, count(distinct n) from ss group by g`).Rows()
+		require.NotEmpty(t, rows)
+		for _, row := range rows {
+			planDigest, execTimes := row[3].(string), row[5].(string)
+			runStmt, bindingStmt := row[12].(string), row[13].(string)
+			require.Contains(t, runStmt, keptHint)
+			require.Contains(t, bindingStmt, keptHint)
+			require.Equal(t, 1, strings.Count(runStmt, "/*+"), runStmt)
+			require.Equal(t, 1, strings.Count(bindingStmt, "/*+"), bindingStmt)
+
+			if planDigestOf(strings.TrimPrefix(runStmt, "EXPLAIN ANALYZE ")) == planDigest {
+				matched++
+				require.Equal(t, "1", execTimes, runStmt)
+				require.NotEqual(t, "0", row[4], runStmt)
+			} else {
+				mismatched++
+				require.Equal(t, "0", execTimes, runStmt)
+				require.Equal(t, "0", row[4], runStmt)
+			}
+		}
+		return
+	}
+
+	matched, mismatched := check(`/*+ SET_VAR(sql_mode='ONLY_FULL_GROUP_BY') SET_VAR(tidb_opt_skew_distinct_agg=1) */`,
+		`SET_VAR(tidb_opt_skew_distinct_agg = '1')`)
+	require.Positive(t, matched)
+	// The hints cannot prevent an aggregation from being pushed down.
+	require.Positive(t, mismatched)
+
+	matched, mismatched = check(`/*+ MAX_EXECUTION_TIME(100000) */`, `MAX_EXECUTION_TIME(100000)`)
+	require.Positive(t, matched)
+	require.Zero(t, mismatched)
+}
+
+func TestExplainExploreRestoresSetVarHints(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t (a int, b int, key(a))`)
+	tk.MustExec(`insert into t values (1, 1)`)
+
+	for _, sql := range []string{
+		`explain explore select /*+ SET_VAR(tidb_opt_skew_distinct_agg=1) */ a, count(distinct b) from t group by a`,
+		`explain explore analyze select /*+ SET_VAR(tidb_opt_skew_distinct_agg=1) */ a, count(distinct b) from t group by a`,
+	} {
+		require.NotEmpty(t, tk.MustQuery(sql).Rows())
+		// The hint must not affect the next user of any pooled session.
+		pool := dom.SysSessionPool()
+		var sessions []pools.Resource
+		for range 50 {
+			se, err := pool.Get()
+			require.NoError(t, err)
+			sessions = append(sessions, se)
+			require.False(t, se.(sessionctx.Context).GetSessionVars().EnableSkewDistinctAgg, sql)
+		}
+		for _, se := range sessions {
+			pool.Put(se)
+		}
+	}
 }
 
 func TestExplainExploreVerifyAndBind(t *testing.T) {
