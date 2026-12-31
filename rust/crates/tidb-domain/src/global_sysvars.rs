@@ -68,7 +68,7 @@ pub struct GlobalSysvars {
     pd_region_policy: Arc<RwLock<Option<Arc<dyn PdRegionPolicy>>>>,
     /// Go `Domain.sysVarCache`: the global and session views every read and
     /// every new session is answered from. Shared by every clone.
-    cache: Arc<crate::sysvar_cache::SysVarCache>,
+    pub(crate) cache: Arc<crate::sysvar_cache::SysVarCache>,
     restricted_executor: RestrictedExecutor,
     /// The `mysql.global_variables` rows the cache was last rebuilt from (Go
     /// `fetchTableValues`). For a store-backed table (an in-process catalog,
@@ -358,7 +358,7 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
     }
 
     fn session_cache(&self) -> HashMap<String, String> {
-        GlobalSysvars::session_cache(self)
+        self.get_session_cache().unwrap_or_default()
     }
 
     fn overrides(&self) -> HashMap<String, String> {
@@ -601,7 +601,7 @@ impl GlobalSysvars {
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         for (name, value) in instances {
-            self.apply_set_global_hook(&name, &value);
+            let _ = self.apply_set_global_hook(&name, &value);
         }
         let _ = self.rebuild_sys_var_cache();
     }
@@ -627,8 +627,8 @@ impl GlobalSysvars {
     /// variable the cache does not hold falls back to its registry value, as
     /// Go's accessor does once its table probe also misses.
     fn cached_global(&self, def: &'static SysVarDef) -> String {
-        let value = self.cache
-            .get_global_var(&SysVarCacheRebuild(self), def.name)
+        let value = self
+            .get_global_var(def.name)
             .unwrap_or_else(|_| {
                 tidb_logutil::bg_logger().info(
                     "sysvar not in cache yet. sysvar cache may be stale",
@@ -654,17 +654,6 @@ impl GlobalSysvars {
             .unwrap_or_else(|| tidb_variable::sysvar::effective_default(def))
     }
 
-    /// Go `variable.SysVarCacheValues` over the registry of this process: the
-    /// session and the global view of `table_contents`.
-    pub fn sys_var_cache_values(
-        &self,
-        table_contents: HashMap<String, String>,
-    ) -> (HashMap<String, String>, HashMap<String, String>) {
-        let deps = SysVarCacheRebuild(self);
-        let sys_vars = crate::sysvar_cache::SysVarCacheDeps::sys_vars(&deps);
-        crate::sysvar_cache::sys_var_cache_values(&deps, &sys_vars, table_contents)
-    }
-
     /// Go `SysVar.GetGlobal != nil`, and the variables without a global row:
     /// this process answers their global value, not `mysql.global_variables`.
     pub fn has_get_global(&self, def: &'static SysVarDef) -> bool {
@@ -688,7 +677,7 @@ impl GlobalSysvars {
     /// (which is how a peer's `SET GLOBAL` takes effect on this node), then
     /// republishes the read image derived from the cache.
     pub fn rebuild_sys_var_cache(&self) -> Result<(), crate::sysvar_cache::SysVarCacheError> {
-        self.cache.rebuild(&SysVarCacheRebuild(self))?;
+        self.rebuild_sys_var_cache_maps()?;
         self.refresh_resolved();
         Ok(())
     }
@@ -697,6 +686,11 @@ impl GlobalSysvars {
     /// executor. Scratch tables retain their own table as their source.
     pub fn set_restricted_sql_executor(&self, executor: Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>) {
         *self.restricted_executor.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(executor);
+    }
+
+    /// The executor of the domain's system sessions, if the table has a store.
+    pub(crate) fn restricted_sql_executor(&self) -> Option<Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>> {
+        self.restricted_executor.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Installs the node's PD policy and applies the current persisted/default value.
@@ -1100,7 +1094,7 @@ impl GlobalSysvars {
                 .lock()
                 .expect("instance sysvar lock poisoned")
                 .insert(def.name.to_owned(), value.clone());
-            self.apply_set_global_hook(def.name, &value);
+            let _ = self.apply_set_global_hook(def.name, &value);
             self.refresh_resolved();
         }
     }
@@ -1123,7 +1117,7 @@ impl GlobalSysvars {
         self.set_sys_var(name, value);
     }
 
-    fn is_inited_from_config(&self, name: &str) -> bool {
+    pub(crate) fn is_inited_from_config(&self, name: &str) -> bool {
         self.inited_from_config
             .lock()
             .expect("inited-from-config lock poisoned")
@@ -1142,11 +1136,24 @@ impl GlobalSysvars {
             .map(|bytes| (bytes as i64).to_string())
     }
 
-    /// Go's `SysVar.SetGlobal != nil` for a variable whose `SetGlobal` this
-    /// port runs in [`Self::write`] rather than through a hook:
-    /// `tidb_cloud_storage_uri`.
-    fn has_set_global_hook(name: &str) -> bool {
-        name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI
+    /// Go `SysVar.SetGlobal != nil`: the registry's own, one that a package
+    /// outside it gave the variable, or `tidb_cloud_storage_uri`'s, which
+    /// [`Self::write`] and [`Self::load_global`] run.
+    pub(crate) fn has_set_global(&self, def: &'static SysVarDef) -> bool {
+        def.set_global.is_some()
+            || self.has_registered_set_global_hook(def.name)
+            || def.name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI
+    }
+
+    /// Go `SysVar.SetGlobal` as `rebuildSysVarCache` calls it.
+    pub(crate) fn load_global(&self, def: &'static SysVarDef, value: &str) -> Result<(), String> {
+        if def.name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI
+            && self.publishes_runtime_settings
+            && self.domain_hooks.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return tidb_variable::cloud_storage::set_cloud_storage_uri(&tidb_gocontext::Context::background(), value);
+        }
+        self.apply_set_global_hook(def.name, value).map_err(|error| error.to_string())
     }
 
     /// Go `SysVar.SetGlobal` for the variables whose process-wide product
@@ -1159,26 +1166,21 @@ impl GlobalSysvars {
     /// runs the hooks before it publishes its new views. A scratch table
     /// (a cluster `SET GLOBAL` validated before its commit) publishes
     /// nothing; its committed image does, once it becomes the live table.
-    fn apply_set_global_hook(&self, name: &str, value: &str) {
+    fn apply_set_global_hook(&self, name: &str, value: &str) -> Result<(), VarError> {
         if !self.publishes_runtime_settings
             || !self.domain_hooks.load(std::sync::atomic::Ordering::SeqCst)
         {
-            return;
+            return Ok(());
         }
         // Go `SetGlobalFromHook`: the variable's one `SetGlobal` -- its own
         // (its process state, e.g. `vardef`'s atomics and the LDAP impls) or
         // the one a package outside the registry gave it (Go
         // `RegisterSysVar`: the domain's `SwitchMDL`, the MV service, the
-        // workload repository), which the node registers here. Its refusal
-        // stopped an explicit write before the store; here it is Go's
-        // logged-and-ignored rebuild error.
+        // workload repository), which the node registers here. An explicit
+        // write ran it before the store and ignores its answer here.
         match get_sys_var(name).and_then(|def| def.set_global) {
-            Some(set_global) => {
-                let _ = set_global(&mut tidb_variable::vars::SessionVars::new(), value);
-            }
-            None => {
-                let _ = tidb_variable::GlobalVarAccessor::run_set_global_hook(self, name, value);
-            }
+            Some(set_global) => set_global(&mut tidb_variable::vars::SessionVars::new(), value),
+            None => tidb_variable::GlobalVarAccessor::run_set_global_hook(self, name, value),
         }
     }
 
@@ -1277,7 +1279,7 @@ impl GlobalSysvars {
             // `mysql.global_variables` row and no sysvar-cache rebuild, which
             // would re-run a GLOBAL|INSTANCE variable's hook with the stored
             // GLOBAL value and undo the assignment.
-            self.apply_set_global_hook(&key, &stored_value);
+            let _ = self.apply_set_global_hook(&key, &stored_value);
             self.refresh_resolved();
             self.record_instance_mutation(InstanceMutation::Set(key.clone(), stored_value));
             return Ok(());
@@ -1287,7 +1289,7 @@ impl GlobalSysvars {
         // explicit assignment's hook must run even if the subsequent
         // restricted SELECT fails; a successful rebuild runs it again
         // with the fetched value. Scratch writes publish no runtime hooks.
-        self.apply_set_global_hook(&key, &stored_value);
+        let _ = self.apply_set_global_hook(&key, &stored_value);
         // Go's `tidb_restricted_read_only` SetGlobal hook promotes
         // `tidb_super_read_only` whenever restricted mode is enabled
         // (`SetGlobalSysVarOnly`, a row of its own). The promotion is
@@ -1408,7 +1410,7 @@ impl GlobalSysvars {
             .lock()
             .expect("instance sysvar lock poisoned")
             .remove(&key);
-        self.apply_set_global_hook(def.name, &self.registry_value(def));
+        let _ = self.apply_set_global_hook(def.name, &self.registry_value(def));
         self.refresh_resolved();
         self.record_instance_mutation(InstanceMutation::Reset(key));
         Ok(())
@@ -1428,7 +1430,13 @@ impl GlobalSysvars {
     /// privilege name the running version does not know (Go's rebuild walks
     /// only `GetSysVars()`, so such a row never reaches its cache either).
     pub fn load_from_cluster<I: IntoIterator<Item = (String, String)>>(&self, rows: I) {
-        let rows: HashMap<String, String> = rows
+        self.set_overrides(rows);
+        let _ = self.rebuild_sys_var_cache();
+    }
+
+    /// Replaces the rows [`Self::overrides`] answers.
+    pub(crate) fn set_overrides(&self, rows: impl IntoIterator<Item = (String, String)>) {
+        let rows = rows
             .into_iter()
             .filter_map(|(name, value)| {
                 let key = name.to_ascii_lowercase();
@@ -1442,7 +1450,6 @@ impl GlobalSysvars {
             })
             .collect();
         *self.table.lock().expect("global sysvar lock poisoned") = rows;
-        let _ = self.rebuild_sys_var_cache();
     }
 
     /// The `mysql.global_variables` rows this table holds (see the `table`
@@ -1453,15 +1460,6 @@ impl GlobalSysvars {
             .lock()
             .expect("global sysvar lock poisoned")
             .clone()
-    }
-
-    /// Go `Domain.GetSessionCache`: a copy of the cache's session view, the
-    /// values a new session copies into its own variables
-    /// (`loadCommonGlobalVariablesIfNeeded`).
-    fn session_cache(&self) -> HashMap<String, String> {
-        self.cache
-            .get_session_cache(&SysVarCacheRebuild(self))
-            .unwrap_or_default()
     }
 
     /// A fresh table seeded from a cluster's stored
@@ -1533,81 +1531,6 @@ impl GlobalSysvars {
     }
 }
 
-/// What Go's `rebuildSysVarCache` reaches through its `*Domain` receiver and
-/// the system session it borrows, for one [`GlobalSysvars`].
-///
-/// boundary: Go `Domain.sysSessionPool` + `ExecRestrictedSQL(SELECT
-/// variable_name, variable_value FROM mysql.global_variables)`. Live domains
-/// read through their pool during rebuild; storeless and scratch tables
-/// read their own backing table.
-struct SysVarCacheRebuild<'a>(&'a GlobalSysvars);
-
-impl crate::sysvar_cache::SysVarCacheDeps for SysVarCacheRebuild<'_> {
-    fn restricted_sql_executor(&self) -> Box<dyn tidb_sqlexec::RestrictedSqlExecutor + '_> {
-        Box::new(GlobalVariablesExecutor {
-            executor: self.0.restricted_executor.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
-            table: Arc::clone(&self.0.table),
-        })
-    }
-
-    fn sys_vars(&self) -> Vec<crate::sysvar_cache::SysVarSpec> {
-        tidb_variable::sysvar::sys_vars()
-            .into_iter()
-            .map(|def| crate::sysvar_cache::SysVarSpec {
-                name: def.name.to_owned(),
-                value: self.0.registry_value(def),
-                is_inited_from_config: self.0.is_inited_from_config(def.name),
-                skip_init: def.skip_init(),
-                has_global_scope: def.has_global_scope(),
-                skip_sysvar_cache: def.skip_sysvar_cache(),
-                has_set_global: def.set_global.is_some()
-                    || self.0.has_registered_set_global_hook(def.name)
-                    || GlobalSysvars::has_set_global_hook(def.name),
-            })
-            .collect()
-    }
-
-    fn is_starter(&self) -> bool {
-        tidb_config_deploymode::is_starter()
-    }
-
-    fn max_allowed_packet(&self) -> u64 {
-        tidb_config::config_tree::config::get_max_allowed_packet()
-    }
-
-    fn validate_with_relaxed_validation(
-        &self,
-        sv: &crate::sysvar_cache::SysVarSpec,
-        value: &str,
-    ) -> String {
-        // Go `ValidateWithRelaxedValidation`: the normalized value, or the
-        // value as given when validation refuses it.
-        get_sys_var(&sv.name)
-            .and_then(|def| def.validate_in_scope(value, SCOPE_GLOBAL).ok())
-            .unwrap_or_else(|| value.to_owned())
-    }
-
-    fn set_global(
-        &self,
-        sv: &crate::sysvar_cache::SysVarSpec,
-        value: &str,
-    ) -> Result<(), String> {
-        if sv.name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI
-            && self.0.publishes_runtime_settings
-            && self.0.domain_hooks.load(std::sync::atomic::Ordering::SeqCst)
-        {
-            tidb_variable::cloud_storage::set_cloud_storage_uri(&tidb_gocontext::Context::background(), value)?;
-        }
-        self.0.apply_set_global_hook(&sv.name, value);
-        Ok(())
-    }
-
-    // boundary: Go `Domain.infoCache.ReSize(SchemaVersionCacheLimit)` -- this
-    // node has no infoschema version cache to resize; the cluster node reads
-    // `tidb_schema_version_cache_limit` where it retains schema versions.
-    fn resize_info_cache(&self) {}
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -1617,80 +1540,5 @@ struct RestrictedExecutor(Arc<RwLock<Option<Arc<dyn tidb_sqlexec::RestrictedSqlE
 impl std::fmt::Debug for RestrictedExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RestrictedExecutor")
-    }
-}
-
-/// Go `fetchTableValues`' executor. Storeless/scratch tables own these rows;
-/// live domains delegate to their system session pool on every invocation.
-struct GlobalVariablesExecutor {
-    executor: Option<Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>>,
-    table: Arc<Mutex<HashMap<String, String>>>,
-}
-impl tidb_sqlexec::RestrictedSqlExecutor for GlobalVariablesExecutor {
-    /// Go `sqlexec.RestrictedSQLExecutor.ParseWithParams`.
-    fn parse_with_params(
-        &self,
-        context: &dyn tidb_sqlexec::ExecutionContext,
-        sql: &str,
-        args: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<tidb_ast::Stmt> {
-        if let Some(exec) = &self.executor {
-            return exec.parse_with_params(context, sql, args);
-        }
-        Err("storeless global variables reader only executes fetchTableValues".into())
-    }
-    /// Go `sqlexec.RestrictedSQLExecutor.ExecRestrictedSQL`.
-    fn exec_restricted_sql(
-        &self,
-        context: &dyn tidb_sqlexec::ExecutionContext,
-        options: &[tidb_sqlexec::OptionFuncAlias],
-        sql: &str,
-        args: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<(
-        Vec<Vec<tidb_datatype::Datum>>,
-        Vec<tidb_resolve::ResultFieldRef>,
-    )> {
-        if let Some(exec) = &self.executor {
-            let result = exec.exec_restricted_sql(context, options, sql, args)?;
-            // Keep the table mirror used to form SET GLOBAL's scratch image
-            // in sync with this successful read, under the rebuild lock.
-            let mut table = self.table.lock().expect("global sysvar lock poisoned");
-            table.clear();
-            for row in &result.0 {
-                if let (Some(name), Some(value)) = (
-                    row.first().and_then(tidb_datatype::Datum::as_raw_bytes),
-                    row.get(1).and_then(tidb_datatype::Datum::as_raw_bytes),
-                ) {
-                    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-                    // Go rebuildSysVarCache: INSTANCE-only rows reach
-                    // neither cache. Preserve load_from_cluster's filter
-                    // in the mirror used to form a transaction's scratch.
-                    if get_sys_var(&name)
-                        .is_some_and(|def| def.has_global_scope() || !def.skip_init())
-                    {
-                        table.insert(name, String::from_utf8_lossy(value).into_owned());
-                    }
-                }
-            }
-            return Ok(result);
-        }
-        if sql != crate::sysvar_cache::SYSVAR_TABLE_QUERY || !args.is_empty() || !options.is_empty()
-        {
-            return Err("storeless global variables reader only executes fetchTableValues".into());
-        }
-        Ok((
-            self.table
-                .lock()
-                .expect("global sysvar lock poisoned")
-                .iter()
-                .map(|(name, value)| {
-                    vec![
-                        tidb_datatype::Datum::new_string_datum(name.clone()),
-                        tidb_datatype::Datum::new_string_datum(value.clone()),
-                    ]
-                })
-                .collect(),
-            Vec::new(),
-        ))
     }
 }

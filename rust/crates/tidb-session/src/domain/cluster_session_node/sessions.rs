@@ -18,7 +18,6 @@
 //! out (Go `sysSessionPool`'s factory), the workload repository's sessions
 //! and the internal binding writer.
 
-use tidb_gocontext::GoContext as _;
 use super::*;
 
 /// Go `session.CreateSession` and `createSessionWithOpt` over the domain: the sessions the session package opens on it.
@@ -1239,34 +1238,12 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<Option<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
         let escaped = super::sql_with_params(query, arguments)?;
-        let Some(ctx) = context.as_any().downcast_ref::<tidb_gocontext::Context>().filter(|ctx| ctx.can_end()) else {
-            return self.state.execute_internal(context, &escaped);
-        };
-        // The end of the caller's context interrupts the statement, which
-        // then answers the context's error, as Go's executors and requests do.
-        let cancellation = self.with_session(|session| Ok(session.session.begin_command()))?;
-        let result = tidb_goruntime::thread::scope(|scope| {
-            let (_finished, running) = tidb_goruntime::chan::unbounded::<()>();
-            let cancellation = &cancellation;
-            scope.spawn(move || {
-                tidb_goruntime::select! {
-                    recv(ctx.done()) -> _ => cancellation.cancel(),
-                    recv(running) -> _ => {}
-                }
-            });
-            self.state.execute_internal(context, &escaped)
-        });
-        cancellation.reset();
-        match (result, ctx.err()) {
-            (Err(_), Some(error)) => Err(Box::new(error)),
-            (result, _) => result,
-        }
+        self.state.execute_internal(context, &escaped)
     }
 
     fn statement_warnings(&self) -> Vec<tidb_context::SqlWarn> {
         self.with_session(|session| Ok(session.session.warnings.clone())).unwrap_or_default()
     }
-
 }
 
 /// Go `kv.Transaction` as `pkg/ddl/session` reads it.

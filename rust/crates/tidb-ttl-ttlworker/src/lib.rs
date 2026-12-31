@@ -31,12 +31,6 @@
 //! `sessionctx.Context` from `syssession.Pool`. Here that is
 //! [`tidb_ttl::session::Session`] over a pool whose contexts implement
 //! [`SysSessionContext`].
-//!
-//! `// boundary:` Go's `ExecuteSQL(ctx, ...)` takes the caller's context, so
-//! a `ttlInternalSQLTimeout` context bounds the statement; the Rust
-//! `Session::execute_sql` takes none, so those timeouts are not created and
-//! a statement runs to completion (a cancelled scan still stops through
-//! `KillStmt`, exactly as Go stops it).
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
