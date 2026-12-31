@@ -374,6 +374,20 @@ func TestTiFlashFTSOrderByWithMultipleCoveredConditions(t *testing.T) {
 	testkit.SetTiFlashReplica(t, domain.GetDomain(tk.Session()), "test", "t")
 
 	runFTSExplainCases(t, tk, "TestTiFlashFTSOrderByWithMultipleCoveredConditions")
+
+	// Every row matches the anchor. The ordinary OR must keep the NULL row
+	// that matches filter_a and reject the other NULL row.
+	tk.MustExec(`insert into t (id, anchor, filter_a, filter_b) values
+		(1, 'foo', 'other', null), (2, 'foo', 'keep', null),
+		(3, 'foo', 'other', 'allowed'), (4, 'foo', 'other', 'tenant')`)
+	const query = `select id from t where fts_match_word('foo', anchor)
+		and (filter_a = 'keep' or filter_b not in ('tenant', 'other'))`
+	plan := tk.MustQuery("explain format='brief' " + query + " order by fts_match_word('foo', anchor) desc limit 1").String()
+	require.Contains(t, plan, "foo IN test.t.anchor")
+	require.Contains(t, plan, "or(eq(test.t.filter_a")
+	require.Contains(t, plan, "not(in(test.t.filter_b")
+	require.NotContains(t, plan, "ftsIndex:top1")
+	tk.MustQuery(query + " order by id").Check(testkit.Rows("2", "3"))
 }
 
 func TestTiFlashFTSIndexTopN(t *testing.T) {
@@ -580,6 +594,29 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 				require.Contains(t, plan, "Selection")
 			}
 		}
+	})
+	t.Run("NULL in NOT IN list on a non-null column", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		// k2 is NOT NULL, so only a NULL list item can make this comparison UNKNOWN.
+		tk.MustExec("insert into t_common (k1, k2, body) values (1, 3, 'foo')")
+		const query = `select k2 from t_common force index(ft_cover)
+			where fts_match_word('foo', body) and `
+		const literal = query + "k2 not in (1, null)"
+		plan := tk.MustQuery("explain format='brief' " + literal).String()
+		require.Contains(t, plan, "not(in(test.t_common.k2")
+		require.NotContains(t, plan, " IN test.t_common.k2")
+		tk.MustQuery(literal).Check(testkit.Rows())
+
+		const parameterized = query + "k2 not in (1, ?)"
+		const explain = "explain format='brief' " + parameterized
+		require.Contains(t, tk.MustQuery(explain, 2).String(), "2 IN test.t_common.k2")
+		require.Contains(t, tk.MustQuery(explain, nil).String(), "not(in(test.t_common.k2")
+		tk.MustExec(`prepare fts_not_in from "` + parameterized + `"`)
+		tk.MustExec("set @fts_value = 2")
+		tk.MustQuery("execute fts_not_in using @fts_value").Check(testkit.Rows("3"))
+		tk.MustExec("set @fts_value = null")
+		tk.MustQuery("execute fts_not_in using @fts_value").Check(testkit.Rows())
+		tk.MustExec("deallocate prepare fts_not_in")
 	})
 }
 

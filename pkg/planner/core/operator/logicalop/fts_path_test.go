@@ -2009,6 +2009,15 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		require.Nil(t, rebuilt)
 	})
 
+	t.Run("double negation restores coverage of nullable IN", func(t *testing.T) {
+		in := newScalar(ast.In, numberColumn, expression.NewInt64Const(1), expression.NewInt64Const(2))
+		notIn := newScalar(ast.UnaryNot, in)
+		_, ok := bindings.rebuildCoveredPredicate(ctx, notIn, table, index)
+		require.False(t, ok)
+		_, ok = bindings.rebuildCoveredPredicate(ctx, newScalar(ast.UnaryNot, notIn), table, index)
+		require.True(t, ok)
+	})
+
 	t.Run("logical trees are rebuilt only when every leaf is covered", func(t *testing.T) {
 		exact := newScalar(ast.EQ, exactColumn, expression.NewStrConst("hello"))
 		notNullColumn := column(numberInfo, 44)
