@@ -15,6 +15,7 @@
 package types
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -888,4 +889,87 @@ func FuzzJSONExtract(f *testing.F) {
 
 		require.Equal(t, *mysqlResult, output.String(), "Expect %v, got %v", []byte(*mysqlResult), []byte(output.String()))
 	})
+}
+
+// Each row is an equivalence class, in increasing order. Check both directions
+// and all pairs so that a DOUBLE cannot bridge two distinct integer groups.
+func TestJSONNumberComparisonAndHash(t *testing.T) {
+	groups := [][]any{
+		{-math.MaxFloat64},
+		{float64(math.MinInt64)},
+		{int64(math.MinInt64)},
+		{int64(-1000000000000000128)},
+		{int64(-1000000000000000100), -1.0000000000000001e18},
+		{int64(-1<<53 - 1)},
+		{int64(-1 << 53), float64(-1 << 53)},
+		{int64(-1), -1.0},
+		{-math.SmallestNonzeroFloat64},
+		{int64(0), uint64(0), 0.0, math.Copysign(0, -1)},
+		{math.SmallestNonzeroFloat64},
+		{1e-9},
+		{math.Nextafter(1, 0)},
+		{int64(1), uint64(1), 1.0},
+		{math.Nextafter(1, 2)},
+		{1.000000001},
+		{int64(1 << 53), uint64(1 << 53), float64(1 << 53)},
+		{int64(1<<53 + 1), uint64(1<<53 + 1)},
+		{int64(1000000000000000100), uint64(1000000000000000100), 1.0000000000000001e18},
+		{int64(1000000000000000128), uint64(1000000000000000128)},
+		{int64(math.MaxInt64), uint64(math.MaxInt64)},
+		{uint64(1 << 63)},
+		{uint64(9223372036854776000), float64(1 << 63)},
+		{uint64(math.MaxUint64)},
+		{float64(1 << 64)},
+		{math.MaxFloat64},
+	}
+	for _, nested := range []bool{false, true} {
+		var values []BinaryJSON
+		var keys [][]byte
+		var ranks []int
+		for rank, group := range groups {
+			for _, v := range group {
+				if nested {
+					v = map[string]any{strings.Repeat("k", 128): []any{v, "suffix", nil}}
+				}
+				j := CreateBinaryJSON(v)
+				key := j.HashValue([]byte{42})
+				require.Equal(t, byte(42), key[0])
+				require.Equal(t, int64(len(key)-1), j.CalculateHashValueSize())
+				for i, other := range values {
+					want := 1
+					if ranks[i] == rank {
+						want = 0
+					}
+					require.Equal(t, want, CompareBinaryJSON(j, other), "%s vs %s", j, other)
+					require.Equal(t, -want, CompareBinaryJSON(other, j), "%s vs %s", other, j)
+					require.Equal(t, want == 0, bytes.Equal(keys[i], key), "%s vs %s", j, other)
+				}
+				values = append(values, j)
+				keys = append(keys, key)
+				ranks = append(ranks, rank)
+			}
+		}
+	}
+}
+
+func BenchmarkJSONNumberHash(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"int", int64(123)},
+		{"double", 1.2345},
+		{"largeInt", int64(1000000000000000100)},
+		{"largeDouble", 1.0000000000000001e18},
+		{"nested", map[string]any{"x": []any{int64(1), 2.3, int64(4)}}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			j := CreateBinaryJSON(tc.value)
+			buf := make([]byte, 0, j.CalculateHashValueSize())
+			b.ReportAllocs()
+			for b.Loop() {
+				buf = j.HashValue(buf[:0])
+			}
+		})
+	}
 }

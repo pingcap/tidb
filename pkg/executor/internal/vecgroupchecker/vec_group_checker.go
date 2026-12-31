@@ -97,13 +97,13 @@ func (e *VecGroupChecker) SplitIntoGroups(chk *chunk.Chunk) (isFirstGroupSameAsP
 		}
 	}
 	ec := e.ctx.ErrCtx()
-	e.firstGroupKey, err = codec.EncodeKey(e.ctx.Location(), e.firstGroupKey, e.firstRowDatums...)
+	e.firstGroupKey, err = codec.EncodeKeyForEquality(e.ctx.Location(), e.firstGroupKey, e.firstRowDatums...)
 	err = ec.HandleError(err)
 	if err != nil {
 		return false, err
 	}
 
-	e.lastGroupKey, err = codec.EncodeKey(e.ctx.Location(), e.lastGroupKey, e.lastRowDatums...)
+	e.lastGroupKey, err = codec.EncodeKeyForEquality(e.ctx.Location(), e.lastGroupKey, e.lastRowDatums...)
 	err = ec.HandleError(err)
 	if err != nil {
 		return false, err

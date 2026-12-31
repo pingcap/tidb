@@ -166,18 +166,34 @@ func testMVIndexCompare(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	t.Run("mv index/epsilon only match", func(t *testing.T) {
-		// CAST(... AS DOUBLE ARRAY) stores a float64 index value for every element, even
-		// for ones the JSON kept as integers, so mixed int/float comparisons are the norm.
-		// Their absolute epsilon makes the int element 0 equal to the indexed float64(0)
-		// below, while no element compares equal under the exact float-to-float path.
-		// This is the shape the miss fallback exists for: CompareBinaryJSON is not a
-		// strict weak ordering on such values, so the binary search can miss the only
-		// match, and the per-element scan is what keeps the verdict consistent.
+	t.Run("mv index/mixed integer and double", func(t *testing.T) {
+		// The indexed DOUBLE zero matches only the integer zero in the array.
 		row := newJSONRow(`[0, -9e-9, -5e-9, 5e-9, 1]`)
 		err := checkMVIndexWithAndWithoutCache(t, tc, cols, indexInfo, tableInfo,
 			[]types.Datum{types.NewFloat64Datum(0)}, row)
 		require.NoError(t, err)
+	})
+
+	t.Run("mv index/integer and double within the former tolerance", func(t *testing.T) {
+		// 1 and 1.000000001 differ by less than the former tolerance of 1e-8,
+		// but they are not equal.
+		row := newJSONRow(`[1]`)
+		err := checkMVIndexWithAndWithoutCache(t, tc, cols, indexInfo, tableInfo,
+			[]types.Datum{types.NewFloat64Datum(1.000000001)}, row)
+		require.Error(t, err)
+		require.True(t, ErrInconsistentIndexedValue.Equal(err))
+	})
+
+	t.Run("mv index/integer and double rounding to it", func(t *testing.T) {
+		// Both integers round to the same DOUBLE. Following MySQL, only the one
+		// named by its shortest decimal matches it.
+		err := checkMVIndexWithAndWithoutCache(t, tc, cols, indexInfo, tableInfo,
+			[]types.Datum{types.NewFloat64Datum(1.0000000000000001e18)}, newJSONRow(`[1000000000000000100]`))
+		require.NoError(t, err)
+		err = checkMVIndexWithAndWithoutCache(t, tc, cols, indexInfo, tableInfo,
+			[]types.Datum{types.NewFloat64Datum(1.0000000000000001e18)}, newJSONRow(`[1000000000000000128]`))
+		require.Error(t, err)
+		require.True(t, ErrInconsistentIndexedValue.Equal(err))
 	})
 
 	t.Run("mv index/null element", func(t *testing.T) {

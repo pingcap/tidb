@@ -104,9 +104,23 @@ func preRealloc(b []byte, vals []types.Datum, comparable1 bool) []byte {
 	return reallocBytes(b, size)
 }
 
-// encode will encode a datum and append it to a byte slice. If comparable1 is true, the encoded bytes can be sorted as it's original order.
-// If hash is true, the encoded bytes can be checked equal as it's original value.
-func encode(loc *time.Location, b []byte, vals []types.Datum, comparable1, useNewCollate bool) (_ []byte, err error) {
+// encodingMode selects how encode writes a datum:
+//   - encodeAsValue: compact bytes, not order-preserving (EncodeValue).
+//   - encodeAsKey: order-preserving bytes for index keys and ranges (EncodeKey).
+//   - encodeForEquality: encodeAsKey for every type except JSON, which is
+//     replaced by its equality key so that values comparing equal under
+//     CompareBinaryJSON share the same bytes (EncodeKeyForEquality).
+type encodingMode byte
+
+const (
+	encodeAsValue encodingMode = iota
+	encodeAsKey
+	encodeForEquality
+)
+
+// encode appends the encoded datums to b. See encodingMode for the modes.
+func encode(loc *time.Location, b []byte, vals []types.Datum, mode encodingMode, useNewCollate bool) (_ []byte, err error) {
+	comparable1 := mode != encodeAsValue
 	b = preRealloc(b, vals, comparable1)
 	for i, length := 0, len(vals); i < length; i++ {
 		switch vals[i].Kind() {
@@ -147,6 +161,10 @@ func encode(loc *time.Location, b []byte, vals []types.Datum, comparable1, useNe
 		case types.KindMysqlJSON:
 			b = append(b, jsonFlag)
 			j := vals[i].GetMysqlJSON()
+			if mode == encodeForEquality {
+				b = j.HashValue(b)
+				continue
+			}
 			b = append(b, j.TypeCode)
 			b = append(b, j.Value...)
 		case types.KindVectorFloat32:
@@ -326,7 +344,17 @@ func EncodeKey(loc *time.Location, b []byte, v ...types.Datum) ([]byte, error) {
 // fixed collation setting. It guarantees the encoded value is in ascending order
 // for comparison. For decimal type, datum must set datum's length and frac.
 func (enc Encoder) EncodeKey(loc *time.Location, b []byte, v ...types.Datum) ([]byte, error) {
-	return encode(loc, b, v, true, enc.useNewCollate)
+	return encode(loc, b, v, encodeAsKey, enc.useNewCollate)
+}
+
+// EncodeKeyForEquality is EncodeKey for in-memory hash keys such as group keys
+// and join keys. JSON values are encoded with BinaryJSON.HashValue so that
+// values comparing equal under CompareBinaryJSON (INT64 1 and DOUBLE 1.0, for
+// example) share a key, which EncodeKey does not guarantee. The result must not
+// be stored, and it does not preserve the comparison order of JSON values, so
+// do not use it for ranges or sorting.
+func EncodeKeyForEquality(loc *time.Location, b []byte, v ...types.Datum) ([]byte, error) {
+	return encode(loc, b, v, encodeForEquality, collate.NewCollationEnabled())
 }
 
 // EncodeValue appends the encoded values to byte slice b, returning the appended
@@ -334,7 +362,7 @@ func (enc Encoder) EncodeKey(loc *time.Location, b []byte, v ...types.Datum) ([]
 func EncodeValue(loc *time.Location, b []byte, v ...types.Datum) ([]byte, error) {
 	// New collation only changes comparable string encoding through collation
 	// keys. Value encoding stores the original bytes, so the mode is irrelevant.
-	return encode(loc, b, v, false, false)
+	return encode(loc, b, v, encodeAsValue, false)
 }
 
 // EncodeHashChunkRowIdx encodes value for further comparison

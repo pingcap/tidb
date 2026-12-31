@@ -1188,7 +1188,10 @@ func TestHashChunkRow(t *testing.T) {
 
 	testHashChunkRowEqual(t, types.CreateBinaryJSON(int64(1)), types.CreateBinaryJSON(float64(1.0)), true)
 	testHashChunkRowEqual(t, types.CreateBinaryJSON(uint64(math.MaxUint64)), types.CreateBinaryJSON(float64(math.MaxUint64)), false)
-	testHashChunkRowEqual(t, types.CreateBinaryJSON(int64(math.MinInt64)), types.CreateBinaryJSON(float64(math.MinInt64)), true)
+	// The shortest decimal representation of DOUBLE(-2^63) is -9223372036854776000.
+	testHashChunkRowEqual(t, types.CreateBinaryJSON(int64(math.MinInt64)), types.CreateBinaryJSON(float64(math.MinInt64)), false)
+	testHashChunkRowEqual(t, types.CreateBinaryJSON(int64(1000000000000000100)), types.CreateBinaryJSON(1.0000000000000001e18), true)
+	testHashChunkRowEqual(t, types.CreateBinaryJSON(int64(1000000000000000128)), types.CreateBinaryJSON(1.0000000000000001e18), false)
 }
 
 func TestValueSizeOfSignedInt(t *testing.T) {
@@ -1349,4 +1352,26 @@ func TestDatumHashEquals(t *testing.T) {
 	tests[len(tests)-1].d2.Hash64(hasher2)
 	require.NotEqual(t, hasher1.Sum64(), hasher2.Sum64())
 	require.False(t, tests[len(tests)-1].d1.Equals(tests[len(tests)-1].d2))
+}
+
+func TestJSONEqualityKey(t *testing.T) {
+	integer := types.NewJSONDatum(types.CreateBinaryJSON(int64(1)))
+	double := types.NewJSONDatum(types.CreateBinaryJSON(1.0))
+	suffix := types.NewIntDatum(2)
+	// Storage encoders must retain the JSON subtype.
+	for _, enc := range []func(*time.Location, []byte, ...types.Datum) ([]byte, error){EncodeKey, EncodeValue} {
+		a, err := enc(time.UTC, nil, integer, suffix)
+		require.NoError(t, err)
+		b, err := enc(time.UTC, nil, double, suffix)
+		require.NoError(t, err)
+		require.NotEqual(t, a, b)
+	}
+	a, err := EncodeKeyForEquality(time.UTC, nil, integer, suffix)
+	require.NoError(t, err)
+	b, err := EncodeKeyForEquality(time.UTC, nil, double, suffix)
+	require.NoError(t, err)
+	require.Equal(t, a, b)
+	c, err := EncodeKeyForEquality(time.UTC, nil, double, types.NewIntDatum(3))
+	require.NoError(t, err)
+	require.NotEqual(t, a, c)
 }
