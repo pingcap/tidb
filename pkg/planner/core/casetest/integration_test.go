@@ -614,3 +614,19 @@ FROM (SELECT DISTINCT balance.portfolio_code AS portfolioCode
 			`      └─TableRowIDScan cop[tikv] table:t2 keep order:false, stats:pseudo`))
 	})
 }
+
+func TestQuantifiedCompareWithEnumSubquery(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		// issue:74889
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists l, r")
+		tk.MustExec("create table l (v bigint)")
+		tk.MustExec("create table r (v enum('z','a','e'))")
+		tk.MustExec("insert into l values (1)")
+		tk.MustExec("insert into r values ('z'), ('a'), ('e')")
+		tk.MustQuery("select l.v < r.v from l, r order by r.v + 0").Check(testkit.Rows("0", "1", "1"))
+		tk.MustQuery("select v < some (select v from r), v < all (select v from r) from l").Check(testkit.Rows("1 0"))
+		tk.MustQuery("select v >= some (select v from r), v > all (select v from r) from l").Check(testkit.Rows("1 0"))
+		tk.MustQuery("select 'b' < some (select v from r), 'b' < all (select v from r)").Check(testkit.Rows("1 0"))
+	})
+}
