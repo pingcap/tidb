@@ -569,7 +569,11 @@ func recursiveRemoveRedundantORBranch(sctx base.PlanContext, predicate expressio
 	orFunc := predicate.(*expression.ScalarFunction)
 	orList := expression.SplitDNFItems(orFunc)
 
-	dedupMap := make(map[string]struct{}, len(orList))
+	// dedupMap buckets the kept predicates by HashCode(). HashCode() alone cannot tell expressions
+	// apart when they differ only in collation (e.g. `s = 'a' COLLATE utf8mb4_bin` vs
+	// `s = 'a' COLLATE utf8mb4_general_ci`, or their constant-folded `CAST('a' AS BINARY)` variants
+	// hash identically), so a hash hit is confirmed with Equals() before removing a branch.
+	dedupMap := make(map[string][]expression.Expression, len(orList))
 	newORList := make([]expression.Expression, 0, len(orList))
 
 	for _, orItem := range orList {
@@ -581,11 +585,11 @@ func recursiveRemoveRedundantORBranch(sctx base.PlanContext, predicate expressio
 			removeRedundantORBranch(sctx, andList)
 			newORList = append(newORList, expression.ComposeCNFCondition(sctx.GetExprCtx(), andList...))
 		} else {
-			// 2. Otherwise, we check if it's a duplicate predicate by checking HashCode().
+			// 2. Otherwise, we check if it's a duplicate predicate by checking HashCode() and Equals().
 			hashCode := string(orItem.HashCode())
 			// 2-1. If it's not a duplicate, we need to keep this predicate.
-			if _, ok := dedupMap[hashCode]; !ok {
-				dedupMap[hashCode] = struct{}{}
+			if !containsEqualExpr(dedupMap[hashCode], orItem) {
+				dedupMap[hashCode] = append(dedupMap[hashCode], orItem)
 				newORList = append(newORList, orItem)
 			} else if expression.IsMutableEffectsExpr(orItem) {
 				// 2-2. If it's a duplicate, but it's nondeterministic or has side effects, we also need to keep it.
@@ -595,6 +599,47 @@ func recursiveRemoveRedundantORBranch(sctx base.PlanContext, predicate expressio
 		}
 	}
 	return expression.ComposeDNFCondition(sctx.GetExprCtx(), newORList...)
+}
+
+// containsEqualExpr reports whether target is the same expression as any in exprs.
+// HashCode() is not enough because it ignores collation, and neither is
+// Equals() alone: the collation a function compares strings with is derived
+// from its arguments for EQ, LT, LIKE, ... and is not part of its return type.
+// `LOWER(a) = b` and `LOWER(a) COLLATE utf8mb4_general_ci = b` are Equals()
+// to each other, but match different rows when a and b have different
+// collations.
+func containsEqualExpr(exprs []expression.Expression, target expression.Expression) bool {
+	for _, e := range exprs {
+		if e.Equals(target) && sameCollation(e, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameCollation reports whether every scalar function in expr and its
+// counterpart in another (which must be Equals() to expr) use the same
+// charset and collation.
+func sameCollation(expr, another expression.Expression) bool {
+	sf, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return true
+	}
+	anotherSF, ok := another.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	cs1, coll1 := sf.CharsetAndCollation()
+	cs2, coll2 := anotherSF.CharsetAndCollation()
+	if cs1 != cs2 || coll1 != coll2 {
+		return false
+	}
+	for i, arg := range sf.GetArgs() {
+		if !sameCollation(arg, anotherSF.GetArgs()[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Name implements base.LogicalOptRule.<1st> interface.
