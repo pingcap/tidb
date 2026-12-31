@@ -109,6 +109,30 @@ func exhaustPhysicalPlans(lp base.LogicalPlan, prop *property.PhysicalProperty) 
 }
 
 func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (joins []base.PhysicalPlan, forced bool) {
+	return enumerateHashJoins(super, prop, false)
+}
+
+// hashJoinsAsOnlyChoice returns the hash joins of a join that merge join cannot run, when hash
+// join is disabled by the NO_HASH_JOIN hint or by tidb_opt_enable_hash_join = OFF. The hash
+// join still competes on cost with an index join, so the warning for the hint states the rule,
+// not the plan that is chosen.
+func hashJoinsAsOnlyChoice(super base.LogicalPlan, prop *property.PhysicalProperty) []base.PhysicalPlan {
+	_, p := base.GetGEAndLogicalOp[*logicalop.LogicalJoin](super)
+	if !prop.IsSortItemEmpty() || !physicalop.ShouldSkipHashJoin(p) {
+		return nil
+	}
+	hashJoins, _ := enumerateHashJoins(super, prop, true)
+	if len(hashJoins) > 0 && p.PreferJoinType&h.PreferNoHashJoin > 0 {
+		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning(
+			"The NO_HASH_JOIN hint does not apply to a join that merge join cannot execute")
+	}
+	return hashJoins
+}
+
+// enumerateHashJoins enumerates the hash joins of a join. With onlyChoice set, the caller has
+// found no other implementation of the join, so the NO_HASH_JOIN hint and
+// tidb_opt_enable_hash_join = OFF do not remove them.
+func enumerateHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty, onlyChoice bool) (joins []base.PhysicalPlan, forced bool) {
 	ge, p := base.GetGEAndLogicalOp[*logicalop.LogicalJoin](super)
 
 	// A hash join normally promises no order, but it can deliver the order of its probe
@@ -219,7 +243,7 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 	forced = (p.PreferJoinType&h.PreferHashJoin > 0) || forceLeftToBuild || forceRightToBuild
 	shouldSkipHashJoin := physicalop.ShouldSkipHashJoin(p)
 	// Hash join is the only implementation of a null-aware join.
-	if !forced && shouldSkipHashJoin && !p.IsNAAJ() {
+	if !forced && shouldSkipHashJoin && !p.IsNAAJ() && !onlyChoice {
 		return nil, false
 	} else if forced && shouldSkipHashJoin {
 		warnAboutHint(
@@ -706,6 +730,9 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 		count := buildRows
 		avgInnerRowCnt = p.EqualCondOutCnt / count
 	}
+	if enableRatioPrune {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptIndexJoinMaxScanRowsRatio)
+	}
 	if enableRatioPrune && shouldPruneIndexJoinByScanRatio(
 		p.SCtx().GetSessionVars().IndexJoinMaxScanRowsRatio,
 		buildRows,
@@ -1084,7 +1111,7 @@ func indexJoinProbeAccessRowsFloor(ds *logicalop.DataSource, indexJoinProp *prop
 	// This adjustment shares the Fix44855 switch with the NDV-based upper bound in
 	// constructDS2IndexScanTask, but defaults to ON: setting 44855:OFF disables both.
 	enabled := fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44855, true)
-	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855)
+	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855, "ON")
 	if !enabled {
 		return 0
 	}
@@ -1400,7 +1427,7 @@ func constructDS2IndexScanTask(
 	// We can calculate the lower bound of the NDV therefore we can get an upper bound of the row count here.
 	rowCountUpperBound := -1.0
 	fixControlOK := fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44855, false)
-	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855)
+	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855, "OFF")
 	if fixControlOK && ds.TableStats != nil {
 		usedColIDs := make([]int64, 0)
 		// We only consider columns in this index that (1) are used to probe as join key,
@@ -1751,6 +1778,7 @@ func applyLogicalAggregationHint(lp base.LogicalPlan, physicPlan base.PhysicalPl
 	}
 	if la.HasDistinct() {
 		// TODO: remove after the cost estimation of distinct pushdown is implemented.
+		la.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDistinctAggPushDown)
 		if la.SCtx().GetSessionVars().AllowDistinctAggPushDown {
 			// when AllowDistinctAggPushDown is true, we will not consider root task type as before.
 			if _, ok := childTasks[0].(*physicalop.CopTask); ok {
@@ -2116,8 +2144,11 @@ func preferMppBCJ(super base.LogicalPlan) bool {
 	if p.JoinType == base.FullOuterJoin {
 		return false
 	}
-	if len(p.EqualConditions) == 0 && !p.IsNAAJ() && p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
-		return true
+	if len(p.EqualConditions) == 0 && !p.IsNAAJ() {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCartesianBCJ)
+		if p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
+			return true
+		}
 	}
 
 	onlyCheckChild1 := p.JoinType == base.LeftOuterJoin || p.JoinType == base.SemiJoin || p.JoinType == base.AntiSemiJoin
@@ -2206,6 +2237,7 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 			p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variables `tidb_broadcast_join_threshold_size` and `tidb_broadcast_join_threshold_count`.")
 			return nil
 		}
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCartesianBCJ)
 		if p.SCtx().GetSessionVars().AllowCartesianBCJ == 0 {
 			p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variable `tidb_opt_broadcast_cartesian_join`.")
 			return nil
@@ -2263,6 +2295,7 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 			preferredBuildIndex = 1
 			// MPPOuterJoinFixedBuildSide default value is false
 			// use MPPOuterJoinFixedBuildSide here as a way to disable using left table as build side
+			p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptMPPOuterJoinFixedBuildSide)
 			if !p.SCtx().GetSessionVars().MPPOuterJoinFixedBuildSide && stats1.Count() > stats0.Count() {
 				preferredBuildIndex = 0
 			}
@@ -2277,6 +2310,7 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 		// 1. it is a broadcast join(for broadcast join, it makes sense to use the broadcast side as the build side)
 		// 2. or session variable MPPOuterJoinFixedBuildSide is set to true
 		// 3. or nullAware/cross joins
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptMPPOuterJoinFixedBuildSide)
 		if useBCJ || p.IsNAAJ() || len(p.EqualConditions) == 0 || p.SCtx().GetSessionVars().MPPOuterJoinFixedBuildSide {
 			if !p.SCtx().GetSessionVars().MPPOuterJoinFixedBuildSide {
 				// The hint has higher priority than variable.
@@ -2499,6 +2533,10 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 	if p.JoinType == base.FullOuterJoin {
 		// Non-MPP full outer join keeps the phase-1 restriction: root HashJoin v1 only.
 		hashJoins, forced := getHashJoins(super, prop)
+		if len(hashJoins) == 0 {
+			// Only the hash join can run a full outer join here.
+			hashJoins = hashJoinsAsOnlyChoice(super, prop)
+		}
 		joins = append(joins, hashJoins...)
 		if forced && len(hashJoins) > 0 {
 			return joins, true, nil
@@ -2522,6 +2560,15 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 			return mergeJoins, true, nil
 		}
 		joins = append(joins, mergeJoins...)
+		if len(hashJoins) == 0 && physicalop.MergeJoinUnsupported(p) {
+			// Merge join cannot run this join. That happens when a join key is compared
+			// with <=>, as INTERSECT and EXCEPT do, or is an ENUM or a SET. A join that
+			// has no merge join only because of the NO_MERGE_JOIN hint or the order of
+			// its children is not meant. An index join needs a usable index,
+			// which is not known here, so without the hash join the query may have no
+			// plan at all. Keep it, as for a null-aware anti join.
+			hashJoins = hashJoinsAsOnlyChoice(super, prop)
+		}
 
 		enableRatioPrune := len(hashJoins) > 0 && !hasForceIndexJoinFamilyHint(p)
 		indexJoins := tryToEnumerateIndexJoin(super, prop, enableRatioPrune)
@@ -2561,6 +2608,7 @@ func pushLimitOrTopNForcibly(p base.LogicalPlan, pp base.PhysicalPlan) (preferPu
 			// And for PhysicalLimit, it's always better to let it pushdown to tikv.
 			meetThreshold = true
 		} else {
+			lp.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptLimitPushDownThreshold)
 			meetThreshold = lp.Count+lp.Offset <= uint64(lp.SCtx().GetSessionVars().LimitPushDownThreshold)
 		}
 	case *logicalop.LogicalLimit:

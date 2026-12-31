@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	_ "unsafe"
 
@@ -165,6 +166,23 @@ func TestNextKey(t *testing.T) {
 // The first half of this test is same as the test in tikv:
 // https://github.com/tikv/tikv/blob/dbfe7730dd0fddb34cb8c3a7f8a079a1349d2d41/components/engine_rocks/src/properties.rs#L572
 func TestRangeProperties(t *testing.T) {
+	t.Run("encoded format", func(t *testing.T) {
+		props := rangeProperties{
+			{Key: []byte("a"), rangeOffsets: rangeOffsets{Size: 0x0102030405060708, Keys: 9}},
+			{Key: []byte("bc"), rangeOffsets: rangeOffsets{Size: 10, Keys: 11}},
+		}
+		// The persisted format is key length (uint32), key, size and keys (uint64).
+		require.Equal(t, []byte{
+			0, 0, 0, 1, 'a',
+			1, 2, 3, 4, 5, 6, 7, 8,
+			0, 0, 0, 0, 0, 0, 0, 9,
+			0, 0, 0, 2, 'b', 'c',
+			0, 0, 0, 0, 0, 0, 0, 10,
+			0, 0, 0, 0, 0, 0, 0, 11,
+		}, props.Encode())
+		require.Empty(t, rangeProperties(nil).Encode())
+	})
+
 	type testCase struct {
 		key   []byte
 		vLen  int
@@ -366,7 +384,7 @@ func testLocalWriter(t *testing.T, needSort bool, partitialSort bool) {
 	}
 	f.TS = oracle.GoTimeToTS(time.Now())
 	f.db.Store(db)
-	f.sstIngester = dbSSTIngester{e: f}
+	f.sstIngester = f.newDBSSTIngester()
 	f.wg.Add(1)
 	go f.ingestSSTLoop()
 	sorted := needSort && !partitialSort
@@ -457,6 +475,46 @@ func TestEngineLocalWriter(t *testing.T) {
 	testLocalWriter(t, true, true)
 }
 
+func TestEngineSizeWhileEnqueuingSST(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := &Engine{
+			ctx:          context.Background(),
+			sstDir:       t.TempDir(),
+			sstMetasChan: make(chan metaOrFlush),
+			keyAdapter:   common.NoopKeyAdapter{},
+			logger:       log.L(),
+		}
+		pool := membuf.NewPool()
+		defer pool.Destroy()
+		w, err := openLocalWriter(&backend.LocalWriterConfig{}, e, keyspace.CodecV1, 1024, pool.NewBuffer())
+		require.NoError(t, err)
+		defer w.kvBuffer.Destroy()
+
+		ctx, cancel := context.WithCancel(e.ctx)
+		defer cancel()
+		require.NoError(t, w.AppendRows(ctx, nil, kv.MakeRowsFromKvPairs([]common.KvPair{
+			{Key: []byte("key"), Val: []byte("value")},
+		})))
+		bufferedSize := e.getEngineFileSize().MemSize
+		require.Positive(t, bufferedSize)
+
+		// With no queue receiver, the flush stops after closing the SST.
+		done := make(chan error, 1)
+		go func() { done <- w.flush(ctx) }()
+		synctest.Wait()
+		enqueuing := e.getEngineFileSize()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+
+		require.Positive(t, enqueuing.DiskSize)
+		require.Zero(t, enqueuing.MemSize)
+		// Cancellation leaves the file on disk and the batch available for retry.
+		after := e.getEngineFileSize()
+		require.Equal(t, enqueuing.DiskSize, after.DiskSize)
+		require.Equal(t, bufferedSize, after.MemSize)
+	})
+}
+
 type testIngester struct{}
 
 func (i testIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
@@ -531,7 +589,7 @@ func TestLocalIngestLoop(t *testing.T) {
 				size := int64(rand.Int31n(50) + 1)
 				m := &sstMeta{totalSize: size, totalCount: 1}
 				atomic.AddInt64(&totalSize, size)
-				metaSeq, err := f.addSST(engineCtx, m)
+				metaSeq, err := f.enqueueSST(engineCtx, m)
 				require.NoError(t, err)
 				if int32(i) >= flushCnt {
 					f.mutex.RLock()
@@ -565,6 +623,8 @@ func TestLocalIngestLoop(t *testing.T) {
 }
 
 func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
+	// IMPORT INTO and Lightning rely on merging even when disk space is low.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize", "return(1)")
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,
 		MaxConcurrentCompactions: func() int { return 16 },
@@ -613,13 +673,15 @@ func testMergeSSTs(t *testing.T, kvs [][]common.KvPair, meta *sstMeta) {
 		err = w.writeKVs(kv)
 		require.NoError(t, err)
 
-		require.NoError(t, w.writer.Close())
+		_, err = w.close()
+		require.NoError(t, err)
 		metas = append(metas, w.sstMeta)
 	}
 
-	i := dbSSTIngester{e: f}
+	i := f.newDBSSTIngester()
 	newMeta, err := i.mergeSSTs(metas, tmpPath, 16*1024)
 	require.NoError(t, err)
+	require.NotNil(t, newMeta)
 
 	require.Equal(t, meta.totalCount, newMeta.totalCount)
 	require.Equal(t, meta.totalSize, newMeta.totalSize)
@@ -2891,104 +2953,170 @@ func TestGetDupeControllerInitializesTiKVClientLazily(t *testing.T) {
 		newPDClient = oldNewPDClient
 	}()
 
-	var pdClientCalls, safePointKVCalls, rpcClientCalls, kvStoreCalls int
-	var routerClientEnabled bool
-	inputPDCli := &mockPdClient{}
-	tikvPDCli := &mockPdClient{}
-	newPDClient = func(_ context.Context, apiContext pd.APIContext, _ caller.Component, _ []string, _ pd.SecurityOption, opts ...opt.ClientOption) (pd.Client, error) {
-		pdClientCalls++
-		require.Equal(t, pd.NewAPIContextV1(), apiContext)
-		option := opt.NewOption()
-		option.SetEnableRouterClient(true)
-		for _, clientOpt := range opts {
-			clientOpt(option)
-		}
-		routerClientEnabled = option.GetEnableRouterClient()
-		return tikvPDCli, nil
-	}
-	newEtcdSafePointKV = func(_ []string, _ *tls.Config, _ ...tikv.SafePointKVOpt) (tikv.SafePointKV, error) {
-		safePointKVCalls++
-		return tikv.NewMockSafePointKV(), nil
-	}
-	newTiKVRPCClient = func(_ ...tikv.ClientOpt) tikv.Client {
-		rpcClientCalls++
-		return tikv.NewRPCClient()
-	}
-	newTiKVStore = func(_ string, pdCli pd.Client, _ tikv.SafePointKV, _ tikv.Client, _ ...tikv.Option) (*tikv.KVStore, error) {
-		kvStoreCalls++
-		require.NotSame(t, inputPDCli, pdCli)
-		return nil, errors.New("mock kv store error")
-	}
+	for _, tc := range []struct {
+		name          string
+		failure       string
+		keyspace      string
+		disableRouter bool
+		calls         [4]int // safe-point KV, PD, RPC, KVStore
+		closes        [3]int // safe-point KV, PD, RPC
+	}{
+		{name: "safe-point KV failure", failure: "safe-point KV", calls: [4]int{1, 0, 0, 0}},
+		{name: "canceled PD creation", failure: "PD", calls: [4]int{1, 1, 0, 0}, closes: [3]int{1, 0, 0}},
+		{name: "codec failure", failure: "codec", keyspace: "test", calls: [4]int{1, 1, 0, 0}, closes: [3]int{1, 1, 0}},
+		{name: "KVStore failure", failure: "KVStore", calls: [4]int{1, 1, 1, 1}, closes: [3]int{1, 1, 1}},
+		{name: "router disabled", failure: "KVStore", disableRouter: true, calls: [4]int{1, 1, 1, 1}, closes: [3]int{1, 1, 1}},
+		{name: "keyspace success", keyspace: "test", calls: [4]int{1, 1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var calls [4]int
+			inputPDCli := &duplicateCheckPDClient{}
+			tikvPDCli := &duplicateCheckPDClient{}
+			spkv := &duplicateCheckSafePointKV{}
+			rpcCli := &duplicateCheckRPCClient{}
+			store := &tikv.KVStore{}
+			creationErr := errors.New("mock " + tc.failure + " error")
+			failure := tc.failure
+			newEtcdSafePointKV = func(_ []string, _ *tls.Config, _ ...tikv.SafePointKVOpt) (tikv.SafePointKV, error) {
+				calls[0]++
+				if failure == "safe-point KV" {
+					// Match the production adapter's typed nil on constructor failure.
+					return (*tikv.EtcdSafePointKV)(nil), creationErr
+				}
+				return spkv, nil
+			}
+			newPDClient = func(pdCtx context.Context, apiContext pd.APIContext, _ caller.Component, _ []string, _ pd.SecurityOption, opts ...opt.ClientOption) (pd.Client, error) {
+				calls[1]++
+				require.Same(t, ctx, pdCtx)
+				require.Equal(t, keyspace.BuildAPIContext(tc.keyspace), apiContext)
+				option := opt.NewOption()
+				option.SetEnableRouterClient(true)
+				for _, clientOpt := range opts {
+					clientOpt(option)
+				}
+				require.Equal(t, !tc.disableRouter, option.GetEnableRouterClient())
+				if failure == "PD" {
+					cancel()
+					creationErr = pdCtx.Err()
+					return nil, creationErr
+				}
+				if failure == "codec" {
+					tikvPDCli.keyspaceErr = creationErr
+				}
+				return tikvPDCli, nil
+			}
+			newTiKVRPCClient = func(_ ...tikv.ClientOpt) tikv.Client {
+				calls[2]++
+				return rpcCli
+			}
+			newTiKVStore = func(_ string, pdCli pd.Client, safePointKV tikv.SafePointKV, rpcClient tikv.Client, _ ...tikv.Option) (*tikv.KVStore, error) {
+				calls[3]++
+				codecPDCli, ok := pdCli.(*tikv.CodecPDClient)
+				require.True(t, ok)
+				require.Same(t, tikvPDCli, codecPDCli.Client)
+				require.Same(t, spkv, safePointKV)
+				require.Same(t, rpcCli, rpcClient)
+				if failure == "KVStore" {
+					return nil, creationErr
+				}
+				return store, nil
+			}
 
-	b := &Backend{Ingestor: &Ingestor{
-		pdCli:     inputPDCli,
-		pdAddrs:   []string{"127.0.0.1:2379"},
-		tls:       &common.TLS{},
-		tikvCodec: keyspace.CodecV1,
-		BackendConfig: BackendConfig{
-			DisablePDClientRouterClient: true,
-		},
-	}}
+			b := &Backend{Ingestor: &Ingestor{
+				pdCli:     inputPDCli,
+				pdAddrs:   []string{"127.0.0.1:2379"},
+				tls:       &common.TLS{},
+				tikvCodec: keyspace.CodecV1,
+				BackendConfig: BackendConfig{
+					KeyspaceName:                tc.keyspace,
+					DisablePDClientRouterClient: tc.disableRouter,
+				},
+			}, engineMgr: &engineManager{}}
+			require.Zero(t, calls)
+			dupeController, err := b.GetDupeController(ctx, 1, nil)
+			require.Equal(t, tc.calls, calls)
+			require.Equal(t, tc.closes, [3]int{spkv.closeCalls, tikvPDCli.closeCalls, rpcCli.closeCalls})
+			require.Zero(t, inputPDCli.closeCalls)
+			if failure != "" {
+				require.Nil(t, dupeController)
+				require.ErrorContains(t, err, creationErr.Error())
+				require.ErrorIs(t, err, creationErr)
+				var clientErr *errors.Error
+				require.ErrorAs(t, err, &clientErr)
+				require.Equal(t, common.ErrCreateKVClient.RFCCode(), clientErr.RFCCode())
+				require.Nil(t, b.tikvCli)
 
-	dupeController, err := b.GetDupeController(context.Background(), 1, nil)
-	require.Nil(t, dupeController)
-	require.ErrorContains(t, err, "mock kv store error")
-	require.Equal(t, 1, pdClientCalls)
-	require.Equal(t, 1, safePointKVCalls)
-	require.Equal(t, 1, rpcClientCalls)
-	require.Equal(t, 1, kvStoreCalls)
-	require.False(t, routerClientEnabled)
-	require.False(t, inputPDCli.closed)
-	require.True(t, tikvPDCli.closed)
-	require.Nil(t, b.tikvCli)
-
-	pdClientCalls, safePointKVCalls, rpcClientCalls, kvStoreCalls = 0, 0, 0, 0
-	routerClientEnabled = false
-	inputPDCli = &mockPdClient{}
-	tikvPDCli = &mockPdClient{}
-	b = &Backend{Ingestor: &Ingestor{
-		pdCli:     inputPDCli,
-		pdAddrs:   []string{"127.0.0.1:2379"},
-		tls:       &common.TLS{},
-		tikvCodec: keyspace.CodecV1,
-	}}
-	dupeController, err = b.GetDupeController(context.Background(), 1, nil)
-	require.Nil(t, dupeController)
-	require.ErrorContains(t, err, "mock kv store error")
-	require.Equal(t, 1, pdClientCalls)
-	require.Equal(t, 1, safePointKVCalls)
-	require.Equal(t, 1, rpcClientCalls)
-	require.Equal(t, 1, kvStoreCalls)
-	require.True(t, routerClientEnabled)
-	require.False(t, inputPDCli.closed)
-	require.True(t, tikvPDCli.closed)
-	require.Nil(t, b.tikvCli)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	var pdClientCtx context.Context
-	newEtcdSafePointKV = func(_ []string, _ *tls.Config, _ ...tikv.SafePointKVOpt) (tikv.SafePointKV, error) {
-		return tikv.NewMockSafePointKV(), nil
+				// A failed construction must allow a fresh attempt with new resources.
+				failure = ""
+				retryCtx, retryCancel := context.WithCancel(context.Background())
+				defer retryCancel()
+				ctx = retryCtx
+				tikvPDCli = &duplicateCheckPDClient{}
+				spkv = &duplicateCheckSafePointKV{}
+				rpcCli = &duplicateCheckRPCClient{}
+				dupeController, err = b.GetDupeController(ctx, 1, nil)
+				for i := range tc.calls {
+					tc.calls[i]++
+				}
+				require.Equal(t, tc.calls, calls)
+			}
+			require.NoError(t, err)
+			require.Same(t, store, dupeController.tikvCli)
+			require.Same(t, store, b.tikvCli)
+			dupeController, err = b.GetDupeController(ctx, 1, nil)
+			require.NoError(t, err)
+			require.Same(t, store, dupeController.tikvCli)
+			require.Equal(t, tc.calls, calls)
+			require.Zero(t, spkv.closeCalls)
+			require.Zero(t, tikvPDCli.closeCalls)
+			require.Zero(t, rpcCli.closeCalls)
+			require.Zero(t, inputPDCli.closeCalls)
+		})
 	}
-	newPDClient = func(ctx context.Context, _ pd.APIContext, _ caller.Component, _ []string, _ pd.SecurityOption, _ ...opt.ClientOption) (pd.Client, error) {
-		pdClientCtx = ctx
-		cancel()
-		return nil, ctx.Err()
-	}
-	newTiKVRPCClient = func(_ ...tikv.ClientOpt) tikv.Client {
-		require.FailNow(t, "canceled PD client creation should stop before creating TiKV RPC client")
-		return nil
-	}
+}
 
-	b = &Backend{Ingestor: &Ingestor{
-		pdAddrs:   []string{"127.0.0.1:2379"},
-		tls:       &common.TLS{},
-		tikvCodec: keyspace.CodecV1,
-	}}
-	dupeController, err = b.GetDupeController(ctx, 1, nil)
-	require.Nil(t, dupeController)
-	require.Same(t, ctx, pdClientCtx)
-	require.ErrorContains(t, err, context.Canceled.Error())
-	require.Nil(t, b.tikvCli)
+type duplicateCheckPDClient struct {
+	mockPdClient
+	closeCalls  int
+	keyspaceErr error
+}
+
+func (c *duplicateCheckPDClient) WithCallerComponent(caller.Component) pd.Client {
+	return c
+}
+
+func (c *duplicateCheckPDClient) LoadKeyspace(_ context.Context, name string) (*keyspacepb.KeyspaceMeta, error) {
+	return &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		Name:     name,
+		State:    keyspacepb.KeyspaceState_ENABLED,
+	}, c.keyspaceErr
+}
+
+func (c *duplicateCheckPDClient) Close() {
+	c.closeCalls++
+}
+
+type duplicateCheckSafePointKV struct {
+	tikv.SafePointKV
+	closeCalls int
+}
+
+func (c *duplicateCheckSafePointKV) Close() error {
+	c.closeCalls++
+	return nil
+}
+
+type duplicateCheckRPCClient struct {
+	tikv.Client
+	closeCalls int
+}
+
+func (c *duplicateCheckRPCClient) Close() error {
+	c.closeCalls++
+	return nil
 }
 
 type mockStoreHelper struct{}

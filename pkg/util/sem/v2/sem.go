@@ -281,11 +281,13 @@ func buildSEMFromConfig(cfg *Config) *semImpl {
 	sem := &semImpl{
 		restrictedDatabases:       make(map[string]struct{}, len(cfg.RestrictedDatabases)),
 		restrictedTables:          make(map[string]map[string]restrictedTableAttr),
-		restrictedVariables:       make(map[string]restrictedVariableAttr, len(cfg.RestrictedVariables)),
+		restrictedVariables:       make(map[string]restrictedVariableAttr, len(cfg.RestrictedVariables)+1),
 		restrictedStatusVariables: make(map[string]struct{}, len(cfg.RestrictedStatusVar)),
 		restrictedPrivileges:      make(map[string]struct{}, len(cfg.RestrictedPrivileges)),
 		restrictedHints:           make(map[string]struct{}, len(cfg.RestrictedHints)),
 	}
+	// Protect the endpoint allowlist when the SEM config omits it.
+	sem.restrictedVariables[vardef.TiDBCloudStorageAllowedEndpoints] = restrictedVariableAttr{hidden: true}
 
 	for _, db := range cfg.RestrictedDatabases {
 		sem.restrictedDatabases[db] = struct{}{}

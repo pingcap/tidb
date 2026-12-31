@@ -250,6 +250,7 @@ func TestMaterializedViewOutputLogModifyColumnBatchRollback(t *testing.T) {
 	historyJob, err := ddl.GetHistoryJobByID(tk.Session(), failedJobID.Load())
 	require.NoError(t, err)
 	require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+	require.Nil(t, historyJob.BinlogInfo.MultipleTableInfos)
 	require.NotNil(t, historyJob.MultiSchemaInfo)
 	require.True(t, historyJob.MultiSchemaInfo.Revertible)
 	require.Len(t, historyJob.MultiSchemaInfo.SubJobs, 2)

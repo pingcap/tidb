@@ -50,6 +50,10 @@ const (
 	SALT_LENGTH = 20 //nolint: revive
 	// ITERATION_MULTIPLIER is the number of iterations to use
 	ITERATION_MULTIPLIER = 1000 //nolint: revive
+
+	hashingPasswordDigestLen  = 43
+	hashingPasswordRoundsLen  = 3
+	hashingPasswordDigestType = "A"
 )
 
 func b64From24bit(b []byte, n int, buf *bytes.Buffer) {
@@ -191,34 +195,65 @@ func hashCrypt(plaintext string, salt []byte, iterations int, hash func([]byte) 
 	return buf.String()
 }
 
+// parseHashingPasswordHash parses and strictly validates a serialized
+// caching_sha2_password or tidb_sm3_password authentication string.
+func parseHashingPasswordHash(pwhash []byte) (iterations int, salt, digest []byte, err error) {
+	// Both caching_sha2_password (SHAPWDHashLen) and tidb_sm3_password (SM3PWDHashLen)
+	// use the exact 70-byte serialized layout: $A$<3-hex>$<20-salt><43-digest>.
+	if len(pwhash) != mysql.SHAPWDHashLen {
+		return 0, nil, nil, errors.New("failed to decode hash parts")
+	}
+
+	pwhashParts := bytes.SplitN(pwhash, []byte("$"), 5)
+	if len(pwhashParts) != 4 || len(pwhashParts[0]) != 0 {
+		return 0, nil, nil, errors.New("failed to decode hash parts")
+	}
+
+	if string(pwhashParts[1]) != hashingPasswordDigestType {
+		return 0, nil, nil, errors.New("digest type is incompatible")
+	}
+
+	if len(pwhashParts[2]) != hashingPasswordRoundsLen {
+		return 0, nil, nil, errors.New("failed to decode iterations")
+	}
+	rounds, parseErr := strconv.ParseUint(string(pwhashParts[2]), 16, 64)
+	if parseErr != nil || rounds == 0 {
+		return 0, nil, nil, errors.New("failed to decode iterations")
+	}
+
+	if len(pwhashParts[3]) != SALT_LENGTH+hashingPasswordDigestLen {
+		return 0, nil, nil, errors.New("failed to decode hash parts")
+	}
+
+	return int(rounds) * ITERATION_MULTIPLIER, pwhashParts[3][:SALT_LENGTH], pwhashParts[3][SALT_LENGTH:], nil
+}
+
+// IsValidHashingPasswordHash reports whether pwhash matches the serialized
+// `$A$<3-hex-rounds>$<20-byte-salt><43-byte-digest>` format with non-zero rounds
+// used by caching_sha2_password and tidb_sm3_password.
+func IsValidHashingPasswordHash(pwhash string) bool {
+	_, _, _, err := parseHashingPasswordHash([]byte(pwhash))
+	return err == nil
+}
+
 // CheckHashingPassword checks if a caching_sha2_password or tidb_sm3_password authentication string matches a password
 func CheckHashingPassword(pwhash []byte, password string, hash string) (bool, error) {
-	pwhashParts := bytes.Split(pwhash, []byte("$"))
-	if len(pwhashParts) != 4 {
-		return false, errors.New("failed to decode hash parts")
-	}
-
-	hashType := string(pwhashParts[1])
-	if hashType != "A" {
-		return false, errors.New("digest type is incompatible")
-	}
-
-	iterations, err := strconv.ParseInt(string(pwhashParts[2]), 16, 64)
+	iterations, salt, digest, err := parseHashingPasswordHash(pwhash)
 	if err != nil {
-		return false, errors.New("failed to decode iterations")
+		return false, err
 	}
-	iterations = iterations * ITERATION_MULTIPLIER
-	salt := pwhashParts[3][:SALT_LENGTH]
 
 	var newHash string
 	switch hash {
 	case mysql.AuthCachingSha2Password:
-		newHash = hashCrypt(password, salt, int(iterations), Sha256Hash, sha256.New)
+		newHash = hashCrypt(password, salt, iterations, Sha256Hash, sha256.New)
 	case mysql.AuthTiDBSM3Password:
-		newHash = hashCrypt(password, salt, int(iterations), Sm3Hash, NewSM3)
+		newHash = hashCrypt(password, salt, iterations, Sm3Hash, NewSM3)
+	default:
+		return false, errors.New("unsupported authentication plugin")
 	}
 
-	return bytes.Equal(pwhash, []byte(newHash)), nil
+	return bytes.Equal(digest, []byte(newHash[len(newHash)-hashingPasswordDigestLen:])), nil
 }
 
 // NewHashPassword creates a new password for caching_sha2_password or tidb_sm3_password
@@ -238,7 +273,10 @@ func NewHashPassword(pwd string, hash string) string {
 
 	switch hash {
 	case mysql.AuthCachingSha2Password:
-		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sha256Hash, sha256.New)
+		// 10,000 rounds matches the caching_sha2_password_digest_rounds default
+		// of MySQL 9.5 and later (WL#16974). The round count is stored in the
+		// hash, so hashes with other counts are still verified.
+		return hashCrypt(pwd, salt, 10*ITERATION_MULTIPLIER, Sha256Hash, sha256.New)
 	case mysql.AuthTiDBSM3Password:
 		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sm3Hash, NewSM3)
 	default:

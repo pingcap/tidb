@@ -187,7 +187,10 @@ func DeleteGroupsWithRetry(ctx context.Context, ids []string) error {
 	return err
 }
 
-func isRetryableReadError(err error) bool {
+// IsRetryableGroupError reports whether an error of a request that reads or
+// writes affinity groups may pass. PD answers that it rejects the request, or
+// that it has no such API, are not retryable.
+func IsRetryableGroupError(err error) bool {
 	if errors.Cause(err) == ErrAPINotSupported {
 		return false
 	}
@@ -223,11 +226,27 @@ func GetExistingGroups(ctx context.Context, ids []string) (map[string]*pdhttp.Af
 			groups, err = mgr.GetAffinityGroups(reqCtx, ids)
 		}
 		return err
-	}, isRetryableReadError)
+	}, IsRetryableGroupError)
 	if err != nil {
 		return nil, err
 	}
 	return groups, nil
+}
+
+// GetGroupRanges gets the key ranges that PD holds for affinity groups. The
+// result has no entry for a group without ranges, and a nil entry for a group
+// whose ranges cannot be parsed. It retries transient PD errors.
+func GetGroupRanges(ctx context.Context, ids []string) (map[string][]pdhttp.AffinityGroupKeyRange, error) {
+	mgr := manager
+	if mgr == nil {
+		return nil, errors.New("affinity manager is not initialized")
+	}
+	var ranges map[string][]pdhttp.AffinityGroupKeyRange
+	err := retryTransientError(ctx, func(reqCtx context.Context) (err error) {
+		ranges, err = mgr.GetAffinityGroupRanges(reqCtx, ids)
+		return err
+	}, IsRetryableGroupError)
+	return ranges, err
 }
 
 // GetExistingGroupsByPrefix is GetGroupsByPrefix, except that it retries
@@ -248,7 +267,7 @@ func GetExistingGroupsByPrefix(ctx context.Context, prefix string) (map[string]*
 			groups, err = mgr.GetAffinityGroupsByPrefix(reqCtx, prefix)
 		}
 		return err
-	}, isRetryableReadError)
+	}, IsRetryableGroupError)
 	if err != nil {
 		return nil, err
 	}

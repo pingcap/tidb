@@ -126,6 +126,14 @@ type mergeCase struct {
 	estimates func(t *testing.T, e estimator)
 }
 
+func (tc mergeCase) histogramOptions(prune bool) statistics.HistogramOptions {
+	return statistics.HistogramOptions{
+		NumTopN:          uint64(tc.numTopN),
+		NumBuckets:       uint64(tc.expBuckets),
+		AllowTopNPruning: prune,
+	}
+}
+
 // --------------------------------------------------------------------
 // Estimator bridge
 // --------------------------------------------------------------------
@@ -288,7 +296,7 @@ func runMergeCase(t *testing.T, tc mergeCase) {
 	// Single call site, retargeting to a different merge
 	// implementation only edits this line.
 	gTopN, gHist, err := statistics.MergePartTopNAndHistToGlobal(
-		sc, &killer, topNs, hists, tc.numTopN, tc.expBuckets, tc.isIndex,
+		sc, &killer, topNs, hists, tc.histogramOptions(false), tc.isIndex,
 	)
 
 	if tc.wantErrSub != "" {

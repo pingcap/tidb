@@ -991,11 +991,6 @@ func onRebaseAutoID(jobCtx *jobContext, job *model.Job, tp autoid.AllocatorType)
 	schemaID := job.SchemaID
 	newBase, force := args.NewBase, args.Force
 
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
-
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, schemaID)
 	if err != nil {
 		job.State = model.JobStateCancelled
@@ -1310,7 +1305,7 @@ func adjustForeignKeyChildTableInfoAfterRenameTable(
 	infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job,
 	fkh *foreignKeyHelper, tblInfo *model.TableInfo,
 	oldSchemaName, oldTableName, newTableName ast.CIStr, newSchemaID int64) error {
-	if !vardef.EnableForeignKey.Load() || newTableName.L == oldTableName.L {
+	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
 	is := infoCache.GetLatest()
@@ -1478,11 +1473,6 @@ func onModifyTableComment(jobCtx *jobContext, job *model.Job) (ver int64, _ erro
 		return ver, errors.Trace(err)
 	}
 
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
-
 	tblInfo.Comment = args.Comment
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
@@ -1492,34 +1482,73 @@ func onModifyTableComment(jobCtx *jobContext, job *model.Job) (ver int64, _ erro
 	return ver, nil
 }
 
-func onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func isColumnAffectedByCharsetConversion(col *model.ColumnInfo, toCharset, toCollate string) bool {
+	return col != nil && col.State == model.StatePublic && field_types.HasCharset(&col.FieldType) &&
+		(!strings.EqualFold(col.GetCharset(), toCharset) || !strings.EqualFold(col.GetCollate(), toCollate))
+}
+
+func precheckModifyTableCharsetAndCollate(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	_, _, err := checkModifyTableCharsetAndCollate(jobCtx, job)
+	return false, err
+}
+
+func checkModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *model.ModifyTableCharsetAndCollateArgs, error) {
 	args, err := model.GetModifyTableCharsetAndCollateArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 	toCharset, toCollate, needsOverwriteCols := args.ToCharset, args.ToCollate, args.NeedsOverwriteCols
 	metaMut := jobCtx.metaMut
 	dbInfo, err := checkSchemaExistAndCancelNotExistJob(metaMut, job)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 
 	tblInfo, err := GetTableInfoAndCancelFaultJob(metaMut, job, job.SchemaID)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 
 	// double check.
 	_, err = checkAlterTableCharset(tblInfo, dbInfo, toCharset, toCollate, needsOverwriteCols)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
+	return tblInfo, args, nil
+}
+
+func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	tblInfo, args, err := checkModifyTableCharsetAndCollate(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
+	toCharset, toCollate, needsOverwriteCols := args.ToCharset, args.ToCollate, args.NeedsOverwriteCols
+	var affectedColumnIDs map[int64]struct{}
+	if needsOverwriteCols {
+		// Preceding DROP sub-jobs have already made their columns non-public
+		// in this transaction. The parent must keep these writes revertible
+		// until the policy check passes.
+		affectedColumnIDs = make(map[int64]struct{})
+		for _, col := range tblInfo.Columns {
+			if isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+				affectedColumnIDs[col.ID] = struct{}{}
+			}
+		}
+	}
+	if len(affectedColumnIDs) > 0 {
+		policies, err := w.getMaskingPoliciesByTableIDFromSysTable(jobCtx.stepCtx, tblInfo.ID)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		for _, policy := range policies {
+			if _, affected := affectedColumnIDs[policy.ColumnID]; affected {
+				job.State = model.JobStateCancelled
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column charset/collation change is forbidden")
+			}
+		}
 	}
 
 	tblInfo.Charset = toCharset
@@ -1579,6 +1608,14 @@ func (w *worker) onSetTableFlashReplica(jobCtx *jobContext, job *model.Job) (ver
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
+	}
+
+	// A column may have been added since the statement's check.
+	if replicaInfo.Count > 0 {
+		if err = isTableTiFlashSupported(ast.NewCIStr(job.SchemaName), tblInfo); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
 	}
 
 	// We should check this first, in order to avoid creating redundant DDL jobs.
@@ -2544,6 +2581,9 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
+	if err := migratePendingMVSchedule(jobCtx.stepCtx, w.sess, pendingMV, args.OldMViewID, args.ShadowTableID); err != nil {
+		return ver, errors.Trace(err)
+	}
 	if err := w.migrateMViewRefreshSourceInfo(jobCtx, args.OldMViewID, args.ShadowTableID, args.BuildSources); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
@@ -2552,6 +2592,9 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 		// Retire the runtime row atomically with the metadata switch, so delayed
 		// tasks resolved to the old log fail before issuing any DELETE.
 		failpoint.InjectCall("mViewOutOfPlaceBeforeRetireMLog", args.OldMLogID)
+		if err := migratePendingMVSchedule(jobCtx.stepCtx, w.sess, pendingMLog, args.OldMLogID, args.NewMLogID); err != nil {
+			return ver, errors.Trace(err)
+		}
 		if err := w.deleteMaterializedViewLogPurgeInfo(jobCtx, args.OldMLogID); err != nil {
 			return ver, err
 		}

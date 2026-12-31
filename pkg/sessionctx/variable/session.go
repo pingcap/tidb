@@ -228,6 +228,10 @@ type TxnCtxNoNeedToRestore struct {
 	Isolation  string
 	LockExpire uint32
 	ForUpdate  uint32
+	// UsedSelectForShare stays set even if the session disables FOR SHARE mid-transaction.
+	UsedSelectForShare atomic.Bool
+	// Deferred checks can outlive the session settings that enabled them.
+	UsedDeferredConstraintCheck atomic.Bool
 	// TxnScope indicates the value of txn_scope
 	TxnScope string
 
@@ -941,6 +945,11 @@ type SessionVars struct {
 	// InRestrictedSQL indicates if the session is handling restricted SQL execution.
 	InRestrictedSQL bool
 
+	// InTraceStmt indicates if the session is executing the statement of a user
+	// under TRACE. TRACE also sets InRestrictedSQL, but the statement still has to
+	// follow the privileges of the user, see SkipMaskingPolicy.
+	InTraceStmt bool
+
 	// InExplainExplore indicates if this statement is under EXPLAIN EXPLORE.
 	InExplainExplore bool
 
@@ -1268,6 +1277,9 @@ type SessionVars struct {
 
 	// EnableVectorizedExpression  enables the vectorized expression evaluation.
 	EnableVectorizedExpression bool
+
+	// EnableOnDuplicateExprReuse enables reusing common expressions in ON DUPLICATE KEY UPDATE assignments.
+	EnableOnDuplicateExprReuse bool
 
 	// EnableTiKVShortCircuitExpression enables short-circuit expression evaluation in TiKV.
 	EnableTiKVShortCircuitExpression bool
@@ -1743,7 +1755,8 @@ type SessionVars struct {
 	// ranges would exceed the limit, it chooses less accurate ranges such as full range. 0 indicates that there is no
 	// memory limit for ranges.
 	RangeMaxSize int64
-	// RangeMaxCount is the range-count threshold for preferring more equality/IN predicates in skyline pruning.
+	// RangeMaxCount is the range-count threshold above which skyline pruning stops preferring more equality/IN
+	// predicates and full-key unique index lookups may consider shorter prefix-scan alternatives.
 	// It does not limit range construction. 0 disables the threshold.
 	RangeMaxCount int64
 
@@ -1855,8 +1868,10 @@ type SessionVars struct {
 	// RelevantOptVars is a map of relevant optimizer variables to be recorded.
 	RelevantOptVars map[string]struct{}
 
-	// RelevantOptFixes is a map of relevant optimizer fixes to be recorded.
-	RelevantOptFixes map[uint64]struct{}
+	// RelevantOptFixes is a map of relevant optimizer fixes to be recorded. The value holds the
+	// distinct defaults the optimizer applied where it read the fix: a fix control has no
+	// registered default, and the same fix can be read with different defaults in different places.
+	RelevantOptFixes map[uint64][]string
 
 	// EnableMPPSharedCTEExecution indicates whether we enable the shared CTE execution strategy on MPP side.
 	EnableMPPSharedCTEExecution bool
@@ -1927,6 +1942,9 @@ type SessionVars struct {
 	// EnableLazyCursorFetch defines whether to enable the lazy cursor fetch.
 	EnableLazyCursorFetch bool
 
+	// EnableSelectForShare permits explicit locking reads to acquire shared row locks.
+	EnableSelectForShare bool
+
 	// SharedLockPromotion indicates whether the `select for lock` statements would be executed as the
 	// `select for update` statements which do acquire pessimsitic locks.
 	SharedLockPromotion bool
@@ -1987,15 +2005,18 @@ func (s *SessionVars) RecordRelevantOptVar(varName string) {
 	s.RelevantOptVars[varName] = struct{}{}
 }
 
-// RecordRelevantOptFix records the optimizer fix that is relevant to the current query.
-func (s *SessionVars) RecordRelevantOptFix(fixID uint64) {
+// RecordRelevantOptFix records the optimizer fix that is relevant to the current query, together
+// with the default the caller uses when the fix is not set in tidb_opt_fix_control.
+func (s *SessionVars) RecordRelevantOptFix(fixID uint64, defaultVal string) {
 	if !s.RecordRelevantOptVarsAndFixes {
 		return
 	}
 	if s.RelevantOptFixes == nil {
-		s.RelevantOptFixes = make(map[uint64]struct{})
+		s.RelevantOptFixes = make(map[uint64][]string)
 	}
-	s.RelevantOptFixes[fixID] = struct{}{}
+	if !slices.Contains(s.RelevantOptFixes[fixID], defaultVal) {
+		s.RelevantOptFixes[fixID] = append(s.RelevantOptFixes[fixID], defaultVal)
+	}
 }
 
 // GetSessionVars implements the `SessionVarsProvider` interface.
@@ -2477,6 +2498,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		SelectivityFactor:                vardef.DefOptSelectivityFactor,
 		enableForceInlineCTE:             vardef.DefOptForceInlineCTE,
 		EnableVectorizedExpression:       vardef.DefEnableVectorizedExpression,
+		EnableOnDuplicateExprReuse:       vardef.DefTiDBEnableOnDuplicateExpressionReuse,
 		EnableTiKVShortCircuitExpression: vardef.DefTiDBEnableTiKVShortCircuitExpression,
 		CommandValue:                     uint32(mysql.ComSleep),
 		TiDBOptJoinReorderThreshold:      vardef.DefTiDBOptJoinReorderThreshold,
@@ -3080,6 +3102,26 @@ func (s *SessionVars) WithdrawAllPreparedStmt() {
 // If it is a session only variable, use the default value defined in code.
 // Returns error if there is no such variable.
 func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name string) (string, error) {
+	return s.getSessionOrGlobalSystemVar(ctx, name, true)
+}
+
+// GetSessionOrGlobalSystemVarReadOnly gets a system variable like GetSessionOrGlobalSystemVar
+// without lazily writing missing entries into s.systems.
+//
+// Some session-scoped variables (IsNoop and legacy skipInit variables) are not preloaded into
+// s.systems on session init. Because s.systems is unsynchronized to avoid locking hot-path
+// reads (GetSystemVar/GetCharsetInfo), concurrent execution workers sharing a SessionVars must
+// use this read-only variant instead of GetSessionOrGlobalSystemVar to avoid concurrent map
+// read/write crashes.
+func (s *SessionVars) GetSessionOrGlobalSystemVarReadOnly(ctx context.Context, name string) (string, error) {
+	return s.getSessionOrGlobalSystemVar(ctx, name, false)
+}
+
+// getSessionOrGlobalSystemVar resolves a session or global system variable.
+// When populate is true, missing session-scoped variables (without a GetSession hook) are
+// lazily cached in s.systems so single-goroutine callers pin the resolved value on first read.
+// When populate is false, the resolved value is returned directly without mutating s.systems.
+func (s *SessionVars) getSessionOrGlobalSystemVar(ctx context.Context, name string, populate bool) (string, error) {
 	sv := GetSysVar(name)
 	if sv == nil {
 		return "", ErrUnknownSystemVar.GenWithStackByArgs(name)
@@ -3097,9 +3139,15 @@ func (s *SessionVars) GetSessionOrGlobalSystemVar(ctx context.Context, name stri
 		if _, ok := s.systems[sv.Name]; !ok {
 			if sv.HasGlobalScope() {
 				if val, err := s.GlobalVarsAccessor.GetGlobalSysVar(sv.Name); err == nil {
+					if !populate {
+						return val, nil
+					}
 					s.systems[sv.Name] = val
 				}
 			} else {
+				if !populate {
+					return sv.Value, nil
+				}
 				s.systems[sv.Name] = sv.Value // no global scope, use default
 			}
 		}
@@ -3129,6 +3177,24 @@ func (s *SessionVars) GetSessionStatesSystemVar(name string) (string, bool, erro
 		return val, true, nil
 	}
 	return "", false, nil
+}
+
+// SaveSnapshotState returns a function that restores tidb_snapshot and any
+// pending tx_read_ts after a temporary snapshot override.
+func (s *SessionVars) SaveSnapshotState() func() {
+	snapshot, ok := s.systems[vardef.TiDBSnapshot]
+	ts, is := s.SnapshotTS, s.SnapshotInfoschema
+	// Setting a non-empty tidb_snapshot replaces TxnReadTS, leaving the original used flag intact.
+	txnReadTS := s.TxnReadTS
+	return func() {
+		if ok {
+			s.systems[vardef.TiDBSnapshot] = snapshot
+		} else {
+			delete(s.systems, vardef.TiDBSnapshot)
+		}
+		s.SnapshotTS, s.SnapshotInfoschema = ts, is
+		s.TxnReadTS = txnReadTS
+	}
 }
 
 // getSnapshotTSState preserves the effective timestamp, which can differ from
@@ -3362,6 +3428,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastTxnInfo = s.LastTxnInfo
 	if s.LastQueryInfo.StartTS != 0 {
 		sessionStates.LastQueryInfo = &s.LastQueryInfo
+		sessionStates.LastQueryInfoErrorChecked = s.LastQueryInfo.ErrMsg != ""
 	}
 	if s.LastDDLInfo.SeqNum != 0 {
 		sessionStates.LastDDLInfo = &s.LastDDLInfo
@@ -3377,6 +3444,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.LastAffectedRows = s.StmtCtx.PrevAffectedRows
 	sessionStates.LastInsertID = s.StmtCtx.PrevLastInsertID
 	sessionStates.Warnings = s.StmtCtx.GetWarnings()
+	sessionStates.WarningsChecked = len(sessionStates.Warnings) != 0
 	return
 }
 
@@ -3397,6 +3465,10 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	s.LastTxnInfo = sessionStates.LastTxnInfo
 	if sessionStates.LastQueryInfo != nil {
 		s.LastQueryInfo = *sessionStates.LastQueryInfo
+		if !sessionStates.LastQueryInfoErrorChecked {
+			// Old snapshots may carry values from a statement that read masked columns.
+			s.LastQueryInfo.ErrMsg = ""
+		}
 	}
 	if sessionStates.LastDDLInfo != nil {
 		s.LastDDLInfo = *sessionStates.LastDDLInfo
@@ -3411,7 +3483,11 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	// Decode StatementContext.
 	s.StmtCtx.PrevAffectedRows = sessionStates.LastAffectedRows
 	s.StmtCtx.PrevLastInsertID = sessionStates.LastInsertID
-	s.StmtCtx.SetWarnings(sessionStates.Warnings)
+	warnings := sessionStates.Warnings
+	if !sessionStates.WarningsChecked {
+		warnings = stmtctx.RedactLegacySessionWarnings(warnings)
+	}
+	s.StmtCtx.SetWarnings(warnings)
 	return
 }
 
@@ -3974,6 +4050,7 @@ func (s *SessionVars) HasReadOnlySkippedMDL() bool {
 
 // EnableForceInlineCTE returns the session variable enableForceInlineCTE
 func (s *SessionVars) EnableForceInlineCTE() bool {
+	s.RecordRelevantOptVar(vardef.TiDBOptForceInlineCTE)
 	return s.enableForceInlineCTE
 }
 
@@ -4139,6 +4216,7 @@ func RuntimeFilterModeStringToMode(name string) (RuntimeFilterMode, bool) {
 // GetOptObjective return the session variable "tidb_opt_objective".
 // Please see comments of SessionVars.OptObjective for details.
 func (s *SessionVars) GetOptObjective() string {
+	s.RecordRelevantOptVar(vardef.TiDBOptObjective)
 	return s.OptObjective
 }
 
@@ -4161,6 +4239,14 @@ func ToTiPBTiFlashPreAggMode(mode string) (tipb.TiFlashPreAggMode, bool) {
 	}
 }
 
+// SkipMaskingPolicy indicates whether column masking policies, including their
+// RESTRICT ON settings, do not apply to the current statement. Only internal SQL
+// is exempt. A statement under TRACE is a user statement, although it runs with
+// InRestrictedSQL.
+func (s *SessionVars) SkipMaskingPolicy() bool {
+	return s.InRestrictedSQL && !s.InTraceStmt
+}
+
 // UseLowResolutionTSO indicates whether low resolution tso could be used for execution.
 // After `tidb_low_resolution_tso` supports the global scope, this variable is expected to only affect
 // user sessions and not impact internal background sessions and tasks.
@@ -4175,11 +4261,16 @@ func (s *SessionVars) UseLowResolutionTSO() bool {
 	return !s.InRestrictedSQL && s.lowResolutionTSO && s.ConnectionID > 0
 }
 
+// UseSelectForShare reports whether this clause requests a native shared lock.
+func (s *SessionVars) UseSelectForShare(lock *ast.SelectLockInfo) bool {
+	return s.EnableSelectForShare && lock.IsForShare()
+}
+
 // PessimisticLockEligible indicates whether pessimistic lock should not be ignored for the current
 // statement execution. There are cases the `for update` clause should not take effect, like being
 // executed in an autocommit session.
-func (s *SessionVars) PessimisticLockEligible() bool {
-	if s.StmtCtx.ForShareLockEnabledByNoop {
+func (s *SessionVars) PessimisticLockEligible(lock *ast.SelectLockInfo) bool {
+	if lock.IsForShare() && s.StmtCtx.ForShareLockEnabledByNoop {
 		return false
 	}
 	// Pessimistic locks is needed for DML statements even they are executed in auto-commit mode.

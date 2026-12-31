@@ -189,7 +189,7 @@ func TestNewInternalSession(t *testing.T) {
 
 	// newInternalSession success case
 	owner.On("onBecameOwner", sctx).Return(nil).Once()
-	se, err := newInternalSession(sctx, owner)
+	se, err := newInternalSession(sctx, owner, SessionContext.Close)
 	require.NoError(t, err)
 	require.NotNil(t, se)
 	require.Same(t, owner, se.owner)
@@ -201,7 +201,7 @@ func TestNewInternalSession(t *testing.T) {
 	// onBecameOwner returns an error
 	mockErr := errors.New("mockOnBecameOwnerErr")
 	owner.On("onBecameOwner", sctx).Return(mockErr).Once()
-	se, err = newInternalSession(sctx, owner)
+	se, err = newInternalSession(sctx, owner, SessionContext.Close)
 	require.EqualError(t, err, mockErr.Error())
 	require.Nil(t, se)
 	owner.AssertExpectations(t)
@@ -209,7 +209,7 @@ func TestNewInternalSession(t *testing.T) {
 
 func mockInternalSession(t *testing.T, sctx *mockSessionContext, owner *mockOwner) *session {
 	owner.On("onBecameOwner", sctx).Return(nil).Once()
-	se, err := newInternalSession(sctx, owner)
+	se, err := newInternalSession(sctx, owner, SessionContext.Close)
 	require.NoError(t, err)
 	require.Same(t, owner, se.Owner())
 	require.False(t, se.IsClosed())
@@ -228,19 +228,20 @@ func mockSession(t *testing.T, sctx *mockSessionContext) *Session {
 
 func TestResignOwnerAndCloseSctx(t *testing.T) {
 	sctx := &mockSessionContext{}
+	se := &session{sctx: sctx, destroy: SessionContext.Close}
 	owner := &mockOwner{}
 
 	// success case
 	owner.On("onResignOwner", sctx).Return(nil).Once()
 	sctx.On("Close").Once()
-	require.NoError(t, resignOwnerAndCloseSctx(owner, sctx))
+	require.NoError(t, se.resignOwnerAndCloseSctx(owner))
 	owner.AssertExpectations(t)
 	sctx.AssertExpectations(t)
 
 	// onResignOwner returns an error, should also close the session
 	owner.On("onResignOwner", sctx).Return(errors.New("mockErr")).Once()
 	sctx.On("Close").Once()
-	require.EqualError(t, resignOwnerAndCloseSctx(owner, sctx), "mockErr")
+	require.EqualError(t, se.resignOwnerAndCloseSctx(owner), "mockErr")
 	owner.AssertExpectations(t)
 	sctx.AssertExpectations(t)
 
@@ -248,7 +249,7 @@ func TestResignOwnerAndCloseSctx(t *testing.T) {
 	owner.On("onResignOwner", sctx).Panic("mockPanic").Once()
 	sctx.On("Close").Once()
 	require.PanicsWithValue(t, "mockPanic", func() {
-		_ = resignOwnerAndCloseSctx(owner, sctx)
+		_ = se.resignOwnerAndCloseSctx(owner)
 	})
 	owner.AssertExpectations(t)
 	sctx.AssertExpectations(t)
@@ -257,7 +258,7 @@ func TestResignOwnerAndCloseSctx(t *testing.T) {
 	owner.On("onResignOwner", sctx).Return(nil).Once()
 	sctx.On("Close").Panic("mockClosePanic")
 	require.PanicsWithValue(t, "mockClosePanic", func() {
-		_ = resignOwnerAndCloseSctx(owner, sctx)
+		_ = se.resignOwnerAndCloseSctx(owner)
 	})
 	owner.AssertExpectations(t)
 	sctx.AssertExpectations(t)

@@ -86,21 +86,22 @@ func convertPointsInPlace(sctx *rangerctx.RangerContext, rangePoints []*point, n
 			return nil, errors.Trace(err)
 		}
 		if tableRange {
-			if startPoint.value.Kind() == types.KindNull {
-				startPoint.value = minValueDatum
+			switch startPoint.value.Kind() {
+			case types.KindNull:
 				startPoint.excl = false
-			} else if startPoint.value.Kind() == types.KindMinNotNull {
+				fallthrough
+			case types.KindMinNotNull:
 				startPoint.value = minValueDatum
+				startPoint.unbounded = true
 			}
 		}
 		endPoint := rangePoints[j+1]
 		if err := convertPointInPlace(sctx, endPoint, newTp); err != nil {
 			return nil, errors.Trace(err)
 		}
-		if tableRange {
-			if endPoint.value.Kind() == types.KindMaxValue {
-				endPoint.value = maxValueDatum
-			}
+		if tableRange && endPoint.value.Kind() == types.KindMaxValue {
+			endPoint.value = maxValueDatum
+			endPoint.unbounded = true
 		}
 		if skipNull && endPoint.value.Kind() == types.KindNull {
 			continue
@@ -496,11 +497,13 @@ func points2TableRanges(sctx *rangerctx.RangerContext, rangePoints []*point, new
 	for i := 0; i < len(rangePoints); i += 2 {
 		startPoint, endPoint := rangePoints[i], rangePoints[i+1]
 		ran := &Range{
-			LowVal:      []types.Datum{startPoint.value},
-			LowExclude:  startPoint.excl,
-			HighVal:     []types.Datum{endPoint.value},
-			HighExclude: endPoint.excl,
-			Collators:   []collate.Collator{collate.GetCollator(newTp.GetCollate())},
+			LowVal:        []types.Datum{startPoint.value},
+			LowExclude:    startPoint.excl,
+			HighVal:       []types.Datum{endPoint.value},
+			HighExclude:   endPoint.excl,
+			Collators:     []collate.Collator{collate.GetCollator(newTp.GetCollate())},
+			lowUnbounded:  startPoint.unbounded,
+			highUnbounded: endPoint.unbounded,
 		}
 		ranges = append(ranges, ran)
 	}
@@ -751,6 +754,7 @@ func IntersectSortedRanges(sctx *rangerctx.RangerContext, left, right Ranges, ra
 			if bytes.Compare(end, lastEnd) > 0 {
 				last := intersection[len(intersection)-1]
 				last.HighVal, last.HighExclude = x.HighVal, x.HighExclude
+				last.highUnbounded = x.highUnbounded
 				lastEnd = end
 			}
 		} else {
@@ -797,10 +801,18 @@ func UnionRanges(sctx *rangerctx.RangerContext, ranges Ranges, mergeConsecutive 
 	for i := 1; i < len(objects); i++ {
 		if (mergeConsecutive && bytes.Compare(lastRange.encodedEnd, objects[i].encodedStart) >= 0) ||
 			(!mergeConsecutive && bytes.Compare(lastRange.encodedEnd, objects[i].encodedStart) > 0) {
-			if bytes.Compare(lastRange.encodedEnd, objects[i].encodedEnd) < 0 {
-				lastRange.encodedEnd = objects[i].encodedEnd
-				lastRange.originalValue.HighVal = objects[i].originalValue.HighVal
-				lastRange.originalValue.HighExclude = objects[i].originalValue.HighExclude
+			next := objects[i]
+			if next.originalValue.lowUnbounded && bytes.Equal(lastRange.encodedStart, next.encodedStart) {
+				lastRange.originalValue.lowUnbounded = true
+			}
+			endCmp := bytes.Compare(lastRange.encodedEnd, next.encodedEnd)
+			if endCmp < 0 {
+				lastRange.encodedEnd = next.encodedEnd
+				lastRange.originalValue.HighVal = next.originalValue.HighVal
+				lastRange.originalValue.HighExclude = next.originalValue.HighExclude
+				lastRange.originalValue.highUnbounded = next.originalValue.highUnbounded
+			} else if endCmp == 0 && next.originalValue.highUnbounded {
+				lastRange.originalValue.highUnbounded = true
 			}
 		} else {
 			ranges = append(ranges, lastRange.originalValue)

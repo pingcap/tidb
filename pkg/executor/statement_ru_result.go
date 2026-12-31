@@ -26,6 +26,7 @@ import (
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 )
@@ -72,8 +73,9 @@ type statementRUCalculationSetup struct {
 	fullReport           bool
 }
 
-// statementRUFinalizedSnapshot owns scalar results and an optional full-mode
-// report of numeric values. It retains no plan, executor, or runtime statistics.
+// statementRUFinalizedSnapshot owns its scalar results. Only finishStatementRU
+// may borrow the report through synchronous publication. All other snapshots
+// own their report. No plan, executor, or runtime statistics are retained.
 type statementRUFinalizedSnapshot struct {
 	units            ruv2.StmtUnits
 	result           ruv2.StmtResult
@@ -236,13 +238,20 @@ type statementRUCalculator struct {
 }
 
 func newStatementRUCalculator(setup statementRUCalculationSetup) statementRUCalculator {
+	return newStatementRUCalculatorWithReport(setup, nil)
+}
+
+func newStatementRUCalculatorWithReport(setup statementRUCalculationSetup, report *statementRUFullReport) statementRUCalculator {
 	calculator := statementRUCalculator{
 		units: ruv2.StmtUnits{
 			FrontendCompileBytes: setup.frontendCompileBytes,
 		},
 	}
 	if setup.fullReport {
-		calculator.report = new(statementRUFullReport)
+		if report == nil {
+			report = new(statementRUFullReport)
+		}
+		calculator.report = report
 	}
 	return calculator
 }
@@ -291,7 +300,14 @@ func classifyStatementRUScanEvidence(totalKeys, processedKeys, processedBytes, t
 	return statementRUScanEvidence{state: statementRUScanEvidenceValid, scanBytes: scanBytes}
 }
 
+// finalize always returns an independent snapshot, even on repeated calls.
 func (calculator statementRUCalculator) finalize() (statementRUFinalizedSnapshot, bool) {
+	return calculator.finalizeWithTerminalReport(nil)
+}
+
+// Passing the calculator's own report consumes it in place. Only the statement
+// terminal can do this, once, before returning the report to the pool.
+func (calculator *statementRUCalculator) finalizeWithTerminalReport(terminalReport *statementRUFullReport) (statementRUFinalizedSnapshot, bool) {
 	formula := StatementRUFormulaCalculator
 	if formula == nil || !calculator.units.Valid() {
 		return statementRUFailed(statementRUOperatorInvalid), false
@@ -307,14 +323,19 @@ func (calculator statementRUCalculator) finalize() (statementRUFinalizedSnapshot
 	}
 	result := ruv2.StmtResult{TotalRU: totalRU}
 	engineRU := statementRUEngineResult{TiDB: tidbRU, TiKV: tikvRU, TiFlash: tiflashRU}
-	if calculator.report != nil {
-		calculator.report = calculator.report.freeze(calculator.units)
+	report := calculator.report
+	if report != nil {
+		if report == terminalReport {
+			report.addStatementUnits(calculator.units)
+		} else {
+			report = report.freeze(calculator.units)
+		}
 	}
 	return statementRUFinalizedSnapshot{
 		units:            calculator.units,
 		result:           result,
 		engineRU:         engineRU,
-		report:           calculator.report,
+		report:           report,
 		calibrationState: statementRUCalibrationIncomplete,
 		sqlType:          "select",
 	}, true
@@ -335,6 +356,12 @@ func publishStatementRUFinalizedSnapshot(
 	})
 }
 
+// Sessions can provide the reporting destination without constructing a
+// DistSQL context for statements such as PointGet and COMMIT.
+type statementRUConsumptionContext interface {
+	GetRUV2ConsumptionReporter() (resourcegroup.ConsumptionReporter, string)
+}
+
 func reportStatementRUV2ConsumptionSafely(stmt *ExecStmt, result statementRUEngineResult) {
 	defer func() {
 		_ = recover()
@@ -342,11 +369,16 @@ func reportStatementRUV2ConsumptionSafely(stmt *ExecStmt, result statementRUEngi
 	if stmt == nil || stmt.Ctx == nil || (result.TiDB <= 0 && result.TiKV <= 0 && result.TiFlash <= 0) {
 		return
 	}
-	dctx := stmt.Ctx.GetDistSQLCtx()
-	if dctx == nil || dctx.RUConsumptionReporter == nil || len(dctx.ResourceGroupName) == 0 {
-		return
+	var reporter resourcegroup.ConsumptionReporter
+	var group string
+	if ctx, ok := stmt.Ctx.(statementRUConsumptionContext); ok {
+		reporter, group = ctx.GetRUV2ConsumptionReporter()
+	} else if dctx := stmt.Ctx.GetDistSQLCtx(); dctx != nil {
+		reporter, group = dctx.RUConsumptionReporter, dctx.ResourceGroupName
 	}
-	dctx.RUConsumptionReporter.ReportRUV2Consumption(dctx.ResourceGroupName, result.TiKV, result.TiDB, result.TiFlash)
+	if reporter != nil && group != "" {
+		reporter.ReportRUV2Consumption(group, result.TiKV, result.TiDB, result.TiFlash)
+	}
 }
 
 // publishStatementRUMetricsSafely publishes result metrics using cached counters.
@@ -383,16 +415,6 @@ func publishStatementRUCalibrationSafely(
 		"observeStatementRUCalibrationUnitsForTest",
 		connectionID,
 		snapshot.State.String(),
-		snapshot.Units.CPUWork,
-		snapshot.Units.ScanBytes,
-		snapshot.Units.NetBytes,
-		snapshot.Units.FrontendCompileBytes,
-		snapshot.Units.HashStateRows,
-		snapshot.Units.JoinOutputRows,
-		snapshot.Units.WriteStatement,
-		snapshot.Units.OperatorNum,
-		snapshot.Units.WriteKeys,
-		snapshot.Units.WriteBytes,
-		snapshot.Units.CrossAZNetBytes,
+		snapshot.Units,
 	)
 }

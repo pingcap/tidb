@@ -1503,6 +1503,159 @@ func TestCharsetConversion(t *testing.T) {
 	}
 
 	runTestCasesCSV(t, &cfg, 1, testCases)
+
+	binaryDatum := func(s string) types.Datum { return types.NewCollationStringDatum(s, "binary") }
+	for _, tc := range []struct {
+		name, charset, escapedBy, input, nullMarker string
+		expected                                    []types.Datum
+	}{
+		{
+			name: "invalid_latin1", charset: "latin1", escapedBy: `\`, input: "\xff\x8f,\xe9\n",
+			expected: []types.Datum{binaryDatum("\xff\x8f"), types.NewStringDatum("é")},
+		},
+		{
+			name: "escapes", charset: "latin1", escapedBy: `\`, input: "\"\xff\\0\\t\\n\\r\\b\\Z\\\\\\\"\x8f\",x\n",
+			expected: []types.Datum{binaryDatum("\xff\x00\t\n\r\b\x1a\\\"\x8f"), types.NewStringDatum("x")},
+		},
+		{
+			name: "null", charset: "latin1", escapedBy: `\`, input: "\\N,NULL\n",
+			expected: []types.Datum{nullDatum, nullDatum},
+		},
+		{
+			name: "quoted_null", charset: "latin1", escapedBy: `\`, input: "\"NULL\",\"NULL\"\n",
+			expected: []types.Datum{binaryDatum("NULL"), types.NewStringDatum("NULL")},
+		},
+		{
+			name: "escaped_null", charset: "latin1", escapedBy: `\`, input: "\\\\N,\\\\N\n",
+			expected: []types.Datum{binaryDatum(`\N`), types.NewStringDatum(`\N`)},
+		},
+		{
+			name: "non_ascii_null", charset: "latin1", escapedBy: `\`, input: "\xe9,\xe9\n", nullMarker: "é",
+			expected: []types.Datum{nullDatum, nullDatum},
+		},
+		{
+			name: "quoted_non_ascii_null", charset: "latin1", escapedBy: `\`, input: "\"\xe9\",\"\xe9\"\n", nullMarker: "é",
+			expected: []types.Datum{binaryDatum("\xe9"), types.NewStringDatum("é")},
+		},
+		{
+			name: "gbk_backslash", charset: "gbk", escapedBy: `\`, input: "\x81\\n,\xd6\xd0\xce\xc4\n",
+			expected: []types.Datum{binaryDatum("\x81\\n"), types.NewStringDatum("中文")},
+		},
+		{
+			name: "gb18030_backslash", charset: "gb18030", escapedBy: `\`, input: "\x81\\n,\xd6\xd0\xce\xc4\n",
+			expected: []types.Datum{binaryDatum("\x81\\n"), types.NewStringDatum("中文")},
+		},
+		{
+			name: "gbk_escaped_bytes", charset: "gbk", escapedBy: `\`, input: "\\\x81\\\\n,\xd6\xd0\xce\xc4\n",
+			expected: []types.Datum{binaryDatum("\x81\\n"), types.NewStringDatum("中文")},
+		},
+		{
+			name: "gbk_escaped_lead", charset: "gbk", escapedBy: `\`, input: "\\\xd6\xd0\\n,x\n",
+			expected: []types.Datum{binaryDatum("\xd6\xd0\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gbk_escaped_trail", charset: "gbk", escapedBy: `\`, input: "\\\xd6\\\xd0\xd6\xd0\\n,x\n",
+			expected: []types.Datum{binaryDatum("\xd6\xd0\xd6\xd0\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_custom_escaped_trail", charset: "gb18030", escapedBy: "^", input: "^\xd6^\xd0\xd6\xd0^n,x\n",
+			expected: []types.Datum{binaryDatum("\xd6\xd0\xd6\xd0\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_lead", charset: "gb18030", escapedBy: `\`, input: "\\\xd6\xd0\\n,x\n",
+			expected: []types.Datum{binaryDatum("\xd6\xd0\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_four_bytes", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\x81\x30\\n,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x30\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_custom_escaped_fourth", charset: "gb18030", escapedBy: "1", input: "1\x81\x30\x81\x31\x32,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x32"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_fourth", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\x81\\1,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_second_and_fourth", charset: "gb18030", escapedBy: `\`, input: "\\\x81\\1\x81\\1,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x31\x81\x31"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_trails", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\\\x81\\1\\n,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_unescaped_fourth", charset: "gb18030", escapedBy: "1", input: "\x81\x30\x81\x31\x32,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31\x32"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_invalid_third", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30x\x81\\n,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30x\x81\\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_truncated_lead", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\x81,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81"), types.NewStringDatum("x")},
+		},
+		{
+			name: "no_escapes", charset: "gbk", input: "\x81\\n,\xd6\xd0\xce\xc4\n",
+			expected: []types.Datum{binaryDatum("\x81\\n"), types.NewStringDatum("中文")},
+		},
+		{
+			name: "gb18030_truncated_two_bytes", charset: "gb18030", escapedBy: `\`, input: "\\t\x81\x30,x\n",
+			expected: []types.Datum{binaryDatum("\t\x81\x30"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_truncated_three_bytes", charset: "gb18030", escapedBy: `\`, input: "\\t\x81\x30\x81,x\n",
+			expected: []types.Datum{binaryDatum("\t\x81\x30\x81"), types.NewStringDatum("x")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc, err := mydump.NewCharsetConvertor(tc.charset, string(utf8.RuneError))
+			require.NoError(t, err)
+			header, err := cc.Encode("é,é\n")
+			require.NoError(t, err)
+			csvConfig := config.CSVConfig{
+				FieldsTerminatedBy: ",", LinesTerminatedBy: "\n", FieldsEnclosedBy: `"`,
+				FieldsEscapedBy: tc.escapedBy, FieldNullDefinedBy: []string{`\N`, "NULL"},
+				QuotedNullIsText: true, HeaderSchemaMatch: true,
+			}
+			if tc.nullMarker != "" {
+				csvConfig.FieldNullDefinedBy = append(csvConfig.FieldNullDefinedBy, tc.nullMarker)
+			}
+			p, err := mydump.NewCSVParser(context.Background(), &csvConfig, mydump.NewStringReader(header+tc.input), 1, ioWorkersForCSV, true, cc)
+			require.NoError(t, err)
+			defer p.Close()
+			p.SetBinaryColumns([]bool{true})
+			require.NoError(t, p.ReadRow())
+			require.Equal(t, []string{"é", "é"}, p.Columns())
+			require.Equal(t, tc.expected, p.LastRow().Row)
+			require.ErrorIs(t, p.ReadRow(), io.EOF)
+		})
+	}
+}
+
+func TestCSVParserBinaryUnescapeAllocations(t *testing.T) {
+	const runs = 100
+	// AllocsPerRun reads one warm-up row before each measurement.
+	input := strings.Repeat("a\\0b\\n\n", 2*(runs+1))
+	cfg := config.CSVConfig{FieldsTerminatedBy: ",", FieldsEscapedBy: `\`}
+	for _, source := range []string{"binary", "utf8mb4", "ascii"} {
+		t.Run(source, func(t *testing.T) {
+			cc, err := mydump.NewCharsetConvertor(source, "")
+			require.NoError(t, err)
+			p, err := mydump.NewCSVParser(context.Background(), &cfg, mydump.NewStringReader(input), int64(len(input)), ioWorkersForCSV, false, cc)
+			require.NoError(t, err)
+			defer p.Close()
+
+			readRow := func() { require.NoError(t, p.ReadRow()) }
+			textAllocs := testing.AllocsPerRun(runs, readRow)
+			p.SetBinaryColumns([]bool{true})
+			binaryAllocs := testing.AllocsPerRun(runs, readRow)
+			require.Equal(t, types.NewCollationStringDatum("a\x00b\n", "binary"), p.LastRow().Row[0])
+			require.LessOrEqual(t, binaryAllocs, textAllocs)
+		})
+	}
 }
 
 func BenchmarkCSVParserUnescape(b *testing.B) {

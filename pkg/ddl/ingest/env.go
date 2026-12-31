@@ -17,6 +17,7 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,7 +35,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"go.uber.org/zap"
-	"golang.org/x/exp/maps"
 )
 
 var (
@@ -153,8 +153,7 @@ func CleanUpTempDir(ctx context.Context, se sessionctx.Context, path string) {
 		return
 	}
 
-	idSlice := maps.Keys(toCheckJobIDs)
-	slices.Sort(idSlice)
+	idSlice := slices.Sorted(maps.Keys(toCheckJobIDs))
 	processing, err := filterProcessingJobIDs(ctx, sess.NewSession(se), idSlice)
 	if err != nil {
 		logutil.DDLIngestLogger().Error(LitErrCleanSortPath, zap.Error(err))

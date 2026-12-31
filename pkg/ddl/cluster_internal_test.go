@@ -88,4 +88,7 @@ func TestFlashbackSupportedAffinityActions(t *testing.T) {
 			require.True(t, isFlashbackSupportedDDLAction(action))
 		})
 	}
+	for _, action := range []model.ActionType{model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup} {
+		require.False(t, isFlashbackSupportedDDLAction(action), action.String())
+	}
 }

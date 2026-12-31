@@ -135,7 +135,7 @@ func observeStatementRUCalibrationForTest(
 	testfailpoint.EnableCall(t, statementRUCalibrationFailpointForTest, func(
 		_ uint64,
 		stateName string,
-		cpuWork, scanBytes, netBytes, frontendCompileBytes, hashStateRows, joinOutputRows, writeStatement, operatorNum, writeKeys, writeBytes, crossAZNetBytes float64,
+		units ruv2.StmtUnits,
 	) {
 		state := statementRUCalibrationUnknown
 		switch stateName {
@@ -148,22 +148,18 @@ func observeStatementRUCalibrationForTest(
 		}
 		observe(statementRUCalibrationSnapshot{
 			State: state,
-			Units: ruv2.StmtUnits{
-				CPUWork:              cpuWork,
-				ScanBytes:            scanBytes,
-				NetBytes:             netBytes,
-				CrossAZNetBytes:      crossAZNetBytes,
-				FrontendCompileBytes: frontendCompileBytes,
-				HashStateRows:        hashStateRows,
-				JoinOutputRows:       joinOutputRows,
-				WriteStatement:       writeStatement, OperatorNum: operatorNum, WriteKeys: writeKeys, WriteBytes: writeBytes,
-			},
+			Units: units,
 		})
 	})
 }
 
 func TestStatementRUResultFinalizationAndPublication(t *testing.T) {
 	fixture := newStatementRUSimpleSelectFixture(t)
+	reporter := &statementRUReporterForTest{}
+	fixture.stmt.Ctx = &statementRUReportingContextForTest{Context: fixture.stmt.Ctx.(*mock.Context), reporter: reporter}
+	fixture.stmt.Ctx.GetSessionVars().StmtCtx.ResourceGroupName = "ru-test"
+	success := metrics.RUV2Statements.WithLabelValues("success", "incomplete")
+	successBefore := testutil.ToFloat64(success)
 	var calibrationCount atomic.Int64
 	var snapshot statementRUCalibrationSnapshot
 	totalBefore := testutil.ToFloat64(metrics.RUV2Total)
@@ -178,12 +174,13 @@ func TestStatementRUResultFinalizationAndPublication(t *testing.T) {
 
 	fixture.stmt.RecordStatementRUFinalOutcome(true)
 	const callers = 32
+	var results [callers]float64
 	var wg sync.WaitGroup
 	wg.Add(callers)
-	for range callers {
+	for i := range callers {
 		go func() {
 			defer wg.Done()
-			fixture.stmt.finishStatementRUForTest(nil)
+			results[i] = fixture.stmt.finishStatementRU(nil)
 		}()
 	}
 	wg.Wait()
@@ -198,6 +195,9 @@ func TestStatementRUResultFinalizationAndPublication(t *testing.T) {
 	}, snapshot.Units)
 	expectedResult, valid := ruv2.Calculate(snapshot.Units, ruv2.DefaultWeights())
 	require.True(t, valid)
+	require.ElementsMatch(t, append(make([]float64, callers-1), expectedResult.TotalRU), results[:])
+	require.Equal(t, 1, reporter.calls)
+	require.Equal(t, successBefore+1, testutil.ToFloat64(success))
 	require.InDelta(t, expectedResult.TotalRU, totalAtCalibration, 1e-9)
 	require.InDelta(t, expectedResult.TotalRU, testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 	require.InDelta(t, expectedResult.TotalRU,
@@ -642,7 +642,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 		}, statementRUFieldNames(calculatorType))
 		unitsType := reflect.TypeOf(ruv2.StmtUnits{})
 		require.Equal(t, []string{
-			"WriteStatement", "OperatorNum", "WriteKeys", "WriteBytes",
+			"ExprUnits", "WriteStatement", "OperatorNum", "WriteKeys", "WriteBytes",
 			"CPUWork", "ScanBytes", "NetBytes", "CrossAZNetBytes", "FrontendCompileBytes", "HashStateRows", "JoinOutputRows",
 		}, statementRUFieldNames(unitsType))
 		resultType := reflect.TypeOf(ruv2.StmtResult{})
@@ -699,15 +699,19 @@ func TestStatementRUTTLJobEligibility(t *testing.T) {
 		restricted bool
 		source     string
 		jobID      string
+		reportMode string
 		eligible   bool
 		ttl        bool
 	}{
-		{"ttl job", true, kv.InternalTxnTTL, "job-1", true, true},
-		{"global ttl", true, kv.InternalTxnTTL, "", false, false},
-		{"other internal", true, kv.InternalTxnOthers, "job-1", false, false},
-		{"external", false, kv.InternalTxnTTL, "job-1", true, false},
+		{"ttl job", true, kv.InternalTxnTTL, "job-1", config.RUReportModeResult, true, true},
+		{"ttl job full", true, kv.InternalTxnTTL, "job-1", config.RUReportModeFull, true, true},
+		{"global ttl", true, kv.InternalTxnTTL, "", config.RUReportModeResult, false, false},
+		{"other internal", true, kv.InternalTxnOthers, "job-1", config.RUReportModeResult, false, false},
+		{"external", false, kv.InternalTxnTTL, "job-1", config.RUReportModeResult, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			defer config.RestoreFunc()()
+			config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = tc.reportMode })
 			fixture := newStatementRUSimpleSelectFixture(t)
 			stmt := fixture.stmt
 			vars := stmt.Ctx.GetSessionVars()
@@ -723,6 +727,9 @@ func TestStatementRUTTLJobEligibility(t *testing.T) {
 			// The original attribution survives session restoration before terminal.
 			vars.TTLJobID = ""
 			vars.InRestrictedSQL = false
+			config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = config.RUReportModeResult })
+			success := metrics.RUV2Statements.WithLabelValues("success", "incomplete")
+			successBefore := testutil.ToFloat64(success)
 			stmt.recordStatementRURootEOF()
 			stmt.RecordStatementRUFinalOutcome(true)
 			before := testutil.ToFloat64(metrics.RUV2Total)
@@ -742,6 +749,11 @@ func TestStatementRUTTLJobEligibility(t *testing.T) {
 			}
 			stmt.finishStatementRU(nil)
 			require.Equal(t, ttlBefore+ttlDelta, testutil.ToFloat64(metrics.RUV2TTLTotal))
+			if tc.reportMode == config.RUReportModeFull {
+				require.Equal(t, successBefore+1, testutil.ToFloat64(success))
+			} else {
+				require.Equal(t, successBefore, testutil.ToFloat64(success))
+			}
 		})
 	}
 }

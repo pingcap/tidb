@@ -10,8 +10,6 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/util/logutil",
-        "@com_github_ngaut_sync2//:sync2",
-        "@org_modernc_mathutil//:mathutil",
         "@org_uber_go_zap//:zap",
     ],
 )
@@ -27,6 +25,5 @@ go_test(
     deps = [
         ":globalconn",
         "@com_github_stretchr_testify//assert",
-        "@org_modernc_mathutil//:mathutil",
     ],
 )
