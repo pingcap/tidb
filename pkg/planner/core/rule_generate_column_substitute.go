@@ -99,6 +99,11 @@ func collectGenerateColumn(lp base.LogicalPlan, exprToColumn, prefixLikeColumns 
 					if len(expression.ExtractColumns(col.VirtualExpr)) == 0 {
 						continue
 					}
+					// INSERT IGNORE can coerce NULL to a zero value in a NOT NULL generated
+					// column. Such a column cannot substitute for the nullable expression.
+					if mysql.HasNotNullFlag(col.GetType(ectx).GetFlag()) && !mysql.HasNotNullFlag(col.VirtualExpr.GetType(ectx).GetFlag()) {
+						continue
+					}
 					addGenerateColumn(ectx, exprToColumn, col)
 				} else if prefixLikeColumns != nil && p.Index.Tp == model.IndexTypeBtree && isTextLowerColumn(ectx, col) {
 					// LOWER can have nullable return metadata even for NOT NULL input.

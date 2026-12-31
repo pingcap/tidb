@@ -517,6 +517,17 @@ func TestDuplicateExpressionIndexOrdering(t *testing.T) {
 }
 
 func TestExpressionIndexMergeSort(t *testing.T) {
+	t.Run("nullableExpression", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec(`create table t_nullable (id int primary key, s varchar(10),
+			gn varchar(10) as (lower(s)) not null, g varchar(10) as (lower(s)),
+			key ign(gn,id), key ig(g))`)
+		tk.MustExec("insert ignore into t_nullable(id,s) values (1,''),(2,null),(3,'A')")
+		tk.MustQuery("select id from t_nullable order by lower(s),id limit 1").Check(testkit.Rows("2"))
+		tk.MustQuery("select id from t_nullable force index(ign) order by lower(s),id limit 1").Check(testkit.Rows("2"))
+	})
+
 	t.Run("nullability", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)
