@@ -62,6 +62,7 @@ import (
 	handleutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	util2 "github.com/pingcap/tidb/pkg/util"
@@ -94,6 +95,10 @@ type visitInfo struct {
 	column        string
 	err           error
 	alterWritable bool
+	// ignoreLocalTempTable means the name always refers to a normal table, even if there is a local temporary table
+	// with the same name. For example, the tables in a view, or mysql.stats_meta for SHOW STATS_META, which reads the
+	// statistics cache.
+	ignoreLocalTempTable bool
 	// if multiple privileges is provided, user should
 	// have at least one privilege to pass the check.
 	dynamicPrivs     []string
@@ -107,6 +112,7 @@ func (v *visitInfo) Equals(other *visitInfo) bool {
 		v.column == other.column &&
 		v.err == other.err &&
 		v.alterWritable == other.alterWritable &&
+		v.ignoreLocalTempTable == other.ignoreLocalTempTable &&
 		reflect.DeepEqual(v.dynamicPrivs, other.dynamicPrivs) &&
 		v.dynamicWithGrant == other.dynamicWithGrant
 }
@@ -1869,14 +1875,17 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 		p.setSchemaAndNames(buildShowSlowSchema())
 		ret = p
 	case ast.AdminReloadExprPushdownBlacklist:
+		b.requireReloadOrSuperPriv()
 		return &ReloadExprPushdownBlacklist{}, nil
 	case ast.AdminReloadOptRuleBlacklist:
+		b.requireReloadOrSuperPriv()
 		return &ReloadOptRuleBlacklist{}, nil
 	case ast.AdminPluginEnable:
-		return &AdminPlugins{Action: Enable, Plugins: as.Plugins}, nil
+		ret = &AdminPlugins{Action: Enable, Plugins: as.Plugins}
 	case ast.AdminPluginDisable:
-		return &AdminPlugins{Action: Disable, Plugins: as.Plugins}, nil
+		ret = &AdminPlugins{Action: Disable, Plugins: as.Plugins}
 	case ast.AdminFlushBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpFlushBindings}, nil
 	case ast.AdminCaptureBindings:
 		return &SQLBindPlan{SQLBindOp: OpCaptureBindings}, nil
@@ -1888,10 +1897,16 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 		}
 		return &SQLBindPlan{SQLBindOp: OpEvolveBindings}, err
 	case ast.AdminReloadBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpReloadBindings}, nil
 	case ast.AdminReloadStatistics:
 		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
 	case ast.AdminFlushPlanCache:
+		// The instance scope clears the plan cache of all sessions on this node, but the session scope
+		// clears only the user's own cache. The global scope is not supported and always fails.
+		if as.StatementScope == ast.StatementScopeInstance {
+			b.requireReloadOrSuperPriv()
+		}
 		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
 	case ast.AdminSetBDRRole, ast.AdminUnsetBDRRole:
 		ret = &Simple{Statement: as, ResolveCtx: b.resolveCtx}
@@ -1911,6 +1926,13 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 	// Admin command can only be executed by administrator.
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SuperPriv, "", "", "", nil)
 	return ret, nil
+}
+
+// requireReloadOrSuperPriv is for statements that refresh in-memory state, like FLUSH.
+// SUPER is sufficient too, because the other ADMIN statements require it.
+func (b *PlanBuilder) requireReloadOrSuperPriv() {
+	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RELOAD")
+	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReloadPriv|mysql.SuperPriv, "", "", "", err)
 }
 
 func (b *PlanBuilder) buildPhysicalIndexLookUpReader(_ context.Context, dbName pmodel.CIStr, tbl table.Table, idx *model.IndexInfo) (base.Plan, error) {
@@ -3937,7 +3959,12 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 		}
 	case ast.ShowCreateTable, ast.ShowCreateSequence, ast.ShowPlacementForTable, ast.ShowPlacementForPartition:
 		var err error
-		if table, err := b.is.TableByName(ctx, show.Table.Schema, show.Table.Name); err == nil {
+		is := b.is
+		if show.Tp == ast.ShowCreateSequence {
+			// It always shows the sequence, even if there is a local temporary table with the same name.
+			is = temptable.DetachLocalTemporaryTableInfoSchema(is)
+		}
+		if table, err := is.TableByName(ctx, show.Table.Schema, show.Table.Name); err == nil {
 			isView = table.Meta().IsView()
 			isSequence = table.Meta().IsSequence()
 		}
@@ -3946,12 +3973,13 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			if user != nil {
 				err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 			}
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
+			b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.ShowViewPriv, show.Table.Schema.L, show.Table.Name.L, err)
 		} else {
 			if user != nil {
 				err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 			}
 			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AllPrivMask, show.Table.Schema.L, show.Table.Name.L, "", err)
+			b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = show.Tp == ast.ShowCreateSequence
 		}
 	case ast.ShowConfig:
 		privErr := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("CONFIG")
@@ -3962,11 +3990,11 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 		if user != nil {
 			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, err)
 		if user != nil {
 			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.ShowViewPriv, show.Table.Schema.L, show.Table.Name.L, err)
 	case ast.ShowBackups:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or BACKUP_ADMIN")
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"BACKUP_ADMIN"}, false, err)
@@ -3976,7 +4004,7 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 	case ast.ShowTableNextRowId:
 		p := &ShowNextRowID{TableName: show.Table}
 		p.setSchemaAndNames(buildShowNextRowID())
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, "", plannererrors.ErrPrivilegeCheckFail)
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, plannererrors.ErrPrivilegeCheckFail)
 		return p, nil
 	case ast.ShowStatsExtended, ast.ShowStatsHealthy, ast.ShowStatsTopN, ast.ShowHistogramsInFlight, ast.ShowColumnStatsUsage:
 		var err error
@@ -3995,7 +4023,7 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 		if user := b.ctx.GetSessionVars().User; user != nil {
 			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
+		b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, err)
 		if show.Tp == ast.ShowStatsMeta {
 			if extractor := newShowBaseExtractor(*show); extractor.Extract() {
 				p.Extractor = extractor
@@ -5745,6 +5773,7 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 					v.Table.Name.L, "", authErr)
 
 				newDBName := getLowerDB(spec.NewTable.Schema, b.ctx.GetSessionVars())
+				newTableVisitInfoStart := len(b.visitInfo)
 				if b.ctx.GetSessionVars().User != nil {
 					authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("CREATE", b.ctx.GetSessionVars().User.AuthUsername,
 						b.ctx.GetSessionVars().User.AuthHostname, spec.NewTable.Name.L)
@@ -5758,6 +5787,13 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 				}
 				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, newDBName,
 					spec.NewTable.Name.L, "", authErr)
+				if spec.Tp == ast.AlterTableRenameTable {
+					// The new name is always for a normal table. But the table to exchange can be a local temporary
+					// table, and the executor reports that it's not supported.
+					for i := newTableVisitInfoStart; i < len(b.visitInfo); i++ {
+						b.visitInfo[i].ignoreLocalTempTable = true
+					}
+				}
 
 				if spec.Tp == ast.AlterTableExchangePartition {
 					// EXCHANGE PARTITION swaps the data of a partition of the partitioned
@@ -5815,23 +5851,23 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 				}
 				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, v.Table.Schema.L,
 					v.Table.Name.L, "", selectErr)
-				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, mysql.SystemDB,
-					"stats_extended", "", insertErr)
+				b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.InsertPriv, mysql.SystemDB,
+					"stats_extended", insertErr)
 			} else if spec.Tp == ast.AlterTableDropStatistics {
 				user := b.ctx.GetSessionVars().User
 				if user != nil {
 					authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("DROP STATS_EXTENDED", user.AuthUsername,
 						user.AuthHostname, "stats_extended")
 				}
-				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.UpdatePriv, mysql.SystemDB,
-					"stats_extended", "", authErr)
+				b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.UpdatePriv, mysql.SystemDB,
+					"stats_extended", authErr)
 			} else if spec.Tp == ast.AlterTableAddConstraint {
 				if b.ctx.GetSessionVars().User != nil && spec.Constraint != nil &&
 					spec.Constraint.Tp == ast.ConstraintForeignKey && spec.Constraint.Refer != nil {
 					authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("REFERENCES", b.ctx.GetSessionVars().User.AuthUsername,
 						b.ctx.GetSessionVars().User.AuthHostname, spec.Constraint.Refer.Table.Name.L)
-					b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReferencesPriv, spec.Constraint.Refer.Table.Schema.L,
-						spec.Constraint.Refer.Table.Name.L, "", authErr)
+					b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.ReferencesPriv, spec.Constraint.Refer.Table.Schema.L,
+						spec.Constraint.Refer.Table.Name.L, authErr)
 				}
 			} else if spec.Tp == ast.AlterTableAddMaskingPolicy {
 				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CREATE MASKING POLICY")
@@ -6018,10 +6054,10 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 				tableToTable.OldTable.Name.L, "", alterErr)
 			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DropPriv, tableToTable.OldTable.Schema.L,
 				tableToTable.OldTable.Name.L, "", dropErr)
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.CreatePriv, tableToTable.NewTable.Schema.L,
-				tableToTable.NewTable.Name.L, "", createErr)
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, tableToTable.NewTable.Schema.L,
-				tableToTable.NewTable.Name.L, "", insertErr)
+			b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.CreatePriv, tableToTable.NewTable.Schema.L,
+				tableToTable.NewTable.Name.L, createErr)
+			b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.InsertPriv, tableToTable.NewTable.Schema.L,
+				tableToTable.NewTable.Name.L, insertErr)
 		}
 	case *ast.RecoverTableStmt:
 		if v.Table == nil {
@@ -6577,7 +6613,28 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 	return
 }
 
+func (b *PlanBuilder) requirePlanReplayerLoadPriv() {
+	// This version does not disable global auto-analyze after the load, but newer versions do.
+	// Require the same privilege as SET GLOBAL to keep the rule the same in all versions.
+	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+	b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
+}
+
 func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
+	if pc.Load {
+		b.requirePlanReplayerLoadPriv()
+	}
+	if pc.Capture {
+		// CAPTURE looks for a duplicate task in this table before it adds the task.
+		b.requireInsertAndSelectPriv([]*ast.TableName{{Schema: pmodel.NewCIStr(mysql.SystemDB), Name: pmodel.NewCIStr("plan_replayer_task")}})
+	}
+	if pc.Remove {
+		var err error
+		if user := b.ctx.GetSessionVars().User; user != nil {
+			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("DELETE", user.AuthUsername, user.AuthHostname, "plan_replayer_task")
+		}
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, mysql.SystemDB, "plan_replayer_task", "", err)
+	}
 	if pc.Capture || pc.Remove {
 		if !validPlanReplayerDigest(pc.SQLDigest) {
 			return nil, errors.New("invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters")

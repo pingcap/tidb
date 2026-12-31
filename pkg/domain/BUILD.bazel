@@ -58,6 +58,7 @@ go_library(
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "//pkg/planner/core/metrics",
+        "//pkg/privilege",
         "//pkg/privilege/privileges",
         "//pkg/resourcegroup/runaway",
         "//pkg/sessionctx",

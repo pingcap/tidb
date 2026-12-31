@@ -3298,6 +3298,7 @@ func (b *PlanBuilder) appendColNamesToVisitInfo(columnVisited []*ast.ColumnName)
 				colName.Name.L,
 				plannererrors.ErrViewInvalid.GenWithStackByArgs(view.Schema.O, view.Name.O),
 			)
+			b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = true
 		}
 	case b.checkColPriv == reportTableErrOption:
 		for _, colName := range columnVisited {
@@ -3329,7 +3330,7 @@ func (er *expressionRewriter) precollectColNames(fieldName *types.FieldName) {
 		Schema: fieldName.DBName,
 	}
 	b := er.planCtx.builder
-	if b != nil && b.is != nil && infoschema.TableIsView(b.is, fieldName.DBName, fieldName.TblName) {
+	if b != nil && b.isView(fieldName.DBName, fieldName.TblName) {
 		colName.Name = fieldName.ColName
 		colName.Table = fieldName.TblName
 	}
