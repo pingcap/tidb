@@ -1010,6 +1010,7 @@ func (e *HashJoinV1Exec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 			AllTypes:    e.BuildTypes,
 			KeyColIdx:   e.BuildWorker.BuildKeyColIdx,
 			NaKeyColIdx: e.BuildWorker.BuildNAKeyColIdx,
+			useIntKey:   canCompareIntKeys(e.BuildTypes, e.ProbeTypes),
 		}
 		e.RowContainer = newHashRowContainer(e.Ctx(), hCtx, exec.RetTypes(e.BuildWorker.BuildSideExec))
 		// we shallow copies RowContainer for each probe worker to avoid lock contention
