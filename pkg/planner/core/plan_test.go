@@ -24,6 +24,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -1271,4 +1272,36 @@ func TestImportIntoBuildPlan(t *testing.T) {
 		"can not execute write statement when 'tidb_snapshot' is set")
 	require.ErrorIs(t, tk.ExecToErr("IMPORT INTO t3 FROM select * from t2"),
 		infoschema.ErrTableNotExists)
+}
+
+func TestUnsupportedStatementDoesNotLeakInternalType(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t0 (a int)")
+
+	for _, sql := range []string{
+		"call nonexistent_procedure_xyz",
+		"drop statistics t0",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrNotSupportedYet)
+		err := tk.ExecToErr(sql)
+		require.ErrorContains(t, err, "doesn't yet support 'this statement'")
+		require.NotContains(t, err.Error(), "resolve.NodeW")
+		require.NotContains(t, err.Error(), "*ast.")
+	}
+
+	// The diagnostic must not include SQL text, even with redaction enabled and
+	// a non-default SQL mode that can confuse a default-mode SQL scanner.
+	tk.MustExec("set @@tidb_redact_log = ON, @@sql_mode = 'NO_BACKSLASH_ESCAPES'")
+	for _, sql := range []string{
+		"call nonexistent_procedure_xyz('private-value')",
+		`call nonexistent_procedure_xyz('\','privatevalue')`,
+	} {
+		tk.MustGetErrCode(sql, errno.ErrNotSupportedYet)
+		err := tk.ExecToErr(sql)
+		require.ErrorContains(t, err, "doesn't yet support 'this statement'")
+		require.NotContains(t, err.Error(), "private-value")
+		require.NotContains(t, err.Error(), "privatevalue")
+	}
 }
