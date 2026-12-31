@@ -241,6 +241,9 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	}
 	if len(pkgTests) == 0 {
 		if len(skippedNewFPTests) > 0 {
+			if len(skippedExternalFiles) > 0 {
+				fmt.Fprintf(stdout, "Skipped external-cluster test files: %v\n", skippedExternalFiles)
+			}
 			fmt.Fprintf(stdout, "VERDICT: %s (NEW-FAILPOINT: selected tests reference newly added failpoints: %v)\n",
 				verdictSkip, skippedNewFPTests)
 			return 0

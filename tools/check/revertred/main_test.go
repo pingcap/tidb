@@ -793,6 +793,22 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	if code != 0 || !strings.Contains(out.String(), "VERDICT: PASS (REVERT-RED verified") || !strings.Contains(out.String(), "Skipped external-cluster test files: [tests/realtikvtest/addindextest3/ingest_test.go]") {
 		t.Fatalf("expected PASS skipping realtikvtest while running unit test, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
 	}
+
+	// 10. External-cluster test files must also be reported when all remaining tests skip via NEW-FAILPOINT.
+	mustGit("checkout", "-q", baseSHA)
+	mustWrite("calc/café.go", "package calc\n\n// failpoint.Inject(\"extPlusNewFP\", func() {})\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("tests/realtikvtest/addindextest3/ingest_test.go", "package addindextest_test\n\nimport \"testing\"\n\nfunc TestNeedsRealTiKV(t *testing.T) { t.Fatal(\"no real tikv cluster\") }\n")
+	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestOnlyNewFP(t *testing.T) { _ = \"extPlusNewFP\" }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "external cluster test plus new-failpoint-only unit test")
+	extPlusNewFPSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseSHA, head: extPlusNewFPSHA, timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "VERDICT: SKIP (NEW-FAILPOINT") || !strings.Contains(out.String(), "Skipped external-cluster test files: [tests/realtikvtest/addindextest3/ingest_test.go]") {
+		t.Fatalf("expected NEW-FAILPOINT SKIP to also report skipped external-cluster files, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
 }
 
 func TestIsExternalClusterTestFile(t *testing.T) {
