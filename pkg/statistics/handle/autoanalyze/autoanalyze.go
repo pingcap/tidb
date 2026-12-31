@@ -20,6 +20,7 @@ import (
 	"net"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -48,6 +49,9 @@ import (
 type analyzeJobRecorder struct {
 	pool statsutil.SessionPool
 }
+
+const utf8ContinuationMask = 0xc0
+const utf8ContinuationRune = 0x80
 
 // newAnalyzeJobRecorder creates a statstypes.AnalyzeJobRecorder that records the jobs in the
 // sessions of pool. It needs no stats cache.
@@ -396,9 +400,7 @@ func CheckAutoAnalyzeWindow(sctx sessionctx.Context) (startStr, endStr string, o
 func insertAnalyzeJob(sctx sessionctx.Context, job *statistics.AnalyzeJob, instance string, procID uint64) (err error) {
 	jobInfo := job.JobInfo
 	const textMaxLength = 65535
-	if len(jobInfo) > textMaxLength {
-		jobInfo = jobInfo[:textMaxLength]
-	}
+	jobInfo = TruncateJobInfo(jobInfo, textMaxLength)
 	const insertJob = "INSERT INTO mysql.analyze_jobs (table_schema, table_name, partition_name, job_info, state, instance, process_id) VALUES (%?, %?, %?, %?, %?, %?, %?)"
 	_, _, err = statsutil.ExecRows(sctx, insertJob, job.DBName, job.TableName, job.PartitionName, jobInfo, statistics.AnalyzePending, instance, procID)
 	if err != nil {
@@ -423,6 +425,46 @@ func insertAnalyzeJob(sctx sessionctx.Context, job *statistics.AnalyzeJob, insta
 		}
 	})
 	return nil
+}
+
+func TruncateJobInfo(jobInfo string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	if len(jobInfo) <= maxLen {
+		return jobInfo
+	}
+	const sep = "..."
+	const keepEnd = 256
+	if maxLen <= len(sep)+keepEnd {
+		end := min(maxLen, len(jobInfo))
+		for end > 0 && !utf8.ValidString(jobInfo[:end]) {
+			end--
+		}
+		return jobInfo[:end]
+	}
+	keepStart := maxLen - len(sep) - keepEnd
+
+	for keepStart > 0 &&
+		(jobInfo[keepStart]&utf8ContinuationMask) == utf8ContinuationRune {
+		keepStart--
+	}
+	endStart := len(jobInfo) - keepEnd
+	for endStart < len(jobInfo) &&
+		(jobInfo[endStart]&utf8ContinuationMask) == utf8ContinuationRune {
+		endStart++
+	}
+
+	head := jobInfo[:keepStart]
+	tail := jobInfo[endStart:]
+	if len(head)+len(sep)+len(tail) > maxLen {
+		end := min(maxLen, len(jobInfo))
+		for end > 0 && !utf8.ValidString(jobInfo[:end]) {
+			end--
+		}
+		return jobInfo[:end]
+	}
+	return head + sep + tail
 }
 
 // startAnalyzeJob marks the state of the analyze job as running and sets the start time.
