@@ -372,17 +372,27 @@ func isExpectedTiDBUnsupported(alterSQL string, err error) bool {
 	}
 	switch me.Number {
 	case 8200:
-		// Non-clustered primary key replacements should not trigger index conflicts.
-		stmt := strings.ToUpper(alterSQL)
-		if strings.Contains(stmt, "ADD PRIMARY KEY") &&
-			(strings.Contains(stmt, "DROP PRIMARY KEY") || strings.Contains(stmt, "DROP INDEX `PRIMARY`")) {
-			msg := strings.ToLower(me.Message)
-			if strings.Contains(msg, "operate same index") ||
-				(strings.Contains(msg, "primary") && !strings.Contains(msg, "dependent primary key")) {
-				return false
+		// Unknown 8200 reasons must produce findings so strict mode catches regressions.
+		msg := strings.ToLower(me.Message)
+		if strings.Contains(msg, "add primary key") {
+			// The fuzzer generates non-clustered primary keys, which can be replaced.
+			stmt := strings.ToUpper(alterSQL)
+			replacesPrimaryKey := strings.Contains(stmt, "ADD PRIMARY KEY") &&
+				(strings.Contains(stmt, "DROP PRIMARY KEY") || strings.Contains(stmt, "DROP INDEX `PRIMARY`"))
+			return !replacesPrimaryKey
+		}
+		for _, reason := range []string{
+			"unsupported modify", "operate same column",
+			"dependent primary key", "dependent generated column", "dependent column option",
+			"dependent constraint", "dependent index option", "column dependency",
+			"rename generated column", "same-name expression index replacement",
+			"cannot drop", "drop column", "composite index", "generated column", "partition",
+			"convert to", "charset", "collation",
+		} {
+			if strings.Contains(msg, reason) {
+				return true
 			}
 		}
-		return true
 	case 3106, // Unsupported operation on a generated column
 		3837, // Column referenced by a functional index
 		1060: // Duplicate column in a DROP + ADD combination
