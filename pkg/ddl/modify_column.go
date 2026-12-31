@@ -1586,6 +1586,7 @@ func (w *worker) doModifyColumnTypeWithData(
 		if _, err := ensureChangingColNullTimestamp(oldCol, changingCol); err != nil {
 			return ver, errors.Trace(err)
 		}
+		failpoint.InjectCall("beforePublishModifyColumnWriteReorg", changingCol)
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != changingCol.State)
 		if err != nil {
 			return ver, errors.Trace(err)

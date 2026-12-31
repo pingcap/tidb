@@ -491,6 +491,14 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 				}
 				newData[col.Offset] = value
 				touched[col.Offset] = touched[col.DependencyColumnOffset]
+				// A resumed legacy job can replace a fallback timestamp even when the source column is unchanged.
+				if !touched[col.Offset] && col.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(col.GetFlag()) {
+					cmp, err := oldData[col.Offset].Compare(sctx.GetExprCtx().GetEvalCtx().TypeCtx(), &value, collate.GetBinaryCollator())
+					if err != nil {
+						return err
+					}
+					touched[col.Offset] = cmp != 0
+				}
 			}
 		} else {
 			value = newData[col.Offset]
