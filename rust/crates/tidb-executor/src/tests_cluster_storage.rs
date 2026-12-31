@@ -79,17 +79,23 @@ use tidb_kv::Key;
         let ctx = crate::StmtContext::default()
             .with_txn_store(Box::new(storage(&[(b"k", b"for update")]).0.with_read_view_slot(Arc::clone(&slot))));
         assert!(ctx.statement_read_view().is_none() && ctx.for_update_view().is_none());
-        let read = Arc::new(SharedMockSnapshot::new(MockSnapshot {
+        assert!(slot.bind(Arc::new(SharedMockSnapshot::default())).is_none());
+        let views = [ctx.statement_read_view(), ctx.statement_read_view()].map(Option::unwrap);
+        drop(slot.unbind());
+        assert!(ctx.statement_read_view().is_none());
+        // The next statement's snapshot is read through the same view.
+        let next = Arc::new(SharedMockSnapshot::new(MockSnapshot {
             data: [(b"k".to_vec(), b"read".to_vec())].into(),
             ..MockSnapshot::default()
         }));
-        assert!(slot.bind(read).is_none());
+        assert!(slot.bind(Arc::clone(&next) as _).is_none());
 
         let value = |ctx: &crate::StmtContext| ctx.txn_store_ref().unwrap().get(&key(b"k")).unwrap();
         let reader = ctx.statement_read_view().unwrap();
         let locker = reader.clone().for_update_view().unwrap();
         assert_eq!((value(&ctx), value(&reader), value(&locker)), (b"for update".to_vec(), b"read".to_vec(), b"for update".to_vec()));
         assert!(locker.for_update_view().is_none());
+        assert_eq!((value(&views[0]), value(&views[1]), next.lock().unwrap().gets.len()), (b"read".to_vec(), b"read".to_vec(), 3));
         for view in [&reader, &locker] {
             assert!(std::ptr::eq(&raw const **view, &raw const *ctx));
         }

@@ -1448,6 +1448,19 @@ struct ClusterTableStorageShared {
     client: Option<Arc<dyn tidb_kv::Client>>,
     kv_storage: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     read_view_slot: Option<Arc<SwappableSnapshot>>,
+    read_view: ReadView,
+}
+
+/// This storage over its read-view slot, made by the first statement that
+/// reads there: its parts are the session's, the same for every statement.
+#[derive(Debug, Default)]
+struct ReadView(std::sync::OnceLock<Arc<ClusterTableStorageShared>>);
+
+/// A copy is made to change a part, which the view would not have.
+impl Clone for ReadView {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// A table's storage over the session transaction: reads through its
@@ -1484,6 +1497,13 @@ impl ClusterTableStorage {
         }
     }
 
+    /// The parts, to change one: a read view made of the old ones goes.
+    fn shared_mut(&mut self) -> &mut ClusterTableStorageShared {
+        let shared = Arc::make_mut(&mut self.shared);
+        shared.read_view = ReadView::default();
+        shared
+    }
+
     fn is_truncated(&self) -> bool {
         self.truncated.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1501,6 +1521,7 @@ impl ClusterTableStorage {
                 client: None,
                 kv_storage: None,
                 read_view_slot: None,
+                read_view: ReadView::default(),
             }),
             truncated: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1510,7 +1531,7 @@ impl ClusterTableStorage {
     /// reads through while a statement has it bound.
     #[must_use]
     pub fn with_read_view_slot(mut self, slot: Arc<SwappableSnapshot>) -> Self {
-        Arc::make_mut(&mut self.shared).read_view_slot = Some(slot);
+        self.shared_mut().read_view_slot = Some(slot);
         self
     }
 
@@ -1541,7 +1562,7 @@ impl ClusterTableStorage {
     /// TiFlash for.
     #[must_use]
     pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
-        Arc::make_mut(&mut self.shared).mpp_client = Some(mpp);
+        self.shared_mut().mpp_client = Some(mpp);
         self
     }
 
@@ -1554,14 +1575,14 @@ impl ClusterTableStorage {
     /// the executor's remote scan for how the two are merged.
     #[must_use]
     pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
-        Arc::make_mut(&mut self.shared).client = Some(client);
+        self.shared_mut().client = Some(client);
         self
     }
 
     /// Gives this session's tables the node's storage (Go `sctx.GetStore()`).
     #[must_use]
     pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::kv_storage::Storage>) -> Self {
-        Arc::make_mut(&mut self.shared).kv_storage = Some(storage);
+        self.shared_mut().kv_storage = Some(storage);
         self
     }
 
@@ -1976,15 +1997,18 @@ impl TableStorage for ClusterTableStorage {
         Some(Box::new(self.over(next)))
     }
 
-    fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
+    fn statement_read_view(&self) -> Option<Arc<dyn TableStorage>> {
         let slot = self.shared.read_view_slot.as_ref()?;
         if !slot.is_bound() {
             return None;
         }
-        let mut next = (*self.shared).clone();
-        next.snapshot = Arc::clone(slot) as Arc<dyn ClusterSnapshot>;
-        next.read_view_slot = None;
-        Some(Box::new(self.over(next)))
+        let view = self.shared.read_view.0.get_or_init(|| {
+            let mut next = (*self.shared).clone();
+            next.snapshot = Arc::clone(slot) as Arc<dyn ClusterSnapshot>;
+            next.read_view_slot = None;
+            Arc::new(next)
+        });
+        Some(Arc::new(Self { shared: Arc::clone(view), truncated: self.is_truncated().into() }))
     }
 }
 

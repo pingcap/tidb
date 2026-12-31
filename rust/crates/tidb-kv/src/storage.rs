@@ -592,7 +592,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// through (Go `executorBuilder.getSnapshot` without `inSelectLockStmt`),
     /// over the same staged writes. `None` when the statement read at one
     /// timestamp only.
-    fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
+    fn statement_read_view(&self) -> Option<std::sync::Arc<dyn TableStorage>> {
         None
     }
 

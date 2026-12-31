@@ -8192,7 +8192,7 @@ impl StmtContext {
     #[must_use]
     pub fn statement_read_view(&self) -> Option<Self> {
         let view = self.readers_store()?.statement_read_view()?;
-        Some(Self(self.0.clone(), self.1.clone(), Some(Arc::from(view))))
+        Some(Self(self.0.clone(), self.1.clone(), Some(view)))
     }
 
     /// This statement with its readers on the snapshot it has now, whatever
