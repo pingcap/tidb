@@ -504,8 +504,8 @@ func buildIntoAccessPath(
 }
 
 // orBranchAddsNothing returns true if the partial path of an OR branch reads what the filters of the top level AND
-// list alone make this index read: the same ranges, and no fewer rows left after the index filters. The OR branch
-// itself then contributes no condition this index can use.
+// list alone make this index read: the same ranges, no correlated access condition of its own, and no fewer rows left
+// after the index filters. The OR branch itself then contributes no condition this index can use.
 /*
 Example:
 
@@ -541,6 +541,14 @@ func orBranchAddsNothing(
 	}
 	for i, ran := range partialPath.Ranges {
 		if ran.String() != pathFromANDList.Ranges[i].String() {
+			return false
+		}
+	}
+	// A correlated condition of the OR branch that became an access condition narrows the scan at execution time.
+	// It is not part of the ranges of the plan, and it may leave the row estimate unchanged.
+	for _, cond := range partialPath.AccessConds {
+		if len(expression.ExtractCorColumns(cond)) > 0 &&
+			!expression.Contains(ds.SCtx().GetExprCtx().GetEvalCtx(), pathFromANDList.AccessConds, cond) {
 			return false
 		}
 	}
