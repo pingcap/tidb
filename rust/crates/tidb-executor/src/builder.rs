@@ -629,13 +629,7 @@ impl<'a> ExecutorBuilder<'a> {
         let max_chunk_size = ctx.executor_chunk_sizes().1;
         let init_cap = limit.count.min(max_chunk_size as u64) as usize;
         let executor = LimitExec::new(
-            BaseExecutorV2::new_shared(
-                schema,
-                i64::from(plan.base().base.id()),
-                init_cap,
-                max_chunk_size,
-            )
-            .with_alloc_pool(ctx.get_chunk_allocator()),
+            sized_meta(ctx, plan, schema, init_cap, max_chunk_size),
             limit.offset,
             limit.count,
             child,
@@ -2474,7 +2468,18 @@ fn inline_projection_offsets(output: &Schema, child: &Schema) -> Option<Vec<usiz
 
 pub(crate) fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl Into<Arc<Schema>>) -> BaseExecutorV2 {
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    let schema = schema.into();
+    sized_meta(ctx, plan, schema.into(), init_cap, max_chunk_size)
+}
+
+/// [`meta`] of an executor that sizes its chunks itself (Go `SetInitCap` /
+/// `SetMaxChunkSize`).
+pub(crate) fn sized_meta(
+    ctx: &crate::StmtContext,
+    plan: &PhysicalPlan,
+    schema: Arc<Schema>,
+    init_cap: usize,
+    max_chunk_size: usize,
+) -> BaseExecutorV2 {
     let id = i64::from(plan.base().base.id());
     // The plan's own schema: its result types are kept beside it.
     let base = &plan.base().base;

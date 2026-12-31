@@ -26,7 +26,7 @@ use tidb_planner_core_operator_physicalop::BatchPointGetPlan;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::driver::DriverError;
-use crate::builder::{meta, plan_schema, table_with_plan_index};
+use crate::builder::{meta, plan_schema, sized_meta, table_with_plan_index};
 use crate::point_get::{point_handles, point_lock, PointRead, point_range_values, point_row_decode_context, point_store, unique_index_point_values, wrap_point_index_usage};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
@@ -567,9 +567,7 @@ pub(crate) fn batch_point_get_executor(
     }
     // Go buildBatchPointGet sizes both capacities to the retained access keys.
     let capacity = batch.ranges.len();
-    let executor_meta =
-        BaseExecutorV2::new_shared(schema, i64::from(plan.base().base.id()), capacity, capacity)
-            .with_alloc_pool(ctx.get_chunk_allocator());
+    let executor_meta = sized_meta(ctx, plan, schema, capacity, capacity);
     if let Some(index_id) = batch.index_id {
         let index_values = unique_index_point_values(
             &table,

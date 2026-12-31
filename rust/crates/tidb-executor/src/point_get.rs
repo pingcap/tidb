@@ -31,7 +31,7 @@ use tidb_planner_core_operator_physicalop::PointGetPlan;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::driver::DriverError;
 use crate::batch_point_get::{batch_partition_routes, partition_ids_named};
-use crate::builder::{cached_table_data, get_snapshot_ts, meta, plan_schema, table_output_columns, table_with_plan_index, validate_cached_table_schema};
+use crate::builder::{cached_table_data, get_snapshot_ts, meta, plan_schema, sized_meta, table_output_columns, table_with_plan_index, validate_cached_table_schema};
 use crate::adapter::exec_stmt::build;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
@@ -1236,8 +1236,7 @@ pub(crate) fn point_get_executor(
             panic!("point get replica option fail");
         }
     }
-    let executor_meta = BaseExecutorV2::new_shared(schema, i64::from(plan.base().base.id()), 1, 1)
-        .with_alloc_pool(ctx.get_chunk_allocator());
+    let executor_meta = sized_meta(ctx, plan, schema, 1, 1);
     if let Some(index_id) = point.index_id {
         let index_values =
             unique_index_point_values(&table, index_id, &point.ranges, ctx, false, false, false)?;
