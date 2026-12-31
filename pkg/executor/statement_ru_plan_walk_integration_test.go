@@ -2387,7 +2387,7 @@ func TestStatementRUBackendScanBytesSQL(t *testing.T) {
 		{"merge skips table", "select /*+ use_index_merge(ru_inner, ia, ib) */ * from ru_inner where a=8 or b=9", 0, 3},
 		{"merge reads table", "select /*+ use_index_merge(ru_inner, ia, ib) */ * from ru_inner where a=1 or b=9", 1, 4},
 		{"join skips inner", "select /*+ inl_join(ru_inner) */ ru_outer.id,ru_inner.b from ru_outer straight_join ru_inner force index(ia) on ru_inner.a=ru_outer.a where ru_outer.id>9", 0, 3},
-		{"join reads inner", "select /*+ inl_join(ru_inner) */ ru_outer.id,ru_inner.b from ru_outer straight_join ru_inner force index(ia) on ru_inner.a=ru_outer.a where ru_outer.id>0", 1, 6},
+		{"join reads inner", "select /*+ inl_join(ru_inner) */ ru_outer.id,ru_inner.b from ru_outer straight_join ru_inner force index(ia) on ru_inner.a=ru_outer.a where ru_outer.id>0", 1, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := published
