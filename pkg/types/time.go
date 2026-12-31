@@ -3169,6 +3169,11 @@ func matchDateWithToken(t *CoreTime, date string, token string, ctx map[string]i
 		return parse(t, date, ctx)
 	}
 
+	// MySQL rejects specifiers it can't parse, "%%" included, instead of matching them literally.
+	if token[0] == '%' {
+		return date, false
+	}
+
 	if strings.HasPrefix(date, token) {
 		return date[len(token):], true
 	}
