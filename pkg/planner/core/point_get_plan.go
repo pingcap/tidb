@@ -124,6 +124,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 		// Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
 		// `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
 		if fp := tryWhereIn2BatchPointGet(ctx, x, node.GetResolveContext()); fp != nil {
+<<<<<<< HEAD
 			visitInfos, ok := getVisitInfo(userName, hostName, fp.DBName, fp.TblInfo.Name.L, fp.OutputNames(), fp.UnfoldFromWildCard, fp.ColsInWhereClause)
 			if !ok {
 				return nil
@@ -131,6 +132,10 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 			setVisitInfo4Test(visitInfos)
 			if checkFastPlanPrivilege(ctx, visitInfos...) != nil {
 				return nil
+=======
+			if checkSelectFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, x.LockInfo) != nil {
+				return
+>>>>>>> b7cc639b08c (planner: check locking-clause privileges in PointGet and BatchPointGet fast paths (#75542))
 			}
 			if metadef.IsMemDB(fp.DBName) {
 				return nil
@@ -139,6 +144,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 			p = fp
 			return
 		}
+<<<<<<< HEAD
 		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(x.LockInfo)); fp != nil {
 			visitInfos, ok := getVisitInfo(userName, hostName, fp.DBName, fp.TblInfo.Name.L, fp.OutputNames(), fp.UnfoldFromWildCard, fp.ColsInWhereClause)
 			if !ok {
@@ -146,6 +152,10 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 			}
 			setVisitInfo4Test(visitInfos)
 			if checkFastPlanPrivilege(ctx, visitInfos...) != nil {
+=======
+		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(ctx, x.LockInfo)); fp != nil {
+			if checkSelectFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, x.LockInfo) != nil {
+>>>>>>> b7cc639b08c (planner: check locking-clause privileges in PointGet and BatchPointGet fast paths (#75542))
 				return nil
 			}
 			if metadef.IsMemDB(fp.DBName) {
@@ -852,10 +862,22 @@ func newPointGetPlan(ctx base.PlanContext, dbName string, schema *expression.Sch
 	return p
 }
 
+<<<<<<< HEAD
 // checkFastPlanPrivilege checks two types of privilege:
 // 1. user meets all visitInfos requirement
 // 2. all tables can pass the check in CheckTableLock
 func checkFastPlanPrivilege(ctx base.PlanContext, visitInfos ...visitInfo) error {
+=======
+func checkSelectFastPlanPrivilege(ctx base.PlanContext, dbName, tableName string, lockInfo *ast.SelectLockInfo) error {
+	if lockInfo != nil && lockInfo.LockType != ast.SelectLockNone &&
+		(!lockInfo.IsForShare() || isForSharePromoted(ctx.GetSessionVars())) {
+		return checkFastPlanPrivilege(ctx, dbName, tableName, mysql.SelectPriv, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv)
+	}
+	return checkFastPlanPrivilege(ctx, dbName, tableName, mysql.SelectPriv)
+}
+
+func checkFastPlanPrivilege(ctx base.PlanContext, dbName, tableName string, checkTypes ...mysql.PrivilegeType) error {
+>>>>>>> b7cc639b08c (planner: check locking-clause privileges in PointGet and BatchPointGet fast paths (#75542))
 	pm := privilege.GetPrivilegeManager(ctx)
 	lockVisitInfos := make([]visitInfo, 0, len(visitInfos))
 	for _, vs := range visitInfos {
