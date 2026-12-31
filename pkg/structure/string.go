@@ -76,6 +76,8 @@ func (t *TxStructure) Iterate(key, upperBound []byte, fn func(k []byte, v []byte
 		return errors.Trace(err)
 	}
 
+	defer it.Close()
+
 	for it.Valid() {
 		k, err := t.decodeStringDataKey(it.Key())
 		if err != nil {

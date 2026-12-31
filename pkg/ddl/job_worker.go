@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -51,6 +52,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/topsql"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
@@ -789,6 +791,18 @@ func (w *worker) commitActiveJobStep(
 	// reset the SQL digest to make topsql work right.
 	w.sess.GetSessionVars().StmtCtx.ResetSQLDigest(job.Query)
 	failpoint.InjectCall("beforeCommitSchemaStep", job, jobCtx.metaMut.StartTS)
+	if intest.InTest {
+		// handleUpdateJobError may have replaced the step transaction.
+		txn, txnErr := w.sess.Session().Txn(false)
+		intest.AssertNoError(txnErr)
+		versions, diffErr := meta.PendingSchemaDiffVersions(txn)
+		intest.AssertNoError(diffErr)
+		if handledErr || schemaVer == 0 {
+			intest.Assert(len(versions) == 0, "job %d (%s) committing unexpected schema diffs %v", job.ID, job.Type, versions)
+		} else {
+			intest.Assert(slices.Contains(versions, schemaVer), "job %d (%s) missing schema diff %d, pending %v", job.ID, job.Type, schemaVer, versions)
+		}
+	}
 	err = w.sess.Commit(w.workCtx)
 	if err != nil {
 		return 0, err

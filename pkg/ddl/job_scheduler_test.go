@@ -42,6 +42,21 @@ func reduceIntervals(t testing.TB) {
 	})
 }
 
+func TestJobSchedulerCleanJobEtcdKeys(t *testing.T) {
+	// JobState values are contiguous. String returns "none" for unknown states.
+	for state := model.JobStateNone; state == model.JobStateNone || state.String() != "none"; state++ {
+		switch state {
+		case model.JobStateSynced, model.JobStateRollbackDone, model.JobStateCancelled:
+			require.True(t, shouldCleanJobEtcdKeys(state), state.String())
+		case model.JobStateNone, model.JobStateRunning, model.JobStateRollingback, model.JobStateDone,
+			model.JobStateCancelling, model.JobStateQueueing, model.JobStatePaused, model.JobStatePausing:
+			require.False(t, shouldCleanJobEtcdKeys(state), state.String())
+		default:
+			t.Fatalf("classify job state %d (%s) for etcd cleanup", state, state)
+		}
+	}
+}
+
 func TestMustReloadSchemas(t *testing.T) {
 	reduceIntervals(t)
 	assertReady := func(t *testing.T, ch <-chan struct{}, expected bool) {

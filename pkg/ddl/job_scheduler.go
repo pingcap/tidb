@@ -762,11 +762,15 @@ func (s *jobScheduler) cleanMDLInfo(job *model.Job, ver int64) error {
 		}
 	}
 	// Moving a job to history does not itself produce a schema diff.
-	if s.etcdCli != nil && (job.IsSynced() || job.IsRollbackDone() || job.IsCancelled()) {
+	if s.etcdCli != nil && shouldCleanJobEtcdKeys(job.State) {
 		path := fmt.Sprintf("%s/%d/", util.DDLAllSchemaVersionsByJob, job.ID)
 		return util.DeleteKeysWithPrefixFromEtcd(path, s.etcdCli, etcd.KeyOpDefaultRetryCnt, etcd.KeyOpDefaultTimeout)
 	}
 	return nil
+}
+
+func shouldCleanJobEtcdKeys(state model.JobState) bool {
+	return state == model.JobStateSynced || state == model.JobStateRollbackDone || state == model.JobStateCancelled
 }
 
 func (s *jobScheduler) workerPoolExhausted() bool {
