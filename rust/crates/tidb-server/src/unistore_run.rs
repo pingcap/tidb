@@ -68,7 +68,7 @@ pub fn run_unistore_cluster_session(
         .init_dist_task_loop()
         .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     // Go `repository.SetupRepository(dom)` in the server's main.
-    let workload_repository = tidb_workloadrepo::node::setup_repository(&factory);
+    let workload_repository = tidb_workloadrepo::setup_repository(&factory);
     // Go `TestHandler`'s `gcworker.RunResolveLocks` over the embedded store.
     let tikv_store = opener.store().clone();
     let (result, _status_server) = crate::session_node::serve(crate::session_node::SessionNode {

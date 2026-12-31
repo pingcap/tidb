@@ -170,7 +170,7 @@ pub(crate) fn run_cluster_session_node(
     });
     // Go `repository.SetupRepository(dom)` in the server's main; the worker
     // retires last of the workers, and `StopRepository` stops it first.
-    let workload_repository = tidb_workloadrepo::node::setup_repository(&stack.factory);
+    let workload_repository = Arc::new(tidb_workloadrepo::setup_repository(&stack.factory));
     stack.workers.push(Box::new(Arc::clone(&workload_repository)));
     // Go `startStatusServerAndRPCServer`'s `setupAutoIDService`: a TiKV
     // node with a status port serves the AutoID service.
