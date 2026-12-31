@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/metrics"
 	ast "github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/session"
@@ -51,11 +52,13 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testutil"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tipb/go-tipb"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
@@ -3152,4 +3155,80 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 		tk.MustExec(`insert into mv_set values (1, 'a,c', '[1,2]')`)
 		checkLocalHashing(t, "admin check table mv_set")
 	})
+}
+
+func TestFastAdminCheckMVOOMCancel(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_fast_table_check = on")
+	origOOMAction := tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0].(string)
+	tk.MustExec("set global tidb_mem_oom_action = 'CANCEL'")
+	t.Cleanup(func() {
+		tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action = '%s'", origOOMAction))
+	})
+
+	tk.MustExec(`create table t_mv_oom (
+		id int primary key,
+		j json,
+		key idx_mv ((cast(j as signed array)))
+	)`)
+	tk.MustExec(`insert into t_mv_oom (id, j)
+		with recursive
+			a(x) as (select 0 union all select x + 1 from a where x < 99),
+			b(y) as (select 0 union all select y + 1 from b where y < 99)
+		select 1, json_arrayagg(x * 100 + y) from a cross join b`)
+
+	// Control: normal quota succeeds with single-worker path.
+	tk.MustExec("set session tidb_executor_concurrency = 1, tidb_mem_quota_query = 1073741824")
+	tk.MustExec("admin check index t_mv_oom idx_mv")
+	tk.MustExec("admin check table t_mv_oom")
+
+	panicCounter := metrics.PanicCounter.WithLabelValues("fast_check_table")
+	checkOOM := func(sql string) {
+		before := promtestutil.ToFloat64(panicCounter)
+		err := tk.ExecToErr(sql)
+		require.True(t, exeerrors.ErrMemoryExceedForQuery.Equal(err), "sql=%s err=%v", sql, err)
+		require.Equal(t, before, promtestutil.ToFloat64(panicCounter), "sql=%s incremented fast_check_table panic counter", sql)
+	}
+
+	// Both multi-worker (concurrency=4) and single-worker (concurrency=1) must
+	// return ErrMemoryExceedForQuery (8175) without incrementing the panic counter.
+	for _, conc := range []int{4, 1} {
+		tk.MustExec(fmt.Sprintf("set session tidb_executor_concurrency = %d, tidb_mem_quota_query = 150000", conc))
+		checkOOM("admin check index t_mv_oom idx_mv")
+		checkOOM("admin check table t_mv_oom")
+	}
+
+	// Multi-index table where per-index chunk worker concurrency rounds to 1
+	// (executor_concurrency=2 with 2 indexes => chunkWorkerConcurrency() == 1).
+	tk.MustExec(`create table t_mv_oom2 (
+		id int primary key,
+		j1 json,
+		j2 json,
+		key idx_mv1 ((cast(j1 as signed array))),
+		key idx_mv2 ((cast(j2 as signed array)))
+	)`)
+	tk.MustExec("set session tidb_mem_quota_query = 1073741824")
+	tk.MustExec("insert into t_mv_oom2 select id, j, j from t_mv_oom")
+	tk.MustExec("set session tidb_executor_concurrency = 2, tidb_mem_quota_query = 150000")
+	checkOOM("admin check table t_mv_oom2")
+
+	// Verify chunk and virtual-column memory tracking on the single-worker path
+	// when per-row key deduplication stays below mvRowSeenKeysMemBatch (64 KiB).
+	tk.MustExec("set session tidb_mem_quota_query = 1073741824")
+	tk.MustExec(`create table t_mv_chunk_oom (
+		id int primary key,
+		j json,
+		key idx_mv ((cast(j as signed array)))
+	)`)
+	tk.MustExec(`insert into t_mv_chunk_oom (id, j)
+		with recursive
+			a(x) as (select 0 union all select x + 1 from a where x < 39),
+			b(y) as (select 0 union all select y + 1 from b where y < 49)
+		select 1, json_arrayagg(x * 50 + y) from a cross join b`)
+	for _, conc := range []int{4, 1} {
+		tk.MustExec(fmt.Sprintf("set session tidb_executor_concurrency = %d, tidb_mem_quota_query = 24000", conc))
+		checkOOM("admin check index t_mv_chunk_oom idx_mv")
+	}
 }
