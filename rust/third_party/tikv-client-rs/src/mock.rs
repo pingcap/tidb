@@ -108,6 +108,9 @@ pub struct MockPdClient {
     /// Read-locked per lookup, as the client's region cache is.
     regions: Arc<std::sync::RwLock<Option<Vec<RegionWithLeader>>>>,
     #[new(default)]
+    /// How many times a key's region was looked up.
+    region_lookups: std::sync::atomic::AtomicUsize,
+    #[new(default)]
     split_region_keys: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
     #[new(default)]
     scattered_region_ids: Arc<Mutex<Vec<Vec<u64>>>>,
@@ -174,6 +177,7 @@ impl MockPdClient {
             keyspace_meta: Arc::default(),
             loaded_keyspaces: Arc::default(),
             regions: Arc::default(),
+            region_lookups: Default::default(),
             split_region_keys: Arc::default(),
             scattered_region_ids: Arc::default(),
             operator_region_ids: Arc::default(),
@@ -314,6 +318,11 @@ impl MockPdClient {
     }
 
     #[cfg(test)]
+    pub(crate) fn region_lookups(&self) -> usize {
+        self.region_lookups.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn split_region_keys(&self) -> Vec<Vec<Vec<u8>>> {
         self.split_region_keys.lock().unwrap().clone()
     }
@@ -381,6 +390,7 @@ impl PdClient for MockPdClient {
     }
 
     fn region_for_key(&self, key: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+        self.region_lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         async move {
             let bytes: &[_] = key.into();
             if let Some(regions) = self.regions.read().unwrap().as_ref() {

@@ -1202,13 +1202,29 @@ fn statement_trace_context_of(
     Some(context)
 }
 
-/// The shard a one-key pessimistic lock is sent with: its mutations and
+/// The shard a pessimistic lock of one batch is sent with: its mutations and
 /// wake-up mode.
 type PessimisticLockShard = (Vec<kvrpcpb::Mutation>, i32);
 
+/// The region groups of a lock's keys (client-go `groupMutations`), each with
+/// the region it is sent to.
+enum LockGroups {
+    /// One batch: the whole request.
+    One(crate::region::RegionWithLeader),
+    /// The primary's batch, sent before the others, which the request keeps;
+    /// with their region when they are one batch.
+    PrimaryFirst {
+        mutations: Vec<kvrpcpb::Mutation>,
+        region: crate::region::RegionWithLeader,
+        others: Option<crate::region::RegionWithLeader>,
+    },
+    /// Several batches, none with the primary.
+    Several,
+}
+
 /// What [`send_pessimistic_lock_first`] made of a lock request.
 enum FirstLock {
-    /// TiKV locked the key: nothing for the retry layers to do.
+    /// TiKV locked the keys: nothing for the retry layers to do.
     Clean(kvrpcpb::PessimisticLockResponse, PessimisticLockShard),
     /// Sent, and answered with something the retry layers handle (a region
     /// or key error, a transport error). Boxed: rare, and several times the
@@ -5041,11 +5057,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                 kvrpcpb::PessimisticLockRequest,
             >::new()))
         });
-        // client-go `handleSingleBatch`: the first send of a one-key lock
+        // client-go `handleSingleBatch`: the first send of a one-batch lock
         // goes out as built ([`send_pessimistic_lock_first`]).
-        let first_pass = request.mutations.len() == 1
-            && located.is_some()
-            && decorated_requests.is_none()
+        let first_pass = located.is_some()
             && crate::trace::current_client_span_context().is_none()
             && !killed_before_send(&self.commit_settings.variables)
             && source_retry_owner
@@ -5145,7 +5159,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// inline first send, through the lock resolver and the region retry:
     /// from the first send's `answered` plan and answer when there is one,
     /// else from `request`, until an answer that is not a
-    /// `PessimisticLockRetry`. In a frame of its own, which a one-key lock
+    /// `PessimisticLockRetry`. In a frame of its own, which a one-batch lock
     /// answered cleanly does not pay for.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -5481,54 +5495,39 @@ impl<PdC: PdClient> Transaction<PdC> {
             )));
         }
 
-        // Single-mutation requests always belong to at most 1 region: verify
-        // region resolution up front (hitting RegionCache in-memory when warm)
-        // so a pre-send PD error never sets `region_num = 1`, `primary_key`, or
-        // dispatches a spurious `PessimisticRollback` RPC.
-        // The region it finds is the one the lock's first send goes to
-        // (client-go `handleSingleBatch` sends the batch `groupMutations`
-        // located), so it is looked up once.
-        let mut located = None;
-        let primary_batch = if request.mutations.len() <= 1 {
-            if let Some(first) = request.mutations.first() {
-                let key: &Key = (&first.key).into();
-                located = Some(self.store.rpc.region_for_key_blocking(key)?);
-            }
-            let region_num = request.mutations.len() as i32;
-            crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", request.context.as_ref(), request.mutations.len());
-            crate::trace::with_active_trace_context(|context| {
-                if let Some(details) = crate::util::lock_keys_details_from_context(context) {
-                    details.lock().unwrap().region_num = region_num;
-                }
-            });
-            None
-        } else {
-            self.locate_primary_lock_batch(&request, &primary_lock)?
-        };
+        // The regions are resolved up front (from the RegionCache when warm),
+        // so a pre-send PD error never sets `region_num`, `primary_key`, or
+        // dispatches a spurious `PessimisticRollback` RPC. They are the ones
+        // the batches' first sends go to (client-go `handleSingleBatch` sends
+        // the batch `groupMutations` located), so they are looked up once.
+        let groups = self.group_lock_mutations(&mut request, &primary_lock)?;
 
         if assigned_primary {
             self.buffer.primary_key_or(&primary_lock);
         }
 
-        let output = if let Some(primary_mutations) = primary_batch {
-            self.lock_primary_batch_first(
+        let output = match groups {
+            LockGroups::PrimaryFirst { mutations, region, others } => self.lock_primary_batch_first(
                 request,
-                primary_mutations,
+                (mutations, region),
+                others,
                 context.as_deref(),
                 timing,
                 lock_resource_group_tag,
                 lock_resource_group_tagger,
                 source_retry_owner,
-            )
-        } else {
-            self.execute_pessimistic_lock_request_blocking(
+            ),
+            groups => self.execute_pessimistic_lock_request_blocking(
                 &mut request,
-                located,
+                match groups {
+                    LockGroups::One(region) => Some(region),
+                    _ => None,
+                },
                 timing,
                 lock_resource_group_tag,
                 lock_resource_group_tagger,
                 source_retry_owner,
-            )
+            ),
         };
 
         let PessimisticLockOutput { mut returned_values, max_locked_with_conflict_ts } = match output {
@@ -5689,46 +5688,63 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(pairs)
     }
 
-    /// The regions a lock request of several keys covers: the mutations of the
-    /// one holding `primary_lock` when there is more than one, for
+    /// Groups `request`'s mutations by region (client-go `groupMutations`);
+    /// the primary's batch leaves the request when there are others, for
     /// [`Self::lock_primary_batch_first`].
-    #[inline(never)]
-    fn locate_primary_lock_batch(
+    fn group_lock_mutations(
         &self,
-        request: &kvrpcpb::PessimisticLockRequest,
+        request: &mut kvrpcpb::PessimisticLockRequest,
         primary_lock: &Key,
-    ) -> Result<Option<Vec<kvrpcpb::Mutation>>> {
-        // Locate first so the batch containing the primary can complete before
-        // any secondary batch starts. This is the ordering contract enforced by
-        // client-go's `doActionOnGroupMutations` for pessimistic locks.
-        let located_shards = request
-            .clone()
-            .take_shards_blocking(&self.store.rpc)
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+    ) -> Result<LockGroups> {
+        let (groups, region_num) = match &request.mutations[..] {
+            [only] => (LockGroups::One(self.store.rpc.region_for_key_blocking((&only.key).into())?), 1),
+            _ => self.group_several_lock_mutations(request, primary_lock)?,
+        };
         // client-go `doActionOnGroupMutations`: a pessimistic lock sets
         // `Stats.RegionNum` to the number of region groups.
-        let mut regions = located_shards
-            .iter()
-            .map(|(_, region)| region.id())
-            .collect::<Vec<_>>();
-        regions.dedup();
-        crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", request.context.as_ref(), regions.len());
+        crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", request.context.as_ref(), region_num);
         crate::trace::with_active_trace_context(|context| {
             if let Some(details) = crate::util::lock_keys_details_from_context(context) {
-                details.lock().unwrap().region_num = regions.len() as i32;
+                details.lock().unwrap().region_num = region_num as i32;
             }
         });
-        Ok((located_shards.len() > 1)
+        Ok(groups)
+    }
+
+    /// [`Self::group_lock_mutations`] for several keys, and how many regions
+    /// they are in.
+    #[inline(never)]
+    fn group_several_lock_mutations(
+        &self,
+        request: &mut kvrpcpb::PessimisticLockRequest,
+        primary_lock: &Key,
+    ) -> Result<(LockGroups, usize)> {
+        let mut batches = request
+            .take_shards_blocking(&self.store.rpc)
+            .into_iter()
+            .map(|batch| batch.map(|((mutations, _), region)| (mutations, region)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut regions = batches.iter().map(|(_, region)| region.id()).collect::<Vec<_>>();
+        regions.dedup();
+        // The batch containing the primary completes before any other starts:
+        // the order client-go's `doActionOnGroupMutations` keeps for
+        // pessimistic locks.
+        let primary = (batches.len() > 1)
             .then(|| {
-                located_shards.iter().find_map(|((mutations, _), _)| {
-                    mutations
-                        .iter()
-                        .any(|mutation| mutation.key == <&[u8]>::from(primary_lock))
-                        .then(|| mutations.clone())
+                batches.iter().position(|(mutations, _)| {
+                    mutations.iter().any(|mutation| mutation.key == <&[u8]>::from(primary_lock))
                 })
             })
-            .flatten())
+            .flatten()
+            .map(|at| batches.remove(at));
+        let one = (batches.len() == 1).then(|| batches[0].1.clone());
+        request.mutations = batches.into_iter().flat_map(|(mutations, _)| mutations).collect();
+        let groups = match (primary, one) {
+            (Some((mutations, region)), others) => LockGroups::PrimaryFirst { mutations, region, others },
+            (None, Some(region)) => LockGroups::One(region),
+            (None, None) => LockGroups::Several,
+        };
+        Ok((groups, regions.len()))
     }
 
     /// client-go `doActionOnGroupMutations` for a pessimistic lock over several
@@ -5737,20 +5753,27 @@ impl<PdC: PdClient> Transaction<PdC> {
     #[allow(clippy::too_many_arguments)]
     fn lock_primary_batch_first(
         &mut self,
-        request: kvrpcpb::PessimisticLockRequest,
-        primary_mutations: Vec<kvrpcpb::Mutation>,
+        mut request: kvrpcpb::PessimisticLockRequest,
+        (primary_mutations, primary_region): (Vec<kvrpcpb::Mutation>, crate::region::RegionWithLeader),
+        others_region: Option<crate::region::RegionWithLeader>,
         context: Option<&LockContext>,
         timing: PessimisticLockDispatchTiming,
         lock_resource_group_tag: Vec<u8>,
         lock_resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
         source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
     ) -> Result<PessimisticLockOutput> {
+        let primary_keys = primary_mutations
+            .iter()
+            .map(|mutation| mutation.key.clone())
+            .collect::<Vec<_>>();
+        let others = std::mem::take(&mut request.mutations);
         let mut primary_request = request.clone();
-        primary_request.mutations = primary_mutations.clone();
+        primary_request.mutations = primary_mutations;
+        request.mutations = others;
         match self
             .execute_pessimistic_lock_request_blocking(
                 &mut primary_request,
-                None,
+                Some(primary_region),
                 timing.clone(),
                 lock_resource_group_tag.clone(),
                 lock_resource_group_tagger.clone(),
@@ -5760,18 +5783,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             Err(error) => Err(error),
             Ok(mut primary_output) => {
                 crate::go::block_on(self.start_auto_heartbeat(context));
-                let primary_keys = primary_mutations
-                    .iter()
-                    .map(|mutation| mutation.key.clone())
-                    .collect::<Vec<_>>();
-                let mut secondary_request = request;
-                secondary_request
-                    .mutations
-                    .retain(|mutation| !primary_keys.contains(&mutation.key));
                 match self
                     .execute_pessimistic_lock_request_blocking(
-                        &mut secondary_request,
-                        None,
+                        &mut request,
+                        others_region,
                         timing,
                         lock_resource_group_tag.clone(),
                         lock_resource_group_tagger.clone(),
@@ -20660,6 +20675,48 @@ mod tests {
                 (vec![vec![250, 250]], vec![250, 250]),
             ]
         );
+    }
+
+    /// client-go `groupMutations` locates a lock's keys once, and
+    /// `handleSingleBatch` sends each batch to the region it found. A batch
+    /// is tagged once, by its own keys.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locks_regions_are_located_once() {
+        for (keys, lookups, batches) in [
+            (vec![vec![1]], 1, vec![vec![vec![1]]]),
+            (vec![vec![1], vec![2], vec![3]], 1, vec![vec![vec![1], vec![2], vec![3]]]),
+            (vec![vec![1], vec![2], vec![20], vec![21]], 2, vec![vec![vec![1], vec![2]], vec![vec![20], vec![21]]]),
+        ] {
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let captured = observed.clone();
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                let request = request.downcast_ref::<kvrpcpb::PessimisticLockRequest>().unwrap();
+                let keys = request.mutations.iter().map(|mutation| mutation.key.clone()).collect::<Vec<_>>();
+                assert_eq!(request.context.as_ref().unwrap().resource_group_tag, keys[0]);
+                captured.lock().unwrap().push(keys);
+                Ok(Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>)
+            })));
+            let mut transaction = Transaction::new(
+                Timestamp::from_version(1),
+                rpc.clone(),
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            );
+            let tagged = Arc::new(AtomicUsize::new(0));
+            let calls = tagged.clone();
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            context.resource_group_tagger = Some(Arc::new(move |request| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                request.mutations[0].key.clone()
+            }));
+            transaction.lock_keys_with_context(&mut context, keys).await.unwrap();
+            transaction.set_status(TransactionStatus::Rolledback);
+            assert_eq!(rpc.region_lookups(), lookups);
+            assert_eq!(*observed.lock().unwrap(), batches);
+            assert_eq!(tagged.load(Ordering::SeqCst), batches.len());
+        }
     }
 
     /// client-go's `batchExecutor.process` cancels the other batches only for a
