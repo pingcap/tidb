@@ -244,6 +244,45 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexes(t *testing.
 	err = tk.ExecToErr("alter table t_multi_schema_bad_idx drop index idx_ab, add index idx_c(c)")
 	require.ErrorContains(t, err, "required by materialized view mv_multi_schema_bad_idx")
 	require.ErrorContains(t, err, "MIN/MAX fast refresh")
+
+	t.Run("partial_index", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+
+		tk.MustExec("create table t_pi_only (id int not null primary key, a int not null, b int not null, c int not null, index idx_part(a) where b = 1)")
+		tk.MustExec("create materialized view log on t_pi_only (a, b, c)")
+		err := tk.ExecToErr("create materialized view mv_pi_no_where (a, minc, cnt) refresh fast next now() as select a, min(c), count(1) from t_pi_only group by a")
+		require.ErrorContains(t, err, "requires base table index whose leading columns cover all GROUP BY columns")
+		err = tk.ExecToErr("create materialized view mv_pi_mismatch_where (a, minc, cnt) refresh fast next now() as select a, min(c), count(1) from t_pi_only where b = 2 group by a")
+		require.ErrorContains(t, err, "requires base table index whose leading columns cover all GROUP BY columns")
+		err = tk.ExecToErr("create materialized view mv_pi_match_where (a, minc, cnt) refresh fast next now() as select a, min(c), count(1) from t_pi_only where b = 1 group by a")
+		require.ErrorContains(t, err, "requires base table index whose leading columns cover all GROUP BY columns")
+
+		tk.MustExec("create table t_pi_with_full (id int not null primary key, a int not null, b int not null, c int not null, index idx_full(a), index idx_part(a) where b = 1)")
+		tk.MustExec("create materialized view log on t_pi_with_full (a, b, c)")
+		tk.MustExec("create materialized view mv_pi_with_full (a, minc, cnt) refresh fast next now() as select a, min(c), count(1) from t_pi_with_full where b = 1 group by a")
+		err = tk.ExecToErr("drop index idx_full on t_pi_with_full")
+		require.ErrorContains(t, err, "required by materialized view mv_pi_with_full")
+		require.ErrorContains(t, err, "MIN/MAX fast refresh")
+		err = tk.ExecToErr("alter table t_pi_with_full alter index idx_full invisible")
+		require.ErrorContains(t, err, "required by materialized view mv_pi_with_full")
+		require.ErrorContains(t, err, "MIN/MAX fast refresh")
+		err = tk.ExecToErr("alter table t_pi_with_full drop index idx_full, add index idx_part2(a) where b = 1")
+		require.ErrorContains(t, err, "required by materialized view mv_pi_with_full")
+		require.ErrorContains(t, err, "MIN/MAX fast refresh")
+		tk.MustExec("drop index idx_part on t_pi_with_full")
+
+		tk.MustExec("create table t_pi_set (g int not null, v int not null, active set('a', 'b'), key idx_part (g, v) where active is not null)")
+		tk.MustExec("create materialized view log on t_pi_set (g, v, active)")
+		err = tk.ExecToErr("create materialized view mv_pi_set (g, cnt, mn) refresh fast as select g, count(*), min(v) from t_pi_set where active is not null group by g")
+		require.ErrorContains(t, err, "requires base table index whose leading columns cover all GROUP BY columns")
+		tk.MustExec("alter table t_pi_set add key idx_full (g, v)")
+		tk.MustExec("create materialized view mv_pi_set (g, cnt, mn) refresh fast as select g, count(*), min(v) from t_pi_set where active is not null group by g")
+		err = tk.ExecToErr("drop index idx_full on t_pi_set")
+		require.ErrorContains(t, err, "required by materialized view mv_pi_set")
+		require.ErrorContains(t, err, "MIN/MAX fast refresh")
+		tk.MustExec("drop index idx_part on t_pi_set")
+	})
 }
 
 func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcurrentDrop(t *testing.T) {

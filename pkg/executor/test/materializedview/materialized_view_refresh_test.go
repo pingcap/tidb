@@ -1953,6 +1953,44 @@ func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
 			"2 2 12 2.00 9.00 2",
 		))
 	})
+
+	t.Run("partial_index", func(t *testing.T) {
+		store, _ := testkit.CreateMockStoreAndDomain(t)
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+
+		tk.MustExec("create table t_mv_fast_pi_mixed (id int not null primary key, a int not null, b int not null, c int not null, key idx_full(a), key idx_part(a) where b = 1)")
+		tk.MustExec("create materialized view log on t_mv_fast_pi_mixed (a, b, c) purge next date_add(now(), interval 1 hour)")
+		tk.MustExec("create materialized view mv_fast_pi_mixed (a, maxc, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, max(c), count(1) from t_mv_fast_pi_mixed group by a")
+		err := tk.ExecToErr("drop index idx_full on t_mv_fast_pi_mixed")
+		require.ErrorContains(t, err, "required by materialized view mv_fast_pi_mixed")
+		tk.MustExec("insert into t_mv_fast_pi_mixed values (1, 1, 1, 10), (2, 1, 0, 30), (3, 2, 0, 5)")
+		tk.MustExec("refresh materialized view mv_fast_pi_mixed fast")
+		tk.MustExec("delete from t_mv_fast_pi_mixed where id = 2")
+		tk.MustExec("refresh materialized view mv_fast_pi_mixed fast")
+		tk.MustQuery("select a, maxc, cnt from mv_fast_pi_mixed order by a").Check(testkit.Rows(
+			"1 10 1",
+			"2 5 1",
+		))
+
+		tk.MustExec("create table t_mv_fast_pi_set (g int not null, v int not null, active set('a', 'b'), key idx_part (g, v) where active is not null)")
+		tk.MustExec("create materialized view log on t_mv_fast_pi_set (g, v, active)")
+		err = tk.ExecToErr("create materialized view mv_fast_pi_set (g, cnt, mn) refresh fast as select g, count(*), min(v) from t_mv_fast_pi_set where active is not null group by g")
+		require.ErrorContains(t, err, "requires base table index whose leading columns cover all GROUP BY columns")
+		tk.MustExec("alter table t_mv_fast_pi_set add key idx_full (g, v)")
+		tk.MustExec("insert into t_mv_fast_pi_set values (1, 5, null), (1, 10, 'a'), (1, 20, 'b')")
+		tk.MustExec("create materialized view mv_fast_pi_set (g, cnt, mn) refresh fast as select g, count(*), min(v) from t_mv_fast_pi_set where active is not null group by g")
+		tk.MustQuery("select g, cnt, mn from mv_fast_pi_set").Check(testkit.Rows("1 2 10"))
+		err = tk.ExecToErr("drop index idx_full on t_mv_fast_pi_set")
+		require.ErrorContains(t, err, "required by materialized view mv_fast_pi_set")
+		tk.MustExec("delete from t_mv_fast_pi_set where v = 10")
+		tk.MustExec("refresh materialized view mv_fast_pi_set fast")
+		tk.MustQuery("select g, cnt, mn from mv_fast_pi_set").Check(testkit.Rows("1 1 20"))
+		tk.MustExec("drop index idx_part on t_mv_fast_pi_set")
+		tk.MustExec("insert into t_mv_fast_pi_set values (1, 3, 'a')")
+		tk.MustExec("refresh materialized view mv_fast_pi_set fast")
+		tk.MustQuery("select g, cnt, mn from mv_fast_pi_set").Check(testkit.Rows("1 2 3"))
+	})
 }
 
 func testMaterializedViewRefreshFastMinMaxBit(t *testing.T) {

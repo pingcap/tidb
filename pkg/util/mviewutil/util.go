@@ -134,7 +134,7 @@ func CheckVirtualColumns(
 	return nil
 }
 
-// FindVisibleIndexWithPrefixCoveringColumns returns the first public visible key layout
+// FindVisibleIndexWithPrefixCoveringColumns returns the first public visible non-partial key layout
 // usable by MIN/MAX materialized-view refresh.
 func FindVisibleIndexWithPrefixCoveringColumns(baseTableInfo *model.TableInfo, groupByCols []string) (string, bool) {
 	indexNames := findIndexesWithPrefixCoveringColumns(baseTableInfo, groupByCols, "", true)
@@ -144,13 +144,13 @@ func FindVisibleIndexWithPrefixCoveringColumns(baseTableInfo *model.TableInfo, g
 	return indexNames[0], true
 }
 
-// FindVisibleIndexesWithPrefixCoveringColumns returns all public visible key layouts
+// FindVisibleIndexesWithPrefixCoveringColumns returns all public visible non-partial key layouts
 // usable by MIN/MAX materialized-view refresh.
 func FindVisibleIndexesWithPrefixCoveringColumns(baseTableInfo *model.TableInfo, groupByCols []string) []string {
 	return findIndexesWithPrefixCoveringColumns(baseTableInfo, groupByCols, "", true)
 }
 
-// HasIndexWithPrefixCoveringColumns reports whether the table has a key layout
+// HasIndexWithPrefixCoveringColumns reports whether the table has a non-partial key layout
 // whose leading columns cover all group-by columns without prefix length.
 // excludedIndexName is used by DDL checks to evaluate a post-DDL table shape
 // where that index should not be considered.
@@ -192,7 +192,7 @@ func findIndexesWithPrefixCoveringColumns(
 	}
 
 	for _, idx := range baseTableInfo.Indices {
-		if idx == nil || len(idx.Columns) < prefixLen {
+		if idx == nil || idx.HasCondition() || len(idx.Columns) < prefixLen {
 			continue
 		}
 		if requireVisiblePublic && (idx.State != model.StatePublic || idx.Invisible) {
