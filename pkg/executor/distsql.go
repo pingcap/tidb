@@ -261,6 +261,7 @@ type IndexReaderExecutor struct {
 	corColInFilter bool
 	corColInAccess bool
 	idxCols        []*expression.Column
+	includeCols    []*expression.Column
 	colLens        []int
 	plans          []base.PhysicalPlan
 
@@ -2294,6 +2295,7 @@ func (w *tableWorker) compareData(ctx context.Context, task *lookupTableTask, ta
 	chk := exec.TryNewCacheChunk(tableReader)
 	tblInfo := w.idxLookup.table.Meta()
 	vals := make([]types.Datum, 0, len(w.idxTblCols))
+	checkCols := w.idxLookup.index.CheckColumns(tblInfo)
 
 	// Prepare collator for compare.
 	collators := make([]collate.Collator, 0, len(w.idxColTps))
@@ -2370,14 +2372,16 @@ func (w *tableWorker) compareData(ctx context.Context, task *lookupTableTask, ta
 			for i, col := range w.idxTblCols {
 				vals = append(vals, row.GetDatum(i, &col.FieldType))
 			}
-			tablecodec.TruncateIndexValues(tblInfo, w.idxLookup.index, vals)
+			for i := range vals {
+				tablecodec.TruncateIndexValue(&vals[i], checkCols[i], w.idxTblCols[i].ColumnInfo)
+			}
 			tc := w.idxLookup.ectx.GetEvalCtx().TypeCtx()
 			for _, offset := range offsets {
 				idxRow := task.idxRows.GetRow(offset)
 				for i := range vals {
 					col := w.idxTblCols[i]
 					idxVal := idxRow.GetDatum(i, w.idxColTps[i])
-					tablecodec.TruncateIndexValue(&idxVal, w.idxLookup.index.Columns[i], col.ColumnInfo)
+					tablecodec.TruncateIndexValue(&idxVal, checkCols[i], col.ColumnInfo)
 					cmpRes, err := tables.CompareIndexAndVal(tc, vals[i], idxVal, collators[i], col.FieldType.IsArray() && vals[i].Kind() == types.KindMysqlJSON)
 					if err != nil {
 						return ir().ReportAdminCheckInconsistentWithColInfo(ctx,

@@ -3391,7 +3391,7 @@ func (s *SessionVars) GetHypoIndexTableInfo(dbName string, tblInfo *model.TableI
 				columnsByName[col.Name.L] = col
 			}
 			index = index.Clone()
-			for _, indexCol := range index.Columns {
+			for _, indexCol := range index.EntryColumns() {
 				if col := columnsByName[indexCol.Name.L]; col != nil {
 					indexCol.Offset = col.Offset
 				}

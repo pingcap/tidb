@@ -99,6 +99,18 @@ func indexInfo2ColsImpl(
 	return
 }
 
+// IndexInfo2IncludeCols gets the *expression.Column of the included columns of the index that
+// exist in colInfos.
+func IndexInfo2IncludeCols(colInfos []*model.ColumnInfo, cols []*expression.Column, index *model.IndexInfo) []*expression.Column {
+	var includeCols []*expression.Column
+	for _, c := range index.IncludeColumns {
+		if col := indexCol2Col(colInfos, cols, c); col != nil {
+			includeCols = append(includeCols, col)
+		}
+	}
+	return includeCols
+}
+
 // IndexInfo2PrefixCols gets the corresponding []*expression.Column of the indexInfo's []*IndexColumn,
 // together with a []int containing their lengths.
 // If this index has three IndexColumn that the 1st and 3rd IndexColumn has corresponding *expression.Column,

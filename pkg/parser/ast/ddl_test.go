@@ -213,6 +213,16 @@ func TestDDLIndexOption(t *testing.T) {
 		return node.(*CreateIndexStmt).IndexOption
 	}
 	runNodeRestoreTest(t, testCases, "CREATE INDEX idx ON t (a) %s", extractNodeFunc)
+
+	// TiCDC restores DDL statements with this flag, so that MySQL ignores the clause.
+	specialCommentCases := []NodeRestoreTestCase{
+		{"include (b, c)", "/*T![include_index] INCLUDE (`b`, `c`) */"},
+		{"comment 'hello' include (*)", "COMMENT 'hello' /*T![include_index] INCLUDE (*) */"},
+		{"/*T![include_index] INCLUDE (`b`) */ invisible", "INVISIBLE /*T![include_index] INCLUDE (`b`) */"},
+		{"include (b) where a > 1", "/*T![include_index] INCLUDE (`b`) */ WHERE `a`>1"},
+	}
+	runNodeRestoreTestWithFlagsStmtChange(t, specialCommentCases, "CREATE INDEX idx ON t (a) %s", extractNodeFunc,
+		format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
 }
 
 func TestDDLIndexOptionFullTextParserSpec(t *testing.T) {

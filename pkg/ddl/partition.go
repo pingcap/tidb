@@ -2974,6 +2974,22 @@ func updateTruncatePartitionLabelRules(jobCtx *jobContext, job *model.Job, newPa
 	return nil
 }
 
+// mergeIncludeColumnsAddedLater is called when two tables exchange their data. The entries of either
+// table can miss an included column after the exchange if they can miss it in one of them before.
+func mergeIncludeColumnsAddedLater(pt, nt *model.TableInfo) {
+	for _, ptIdx := range pt.Indices {
+		ntIdx := nt.FindIndexByName(ptIdx.Name.L)
+		if ntIdx == nil || len(ntIdx.IncludeColumns) != len(ptIdx.IncludeColumns) {
+			continue
+		}
+		for i, ptCol := range ptIdx.IncludeColumns {
+			ntCol := ntIdx.IncludeColumns[i]
+			ptCol.AddedLater = ptCol.AddedLater || ntCol.AddedLater
+			ntCol.AddedLater = ptCol.AddedLater
+		}
+	}
+}
+
 // onExchangeTablePartition exchange partition data
 func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	args, err := model.GetExchangeTablePartitionArgs(job)
@@ -3176,6 +3192,7 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 	}
 	exchangeMaxID(&pt.MaxColumnID, &nt.MaxColumnID)
 	exchangeMaxID(&pt.MaxIndexID, &nt.MaxIndexID)
+	mergeIncludeColumnsAddedLater(pt, nt)
 
 	err = metaMut.UpdateTable(ptSchemaID, pt)
 	if err != nil {

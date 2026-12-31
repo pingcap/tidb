@@ -35,9 +35,12 @@ type IngestIndexInfo struct {
 	TableName  ast.CIStr
 	ColumnList string
 	ColumnArgs []any
-	IsPrimary  bool
-	IndexInfo  *model.IndexInfo
-	Updated    bool
+	// IncludeClause is the `INCLUDE (...)` clause, or an empty string.
+	IncludeClause string
+	IncludeArgs   []any
+	IsPrimary     bool
+	IndexInfo     *model.IndexInfo
+	Updated       bool
 }
 
 // IngestRecorder records the indexes information that use ingest mode to construct kvs.
@@ -228,6 +231,10 @@ func (i *IngestRecorder) UpdateIndexInfo(ctx context.Context, infoSchema infosch
 				}
 			}
 			index.ColumnList = columnListBuilder.String()
+			index.IncludeClause = indexInfo.IncludeClause(func(name string) string {
+				index.IncludeArgs = append(index.IncludeArgs, name)
+				return "%n"
+			})
 			index.ColumnArgs = columnListArgs
 			index.IndexInfo = indexInfo
 			index.SchemaName = dbInfo.Name

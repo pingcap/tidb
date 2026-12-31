@@ -1197,3 +1197,30 @@ func TestCreateMaterializedViewLogIfNotExistsConcurrentWithDDLChecker(t *testing
 	second.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.$mlog$t' already exists"))
 	first.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = '$mlog$t' order by ordinal_position").Check(testkit.Rows("a", model.MaterializedViewLogDMLTypeColumnName, model.MaterializedViewLogOldNewColumnName))
 }
+
+func TestIncludeIndex(t *testing.T) {
+	tracker := schematracker.NewSchemaTracker(2)
+	tracker.CreateTestDB(nil)
+	execDDL(t, tracker, "create table test.t (id int primary key, a int, b int, key ia(a) include (*), key ib(a) include (b))")
+	execDDL(t, tracker, "alter table test.t add column c int default 7")
+	execDDL(t, tracker, "alter table test.t add column d int first")
+	execDDL(t, tracker, "create index ic on test.t (b) include (c, d)")
+	execDDL(t, tracker, "alter table test.t rename column b to bb")
+
+	tblInfo := mustTableByName(t, tracker, "test", "t")
+	includes := func(name string) (names []string) {
+		for _, col := range tblInfo.FindIndexByName(name).IncludeColumns {
+			require.Equal(t, tblInfo.Columns[col.Offset].Name, col.Name)
+			names = append(names, col.Name.O)
+		}
+		return names
+	}
+	require.ElementsMatch(t, []string{"id", "bb", "c", "d"}, includes("ia"))
+	require.Equal(t, []string{"bb"}, includes("ib"))
+	require.Equal(t, []string{"c", "d"}, includes("ic"))
+
+	execDDL(t, tracker, "drop index ic on test.t")
+	execDDL(t, tracker, "alter table test.t drop column c")
+	tblInfo = mustTableByName(t, tracker, "test", "t")
+	require.ElementsMatch(t, []string{"id", "bb", "d"}, includes("ia"))
+}

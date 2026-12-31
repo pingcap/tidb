@@ -143,7 +143,10 @@ func (c *index) TableMeta() *model.TableInfo {
 
 func (c *index) castIndexValuesToChangingTypes(indexedValues []types.Datum) error {
 	var err error
-	for i, idxCol := range c.idxInfo.Columns {
+	for i, idxCol := range c.idxInfo.EntryColumns() {
+		if i >= len(indexedValues) {
+			break // The included columns are not needed to delete an entry.
+		}
 		tblCol := c.tblInfo.Columns[idxCol.Offset]
 		if !idxCol.UseChangingType || tblCol.ChangingFieldType == nil {
 			continue
@@ -222,7 +225,7 @@ func (c *index) getIndexedValue(indexedValues []types.Datum) [][]types.Datum {
 	for !jsonIsNull {
 		val := make([]types.Datum, 0, len(indexedValues))
 		for i, v := range indexedValues {
-			if !c.tblInfo.Columns[c.idxInfo.Columns[i].Offset].FieldType.IsArray() {
+			if i >= len(c.idxInfo.Columns) || !c.tblInfo.Columns[c.idxInfo.Columns[i].Offset].FieldType.IsArray() {
 				val = append(val, v)
 			} else {
 				// if the datum type is not JSON, it must come from cleanup index.
@@ -297,7 +300,7 @@ func (c *index) Create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 }
 
 func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValue []types.Datum, h kv.Handle, handleRestoreData []types.Datum, untouched bool, opt *table.CreateIdxOpt) (kv.Handle, error) {
-	if c.Meta().Unique {
+	if c.Meta().Unique || c.Meta().HasIncludeColumns() {
 		txn.CacheTableInfo(c.phyTblID, c.tblInfo)
 	}
 	indexedValues := c.getIndexedValue(indexedValue)
@@ -957,14 +960,19 @@ func (c *index) FetchValues(r []types.Datum, vals []types.Datum) ([]types.Datum,
 }
 
 func fetchIndexRow(idxInfo *model.IndexInfo, r, vals []types.Datum, opt table.IndexRowLayoutOption) ([]types.Datum, error) {
-	needLength := len(idxInfo.Columns)
+	idxCols := idxInfo.EntryColumns()
+	if len(opt) != 0 {
+		// The layout is only used to delete the index entry, which only needs the key.
+		idxCols = idxInfo.Columns
+	}
+	needLength := len(idxCols)
 	if vals == nil || cap(vals) < needLength {
 		vals = make([]types.Datum, needLength)
 	}
 	vals = vals[:needLength]
 	// If the context has extra info, use the extra layout info to get index columns.
 	if len(opt) != 0 {
-		intest.Assert(len(opt) == len(idxInfo.Columns), "offsets length is not equal to index columns length, offset len: %d, index len: %d", len(opt), len(idxInfo.Columns))
+		intest.Assert(len(opt) == needLength, "offsets length is not equal to index columns length, offset len: %d, index len: %d", len(opt), needLength)
 		for i, offset := range opt {
 			if offset < 0 || offset > len(r) {
 				return nil, table.ErrIndexOutBound.GenWithStackByArgs(idxInfo.Name, offset, r)
@@ -974,7 +982,7 @@ func fetchIndexRow(idxInfo *model.IndexInfo, r, vals []types.Datum, opt table.In
 		return vals, nil
 	}
 	// Otherwise use the full column layout.
-	for i, ic := range idxInfo.Columns {
+	for i, ic := range idxCols {
 		if ic.Offset < 0 || ic.Offset >= len(r) {
 			return nil, table.ErrIndexOutBound.GenWithStackByArgs(ic.Name, ic.Offset, r)
 		}
@@ -1003,10 +1011,11 @@ func IsIndexWritable(idx table.Index) bool {
 }
 
 // BuildRowcodecColInfoForIndexColumns builds []rowcodec.ColInfo for the given index.
-// The result can be used for decoding index key-values.
+// The result can be used for decoding index key-values. It has one item for each of
+// idxInfo.EntryColumns().
 func BuildRowcodecColInfoForIndexColumns(idxInfo *model.IndexInfo, tblInfo *model.TableInfo) []rowcodec.ColInfo {
-	colInfo := make([]rowcodec.ColInfo, 0, len(idxInfo.Columns))
-	for _, idxCol := range idxInfo.Columns {
+	colInfo := make([]rowcodec.ColInfo, 0, idxInfo.EntryColumnCount())
+	for _, idxCol := range idxInfo.EntryColumns() {
 		col := tblInfo.Columns[idxCol.Offset]
 		ft := model.GetIdxChangingFieldType(idxCol, col).Clone()
 		colInfo = append(colInfo, rowcodec.ColInfo{
@@ -1018,10 +1027,32 @@ func BuildRowcodecColInfoForIndexColumns(idxInfo *model.IndexInfo, tblInfo *mode
 	return colInfo
 }
 
+// FillMissingValForIndexColumns sets MissingVal of the columns that some index entries do not
+// have. colInfos is the result of BuildRowcodecColInfoForIndexColumns.
+func FillMissingValForIndexColumns(ctx expression.BuildContext, idxInfo *model.IndexInfo, tblInfo *model.TableInfo, colInfos []rowcodec.ColInfo) error {
+	for i, idxCol := range idxInfo.IncludeColumns {
+		if !idxCol.AddedLater {
+			continue
+		}
+		d, err := table.GetColOriginDefaultValueWithoutStrictSQLMode(ctx, tblInfo.Columns[idxCol.Offset])
+		if err != nil {
+			return err
+		}
+		evalCtx := ctx.GetEvalCtx()
+		val, err := tablecodec.EncodeValue(evalCtx.Location(), nil, d)
+		ec := evalCtx.ErrCtx()
+		if err = ec.HandleError(err); err != nil {
+			return err
+		}
+		colInfos[len(idxInfo.Columns)+i].MissingVal = val
+	}
+	return nil
+}
+
 // BuildFieldTypesForIndexColumns builds the index columns field types.
 func BuildFieldTypesForIndexColumns(idxInfo *model.IndexInfo, tblInfo *model.TableInfo) []*types.FieldType {
-	tps := make([]*types.FieldType, 0, len(idxInfo.Columns))
-	for _, idxCol := range idxInfo.Columns {
+	tps := make([]*types.FieldType, 0, idxInfo.EntryColumnCount())
+	for _, idxCol := range idxInfo.EntryColumns() {
 		col := tblInfo.Columns[idxCol.Offset]
 		tps = append(tps, rowcodec.FieldTypeFromModelColumn(col))
 	}
@@ -1045,7 +1076,7 @@ func TryAppendCommonHandleRowcodecColInfos(colInfo []rowcodec.ColInfo, tblInfo *
 	return colInfo
 }
 
-// GenIndexValueFromIndex generate index value from index.
+// GenIndexValueFromIndex generate index value from index. It only has the values of the key columns.
 func GenIndexValueFromIndex(key []byte, value []byte, tblInfo *model.TableInfo, idxInfo *model.IndexInfo) ([]string, error) {
 	idxColLen := len(idxInfo.Columns)
 	colInfos := BuildRowcodecColInfoForIndexColumns(idxInfo, tblInfo)
@@ -1058,6 +1089,10 @@ func GenIndexValueFromIndex(key []byte, value []byte, tblInfo *model.TableInfo, 
 		d, err := tablecodec.DecodeColumnValue(val, colInfos[i].Ft, time.Local)
 		if err != nil {
 			return nil, errors.Trace(err)
+		}
+		if idxInfo.HasIncludeColumns() {
+			// The complete value of a prefix key column is read if it is also an included column.
+			tablecodec.TruncateIndexValue(&d, idxInfo.Columns[i], tblInfo.Columns[idxInfo.Columns[i].Offset])
 		}
 		str, err := d.ToString()
 		if err != nil {

@@ -1438,6 +1438,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 				fmt.Fprintf(buf, " WITH PARSER %s", formatFullTextIndexField(*indexField, sqlMode))
 			}
 		}
+		if include := idxInfo.IncludeClause(func(name string) string { return stringutil.Escape(name, sqlMode) }); include != "" {
+			fmt.Fprintf(buf, " /*T![include_index] %s */", include)
+		}
 		if idxInfo.ConditionExprString != "" {
 			fmt.Fprintf(buf, " WHERE %s", idxInfo.ConditionExprString)
 		}

@@ -2037,6 +2037,7 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 		IdxColLens:      originalPath.IdxColLens,
 		FullIdxCols:     originalPath.FullIdxCols,
 		FullIdxColLens:  originalPath.FullIdxColLens,
+		IncludeCols:     originalPath.IncludeCols,
 		IsSingleScan:    originalPath.IsSingleScan,
 		StoreType:       originalPath.StoreType,
 		Ranges:          res.Ranges,
@@ -2065,7 +2066,8 @@ func buildPrunedRangeAccessPath(ds *logicalop.DataSource, originalPath *util.Acc
 	}
 
 	// Split remaining conditions into index filters and table filters.
-	indexFilters, tableFilters := splitIndexFilterConditions(ds, prunedPath.TableFilters, prunedPath.FullIdxCols, prunedPath.FullIdxColLens)
+	coveringCols, coveringLens := prunedPath.CoveringCols()
+	indexFilters, tableFilters := splitIndexFilterConditions(ds, prunedPath.TableFilters, coveringCols, coveringLens)
 	prunedPath.IndexFilters = indexFilters
 	prunedPath.TableFilters = tableFilters
 

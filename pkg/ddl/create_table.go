@@ -1665,6 +1665,9 @@ func BuildTableInfo(
 				// all partial primary key.
 				return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("create an primary key with partial index is not supported")
 			}
+			if constr.Option != nil && constr.Option.Include != nil {
+				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("INCLUDE columns in a primary key")
+			}
 			isSingleIntPK := isSingleIntPKFromCol(constr, lastCol)
 			if ShouldBuildClusteredIndex(ctx.GetClusteredIndexDefMode(), constr.Option, isSingleIntPK) {
 				if isSingleIntPK {
@@ -1805,6 +1808,10 @@ func BuildTableInfo(
 		}
 		idxInfo.ID = AllocateIndexID(tbInfo)
 		tbInfo.Indices = append(tbInfo.Indices, idxInfo)
+	}
+
+	for _, idxInfo := range tbInfo.Indices {
+		addImplicitIncludeColumns(tbInfo, idxInfo)
 	}
 
 	err = addIndexForForeignKey(ctx, tbInfo)

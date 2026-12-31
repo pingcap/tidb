@@ -199,7 +199,7 @@ func NewCopContextSingleIndex(
 	idxInfo *model.IndexInfo,
 	requestSource string,
 ) (*CopContextSingleIndex, error) {
-	cols := idxInfo.Columns
+	cols := idxInfo.EntryColumns()
 	neededCols, err := tables.ExtractColumnsFromCondition(exprCtx, idxInfo, tblInfo, false)
 	if err != nil {
 		return nil, err
@@ -267,11 +267,11 @@ func NewCopContextMultiIndex(
 ) (*CopContextMultiIndex, error) {
 	approxColLen := 0
 	for _, idxInfo := range allIdxInfo {
-		approxColLen += len(idxInfo.Columns)
+		approxColLen += idxInfo.EntryColumnCount()
 	}
 	allIdxCols := make([]*model.IndexColumn, 0, approxColLen)
 	for _, idxInfo := range allIdxInfo {
-		allIdxCols = append(allIdxCols, idxInfo.Columns...)
+		allIdxCols = append(allIdxCols, idxInfo.EntryColumns()...)
 
 		neededCols, err := tables.ExtractColumnsFromCondition(exprCtx, idxInfo, tblInfo, false)
 		if err != nil {
@@ -385,8 +385,8 @@ func resolveIndicesForIndex(
 	idxInfo *model.IndexInfo,
 	tblInfo *model.TableInfo,
 ) []int {
-	offsets := make([]int, 0, len(idxInfo.Columns))
-	for _, idxCol := range idxInfo.Columns {
+	offsets := make([]int, 0, idxInfo.EntryColumnCount())
+	for _, idxCol := range idxInfo.EntryColumns() {
 		hid := tblInfo.Columns[idxCol.Offset].ID
 		for j, col := range outputCols {
 			if col.ID == hid {

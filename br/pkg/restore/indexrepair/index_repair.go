@@ -140,6 +140,12 @@ func generateRepairIngestIndexSQLs(
 			addArgs = append(addArgs, info.SchemaName.O, info.TableName.O, info.IndexInfo.Name.O)
 			addArgs = append(addArgs, info.ColumnArgs...)
 		}
+		// INCLUDE (...)
+		if info.IncludeClause != "" {
+			addSQL.WriteByte(' ')
+			addSQL.WriteString(info.IncludeClause)
+			addArgs = append(addArgs, info.IncludeArgs...)
+		}
 		// WHERE CONDITION
 		if len(info.IndexInfo.ConditionExprString) > 0 {
 			addSQL.WriteString(" WHERE ")

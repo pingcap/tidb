@@ -49,8 +49,11 @@ type AccessPath struct {
 	Index          *model.IndexInfo
 	FullIdxCols    []*expression.Column
 	FullIdxColLens []int
-	IdxCols        []*expression.Column
-	IdxColLens     []int
+	// IncludeCols are the needed non-key columns that every index entry stores completely
+	// (`INCLUDE (...)`). They can be read from the index, but never form ranges or order.
+	IncludeCols []*expression.Column
+	IdxCols     []*expression.Column
+	IdxColLens  []int
 	// ConstCols indicates whether the column is constant under the given conditions for all index columns.
 	// A column is also marked when an access condition restricts it to a single value only at execution
 	// time, i.e. `index_col = correlated_col`. See markConstCol.
@@ -189,6 +192,21 @@ type AccessPath struct {
 	NoncacheableReason string
 }
 
+// CoveringCols returns all the columns that can be read from the index, with their prefix
+// lengths. It is only for checking what the index covers. Use FullIdxCols for everything that
+// depends on the order of the index key.
+func (path *AccessPath) CoveringCols() ([]*expression.Column, []int) {
+	if len(path.IncludeCols) == 0 {
+		return path.FullIdxCols, path.FullIdxColLens
+	}
+	cols := slices.Concat(path.FullIdxCols, path.IncludeCols)
+	lens := slices.Clone(path.FullIdxColLens)
+	for range path.IncludeCols {
+		lens = append(lens, types.UnspecifiedLength)
+	}
+	return cols, lens
+}
+
 // Clone returns a deep copy of the original AccessPath.
 // Note that we rely on the Expression.Clone(), (*IndexInfo).Clone() and (*Range).Clone() in this method, so there are
 // some fields like FieldType are not deep-copied.
@@ -197,6 +215,7 @@ func (path *AccessPath) Clone() *AccessPath {
 		Index:                        path.Index.Clone(),
 		FullIdxCols:                  CloneCols(path.FullIdxCols),
 		FullIdxColLens:               slices.Clone(path.FullIdxColLens),
+		IncludeCols:                  CloneCols(path.IncludeCols),
 		IdxCols:                      CloneCols(path.IdxCols),
 		IdxColLens:                   slices.Clone(path.IdxColLens),
 		ConstCols:                    slices.Clone(path.ConstCols),

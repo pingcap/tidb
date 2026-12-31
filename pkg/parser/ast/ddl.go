@@ -982,6 +982,35 @@ type IndexOption struct {
 	SecondaryEngineAttr        string
 	AddColumnarReplicaOnDemand int
 	Condition                  ExprNode `json:"-"` // Condition contains expr nodes, which cannot marshal for DDL job arguments. It's used for partial index.
+	// Include is the `INCLUDE (...)` clause. The listed columns are stored in the
+	// index entry for index-only access, but they are not part of the index key.
+	Include *IndexInclude `json:"include,omitempty"`
+}
+
+// IndexInclude is the `INCLUDE (col, ...)` or `INCLUDE (*)` clause of an index definition.
+type IndexInclude struct {
+	// All is true for `INCLUDE (*)`, which stores every column that is not in the index key.
+	All     bool    `json:"all,omitempty"`
+	Columns []CIStr `json:"columns,omitempty"`
+}
+
+// Restore writes the clause in SQL syntax.
+func (n *IndexInclude) Restore(ctx *format.RestoreCtx) error {
+	return ctx.WriteWithSpecialComments(tidb.FeatureIDIncludeIndex, func() error {
+		ctx.WriteKeyWord("INCLUDE")
+		ctx.WritePlain(" (")
+		if n.All {
+			ctx.WritePlain("*")
+		}
+		for i, col := range n.Columns {
+			if i > 0 {
+				ctx.WritePlain(", ")
+			}
+			ctx.WriteName(col.O)
+		}
+		ctx.WritePlain(")")
+		return nil
+	})
 }
 
 // FillLegacyFullTextParserName fills the legacy IndexOption representation
@@ -1038,7 +1067,8 @@ func (n *IndexOption) IsEmpty() bool {
 		n.SplitOpt != nil ||
 		n.AutoPreSplit ||
 		len(n.SecondaryEngineAttr) > 0 ||
-		n.Condition != nil {
+		n.Condition != nil ||
+		n.Include != nil {
 		return false
 	}
 	return true
@@ -1167,8 +1197,17 @@ func (n *IndexOption) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord("SECONDARY_ENGINE_ATTRIBUTE")
 		ctx.WritePlain(" = ")
 		ctx.WriteString(n.SecondaryEngineAttr)
-		// If a new option is added after, please also uncomment:
-		//hasPrevOption = true
+		hasPrevOption = true
+	}
+
+	if n.Include != nil {
+		if hasPrevOption {
+			ctx.WritePlain(" ")
+		}
+		if err := n.Include.Restore(ctx); err != nil {
+			return errors.Annotate(err, "An error occurred while splicing IndexOption Include")
+		}
+		hasPrevOption = true
 	}
 
 	if n.Condition != nil {

@@ -363,7 +363,7 @@ type recoverRows struct {
 
 func (e *RecoverIndexExec) fetchRecoverRows(ctx context.Context, srcResult distsql.SelectResult, result *backfillResult) ([]recoverRows, error) {
 	e.recoverRows = e.recoverRows[:0]
-	idxValLen := len(e.index.Meta().Columns)
+	idxValLen := e.index.Meta().EntryColumnCount()
 	result.scanRowCount = 0
 
 	for {
@@ -407,12 +407,16 @@ func (e *RecoverIndexExec) fetchRecoverRows(ctx context.Context, srcResult dists
 				return nil, err
 			}
 			e.idxValsBufs[result.scanRowCount] = idxVals
-			rsData := tables.TryGetHandleRestoredDataWrapper(
-				e.table,
-				plannercore.GetCommonHandleDatum(e.handleCols, row),
-				nil,
-				e.index.Meta(),
-			)
+			var rsData []types.Datum
+			// An index with included columns stores the handle strings as normal columns.
+			if !e.index.Meta().HasIncludeColumns() {
+				rsData = tables.TryGetHandleRestoredDataWrapper(
+					e.table,
+					plannercore.GetCommonHandleDatum(e.handleCols, row),
+					nil,
+					e.index.Meta(),
+				)
+			}
 			e.recoverRows = append(e.recoverRows, recoverRows{handle: handle, idxVals: idxVals, rsData: rsData, skip: true})
 			result.scanRowCount++
 			result.currentHandle = handle
@@ -442,7 +446,7 @@ func (e *RecoverIndexExec) buildIndexedValues(row chunk.Row, idxVals []types.Dat
 	}
 
 	sctx := e.Ctx()
-	for i, col := range e.index.Meta().Columns {
+	for i, col := range e.index.Meta().EntryColumns() {
 		if e.table.Meta().Columns[col.Offset].IsGenerated() {
 			val, err := e.cols[col.Offset].EvalVirtualColumn(sctx.GetExprCtx().GetEvalCtx(), row)
 			if err != nil {

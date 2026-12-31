@@ -16,6 +16,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -267,6 +268,82 @@ type IndexInfo struct {
 	// 2=v2 with partition ID in key only (TODO).
 	GlobalIndexVersion uint8              `json:"global_index_version,omitempty"`
 	RegionSplitPolicy  *RegionSplitPolicy `json:"region_split_policy,omitempty"` // RegionSplitPolicy is the persistent split policy.
+
+	// IncludeColumns are the non-key columns stored in the value of every index entry
+	// (`INCLUDE (...)`). They only make index-only access possible: they never take part
+	// in ranges, ordering or uniqueness, and they do not count for the key limits.
+	// Columns with IndexColumn.Implicit set were added by TiDB, not by the user.
+	IncludeColumns []*IndexColumn `json:"include_cols,omitempty"`
+	// IncludeAll is true if the index was defined with `INCLUDE (*)`.
+	IncludeAll bool `json:"include_all,omitempty"`
+}
+
+// HasIncludeColumns returns whether the index entries have the layout for non-key columns. It is
+// always true for `INCLUDE (*)`, also if all the columns of the table are key columns: a column can
+// be added later without rewriting the entries, and they must be readable then.
+func (index *IndexInfo) HasIncludeColumns() bool {
+	return index.IncludeAll || len(index.IncludeColumns) > 0
+}
+
+// EntryColumns returns every column stored in an index entry: the key columns followed by
+// the included columns. Use Columns when only the index key matters.
+func (index *IndexInfo) EntryColumns() []*IndexColumn {
+	if len(index.IncludeColumns) == 0 {
+		return index.Columns
+	}
+	cols := make([]*IndexColumn, 0, len(index.Columns)+len(index.IncludeColumns))
+	cols = append(cols, index.Columns...)
+	return append(cols, index.IncludeColumns...)
+}
+
+// IncludeClause returns the `INCLUDE (...)` clause of the index as the user wrote it, or an empty
+// string. writeName returns the text to write for a column name.
+func (index *IndexInfo) IncludeClause(writeName func(string) string) string {
+	if index.IncludeAll {
+		return "INCLUDE (*)"
+	}
+	names := make([]string, 0, len(index.IncludeColumns))
+	for _, c := range index.IncludeColumns {
+		if !c.Implicit {
+			names = append(names, writeName(c.Name.O))
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "INCLUDE (" + strings.Join(names, ",") + ")"
+}
+
+// EntryColumnCount returns len(EntryColumns()) without building the slice.
+func (index *IndexInfo) EntryColumnCount() int {
+	return len(index.Columns) + len(index.IncludeColumns)
+}
+
+// CheckColumns returns the columns to compare when an index is checked against its table: the key
+// columns followed by the included columns. A prefix key column that is also an included column is
+// listed once, without the prefix length, because its complete value is stored. The included columns
+// that are not public are skipped.
+func (index *IndexInfo) CheckColumns(tblInfo *TableInfo) []*IndexColumn {
+	if len(index.IncludeColumns) == 0 {
+		return index.Columns
+	}
+	cols := make([]*IndexColumn, 0, index.EntryColumnCount())
+	keyPos := make(map[int]int, len(index.Columns))
+	for i, col := range index.Columns {
+		keyPos[col.Offset] = i
+		cols = append(cols, col)
+	}
+	for _, col := range index.IncludeColumns {
+		if tblInfo.Columns[col.Offset].State != StatePublic {
+			continue
+		}
+		if pos, ok := keyPos[col.Offset]; ok {
+			cols[pos] = col
+			continue
+		}
+		cols = append(cols, col)
+	}
+	return cols
 }
 
 // HypoIndexInfo keeps a session-local index together with its expression columns.
@@ -311,6 +388,12 @@ func (index *IndexInfo) Clone() *IndexInfo {
 		ni.AffectColumn = make([]*IndexColumn, len(index.AffectColumn))
 		for i := range index.AffectColumn {
 			ni.AffectColumn[i] = index.AffectColumn[i].Clone()
+		}
+	}
+	if index.IncludeColumns != nil {
+		ni.IncludeColumns = make([]*IndexColumn, len(index.IncludeColumns))
+		for i := range index.IncludeColumns {
+			ni.IncludeColumns[i] = index.IncludeColumns[i].Clone()
 		}
 	}
 	if index.RegionSplitPolicy != nil {
@@ -363,6 +446,13 @@ func (index *IndexInfo) HasColumnInIndexColumns(tblInfo *TableInfo, colID int64)
 		}
 	}
 	return false
+}
+
+// HasColumnInEntry checks whether the index has the column with the specified ID as a key column or
+// as an included column.
+func (index *IndexInfo) HasColumnInEntry(tblInfo *TableInfo, colID int64) bool {
+	return index.HasColumnInIndexColumns(tblInfo, colID) ||
+		slices.ContainsFunc(index.IncludeColumns, func(c *IndexColumn) bool { return tblInfo.Columns[c.Offset].ID == colID })
 }
 
 // FindColumnByName finds the index column with the specified name.
@@ -547,6 +637,14 @@ type IndexColumn struct {
 	Length int `json:"length"`
 	// Whether this index column use changing type
 	UseChangingType bool `json:"using_changing_type,omitempty"`
+	// Implicit is only used in IndexInfo.IncludeColumns. It marks a clustered primary key
+	// column that TiDB stores on its own, because the handle in the index entry cannot be
+	// decoded to the original string. It is not shown to the user.
+	Implicit bool `json:"implicit,omitempty"`
+	// AddedLater is only used in IndexInfo.IncludeColumns. It marks a column that ADD COLUMN
+	// appended to an `INCLUDE (*)` index. The entries written before do not have the column. As in
+	// a table row, a missing column means ColumnInfo.OriginDefaultValue.
+	AddedLater bool `json:"added_later,omitempty"`
 }
 
 // Clone clones IndexColumn.

@@ -131,6 +131,7 @@ func ExtractKeyExistsErrFromIndex(key kv.Key, value []byte, tblInfo *model.Table
 	}
 
 	colInfo := tables.BuildRowcodecColInfoForIndexColumns(idxInfo, tblInfo)
+	// Only the key columns can conflict.
 	values, err := tablecodec.DecodeIndexKV(key, value, len(idxInfo.Columns), tablecodec.HandleNotNeeded, colInfo)
 	if err != nil {
 		return genKeyExistsError(name, key.String(), err)
@@ -140,6 +141,10 @@ func ExtractKeyExistsErrFromIndex(key kv.Key, value []byte, tblInfo *model.Table
 		d, err := tablecodec.DecodeColumnValue(val, colInfo[i].Ft, time.Local)
 		if err != nil {
 			return genKeyExistsError(name, key.String(), err)
+		}
+		if idxInfo.HasIncludeColumns() {
+			// The complete value of a prefix key column is read if it is also an included column.
+			tablecodec.TruncateIndexValue(&d, idxInfo.Columns[i], tblInfo.Columns[idxInfo.Columns[i].Offset])
 		}
 		str, err := d.ToString()
 		if err != nil {

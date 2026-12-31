@@ -541,8 +541,9 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	}
 	handleColumns := strings.Join(pkCols, ",")
 
-	indexColNames := make([]string, len(idxInfo.Columns))
-	for i, col := range idxInfo.Columns {
+	checkCols := idxInfo.CheckColumns(tblMeta)
+	indexColNames := make([]string, len(checkCols))
+	for i, col := range checkCols {
 		tblCol := tblMeta.Columns[col.Offset]
 		if tblCol.IsVirtualGenerated() && tblCol.Hidden {
 			indexColNames[i] = tblCol.GeneratedExprString
@@ -755,7 +756,7 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 		}
 		getValueFromRow := func(row chunk.Row) ([]types.Datum, error) {
 			valueDatum := make([]types.Datum, 0)
-			for i, t := range idxInfo.Columns {
+			for i, t := range checkCols {
 				valueDatum = append(valueDatum, row.GetDatum(i+len(pkCols), &tblMeta.Columns[t.Offset].FieldType))
 			}
 			return valueDatum, nil
@@ -792,7 +793,7 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 		}
 
 		getCheckSum := func(row chunk.Row) uint64 {
-			return row.GetUint64(len(pkCols) + len(idxInfo.Columns))
+			return row.GetUint64(len(pkCols) + len(checkCols))
 		}
 
 		var handle kv.Handle

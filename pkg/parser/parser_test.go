@@ -9099,6 +9099,30 @@ func TestPartialIndex(t *testing.T) {
 	RunTest(t, cases, false, false)
 }
 
+func TestIncludeIndex(t *testing.T) {
+	cases := []testCase{
+		{"create table t (a int, b int, c int, index i(a) include (b, `c`))", true, "CREATE TABLE `t` (`a` INT,`b` INT,`c` INT,INDEX `i`(`a`) INCLUDE (`b`, `c`))"},
+		{"create table t (a int, b int, unique index i(a) INCLUDE (*) comment 'x')", true, "CREATE TABLE `t` (`a` INT,`b` INT,UNIQUE `i`(`a`) COMMENT 'x' INCLUDE (*))"},
+		{"create table t (a int, b int, index i(a) /*T![include_index] INCLUDE (`b`) */)", true, "CREATE TABLE `t` (`a` INT,`b` INT,INDEX `i`(`a`) INCLUDE (`b`))"},
+		{"create index i on t (a) include (b) invisible", true, "CREATE INDEX `i` ON `t` (`a`) INVISIBLE INCLUDE (`b`)"},
+		{"create unique index i on t (a) comment 'x' include (*)", true, "CREATE UNIQUE INDEX `i` ON `t` (`a`) COMMENT 'x' INCLUDE (*)"},
+		{"create index `i` on `t` (`a`) include (`b`) where `a`>1", true, "CREATE INDEX `i` ON `t` (`a`) INCLUDE (`b`) WHERE `a`>1"},
+		{"alter table t add index i(a) include (b) global", true, "ALTER TABLE `t` ADD INDEX `i`(`a`) GLOBAL INCLUDE (`b`)"},
+		// INCLUDE is not a reserved word.
+		{"create table include (include int, index include (include) include (include))", true, "CREATE TABLE `include` (`include` INT,INDEX `include`(`include`) INCLUDE (`include`))"},
+		{"select include from t as include", true, "SELECT `include` FROM `t` AS `include`"},
+
+		{"create index i on t (a) include", false, ""},
+		{"create index i on t (a) include ()", false, ""},
+		{"create index i on t (a) include (b(3))", false, ""},
+		{"create index i on t (a) include (b desc)", false, ""},
+		{"create index i on t (a) include (t.b)", false, ""},
+		{"create index i on t (a) include ((b + 1))", false, ""},
+		{"create index i on t (a) include (*, b)", false, ""},
+	}
+	RunTest(t, cases, false, false)
+}
+
 func TestTableAffinityOption(t *testing.T) {
 	table := []testCase{
 		// create table with affinity option

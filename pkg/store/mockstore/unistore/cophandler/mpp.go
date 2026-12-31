@@ -175,6 +175,7 @@ func (b *mppExecBuilder) buildIdxScan(pb *tipb.IndexScan) (*indexScanExec, error
 			ID:         col.ColumnId,
 			Ft:         ft,
 			IsPKHandle: col.GetPkHandle(),
+			MissingVal: col.GetDefaultVal(),
 		})
 	}
 

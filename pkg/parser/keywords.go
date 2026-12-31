@@ -425,6 +425,7 @@ var Keywords = []KeywordsType{
 	{"IMMEDIATE", false, "unreserved"},
 	{"IMPORT", false, "unreserved"},
 	{"IMPORTS", false, "unreserved"},
+	{"INCLUDE", false, "unreserved"},
 	{"INCREMENT", false, "unreserved"},
 	{"INCREMENTAL", false, "unreserved"},
 	{"INDEXES", false, "unreserved"},

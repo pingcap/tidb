@@ -467,6 +467,7 @@ var tokenMap = map[string]int{
 	"IMPORTS":                        imports,
 	"IN":                             in,
 	"INCREMENT":                      increment,
+	"INCLUDE":                        include,
 	"INCREMENTAL":                    incremental,
 	"INDEX":                          index,
 	"INDEXES":                        indexes,

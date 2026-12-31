@@ -93,7 +93,7 @@ func getChangingCol(
 		InitAndAddColumnToTable(tblInfo, changingCol)
 
 		var redundantIdxs []int64
-		indexesToChange := FindRelatedIndexesToChange(tblInfo, oldCol.Name)
+		indexesToChange := FindRelatedIndexesToChange(tblInfo, oldCol.Name, true)
 		for _, info := range indexesToChange {
 			newIdxID := AllocateIndexID(tblInfo)
 			if !info.isTemp {
@@ -101,7 +101,8 @@ func getChangingCol(
 				tmpIdx := info.IndexInfo.Clone()
 				tmpIdx.ID = newIdxID
 				tmpIdx.Name = ast.NewCIStr(model.GenUniqueChangingIndexName(tblInfo, info.IndexInfo))
-				UpdateIndexCol(tmpIdx.Columns[info.Offset], changingCol)
+				resetAddedLater(tmpIdx)
+				UpdateIndexColsByName(tmpIdx, oldCol.Name, changingCol)
 				tblInfo.Indices = append(tblInfo.Indices, tmpIdx)
 			} else {
 				// The index is a temp index created by previous modify column job(s).
@@ -109,7 +110,7 @@ func getChangingCol(
 				tmpIdx := info.IndexInfo
 				oldTempIdxID := tmpIdx.ID
 				tmpIdx.ID = newIdxID
-				UpdateIndexCol(tmpIdx.Columns[info.Offset], changingCol)
+				UpdateIndexColsByName(tmpIdx, oldCol.Name, changingCol)
 				redundantIdxs = append(redundantIdxs, oldTempIdxID)
 			}
 		}
@@ -124,6 +125,14 @@ func getChangingCol(
 	}
 
 	return changingCol, nil
+}
+
+// resetAddedLater is called for a new index that is built from the complete rows, so that no entry
+// misses an included column.
+func resetAddedLater(idx *model.IndexInfo) {
+	for _, col := range idx.IncludeColumns {
+		col.AddedLater = false
+	}
 }
 
 func initializeChangingIndexes(
@@ -143,7 +152,7 @@ func initializeChangingIndexes(
 	tmpCol.FieldType = args.Column.FieldType
 
 	var redundantIdxs []int64
-	indexesToChange := FindRelatedIndexesToChange(tblInfo, oldCol.Name)
+	indexesToChange := FindRelatedIndexesToChange(tblInfo, oldCol.Name, false)
 	for _, info := range indexesToChange {
 		newIdxID := AllocateIndexID(tblInfo)
 		if !info.isTemp {
@@ -152,8 +161,10 @@ func initializeChangingIndexes(
 			tmpIdx.State = model.StateNone
 			tmpIdx.ID = newIdxID
 			tmpIdx.Name = ast.NewCIStr(model.GenUniqueChangingIndexName(tblInfo, info.IndexInfo))
-			tmpIdx.Columns[info.Offset].UseChangingType = true
-			UpdateIndexCol(tmpIdx.Columns[info.Offset], tmpCol)
+			resetAddedLater(tmpIdx)
+			for _, idxCol := range UpdateIndexColsByName(tmpIdx, oldCol.Name, tmpCol) {
+				idxCol.UseChangingType = true
+			}
 			tblInfo.Indices = append(tblInfo.Indices, tmpIdx)
 		} else {
 			// The index is a temp index created by previous modify column job(s).
@@ -162,8 +173,9 @@ func initializeChangingIndexes(
 			tmpIdx.State = model.StateNone
 			oldTempIdxID := tmpIdx.ID
 			tmpIdx.ID = newIdxID
-			tmpIdx.Columns[info.Offset].UseChangingType = true
-			UpdateIndexCol(tmpIdx.Columns[info.Offset], tmpCol)
+			for _, idxCol := range UpdateIndexColsByName(tmpIdx, oldCol.Name, tmpCol) {
+				idxCol.UseChangingType = true
+			}
 			redundantIdxs = append(redundantIdxs, oldTempIdxID)
 		}
 	}
@@ -224,7 +236,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	if job.SchemaState == model.StateNone {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
 		typeChanged := !oldCol.FieldType.Equal(&args.Column.FieldType)
-		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
+		allIdxs := buildStoringIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
 			if err := checkIndexInModifiableColumns(columns, idx, typeChanged); err != nil {
 				job.State = model.JobStateCancelled
@@ -1494,7 +1506,7 @@ func (w *worker) doModifyColumnTypeWithData(
 	originalState := changingCol.State
 	targetCol := changingCol.Clone()
 	targetCol.Name = colName
-	changingIdxs := buildRelatedIndexInfos(tblInfo, changingCol.ID)
+	changingIdxs := buildStoringIndexInfos(tblInfo, changingCol.ID)
 	switch changingCol.State {
 	case model.StateNone:
 		err = validatePosition(tblInfo, oldCol, pos)
@@ -1645,11 +1657,11 @@ func (w *worker) doModifyColumnTypeWithData(
 			w.startAnalyzeAndWait(job, tblInfo)
 		case model.AnalyzeStateDone, model.AnalyzeStateSkipped, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
 			failpoint.InjectCall("afterReorgWorkForModifyColumn")
-			oldIdxInfos := buildRelatedIndexInfos(tblInfo, oldCol.ID)
+			oldIdxInfos := buildStoringIndexInfos(tblInfo, oldCol.ID)
 			if tblInfo.TTLInfo != nil {
 				updateTTLInfoWhenModifyColumn(tblInfo, oldCol.Name, colName)
 			}
-			changingIdxInfos := buildRelatedIndexInfos(tblInfo, changingCol.ID)
+			changingIdxInfos := buildStoringIndexInfos(tblInfo, changingCol.ID)
 			intest.Assert(len(oldIdxInfos) == len(changingIdxInfos))
 
 			// In multi-schema change, the order of changingIdxInfos may not be the same as oldIdxInfos,
@@ -1674,7 +1686,7 @@ func (w *worker) doModifyColumnTypeWithData(
 			}
 		}
 	case model.StatePublic:
-		oldIdxInfos := buildRelatedIndexInfos(tblInfo, oldCol.ID)
+		oldIdxInfos := buildStoringIndexInfos(tblInfo, oldCol.ID)
 		switch oldCol.State {
 		case model.StateWriteOnly:
 			updateObjectState(oldCol, oldIdxInfos, model.StateDeleteOnly)
@@ -1879,14 +1891,27 @@ func (w *worker) doModifyColumnIndexReorg(
 			moveIndexInfoToDest(tblInfo, oldCol, oldIdxInfos, changingIdxInfos)
 			markOldIndexesRemoving(oldIdxInfos, changingIdxInfos)
 			for i, idx := range changingIdxInfos {
-				for j, idxCol := range idx.Columns {
+				for _, idxCol := range oldIdxInfos[i].EntryColumns() {
 					if idxCol.Name.L == oldName.L {
-						oldIdxInfos[i].Columns[j].Name = colName
-						oldIdxInfos[i].Columns[j].Offset = oldCol.Offset
-						oldIdxInfos[i].Columns[j].UseChangingType = true
-						changingIdxInfos[i].Columns[j].Name = colName
-						changingIdxInfos[i].Columns[j].Offset = oldCol.Offset
-						changingIdxInfos[i].Columns[j].UseChangingType = false
+						idxCol.Name = colName
+						idxCol.Offset = oldCol.Offset
+						idxCol.UseChangingType = true
+					}
+				}
+				for _, idxCol := range idx.EntryColumns() {
+					if idxCol.Name.L == oldName.L {
+						idxCol.Name = colName
+						idxCol.Offset = oldCol.Offset
+						idxCol.UseChangingType = false
+					}
+				}
+			}
+			// The entries of the other indexes that only include the column stay valid, because
+			// they store the same bytes as the row.
+			for _, idx := range tblInfo.Indices {
+				for _, idxCol := range idx.IncludeColumns {
+					if idxCol.Offset == oldCol.Offset {
+						idxCol.Name = colName
 					}
 				}
 			}
@@ -2843,7 +2868,7 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 
 	checkOneIndex := func(indexInfo *model.IndexInfo) (err error) {
 		var modified bool
-		for _, col := range indexInfo.Columns {
+		for _, col := range indexInfo.EntryColumns() {
 			if col.Name.L == originalCol.Name.L {
 				modified = true
 				break
@@ -2887,6 +2912,12 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 }
 
 func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.IndexInfo, typeChanged bool) error {
+	for _, ic := range idxInfo.IncludeColumns {
+		if col := model.FindColumnInfo(columns, ic.Name.L); col != nil && !isIncludableColumnType(col) {
+			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(
+				fmt.Sprintf("column %s is included in index %s", ic.Name.O, idxInfo.Name.O))
+		}
+	}
 	indexType := idxInfo.GetColumnarIndexType()
 	for _, ic := range idxInfo.Columns {
 		col := model.FindColumnInfo(columns, ic.Name.L)

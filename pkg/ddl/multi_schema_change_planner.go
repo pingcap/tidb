@@ -231,7 +231,7 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 }
 
 func (p *multiSchemaPlanner) projectIndexColumns(idx *model.IndexInfo) {
-	for _, part := range idx.Columns {
+	for _, part := range idx.EntryColumns() {
 		part.Name = p.projectedColumnName(part.Name)
 		if c := model.FindColumnInfo(p.projectedTable.Columns, part.Name.L); c != nil {
 			part.Offset = c.Offset

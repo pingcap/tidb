@@ -511,7 +511,7 @@ func buildIndexLookUpChecker(b *executorBuilder, p *physicalop.PhysicalIndexLook
 	e *IndexLookUpExecutor,
 ) {
 	is := p.IndexPlans[0].(*physicalop.PhysicalIndexScan)
-	fullColLen := len(is.Index.Columns) + len(p.CommonHandleCols)
+	fullColLen := is.HandleOffset() + len(p.CommonHandleCols)
 	if !e.isCommonHandle() {
 		fullColLen++
 	}
@@ -521,6 +521,9 @@ func buildIndexLookUpChecker(b *executorBuilder, p *physicalop.PhysicalIndexLook
 	e.dagPB.OutputOffsets = make([]uint32, fullColLen)
 	for i := range fullColLen {
 		e.dagPB.OutputOffsets[i] = uint32(i)
+	}
+	for i := range p.CommonHandleCols {
+		e.dagPB.OutputOffsets[is.HandleOffset()+i] = uint32(is.HandleColOffset(i))
 	}
 
 	ts := p.TablePlans[0].(*physicalop.PhysicalTableScan)
@@ -543,8 +546,8 @@ func buildIndexLookUpChecker(b *executorBuilder, p *physicalop.PhysicalIndexLook
 
 	e.checkIndexValue = &checkIndexValue{idxColTps: tps}
 
-	colNames := make([]string, 0, len(is.IdxCols))
-	for i := range is.IdxCols {
+	colNames := make([]string, 0, len(is.IdxCols)+len(is.IncludeCols))
+	for i := range len(is.IdxCols) + len(is.IncludeCols) {
 		colNames = append(colNames, is.Columns[i].Name.L)
 	}
 	if cols, missingColOffset := table.FindColumns(e.table.Cols(), colNames, true); missingColOffset >= 0 {
@@ -676,7 +679,8 @@ func (b *executorBuilder) buildRecoverIndex(v *plannercore.RecoverIndex) exec.Ex
 			hasGenedColOrPartialIndex = true
 		}
 	}
-	if index.Meta().HasCondition() {
+	// The included columns are read like the partial index condition: from the complete row.
+	if index.Meta().HasCondition() || index.Meta().HasIncludeColumns() {
 		hasGenedColOrPartialIndex = true
 	}
 	cols := buildIdxColsConcatHandleCols(tblInfo, index.Meta(), hasGenedColOrPartialIndex)
@@ -755,11 +759,49 @@ func (b *executorBuilder) buildCleanupIndex(v *plannercore.CleanupIndex) exec.Ex
 		physicalID:   t.Meta().ID,
 		batchSize:    20000,
 	}
-	e.handleCols = buildHandleColsForExec(tblInfo, e.columns)
+	if index.Meta().HasIncludeColumns() && tblInfo.IsCommonHandle {
+		e.columns, e.handleCols = buildCleanupColsForIncludeIndex(tblInfo, index.Meta())
+	} else {
+		e.handleCols = buildHandleColsForExec(tblInfo, e.columns)
+	}
 	if e.index.Meta().Global {
 		e.columns = append(e.columns, model.NewExtraPhysTblIDColInfo())
 	}
 	return e
+}
+
+// buildCleanupColsForIncludeIndex returns the columns to scan from an index with included columns
+// on a table with a common handle, and the handle columns to build the handle from them. The scan
+// returns the key columns, the primary key strings that the entry stores, and the handle. The
+// strings in the handle are only collation keys, so the handle is built from the stored ones.
+func buildCleanupColsForIncludeIndex(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) ([]*model.ColumnInfo, plannerutil.HandleCols) {
+	columns := make([]*model.ColumnInfo, 0, indexInfo.EntryColumnCount())
+	for _, idxCol := range indexInfo.Columns {
+		columns = append(columns, tblInfo.Columns[idxCol.Offset])
+	}
+	pkIdx := tables.FindPrimaryIndex(tblInfo)
+	tblCols := make([]*expression.Column, len(tblInfo.Columns))
+	for i, c := range tblInfo.Columns {
+		tblCols[i] = &expression.Column{RetType: &c.FieldType, ID: c.ID, Index: -1}
+	}
+	for _, pkCol := range pkIdx.Columns {
+		if slices.ContainsFunc(indexInfo.IncludeColumns, func(c *model.IndexColumn) bool { return c.Offset == pkCol.Offset }) {
+			tblCols[pkCol.Offset].Index = len(columns)
+			columns = append(columns, tblInfo.Columns[pkCol.Offset])
+		}
+	}
+	for _, pkCol := range pkIdx.Columns {
+		if col := tblCols[pkCol.Offset]; col.Index == -1 {
+			col.Index = len(columns)
+			for i, idxCol := range indexInfo.Columns {
+				if idxCol.Offset == pkCol.Offset && idxCol.Length == types.UnspecifiedLength {
+					col.Index = i
+				}
+			}
+		}
+		columns = append(columns, tblInfo.Columns[pkCol.Offset])
+	}
+	return columns, plannerutil.NewCommonHandleCols(tblInfo, pkIdx, tblCols)
 }
 
 func (b *executorBuilder) buildCheckIndexRange(v *plannercore.CheckIndexRange) exec.Executor {
@@ -4929,6 +4971,7 @@ func buildNoRangeIndexReader(b *executorBuilder, v *physicalop.PhysicalIndexRead
 		corColInFilter:             b.corColInDistPlan(v.IndexPlans),
 		corColInAccess:             b.corColInAccess(v.IndexPlans[0]),
 		idxCols:                    is.IdxCols,
+		includeCols:                is.IncludeCols,
 		colLens:                    is.IdxColLens,
 		plans:                      v.IndexPlans,
 		outputColumns:              v.OutputColumns,
@@ -5015,14 +5058,14 @@ func buildTableReq(b *executorBuilder, schemaLen int, plans []base.PhysicalPlan)
 	return tableReq, tbl, err
 }
 
-func buildIndexLookUpPushDownDAGReq(ctx sessionctx.Context, columns []*model.IndexColumn, handleLen int, plans []base.PhysicalPlan, planUnNatureOrders map[int]int) (dagReq *tipb.DAGRequest, err error) {
+func buildIndexLookUpPushDownDAGReq(ctx sessionctx.Context, handleLen int, plans []base.PhysicalPlan, planUnNatureOrders map[int]int) (dagReq *tipb.DAGRequest, err error) {
 	indexReq, err := builder.ConstructDAGReqForUnNatureOrderPlans(ctx, plans, planUnNatureOrders, kv.TiKV)
 	if err != nil {
 		return nil, err
 	}
 
 	idxScan := plans[0].(*physicalop.PhysicalIndexScan)
-	intermediateOutputOffsets, err := buildIndexScanOutputOffsets(idxScan, columns, handleLen)
+	intermediateOutputOffsets, err := buildIndexScanOutputOffsets(idxScan, handleLen)
 	if err != nil {
 		return nil, err
 	}
@@ -5057,14 +5100,14 @@ func buildIndexLookUpPushDownDAGReq(ctx sessionctx.Context, columns []*model.Ind
 }
 
 // buildIndexReq is designed to create a DAG for index request.
-func buildIndexReq(ctx sessionctx.Context, columns []*model.IndexColumn, handleLen int, plans []base.PhysicalPlan) (dagReq *tipb.DAGRequest, err error) {
+func buildIndexReq(ctx sessionctx.Context, handleLen int, plans []base.PhysicalPlan) (dagReq *tipb.DAGRequest, err error) {
 	indexReq, err := builder.ConstructDAGReq(ctx, plans, kv.TiKV)
 	if err != nil {
 		return nil, err
 	}
 
 	idxScan := plans[0].(*physicalop.PhysicalIndexScan)
-	outputOffsets, err := buildIndexScanOutputOffsets(idxScan, columns, handleLen)
+	outputOffsets, err := buildIndexScanOutputOffsets(idxScan, handleLen)
 	if err != nil {
 		return nil, err
 	}
@@ -5075,7 +5118,7 @@ func buildIndexReq(ctx sessionctx.Context, columns []*model.IndexColumn, handleL
 // buildIndexReqOutputOffsets builds the output offsets for indexScan rows
 // If len(ByItems) != 0 means index request should return related columns
 // to sort result rows in TiDB side for partition tables.
-func buildIndexScanOutputOffsets(p *physicalop.PhysicalIndexScan, columns []*model.IndexColumn, handleLen int) ([]uint32, error) {
+func buildIndexScanOutputOffsets(p *physicalop.PhysicalIndexScan, handleLen int) ([]uint32, error) {
 	estCap := len(p.ByItems) + handleLen
 	needExtraOutputCol := p.NeedExtraOutputCol()
 	if needExtraOutputCol {
@@ -5105,12 +5148,12 @@ func buildIndexScanOutputOffsets(p *physicalop.PhysicalIndexScan, columns []*mod
 	}
 
 	for i := range handleLen {
-		outputOffsets = append(outputOffsets, uint32(len(columns)+i))
+		outputOffsets = append(outputOffsets, uint32(p.HandleColOffset(i)))
 	}
 
 	if needExtraOutputCol {
 		// need add one more column for pid or physical table id
-		outputOffsets = append(outputOffsets, uint32(len(columns)+handleLen))
+		outputOffsets = append(outputOffsets, uint32(p.HandleOffset()+handleLen))
 	}
 	return outputOffsets, nil
 }
@@ -5127,9 +5170,9 @@ func buildNoRangeIndexLookUpReader(b *executorBuilder, v *physicalop.PhysicalInd
 	var indexReq *tipb.DAGRequest
 	var err error
 	if v.IndexLookUpPushDown {
-		indexReq, err = buildIndexLookUpPushDownDAGReq(b.sctx, is.Index.Columns, handleLen, v.IndexPlans, v.IndexPlansUnNatureOrders)
+		indexReq, err = buildIndexLookUpPushDownDAGReq(b.sctx, handleLen, v.IndexPlans, v.IndexPlansUnNatureOrders)
 	} else {
-		indexReq, err = buildIndexReq(b.sctx, is.Index.Columns, handleLen, v.IndexPlans)
+		indexReq, err = buildIndexReq(b.sctx, handleLen, v.IndexPlans)
 	}
 	if err != nil {
 		return nil, err
@@ -5278,7 +5321,7 @@ func buildNoRangeIndexMergeReader(b *executorBuilder, v *physicalop.PhysicalInde
 		var err error
 
 		if is, ok := v.PartialPlans[i][0].(*physicalop.PhysicalIndexScan); ok {
-			tempReq, err = buildIndexReq(b.sctx, is.Index.Columns, ts.HandleCols.NumCols(), v.PartialPlans[i])
+			tempReq, err = buildIndexReq(b.sctx, ts.HandleCols.NumCols(), v.PartialPlans[i])
 			descs = append(descs, is.Desc)
 			indexes = append(indexes, is.Index)
 			if is.Index.Global {

@@ -1,0 +1,162 @@
+drop table if exists t, t2;
+create table t (id int primary key, a int, b varchar(20), c int, d json, v int as (c + 1) virtual, s int as (c + 2) stored,
+key ia(a) include (b, c), unique key ub(b) include (`d`), key iall(a) include (*) comment 'all' invisible);
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` varchar(20) DEFAULT NULL,
+  `c` int DEFAULT NULL,
+  `d` json DEFAULT NULL,
+  `v` int GENERATED ALWAYS AS (`c` + 1) VIRTUAL,
+  `s` int GENERATED ALWAYS AS (`c` + 2) STORED,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,
+  KEY `ia` (`a`) /*T![include_index] INCLUDE (`b`,`c`) */,
+  UNIQUE KEY `ub` (`b`) /*T![include_index] INCLUDE (`d`) */,
+  KEY `iall` (`a`) /*T![include_index] INCLUDE (*) */ /*!80000 INVISIBLE */ COMMENT 'all'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select index_name, seq_in_index, column_name from information_schema.statistics where table_schema = database() and table_name = 't' order by index_name, seq_in_index;
+index_name	seq_in_index	column_name
+PRIMARY	1	id
+ia	1	a
+iall	1	a
+ub	1	b
+alter table t add key iv(a) include (v, s);
+create index ip on t (a) include (c) where c > 1;
+create table t2 like t;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` varchar(20) DEFAULT NULL,
+  `c` int DEFAULT NULL,
+  `d` json DEFAULT NULL,
+  `v` int GENERATED ALWAYS AS (`c` + 1) VIRTUAL,
+  `s` int GENERATED ALWAYS AS (`c` + 2) STORED,
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,
+  KEY `ia` (`a`) /*T![include_index] INCLUDE (`b`,`c`) */,
+  UNIQUE KEY `ub` (`b`) /*T![include_index] INCLUDE (`d`) */,
+  KEY `iall` (`a`) /*T![include_index] INCLUDE (*) */ /*!80000 INVISIBLE */ COMMENT 'all',
+  KEY `iv` (`a`) /*T![include_index] INCLUDE (`v`,`s`) */,
+  KEY `ip` (`a`) /*T![include_index] INCLUDE (`c`) */ WHERE `c` > 1
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t add key e(a) include (x);
+Error 1072 (42000): Key column 'x' doesn't exist in table
+alter table t add key e(a) include (b, b);
+Error 1060 (42S21): Duplicate column name 'b'
+alter table t add key e(a) include (a);
+Error 1060 (42S21): Duplicate column name 'a'
+create table e (id int, a int, primary key (id) include (a));
+Error 8200 (HY000): Unsupported INCLUDE columns in a primary key
+create table e (id int, a json, b int, key e((cast(a as signed array))) include (b));
+Error 8200 (HY000): Unsupported INCLUDE columns in a multi-valued index
+alter table t add key e(a) include ();
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 37 near ")" 
+alter table t add key e(a) include (b(2));
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 38 near "(2))" 
+alter table t drop index iv;
+alter table t drop index ip;
+alter table t drop column b;
+Error 8200 (HY000): can't drop column b included in index ia
+drop table if exists t, t2;
+create table t (id int primary key, a int, b int, c int, d varchar(200), key k(a), key inc(a) include (b), key wide(a) include (*));
+insert into t values (1, 1, 1, 1, 'x'), (2, 1, 2, 2, 'y'), (3, 2, null, null, null);
+explain format='brief' select id from t where a = 1;
+id	estRows	task	access object	operator info
+IndexReader	10.00	root		index:Projection
+└─Projection	10.00	cop[tikv]		ddl__include_index.t.id
+  └─IndexRangeScan	10.00	cop[tikv]	table:t, index:k(a)	range:[1,1], keep order:false, stats:pseudo
+explain format='brief' select b from t where a = 1;
+id	estRows	task	access object	operator info
+IndexReader	10.00	root		index:Projection
+└─Projection	10.00	cop[tikv]		ddl__include_index.t.b
+  └─IndexRangeScan	10.00	cop[tikv]	table:t, index:inc(a)	range:[1,1], keep order:false, stats:pseudo
+explain format='brief' select * from t where a = 1;
+id	estRows	task	access object	operator info
+IndexReader	10.00	root		index:IndexRangeScan
+└─IndexRangeScan	10.00	cop[tikv]	table:t, index:wide(a)	range:[1,1], keep order:false, stats:pseudo
+explain format='brief' select b from t where a = 1 and b = 2;
+id	estRows	task	access object	operator info
+IndexReader	1.00	root		index:Projection
+└─Projection	1.00	cop[tikv]		ddl__include_index.t.b
+  └─Selection	1.00	cop[tikv]		eq(ddl__include_index.t.b, 2)
+    └─IndexRangeScan	10.00	cop[tikv]	table:t, index:inc(a)	range:[1,1], keep order:false, stats:pseudo
+explain format='brief' select * from t use index(inc) where a = 1 and b = 2;
+id	estRows	task	access object	operator info
+IndexLookUp	1.00	root		
+├─Selection(Build)	1.00	cop[tikv]		eq(ddl__include_index.t.b, 2)
+│ └─IndexRangeScan	10.00	cop[tikv]	table:t, index:inc(a)	range:[1,1], keep order:false, stats:pseudo
+└─TableRowIDScan(Probe)	1.00	cop[tikv]	table:t	keep order:false, stats:pseudo
+explain format='brief' select a, b from t use index(inc) order by a limit 1;
+id	estRows	task	access object	operator info
+Limit	1.00	root		offset:0, count:1
+└─IndexReader	1.00	root		index:Limit
+  └─Limit	1.00	cop[tikv]		offset:0, count:1
+    └─IndexFullScan	1.00	cop[tikv]	table:t, index:inc(a)	keep order:true, stats:pseudo
+explain format='brief' select a, b from t use index(inc) where a = 1 order by b limit 1;
+id	estRows	task	access object	operator info
+TopN	1.00	root		ddl__include_index.t.b, offset:0, count:1
+└─IndexReader	1.00	root		index:TopN
+  └─TopN	1.00	cop[tikv]		ddl__include_index.t.b, offset:0, count:1
+    └─IndexRangeScan	10.00	cop[tikv]	table:t, index:inc(a)	range:[1,1], keep order:false, stats:pseudo
+select * from t use index(wide) where a = 1;
+id	a	b	c	d
+1	1	1	1	x
+2	1	2	2	y
+select * from t use index(inc) where a = 1 and b = 2;
+id	a	b	c	d
+2	1	2	2	y
+select a, b from t use index(inc) where a = 1 order by b desc limit 1;
+a	b
+1	2
+alter table t add column e int default 7;
+alter table t alter column e set default 8;
+insert into t (id, a) values (4, 1);
+update t set e = 9 where id = 2;
+explain format='brief' select * from t use index(wide) where a = 1;
+id	estRows	task	access object	operator info
+IndexReader	10.00	root		index:IndexRangeScan
+└─IndexRangeScan	10.00	cop[tikv]	table:t, index:wide(a)	range:[1,1], keep order:false, stats:pseudo
+select * from t use index(wide) where a = 1;
+id	a	b	c	d	e
+1	1	1	1	x	7
+2	1	2	2	y	9
+4	1	NULL	NULL	NULL	8
+select id, e from t use index(wide) where a = 1 and e = 7;
+id	e
+1	7
+alter table t modify column b varchar(10), rename column c to cc;
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` varchar(10) DEFAULT NULL,
+  `cc` int DEFAULT NULL,
+  `d` varchar(200) DEFAULT NULL,
+  `e` int DEFAULT '8',
+  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,
+  KEY `k` (`a`),
+  KEY `inc` (`a`) /*T![include_index] INCLUDE (`b`) */,
+  KEY `wide` (`a`) /*T![include_index] INCLUDE (*) */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from t use index(wide) where a = 1;
+id	a	b	cc	d	e
+1	1	1	1	x	7
+2	1	2	2	y	9
+4	1	NULL	NULL	NULL	8
+select a, b from t use index(inc) where a = 1;
+a	b
+1	NULL
+1	1
+1	2
+alter table t drop column d;
+select * from t use index(wide) where a = 1;
+id	a	b	cc	e
+1	1	1	1	7
+2	1	2	2	9
+4	1	NULL	NULL	8
+admin check table t;
+drop table t;

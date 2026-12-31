@@ -548,6 +548,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	immediate                  "IMMEDIATE"
 	importKwd                  "IMPORT"
 	imports                    "IMPORTS"
+	include                    "INCLUDE"
 	increment                  "INCREMENT"
 	incremental                "INCREMENTAL"
 	indexes                    "INDEXES"
@@ -7937,6 +7938,8 @@ IndexOptionList:
 				opt1.SecondaryEngineAttr = opt2.SecondaryEngineAttr
 			} else if opt2.Condition != nil {
 				opt1.Condition = opt2.Condition
+			} else if opt2.Include != nil {
+				opt1.Include = opt2.Include
 			}
 			$$ = opt1
 		}
@@ -8025,6 +8028,18 @@ IndexOption:
 	{
 		$$ = &ast.IndexOption{
 			Condition: $2.(ast.ExprNode),
+		}
+	}
+|	"INCLUDE" '(' IdentList ')'
+	{
+		$$ = &ast.IndexOption{
+			Include: &ast.IndexInclude{Columns: $3.([]ast.CIStr)},
+		}
+	}
+|	"INCLUDE" '(' '*' ')'
+	{
+		$$ = &ast.IndexOption{
+			Include: &ast.IndexInclude{All: true},
 		}
 	}
 
@@ -8448,6 +8463,7 @@ UnReservedKeyword:
 |	"NEVER"
 |	"EXPIRE"
 |	"ACCOUNT"
+|	"INCLUDE"
 |	"INCREMENTAL"
 |	"CPU"
 |	"MEMBER"

@@ -1,0 +1,422 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package includeindex
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
+	lightningkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
+	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/rowcodec"
+	"github.com/stretchr/testify/require"
+)
+
+func newKit(t *testing.T) (*testkit.TestKit, kv.Storage) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	return tk, store
+}
+
+func getTable(t *testing.T, tk *testkit.TestKit, name string) table.Table {
+	tbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(name))
+	require.NoError(t, err)
+	return tbl
+}
+
+func TestIncludeIndexRecoverAndCleanup(t *testing.T) {
+	tk, store := newKit(t)
+	for _, pk := range []string{
+		"id int primary key, k varchar(10) collate utf8mb4_general_ci",
+		"id int, k varchar(10) collate utf8mb4_general_ci primary key clustered",
+		"id int, k varchar(10) collate utf8mb4_general_ci, primary key (id, k) clustered",
+		"id int, k varchar(10) collate utf8mb4_general_ci",
+	} {
+		for _, idx := range []string{"index i(a) include (*)", "index i(a, id) include (b)", "unique index i(a, k) include (b, c)", "index i(b(1), k) include (b)"} {
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (" + pk + ", a int, b varchar(10) collate utf8mb4_general_ci, c int, " + idx + ")")
+			tk.MustExec("insert into t values (1, 'K1', 1, 'Bb', 1), (2, 'k2', 2, 'B', 2), (3, 'K3', 3, null, 3)")
+			tbl := getTable(t, tk, "t")
+			info := tbl.Meta()
+			idxPrefix := tablecodec.EncodeTableIndexPrefix(info.ID, info.FindIndexByName("i").ID)
+			deleteOne := func(prefix kv.Key) {
+				txn, err := store.Begin()
+				require.NoError(t, err)
+				it, err := txn.Iter(prefix, prefix.PrefixNext())
+				require.NoError(t, err)
+				require.True(t, it.Valid())
+				require.NoError(t, txn.Delete(it.Key().Clone()))
+				require.NoError(t, txn.Commit(context.Background()))
+			}
+			deleteOne(idxPrefix)
+			require.Error(t, tk.ExecToErr("admin check table t"), pk+idx)
+			tk.MustQuery("admin recover index t i").Check(testkit.Rows("1 3"))
+			tk.MustExec("admin check table t")
+			deleteOne(tablecodec.GenTableRecordPrefix(info.ID))
+			require.Error(t, tk.ExecToErr("admin check table t"), pk+idx)
+			tk.MustQuery("admin cleanup index t i").Check(testkit.Rows("1"))
+			tk.MustExec("admin check table t")
+		}
+	}
+}
+
+func TestIncludeIndexExchangePartition(t *testing.T) {
+	tk, _ := newKit(t)
+	cols := "id int primary key, a int, index i(a) include (*)"
+	tk.MustExec("create table pt (" + cols + ") partition by range (id) (partition p0 values less than (100), partition p1 values less than (200))")
+	tk.MustExec("create table nt (" + cols + ")")
+	tk.MustExec("insert into pt values (1, 1), (101, 1)")
+	tk.MustExec("insert into nt values (2, 1)")
+	tk.MustExec("alter table pt add column c int default 7")
+	tk.MustExec("alter table nt add column c int default 7")
+	tk.MustExec("alter table pt exchange partition p0 with table nt")
+	for _, tbl := range []string{"pt", "nt"} {
+		requireIndexOnly(tk, t, tbl, "i", "*", "a = 1")
+		tk.MustExec("admin check table " + tbl)
+	}
+	tk.MustQuery("select id, c from pt use index(i) where a = 1").Sort().Check(testkit.Rows("101 7", "2 7"))
+
+	tk.MustExec("create table n2 (id int primary key, a int, c int default 7, index i(a) include (c))")
+	tk.MustGetErrCode("alter table pt exchange partition p0 with table n2", 1736)
+	tk.MustExec("create table n3 (id int primary key, a int, c int default 7, index i(a))")
+	tk.MustGetErrCode("alter table pt exchange partition p0 with table n3", 1736)
+
+	// Only the entries of one of the tables can miss c.
+	tk.MustExec("create table n4 (id int primary key, a int, c int default 7, index i(a) include (*))")
+	tk.MustExec("insert into n4 values (3, 1, 8)")
+	tk.MustExec("alter table pt exchange partition p0 with table n4")
+	info := getTable(t, tk, "n4").Meta()
+	require.True(t, info.Indices[0].IncludeColumns[1].AddedLater)
+
+	tk.MustExec("alter table pt reorganize partition p0, p1 into (partition q values less than (300))")
+	requireIndexOnly(tk, t, "pt", "i", "*", "a = 1")
+	tk.MustExec("admin check table pt")
+	tk.MustExec("alter table pt remove partitioning")
+	requireIndexOnly(tk, t, "pt", "i", "*", "a = 1")
+	tk.MustExec("alter table pt partition by hash(id) partitions 3")
+	requireIndexOnly(tk, t, "pt", "i", "*", "a = 1")
+	tk.MustExec("alter table pt add unique index g(a, id) include (c) global")
+	requireIndexOnly(tk, t, "pt", "g", "*", "a = 1")
+	tk.MustExec("alter table pt truncate partition p1")
+	requireIndexOnly(tk, t, "pt", "g", "*", "a = 1")
+	tk.MustExec("admin check table pt")
+}
+
+func TestIncludeIndexGeneratedAndPartialAndExpression(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("create table t (id int primary key, a int, b int, v int as (a + b) virtual, s int as (a * b) stored, j json, key iv(a) include (v, s), key ip(a) include (b) where b > 1, key ie((a + 1)) include (b))")
+	tk.MustExec("insert into t (id, a, b, j) values (1, 1, 1, '[1,2]'), (2, 1, 2, '[2]'), (3, null, 3, null)")
+	tk.MustExec("update t set b = 5 where id = 1")
+	requireIndexOnly(tk, t, "t", "iv", "id, a, v, s", "a = 1")
+	requireIndexOnly(tk, t, "t", "ip", "id, a, b", "a = 1 and b > 1")
+	tk.MustQuery("select id, b from t use index(ie) where a + 1 = 2").Sort().Check(testkit.Rows("1 5", "2 2"))
+	tk.MustContainErrMsg("alter table t add index im((cast(j as signed array)), a) include (b)", "multi-valued index")
+	tk.MustExec("admin check table t")
+	require.Error(t, tk.ExecToErr("alter table t modify column v bigint as (a + b + 1) virtual"))
+	require.Error(t, tk.ExecToErr("alter table t modify column v bigint as (a + b) virtual"))
+	tk.MustExec("delete from t where id = 2")
+	tk.MustExec("admin check table t")
+}
+
+func TestIncludeIndexMisc(t *testing.T) {
+	tk, _ := newKit(t)
+	// Multi-schema change that adds a column together with an index that includes it.
+	tk.MustExec("create table t (id int primary key, a int, b int)")
+	tk.MustExec("insert into t values (1, 1, 1), (2, 1, 2)")
+	tk.MustExec("alter table t add column c int default 3, add index i(a) include (c), rename column b to bb, add index j(a) include (*)")
+	requireIndexOnly(tk, t, "t", "i", "id, a, c", "a = 1")
+	requireIndexOnly(tk, t, "t", "j", "*", "a = 1")
+	tk.MustExec("admin check table t")
+
+	// SHOW CREATE TABLE round trip, CREATE TABLE LIKE.
+	ddl := tk.MustQuery("show create table t").Rows()[0][1].(string)
+	require.Contains(t, ddl, "/*T![include_index] INCLUDE (`c`) */")
+	require.Contains(t, ddl, "/*T![include_index] INCLUDE (*) */")
+	tk.MustExec("create table t2 like t")
+	tk.MustExec("drop table t")
+	tk.MustExec(ddl)
+	require.Equal(t, ddl, tk.MustQuery("show create table t").Rows()[0][1])
+	tk.MustExec("insert into t values (1, 1, 1, 1), (2, 1, 2, 2)")
+	tk.MustExec("insert into t2 select * from t")
+	requireIndexOnly(tk, t, "t2", "j", "*", "a = 1")
+
+	// Aggregation that reads one included column.
+	tk.MustExec("insert into t values (9, 1, null, null)")
+	for _, agg := range []string{"count(c)", "count(bb)", "count(*)", "sum(c)", "max(c)"} {
+		requireIndexOnly(tk, t, "t", "j", agg, "a = 1")
+		requireIndexOnly(tk, t, "t", "j", agg, "true")
+	}
+	tk.MustExec("delete from t where id = 9")
+
+	// Prepared plan cache.
+	tk.MustExec("prepare s from 'select c from t use index(i) where a = ? and c > ?'")
+	tk.MustExec("set @a = 1, @c = 1, @d = 0")
+	tk.MustQuery("execute s using @a, @c").Check(testkit.Rows("2"))
+	tk.MustQuery("execute s using @a, @d").Sort().Check(testkit.Rows("1", "2"))
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+
+	// ON DUPLICATE KEY UPDATE, REPLACE, INSERT IGNORE on a unique index.
+	tk.MustExec("create table u (id int primary key, a int, b int, unique index i(a) include (b))")
+	tk.MustExec("insert into u values (1, 1, 1), (2, 2, 2), (3, null, 3), (4, null, 4)")
+	tk.MustGetErrMsg("insert into u values (5, 1, 9)", "[kv:1062]Duplicate entry '1' for key 'u.i'")
+	tk.MustExec("insert into u values (5, 1, 9) on duplicate key update b = 9")
+	tk.MustExec("insert ignore into u values (6, 2, 9)")
+	tk.MustExec("replace into u values (7, 2, 7)")
+	requireIndexOnly(tk, t, "u", "i", "*", "a >= 1 or a is null")
+	tk.MustQuery("select a, b from u where a = 2").Check(testkit.Rows("2 7"))
+	tk.MustQuery("select b from u where a in (1, 2)").Sort().Check(testkit.Rows("7", "9"))
+	tk.MustExec("admin check table u")
+
+	// Pessimistic transaction with uncommitted data, index join and index merge.
+	tk.MustExec("begin pessimistic")
+	tk.MustExec("insert into u values (8, 8, 8)")
+	tk.MustExec("update u set b = 10 where a = 1")
+	tk.MustExec("delete from u where a = 2")
+	requireIndexOnly(tk, t, "u", "i", "a, b", "a >= 1")
+	tk.MustQuery("select /*+ inl_join(u) */ t.id, u.b from t join u on t.id = u.a").Sort().Check(testkit.Rows("1 10"))
+	tk.MustQuery("select /*+ inl_hash_join(u) */ t.id, u.b from t join u on t.id = u.a").Sort().Check(testkit.Rows("1 10"))
+	tk.MustExec("commit")
+	tk.MustExec("admin check table u")
+	tk.MustExec("alter table u add index ib(b)")
+	tk.MustQuery("select /*+ use_index_merge(u, i, ib) */ id, b from u where a = 1 or b = 8").Sort().Check(testkit.Rows("1 10", "8 8"))
+
+	// Temporary tables and cached tables.
+	for _, tp := range []string{"temporary table tmp", "global temporary table gt"} {
+		opt := ""
+		if tp[0] == 'g' {
+			opt = " on commit delete rows"
+		}
+		name := tp[len(tp)-3:]
+		if tp[0] == 'g' {
+			name = "gt"
+		}
+		tk.MustExec("create " + tp + " (id int primary key, a int, b int, index i(a) include (b))" + opt)
+		tk.MustExec("begin")
+		tk.MustExec("insert into " + name + " values (1, 1, 1), (2, 1, 2)")
+		tk.MustExec("update " + name + " set b = 3 where id = 1")
+		requireIndexOnly(tk, t, name, "i", "*", "a = 1")
+		tk.MustExec("commit")
+	}
+	tk.MustExec("alter table u cache")
+	for range 3 {
+		tk.MustQuery("select a, b from u use index(i) where a = 1").Check(testkit.Rows("1 10"))
+	}
+	tk.MustExec("alter table u nocache")
+
+	// Statistics.
+	tk.MustExec("analyze table u")
+	tk.MustQuery("select a, b from u use index(i) where a = 1").Check(testkit.Rows("1 10"))
+
+	// Hypothetical index.
+	tk.MustExec("create table h (a int, b int, c int)")
+	tk.MustExec("create index hi on h(a) include (b)")
+	tk.MustExec("drop index hi on h")
+	tk.MustExec("create index hi type hypo on h(a) include (b)")
+	require.NotContains(t, tk.MustQuery("explain select b from h use index(hi) where a = 1").String(), "TableRowIDScan")
+
+	// Definitions that are rejected.
+	for _, s := range []string{
+		"create table e (a int, b int, primary key (a) include (b))",
+		"create table e (a int, b int, index i(a) include (x))",
+		"create table e (a int, b int, index i(a) include (a))",
+		"create table e (a int, b int, index i(a) include (b, b))",
+		"create table e (a int, b int, index i(a) include (b(3)))",
+	} {
+		require.Error(t, tk.ExecToErr(s), s)
+	}
+}
+
+// indexEntries returns the entries of an index without the prefix of the keys, which has the
+// table ID and the index ID.
+func indexEntries(t *testing.T, store kv.Storage, tbl table.Table, idxName string) (keys, values [][]byte) {
+	prefix := tablecodec.EncodeTableIndexPrefix(tbl.Meta().ID, tbl.Meta().FindIndexByName(idxName).ID)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, txn.Rollback()) }()
+	it, err := txn.Iter(prefix, prefix.PrefixNext())
+	require.NoError(t, err)
+	defer it.Close()
+	for it.Valid() {
+		keys = append(keys, bytes.Clone(it.Key()[len(prefix):]))
+		values = append(values, bytes.Clone(it.Value()))
+		require.NoError(t, it.Next())
+	}
+	return keys, values
+}
+
+// TestEntriesOfOtherIndexesUnchanged checks that the support of included columns does not change
+// the entries of the indexes without them. The digests were recorded before it was added.
+func TestEntriesOfOtherIndexesUnchanged(t *testing.T) {
+	tk, store := newKit(t)
+	for _, c := range []struct{ pk, digest string }{
+		{"primary key (id) clustered", "c65f1398c294062f"},
+		{"primary key (k) clustered", "e45a8f5e4e675296"},
+		{"primary key (id, k(2)) clustered", "2b342cb64e334d9c"},
+		{"primary key (id) nonclustered", "c65f1398c294062f"},
+	} {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int, k varchar(10) collate utf8mb4_general_ci, a int, b varchar(10) collate utf8mb4_general_ci, c varchar(10), d decimal(10, 2), " + c.pk +
+			", index i0(a), index i1(b), index i2(b(2), a), index i3(c, d), index i4(k), unique index i5(a), unique index i6(b, d), unique index i7(c(1), id), index i8((a + 1)), index i9(b, k, id))")
+		tk.MustExec("insert into t values (1, 'K1', 1, 'Bb ', 'C ', 1.5), (2, 'k2', 2, null, 'c', null), (3, 'K3', null, 'b', '', -3)")
+		tk.MustExec("update t set a = 5, d = 7 where id = 1")
+		h := sha256.New()
+		tbl := getTable(t, tk, "t")
+		for i := range 10 {
+			keys, values := indexEntries(t, store, tbl, fmt.Sprintf("i%d", i))
+			require.Len(t, keys, 3)
+			for j := range keys {
+				fmt.Fprintf(h, "%x %x\n", keys[j], values[j])
+			}
+		}
+		require.Equal(t, c.digest, fmt.Sprintf("%x", h.Sum(nil)[:8]), c.pk)
+	}
+}
+
+// TestIncludeIndexEntryLayout checks the parts of an entry that TiKV relies on.
+func TestIncludeIndexEntryLayout(t *testing.T) {
+	tk, store := newKit(t)
+	for _, c := range []struct {
+		pk         string
+		implicitPK bool
+	}{
+		{"primary key (id) clustered", false},
+		{"primary key (k) clustered", true},
+		{"primary key (id) nonclustered", false},
+	} {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int, k varchar(10) collate utf8mb4_general_ci, a int, b varchar(10) collate utf8mb4_general_ci, c int, " + c.pk +
+			", index n(a), index i(a) include (b, c), unique index u(a) include (b, c))")
+		tk.MustExec("insert into t values (1, 'K1', 1, 'Bb', 9)")
+		tbl := getTable(t, tk, "t")
+		plainKeys, _ := indexEntries(t, store, tbl, "n")
+		for _, name := range []string{"i", "u"} {
+			keys, values := indexEntries(t, store, tbl, name)
+			if name == "i" {
+				require.Equal(t, plainKeys, keys)
+			}
+			seg := tablecodec.SplitIndexValue(values[0])
+			require.True(t, rowcodec.IsNewFormat(seg.RestoredValues))
+			if c.implicitPK {
+				require.NotEmpty(t, seg.CommonHandle)
+			} else {
+				require.Len(t, seg.IntHandle, 8)
+			}
+			ids := []int64{3, 4, 5}
+			if c.implicitPK {
+				ids = append(ids, 2)
+			}
+			fts := make(map[int64]*types.FieldType)
+			for _, col := range tbl.Meta().Columns {
+				fts[col.ID] = &col.FieldType
+			}
+			row, err := tablecodec.DecodeRowToDatumMap(seg.RestoredValues, fts, time.UTC)
+			require.NoError(t, err)
+			require.Len(t, row, len(ids))
+			for _, id := range ids {
+				require.Contains(t, row, id)
+			}
+			datum := row[4]
+			require.Equal(t, "Bb", datum.GetString())
+		}
+	}
+}
+
+// TestIncludeIndexKeyDecoding checks the places that show an index key: only the key columns are part of it.
+func TestIncludeIndexKeyDecoding(t *testing.T) {
+	tk, store := newKit(t)
+	for _, pk := range []string{"primary key (id) clustered", "primary key (id, a) clustered", "primary key (id) nonclustered", "primary key (b) clustered"} {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int, a varchar(10) collate utf8mb4_general_ci, b varchar(10), c int, " + pk +
+			", unique index u(a(2)) include (*), index i(a) include (c))")
+		tk.MustExec("insert into t values (1, 'Abcd', 'x', 5)")
+		tk.MustExec("alter table t add column d int default 7")
+		tk.MustContainErrMsg("insert into t values (2, 'abxy', 'y', 6, 8)", "Duplicate entry 'ab' for key 't.u'")
+		// The conflict is found when the transaction is committed, and the old entry does not have d.
+		tk.MustExec("set tidb_constraint_check_in_place = 0")
+		tk.MustExec("begin optimistic")
+		tk.MustExec("insert into t values (2, 'abxy', 'y', 6, 8)")
+		tk.MustContainErrMsg("commit", "Duplicate entry 'ab' for key 't.u'")
+
+		tbl := getTable(t, tk, "t")
+		for _, name := range []string{"u", "i"} {
+			keys, values := indexEntries(t, store, tbl, name)
+			prefix := tablecodec.EncodeTableIndexPrefix(tbl.Meta().ID, tbl.Meta().FindIndexByName(name).ID)
+			for j := range keys {
+				key := append(prefix.Clone(), keys[j]...)
+				got := tk.MustQuery("select tidb_decode_key('" + key.String() + "')").Rows()[0][0].(string)
+				require.Contains(t, got, `"index_vals":{"a":`, got)
+				require.NotContains(t, got, `"c":`)
+				decoder, err := lightningkv.NewTableKVDecoder(tbl, "t", &encode.SessionOptions{}, log.L())
+				require.NoError(t, err)
+				h, err := decoder.DecodeHandleFromIndex(tbl.Meta().FindIndexByName(name), key, values[j])
+				require.NoError(t, err)
+				require.NotNil(t, h)
+			}
+		}
+
+		tk.MustExec("alter table t drop index u")
+		tk.MustExec("insert into t values (2, 'zz', 'y', 6, 8), (3, 'Zzz', 'z', 6, 8)")
+		for _, include := range []string{"", " include (*)", " include (a, c)"} {
+			tk.MustContainErrMsg("alter table t add unique index u2(a(2))"+include, "Duplicate entry 'zz' for key 't.u2'")
+		}
+	}
+}
+
+// TestIncludeAllWithoutOtherColumns checks the indexes that have no column to include at first, or
+// after DROP COLUMN. Their entries must stay readable when a column is added.
+func TestIncludeAllWithoutOtherColumns(t *testing.T) {
+	tk, _ := newKit(t)
+	for _, def := range []string{
+		"a int, b varchar(10)",
+		"a int, b varchar(10), primary key (a) nonclustered",
+		"a int, b varchar(10), primary key (b, a) clustered",
+		"a int, b varchar(10) collate utf8mb4_bin, primary key (b) clustered",
+	} {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (" + def + ", index i(a, b) include (*), unique index u(b, a) include (*))")
+		require.Empty(t, getTable(t, tk, "t").Meta().FindIndexByName("i").IncludeColumns)
+		tk.MustExec("insert into t values (1, 'x'), (2, 'Y ')")
+		check := func() {
+			tk.MustExec("admin check table t")
+			requireIndexOnly(tk, t, "t", "i", "*", "a > 0")
+			requireIndexOnly(tk, t, "t", "u", "*", "b > ''")
+		}
+		check()
+		tk.MustExec("alter table t add column c int default 7, add column d int")
+		check()
+		tk.MustQuery("select * from t use index(i) where a > 0").Sort().Check(testkit.Rows("1 x 7 <nil>", "2 Y  7 <nil>"))
+		tk.MustExec("insert into t values (3, 'z', 8, 9)")
+		tk.MustExec("alter table t drop column c, drop column d")
+		tk.MustExec("insert into t values (4, 'w')")
+		tk.MustExec("update t set b = 'xx' where a = 1")
+		check()
+		tk.MustExec("alter table t add column c varchar(10) default 'new'")
+		check()
+		tk.MustQuery("select distinct c from t use index(i) where a > 0").Check(testkit.Rows("new"))
+	}
+}

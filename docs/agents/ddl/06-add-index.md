@@ -25,6 +25,9 @@ Add index is a “normal” DDL action in terms of SQL surface, but the job args
 - Partial index predicate:
   - Build: `pkg/ddl/index.go:CheckAndBuildIndexConditionString`
   - Apply: `pkg/ddl/index.go:checkAndBuildIndexInfo` (restores `ConditionExprString` and builds `AffectColumn` before checking implicit primary-key visibility)
+- `INCLUDE (...)` columns (stored in the index value, never in the key):
+  - Build: `pkg/ddl/index.go:buildIncludeColumns`; `IndexInfo.Columns` keeps only key columns, `IndexInfo.EntryColumns` returns everything an entry stores.
+  - `INCLUDE (*)` indexes follow `ADD COLUMN` and `DROP COLUMN` without a backfill: `pkg/ddl/index.go:AddColumnToIncludeAllIndexes` and `RemoveColumnFromIncludeAllIndexes`. An entry that lacks such a column has the column's `OriginDefaultValue`.
 - Expression / generated-key indexes may introduce hidden columns:
   - Build: `pkg/ddl/executor.go:checkIndexNameAndColumns`
   - Publish: `pkg/ddl/index.go:moveAndUpdateHiddenColumnsToPublic` (done when moving `StateNone` → `StateDeleteOnly`)

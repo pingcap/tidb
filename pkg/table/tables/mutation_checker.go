@@ -264,9 +264,14 @@ func checkIndexKeys(
 			continue
 		}
 
+		// The included columns are only in the value, so they cannot be checked for a deletion.
+		entryCols := indexInfo.EntryColumns()
+		if len(value) == 0 {
+			entryCols = indexInfo.Columns
+		}
 		decodedIndexValues, err := tablecodec.DecodeIndexKVWithCollate(
 			useNewCollate,
-			m.key, value, len(indexInfo.Columns), tablecodec.HandleNotNeeded, rowColInfos,
+			m.key, value, len(entryCols), tablecodec.HandleNotNeeded, rowColInfos,
 		)
 		if err != nil {
 			return errors.Trace(err)
@@ -281,7 +286,7 @@ func checkIndexKeys(
 
 		loc := tc.Location()
 		for i, v := range decodedIndexValues {
-			fieldType := t.Columns[indexInfo.Columns[i].Offset].FieldType.ArrayType()
+			fieldType := t.Columns[entryCols[i].Offset].FieldType.ArrayType()
 			datum, err := tablecodec.DecodeColumnValue(v, fieldType, loc)
 			if err != nil {
 				return errors.Trace(err)
@@ -389,21 +394,22 @@ func compareIndexDataWithMVCache(
 	extraIndexLayout table.IndexRowLayoutOption,
 	mvElems *mvIndexSortedElems,
 ) error {
+	entryCols := indexInfo.EntryColumns()
 	for i := range indexData {
-		offsetInRow := indexInfo.Columns[i].Offset
+		offsetInRow := entryCols[i].Offset
 		if len(extraIndexLayout) > 0 {
 			offsetInRow = extraIndexLayout[i]
 		}
-		offsetInTable := indexInfo.Columns[i].Offset
+		offsetInTable := entryCols[i].Offset
 		decodedMutationDatum := indexData[i]
 		expectedDatum := input[offsetInRow]
 
 		tablecodec.TruncateIndexValue(
-			&expectedDatum, indexInfo.Columns[i],
+			&expectedDatum, entryCols[i],
 			cols[offsetInTable].ColumnInfo,
 		)
 		tablecodec.TruncateIndexValue(
-			&decodedMutationDatum, indexInfo.Columns[i],
+			&decodedMutationDatum, entryCols[i],
 			cols[offsetInTable].ColumnInfo,
 		)
 

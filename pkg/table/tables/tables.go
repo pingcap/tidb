@@ -582,7 +582,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 			continue
 		}
 		untouched := true
-		for _, ic := range idx.Meta().Columns {
+		for _, ic := range idx.Meta().EntryColumns() {
 			if !touched[ic.Offset] {
 				continue
 			}
@@ -619,7 +619,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 			continue
 		}
 		untouched := true
-		for _, ic := range idx.Meta().Columns {
+		for _, ic := range idx.Meta().EntryColumns() {
 			if !touched[ic.Offset] {
 				continue
 			}
@@ -1030,7 +1030,7 @@ func (t *TableCommon) addIndices(sctx table.MutateContext, recordID kv.Handle, r
 		rsData := TryGetHandleRestoredDataWrapper(t, r, nil, v.Meta())
 		if dupHandle, err := asIndex(v).create(sctx, txn, indexVals, recordID, rsData, false, opt); err != nil {
 			if kv.ErrKeyExists.Equal(err) {
-				colStrVals, err := genIndexKeyStrs(indexVals)
+				colStrVals, err := genIndexKeyStrs(indexVals[:len(v.Meta().Columns)])
 				if err != nil {
 					return nil, err
 				}
@@ -1319,7 +1319,7 @@ func (t *TableCommon) buildIndexForRow(ctx table.MutateContext, h kv.Handle, val
 		if kv.ErrKeyExists.Equal(err) {
 			// Make error message consistent with MySQL.
 			tablecodec.TruncateIndexValues(t.meta, idx.Meta(), vals)
-			colStrVals, err1 := genIndexKeyStrs(vals)
+			colStrVals, err1 := genIndexKeyStrs(vals[:len(idx.Meta().Columns)])
 			if err1 != nil {
 				// if genIndexKeyStrs failed, return the original error.
 				return err
@@ -1905,6 +1905,30 @@ func SetPBColumnsDefaultValue(ctx expression.BuildContext, pbColumns []*tipb.Col
 		err = ec.HandleError(err)
 		if err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// SetPBIncludeColumnsDefaultValue sets the default values of the columns that some index entries
+// do not have, see model.IndexColumn.AddedLater. TiKV reports an error for a missing column
+// without a default value, so NULL has to be sent explicitly.
+func SetPBIncludeColumnsDefaultValue(ctx expression.BuildContext, pbColumns []*tipb.ColumnInfo, columns []*model.ColumnInfo,
+	idxInfo *model.IndexInfo, tblInfo *model.TableInfo) error {
+	for _, idxCol := range idxInfo.IncludeColumns {
+		if !idxCol.AddedLater {
+			continue
+		}
+		for i, col := range columns {
+			if col.ID != tblInfo.Columns[idxCol.Offset].ID {
+				continue
+			}
+			if err := SetPBColumnsDefaultValue(ctx, pbColumns[i:i+1], columns[i:i+1]); err != nil {
+				return err
+			}
+			if len(pbColumns[i].DefaultVal) == 0 {
+				pbColumns[i].DefaultVal = []byte{codec.NilFlag}
+			}
 		}
 	}
 	return nil

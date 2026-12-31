@@ -70,6 +70,25 @@ type memIndexReader struct {
 	resultRows []types.Datum
 }
 
+// indexInfoForScan returns the index info whose included columns are exactly the ones read by
+// the index scan, so that the offsets in the scan schema match the decoded values.
+func indexInfoForScan(idxInfo *model.IndexInfo, tblInfo *model.TableInfo, includeCols []*expression.Column) *model.IndexInfo {
+	if !idxInfo.HasIncludeColumns() {
+		return idxInfo
+	}
+	scanIdx := *idxInfo
+	scanIdx.IncludeColumns = make([]*model.IndexColumn, 0, len(includeCols))
+	for _, col := range includeCols {
+		for _, idxCol := range idxInfo.IncludeColumns {
+			if tblInfo.Columns[idxCol.Offset].ID == col.ID {
+				scanIdx.IncludeColumns = append(scanIdx.IncludeColumns, idxCol)
+				break
+			}
+		}
+	}
+	return &scanIdx
+}
+
 func buildMemIndexReader(ctx context.Context, us *UnionScanExec, idxReader *IndexReaderExecutor) *memIndexReader {
 	defer tracing.StartRegion(ctx, "buildMemIndexReader").End()
 	kvRanges := idxReader.kvRanges
@@ -82,7 +101,7 @@ func buildMemIndexReader(ctx context.Context, us *UnionScanExec, idxReader *Inde
 	}
 	return &memIndexReader{
 		ctx:            us.Ctx(),
-		index:          idxReader.index,
+		index:          indexInfoForScan(idxReader.index, idxReader.table.Meta(), idxReader.includeCols),
 		table:          idxReader.table.Meta(),
 		kvRanges:       kvRanges,
 		conditions:     us.conditions,
@@ -113,6 +132,10 @@ func (m *memIndexReader) getMemRowsIter(ctx context.Context) (memRowsIter, error
 	}
 	tps := m.getTypes()
 	colInfos := tables.BuildRowcodecColInfoForIndexColumns(m.index, m.table)
+	// The entries of a cached table can be older than an included column.
+	if err := tables.FillMissingValForIndexColumns(m.ctx.GetExprCtx(), m.index, m.table, colInfos); err != nil {
+		return nil, errors.Trace(err)
+	}
 	colInfos = tables.TryAppendCommonHandleRowcodecColInfos(colInfos, m.table)
 	return &memRowsIterForIndex{
 		kvIter:         kvIter,
@@ -124,9 +147,9 @@ func (m *memIndexReader) getMemRowsIter(ctx context.Context) (memRowsIter, error
 }
 
 func (m *memIndexReader) getTypes() []*types.FieldType {
-	tps := make([]*types.FieldType, 0, len(m.index.Columns)+1)
+	tps := make([]*types.FieldType, 0, m.index.EntryColumnCount()+1)
 	cols := m.table.Columns
-	for _, col := range m.index.Columns {
+	for _, col := range m.index.EntryColumns() {
 		tps = append(tps, &cols[col.Offset].FieldType)
 	}
 	switch {
@@ -153,6 +176,10 @@ func (m *memIndexReader) getMemRows(ctx context.Context) ([][]types.Datum, error
 	defer tracing.StartRegion(ctx, "memIndexReader.getMemRows").End()
 	tps := m.getTypes()
 	colInfos := tables.BuildRowcodecColInfoForIndexColumns(m.index, m.table)
+	// The entries of a cached table can be older than an included column.
+	if err := tables.FillMissingValForIndexColumns(m.ctx.GetExprCtx(), m.index, m.table, colInfos); err != nil {
+		return nil, errors.Trace(err)
+	}
 	colInfos = tables.TryAppendCommonHandleRowcodecColInfos(colInfos, m.table)
 
 	mutableRow := chunk.MutRowFromTypes(m.retFieldTypes)
@@ -192,11 +219,11 @@ func (m *memIndexReader) getMemRows(ctx context.Context) ([][]types.Datum, error
 func (m *memIndexReader) decodeIndexKeyValue(key, value []byte, tps []*types.FieldType, colInfos []rowcodec.ColInfo) ([]types.Datum, error) {
 	hdStatus := tablecodec.HandleDefault
 	// `HandleIsUnsigned` only affects IntHandle which always has one column.
-	if mysql.HasUnsignedFlag(tps[len(m.index.Columns)].GetFlag()) {
+	if mysql.HasUnsignedFlag(tps[m.index.EntryColumnCount()].GetFlag()) {
 		hdStatus = tablecodec.HandleIsUnsigned
 	}
 
-	colsLen := len(m.index.Columns)
+	colsLen := m.index.EntryColumnCount()
 	if m.decodeBuff == nil {
 		m.decodeBuff = make([][]byte, colsLen, colsLen+len(colInfos))
 	} else {
@@ -711,7 +738,7 @@ type memIndexLookUpReader struct {
 func buildMemIndexLookUpReader(ctx context.Context, us *UnionScanExec, idxLookUpReader *IndexLookUpExecutor) *memIndexLookUpReader {
 	defer tracing.StartRegion(ctx, "buildMemIndexLookUpReader").End()
 
-	outputOffset := []int{len(idxLookUpReader.index.Columns)}
+	outputOffset := []int{idxLookUpReader.index.EntryColumnCount()}
 	memIdxReader := &memIndexReader{
 		ctx:            us.Ctx(),
 		index:          idxLookUpReader.index,
@@ -846,7 +873,7 @@ func buildMemIndexMergeReader(ctx context.Context, us *UnionScanExec, indexMerge
 				},
 			})
 		} else {
-			outputOffset := []int{len(indexMergeReader.indexes[i].Columns)}
+			outputOffset := []int{indexMergeReader.indexes[i].EntryColumnCount()}
 			memReaders = append(memReaders, &memIndexReader{
 				ctx:            us.Ctx(),
 				index:          indexMergeReader.indexes[i],

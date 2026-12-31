@@ -1,0 +1,34 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "includeindex_test",
+    timeout = "short",
+    srcs = [
+        "include_index_compat_test.go",
+        "include_index_test.go",
+        "main_test.go",
+    ],
+    flaky = True,
+    shard_count = 11,
+    deps = [
+        "//pkg/ddl",
+        "//pkg/domain",
+        "//pkg/kv",
+        "//pkg/lightning/backend/encode",
+        "//pkg/lightning/backend/kv",
+        "//pkg/lightning/log",
+        "//pkg/meta/autoid",
+        "//pkg/meta/model",
+        "//pkg/parser/ast",
+        "//pkg/table",
+        "//pkg/tablecodec",
+        "//pkg/testkit",
+        "//pkg/testkit/testfailpoint",
+        "//pkg/testkit/testsetup",
+        "//pkg/types",
+        "//pkg/util/rowcodec",
+        "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//tikv",
+        "@org_uber_go_goleak//:goleak",
+    ],
+)

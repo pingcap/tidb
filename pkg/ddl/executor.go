@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -3704,6 +3705,12 @@ func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *m
 				sourceIdxCol.Name.L != compatIdxCol.Name.L {
 				return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 			}
+		}
+		if sourceIdx.IncludeAll != compatIdx.IncludeAll ||
+			!slices.EqualFunc(sourceIdx.IncludeColumns, compatIdx.IncludeColumns, func(a, b *model.IndexColumn) bool {
+				return a.Name.L == b.Name.L && a.Implicit == b.Implicit
+			}) {
+			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		if sourceIdx.ID != compatIdx.ID {
 			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("index: %s", sourceIdx.Name))

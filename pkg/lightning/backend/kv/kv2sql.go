@@ -47,9 +47,8 @@ func (*TableKVDecoder) DecodeHandleFromRowKey(key []byte) (kv.Handle, error) {
 }
 
 // DecodeHandleFromIndex implements KVDecoder.DecodeHandleFromIndex.
-func (t *TableKVDecoder) DecodeHandleFromIndex(indexInfo *model.IndexInfo, key, value []byte) (kv.Handle, error) {
-	cols := tables.BuildRowcodecColInfoForIndexColumns(indexInfo, t.tbl.Meta())
-	return tablecodec.DecodeIndexHandle(key, value, len(cols))
+func (*TableKVDecoder) DecodeHandleFromIndex(indexInfo *model.IndexInfo, key, value []byte) (kv.Handle, error) {
+	return tablecodec.DecodeIndexHandle(key, value, len(indexInfo.Columns))
 }
 
 // DecodeRawRowData decodes raw row data into a datum slice and a (columnID:columnValue) map.

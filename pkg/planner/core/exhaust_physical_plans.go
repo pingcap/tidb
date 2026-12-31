@@ -1215,8 +1215,10 @@ func constructDS2IndexScanTask(
 	if cop.TablePlan != nil && ds.TableInfo.IsCommonHandle {
 		cop.CommonHandleCols = ds.CommonHandleCols
 	}
+	coveringCols, coveringLens := path.CoveringCols()
+	indexConds, tblConds := splitIndexFilterConditions(ds, filterConds, coveringCols, coveringLens)
+	is.SetIncludeCols(ds, path, cop.TablePlan != nil, indexConds)
 	is.InitSchema(append(path.FullIdxCols, ds.CommonHandleCols...), cop.TablePlan != nil)
-	indexConds, tblConds := splitIndexFilterConditions(ds, filterConds, path.FullIdxCols, path.FullIdxColLens)
 	// Only apply this gate to residual filters (not range builders) for IndexJoin probe side.
 	// Range-deriving predicates are decided earlier and remain unchanged.
 	pushDownIndexConds, rootTaskIndexConds := splitLargeInListFiltersForIndexJoinProbe(indexConds, indexJoinProbeSideLargeInNotInThreshold)

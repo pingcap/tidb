@@ -342,7 +342,7 @@ func (ds *DataSource) refreshSingleScanOfIndexPaths() {
 				len(path.PartialIndexPaths) > 0 || len(path.PartialAlternativeIndexPaths) > 0 {
 				continue
 			}
-			path.IsSingleScan = ds.IsSingleScan(path.FullIdxCols, path.FullIdxColLens)
+			path.IsSingleScan = ds.IsSingleScan(path.CoveringCols())
 		}
 	}
 }

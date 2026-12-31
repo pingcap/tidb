@@ -529,6 +529,10 @@ func TestTableString(t *testing.T) {
 			"CREATE TABLE tb (a VARCHAR(20)) CHARSET=binary COLLATE=binary",
 			"create table `tbl`(`a` varbinary(20)) collate binary",
 		},
+		{
+			"CREATE TABLE tb (a INT, b INT, C INT, INDEX i(a) INCLUDE (b, C), INDEX j(a) INCLUDE (*))",
+			"create table `tbl`(`a` int(11), `b` int(11), `c` int(11), key `i` (`a`) include (`b`,`c`), key `j` (`a`) include (*)) collate utf8mb4_bin",
+		},
 	}
 
 	for _, tc := range cases {

@@ -497,6 +497,13 @@ func (t *TableInfo) MoveColumnInfo(from, to int) {
 				affectedCol.Offset = newOffset
 			}
 		}
+
+		for _, includeCol := range idx.IncludeColumns {
+			newOffset, ok := updatedOffsets[includeCol.Offset]
+			if ok {
+				includeCol.Offset = newOffset
+			}
+		}
 	}
 
 	// Reconstruct the dependency column offsets.

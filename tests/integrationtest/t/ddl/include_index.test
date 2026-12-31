@@ -1,0 +1,67 @@
+# TestIncludeIndexDDL
+drop table if exists t, t2;
+create table t (id int primary key, a int, b varchar(20), c int, d json, v int as (c + 1) virtual, s int as (c + 2) stored,
+  key ia(a) include (b, c), unique key ub(b) include (`d`), key iall(a) include (*) comment 'all' invisible);
+show create table t;
+select index_name, seq_in_index, column_name from information_schema.statistics where table_schema = database() and table_name = 't' order by index_name, seq_in_index;
+alter table t add key iv(a) include (v, s);
+create index ip on t (a) include (c) where c > 1;
+create table t2 like t;
+show create table t2;
+
+# TestIncludeIndexErrors
+--error 1072
+alter table t add key e(a) include (x);
+--error 1060
+alter table t add key e(a) include (b, b);
+--error 1060
+alter table t add key e(a) include (a);
+--error 8200
+create table e (id int, a int, primary key (id) include (a));
+--error 8200
+create table e (id int, a json, b int, key e((cast(a as signed array))) include (b));
+--error 1064
+alter table t add key e(a) include ();
+--error 1064
+alter table t add key e(a) include (b(2));
+alter table t drop index iv;
+alter table t drop index ip;
+--error 8200
+alter table t drop column b;
+
+# TestIncludeIndexPlan
+drop table if exists t, t2;
+create table t (id int primary key, a int, b int, c int, d varchar(200), key k(a), key inc(a) include (b), key wide(a) include (*));
+insert into t values (1, 1, 1, 1, 'x'), (2, 1, 2, 2, 'y'), (3, 2, null, null, null);
+explain format='brief' select id from t where a = 1;
+explain format='brief' select b from t where a = 1;
+explain format='brief' select * from t where a = 1;
+explain format='brief' select b from t where a = 1 and b = 2;
+explain format='brief' select * from t use index(inc) where a = 1 and b = 2;
+explain format='brief' select a, b from t use index(inc) order by a limit 1;
+explain format='brief' select a, b from t use index(inc) where a = 1 order by b limit 1;
+--sorted_result
+select * from t use index(wide) where a = 1;
+select * from t use index(inc) where a = 1 and b = 2;
+select a, b from t use index(inc) where a = 1 order by b desc limit 1;
+
+# TestIncludeIndexAlterColumn
+alter table t add column e int default 7;
+alter table t alter column e set default 8;
+insert into t (id, a) values (4, 1);
+update t set e = 9 where id = 2;
+explain format='brief' select * from t use index(wide) where a = 1;
+--sorted_result
+select * from t use index(wide) where a = 1;
+select id, e from t use index(wide) where a = 1 and e = 7;
+alter table t modify column b varchar(10), rename column c to cc;
+show create table t;
+--sorted_result
+select * from t use index(wide) where a = 1;
+--sorted_result
+select a, b from t use index(inc) where a = 1;
+alter table t drop column d;
+--sorted_result
+select * from t use index(wide) where a = 1;
+admin check table t;
+drop table t;
