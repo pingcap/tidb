@@ -123,7 +123,9 @@ relay   three or more methods of an `impl`, and 60% of them, only call the metho
         of their name of one other value (`self.inner.next()`): Go embeds that
         value or hands it on. Give the trait a method that returns the value and
         default bodies that ask it (`Executor::base`), or drop the wrapper: one
-        that forgets a method answers with the trait's default. The key is the
+        that forgets a method answers with the trait's default. Also the methods
+        that only hand `self` to the free function of their name
+        (`executor::drop_table(self, …)`): the function is the method. The key is the
         type and the trait; the size, the number of methods.
 hidden  an `impl` keeps the default of a trait's method, which answers without
         `self` (none, zero, false), while its type has a field or a method of
@@ -916,11 +918,13 @@ RELAYED, RELAY_SHARE = 3, 0.6
 
 
 def relayed(name, body):
-    """The value whose method `name` this body calls with its own arguments, and nothing else."""
+    """The value whose method `name` this body calls with its own arguments, and nothing else;
+    `self` when it hands itself to the function `name`."""
     code = re.sub(r'\s+|\bmut\s|\.await\b', '', body)
     code = re.sub(rf"^\w+::{name}\(&?((?:mut)?self\.[\w.]+)(?:,|(?=\)))", rf"\1.{name}(", code)
+    code = re.sub(rf"^(?:\w+::)*{name}\(&?(?:mut)?self(?:,|(?=\)))", f"self.{name}(", code)
     to, call, rest = code.partition(f".{name}(")
-    if not call or not re.fullmatch(r'self\.[\w.()&?]*', to):
+    if not call or not re.fullmatch(r'self(?:\.[\w.()&?]*)?', to):
         return None
     end = shape.close("(" + rest, 0) - 1
     if not re.fullmatch(r'(?:&?\*?\w*(?:,|$))*', rest[:end - 1] if rest[end - 1:end] == ')' else rest[:end]):
@@ -929,7 +933,7 @@ def relayed(name, body):
     return to if re.fullmatch(r'(?:\?|;|\.(?:map_err|map)\([\w:]+\)|\.into\(\)|\.cloned\(\))?', after) else None
 
 
-def relays():
+def relays(interfaces):
     """(type and trait, number of methods, place) of the blocks that forward to one value."""
     for path, text, code in itertools.chain(sources(CRATES), sources(CLIENT)):
         for m in IMPL.finditer(code):
@@ -948,6 +952,9 @@ def relays():
             if calls and (most := max(calls.values())) >= max(RELAYED, RELAY_SHARE * given):
                 header = re.sub(r'\s+', ' ', m.group(0))
                 trait = implemented(header) if TRAIT_IMPL.match(header) else None
+                # Go's type has the interface's methods; here a block hands them to the type's own.
+                if calls["self"] == most and trait and trait.split("::")[-1].lower() in interfaces:
+                    continue
                 kind = re.match(r"(?:.*\bfor(?!\s*<))?.*?((?:\w+::)*\w+)\s*(?:<.*>)?\s*(?:where\b.*)?\{$", re.sub(r'^\s*(?:unsafe )?impl\b', '', header))
                 name = f"{path.split(os.sep)[0]}::{kind.group(1).split('::')[-1] if kind else re.sub(r'[^$]*', '', header)[:1] + 'type'}" + (f"/{trait}" if trait else "")
                 yield name, most, f"{path}:{code.count(chr(10), 0, m.start()) + 1}"
@@ -992,13 +999,18 @@ def hidden():
 GO_INTERFACE = re.compile(r'^\s*(?:type\s+)?(\w+)(?:\[[^\]\n]*\])?\s+interface\s*\{', re.M)
 
 
-def seams(tree):
-    """(trait, number of methods, place and fakes) of the traits that one product type and some fakes implement."""
+def go_interfaces(tree):
+    """The lower-case names of Go's interfaces."""
     interfaces = set()
     for root in (*go_parts(tree), *client_go(tree)):
         for path in shape.files(root, ".go", {"testdata"}):
             if not path.endswith("_test.go"):
                 interfaces.update(name.lower() for name in GO_INTERFACE.findall(shape.blank(shape.read(path), shape.GO_TOKEN)))
+    return interfaces
+
+
+def seams(interfaces):
+    """(trait, number of methods, place and fakes) of the traits that one product type and some fakes implement."""
     declared, real, alias = collections.defaultdict(list), collections.Counter(), {}
     for path, _, code in itertools.chain(sources(CRATES), sources(CLIENT)):
         alias.update((other, trait) for line in IMPORT.findall(code) for trait, other in re.findall(r'(\w+)\s+as\s+([A-Z]\w*)', line))
@@ -1904,12 +1916,13 @@ def copies(tree):
     for name, places in spare():
         found["spare", name] = len(places), " ".join(places)
 
-    for name, size, place in relays():
+    interfaces = go_interfaces(tree)
+    for name, size, place in relays(interfaces):
         size_so_far, where = found.get(("relay", name), (0, ""))
         found["relay", name] = size_so_far + size, f"{where} {place}".strip()
     for name, size, place in hidden():
         found["hidden", name] = size, place
-    for name, size, place in seams(tree):
+    for name, size, place in seams(interfaces):
         found["seam", name] = size, place
 
     for name, size, places in doubles():

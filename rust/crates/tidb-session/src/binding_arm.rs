@@ -180,15 +180,12 @@ impl Session {
         self.statement_keys_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-
-
     /// Go `SessionVars.GetCharsetInfo`'s first half.
     pub(crate) fn binding_charset(&self) -> String {
         self.vars
             .get_system("character_set_connection")
             .unwrap_or_else(|_| "utf8mb4".to_owned())
     }
-
 
     /// Go `SessionVars.GetCharsetInfo`'s second half.
     pub(crate) fn binding_collation(&self) -> String {

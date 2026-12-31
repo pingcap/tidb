@@ -508,6 +508,12 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         own = [("name", "self.0 + at"), ("size", "self.1 * at")]
         self.assertEqual(relay({"a/src/lib.rs": block(*calls)}), {"a::Outer/Store": 3})
         self.assertEqual(relay({"a/src/lib.rs": block(*calls, *own)}), {"a::Outer/Store": 3})
+        # The method hands itself to the function of its name; one that calls another function is its own.
+        self.assertEqual(relay({"a/src/lib.rs": block(*((name, f"executor::{name}(self, at)") for name, _ in calls))}), {"a::Outer/Store": 3})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2], ("wait", "executor::sleep(self, at)"))}), {})
+        # A Go interface: the block hands its methods to the type's own.
+        self.assertEqual({key for kind, key in self.copies({"a/src/lib.rs": block(*((name, f"self.{name}(at)") for name, _ in calls))},
+                          {"pkg/a/a.go": "package a\ntype Store interface {\n}\n"}) if kind == "relay"}, set())
         # Half of the block is its own, two methods are few, and one calls another method.
         self.assertEqual(relay({"a/src/lib.rs": block(*calls, *own, ("last", "at"))}), {})
         self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2])}), {})

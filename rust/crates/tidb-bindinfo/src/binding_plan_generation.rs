@@ -74,7 +74,11 @@ pub(crate) fn generate(
             .map_err(sql_exec_driver_error)
         };
         let orig_redact_log = set_redact_log(redact_log.to_owned())?;
-        let plans = generate_plans_in(sctx, default_schema, sql, charset, collation);
+        // `generatePlanWithSCtx` changes the session's `CurrentDB` for the
+        // hints' check too; Go leaves the pooled session with it.
+        let plans = crate::binding_utils::with_current_db(sctx, default_schema, || {
+            generate_plans_in(sctx, default_schema, sql, charset, collation)
+        });
         set_redact_log(orig_redact_log)?;
         plans
     })
@@ -340,10 +344,7 @@ fn generate_plan_with_sctx(
     _collation: &str,
 ) -> Result<Vec<GenedPlan>, DriverError> {
     let stmt = tidb_parser::parse(sql).map_err(|error| plain_error(error.message))?;
-    // Go leaves the pooled session's `CurrentDB` changed.
-    crate::binding_utils::with_current_db(sctx, default_schema, || {
-        restoring_explored_settings(sctx, || explore_plans(sctx, default_schema, sql, &stmt))
-    })
+    restoring_explored_settings(sctx, || explore_plans(sctx, default_schema, sql, &stmt))
 }
 
 /// `explore` with Go `defer restoreExploredSettings(vars)()`: everything plan
