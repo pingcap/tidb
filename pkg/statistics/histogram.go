@@ -1042,20 +1042,15 @@ func calculateRightOverlapPercent(l, r, histR, boundR, histWidth float64) float6
 type OutOfRangeShape struct {
 	// Empty is set when the histogram has no buckets; the estimate is always 0.
 	Empty bool
-	// Impossible is set when the range is provably empty (an unsigned column
-	// compared against negative bounds) or invalid; the estimate is 0 except in
-	// determinate mode, which returns OneValue before examining the range.
+	// Impossible indicates that the scalar range has no positive width.
+	// Determinate mode returns OneValue before checking the range.
 	Impossible bool
-	// OneValue is the average row count per distinct histogram value,
-	// NotNullCount/HistNDV, used as the estimate floor.
+	// OneValue is the estimate floor for one qualifying value.
 	OneValue float64
-	// HistNDV is the histogram NDV excluding TopN, floored at 1.
-	HistNDV int64
-	// TotalPercent and MaxTotalPercent are the triangular-distribution overlap
-	// percentages of the queried range with the out-of-range regions on both
-	// sides of the histogram.
-	TotalPercent    float64
-	MaxTotalPercent float64
+	// TotalPercent is the triangular-distribution overlap on both sides of the histogram.
+	TotalPercent float64
+	// AddedOutOfRangePct is the fraction of added rows assumed to fall outside the histogram.
+	AddedOutOfRangePct float64
 }
 
 // OutOfRangeRowCount estimate the row count of part of [lDatum, rDatum] which is out of range of the histogram.
@@ -1072,7 +1067,6 @@ func (hg *Histogram) OutOfRangeRowCount(
 // OutOfRangeShape computes the count-independent part of the out-of-range
 // estimate for the part of [lDatum, rDatum] outside the histogram's range.
 // Here we assume the density of data is decreasing from the lower/upper bound of the histogram toward outside.
-// The maximum row count it can get is the modifyCount. It reaches the maximum when out-of-range width reaches histogram range width.
 // As it shows below. To calculate the out-of-range row count, we need to calculate the percentage of the shaded area.
 // Note that we assume histL-boundL == histR-histL == boundR-histR here.
 /*
@@ -1097,15 +1091,12 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 		return OutOfRangeShape{Empty: true}
 	}
 
-	// Calculate a default of "one value".
-	// oneValue assumes "one value qualifies", and is used as a lower bound.
-	histNDV = max(histNDV, 1)
-	shape := OutOfRangeShape{
-		OneValue: hg.NotNullCount() / float64(histNDV),
-		HistNDV:  histNDV,
+	var shape OutOfRangeShape
+	if histNDV > 0 {
+		// Avoid inflating the estimate when the histogram has few distinct values.
+		shape.OneValue = max(1, hg.NotNullCount()/max(float64(histNDV), outOfRangeBetweenRate))
 	}
 
-	// Calculate how much of the statistics share a common prefix.
 	// For bytes and string type, we need to cut the common prefix when converting them to scalar value.
 	// Here we calculate the length of common prefix.
 	// TODO: If the common prefix is large, we may underestimate the out-of-range
@@ -1126,23 +1117,17 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 	// If this is an unsigned column, we need to make sure values are not negative.
 	// Normal negative value should have become 0. But this still might happen when met MinNotNull here.
 	// Maybe it's better to do this transformation in the ranger like the normal negative value.
-	// Track whether negative values were clamped to 0, to detect impossible ranges.
-	var leftClamped, rightClamped bool
 	if unsigned {
 		if l < 0 {
 			l = 0
-			leftClamped = true
 		}
 		if r < 0 {
 			r = 0
-			rightClamped = true
 		}
-		// If both bounds collapsed to 0 due to clamping negative values, this is
-		// an impossible range (e.g., unsigned_col < 0). Return 0 estimate.
-		if l == 0 && r == 0 && (leftClamped || rightClamped) {
-			shape.Impossible = true
-			return shape
-		}
+	}
+	if l >= r {
+		shape.Impossible = true
+		return shape
 	}
 
 	// Convert the lower and upper bound of the histogram to scalar value(float64)
@@ -1160,31 +1145,14 @@ func (hg *Histogram) OutOfRangeShape(lDatum, rDatum *types.Datum, histNDV int64)
 	boundL := histL - histWidth
 	boundR := histR + histWidth
 
-	// Calculate the width of the predicate
-	// TODO: If predWidth == 0, it may be because the common prefix is too large.
-	// In future - out of range for equal predicates should also use this logic
-	// for consistency. We need to handle both "equal" and "large common prefix".
-	predWidth := r - l
-	if predWidth < 0 {
-		// This should never happen.
-		intest.Assert(false, "Right bound should not be less than left bound")
-
-		shape.Impossible = true
-		return shape
-	} else if predWidth == 0 {
-		// Set histWidth to 0 so that we can still return a minimum of oneValue,
-		// and return the max as worst case.
-		histWidth = 0
-	}
-
-	// Calculate the out of range percentages
 	// Calculate left overlap percentage if the range overlaps with (boundL, histL)
 	leftPercent := calculateLeftOverlapPercent(l, r, boundL, histL, histWidth)
 	// Calculate right overlap percentage if the range overlaps with (histR, boundR)
 	rightPercent := calculateRightOverlapPercent(l, r, histR, boundR, histWidth)
 
 	shape.TotalPercent = min(leftPercent*0.5+rightPercent*0.5, 1.0)
-	shape.MaxTotalPercent = min(leftPercent+rightPercent, 1.0)
+	percentInHist := hg.NotNullCount() / hg.TotalRowCount()
+	shape.AddedOutOfRangePct = min(1.0-percentInHist, 0.5)
 	return shape
 }
 
@@ -1195,7 +1163,7 @@ func (hg *Histogram) ScaleOutOfRangeShape(
 	sctx planctx.PlanContext,
 	shape OutOfRangeShape,
 	realtimeRowCount, modifyCount int64,
-) (result RowEstimate) {
+) RowEstimate {
 	if shape.Empty {
 		return DefaultRowEst(0)
 	}
@@ -1209,14 +1177,6 @@ func (hg *Histogram) ScaleOutOfRangeShape(
 		return RowEstimate{Est: oneValue, MinEst: oneValue, MaxEst: oneValue}
 	}
 
-	// Adjust oneValue if the NDV is low
-	// If NDV is low, it may no longer be representative of the data since ANALYZE
-	// was last run. Use a default value against realtimeRowCount.
-	// If NDV is not representitative, then hg.NotNullCount may not be either.
-	if float64(shape.HistNDV) < outOfRangeBetweenRate {
-		oneValue = max(min(oneValue, float64(realtimeRowCount)/outOfRangeBetweenRate), 1.0)
-	}
-
 	if shape.Impossible {
 		return DefaultRowEst(0)
 	}
@@ -1226,59 +1186,41 @@ func (hg *Histogram) ScaleOutOfRangeShape(
 	// but deleted from the other, resulting in qualifying out of range rows even though
 	// realtimeRowCount is less than histogram count
 	addedRows := hg.AbsRowCountDifference(realtimeRowCount)
-	maxAddedRows := addedRows
+	avgRowCount := (addedRows * shape.AddedOutOfRangePct) * shape.TotalPercent
 
-	// Calculate the estimated rows
-	estRows := oneValue
-	skewRatio := sctx.GetSessionVars().RiskRangeSkewRatio
-	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRiskRangeSkewRatio)
-	if shape.TotalPercent > 0 {
-		// Multiplying addedRows by 0.5 provides the assumption that 50% "addedRows" are inside
-		// the histogram range, and 50% (0.5) are out-of-range. Users can adjust this
-		// magic number by setting the session variable `tidb_opt_risk_range_skew_ratio`.
-		// When skewRatio > 0, estRows sets the starting point for the skew ratio calculation.
-		addedRowMultiplier := 0.5
-		// NOTE: Skew ratio is used twice in this function.
-		// This first usage allows a user to specify a ratio that is smaller or
-		// larger than the default 0.5.
-		if skewRatio > 0 {
-			addedRowMultiplier = skewRatio
-		}
-		estRows = (addedRows * addedRowMultiplier) * shape.TotalPercent
-	}
-
-	// Calculate a potential worst case for use in final MaxEst
 	// We may have missed the true lowest/highest values due to sampling OR there could be a delay in
 	// updates to modifyCount (meaning modifyCount is incorrectly set to 0). So ensure we always
 	// account for at least 1% of the total row count as a worst case for "addedRows".
-	// We inflate this here so ONLY to impact the MaxEst value.
 	if modifyCount == 0 || addedRows == 0 {
 		if realtimeRowCount <= 0 {
 			realtimeRowCount = int64(hg.TotalRowCount())
 		}
 		// Use outOfRangeBetweenRate as a divisor to get a small percentage of the approximate
 		// modifyCount (since outOfRangeBetweenRate has a default value of 100).
-		maxAddedRows = max(maxAddedRows, float64(realtimeRowCount)/outOfRangeBetweenRate)
-	}
-	if shape.MaxTotalPercent > 0 {
-		// Always apply MaxTotalPercent to maxAddedRows to limit scaling when the predicate has an upper bound
-		maxAddedRows *= shape.MaxTotalPercent
+		addedRows = max(addedRows, float64(realtimeRowCount)/outOfRangeBetweenRate)
 	}
 
-	// Calculate the final min/max/est rows including the skew ratio adjustment
-	result.MinEst = min(estRows, oneValue)
-	// NOTE: Skew ratio is used twice in this function.
-	// This second usage scales the estimate from the base estimate to the max estimate.
+	skewRatio := sctx.GetSessionVars().RiskRangeSkewRatio
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRiskRangeSkewRatio)
 	if skewRatio > 0 {
-		result = CalculateSkewRatioCounts(estRows, maxAddedRows, skewRatio)
-	} else {
-		// Do not scale the estimate if skew ratio is not set.
-		result.Est = estRows
+		// Add "ratio" of the maximum row count that could be out of range, i.e. all newly added rows
+		result := CalculateSkewRatioCounts(avgRowCount, addedRows, skewRatio)
+		result.Est = max(result.Est, oneValue)
+		result.MinEst = 1
+		result.MaxEst = max(result.Est, addedRows)
+		return result
 	}
-	result.Est = max(result.Est, oneValue)
-	result.MaxEst = max(result.Est, maxAddedRows)
 
-	return result
+	// Use oneValue as lower bound and provide meaningful min/max estimates
+	finalEst := max(avgRowCount, oneValue)
+	// Maximum could be as high as all added rows.
+	maxEst := max(finalEst, addedRows)
+
+	return RowEstimate{
+		Est:    finalEst,
+		MinEst: 1, // Assume a minimum of 1 row qualifies
+		MaxEst: maxEst,
+	}
 }
 
 // Copy deep copies the histogram.
