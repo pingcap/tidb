@@ -634,7 +634,7 @@ func genAlter(rng *rand.Rand, tm *tableModel) string {
 
 func (b *alterBuilder) nextClause(i int) string {
 	var clause string
-	switch b.rng.Intn(14) {
+	switch b.rng.Intn(15) {
 	case 0:
 		clause = b.addColumn(i)
 	case 1:
@@ -661,6 +661,8 @@ func (b *alterBuilder) nextClause(i int) string {
 		clause = b.charsetOption()
 	case 12:
 		clause = b.foreignKey(i)
+	case 13:
+		clause = b.changeColumn(i)
 	}
 	if clause == "" {
 		return fmt.Sprintf("COMMENT 'c%d'", i)
@@ -769,6 +771,19 @@ func (b *alterBuilder) modifyColumn() string {
 		return fmt.Sprintf("MODIFY COLUMN `%s` BIGINT DEFAULT 2", c.name)
 	}
 	return fmt.Sprintf("MODIFY COLUMN `%s` VARCHAR(32) DEFAULT 'm'", c.name)
+}
+
+func (b *alterBuilder) changeColumn(i int) string {
+	c, ok := b.pickActiveOrigCol()
+	if !ok {
+		return ""
+	}
+	nn := fmt.Sprintf("ch%d", i)
+	b.renamedTo[c.name] = nn
+	if c.dataType == "int" {
+		return fmt.Sprintf("CHANGE COLUMN `%s` `%s` BIGINT DEFAULT 2", c.name, nn)
+	}
+	return fmt.Sprintf("CHANGE COLUMN `%s` `%s` VARCHAR(32) DEFAULT 'm'", c.name, nn)
 }
 
 func (b *alterBuilder) addIndex(i int) string {

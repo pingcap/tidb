@@ -2631,6 +2631,33 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 	tk.MustExec("create table parent(id int primary key)")
 	const createChild = "create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))"
 	for _, tc := range []struct {
+		clause string
+		column string
+	}{
+		{"modify column pid bigint", "pid"},
+		{"change column pid new_pid bigint", "new_pid"},
+	} {
+		for _, clauses := range []string{tc.clause + ", drop foreign key fk", "drop foreign key fk, " + tc.clause} {
+			t.Run(clauses, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec(createChild)
+				defer tk.MustExec("drop table child")
+				tk.MustExec("alter table child " + clauses)
+				tk.MustQuery("show columns from child like '"+tc.column+"'").CheckAt([]int{0, 1}, testkit.Rows(tc.column+" bigint(20)"))
+				tk.MustExec("insert into child values(1,10)")
+				tk.MustExec("admin check table child")
+			})
+		}
+	}
+
+	tk.MustExec(createChild)
+	before := tk.MustQuery("show create table child").Rows()
+	tk.MustGetErrCode("alter table child change column pid new_pid bigint, add column c int", errno.ErrFKIncompatibleColumns)
+	tk.MustQuery("show create table child").Check(before)
+	tk.MustExec("drop table child")
+
+	for _, tc := range []struct {
 		clauses string
 		indexes []string
 	}{

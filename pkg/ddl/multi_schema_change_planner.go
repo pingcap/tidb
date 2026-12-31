@@ -442,6 +442,9 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			if dropPK != nil && (dropPK.spec.Tp == ast.AlterTableDropPrimaryKey || dropPK.spec.Tp == ast.AlterTableDropIndex) {
 				p.edges = append(p.edges, mscEdge{dropPK.id, n.id, mscEdgeOrder})
 			}
+			for _, id := range dropForeignKeys {
+				p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeOrder})
+			}
 		case ast.AlterTableDropColumn:
 			for _, id := range dropForeignKeys {
 				p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeOrder})
@@ -940,7 +943,10 @@ func (b *multiSchemaBuildCtx) columnTable(t table.Table) table.Table {
 		meta.Charset = b.columnDefaults.Chs
 		meta.Collate = b.columnDefaults.Col
 	}
-	meta.ForeignKeys = b.planner.projectedTable.ForeignKeys
+	// Projected FK columns already reflect renames, but type checks use the original column name.
+	meta.ForeignKeys = slices.DeleteFunc(meta.ForeignKeys, func(fk *model.FKInfo) bool {
+		return model.FindFKInfoByName(b.planner.projectedTable.ForeignKeys, fk.Name.L) == nil
+	})
 	if pk := meta.FindIndexByName("primary"); pk != nil && !meta.HasClusteredIndex() {
 		if entry := b.planner.objects[mscObjKey{mscObjIndex, pk.ID}]; entry != nil && entry.dropped {
 			DropIndexColumnFlag(meta, pk)
