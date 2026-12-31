@@ -515,27 +515,39 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 	) {
 		return nil
 	}
-	var outerKeyFilters []expression.Expression
+	var (
+		outerKeyFilters         []expression.Expression
+		outerKeyFilterHashes    map[string]struct{}
+		innerFilterOuterMatches map[string][]int
+	)
 	if ge == nil {
-		outerKeyFilters = collectIndexJoinOuterKeyFilters(p.SCtx().GetExprCtx().GetEvalCtx(), p.Children()[outerIdx], outerJoinKeys)
+		outerKeyFilters, outerKeyFilterHashes = collectIndexJoinOuterKeyFilters(p.SCtx().GetExprCtx().GetEvalCtx(), p.Children()[outerIdx], outerJoinKeys)
+		if len(outerKeyFilters) > 0 {
+			// Shared by the two properties below: they have the same join keys and outer filters.
+			innerFilterOuterMatches = make(map[string][]int)
+		}
 	}
 	// for pk path
 	indexJoinPropTS := &property.IndexJoinRuntimeProp{
-		OtherConditions: p.OtherConditions,
-		InnerJoinKeys:   innerJoinKeys,
-		OuterJoinKeys:   outerJoinKeys,
-		OuterKeyFilters: outerKeyFilters,
-		AvgInnerRowCnt:  avgInnerRowCnt,
-		TableRangeScan:  true,
+		OtherConditions:         p.OtherConditions,
+		InnerJoinKeys:           innerJoinKeys,
+		OuterJoinKeys:           outerJoinKeys,
+		OuterKeyFilters:         outerKeyFilters,
+		OuterKeyFilterHashes:    outerKeyFilterHashes,
+		InnerFilterOuterMatches: innerFilterOuterMatches,
+		AvgInnerRowCnt:          avgInnerRowCnt,
+		TableRangeScan:          true,
 	}
 	// for normal index path
 	indexJoinPropIS := &property.IndexJoinRuntimeProp{
-		OtherConditions: p.OtherConditions,
-		InnerJoinKeys:   innerJoinKeys,
-		OuterJoinKeys:   outerJoinKeys,
-		OuterKeyFilters: outerKeyFilters,
-		AvgInnerRowCnt:  avgInnerRowCnt,
-		TableRangeScan:  false,
+		OtherConditions:         p.OtherConditions,
+		InnerJoinKeys:           innerJoinKeys,
+		OuterJoinKeys:           outerJoinKeys,
+		OuterKeyFilters:         outerKeyFilters,
+		OuterKeyFilterHashes:    outerKeyFilterHashes,
+		InnerFilterOuterMatches: innerFilterOuterMatches,
+		AvgInnerRowCnt:          avgInnerRowCnt,
+		TableRangeScan:          false,
 	}
 	indexJoins := constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)
 	indexJoins = append(indexJoins, constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropIS, outerStats)...)

@@ -942,12 +942,17 @@ var symmetricOp = map[string]string{
 // returned (see keyComparisonFilterColumn), the same requirement the inner filter they justify dropping
 // must meet. The match is by hash code, which does not include a constant's collation, so without this
 // `o.s <> 'a' collate utf8mb4_bin` could stand in for `i.s <> 'a' collate utf8mb4_general_ci`.
+// The second result holds the hash codes of the returned filters. removeInnerFiltersImpliedByOuter looks
+// inner filters up in it for every probe-side plan it is asked about, so it is built here, once per join.
 func collectIndexJoinOuterKeyFilters(ctx expression.EvalContext, outer base.LogicalPlan,
-	outerKeys []*expression.Column) []expression.Expression {
+	outerKeys []*expression.Column) ([]expression.Expression, map[string]struct{}) {
 	if len(outerKeys) == 0 {
-		return nil
+		return nil, nil
 	}
 	conds := collectEnforcedConds(outer)
+	if len(conds) == 0 {
+		return nil, nil
+	}
 	filters := make([]expression.Expression, 0, len(conds))
 	seen := make(map[string]struct{}, len(conds))
 	for _, cond := range conds {
@@ -962,7 +967,10 @@ func collectIndexJoinOuterKeyFilters(ctx expression.EvalContext, outer base.Logi
 		seen[key] = struct{}{}
 		filters = append(filters, cond)
 	}
-	return filters
+	if len(filters) == 0 {
+		return nil, nil
+	}
+	return filters, seen
 }
 
 // collectEnforcedConds returns the conditions every row produced by p satisfies, expressed over p's schema.
@@ -1033,16 +1041,12 @@ func singleFilterColumn(cond expression.Expression) *expression.Column {
 // them to narrow the inner scan, but an index join probe has already narrowed it to one key value.
 func removeInnerFiltersImpliedByOuter(exprCtx expression.BuildContext, conds []expression.Expression,
 	prop *property.IndexJoinRuntimeProp, keyBound func(keyOff int) bool) []expression.Expression {
-	if prop == nil || len(prop.OuterKeyFilters) == 0 || len(conds) == 0 {
+	if prop == nil || len(prop.OuterKeyFilterHashes) == 0 || len(conds) == 0 {
 		return conds
-	}
-	outerFilters := make(map[string]struct{}, len(prop.OuterKeyFilters))
-	for _, f := range prop.OuterKeyFilters {
-		outerFilters[string(f.HashCode())] = struct{}{}
 	}
 	var result []expression.Expression
 	for i, cond := range conds {
-		if !isInnerFilterImpliedByOuter(exprCtx, cond, prop, keyBound, outerFilters) {
+		if !isInnerFilterImpliedByOuter(exprCtx, cond, prop, keyBound) {
 			if result != nil {
 				result = append(result, cond)
 			}
@@ -1060,13 +1064,28 @@ func removeInnerFiltersImpliedByOuter(exprCtx expression.BuildContext, conds []e
 }
 
 func isInnerFilterImpliedByOuter(exprCtx expression.BuildContext, cond expression.Expression,
-	prop *property.IndexJoinRuntimeProp, keyBound func(keyOff int) bool, outerFilters map[string]struct{}) bool {
+	prop *property.IndexJoinRuntimeProp, keyBound func(keyOff int) bool) bool {
+	return slices.ContainsFunc(innerFilterOuterMatchKeys(exprCtx, cond, prop), keyBound)
+}
+
+// innerFilterOuterMatchKeys returns the offsets of the join keys for which cond compares only the inner key
+// with constants and, with that key replaced by the outer key, equals one of prop.OuterKeyFilters. Which of
+// those keys a probe binds depends on the probe-side plan, so the caller checks that; the offsets do not,
+// and are cached in prop.InnerFilterOuterMatches.
+func innerFilterOuterMatchKeys(exprCtx expression.BuildContext, cond expression.Expression,
+	prop *property.IndexJoinRuntimeProp) []int {
+	// Checked before the cache, which is keyed by hash code: a hash code does not include a constant's
+	// collation, so a filter that fails this check can share its hash code with one that passes.
 	col := keyComparisonFilterColumn(exprCtx.GetEvalCtx(), cond)
 	if col == nil {
-		return false
+		return nil
 	}
+	if keyOffs, ok := prop.InnerFilterOuterMatches[string(cond.HashCode())]; ok {
+		return keyOffs
+	}
+	var keyOffs []int
 	for keyOff, innerKey := range prop.InnerJoinKeys {
-		if !innerKey.EqualColumn(col) || keyOff >= len(prop.OuterJoinKeys) || !keyBound(keyOff) {
+		if !innerKey.EqualColumn(col) || keyOff >= len(prop.OuterJoinKeys) {
 			continue
 		}
 		outerKey := prop.OuterJoinKeys[keyOff]
@@ -1080,11 +1099,14 @@ func isInnerFilterImpliedByOuter(exprCtx expression.BuildContext, cond expressio
 		if hasFail {
 			continue
 		}
-		if _, ok := outerFilters[string(outerCond.HashCode())]; ok {
-			return true
+		if _, ok := prop.OuterKeyFilterHashes[string(outerCond.HashCode())]; ok {
+			keyOffs = append(keyOffs, keyOff)
 		}
 	}
-	return false
+	if prop.InnerFilterOuterMatches != nil {
+		prop.InnerFilterOuterMatches[string(cond.HashCode())] = keyOffs
+	}
+	return keyOffs
 }
 
 // keyComparisonFilterColumn returns the column of a filter that compares that bare column with constants

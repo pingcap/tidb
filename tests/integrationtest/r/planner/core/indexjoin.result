@@ -1554,13 +1554,13 @@ IndexJoin	root		inner join, inner:IndexLookUp, outer key:planner__core__indexjoi
   ├─Selection(Build)	cop[tikv]		eq(length(planner__core__indexjoin.tc2.s), 1)
   │ └─IndexRangeScan	cop[tikv]	table:tc2, index:k(s)	range: decided by [eq(planner__core__indexjoin.tc2.s, planner__core__indexjoin.tc1.s)], keep order:false, stats:pseudo
   └─TableRowIDScan(Probe)	cop[tikv]	table:tc2	keep order:false, stats:pseudo
-select * from (select * from t1 where b in (10, 20)) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
+select /*+ inl_join(t2) */ * from (select * from t1 where b in (10, 20)) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
 a	b	a	b	c
 1	10	1	10	1
 1	10	1	10	2
 1	20	1	20	1
 2	10	2	10	1
-select * from (select * from t1 where b > 10) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
+select /*+ inl_join(t2) */ * from (select * from t1 where b > 10) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
 a	b	a	b	c
 1	20	1	20	1
 1	30	1	30	1

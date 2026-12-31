@@ -328,8 +328,8 @@ explain format='plan_tree' select /*+ inl_join(t3) */ * from (select * from t1 w
 explain format='plan_tree' select /*+ hash_join(t2) */ * from (select * from t1 where b in (10, 20)) x left join t2 on t2.a = x.a and t2.b = x.b; -- hash join keeps the derived IN to narrow its scan;
 explain format='plan_tree' select /*+ inl_join(tc2) */ * from tc1 join tc2 on tc1.s = tc2.s where tc1.s in ('a', 'b'); -- a comparison with the column's collation is dropped;
 explain format='plan_tree' select /*+ inl_join(tc2) */ * from tc1 join tc2 on tc1.s = tc2.s where length(tc1.s) = 1 and length(tc2.s) = 1; -- kept, equal keys under the collation can differ in length;
-select * from (select * from t1 where b in (10, 20)) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
-select * from (select * from t1 where b > 10) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
+select /*+ inl_join(t2) */ * from (select * from t1 where b in (10, 20)) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
+select /*+ inl_join(t2) */ * from (select * from t1 where b > 10) x left join t2 on t2.a = x.a and t2.b = x.b order by x.a, x.b, t2.c;
 select /*+ inl_join(t3) */ * from (select * from t1 where b in (10, 20)) x left join t3 on t3.b = x.b order by x.a, x.b;
 select /*+ inl_join(tc2) */ * from tc1 join tc2 on tc1.s = tc2.s where tc1.s in ('a', 'b') order by tc1.a, tc2.a;
 select /*+ inl_join(tc2) */ * from tc1 join tc2 on tc1.s = tc2.s where length(tc1.s) = 1 and length(tc2.s) = 1 order by tc1.a, tc2.a;

@@ -427,6 +427,14 @@ type IndexJoinRuntimeProp struct {
 	// An inner filter on a join key the probe binds is redundant when it equals one of these with the
 	// outer key replaced by the inner key, so the inner side does not evaluate it again.
 	OuterKeyFilters []expression.Expression
+	// OuterKeyFilterHashes holds the hash codes of OuterKeyFilters. It is built once together with
+	// OuterKeyFilters and shared, read-only, by every probe-side plan enumerated for the join.
+	OuterKeyFilterHashes map[string]struct{}
+	// InnerFilterOuterMatches caches, by an inner filter's hash code, the offsets of the join keys whose
+	// outer key carries the same filter in OuterKeyFilters. The answer depends only on the join, not on the
+	// probe-side plan, so the plans enumerated for the join share it instead of each rebuilding the filter
+	// over the outer key, which is costly for a long IN list. Nil disables the cache.
+	InnerFilterOuterMatches map[string][]int
 	// AvgInnerRowCnt is computed from join.EqualCondCount / outerChild.RowCount.
 	// since ds only can build empty range before seeing runtime data, the so inner
 	// ds can get an accurate countAfterAccess. Once index join prop pushed to the
