@@ -1444,11 +1444,20 @@ struct ClusterTableStorageShared {
     /// Go `BufferBatchGetter`'s middle layer, a locking point read's lock
     /// cache.
     lock_cache: Option<Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>>,
+    node: Arc<NodeHandles>,
+    read_view_slot: Option<Arc<SwappableSnapshot>>,
+    read_view: ReadView,
+}
+
+/// The node's handles, which every session holds. They are set as the
+/// session opens and shared from there, so a view of its storage (each
+/// locking read makes one) counts a reference of the session's own, not one
+/// on each handle all sessions count on.
+#[derive(Clone, Debug, Default)]
+struct NodeHandles {
     mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     client: Option<Arc<dyn tidb_kv::Client>>,
     kv_storage: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
-    read_view_slot: Option<Arc<SwappableSnapshot>>,
-    read_view: ReadView,
 }
 
 /// This storage over its read-view slot, made by the first statement that
@@ -1517,9 +1526,7 @@ impl ClusterTableStorage {
                 transaction: Arc::clone(&snapshot),
                 snapshot,
                 lock_cache: None,
-                mpp_client: None,
-                client: None,
-                kv_storage: None,
+                node: Arc::default(),
                 read_view_slot: None,
                 read_view: ReadView::default(),
             }),
@@ -1562,7 +1569,7 @@ impl ClusterTableStorage {
     /// TiFlash for.
     #[must_use]
     pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
-        self.shared_mut().mpp_client = Some(mpp);
+        Arc::make_mut(&mut self.shared_mut().node).mpp_client = Some(mpp);
         self
     }
 
@@ -1575,14 +1582,14 @@ impl ClusterTableStorage {
     /// the executor's remote scan for how the two are merged.
     #[must_use]
     pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
-        self.shared_mut().client = Some(client);
+        Arc::make_mut(&mut self.shared_mut().node).client = Some(client);
         self
     }
 
     /// Gives this session's tables the node's storage (Go `sctx.GetStore()`).
     #[must_use]
     pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::kv_storage::Storage>) -> Self {
-        self.shared_mut().kv_storage = Some(storage);
+        Arc::make_mut(&mut self.shared_mut().node).kv_storage = Some(storage);
         self
     }
 
@@ -1939,7 +1946,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
-        self.shared.kv_storage.clone()
+        self.shared.node.kv_storage.clone()
     }
 
     fn with_cache_table_snapshot(
@@ -1961,11 +1968,11 @@ impl TableStorage for ClusterTableStorage {
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
     fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
-        self.shared.client.clone().filter(|_| !self.is_truncated())
+        self.shared.node.client.clone().filter(|_| !self.is_truncated())
     }
 
     fn get_mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
-        self.shared.mpp_client.clone()
+        self.shared.node.mpp_client.clone()
     }
 
     fn key_count(&self) -> usize {
