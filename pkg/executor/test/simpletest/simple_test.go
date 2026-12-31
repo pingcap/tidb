@@ -1050,6 +1050,17 @@ func TestSignal(t *testing.T) {
 	tk.MustQuery("select * from t").Check(testkit.Rows("1"))
 	tk.MustExec("rollback")
 	tk.MustQuery("select * from t").Check(testkit.Rows())
+
+	// Also not when other errors abort it, because uniqueness is checked late.
+	tk.MustExec("set tidb_constraint_check_in_place_pessimistic = off, tidb_enable_select_for_share = off")
+	tk.MustExec("begin pessimistic")
+	tk.MustExec("insert into t values (1)")
+	checkSignalError("signal sqlstate '45000' set message_text = 'late'", mysql.ErrSignalException, "45000", "late")
+	require.True(t, tk.Session().GetSessionVars().InTxn())
+	tk.MustGetErrMsg("signal sqlstate '45000' set mysql_errno = 0", "[variable:1231]Variable 'MYSQL_ERRNO' can't be set to the value of '0'")
+	require.True(t, tk.Session().GetSessionVars().InTxn())
+	tk.MustExec("commit")
+	tk.MustQuery("select * from t").Check(testkit.Rows("1"))
 }
 
 func TestHashingPasswordFormatValidation(t *testing.T) {

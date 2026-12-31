@@ -1744,6 +1744,10 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 
 	_, err = tk.Exec("SELECT @@global.tidb_force_priority")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	for _, item := range []string{"MESSAGE_TEXT", "MYSQL_ERRNO"} {
+		_, err = tk.Exec("SIGNAL SQLSTATE '01000' SET " + item + " = @@global.TiDB_force_priority")
+		require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	}
 	_, err = tk.Exec("SELECT @@global.tidb_enable_telemetry")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 	_, err = tk.Exec("SELECT @@global.tidb_top_sql_max_time_series_count")
@@ -1770,6 +1774,8 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 	tk.MustQuery("SELECT @@global.tidb_cloud_storage_allowed_endpoints").Check(testkit.Rows("*.example.com"))
 
 	tk.MustQuery(`SELECT @@global.tidb_force_priority`).Check(testkit.Rows("NO_PRIORITY"))
+	tk.MustExec("SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = @@global.tidb_force_priority")
+	tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows("Warning 1642 NO_PRIORITY"))
 	tk.MustQuery(`SELECT @@global.tidb_enable_telemetry`).Check(testkit.Rows("1"))
 
 	tk.MustQuery(`SELECT @@hostname`).Check(testkit.Rows(vardef.DefHostname))
