@@ -261,7 +261,7 @@ func updateRecord(
 
 	for i, col := range t.Cols() {
 		// PreventNullInsertFlag allows an existing NULL to survive an unrelated update.
-		if !modified[i] && oldData[i].IsNull() && !mysql.HasNotNullFlag(col.GetFlag()) && mysql.HasPreventNullInsertFlag(col.GetFlag()) {
+		if !modified[i] && !mysql.HasNotNullFlag(col.GetFlag()) {
 			continue
 		}
 		wasNull := newData[i].IsNull()
