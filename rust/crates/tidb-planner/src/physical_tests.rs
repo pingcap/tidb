@@ -627,41 +627,40 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
     );
 }
 
-/// What `c_w_id = w_id AND w_id = ?` leaves over the parameters, `? = ?`, has
-/// one value in every statement when both are integers: a rebuild needs no
-/// statement for it. Over any other value, and for `NOW()`, it needs one.
+/// What `c_w_id = w_id AND w_id = ?` leaves for `c_w_id`, `CAST(? AS INT)`,
+/// has one value in every statement when the parameter is an integer: a
+/// rebuild needs no statement for it. For any other value, and for a function
+/// that reads its statement, it needs one.
 #[test]
-fn a_rebuild_compares_integer_parameters_without_a_statement() {
+fn a_rebuild_casts_an_integer_parameter_without_a_statement() {
     use crate::plan_cache_rebuild::{rebuild_evaluate, CachedPlanRebuildContext};
-    let deferred = |name: &str, arguments: Vec<Expression>| {
-        let function = tidb_expr::new_function_base(
-            &tidb_exprctx::PlanCacheParams(&build_parameters()),
-            name,
-            FieldType::new(FieldTypeCode::Tiny),
-            arguments,
-        )
-        .unwrap();
-        let mut constant = Constant::new(Datum::Int(0), FieldType::new(FieldTypeCode::Tiny));
-        constant.deferred_expr = Some(Box::new(function));
-        Expression::Constant(constant)
-    };
     let evaluate = |expression: &Expression, values: &[Datum]| {
         let needs_statement = std::sync::atomic::AtomicBool::new(false);
         let value = rebuild_evaluate(expression, None, &CachedPlanRebuildContext::new(values), &needs_statement);
         assert_eq!(value.is_err(), needs_statement.into_inner());
         value.ok()
     };
-    let comparison = |name| deferred(name, vec![parameter_value(0), parameter_value(1)]);
-    for (name, answers) in [("eq", [1, 0]), ("ne", [0, 1]), ("lt", [0, 1]), ("ge", [1, 0])] {
-        for (second, answer) in [(7, answers[0]), (8, answers[1])] {
-            let value = evaluate(&comparison(name), &[Datum::Int(7), Datum::Int(second)]);
-            assert_eq!(value, Some(Datum::Int(answer)), "7 {name} {second}");
-        }
+    let cast = tidb_expr::builtin_cast::build_cast_function(
+        &tidb_expr::UnfoldedBuildContext,
+        parameter_value(0),
+        FieldType::new(FieldTypeCode::Long),
+    )
+    .unwrap();
+    assert!(matches!(&cast, Expression::ScalarFunction(function) if function.func_name.lowercase() == "cast"));
+    // Folded into a constant, it stays as the constant's deferred expression.
+    let mut folded = Constant::new(Datum::Int(0), FieldType::new(FieldTypeCode::Long));
+    folded.deferred_expr = Some(Box::new(cast.clone()));
+    for value in [7, -8] {
+        assert_eq!(evaluate(&cast, &[Datum::Int(value)]), Some(Datum::Int(value)));
+        assert_eq!(evaluate(&Expression::Constant(folded.clone()), &[Datum::Int(value)]), Some(Datum::Int(value)));
     }
     let text = Datum::String(tidb_datatype::StringDatum::new(b"7".to_vec(), tidb_charset::Collation::DEFAULT));
-    assert_eq!(evaluate(&comparison("eq"), &[Datum::Int(7), text]), None);
-    assert_eq!(evaluate(&deferred("plus", vec![parameter_value(0), parameter_value(1)]), &[Datum::Int(1), Datum::Int(2)]), None);
-    assert_eq!(evaluate(&deferred("now", Vec::new()), &[]), None);
+    assert_eq!(evaluate(&cast, &[text]), None);
+    let from_unixtime = new_function_with_mock_ctx("from_unixtime", vec![Expression::Constant(Constant::new(
+        Datum::Int(7),
+        FieldType::new(FieldTypeCode::LongLong),
+    ))]);
+    assert_eq!(evaluate(&from_unixtime, &[]), None);
 }
 
 /// Go `buildRangesForBatchGet` on a fast batch plan (`IndexValueParams`):

@@ -288,7 +288,7 @@ impl<'a> CachedPlanRebuildContext<'a> {
                 constant.deferred_expr.as_deref().is_none_or(|deferred| self.determines(deferred))
             }
             Expression::ScalarFunction(function) => {
-                matches!(function.func_name.lowercase(), "eq" | "ne" | "lt" | "le" | "gt" | "ge")
+                function.pb_code() == tidb_proto::tipb::ScalarFuncSig::CastIntAsInt
                     && function.args.iter().all(|arg| self.is_integer(arg))
             }
             _ => false,
@@ -1446,11 +1446,12 @@ impl CachedPlanBindFailure {
 }
 
 /// One evaluation during a cached plan's rebuild. A bound parameter, a
-/// literal and a comparison of two integers (`c_w_id = w_id AND w_id = ?`
-/// leaves `? = ?`) have one value in every statement, so a context-free
-/// probe rebuilds the same ranges the statement would. Anything else -- a
-/// deferred `NOW()` or a function of a parameter (`FROM_UNIXTIME(?)`, which
-/// reads the session time zone) -- is evaluated in the executing statement,
+/// literal and an integer cast to an integer type (`c_w_id = w_id AND
+/// w_id = ?` leaves `c_w_id = CAST(? AS INT)`) have one value in every
+/// statement, so a context-free probe rebuilds the same ranges the statement
+/// would. Anything else -- a deferred `NOW()` or a function of a parameter
+/// (`FROM_UNIXTIME(?)`, which reads the session time zone) -- is evaluated in
+/// the executing statement,
 /// and the probe reports `NeedsStatement` instead of building from a value
 /// computed without it.
 pub fn rebuild_evaluate(

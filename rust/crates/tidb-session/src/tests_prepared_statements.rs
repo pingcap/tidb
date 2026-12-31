@@ -1156,9 +1156,9 @@ fn a_cached_range_over_a_function_of_parameters_counts_one_hit() {
     }
 }
 
-/// TPC-C's NEW_ORDER join: `c_w_id = w_id` over `w_id = ?` becomes a
-/// comparison of the parameter with itself. Its cached plan answers each
-/// execution's parameters.
+/// TPC-C's NEW_ORDER join: `c_w_id = w_id` over `w_id = ?` gives `c_w_id` the
+/// parameter cast to its type. The first probe of the plan cache serves its
+/// cached plan, with no statement context made to rebuild it.
 #[test]
 fn a_cached_join_on_a_parameter_answers_each_execution() {
     use tidb_param::PreparedValue::SignedLongLong;
@@ -1172,9 +1172,11 @@ fn a_cached_join_on_a_parameter_answers_each_execution() {
     );
     assert!(err.is_none());
     for (round, (warehouse, rows)) in [(1, &["a 10"][..]), (2, &["b 20"]), (3, &[]), (1, &["a 10"])].into_iter().enumerate() {
+        let rebuilds = tidb_planner::plan_cache::statement_rebuilds();
         let (result, err) =
             tk.execute_prepared_stmt(id, &[SignedLongLong(warehouse), SignedLongLong(2), SignedLongLong(3)]);
         assert!(err.is_none());
+        assert!(round == 0 || tidb_planner::plan_cache::statement_rebuilds() == rebuilds, "round {round}");
         result.check(rows);
         tk.must_query("select @@last_plan_from_cache").check([if round == 0 { "0" } else { "1" }]);
     }
