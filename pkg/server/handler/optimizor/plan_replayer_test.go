@@ -46,6 +46,7 @@ import (
 	util2 "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 )
@@ -202,6 +203,56 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.Equal(t, "t", tableName)
 	require.Equal(t, int64(4), modifyCount)
 	require.Equal(t, int64(8), count)
+
+	// 3-4. PLAN REPLAYER LOAD checks privileges for the load and for the statistics
+	tk.MustExec("drop table planReplayer.t")
+	tk.MustExec("create user load_user")
+	tk.MustExec("grant create on planReplayer.* to load_user")
+	userDB, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
+		config.User = "load_user"
+		config.DBName = ""
+		config.AllowAllFiles = true
+	}))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, userDB.Close())
+	}()
+	// The warnings belong to the session.
+	userDB.SetMaxOpenConns(1)
+	userTK := testkit.NewDBTestKit(t, userDB)
+	loadSQL := fmt.Sprintf(`plan replayer load "%s"`, path)
+	_, err = userDB.Exec(loadSQL)
+	require.ErrorContains(t, err, "SUPER or SYSTEM_VARIABLES_ADMIN")
+	tk.MustExec("grant system_variables_admin on *.* to load_user")
+	_, err = userDB.Exec(loadSQL)
+	require.ErrorContains(t, err, "INSERT command denied to user 'load_user'@'%' for table 't'")
+	// The denied load changes nothing.
+	_, err = db.Exec("select * from planReplayer.t")
+	require.ErrorContains(t, err, "Table 'planreplayer.t' doesn't exist")
+	tk.MustExec("grant insert, select on planReplayer.* to load_user")
+
+	// PLAN REPLAYER LOAD does not change the variables that SEM restricts, the same as SET
+	userTK.MustExec("set tidb_metric_query_step = 30")
+	sem.Enable()
+	_, err = userDB.Exec(loadSQL)
+	sem.Disable()
+	require.NoError(t, err)
+	showWarnings := func(tk *testkit.DBTestKit) string {
+		warnRows := tk.MustQuery("show warnings")
+		warnMessages := make([]string, 0)
+		for warnRows.Next() {
+			var level, msg string
+			var code int64
+			require.NoError(t, warnRows.Scan(&level, &code, &msg))
+			warnMessages = append(warnMessages, msg)
+		}
+		require.NoError(t, warnRows.Close())
+		return strings.Join(warnMessages, "\n")
+	}
+	require.Contains(t, showWarnings(userTK), "tidb_metric_query_step")
+	var metricStep int64
+	require.NoError(t, userDB.QueryRow("select @@tidb_metric_query_step").Scan(&metricStep))
+	require.Equal(t, int64(30), metricStep)
 }
 
 // prepareData4PlanReplayer trigger tidb to dump 2 plan replayer files,

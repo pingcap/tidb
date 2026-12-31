@@ -198,12 +198,6 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 				}
 			}
 		}
-<<<<<<< HEAD
-	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt:
-		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
-		privVisitInfo = vs
-	default:
-=======
 	case *ast.ExplainStmt:
 		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
 	case *ast.TraceStmt:
@@ -215,7 +209,6 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 		// The table names in these statements can refer to local temporary tables. Some of the statements don't support
 		// local temporary tables, and the executors report it. The names that always refer to normal tables, such as the
 		// new name of a renamed table, are marked with ignoreLocalTempTable.
->>>>>>> 4ccbef0fb50 (planner: ignore local temporary tables for statements on normal objects (#75753))
 		privVisitInfo = make([]visitInfo, 0, len(vs))
 		for _, v := range vs {
 			if needCheckTmpTablePriv(ctx, is, v) {
@@ -230,6 +223,9 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 }
 
 func needCheckTmpTablePriv(ctx context.Context, is infoschema.InfoSchema, v visitInfo) bool {
+	if v.ignoreLocalTempTable {
+		return true
+	}
 	if v.db != "" && v.table != "" {
 		// Other statements on local temporary tables except `CREATE` do not check any privileges.
 		tb, err := is.TableByName(ctx, pmodel.NewCIStr(v.db), pmodel.NewCIStr(v.table))

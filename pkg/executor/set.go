@@ -119,19 +119,8 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
 
-	if sysVar.RequireDynamicPrivileges != nil {
-		semEnabled := sem.IsEnabled()
-		pm := privilege.GetPrivilegeManager(e.Ctx())
-		privs := sysVar.RequireDynamicPrivileges(v.IsGlobal, semEnabled)
-		for _, priv := range privs {
-			if !pm.RequestDynamicVerification(sessionVars.ActiveRoles, priv, false) {
-				msg := priv
-				if !semEnabled {
-					msg = "SUPER or " + msg
-				}
-				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(msg)
-			}
-		}
+	if err := checkSetSysVarPrivilege(e.Ctx(), sysVar, v.IsGlobal); err != nil {
+		return err
 	}
 
 	if sysVar.IsNoop && !variable.EnableNoopVariables.Load() {
@@ -256,6 +245,28 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	// Clients are often noisy in setting session variables such as
 	// autocommit, timezone, query cache
 	logutil.BgLogger().Debug("set session var", zap.Uint64("conn", sessionVars.ConnectionID), zap.String("name", name), zap.String("val", valStr))
+	return nil
+}
+
+// checkSetSysVarPrivilege checks the privileges that the system variable itself requires.
+func checkSetSysVarPrivilege(sctx sessionctx.Context, sysVar *variable.SysVar, isGlobal bool) error {
+	activeRoles := sctx.GetSessionVars().ActiveRoles
+	if sysVar.RequireDynamicPrivileges != nil {
+		semEnabled := sem.IsEnabled()
+		pm := privilege.GetPrivilegeManager(sctx)
+		privs := sysVar.RequireDynamicPrivileges(isGlobal, semEnabled)
+		if pm != nil {
+			for _, priv := range privs {
+				if !pm.RequestDynamicVerification(activeRoles, priv, false) {
+					msg := priv
+					if !semEnabled {
+						msg = "SUPER or " + msg
+					}
+					return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(msg)
+				}
+			}
+		}
+	}
 	return nil
 }
 
