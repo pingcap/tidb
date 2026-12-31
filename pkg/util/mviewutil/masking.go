@@ -112,6 +112,7 @@ func (deps SourceColumnDependencies) addSelect(schema ast.CIStr, selectStmt *ast
 	visitor := sourceColumnVisitor{
 		schema: schema, source: source.Name, alias: alias,
 		columns: columns, used: make(map[int64]struct{}),
+		orderBy: selectStmt.OrderBy, fields: selectStmt.Fields.Fields,
 	}
 	if !ast.Walk(selectStmt, &visitor) {
 		return visitor.err
@@ -133,24 +134,46 @@ type sourceColumnVisitor struct {
 	schema, source, alias ast.CIStr
 	columns               map[string]*model.ColumnInfo
 	used                  map[int64]struct{}
+	orderBy               *ast.OrderByClause
+	fields                []*ast.SelectField
+	inOrderByExpr         bool
 	err                   error
 }
 
 func (v *sourceColumnVisitor) Enter(n ast.Node) bool {
 	switch node := n.(type) {
+	case *ast.OrderByClause:
+		if node != v.orderBy {
+			break
+		}
+		for _, item := range node.Items {
+			// A bare name prefers a SELECT alias. Inside an expression, a
+			// same-named source column takes precedence over the alias.
+			if col, ok := item.Expr.(*ast.ColumnNameExpr); ok && v.isOutputAlias(col.Name) {
+				continue
+			}
+			v.inOrderByExpr = true
+			ok := ast.Walk(item.Expr, v)
+			v.inOrderByExpr = false
+			if !ok {
+				break
+			}
+		}
+		return true
 	case *ast.ColumnNameExpr:
 		name := node.Name
-		if (name.Schema.L != "" && name.Schema.L != v.schema.L) ||
-			(name.Table.L != "" && name.Table.L != v.source.L && name.Table.L != v.alias.L) {
+		if !v.matchesSource(name.Schema, name.Table) {
 			v.err = errors.Errorf("materialized view column %s does not bind to source %s.%s", name.Name.O, v.schema.O, v.source.O)
+		} else if v.inOrderByExpr && v.columns[name.Name.L] == nil && v.isOutputAlias(name) {
+			// The alias's expression is already checked in the SELECT list.
+			return true
 		} else {
 			v.err = v.addColumn(name.Name.L)
 		}
 	case *ast.SelectField:
 		if node.WildCard != nil {
 			name := node.WildCard
-			if (name.Schema.L != "" && name.Schema.L != v.schema.L) ||
-				(name.Table.L != "" && name.Table.L != v.source.L && name.Table.L != v.alias.L) {
+			if !v.matchesSource(name.Schema, name.Table) {
 				v.err = errors.Errorf("materialized view wildcard does not bind to source %s.%s", v.schema.O, v.source.O)
 				break
 			}
@@ -167,6 +190,22 @@ func (v *sourceColumnVisitor) Enter(n ast.Node) bool {
 }
 
 func (v *sourceColumnVisitor) Leave(ast.Node) bool { return v.err == nil }
+
+func (v *sourceColumnVisitor) matchesSource(schema, table ast.CIStr) bool {
+	return (schema.L == "" || schema.L == v.schema.L) && (table.L == "" || table.L == v.source.L || table.L == v.alias.L)
+}
+
+func (v *sourceColumnVisitor) isOutputAlias(name *ast.ColumnName) bool {
+	if name.Schema.L != "" || name.Table.L != "" {
+		return false
+	}
+	for _, field := range v.fields {
+		if field.AsName.L != "" && field.AsName.L == name.Name.L {
+			return true
+		}
+	}
+	return false
+}
 
 func (v *sourceColumnVisitor) addColumn(name string) error {
 	col := v.columns[name]
@@ -185,8 +224,8 @@ func (v *sourceColumnVisitor) addColumn(name string) error {
 	return nil
 }
 
-// CheckMaskingPolicies reads current policies for the resolved source tables in
-// a tenant session before any maintenance snapshot is opened.
+// CheckMaskingPolicies reads policies for the resolved source tables through exec.
+// The caller must supply a target-tenant executor that reads current policy data.
 func (deps SourceColumnDependencies) CheckMaskingPolicies(ctx context.Context, exec sqlexec.SQLExecutor) error {
 	if len(deps) == 0 {
 		return nil

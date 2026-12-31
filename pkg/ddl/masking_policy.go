@@ -358,15 +358,18 @@ func checkMaskingPolicyMaterializedViewDependencies(jobCtx *jobContext, schemaID
 	if policy.Status != model.MaskingPolicyStatusEnable {
 		return nil
 	}
-	loadTable := func(id int64) (*model.TableInfo, error) {
-		return getTableInfo(jobCtx.metaMut, id, schemaID)
-	}
-	source, err := loadTable(policy.TableID)
+	source, err := getTableInfo(jobCtx.metaMut, policy.TableID, schemaID)
 	if err != nil {
 		return err
 	}
 	if source.MaterializedViewBase == nil {
 		return nil
+	}
+	loadTable := func(id int64) (*model.TableInfo, error) {
+		if id == source.ID {
+			return source, nil
+		}
+		return getTableInfo(jobCtx.metaMut, id, schemaID)
 	}
 	for _, id := range source.MaterializedViewBase.MViewIDs {
 		view, err := loadTable(id)

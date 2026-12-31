@@ -3919,6 +3919,21 @@ func TestMaterializedViewMaskingPolicyRefreshGuard(t *testing.T) {
 	tk.MustExec("insert into masking_src values (1, 5)")
 	tk.MustExec("update mysql.tidb_masking_policy set status='ENABLED' where policy_name='p'")
 
+	latestJobID := func(t *testing.T) uint64 {
+		t.Helper()
+		rows := tk.MustQuery("select max(REFRESH_JOB_ID) from mysql.tidb_mview_refresh_hist where MVIEW_ID = ?", oldID).Rows()
+		id, err := strconv.ParseUint(rows[0][0].(string), 10, 64)
+		require.NoError(t, err)
+		return id
+	}
+	checkFailure := func(t *testing.T, lastJobID uint64) {
+		t.Helper()
+		rows := tk.MustQuery(`select REFRESH_STATUS, REFRESH_FAILED_REASON from mysql.tidb_mview_refresh_hist
+			where MVIEW_ID = ? and REFRESH_JOB_ID > ?`, oldID, lastJobID).Rows()
+		require.Len(t, rows, 1)
+		require.Equal(t, "failed", rows[0][0])
+		require.Contains(t, rows[0][1], "enabled masking policy")
+	}
 	checkUnchanged := func(t *testing.T) {
 		t.Helper()
 		tk.MustQuery("select * from masking_mv").Check(testkit.Rows("1 10 1"))
@@ -3939,6 +3954,7 @@ func TestMaterializedViewMaskingPolicyRefreshGuard(t *testing.T) {
 		{"automatic fast", "fast", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			lastJobID := latestJobID(t)
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist", `return("unexpected refresh execution")`)
 			var err error
 			if tc.automatic {
@@ -3955,8 +3971,7 @@ func TestMaterializedViewMaskingPolicyRefreshGuard(t *testing.T) {
 				}
 			}
 			require.ErrorContains(t, err, "enabled masking policy")
-			tk.MustQuery("select REFRESH_STATUS from mysql.tidb_mview_refresh_hist order by REFRESH_JOB_ID desc limit 1").
-				Check(testkit.Rows("failed"))
+			checkFailure(t, lastJobID)
 			checkUnchanged(t)
 		})
 	}
@@ -3971,7 +3986,9 @@ func TestMaterializedViewMaskingPolicyRefreshGuard(t *testing.T) {
 		vardef.SetDDLErrorCountLimit(0)
 		defer vardef.SetDDLErrorCountLimit(oldLimit)
 		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError", "1*return()")
+		lastJobID := latestJobID(t)
 		require.ErrorContains(t, tk.ExecToErr("refresh materialized view masking_mv complete out of place"), "enabled masking policy")
+		checkFailure(t, lastJobID)
 		checkUnchanged(t)
 	})
 }

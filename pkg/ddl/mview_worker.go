@@ -240,7 +240,9 @@ func (w *worker) checkMaterializedViewMaskingPolicies(jobCtx *jobContext, job *m
 		ctx = w.workCtx
 	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
-	return deps.CheckMaskingPolicies(ctx, sctx.GetSQLExecutor())
+	err = deps.CheckMaskingPolicies(ctx, sctx.GetSQLExecutor())
+	failpoint.InjectCall("afterCheckCreateMaterializedViewMaskingPolicies", job.SchemaState, &err)
+	return err
 }
 
 func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
@@ -286,7 +288,9 @@ func (w *worker) onCreateMaterializedView(jobCtx *jobContext, job *model.Job) (v
 			}
 		}
 		if err := w.checkMaterializedViewMaskingPolicies(jobCtx, job, mviewTableInfo.MaterializedView); err != nil {
-			job.State = model.JobStateCancelled
+			if !isRetryableCreateMaterializedViewMaskingCheckError(job, err) {
+				job.State = model.JobStateCancelled
+			}
 			return ver, err
 		}
 		mviewTableInfo.State = model.StateNone
@@ -427,11 +431,18 @@ func handleCreateMaterializedViewMaskingCheckError(jobCtx *jobContext, job *mode
 	if dbterror.ErrPausedDDLJob.Equal(err) || isCreateMaterializedViewPausedErr(jobCtx, err) {
 		return nil
 	}
-	job.State = model.JobStateRollingback
 	if isCreateMaterializedViewCancelledErr(jobCtx, err) {
+		job.State = model.JobStateRollingback
 		return nil
 	}
+	if !isRetryableCreateMaterializedViewMaskingCheckError(job, err) {
+		job.State = model.JobStateRollingback
+	}
 	return err
+}
+
+func isRetryableCreateMaterializedViewMaskingCheckError(job *model.Job, err error) bool {
+	return !dbterror.ErrGeneralUnsupportedDDL.Equal(err) && job.ErrorCount+1 < vardef.GetDDLErrorCountLimit() && isRetryableError(err, false)
 }
 
 func isCreateMaterializedViewCancelledErr(jobCtx *jobContext, err error) bool {

@@ -2169,6 +2169,10 @@ func TestMaskingPolicyMaterializedViewDependencyGuard(t *testing.T) {
 	})
 	t.Run("MV first", func(t *testing.T) {
 		tk.MustExec(createMV)
+		t.Run("alter MV output", func(t *testing.T) {
+			err := tk.ExecToErr("alter table mv_policy add masking policy p_output on (g) as g")
+			require.ErrorContains(t, err, "on materialized view table")
+		})
 		t.Run("create", func(t *testing.T) {
 			err := tk.ExecToErr("create masking policy p on mv_policy_src(v) as v")
 			require.ErrorContains(t, err, "depends on masking policy target")

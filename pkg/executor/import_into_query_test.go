@@ -312,11 +312,42 @@ func TestImportQueryMaterializedViewMaskingPolicyGuard(t *testing.T) {
 			"import into masking_dst from select 1, 2",
 			"import into masking_dst from select * from masking_src",
 			"import into masking_dst from select s.g, o.g from masking_src s join masking_other o on true",
+			"import into masking_dst from select g as output_g, v from masking_src order by output_g",
+			"import into masking_dst from select g as output_g, v from masking_src order by output_g + 1",
 		} {
 			require.NoError(t, tk.Session().PrepareTxnCtx(context.Background(), nil))
 			source := captureImportQuery(t, tk, query)
 			source.InMViewMaintenance = true
 			require.Len(t, runImportQuery(t, newWorkerSession(t, store), source, query, 2), 1)
+		}
+	})
+
+	t.Run("order by output alias and source column", func(t *testing.T) {
+		const query = "import into masking_dst from select g as v, g from masking_src order by "
+		for _, tc := range []struct {
+			orderBy string
+			blocked bool
+		}{
+			{"v", false},
+			{"masking_src.v", true},
+			{"v + 1", true},
+		} {
+			t.Run(tc.orderBy, func(t *testing.T) {
+				require.NoError(t, tk.Session().PrepareTxnCtx(context.Background(), nil))
+				sql := query + tc.orderBy
+				source := captureImportQuery(t, tk, sql)
+				source.InMViewMaintenance = true
+				tk.MustExec("update mysql.tidb_masking_policy set status='ENABLED' where policy_name='p'")
+				t.Cleanup(func() { tk.MustExec("update mysql.tidb_masking_policy set status='DISABLED' where policy_name='p'") })
+				if tc.blocked {
+					output := make(chan importer.QueryChunk, 1)
+					err := executor.RunImportQuery(context.Background(), newWorkerSession(t, store), source, sql, 2, importQueryMemQuota, output)
+					require.ErrorContains(t, err, "enabled masking policy")
+					require.Empty(t, output)
+					return
+				}
+				require.Equal(t, []string{"[1 1]"}, runImportQuery(t, newWorkerSession(t, store), source, sql, 2))
+			})
 		}
 	})
 

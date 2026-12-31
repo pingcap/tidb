@@ -1262,6 +1262,35 @@ func TestMaterializedViewMaskingPolicyCreateGuard(t *testing.T) {
 		})
 	}
 
+	tk.MustExec("insert into masking_src (g, v, f) values (1, 2, 3)")
+	for _, tc := range []struct {
+		name       string
+		state      model.SchemaState
+		afterBuild bool
+	}{
+		{"retry at start", model.StateNone, false},
+		{"retry before publish", model.StateWriteReorganization, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks, builds atomic.Int32
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckCreateMaterializedViewMaskingPolicies", func(state model.SchemaState, err *error) {
+				if state == tc.state && (!tc.afterBuild || builds.Load() > 0) && checks.Add(1) == 1 && *err == nil {
+					*err = kv.ErrTxnRetryable
+				}
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit", func(_ int64, _ uint64, err *error) {
+				if *err == nil {
+					builds.Add(1)
+				}
+			})
+			require.NoError(t, tk.ExecToErr("create materialized view masking_retry (g, c) refresh fast as select g, count(*) from masking_src group by g"))
+			require.GreaterOrEqual(t, checks.Load(), int32(2))
+			require.EqualValues(t, 1, builds.Load())
+			tk.MustQuery("select * from masking_retry").Check(testkit.Rows("1 1"))
+			tk.MustExec("drop materialized view masking_retry")
+		})
+	}
+
 	t.Run("before publish", func(t *testing.T) {
 		injector := newMViewTestKit(t, store)
 		injector.MustExec("use test")

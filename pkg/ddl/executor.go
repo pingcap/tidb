@@ -2074,11 +2074,11 @@ func checkAlterTableMaterializedViewConstraints(
 	if err := checkProtectedMaterializedViewShadowConstraint(sv, tblInfo, op); err != nil {
 		return err
 	}
-	if len(specs) == 1 {
+	if tblInfo.MaterializedView == nil && len(specs) == 1 {
 		switch specs[0].Tp {
 		case ast.AlterTableAddMaskingPolicy, ast.AlterTableEnableMaskingPolicy, ast.AlterTableDisableMaskingPolicy,
 			ast.AlterTableDropMaskingPolicy, ast.AlterTableModifyMaskingPolicyExpression, ast.AlterTableModifyMaskingPolicyRestrictOn:
-			// Policy changes leave the physical table and log layouts intact.
+			// Base table policy changes leave the physical table and log layouts intact.
 			// The owner validates newly enabled policies against dependent views.
 			return nil
 		}
