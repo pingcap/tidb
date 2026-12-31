@@ -296,6 +296,49 @@ func semiJoinRowCountByKeyNDV(p *logicalop.LogicalJoin, leftStats, rightStats *p
 	return leftStats.RowCount * matched, true
 }
 
+// orderedHashJoinBuildBytes estimates the memory the hash table of an order-preserving
+// hash join takes for the given build side. It is 0 when there is nothing to estimate from.
+func orderedHashJoinBuildBytes(buildStats *property.StatsInfo, buildSchema *expression.Schema) float64 {
+	if buildStats == nil || buildSchema == nil {
+		return 0
+	}
+	return buildStats.RowCount * (getAvgRowSize(buildStats, buildSchema.Columns) + hashJoinV2BuildRowOverhead)
+}
+
+// orderedHashJoinFitsMemQuota reports whether a hash table of buildBytes fits in the
+// memory quota the statement runs under. That is the quota of a MEMORY_QUOTA hint when
+// the statement has one, as in ExecStmt, and tidb_mem_quota_query otherwise. A quota of
+// zero or less means no limit.
+func orderedHashJoinFitsMemQuota(sessionQuota int64, stmtHints *h.StmtHints, buildBytes float64) bool {
+	quota := sessionQuota
+	if stmtHints != nil && stmtHints.HasMemQuotaHint {
+		quota = stmtHints.MemQuotaQuery
+	}
+	return quota <= 0 || buildBytes <= float64(quota)
+}
+
+// maxOrderedHashJoinBuildBytes returns the largest orderedHashJoinBuildBytes among the
+// order-preserving hash joins of plan, or 0 when it has none.
+func maxOrderedHashJoinBuildBytes(plan base.PhysicalPlan) float64 {
+	var maxBytes float64
+	switch p := plan.(type) {
+	case nil:
+		return 0
+	case *physicalop.PhysicalHashJoin:
+		if p.KeepProbeOrder {
+			// The build side of an order-preserving join is always its inner side.
+			build := p.Children()[p.InnerChildIdx]
+			maxBytes = orderedHashJoinBuildBytes(build.StatsInfo(), build.Schema())
+		}
+	case *physicalop.PhysicalCTE:
+		maxBytes = max(maxOrderedHashJoinBuildBytes(p.SeedPlan), maxOrderedHashJoinBuildBytes(p.RecurPlan))
+	}
+	for _, child := range plan.Children() {
+		maxBytes = max(maxBytes, maxOrderedHashJoinBuildBytes(child))
+	}
+	return maxBytes
+}
+
 // canKeepProbeOrder reports whether an order-preserving hash join may be generated for
 // prop, and if so whether the probe side has to be the left child.
 //
@@ -383,8 +426,7 @@ func canKeepProbeOrder(ge base.GroupExpression, super base.LogicalPlan, p *logic
 	if !fromLeft {
 		buildStats, buildSchema = leftStats, leftSchema
 	}
-	if quota := sessVars.MemQuotaQuery; quota > 0 && buildStats != nil &&
-		buildStats.RowCount*(getAvgRowSize(buildStats, buildSchema.Columns)+hashJoinV2BuildRowOverhead) > float64(quota) {
+	if !orderedHashJoinFitsMemQuota(sessVars.MemQuotaQuery, &sessVars.StmtCtx.StmtHints, orderedHashJoinBuildBytes(buildStats, buildSchema)) {
 		return false, false
 	}
 	if p.JoinType == base.SemiJoin || p.JoinType == base.AntiSemiJoin {

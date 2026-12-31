@@ -1402,6 +1402,33 @@ func TestOrderPreservingHashJoinCachedPlan(t *testing.T) {
 		tk.MustQuery("execute st using @n").Check(want)
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 	}
+
+	// The cached join cannot spill, so it is not reused once the memory quota is lowered
+	// below its build side: the statement is planned again, as a fresh optimization would.
+	tk.MustExec("set @@tidb_hash_join_version = 'optimized'")
+	oomAction := tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0]
+	defer tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action='%s'", oomAction))
+	tk.MustExec("set global tidb_mem_oom_action='LOG'")
+	// Only the plan choice is of interest, so let the replanned join run without
+	// spilling: no join can spill its way into a quota this small.
+	tmpStorage := tk.MustQuery("select @@global.tidb_enable_tmp_storage_on_oom").Rows()[0][0]
+	defer tk.MustExec(fmt.Sprintf("set global tidb_enable_tmp_storage_on_oom=%s", tmpStorage))
+	tk.MustExec("set global tidb_enable_tmp_storage_on_oom=off")
+	connID := tk.Session().ShowProcess().ID
+	// EXPLAIN FOR CONNECTION shows the plan of the statement that ran just before it.
+	lastPlan := func() string {
+		tk.MustQuery("execute st using @n").Check(want)
+		return tk.MustQuery(fmt.Sprintf("explain for connection %d", connID)).String()
+	}
+	tk.MustQuery("execute st using @n").Check(want)
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	require.Contains(t, lastPlan(), "keep probe order:true")
+	tk.MustExec("set @@tidb_mem_quota_query = 1500")
+	tk.MustQuery("execute st using @n").Check(want)
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+	require.NotContains(t, lastPlan(), "keep probe order:true")
+	tk.MustQuery("execute st using @n").Check(want)
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 }
 
 // TestOrderPreservingHashJoinRejected pins the cases the planner must not claim it can
@@ -1453,6 +1480,12 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10",
 		},
 		{
+			// A MEMORY_QUOTA hint replaces tidb_mem_quota_query for the statement. The
+			// 20000 build rows fit in the default quota and not in the hinted 1 MB.
+			name: "build side over the MEMORY_QUOTA hint",
+			sql:  "select /*+ memory_quota(1 MB) hash_join(p1, p2) */ p1.b, p2.a from probe p1 join probe p2 on p1.b = p2.b order by p1.b limit 10",
+		},
+		{
 			// The probe side is a derived table that needs a TopN of its own, so it
 			// cannot deliver the order as it reads and the join could not stop it early.
 			name: "probe side needs a TopN",
@@ -1491,7 +1524,7 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			plan := tk.MustQuery("explain " + tc.sql).String()
 			require.NotContainsf(t, plan, "keep probe order:true",
 				"%s must not be planned as an order-preserving hash join, got:\n%s", tc.name, plan)
-			if strings.Contains(tc.prep, "tidb_mem_quota_query") {
+			if strings.Contains(tc.prep, "tidb_mem_quota_query") || strings.Contains(tc.sql, "memory_quota") {
 				// Only the plan is of interest: no plan runs within such a quota.
 				return
 			}
@@ -1627,6 +1660,14 @@ func TestOrderPreservingHashJoinMemQuota(t *testing.T) {
 	defer tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action='%s'", oomAction))
 	// The planner only offers the plan while the build side is estimated to fit in the
 	// quota, so use a quota the 40 build rows fit in and the statement as a whole exceeds.
+	// The quota of a MEMORY_QUOTA hint is the one that counts, in both directions.
+	selfJoin := "hash_join(p1, p2) */ p1.b, p2.a from probe p1 join probe p2 on p1.b = p2.b order by p1.b limit 10"
+	plan = tk.MustQuery("explain select /*+ " + selfJoin).String()
+	require.Containsf(t, plan, "keep probe order:true", "%s", plan)
+	tk.MustExec("set tidb_mem_quota_query=100")
+	plan = tk.MustQuery("explain select /*+ memory_quota(1 GB) " + selfJoin).String()
+	require.Containsf(t, plan, "keep probe order:true", "%s", plan)
+
 	tk.MustExec("set tidb_mem_quota_query=8192")
 	plan = tk.MustQuery("explain " + q).String()
 	require.Containsf(t, plan, "keep probe order:true", "%s", plan)
