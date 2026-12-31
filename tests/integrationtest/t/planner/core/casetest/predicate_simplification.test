@@ -178,6 +178,19 @@ select * from t3 where a = 'a' collate utf8mb4_bin or a = 'a' collate utf8mb4_ge
 explain format=brief select * from t3 where a = cast('a' as binary) or a = 'a';
 select * from t3 where a = cast('a' as binary) or a = 'a' order by b;
 
+# The explicit COLLATE on LOWER(a) only changes the coercivity of the function, so
+# the two equalities below are Equals() to each other, while the first one compares
+# with utf8mb4_bin and the second one with utf8mb4_general_ci. Neither branch is
+# redundant (#75053).
+drop table if exists t75053;
+create table t75053 (id int primary key, a varchar(10) collate utf8mb4_general_ci, b varchar(10) collate utf8mb4_bin);
+insert into t75053 values (1, 'a', 'A'), (2, 'B', 'a'), (3, 'a', 'B');
+explain format='brief' select * from t75053 where lower(a) = b or lower(a) collate utf8mb4_general_ci = b;
+select * from t75053 where lower(a) = b or lower(a) collate utf8mb4_general_ci = b;
+# Branches comparing with the same collation are still duplicates.
+explain format='brief' select * from t75053 where lower(a) = 'A' or lower(a) collate utf8mb4_general_ci = 'A';
+drop table t75053;
+
 drop table if exists t4;
 create table t4(a int, b int, c int, d int, index iab(a,b), index iac(a,c), index iad(a,d));
 explain format=brief select /*+ use_index_merge(t4) */ * from t4 where a = 1 and (b = 2 or c = 4 or b = 12 or c = 5 or d = 6 or c = 4 or c = 5 or d = 6);

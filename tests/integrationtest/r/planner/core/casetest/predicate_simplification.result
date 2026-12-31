@@ -402,6 +402,23 @@ select * from t3 where a = cast('a' as binary) or a = 'a' order by b;
 a	b
 a	x
 A	y
+drop table if exists t75053;
+create table t75053 (id int primary key, a varchar(10) collate utf8mb4_general_ci, b varchar(10) collate utf8mb4_bin);
+insert into t75053 values (1, 'a', 'A'), (2, 'B', 'a'), (3, 'a', 'B');
+explain format='brief' select * from t75053 where lower(a) = b or lower(a) collate utf8mb4_general_ci = b;
+id	estRows	task	access object	operator info
+TableReader	9600.00	root		data:Selection
+└─Selection	9600.00	cop[tikv]		or(eq(lower(planner__core__casetest__predicate_simplification.t75053.a), planner__core__casetest__predicate_simplification.t75053.b), eq(lower(planner__core__casetest__predicate_simplification.t75053.a), planner__core__casetest__predicate_simplification.t75053.b))
+  └─TableFullScan	10000.00	cop[tikv]	table:t75053	keep order:false, stats:pseudo
+select * from t75053 where lower(a) = b or lower(a) collate utf8mb4_general_ci = b;
+id	a	b
+1	a	A
+explain format='brief' select * from t75053 where lower(a) = 'A' or lower(a) collate utf8mb4_general_ci = 'A';
+id	estRows	task	access object	operator info
+TableReader	8000.00	root		data:Selection
+└─Selection	8000.00	cop[tikv]		eq(lower(planner__core__casetest__predicate_simplification.t75053.a), "A")
+  └─TableFullScan	10000.00	cop[tikv]	table:t75053	keep order:false, stats:pseudo
+drop table t75053;
 drop table if exists t4;
 create table t4(a int, b int, c int, d int, index iab(a,b), index iac(a,c), index iad(a,d));
 explain format=brief select /*+ use_index_merge(t4) */ * from t4 where a = 1 and (b = 2 or c = 4 or b = 12 or c = 5 or d = 6 or c = 4 or c = 5 or d = 6);
