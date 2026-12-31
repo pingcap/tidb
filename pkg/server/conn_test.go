@@ -49,6 +49,7 @@ import (
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/plugin"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	servererr "github.com/pingcap/tidb/pkg/server/err"
 	"github.com/pingcap/tidb/pkg/server/internal"
@@ -60,6 +61,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -72,12 +74,14 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
+	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	tlsutil "github.com/pingcap/tidb/pkg/util/tls"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutils "github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/testutils"
@@ -489,23 +493,6 @@ func newResetTestConn(t *testing.T, store kv.Storage, user string) MockConn {
 	return conn
 }
 
-func TestFailedResetConnectionDoesNotBypassPrivilege(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE TABLE test.reset_priv(id INT)")
-	tk.MustExec("CREATE USER 'reset_priv'@'localhost'")
-	conn := newResetTestConn(t, store, "reset_priv")
-	old := conn.Context()
-	checkDenied := func() {
-		testkit.NewTestKitWithSession(t, store, conn.Context().Session).MustGetErrCode("SELECT * FROM test.reset_priv", mysql.ErrTableaccessDenied)
-	}
-	checkDenied()
-	tk.MustExec("DROP USER 'reset_priv'@'localhost'")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
-	checkDenied()
-}
-
 func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -541,22 +528,21 @@ func TestResetConnectionKeepsAuthPluginPrivileges(t *testing.T) {
 	tk.MustExec("CREATE USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'reset_plugin'")
 	tk.MustExec("GRANT SELECT, RESTRICTED_TABLES_ADMIN ON *.* TO 'reset_plugin'@'localhost'")
 	conn := newResetTestConn(t, store, "reset_plugin")
+	conn2 := newResetTestConn(t, store, "reset_plugin")
 	ctx := context.Background()
 	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "metrics_schema"...)))
+	require.NoError(t, conn2.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
 	// Changing the login plugin only affects future logins.
 	tk.MustExec("ALTER USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'mysql_native_password'")
 
 	// Under SEM, restoring metrics_schema must consult the plugin's dynamic privilege check.
 	sem.Enable()
 	t.Cleanup(sem.Disable)
-	old := conn.Context()
 	err := conn.Dispatch(ctx, []byte{mysql.ComResetConnection})
 	require.True(t, exeerrors.ErrDBaccessDenied.Equal(err), "unexpected reset result: %v", err)
-	require.Same(t, old, conn.Context())
 
-	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
-	require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
-	client := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+	require.NoError(t, conn2.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	client := testkit.NewTestKitWithSession(t, store, conn2.Context().Session)
 	client.MustGetErrCode("SELECT * FROM reset_plugin", mysql.ErrTableaccessDenied)
 	client.MustGetErrCode("USE metrics_schema", mysql.ErrDBaccessDenied)
 }
@@ -576,29 +562,12 @@ func TestResetConnectionKeepsMemoryPool(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check the original entry directly, even if asynchronous cleanup has already removed it.
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT LOCK")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.True(t, arb.RestartEntryByContext(pool, nil))
-	arb.ResetRootPoolByID(id, 0, false)
-
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT UNLOCK")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.True(t, arb.RestartEntryByContext(pool, nil))
 	arb.ResetRootPoolByID(id, 0, false)
 
 	conn.Close()
 	require.False(t, arb.RestartEntryByContext(pool, nil))
-}
-
-func TestResetConnectionRejectsLockedAccount(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE USER 'reset_lock'@'localhost'")
-	conn := newResetTestConn(t, store, "reset_lock")
-	old := conn.Context()
-	tk.MustExec("ALTER USER 'reset_lock'@'localhost' ACCOUNT LOCK")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
 }
 
 func TestResetConnectionChecksAutoLock(t *testing.T) {
@@ -608,19 +577,18 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 	// Re-matching the authenticated host '%' as a client address would select '_'.
 	tk.MustExec("CREATE USER 'reset_auto'@'_'")
 	conn := newResetTestConn(t, store, "reset_auto")
+	conn2 := newResetTestConn(t, store, "reset_auto")
 
 	// Update storage without refreshing the privilege cache to simulate a delayed notification.
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.failed_login_count', 1) WHERE user = 'reset_auto' AND host = '%'")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	tk.MustQuery("SELECT user_attributes->>'$.Password_locking.failed_login_count' FROM mysql.user WHERE user = 'reset_auto' AND host = '%'").Check(testkit.Rows("1"))
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_account_locked', 'Y') WHERE user = 'reset_auto' AND host = '%'")
-	old := conn.Context()
-	checkResetFailure := func(cause string) {
+	checkResetFailure := func(conn MockConn, cause string) {
 		t.Helper()
 		core, logs := observer.New(zap.WarnLevel)
 		ctx := logutil.WithLogger(context.Background(), zap.New(core))
 		require.EqualError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}), "Could not reset connection")
-		require.Same(t, old, conn.Context())
 		entries := logs.FilterMessage("account verification failed during connection reset").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
@@ -629,11 +597,11 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 		require.Contains(t, fields["error"], cause)
 		require.NotContains(t, fmt.Sprint(fields), "secret-lock-value")
 	}
-	checkResetFailure("Account is blocked")
+	checkResetFailure(conn, "Account is blocked")
 
 	// A timestamp parse error includes the raw value from mysql.user.
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_locked_last_changed', 'secret-lock-value') WHERE user = 'reset_auto' AND host = '%'")
-	checkResetFailure("invalid password lock timestamp")
+	checkResetFailure(conn2, "invalid password lock timestamp")
 }
 
 func TestResetConnectionWithLockedUserRow(t *testing.T) {
@@ -680,10 +648,519 @@ func TestResetConnectionRestoreDBFailure(t *testing.T) {
 	conn := newResetTestConn(t, store, "reset_db")
 	ctx := context.Background()
 	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
-	old := conn.Context()
 	tk.MustExec("REVOKE SELECT ON test.* FROM 'reset_db'@'localhost'")
 	require.Error(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
+}
+
+func newRunningResetTestConn(t *testing.T, store kv.Storage, user string) (*Server, *clientConn, net.Conn) {
+	t.Helper()
+	srv := CreateMockServer(t, store)
+	srv.health.Store(true)
+	t.Cleanup(srv.Close)
+
+	clientPipe, serverPipe := net.Pipe()
+	cc := srv.newConn(serverPipe)
+	cc.capability = mysql.ClientProtocol41
+	cc.user = user
+	cc.peerHost = "localhost"
+
+	extensions, err := extension.GetExtensions()
+	require.NoError(t, err)
+	tc, err := srv.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, "", nil, extensions.NewSessionExtensions())
+	require.NoError(t, err)
+	cc.SetCtx(tc)
+	tc.Session.SetSessionManager(srv)
+	tc.Session.GetSessionVars().ConnectionInfo = cc.connectInfo()
+	require.NoError(t, tc.Auth(&auth.UserIdentity{Username: user, Hostname: "localhost"}, nil, nil, nil))
+	require.True(t, srv.registerConn(cc))
+
+	t.Cleanup(func() {
+		_ = clientPipe.Close()
+		_ = cc.Close()
+	})
+	return srv, cc, clientPipe
+}
+
+func startResetTestRun(ctx context.Context, t *testing.T, cc *clientConn, clientPipe net.Conn) <-chan struct{} {
+	t.Helper()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		cc.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		_ = clientPipe.Close()
+		_ = cc.Close()
+		select {
+		case <-runDone:
+		case <-time.After(3 * time.Second):
+			t.Error("timed out waiting for clientConn.Run to exit")
+		}
+	})
+	return runDone
+}
+
+func writeMySQLCommandPacket(t *testing.T, conn net.Conn, payload []byte) {
+	t.Helper()
+	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(3*time.Second)))
+	pkt := make([]byte, 4+len(payload))
+	pkt[0] = byte(len(payload))
+	pkt[1] = byte(len(payload) >> 8)
+	pkt[2] = byte(len(payload) >> 16)
+	pkt[3] = 0
+	copy(pkt[4:], payload)
+	_, err := conn.Write(pkt)
+	require.NoError(t, err)
+}
+
+func readMySQLPacket(t *testing.T, conn net.Conn) []byte {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	var header [4]byte
+	_, err := io.ReadFull(conn, header[:])
+	require.NoError(t, err)
+	length := int(header[0]) | int(header[1])<<8 | int(header[2])<<16
+	payload := make([]byte, length)
+	_, err = io.ReadFull(conn, payload)
+	require.NoError(t, err)
+	return payload
+}
+
+func waitForRunDone(t *testing.T, runDone <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for clientConn.Run to exit")
+	}
+}
+
+func requireConnClosedAndRemoved(t *testing.T, srv *Server, connID uint64, clientPipe net.Conn, runDone <-chan struct{}) {
+	t.Helper()
+	if err := clientPipe.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil && errors.Cause(err) != io.ErrClosedPipe {
+		require.NoError(t, err)
+	}
+	_, err := clientPipe.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	waitForRunDone(t, runDone)
+	srv.rwlock.RLock()
+	_, exists := srv.clients[connID]
+	srv.rwlock.RUnlock()
+	require.False(t, exists, "expected connection %d to be removed from server clients", connID)
+}
+
+func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
+	t.Run("db restore failure", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro")
+		probe.MustExec("CREATE TABLE repro.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro.t VALUES (1, 10)")
+		probe.MustExec("CREATE ROLE 'rtest'")
+		probe.MustExec("GRANT SELECT, UPDATE, CREATE TEMPORARY TABLES ON repro.* TO 'rtest'")
+		probe.MustExec("CREATE USER 'holder'@'localhost'")
+		probe.MustExec("GRANT 'rtest' TO 'holder'@'localhost'")
+
+		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder")
+		oldCtx := cc.getCtx()
+		holder := testkit.NewTestKitWithSession(t, store, oldCtx.Session)
+		holder.MustExec("SET ROLE 'rtest'")
+		holder.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("`rtest`@`%`"))
+		holder.MustExec("USE repro")
+		cc.dbname = "repro"
+		holder.MustExec("SET @reset_secret_var = 'secret_val'")
+		holder.MustQuery("SELECT @reset_secret_var").Check(testkit.Rows("secret_val"))
+		holder.MustExec("CREATE TEMPORARY TABLE tmp_t(id INT PRIMARY KEY, v VARCHAR(32))")
+		holder.MustExec("INSERT INTO tmp_t VALUES (1, 'secret')")
+		holder.MustQuery("SELECT * FROM tmp_t").Check(testkit.Rows("1 secret"))
+		holder.MustExec("PREPARE ps FROM 'SELECT 1'")
+		_, _, _, err := oldCtx.Prepare("SELECT 1")
+		require.NoError(t, err)
+		holder.MustQuery("SELECT GET_LOCK('reset_db_fail_lock', 0)").Check(testkit.Rows("1"))
+		holder.MustExec("BEGIN PESSIMISTIC")
+		holder.MustQuery("SELECT * FROM t WHERE id=1 FOR UPDATE").Check(testkit.Rows("1 10"))
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		err = probe.ExecToErr("SELECT * FROM repro.t WHERE id=1 FOR UPDATE NOWAIT")
+		require.True(t, storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err), "unexpected lock error: %v", err)
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_db_fail_lock')").Check(testkit.Rows("0"))
+
+		connID := cc.connectionID
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrDBaccessDenied), binary.LittleEndian.Uint16(pkt[1:3]))
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "Access denied")
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		probe.MustQuery("SELECT * FROM repro.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_db_fail_lock')").Check(testkit.Rows("1"))
+		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+		_, err = clientPipe.Write([]byte{1, 0, 0, 0, mysql.ComPing})
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.False(t, oldCtx.GetSessionVars().InTxn())
+		require.Empty(t, oldCtx.stmts)
+
+		reconn := newResetTestConn(t, store, "holder")
+		fresh := testkit.NewTestKitWithSession(t, store, reconn.Context().Session)
+		fresh.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("NONE"))
+		fresh.MustQuery("SELECT @reset_secret_var").Check(testkit.Rows("<nil>"))
+		fresh.MustExec("SET ROLE 'rtest'")
+		fresh.MustExec("USE repro")
+		fresh.MustGetErrCode("SELECT * FROM tmp_t", mysql.ErrNoSuchTable)
+	})
+
+	t.Run("account verification failure", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro2")
+		probe.MustExec("CREATE TABLE repro2.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro2.t VALUES (1, 10)")
+		probe.MustExec("CREATE ROLE 'rtest2'")
+		probe.MustExec("GRANT SELECT, UPDATE, CREATE TEMPORARY TABLES ON repro2.* TO 'rtest2'")
+		probe.MustExec("CREATE USER 'holder_lock'@'localhost'")
+		probe.MustExec("GRANT 'rtest2' TO 'holder_lock'@'localhost'")
+
+		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder_lock")
+		oldCtx := cc.getCtx()
+		holder := testkit.NewTestKitWithSession(t, store, oldCtx.Session)
+		holder.MustExec("SET ROLE 'rtest2'")
+		holder.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("`rtest2`@`%`"))
+		holder.MustExec("USE repro2")
+		cc.dbname = "repro2"
+		holder.MustExec("SET @reset_acct_var = 'secret_acct'")
+		holder.MustQuery("SELECT @reset_acct_var").Check(testkit.Rows("secret_acct"))
+		holder.MustExec("CREATE TEMPORARY TABLE tmp_t2(id INT PRIMARY KEY, v VARCHAR(32))")
+		holder.MustExec("INSERT INTO tmp_t2 VALUES (1, 'secret2')")
+		holder.MustQuery("SELECT * FROM tmp_t2").Check(testkit.Rows("1 secret2"))
+		holder.MustExec("PREPARE ps2 FROM 'SELECT 1'")
+		_, _, _, err := oldCtx.Prepare("SELECT 1")
+		require.NoError(t, err)
+		holder.MustQuery("SELECT GET_LOCK('reset_acct_fail_lock', 0)").Check(testkit.Rows("1"))
+		holder.MustExec("BEGIN PESSIMISTIC")
+		holder.MustQuery("SELECT * FROM t WHERE id=1 FOR UPDATE").Check(testkit.Rows("1 10"))
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		err = probe.ExecToErr("SELECT * FROM repro2.t WHERE id=1 FOR UPDATE NOWAIT")
+		require.True(t, storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err), "unexpected lock error: %v", err)
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_acct_fail_lock')").Check(testkit.Rows("0"))
+
+		probe.MustExec("ALTER USER 'holder_lock'@'localhost' ACCOUNT LOCK")
+		connID := cc.connectionID
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "Could not reset connection")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "Could not reset connection")
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		probe.MustQuery("SELECT * FROM repro2.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_acct_fail_lock')").Check(testkit.Rows("1"))
+		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+		_, err = clientPipe.Write([]byte{1, 0, 0, 0, mysql.ComPing})
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.False(t, oldCtx.GetSessionVars().InTxn())
+		require.Empty(t, oldCtx.stmts)
+
+		probe.MustExec("ALTER USER 'holder_lock'@'localhost' ACCOUNT UNLOCK")
+		reconn := newResetTestConn(t, store, "holder_lock")
+		fresh := testkit.NewTestKitWithSession(t, store, reconn.Context().Session)
+		fresh.MustQuery("SELECT CURRENT_ROLE()").Check(testkit.Rows("NONE"))
+		fresh.MustQuery("SELECT @reset_acct_var").Check(testkit.Rows("<nil>"))
+		fresh.MustExec("SET ROLE 'rtest2'")
+		fresh.MustExec("USE repro2")
+		fresh.MustGetErrCode("SELECT * FROM tmp_t2", mysql.ErrNoSuchTable)
+	})
+
+	t.Run("table lock released on failed reset", func(t *testing.T) {
+		origTableLock := config.GetGlobalConfig().EnableTableLock
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableTableLock = true
+		})
+		t.Cleanup(func() {
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.EnableTableLock = origTableLock
+			})
+		})
+
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro3")
+		probe.MustExec("CREATE TABLE repro3.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro3.t VALUES (1, 10)")
+		probe.MustExec("CREATE USER 'holder_tlock'@'localhost'")
+		probe.MustExec("GRANT SELECT, UPDATE, LOCK TABLES ON repro3.* TO 'holder_tlock'@'localhost'")
+
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder_tlock")
+		holder := testkit.NewTestKitWithSession(t, store, cc.getCtx().Session)
+		holder.MustExec("LOCK TABLES repro3.t WRITE")
+		require.True(t, cc.getCtx().Session.HasLockedTables())
+
+		err := probe.ExecToErr("INSERT INTO repro3.t VALUES (2, 20)")
+		require.Error(t, err)
+
+		probe.MustExec("ALTER USER 'holder_tlock'@'localhost' ACCOUNT LOCK")
+		connID := cc.connectionID
+		runDone := startResetTestRun(context.Background(), t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "Could not reset connection")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+
+		probe.MustExec("INSERT INTO repro3.t VALUES (2, 20)")
+	})
+
+	t.Run("post-swap failure in handleCommonConnectionReset", func(t *testing.T) {
+		plugin.StaticPlugins.Clear()
+		plugin.Shutdown(context.Background())
+		t.Cleanup(func() {
+			plugin.Shutdown(context.Background())
+			plugin.StaticPlugins.Clear()
+		})
+
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE DATABASE repro4")
+		probe.MustExec("CREATE TABLE repro4.t(id INT PRIMARY KEY, n INT)")
+		probe.MustExec("INSERT INTO repro4.t VALUES (1, 10)")
+		probe.MustExec("CREATE USER 'holder_post_swap'@'localhost'")
+		probe.MustExec("GRANT SELECT, UPDATE, CREATE TEMPORARY TABLES ON repro4.* TO 'holder_post_swap'@'localhost'")
+
+		basePreparedCount := atomic.LoadInt64(&variable.PreparedStmtCount)
+		connGaugeBefore := promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName))
+		srv, cc, clientPipe := newRunningResetTestConn(t, store, "holder_post_swap")
+		oldCtx := cc.getCtx()
+		connID := cc.connectionID
+
+		holder := testkit.NewTestKitWithSession(t, store, oldCtx.Session)
+		holder.MustExec("USE repro4")
+		cc.dbname = "repro4"
+		holder.MustExec("SET @old_var = 'old'")
+		holder.MustExec("CREATE TEMPORARY TABLE old_tmp(id INT)")
+		holder.MustExec("INSERT INTO old_tmp VALUES (1)")
+		holder.MustExec("PREPARE old_ps FROM 'SELECT 1'")
+		_, _, _, err := oldCtx.Prepare("SELECT 1")
+		require.NoError(t, err)
+		holder.MustQuery("SELECT GET_LOCK('reset_post_swap_old_lock', 0)").Check(testkit.Rows("1"))
+		holder.MustExec("BEGIN PESSIMISTIC")
+		holder.MustQuery("SELECT * FROM t WHERE id=1 FOR UPDATE").Check(testkit.Rows("1 10"))
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		err = probe.ExecToErr("SELECT * FROM repro4.t WHERE id=1 FOR UPDATE NOWAIT")
+		require.True(t, storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err), "unexpected lock error: %v", err)
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_post_swap_old_lock')").Check(testkit.Rows("0"))
+
+		var (
+			hookCalled   bool
+			newCtx       *TiDBContext
+			swapSetupErr error
+		)
+		execOnNewSession := func(s *TiDBContext, sql string) (int64, bool, error) {
+			rss, err := s.Session.Execute(context.Background(), sql)
+			if err != nil {
+				return 0, false, err
+			}
+			var (
+				firstVal int64
+				hasVal   bool
+			)
+			for _, rs := range rss {
+				req := rs.NewChunk(nil)
+				for {
+					if err := rs.Next(context.Background(), req); err != nil {
+						_ = rs.Close()
+						return 0, false, err
+					}
+					if req.NumRows() == 0 {
+						break
+					}
+					if !hasVal && req.NumCols() > 0 && !req.GetRow(0).IsNull(0) {
+						firstVal = req.GetRow(0).GetInt64(0)
+						hasVal = true
+					}
+				}
+				if err := rs.Close(); err != nil {
+					return 0, false, err
+				}
+			}
+			return firstVal, hasVal, nil
+		}
+
+		const auditPluginName = "reset_post_swap_audit"
+		err = plugin.StaticPlugins.Add(auditPluginName, func() *plugin.Manifest {
+			m := &plugin.AuditManifest{
+				Manifest: plugin.Manifest{
+					Kind:       plugin.Audit,
+					Name:       auditPluginName,
+					Version:    1,
+					Validate:   func(context.Context, *plugin.Manifest) error { return nil },
+					OnInit:     func(context.Context, *plugin.Manifest) error { return nil },
+					OnShutdown: func(context.Context, *plugin.Manifest) error { return nil },
+				},
+				OnConnectionEvent: func(_ context.Context, event plugin.ConnectionEvent, info *variable.ConnectionInfo) error {
+					if event != plugin.ChangeUser || info == nil || info.ConnectionID != connID {
+						return nil
+					}
+					hookCalled = true
+					newCtx = cc.getCtx()
+					if newCtx == nil || newCtx == oldCtx {
+						swapSetupErr = errors.Errorf("expected swapped session context, got nil=%v same=%v", newCtx == nil, newCtx == oldCtx)
+						return errors.New("audit reject reset")
+					}
+					if _, _, _, err := newCtx.Prepare("SELECT 2"); err != nil {
+						swapSetupErr = errors.Annotate(err, "prepare on newCtx")
+						return errors.New("audit reject reset")
+					}
+					for _, stmt := range []string{
+						"SET @new_var = 'new_leaked'",
+						"CREATE TEMPORARY TABLE new_tmp(id INT)",
+						"INSERT INTO new_tmp VALUES (2)",
+					} {
+						if _, _, err := execOnNewSession(newCtx, stmt); err != nil {
+							swapSetupErr = errors.Annotatef(err, "exec %q on newCtx", stmt)
+							return errors.New("audit reject reset")
+						}
+					}
+					val, ok, err := execOnNewSession(newCtx, "SELECT GET_LOCK('reset_post_swap_new_lock', 0)")
+					if err != nil {
+						swapSetupErr = errors.Annotate(err, "GET_LOCK on newCtx")
+						return errors.New("audit reject reset")
+					}
+					if !ok || val != 1 {
+						swapSetupErr = errors.Errorf("expected GET_LOCK to return 1, got ok=%v val=%d", ok, val)
+						return errors.New("audit reject reset")
+					}
+					for _, stmt := range []string{
+						"BEGIN PESSIMISTIC",
+						"SELECT * FROM repro4.t WHERE id=1 FOR UPDATE",
+					} {
+						if _, _, err := execOnNewSession(newCtx, stmt); err != nil {
+							swapSetupErr = errors.Annotatef(err, "exec %q on newCtx", stmt)
+							return errors.New("audit reject reset")
+						}
+					}
+					return errors.New("audit reject reset")
+				},
+			}
+			return plugin.ExportManifest(m)
+		})
+		require.NoError(t, err)
+
+		pluginCfg := plugin.Config{
+			Plugins:    []string{auditPluginName + "-1"},
+			EnvVersion: map[string]uint16{"go": 1112},
+		}
+		require.NoError(t, plugin.Load(context.Background(), pluginCfg))
+		require.NoError(t, plugin.Init(context.Background(), pluginCfg))
+
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
+		core, logs := observer.New(zap.InfoLevel)
+		ctx := context.WithValue(context.Background(), logutil.CtxLogKey, zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "audit reject reset")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.True(t, hookCalled)
+		require.NoError(t, swapSetupErr)
+		require.NotNil(t, newCtx)
+		require.NotSame(t, oldCtx, newCtx)
+		require.Same(t, newCtx, cc.getCtx())
+
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
+		require.Equal(t, connGaugeBefore, promtestutils.ToFloat64(metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName)))
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "audit reject reset")
+
+		_, err = clientPipe.Write([]byte{1, 0, 0, 0, mysql.ComPing})
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+
+		probe.MustExec("BEGIN PESSIMISTIC")
+		probe.MustQuery("SELECT * FROM repro4.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
+		probe.MustExec("ROLLBACK")
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_post_swap_old_lock')").Check(testkit.Rows("1"))
+		probe.MustQuery("SELECT IS_FREE_LOCK('reset_post_swap_new_lock')").Check(testkit.Rows("1"))
+		require.Equal(t, basePreparedCount, atomic.LoadInt64(&variable.PreparedStmtCount))
+		require.False(t, newCtx.GetSessionVars().InTxn())
+		require.Empty(t, newCtx.stmts)
+
+		reconn := newResetTestConn(t, store, "holder_post_swap")
+		fresh := testkit.NewTestKitWithSession(t, store, reconn.Context().Session)
+		fresh.MustQuery("SELECT @old_var").Check(testkit.Rows("<nil>"))
+		fresh.MustQuery("SELECT @new_var").Check(testkit.Rows("<nil>"))
+		fresh.MustExec("USE repro4")
+		fresh.MustGetErrCode("SELECT * FROM old_tmp", mysql.ErrNoSuchTable)
+		fresh.MustGetErrCode("SELECT * FROM new_tmp", mysql.ErrNoSuchTable)
+	})
+
+	t.Run("successful reset keeps connection open", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		probe := testkit.NewTestKit(t, store)
+		probe.MustExec("CREATE USER 'holder_ok'@'localhost'")
+
+		_, cc, clientPipe := newRunningResetTestConn(t, store, "holder_ok")
+		runDone := startResetTestRun(context.Background(), t, cc, clientPipe)
+
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
+		pkt := readMySQLPacket(t, clientPipe)
+		require.NotEmpty(t, pkt)
+		require.Equal(t, mysql.OKHeader, pkt[0])
+
+		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComPing})
+		pkt = readMySQLPacket(t, clientPipe)
+		require.NotEmpty(t, pkt)
+		require.Equal(t, mysql.OKHeader, pkt[0])
+
+		require.NoError(t, clientPipe.Close())
+		waitForRunDone(t, runDone)
+	})
 }
 
 func TestMalformHandshakeHeader(t *testing.T) {
@@ -3419,6 +3896,399 @@ func TestConnAddMetrics(t *testing.T) {
 	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("StmtExecute", "OK", "test_rg2")), 1.0)
 }
 
+func TestStatementDurationMetrics(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table statement_duration (id int primary key, v int)")
+	cc := &clientConn{
+		alloc:      arena.NewAllocator(1024),
+		chunkAlloc: chunk.NewAllocator(),
+		pkt:        internal.NewPacketIOForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+	}
+	tc := &TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)}
+	cc.SetCtx(tc)
+	vars := tk.Session().GetSessionVars()
+	// Isolate observations from bootstrap and background internal SQL without resetting global metrics.
+	tk.MustExec("create resource group statement_duration_test RU_PER_SEC = UNLIMITED")
+	tk.MustExec("set resource group statement_duration_test")
+	tc.SetClientCapability(vars.ClientCapability | mysql.ClientMultiStatements)
+	ctx := context.Background()
+	readHistogram := func(observer prometheus.Observer) *dto.Metric {
+		metric, ok := observer.(prometheus.Metric)
+		require.True(t, ok)
+		value := &dto.Metric{}
+		require.NoError(t, metric.Write(value))
+		return value
+	}
+	statementMetric := func(sqlType string) *dto.Metric {
+		return readHistogram(metrics.QueryDurationHistogram.WithLabelValues(sqlType, "", vars.ResourceGroupName))
+	}
+
+	t.Run("multi statement timing", func(t *testing.T) {
+		insertBefore := statementMetric("Insert").GetHistogram()
+		updateBefore := statementMetric("Update").GetHistogram()
+		var statementTypes []string
+		tk.Session().SetValue(breakpoint.NotifyBreakPointFuncKey, func(_ string) {
+			statementTypes = append(statementTypes, vars.StmtCtx.StmtType)
+			if vars.StmtCtx.StmtType == "Insert" {
+				// Simulate a slow INSERT and parsing without sleeping. The UPDATE must get its own clock.
+				vars.StartTime = vars.StartTime.Add(-time.Hour)
+				vars.DurationParse = time.Minute
+			}
+		})
+		t.Cleanup(func() { tk.Session().ClearValue(breakpoint.NotifyBreakPointFuncKey) })
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/util/breakpoint/"+sessiontxn.BreakPointBeforeExecutorFirstRun, "return")
+		start := time.Now()
+		err := cc.handleQuery(ctx, "insert into statement_duration values (1, 0); update statement_duration set v = v + 1 where id = 1")
+		require.NoError(t, err)
+		elapsed := time.Since(start).Seconds()
+		require.Equal(t, []string{"Insert", "Update"}, statementTypes)
+		insert := statementMetric("Insert").GetHistogram()
+		update := statementMetric("Update").GetHistogram()
+		require.Equal(t, insertBefore.GetSampleCount()+1, insert.GetSampleCount())
+		require.Equal(t, updateBefore.GetSampleCount()+1, update.GetSampleCount())
+		require.GreaterOrEqual(t, insert.GetSampleSum()-insertBefore.GetSampleSum(), (time.Hour + time.Minute).Seconds())
+		for i, bucket := range insert.GetBucket() {
+			if bucket.GetUpperBound() < (time.Hour + time.Minute).Seconds() {
+				require.Equal(t, insertBefore.GetBucket()[i].GetCumulativeCount(), bucket.GetCumulativeCount())
+			}
+		}
+		// Bound by the measured whole command, not a fixed latency ceiling that flakes on slow CI.
+		require.LessOrEqual(t, update.GetSampleSum()-updateBefore.GetSampleSum(), elapsed)
+
+		// The server histogram still measures one whole command, labeled as MultiStmt.
+		dbNames := metricsutil.GetDBNames(vars)
+		require.Len(t, dbNames, 1)
+		query := metrics.CommandDurationHistogram.WithLabelValues("MultiStmt", dbNames[0], vars.ResourceGroupName)
+		lastStmtQuery := metrics.CommandDurationHistogram.WithLabelValues("Update", dbNames[0], vars.ResourceGroupName)
+		lastStmtQueryBefore := readHistogram(lastStmtQuery).GetHistogram().GetSampleCount()
+		queryBefore := readHistogram(query).GetHistogram()
+		cc.addQueryMetrics(mysql.ComQuery, start, nil)
+		queryAfter := readHistogram(query).GetHistogram()
+		require.Equal(t, queryBefore.GetSampleCount()+1, queryAfter.GetSampleCount())
+		require.Equal(t, lastStmtQueryBefore, readHistogram(lastStmtQuery).GetHistogram().GetSampleCount())
+		require.GreaterOrEqual(t, queryAfter.GetSampleSum()-queryBefore.GetSampleSum(), elapsed)
+		require.LessOrEqual(t, queryAfter.GetSampleSum()-queryBefore.GetSampleSum(), time.Since(start).Seconds())
+		require.Equal(t, update.GetSampleCount(), statementMetric("Update").GetHistogram().GetSampleCount())
+
+		labels := map[string]string{}
+		for _, label := range statementMetric("Insert").GetLabel() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		require.Equal(t, map[string]string{"sql_type": "Insert", "db": "", "resource_group": vars.ResourceGroupName}, labels)
+		buckets := prometheus.ExponentialBuckets(0.0005, 2, 29)
+		require.Len(t, insert.GetBucket(), len(buckets))
+		for i, upperBound := range buckets {
+			require.Equal(t, upperBound, insert.GetBucket()[i].GetUpperBound())
+		}
+		require.Positive(t, promtestutils.CollectAndCount(metrics.QueryDurationHistogram, "tidb_server_handle_query_duration_seconds"))
+		require.Positive(t, promtestutils.CollectAndCount(metrics.CommandDurationHistogram, "tidb_server_handle_command_duration_seconds"))
+	})
+
+	t.Run("database labels", func(t *testing.T) {
+		restoreConfig := config.RestoreFunc()
+		t.Cleanup(restoreConfig)
+		config.UpdateGlobal(func(conf *config.Config) { conf.Status.RecordDBLabel = true })
+		tk.MustExec("create database statement_duration_other")
+		tk.MustExec("create table statement_duration_other.t (id int primary key)")
+		t.Cleanup(func() { tk.MustExec("drop database statement_duration_other") })
+		byDB := func(db string) *dto.Histogram {
+			return readHistogram(metrics.QueryDurationHistogram.WithLabelValues("Select", db, vars.ResourceGroupName)).GetHistogram()
+		}
+		testBefore, otherBefore := byDB("test"), byDB("statement_duration_other")
+		emptyBefore := byDB("").GetSampleCount()
+		start := time.Now()
+		require.NoError(t, cc.handleQuery(ctx, "select * from test.statement_duration; select * from statement_duration_other.t"))
+		require.Equal(t, testBefore.GetSampleCount()+1, byDB("test").GetSampleCount())
+		require.Equal(t, otherBefore.GetSampleCount()+1, byDB("statement_duration_other").GetSampleCount())
+		// Keep the command's original last-statement DB labeling; statements use their own DBs.
+		command := metrics.CommandDurationHistogram.WithLabelValues("MultiStmt", "statement_duration_other", vars.ResourceGroupName)
+		commandBefore := readHistogram(command).GetHistogram().GetSampleCount()
+		cc.addQueryMetrics(mysql.ComQuery, start, nil)
+		require.Equal(t, commandBefore+1, readHistogram(command).GetHistogram().GetSampleCount())
+
+		testBefore, otherBefore = byDB("test"), byDB("statement_duration_other")
+		require.NoError(t, cc.handleQuery(ctx, "select a.id from test.statement_duration a join test.statement_duration b on a.id = b.id join statement_duration_other.t c on a.id = c.id"))
+		testAfter, otherAfter := byDB("test"), byDB("statement_duration_other")
+		// A cross-DB statement is observed once per distinct DB, even with multiple tables in one DB.
+		require.Equal(t, testBefore.GetSampleCount()+1, testAfter.GetSampleCount())
+		require.Equal(t, otherBefore.GetSampleCount()+1, otherAfter.GetSampleCount())
+		require.InDelta(t, testAfter.GetSampleSum()-testBefore.GetSampleSum(), otherAfter.GetSampleSum()-otherBefore.GetSampleSum(), 1e-9)
+		require.Equal(t, emptyBefore, byDB("").GetSampleCount())
+
+		// A statement without table references falls back to the current database.
+		require.NoError(t, cc.handleQuery(ctx, "select 1"))
+		require.Equal(t, testAfter.GetSampleCount()+1, byDB("test").GetSampleCount())
+		require.Equal(t, otherAfter.GetSampleCount(), byDB("statement_duration_other").GetSampleCount())
+	})
+
+	t.Run("command label boundaries", func(t *testing.T) {
+		checkCommand := func(cmd byte, err error, label string) {
+			dbNames := metricsutil.GetDBNames(vars)
+			require.Len(t, dbNames, 1)
+			multi := metrics.CommandDurationHistogram.WithLabelValues("MultiStmt", dbNames[0], vars.ResourceGroupName)
+			single := metrics.CommandDurationHistogram.WithLabelValues("Select", dbNames[0], vars.ResourceGroupName)
+			multiBefore := readHistogram(multi).GetHistogram().GetSampleCount()
+			singleBefore := readHistogram(single).GetHistogram().GetSampleCount()
+			cc.addQueryMetrics(cmd, time.Now(), err)
+			if label == "MultiStmt" {
+				multiBefore++
+			} else {
+				singleBefore++
+			}
+			require.Equal(t, multiBefore, readHistogram(multi).GetHistogram().GetSampleCount())
+			require.Equal(t, singleBefore, readHistogram(single).GetHistogram().GetSampleCount())
+		}
+		for _, tt := range []struct {
+			sql     string
+			label   string
+			wantErr bool
+		}{
+			{"select 1; select 2", "MultiStmt", false},
+			{"select * from statement_duration_missing; select 2", "MultiStmt", true},
+			{"select 1", "Select", false},
+			{"select 'a;b';", "Select", false},
+			{"", "Select", false},
+			{"select from", "Select", true},
+		} {
+			// Every case follows a multi-statement request to catch stale session state.
+			require.NoError(t, cc.handleQuery(ctx, "select 1; select 2"))
+			err := cc.handleQuery(ctx, tt.sql)
+			require.Equal(t, tt.wantErr, err != nil, tt.sql)
+			checkCommand(mysql.ComQuery, err, tt.label)
+		}
+
+		require.NoError(t, cc.handleQuery(ctx, "select 1; select 2"))
+		checkCommand(mysql.ComPing, nil, "Select")
+		stmt, _, _, err := tc.Prepare("select 1")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, stmt.Close()) }()
+		rs, err := stmt.Execute(ctx, nil)
+		require.NoError(t, err)
+		rs.Close()
+		checkCommand(mysql.ComStmtExecute, nil, "Select")
+
+		capability, mode := vars.ClientCapability, vars.MultiStatementMode
+		t.Cleanup(func() {
+			tc.SetClientCapability(capability)
+			vars.MultiStatementMode = mode
+		})
+		tc.SetClientCapability(capability &^ mysql.ClientMultiStatements)
+		vars.MultiStatementMode = variable.OffInt
+		err = cc.handleQuery(ctx, "select 1; select 2")
+		require.Error(t, err)
+		checkCommand(mysql.ComQuery, err, "MultiStmt")
+	})
+
+	t.Run("prepared execute and resultset close", func(t *testing.T) {
+		before := statementMetric("Select").GetHistogram().GetSampleCount()
+		stmt, _, _, err := tc.Prepare("select v from statement_duration where id = 1")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, stmt.Close()) })
+		require.Equal(t, before, statementMetric("Select").GetHistogram().GetSampleCount())
+		for i := uint64(0); i < 2; i++ {
+			rs, err := stmt.Execute(ctx, nil)
+			require.NoError(t, err)
+			require.NotNil(t, rs)
+			require.Equal(t, before+i, statementMetric("Select").GetHistogram().GetSampleCount())
+			rs.Close()
+			require.Equal(t, before+i+1, statementMetric("Select").GetHistogram().GetSampleCount())
+			rs.Close()
+			require.Equal(t, before+i+1, statementMetric("Select").GetHistogram().GetSampleCount())
+		}
+	})
+
+	t.Run("text prepare and execute", func(t *testing.T) {
+		prepareBefore := statementMetric("Prepare").GetHistogram().GetSampleCount()
+		selectBefore := statementMetric("Select").GetHistogram().GetSampleCount()
+		require.NoError(t, cc.handleQuery(ctx, "prepare duration_stmt from 'select 1'; execute duration_stmt; deallocate prepare duration_stmt"))
+		require.Equal(t, prepareBefore+1, statementMetric("Prepare").GetHistogram().GetSampleCount())
+		require.Equal(t, selectBefore+1, statementMetric("Select").GetHistogram().GetSampleCount())
+	})
+
+	t.Run("parse and compile errors", func(t *testing.T) {
+		before := statementMetric("Select").GetHistogram().GetSampleCount()
+		require.Error(t, cc.handleQuery(ctx, "select from"))
+		require.Error(t, cc.handleQuery(ctx, "select * from statement_duration_missing"))
+		require.Equal(t, before, statementMetric("Select").GetHistogram().GetSampleCount())
+	})
+
+	for _, withParseError := range []bool{false, true} {
+		name := "compile error then binary execute"
+		if withParseError {
+			name = "compile error then parse error then binary execute"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Prepare first: preparing after the error could hide stale parse timing.
+			stmt, _, _, err := tc.Prepare("select 1")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, stmt.Close()) })
+			t.Cleanup(func() { vars.DurationParse = 0 })
+			before := statementMetric("Select").GetHistogram()
+			stmts, err := tk.Session().Parse(ctx, "select * from test.statement_duration_missing")
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
+			// Deterministically model an expensive successful parse followed by an early
+			// compile error, which does not reach FinishExecuteStmt.
+			vars.DurationParse = time.Hour
+			rs, err := tk.Session().ExecuteStmt(ctx, stmts[0])
+			require.EqualError(t, err, "[schema:1146]Table 'test.statement_duration_missing' doesn't exist")
+			require.Nil(t, rs)
+			if withParseError {
+				_, err = tk.Session().Parse(ctx, "select from")
+				require.Error(t, err)
+				// Keep going on failure so the same red run also exposes the metric leak.
+				if vars.DurationParse != 0 {
+					t.Errorf("Parse error retained stale DurationParse: %s", vars.DurationParse)
+				}
+			}
+			require.Equal(t, before.GetSampleCount(), statementMetric("Select").GetHistogram().GetSampleCount())
+			require.Equal(t, before.GetSampleSum(), statementMetric("Select").GetHistogram().GetSampleSum())
+
+			start := time.Now()
+			preparedRS, err := stmt.Execute(ctx, nil)
+			require.NoError(t, err)
+			require.NotNil(t, preparedRS)
+			t.Cleanup(func() { preparedRS.Close() })
+			// Check before Close resets timing: binary execution has no parse cost.
+			if vars.DurationParse != 0 {
+				t.Errorf("binary execution inherited stale DurationParse: %s", vars.DurationParse)
+			}
+			require.Equal(t, before.GetSampleCount(), statementMetric("Select").GetHistogram().GetSampleCount())
+			preparedRS.Close()
+			elapsed := time.Since(start).Seconds()
+			after := statementMetric("Select").GetHistogram()
+			require.Equal(t, before.GetSampleCount()+1, after.GetSampleCount())
+			require.Zero(t, vars.DurationParse)
+			// Use the whole measured execution interval rather than a fixed CI latency limit.
+			require.LessOrEqual(t, after.GetSampleSum()-before.GetSampleSum(), elapsed)
+		})
+	}
+
+	t.Run("binary protocol execute after compile error", func(t *testing.T) {
+		stmt, _, _, err := tc.Prepare("select 1")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, stmt.Close()) })
+		t.Cleanup(func() { vars.DurationParse = 0 })
+		stmts, err := tk.Session().Parse(ctx, "select * from test.statement_duration_missing")
+		require.NoError(t, err)
+		// Model an expensive parse without sleeping; compilation fails before statement cleanup.
+		vars.DurationParse = time.Hour
+		rs, err := tk.Session().ExecuteStmt(ctx, stmts[0])
+		require.EqualError(t, err, "[schema:1146]Table 'test.statement_duration_missing' doesn't exist")
+		require.Nil(t, rs)
+		before := statementMetric("Select").GetHistogram()
+		data := make([]byte, 9)
+		binary.LittleEndian.PutUint32(data, uint32(stmt.ID()))
+		data[5] = 1 // iteration count; no parameters and no cursor
+		start := time.Now()
+		require.NoError(t, cc.handleStmtExecute(ctx, data))
+		after := statementMetric("Select").GetHistogram()
+		require.Equal(t, before.GetSampleCount()+1, after.GetSampleCount())
+		require.LessOrEqual(t, after.GetSampleSum()-before.GetSampleSum(), time.Since(start).Seconds())
+	})
+
+	t.Run("execution error", func(t *testing.T) {
+		require.NoError(t, cc.handleQuery(ctx, "insert into statement_duration values (2, 0)"))
+		before := statementMetric("Insert").GetHistogram().GetSampleCount()
+		require.Error(t, cc.handleQuery(ctx, "insert into statement_duration values (2, 2)"))
+		require.Equal(t, before+1, statementMetric("Insert").GetHistogram().GetSampleCount())
+	})
+
+	t.Run("nested restricted SQL", func(t *testing.T) {
+		showBefore := statementMetric("Show").GetHistogram()
+		selectBefore := statementMetric("Select").GetHistogram()
+		internalBefore := statementMetric(metrics.LblInternal).GetHistogram()
+		command := metrics.CommandDurationHistogram.WithLabelValues(metrics.LblInternal, "", vars.ResourceGroupName)
+		commandBefore := readHistogram(command).GetHistogram().GetSampleCount()
+
+		var outerStartTime time.Time
+		tk.Session().SetValue(breakpoint.NotifyBreakPointFuncKey, func(_ string) {
+			if !vars.InRestrictedSQL && vars.StmtCtx.StmtType == "Show" {
+				// Simulate outer execution and parsing before the nested SQL, without sleeping.
+				vars.StartTime = vars.StartTime.Add(-time.Hour)
+				vars.DurationParse = time.Minute
+				outerStartTime = vars.StartTime
+			}
+		})
+		t.Cleanup(func() { tk.Session().ClearValue(breakpoint.NotifyBreakPointFuncKey) })
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/util/breakpoint/"+sessiontxn.BreakPointBeforeExecutorFirstRun, "return")
+
+		// SHOW TABLE STATUS runs restricted SQL on the current session. Its inner
+		// result set must remain internal, without hiding or resetting the outer statement.
+		start := time.Now()
+		require.NoError(t, cc.handleQuery(ctx, "show table status from test"))
+		elapsed := time.Since(start).Seconds()
+		require.False(t, outerStartTime.IsZero())
+		show := statementMetric("Show").GetHistogram()
+		require.Equal(t, showBefore.GetSampleCount()+1, show.GetSampleCount())
+		require.GreaterOrEqual(t, show.GetSampleSum()-showBefore.GetSampleSum(), (time.Hour + time.Minute).Seconds())
+		for i, bucket := range show.GetBucket() {
+			if bucket.GetUpperBound() < (time.Hour + time.Minute).Seconds() {
+				require.Equal(t, showBefore.GetBucket()[i].GetCumulativeCount(), bucket.GetCumulativeCount())
+			}
+		}
+		require.Equal(t, outerStartTime, vars.StartTime)
+		require.Zero(t, vars.DurationParse)
+		require.Equal(t, selectBefore.GetSampleCount(), statementMetric("Select").GetHistogram().GetSampleCount())
+		internal := statementMetric(metrics.LblInternal).GetHistogram()
+		require.Equal(t, internalBefore.GetSampleCount()+1, internal.GetSampleCount())
+		require.LessOrEqual(t, internal.GetSampleSum()-internalBefore.GetSampleSum(), elapsed)
+		require.Equal(t, commandBefore+1, readHistogram(command).GetHistogram().GetSampleCount())
+		require.False(t, vars.InRestrictedSQL)
+		require.False(t, vars.StmtCtx.InRestrictedSQL)
+		require.Equal(t, "Show", vars.StmtCtx.StmtType)
+
+		// The next user statement must not inherit the outer statement's synthetic timing.
+		start = time.Now()
+		require.NoError(t, cc.handleQuery(ctx, "select 1"))
+		elapsed = time.Since(start).Seconds()
+		selectAfter := statementMetric("Select").GetHistogram()
+		require.Equal(t, selectBefore.GetSampleCount()+1, selectAfter.GetSampleCount())
+		require.LessOrEqual(t, selectAfter.GetSampleSum()-selectBefore.GetSampleSum(), elapsed)
+	})
+
+	t.Run("internal result set close", func(t *testing.T) {
+		before := statementMetric("Select").GetHistogram().GetSampleCount()
+		internalCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)
+		rs, err := tk.Session().ExecuteInternal(internalCtx, "select 1")
+		require.NoError(t, err)
+		require.NotNil(t, rs)
+		require.False(t, vars.InRestrictedSQL)
+		require.True(t, vars.StmtCtx.InRestrictedSQL)
+		require.NoError(t, rs.Next(internalCtx, rs.NewChunk(nil)))
+		require.NoError(t, rs.Close())
+		// The restored session flag must not turn an internal statement into a user sample.
+		require.Equal(t, before, statementMetric("Select").GetHistogram().GetSampleCount())
+	})
+
+	t.Run("restricted helper retains internal sample", func(t *testing.T) {
+		internalBefore := statementMetric(metrics.LblInternal).GetHistogram()
+		command := metrics.CommandDurationHistogram.WithLabelValues(metrics.LblInternal, "", vars.ResourceGroupName)
+		commandBefore := readHistogram(command).GetHistogram()
+		selectBefore := statementMetric("Select").GetHistogram().GetSampleCount()
+		internalCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)
+		_, _, err := tk.Session().GetRestrictedSQLExecutor().ExecRestrictedSQL(internalCtx, nil, "select /*+ RESOURCE_GROUP(statement_duration_test) */ 1")
+		require.NoError(t, err)
+		internalAfter := statementMetric(metrics.LblInternal).GetHistogram()
+		commandAfter := readHistogram(command).GetHistogram()
+		require.Equal(t, internalBefore.GetSampleCount()+1, internalAfter.GetSampleCount())
+		require.Equal(t, commandBefore.GetSampleCount()+1, commandAfter.GetSampleCount())
+		require.InDelta(t, internalAfter.GetSampleSum()-internalBefore.GetSampleSum(), commandAfter.GetSampleSum()-commandBefore.GetSampleSum(), 1e-9)
+		require.Equal(t, selectBefore, statementMetric("Select").GetHistogram().GetSampleCount())
+	})
+
+	t.Run("restricted SQL", func(t *testing.T) {
+		before := statementMetric("Select").GetHistogram().GetSampleCount()
+		vars.InRestrictedSQL = true
+		t.Cleanup(func() { vars.InRestrictedSQL = false })
+		internalCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)
+		require.NoError(t, cc.handleQuery(internalCtx, "select v from statement_duration where id = 1"))
+		require.Equal(t, before, statementMetric("Select").GetHistogram().GetSampleCount())
+	})
+}
+
 func TestConnIACacheMetrics(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -3427,7 +4297,7 @@ func TestConnIACacheMetrics(t *testing.T) {
 	cc.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
 	vars := tk.Session().GetSessionVars()
 	vars.StmtCtx.StmtType = "Select"
-	dbNames := session.GetDBNames(vars)
+	dbNames := metricsutil.GetDBNames(vars)
 	require.Len(t, dbNames, 1)
 	hits := metrics.IACacheHitCount.WithLabelValues("Select", dbNames[0])
 	misses := metrics.IARemoteReadSegmentCount.WithLabelValues("Select", dbNames[0])
