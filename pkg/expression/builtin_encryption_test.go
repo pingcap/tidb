@@ -613,6 +613,42 @@ func TestCompress(t *testing.T) {
 	}
 }
 
+// TestDeflateWriterReuse checks that pooled zlib writers produce correct,
+// independent output across repeated calls with different inputs.
+func TestDeflateWriterReuse(t *testing.T) {
+	inputs := [][]byte{
+		[]byte("123456789"),
+		[]byte(strings.Repeat("hello world ", 1000)),
+		[]byte("123456789"),
+		[]byte("a"),
+	}
+	var first []byte
+	for i, in := range inputs {
+		compressed, err := deflate(in)
+		require.NoError(t, err)
+		if i == 0 {
+			first = compressed
+		}
+		if i == 2 {
+			require.Equal(t, first, compressed)
+		}
+		out, err := inflate(compressed, uint32(len(in)), nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, in, out)
+	}
+}
+
+func BenchmarkDeflate(b *testing.B) {
+	data := []byte("123456789")
+	b.ReportAllocs()
+	for b.Loop() {
+		_, err := deflate(data)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestUncompress(t *testing.T) {
 	ctx := createContext(t)
 	tests := []struct {

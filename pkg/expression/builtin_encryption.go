@@ -29,6 +29,7 @@ import (
 	"hash"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
@@ -797,10 +798,22 @@ func (b *builtinSHA2Sig) evalString(ctx EvalContext, row chunk.Row) (string, boo
 	return fmt.Sprintf("%x", hasher.Sum(nil)), false, nil
 }
 
+// zlibWriterPool reuses zlib writers across COMPRESS() evaluations. Creating a
+// new writer per row allocates the underlying flate compressor state (hash
+// tables and window buffers, roughly 800 KiB) even for tiny inputs, so pooling
+// keeps per-row allocation proportional to the compressed output instead.
+var zlibWriterPool = sync.Pool{
+	New: func() any {
+		return zlib.NewWriter(io.Discard)
+	},
+}
+
 // deflate compresses a string using the DEFLATE format.
 func deflate(data []byte) ([]byte, error) {
 	var buffer bytes.Buffer
-	w := zlib.NewWriter(&buffer)
+	w := zlibWriterPool.Get().(*zlib.Writer)
+	defer zlibWriterPool.Put(w)
+	w.Reset(&buffer)
 	if _, err := w.Write(data); err != nil {
 		return nil, err
 	}
