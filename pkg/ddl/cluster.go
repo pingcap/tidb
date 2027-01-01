@@ -248,6 +248,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 	}
 
 	// If flashbackSchemaVersion not same as nowSchemaVersion, we should check all schema diffs during [flashbackTs, now).
+	var affinityDiffs flashbackAffinityDiffs
 	for i := flashbackSchemaVersion + 1; i <= nowSchemaVersion; i++ {
 		diff, err := t.GetSchemaDiff(i)
 		if err != nil {
@@ -263,6 +264,7 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 		if err != nil {
 			return errors.Trace(err)
 		}
+		affinityDiffs.record(diff)
 	}
 
 	jobs, err := GetAllDDLJobs(ctx, se)
@@ -279,6 +281,11 @@ func checkAndSetFlashbackClusterInfo(ctx context.Context, se sessionctx.Context,
 			}
 		}
 		return errors.Errorf("have other ddl jobs(jobID: %d) in queue, can't do flashback", otherJob.ID)
+	}
+	if flashbackSchemaVersion != nowSchemaVersion {
+		if err = checkFlashbackAffinityGroups(ctx, se, store, flashbackSnapshotMeta, t, flashbackTS, flashbackTSString, affinityDiffs); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -762,8 +769,12 @@ func (w *worker) onFlashbackCluster(jobCtx *jobContext, job *model.Job) (ver int
 	case model.StateWriteOnly:
 		// TODO: Support flashback in unistore.
 		if inFlashbackTest {
+			ver, err = updateSchemaVersion(jobCtx, job)
+			if err != nil {
+				return ver, errors.Trace(err)
+			}
 			job.SchemaState = model.StateWriteReorganization
-			return updateSchemaVersion(jobCtx, job)
+			return ver, nil
 		}
 		// Split region by keyRanges, make sure no unrelated key ranges be locked.
 		splitRegionsByKeyRanges(w.workCtx, jobCtx.store, args.FlashbackKeyRanges)
@@ -823,9 +834,13 @@ func (w *worker) onFlashbackCluster(jobCtx *jobContext, job *model.Job) (ver int
 			return ver, errors.Trace(err)
 		}
 
+		ver, err = updateSchemaVersion(jobCtx, job)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
 		job.State = model.JobStateDone
 		job.SchemaState = model.StatePublic
-		return updateSchemaVersion(jobCtx, job)
+		return ver, nil
 	}
 	return ver, nil
 }

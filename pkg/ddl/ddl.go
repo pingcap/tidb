@@ -276,6 +276,7 @@ type ddl struct {
 	minJobIDRefresher             *systable.MinJobIDRefresher
 	eventPublishStore             notifier.Store
 	storageClassTransitionManager *storageClassTransitionManager
+	affinityReconciler            *affinityReconciler
 
 	executor     *executor
 	jobSubmitter *JobSubmitter
@@ -715,6 +716,9 @@ func asyncNotifyEvent(jobCtx *jobContext, e *notifier.SchemaChangeEvent, job *mo
 	if subJobID == noSubJob && job.MultiSchemaInfo != nil {
 		subJobID = int64(job.MultiSchemaInfo.Seq)
 	}
+	if sctx != nil {
+		jobCtx.mustRollbackTxnOnError = true
+	}
 	err := notifier.PubSchemeChangeToStore(
 		jobCtx.stepCtx,
 		sctx,
@@ -723,6 +727,7 @@ func asyncNotifyEvent(jobCtx *jobContext, e *notifier.SchemaChangeEvent, job *mo
 		e,
 		jobCtx.eventPublishStore,
 	)
+	failpoint.InjectCall("afterAsyncNotifyEvent", job, &err)
 	if err != nil {
 		logutil.DDLLogger().Error("Error publish schema change event",
 			zap.Int64("jobID", job.ID),
@@ -800,6 +805,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		eventPublishStore: opt.EventPublishStore,
 	}
 	d.storageClassTransitionManager = newStorageClassTransitionManager(d)
+	d.affinityReconciler = newAffinityReconciler(d)
 
 	taskexecutor.RegisterTaskType(proto.Backfill,
 		func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {

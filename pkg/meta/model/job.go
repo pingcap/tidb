@@ -125,6 +125,9 @@ const (
 	ActionAlterMaskingPolicy                    ActionType = 82
 	ActionDropMaskingPolicy                     ActionType = 83
 	ActionAlterTableSetRegionSplitPolicy        ActionType = 84
+	// ActionAlterTableAffinityPolicy sets the balance policy of the affinity
+	// groups of a table in PD. It does not change the table metadata.
+	ActionAlterTableAffinityPolicy ActionType = 95
 	// ActionRecalculateStorageClassInterval is reserved for storage class interval recalculation.
 	ActionRecalculateStorageClassInterval ActionType = 96
 
@@ -212,6 +215,7 @@ var ActionMap = map[ActionType]string{
 	ActionAlterMaskingPolicy:                    "alter masking policy",
 	ActionDropMaskingPolicy:                     "drop masking policy",
 	ActionAlterTableSetRegionSplitPolicy:        "alter table set region split policy",
+	ActionAlterTableAffinityPolicy:              "alter table affinity policy",
 	ActionRecalculateStorageClassInterval:       "recalculate storage class interval",
 
 	// `ActionAlterTableAlterPartition` is removed and will never be used.

@@ -104,6 +104,42 @@ func TestDropSchemaArgs(t *testing.T) {
 		args, err := GetFinishedDropSchemaArgs(j2)
 		require.NoError(t, err)
 		require.Equal(t, []int64{1, 2}, args.AllDroppedTableIDs)
+		require.Nil(t, args.HasAffinityTables)
+		if v == JobVersion1 {
+			var rawSlots []json.RawMessage
+			require.NoError(t, json.Unmarshal(j2.RawArgs, &rawSlots))
+			require.Len(t, rawSlots, 1, "unknown-affinity V1 DropSchemaArgs must stay 1 slot")
+		} else {
+			require.NotContains(t, string(j2.RawArgs), "has_affinity_tables")
+		}
+	}
+
+	for _, hasAff := range []bool{false, true} {
+		vAff := hasAff
+		inArgsExplicit := &DropSchemaArgs{
+			AllDroppedTableIDs: []int64{10, 11, 12},
+			HasAffinityTables:  &vAff,
+		}
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getFinishedJobBytes(t, inArgsExplicit, v, ActionDropSchema)))
+			args, err := GetFinishedDropSchemaArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, []int64{10, 11, 12}, args.AllDroppedTableIDs)
+			require.NotNil(t, args.HasAffinityTables)
+			require.Equal(t, hasAff, *args.HasAffinityTables)
+
+			// Re-encoding after GetFinishedDropSchemaArgs (as finishDDLJob does) preserves HasAffinityTables.
+			reEncoded, err := j2.Encode(true)
+			require.NoError(t, err)
+			j3 := &Job{}
+			require.NoError(t, j3.Decode(reEncoded))
+			args2, err := GetFinishedDropSchemaArgs(j3)
+			require.NoError(t, err)
+			require.Equal(t, []int64{10, 11, 12}, args2.AllDroppedTableIDs)
+			require.NotNil(t, args2.HasAffinityTables)
+			require.Equal(t, hasAff, *args2.HasAffinityTables)
+		}
 	}
 }
 
@@ -266,9 +302,25 @@ func TestTruncateTableArgs(t *testing.T) {
 				require.Equal(t, true, args.FKCheck)
 			} else {
 				require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+				require.False(t, args.AffinityGroupsPrepared)
 			}
 			require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
 		}
+	}
+
+	preparedArgs := &TruncateTableArgs{
+		OldPartitionIDs:        []int64{11, 2},
+		NewPartitionIDs:        []int64{2, 3},
+		AffinityGroupsPrepared: true,
+	}
+	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+		j2 := &Job{}
+		require.NoError(t, j2.Decode(getJobBytes(t, preparedArgs, v, ActionTruncateTablePartition)))
+		args, err := GetTruncateTableArgs(j2)
+		require.NoError(t, err)
+		require.Equal(t, []int64{11, 2}, args.OldPartitionIDs)
+		require.Equal(t, []int64{2, 3}, args.NewPartitionIDs)
+		require.True(t, args.AffinityGroupsPrepared)
 	}
 
 	inArgs = &TruncateTableArgs{
@@ -1053,6 +1105,21 @@ func TestAlterTableAttributesArgs(t *testing.T) {
 	}
 }
 
+func TestAlterTableAffinityPolicyArgs(t *testing.T) {
+	for _, inArgs := range []*AlterTableAffinityPolicyArgs{
+		{Policy: "fixed"},
+		{Policy: "auto", PartitionNames: []ast.CIStr{ast.NewCIStr("P0")}},
+	} {
+		for _, v := range []JobVersion{JobVersion1, JobVersion2} {
+			j2 := &Job{}
+			require.NoError(t, j2.Decode(getJobBytes(t, inArgs, v, ActionAlterTableAffinityPolicy)))
+			args, err := GetAlterTableAffinityPolicyArgs(j2)
+			require.NoError(t, err)
+			require.Equal(t, inArgs, args)
+		}
+	}
+}
+
 func TestAddIndexArgs(t *testing.T) {
 	inArgs := &ModifyIndexArgs{
 		IndexArgs: []*IndexArg{{
@@ -1405,6 +1472,21 @@ func TestModifyTableEngineAttributeArgs(t *testing.T) {
 			args, err := GetModifyTableEngineAttributeArgs(j2)
 			require.NoError(t, err)
 			require.Equal(t, inArgs, args)
+		}
+	}
+}
+
+func TestAlterTableAffinityArgs(t *testing.T) {
+	for _, version := range []JobVersion{JobVersion1, JobVersion2} {
+		for _, newAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelPartition}} {
+			for _, oldAffinity := range []*TableAffinityInfo{nil, {Level: ast.TableAffinityLevelTable}, {Level: ast.TableAffinityLevelPartition}} {
+				args := &AlterTableAffinityArgs{Affinity: newAffinity, OldAffinity: oldAffinity}
+				job := &Job{}
+				require.NoError(t, job.Decode(getJobBytes(t, args, version, ActionAlterTableAffinity)))
+				decoded, err := GetAlterTableAffinityArgs(job)
+				require.NoError(t, err)
+				require.Equal(t, args, decoded)
+			}
 		}
 	}
 }

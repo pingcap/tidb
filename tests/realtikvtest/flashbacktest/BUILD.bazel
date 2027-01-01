@@ -11,6 +11,7 @@ go_test(
     race = "on",
     shard_count = 12,
     deps = [
+        "//pkg/config/kerneltype",
         "//pkg/ddl/util",
         "//pkg/errno",
         "//pkg/meta",

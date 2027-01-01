@@ -112,6 +112,7 @@ func (l *ownerListener) OnBecomeOwner() {
 		eventPublishStore:             l.ddl.eventPublishStore,
 		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
 		storageClassTransitionReadyCh: make(chan struct{}),
+		affinityReconciler:            l.ddl.affinityReconciler,
 		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
 			infoCache: l.ddl.infoCache,
 			executor:  l.ddlExecutor,
@@ -154,6 +155,7 @@ type jobScheduler struct {
 	storageClassTransitionManager *storageClassTransitionManager
 	storageClassTransitionReady   atomic.Bool
 	storageClassTransitionReadyCh chan struct{}
+	affinityReconciler            *affinityReconciler
 	// storageClassIntervalRecalculator runs separately from the transition
 	// poller so a slow round does not delay transition progress.
 	storageClassIntervalRecalculator *storageClassIntervalRecalculator
@@ -210,6 +212,9 @@ func (s *jobScheduler) start() {
 			}
 		})
 	}
+	s.wg.RunWithLog(func() {
+		s.affinityReconciler.run(s.schCtx, s.sessPool)
+	})
 	// Unlike the transition poller, recalculation only submits DDL jobs, so it
 	// runs in both kernels; the jobs stage TiKV transitions only in next-gen.
 	if s.storageClassIntervalRecalculator != nil {
@@ -665,6 +670,17 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 			}
 		}
 		jobCtx.setAlreadyRunOnce(job.ID)
+	}
+
+	// Wait for any in-flight affinity reconciliation round on this owner before
+	// executing DDLs that can claim or reuse leftover PD affinity groups without
+	// first bumping schema version (FLASHBACK CLUSTER StateDeleteOnly validation
+	// and ALTER TABLE ... AFFINITY).
+	if (job.Type == model.ActionFlashbackCluster && job.SchemaState == model.StateDeleteOnly) ||
+		job.Type == model.ActionAlterTableAffinity {
+		if err := s.affinityReconciler.waitIdle(s.schCtx); err != nil {
+			return err
+		}
 	}
 
 	schemaVer, err := wk.transitOneJobStep(jobCtx, jobW)
