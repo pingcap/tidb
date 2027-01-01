@@ -1727,6 +1727,28 @@ func (c *compareFunctionClass) handleDurationTypeComparisonForNullEq(ctx BuildCo
 	return nil, nil
 }
 
+// yearComparisonConstant checks whether an integer expression in a YEAR
+// comparison can become a literal. Two-digit literals are interpreted as years
+// both by comparison refinement and when building index ranges.
+func yearComparisonConstant(ctx BuildContext, c *Constant) *Constant {
+	if c.GetType(ctx.GetEvalCtx()).EvalType() != types.ETInt ||
+		!canUseCurrentBinding(ctx, c, "constant propagation makes YEAR comparison depend on a parameter") {
+		return nil
+	}
+	year, isNull, err := c.EvalInt(ctx.GetEvalCtx(), chunk.Row{})
+	if err != nil || isNull {
+		return nil
+	}
+	if adjusted, err := types.AdjustYear(year, false); err != nil || adjusted != year {
+		return nil
+	}
+	if c.ConstLevel() != ConstStrict {
+		// Materialize only this comparison's operand. Other predicates share c.
+		return NewInt64Const(year)
+	}
+	return c
+}
+
 // Since the argument refining of cmp functions can bring some risks to the plan-cache, the optimizer
 // needs to decide to whether to skip the refining or skip plan-cache for safety.
 // For example, `unsigned_int_col > ?(-1)` can be refined to `True`, but the validation of this result
@@ -1876,23 +1898,22 @@ func (c *compareFunctionClass) refineArgs(ctx BuildContext, args []Expression) (
 		}
 	}
 
-	// int constant [cmp] year type
-	if arg0IsCon && arg0IsInt && arg1Type.GetType() == mysql.TypeYear && !arg0.Value.IsNull() {
-		adjusted, failed := types.AdjustYear(arg0.Value.GetInt64(), false)
-		if failed == nil {
-			arg0 = cloneIfShared(ctx.GetEvalCtx(), arg0).(*Constant)
-			arg0.Value.SetInt64(adjusted)
-			finalArg0 = arg0
+	// adjustYear clones the constant so that interpreting 1 as 2001 in a YEAR
+	// comparison leaves the original 1 intact for other predicates that share it.
+	// Clone copies the cached hash, so clear it when changing the value.
+	adjustYear := func(c *Constant) *Constant {
+		if adjusted, err := types.AdjustYear(c.Value.GetInt64(), false); err == nil && adjusted != c.Value.GetInt64() {
+			c = c.Clone().(*Constant)
+			c.hashcode = nil
+			c.Value.SetInt64(adjusted)
 		}
+		return c
 	}
-	// year type [cmp] int constant
+	if arg0IsCon && arg0IsInt && arg1Type.GetType() == mysql.TypeYear && !arg0.Value.IsNull() {
+		finalArg0 = adjustYear(arg0)
+	}
 	if arg1IsCon && arg1IsInt && arg0Type.GetType() == mysql.TypeYear && !arg1.Value.IsNull() {
-		adjusted, failed := types.AdjustYear(arg1.Value.GetInt64(), false)
-		if failed == nil {
-			arg1 = cloneIfShared(ctx.GetEvalCtx(), arg1).(*Constant)
-			arg1.Value.SetInt64(adjusted)
-			finalArg1 = arg1
-		}
+		finalArg1 = adjustYear(arg1)
 	}
 	if isExceptional && (c.op == opcode.EQ || c.op == opcode.NullEQ) {
 		// This will always be false.

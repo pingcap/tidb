@@ -558,11 +558,11 @@ func ColumnSubstituteAll(ctx BuildContext, expr Expression, schema *Schema, newE
 	return hasFail, resExpr
 }
 
-// ColumnSubstituteImpl tries to substitute column expr using newExprs,
-// the newFunctionInternal is only called if its child is substituted
-// @return bool means whether the expr has changed.
-// @return bool means whether the expr should change (has the dependency in schema, while the corresponding expr has some compatibility), but finally fallback.
-// @return Expression, the original expr or the changed expr, it depends on the first @return bool.
+// ColumnSubstituteImpl replaces columns in schema with the corresponding newExprs.
+// It reports whether the expression changed, whether any substitution failed,
+// and the resulting expression. When fail1Return is false, both flags can be
+// true. Constant propagation uses the failure flag to retry skipped subtrees
+// when more bindings become available.
 func ColumnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, newExprs []Expression, fail1Return bool) (bool, bool, Expression) {
 	return columnSubstituteImpl(ctx, expr, schema, newExprs, fail1Return, nil)
 }
@@ -577,6 +577,67 @@ func ColumnSubstituteAllFromSource(ctx BuildContext, expr Expression, schema *Sc
 	var buildErr error
 	_, hasFail, resExpr := columnSubstituteImpl(ctx, expr, schema, newExprs, true, &buildErr)
 	return hasFail, resExpr, buildErr
+}
+
+func hasByteExactEquality(tp *types.FieldType) bool {
+	return tp.EvalType() == types.ETString && (tp.GetCollate() == charset.CollationBin || tp.GetCollate() == charset.CollationUTF8MB40900Bin)
+}
+
+// canPropagateColumn distinguishes comparison equality from equal representation.
+// PAD SPACE and case-insensitive comparisons can equate different bytes, and
+// equal decimals with different scales need not stringify alike.
+func canPropagateColumn(parent *ScalarFunction, col *Column, replacement *types.FieldType) bool {
+	tp := col.RetType
+	switch tp.EvalType() {
+	case types.ETString:
+		if hasByteExactEquality(tp) {
+			return true
+		}
+	case types.ETDecimal:
+		if tp.GetDecimal() == replacement.GetDecimal() {
+			return true
+		}
+	default:
+		return true
+	}
+	switch parent.FuncName.L {
+	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.In:
+		return JoinKeyCollationCompatible(parent, col)
+	case ast.IsNull:
+		return true
+	}
+	return false
+}
+
+// canUseCurrentBinding checks whether the rebuilt function may depend on
+// this execution's value. Forced plan caching can override SetSkipPlanCache.
+func canUseCurrentBinding(ctx BuildContext, c *Constant, reason string) bool {
+	if !MaybeOverOptimized4PlanCache(ctx, c) {
+		return true
+	}
+	ctx.SetSkipPlanCache(reason)
+	return !ctx.IsUseCache()
+}
+
+// constantForSubstitution returns nil when rebuilding the parent with a
+// constant would change its semantics.
+func constantForSubstitution(ctx BuildContext, f *ScalarFunction, i int, c *Constant) *Constant {
+	arg := f.GetArgs()[i]
+	if col, ok := arg.(*Column); ok && !canPropagateColumn(f, col, c.GetType(ctx.GetEvalCtx())) {
+		return nil
+	}
+	switch f.FuncName.L {
+	case ast.Round, ast.Truncate:
+		if i == 1 && f.RetType.EvalType() == types.ETDecimal {
+			return decimalDigitsForPropagation(ctx, f.RetType.GetDecimal(), c)
+		}
+	case ast.EQ, ast.NullEQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE:
+		if f.GetArgs()[1-i].GetType(ctx.GetEvalCtx()).GetType() == mysql.TypeYear &&
+			arg.GetType(ctx.GetEvalCtx()).GetType() != mysql.TypeYear {
+			return yearComparisonConstant(ctx, c)
+		}
+	}
+	return c
 }
 
 // columnSubstituteImpl uses the sources of functions when buildErr is not nil.
@@ -631,6 +692,9 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 				return substituted, hasFail, v
 			}
 			if substituted {
+				if c, ok := newArg.(*Constant); ok && ctx.IsConstantPropagateCheck() && constantForSubstitution(ctx, v, 0, c) == nil {
+					return false, true, v
+				}
 				flag := v.RetType.GetFlag()
 				var e Expression
 				var err error
@@ -661,31 +725,9 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 				}
 				e.SetCoercibility(v.Coercibility())
 				e.GetType(ctx.GetEvalCtx()).SetFlag(flag)
-				return true, false, e
+				return true, hasFail, e
 			}
-			return false, false, v
-		}
-		// If the collation of the column is PAD SPACE,
-		// we can't propagate the constant to the length function.
-		// For example, schema = ['name'], newExprs = ['a'], v = length(name).
-		// We can't substitute name with 'a' in length(name) because the collation of name is PAD SPACE.
-		// TODO: We will fix it here temporarily, and redesign the logic if we encounter more similar functions or situations later.
-		// Fixed issue #53730
-		if ctx.IsConstantPropagateCheck() && v.FuncName.L == ast.Length {
-			arg0, isColumn := v.GetArgs()[0].(*Column)
-			if isColumn {
-				id := schema.ColumnIndex(arg0)
-				if id != -1 {
-					_, isConstant := newExprs[id].(*Constant)
-					if isConstant {
-						mappedNewColumnCollate := schema.Columns[id].GetStaticType().GetCollate()
-						if mappedNewColumnCollate == charset.CollationUTF8MB4 ||
-							mappedNewColumnCollate == charset.CollationUTF8 {
-							return false, false, v
-						}
-					}
-				}
-			}
+			return false, hasFail, v
 		}
 		// cowExprRef is a copy-on-write util, args array allocation happens only
 		// when expr in args is changed
@@ -703,6 +745,13 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 			changed, failed, newFuncExpr := columnSubstituteImpl(ctx, arg, schema, newExprs, fail1Return, buildErr)
 			if fail1Return && failed {
 				return changed, failed, v
+			}
+			if c, ok := newFuncExpr.(*Constant); changed && ok && ctx.IsConstantPropagateCheck() {
+				c = constantForSubstitution(ctx, v, idx, c)
+				if c == nil {
+					return false, true, v
+				}
+				newFuncExpr = c
 			}
 			oldChanged := changed
 			if collate.NewCollationEnabled() && changed {
@@ -758,8 +807,26 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 			if err != nil {
 				return true, true, v
 			}
+			if ctx.IsConstantPropagateCheck() {
+				tp := newFunc.GetType(ctx.GetEvalCtx())
+				// Folding can expose a YEAR branch of an integer expression such as
+				// IFNULL(y, 0). Keep integer semantics before a parent comparison
+				// can reinterpret a two-digit literal as a year.
+				if tp.GetType() == mysql.TypeYear && v.RetType.GetType() != mysql.TypeYear && v.RetType.EvalType() == types.ETInt {
+					newFunc = BuildCastFunction(ctx, newFunc, v.RetType.DeepCopy())
+				}
+				// With dynamic digits, ROUND and TRUNCATE infer their scale from
+				// the input. Keep the original subtree if a partial substitution
+				// would change the cap used when digits is bound in a later round.
+				if (v.FuncName.L == ast.Round || v.FuncName.L == ast.Truncate) && len(v.GetArgs()) == 2 && v.RetType.EvalType() == types.ETDecimal {
+					if _, fixed := refExprArr.Result()[1].(*Constant); !fixed && tp.GetDecimal() != v.RetType.GetDecimal() {
+						return false, true, v
+					}
+				}
+			}
 			return true, hasFail, newFunc
 		}
+		return false, hasFail, v
 	}
 	return false, false, expr
 }
