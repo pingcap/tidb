@@ -321,17 +321,20 @@ func TestExchangePartitionRecovery(t *testing.T) {
 		failDB        string
 		readFailures  int64
 		cancelVersion model.JobVersion
+		legacyCancel  bool
 		withChecks    bool
 		wantErr       int
 	}{
 		{name: "retry nonpartitioned database", failDB: "nt", readFailures: 1},
 		{name: "retry partitioned database", failDB: "pt", readFailures: 1},
 		{name: "retry missing nonpartitioned database", failDB: "missing", readFailures: 1},
-		{name: "exceed read error limit", failDB: "pt", readFailures: 2, wantErr: errno.ErrTxnRetryable},
+		{name: "repeat cancel after read error limit", failDB: "pt", readFailures: 2, cancelVersion: model.JobVersion2, wantErr: errno.ErrTxnRetryable},
 		{name: "validation without checks", wantErr: errno.ErrRowDoesNotMatchPartition},
 		{name: "cancel without checks", cancelVersion: model.JobVersion2, wantErr: errno.ErrCancelledDDLJob},
 		{name: "cancel with checks V1", cancelVersion: model.JobVersion1, withChecks: true, wantErr: errno.ErrCancelledDDLJob},
 		{name: "cancel with checks V2 after read failure", failDB: "pt", readFailures: 1, cancelVersion: model.JobVersion2, withChecks: true, wantErr: errno.ErrCancelledDDLJob},
+		{name: "legacy cancel after read failure", failDB: "nt", readFailures: 1, legacyCancel: true, wantErr: errno.ErrCancelledDDLJob},
+		{name: "legacy cancel after precheck failure", failDB: "precheck", readFailures: 1, legacyCancel: true, wantErr: errno.ErrCancelledDDLJob},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, dom := testkit.CreateMockStoreAndDomain(t)
@@ -369,6 +372,12 @@ func TestExchangePartitionRecovery(t *testing.T) {
 			}
 
 			var readFailures int64
+			testfailpoint.EnableCall(t, prefix+"afterSchemaReadOnlyPrecheckRead", func(job *model.Job, err *error) {
+				if tc.failDB == "precheck" && job.Type == model.ActionExchangeTablePartition && readFailures == 0 {
+					readFailures++
+					*err = kv.ErrTxnRetryable.GenWithStackByArgs("schema precheck")
+				}
+			})
 			testfailpoint.EnableCall(t, prefix+"afterExchangeGetDatabase", func(job *model.Job, dbID int64, db **model.DBInfo, err *error) {
 				assert.False(t, job.IsCancelling() || job.IsRollingback(), "cleanup must bypass forward database reads")
 				// A missing nonpartitioned database must stop this attempt before validation.
@@ -420,6 +429,10 @@ func TestExchangePartitionRecovery(t *testing.T) {
 						assert.Equal(t, model.ActionExchangeTablePartition, current.Partition.DDLAction)
 					}
 				}
+				if cancelHook != nil {
+					assert.Equal(t, tc.cancelVersion, job.Version)
+					cancelHook.OnJobUpdated(job)
+				}
 				switch {
 				case job.IsCancelling():
 					cancelling = true
@@ -453,12 +466,10 @@ func TestExchangePartitionRecovery(t *testing.T) {
 					}
 				default:
 					assert.Equal(t, readFailures, job.ErrorCount)
-					if cancelHook != nil {
-						assert.Equal(t, tc.cancelVersion, job.Version)
-						if job.ErrorCount > 0 && assert.NotNil(t, job.Error) {
-							assert.Equal(t, errno.ErrTxnRetryable, int(job.Error.Code()))
-						}
-						cancelHook.OnJobUpdated(job)
+					if tc.legacyCancel && job.ErrorCount == tc.readFailures {
+						// Older ADMIN CANCEL writers only changed these two fields.
+						job.State = model.JobStateCancelling
+						job.AdminOperator = model.AdminCommandByEndUser
 					}
 				}
 			})

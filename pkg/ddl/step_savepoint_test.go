@@ -336,6 +336,16 @@ func TestStepSavepointRestoreJobPreservesDiagnostics(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, `{"storage_class":"IA"}`, restoredArgs.EngineAttribute)
 
+	t.Run("failed partition publication can still be cancelled", func(t *testing.T) {
+		entry := &model.Job{Type: model.ActionReorganizePartition, State: model.JobStateRunning, SchemaState: model.StateDeleteReorganization}
+		post := entry.Clone()
+		post.SchemaState = model.StatePublic
+		post.Error, post.ErrorCount = toTError(errors.New("publish failed")), 1
+		applyAbortedStepDiagnostics(entry, post, post.Error, false)
+		require.Nil(t, entry.Error)
+		require.EqualValues(t, 1, entry.ErrorCount)
+	})
+
 	t.Run("captures pre-step in-memory job mutations while preserving jobW.Bytes", func(t *testing.T) {
 		orig := &model.Job{
 			ID:      209,

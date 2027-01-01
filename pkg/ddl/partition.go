@@ -94,7 +94,7 @@ func checkAddPartition(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *m
 // TODO: Move this into reorganize partition!
 func (w *worker) onAddTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	if job.IsRollingback() {
-		return runPartitionRollback(jobCtx, job, w.rollbackLikeDropPartition)
+		return w.rollbackLikeDropPartition(jobCtx, job)
 	}
 	args, err := model.GetTablePartitionArgs(job)
 	if err != nil {
@@ -2336,19 +2336,6 @@ func getPartitionJobTable(t *meta.Mutator, job *model.Job) (*model.TableInfo, er
 	return tbl, err
 }
 
-// runPartitionRollback is only for steps that entered Rollingback. Account for
-// the cleanup error normally, then restore the cause returned to the SQL client.
-func runPartitionRollback(jobCtx *jobContext, job *model.Job, rollback func(*jobContext, *model.Job) (int64, error)) (int64, error) {
-	cause := job.Error
-	ver, err := rollback(jobCtx, job)
-	if err != nil && cause != nil && jobCtx.stepOutcome == nil {
-		jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
-			restored.Error = cause
-		})
-	}
-	return ver, err
-}
-
 // rollbackLikeDropPartition rolls back ADD PARTITION and the reorganize-partition
 // family (REORGANIZE PARTITION, REMOVE PARTITIONING, and ALTER TABLE PARTITION BY).
 // Those rollback paths land here.
@@ -3029,7 +3016,7 @@ func getExchangeDatabase(t *meta.Mutator, job *model.Job, schemaID int64) (*mode
 // onExchangeTablePartition exchange partition data
 func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	if job.IsRollingback() {
-		return runPartitionRollback(jobCtx, job, rollbackExchangeTablePartition)
+		return rollbackExchangeTablePartition(jobCtx, job)
 	}
 	args, err := model.GetExchangeTablePartitionArgs(job)
 	if err != nil {
@@ -3426,7 +3413,7 @@ func updateReorgPartitionTableInfo(tblInfo *model.TableInfo, partInfo *model.Par
 // to get per partition indexes in the right state.
 func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	if job.IsRollingback() {
-		return runPartitionRollback(jobCtx, job, w.rollbackLikeDropPartition)
+		return w.rollbackLikeDropPartition(jobCtx, job)
 	}
 	args, err := model.GetTablePartitionArgs(job)
 	if err != nil {

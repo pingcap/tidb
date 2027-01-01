@@ -804,9 +804,8 @@ func (w *worker) commitActiveJobStep(
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	// EXCHANGE retries cleanup in Cancelling even after the error limit.
-	retryingExchange := job.IsCancelling() && job.Type == model.ActionExchangeTablePartition && job.SchemaState != model.StateNone
-	if retryableErr || panicked || (runJobErr != nil && (job.IsRollingback() || retryingExchange || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
+	retryingCleanup := job.IsRollingback() || (job.IsCancelling() && mustRetryRollback(job))
+	if retryableErr || panicked || (runJobErr != nil && (retryingCleanup || (job.IsRunning() && !job.IsRollbackable()))) {
 		w.waitBeforeRetry(jobCtx, job.ID, runJobErr, panicked)
 	}
 

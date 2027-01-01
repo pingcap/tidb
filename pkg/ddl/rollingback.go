@@ -319,10 +319,6 @@ func rollingbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (int6
 		job.State = model.JobStateCancelled
 		return 0, dbterror.ErrCancelledDDLJob
 	}
-	// Older submitters may leave the cancellation cause unset.
-	if job.Error == nil {
-		job.Error = dbterror.ErrCancelledDDLJob
-	}
 	// Older owners can cancel a Rollingback job on a database read error
 	// before lifting the write restrictions. Clean up in Cancelling so the
 	// step savepoint restores Cancelling/WriteOnly on failure.
@@ -799,6 +795,10 @@ func deleteTruncatePartitionReplacementAffinityGroups(jobCtx *jobContext, job *m
 }
 
 func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+	// Older submitters may leave the cause unset. Set it before cleanup can fail.
+	if job.Error == nil && isPartitionRollbackAction(job.Type) {
+		job.Error = dbterror.ErrCancelledDDLJob
+	}
 	ver, err = runCancelStep(w, jobCtx, job)
 
 	logger := jobCtx.logger
@@ -814,6 +814,9 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				job.Error = terror.GetErrClass(job.Error).Synthesize(terror.ErrCode(job.Error.Code()),
 					fmt.Sprintf("DDL job rollback, error msg: %s", terror.ToSQLError(job.Error).Message))
 			}
+		} else if mustRetryRollback(job) {
+			// A failed converter may already have changed the in-memory job state.
+			job.State = model.JobStateCancelling
 		} else {
 			// A job canceling meet other error.
 			//
@@ -824,7 +827,7 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				logger.Error("load DDL global variable failed", zap.Error(err1))
 			}
 			errorCount := vardef.GetDDLErrorCountLimit()
-			if job.ErrorCount > errorCount && !mustRetryRollback(job) {
+			if job.ErrorCount > errorCount {
 				logger.Warn("rollback DDL job error count exceed the limit, cancelled it now", zap.Int64("errorCountLimit", errorCount))
 				job.Error = toTError(errors.Errorf("rollback DDL job error count exceed the limit %d, cancelled it now", errorCount))
 				job.State = model.JobStateCancelled
@@ -904,11 +907,15 @@ func rollingBackAlterConstraint(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, errors.Trace(err)
 }
 
-// Published write restrictions must be removed even after the error limit.
+func isPartitionRollbackAction(tp model.ActionType) bool {
+	return tp == model.ActionAddTablePartition || isPartitionReorgDDL(tp) || tp == model.ActionExchangeTablePartition
+}
+
+// Published write restrictions and staged partitions need cleanup even after the error limit.
 // EXCHANGE can already be Public in memory when the cleanup write fails.
 func mustRetryRollback(job *model.Job) bool {
 	return (job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly) ||
-		(job.Type == model.ActionExchangeTablePartition && job.SchemaState != model.StateNone)
+		(isPartitionRollbackAction(job.Type) && job.SchemaState != model.StateNone)
 }
 
 func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {

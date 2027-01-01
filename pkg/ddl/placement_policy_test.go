@@ -2155,7 +2155,7 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 			store, dom := testkit.CreateMockStoreAndDomain(t)
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
-			withDDLErrorCountLimit(t, tk, 1)
+			withDDLErrorCountLimit(t, tk, 0)
 			tk.MustExec("create placement policy pol followers=1")
 			tk.MustExec(`create table tp (id int, v int, key idx_v(v) global) placement policy pol
 				partition by range (id) (partition p0 values less than (100))`)
@@ -2177,7 +2177,7 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 				jobID = job.ID
 				return true
 			})
-			// Fail the first conversion before Rollingback is persisted. The
+			// Exceed the error limit before Rollingback is persisted. The
 			// transient failure must not replace the user's cancellation error.
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
 				if job.Type == tc.action && job.IsCancelling() && job.ErrorCount == 0 {
@@ -2198,6 +2198,9 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 					return
 				}
 				cancel.OnJobUpdated(job)
+				if tc.action == model.ActionAddTablePartition && job.IsCancelling() && job.ErrorCount == 0 {
+					job.Error = nil // Older ADMIN CANCEL writers didn't set the cause.
+				}
 				if !job.IsRollingback() {
 					return
 				}
