@@ -5696,18 +5696,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         request: &mut kvrpcpb::PessimisticLockRequest,
         primary_lock: &Key,
     ) -> Result<LockGroups> {
-        let (groups, region_num) = match &request.mutations[..] {
+        let (groups, regions) = match &request.mutations[..] {
             [only] => (LockGroups::One(self.store.rpc.region_for_key_blocking((&only.key).into())?), 1),
             _ => self.group_several_lock_mutations(request, primary_lock)?,
         };
-        // client-go `doActionOnGroupMutations`: a pessimistic lock sets
-        // `Stats.RegionNum` to the number of region groups.
-        crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", request.context.as_ref(), region_num);
-        crate::trace::with_active_trace_context(|context| {
-            if let Some(details) = crate::util::lock_keys_details_from_context(context) {
-                details.lock().unwrap().region_num = region_num as i32;
-            }
-        });
+        super::requests::observe_lock_regions(request, regions);
         Ok(groups)
     }
 

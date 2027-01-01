@@ -1392,6 +1392,17 @@ pub(super) fn take_pessimistic_lock_shards_blocking<S: 'static>(
     shards_blocking(mutations, pd_client, expand)
 }
 
+/// client-go `doActionOnGroupMutations`: a pessimistic lock sets
+/// `Stats.RegionNum` to the number of region groups.
+pub(super) fn observe_lock_regions(request: &kvrpcpb::PessimisticLockRequest, regions: usize) {
+    crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", request.context.as_ref(), regions);
+    crate::trace::with_active_trace_context(|context| {
+        if let Some(details) = crate::util::lock_keys_details_from_context(context) {
+            details.lock().unwrap().region_num = regions as i32;
+        }
+    });
+}
+
 impl Shardable for kvrpcpb::PessimisticLockRequest {
     // Preserve the wake-up protocol alongside each region's mutations. The
     // response merger must reject ForceLock's `results` field in normal mode,
@@ -1488,18 +1499,10 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         }
     }
 
-    // client-go `doActionOnGroupMutations`: a pessimistic lock sets
-    // `Stats.RegionNum` to the number of region groups. The first grouping
-    // is the committer's own (`pessimistic_lock_impl_with_retry_owner`).
+    // The first grouping is the transaction's own (`group_lock_mutations`).
     fn observe_grouping(&self, region_groups: usize, _batches: usize, regroup: bool) {
-        if !regroup {
-            return;
-        }
-        crate::stats::observe_two_pc_regions("2pc_pessimistic_lock", self.context.as_ref(), region_groups);
-        if let Some(details) =
-            crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context())
-        {
-            details.lock().unwrap().region_num = region_groups as i32;
+        if regroup {
+            observe_lock_regions(self, region_groups);
         }
     }
 
