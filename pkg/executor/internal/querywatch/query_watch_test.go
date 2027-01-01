@@ -365,3 +365,21 @@ func TestAutocommitWriteRunaway(t *testing.T) {
 		tk.MustQuery("select id from bulk_watched").Check(testkit.Rows("2"))
 	}
 }
+
+func TestQueryWatchTextFromViewAndVirtualColumn(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table b(x varchar(10))")
+	tk.MustExec("insert into b values('')")
+	tk.MustExec("create view v as select x from b")
+	tk.MustExec("create table g(id int primary key, a int, c varchar(20) as (concat('select ', a)) virtual)")
+	tk.MustExec("insert into g(id, a) values(1, 7)")
+	tk.MustExec("alter resource group default QUERY_LIMIT=(EXEC_ELAPSED='50ms' ACTION=DRYRUN)")
+
+	// The watch text is a standalone expression, rewritten without a statement.
+	// The view in the first subquery must not make the second subquery read the
+	// virtual generated column as NULL.
+	tk.MustQuery("query watch add sql text exact to concat((select x from test.v limit 1), (select c from test.g limit 1))").Check(testkit.Rows("1"))
+	tk.MustQuery("select watch_text from mysql.tidb_runaway_watch").Check(testkit.Rows("select 7"))
+}
