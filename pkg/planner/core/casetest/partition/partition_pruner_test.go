@@ -793,6 +793,32 @@ func TestPartitionPrunerRegression(t *testing.T) {
 			tk.MustQuery(`explain format='plan_tree' select /* issue:61176 */ a from t where a <=> NULL`).CheckContain("TableDual")
 			tk.MustExec(`drop table t`)
 		}
+
+		// The RANGE expression is unsigned while its column is signed.
+		for _, colType := range []string{"int", "bigint"} {
+			for _, maxPart := range []string{"", ", partition pmax values less than maxvalue"} {
+				tk.MustExec(`create table t (a ` + colType + ` not null, v int not null) partition by range (a + 9223372036854775808) (
+					partition p0 values less than (9223372036854775818),
+					partition p1 values less than (9223372036854775828)` + maxPart + `)`)
+				tk.MustExec(`insert into t values (-5, 5), (1, 10), (15, 20)`)
+				for _, mode := range []string{"static", "dynamic"} {
+					tk.MustExec("set @@session.tidb_partition_prune_mode = '" + mode + "'")
+					tk.MustQuery(`select /* issue:75664 */ * from t where a = 1`).Check(testkit.Rows("1 10"))
+					tk.MustQuery(`select /* issue:75664 */ * from t where a <=> 1`).Check(testkit.Rows("1 10"))
+					tk.MustQuery(`select /* issue:75664 */ * from t where a in (1, 15)`).Sort().Check(testkit.Rows("1 10", "15 20"))
+					tk.MustQuery(`select /* issue:75664 */ * from t where a between -5 and 9`).Sort().Check(testkit.Rows("-5 5", "1 10"))
+					tk.MustQuery(`select /* issue:75664 */ * from t where a >= 1 and a < 20`).Sort().Check(testkit.Rows("1 10", "15 20"))
+					tk.MustQuery(`select /* issue:75664 */ * from t where a > 9`).Check(testkit.Rows("15 20"))
+					tk.MustQuery(`select /* issue:75664 */ * from t where a < 10`).Sort().Check(testkit.Rows("-5 5", "1 10"))
+				}
+				tk.MustQuery(`explain format='plan_tree' select /* issue:75664 */ * from t where a = 1`).CheckContain("partition:p0")
+				tk.MustQuery(`explain format='plan_tree' select /* issue:75664 */ * from t where a = 15`).CheckContain("partition:p1")
+				tk.MustExec(`update t set v = 99 where a = 1`)
+				tk.MustExec(`delete from t where a = 15`)
+				tk.MustQuery(`select * from t`).Sort().Check(testkit.Rows("-5 5", "1 99"))
+				tk.MustExec(`drop table t`)
+			}
+		}
 	})
 }
 

@@ -1072,11 +1072,17 @@ func (s *PartitionProcessor) PruneRangePartition(ctx base.PlanContext, pi *model
 		return result, nil
 	}
 
+	// The LESS THAN values have the signedness of the partition expression, which can differ from its column.
+	partExprType := col.GetStaticType()
+	if fn != nil {
+		partExprType = fn.GetStaticType()
+	}
+
 	// Extract the partition column, if the column is not null, it's possible to prune.
 	pruner := RangePruner{
 		LessThan: LessThanDataInt{
 			Data:     partExpr.ForRangePruning.LessThan,
-			Unsigned: mysql.HasUnsignedFlag(col.GetStaticType().GetFlag()),
+			Unsigned: partExpr.ForRangePruning.Unsigned || mysql.HasUnsignedFlag(partExprType.GetFlag()),
 			Maxvalue: partExpr.ForRangePruning.MaxValue,
 		},
 		Col:        col,
