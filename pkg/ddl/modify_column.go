@@ -1257,8 +1257,7 @@ func preserveOriginDefaultValue(newCol, oldCol *model.ColumnInfo) error {
 		}
 		converted, err := table.CastColumnValue(ctx, value, newCol, false, false)
 		if err == nil {
-			newCol.OriginDefaultValue = converted.GetString()
-			return nil
+			return newCol.SetOriginDefaultValue(converted.GetString())
 		}
 	} else if _, err := table.GetColOriginDefaultValue(ctx, newCol); err == nil {
 		return nil
