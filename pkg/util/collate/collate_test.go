@@ -248,3 +248,24 @@ func TestCampareInvalidUTF8Rune(t *testing.T) {
 		require.NotNil(t, c.Key(string([]byte{0x3e, 0xff, 0x3e})))
 	}
 }
+
+func TestGB18030BinKeyForCustomMappedRunes(t *testing.T) {
+	c := &gb18030BinCollator{charset.NewCustomGB18030Encoder()}
+	enc := charset.NewCustomGB18030Encoder()
+	// These runes are 3 bytes in UTF-8 but are mapped to 4-byte GB18030 sequences by the custom encoder.
+	runes := []rune{
+		'\ue78d', '\ue78e', '\ue78f', '\ue790', '\ue791', '\ue792',
+		'\ue793', '\ue794', '\ue795', '\ue796', '\ue7c7', '\ue81e',
+		'\ue826', '\ue82b', '\ue82c', '\ue832', '\ue843', '\ue854',
+		'\ue864',
+	}
+	for _, r := range runes {
+		str := string(r)
+		expect, err := enc.Bytes([]byte(str))
+		require.NoError(t, err)
+		require.Len(t, expect, 4, "rune %U", r)
+		require.Equal(t, expect, c.Key(str), "rune %U", r)
+		require.Equal(t, expect, c.KeyWithoutTrimRightSpace(str), "rune %U", r)
+		require.Equal(t, append([]byte{0x41}, expect...), c.Key("A"+str+" "), "rune %U", r)
+	}
+}
