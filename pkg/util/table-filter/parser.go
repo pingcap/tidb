@@ -279,6 +279,10 @@ parseLoop:
 				return nil, "", p.errorf("unexpected special character '%c'", c)
 			}
 			literalStringBuilder.WriteByte(c)
+			if c == '$' {
+				// '$' is literal in an identifier, but is an anchor in a regexp.
+				wildcardPatternBuilder.WriteByte('\\')
+			}
 			wildcardPatternBuilder.WriteByte(c)
 			i++
 		}

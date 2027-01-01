@@ -470,3 +470,38 @@ func TestAll(t *testing.T) {
 	require.True(t, f.MatchTable("db1", "tbl1"))
 	require.True(t, f.MatchSchema("db1"))
 }
+
+func TestMatchTablesWithDollarInWildcard(t *testing.T) {
+	cases := []struct {
+		args   []string
+		schema string
+		table  string
+		want   bool
+	}{
+		{[]string{"db.t$*"}, "db", "t$1", true},
+		{[]string{"db.t$*"}, "db", "t$", true},
+		{[]string{"db.t$*"}, "db", "t", false},
+		{[]string{"db.t$*"}, "db", "t1", false},
+		{[]string{"db.t$?"}, "db", "t$1", true},
+		{[]string{"db.t$[0-9]"}, "db", "t$2", true},
+		{[]string{"db.t$[0-9]"}, "db", "t", false},
+		{[]string{"db$*.*"}, "db$1", "t", true},
+		{[]string{"db$*.*"}, "db", "t", false},
+		{[]string{"*.*$end"}, "db", "x$end", true},
+		{[]string{"*.$t*"}, "db", "$table", true},
+		{[]string{"*.*", "!db.t$*"}, "db", "t$1", false},
+		{[]string{"*.*", "!db.t$*"}, "db", "t", true},
+		{[]string{"db.t\\$*"}, "db", "t$1", true},
+		{[]string{"db.t$1"}, "db", "t$1", true},
+		{[]string{"db.t[$]*"}, "db", "t$1", true},
+		{[]string{"db./^t$/"}, "db", "t", true},
+	}
+	for _, tc := range cases {
+		f, err := filter.Parse(tc.args)
+		require.NoError(t, err, "%v", tc.args)
+		require.Equalf(t, tc.want, f.MatchTable(tc.schema, tc.table),
+			"cs %v %s.%s", tc.args, tc.schema, tc.table)
+		require.Equalf(t, tc.want, filter.CaseInsensitive(f).MatchTable(tc.schema, tc.table),
+			"ci %v %s.%s", tc.args, tc.schema, tc.table)
+	}
+}
