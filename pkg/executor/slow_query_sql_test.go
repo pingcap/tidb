@@ -543,6 +543,16 @@ SELECT original_sql, bind_sql, default_db, status, create_time, update_time, cha
 	tk.MustQuery("select count(plan_digest) from `information_schema`.`slow_query` where time > '2020-10-13 12:08:13' and time < '2020-10-13 13:08:13'").Check(testkit.Rows("1"))
 	tk.MustExec("set @@time_zone='+10:00'")
 	tk.MustQuery("select count(*) from `information_schema`.`slow_query` where time > '2022-04-21 16:44:54' and time < '2022-04-21 16:44:55'").Check(testkit.Rows("1"))
+
+	// issue:75150, the rotated files are also read when there is no time range.
+	rotatedFile := strings.TrimSuffix(f.Name(), ".log") + "-2018-12-31T00-00-00.000.log"
+	require.NoError(t, os.WriteFile(rotatedFile, []byte("# Time: 2018-12-31T00:00:00+08:00\nselect 'rotated';\n"), 0600))
+	defer func() {
+		require.NoError(t, os.Remove(rotatedFile))
+	}()
+	tk.MustQuery("select count(*) from `information_schema`.`slow_query` where query = 'select \\'rotated\\';'").Check(testkit.Rows("1"))
+	tk.MustQuery("explain format='plan_tree' select * from `information_schema`.`slow_query`").Check(testkit.Rows(
+		fmt.Sprintf("MemTableScan root table:SLOW_QUERY search in the current '%v' file and its rotated files", f.Name())))
 }
 
 func TestIssue37066(t *testing.T) {

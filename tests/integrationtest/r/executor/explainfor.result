@@ -15,7 +15,7 @@ id	task	access object	operator info
 MemTableScan	root	table:CLUSTER_LOG	start_time:2019-12-23 16:10:13, end_time:2019-12-23 16:30:13, node_types:["high_cpu_1","high_memory_1"]
 explain format='plan_tree' select * from information_schema.slow_query;
 id	task	access object	operator info
-MemTableScan	root	table:SLOW_QUERY	only search in the current 'tidb-slow.log' file
+MemTableScan	root	table:SLOW_QUERY	search in the current 'tidb-slow.log' file and its rotated files
 explain format='plan_tree' select * from information_schema.slow_query where time >= '2019-12-23 16:10:13' and time <= '2019-12-23 16:30:13';
 id	task	access object	operator info
 MemTableScan	root	table:SLOW_QUERY	start_time:2019-12-23 16:10:13.000000, end_time:2019-12-23 16:30:13.000000
