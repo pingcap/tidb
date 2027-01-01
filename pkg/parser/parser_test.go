@@ -2174,6 +2174,14 @@ func TestBuiltin(t *testing.T) {
 		{"select cast(1 as float(53));", true, "SELECT CAST(1 AS DOUBLE)"},
 		{"select cast(1 as float(54));", false, ""},
 
+		// for cast as decimal with a length or scale that does not fit in an int
+		{"select cast(1 as decimal(65, 30));", true, "SELECT CAST(1 AS DECIMAL(65, 30))"},
+		{"select cast(1 as decimal(65, 9223372036854775807));", true, "SELECT CAST(1 AS DECIMAL(65, 9223372036854775807))"},
+		{"select cast(1 as decimal(2, 9223372036854775808));", false, ""},
+		{"select cast(1 as decimal(65, 18446744073709551615));", false, ""},
+		{"select cast(1 as decimal(9223372036854775808, 2));", false, ""},
+		{"select convert(1, decimal(2, 9223372036854775808));", false, ""},
+
 		{"select cast(1 as real);", true, "SELECT CAST(1 AS DOUBLE)"},
 		{"select cast('2000' as year);", true, "SELECT CAST(_UTF8MB4'2000' AS YEAR)"},
 		{"select cast(time '2000' as year);", true, "SELECT CAST(TIME '2000' AS YEAR)"},
@@ -3381,6 +3389,7 @@ func TestDDL(t *testing.T) {
 		PRIMARY KEY (union_name)) ENGINE=MyISAM DEFAULT CHARSET=binary;`, true, "CREATE TABLE `t1` (`accout_id` INT(11) DEFAULT _UTF8MB4'0',`summoner_id` INT(11) DEFAULT _UTF8MB4'0',`union_name` VARBINARY(52) NOT NULL,`union_id` INT(11) DEFAULT _UTF8MB4'0',PRIMARY KEY(`union_name`)) ENGINE = MyISAM DEFAULT CHARACTER SET = BINARY"},
 		// for issue pingcap/parser#310
 		{`CREATE TABLE t (a DECIMAL(20,0), b DECIMAL(30), c FLOAT(25,0))`, true, "CREATE TABLE `t` (`a` DECIMAL(20,0),`b` DECIMAL(30),`c` FLOAT(25,0))"},
+		{"create table t (a decimal(10, 9223372036854775808));", false, ""},
 		// Create table with multiple index options.
 		{`create table t (c int, index ci (c) USING BTREE COMMENT "123");`, true, "CREATE TABLE `t` (`c` INT,INDEX `ci`(`c`) USING BTREE COMMENT '123')"},
 		// for default value
