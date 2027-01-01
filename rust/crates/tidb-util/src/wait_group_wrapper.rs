@@ -14,8 +14,11 @@
 
 //! Go `pkg/util/wait_group_wrapper.go`.
 
-use std::sync::Arc;
+use std::any::Any;
+use std::collections::HashSet;
+use std::sync::{Arc, PoisonError};
 
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use tidb_goruntime::wait_group::WaitGroup;
 
 /// Go `WaitGroupWrapper`: a wait group that starts the goroutines it waits
@@ -49,5 +52,81 @@ impl WaitGroupWrapper {
     #[track_caller]
     pub fn wait(&self) {
         self.wg.wait();
+    }
+}
+
+/// Go `WaitGroupEnhancedWrapper`: a wait group whose goroutines have names,
+/// each logged as it starts and exits. (Go's `exitedCheck`, the goroutine
+/// that reports the ones still running at shutdown, is not here.)
+#[derive(Clone, Debug)]
+pub struct WaitGroupEnhancedWrapper {
+    wg: WaitGroupWrapper,
+    source: &'static str,
+    register_process: Arc<Mutex<HashSet<&'static str>>>,
+}
+
+/// Go `defer w.onExit(label)`.
+struct OnExit(WaitGroupEnhancedWrapper, &'static str);
+
+impl Drop for OnExit {
+    fn drop(&mut self) {
+        self.0.processes().remove(self.1);
+        self.0.log("background process exited", self.1);
+    }
+}
+
+impl WaitGroupEnhancedWrapper {
+    /// Go `NewWaitGroupEnhancedWrapper(source, nil, false)`.
+    #[must_use]
+    pub fn new(source: &'static str) -> Self {
+        Self { wg: WaitGroupWrapper::default(), source, register_process: Arc::default() }
+    }
+
+    /// Go `RunWithRecover`: `exec` on a goroutine this group waits for;
+    /// `recover_fn` takes its panic.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a goroutine of the name `label` runs already.
+    pub fn run_with_recover(
+        &self,
+        exec: impl FnOnce() + Send + 'static,
+        recover_fn: impl FnOnce(Box<dyn Any + Send>) + Send + 'static,
+        label: &'static str,
+    ) {
+        assert!(
+            self.processes().insert(label),
+            "WaitGroupEnhancedWrapper received duplicated source process {} {label}",
+            self.source
+        );
+        self.log("background process started", label);
+        let on_exit = OnExit(self.clone(), label);
+        self.wg.run(move || {
+            let _on_exit = on_exit;
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(exec)) {
+                tidb_logutil::bg_logger().info(
+                    "WaitGroupEnhancedWrapper exec panic recovered",
+                    &[tidb_log::Field::string("process", label)],
+                );
+                recover_fn(panic);
+            }
+        });
+    }
+
+    /// Go `Wait`.
+    #[track_caller]
+    pub fn wait(&self) {
+        self.wg.wait();
+    }
+
+    fn processes(&self) -> MutexGuard<'_, HashSet<&'static str>> {
+        self.register_process.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn log(&self, message: &str, label: &str) {
+        tidb_logutil::bg_logger().info(
+            message,
+            &[tidb_log::Field::string("source", self.source), tidb_log::Field::string("process", label)],
+        );
     }
 }

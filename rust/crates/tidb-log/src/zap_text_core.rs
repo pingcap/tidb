@@ -84,23 +84,20 @@ impl TextIoCore {
             level,
         }
     }
+}
 
-    /// Returns whether an entry at `level` is enabled.
-    pub fn enabled(&self, level: Level) -> bool {
+impl Core for TextIoCore {
+    fn enabled(&self, level: Level) -> bool {
         level >= self.level.get()
     }
-
-    /// Returns a cloned core with additional logger context.
-    pub fn with(&self, fields: &[Field]) -> Self {
-        Self {
+    fn with(&self, fields: &[Field]) -> Arc<dyn Core> {
+        Arc::new(Self {
             encoder: self.encoder.with_fields(fields),
             output: self.output.clone(),
             level: self.level.clone(),
-        }
+        })
     }
-
-    /// Encodes and writes one entry. Disabled levels are a no-op.
-    pub fn write(&self, entry: &Entry, fields: &[Field]) -> Result<(), String> {
+    fn write(&self, entry: &Entry, fields: &[Field]) -> Result<(), String> {
         if !self.enabled(entry.level) {
             return Ok(());
         }
@@ -114,32 +111,10 @@ impl TextIoCore {
         }
         Ok(())
     }
-
-    /// Flushes the output.
-    pub fn sync(&self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.output.sync()
     }
-
-    /// Returns the shared level controller.
-    pub fn level(&self) -> AtomicLevel {
-        self.level.clone()
-    }
-}
-
-impl Core for TextIoCore {
-    fn enabled(&self, level: Level) -> bool {
-        TextIoCore::enabled(self, level)
-    }
-    fn with(&self, fields: &[Field]) -> Arc<dyn Core> {
-        Arc::new(TextIoCore::with(self, fields))
-    }
-    fn write(&self, entry: &Entry, fields: &[Field]) -> Result<(), String> {
-        TextIoCore::write(self, entry, fields)
-    }
-    fn sync(&self) -> io::Result<()> {
-        TextIoCore::sync(self)
-    }
     fn level(&self) -> AtomicLevel {
-        TextIoCore::level(self)
+        self.level.clone()
     }
 }

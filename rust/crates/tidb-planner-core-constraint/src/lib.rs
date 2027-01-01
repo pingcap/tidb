@@ -100,6 +100,7 @@ fn is_not_null_column_proof(schema: &Schema, expression: &Expression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::constant::{Constant, ParamMarker};
@@ -114,19 +115,10 @@ mod tests {
         field_type
     }
 
-    fn call(name: &str, arguments: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::Tiny),
-            arguments,
-        ).unwrap()
-    }
-
     fn not_is_null(column: Column) -> Expression {
-        call(
+        new_function_with_mock_ctx(
             "not",
-            vec![call("isnull", vec![Expression::Column(column)])],
+            vec![new_function_with_mock_ctx("isnull", vec![Expression::Column(column)])],
         )
     }
 
@@ -161,32 +153,6 @@ mod tests {
         assert!(matches!(result[3], Expression::Constant(_)));
     }
 
-    struct WarningContext {
-        level: tidb_exprctx::Level,
-        warnings: std::cell::RefCell<Vec<(u16, String)>>,
-    }
-
-    impl WarningContext {
-        fn new(level: tidb_exprctx::Level) -> Self {
-            Self {
-                level,
-                warnings: Default::default(),
-            }
-        }
-    }
-
-    impl Columns for WarningContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> tidb_exprctx::Level {
-            self.level
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
     #[test]
     fn conversion_uses_statement_warning_and_ignore_policy() {
         for level in [
@@ -194,7 +160,7 @@ mod tests {
             tidb_exprctx::Level::Warn,
             tidb_exprctx::Level::Ignore,
         ] {
-            let context = WarningContext::new(level);
+            let context = tidb_expropt::mock::Context::new(level);
             let input = [
                 Datum::new_string_datum(" 1garbage "),
                 Datum::Bytes(b"0garbage".to_vec()),
@@ -240,7 +206,7 @@ mod tests {
 
     #[test]
     fn binary_truncation_and_plan_cache_guard_use_the_same_context() {
-        let context = WarningContext::new(tidb_exprctx::Level::Warn);
+        let context = tidb_expropt::mock::Context::new(tidb_exprctx::Level::Warn);
         let literal = tidb_datatype::BinaryLiteral::from(vec![1; 9]);
         let expected = format!("Truncated incorrect BINARY value: '{literal}'");
         let constant = Constant::new(Datum::BinaryLiteral(literal), integer_type(false));
@@ -267,7 +233,7 @@ mod tests {
             Datum::new_string_datum("1garbage"),
             FieldType::new(FieldTypeCode::VarString),
         ));
-        let context = WarningContext::new(tidb_exprctx::Level::Error);
+        let context = tidb_expropt::mock::Context::new(tidb_exprctx::Level::Error);
         assert_eq!(delete_true_exprs(false, &context, vec![condition]).len(), 1);
         assert!(context.warnings.borrow().is_empty());
     }
@@ -278,7 +244,7 @@ mod tests {
         let nullable = Column::new(2, integer_type(false));
         let missing = Column::new(3, integer_type(true));
         let schema = Schema::new(vec![not_null.clone(), nullable.clone()]);
-        let malformed = call("not", vec![Expression::Column(not_null.clone())]);
+        let malformed = new_function_with_mock_ctx("not", vec![Expression::Column(not_null.clone())]);
 
         let result = delete_true_exprs_by_schema(
             &schema,

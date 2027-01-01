@@ -1,5 +1,5 @@
 # Go functions and tests that no Rust source names: kind, package, count. Only shrinks.
-func	pkg/bindinfo	7
+func	pkg/bindinfo	6
 func	pkg/config/deploymode	1
 func	pkg/ddl	203
 func	pkg/ddl/ingest	5
@@ -7,10 +7,10 @@ func	pkg/ddl/jobsubmit	2
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	18
 func	pkg/distsql	8
-func	pkg/domain	25
+func	pkg/domain	20
 func	pkg/domain/crossks	1
 func	pkg/domain/infosync	12
-func	pkg/domain/serverinfo	7
+func	pkg/domain/serverinfo	6
 func	pkg/dumpformat/csvfile	2
 func	pkg/dumpformat/parquetfile	40
 func	pkg/dumpformat/sqlfile	1
@@ -146,7 +146,7 @@ func	pkg/store/driver/txn	5
 func	pkg/store/helper	3
 func	pkg/structure	5
 func	pkg/table	13
-func	pkg/table/tables	44
+func	pkg/table/tables	43
 func	pkg/table/tblctx	2
 func	pkg/table/temptable	2
 func	pkg/tablecodec	16
@@ -155,7 +155,7 @@ func	pkg/timer/runtime	1
 func	pkg/timer/tablestore	1
 func	pkg/types	74
 func	pkg/types/parser_driver	1
-func	pkg/util	14
+func	pkg/util	13
 func	pkg/util/admin	1
 func	pkg/util/cdcutil	2
 func	pkg/util/cgmon	2
@@ -211,9 +211,9 @@ func	pkg/util/timeutil	2
 func	pkg/util/topsql/collector	2
 func	pkg/util/topsql/stmtstats	1
 func	pkg/util/traceevent	2
-func	pkg/util/workloadrepo	12
+func	pkg/util/workloadrepo	1
 test	pkg/autoid_service	1
-test	pkg/bindinfo	38
+test	pkg/bindinfo	28
 test	pkg/config	4
 test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
@@ -229,7 +229,7 @@ test	pkg/ddl/session	3
 test	pkg/ddl/systable	1
 test	pkg/ddl/util	3
 test	pkg/distsql	5
-test	pkg/domain	34
+test	pkg/domain	31
 test	pkg/domain/affinity	1
 test	pkg/domain/crossks	2
 test	pkg/domain/infosync	6
@@ -417,7 +417,6 @@ test	pkg/store/copr	34
 test	pkg/store/copr/copr_test	14
 test	pkg/store/driver	11
 test	pkg/store/driver/txn	4
-test	pkg/store/gcworker	3
 test	pkg/store/helper	9
 test	pkg/table/tables	24
 test	pkg/table/tblctx	5

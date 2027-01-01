@@ -23,11 +23,10 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod cluster_account_seam;
 pub mod cluster_auto_id_seam;
 pub mod cluster_privileges;
 pub mod cluster_session;
-pub mod cluster_sysvar_seam;
+pub mod sysvar_cache;
 pub mod cluster_transactions;
 pub mod connection_ids;
 pub mod ddl_job_history_store;

@@ -75,7 +75,7 @@ pub(super) fn tiflash_stack(nodes: usize) -> UnistoreClusterStack {
         ConfiguredUserStore::parse(&format!("root\t%\tmysql_native_password\t{ABC_HASH}\n"))
             .expect("configured user store"),
     );
-    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, nodes)
+    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, &tidb_ddl::embedded_store::MockOptions::default().with_mock_tiflash(nodes))
         .expect("unistore stack");
     start_dist_task_loop_on_next_gen(&mut stack);
     stack

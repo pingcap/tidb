@@ -5,36 +5,19 @@
 
 #![allow(missing_docs)]
 
+use crate::support::{alice, IdleSession};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker, MysqlConnectionError, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
+use tidb_server::{serve_mysql_connection, ConnectionCancellation, ConnectionTracker, MysqlConnectionError, QuerySessionFactory, SessionContext};
 use tidb_terror::MysqlError;
 
-struct UnusedSession;
-
-impl QuerySession for UnusedSession {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
-    }
-
-    fn execute_stmt<'a>(
-        &'a mut self,
-        _sql: &str,
-        _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-        panic!("malformed connection must not reach query execution")
-    }
-}
 
 struct UnusedFactory;
 
 impl QuerySessionFactory for UnusedFactory {
-    type Session = UnusedSession;
+    type Session = IdleSession;
 
     fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
         panic!("malformed connection must not reach session creation")
@@ -53,10 +36,7 @@ fn framing_failure_releases_connection_lease_exactly_once() {
     drop(client);
 
     let tracker = Arc::new(ConnectionTracker::default());
-    let users = ConfiguredUserStore::parse(
-        "alice\t%\tmysql_native_password\t*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\n",
-    )
-    .unwrap();
+    let users = alice();
     let error = serve_mysql_connection(
         server,
         SocketAddr::from(([127, 0, 0, 1], 40000)),

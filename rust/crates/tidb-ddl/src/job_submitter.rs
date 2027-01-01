@@ -750,11 +750,7 @@ mod tests {
                 merged_table_id: None,
             }))
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while done_map.load(1).is_some() {
-            assert!(std::time::Instant::now() < deadline, "the late acknowledgement removes the done signal");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| !done_map.load(1).is_some(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(1), "the late acknowledgement removes the done signal");
     }
 
     /// Go master `splitStorageClassIntervalRecalcJobs` (74567244061): BDR

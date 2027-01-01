@@ -1084,28 +1084,32 @@ fn is_subtask_not_found(err: &Error) -> bool {
     err.downcast_ref::<StorageError>().is_some_and(|err| err.is(&StorageError::SubtaskNotFound))
 }
 
+/// Go's `BaseTaskExecutor` is a `TaskExecutor`.
 impl TaskExecutor for BaseTaskExecutor {
+    fn base(&self) -> &BaseTaskExecutor {
+        self
+    }
+}
+
+impl BaseTaskExecutor {
     /// Go `Init`: checks the task's runtime.
-    fn init(&self, _: &Context) -> std::result::Result<(), Error> {
+    ///
+    /// # Errors
+    /// The runtime is not the task keyspace's.
+    pub fn init(&self, _: &Context) -> std::result::Result<(), Error> {
         let runtime = self.param.task_runtime.as_ref().ok_or_else(|| plain("the task executor has no task runtime"))?;
         tidb_dxf_dxfutil::check_task_runtime(runtime.as_ref(), &self.get_task_base().keyspace).map_err(|err| Arc::new(err) as Error)
     }
-    fn run(&self) {
-        Self::run(self);
-    }
-    fn get_task_base(&self) -> TaskBase {
-        Self::get_task_base(self)
-    }
     /// Go `CancelRunningSubtask`.
-    fn cancel_running_subtask(&self) {
+    pub fn cancel_running_subtask(&self) {
         self.cancel_run_step_with(Arc::new(TaskExecutorError::CancelSubtask));
     }
     /// Go `Cancel`.
-    fn cancel(&self) {
+    pub fn cancel(&self) {
         self.cancel.cancel();
     }
     /// Go `Drain`.
-    fn drain(&self) {
+    pub fn drain(&self) {
         if self.draining.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             self.logger.info("drain task executor after current subtask", &[]);
             self.drain_cancel.cancel();
@@ -1116,15 +1120,16 @@ impl TaskExecutor for BaseTaskExecutor {
         }
     }
     /// Go `Close`: closes the executor when all the subtasks are complete.
-    fn close(&self) {
-        TaskExecutor::cancel(self);
+    pub fn close(&self) {
+        self.cancel();
 
         tidb_metrics::delete_partial_match(
             &tidb_dxf_dxfmetric::EXECUTE_EVENT_COUNTER,
             &[(tidb_dxf_dxfmetric::LBL_TASK_ID, &self.get_task_base().id.to_string())],
         );
     }
-    fn is_retryable_error(&self, err: &(dyn StdError + 'static)) -> bool {
+    /// Go `IsRetryableError`: the task type's answer.
+    pub fn is_retryable_error(&self, err: &(dyn StdError + 'static)) -> bool {
         self.ext().is_retryable_error(err)
     }
 }

@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::quoted_string_integer_rows as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn ascending_and_descending_keys_compose() {

@@ -24,16 +24,6 @@ use serde_json::value::RawValue;
 use tidb_datatype::{Datum, FieldType};
 use tidb_context::SqlWarn;
 
-/// Go `SessionStateType`: the type of a session state the connection
-/// layer (not the session) owns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionStateType {
-    /// Go `StatePrepareStmt`: prepared statements.
-    PrepareStmt,
-    /// Go `StateBinding`: session SQL bindings.
-    Binding,
-}
-
 /// Go `PreparedStmtInfo`: what restores a prepared statement. Plans are
 /// rebuilt at the destination.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

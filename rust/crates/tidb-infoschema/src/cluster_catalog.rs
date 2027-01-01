@@ -223,7 +223,7 @@ fn meta_reader<S: MetaSnapshot + ?Sized>(snapshot: &mut S) -> MetaReader<'_, S> 
 
 /// A meta reader's error: the snapshot's own when a read failed, else the
 /// decode failure the reader reported.
-fn reader_error<S: MetaSnapshot + ?Sized>(
+pub fn reader_error<S: MetaSnapshot + ?Sized>(
     reader: &MetaReader<'_, S>,
     error: tidb_meta::MetaError,
 ) -> ClusterCatalogError {
@@ -393,7 +393,8 @@ pub fn list_tables<S: MetaSnapshot + ?Sized>(
     database_tables(&reader, db_id).map_err(|error| reader_error(&reader, error))
 }
 
-/// Go `infoschemaV2.SchemaTableInfos`: a concurrently removed database is empty.
+/// The stored tables of one database, for the V2 loader: a concurrently
+/// removed database is empty.
 pub fn list_tables_v2<S: MetaSnapshot + ?Sized>(snapshot: &mut S, db_id: i64) -> Result<Vec<TableInfo>, ClusterCatalogError> {
     let reader = meta_reader(snapshot);
     match reader.tables(db_id) {

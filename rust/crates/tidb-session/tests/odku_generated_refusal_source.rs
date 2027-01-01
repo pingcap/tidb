@@ -2,11 +2,8 @@
 //! ErrBadGeneratedColumn text as INSERT/UPDATE (`generated_write_refusal_
 //! source.rs`) — the write guard covers the ON DUPLICATE KEY UPDATE path.
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn odku_cannot_assign_generated_column() {

@@ -468,8 +468,12 @@ where
         TikvTxn::set_commit_details(self, slot);
     }
 
-    fn set_schema_lease_checker(&mut self, checker: Arc<dyn tidb_kv::transaction::SchemaLeaseChecker>) {
-        TikvTxn::set_schema_lease_checker(self, checker);
+    fn set_schema_lease_checker(
+        &mut self,
+        checker: Arc<dyn tidb_kv::transaction::SchemaLeaseChecker>,
+        schema_ver: i64,
+    ) {
+        TikvTxn::set_schema_lease_checker(self, checker, schema_ver);
     }
 
     fn set_enable_async_commit(&mut self, enable: bool) {

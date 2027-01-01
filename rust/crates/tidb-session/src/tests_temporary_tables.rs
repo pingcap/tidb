@@ -29,22 +29,13 @@
 //!   (`session.commitTxnWithTemporaryData`).
 
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
-use crate::tests_support::{row_text, show_create};
+use crate::tests_support::{error_of, row_text, show_create};
 use crate::*;
 
 /// A session with `test` selected, which is what every case below starts
 /// from.
 fn temporary_session() -> Session {
     Session::new()
-}
-
-/// The error a refused statement reports on the wire.
-fn refusal(session: &mut Session, sql: &str) -> (u16, String) {
-    let reported = session
-        .run(sql)
-        .expect_err("the statement must be refused")
-        .to_mysql_error();
-    (reported.code, reported.message)
 }
 
 /// Go `TestSameNameObjectWithLocalTemporaryTable`: `preprocess.go` detaches
@@ -193,7 +184,7 @@ fn only_explicit_analyze_publishes_temporary_table_statistics() {
 fn on_commit_preserve_rows_is_refused_rather_than_ignored() {
     let mut session = temporary_session();
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create global temporary table g(a int) on commit preserve rows",
         ),
@@ -214,7 +205,7 @@ fn the_options_a_temporary_table_cannot_carry_are_refused_with_gos_own_words() {
         .run("create placement policy p primary_region='r' regions='r'")
         .expect("the policy the option below names must exist first");
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create temporary table t (a int) shard_row_id_bits = 4",
         ),
@@ -224,7 +215,7 @@ fn the_options_a_temporary_table_cannot_carry_are_refused_with_gos_own_words() {
         )
     );
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create temporary table t (a int) placement policy = p",
         ),
@@ -234,7 +225,7 @@ fn the_options_a_temporary_table_cannot_carry_are_refused_with_gos_own_words() {
         )
     );
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create temporary table t (a bigint primary key auto_random)",
         ),
@@ -252,7 +243,7 @@ fn the_options_a_temporary_table_cannot_carry_are_refused_with_gos_own_words() {
 fn a_partitioned_temporary_table_is_refused_with_1562() {
     let mut session = temporary_session();
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create temporary table t (a int) partition by hash(a) partitions 2",
         ),
@@ -272,7 +263,7 @@ fn create_table_like_a_temporary_table_is_refused() {
         .run("create temporary table src (a int)")
         .expect("the source");
     assert_eq!(
-        refusal(&mut session, "create table copy1 like src"),
+        error_of(&mut session, "create table copy1 like src"),
         (
             8006,
             "`create table like` is unsupported on temporary tables.".to_owned()
@@ -305,7 +296,7 @@ fn a_local_temporary_table_shadows_a_permanent_one_without_destroying_it() {
 
     // A SECOND temporary table of the same name IS a collision.
     assert_eq!(
-        refusal(&mut session, "create temporary table t (c int)"),
+        error_of(&mut session, "create temporary table t (c int)"),
         (1050, "Table 'test.t' already exists".to_owned())
     );
 
@@ -331,17 +322,17 @@ fn drop_temporary_table_matches_only_local_temporary_tables() {
         .expect("local");
 
     assert_eq!(
-        refusal(&mut session, "drop temporary table perm"),
+        error_of(&mut session, "drop temporary table perm"),
         (1051, "Unknown table 'test.perm'".to_owned())
     );
     assert_eq!(
-        refusal(&mut session, "drop temporary table g"),
+        error_of(&mut session, "drop temporary table g"),
         (1051, "Unknown table 'test.g'".to_owned())
     );
     // The local table listed beside a bad name survives, because Go reports
     // before it drops.
     assert_eq!(
-        refusal(&mut session, "drop temporary table loc, nosuch"),
+        error_of(&mut session, "drop temporary table loc, nosuch"),
         (1051, "Unknown table 'test.nosuch'".to_owned())
     );
     session
@@ -365,7 +356,7 @@ fn drop_global_temporary_table_refuses_every_other_kind_with_8007() {
         .run("create global temporary table g (a int) on commit delete rows")
         .expect("global");
     assert_eq!(
-        refusal(&mut session, "drop global temporary table perm"),
+        error_of(&mut session, "drop global temporary table perm"),
         (
             8007,
             "`drop global temporary table` can only drop global temporary table".to_owned()
@@ -552,7 +543,7 @@ fn create_binding_over_a_temporary_table_is_8006() {
             ),
         ] {
             assert_eq!(
-                refusal(&mut session, &sql),
+                error_of(&mut session, &sql),
                 (
                     8006,
                     "`create binding` is unsupported on temporary tables.".to_owned()
@@ -589,7 +580,7 @@ fn create_binding_over_permanent_tables_is_unaffected() {
         .expect("a binding outlives its table");
     // And the refusal is still armed for the temporary one.
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create global binding for select * from tmp1 using select * from tmp1",
         ),
@@ -685,7 +676,7 @@ fn the_ddl_a_local_temporary_table_cannot_take_names_itself_in_8200() {
         ("rename table loc to loc2", "RENAME TABLE"),
     ] {
         assert_eq!(
-            refusal(&mut session, sql),
+            error_of(&mut session, sql),
             (
                 8200,
                 format!("TiDB doesn't support {statement} for local temporary table")
@@ -710,14 +701,14 @@ fn admin_check_on_a_temporary_table_is_8006() {
         .expect("local");
     for table in ["g", "loc"] {
         assert_eq!(
-            refusal(&mut session, &format!("admin check table {table}")),
+            error_of(&mut session, &format!("admin check table {table}")),
             (
                 8006,
                 "`admin check table` is unsupported on temporary tables.".to_owned()
             )
         );
         assert_eq!(
-            refusal(&mut session, &format!("admin check index {table} ka")),
+            error_of(&mut session, &format!("admin check index {table} ka")),
             (
                 8006,
                 "`admin check index` is unsupported on temporary tables.".to_owned()
@@ -741,7 +732,7 @@ fn a_view_over_a_local_temporary_table_is_1352_and_over_a_global_one_is_not() {
         .run("create global temporary table g (a int) on commit delete rows")
         .expect("global");
     assert_eq!(
-        refusal(&mut session, "create view v as select * from loc"),
+        error_of(&mut session, "create view v as select * from loc"),
         (
             1352,
             "View's SELECT refers to a temporary table 'loc'".to_owned()
@@ -750,7 +741,7 @@ fn a_view_over_a_local_temporary_table_is_1352_and_over_a_global_one_is_not() {
     // Reached through a subquery too, which is why the check walks the whole
     // body rather than its top-level tables.
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create view v as select * from g where a in (select a from loc)",
         ),
@@ -784,14 +775,14 @@ fn alter_placement_is_8200_on_a_local_temporary_table_and_8006_on_a_global_one()
         .run("create temporary table tplacement2 (id int)")
         .expect("local");
     assert_eq!(
-        refusal(&mut session, "alter table tplacement1 placement policy='x'"),
+        error_of(&mut session, "alter table tplacement1 placement policy='x'"),
         (
             8006,
             "`placement` is unsupported on temporary tables.".to_owned()
         )
     );
     assert_eq!(
-        refusal(&mut session, "alter table tplacement2 placement policy='x'"),
+        error_of(&mut session, "alter table tplacement2 placement policy='x'"),
         (
             8200,
             "TiDB doesn't support ALTER TABLE for local temporary table".to_owned()
@@ -825,7 +816,7 @@ fn drop_global_temporary_table_separates_wrong_kind_from_missing() {
         "drop global temporary table if exists ltemp1",
     ] {
         assert_eq!(
-            refusal(&mut session, sql),
+            error_of(&mut session, sql),
             (
                 8007,
                 "`drop global temporary table` can only drop global temporary table".to_owned()
@@ -834,7 +825,7 @@ fn drop_global_temporary_table_separates_wrong_kind_from_missing() {
         );
     }
     assert_eq!(
-        refusal(&mut session, "drop global temporary table xxx"),
+        error_of(&mut session, "drop global temporary table xxx"),
         (1051, "Unknown table 'test.xxx'".to_owned())
     );
     session
@@ -851,7 +842,7 @@ fn drop_global_temporary_table_separates_wrong_kind_from_missing() {
 fn ttl_on_a_temporary_table_is_8151() {
     let mut session = temporary_session();
     assert_eq!(
-        refusal(
+        error_of(
             &mut session,
             "create temporary table t (a datetime) ttl = a + interval 1 day",
         ),
@@ -876,7 +867,7 @@ fn local_drop_transaction_boundary_follows_resolved_targets() {
         assert!(session.in_transaction(), "{drop}");
         session.run("ROLLBACK").unwrap();
         assert!(row_text(session.run("SELECT * FROM durable_drop")).is_empty());
-        assert_eq!(refusal(&mut session, "SELECT * FROM loc").0, 1146);
+        assert_eq!(error_of(&mut session, "SELECT * FROM loc").0, 1146);
     }
 }
 
@@ -885,10 +876,10 @@ fn mixed_drop_retires_local_targets_only_after_persistent_success() {
     let mut session = temporary_session();
     session.run("CREATE TEMPORARY TABLE loc(a INT)").unwrap();
     session.run("INSERT INTO loc VALUES(7)").unwrap();
-    assert_eq!(refusal(&mut session, "DROP TABLE loc,missing").0, 1051);
+    assert_eq!(error_of(&mut session, "DROP TABLE loc,missing").0, 1051);
     assert_eq!(row_text(session.run("SELECT * FROM loc")), vec![vec!["7"]]);
     session.run("DROP TABLE IF EXISTS loc,missing").unwrap();
-    assert_eq!(refusal(&mut session, "SELECT * FROM loc").0, 1146);
+    assert_eq!(error_of(&mut session, "SELECT * FROM loc").0, 1146);
 }
 
 #[test]
@@ -921,7 +912,7 @@ fn global_drop_kind_errors_precede_commit_for_local_and_permanent_targets() {
         session.run("BEGIN").unwrap();
         session.run("INSERT INTO durable_drop VALUES(1)").unwrap();
         assert_eq!(
-            refusal(
+            error_of(
                 &mut session,
                 &format!("DROP GLOBAL TEMPORARY TABLE {target}")
             )
@@ -942,7 +933,7 @@ fn local_rename_guard_precedes_all_persistent_job_validation() {
     session.run("BEGIN").unwrap();
     session.run("INSERT INTO durable_drop VALUES(1)").unwrap();
     assert_eq!(
-        refusal(&mut session, "RENAME TABLE absent TO renamed, loc TO loc2"),
+        error_of(&mut session, "RENAME TABLE absent TO renamed, loc TO loc2"),
         (
             8200,
             "TiDB doesn't support RENAME TABLE for local temporary table".to_owned()
@@ -1031,7 +1022,7 @@ fn persistent_ddl_like_retains_local_source_preprocessing() {
     s.run("create table source(persistent_col int)").unwrap();
     s.run("create temporary table source(local_col int)")
         .unwrap();
-    assert_eq!(refusal(&mut s, "create table copied like source").0, 8006);
+    assert_eq!(error_of(&mut s, "create table copied like source").0, 8006);
     s.run("drop temporary table source").unwrap();
     s.run("create table copied like source").unwrap();
     assert!(show_create(&mut s, "copied").contains("persistent_col"));
@@ -1060,7 +1051,7 @@ fn persistent_ddl_drop_sees_hidden_fk_children() {
         .unwrap();
     s.run("create temporary table child(a int)").unwrap();
     s.run("create table sibling(a int)").unwrap();
-    assert_eq!(refusal(&mut s, "drop table sibling,parent").0, 3730);
+    assert_eq!(error_of(&mut s, "drop table sibling,parent").0, 3730);
     s.run("select * from sibling").unwrap();
     s.run("set foreign_key_checks=0").unwrap();
     s.run("drop table sibling,parent").unwrap();
@@ -1075,7 +1066,7 @@ fn persistent_ddl_truncate_sees_hidden_fk_children() {
     s.run("create table child(id int, foreign key(id) references parent(id))")
         .unwrap();
     s.run("create temporary table child(a int)").unwrap();
-    assert_eq!(refusal(&mut s, "truncate table parent").0, 1701);
+    assert_eq!(error_of(&mut s, "truncate table parent").0, 1701);
     assert_eq!(row_text(s.run("select id from parent")), vec![vec!["1"]]);
     s.run("set foreign_key_checks=0").unwrap();
     s.run("truncate table parent").unwrap();
@@ -1111,7 +1102,7 @@ fn persistent_ddl_drop_view_preserves_local_shadow() {
     s.run("drop view shadow").unwrap();
     assert_eq!(row_text(s.run("select a from shadow")), vec![vec!["7"]]);
     s.run("drop temporary table shadow").unwrap();
-    assert_eq!(refusal(&mut s, "select * from shadow").0, 1146);
+    assert_eq!(error_of(&mut s, "select * from shadow").0, 1146);
 }
 
 #[test]
@@ -1124,7 +1115,7 @@ fn persistent_ddl_sequence_lifecycle_preserves_local_shadow() {
     s.run("drop sequence shadow").unwrap();
     assert_eq!(row_text(s.run("select a from shadow")), vec![vec!["7"]]);
     s.run("drop temporary table shadow").unwrap();
-    assert_eq!(refusal(&mut s, "select * from shadow").0, 1146);
+    assert_eq!(error_of(&mut s, "select * from shadow").0, 1146);
 }
 
 #[test]
@@ -1135,7 +1126,7 @@ fn persistent_ddl_drop_index_sees_hidden_fk_children() {
     s.run("create table child(id int, foreign key(id) references parent(id))")
         .unwrap();
     s.run("create temporary table child(a int)").unwrap();
-    assert_eq!(refusal(&mut s, "drop index target on parent").0, 1553);
+    assert_eq!(error_of(&mut s, "drop index target on parent").0, 1553);
     assert!(show_create(&mut s, "parent").contains("`target`"));
 }
 
@@ -1148,7 +1139,7 @@ fn persistent_ddl_drop_database_sees_hidden_external_children() {
     s.run("create table child(id int, foreign key(id) references parent_db.parent(id))")
         .unwrap();
     s.run("create temporary table child(a int)").unwrap();
-    assert_eq!(refusal(&mut s, "drop database parent_db").0, 3730);
+    assert_eq!(error_of(&mut s, "drop database parent_db").0, 3730);
     s.run("select * from parent_db.parent").unwrap();
     s.run("select a from child").unwrap();
 }
@@ -1192,11 +1183,11 @@ fn a_temporary_table_checks_duplicate_keys_in_place_under_an_optimistic_transact
     session.run("INSERT INTO tt VALUES (7, 7)").unwrap();
     session.run("BEGIN").unwrap();
     assert_eq!(
-        refusal(&mut session, "INSERT INTO tt VALUES (7, 8)"),
+        error_of(&mut session, "INSERT INTO tt VALUES (7, 8)"),
         (1062, "Duplicate entry '7' for key 'tt.PRIMARY'".to_owned())
     );
     assert_eq!(
-        refusal(&mut session, "INSERT INTO tt VALUES (8, 7)"),
+        error_of(&mut session, "INSERT INTO tt VALUES (8, 7)"),
         (1062, "Duplicate entry '7' for key 'tt.uu'".to_owned())
     );
     for table in ["tt", "gt"] {
@@ -1204,14 +1195,14 @@ fn a_temporary_table_checks_duplicate_keys_in_place_under_an_optimistic_transact
             .run(&format!("INSERT INTO {table} VALUES (1, 1)"))
             .unwrap();
         assert_eq!(
-            refusal(&mut session, &format!("INSERT INTO {table} VALUES (1, 2)")),
+            error_of(&mut session, &format!("INSERT INTO {table} VALUES (1, 2)")),
             (
                 1062,
                 format!("Duplicate entry '1' for key '{table}.PRIMARY'")
             )
         );
         assert_eq!(
-            refusal(&mut session, &format!("INSERT INTO {table} VALUES (2, 1)")),
+            error_of(&mut session, &format!("INSERT INTO {table} VALUES (2, 1)")),
             (1062, format!("Duplicate entry '1' for key '{table}.uu'"))
         );
     }
@@ -1233,7 +1224,7 @@ fn a_refused_begin_keeps_the_open_transactions_global_temporary_rows() {
         .unwrap();
     session.run("BEGIN").unwrap();
     session.run("INSERT INTO gt VALUES (5)").unwrap();
-    assert_eq!(refusal(&mut session, "START TRANSACTION READ ONLY").0, 1235);
+    assert_eq!(error_of(&mut session, "START TRANSACTION READ ONLY").0, 1235);
     assert!(session.in_transaction());
     assert_eq!(row_text(session.run("SELECT * FROM gt")), [["5"]]);
     session.run("ROLLBACK").unwrap();
@@ -1255,8 +1246,8 @@ fn mixed_drop_runs_the_job_then_drops_the_local_tables() {
 
     session.run("drop table perm, loc, shadow").unwrap();
 
-    assert_eq!(refusal(&mut session, "select * from perm").0, 1146);
-    assert_eq!(refusal(&mut session, "select * from loc").0, 1146);
+    assert_eq!(error_of(&mut session, "select * from perm").0, 1146);
+    assert_eq!(error_of(&mut session, "select * from loc").0, 1146);
     assert_eq!(
         row_text(session.run("select * from shadow")),
         vec![vec!["1"]],
@@ -1293,7 +1284,7 @@ fn local_temporary_ddl_finds_the_table_in_any_case() {
     session.run("create temporary table TmpCase (a int)").unwrap();
     session.run("insert into tmpcase values (1)").unwrap();
     assert_eq!(
-        refusal(&mut session, "create temporary table TMPCASE (a int)").0,
+        error_of(&mut session, "create temporary table TMPCASE (a int)").0,
         1050
     );
     session.run("truncate table TMPCASE").unwrap();
@@ -1302,7 +1293,7 @@ fn local_temporary_ddl_finds_the_table_in_any_case() {
         vec![vec!["0"]]
     );
     session.run("drop temporary table tmpCASE").unwrap();
-    assert_eq!(refusal(&mut session, "select * from TmpCase").0, 1146);
+    assert_eq!(error_of(&mut session, "select * from TmpCase").0, 1146);
 }
 
 /// Go `buildCompactTable` takes the table the preprocessor resolved through
@@ -1337,11 +1328,11 @@ fn a_local_temporary_table_outlives_its_dropped_schema() {
     s.run("insert into d.t values (1)").unwrap();
     s.run("drop database d").unwrap();
     assert_eq!(row_text(s.run("select * from d.t")), vec![vec!["1"]]);
-    assert_eq!(refusal(&mut s, "show tables in d").0, 1049);
+    assert_eq!(error_of(&mut s, "show tables in d").0, 1049);
     s.run("create database d").unwrap();
     assert_eq!(row_text(s.run("select * from d.t")), vec![vec!["1"]]);
     s.run("drop table d.t").unwrap();
-    assert_eq!(refusal(&mut s, "select * from d.t").0, 1146);
+    assert_eq!(error_of(&mut s, "select * from d.t").0, 1146);
 }
 
 /// Go `MutateContext.AlternativeAllocators`: a GLOBAL temporary table

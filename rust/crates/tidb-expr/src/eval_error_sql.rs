@@ -25,7 +25,6 @@ use tidb_datatype::types_errors as types;
 use tidb_terror::MysqlError;
 use tidb_mysql::errors::SqlError;
 use tidb_terror::TerrorError;
-use tidb_hack::GoToLower;
 
 use crate::{EvalError, JsonError, SequenceEvalError};
 
@@ -257,19 +256,6 @@ impl EvalErrorSql for EvalError {
             // `select 1e308 * 10` the DOUBLE spelling. See [`out_of_range`] for the one part still missing.
             EvalError::IntOverflow => out_of_range("BIGINT"),
             EvalError::FloatOverflow => out_of_range("DOUBLE"),
-            // Porting boundaries with no TiDB answer to match: TiDB evaluates
-            // these, so there is no Go message for "not ported yet". The carried
-            // text is the whole diagnostic.
-            // Go `ErrBadField` with `clauseMsg[expressionClause]` — the clause a
-            // resolution site without its own clause name reports.
-            EvalError::UnknownColumn(column) => {
-                // go folds an UNQUOTED identifier to its stored lowercase form
-                // before naming it in ErrBadField.
-                go(
-                    &tidb_plannererrors::ERR_UNKNOWN_COLUMN,
-                    &[column.go_to_lower().into(), "expression".into()],
-                )
-            }
             // Go `ErrBadField` with the clause the name was written in
             // (`clauseMsg`), for example `Unknown column 'j' in 'order clause'`.
             EvalError::UnknownColumnInClause(column, clause) => go(

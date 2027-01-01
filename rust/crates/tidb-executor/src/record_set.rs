@@ -198,6 +198,8 @@ impl StatementRecordSet {
     /// tree leaves this owner, which keeps only metadata and finishes and
     /// closes the statement as before. A replayed (retained) or already
     /// finished execution is not detached.
+    /// The executors keep this statement's own context, so Go's copies of the
+    /// contexts (the three `TestContextDetach`) are not needed.
     pub fn try_detach(&mut self) -> Option<crate::staticrecordset::StaticRecordSet> {
         if self.finished || self.closed || self.retained.is_some() {
             return None;

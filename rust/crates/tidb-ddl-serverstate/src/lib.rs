@@ -39,7 +39,7 @@ use tidb_log::{Field, Value};
 use tidb_ddl_util::watcher::Watcher;
 use tidb_pd_client::{EtcdClient, EtcdError};
 pub use tidb_pd_client::{WatchChan, WatchResponse};
-use tidb_util::etcd::{new_session, LeaseClient, Session, NEW_SESSION_DEFAULT_RETRY_CNT};
+use tidb_util::etcd::{new_session, Session, NEW_SESSION_DEFAULT_RETRY_CNT};
 use tidb_gocontext::{Context, CtxError};
 
 /// Go `util.ServerGlobalState`.
@@ -220,9 +220,8 @@ impl Syncer for EtcdSyncer {
         let started = Instant::now();
         let result = (|| {
             let log_prefix = format!("[{STATE_PROMPT}] {}", self.path);
-            let etcd_cli = Arc::clone(&self.client) as Arc<dyn LeaseClient>;
             let session =
-                new_session(context, &log_prefix, &etcd_cli, NEW_SESSION_DEFAULT_RETRY_CNT, SESSION_TTL_SECONDS)
+                new_session(context, &log_prefix, &self.client, NEW_SESSION_DEFAULT_RETRY_CNT, SESSION_TTL_SECONDS)
                     .map_err(Error::Session)?;
             *self
                 .session

@@ -426,12 +426,11 @@ mod tests {
     /// B's members, so its TTL jobs wait for B's upgrade; A's do not.
     #[test]
     fn job_version_check_reads_the_job_managers_keyspace() {
-        use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, StaticMembers};
+        use tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer;
         let current = version("8.0.11-TiDB-v9.0.0", "1111111");
         let old = version("8.0.11-TiDB-v8.5.0", "2222222");
         let keyspace = |members: Vec<ServerInfo>| {
-            let etcd = Arc::new(StaticMembers::new(members.clone()));
-            Arc::new(Syncer::new(members[0].clone(), Some(etcd)))
+            Arc::new(Syncer::with_static_members(members[0].clone(), members.clone()))
         };
         let a = keyspace(vec![server_info("node", current.clone())]);
         let b = keyspace(vec![

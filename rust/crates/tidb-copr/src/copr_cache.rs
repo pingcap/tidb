@@ -28,7 +28,7 @@ use tidb_ristretto::{Cache, Callback, Config, Item};
 use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 
 use tidb_copr_metrics::{record_evict, record_hit, record_miss};
-use crate::coprocessor_request::CoprocessorRequestEnvelope;
+use crate::coprocessor_request::CopRequest;
 
 const MEBIBYTE: f64 = 1024.0 * 1024.0;
 const MILLISECOND_NANOS: i64 = 1_000_000;
@@ -79,14 +79,14 @@ impl std::error::Error for CoprCacheError {}
 /// are deliberately excluded, matching the source. Row-count and byte-budget
 /// paging share one trailing marker regardless of their exact sizes.
 pub fn build_copr_cache_key(
-    request: &CoprocessorRequestEnvelope,
+    request: &CopRequest,
 ) -> Result<Vec<u8>, CoprCacheError> {
-    if request.tp > u8::MAX.into() {
+    if request.pb.tp > u8::MAX.into() {
         return Err(CoprCacheError::RequestTypeTooBig);
     }
-    let data_len = u32::try_from(request.data.len()).map_err(|_| CoprCacheError::DataTooBig)?;
-    let has_paging = request.paging_size > 0 || request.paging_size_bytes > 0;
-    let mut total_len = 1 + 4 + request.data.len() + usize::from(has_paging);
+    let data_len = u32::try_from(request.pb.data.len()).map_err(|_| CoprCacheError::DataTooBig)?;
+    let has_paging = request.pb.paging_size > 0 || request.pb.paging_size_bytes > 0;
+    let mut total_len = 1 + 4 + request.pb.data.len() + usize::from(has_paging);
     for range in request.ranges.iter() {
         if range.start_key.len() > usize::from(u16::MAX) {
             return Err(CoprCacheError::StartKeyTooBig);
@@ -100,9 +100,9 @@ pub fn build_copr_cache_key(
     let mut key = Vec::with_capacity(total_len);
     // Go only rejects values above MaxUint8. Its uint8 conversion therefore
     // deliberately preserves the low byte for a negative request type.
-    key.push(request.tp as u8);
+    key.push(request.pb.tp as u8);
     key.extend_from_slice(&data_len.to_le_bytes());
-    key.extend_from_slice(&request.data);
+    key.extend_from_slice(&request.pb.data);
 
     for range in request.ranges.iter() {
         let start_len = range.start_key.len() as u16;
@@ -397,11 +397,11 @@ impl CoprCache {
     /// already projected task request.
     pub fn prepare_request(
         &self,
-        request: &mut CoprocessorRequestEnvelope,
+        request: &mut CopRequest,
         context: CoprCacheRequestContext,
     ) -> Option<CoprCacheLookup> {
-        request.is_cache_enabled = false;
-        request.cache_if_match_version = 0;
+        request.pb.is_cache_enabled = false;
+        request.pb.cache_if_match_version = 0;
         if !context.is_unary_cop
             || !context.cacheable
             || !self.check_request_admission(request.ranges.len() as i64)
@@ -425,8 +425,8 @@ impl CoprCache {
         let value = self.get(&key).filter(|value| {
             value.region_id == context.region_id && value.timestamp <= context.start_ts
         });
-        request.is_cache_enabled = true;
-        request.cache_if_match_version =
+        request.pb.is_cache_enabled = true;
+        request.pb.cache_if_match_version =
             value.as_ref().map_or(0, |value| value.region_data_version);
         Some(CoprCacheLookup { key, value })
     }

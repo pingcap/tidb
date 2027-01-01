@@ -100,32 +100,22 @@ fn test_table() -> TableCommon {
     TableCommon::new(
         42,
         vec![
-            tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: long(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            },
-            tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 2,
-                    name: tidb_ast::CiString::new("s"),
-                    field_type: varstr(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            },
+            tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: long(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })),
+            tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("s"),
+                field_type: varstr(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })),
         ],
     )
 }
@@ -341,19 +331,14 @@ fn test_extract_columns_from_condition() {
 #[test]
 fn column_and_index_mutators_keep_the_table_info_in_step() {
     let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
-    let column = |name: &str, id: i64| tidb_table::column::Column {
-        info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-            id: id,
-            name: tidb_ast::CiString::new(name.to_owned()),
-            field_type: long(),
-            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-            state: tidb_model::SchemaState::PUBLIC,
-            ..tidb_model::ColumnInfo::default()
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    };
+    let column = |name: &str, id: i64| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+        id: id,
+        name: tidb_ast::CiString::new(name.to_owned()),
+        field_type: long(),
+        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+        state: tidb_model::SchemaState::PUBLIC,
+        ..tidb_model::ColumnInfo::default()
+    }));
     let layout = |table: &TableCommon| {
         table
             .meta()
@@ -556,45 +541,30 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
     let mut table = TableCommon::new(
         42,
         vec![
-            tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: long(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            },
-            tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 2,
-                    name: tidb_ast::CiString::new("s"),
-                    field_type: varstr(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            },
-            tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 3,
-                    name: tidb_ast::CiString::new("x"),
-                    field_type: long(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            },
+            tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: long(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })),
+            tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("s"),
+                field_type: varstr(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })),
+            tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 3,
+                name: tidb_ast::CiString::new("x"),
+                field_type: long(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })),
         ],
     );
     table.set_pk_handle_offset(0);
@@ -932,19 +902,14 @@ fn test_table_from_meta_with_collate_uses_fixed_mode() {
     for use_new_collation in [false, true] {
         let table = TableCommon::with_collation(
             1,
-            vec![tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: varstr(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }],
+            vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: varstr(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            }))],
             use_new_collation,
         );
         assert_eq!(table.use_new_collation(), use_new_collation);
@@ -962,19 +927,14 @@ fn test_iter_records() {
         ["a", "b"]
             .into_iter()
             .enumerate()
-            .map(|(offset, name)| tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: offset as i64 + 1,
-                    name: tidb_ast::CiString::new(name.to_owned()),
-                    field_type: long(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            })
+            .map(|(offset, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: offset as i64 + 1,
+                name: tidb_ast::CiString::new(name.to_owned()),
+                field_type: long(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })))
             .collect(),
     );
     table.set_pk_handle_offset(0);
@@ -1131,32 +1091,22 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
     let mut t = TableCommon::new(
         77,
         vec![
-            tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("pk"),
-                    field_type: decimal_type,
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            },
-            tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 2,
-                    name: tidb_ast::CiString::new("v"),
-                    field_type: long(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            },
+            tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("pk"),
+                field_type: decimal_type,
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })),
+            tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("v"),
+                field_type: long(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            })),
         ],
     );
     t.set_common_handle_offsets(vec![0]);
@@ -1215,19 +1165,14 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
 #[test]
 fn a_key_changed_only_in_letter_case_is_removed_and_added() {
     use tidb_table::tables::{TableHandle, UpdateRecordOpt};
-    let column = |id: i64, name: &str, field_type: FieldType| tidb_table::column::Column {
-        info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-            id,
-            name: tidb_ast::CiString::new(name),
-            field_type,
-            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-            state: tidb_model::SchemaState::PUBLIC,
-            ..tidb_model::ColumnInfo::default()
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    };
+    let column = |id: i64, name: &str, field_type: FieldType| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+        id,
+        name: tidb_ast::CiString::new(name),
+        field_type,
+        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+        state: tidb_model::SchemaState::PUBLIC,
+        ..tidb_model::ColumnInfo::default()
+    }));
     let store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     let text = FieldType::new(FieldTypeCode::Varchar).with_collation_name("utf8mb4_general_ci");
     let mut table = TableCommon::new(78, vec![column(1, "a", text), column(2, "b", long())]);

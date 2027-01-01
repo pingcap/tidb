@@ -124,8 +124,12 @@ pub enum EtcdError {
         /// The failure detail.
         message: String,
     },
-    /// etcd answered, but not with the shape this key's contract requires.
-    UnexpectedResponse(String),
+}
+
+impl From<EtcdError> for String {
+    fn from(error: EtcdError) -> Self {
+        error.to_string()
+    }
 }
 
 impl std::fmt::Display for EtcdError {
@@ -142,9 +146,6 @@ impl std::fmt::Display for EtcdError {
                 code,
                 message,
             } => write!(formatter, "etcd {endpoint} unreachable ({code}): {message}"),
-            Self::UnexpectedResponse(message) => {
-                write!(formatter, "unexpected etcd response: {message}")
-            }
         }
     }
 }
@@ -983,15 +984,28 @@ impl EtcdClient {
         key: &[u8],
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, EtcdError> {
+        Ok(self.get_key_value_with_timeout(key, timeout)?.map(|kv| kv.value))
+    }
+
+    /// Reads one key with its MVCC fields.
+    pub fn get_key_value(&self, key: &[u8]) -> Result<Option<EtcdKeyValue>, EtcdError> {
+        self.get_key_value_with_timeout(key, self.shared.timeout)
+    }
+
+    fn get_key_value_with_timeout(&self, key: &[u8], timeout: Duration) -> Result<Option<EtcdKeyValue>, EtcdError> {
         let key = self.namespace_key(key);
-        self.call(timeout, |client| {
+        let mut found = self.call(timeout, |client| {
             let key = key.clone();
             async move {
                 let request = client.request(etcd_rpc::range(key, Vec::new(), 1));
                 let response = client.kv().range(request).await?.into_inner();
-                Ok(response.kvs.into_iter().next().map(|kv| kv.value))
+                Ok(response.kvs.into_iter().next().map(etcd_key_value))
             }
-        })
+        })?;
+        if let Some(kv) = &mut found {
+            self.strip_namespace(&mut kv.key);
+        }
+        Ok(found)
     }
 }
 

@@ -2,13 +2,10 @@
 //! count and re-hashes every row (Go `AddTablePartitions`, executor.go:2297
 //! -> hashPartitionManagement) — the mirror of COALESCE PARTITION.
 
+use crate::support::error;
 use tidb_session::Session;
 
-use crate::support::debug_rows_with_sql as rows;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
+use crate::support::debug_rows as rows;
 
 #[test]
 fn add_partitions_rehashes_rows() {

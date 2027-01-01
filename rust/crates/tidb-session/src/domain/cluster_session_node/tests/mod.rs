@@ -4,14 +4,11 @@
 //! stored-state seams, and one authenticated connection over a loaded catalog
 //! -- and the rest assert one subject each.
 
-mod mock_cluster;
-mod mock_seams;
 mod node_fixture;
 mod observation_batch;
 
 mod autocommit_transactions;
 mod cached_table;
-mod catalog_load;
 mod compile_path;
 mod global_variables;
 mod point_get_max_ts;

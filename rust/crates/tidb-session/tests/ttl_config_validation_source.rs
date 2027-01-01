@@ -2,11 +2,8 @@
 //! exist (1054 "Unknown column 'x' in 'TTL config'"), must be a time type
 //! (8148), and cannot be dropped while the config stands (8149).
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn ttl_column_must_be_an_existing_time_column() {

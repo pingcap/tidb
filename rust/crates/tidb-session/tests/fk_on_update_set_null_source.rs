@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_nullable_integer_rows as rows;
+use crate::support::tagged_rows as rows;
 
 fn setup(session: &mut Session) {
     session.run("create table p (id int primary key)").unwrap();

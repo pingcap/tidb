@@ -112,10 +112,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         }
         let server_info = Arc::new(ServerInfoSyncer::new_cross_ks_syncer(
             info,
-            etcd.as_ref().map(|client| {
-                Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client.clone()))
-                    as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>
-            }),
+            etcd.clone(),
             &keyspace,
         ));
         let mut guard = InitializationGuard {
@@ -178,9 +175,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             .catalog
         }));
         let validator = Arc::new(SchemaValidator::new(schema_lease));
-        validator.set_mdl_enabled(tidb_vardef::is_mdl_enabled(
-            tidb_config_kerneltype::is_next_gen(),
-        ));
         validator.update(
             startup_ts,
             0,

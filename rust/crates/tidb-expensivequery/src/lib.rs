@@ -37,12 +37,12 @@ use std::time::{Duration, Instant};
 
 use tidb_log::{Field, Value};
 use tidb_memoryusagealarm::gen_log_fields;
-use tidb_sessmgr::processinfo::{ProcessInfo, SessionManager};
+use tidb_sessmgr::processinfo::{ProcessInfo, Manager};
 
 /// Go `Handle`: the handler for expensive queries.
 pub struct Handle {
     exit: Mutex<Receiver<()>>,
-    sm: Mutex<Option<Arc<dyn SessionManager>>>,
+    sm: Mutex<Option<Arc<dyn Manager>>>,
     /// The keyspace's values of the vardef global statics (Go
     /// `vardef.MaxAutoAnalyzeTime`), design §6.3.
     vardef: Arc<tidb_vardef::VardefSnapshot>,
@@ -77,7 +77,7 @@ impl Handle {
     }
 
     /// Go `Handle.SetSessionManager`.
-    pub fn set_session_manager(&self, sm: Arc<dyn SessionManager>) -> &Self {
+    pub fn set_session_manager(&self, sm: Arc<dyn Manager>) -> &Self {
         *self
             .sm
             .lock()
@@ -177,7 +177,7 @@ fn since(info: &ProcessInfo) -> Duration {
 
 /// One tick of Go `Handle.Run` over the process list.
 fn check_processes(
-    sm: &dyn SessionManager,
+    sm: &dyn Manager,
     vardef: &tidb_vardef::VardefSnapshot,
     threshold: u64,
     txn_threshold: u64,
@@ -370,7 +370,7 @@ mod tests {
         let mut log_times = LogTimes::default();
         let mut ticks = |count: usize| {
             for _ in 0..count {
-                check_processes(&registry, 0, u64::MAX, false, &mut log_times);
+                check_processes(&registry, &tidb_vardef::snapshot::process(), 0, u64::MAX, false, &mut log_times);
                 std::thread::sleep(Duration::from_millis(2));
             }
             logs.filter_message("expensive_query").len()

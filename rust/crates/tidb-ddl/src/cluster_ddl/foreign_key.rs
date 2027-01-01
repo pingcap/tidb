@@ -22,14 +22,14 @@
 
 use super::add_index::{waiting_step, action_step, ReorgOutcome, ReorgStageRequest};
 use super::table::{finish_table_job, job_args, update_version_and_table_info};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::multi_schema_change_planner::{MultiSchemaBuildCtx, MultiSchemaPlanner};
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateForeignKey`: the `createIndex` job when no index
     /// covers the key's columns, then the key's own. A standalone key and its
     /// supporting index must commit together, as one multi-schema change.

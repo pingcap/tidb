@@ -18,6 +18,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+#[cfg(feature = "mock")]
+pub mod mock;
+
 use std::any::Any;
 use std::error::Error;
 use std::sync::Arc;
@@ -250,17 +253,6 @@ pub trait SqlExecutor: Send + Sync {
         context: &dyn ExecutionContext,
         statement: &Stmt,
     ) -> Result<Option<Box<dyn RecordSet>>>;
-}
-
-/// Go `SQLParser`.
-pub trait SqlParser {
-    /// Go `ParseSQL`.
-    fn parse_sql(
-        &self,
-        context: &dyn ExecutionContext,
-        sql: &str,
-        parameters: &[tidb_parser::ParseParam],
-    ) -> Result<(Vec<Stmt>, Vec<SqlExecError>)>;
 }
 
 /// The session-variable capability passed to Go `Statement.IsReadOnly`.

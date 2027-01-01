@@ -14,16 +14,8 @@
 
 //! Source-shaped tests for `pkg/util/rowcodec/encoder.go`.
 
-use tidb_rowcodec::{encode_raw_int, encode_raw_uint, ColumnLookup, RowLayout, RowChecksumPolicy, encode_row};
-use tidb_datatype::Datum;
-
-/// Encodes a row whose values are already in their column's stored form.
-fn encode(columns: &[(i64, Option<&[u8]>)], buffer: &mut Vec<u8>) {
-    let ids: Vec<i64> = columns.iter().map(|(id, _)| *id).collect();
-    let values: Vec<Datum> =
-        columns.iter().map(|(_, value)| value.map_or(Datum::Null, |bytes| Datum::new_bytes_datum(bytes.to_vec()))).collect();
-    encode_row(None, &ids, &values, &RowChecksumPolicy::None, buffer).unwrap();
-}
+use tidb_rowcodec::{encode_raw_int, encode_raw_uint, ColumnLookup, RowLayout};
+use crate::support::encode;
 
 #[test]
 fn row_encoder_uses_source_compact_little_endian_integer_widths() {

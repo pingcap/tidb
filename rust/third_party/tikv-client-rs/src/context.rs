@@ -54,10 +54,20 @@ impl Context {
     /// Go `ctx.Err()`: cancelled or past its deadline, this context or the
     /// store's.
     pub fn err(&self) -> Option<crate::Error> {
+        self.ctx_err().map(Into::into)
+    }
+
+    /// [`Self::err`] as Go's sentinel, which a value can keep and copy.
+    pub(crate) fn ctx_err(&self) -> Option<gostd::context::CtxError> {
         if self.background.as_ref().is_some_and(Cancellation::is_cancelled) {
-            return Some(crate::Error::ContextCanceled);
+            return Some(gostd::context::CtxError::Canceled);
         }
-        self.cancellation.as_ref().and_then(Cancellation::err)
+        self.cancellation.as_ref().and_then(Cancellation::ctx_err)
+    }
+
+    /// Go `ctx.Deadline()`: the operation's; the store's scope has none.
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.cancellation.as_ref().and_then(Cancellation::deadline)
     }
 
     /// Go `<-ctx.Done()`: completes once either cancellation fires; never

@@ -33,13 +33,13 @@ fn a_probe_beside_a_blocked_writer_answers_without_waiting() {
     })
     .unwrap();
     let mut seen = 0;
-    eventually("writer to fill the socket", || {
+    tidb_goruntime::testify::eventuallyf(|| {
         std::thread::sleep(Duration::from_millis(100));
         let now = written.load(Ordering::SeqCst);
         let stalled = now > 0 && now == seen;
         seen = now;
         stalled
-    });
+    }, Duration::from_secs(5), Duration::from_millis(1), "writer to fill the socket");
     let (release, stop) = mpsc::channel();
     let watchdog = std::thread::spawn(move || {
         let _ = stop.recv_timeout(Duration::from_secs(2));

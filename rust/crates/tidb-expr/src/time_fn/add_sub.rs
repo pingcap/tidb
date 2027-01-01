@@ -93,23 +93,7 @@ pub(crate) fn sysdate(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalE
 #[cfg(test)]
 mod sysdate_source_tests {
     use super::sysdate;
-    use crate::{Columns, Datum};
-
-    struct StatementClock(i64);
-
-    impl Columns for StatementClock {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-            tidb_datatype::SessionTimeZone::utc()
-        }
-
-        fn now(&self) -> Option<(i64, u32, i32)> {
-            Some((self.0, 0, 0))
-        }
-    }
+    use crate::Datum;
 
     fn host_now(fsp: u32) -> String {
         let elapsed = std::time::SystemTime::now()
@@ -126,7 +110,7 @@ mod sysdate_source_tests {
     fn test_sys_date() {
         for statement_timestamp in [1_234, 0] {
             let before = host_now(0);
-            let result = sysdate(&[], &StatementClock(statement_timestamp)).unwrap();
+            let result = sysdate(&[], &tidb_expropt::mock::Context::default().with_current_time(statement_timestamp, 0, 0).with_location(tidb_datatype::SessionTimeZone::utc())).unwrap();
             let after = host_now(0);
             let Datum::String(result) = result else {
                 panic!("SYSDATE must return its datetime string");
@@ -137,7 +121,7 @@ mod sysdate_source_tests {
 
         for fsp in 0..=6 {
             let before = host_now(fsp);
-            let result = sysdate(&[Datum::Int(i64::from(fsp))], &StatementClock(0)).unwrap();
+            let result = sysdate(&[Datum::Int(i64::from(fsp))], &tidb_expropt::mock::Context::default().with_current_time(0, 0, 0).with_location(tidb_datatype::SessionTimeZone::utc())).unwrap();
             let after = host_now(fsp);
             let Datum::String(result) = result else {
                 panic!("SYSDATE({fsp}) must return its datetime string");
@@ -150,7 +134,7 @@ mod sysdate_source_tests {
         }
 
         assert_eq!(
-            sysdate(&[Datum::Int(-2)], &StatementClock(0)),
+            sysdate(&[Datum::Int(-2)], &tidb_expropt::mock::Context::default().with_current_time(0, 0, 0).with_location(tidb_datatype::SessionTimeZone::utc())),
             Err(super::super::fsp_syntax_error())
         );
     }

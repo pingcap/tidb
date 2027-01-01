@@ -25,7 +25,7 @@ use tidb_infoschema::TableEntry;
 use tidb_tablecodec::is_record_key;
 use tidb_tablecodec::table_key::is_index_key;
 
-use crate::tests_support::row_text;
+use crate::tests_support::{affected, joined_rows};
 use crate::{Session, StmtResult};
 
 /// Every raw key `table` holds in the COMMITTED catalog, classified as
@@ -69,20 +69,6 @@ fn key_shapes(session: &mut Session, table: &str) -> Vec<&'static str> {
         .collect()
 }
 
-fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
-
-fn affected(session: &mut Session, sql: &str) -> u64 {
-    match session.run(sql).unwrap() {
-        StmtResult::Affected(count) => count,
-        other => panic!("expected an affected count from `{sql}`, got {other:?}"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // `TestDeleteLockKey` -- `pkg/executor/delete_test.go:27`, all six rows.
 //
@@ -117,7 +103,7 @@ fn delete_through_a_unique_index_removes_the_index_key_with_the_record() {
     );
     // Go's tk2 statement, which the freed unique key must now admit.
     assert_eq!(affected(&mut session, "INSERT INTO t1 VALUES (1, 3, 3)"), 1);
-    assert_eq!(rows(&mut session, "SELECT k, kk, val FROM t1"), ["1|3|3"]);
+    assert_eq!(joined_rows(&mut session, "SELECT k, kk, val FROM t1"), ["1|3|3"]);
 }
 
 /// Go row 2: `t2(k, kk, val, primary key(k, kk))` -- no secondary index at
@@ -136,7 +122,7 @@ fn delete_on_a_primary_key_prefix_removes_only_the_record_key() {
     assert_eq!(affected(&mut session, "DELETE FROM t2 WHERE k = 1"), 1);
     assert!(key_shapes(&mut session, "t2").is_empty());
     assert_eq!(affected(&mut session, "INSERT INTO t2 VALUES (1, 1, 2)"), 1);
-    assert_eq!(rows(&mut session, "SELECT k, kk, val FROM t2"), ["1|1|2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT k, kk, val FROM t2"), ["1|1|2"]);
 }
 
 /// Go row 3: `t3(k, kk, val, vv, primary key(k, kk), unique key(val))`,
@@ -266,11 +252,11 @@ fn an_uncommitted_delete_is_invisible_in_the_committed_key_set() {
     assert_eq!(key_shapes(&mut session, "tr"), ["index", "record"]);
     // Inside the transaction the row IS gone, which is what the statement's
     // own reads must see.
-    assert!(rows(&mut session, "SELECT k, kk, val FROM tr").is_empty());
+    assert!(joined_rows(&mut session, "SELECT k, kk, val FROM tr").is_empty());
     session.run("ROLLBACK").unwrap();
 
     assert_eq!(key_shapes(&mut session, "tr"), ["index", "record"]);
-    assert_eq!(rows(&mut session, "SELECT k, kk, val FROM tr"), ["1|2|3"]);
+    assert_eq!(joined_rows(&mut session, "SELECT k, kk, val FROM tr"), ["1|2|3"]);
 
     // Committed, both keys go -- the record and the unique-index entry.
     session.run("BEGIN").unwrap();
@@ -309,7 +295,7 @@ fn replace_of_an_identical_row_leaves_one_row_on_pk_and_on_unique_key() {
     // Captured with `rust/difftests/gorun`: `ROW_COUNT()` after
     // `replace into tpk values (1)` over the same row is 1.
     assert_eq!(affected(&mut session, "REPLACE INTO tpk VALUES (1)"), 1);
-    assert_eq!(rows(&mut session, "SELECT c FROM tpk"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT c FROM tpk"), ["1"]);
     assert_eq!(key_shapes(&mut session, "tpk"), ["record"]);
 
     // Row 2: `create table t (c int unique key)` -- no PK, so the handle is a
@@ -317,7 +303,7 @@ fn replace_of_an_identical_row_leaves_one_row_on_pk_and_on_unique_key() {
     session.run("CREATE TABLE tuk (c INT UNIQUE KEY)").unwrap();
     session.run("INSERT INTO tuk VALUES (1)").unwrap();
     assert_eq!(affected(&mut session, "REPLACE INTO tuk VALUES (1)"), 1);
-    assert_eq!(rows(&mut session, "SELECT c FROM tuk"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT c FROM tuk"), ["1"]);
     assert_eq!(key_shapes(&mut session, "tuk"), ["index", "record"]);
 }
 
@@ -339,10 +325,10 @@ fn insert_ignore_of_a_duplicate_leaves_one_row_on_pk_and_on_unique_key() {
     // `Warning|1062|Duplicate entry '1' for key 'ipk.PRIMARY'`. Read it
     // immediately: any statement in between clears the warning list.
     assert_eq!(
-        rows(&mut session, "SHOW WARNINGS"),
+        joined_rows(&mut session, "SHOW WARNINGS"),
         ["Warning|1062|Duplicate entry '1' for key 'ipk.PRIMARY'"]
     );
-    assert_eq!(rows(&mut session, "SELECT c FROM ipk"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT c FROM ipk"), ["1"]);
     assert_eq!(key_shapes(&mut session, "ipk"), ["record"]);
 
     session.run("CREATE TABLE iuk (c INT UNIQUE KEY)").unwrap();
@@ -354,10 +340,10 @@ fn insert_ignore_of_a_duplicate_leaves_one_row_on_pk_and_on_unique_key() {
     // Go names an anonymous unique index after its column, so the key here is
     // `iuk.c` -- captured, `Warning|1062|Duplicate entry '1' for key 'iuk.c'`.
     assert_eq!(
-        rows(&mut session, "SHOW WARNINGS"),
+        joined_rows(&mut session, "SHOW WARNINGS"),
         ["Warning|1062|Duplicate entry '1' for key 'iuk.c'"]
     );
-    assert_eq!(rows(&mut session, "SELECT c FROM iuk"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT c FROM iuk"), ["1"]);
     assert_eq!(key_shapes(&mut session, "iuk"), ["index", "record"]);
 }
 
@@ -380,7 +366,7 @@ fn on_duplicate_update_to_the_same_value_changes_nothing_on_pk_and_on_unique_key
         ),
         0
     );
-    assert_eq!(rows(&mut session, "SELECT c FROM dpk"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT c FROM dpk"), ["1"]);
     assert_eq!(key_shapes(&mut session, "dpk"), ["record"]);
 
     session.run("CREATE TABLE duk (c INT UNIQUE KEY)").unwrap();
@@ -392,7 +378,7 @@ fn on_duplicate_update_to_the_same_value_changes_nothing_on_pk_and_on_unique_key
         ),
         0
     );
-    assert_eq!(rows(&mut session, "SELECT c FROM duk"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT c FROM duk"), ["1"]);
     assert_eq!(key_shapes(&mut session, "duk"), ["index", "record"]);
 }
 
@@ -402,17 +388,17 @@ fn on_duplicate_update_to_the_same_value_changes_nothing_on_pk_and_on_unique_key
 fn tidb_lock_unchanged_keys_default_and_assignment() {
     let mut session = Session::new();
     assert_eq!(
-        rows(&mut session, "SELECT @@tidb_lock_unchanged_keys"),
+        joined_rows(&mut session, "SELECT @@tidb_lock_unchanged_keys"),
         ["1"]
     );
     session.run("SET @@tidb_lock_unchanged_keys = 0").unwrap();
     assert_eq!(
-        rows(&mut session, "SELECT @@tidb_lock_unchanged_keys"),
+        joined_rows(&mut session, "SELECT @@tidb_lock_unchanged_keys"),
         ["0"]
     );
     session.run("SET @@tidb_lock_unchanged_keys = 1").unwrap();
     assert_eq!(
-        rows(&mut session, "SELECT @@tidb_lock_unchanged_keys"),
+        joined_rows(&mut session, "SELECT @@tidb_lock_unchanged_keys"),
         ["1"]
     );
 }

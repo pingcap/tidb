@@ -27,16 +27,16 @@ use crate::{CreateViewStmt, RenameTableStmt, UserSpec};
 
 /// Go's `checkExpr` sentinel: the visitor counts only visits reaching this
 /// distinctive column expression.
-fn check_expr() -> Expr {
+pub(crate) fn check_expr() -> Expr {
     Expr::Column(crate::name_path(["__check"]))
 }
 
 /// Counts visits reaching the [`check_expr`] marker; everything else passes
 /// through exactly like Go's `checkVisitor`.
 #[derive(Default)]
-struct CheckVisitor {
-    enter_count: usize,
-    leave_count: usize,
+pub(crate) struct CheckVisitor {
+    pub(crate) enter_count: usize,
+    pub(crate) leave_count: usize,
 }
 
 impl crate::Visitor for CheckVisitor {
@@ -76,7 +76,7 @@ fn stmt_ddl(ddl: DdlStmt) -> Target {
     Target::Statement(Stmt::Ddl(NodeBox::new(ddl)))
 }
 
-fn named_part(name: &str) -> IndexPart {
+pub(crate) fn named_part(name: &str) -> IndexPart {
     IndexPart::Column {
         qualifier: Default::default(),
         name: name.to_string(),
@@ -120,39 +120,6 @@ fn plain_column(name: &str) -> ColumnDef {
             charset: None,
         },
         options: Vec::new(),
-    }
-}
-
-fn empty_select() -> crate::SelectStmt {
-    crate::SelectStmt {
-        kind: Default::default(),
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: Default::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: crate::QueryBlockOffset::default(),
-        as_view_schema: false,
     }
 }
 
@@ -308,7 +275,7 @@ fn ddl_visitor_cover() {
                 security: ViewSecurity::DEFINER,
                 name: crate::name_path(["v"]),
                 columns: Vec::new(),
-                query: NodeBox::new(crate::QueryStmt::Select(Box::new(empty_select()))),
+                query: NodeBox::new(crate::QueryStmt::Select(Box::new(crate::SelectStmt::default()))),
                 check_option: ViewCheckOption::default(),
             }))),
             0,

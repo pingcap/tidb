@@ -1156,6 +1156,54 @@ fn a_cached_range_over_a_function_of_parameters_counts_one_hit() {
     }
 }
 
+/// TPC-C's NEW_ORDER join: `c_w_id = w_id` over `w_id = ?` gives `c_w_id` the
+/// parameter cast to its type. The first probe of the plan cache serves its
+/// cached plan, with no statement context made to rebuild it.
+#[test]
+fn a_cached_join_on_a_parameter_answers_each_execution() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table warehouse (w_id int primary key, w_tax int)");
+    tk.must_exec("create table customer (c_id int, c_d_id int, c_w_id int, c_last varchar(16), primary key (c_w_id, c_d_id, c_id))");
+    tk.must_exec("insert into warehouse values (1, 10), (2, 20)");
+    tk.must_exec("insert into customer values (3, 2, 1, 'a'), (3, 2, 2, 'b')");
+    let (id, _, _, err) = tk.prepare_stmt(
+        "select c_last, w_tax from customer, warehouse where w_id = ? and c_w_id = w_id and c_d_id = ? and c_id = ?",
+    );
+    assert!(err.is_none());
+    for (round, (warehouse, rows)) in [(1, &["a 10"][..]), (2, &["b 20"]), (3, &[]), (1, &["a 10"])].into_iter().enumerate() {
+        let rebuilds = tidb_planner::plan_cache::statement_rebuilds();
+        let (result, err) =
+            tk.execute_prepared_stmt(id, &[SignedLongLong(warehouse), SignedLongLong(2), SignedLongLong(3)]);
+        assert!(err.is_none());
+        assert!(round == 0 || tidb_planner::plan_cache::statement_rebuilds() == rebuilds, "round {round}");
+        result.check(rows);
+        tk.must_query("select @@last_plan_from_cache").check([if round == 0 { "0" } else { "1" }]);
+    }
+}
+
+/// The statements of a session keep one copy of its schema for their plan
+/// renderings, whatever they read or write, until a DDL gives it another.
+#[test]
+fn statements_share_the_schema_copy_their_plans_render_from() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id int primary key, k int, key (k))");
+    tk.must_exec("insert into t values (1, 1), (2, 2)");
+    fn copy(tk: &mut crate::testkit::TestKit) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        tk.session().shared_catalog().lock().unwrap().shared_copy()
+    }
+    let first = copy(&mut tk);
+    for sql in ["begin", "update t set k = k + 1 where id = 1", "insert into t values (3, 3)", "delete from t where k = 3", "commit"] {
+        tk.must_exec(sql);
+        assert!(std::sync::Arc::ptr_eq(&first, &copy(&mut tk)), "{sql}");
+    }
+    tk.must_query("select k from t order by id").check(["2", "2"]);
+    assert!(std::sync::Arc::ptr_eq(&first, &copy(&mut tk)));
+    tk.must_exec("alter table t add column c int");
+    tk.must_query("select c from t where id = 1").check(["<nil>"]);
+    assert!(!std::sync::Arc::ptr_eq(&first, &copy(&mut tk)));
+}
+
 #[test]
 fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};
@@ -1260,19 +1308,6 @@ fn resolve_sequence_records_sequence_table_id_for_mdl() {
 #[test]
 fn latest_index_schema_snapshot_reads_latest_domain_schema_not_pinned_txn_catalog() {
     use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
-    struct FixedLatest(std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>);
-    impl crate::LatestInfoSchema for FixedLatest {
-        fn latest(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-            std::sync::Arc::clone(&self.0)
-        }
-        fn table_from_meta(
-            &self,
-            _: &tidb_model::TableInfo,
-            _: i64,
-        ) -> Result<tidb_table::tables::TableCommon, String> {
-            Err("unused in test".to_owned())
-        }
-    }
     // The pinned image is taken before the table exists, so the two images
     // share no table metadata a later DDL could change for both.
     let mut tk = crate::testkit::TestKit::new();
@@ -1281,7 +1316,7 @@ fn latest_index_schema_snapshot_reads_latest_domain_schema_not_pinned_txn_catalo
     let latest = std::sync::Arc::new(tk.session().catalog.inner().lock().unwrap().clone());
     let table_id = latest.table_info_by_name("test", "t_rc_idx").expect("table t_rc_idx").1.read().id;
     *tk.session().catalog.inner().lock().unwrap() = pinned;
-    tk.session().set_latest_info_schema(std::sync::Arc::new(FixedLatest(latest)));
+    tk.session().set_latest_info_schema(std::sync::Arc::new(crate::tests_support::FixedLatestInfoSchema(latest)));
     let latest_indexes = tk.session().latest_index_schema_snapshot().expect("latest index schema");
     let indices = latest_indexes.indexes_for_table(table_id).unwrap_or_default();
     assert!(

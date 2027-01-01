@@ -40,7 +40,8 @@ pub fn append_length_encoded_int(buffer: &mut Vec<u8>, value: u64) {
     buffer.extend_from_slice(&bytes[..len]);
 }
 
-/// Go `dump.LengthEncodedInt` on the stack: the bytes and how many are used.
+/// Go `dump.LengthEncodedInt` on the stack: the bytes and how many are used,
+/// which Go counts apart in `LengthEncodedIntSize`.
 #[inline]
 #[must_use]
 pub fn length_encoded_int(value: u64) -> ([u8; 9], usize) {

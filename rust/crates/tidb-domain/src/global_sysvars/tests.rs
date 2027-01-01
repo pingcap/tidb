@@ -1155,20 +1155,9 @@ mod session_vars {
 
     #[test]
     fn global_memory_arbitration_settings_update_the_running_process_authority() {
-        struct NoopRecorder;
-
-        impl tidb_memory::RecordMemState for NoopRecorder {
-            fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-
-            fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
-
+        use tidb_memory::NoRecorder;
         let arbitrator =
-            tidb_memory::MemArbitrator::new(1 << 30, 4, 4, 64 << 10, Box::new(NoopRecorder));
+            tidb_memory::MemArbitrator::new(1 << 30, 4, 4, 64 << 10, Box::new(NoRecorder));
         let _registration = tidb_memory::install_process_arbitrator(
             &arbitrator,
             &std::env::temp_dir().join(format!("mem-arbitrator-sysvars-{}", std::process::id())),

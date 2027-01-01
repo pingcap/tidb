@@ -123,24 +123,6 @@ fn test_current_timestamp_time_zone_case_table() {
 
 #[test]
 fn test_timestamp_sysvar_renders_fixed_now_literal_rows() {
-    // integration_test.go:2604-2614 (`set @@timestamp = 12345; ... SELECT
-    // NOW();`) with `time_zone = '+00:00'`: every repeat of the query inside
-    // one statement context prints the same rendered value. 12345 s past the
-    // epoch is 03:25:45 UTC.
-    // (The Go test re-checks `@@timestamp` round-trips and post-DEFAULT
-    // progressions; those halves are session-variable plumbing outside this
-    // crate.)
-    struct Sys {
-        offset_secs: i32,
-    }
-    impl Columns for Sys {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn now(&self) -> Option<(i64, u32, i32)> {
-            Some((12_345, 0, self.offset_secs))
-        }
-    }
     struct ZeroZone;
     impl ColumnResolver for ZeroZone {
         fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
@@ -152,7 +134,7 @@ fn test_timestamp_sysvar_renders_fixed_now_literal_rows() {
         }
     }
 
-    let ctx = Sys { offset_secs: 0 };
+    let ctx = tidb_expropt::mock::Context::default().with_current_time(12_345, 0, 0);
     let stmt = tidb_parser::parse("select now()").expect("parse");
     let Stmt::Query(query) = stmt else {
         panic!("not query")

@@ -18,20 +18,7 @@
 //! the baseline's) has no Rust request hook and is not ported.
 
 use crate::testkit::TestKit;
-
-/// Go `fmt.Sprint(tk.MustQuery(sql).Rows())`.
-fn rows_text(tk: &mut TestKit, sql: &str) -> String {
-    tk.must_query(sql)
-        .rows()
-        .iter()
-        .map(|row| row.join(" "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn rows_of(tk: &mut TestKit, sql: &str) -> Vec<String> {
-    tk.must_query(sql).rows().iter().map(|row| row.join(" ")).collect()
-}
+use crate::tests_support::rows_of;
 
 fn sorted_rows_of(tk: &mut TestKit, sql: &str) -> Vec<String> {
     let mut rows = rows_of(tk, sql);
@@ -97,13 +84,13 @@ fn test_adaptive_limit_execution() {
 		join adaptive_inner i use index(idx_join_key) on o.join_key = i.join_key
 		where o.order_key between 1 and 4 and o.filter_col > 0
 		order by o.order_key limit 40";
-    let plan = rows_text(&mut tk, &format!("explain {sql}"));
+    let plan = tk.must_query(&format!("explain {sql}")).text();
     assert!(plan.contains("IndexJoin"), "{plan}");
     assert!(plan.contains("keep order:true"), "{plan}");
     let on_rows = sorted_rows_of(&mut tk, sql);
     assert_eq!(on_rows.len(), 40);
 
-    let analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+    let analyze = tk.must_query(&format!("explain analyze {sql}")).text();
     for part in ["adaptive:{", "outer:", "lookup:", "outstanding:", "blocked:"] {
         assert!(analyze.contains(part), "{part}: {analyze}");
     }
@@ -112,9 +99,9 @@ fn test_adaptive_limit_execution() {
 		join adaptive_inner i use index(idx_join_key) on o.join_key = i.join_key
 		where o.order_key between 1 and 128 and o.filter_col >= 0
 		order by o.order_key limit 4";
-    let budget_analyze = rows_text(&mut tk, &format!("explain analyze {budget_sql}"));
+    let budget_analyze = tk.must_query(&format!("explain analyze {budget_sql}")).text();
     tk.must_exec("set tidb_enable_adaptive_limit_scan = off");
-    let baseline_analyze = rows_text(&mut tk, &format!("explain analyze {budget_sql}"));
+    let baseline_analyze = tk.must_query(&format!("explain analyze {budget_sql}")).text();
     assert!(!baseline_analyze.contains("adaptive:{"), "{baseline_analyze}");
     tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
     let stats = &budget_analyze[budget_analyze.find("adaptive:{outer:").expect("adaptive stats")..];
@@ -133,17 +120,17 @@ fn test_adaptive_limit_execution() {
 		join adaptive_inner i use index(idx_join_key) on o.join_key = i.join_key
 		where o.order_key between 13 and 128 and o.filter_col = 1
 		order by o.order_key limit 4";
-    let low_selectivity_plan = rows_text(&mut tk, &format!("explain {low_selectivity_sql}"));
+    let low_selectivity_plan = tk.must_query(&format!("explain {low_selectivity_sql}")).text();
     for part in ["IndexLookUp", "Selection", "TableRowIDScan"] {
         assert!(low_selectivity_plan.contains(part), "{part}: {low_selectivity_plan}");
     }
     let low_selectivity_on_rows = rows_of(&mut tk, low_selectivity_sql);
     assert_eq!(low_selectivity_on_rows, ["16 16", "32 32", "48 48", "64 64"]);
-    let low_selectivity_analyze = rows_text(&mut tk, &format!("explain analyze {low_selectivity_sql}"));
+    let low_selectivity_analyze = tk.must_query(&format!("explain analyze {low_selectivity_sql}")).text();
     let small_limit_sql = low_selectivity_sql.replacen("limit 4", "limit 1", 1);
     let small_limit_on_rows = rows_of(&mut tk, &small_limit_sql);
     assert_eq!(small_limit_on_rows, ["16 16"]);
-    let small_limit_analyze = rows_text(&mut tk, &format!("explain analyze {small_limit_sql}"));
+    let small_limit_analyze = tk.must_query(&format!("explain analyze {small_limit_sql}")).text();
     let table_task_nums: Vec<usize> = small_limit_analyze
         .match_indices("table_task: {")
         .filter_map(|(at, _)| {
@@ -172,7 +159,7 @@ fn test_adaptive_limit_execution() {
     assert_eq!(rows_of(&mut tk, low_selectivity_sql), low_selectivity_on_rows);
     assert_eq!(rows_of(&mut tk, &small_limit_sql), small_limit_on_rows);
     assert_eq!(rows_of(&mut tk, ordered_sql), ordered_on_rows);
-    assert!(!rows_text(&mut tk, &format!("explain analyze {sql}")).contains("adaptive:{"));
+    assert!(!tk.must_query(&format!("explain analyze {sql}")).text().contains("adaptive:{"));
 }
 
 /// Go `TestAdaptiveLimitSingleReadIndexJoin`.
@@ -212,7 +199,7 @@ fn test_adaptive_limit_single_read_index_join() {
 				from adaptive_single_outer o use index({access}) join adaptive_single_inner i on i.id = o.join_key
 				where {filter} order by {order} limit {limit}"
         );
-        let plan = rows_text(&mut tk, &format!("explain format = 'brief' {sql}"));
+        let plan = tk.must_query(&format!("explain format = 'brief' {sql}")).text();
         assert!(plan.contains("IndexJoin"), "{name}: {plan}");
         assert!(plan.contains(&format!("{reader}(Build)")), "{name}: {plan}");
         assert!(
@@ -222,10 +209,10 @@ fn test_adaptive_limit_single_read_index_join() {
 
         tk.must_exec("set tidb_enable_adaptive_limit_scan = off");
         tk.must_query(&sql).check(&rows);
-        assert!(!rows_text(&mut tk, &format!("explain analyze {sql}")).contains("adaptive:{"), "{name}");
+        assert!(!tk.must_query(&format!("explain analyze {sql}")).text().contains("adaptive:{"), "{name}");
         tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
         tk.must_query(&sql).check(&rows);
-        let analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+        let analyze = tk.must_query(&format!("explain analyze {sql}")).text();
         let stats = &analyze[analyze.find("adaptive:{outer:").unwrap_or_else(|| panic!("{name}: {analyze}"))..];
         assert!(stats.contains(", outstanding:") && stats.contains(", blocked:") && !stats[..stats.find('}').unwrap()].contains("lookup:"), "{name}: {stats}");
     }
@@ -235,7 +222,7 @@ fn test_adaptive_limit_single_read_index_join() {
     let sql = "select /*+ inl_join(i) */ o.id from adaptive_single_outer o use index(primary)
 			join adaptive_single_inner i on i.id = o.join_key where o.id between 3 and 5 order by o.id limit 1";
     tk.must_query(sql).check(["4"]);
-    let analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+    let analyze = tk.must_query(&format!("explain analyze {sql}")).text();
     assert!(analyze.contains("adaptive:{outer:2/2, outstanding:0,"), "{analyze}");
 
     let outer_values: Vec<String> = (7..=128).map(|id| format!("({id},{},{})", id + 100, id + 100)).collect();
@@ -249,9 +236,9 @@ fn test_adaptive_limit_single_read_index_join() {
         tk.must_query("execute single_read").check(["128"]);
     }
     tk.must_query(&sparse.replacen("7 and 128", "7 and 127", 1)).check_empty();
-    assert!(rows_text(&mut tk, &format!("explain analyze {sparse}")).contains("adaptive:{outer:"));
+    assert!(tk.must_query(&format!("explain analyze {sparse}")).text().contains("adaptive:{outer:"));
     let unordered = sparse.replacen("order by o.id ", "", 1);
-    assert!(!rows_text(&mut tk, &format!("explain analyze {unordered}")).contains("adaptive:{"));
+    assert!(!tk.must_query(&format!("explain analyze {unordered}")).text().contains("adaptive:{"));
 
     tk.must_exec("create table adaptive_single_multi (id int primary key, join_key bigint, key idx_join_key(join_key))");
     tk.must_exec("insert into adaptive_single_multi values (1,101),(2,101),(3,102)");
@@ -259,15 +246,15 @@ fn test_adaptive_limit_single_read_index_join() {
 		join adaptive_single_multi i use index(idx_join_key) on i.join_key = o.join_key
 		where o.id between 1 and 3 order by o.id limit 2 offset 1";
     tk.must_query(one_to_many).check(["1", "2"]);
-    assert!(rows_text(&mut tk, &format!("explain analyze {one_to_many}")).contains("adaptive:{outer:"));
+    assert!(tk.must_query(&format!("explain analyze {one_to_many}")).text().contains("adaptive:{outer:"));
 
     let left_join = "select /*+ inl_join(i) */ o.id from adaptive_single_outer o use index(primary)
 		left join adaptive_single_multi i use index(idx_join_key) on i.join_key = o.join_key
 		where o.id between 1 and 3 order by o.id limit 2 offset 2";
     tk.must_query(left_join).check(["2", "3"]);
-    let left_plan = rows_text(&mut tk, &format!("explain format = 'brief' {left_join}"));
+    let left_plan = tk.must_query(&format!("explain format = 'brief' {left_join}")).text();
     assert!(left_plan.contains("Limit(Build)"), "{left_plan}");
-    assert!(!rows_text(&mut tk, &format!("explain analyze {left_join}")).contains("adaptive:{"));
+    assert!(!tk.must_query(&format!("explain analyze {left_join}")).text().contains("adaptive:{"));
 
     // Go d64475d5ae7 "nested index joins".
     tk.must_exec("create table adaptive_nested_a (id bigint primary key clustered, keep int not null)");
@@ -294,7 +281,7 @@ fn test_adaptive_limit_single_read_index_join() {
         ("7", "3", Some(vec![])),
     ] {
         let sql = nested(keep, limit);
-        let plan = rows_text(&mut tk, &format!("explain format = 'brief' {sql}"));
+        let plan = tk.must_query(&format!("explain format = 'brief' {sql}")).text();
         assert!(plan.contains("IndexJoin(Build)"), "{plan}");
         assert!(
             plan.lines().any(|line| line.contains("TableRangeScan") && line.contains("table:o") && line.contains("keep order:true")),
@@ -305,11 +292,11 @@ fn test_adaptive_limit_single_read_index_join() {
         if let Some(rows) = &rows {
             assert_eq!(expected, *rows, "{sql}");
         }
-        assert!(!rows_text(&mut tk, &format!("explain analyze {sql}")).contains("adaptive:{"));
+        assert!(!tk.must_query(&format!("explain analyze {sql}")).text().contains("adaptive:{"));
         tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
         assert_eq!(rows_of(&mut tk, &sql), expected, "{sql}");
         // Both the join under the Limit and the join feeding it are admitted.
-        let analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+        let analyze = tk.must_query(&format!("explain analyze {sql}")).text();
         assert_eq!(outer_only_adaptive_stats(&analyze).len(), 2, "{analyze}");
     }
     tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
@@ -320,7 +307,7 @@ fn test_adaptive_limit_single_read_index_join() {
     }
     // The joins below stop early: far fewer outer rows are admitted than the
     // 128 available.
-    let analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+    let analyze = tk.must_query(&format!("explain analyze {sql}")).text();
     for (fetched, _) in outer_only_adaptive_stats(&analyze) {
         assert!(fetched < 64, "{analyze}");
     }
@@ -334,13 +321,13 @@ fn test_adaptive_limit_single_read_index_join() {
     assert_eq!(expected.len(), 2);
     tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
     assert_eq!(rows_of(&mut tk, three_joins), expected);
-    let analyze = rows_text(&mut tk, &format!("explain analyze {three_joins}"));
+    let analyze = tk.must_query(&format!("explain analyze {three_joins}")).text();
     assert_eq!(outer_only_adaptive_stats(&analyze).len(), 3, "{analyze}");
     // A nested join that does not keep its outer order leaves the whole
     // chain unchanged.
     let hash_nested = sql.replacen("inl_join(a, b)", "inl_hash_join(a) inl_join(b)", 1);
     tk.must_query(&hash_nested).check(["2", "8", "14"]);
-    assert!(!rows_text(&mut tk, &format!("explain analyze {hash_nested}")).contains("adaptive:{"));
+    assert!(!tk.must_query(&format!("explain analyze {hash_nested}")).text().contains("adaptive:{"));
 }
 
 /// Go's `adaptive:\{outer:[0-9]+/[0-9]+, outstanding:[0-9]+, blocked:[^}]+\}`
@@ -395,7 +382,7 @@ fn test_adaptive_limit_direct_index_look_up_execution() {
 		from adaptive_direct_lookup use index(idx_order_key)
 		where order_key between 1 and 128 and filter_col = 1
 		order by order_key limit 4";
-    let plan = rows_text(&mut tk, &format!("explain {sql}"));
+    let plan = tk.must_query(&format!("explain {sql}")).text();
     for part in ["IndexLookUp", "Selection", "keep order:true"] {
         assert!(plan.contains(part), "{part}: {plan}");
     }
@@ -403,7 +390,7 @@ fn test_adaptive_limit_direct_index_look_up_execution() {
     tk.must_exec("set tidb_enable_adaptive_limit_scan = on");
     let on_rows = rows_of(&mut tk, sql);
     assert_eq!(on_rows, ["1 payload_1", "3 payload_3", "6 payload_6", "9 payload_9"]);
-    let on_analyze = rows_text(&mut tk, &format!("explain analyze {sql}"));
+    let on_analyze = tk.must_query(&format!("explain analyze {sql}")).text();
     assert!(on_analyze.contains("adaptive:{lookup:"), "{on_analyze}");
     assert!(!on_analyze.contains("outer:"), "{on_analyze}");
     let stats = &on_analyze[on_analyze.find("adaptive:{lookup:").unwrap()..];
@@ -413,19 +400,19 @@ fn test_adaptive_limit_direct_index_look_up_execution() {
 		from adaptive_direct_lookup use index(idx_order_key)
 		where order_key between 1 and 128 and filter_col >= 0
 		order by order_key limit 1";
-    let paging_plan = rows_text(&mut tk, &format!("explain {paging_sql}"));
+    let paging_plan = tk.must_query(&format!("explain {paging_sql}")).text();
     for part in ["IndexLookUp", "Selection", "keep order:true"] {
         assert!(paging_plan.contains(part), "{part}: {paging_plan}");
     }
     assert_eq!(rows_of(&mut tk, paging_sql), ["1 payload_1"]);
-    let paging_analyze = rows_text(&mut tk, &format!("explain analyze {paging_sql}"));
+    let paging_analyze = tk.must_query(&format!("explain analyze {paging_sql}")).text();
     assert!(paging_analyze.contains("adaptive:{lookup:1/1, outstanding:0,"), "{paging_analyze}");
 
     let offset_sql = sql.replacen("limit 4", "limit 2, 2", 1);
     assert_eq!(rows_of(&mut tk, &offset_sql), ["6 payload_6", "9 payload_9"]);
     let empty_sql = sql.replacen("filter_col = 1", "filter_col = 2", 1);
     tk.must_query(&empty_sql).check_empty();
-    assert!(rows_text(&mut tk, &format!("explain analyze {empty_sql}")).contains("adaptive:{lookup:"));
+    assert!(tk.must_query(&format!("explain analyze {empty_sql}")).text().contains("adaptive:{lookup:"));
     let large_limit_sql = sql.replacen("limit 4", "limit 100", 1);
     let large_limit_rows = rows_of(&mut tk, &large_limit_sql);
     assert_eq!(large_limit_rows.len(), 13);
@@ -436,5 +423,5 @@ fn test_adaptive_limit_direct_index_look_up_execution() {
     assert_eq!(rows_of(&mut tk, &offset_sql), ["6 payload_6", "9 payload_9"]);
     tk.must_query(&empty_sql).check_empty();
     assert_eq!(rows_of(&mut tk, &large_limit_sql), large_limit_rows);
-    assert!(!rows_text(&mut tk, &format!("explain analyze {sql}")).contains("adaptive:{"));
+    assert!(!tk.must_query(&format!("explain analyze {sql}")).text().contains("adaptive:{"));
 }

@@ -4,20 +4,12 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_nullable_integer_rows as rows;
+use crate::support::tagged_rows as rows;
 
 use crate::support::execute as try_sql;
 
 fn setup(session: &mut Session) {
-    session
-        .run("set global tidb_enable_check_constraint = on")
-        .unwrap();
-    session
-        .run(
-            "create table t (id int primary key, a int, \
-             b int as (a * 2) stored, check (b >= 0))",
-        )
-        .unwrap();
+    crate::support::create_checked_generated(session);
 }
 
 #[test]

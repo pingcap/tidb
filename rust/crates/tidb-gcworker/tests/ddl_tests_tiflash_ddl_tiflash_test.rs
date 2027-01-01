@@ -22,8 +22,7 @@
 use std::sync::Arc;
 
 use tidb_domain_infosync::tiflash_manager::make_new_rule;
-use tidb_infoschema::TableEntry;
-use tidb_session::testkit::TestKit;
+use tidb_session::testkit::{TempDisableEmulatorGc, TestKit, change_gc_safe_point, table_meta};
 
 /// Go `RoundToBeAvailable`.
 const ROUND_TO_BE_AVAILABLE: u32 = 2;
@@ -32,55 +31,10 @@ const ROUND_TO_BE_AVAILABLE_PARTITION_TABLE: u32 = 3;
 
 use tidb_ddl::tiflash_replica_manager::wait_poll_rounds_for_test as wait_poll_rounds;
 
-/// Go `tb.Meta()` of `db.table` in the latest schema.
-fn table_meta(tk: &TestKit, db: &str, table: &str) -> tidb_model::TableInfo {
-    match tk.get_table_by_name(db, table) {
-        TableEntry::Kv(table) => table.meta().read().clone(),
-        other => panic!("{db}.{table} is not a stored table: {other:?}"),
-    }
-}
-
-/// Go `ChangeGCSafePoint`.
-fn change_gc_safe_point(tk: &mut TestKit, at: chrono::DateTime<chrono::Local>, enable: &str, life_time: &str) {
-    let last_safe_point = at.format("%Y%m%d-%H:%M:%S %z").to_string();
-    for (name, value) in [
-        ("tikv_gc_safe_point", last_safe_point.as_str()),
-        ("tikv_gc_enable", enable),
-        ("tikv_gc_life_time", life_time),
-    ] {
-        tk.must_exec(&format!(
-            "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('{name}', '{value}', '') \
-             ON DUPLICATE KEY UPDATE variable_value = '{value}'"
-        ));
-    }
-}
-
-/// Go `TempDisableEmulatorGC`: the emulator restored on drop.
-struct TempDisableEmulatorGc(bool);
-
-impl TempDisableEmulatorGc {
-    fn new() -> Self {
-        let origin = tidb_ddl_util::is_emulator_gc_enable();
-        tidb_ddl_util::emulator_gc_disable();
-        Self(origin)
-    }
-}
-
-impl Drop for TempDisableEmulatorGc {
-    fn drop(&mut self) {
-        if self.0 {
-            tidb_ddl_util::emulator_gc_enable();
-        } else {
-            tidb_ddl_util::emulator_gc_disable();
-        }
-    }
-}
-
 /// Go `gcworker.NewMockGCWorker(s.store)`.
-fn new_mock_gc_worker(tk: &mut TestKit) -> tidb_gcworker::MockGcWorker {
+fn new_mock_gc_worker(tk: &mut TestKit) -> tidb_gcworker::MockGcWorker<tidb_unistore::mock::StorePdClient> {
     let (factory, opener) = tk.session().gc_worker_parts_for_test();
-    let deps = tidb_gcworker::node::gc_worker_deps(&factory, opener.store(), Arc::new(opener.clone()));
-    tidb_gcworker::MockGcWorker::new(deps).expect("the mock GC worker")
+    tidb_gcworker::MockGcWorker::new(&factory, opener.store()).expect("the mock GC worker")
 }
 
 /// Go `tiflashContext.SetPdLoop`: `ddl.PullTiFlashPdTick` until the guard
@@ -147,13 +101,13 @@ fn test_tiflash_no_redundant_pd_rules() {
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
     // Now gc will trigger, and will remove dropped partition.
-    gc_worker.delete_ranges(u64::MAX).unwrap();
+    gc_worker.delete_ranges(&tidb_gocontext::Context::background(), u64::MAX).unwrap();
     total -= 1;
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
 
     tk.must_exec("alter table ddltiflashp drop partition p2");
-    gc_worker.delete_ranges(u64::MAX).unwrap();
+    gc_worker.delete_ranges(&tidb_gocontext::Context::background(), u64::MAX).unwrap();
     total -= 1;
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
@@ -162,7 +116,7 @@ fn test_tiflash_no_redundant_pd_rules() {
     total += 1;
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
-    gc_worker.delete_ranges(u64::MAX).unwrap();
+    gc_worker.delete_ranges(&tidb_gocontext::Context::background(), u64::MAX).unwrap();
     total -= 1;
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
@@ -170,7 +124,7 @@ fn test_tiflash_no_redundant_pd_rules() {
     tk.must_exec("drop table ddltiflash");
     total -= 1;
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
-    gc_worker.delete_ranges(u64::MAX).unwrap();
+    gc_worker.delete_ranges(&tidb_gocontext::Context::background(), u64::MAX).unwrap();
     assert_eq!(tiflash.placement_rules_len(), total);
 }
 
@@ -202,7 +156,7 @@ fn test_set_placement_rule_with_gc_worker() {
     change_gc_safe_point(&mut tk, chrono::Local::now() - chrono::Duration::hours(1), "true", "10m0s");
     tk.must_exec("drop table ddltiflash_gc");
     // Run delete-range GC to remove the old KV range and its associated rules.
-    gc_worker.delete_ranges(u64::MAX).unwrap();
+    gc_worker.delete_ranges(&tidb_gocontext::Context::background(), u64::MAX).unwrap();
 
     // Wait GC
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE);
@@ -322,7 +276,7 @@ fn test_tiflash_reorg_partition() {
     tk.must_exec("admin check table ddltiflash");
     assert!(tiflash.get_placement_rule(&rule_name).is_some());
     let gc_worker = new_mock_gc_worker(&mut tk);
-    gc_worker.delete_ranges(u64::MAX).unwrap();
+    gc_worker.delete_ranges(&tidb_gocontext::Context::background(), u64::MAX).unwrap();
     assert!(tiflash.get_placement_rule(&rule_name).is_none());
     tk.must_exec("drop table ddltiflash");
 }

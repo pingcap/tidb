@@ -13,7 +13,7 @@
 
 #![allow(missing_docs)]
 
-use sha1::{Digest, Sha1};
+use tidb_session::testkit::scramble;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -36,28 +36,13 @@ use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionReport,
     ConnectionTracker, MysqlConnectionError,
 };
-use tidb_session::domain::mock_store::MockStoreDomain;
-
-/// Go's server over a mock store whose node authenticates against, and keeps
-/// its accounts in, `store`: connections are served from its session factory.
-fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
-    MockStoreDomain::create_with_users(std::sync::Arc::new(store.clone()))
-        .expect("boot the server's store")
-}
-
-
-fn users() -> ConfiguredUserStore {
-    ConfiguredUserStore::parse(
-        "alice\t%\tmysql_native_password\t*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\n",
-    )
-    .unwrap()
-}
+use crate::support::{alice, node_over};
 
 fn start_server() -> (
     SocketAddr,
     JoinHandle<Result<ConnectionReport, MysqlConnectionError>>,
 ) {
-    start_server_with(users())
+    start_server_with(alice())
 }
 
 /// [`start_server`] whose node keeps its accounts in `store`.
@@ -112,20 +97,6 @@ fn handshake_salt_and_capabilities(initial: &[u8]) -> ([u8; 20], u32) {
     (salt, u32::from(low) | (u32::from(high) << 16))
 }
 
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
-}
-
 fn write_raw_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
     try_write_raw_packet(stream, sequence, payload).expect("the packet is written");
 }
@@ -171,7 +142,7 @@ fn authenticate(
     response.push(46);
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(b"alice\0");
-    let auth = native_response(b"secret", &salt);
+    let auth = scramble(b"secret", &salt);
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
     response.extend_from_slice(b"mysql_native_password\0");

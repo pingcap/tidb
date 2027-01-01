@@ -22,4 +22,3 @@ tidb_planner_init::link!();
 
 mod ddl_affinity_test;
 mod ddl_tests_tiflash_ddl_tiflash_test;
-mod node_sessions;

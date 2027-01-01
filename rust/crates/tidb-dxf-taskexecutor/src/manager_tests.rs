@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tidb_dxf::{
     Task, TaskBase, TaskType, NODE_RESOURCE_FOR_TEST, STEP_ONE, TASK_STATE_PAUSING, TASK_STATE_REVERTING,
@@ -45,7 +45,7 @@ fn new_manager(ctx: &Context, id: &str, table: &Arc<MockTaskTable>) -> Arc<Manag
 fn expect_runtime_from_new_session(table: &MockTaskTable, keyspace: &str) {
     let runtime = Arc::new(MockRuntime { keyspace: keyspace.to_owned(), se_pool: None });
     let server = MockServer { runtime: Some(runtime), ..MockServer::default() };
-    table.set_session(Arc::new(MockSession { keyspace: keyspace.to_owned(), server: Some(Arc::new(server)) }));
+    table.set_session(Arc::new(MockSession::new(keyspace, Some(Arc::new(server)))));
 }
 
 fn exec_info(task: &TaskBase) -> TaskExecInfo {
@@ -54,15 +54,6 @@ fn exec_info(task: &TaskBase) -> TaskExecInfo {
 
 fn task_of(base: &TaskBase) -> StorageResult<Task> {
     Ok(Task { base: base.clone(), ..Task::default() })
-}
-
-/// Go `require.Eventually`.
-fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !condition() {
-        assert!(Instant::now() < deadline, "the condition was not met in {timeout:?}");
-        tidb_goruntime::proc::sleep(tick);
-    }
 }
 
 fn ctx_canceled(err: &Error) -> bool {
@@ -188,7 +179,7 @@ fn test_handle_executable_tasks() {
     });
     ctrl.ret(key::get_task_by_id(task.id), task_of(&task));
     m.handle_executable_tasks(&[exec_info(&task)]);
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied());
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied(), Duration::from_secs(5), Duration::from_millis(100));
     assert_eq!(m.slot_manager().available_slots(), 10);
     assert!(m.is_executor_started(task_id));
     ctrl.ret(mock_internal_executor.key("Close"), ());
@@ -231,7 +222,7 @@ impl CrossKeyspaceStartCase {
         let server = Arc::new(MockServer::default());
         ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
         let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-        task_table.set_session(Arc::new(MockSession { keyspace: "SYSTEM".to_owned(), server: Some(server_dyn) }));
+        task_table.set_session(Arc::new(MockSession::new("SYSTEM", Some(server_dyn))));
         Self { ctrl, task_table, manager, task, server }
     }
 
@@ -250,11 +241,6 @@ impl CrossKeyspaceStartCase {
     fn assert_acquired(&self) {
         assert_eq!(*self.server.acquired.lock().unwrap(), vec![(self.task.base.keyspace.clone(), self.holder_id())]);
     }
-}
-
-fn same_runtime(param: &crate::Param, handle: &Arc<MockRuntimeHandle>) -> bool {
-    let runtime = param.task_runtime.as_ref().expect("the manager hands the task runtime");
-    std::ptr::addr_eq(Arc::as_ptr(runtime), Arc::as_ptr(handle))
 }
 
 fn released(handle: &MockRuntimeHandle) -> usize {
@@ -277,7 +263,7 @@ fn test_start_task_executor_cross_keyspace_runtime() {
                 TASK_TYPE_EXAMPLE,
                 Arc::new(move |_, got_task, param| {
                     assert_eq!(got_task.base.id, task_id);
-                    assert!(same_runtime(&param, &runtime_handle));
+                    assert!(runtime_handle.is(param.task_runtime.as_ref()));
                     assert_eq!(param.task_runtime.as_ref().unwrap().store_keyspace(), "user_ks");
                     Arc::clone(&executor) as Arc<dyn TaskExecutor>
                 }),
@@ -316,7 +302,7 @@ fn test_start_task_executor_cross_keyspace_runtime() {
                 TASK_TYPE_EXAMPLE,
                 Arc::new(move |_, got_task, param| {
                     assert_eq!(got_task.base.id, task_id);
-                    assert!(same_runtime(&param, &runtime_handle));
+                    assert!(runtime_handle.is(param.task_runtime.as_ref()));
                     assert_eq!(param.task_runtime.as_ref().unwrap().store_keyspace(), "user_ks");
                     Arc::clone(&executor) as Arc<dyn TaskExecutor>
                 }),
@@ -420,7 +406,7 @@ fn test_manager() {
 
     m.init_meta().unwrap();
     m.start().unwrap();
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied());
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied(), Duration::from_secs(5), Duration::from_millis(100));
     m.stop();
     ctrl.finish();
     clear_task_executors();
@@ -480,7 +466,7 @@ fn test_manager_handle_tasks() {
         let _ = ch_rx.recv();
     });
     m.handle_tasks();
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied());
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied(), Duration::from_secs(5), Duration::from_millis(100));
     assert!(m.is_executor_started(task1.id));
 
     // handle task1 again, no effects
@@ -500,7 +486,7 @@ fn test_manager_handle_tasks() {
     // finish task1, executor will be closed
     ctrl.ret(mock_internal_executor.key("Close"), ());
     ch_tx.send(()).unwrap();
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied() && !m.is_executor_started(task1.id));
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied() && !m.is_executor_started(task1.id), Duration::from_secs(5), Duration::from_millis(100));
 
     m.wait_executors();
     ctrl.finish();
@@ -570,7 +556,7 @@ fn test_slot_manager_in_manager() {
 
     m.handle_executable_tasks(&[exec_info(&task1), exec_info(&task2)]);
     // task1 alloc resource success
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied(), Duration::from_secs(2), Duration::from_millis(300));
     assert!(m.is_executor_started(task1.id));
     assert_eq!(m.slot_manager().available_slots(), 0);
     assert_eq!(m.slot_manager().executor_tasks().len(), 1);
@@ -591,7 +577,7 @@ fn test_slot_manager_in_manager() {
 
     m.handle_executable_tasks(&[exec_info(&task1), exec_info(&task2)]);
     // task1 alloc resource success
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied(), Duration::from_secs(2), Duration::from_millis(300));
     assert!(m.is_executor_started(task1.id));
     assert_eq!(m.slot_manager().available_slots(), 0);
     assert_eq!(m.slot_manager().executor_tasks().len(), 1);
@@ -624,7 +610,7 @@ fn test_slot_manager_in_manager() {
     expect_run(3);
 
     m.handle_executable_tasks(&[exec_info(&task3), exec_info(&task1), exec_info(&task2)]);
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied(), Duration::from_secs(2), Duration::from_millis(300));
     assert_eq!(m.slot_manager().available_slots(), 8);
     assert_eq!(m.slot_manager().executor_tasks().len(), 2);
     assert!(m.is_executor_started(task2.id));
@@ -663,7 +649,7 @@ fn test_slot_manager_in_manager() {
     };
     m.handle_executable_tasks(&[exec_info(&task3), exec_info(&task1), exec_info(&task2)]);
     drop(before_call_start);
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    tidb_goruntime::testify::eventually(|| ctrl.satisfied(), Duration::from_secs(2), Duration::from_millis(300));
     assert_eq!(m.slot_manager().available_slots(), 2);
     assert_eq!(m.slot_manager().executor_tasks().len(), 1);
     assert_eq!(m.slot_manager().executor_tasks()[0].required_slots, 8);
@@ -719,7 +705,7 @@ fn test_start_task_executor_resolve_task_runtime_from_task_keyspace() {
     }
     ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
     let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-    mock_task_table.set_session(Arc::new(MockSession { keyspace: INSTANCE_KS.to_owned(), server: Some(server_dyn) }));
+    mock_task_table.set_session(Arc::new(MockSession::new(INSTANCE_KS, Some(server_dyn))));
     ctrl.ret(mock_executor.key("Init"), Ok::<(), Error>(()));
     let (run_tx, run_rx) = tidb_goruntime::chan::bounded::<()>(0);
     {
@@ -779,7 +765,7 @@ fn test_start_task_executor_resolve_task_runtime_error() {
 
     ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
     let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-    mock_task_table.set_session(Arc::new(MockSession { keyspace: INSTANCE_KS.to_owned(), server: Some(server_dyn) }));
+    mock_task_table.set_session(Arc::new(MockSession::new(INSTANCE_KS, Some(server_dyn))));
 
     assert!(!m.start_task_executor(&task.base));
     assert_eq!(*server.acquired.lock().unwrap(), vec![(TASK_KS.to_owned(), tidb_dxf_dxfutil::gen_holder_id("executor", task.base.id))]);

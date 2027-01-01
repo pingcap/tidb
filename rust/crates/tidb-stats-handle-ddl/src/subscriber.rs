@@ -14,6 +14,7 @@
 
 //! Go `subscriber.go`: each schema change's statistics statements.
 
+use tidb_syssession::GetSessionVars as _;
 use tidb_ddl_notifier::SchemaChangeEvent;
 use tidb_logutil::zap_error;
 use tidb_log::{Field, Value};
@@ -495,7 +496,7 @@ fn get_physical_ids<C: StatsSessionContext + ?Sized>(
 
 /// Go `getCurrentPruneMode`.
 fn get_current_prune_mode<C: StatsSessionContext + ?Sized>(sctx: &C) -> Result<String, SqlExecError> {
-    sctx.global_system_var(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
+    sctx.get_global_system_var(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
 }
 
 fn definitions(info: &PartitionInfo) -> Vec<PartitionDefinition> {

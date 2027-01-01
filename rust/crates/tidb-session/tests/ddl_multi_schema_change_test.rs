@@ -123,18 +123,6 @@ fn test_multi_schema_change_poll_job_count() {
 
 const BEFORE_RUN_ONE_JOB_STEP: &str = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep";
 
-/// Go `ddl.GetHistoryJobByID`.
-fn get_history_job_by_id(tk: &mut TestKit, job_id: i64) -> Job {
-    let hex = tk
-        .must_query(&format!("select hex(job_meta) from mysql.tidb_ddl_history where job_id = {job_id}"))
-        .rows()[0][0]
-        .clone();
-    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-    let mut job = Job::default();
-    job.decode(&bytes).unwrap();
-    job
-}
-
 /// Go `forEachMultiSchemaReorgMode`.
 fn for_each_multi_schema_reorg_mode(tk: &mut TestKit, mut run: impl FnMut(&mut TestKit)) {
     if tidb_config_kerneltype::is_next_gen() {
@@ -199,7 +187,7 @@ fn run_multi_schema_with_dml(tk: &mut TestKit, sql: &str) -> Job {
     assert_eq!(*dml_err.lock().unwrap(), None, "{sql}");
     assert!(ddl_err.is_none(), "{sql}: {ddl_err:?}");
     tk.must_exec("admin check table t");
-    get_history_job_by_id(tk, job_id.load(Ordering::SeqCst))
+    tk.get_history_job_by_id(job_id.load(Ordering::SeqCst))
 }
 
 fn sub_job_types(job: &Job) -> Vec<ActionType> {
@@ -247,9 +235,9 @@ fn test_multi_schema_change_rename_after_concurrent_add_primary_key() {
     tk.must_exec("insert into t values(1, 2, 3.1234, 4, 5)");
     // The second ALTER is built on the table without the primary key.
     fn wait_jobs(tk: &mut TestKit, count: &str) {
-        eventually("the jobs are queued", || {
+        tidb_goruntime::testify::eventuallyf(|| {
             tk.must_query("select count(*) from mysql.tidb_ddl_job").rows()[0][0] == count
-        });
+        }, std::time::Duration::from_secs(5), std::time::Duration::from_millis(10), "the jobs are queued");
     }
     let waited = AtomicBool::new(false);
     let watcher = Mutex::new(tk.new_tk());

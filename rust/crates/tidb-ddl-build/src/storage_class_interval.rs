@@ -868,7 +868,7 @@ mod keyspace_member_tests {
 
     use tidb_domain_infosync::info_syncer::{enter, InfoSyncer};
     use tidb_domain_serverinfo::serverinfo::ServerInfo;
-    use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, StaticMembers, Syncer};
+    use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, Syncer};
 
     use super::check_storage_class_interval_compatibility;
 
@@ -882,10 +882,7 @@ mod keyspace_member_tests {
     /// One keyspace's info syncer, over a server-info syncer whose members
     /// are `members` (this node first).
     fn keyspace(members: Vec<ServerInfo>) -> Arc<InfoSyncer> {
-        let syncer = Syncer::new(
-            members[0].clone(),
-            Some(Arc::new(StaticMembers::new(members))),
-        );
+        let syncer = Syncer::with_static_members(members[0].clone(), members);
         let info_syncer = Arc::new(InfoSyncer::default());
         info_syncer.init_server_info_syncer(Some(Arc::new(syncer)));
         info_syncer

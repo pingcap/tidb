@@ -455,7 +455,7 @@ impl<'a> QueryResult<'a> {
     #[must_use]
     pub fn new(source: Box<dyn ResultSetSource + 'a>) -> Self {
         Self {
-            source: BoxedResultSetSource { inner: source },
+            source: BoxedResultSetSource { inner: source, statement: None },
             cursor_materialization: None,
             status: StatementStatus::new(0, WireStatus::AUTOCOMMIT),
         }
@@ -513,27 +513,22 @@ impl<'a> QueryResult<'a> {
     /// Retains the process-list statement until this result set is finished.
     #[must_use]
     pub fn with_process_statement(
-        self,
+        mut self,
         statement: tidb_sessmgr::ProcessStatementGuard,
     ) -> Self {
-        Self {
-            source: BoxedResultSetSource {
-                inner: Box::new(ProcessTrackedResultSet {
-                    inner: self.source.inner,
-                    statement: Some(statement),
-                }),
-            },
-            ..self
-        }
+        self.source.statement = Some(statement);
+        self
     }
 }
 
-struct ProcessTrackedResultSet<'a> {
+/// The boxed worker-local result source of a statement, with the process-list
+/// statement it keeps until the set is finished.
+pub struct BoxedResultSetSource<'a> {
     inner: Box<dyn ResultSetSource + 'a>,
     statement: Option<tidb_sessmgr::ProcessStatementGuard>,
 }
 
-impl ResultSetSource for ProcessTrackedResultSet<'_> {
+impl ResultSetSource for BoxedResultSetSource<'_> {
     fn statement_status(&self) -> Option<StatementStatus<'_>> {
         self.inner.statement_status()
     }
@@ -585,56 +580,6 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
             self.statement.take();
         }
         detached
-    }
-}
-
-/// Sized adapter for a boxed worker-local result source.
-pub struct BoxedResultSetSource<'a> {
-    inner: Box<dyn ResultSetSource + 'a>,
-}
-
-impl ResultSetSource for BoxedResultSetSource<'_> {
-    fn statement_status(&self) -> Option<StatementStatus<'_>> {
-        self.inner.statement_status()
-    }
-    fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
-        self.inner.new_chunk()
-    }
-    fn new_write_chunk(&mut self) -> tidb_chunk::chunk::Chunk {
-        self.inner.new_write_chunk()
-    }
-    fn next_chunk(
-        &mut self,
-        chunk: &mut tidb_chunk::chunk::Chunk,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        self.inner.next_chunk(chunk)
-    }
-    fn field_types(&self) -> &[tidb_datatype::FieldType] {
-        self.inner.field_types()
-    }
-
-    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        self.inner.fields()
-    }
-    fn column_infos(&self) -> Option<std::sync::Arc<crate::domain::resultset_source::ColumnInfoSlot>> {
-        self.inner.column_infos()
-    }
-
-    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.inner.finish()
-    }
-
-    fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.inner.close()
-    }
-
-    fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
-        self.inner.add_write_sql_resp_duration(duration);
-    }
-
-
-    fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
-        self.inner.try_detach()
     }
 }
 

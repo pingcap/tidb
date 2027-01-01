@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn deleted_id_is_not_reused() {

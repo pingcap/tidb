@@ -22,10 +22,9 @@ use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{AggFunc, PartialResult};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::column::Column;
 use tidb_exprctx::Columns;
@@ -87,7 +86,7 @@ pub(crate) struct DataInfo {
 
 /// Go `PipelinedWindowExec`: the executor for window functions.
 pub struct PipelinedWindowExec<C: Columns> {
-    pub(crate) meta: ExecutorMeta,
+    pub(crate) meta: BaseExecutorV2,
     pub(crate) ctx: C,
     pub(crate) child: Box<dyn Executor>,
     pub(crate) num_window_funcs: usize,
@@ -572,24 +571,8 @@ impl<C: Columns + Send + 'static> Executor for PipelinedWindowExec<C> {
         self.child.close()
     }
 
-    fn schema(&self) -> &tidb_expr::schema::Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -610,24 +593,8 @@ impl<C: Columns + Send + 'static> Executor for OrderedWindowExec<C> {
         self.0.close()
     }
 
-    fn schema(&self) -> &tidb_expr::schema::Schema {
-        self.0.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.0.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.0.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.0.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.0.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.0.base()
     }
 }
 
@@ -663,6 +630,7 @@ fn frame_range(
 
 #[cfg(test)]
 mod tests {
+    use tidb_datatype::FieldType;
     use super::*;
     use tidb_datatype::FieldTypeCode;
 

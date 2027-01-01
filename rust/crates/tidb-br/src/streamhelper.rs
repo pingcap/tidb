@@ -35,7 +35,7 @@ pub mod regioniter;
 pub use advancer::CheckpointAdvancer;
 pub use advancer_cliext::{AdvancerExt, EventType, TaskEvent};
 pub use advancer_env::{Env, LogBackupService, StreamMeta, TiKVClusterMeta};
-pub use client::{MetaDataClient, MetaStore, Task};
+pub use client::{MetaDataClient, Task};
 pub use models::*;
 pub use regioniter::{RegionWithLeader, Store};
 

@@ -14,7 +14,7 @@
 
 #![allow(dead_code, missing_docs)]
 
-use sha1::{Digest, Sha1};
+use tidb_session::testkit::scramble;
 use tidb_server::TransportKind;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
@@ -213,24 +213,6 @@ fn diagnostics_never_render_password_equivalent_material() {
     let error = ConfiguredUserStore::parse(&invalid).expect_err("invalid hash");
     assert!(!format!("{error:?}").contains(ABC_HASH));
     assert!(!error.to_string().contains(ABC_HASH));
-}
-
-fn scramble(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut hasher = Sha1::new();
-    hasher.update(salt);
-    hasher.update(stage_two);
-    let challenge = hasher.finalize();
-    let mut response = [0; 20];
-    for ((destination, stage_one), challenge) in response
-        .iter_mut()
-        .zip(stage_one.iter())
-        .zip(challenge.iter())
-    {
-        *destination = stage_one ^ challenge;
-    }
-    response
 }
 
 /// The `mysql.user` row of `bob`@`%` with the password `abc`.

@@ -552,7 +552,7 @@ fn collect_result_merge() {
     assert_eq!((r.checksum.sum_size(), r.checksum.sum_kvs(), r.checksum.sum()), (2, 4, 0));
 }
 
-fn local_store() -> (tempfile::TempDir, Arc<dyn tidb_objstore::storeapi::Storage>) {
+pub(crate) fn local_store() -> (tempfile::TempDir, Arc<dyn tidb_objstore::storeapi::Storage>) {
     let dir = tempfile::tempdir().unwrap();
     let store = tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap();
     (dir, Arc::new(store))

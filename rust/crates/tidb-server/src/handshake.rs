@@ -471,8 +471,6 @@ pub enum HandshakeError {
     InvalidSaltLength(usize),
     /// A NUL byte would terminate an initial-handshake string early.
     EmbeddedNul(&'static str),
-    /// A packet or transition was attempted in the wrong connection phase.
-    InvalidState(&'static str),
     /// Packet framing failed while encoding the initial handshake.
     Packet(PacketError),
 }
@@ -506,7 +504,6 @@ impl fmt::Display for HandshakeError {
                 )
             }
             Self::EmbeddedNul(field) => write!(formatter, "{field} contains an embedded NUL"),
-            Self::InvalidState(message) => formatter.write_str(message),
             Self::Packet(error) => error.fmt(formatter),
         }
     }
@@ -519,8 +516,7 @@ impl std::error::Error for HandshakeError {
             Self::Malformed(_)
             | Self::ConnectionAttrsTooLarge
             | Self::InvalidSaltLength(_)
-            | Self::EmbeddedNul(_)
-            | Self::InvalidState(_) => None,
+            | Self::EmbeddedNul(_) => None,
         }
     }
 }

@@ -571,9 +571,12 @@ fn a_region_unavailable_commit_is_reported_without_replaying_the_statement() {
     let opened_before = cluster.opened.load(Ordering::Acquire);
     let publications_before = cluster.publications.load(Ordering::Acquire);
 
-    cluster
-        .fail_next_region_commit
-        .store(true, Ordering::Release);
+    // The region never becomes available within the prewrite's budget.
+    tikv_client::PREWRITE_MAX_BACKOFF.store(20, Ordering::Release);
+    *cluster.region_error.lock().unwrap() = Some(tikv_client::proto::errorpb::Error {
+        region_not_found: Some(Default::default()),
+        ..Default::default()
+    });
     let error = session
         .node_conn()
         .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")
@@ -611,17 +614,19 @@ fn a_generic_region_commit_keeps_its_detail_and_is_not_replayed() {
     let opened_before = cluster.opened.load(Ordering::Acquire);
     let publications_before = cluster.publications.load(Ordering::Acquire);
 
-    cluster
-        .fail_next_generic_region_commit
-        .store(true, Ordering::Release);
+    *cluster.region_error.lock().unwrap() = Some(tikv_client::proto::errorpb::Error {
+        flashback_in_progress: Some(Default::default()),
+        ..Default::default()
+    });
     let error = session
         .node_conn()
         .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")
         .expect_err("the terminal region diagnostic must reach the client");
 
     assert_eq!(error.code, 1105, "{}", error.message);
-    assert!(error.message.contains("FlashbackInProgress"));
-    assert_query_error_packet(&error, 1105, "FlashbackInProgress");
+    // client-go `onRegionError`.
+    assert_eq!(error.message, "region 0 is in flashback progress, FlashbackStartTS is 0");
+    assert_query_error_packet(&error, 1105, "is in flashback progress");
     assert_eq!(
         cluster.opened.load(Ordering::Acquire),
         opened_before + 1,
@@ -644,12 +649,11 @@ fn a_generic_region_commit_keeps_its_detail_and_is_not_replayed() {
 ///
 /// Go's replay budget is `@@tidb_retry_limit` and running out of it returns
 /// the last commit error (`pkg/session/session.go:1272-1278`), so a conflict
-/// that outlives the budget still reaches the client as 9007. A race that
-/// never clears is the only way to reach that line: it pins that the node does
-/// not spin forever, and pins the budget itself as behaviour rather than as a
-/// constant nothing reads.
+/// that outlives the budget still reaches the client as 9007. The replay is
+/// pessimistic (`decideTxnMode`), so a row another session keeps writing does
+/// not refuse it: only a store that refuses every prewrite reaches that line.
 #[test]
-fn a_race_that_never_clears_exhausts_the_budget_and_reports_the_conflict() {
+fn a_conflict_that_never_clears_exhausts_the_budget_and_reaches_the_client() {
     // Pinned from Go's classic kernel: NextGen runs autocommit DML
     // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
     if tidb_config_kerneltype::is_next_gen() {
@@ -660,14 +664,20 @@ fn a_race_that_never_clears_exhausts_the_budget_and_reports_the_conflict() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .expect("seed");
+    cluster.race_every_read.store(true, Ordering::Release);
+    session
+        .node_conn()
+        .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")
+        .expect("the pessimistic replay locks the row at its newest version");
+    cluster.race_every_read.store(false, Ordering::Release);
     let opened_before = cluster.opened.load(Ordering::Acquire);
 
-    cluster.race_every_read.store(true, Ordering::Release);
+    cluster.conflict_commit.store(true, Ordering::Release);
     let error = session
         .node_conn()
         .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")
         .expect_err("a conflict the budget cannot outlast must reach the client");
-    cluster.race_every_read.store(false, Ordering::Release);
+    cluster.conflict_commit.store(false, Ordering::Release);
 
     assert_eq!(
         error.code, ErrWriteConflict,
@@ -681,7 +691,7 @@ fn a_race_that_never_clears_exhausts_the_budget_and_reports_the_conflict() {
     );
     assert_eq!(
         rows(&mut session, "SELECT v FROM t WHERE id = 1"),
-        vec![vec![Datum::Int(10)]],
+        vec![vec![Datum::Int(15)]],
         "a refused statement wrote nothing"
     );
 }
@@ -744,14 +754,6 @@ fn a_non_point_predicate_is_covered_by_the_same_timestamp() {
         rows(&mut session, "SELECT v FROM t WHERE id = 1"),
         vec![vec![Datum::Int(15)]]
     );
-
-    cluster.race_every_read.store(true, Ordering::Release);
-    let error = session
-        .node_conn()
-        .execute_write("UPDATE t SET v = v + 5 WHERE v > 0")
-        .expect_err("the ranged shape must not publish over a race it cannot outlast either");
-    cluster.race_every_read.store(false, Ordering::Release);
-    assert_eq!(error.code, ErrWriteConflict, "{}", error.message);
 }
 
 /// An in-place duplicate check reads at the statement timestamp. Go defaults

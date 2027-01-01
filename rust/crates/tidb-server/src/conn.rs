@@ -722,6 +722,8 @@ pub(crate) struct ClientConn<'a, F: QuerySessionFactory> {
     /// Go `authPlugin`: the greeting's plugin, until a switch completes.
     auth_plugin: String,
     peer: PeerAddress,
+    /// Go `peerHost`.
+    peer_host: String,
     /// Go `getTLSState`.
     tls_conn_state: Option<tidb_variable::vars::TlsConnectionState>,
     /// The verdict on the connection's transport, which the account verifier
@@ -813,6 +815,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             attrs: Default::default(),
             auth_plugin: tidb_mysql::consts::AuthNativePassword.to_owned(),
             peer,
+            peer_host: peer.peer_host(),
             tls_conn_state: None,
             transport_admission: None,
             zstd_level: 0,
@@ -859,7 +862,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             return Err(error);
         }
         let ctx = self.ctx.as_mut().expect("an authenticated connection has a session");
-        if let Err(error) = crate::init_connect::init_connect(ctx, self.connection_id, &self.user, &self.peer.peer_host()) {
+        if let Err(error) = crate::init_connect::init_connect(ctx, self.connection_id, &self.user, &self.peer_host) {
             let error = MysqlConnectionError::Sql(error);
             if let Err(error) = self.write_error(&error) {
                 tidb_logutil::terror_log(error);
@@ -1288,7 +1291,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     pub(crate) fn increment_warnings(&self) {
         let Some(ctx) = &self.ctx else { return };
         for code in ctx.warning_codes() {
-            tidb_errno::infoschema::increment_warning_in(self.error_keyspace(), code, self.user_for_error_stats(), &self.peer.peer_host());
+            tidb_errno::infoschema::increment_warning_in(self.error_keyspace(), code, self.user_for_error_stats(), &self.peer_host);
         }
     }
 
@@ -1302,7 +1305,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     /// Go `clientConn.writeError`.
     fn write_error(&mut self, error: &MysqlConnectionError) -> Result<(), MysqlConnectionError> {
         let error = error.to_client_error();
-        tidb_errno::infoschema::increment_error_in(self.error_keyspace(), error.code, self.user_for_error_stats(), &self.peer.peer_host());
+        tidb_errno::infoschema::increment_error_in(self.error_keyspace(), error.code, self.user_for_error_stats(), &self.peer_host);
         self.pkt.write_packet(&error_payload(&error, self.capability & ClientProtocol41 != 0))?;
         self.flush()
     }
@@ -1467,7 +1470,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let could_not_reset = || MysqlError::unknown("Could not reset connection");
         let current = self.identity.as_ref().ok_or_else(could_not_reset)?;
         let identity = self.accounts().verify_reset_connection_account(current).map_err(|failure| {
-            let error = authentication_error(failure, &self.user, &self.peer.peer_host(), b"YES");
+            let error = authentication_error(failure, &self.user, &self.peer_host, b"YES");
             self.logger.warn(
                 "account verification failed during connection reset",
                 &[
@@ -2674,27 +2677,9 @@ mod capability_tests {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+    use crate::domain_test_support::NoSession;
     use crate::sql_node::QueryResult;
     use std::sync::Arc;
-
-    struct NoSession;
-
-    impl QuerySession for NoSession {
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-            // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
-        }
-
-        fn execute_stmt<'a>(
-            &'a mut self,
-            _sql: &str,
-            _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-            panic!("the log reads no statement")
-        }
-    }
 
     /// A session-less engine with Go's `SessionVars.SQLCPUUsages`.
     struct CpuSession(Arc<tidb_ppcpuusage::SqlCpuUsages>);
@@ -2705,7 +2690,7 @@ mod dispatch_tests {
         }
 
         fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-            NoSession.parse_statement(sql)
+            panic!("the labels read no statement: {sql}")
         }
 
         fn execute_stmt<'a>(

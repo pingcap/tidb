@@ -19,7 +19,7 @@
 //! `buildCopTasks`, which stays with the region-task builder here.
 
 use tidb_copr::region_task::build_region_tasks;
-use tidb_copr::region_task::RegionTaskEnvelope;
+use tidb_copr::region_task::CopTask;
 use tidb_copr::region_task::RegionTaskTopology;
 use tidb_kv::KeyRange;
 use tidb_kv::{TransportRequest, TransportRequestError};
@@ -35,7 +35,7 @@ pub trait RegionTaskRequest {
     fn build_region_tasks(
         &self,
         topology: &[RegionTaskTopology],
-    ) -> Result<Vec<RegionTaskEnvelope>, TransportRequestError>;
+    ) -> Result<Vec<CopTask>, TransportRequestError>;
 
     /// Returns request ranges grouped by normalized region, honoring Go's
     /// `UnspecifiedLimit = -1` and zero-limit fast path.
@@ -57,7 +57,7 @@ impl RegionTaskRequest for TransportRequest {
     fn build_region_tasks(
         &self,
         topology: &[RegionTaskTopology],
-    ) -> Result<Vec<RegionTaskEnvelope>, TransportRequestError> {
+    ) -> Result<Vec<CopTask>, TransportRequestError> {
         build_region_tasks(self.metadata(), topology)
             .ok_or(TransportRequestError::InvalidRegionTopology)
     }
@@ -99,7 +99,8 @@ mod tests {
 
     use super::*;
     use tidb_kv::TransportBinding;
-    use crate::{CancelHandle, KvRequestBuilder, RequestType};
+    use crate::{KvRequestBuilder, RequestType};
+    use tidb_kv::CancelHandle;
 
     #[test]
     fn transport_request_starts_unbound_and_rejects_send() {

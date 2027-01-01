@@ -29,7 +29,6 @@ use crate::column::Column;
 use crate::constant::Constant;
 use crate::evaluator::{vectorizable, EvaluatorSuite};
 use crate::expression::Expression;
-use std::cell::RefCell;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{CoreTime, FieldType, FieldTypeCode, MySqlDuration, Time, TimeType};
 
@@ -186,32 +185,11 @@ fn vectorized_time_format_empty_format_returns_null() {
 /// rejections on either mode.
 #[test]
 fn vec_month_zero_dates_stay_warning_free_in_both_flag_modes() {
-    struct WarnSink {
-        warnings: RefCell<Vec<(u16, String)>>,
-        level: Level,
-    }
-
-    impl Columns for WarnSink {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_string()));
-        }
-
-        fn truncate_level(&self) -> Level {
-            self.level
-        }
-    }
-
+    use tidb_expropt::mock::Context;
     let zero =
         Datum::Time(Time::new(CoreTime::default(), TimeType::DateTime, 0).expect("zero datetime"));
     for level in [Level::Warn, Level::Error] {
-        let sink = WarnSink {
-            warnings: RefCell::new(Vec::new()),
-            level,
-        };
+        let sink = Context::new(level);
         for row in [&zero, &Datum::Null, &zero] {
             assert_eq!(
                 dispatched("MONTH", std::slice::from_ref(row), &sink),

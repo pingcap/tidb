@@ -158,7 +158,7 @@ pub(crate) fn set_server_standby_controller(controller: Option<Arc<dyn StandbyCo
 pub(crate) struct NodeStandbyServer {
     /// Go `Server.clients`, as a count.
     pub(crate) tracker: Arc<crate::sql_node::ConnectionTracker>,
-    pub(crate) session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>>,
+    pub(crate) session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::Manager>>,
     /// Go `Server.autoIDService`.
     pub(crate) auto_id: Option<Arc<tidb_autoid_service::Service>>,
 }
@@ -698,7 +698,7 @@ mod tests {
         }
         // It installs the process-wide config and reads it back: another
         // test's config must not land in between.
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = crate::parse_node_config(["tidb-server", "--keyspace-name", "keyspace1"])
@@ -712,7 +712,7 @@ mod tests {
         if !tidb_config_kerneltype::is_next_gen() {
             return;
         }
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = crate::parse_node_config(["tidb-server"]).expect("parse flags");
@@ -772,7 +772,7 @@ mod tests {
     /// `TestSetupKeyspaceObservabilityForStarterSkipsNonTiKV`.
     #[test]
     fn starter_observability_comes_from_the_activation_metadata() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use std::collections::HashMap;
@@ -813,7 +813,7 @@ mod tests {
     /// Go `AutoIDOwnerHandler`.
     #[test]
     fn auto_id_owner_status_answers_as_go() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         // An unhealthy server answers 500.

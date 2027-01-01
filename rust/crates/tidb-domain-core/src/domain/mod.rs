@@ -18,16 +18,18 @@
 //! sessions hold, is the parent module.
 
 pub mod ddl_notifier;
-mod ru_stats_writer;
+pub mod ru_stats;
 pub mod workload_learning;
-pub mod plan_replayer_owner;
+pub mod extract;
+pub mod plan_replayer;
+pub mod plan_replayer_dump;
 pub mod runaway_owner;
 pub mod ttl_owner;
 pub mod mv_service;
+pub mod binding_handle;
 mod telemetry;
 mod tiflash_compute_watch;
 mod masking_policy;
-pub mod schema_lease;
 pub mod sqlsvr;
 pub mod cross_ks;
 pub mod dist_task;
@@ -47,7 +49,7 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_table::table_from_meta::TableAutoIds;
-use tidb_ddl::worker::ClusterDdl;
+use tidb_ddl::Ddl;
 use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_stats_handle_syncload::stats_watch::{LoadedItem, SharedStats};
 use tidb_sessmgr::ProcessRegistry;
@@ -55,11 +57,9 @@ use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_privilege::PrivilegeRegistry;
 use tidb_stats_handle_storage::table_size_stats::TableHistId;
 
-use crate::cluster_account_seam::ClusterAccountWriter;
 use crate::cluster_session::{
     cluster_session_catalog, cluster_session_catalog_with_templates, SkippedTable,
 };
-use crate::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::cluster_transactions::ClusterTransactions;
 use tidb_stats_handle_syncload::stats_watch::TableStatsState;
 use crate::ddl_job_history_store;
@@ -710,7 +710,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
 }
 
 impl tidb_kv::lock_waits::DataLockWaitsProvider for ClusterDataLockWaits {
-    fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
+    fn lock_waits(&self) -> Result<Vec<tidb_proto::deadlock::WaitForEntry>, String> {
         // Go `dataLockWaitsTableRetriever.initialize`.
         let mut entries = self.store.get_lock_waits()?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_none() {
@@ -722,24 +722,10 @@ impl tidb_kv::lock_waits::DataLockWaitsProvider for ClusterDataLockWaits {
                 ..tidb_proto::KvrpcWaitForEntry::default()
             }));
         }
-        Ok({
-            entries
-                .into_iter()
-                .map(|entry| tidb_kv::lock_waits::DataLockWait {
-                    txn: entry.txn,
-                    wait_for_txn: entry.wait_for_txn,
-                    key: entry.key,
-                    resource_group_tag: entry.resource_group_tag,
-                })
-                .collect()
-        })
+        Ok(entries)
     }
 }
 
-/// Go `domain.Domain`: the node's schema image and its follower, the
-/// statistics handle, the DDL and transaction clients, the privilege and
-/// process registries and the background workers -- shared by every session
-/// it opens, one cluster-backed [`Session`] per authenticated connection.
 /// Go `createSessionFunc`: how the session package opens one internal
 /// session over this domain for its system-session pool.
 pub type SysSessionOpener =
@@ -747,8 +733,7 @@ pub type SysSessionOpener =
 
 /// Go `Domain.bindHandle` (an `atomic.Pointer`), shared with the sessions
 /// that read it later.
-pub type BindingHandleSlot =
-    Arc<std::sync::OnceLock<Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>>>;
+pub type BindingHandleSlot = Arc<std::sync::OnceLock<Arc<tidb_bindinfo::binding_handle::BindingHandle>>>;
 
 /// Go `domain.Domain`: one node's catalog, statistics and background
 /// workers, shared by its sessions.
@@ -768,7 +753,7 @@ pub struct Domain {
     pub(crate) sys_session_opener: SysSessionOpener,
     /// Go `Domain.globalCfgSyncer`.
     pub global_config_syncer: Option<Arc<tidb_domain_globalconfigsync::GlobalConfigSyncer>>,
-    /// Go `Domain.bindHandle`: stored once by [`Self::init_binding_handle`];
+    /// Go `Domain.bindHandle`: stored once by [`Self::load_binding_handle`];
     /// a session reads it when it needs it, so one opened earlier sees it.
     bindings: BindingHandleSlot,
     /// The domain itself, which the binding handle opens its sessions on.
@@ -785,13 +770,7 @@ pub struct Domain {
     /// Storage-backed wait-for graph exposed by `DATA_LOCK_WAITS`.
     pub data_lock_waits: Arc<ClusterDataLockWaits>,
     /// The route a stored-schema change this node can express takes.
-    pub ddl: Arc<dyn ClusterDdl>,
-    /// The route a stored-account change takes; see
-    /// [`crate::cluster_account_seam`].
-    pub accounts: Arc<dyn ClusterAccountWriter>,
-    /// The route a `SET GLOBAL` change takes; see
-    /// [`crate::cluster_sysvar_seam`].
-    pub sysvars: Arc<dyn ClusterSysvarWriter>,
+    pub ddl: Arc<dyn Ddl>,
     /// The cluster catalog, republished whole by the reload thread and by a
     /// DDL's own inline reload. A connection takes one `Arc` per statement, so
     /// no session ever sees a half-updated catalog.
@@ -897,7 +876,7 @@ pub struct Domain {
     /// Go `analyzeJobsCleanupWorker`, installed after stable `Arc` ownership.
     pub analyze_jobs_cleanup_worker: std::sync::OnceLock<AnalyzeJobsCleanupWorker>,
     /// Go `Domain.requestUnitsWriterLoop`.
-    ru_stats_writer: std::sync::OnceLock<ru_stats_writer::RuStatsWriterWorker>,
+    ru_stats_writer: std::sync::OnceLock<Option<DomainWorker>>,
     workload_learning_worker: std::sync::OnceLock<workload_learning::WorkloadLearningWorker>,
     /// Go `TelemetryLoop`'s goroutine.
     telemetry_worker: std::sync::OnceLock<telemetry::TelemetryWorker>,
@@ -914,9 +893,13 @@ pub struct Domain {
     /// creates with `Domain.newAutoAnalyzeDispatcher`.
     auto_analyze_dispatcher: std::sync::OnceLock<Arc<dyn tidb_stats_handle_autoanalyze_exec::Dispatcher>>,
     /// Go `planReplayerHandle` and the dump-file GC loop.
-    plan_replayer: std::sync::OnceLock<plan_replayer_owner::PlanReplayerRuntime>,
+    plan_replayer: std::sync::OnceLock<plan_replayer::PlanReplayerRuntime>,
+    /// Go `Domain.dumpFileGcChecker`.
+    dump_file_gc_checker: std::sync::OnceLock<Arc<plan_replayer::DumpFileGcChecker>>,
+    /// Go `DumpFileGcCheckerLoop`'s goroutine.
+    dump_file_gc_loop: std::sync::OnceLock<DomainWorker>,
     /// Go `Domain.extractTaskHandle`.
-    extract_task_handle: std::sync::OnceLock<Arc<tidb_domain::extract::ExtractHandle>>,
+    extract_task_handle: std::sync::OnceLock<Arc<extract::ExtractHandle>>,
     /// Go `runawayManager` and its loops.
     runaway: std::sync::OnceLock<runaway_owner::RunawayRuntime>,
     /// Go `Domain.resourceGroupsController`'s runtime state lookup, which
@@ -933,7 +916,7 @@ pub struct Domain {
     /// Go master `mvService`, built on first use.
     mv_service: std::sync::OnceLock<mv_service::MvServiceState>,
     /// Go `Domain.LoadSigningCertLoop`'s reload thread.
-    signing_cert_loop: std::sync::OnceLock<SigningCertLoop>,
+    signing_cert_loop: std::sync::OnceLock<DomainLoop>,
     tiflash_compute_watch: std::sync::OnceLock<tiflash_compute_watch::TiFlashComputeWatch>,
     /// Go `Domain.expensiveQueryHandle`, built over the domain's exit
     /// (`expensivequery.NewExpensiveQueryHandle(do.exit)`).
@@ -1012,7 +995,7 @@ struct ProcessCoordinator(ProcessRegistry);
 
 impl tidb_infoschema_issyncer::catalog_watch::InfoSchemaCoordinator for ProcessCoordinator {
     fn kill_non_flashback_cluster_conn(&self) {
-        tidb_sessmgr::processinfo::SessionManager::kill_non_flashback_cluster_conn(&self.0);
+        tidb_sessmgr::processinfo::Manager::kill_non_flashback_cluster_conn(&self.0);
     }
 
     fn connection_transaction(
@@ -1133,46 +1116,13 @@ impl Domain {
         cached_table_session_factory(Arc::clone(&self.schema_builder_domain))
     }
 
-    /// Go `Domain.InitBindingHandle`'s `do.bindHandle.Store`: the node-owned
-    /// global-binding authority, stored once.
-    ///
-    /// # Panics
-    ///
-    /// A second store (Go stores it once, in `bootstrapSessionImpl`).
-    pub fn init_binding_handle(
-        &self,
-        bindings: Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>,
-    ) {
-        // Go `NewBindingHandle`: `variable.RegisterStatistics(h)`.
-        self.register_statistics(Arc::new(tidb_bindinfo::binding_stat::BindingStatistics(bindings.cache())));
-        assert!(
-            self.bindings.set(bindings).is_ok(),
-            "the binding handle is stored once"
-        );
-    }
-
-    /// Go `Domain.BindingHandle`.
-    #[must_use]
-    pub fn binding_handle(&self) -> Option<&Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>> {
-        self.bindings.get()
-    }
-
-    /// The slot [`Self::init_binding_handle`] fills, for a reader that
-    /// outlives a borrow of the domain (a session's commit hooks).
-    #[must_use]
-    pub fn binding_handle_slot(&self) -> BindingHandleSlot {
-        Arc::clone(&self.bindings)
-    }
-
     /// Binds the factory to an authority that has already read the cluster's
     /// catalog and accounts.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         transactions: Arc<dyn ClusterTransactions>,
-        ddl: Arc<dyn ClusterDdl>,
-        accounts: Arc<dyn ClusterAccountWriter>,
-        sysvars: Arc<dyn ClusterSysvarWriter>,
+        ddl: Arc<dyn Ddl>,
         catalog: Arc<InfoCache>,
         privileges: PrivilegeRegistry,
         global_vars: GlobalSysvars,
@@ -1280,8 +1230,6 @@ impl Domain {
             schema_builder_domain,
             data_lock_waits,
             ddl,
-            accounts,
-            sysvars,
             catalog,
             privileges,
             pushdown_blacklists: Default::default(),
@@ -1333,6 +1281,8 @@ impl Domain {
             stop_auto_analyze: std::sync::atomic::AtomicBool::new(false),
             auto_analyze_dispatcher: std::sync::OnceLock::new(),
             plan_replayer: std::sync::OnceLock::new(),
+            dump_file_gc_checker: std::sync::OnceLock::new(),
+            dump_file_gc_loop: std::sync::OnceLock::new(),
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
             resource_group_runtime_state: arc_swap::ArcSwapOption::empty(),
@@ -1477,7 +1427,9 @@ impl Domain {
     pub fn load_signing_cert_loop(&self, signing_cert: &str, signing_key: &str) {
         tidb_sessionstates::set_cert_path(signing_cert);
         tidb_sessionstates::set_key_path(signing_key);
-        let _ = self.signing_cert_loop.get_or_init(SigningCertLoop::start);
+        let _ = self
+            .signing_cert_loop
+            .get_or_init(|| DomainLoop::spawn("load-signing-cert-loop", "LoadSigningCertLoop", load_signing_cert_loop));
     }
 
     /// Go `statsReadWriter.DumpStatsToJSON` without a history executor
@@ -1797,25 +1749,10 @@ impl Domain {
             .set(AnalyzeJobsCleanupWorker::start(self, lease));
     }
 
-    /// Starts Go `Domain.requestUnitsWriterLoop` (`pkg/domain/domain.go:830`)
-    /// over this node's PD ResourceManager, meta store and internal-session
-    /// pool. Go starts it unconditionally beside the other domain loops,
-    /// over the store's PD client.
-    pub fn start_ru_stats_writer<S>(
-        self: &Arc<Self>,
-        opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
-    ) where
-        S: tidb_store_driver_txn::transaction::StoreClient
-            + tikv_client::pd_resource_group::controller::ResourceGroupProvider
-            + 'static,
-    {
-        if self.ru_stats_writer.get().is_some() {
-            return;
-        }
-        let deps = ru_stats_writer::ClusterRuStatsDeps::new(opener, self.advanced_sys_session_pool());
-        let _ = self
-            .ru_stats_writer
-            .set(ru_stats_writer::RuStatsWriterWorker::start(self, deps));
+    /// Starts Go `Domain.requestUnitsWriterLoop` over `rm_client`, Go
+    /// `do.GetPDClient()`.
+    pub fn start_ru_stats_writer(self: &Arc<Self>, rm_client: Arc<dyn tikv_client::pd_resource_group::controller::ResourceGroupProvider>) {
+        self.ru_stats_writer.get_or_init(|| ru_stats::request_units_writer_loop(self, rm_client));
     }
 
     /// Sets Go `Domain.store`, which the DDL job history is read through too.
@@ -3052,39 +2989,44 @@ impl ClusterStatsReadWriter {
     }
 }
 
-/// The thread of Go `Domain.LoadSigningCertLoop`, stopped when the node is
-/// (Go's `do.exit`).
-pub(crate) struct SigningCertLoop {
+/// A goroutine of the domain which `select`s on Go's `do.exit`: dropping
+/// this closes the channel and joins the goroutine.
+pub struct DomainLoop {
     exit: Option<tidb_goruntime::chan::Sender<()>>,
     thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-impl SigningCertLoop {
-    fn start() -> Self {
+impl DomainLoop {
+    /// Starts `run` with `do.exit`; `func_info` names it in Go's
+    /// `util.Recover`.
+    fn spawn(
+        name: &str,
+        func_info: &'static str,
+        run: impl FnOnce(tidb_goruntime::chan::Receiver<()>) + Send + 'static,
+    ) -> Self {
         let (exit, exited) = tidb_goruntime::chan::unbounded::<()>();
-        let thread = tidb_goruntime::go::Builder::new()
-            .name("load-signing-cert-loop".to_owned())
-            .spawn(tidb_util::misc::recovered("domain", "LoadSigningCertLoop", move || {
-                while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
-                    exited.recv_timeout(tidb_sessionstates::get_load_cert_interval())
-                {
-                    tidb_sessionstates::reload_signing_cert();
-                }
-            }))
-            .ok();
-        Self {
-            exit: Some(exit),
-            thread,
-        }
+        let thread = tidb_worker_stack::sql_worker_thread(name)
+            .spawn(tidb_util::misc::recovered("domain", func_info, move || run(exited)))
+            .expect("a domain loop spawns");
+        Self { exit: Some(exit), thread: Some(thread) }
     }
 }
 
-impl Drop for SigningCertLoop {
+impl Drop for DomainLoop {
     fn drop(&mut self) {
         drop(self.exit.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Go `Domain.LoadSigningCertLoop`'s goroutine.
+fn load_signing_cert_loop(exit: tidb_goruntime::chan::Receiver<()>) {
+    while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
+        exit.recv_timeout(tidb_sessionstates::get_load_cert_interval())
+    {
+        tidb_sessionstates::reload_signing_cert();
     }
 }
 
@@ -3231,7 +3173,7 @@ impl Domain {
     }
 
     /// Go `Domain.InfoSyncer().GetSessionManager()`: the node's process registry.
-    pub fn session_manager(&self) -> Arc<dyn tidb_sessmgr::processinfo::SessionManager> {
+    pub fn session_manager(&self) -> Arc<dyn tidb_sessmgr::processinfo::Manager> {
         Arc::new(self.processes.clone())
     }
 }
@@ -3282,9 +3224,10 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
 
     fn queue_session(&self) -> Result<tidb_stats_handle_autoanalyze_priorityqueue::QueueSession, String> {
         use tidb_stats_handle_autoanalyze_exec::{
-            get_auto_analyze_parameters, parse_auto_analyze_ratio, AutoAnalyzeSessionContext,
+            get_auto_analyze_parameters, parse_auto_analyze_ratio,
         };
         use tidb_stats_handle_autoanalyze_priorityqueue::QueueSession;
+        use tidb_syssession::GetSessionVars as _;
         let mut session = None;
         tidb_stats_handle_util::call_with_sctx(
             self.session_pool.as_ref(),
@@ -3294,11 +3237,17 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
                     .get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)
                     .map_or("", String::as_str);
                 let locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
+                let (prune_mode, analyze_version) = sctx.session_vars(|vars| {
+                    Ok::<_, tidb_sqlexec::SqlExecError>((
+                        PartitionPruneMode::from_str_value(vars.partition_prune_mode()),
+                        i32::try_from(vars.analyze_version())?,
+                    ))
+                })?;
                 session = Some(QueueSession {
                     locked_tables: locked.into_iter().collect(),
-                    prune_mode: PartitionPruneMode::from_str_value(&AutoAnalyzeSessionContext::partition_prune_mode(sctx)),
+                    prune_mode,
                     auto_analyze_ratio: parse_auto_analyze_ratio(ratio),
-                    analyze_version: i32::try_from(tidb_stats_handle_util::StatsSessionContext::analyze_version(sctx))?,
+                    analyze_version,
                     current_ts: tidb_stats_handle_util::get_start_ts(sctx)?,
                 });
                 Ok(())
@@ -3392,7 +3341,8 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         if catalog.is_v2() {
             return match (catalog.table_info_by_id(table_id), catalog.schema_name_by_table_id(table_id)) {
                 (Some(table), Some(schema_name)) => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::Found { schema_name, table: Arc::new(table.read().clone()) },
-                _ => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::TableMissing,
+                (Some(_), None) => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::SchemaMissing,
+                (None, _) => tidb_stats_handle_autoanalyze_priorityqueue::TableLookup::TableMissing,
             };
         }
         for database in &catalog.stored_schemas() {

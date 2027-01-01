@@ -31,21 +31,12 @@
 //! tokens, and Go's nil-vs-empty slice framing collapses to empty/non-empty
 //! `Vec`s where the tests need it.
 
-use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_expr::column::Column;
+use crate::logicalop_hash64_expand_apply_join_agg_source::column;
 use tidb_expr::expression::Expression;
 
 use tidb_planner_util::handle_cols::{CommonHandleCols, IntHandleCols};
 use tidb_planner_core_operator_logicalop::schema_producer::expressions_equal;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, RangeCmpDataType, WindowFrame};
-
-/// Go `&expression.Column{UniqueID/ID, Index, RetType}`.
-fn column(unique_id: i64, index: i64) -> Column {
-    let mut col = Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong));
-    col.id = unique_id;
-    col.index = index;
-    col
-}
 
 fn col_expr(unique_id: i64, index: i64) -> Expression {
     Expression::Column(column(unique_id, index))

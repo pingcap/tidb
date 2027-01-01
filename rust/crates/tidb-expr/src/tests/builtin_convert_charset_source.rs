@@ -16,6 +16,7 @@
 //! (`pkg/expression/builtin_convert_charset.go`), pinned against Go over
 //! `mock.NewContext()`.
 
+use crate::testutil::new_function_with_mock_ctx;
 use crate::builtin::ColumnsBuildContext;
 use crate::column::Column;
 use crate::constant::Constant;
@@ -224,13 +225,7 @@ fn build_from_binary_function_matches_go() {
 /// caller's return type reaching `from_binary` alone.
 #[test]
 fn new_function_routes_the_binary_wrappers_to_their_builders() {
-    let built = crate::new_function::new_function(
-        &crate::NoColumns,
-        "to_binary",
-        FieldType::new(C::LongLong),
-        vec![column(C::Varchar, 20, 0, "gbk", "gbk_chinese_ci")],
-    )
-    .unwrap();
+    let built = new_function_with_mock_ctx("to_binary", vec![column(C::Varchar, 20, 0, "gbk", "gbk_chinese_ci")]);
     assert_function(
         "to_binary",
         &built,

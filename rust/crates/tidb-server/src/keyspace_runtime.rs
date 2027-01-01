@@ -79,8 +79,7 @@ impl ProcessServerId {
             .ok_or_else(|| engine("connect to SYSTEM's etcd for the server ID failed".to_owned()))?;
         let mut client = client.as_ref().clone();
         client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&store));
-        let etcd = Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(Arc::new(client)))
-            as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>;
+        let etcd = Arc::new(client);
         let authority = tidb_domain::server_id::ServerIdAuthority::new_process_reservation(etcd);
         // The process publishes no server info in SYSTEM.
         let unpublished = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new_with_status_endpoint_claim(
@@ -118,7 +117,7 @@ pub(crate) struct KeyspaceRuntime {
     /// Go `TestHandler`'s lock resolution over this keyspace's store.
     pub(crate) gc_resolve_locks: Option<crate::http_status::GcResolveLocks>,
     /// Go `repository.SetupRepository(dom)`.
-    workload_repository: Arc<tidb_workloadrepo::Worker>,
+    workload_repository: Arc<tidb_workloadrepo::Repository>,
 }
 
 impl KeyspaceRuntime {
@@ -163,7 +162,7 @@ impl KeyspaceRuntime {
         // Go `store/driver` -> `gcworker.NewGCWorker` + `Start`: the GC leader
         // lease, safe points, lock resolution and delete ranges on TiKV. It
         // retires with the stack's workers, right after the replica-read checker.
-        let gc_worker = tidb_gcworker::node::start_gc_worker(
+        let gc_worker = tidb_gcworker::GcWorker::new_with_journal(
             &stack.factory,
             authority.tikv_store(),
             Arc::new(authority.transaction_opener()),
@@ -173,7 +172,7 @@ impl KeyspaceRuntime {
                 "start gc worker failed: {error}"
             )))
         })?;
-        stack.workers.insert(1, Box::new(gc_worker));
+        stack.workers.insert(1, Box::new(gc_worker.start()));
         // Go `importinto`'s `init` registers the IMPORT INTO task type; its
         // tasks import into this node's TiKV store.
         tidb_dxf_importinto::register();
@@ -209,18 +208,14 @@ impl KeyspaceRuntime {
         stack.workers.insert(1, Box::new(dist_task_loop));
         // Go `TestHandler`'s `gcworker.RunResolveLocks(ctx, h.Store,
         // h.RegionCache.PDClient(), safePoint, "testGCWorker", 3)`.
-        let gc_deps = tidb_gcworker::node::gc_worker_deps(
-            &stack.factory,
-            authority.tikv_store(),
-            Arc::new(authority.transaction_opener()),
-        );
+        let tikv_store = authority.tikv_store().clone();
         let gc_resolve_locks: Option<crate::http_status::GcResolveLocks> = Some(Arc::new(move |safe_point| {
-            tidb_gcworker::run_resolve_locks(gc_deps.clone(), safe_point, "testGCWorker", 3)
+            tidb_gcworker::run_resolve_locks(&tidb_gocontext::Context::background(), &tikv_store, safe_point, "testGCWorker", 3)
                 .map_err(|error| error.to_string())
         }));
         // Go `repository.SetupRepository(dom)` in the server's main; the worker
         // retires last of the workers, and `StopRepository` stops it first.
-        let workload_repository = tidb_workloadrepo::node::setup_repository(&stack.factory);
+        let workload_repository = Arc::new(tidb_workloadrepo::setup_repository(&stack.factory));
         stack.workers.push(Box::new(Arc::clone(&workload_repository)));
         // Go `startStatusServerAndRPCServer`'s `setupAutoIDService`: a TiKV
         // node with a status port serves the AutoID service.

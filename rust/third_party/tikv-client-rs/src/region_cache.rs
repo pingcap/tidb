@@ -754,6 +754,8 @@ pub(crate) struct RouteTarget {
 
 struct CachedStore {
     meta: Arc<Store>,
+    /// `meta.address`, as every route copies it.
+    address: crate::store::StoreAddr,
     /// `EndpointType::from_store(&meta)`, kept with it: routing reads it for
     /// every peer of every request, client-go's `Store.storeType`.
     endpoint_type: EndpointType,
@@ -1066,6 +1068,7 @@ impl CachedStore {
             health_status: Box::leak(Box::new(StoreHealthStatus::new(meta.id))),
             endpoint_type: EndpointType::from_store(&meta),
             zone_label: crate::store::store_zone_label(&meta).into(),
+            address: crate::store::StoreAddr::new(&meta.address),
             meta: Arc::new(meta),
             resolve_state: AtomicU8::new(resolve_state as u8),
             epoch: AtomicU32::new(0),
@@ -1141,6 +1144,7 @@ impl CachedStore {
     fn update_metadata(&mut self, meta: Store) {
         self.endpoint_type = EndpointType::from_store(&meta);
         self.zone_label = crate::store::store_zone_label(&meta).into();
+        self.address = crate::store::StoreAddr::new(&meta.address);
         self.meta = Arc::new(meta);
     }
 
@@ -3782,7 +3786,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         match store.resolve_state() {
             StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok(RouteTarget {
                 store_id: store.meta.id,
-                address: crate::store::StoreAddr::new(&store.meta.address),
+                address: store.address,
                 endpoint_type: store.endpoint_type,
                 access_location: crate::store::zone_access_location(
                     self_zone_label,

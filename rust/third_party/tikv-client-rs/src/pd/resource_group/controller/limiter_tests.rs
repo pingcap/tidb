@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use serial_test::serial;
 use tokio::sync::mpsc;
 
-use super::context::Context;
+use crate::async_util::Cancellation;
+use crate::context::Context;
 use super::limiter::{
     wait_reservations, FillRate, Limiter, NotifyMsg, Reservation, TokenBucketReconfigureArgs,
     INF_DURATION,
@@ -378,7 +379,8 @@ async fn source_go_resource_group_controller_limiter_test_TestCancel() {
     let times = Times::reset();
     let t = |i| times.t(i);
     let ctx = Context::background();
-    let (ctx1, cancel1) = Context::with_deadline(&ctx, t(2));
+    let cancel1 = Cancellation::background().with_deadline(t(2));
+    let ctx1 = Context::background().with_cancellation(cancel1.clone());
     let (nc, _rx) = notify_channel();
     let lim1 = new_limiter(t(0), 1.0, 0, 10.0, &nc);
     let lim2 = new_limiter(t(0), 1.0, 0, 0.0, &nc);
@@ -414,7 +416,8 @@ async fn source_go_resource_group_controller_limiter_test_TestCancel() {
     check_tokens(&lim2, t(3), 3.0);
     cancel1.cancel();
 
-    let (ctx2, cancel2) = Context::with_cancel(&ctx);
+    let cancel2 = Cancellation::default();
+    let ctx2 = Context::background().with_cancellation(cancel2.clone());
     let r1 = lim1.reserve(&ctx, INF_DURATION, t(3), 5.0);
     let r2 = lim2.reserve(&ctx2, INF_DURATION, t(3), 5.0);
     check_tokens(&lim1, t(3), 8.0);
@@ -438,7 +441,8 @@ async fn source_go_resource_group_controller_limiter_test_TestCancelErrorOfReser
     let t0 = Instant::now();
     let (nc, _rx) = notify_channel();
     let lim = new_limiter(t0, 10.0, 0, 10.0, &nc);
-    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let cancel = Cancellation::default();
+    let ctx = Context::background().with_cancellation(cancel.clone());
     cancel.cancel();
     let r = lim.reserve(&ctx, INF_DURATION, t0, 5.0);
     let (d, result) = wait_reservations(&Context::background(), t0, &[Some(&r)]).await;
@@ -562,7 +566,8 @@ async fn test_qps_case(concurrency: usize, reserve_n: i64, limit: i64) -> (f64, 
     let now = move || base + clock.elapsed();
     let (nc, _rx) = notify_channel();
     let lim = new_limiter(now(), limit as f64, limit, limit as f64, &nc);
-    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let cancel = Cancellation::default();
+    let ctx = Context::background().with_cancellation(cancel.clone());
 
     let total_requests = Arc::new(AtomicI64::new(0));
     let start = now();

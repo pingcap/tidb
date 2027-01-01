@@ -22,7 +22,5 @@ mod auto_scaler_source;
 mod config_basics_source;
 mod config_extras_source;
 mod config_load_source;
-mod external_workload_source;
-mod keyspace_observability_source;
 mod removed_variable_source;
 mod store_source;

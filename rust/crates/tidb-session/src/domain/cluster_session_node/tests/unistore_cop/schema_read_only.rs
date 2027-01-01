@@ -837,7 +837,7 @@ fn test_schema_read_only_internal_ttl_transaction() {
             factory.advanced_sys_session_pool().with_session(|pooled| {
                 pooled.with_session_context(|context| {
                     let se = tidb_ttl::session::TtlSession::new(
-                        tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                        context,
                         Box::new(|| {}),
                     );
                     let ctx = tidb_gocontext::Context::background();
@@ -1008,12 +1008,12 @@ fn test_schema_read_only_release_table_lock() {
                 Some(writer)
             }
         };
-        crate::testkit::eventually("the table lock is released", || {
+        tidb_goruntime::testify::eventuallyf(|| {
             let latest = stack.factory.catalog.get_latest();
             let table = latest.table_info_by_name("ro", "t").expect("the table");
             let locked = table.1.read().lock.is_some();
             !locked
-        });
+        }, std::time::Duration::from_secs(5), std::time::Duration::from_millis(10), "the table lock is released");
         assert!(rows(&mut admin, "select * from ro.t").is_empty(), "{release}");
     }
 }

@@ -24,40 +24,11 @@ use super::*;
 use crate::constant::Constant;
 use crate::expression::Expression;
 use tidb_datatype::{FieldType, FieldTypeCode as C, Time, TimeType};
+use tidb_expropt::mock::VarMap;
 
 /// A [`tidb_exprctx::context::Columns`] stub whose only live behavior is a user
 /// variable store behind interior mutability — the value-domain stand-in for
 /// Go's `SessionVars.SetUserVarVal`/`GetUserVarVal`.
-
-/// Go `SessionVars.SetUserVarVal` over a test's variable map.
-#[derive(Clone, Default)]
-struct VarMap(std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
-
-impl tidb_expropt::SessionVars for VarMap {
-    fn set_user_var_val(&self, name: &str, value: Datum) {
-        self.0.lock().unwrap().insert(name.to_owned(), value);
-    }
-}
-
-impl tidb_expropt::SessionVarsProvider for VarMap {
-    fn get_session_vars(&self) -> std::sync::Arc<dyn tidb_expropt::SessionVars> {
-        std::sync::Arc::new(self.clone())
-    }
-}
-
-impl VarMap {
-    fn get(&self, name: &str) -> Option<Datum> {
-        self.0.lock().unwrap().get(name).cloned()
-    }
-
-    /// Go `sessionexpr`'s session-vars provider over the map.
-    fn provider(&self, key: tidb_exprctx::OptionalEvalPropKey) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-        (key == tidb_exprctx::OptionalEvalPropKey::SessionVars).then(|| {
-            std::sync::Arc::new(tidb_expropt::new_session_vars_provider(std::sync::Arc::new(self.clone())))
-                as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
-        })
-    }
-}
 
 #[derive(Default)]
 struct VarStore {
@@ -82,50 +53,6 @@ impl tidb_exprctx::context::Columns for VarStore {
         key: tidb_exprctx::OptionalEvalPropKey,
     ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
         self.vars.provider(key)
-    }
-}
-
-#[derive(Default)]
-struct ParamStore {
-    params: Vec<Datum>,
-}
-
-impl tidb_exprctx::context::Columns for ParamStore {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn get_param_value(&self, idx: usize) -> Result<Datum, EvalError> {
-        self.params
-            .get(idx)
-            .cloned()
-            .ok_or(EvalError::ParamIndexExceedParamCounts)
-    }
-}
-
-/// The session-owned `CurrInsertValues` row that Go's `VALUES()` signatures
-/// read without evaluating an expression argument.
-#[derive(Default)]
-struct InsertValuesStore {
-    session: crate::test_identity::TestSession,
-}
-
-impl InsertValuesStore {
-    fn set(&self, values: Vec<Datum>) {
-        *self.session.curr_insert_values.lock().unwrap() = Some(values);
-    }
-}
-
-impl tidb_exprctx::context::Columns for InsertValuesStore {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn get_optional_prop_provider(
-        &self,
-        key: tidb_exprctx::OptionalEvalPropKey,
-    ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-        self.session.props().get(key)
     }
 }
 
@@ -316,7 +243,7 @@ fn getvar_time_variable_signature() {
     let time = Time::from_date_checked(2025, 1, 2, 3, 4, 5, 0, TimeType::Timestamp, 0)
         .expect("a valid fixed timestamp");
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(BTreeMap::from([("h".to_owned(), Datum::Time(time))])))),
+        vars: VarMap::from(BTreeMap::from([("h".to_owned(), Datum::Time(time))])),
     };
     assert_eq!(eval_getvar("time", "h", &store).unwrap(), Datum::Time(time));
     assert_eq!(eval_getvar("time", "missing", &store).unwrap(), Datum::Null);
@@ -337,7 +264,7 @@ fn getvar_reads_typed_session_value_by_signature_kind() {
         vars.insert(name.to_owned(), value);
     }
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(vars))),
+        vars: VarMap::from(vars),
     };
 
     // String rows: builtinGetStringVarSig returns ToString() of whatever is
@@ -395,7 +322,7 @@ fn eval_getvar(kind: &str, name: &str, ctx: &VarStore) -> Result<Datum, EvalErro
 #[test]
 fn type_conversion_read_one_stored_int_through_decimal_and_real_signatures() {
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(BTreeMap::from([("a".to_owned(), Datum::Int(3))])))),
+        vars: VarMap::from(BTreeMap::from([("a".to_owned(), Datum::Int(3))])),
     };
     assert_eq!(
         eval_getvar("decimal", "a", &store).unwrap(),
@@ -475,17 +402,17 @@ fn values_function_reads_the_current_insert_row() {
     assert!(function.args.is_empty());
     assert_eq!(function.get_static_type(), Some(&string_type));
 
-    let store = InsertValuesStore::default();
+    let store = crate::test_identity::TestSession::default();
     let empty = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     assert_eq!(
-        function.eval(&store, empty.get_row(0)).unwrap(),
+        function.eval(&store.context(), empty.get_row(0)).unwrap(),
         Datum::Null
     );
 
     // A non-empty row whose offset is outside the insert field list is the
     // exact Go runtime error, rather than a silent NULL.
-    store.set(vec![Datum::new_string_datum("1".to_owned())]);
-    let error = function.eval(&store, empty.get_row(0)).unwrap_err();
+    *store.curr_insert_values.lock().unwrap() = Some(vec![Datum::new_string_datum("1".to_owned())]);
+    let error = function.eval(&store.context(), empty.get_row(0)).unwrap_err();
     assert!(
         matches!(error, EvalError::IncorrectArguments(ref message) if message.starts_with("Session current insert values len 1")),
         "unexpected VALUES() error: {error:?}"
@@ -493,17 +420,17 @@ fn values_function_reads_the_current_insert_row() {
 
     // Offset 1 reads the candidate row's second value and does not evaluate
     // any expression argument. A NULL slot is propagated as SQL NULL.
-    store.set(vec![
+    *store.curr_insert_values.lock().unwrap() = Some(vec![
         Datum::new_string_datum("1".to_owned()),
         Datum::new_string_datum("2".to_owned()),
     ]);
     assert_eq!(
-        function.eval(&store, empty.get_row(0)).unwrap(),
+        function.eval(&store.context(), empty.get_row(0)).unwrap(),
         Datum::new_string_datum("2".to_owned())
     );
-    store.set(vec![Datum::new_string_datum("1".to_owned()), Datum::Null]);
+    *store.curr_insert_values.lock().unwrap() = Some(vec![Datum::new_string_datum("1".to_owned()), Datum::Null]);
     assert_eq!(
-        function.eval(&store, empty.get_row(0)).unwrap(),
+        function.eval(&store.context(), empty.get_row(0)).unwrap(),
         Datum::Null
     );
 }
@@ -519,9 +446,7 @@ fn values_function_reads_the_current_insert_row() {
 /// reads `args[0]` as the index and returns `ToString()` of the parameter.
 #[test]
 fn getparam_function_evaluation_matches_plan_cache_values() {
-    let ctx = ParamStore {
-        params: vec![Datum::Int(123), Datum::new_string_datum("abc".to_owned())],
-    };
+    let ctx = tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(123), Datum::new_string_datum("abc".to_owned())]);
     let empty = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     for (index, expected) in [(0, "123"), (1, "abc")] {
         let function = crate::new_function::new_function_base(

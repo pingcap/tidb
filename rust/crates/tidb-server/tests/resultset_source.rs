@@ -15,7 +15,7 @@
 #![allow(missing_docs)]
 
 use tidb_server::resultset::{
-    append_eof_packet, encode_ok_packet, OkPacket, ResultSetOptions,
+    append_eof_packet, append_ok_like, ResultSetOptions,
 };
 
 fn eof(options: ResultSetOptions) -> Vec<u8> {
@@ -26,11 +26,8 @@ fn eof(options: ResultSetOptions) -> Vec<u8> {
 
 #[test]
 fn test_ok_eof() {
-    let ok = encode_ok_packet(&OkPacket {
-        status_flags: 2,
-        protocol_41: true,
-        ..OkPacket::default()
-    });
+    let mut ok = Vec::new();
+    append_ok_like(&mut ok, tidb_mysql::consts::OKHeader, [0; 2], Some([2, 0]), b"");
     assert_eq!(ok, vec![0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
 
     let eof_as_ok = eof(ResultSetOptions {
@@ -52,11 +49,8 @@ fn test_ok_eof() {
 
 #[test]
 fn test_ok_info_is_length_encoded() {
-    let packet = encode_ok_packet(&OkPacket {
-        info: b"done".to_vec(),
-        protocol_41: true,
-        ..OkPacket::default()
-    });
+    let mut packet = Vec::new();
+    append_ok_like(&mut packet, tidb_mysql::consts::OKHeader, [0; 2], Some([0; 2]), b"done");
     assert_eq!(
         packet,
         vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, b'd', b'o', b'n', b'e']

@@ -1126,7 +1126,7 @@ fn build_handle(
 }
 
 /// Go `expression.Column{ID, Index, RetType}`.
-fn handle_column(id: i64, index: usize, ret_type: &FieldType) -> Column {
+pub(crate) fn handle_column(id: i64, index: usize, ret_type: &FieldType) -> Column {
     let mut column = Column::new(0, ret_type.clone());
     column.id = id;
     column.index = index as i64;
@@ -1135,7 +1135,7 @@ fn handle_column(id: i64, index: usize, ret_type: &FieldType) -> Column {
 
 /// Go `plannerutil.NewCommonHandleCols` over the primary key's columns, whose
 /// positions in a row `index_of` gives by key part.
-fn primary_key_handle_cols(
+pub(crate) fn primary_key_handle_cols(
     tbl_info: &GoShared<TableInfo>,
     pk_idx: GoShared<IndexInfo>,
     index_of: impl Fn(usize) -> usize,

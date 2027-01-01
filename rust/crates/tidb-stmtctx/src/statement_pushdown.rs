@@ -48,6 +48,9 @@ pub enum StatementClass {
     /// `SET`, DDL, and the `default` arm.
     #[default]
     Other,
+    /// A write's context before its own arm names it, and `CREATE TABLE` /
+    /// `ALTER TABLE`: no kind bit, and zero dates follow the SQL mode.
+    Write,
     /// `*ast.InsertStmt`, including `INSERT ... SELECT` and `REPLACE`.
     Insert,
     /// `*ast.UpdateStmt`.
@@ -122,7 +125,7 @@ pub fn push_down_flags(input: PushDownFlagsInput) -> u64 {
         StatementClass::Insert => FLAG_IN_INSERT_STMT,
         StatementClass::Update | StatementClass::Delete => FLAG_IN_UPDATE_OR_DELETE_STMT,
         StatementClass::Select => FLAG_IN_SELECT_STMT,
-        StatementClass::Other | StatementClass::LoadData => 0,
+        StatementClass::Other | StatementClass::Write | StatementClass::LoadData => 0,
     };
     if input.in_load_data_stmt {
         flags |= FLAG_IN_LOAD_DATA_STMT;

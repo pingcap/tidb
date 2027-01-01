@@ -14,7 +14,6 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use sha1::{Digest, Sha1};
 use tidb_mysql::consts::{
     ClientConnectAtts, ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
     ClientSecureConnection, ComChangeUser,
@@ -22,13 +21,14 @@ use tidb_mysql::consts::{
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
-use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
+use tidb_protocol::{PacketReader, DEFAULT_MAX_ALLOWED_PACKET};
 use tidb_mysql::consts::ComQuit;
 use tidb_server::{
     serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation,
     ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext,
 };
 use tidb_terror::MysqlError;
+use crate::support::{handshake_salt, write_packet};
 
 const NATIVE: &str = "mysql_native_password";
 const CACHING_SHA2: &str = "caching_sha2_password";
@@ -56,7 +56,7 @@ impl QuerySession for Session {
     }
 
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        Ok(tidb_parser::parse(sql).unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -130,22 +130,6 @@ impl QuerySessionFactory for RecordingFactory {
     }
 }
 
-fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
-fn handshake_salt(initial: &[u8]) -> Vec<u8> {
-    assert_eq!(initial[0], 10);
-    let version_end = initial[1..].iter().position(|byte| *byte == 0).map(|offset| offset + 1).unwrap();
-    let first = version_end + 1 + 4;
-    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
-    let mut salt = initial[first..first + 8].to_vec();
-    salt.extend_from_slice(&initial[second..second + 12]);
-    salt
-}
-
 /// Go test `scramble`: the native response to `salt`, or the SHA-2/SM3
 /// one (which Go never verifies: their full authentication sends the
 /// cleartext).
@@ -154,13 +138,7 @@ fn scramble(plugin: &str, password: &str, salt: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     if plugin == NATIVE {
-        let stage_one = Sha1::digest(password.as_bytes());
-        let stage_two = Sha1::digest(stage_one);
-        let mut challenge = Sha1::new();
-        challenge.update(salt);
-        challenge.update(stage_two);
-        let challenge = challenge.finalize();
-        return stage_one.iter().zip(challenge.iter()).map(|(a, b)| a ^ b).collect();
+        return tidb_session::testkit::scramble(password.as_bytes(), salt).to_vec();
     }
     // Any non-empty response drives the same next step for the hashing
     // plugins.
@@ -177,7 +155,7 @@ fn account(user: &str, plugin: &str, password: &str) -> LoadedUser {
 struct Wire {
     client: TcpStream,
     reader: PacketReader<TcpStream>,
-    salt: Vec<u8>,
+    salt: [u8; 20],
 }
 
 impl Wire {
@@ -294,7 +272,7 @@ fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::Conn
 fn test_change_user_auth() {
     // The failpoint is process-wide and fails every change of user, so the
     // test runs in its own process.
-    if tidb_test_isolation::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);

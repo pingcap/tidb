@@ -25,7 +25,7 @@
 //! those tests pin through their struct literals.
 
 use tidb_ranger::types::Range;
-use tidb_distsql::{index_ranges_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, RequestBuilder, RequestEnvelope};
+use tidb_distsql::{index_ranges_to_kv_ranges, table_ranges_to_kv_ranges, DistSQLContext, RequestBuilder, RequestEnvelope};
 use tidb_kv::Priority;
 use tidb_kv::RequestType;
 use tidb_kv::ReplicaReadType;
@@ -219,7 +219,7 @@ fn builder_session_projection_pins_the_go_request_field_defaults() {
         .set_dag_request(RequestEnvelope::new(Vec::new()), vec![])
         .set_desc(false)
         .set_keep_order(false)
-        .set_from_context(&DistSqlContext::new());
+        .set_from_session_vars(&DistSQLContext::default(), None);
     let request = builder.build().expect("session-projected request");
 
     assert_eq!(request.request_type, RequestType::Dag);

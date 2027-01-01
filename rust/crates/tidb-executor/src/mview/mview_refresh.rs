@@ -939,25 +939,6 @@ pub fn validate_refresh_materialized_view_stmt(
 
 /// Go master `mviewutil.ResolveRefreshSources`: the view's sources and their
 /// logs in `catalog`, sorted by table ID.
-/// Go `infoschema.InfoSchema` as `mviewutil.ResolveRefreshSources` and
-/// `checkMVRefreshLogBaseline` read it (`TableByID`, `TableItemByID`); a
-/// test substitutes tables by wrapping it, as Go's tests wrap the interface.
-pub trait RefreshSourceSchema: Send + Sync {
-    /// Go `TableByID(id).Meta()`.
-    fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
-    /// Go `TableItemByID(id).DBName`.
-    fn schema_name_by_table_id(&self, id: i64) -> Option<String>;
-}
-
-impl RefreshSourceSchema for tidb_infoschema::SessionExtendedInfoSchema {
-    fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        tidb_infoschema::SessionExtendedInfoSchema::table_info_by_id(self, id)
-    }
-    fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
-        tidb_infoschema::SessionExtendedInfoSchema::schema_name_by_table_id(self, id)
-    }
-}
-
 /// Go `failpoint.InjectCall("mvRefreshValidateInputSnapshot", readTSO, plan,
 /// &snapshotIS)`: the FAST refresh's computation read TSO, its planned log
 /// (`plan.MLogTableID`) and the computation snapshot, each replaceable.
@@ -967,7 +948,7 @@ pub struct MvRefreshValidateInputSnapshot {
     /// The planned log's table id (`plan.MLogTableID`).
     pub plan_mlog_table_id: i64,
     /// The computation snapshot.
-    pub snapshot: Box<dyn RefreshSourceSchema>,
+    pub snapshot: Box<dyn tidb_planner::mview::InfoSchema>,
 }
 
 /// Go `failpoint.InjectCall("mvRefreshResolveInputSnapshot", readTSO,
@@ -978,13 +959,13 @@ pub struct MvRefreshResolveInputSnapshot {
     /// The materialized view's id.
     pub mview_id: i64,
     /// The computation snapshot.
-    pub snapshot: Box<dyn RefreshSourceSchema>,
+    pub snapshot: Box<dyn tidb_planner::mview::InfoSchema>,
 }
 
 /// Go master `resolveRefreshSources`: each base table of materialized view
 /// `mview_id` with the log id the refresh reads it through.
 pub fn resolve_refresh_sources(
-    catalog: &dyn RefreshSourceSchema,
+    catalog: &dyn tidb_planner::mview::InfoSchema,
     mview_id: i64,
 ) -> Result<Vec<tidb_model::MViewRefreshSource>, DriverError> {
     let mview = catalog
@@ -1145,7 +1126,7 @@ fn check_mv_refresh_mdl(enabled: bool) -> Result<(), DriverError> {
 /// Go master `checkMVRefreshLogBaseline`. "Keep diagnostic name lookups on
 /// error paths: every FAST refresh runs this check."
 fn check_mv_refresh_log_baseline(
-    is: &dyn RefreshSourceSchema,
+    is: &dyn tidb_planner::mview::InfoSchema,
     mview_id: i64,
     sources: &[tidb_model::MViewRefreshSource],
     registered: &[i64],
@@ -1496,7 +1477,7 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         let name = info.name.original().to_owned();
         let mview_id = info.id;
-        check_mv_refresh_mdl(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()))?;
+        check_mv_refresh_mdl(tidb_vardef::is_mdl_enabled())?;
         let mut refresh = self.open_system_session_writing(schema)?;
         if self.mv_refresh_observer().is_some() {
             // Go master `setMVRefreshObserveRedaction`: plans follow the
@@ -1622,8 +1603,7 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         let txn_start = Instant::now();
         self.observe_mv_refresh_step("TXN_BEGIN", || sys_sql(refresh, "BEGIN PESSIMISTIC", &[]))?;
-        // Go `sessVars.TxnCtx.EnableMDL`, which BEGIN captures.
-        let txn_enable_mdl = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
+        let txn_enable_mdl = refresh.txn_writes_ref().enable_mdl();
         let mut txn_finished = false;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", &mut ());
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterBegin", |_| {});
@@ -2212,7 +2192,7 @@ pub trait MviewRefreshExec: MvSession {
         // Go: the build session runs under the task's cancelable context.
         let _build_watch = controller.watch_guard(&build);
         let ddl = self
-            .ddl_service()
+            .ddl_executor()
             .ok_or_else(|| DriverError::unsupported("the session has no DDL to refresh out of place with"))?;
         let target = capture_refresh_execution_session_vars(self);
         let is_internal_sql = self.vars().restricted_sql;
@@ -2247,6 +2227,7 @@ pub trait MviewRefreshExec: MvSession {
                 timed(&mut durations.create_shadow, || {
                     controller.err()?;
                     ddl.create_materialized_view_shadow_table(info.db_id, schema, shadow, &refresh.ddl_statement_context())
+                        .map_err(DriverError::from)
                 })
             })?;
             shadow_needs_cleanup = true;
@@ -2375,6 +2356,7 @@ pub trait MviewRefreshExec: MvSession {
                         args,
                         &context,
                     )
+                    .map_err(DriverError::from)
                 })
             })?;
             shadow_needs_cleanup = false;
@@ -2388,7 +2370,7 @@ pub trait MviewRefreshExec: MvSession {
                 )
                 .unwrap_or_default();
                 let context = build.ddl_statement_context().with_ddl_query(query);
-                match timed(&mut durations.cleanup_shadow, || ddl.drop_materialized_view_shadow_table(schema, &shadow_name, &context)) {
+                match timed(&mut durations.cleanup_shadow, || ddl.drop_materialized_view_shadow_table(schema, &shadow_name, &context).map_err(DriverError::from)) {
                     Ok(_) => Err(error),
                     Err(drop_error) => {
                         tidb_logutil::bg_logger().warn(
@@ -2532,7 +2514,7 @@ pub trait MviewRefreshExec: MvSession {
         let (plan, runtime) = {
             let info = self.process_plan_info();
             let cell = info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (cell.plan.clone()?, cell.runtime_stats_coll.clone()?)
+            (cell.published.plan.clone()?, cell.published.runtime_stats_coll.clone()?)
         };
         let physical = plan.get::<tidb_planner_core_operator_physicalop::PhysicalPlan>()?;
         let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = &*physical else {

@@ -21,6 +21,7 @@ use tidb_goruntime::sync::Mutex;
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
 
 use super::*;
+use crate::mock::{MockInfoSchema, MockKvStore, MockSessionVars, MockSqlExecutor};
 use tidb_infoschema_context::MetaOnlyInfoSchema;
 
 /// Go's `mockEvalCtx`, which embeds an `EvalContext` and answers only
@@ -105,87 +106,6 @@ fn assert_after_add(
     ctx.props
         .get(key)
         .unwrap_or_else(|| panic!("provider for {key} must be present"))
-}
-
-struct MockInfoSchema(i64);
-
-impl MetaOnlyInfoSchema for MockInfoSchema {
-    fn schema_meta_version(&self) -> i64 {
-        self.0
-    }
-}
-
-struct MockKvStore;
-impl KvStorage for MockKvStore {}
-
-struct MockSqlExecutor;
-impl SqlExecutor for MockSqlExecutor {
-    fn parse_with_params(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _sql: &str,
-        _arguments: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<tidb_ast::Stmt> {
-        unreachable!("optional-property test does not execute SQL")
-    }
-
-    fn exec_restricted_stmt(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _statement: &tidb_ast::Stmt,
-        _options: &[tidb_sqlexec::OptionFuncAlias],
-    ) -> tidb_sqlexec::Result<(
-        Vec<Vec<tidb_datatype::Datum>>,
-        Vec<tidb_resolve::ResultFieldRef>,
-    )> {
-        Ok((Vec::new(), Vec::new()))
-    }
-
-    fn exec_restricted_sql(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _options: &[tidb_sqlexec::OptionFuncAlias],
-        _sql: &str,
-        _arguments: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<(
-        Vec<Vec<tidb_datatype::Datum>>,
-        Vec<tidb_resolve::ResultFieldRef>,
-    )> {
-        Ok((Vec::new(), Vec::new()))
-    }
-}
-
-struct MockSessionVars;
-impl SessionVars for MockSessionVars {
-    fn user(&self) -> Option<Arc<UserIdentity>> {
-        None
-    }
-
-    fn active_roles(&self) -> Vec<Arc<RoleIdentity>> {
-        Vec::new()
-    }
-
-    fn connection_id(&self) -> u64 {
-        0
-    }
-
-    fn last_found_rows(&self) -> u64 {
-        0
-    }
-
-    fn prev_affected_rows(&self) -> i64 {
-        0
-    }
-
-    fn prev_last_insert_id(&self) -> u64 {
-        0
-    }
-
-    fn set_last_insert_id(&self, _: u64) {}
-
-    fn get_hint_resource_group_name(&self) -> String {
-        String::new()
-    }
 }
 
 struct MockSessionContext {
@@ -340,7 +260,7 @@ fn optional_eval_prop_providers() {
     // OptPropSessionVars.
     {
         let key = OptionalEvalPropKey::SessionVars;
-        let vars: Arc<dyn SessionVars> = Arc::new(MockSessionVars);
+        let vars: Arc<dyn SessionVars> = Arc::new(MockSessionVars::default());
         let provider = Arc::new(new_session_vars_provider(Arc::new(
             MockSessionVarsProvider {
                 vars: Arc::clone(&vars),
@@ -367,7 +287,7 @@ fn optional_eval_prop_providers() {
     {
         let key = OptionalEvalPropKey::SessionContext;
         let trace: Arc<dyn std::any::Any + Send + Sync> = Arc::new("trace");
-        let vars: Arc<dyn SessionVars> = Arc::new(MockSessionVars);
+        let vars: Arc<dyn SessionVars> = Arc::new(MockSessionVars::default());
         let domain: Arc<dyn std::any::Any + Send + Sync> = Arc::new("domain");
         let session: Arc<dyn SessionContext> = Arc::new(MockSessionContext {
             trace,

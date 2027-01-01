@@ -279,6 +279,20 @@ pub fn marker_walks() -> u64 {
     MARKER_WALKS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static STATEMENT_REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many cached plans this thread rebuilt under a statement context made
+/// for it, which the first probe does without. A test hook: production
+/// builds keep no count.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn statement_rebuilds() -> u64 {
+    STATEMENT_REBUILDS.with(std::cell::Cell::get)
+}
+
 /// Walks a statement's expressions, applying `visit` to every marker.
 fn walk_markers<T: tidb_ast::Visitable>(node: &mut T, visit: &mut dyn FnMut(&mut tidb_ast::Expr)) {
     #[cfg(any(test, feature = "test-util"))]
@@ -615,6 +629,8 @@ impl CachedPlan {
             .get_or_insert_with(|| PlanCacheParams::collect(&mut self.statement))
             .bind(values)
             .map_err(|_| crate::plan_cache_rebuild::CachedPlanBindFailure::unbound())?;
+        #[cfg(any(test, feature = "test-util"))]
+        STATEMENT_REBUILDS.with(|rebuilds| rebuilds.set(rebuilds.get() + u64::from(ctx.is_some())));
         // Rebuild through the current execute parameters, never the datum
         // cached when the marker-bearing expression was first planned.
         let needs_statement = std::sync::atomic::AtomicBool::new(false);

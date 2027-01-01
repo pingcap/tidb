@@ -517,23 +517,13 @@ mod tests {
 
     #[test]
     fn timestamp_keeps_the_go_numeric_zero_policy_in_strict_mode() {
-        struct Strict;
-        impl Columns for Strict {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
-                None
-            }
-
-            fn truncate_level(&self) -> crate::Level {
-                crate::Level::Error
-            }
-        }
         let error = parse_timestamp(
             &0_i64.to_ne_bytes(),
             EvalType::Int,
             true,
             tidb_datatype::STRICT_FLAGS,
             SessionTimeZone::utc_ref(),
-            &Strict,
+            &tidb_expropt::mock::Context::new(crate::Level::Error),
         )
         .unwrap_err()
         .to_sql_error();

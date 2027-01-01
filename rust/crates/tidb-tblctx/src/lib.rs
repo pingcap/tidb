@@ -186,9 +186,7 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     }
 
     /// The session time zone the statement evaluates in.
-    fn session_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.time_zone()
-    }
+    fn session_zone(&self) -> tidb_datatype::SessionTimeZone;
 
     /// Go `SessionVars.Location()`: the zone a query's row decoders read
     /// stored `TIMESTAMP` values in.

@@ -232,25 +232,6 @@ impl RepairInfo {
     }
 }
 
-/// Go `repairKeyType`: the session-context keys `ADMIN REPAIR TABLE` caches
-/// its target under.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RepairKeyType {
-    /// Go `RepairedTable`.
-    RepairedTable,
-    /// Go `RepairedDatabase`.
-    RepairedDatabase,
-}
-
-impl std::fmt::Display for RepairKeyType {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::RepairedTable => "RepairedTable",
-            Self::RepairedDatabase => "RepairedDatabase",
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

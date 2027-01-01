@@ -15,12 +15,8 @@
 //! Query answers `executor/executor.test` and `planner/core/integration.test`
 //! record, each of which an operator-level port detail had made wrong.
 
-use crate::tests_support::row_text;
+use crate::tests_support::rows;
 use crate::Session;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 /// Go `LogicalApply.PruneColumns` ends at `MergeSchema`: the Apply keeps
 /// every column of both children, which its executor emits. Narrowing its

@@ -93,8 +93,6 @@ pub fn sql_str(value: &str) -> String {
 pub enum GlobalPrivWrite {
     /// `GRANT`.
     Grant,
-    /// `CREATE USER`.
-    CreateUser,
     /// `ALTER USER`.
     AlterUser,
 }
@@ -1074,10 +1072,6 @@ pub trait UserTableExec: AccountSession {
                      Host={host_lit}"
                 ))
             }
-            GlobalPrivWrite::CreateUser => self.run_user_table_write(&format!(
-                "INSERT IGNORE INTO mysql.global_priv (Host, User, Priv) VALUES ({host_lit}, \
-                 {user_lit}, {privilege})"
-            )),
             GlobalPrivWrite::AlterUser => self.run_user_table_write(&format!(
                 "INSERT INTO mysql.global_priv (Host, User, Priv) VALUES ({host_lit}, \
                  {user_lit}, {privilege}) ON DUPLICATE KEY UPDATE Priv = values(Priv)"

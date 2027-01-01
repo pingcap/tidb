@@ -35,12 +35,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::rows;
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 fn one(session: &mut Session, sql: &str) -> String {
     rows(session, sql).remove(0).remove(0)

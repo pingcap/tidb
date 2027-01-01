@@ -1007,15 +1007,10 @@ fn test_watch_timer_retry() {
     runtime.start();
 
     // wait until both watch calls have happened
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while mock_core
+    tidb_goruntime::testify::eventuallyf(|| mock_core
         .watch_calls
         .load(std::sync::atomic::Ordering::SeqCst)
-        < 2
-    {
-        assert!(std::time::Instant::now() < deadline, "wait done timeout");
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+        >= 2, Duration::from_secs(60), Duration::from_millis(1), "wait done timeout");
     runtime.stop();
     drop(normal_tx);
     watched_twice.wait_done(Duration::from_secs(1));
@@ -1153,11 +1148,7 @@ fn test_timer_runtime_loop_panic_recover() {
     runtime.set_retry_loop_wait(1_000_000);
     runtime.start();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while mock_core.on_list.call_count() < 3 {
-        assert!(std::time::Instant::now() < deadline, "wait done timeout");
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(|| mock_core.on_list.call_count() >= 3, Duration::from_secs(5), Duration::from_millis(1), "wait done timeout");
     mock_core.assert_expectations();
 
     // normal stop
@@ -1183,11 +1174,7 @@ fn test_timer_runtime_loop_panic_recover() {
     runtime.set_retry_loop_wait(MINUTE);
     runtime.start();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while mock_core.on_list.call_count() < 1 {
-        assert!(std::time::Instant::now() < deadline, "wait done timeout");
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(|| mock_core.on_list.call_count() >= 1, Duration::from_secs(5), Duration::from_millis(1), "wait done timeout");
     tidb_goruntime::proc::sleep(Duration::from_millis(1));
 
     let stopped = Arc::new(Event::default());

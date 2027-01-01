@@ -16,21 +16,8 @@
 
 use super::create::new_mview_test_kit;
 use super::*;
-
-fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
-    (stack, users, tk)
-}
-
-fn user_session(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, connection_id: u64, user: &str) -> Session {
-    let mut session = stack
-        .factory
-        .open_session(super::super::super::node_fixture::session_context_with_identity(connection_id, log_in(users, user)))
-        .unwrap();
-    must_exec_all(&mut session, &["set tidb_mview_enable = on"]);
-    session
-}
+use super::mview_test_kit;
+use super::user_session;
 
 #[test]
 fn test_materialized_view_refresh_sql_entry() {
@@ -193,11 +180,7 @@ fn test_cancel_materialized_view_refresh_sql() {
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterInsertRefreshHistRunning", "pause");
         let mut tk_refresh = new_mview_test_kit(&stack, 3302);
         let refresh = std::thread::spawn(move || answer(&mut tk_refresh, &format!("refresh materialized view test.mv_cancel {mode}")));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while single_value(&mut tk, "select count(*) from mysql.tidb_mview_refresh_hist where refresh_status='running'") != "1" {
-            assert!(std::time::Instant::now() < deadline, "{mode}: the refresh never reached its running history row");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventuallyf(|| single_value(&mut tk, "select count(*) from mysql.tidb_mview_refresh_hist where refresh_status='running'") == "1", std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), format_args!("{mode}: the refresh never reached its running history row"));
         let job_id = single_value(&mut tk, "select refresh_job_id from mysql.tidb_mview_refresh_hist where refresh_status='running'");
         must_exec_all(&mut tk, &["create user 'refresh_cancel_u'@'%' identified by 'abc'"]);
         let mut tk_cancel = user_session(&stack, &users, 3303, "refresh_cancel_u");

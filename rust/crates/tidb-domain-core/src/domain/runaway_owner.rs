@@ -21,58 +21,11 @@ use std::sync::Arc;
 use tidb_resourcegroup_runaway as runaway;
 
 use super::Domain;
-use crate::sys_session::{DomainSysSession, DomainSysSessionPool};
+use crate::sys_session::DomainSysSessionPool;
 
 /// Go `do.sysSessionPool` as the runaway package runs SQL on it.
-pub(super) struct RunawaySessions(pub(super) Arc<DomainSysSessionPool>);
-
-/// One pooled internal session: Go's `ExecuteInternal` and
-/// `ExecRestrictedSQL(ExecOptionUseCurSession)` both run on it.
-struct RunawaySession<'a>(&'a dyn DomainSysSession);
-
-impl runaway::SqlSession for RunawaySession<'_> {
-    fn get_sql_executor(&self) -> Arc<dyn tidb_sqlexec::SqlExecutor> {
-        self.0.sql_executor()
-    }
-
-    fn get_restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-        self.0.restricted_sql_executor()
-    }
-}
-
-impl runaway::SessionPool for RunawaySessions {
-    fn with_session(&self, body: &mut dyn FnMut(&dyn runaway::SqlSession)) -> Result<(), String> {
-        self.0
-            .with_session(|session| {
-                session.with_session_context(|context| {
-                    body(&RunawaySession(context));
-                    Ok::<(), tidb_syssession::SysSessionError>(())
-                })
-            })
-            .map_err(|error| error.to_string())
-    }
-}
-
-/// Go `do.infoCache`.
-struct RunawayInfoCache(Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>);
-
-impl runaway::InfoCache for RunawayInfoCache {
-    fn table_exists(&self, schema: &str, table: &str) -> bool {
-        self.table_by_name(schema, table).is_some()
-    }
-
-    fn table_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.0.get_latest().table_info_by_name(schema, table).map(|(_, table)| table)
-    }
-}
-
-/// Go `do.ddl`'s `OwnerManager().IsOwner()`.
-struct RunawayDdl(Arc<dyn tidb_ddl::worker::ClusterDdl>);
-
-impl runaway::DdlOwner for RunawayDdl {
-    fn is_owner(&self) -> bool {
-        self.0.is_owner()
-    }
+pub(super) fn runaway_sessions(pool: Arc<DomainSysSessionPool>) -> Arc<runaway::SessionPool> {
+    Arc::new(tidb_syssession::SessionPoolView::<_, dyn tidb_syssession::SessionContext>::new(pool, |context, run| run(context)))
 }
 
 /// Go `do.runawayManager` and its two loops (plus the watch list's cleaner,
@@ -91,17 +44,17 @@ impl RunawayRuntime {
             .server_info()
             .map(|syncer| {
                 let info = syncer.get_local_server_info();
-                tidb_domain::plan_replayer::join_host_port(&info.static_info.ip, info.static_info.port as u64)
+                tidb_go_net::join_host_port(&info.static_info.ip, info.static_info.port as u64)
             })
             .unwrap_or_default();
         let exit = Arc::new(runaway::ExitSignal::default());
         let manager = runaway::Manager::new(
             controller,
             &server_addr,
-            Arc::new(RunawaySessions(domain.advanced_sys_session_pool())),
+            runaway_sessions(domain.advanced_sys_session_pool()),
             Arc::clone(&exit),
-            Arc::new(RunawayInfoCache(Arc::clone(&domain.catalog))),
-            Arc::new(RunawayDdl(Arc::clone(&domain.ddl))),
+            Arc::clone(&domain.catalog),
+            domain.ddl.owner_manager(),
         );
         let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
             tidb_worker_stack::sql_worker_thread(name.to_owned()).spawn(run).expect("runaway thread spawns")

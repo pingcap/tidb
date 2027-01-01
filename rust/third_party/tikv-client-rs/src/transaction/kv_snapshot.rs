@@ -1425,6 +1425,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     }
 
     /// The replica read the snapshot's requests use.
+    #[cfg(test)]
     pub fn replica_read_config(&self) -> ReplicaReadConfig {
         self.read_mu().replica_read_config.clone()
     }

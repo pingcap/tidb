@@ -14,16 +14,13 @@
 
 //! [`PlanBuilder::build_show`]'s plan shapes against Go's `buildShow`.
 
+use super::test_catalog::{Harness, column_names};
 use tidb_ast::Stmt;
-use tidb_sessionctx::StmtContext;
 
 use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceTable;
-use super::PlanBuilder;
-use tidb_planner_core_base::ColumnIdAllocator;
 use crate::common_plans::Plan;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanIdAllocator;
 
 /// A catalog with no tables: the SHOW kinds tested here read none.
 struct NoTables;
@@ -40,40 +37,6 @@ impl TableSource for NoTables {
     fn database_exists(&self, _db_name: &str) -> bool {
         false
     }
-}
-
-struct Harness {
-    catalog: NoTables,
-    ctx: StmtContext,
-    plan_ids: PlanIdAllocator,
-    column_ids: ColumnIdAllocator,
-}
-
-impl Harness {
-    fn new() -> Self {
-        Self {
-            catalog: NoTables,
-            ctx: StmtContext::for_query(),
-            plan_ids: PlanIdAllocator::default(),
-            column_ids: ColumnIdAllocator::new(),
-        }
-    }
-
-    fn builder(&self) -> PlanBuilder<'_, NoTables> {
-        PlanBuilder::new(
-            &self.catalog,
-            &self.ctx,
-            &self.plan_ids,
-            &self.column_ids,
-        )
-    }
-}
-
-fn column_names(plan: &LogicalPlan) -> Vec<String> {
-    plan.output_names()
-        .iter()
-        .map(|name| name.names.column.original.to_string())
-        .collect()
 }
 
 fn parse_show(sql: &str, current_db: &str) -> tidb_ast::ShowStmt {
@@ -114,7 +77,7 @@ fn plan_shape(plan: &LogicalPlan) -> Vec<&'static str> {
 /// bare `LogicalShow` named after the database and pattern.
 #[test]
 fn show_tables_literal_like_is_extracted_not_selected() {
-    let harness = Harness::new();
+    let harness = Harness::new(NoTables);
     let mut builder = harness.builder();
     let plan = builder
         .build_show(&parse_show("show tables like 'T%'", "test"))
@@ -137,7 +100,7 @@ fn show_tables_literal_like_is_extracted_not_selected() {
 /// SHOW VARIABLES sorts on its first column above everything.
 #[test]
 fn show_where_selects_under_a_projection_and_variables_sort() {
-    let harness = Harness::new();
+    let harness = Harness::new(NoTables);
     let mut builder = harness.builder();
     let plan = builder
         .build_show(&parse_show("show variables where variable_name = 'x'", ""))
@@ -151,7 +114,7 @@ fn show_where_selects_under_a_projection_and_variables_sort() {
 /// Go `buildShow`: SHOW WARNINGS has no extractor, so LIKE tests `Level`.
 #[test]
 fn show_warnings_like_is_a_selection_on_the_first_column() {
-    let harness = Harness::new();
+    let harness = Harness::new(NoTables);
     let mut builder = harness.builder();
     let plan = builder
         .build_show(&parse_show("show warnings like 'Note'", ""))
@@ -164,7 +127,7 @@ fn show_warnings_like_is_a_selection_on_the_first_column() {
 /// Go `buildShow`: SHOW TABLES with no database is `ErrNoDB`.
 #[test]
 fn show_tables_without_a_database_is_no_db() {
-    let harness = Harness::new();
+    let harness = Harness::new(NoTables);
     let mut builder = harness.builder();
     let error = builder
         .build_show(&parse_show("show tables", ""))

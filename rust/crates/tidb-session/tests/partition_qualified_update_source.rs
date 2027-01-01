@@ -2,19 +2,10 @@
 //! statement reads, and a new value that fits NO partition fails with Go's
 //! "Table has no partition for value N" (1526) leaving the table unchanged.
 
+use crate::partition_qualified_delete_source::setup;
 use tidb_session::Session;
 
-use crate::support::integer_rows as rows;
-
-fn setup(session: &mut Session) {
-    session
-        .run(
-            "create table t (a int primary key) partition by range (a) \
-             (partition p0 values less than (10), partition p1 values less than (20))",
-        )
-        .unwrap();
-    session.run("insert into t values (1), (2), (11), (12)").unwrap();
-}
+use crate::support::text_rows as rows;
 
 #[test]
 fn qualified_update_spares_other_partitions_and_refuses_escaping_values() {

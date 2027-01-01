@@ -396,7 +396,7 @@ fn compare_row_lexicographic_null_poisoning_rows() {
 /// 28 for (a=3,b=4) (:473-485). Binding failure shape comes from the same
 /// fixture: `1+a` with NO schema reports Unknown column 'a' (:505-512 area),
 /// and `(1+a)*(3+b+c)` stops at the FIRST unknown name `c` — exact per
-/// `SimpleExprError::Build(EvalError::UnknownColumn(_))`.
+/// `SimpleExprError::Build(EvalError::UnknownColumnInClause(..))`.
 ///
 /// Value half narrowing: chunk-backed `EvalInt` rows are unavailable (no
 /// `tidb-chunk` dependency edge), so the numbers are pinned through the

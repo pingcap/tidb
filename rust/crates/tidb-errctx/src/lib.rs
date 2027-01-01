@@ -20,16 +20,12 @@
 //! [`Context`] with its warning-handler wiring, and the `ignore`/`warn` flag
 //! resolution rule.
 //!
-//! Two dependency seams from Go are mirrored locally because only their
-//! interface surface is used here:
-//! - `pkg/util/context.WarnAppender` becomes the [`WarnAppender`] trait (and
-//!   `contextutil.IgnoreWarn` becomes [`IgnoreWarn`]);
-//! - `"pingcap/errors".ErrorGroup` (satisfied by `go.uber.org/multierr`)
-//!   becomes the concrete [`MultiError`], which [`Context::handle_error`]
-//!   detects by downcast exactly where Go type-asserts the interface.
+//! `"pingcap/errors".ErrorGroup` (satisfied by `go.uber.org/multierr`)
+//! becomes the concrete [`MultiError`], which [`Context::handle_error`]
+//! detects by downcast exactly where Go type-asserts the interface.
 //!
 //! Go's `intest.Assert(handler != nil)` nil checks disappear: the handler is
-//! an `Arc<dyn WarnAppender>`, which cannot be null.
+//! an `Arc<dyn WarnAppender + Send + Sync>`, which cannot be null.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -40,6 +36,7 @@ use std::fmt;
 use std::ops::{Index, IndexMut};
 use std::sync::{Arc, LazyLock};
 
+use tidb_context::{WarnAppender, WarnErr, IGNORE_WARN};
 use tidb_terror::{root_cause, TerrorError};
 use tidb_errno::errcode;
 
@@ -180,34 +177,22 @@ impl IndexMut<ErrGroup> for LevelMap {
     }
 }
 
-/// Source `contextutil.WarnAppender`: the capability to add a warning.
-///
-/// Mirrored from `pkg/util/context/warn.go` because `errctx` needs exactly
-/// this interface surface; warning storage, ordering, and caps stay with the
-/// session/statement owner that implements it.
-pub trait WarnAppender: Send + Sync {
-    /// Appends a warning (level `Warning`).
-    fn append_warning(&self, err: SharedError);
-    /// Appends a warning with level `Note`.
-    fn append_note(&self, err: SharedError);
-}
-
-/// Source `contextutil.IgnoreWarn`: discards every warning.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct IgnoreWarn;
-
-impl WarnAppender for IgnoreWarn {
-    fn append_warning(&self, _err: SharedError) {}
-    fn append_note(&self, _err: SharedError) {}
-}
-
 pub use tidb_terror::MultiError;
+
+/// The warning that carries `err`: the terror below its wrappers, else its
+/// message.
+fn warn_err(err: &SharedError) -> WarnErr {
+    match root_cause(err.as_ref()).downcast_ref::<TerrorError>() {
+        Some(terror) => WarnErr::Terror(terror.clone()),
+        None => WarnErr::Message(err.to_string()),
+    }
+}
 
 /// Source `Context`: defines how to handle an error.
 #[derive(Clone)]
 pub struct Context {
     level_map: LevelMap,
-    warn_handler: Arc<dyn WarnAppender>,
+    warn_handler: Arc<dyn WarnAppender + Send + Sync>,
 }
 
 impl fmt::Debug for Context {
@@ -249,12 +234,12 @@ impl Context {
 
     /// Source `AppendWarning`: appends the error as a warning.
     pub fn append_warning(&self, err: SharedError) {
-        self.warn_handler.append_warning(err);
+        self.warn_handler.append_warning(warn_err(&err));
     }
 
     /// Source `AppendNote`: appends the error as a warning with level `Note`.
     pub fn append_note(&self, err: SharedError) {
-        self.warn_handler.append_note(err);
+        self.warn_handler.append_note(warn_err(&err));
     }
 
     /// Source `HandleError`. See [`Self::handle_error_with_alias`] for the
@@ -315,12 +300,12 @@ impl Context {
 
 /// Source `NewContext`: creates an error context to handle the errors and
 /// warnings, starting from the strict zero-valued level map.
-pub fn new_context(handler: Arc<dyn WarnAppender>) -> Context {
+pub fn new_context(handler: Arc<dyn WarnAppender + Send + Sync>) -> Context {
     new_context_with_levels(LevelMap::strict(), handler)
 }
 
 /// Source `NewContextWithLevels`.
-pub fn new_context_with_levels(levels: LevelMap, handler: Arc<dyn WarnAppender>) -> Context {
+pub fn new_context_with_levels(levels: LevelMap, handler: Arc<dyn WarnAppender + Send + Sync>) -> Context {
     Context {
         level_map: levels,
         warn_handler: handler,
@@ -330,7 +315,7 @@ pub fn new_context_with_levels(levels: LevelMap, handler: Arc<dyn WarnAppender>)
 /// Source `StrictNoWarningContext`: returns all errors directly and ignores
 /// all warnings.
 pub static STRICT_NO_WARNING_CONTEXT: LazyLock<Context> =
-    LazyLock::new(|| new_context(Arc::new(IgnoreWarn)));
+    LazyLock::new(|| new_context(Arc::new(IGNORE_WARN)));
 
 /// Source `ResolveErrLevel`: resolves the error level according to the
 /// `ignore` and `warn` flags. `ignore` always wins if both are set.

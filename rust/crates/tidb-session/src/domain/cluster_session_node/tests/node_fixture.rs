@@ -1,31 +1,24 @@
-//! One mock node and one authenticated connection over it: the catalog these
-//! tests plan against, the accounts they authenticate as, and the helpers that
-//! open a connection and read its rows.
-//!
-//! The catalog is *loaded*, never created by a statement, because that is what
-//! the production path does -- `load_catalog_from_cluster` reads a Go TiDB's
-//! `TableInfo`s and the connection's tables are built over them. A second
-//! connection on the same node is what makes a racing writer, or a peer that
-//! must notice a DDL, expressible in SQL rather than in raw keys.
+//! The node these tests run on: Go testkit's mock store and domain with a
+//! database `app`, and sessions whose transactions and requests a test counts
+//! and disturbs. A second session on the same node is a racing writer, or a
+//! peer that must notice a DDL.
 
+use super::super::transactions::{PendingClusterSnapshot, TsFuture, TxnFuture};
 use super::super::*;
-use super::mock_cluster::*;
-use super::mock_seams::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
+use crate::domain::mock_store::MockStoreDomain;
 use crate::domain::resultset_source::ResultSetSource;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
-use tidb_datatype::FieldTypeFlags;
-use tidb_terror::MysqlError;
-use sha1::{Digest, Sha1};
+pub(super) use crate::testkit::scramble;
+use std::any::Any;
 use std::net::SocketAddr;
-use tidb_ast::CiString;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_goruntime::GoString;
-use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_model::column::ColumnInfo as ModelColumnInfo;
-use tidb_model::db::DBInfo;
-use tidb_model::index::{IndexColumn, IndexInfo};
-use tidb_model::{SchemaState, TableInfo};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tidb_datatype::Datum;
+use tidb_kv::kv_storage::Transaction;
+use tidb_kv::storage::StorageError;
+use tidb_store_driver_txn::session_commit_protocol::{CommitHook, SessionTransactionOptions};
+use tidb_terror::MysqlError;
+use tikv_client::proto::kvrpcpb;
 
 pub(super) const ABC_HASH: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
 pub(super) const SALT: [u8; 20] = [7; 20];
@@ -70,453 +63,378 @@ pub(super) fn commit_error_of(error: tikv_client::Error) -> MysqlError {
     tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
 }
 
-/// A commit whose response was lost: Go's `ErrResultUndetermined`.
-pub(super) fn undetermined_cluster_commit_error(_subject: &str) -> MysqlError {
-    commit_error_of(tikv_client::Error::UndeterminedError(Box::new(
-        tikv_client::Error::StringError("commit response lost".to_owned()),
-    )))
+/// The tables of `app`. `hnd` has no primary key, so its row handles come from
+/// Go's `_tidb_rowid`, and a unique index that fails after earlier rows of the
+/// statement are staged; the server picks `ai`'s primary key; `acct` has the
+/// column types of `mysql.user`.
+const TABLES: [&str; 5] = [
+    "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)",
+    "CREATE TABLE g (id BIGINT PRIMARY KEY, grp BIGINT)",
+    "CREATE TABLE hnd (v BIGINT, UNIQUE KEY uv (v))",
+    "CREATE TABLE ai (id BIGINT AUTO_INCREMENT PRIMARY KEY, v BIGINT)",
+    "CREATE TABLE acct (id BIGINT PRIMARY KEY, select_priv ENUM('N','Y'), \
+     table_priv SET('Select','Insert','Update','Grant'))",
+];
+
+/// What a request asked of the store.
+#[derive(Clone, Debug)]
+pub(super) struct Sent {
+    pub(super) kind: &'static str,
+    pub(super) context: kvrpcpb::Context,
 }
 
-/// A `BIGINT AUTO_INCREMENT PRIMARY KEY` column: the one shape whose written
-/// value the server, not the client, decides.
-pub(super) fn auto_increment_column(id: i64, offset: i64, name: &str) -> ModelColumnInfo {
-    let mut field_type = FieldType::new(FieldTypeCode::LongLong);
-    field_type.add_flags(FieldTypeFlags::PRI_KEY | FieldTypeFlags::AUTO_INCREMENT);
-    let mut column = ModelColumnInfo::new(id, name, field_type);
-    column.offset = offset;
-    column
+/// The sessions' transactions over the store, counted, and the failures the
+/// store answers them with.
+#[derive(Default)]
+pub(super) struct Observed {
+    /// Transactions and snapshots that became valid at a timestamp.
+    pub(super) opened: AtomicUsize,
+    /// Timestamp futures requested.
+    pub(super) prepared: AtomicUsize,
+    /// Snapshots at `u64::MAX`, which take no timestamp.
+    pub(super) opened_at_max_ts: AtomicUsize,
+    /// Transactions that committed something.
+    pub(super) publications: AtomicUsize,
+    /// Whether each transaction committed or failed to, kept alive by its
+    /// commit hook, and the snapshots.
+    open: Mutex<Vec<Weak<AtomicBool>>>,
+    snapshots: Mutex<Vec<Weak<dyn ClusterSnapshot>>>,
+    /// The requests the sessions sent.
+    pub(super) sent: Mutex<Vec<Sent>>,
+    /// The `wait_timeout` of each pessimistic lock request.
+    pub(super) lock_waits: Mutex<Vec<i64>>,
+    /// Another session commits a row right after the next (or every)
+    /// transaction took its timestamp.
+    pub(super) race_next_read: AtomicBool,
+    pub(super) race_every_read: AtomicBool,
+    race: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Every prewrite is refused.
+    pub(super) fail_commit: AtomicBool,
+    /// Every prewrite meets a newer version of its key.
+    pub(super) conflict_commit: AtomicBool,
+    /// Every prewrite meets this region error.
+    pub(super) region_error: Mutex<Option<tikv_client::proto::errorpb::Error>>,
+    /// The next timestamp future fails.
+    pub(super) fail_next_prepared_snapshot: AtomicBool,
+    /// This many pessimistic locks meet a newer version.
+    pub(super) retry_pessimistic_locks: AtomicUsize,
 }
 
-pub(super) fn column(id: i64, offset: i64, name: &str, primary: bool) -> ModelColumnInfo {
-    let mut field_type = FieldType::new(FieldTypeCode::LongLong);
-    if primary {
-        field_type.add_flags(FieldTypeFlags::PRI_KEY);
+impl Observed {
+    /// The transactions and snapshots still open.
+    pub(super) fn live(&self) -> usize {
+        // A committed transaction's own cleanup may outlive it.
+        let open = |ended: &Weak<AtomicBool>| ended.upgrade().is_some_and(|ended| !ended.load(Ordering::Acquire));
+        let open = self.open.lock().unwrap().iter().filter(|ended| open(ended)).count();
+        open + self.snapshots.lock().unwrap().iter().filter(|open| open.strong_count() > 0).count()
     }
-    let mut column = ModelColumnInfo::new(id, name, field_type);
-    column.offset = offset;
-    column
-}
 
-/// One column shaped the way `mysql.user`/`mysql.tables_priv` shape theirs:
-/// an `ENUM`/`SET` with its declared element list.
-pub(super) fn named_value_column(
-    id: i64,
-    offset: i64,
-    name: &str,
-    code: FieldTypeCode,
-    elems: &[&str],
-) -> ModelColumnInfo {
-    let mut field_type = FieldType::new(code);
-    field_type.set_elems(
-        elems
-            .iter()
-            .map(|elem| GoString::from(*elem))
-            .collect::<Vec<_>>(),
-    );
-    let mut column = ModelColumnInfo::new(id, name, field_type);
-    column.offset = offset;
-    column
-}
-
-/// `app.t(id BIGINT PRIMARY KEY, v BIGINT)` and
-/// `app.g(id BIGINT PRIMARY KEY, grp BIGINT)`, plus one table mid-DDL the
-/// session must refuse by name, plus `app.acct` -- `mysql.user`'s own
-/// shape, an `ENUM('N','Y')` privilege column beside a `SET` one, which is
-/// what a `SELECT ... FROM mysql.user` has to serve.
-pub(super) fn loaded_catalog() -> SessionExtendedInfoSchema {
-    loaded_catalog_with(Vec::new())
-}
-
-/// [`loaded_catalog`] whose `app` database also holds `extra`.
-pub(super) fn loaded_catalog_with(extra: Vec<TableInfo>) -> SessionExtendedInfoSchema {
-    let acct = TableInfo {
-        id: 104,
-        name: CiString::new("acct"),
-        columns: vec![
-            column(1, 0, "id", true),
-            named_value_column(2, 1, "select_priv", FieldTypeCode::Enum, &["N", "Y"]),
-            named_value_column(
-                3,
-                2,
-                "table_priv",
-                FieldTypeCode::Set,
-                &["Select", "Insert", "Update", "Grant"],
-            ),
-        ]
-        .into(),
-        pk_is_handle: true,
-        state: SchemaState::PUBLIC,
-        ..TableInfo::default()
-    };
-    let t = TableInfo {
-        id: 101,
-        name: CiString::new("t"),
-        columns: vec![column(1, 0, "id", true), column(2, 1, "v", false)].into(),
-        pk_is_handle: true,
-        state: SchemaState::PUBLIC,
-        ..TableInfo::default()
-    };
-    let g = TableInfo {
-        id: 102,
-        name: CiString::new("g"),
-        columns: vec![column(1, 0, "id", true), column(2, 1, "grp", false)].into(),
-        pk_is_handle: true,
-        state: SchemaState::PUBLIC,
-        ..TableInfo::default()
-    };
-    // `app.hnd(v BIGINT UNIQUE)`: no primary key, so its row handles come
-    // from `TableCommon`'s own `next_handle` counter (Go's `_tidb_rowid`)
-    // rather than from a column, and the unique index gives a failure that
-    // lands AFTER earlier rows of the same statement are already staged.
-    // Both are what the rollback tests below need.
-    let hnd = TableInfo {
-        id: 105,
-        name: CiString::new("hnd"),
-        columns: vec![column(1, 0, "v", false)].into(),
-        indices: vec![IndexInfo {
-            id: 1,
-            name: CiString::new("uv"),
-            table: CiString::new("hnd"),
-            columns: vec![IndexColumn {
-                name: CiString::new("v"),
-                offset: 0,
-                length: -1,
-                ..IndexColumn::default()
-            }]
-            .into(),
-            unique: true,
-            state: SchemaState::PUBLIC,
-            ..IndexInfo::default()
-        }]
-        .into(),
-        state: SchemaState::PUBLIC,
-        ..TableInfo::default()
-    };
-    // `app.ai(id BIGINT AUTO_INCREMENT PRIMARY KEY, v BIGINT)`: the one table
-    // whose primary key the SERVER picks, so a statement that runs twice can
-    // write a different row the second time without the client's SQL changing
-    // a character. That is what the auto-increment retry cases need.
-    let ai = TableInfo {
-        id: 106,
-        name: CiString::new("ai"),
-        columns: vec![auto_increment_column(1, 0, "id"), column(2, 1, "v", false)].into(),
-        pk_is_handle: true,
-        state: SchemaState::PUBLIC,
-        ..TableInfo::default()
-    };
-    let pending = TableInfo {
-        id: 103,
-        name: CiString::new("t_pending"),
-        columns: vec![column(1, 0, "id", false)].into(),
-        state: SchemaState::NONE,
-        ..TableInfo::default()
-    };
-    // A group another TiDB created, as meta's ResourceGroups hash holds it.
-    SessionExtendedInfoSchema::init_with_db_infos(
-        vec![tidb_model::GoShared::new(DBInfo {
-            id: 5,
-            name: CiString::new("app"),
-            deprecated_tables: [t, g, pending, acct, hnd, ai].into_iter().chain(extra).collect::<Vec<_>>().into(),
-            ..DBInfo::default()
-        })],
-        Vec::new(),
-        vec![tidb_model::ResourceGroupInfo {
-            settings: Some(Box::new(tidb_model::ResourceGroupSettings {
-                ru_rate: 100,
-                ..tidb_model::ResourceGroupSettings::new()
-            })),
-            id: 90,
-            name: CiString::new("batch"),
-            state: tidb_model::SchemaState::PUBLIC,
-        }],
-        11,
-    )
-}
-
-pub(super) fn scramble(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut hasher = Sha1::new();
-    hasher.update(salt);
-    hasher.update(stage_two);
-    let challenge = hasher.finalize();
-    let mut response = [0; 20];
-    for ((destination, stage_one), challenge) in response
-        .iter_mut()
-        .zip(stage_one.iter())
-        .zip(challenge.iter())
-    {
-        *destination = stage_one ^ challenge;
+    /// A transaction or snapshot took its timestamp.
+    fn valid(&self) {
+        self.opened.fetch_add(1, Ordering::AcqRel);
+        if self.race_every_read.load(Ordering::Acquire) || self.race_next_read.swap(false, Ordering::AcqRel) {
+            self.race.get().expect("the node has another session")();
+        }
     }
-    response
+
+    fn snapshot(&self, snapshot: Arc<dyn ClusterSnapshot>) -> Arc<dyn ClusterSnapshot> {
+        self.snapshots.lock().unwrap().push(Arc::downgrade(&snapshot));
+        snapshot
+    }
+
+    /// Go `mockstore.WithClientHijacker`: records the sessions' requests, and
+    /// answers the ones a test wants to fail.
+    fn hijack(&self, request: &dyn tikv_client::tikv::Request) -> Option<tikv_client::Result<Box<dyn Any>>> {
+        let any = request.as_any();
+        let sent = |kind, context: &Option<kvrpcpb::Context>| {
+            let context = context.clone().unwrap_or_default();
+            if context.request_source.contains("external") {
+                self.sent.lock().unwrap().push(Sent { kind, context });
+                return true;
+            }
+            false
+        };
+        if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+            sent("get", &request.context);
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+            sent("batch get", &request.context);
+        } else if let Some(request) = any.downcast_ref::<tikv_client::proto::coprocessor::Request>() {
+            sent("cop", &request.context);
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+            if !sent("prewrite", &request.context) {
+                return None;
+            }
+            if let Some(region_error) = self.region_error.lock().unwrap().clone() {
+                let region_error = Some(Box::new(region_error));
+                return Some(Ok(Box::new(kvrpcpb::PrewriteResponse { region_error, ..Default::default() })));
+            }
+            if self.conflict_commit.load(Ordering::Acquire) {
+                let conflict = Some(kvrpcpb::WriteConflict {
+                    start_ts: request.start_version,
+                    key: request.mutations[0].key.clone(),
+                    primary: request.primary_lock.clone(),
+                    reason: kvrpcpb::write_conflict::Reason::Optimistic as i32,
+                    ..Default::default()
+                });
+                let errors = vec![kvrpcpb::KeyError { conflict, ..Default::default() }];
+                return Some(Ok(Box::new(kvrpcpb::PrewriteResponse { errors, ..Default::default() })));
+            }
+            if self.fail_commit.load(Ordering::Acquire) {
+                let errors = vec![kvrpcpb::KeyError {
+                    abort: "the store refused this prewrite".to_owned(),
+                    ..Default::default()
+                }];
+                return Some(Ok(Box::new(kvrpcpb::PrewriteResponse { errors, ..Default::default() })));
+            }
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::CommitRequest>() {
+            sent("commit", &request.context);
+        } else if let Some(request) = any.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+            if !sent("lock", &request.context) {
+                return None;
+            }
+            self.lock_waits.lock().unwrap().push(request.wait_timeout);
+            let left = |left: usize| left.checked_sub(1);
+            if self.retry_pessimistic_locks.try_update(Ordering::AcqRel, Ordering::Acquire, left).is_ok() {
+                let conflict = Some(kvrpcpb::WriteConflict {
+                    start_ts: request.start_version,
+                    key: request.mutations[0].key.clone(),
+                    primary: request.primary_lock.clone(),
+                    reason: kvrpcpb::write_conflict::Reason::PessimisticRetry as i32,
+                    ..Default::default()
+                });
+                let errors = vec![kvrpcpb::KeyError { conflict, ..Default::default() }];
+                return Some(Ok(Box::new(kvrpcpb::PessimisticLockResponse { errors, ..Default::default() })));
+            }
+        }
+        None
+    }
 }
 
-/// One mock node: the committed rows, the published catalog, and a DDL
-/// executor that refuses every DDL, all shared by every connection opened
-/// on it.
+/// The domain's transactions, observed.
+pub(super) struct ObservedTransactions {
+    pub(super) store: Arc<dyn ClusterTransactions>,
+    pub(super) observed: Arc<Observed>,
+}
+
+struct ObservedSnapshot {
+    future: Box<dyn PendingClusterSnapshot>,
+    observed: Arc<Observed>,
+    fails: bool,
+}
+
+impl PendingClusterSnapshot for ObservedSnapshot {
+    fn wait(self: Box<Self>) -> Result<Arc<dyn ClusterSnapshot>, String> {
+        if self.fails {
+            return Err("the timestamp request failed".to_owned());
+        }
+        let snapshot = self.future.wait()?;
+        self.observed.valid();
+        Ok(self.observed.snapshot(snapshot))
+    }
+}
+
+struct ObservedFuture {
+    future: Box<dyn TxnFuture>,
+    observed: Arc<Observed>,
+}
+
+impl TxnFuture for ObservedFuture {
+    fn wait(self: Box<Self>, mut options: SessionTransactionOptions) -> Result<Box<dyn Transaction>, StorageError> {
+        // The transaction owns its commit hook until it ends.
+        let (hook, observed) = (options.commit_hook.take(), Arc::clone(&self.observed));
+        let ended = Arc::new(AtomicBool::new(false));
+        self.observed.open.lock().unwrap().push(Arc::downgrade(&ended));
+        options.commit_hook = Some(CommitHook(Arc::new(move |info, error| {
+            ended.store(true, Ordering::Release);
+            if error.is_none() {
+                observed.publications.fetch_add(1, Ordering::AcqRel);
+            }
+            if let Some(hook) = &hook {
+                (hook.0)(info, error);
+            }
+        })));
+        let transaction = self.future.wait(options)?;
+        self.observed.valid();
+        Ok(transaction)
+    }
+}
+
+impl ClusterTransactions for ObservedTransactions {
+    fn store(&self) -> &dyn tidb_kv::kv_storage::Storage {
+        self.store.store()
+    }
+
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.store.kv_storage()
+    }
+
+    fn prepare_snapshot(
+        &self,
+        resource_group: &str,
+        low_resolution: bool,
+    ) -> Result<Box<dyn PendingClusterSnapshot>, String> {
+        self.observed.prepared.fetch_add(1, Ordering::AcqRel);
+        Ok(Box::new(ObservedSnapshot {
+            future: self.store.prepare_snapshot(resource_group, low_resolution)?,
+            observed: Arc::clone(&self.observed),
+            fails: self.observed.fail_next_prepared_snapshot.swap(false, Ordering::AcqRel),
+        }))
+    }
+
+    fn open_snapshot(&self, resource_group: &str) -> Result<Arc<dyn ClusterSnapshot>, String> {
+        let snapshot = self.store.open_snapshot(resource_group)?;
+        self.observed.valid();
+        Ok(self.observed.snapshot(snapshot))
+    }
+
+    fn open_max_ts_snapshot(&self, resource_group: &str) -> Result<Arc<dyn ClusterSnapshot>, String> {
+        self.observed.opened_at_max_ts.fetch_add(1, Ordering::AcqRel);
+        Ok(self.observed.snapshot(self.store.open_max_ts_snapshot(resource_group)?))
+    }
+
+    fn prepare_ts_future(
+        &self,
+        future: TsFuture,
+        resource_group: &str,
+        pessimistic: bool,
+        pipelined: Option<tikv_client::PipelinedTxnOptions>,
+    ) -> Box<dyn TxnFuture> {
+        self.observed.prepared.fetch_add(1, Ordering::AcqRel);
+        Box::new(ObservedFuture {
+            future: self.store.prepare_ts_future(future, resource_group, pessimistic, pipelined),
+            observed: Arc::clone(&self.observed),
+        })
+    }
+}
+
+/// The store's domain, and what its sessions did.
 pub(super) struct MockNode {
-    pub(super) cluster: Arc<MockCluster>,
-    pub(super) catalog: Arc<InfoCache>,
-    pub(super) ddl: Arc<MockDdl>,
-    pub(super) accounts: Arc<MockAccountWriter>,
-    pub(super) sysvars: Arc<MockSysvarWriter>,
-    /// The session factories its connections came from, alive as long as
-    /// the node: Go's domain owns the internal-session pool its restricted
-    /// SQL draws from for its whole life.
-    pub(super) factories: tidb_goruntime::sync::Mutex<Vec<Arc<Domain>>>,
-    /// The node's auto-id registry, which every connection's table
-    /// allocates through.
-    pub(super) auto_ids: Arc<tidb_table::table_from_meta::LocalTableAutoIds>,
+    pub(super) domain: Arc<MockStoreDomain>,
+    pub(super) cluster: Arc<Observed>,
+    /// A session of its own that sets up what a test needs.
+    root: Mutex<Session>,
 }
 
-impl MockNode {
-    /// Keeps `factory` alive for the node's lifetime.
-    pub(super) fn keep(&self, factory: &Arc<Domain>) {
-        self.factories
-            .lock()
-            .expect("factories")
-            .push(Arc::clone(factory));
-    }
-}
-
-/// The node IS its committed store as far as an assertion is concerned, so
-/// a test that only cares about rows and timestamps reads them directly.
 impl std::ops::Deref for MockNode {
-    type Target = MockCluster;
+    type Target = Observed;
 
-    fn deref(&self) -> &Self::Target {
+    fn deref(&self) -> &Observed {
         &self.cluster
     }
 }
 
 impl MockNode {
-    /// Go's mock store answers the node's DAGs with unistore's coprocessor
-    /// over the snapshot each request reads.
-    pub(super) fn coprocessor(&self) -> Arc<dyn tidb_kv::Client> {
-        let cluster = Arc::clone(&self.cluster);
-        Arc::new(tidb_store_driver_txn::cluster_storage_test_util::UnistoreCoprocessor::new(move |start_ts| {
-            cluster.rows_at(start_ts).into_iter().collect()
-        }))
-    }
-
+    /// A node with the tables of `app`.
     pub(super) fn start() -> Self {
-        Self::over(loaded_catalog())
+        Self::with_tables(&[])
     }
 
-    /// A node whose published catalog is `loaded`, as the store's meta
-    /// holds it.
-    pub(super) fn over(loaded: SessionExtendedInfoSchema) -> Self {
-        let catalog = Arc::new(InfoCache::new(loaded));
-        Self {
-            cluster: Arc::new(MockCluster::default()),
-            ddl: Arc::new(MockDdl::new()),
-            accounts: Arc::new(MockAccountWriter::new()),
-            sysvars: Arc::new(MockSysvarWriter::new()),
-            catalog,
-            factories: tidb_goruntime::sync::Mutex::default(),
-            auto_ids: Arc::default(),
+    /// [`Self::start`] with the tables `creates` make in `app` as well.
+    pub(super) fn with_tables(creates: &[&str]) -> Self {
+        Self::over(MockStoreDomain::create().expect("the mock store starts"), creates)
+    }
+
+    /// [`Self::start`] on three stores, each with a replica of every region.
+    pub(super) fn with_replicas() -> Self {
+        let mut options = tidb_ddl::embedded_store::MockOptions::default();
+        options.tikv_stores = 3;
+        let lease = std::time::Duration::from_millis(500);
+        Self::over(MockStoreDomain::create_with_options(lease, &options).expect("the mock store starts"), &[])
+    }
+
+    fn over(domain: Arc<MockStoreDomain>, creates: &[&str]) -> Self {
+        let mut root = domain.new_session().expect("a session opens");
+        for sql in ["CREATE DATABASE app", "USE app"].iter().chain(&TABLES).chain(creates) {
+            rows(&mut root, sql);
+        }
+        let writer = Mutex::new(domain.new_session().expect("a session opens"));
+        let cluster = Arc::new(Observed::default());
+        let race = Box::new(move || commit_from_another_session(&writer.lock().unwrap()));
+        assert!(cluster.race.set(race).is_ok());
+        let observed = Arc::downgrade(&cluster);
+        domain.stack().rpc.set_client_hijacker(Some(Arc::new(move |_, request| {
+            observed.upgrade()?.hijack(request)
+        })));
+        Self { domain, cluster, root: Mutex::new(root) }
+    }
+
+    pub(super) fn factory(&self) -> &Arc<Domain> {
+        self.domain.factory()
+    }
+
+    /// Runs `sql` in a root session that is not observed.
+    pub(super) fn root(&self, sql: &str) -> Vec<Vec<Datum>> {
+        rows(&mut self.root.lock().unwrap(), sql)
+    }
+
+    /// The committed rows of `app`.
+    pub(super) fn rows(&self) -> usize {
+        let count = |table| match self.root(&format!("SELECT COUNT(*) FROM app.{table}"))[0][0] {
+            Datum::Int(count) => usize::try_from(count).unwrap(),
+            ref other => panic!("{other:?}"),
+        };
+        ["t", "g", "hnd", "ai", "acct"].map(count).iter().sum()
+    }
+
+    /// A session of `context` whose transactions the node observes.
+    pub(super) fn open(&self, context: SessionContext) -> Session {
+        let transactions = Arc::new(ObservedTransactions {
+            store: Arc::clone(&self.factory().transactions),
+            observed: Arc::clone(&self.cluster),
+        });
+        let mut session = self.factory().open_session_over(context, transactions).expect("the session opens");
+        session.node.as_mut().expect("a session on the store").store = Some(Arc::clone(&self.domain));
+        session
+    }
+
+    /// A session of the account `user`, connected without a password.
+    pub(super) fn open_as(&self, connection_id: u64, user: &str) -> Session {
+        let identity = ConfiguredUserStore::from_accounts(self.factory().privileges.clone())
+            .authenticate_native(user, "127.0.0.1", &SALT, &[])
+            .expect("the account authenticates");
+        self.open(session_context_with_identity(connection_id, identity))
+    }
+}
+
+/// Another session commits the first row of `app` again, unchanged: a newer
+/// version of its key, and a row the retried statement can read.
+fn commit_from_another_session(session: &Session) {
+    let schema = session.node().latest_info_schema();
+    let prefixes = ["t", "g", "hnd", "ai"].map(|table| {
+        let table = schema.table_by_name("app", table).expect("the table exists");
+        tidb_tablecodec::table_key::gen_table_record_prefix(table.meta().read().id)
+    });
+    let store = session.node().transactions.kv_storage();
+    let version = store.current_version().expect("a timestamp");
+    let snapshot = store.get_snapshot(version);
+    for prefix in prefixes {
+        let end = tidb_kv::Key::from(prefix.clone()).prefix_next();
+        let row = snapshot.scan(&prefix.into(), &end, Some(1)).expect("the store answers");
+        if let Some((key, value)) = row.into_iter().next() {
+            session.node().put_key_for_test(&key, &value).expect("the racing commit lands");
+            return;
         }
     }
 }
 
-/// The public table a `CREATE TABLE` in `schema` defines.
-pub(super) fn created_table(schema: &str, sql: &str, id: i64) -> TableInfo {
-    let statement = tidb_parser::parse(sql).expect("fixture CREATE TABLE parses");
-    let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {sql}") };
-    let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE: {sql}") };
-    let mut info = tidb_ddl_build::create_table::build_table_info_with_stmt(
-        &tidb_metabuild::Context::default(),
-        create,
-        None,
-        schema,
-        "utf8mb4",
-        "utf8mb4_bin",
-        None,
-        false,
-    )
-    .expect("fixture CREATE TABLE builds");
-    info.id = id;
-    info.state = SchemaState::PUBLIC;
-    info
-}
-
-/// One connection over a mock node whose `app` database also holds the
-/// tables `creates` define -- built by Go's `buildTableInfoWithStmt` and
-/// published as a `CREATE TABLE` job would: the fixture for a test whose
-/// subject is not the DDL itself.
-pub(super) fn open_session_with_tables(creates: &[&str]) -> (Session, MockNode) {
-    let tables = creates
-        .iter()
-        .enumerate()
-        .map(|(offset, sql)| created_table("app", sql, 300 + offset as i64))
-        .collect();
-    let node = MockNode::over(loaded_catalog_with(tables));
-    let session = open_session_on(&node);
-    (session, node)
-}
-
-/// One authenticated connection over a fresh mock node, plus the node the
-/// test inspects.
+/// A session in `app` over a fresh node.
 pub(super) fn open_session() -> (Session, MockNode) {
-    let node = MockNode::start();
+    open_session_with_tables(&[])
+}
+
+/// [`open_session`] on a node with the tables `creates` make as well.
+pub(super) fn open_session_with_tables(creates: &[&str]) -> (Session, MockNode) {
+    let node = MockNode::with_tables(creates);
     let session = open_session_on(&node);
     (session, node)
 }
 
-/// A second connection to the same mock node, which is what makes a racing
-/// writer -- or a peer that must notice a DDL -- expressible in SQL rather
-/// than in raw keys.
+/// A session of root in `app`.
 pub(super) fn open_session_on(node: &MockNode) -> Session {
-    open_session_on_with_seams(
-        node,
-        Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
-        Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-        Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
-    )
-}
-
-/// Opens the same production cluster factory with a caller-supplied login
-/// verdict. Privilege tests use this to distinguish a normal low-privilege
-/// identity from one admitted by skip-grant-table without bypassing the
-/// factory that carries that verdict into `Session`.
-pub(super) fn open_session_on_with_context(node: &MockNode, context: SessionContext) -> Session {
-    open_session_on_with_context_and_seams(
-        node,
-        Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
-        Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-        Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
-        context,
-    )
-}
-
-/// Opens a connection with an injected catalog writer, so error-path tests can
-/// drive the same DDL route without constructing a real TiKV authority.
-pub(super) fn open_session_on_with_ddl(node: &MockNode, ddl: Arc<dyn ClusterDdl>) -> Session {
-    open_session_on_with_seams(
-        node,
-        ddl,
-        Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-        Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
-    )
-}
-
-pub(super) fn open_session_on_with_sysvars(
-    node: &MockNode,
-    sysvars: Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-) -> Session {
-    open_session_on_with_seams(
-        node,
-        Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
-        Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        sysvars,
-        Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
-    )
-}
-
-pub(super) fn open_session_on_with_analyze(
-    node: &MockNode,
-    analyze: Arc<dyn ClusterAnalyze>,
-) -> Session {
-    open_session_on_with_seams(
-        node,
-        Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
-        Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-        analyze,
-    )
-}
-
-fn open_session_on_with_seams(
-    node: &MockNode,
-    ddl: Arc<dyn ClusterDdl>,
-    accounts: Arc<dyn ClusterAccountWriter>,
-    sysvars: Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-    analyze: Arc<dyn ClusterAnalyze>,
-) -> Session {
-    let mut session = open_session_on_with_context_and_seams(
-        node,
-        ddl,
-        accounts,
-        sysvars,
-        analyze,
-        session_context(1),
-    );
-    // The catalog is loaded, not created here: `USE` is how a connection
-    // reaches it, exactly as it does over the wire.
+    static CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut session = node.open(session_context(CONNECTION.fetch_add(1, Ordering::Relaxed)));
+    session.node_conn().execute_write("USE app").expect("USE app");
     session
-        .node_conn()
-        .execute_write("USE app")
-        .expect("USE app");
-    session
-}
-
-fn open_session_on_with_context_and_seams(
-    node: &MockNode,
-    ddl: Arc<dyn ClusterDdl>,
-    accounts: Arc<dyn ClusterAccountWriter>,
-    sysvars: Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-    analyze: Arc<dyn ClusterAnalyze>,
-    context: SessionContext,
-) -> Session {
-    open_session_on_with_context_and_seams_and_usage(
-        node, ddl, accounts, sysvars, analyze, context,
-    )
-    .0
-}
-
-pub(super) fn open_session_on_with_usage(
-    node: &MockNode,
-) -> (Session, Arc<tidb_stats_handle_usage::StatsUsageHandle>) {
-    let (mut session, usage) = open_session_on_with_context_and_seams_and_usage(
-        node,
-        Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
-        Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-        Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
-        session_context(1),
-    );
-    session
-        .node_conn()
-        .execute_write("USE app")
-        .expect("USE app");
-    (session, usage)
-}
-
-fn open_session_on_with_context_and_seams_and_usage(
-    node: &MockNode,
-    ddl: Arc<dyn ClusterDdl>,
-    accounts: Arc<dyn ClusterAccountWriter>,
-    sysvars: Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-    analyze: Arc<dyn ClusterAnalyze>,
-    context: SessionContext,
-) -> (Session, Arc<tidb_stats_handle_usage::StatsUsageHandle>) {
-    let factory = Domain::new(
-        Arc::new(MockTransactions(Arc::clone(&node.cluster))),
-        ddl,
-        accounts,
-        sysvars,
-        Arc::clone(&node.catalog),
-        node.accounts.live.clone(),
-        node.sysvars.live.clone(),
-        Arc::new(
-            SharedStats::new(tidb_stats_handle_syncload::stats_watch::StatsSnapshot::new())
-                .expect("statistics cache"),
-        ),
-        Arc::clone(&node.auto_ids) as _,
-        crate::domain::cluster_session_node::open_pool_session,
-    )
-    .with_kv_client(node.coprocessor())
-    .shared();
-    crate::domain::cluster_session_node::NodeServices::new(analyze).bind(&factory);
-    node.keep(&factory);
-    let usage = Arc::clone(&factory.stats_usage);
-    let session = factory
-        .open_session(context)
-        .expect("the cluster session opens");
-    (session, usage)
 }
 
 pub(super) fn session_context(connection_id: u64) -> SessionContext {

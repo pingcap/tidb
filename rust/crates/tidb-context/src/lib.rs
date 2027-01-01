@@ -37,9 +37,9 @@ pub use shared_list::SharedList;
 
 pub use plancache::{PlanCacheTracker, PlanCacheType, RangeFallbackHandler};
 pub use warn::{
-    new_func_warn_appender_for_test, ConversionWarningAppender, IgnoreConversionWarnings, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr,
+    new_func_warn_appender_for_test, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr,
     WarnHandler, WarnHandlerExt, IGNORE_WARN, WARN_LEVEL_ERROR, WARN_LEVEL_NOTE,
-    WARN_LEVEL_WARNING, IGNORE_CONVERSION_WARNINGS,
+    WARN_LEVEL_WARNING,
 };
 
 use std::any::Any;

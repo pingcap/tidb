@@ -232,7 +232,7 @@ pub(crate) fn filter_nodes_with_enough_slots(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use tidb_dxf::{ManagedNode, TaskBase, NORMAL_PRIORITY};
@@ -241,7 +241,7 @@ mod tests {
     use crate::mock::MockTaskManager;
     use crate::NodeManager;
 
-    fn slots(entries: &[(&str, isize)]) -> HashMap<String, isize> {
+    pub(crate) fn slots(entries: &[(&str, isize)]) -> HashMap<String, isize> {
         entries.iter().map(|(id, n)| ((*id).to_owned(), *n)).collect()
     }
 

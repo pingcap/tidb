@@ -34,8 +34,6 @@
 //!   serializes backup metafiles — entirely outside this package's subject.
 //!   `ProgressRangeTree` only ever calls `Send(files, AppendDataFile)` on it,
 //!   so it is narrowed to the one-method [`MetaWriter`] trait object.
-//!   `metautil.ChecksumStats` is a flat three-`uint64` struct and is declared
-//!   locally as [`ChecksumStats`].
 //! - `GetIncompleteRange`/`GetIncompleteRanges` return generated
 //!   `tidb_proto::kvrpcpb::KeyRange` values, matching Go's RPC boundary. The
 //!   distinct local [`KeyRange`] remains the algebra/logging type Go defines.
@@ -54,6 +52,6 @@ pub mod rtree;
 
 pub use logging::zap_ranges;
 pub use rtree::{
-    needs_merge, ChecksumStats, KeyRange, MetaWriter, ProgressRange, ProgressRangeRef,
+    needs_merge, KeyRange, MetaWriter, ProgressRange, ProgressRangeRef,
     ProgressRangeTree, Range, RangeStats, RangeStatsTree, RangeTree, RtreeError,
 };

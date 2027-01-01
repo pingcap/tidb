@@ -23,7 +23,8 @@
 //! transactions, and the next plan reads its [`ReorgOutcome`] -- Go's
 //! `reorgCtx.doneCh` -- from the job's in-memory schema state.
 
-use super::executor_alter::{Executor, ExecutorResult};
+use tidb_meta::element::Element;
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -178,10 +179,8 @@ pub enum ReorgStageRequest {
 /// One `mysql.tidb_ddl_reorg` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReorgHandle {
-    /// `ele_id`.
-    pub element_id: i64,
-    /// `ele_type`.
-    pub element_type: Vec<u8>,
+    /// `ele_id` and `ele_type`.
+    pub element: Element,
     /// `start_key`.
     pub start_key: Vec<u8>,
     /// `end_key`.
@@ -496,7 +495,7 @@ pub(super) fn modify_index_args(arg: tidb_model::IndexArg, op_type: tidb_model::
     })))
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateIndex` / `createIndex`.
     pub(crate) fn create_index(&mut self, statement: &CreateIndexStmt) -> ExecutorResult {
         // Go `checkCreateIndexGrammar` / `checkConstraintGrammar` in the
@@ -1391,8 +1390,7 @@ pub(super) fn on_create_columnar_index(
             let indexes = [index];
             if active.job.is_cancelling() {
                 let error = DdlPlanError::from(
-                    tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                        .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+                    tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
                 );
                 return rollback_add_index_step(txn, active, &mut info, &indexes, error);
             }
@@ -2355,8 +2353,7 @@ pub(super) fn rollingback_add_index(
         return Err(cancelled_ddl_job(active));
     }
     let error = DdlPlanError::from(
-        tidb_dbterror::ERR_CANCELLED_DDL_JOB
-            .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+        tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
     );
     rollback_add_index_step(txn, active, &mut info, &indexes, error)
 }
@@ -2393,8 +2390,7 @@ pub(super) fn find_ddl_reorg_handle(
         .map_err(DdlPlanError::from_mysql_error)?
         .first()
         .map(|row| ReorgHandle {
-            element_id: row[0].get_int64(),
-            element_type: row[1].go_bytes().to_vec(),
+            element: Element { id: row[0].get_int64(), type_key: row[1].go_bytes().to_vec() },
             start_key: row[2].go_bytes().to_vec(),
             end_key: adjust_end_key_across_version(&active.job, row[3].go_bytes().to_vec()),
             physical_id: row[4].get_int64(),

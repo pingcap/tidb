@@ -15,24 +15,13 @@
 //! Direct obligations from `pkg/types/context_test.go` plus the declared
 //! BinaryLiteral consumer integration.
 
-use tidb_goruntime::sync::Mutex;
-
 use tidb_datatype::{parse_hex_str, ConversionContext, ConversionFlags, ConversionLocation, DEFAULT_STATEMENT_FLAGS, STRICT_FLAGS};
-use tidb_context::ConversionWarningAppender;
+use tidb_context::{StaticWarnHandler, WarnErr, WarnHandler, WarnHandlerExt};
 use tidb_terror::{TerrorClass, TerrorError};
-
-#[derive(Default)]
-struct WarningStore(Mutex<Vec<TerrorError>>);
-
-impl ConversionWarningAppender for WarningStore {
-    fn append_conversion_warning(&self, warning: TerrorError) {
-        self.0.lock().unwrap().push(warning);
-    }
-}
 
 #[test]
 fn test_with_new_flags() {
-    let warnings = WarningStore::default();
+    let warnings = StaticWarnHandler::default();
     let context = ConversionContext::new(
         STRICT_FLAGS.with_skip_ascii_check(true),
         ConversionLocation::UTC,
@@ -119,7 +108,7 @@ fn remaining_source_flags_and_context_accessors_are_exact() {
         ConversionFlags::ALLOW_NEGATIVE_TO_UNSIGNED | ConversionFlags::IGNORE_ZERO_DATE_ERR
     );
 
-    let warnings = WarningStore::default();
+    let warnings = StaticWarnHandler::default();
     let context = ConversionContext::new(flags, ConversionLocation::UTC, &warnings);
     let shanghai = context.with_location(ConversionLocation::named("Asia/Shanghai"));
     assert_eq!(context.location().name(), "UTC");
@@ -142,7 +131,7 @@ fn binary_literal_uses_context_warning_and_shared_terror_identity() {
         "Truncated incorrect BINARY value: '0x1010ffff8080ff12ff'"
     );
 
-    let warnings = WarningStore::default();
+    let warnings = StaticWarnHandler::default();
     let warning_context = ConversionContext::new(
         STRICT_FLAGS.with_truncate_as_warning(true),
         ConversionLocation::UTC,
@@ -150,23 +139,21 @@ fn binary_literal_uses_context_warning_and_shared_terror_identity() {
     );
     let (_, error) = literal.to_int_with_context(&warning_context);
     assert!(error.is_none());
-    let retained = warnings.0.lock().unwrap();
+    let retained = warnings.get_warnings();
     assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0].rfc_code(), "types:1292");
-    drop(retained);
+    assert!(matches!(&retained[0].err, WarnErr::Terror(error) if error.rfc_code() == "types:1292"));
 
     let ignore_context =
         warning_context.with_flags(warning_context.flags().with_ignore_truncate_err(true));
     let (_, error) = literal.to_int_with_context(&ignore_context);
     assert!(error.is_none());
-    assert_eq!(warnings.0.lock().unwrap().len(), 1, "ignore wins");
+    assert_eq!(warnings.warning_count(), 1, "ignore wins");
 }
 
 /// Go's `StaticWarnHandler` is the `WarnAppender` a `types.Context` appends
 /// its conversion warnings to.
 #[test]
 fn static_warn_handler_is_the_conversion_context_sink() {
-    use tidb_context::{StaticWarnHandler, WarnHandlerExt};
     use tidb_terror::{TerrorClass, TerrorCode};
     let warnings = StaticWarnHandler::new(0);
     let context = ConversionContext::new(

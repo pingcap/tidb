@@ -15,10 +15,8 @@
 //! Go `pkg/executor/calc_found_rows.go`.
 
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_expr::schema::Schema;
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 
 use crate::physical_cte::SharedCteProducer;
 
@@ -27,7 +25,7 @@ use crate::physical_cte::SharedCteProducer;
 /// Deferring count until EOF avoids delaying the first result row and does
 /// not publish a total for an error or an early close.
 pub struct CalcFoundRowsExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     data: Box<dyn Executor>,
     count: Box<dyn Executor>,
     /// Go `StmtCtx.CTEStorageMap`'s producers, which
@@ -43,7 +41,7 @@ pub struct CalcFoundRowsExec {
 impl CalcFoundRowsExec {
     /// Go `executorBuilder.buildCalcFoundRows`' executor.
     pub(crate) fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         data: Box<dyn Executor>,
         count: Box<dyn Executor>,
         cte_producers: Vec<SharedCteProducer>,
@@ -140,23 +138,7 @@ impl Executor for CalcFoundRowsExec {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

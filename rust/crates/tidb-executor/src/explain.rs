@@ -262,7 +262,7 @@ struct StatementPlanRenderer {
     /// that observation in place.
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
-    catalog: SessionExtendedInfoSchema,
+    catalog: std::sync::Arc<SessionExtendedInfoSchema>,
     /// The subqueries evaluated while the plan was built.
     scalar_subqueries: Vec<std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>>,
     /// The brief plan without runtime statistics, and with them.
@@ -320,7 +320,7 @@ fn process_plan_info_over(
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
         ctx: statement_context.for_deferred_rendering(),
         plan: std::sync::Arc::clone(&stored),
-        catalog: catalog.clone(),
+        catalog: catalog.shared_copy(),
         scalar_subqueries: statement_context
             .take_scalar_subqueries()
             .iter()
@@ -344,20 +344,29 @@ fn process_plan_info_over(
         .executor_runtime_stats_source()
         .map(|source| crate::StoredPlan::of_any(std::sync::Arc::clone(source) as _));
     let mut info = crate::ProcessPlanInfo {
-        // The process list reads the brief binary plan while the statement
-        // runs (Go `SetProcessInfo` encodes it before `ExecStmt.Exec`). It
-        // is rendered when first read, from a context without runtime
-        // statistics: what Go encodes before any executor ran. A physical
-        // plan always has a root, so the encoding is never empty.
-        // Go `GetBriefBinaryPlan`: none for a statement that reads a masked
-        // column, whose plan holds original values.
-        brief_binary_plan: if with_brief && !statement_context.reads_masked_column() {
-            tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource::new(
-                std::sync::Arc::clone(&renderer),
-                false,
-            ))
-        } else {
-            Default::default()
+        published: tidb_stmtctx::process_plan::PublishedPlan {
+            // The process list reads the brief binary plan while the statement
+            // runs (Go `SetProcessInfo` encodes it before `ExecStmt.Exec`). It
+            // is rendered when first read, from a context without runtime
+            // statistics: what Go encodes before any executor ran. A physical
+            // plan always has a root, so the encoding is never empty.
+            // Go `GetBriefBinaryPlan`: none for a statement that reads a masked
+            // column, whose plan holds original values.
+            brief_binary_plan: if with_brief && !statement_context.reads_masked_column() {
+                tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource::new(
+                    std::sync::Arc::clone(&renderer),
+                    false,
+                ))
+            } else {
+                Default::default()
+            },
+            plan: (with_brief && !explains).then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+            explain_marker: explains,
+            // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`: the
+            // one collection, stored once and shared by both readers.
+            runtime_stats_coll: if with_brief { runtime_stats_coll.clone() } else { None },
+            in_execute: statement_context.in_execute(),
+            ..Default::default()
         },
         brief_plan_source: with_brief
             .then(|| tidb_stmtctx::BriefPlanSource::new(std::sync::Arc::clone(&renderer), true)),
@@ -369,28 +378,22 @@ fn process_plan_info_over(
         // Go `runStmt`: a binary-protocol EXECUTE's `currentPlan` is nil, so
         // its process info publishes no plan.
         stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        plan: (with_brief && !explains).then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        explain_marker: explains,
         in_explain: statement_context.in_explain_stmt(),
-        // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`: the
-        // one collection, stored once and shared by both readers.
-        runtime_stats_coll: if with_brief { runtime_stats_coll.clone() } else { None },
         stmt_runtime_stats_coll: runtime_stats_coll,
         statement_memory: Some(crate::StoredPlan::new(statement_context.statement_memory().into_parts())),
         plan_source: Some(crate::PlanSource(renderer)),
-        in_execute: statement_context.in_execute(),
         ..crate::ProcessPlanInfo::default()
     };
     // Go `SetProcessInfo`: `RedactPlanValues`, and `PlanExplainRows =
     // GetExplainRowsForPlan(p)` -- the row format rendered by this session,
     // whose plan rendering redacts the values (`PlanRedactLog`).
     if with_brief && statement_context.reads_masked_column() {
-        info.redact_plan_values = true;
+        info.published.redact_plan_values = true;
         let ctx = statement_context
             .clone()
             .without_process_plan_info()
             .with_executor_runtime_stats_source(None);
-        info.plan_explain_rows = explain_connection_plan(physical, catalog, &ctx, ExplainFormat::Row)
+        info.published.plan_explain_rows = explain_connection_plan(physical, catalog, &ctx, ExplainFormat::Row)
             .ok()
             .map(|rows| {
                 std::sync::Arc::new(
@@ -408,7 +411,7 @@ fn process_plan_info_over(
     // a binary EXECUTE does not publish (`currentPlan` nil): only a row with
     // its own plan reads its tables' statistics.
     if with_brief && !explains {
-        collect_plan_stats_version(physical, catalog, &mut info.stats_info);
+        collect_plan_stats_version(physical, catalog, &mut info.published.stats_info);
     }
     info
 }
@@ -1062,21 +1065,10 @@ pub fn explain_insert_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
-    // Go `buildInsert` resolves the target columns and checks a VALUES list's
-    // width before it builds an INSERT ... SELECT's source.
-    crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
     let (physical, scalar_subqueries) = crate::driver::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
-    // The source's own width: Go appends ON DUPLICATE fields past it.
-    let select_width = match &physical {
-        PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(|select| {
-            root.insert_select
-                .as_ref()
-                .and_then(|output| output.actual_col_len)
-                .or_else(|| select.schema().map(|schema| schema.columns.len()))
-        }),
-        _ => None,
-    };
-    crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, select_width)?;
+    // Go `buildExplain` builds the target plan's executor even when it does
+    // not run it, so `initInsertColumns` refuses here too.
+    crate::insert_common::resolve_insert_target(insert, catalog, current_db, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
 }
 

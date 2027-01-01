@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
-use tidb_vardef::option_values::tidb_opt_on;
 
 use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};
 use tidb_model::{IndexInfo, TableInfo};
@@ -28,7 +26,8 @@ use tidb_sqlexec::{
     RestrictedSqlExecutor, SqlExecError,
 };
 use tidb_sqlexec_mock::MockRestrictedSqlExecutor;
-use tidb_syssession::{Pool as SessionPool, SessionContext};
+use tidb_syssession::{GetSessionVars as _, Pool as SessionPool, SessionContext};
+use tidb_variable::SessionVars;
 use tidb_sqlescape::SqlArg;
 use tidb_vardef::tidb_vars;
 use tidb_vardef::sysvar::{INNODB_LOCK_WAIT_TIMEOUT, TIME_ZONE};
@@ -60,60 +59,13 @@ pub static STATS_CONTEXT: LazyLock<TraceContext> = LazyLock::new(|| {
     with_internal_source_type(&TraceContext::new(), INTERNAL_STATS_FOREGROUND_PRIORITY)
 });
 
-/// The complete `sessionctx.Context` and `SessionVars` surface consumed by
-/// this package.
+/// What this package reads of `sessionctx.Context` beside the session's
+/// variables and SQL.
 pub trait StatsSessionContext: SessionContext {
-    /// Go `GlobalVarsAccessor.GetGlobalSysVar`.
-    fn global_system_var(&self, name: &str) -> Result<String, SqlExecError>;
-    /// Go `AnalyzePartitionConcurrency`.
-    fn set_analyze_partition_concurrency(&self, concurrency: i64);
-    /// Go `AnalyzeVersion`.
-    fn set_analyze_version(&self, version: i64);
-    /// Go `SessionVars.SetSystemVar(tidb_analyze_store_batch_size, value)`.
-    fn set_analyze_store_batch_size(&self, value: &str) -> Result<(), SqlExecError>;
-    /// Go `PartitionPruneMode.Store`.
-    fn set_partition_prune_mode(&self, mode: &str);
-    /// Go `PartitionPruneMode.Load`.
-    fn partition_prune_mode(&self) -> String;
-    /// Go `EnableAnalyzeSnapshot`.
-    fn set_enable_analyze_snapshot(&self, enabled: bool);
-    /// Go `ParseAnalyzeSkipColumnTypes` plus assignment.
-    fn set_analyze_skip_column_types(&self, value: BTreeSet<String>);
-    /// Go `SkipMissingPartitionStats`.
-    fn set_skip_missing_partition_stats(&self, enabled: bool);
-    /// Go `LockWaitTimeout`, in milliseconds.
-    fn set_lock_wait_timeout(&self, milliseconds: i64);
-    /// Go `SessionVars.SetSystemVar(time_zone, value)`.
-    fn set_time_zone(&self, value: &str) -> Result<(), SqlExecError>;
-    /// Go `SessionVars.Location` after setting `time_zone`.
-    fn location(&self) -> String;
-    /// Go `StatementContext.SetTimeZone`.
-    fn set_statement_time_zone(&self, value: &str);
-    /// Go `StatementContext.TimeZone()`.
-    fn statement_time_zone(&self) -> String;
-    /// Go `SessionVars.GetSystemVar`: the session's value of `name`, `None`
-    /// when the session has not loaded it.
-    fn system_var(&self, name: &str) -> Option<String>;
-    /// Go `SessionVars.AnalyzeSkipColumnTypes`.
-    fn analyze_skip_column_types(&self) -> BTreeSet<String>;
-    /// Go `SessionVars.EnableAnalyzeSnapshot`.
-    fn enable_analyze_snapshot(&self) -> bool;
-    /// Go `SessionVars.SkipMissingPartitionStats`.
-    fn skip_missing_partition_stats(&self) -> bool;
-    /// Go `SessionVars.AnalyzePartitionConcurrency`.
-    fn analyze_partition_concurrency(&self) -> i64;
-    /// Go `SessionVars.AnalyzeVersion`.
-    fn analyze_version(&self) -> i64;
-    /// Go `SessionVars.AnalyzeStoreBatchSize`.
-    fn analyze_store_batch_size(&self) -> i64;
-    /// Go `SessionVars.LockWaitTimeout`, in milliseconds.
-    fn lock_wait_timeout(&self) -> i64;
     /// Go `Txn(true).StartTS`.
     fn transaction_start_ts(&self, active: bool) -> Result<u64, SqlExecError>;
     /// Go `GetStore().GetOracle().GetTimestamp`: a fresh timestamp.
     fn current_ts(&self) -> Result<u64, SqlExecError>;
-    /// Go `StatementContext.AffectedRows()`: the rows the last statement changed.
-    fn affected_rows(&self) -> u64;
     /// Go `sctx.GetLatestInfoSchema().TableByID(tableID)`'s `Meta()`; `None`
     /// when the latest schema has no such table.
     fn latest_table_meta_by_id(&self, table_id: i64) -> Option<tidb_model::GoShared<TableInfo>>;
@@ -145,44 +97,57 @@ fn parse_i64(name: &str, value: &str) -> Result<i64, SqlExecError> {
         .map_err(|parse_error| error(format!("parse {name}: {parse_error}")))
 }
 
-/// Go `statsSessionVarsSnapshot`: the session's statistics settings before
-/// [`update_sctx_vars_for_stats`] replaced them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StatsSessionVarsSnapshot {
-    analyze_skip_column_types: BTreeSet<String>,
-    stmt_time_zone: String,
-    partition_prune_mode: String,
-    time_zone_value: String,
-    analyze_store_batch_size_value: String,
-    lock_wait_timeout: i64,
-    analyze_version: i64,
-    analyze_partition_concurrency: i64,
-    skip_missing_partition_stats: bool,
-    enable_analyze_snapshot: bool,
+/// The variables Go `UpdateSCtxVarsForStats` takes from GLOBAL, in its order.
+const STATS_SESSION_VARS: [&str; 9] = [
+    // concurrency of save stats to storage
+    tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY,
+    // analyzer version
+    tidb_vars::TIDB_ANALYZE_VERSION,
+    // Auto Analyze uses the latest global value instead of the potentially
+    // stale value held by its pooled internal session.
+    tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE,
+    // partition mode
+    tidb_vars::TIDB_PARTITION_PRUNE_MODE,
+    // enable analyze snapshot
+    tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT,
+    // enable skip column types
+    tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES,
+    // skip missing partition stats
+    tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS,
+    INNODB_LOCK_WAIT_TIMEOUT,
+    // timezone used to datetime/timestamp conversion when collecting stats.
+    TIME_ZONE,
+];
+
+/// Go `statsSessionVarsSnapshot`: the session's values of
+/// [`STATS_SESSION_VARS`] before [`update_sctx_vars_for_stats`] replaced them.
+type StatsSessionVarsSnapshot = Vec<String>;
+
+/// Gives the session its GLOBAL `name`. Go stores most of them straight into
+/// their `SessionVars` field, without `SetSystemVar`'s check.
+fn load_global(vars: &mut SessionVars, name: &str) -> Result<(), SqlExecError> {
+    let value = vars.get_global(name)?;
+    match name {
+        tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE | TIME_ZONE => return Ok(vars.set_system(name, value)?),
+        tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY | tidb_vars::TIDB_ANALYZE_VERSION | INNODB_LOCK_WAIT_TIMEOUT => {
+            parse_i64(name, &value)?;
+        }
+        _ => {}
+    }
+    Ok(vars.set_system_var_without_validation(name, value)?)
 }
 
-impl StatsSessionVarsSnapshot {
-    fn restore<C: StatsSessionContext + ?Sized>(&self, context: &C) {
-        if let Err(err) = context.set_analyze_store_batch_size(&self.analyze_store_batch_size_value) {
-            bg_logger().warn(
-                "restore analyze store batch size failed",
-                &[Field::new("error", Value::Str(err.to_string()))],
-            );
+/// Go `statsSessionVarsSnapshot.restore`.
+fn restore_stats_vars(vars: &mut SessionVars, snapshot: StatsSessionVarsSnapshot) {
+    for (name, value) in STATS_SESSION_VARS.into_iter().zip(snapshot) {
+        if let Err(err) = vars.set_system_var_without_validation(name, value) {
+            let message = match name {
+                tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE => "restore analyze store batch size failed",
+                TIME_ZONE => "restore statistics session time zone failed",
+                _ => "restore statistics session variable failed",
+            };
+            bg_logger().warn(message, &[Field::new("name", Value::Str(name.to_owned())), Field::new("error", Value::Str(err.to_string()))]);
         }
-        if let Err(err) = context.set_time_zone(&self.time_zone_value) {
-            bg_logger().warn(
-                "restore statistics session time zone failed",
-                &[Field::new("error", Value::Str(err.to_string()))],
-            );
-        }
-        context.set_analyze_skip_column_types(self.analyze_skip_column_types.clone());
-        context.set_partition_prune_mode(&self.partition_prune_mode);
-        context.set_enable_analyze_snapshot(self.enable_analyze_snapshot);
-        context.set_skip_missing_partition_stats(self.skip_missing_partition_stats);
-        context.set_analyze_partition_concurrency(self.analyze_partition_concurrency);
-        context.set_analyze_version(self.analyze_version);
-        context.set_lock_wait_timeout(self.lock_wait_timeout);
-        context.set_statement_time_zone(&self.stmt_time_zone);
     }
 }
 
@@ -202,7 +167,11 @@ impl<C: StatsSessionContext + ?Sized> RestoreStatsVars<'_, C> {
 
     fn restore_now(&mut self) {
         if let Some(snapshot) = self.snapshot.take() {
-            snapshot.restore(self.context);
+            // A closed session has nothing to put back.
+            let _ = self.context.session_vars(|vars| {
+                restore_stats_vars(vars, snapshot);
+                Ok::<_, SqlExecError>(())
+            });
         }
     }
 }
@@ -219,67 +188,18 @@ impl<C: StatsSessionContext + ?Sized> Drop for RestoreStatsVars<'_, C> {
 pub fn update_sctx_vars_for_stats<C: StatsSessionContext + ?Sized>(
     context: &C,
 ) -> Result<RestoreStatsVars<'_, C>, SqlExecError> {
-    // These setters update both cached system variables and typed fields. Unloaded
-    // session variables must retain the session's original values, not current globals.
-    let snapshot = StatsSessionVarsSnapshot {
-        analyze_skip_column_types: context.analyze_skip_column_types(),
-        stmt_time_zone: context.statement_time_zone(),
-        partition_prune_mode: context.partition_prune_mode(),
-        time_zone_value: context.system_var(TIME_ZONE).unwrap_or_else(|| context.location()),
-        analyze_store_batch_size_value: context
-            .system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE)
-            .unwrap_or_else(|| context.analyze_store_batch_size().to_string()),
-        lock_wait_timeout: context.lock_wait_timeout(),
-        analyze_version: context.analyze_version(),
-        analyze_partition_concurrency: context.analyze_partition_concurrency(),
-        skip_missing_partition_stats: context.skip_missing_partition_stats(),
-        enable_analyze_snapshot: context.enable_analyze_snapshot(),
-    };
-    // On an error the guard drops here: Go `restoreOnErr`.
-    let restore = RestoreStatsVars { context, snapshot: Some(snapshot) };
-
-    // concurrency of save stats to storage
-    let value = context.global_system_var(tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)?;
-    context.set_analyze_partition_concurrency(parse_i64(
-        tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY,
-        &value,
-    )?);
-
-    // analyzer version
-    let value = context.global_system_var(tidb_vars::TIDB_ANALYZE_VERSION)?;
-    context.set_analyze_version(parse_i64(tidb_vars::TIDB_ANALYZE_VERSION, &value)?);
-
-    // Auto Analyze uses the latest global value instead of the potentially
-    // stale value held by its pooled internal session.
-    let value = context.global_system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE)?;
-    context.set_analyze_store_batch_size(&value)?;
-
-    // partition mode
-    let value = context.global_system_var(tidb_vars::TIDB_PARTITION_PRUNE_MODE)?;
-    context.set_partition_prune_mode(&value);
-
-    // enable analyze snapshot
-    let value = context.global_system_var(tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT)?;
-    context.set_enable_analyze_snapshot(tidb_opt_on(&value));
-
-    // enable skip column types
-    let value = context.global_system_var(tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES)?;
-    context.set_analyze_skip_column_types(tidb_variable::varsutil::parse_analyze_skip_column_types(&value));
-
-    // skip missing partition stats
-    let value = context.global_system_var(tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS)?;
-    context.set_skip_missing_partition_stats(tidb_opt_on(&value));
-
-    // sync innodb_lock_wait_timeout
-    let value = context.global_system_var(INNODB_LOCK_WAIT_TIMEOUT)?;
-    context.set_lock_wait_timeout(parse_i64(INNODB_LOCK_WAIT_TIMEOUT, &value)?.wrapping_mul(1_000));
-
-    // timezone used to datetime/timestamp conversion when collecting stats.
-    let value = context.global_system_var(TIME_ZONE)?;
-    context.set_time_zone(&value)?;
-    let location = context.location();
-    context.set_statement_time_zone(&location);
-    Ok(restore)
+    let snapshot = context.session_vars(|vars| {
+        let snapshot = STATS_SESSION_VARS.map(|name| vars.get_system(name)).into_iter().collect::<Result<StatsSessionVarsSnapshot, _>>()?;
+        // Go `restoreOnErr`.
+        match STATS_SESSION_VARS.into_iter().try_for_each(|name| load_global(vars, name)) {
+            Ok(()) => Ok(snapshot),
+            Err(err) => {
+                restore_stats_vars(vars, snapshot);
+                Err(err)
+            }
+        }
+    })?;
+    Ok(RestoreStatsVars { context, snapshot: Some(snapshot) })
 }
 
 /// Go `CallWithSCtx`.
@@ -327,7 +247,7 @@ pub fn get_current_prune_mode<C: StatsSessionContext + ?Sized + 'static>(
     call_with_sctx(
         pool,
         |context| {
-            mode = context.partition_prune_mode();
+            mode = context.get_system_var(tidb_vars::TIDB_PARTITION_PRUNE_MODE)?;
             Ok(())
         },
         &[],
@@ -489,6 +409,7 @@ mod tests {
         ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecutor,
     };
     use tidb_syssession::{AdvancedSessionPool, SessionContext};
+    use tidb_variable::MockGlobalAccessor;
 
     use super::*;
 
@@ -574,30 +495,9 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct StatsState {
-        partition_concurrency: i64,
-        analyze_version: i64,
-        /// The loaded `tidb_analyze_store_batch_size` (empty: not loaded).
-        analyze_store_batch_size: String,
-        /// Go `AnalyzeStoreBatchSize`.
-        batch_size_typed: i64,
-        prune_mode: String,
-        snapshot: bool,
-        skip_types: BTreeSet<String>,
-        skip_missing: bool,
-        lock_wait_ms: i64,
-        /// The loaded `time_zone` variable.
-        time_zone_var: Option<String>,
-        /// Go `TimeZone`'s name, `SYSTEM` for nil.
-        location: String,
-        statement_location: String,
-    }
-
     struct MockContext {
-        globals: Mutex<HashMap<String, String>>,
-        reads: Mutex<Vec<String>>,
-        state: Mutex<StatsState>,
+        globals: Arc<MockGlobalAccessor>,
+        vars: Mutex<SessionVars>,
         executor: Arc<RecordingExecutor>,
         mock: Mutex<Option<Arc<MockRestrictedSqlExecutor>>>,
         closed: AtomicUsize,
@@ -608,44 +508,12 @@ mod tests {
 
     impl MockContext {
         fn new() -> Self {
+            let globals = Arc::new(MockGlobalAccessor::new());
+            let mut vars = SessionVars::new();
+            vars.set_global_vars_accessor(globals.clone());
             Self {
-                globals: Mutex::new(HashMap::from([
-                    (
-                        tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY.to_owned(),
-                        "2".to_owned(),
-                    ),
-                    (tidb_vars::TIDB_ANALYZE_VERSION.to_owned(), "2".to_owned()),
-                    (
-                        tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE.to_owned(),
-                        "4".to_owned(),
-                    ),
-                    (
-                        tidb_vars::TIDB_PARTITION_PRUNE_MODE.to_owned(),
-                        "dynamic".to_owned(),
-                    ),
-                    (
-                        tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT.to_owned(),
-                        "OFF".to_owned(),
-                    ),
-                    (
-                        tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES.to_owned(),
-                        "json,blob".to_owned(),
-                    ),
-                    (
-                        tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS.to_owned(),
-                        "ON".to_owned(),
-                    ),
-                    (INNODB_LOCK_WAIT_TIMEOUT.to_owned(), "50".to_owned()),
-                    (TIME_ZONE.to_owned(), "UTC".to_owned()),
-                ])),
-                reads: Mutex::new(Vec::new()),
-                // Go `mock.NewContext`: a SYSTEM session zone, UTC statements.
-                state: Mutex::new(StatsState {
-                    batch_size_typed: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
-                    location: "SYSTEM".to_owned(),
-                    statement_location: "UTC".to_owned(),
-                    ..StatsState::default()
-                }),
+                globals,
+                vars: Mutex::new(vars),
                 executor: Arc::new(RecordingExecutor::default()),
                 mock: Mutex::new(None),
                 closed: AtomicUsize::new(0),
@@ -653,6 +521,25 @@ mod tests {
                 rollbacks: AtomicUsize::new(0),
                 start_ts: 123,
             }
+        }
+
+        fn var(&self, name: &str) -> String {
+            self.vars.lock().unwrap().get_system(name).unwrap()
+        }
+
+        fn set_global(&self, name: &str, value: &str) {
+            self.globals.set_global_sys_var_only(name, value.to_owned()).unwrap();
+        }
+    }
+
+    impl tidb_syssession::SessionVarsProvider for MockContext {
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+
+        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), SqlExecError> {
+            f(&mut self.vars.lock().unwrap());
+            Ok(())
         }
     }
 
@@ -697,135 +584,15 @@ mod tests {
             self.registered.store(true, Ordering::SeqCst);
             true
         }
+
     }
 
     impl StatsSessionContext for MockContext {
-        fn affected_rows(&self) -> u64 {
-            0
-        }
-
         fn latest_table_meta_by_id(
             &self,
             _table_id: i64,
         ) -> Option<tidb_model::GoShared<TableInfo>> {
             None
-        }
-
-        fn global_system_var(&self, name: &str) -> Result<String, SqlExecError> {
-            self.reads.lock().unwrap().push(name.to_owned());
-            self.globals
-                .lock()
-                .unwrap()
-                .get(name)
-                .cloned()
-                .ok_or_else(|| error(format!("missing {name}")))
-        }
-
-        fn set_analyze_partition_concurrency(&self, concurrency: i64) {
-            self.state.lock().unwrap().partition_concurrency = concurrency;
-        }
-
-        fn set_analyze_version(&self, version: i64) {
-            self.state.lock().unwrap().analyze_version = version;
-        }
-
-        fn set_analyze_store_batch_size(&self, value: &str) -> Result<(), SqlExecError> {
-            // Go `SetSystemVar`'s integer validation.
-            let typed = parse_i64(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, value)?;
-            let mut state = self.state.lock().unwrap();
-            state.analyze_store_batch_size = value.to_owned();
-            state.batch_size_typed = typed;
-            Ok(())
-        }
-
-        fn set_partition_prune_mode(&self, mode: &str) {
-            self.state.lock().unwrap().prune_mode = mode.to_owned();
-        }
-
-        fn partition_prune_mode(&self) -> String {
-            self.state.lock().unwrap().prune_mode.clone()
-        }
-
-        fn set_enable_analyze_snapshot(&self, enabled: bool) {
-            self.state.lock().unwrap().snapshot = enabled;
-        }
-
-        fn set_analyze_skip_column_types(&self, value: BTreeSet<String>) {
-            self.state.lock().unwrap().skip_types = value;
-        }
-
-        fn set_skip_missing_partition_stats(&self, enabled: bool) {
-            self.state.lock().unwrap().skip_missing = enabled;
-        }
-
-        fn set_lock_wait_timeout(&self, milliseconds: i64) {
-            self.state.lock().unwrap().lock_wait_ms = milliseconds;
-        }
-
-        fn set_time_zone(&self, value: &str) -> Result<(), SqlExecError> {
-            // Go `SetSystemVar(time_zone)`'s validation, for the zones these
-            // tests use.
-            let offset = value.len() == 6
-                && (value.starts_with('+') || value.starts_with('-'))
-                && value.as_bytes()[3] == b':';
-            if !(offset || value == "SYSTEM" || value == "UTC" || value.contains('/')) {
-                return Err(error(format!("unknown or incorrect time zone: '{value}'")));
-            }
-            let mut state = self.state.lock().unwrap();
-            state.time_zone_var = Some(value.to_owned());
-            state.location = value.to_owned();
-            Ok(())
-        }
-
-        fn location(&self) -> String {
-            self.state.lock().unwrap().location.clone()
-        }
-
-        fn set_statement_time_zone(&self, value: &str) {
-            self.state.lock().unwrap().statement_location = value.to_owned();
-        }
-
-        fn statement_time_zone(&self) -> String {
-            self.state.lock().unwrap().statement_location.clone()
-        }
-
-        fn system_var(&self, name: &str) -> Option<String> {
-            let state = self.state.lock().unwrap();
-            match name {
-                tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE => {
-                    (!state.analyze_store_batch_size.is_empty()).then(|| state.analyze_store_batch_size.clone())
-                }
-                TIME_ZONE => state.time_zone_var.clone(),
-                _ => None,
-            }
-        }
-
-        fn analyze_skip_column_types(&self) -> BTreeSet<String> {
-            self.state.lock().unwrap().skip_types.clone()
-        }
-
-        fn enable_analyze_snapshot(&self) -> bool {
-            self.state.lock().unwrap().snapshot
-        }
-
-        fn skip_missing_partition_stats(&self) -> bool {
-            self.state.lock().unwrap().skip_missing
-        }
-
-        fn analyze_partition_concurrency(&self) -> i64 {
-            self.state.lock().unwrap().partition_concurrency
-        }
-
-        fn analyze_version(&self) -> i64 {
-            self.state.lock().unwrap().analyze_version
-        }
-
-        fn analyze_store_batch_size(&self) -> i64 {
-            self.state.lock().unwrap().batch_size_typed
-        }
-
-        fn lock_wait_timeout(&self) -> i64 {
-            self.state.lock().unwrap().lock_wait_ms
         }
 
         fn transaction_start_ts(&self, active: bool) -> Result<u64, SqlExecError> {
@@ -843,40 +610,6 @@ mod tests {
     }
 
     #[test]
-    fn session_variables_are_synchronized_in_source_order() {
-        let context = MockContext::new();
-        let _restore = update_sctx_vars_for_stats(&context).unwrap();
-        assert_eq!(
-            *context.reads.lock().unwrap(),
-            [
-                tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY,
-                tidb_vars::TIDB_ANALYZE_VERSION,
-                tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE,
-                tidb_vars::TIDB_PARTITION_PRUNE_MODE,
-                tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT,
-                tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES,
-                tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS,
-                INNODB_LOCK_WAIT_TIMEOUT,
-                TIME_ZONE,
-            ]
-        );
-        let state = context.state.lock().unwrap();
-        assert_eq!(state.partition_concurrency, 2);
-        assert_eq!(state.analyze_version, 2);
-        assert_eq!(state.analyze_store_batch_size, "4");
-        assert_eq!(state.prune_mode, "dynamic");
-        assert!(!state.snapshot);
-        assert_eq!(
-            state.skip_types,
-            BTreeSet::from(["blob".to_owned(), "json".to_owned()])
-        );
-        assert!(state.skip_missing);
-        assert_eq!(state.lock_wait_ms, 50_000);
-        assert_eq!(state.location, "UTC");
-        assert_eq!(state.statement_location, "UTC");
-    }
-
-    #[test]
     fn exec_with_opts_with_ctx_forwards_the_caller_context() {
         let context = MockContext::new();
         let caller_context = tidb_sqlexec::BackgroundContext;
@@ -884,23 +617,6 @@ mod tests {
         assert_eq!(
             *context.executor.context_types.lock().unwrap(),
             [TypeId::of::<tidb_sqlexec::BackgroundContext>()]
-        );
-    }
-
-    #[test]
-    fn session_variable_failure_retains_earlier_mutations_only() {
-        let context = MockContext::new();
-        context.globals.lock().unwrap().insert(
-            tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY.to_owned(),
-            "not-an-int".to_owned(),
-        );
-        assert!(update_sctx_vars_for_stats(&context).is_err());
-        let state = context.state.lock().unwrap();
-        assert_eq!(state.partition_concurrency, 0);
-        assert_eq!(state.analyze_version, 0);
-        assert_eq!(
-            *context.reads.lock().unwrap(),
-            [tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY]
         );
     }
 
@@ -984,79 +700,64 @@ mod tests {
         mock.verify();
     }
 
+    /// Go `newStatsSessionContextForRestoreTest`'s session values.
+    const SESSION: [(&str, &str); 9] = [
+        (tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY, "1"),
+        (tidb_vars::TIDB_ANALYZE_VERSION, "1"),
+        (tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, "7"),
+        (tidb_vars::TIDB_PARTITION_PRUNE_MODE, "static"),
+        (tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, "OFF"),
+        (tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES, "json"),
+        (tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS, "OFF"),
+        (INNODB_LOCK_WAIT_TIMEOUT, "45"),
+        (TIME_ZONE, "+08:00"),
+    ];
+
+    /// Its GLOBAL values.
+    const GLOBAL: [(&str, &str); 9] = [
+        (tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY, "3"),
+        (tidb_vars::TIDB_ANALYZE_VERSION, "2"),
+        (tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, "6"),
+        (tidb_vars::TIDB_PARTITION_PRUNE_MODE, "dynamic"),
+        (tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, "ON"),
+        (tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES, "blob"),
+        (tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS, "ON"),
+        (INNODB_LOCK_WAIT_TIMEOUT, "12"),
+        (TIME_ZONE, "+03:00"),
+    ];
+
+    fn check_stats_session_vars(context: &MockContext, expected: [(&str, &str); 9]) {
+        assert_eq!(expected.map(|(name, value)| (name, value.to_owned())), expected.map(|(name, _)| (name, context.var(name))));
+        assert_eq!(expected[3].1, context.vars.lock().unwrap().partition_prune_mode());
+    }
+
     /// Go `newStatsSessionContextForRestoreTest`: each setting's GLOBAL and
     /// session values.
     fn new_stats_session_context_for_restore_test() -> MockContext {
         let context = MockContext::new();
-        let mut globals = context.globals.lock().unwrap();
-        for (name, global) in [
-            (tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY, "3"),
-            (tidb_vars::TIDB_ANALYZE_VERSION, "2"),
-            (tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, "6"),
-            (tidb_vars::TIDB_PARTITION_PRUNE_MODE, "dynamic"),
-            (tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, "ON"),
-            (tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES, "blob"),
-            (tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS, "ON"),
-            (INNODB_LOCK_WAIT_TIMEOUT, "12"),
-            (TIME_ZONE, "+03:00"),
-        ] {
-            globals.insert(name.to_owned(), global.to_owned());
+        let mut vars = context.vars.lock().unwrap();
+        for ((name, session), global) in SESSION.into_iter().zip(GLOBAL.map(|(_, global)| global)) {
+            context.set_global(name, global);
+            // Go `vars.AnalyzeVersion = 1`, which `SetSystemVar` refuses.
+            vars.set_system_var_without_validation(name, session.to_owned()).unwrap();
         }
-        drop(globals);
-        *context.state.lock().unwrap() = StatsState {
-            partition_concurrency: 1,
-            // Go `vars.AnalyzeVersion = 1` after its session settings.
-            analyze_version: 1,
-            analyze_store_batch_size: "7".to_owned(),
-            batch_size_typed: 7,
-            prune_mode: "static".to_owned(),
-            snapshot: false,
-            skip_types: BTreeSet::from(["json".to_owned()]),
-            skip_missing: false,
-            lock_wait_ms: 45_000,
-            time_zone_var: Some("+08:00".to_owned()),
-            location: "+08:00".to_owned(),
-            statement_location: "UTC".to_owned(),
-            ..StatsState::default()
-        };
+        drop(vars);
         context
     }
 
     /// Go `checkRestoredStatsSessionVars`.
     fn check_restored_stats_session_vars(context: &MockContext) {
-        assert_eq!(1, context.analyze_partition_concurrency());
-        assert_eq!(1, context.analyze_version());
-        assert_eq!(7, context.analyze_store_batch_size());
-        assert_eq!("static", context.partition_prune_mode());
-        assert!(!context.enable_analyze_snapshot());
-        assert_eq!(BTreeSet::from(["json".to_owned()]), context.analyze_skip_column_types());
-        assert!(!context.skip_missing_partition_stats());
-        assert_eq!(45_000, context.lock_wait_timeout());
-        assert_eq!("+08:00", context.location());
-        assert_eq!("UTC", context.statement_time_zone());
-        assert_eq!(Some("7".to_owned()), context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE));
-        assert_eq!(Some("+08:00".to_owned()), context.system_var(TIME_ZONE));
+        check_stats_session_vars(context, SESSION);
     }
 
     /// Go master `TestUpdateSCtxVarsForStatsRestore`.
     #[test]
     fn test_update_sctx_vars_for_stats_restore() {
-        for fail_on in [
-            "",
-            tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY,
-            tidb_vars::TIDB_ANALYZE_VERSION,
-            tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE,
-            tidb_vars::TIDB_PARTITION_PRUNE_MODE,
-            tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT,
-            tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES,
-            tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS,
-            INNODB_LOCK_WAIT_TIMEOUT,
-            TIME_ZONE,
-        ] {
+        for fail_on in [""].into_iter().chain(STATS_SESSION_VARS) {
             let context = new_stats_session_context_for_restore_test();
             if !fail_on.is_empty() {
                 // Go `failingStatsGlobalAccessor`: the read of `fail_on` fails.
-                context.globals.lock().unwrap().remove(fail_on);
+                context.globals.fail_after(fail_on, 0);
             }
             match update_sctx_vars_for_stats(&context) {
                 Err(err) => {
@@ -1065,16 +766,7 @@ mod tests {
                 }
                 Ok(restore) => {
                     assert!(fail_on.is_empty());
-                    assert_eq!(3, context.analyze_partition_concurrency());
-                    assert_eq!(2, context.analyze_version());
-                    assert_eq!(6, context.analyze_store_batch_size());
-                    assert_eq!("dynamic", context.partition_prune_mode());
-                    assert!(context.enable_analyze_snapshot());
-                    assert_eq!(BTreeSet::from(["blob".to_owned()]), context.analyze_skip_column_types());
-                    assert!(context.skip_missing_partition_stats());
-                    assert_eq!(12_000, context.lock_wait_timeout());
-                    assert_eq!("+03:00", context.location());
-                    assert_eq!(context.location(), context.statement_time_zone());
+                    check_stats_session_vars(&context, GLOBAL);
                     restore.restore();
                 }
             }
@@ -1089,31 +781,23 @@ mod tests {
         ] {
             // "invalid_<name>"
             let context = new_stats_session_context_for_restore_test();
-            context.globals.lock().unwrap().insert(name.to_owned(), "invalid".to_owned());
+            context.set_global(name, "invalid");
             assert!(update_sctx_vars_for_stats(&context).is_err(), "{name}");
             check_restored_stats_session_vars(&context);
         }
-        for (name, zone, value) in [("system", "SYSTEM", "SYSTEM"), ("utc", "UTC", "UTC"), ("fixed offset", "+08:00", "+08:00")] {
-            // "unloaded/<name>": neither variable is loaded in the session.
+        for zone in ["SYSTEM", "UTC", "+08:00"] {
+            // "unloaded/<name>": the batch size is not loaded in the session.
             let context = MockContext::new();
-            {
-                let mut globals = context.globals.lock().unwrap();
-                globals.insert(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE.to_owned(), "6".to_owned());
-                globals.insert(TIME_ZONE.to_owned(), "+03:00".to_owned());
-            }
-            // Go `vars.TimeZone = tc.zone`.
-            context.state.lock().unwrap().location = zone.to_owned();
-            assert_eq!(None, context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE), "{name}");
-            assert_eq!(None, context.system_var(TIME_ZONE), "{name}");
+            context.set_global(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, "6");
+            context.set_global(TIME_ZONE, "+03:00");
+            context.set_system_var(TIME_ZONE, zone).unwrap();
             let restore = update_sctx_vars_for_stats(&context).unwrap();
-            assert_eq!(6, context.analyze_store_batch_size(), "{name}");
+            assert_eq!("6", context.var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE), "{zone}");
+            assert_eq!("+03:00", context.var(TIME_ZONE), "{zone}");
             restore.restore();
             let default = tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE;
-            assert_eq!(Some(default.to_string()), context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE), "{name}");
-            assert_eq!(default, context.analyze_store_batch_size(), "{name}");
-            assert_eq!(Some(value.to_owned()), context.system_var(TIME_ZONE), "{name}");
-            assert_eq!(zone, context.location(), "{name}");
-            assert_eq!("UTC", context.statement_time_zone(), "{name}");
+            assert_eq!(default.to_string(), context.var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE), "{zone}");
+            assert_eq!(zone, context.var(TIME_ZONE));
         }
     }
 
@@ -1133,11 +817,7 @@ mod tests {
                 &pool,
                 |ctx| {
                     assert!(std::ptr::eq(ctx, Arc::as_ptr(&context)));
-                    assert_eq!(3, ctx.analyze_partition_concurrency());
-                    assert_eq!(6, ctx.analyze_store_batch_size());
-                    assert_eq!(12_000, ctx.lock_wait_timeout());
-                    assert_eq!("+03:00", ctx.location());
-                    assert_eq!(ctx.location(), ctx.statement_time_zone());
+                    check_stats_session_vars(ctx, GLOBAL);
                     if fail_callback {
                         return Err(error("statistics callback failed"));
                     }
@@ -1165,7 +845,7 @@ mod tests {
         }
         // "setup_error"
         let context = Arc::new(new_stats_session_context_for_restore_test());
-        context.globals.lock().unwrap().remove(TIME_ZONE);
+        context.globals.fail_after(TIME_ZONE, 0);
         let factory_context = Arc::clone(&context);
         let pool = AdvancedSessionPool::new(1, move || Ok(Arc::clone(&factory_context)));
         let mut called = false;
@@ -1186,18 +866,14 @@ mod tests {
     #[test]
     fn call_with_sctx_releases_failed_session_and_synchronizes_timezone() {
         let context = Arc::new(MockContext::new());
-        context
-            .globals
-            .lock()
-            .unwrap()
-            .insert(TIME_ZONE.to_owned(), "Asia/Shanghai".to_owned());
+        context.set_global(TIME_ZONE, "Asia/Shanghai");
         let factory_context = Arc::clone(&context);
         let pool = AdvancedSessionPool::new(1, move || Ok(Arc::clone(&factory_context)));
-        let synced = Mutex::new((String::new(), String::new()));
+        let mut synced = String::new();
         let returned = call_with_sctx(
             &pool,
             |context| {
-                *synced.lock().unwrap() = (context.location(), context.statement_time_zone());
+                synced = context.var(TIME_ZONE);
                 Err(error("simulated error"))
             },
             &[],
@@ -1206,14 +882,9 @@ mod tests {
         assert_eq!(returned.to_string(), "simulated error");
         assert_eq!(pool.size(), 0);
         assert_eq!(context.closed.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            ("Asia/Shanghai".to_owned(), "Asia/Shanghai".to_owned()),
-            *synced.lock().unwrap()
-        );
-        // Go `defer restoreStatsVars()`: the session's own zones come back.
-        let state = context.state.lock().unwrap();
-        assert_eq!(state.location, "SYSTEM");
-        assert_eq!(state.statement_location, "UTC");
+        assert_eq!("Asia/Shanghai", synced);
+        // Go `defer restoreStatsVars()`: the session's own zone comes back.
+        assert_eq!("SYSTEM", context.var(TIME_ZONE));
     }
 
     #[test]

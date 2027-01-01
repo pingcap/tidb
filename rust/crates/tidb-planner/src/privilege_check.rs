@@ -26,20 +26,6 @@ use tidb_ast::{DmlStmt, Stmt};
 
 use tidb_mysql::PrivilegeType;
 
-/// Go VisitInfo4PrivCheck keeps observation visits while adapting admission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TemporaryPrivilege {
-    /// Granted when the table is a local temporary table, checked
-    /// otherwise.
-    SkipLocal,
-    /// Checked against the table's privileges.
-    Check,
-    /// Granted by `CREATE TEMPORARY TABLES` on the database.
-    CreateLocal,
-    /// Always granted.
-    Skip,
-}
-
 /// One `visitInfo` entry: a privilege demanded on one table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TablePrivilegeRequest {
@@ -62,8 +48,9 @@ pub struct TablePrivilegeRequest {
     /// The database Go's `ErrDBaccessDenied` names, when it differs from the
     /// checked scope (a `LOCK TABLES` visit names its schema).
     pub database_in_error: Option<tidb_ast::Name>,
-    /// Adapt admission without discarding original observation table names.
-    pub temporary_privilege: TemporaryPrivilege,
+    /// Go `VisitInfo4PrivCheck`: a local temporary table needs no grant. The visit
+    /// itself is kept for the statement's list of tables.
+    pub skip_local_temporary: bool,
     /// Go authErr can name a different command/table than the checked visit.
     pub table_error_override: Option<(&'static str, tidb_ast::Name)>,
     /// Go `appendDynamicVisitInfo`: dynamic privileges any one of which
@@ -97,7 +84,7 @@ impl TablePrivilegeRequest {
             database_named_in_error: false,
             database_in_error: None,
             table_error_override: None,
-            temporary_privilege: TemporaryPrivilege::Check,
+            skip_local_temporary: false,
             dynamic_privileges: Vec::new(),
             dynamic_with_grant: false,
             specific_denial: None,
@@ -263,7 +250,7 @@ pub fn required_table_privileges(
     // The temporary DDL router shares those resolved targets with execution.
     if matches!(stmt, Stmt::Query(_) | Stmt::Dml(_)) {
         for request in &mut requests {
-            request.temporary_privilege = TemporaryPrivilege::SkipLocal;
+            request.skip_local_temporary = true;
         }
     }
     Ok(requests)
@@ -421,7 +408,7 @@ pub fn statement_request_of_visit(
     visit: &crate::plan_builder::visit_info::VisitInfo,
 ) -> TablePrivilegeRequest {
     TablePrivilegeRequest {
-        temporary_privilege: TemporaryPrivilege::SkipLocal,
+        skip_local_temporary: true,
         ..request_of_visit(visit)
     }
 }

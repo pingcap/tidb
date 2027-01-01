@@ -43,7 +43,7 @@ use crate::show_schema::build_show_next_row_id;
 /// manager.
 pub trait SessionPlanContext {
     /// Go `SessionVars.SnapshotTS`.
-    fn snapshot_ts(&self) -> u64 { 0 }
+    fn snapshot_ts(&self) -> u64;
 
     /// Go `config.GetGlobalConfig().KeyspaceName` for the keyspace the
     /// session acts in, which on a multi-keyspace node is not the
@@ -59,14 +59,12 @@ pub trait SessionPlanContext {
     }
     /// Whether `database`.`table` names a local temporary table of the session
     /// (Go `needCheckTmpTablePriv`'s `TempTableType`).
-    fn has_local_temporary_table(&self, _database: &str, _table: &str) -> bool { false }
+    fn has_local_temporary_table(&self, database: &str, table: &str) -> bool;
 
     /// Go `gcutil.ValidateSnapshotWithGCSafePoint(ts, GetGCSafePoint(sctx))`
     /// and `staleread.GetSessionSnapshotInfoSchema(sctx, ts)`: the schema an
     /// AS OF refresh's MIN / MAX lookup plans over.
-    fn refresh_snapshot_info_schema(&self, _ts: u64) -> Result<tidb_infoschema::SessionExtendedInfoSchema, PlanError> {
-        Err(PlanError::internal("this session reads no snapshot schema"))
-    }
+    fn refresh_snapshot_info_schema(&self, ts: u64) -> Result<tidb_infoschema::SessionExtendedInfoSchema, PlanError>;
 
     /// Go `privilege.Manager.RequestDynamicVerification(activeRoles, priv,
     /// withGrant)`.
@@ -93,14 +91,10 @@ pub trait SessionPlanContext {
 
     /// Go `SessionVars.GlobalVarsAccessor`; `None` for a context without a
     /// session, which plans with the registry's defaults.
-    fn global_vars_accessor(&self) -> Option<std::sync::Arc<dyn tidb_variable::GlobalVarAccessor>> {
-        None
-    }
+    fn global_vars_accessor(&self) -> Option<std::sync::Arc<dyn tidb_variable::GlobalVarAccessor>>;
 
     /// What Go's `buildAnalyze` reads from `SessionVars`.
-    fn analyze_plan_vars(&self) -> super::analyze::AnalyzePlanVars {
-        super::analyze::AnalyzePlanVars::default()
-    }
+    fn analyze_plan_vars(&self) -> super::analyze::AnalyzePlanVars;
 
     /// Go `ExecRowsWithCtx(ctx, sctx, sql, args...)` in a session of
     /// `domain.GetAnalyzeStatsHandle(b.ctx).SPool()`.
@@ -110,20 +104,16 @@ pub trait SessionPlanContext {
     /// The statement's failure.
     fn exec_rows_in_stats_pool(
         &self,
-        _sql: &str,
-        _args: &[tidb_sqlescape::SqlArg],
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, PlanError> {
-        Ok(Vec::new())
-    }
+        sql: &str,
+        args: &[tidb_sqlescape::SqlArg],
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, PlanError>;
 
     /// Go `statsHandle.GetPredicateColumns(tblInfo)`.
     ///
     /// # Errors
     ///
     /// The statistics read's failure.
-    fn get_predicate_columns(&self, _table: &tidb_model::TableInfo) -> Result<Vec<i64>, PlanError> {
-        Ok(Vec::new())
-    }
+    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, PlanError>;
 
     /// Go `domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(
     /// physicalIDs, version)`: whether the statistics of each of `table`'s
@@ -134,12 +124,10 @@ pub trait SessionPlanContext {
     /// The statistics read's failure.
     fn analyze_version_matches(
         &self,
-        _physical_ids: &[i64],
-        _table: &tidb_model::TableInfo,
-        _version: i64,
-    ) -> Result<bool, PlanError> {
-        Ok(true)
-    }
+        physical_ids: &[i64],
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> Result<bool, PlanError>;
 }
 
 /// Go `ErrTableaccessDenied.GenWithStackByArgs(command, user, host, table)`.
@@ -1700,10 +1688,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             view_id: i64,
         }
         impl crate::mview::InfoSchema for StatementViewSchema<'_> {
-            fn table_info_by_id(&self, _id: i64) -> Option<tidb_model::TableInfo> {
+            fn table_info_by_id(&self, _id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
                 None
             }
-            fn table_item_db_name(&self, id: i64) -> Option<String> {
+            fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
                 (id == self.view_id).then(|| self.database.to_owned())
             }
         }

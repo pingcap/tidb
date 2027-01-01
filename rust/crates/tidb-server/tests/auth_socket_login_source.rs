@@ -21,54 +21,21 @@
 #![cfg(unix)]
 #![allow(missing_docs)]
 
+use crate::support::{IdleSession, RecordingFactory, write_packet};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
 use tidb_mysql::consts::{
     ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41, ClientSecureConnection,
 };
 use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
 use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionReport, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_terror::MysqlError;
+use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionReport, ConnectionTracker};
 use tidb_session::domain::peer_address::PeerAddress;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 
-
-struct Session;
-
-impl QuerySession for Session {
-    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
-    }
-
-    fn execute_stmt<'a>(
-        &'a mut self,
-        _sql: &str,
-        _stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-        unreachable!("no statement is issued by these tests")
-    }
-}
-
-#[derive(Default)]
-struct RecordingFactory {
-    contexts: Mutex<Vec<SessionContext>>,
-}
-
-impl QuerySessionFactory for RecordingFactory {
-    type Session = Session;
-
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
-        self.contexts.lock().unwrap().push(context);
-        Ok(Session)
-    }
-}
 
 /// This process's OS user, which is the peer of both socket ends.
 fn os_user() -> String {
@@ -79,18 +46,12 @@ fn os_user() -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn write_packet(stream: &mut UnixStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
 /// Logs `user` in over a Unix socket pair with a native-password client
 /// that sends no password, and returns the server's reply after the
 /// handshake response with the connection's report.
 fn login(users: ConfiguredUserStore, user: &str) -> (Vec<u8>, ConnectionReport, usize) {
     let (mut client, server) = UnixStream::pair().unwrap();
-    let factory = Arc::new(RecordingFactory::default());
+    let factory = Arc::new(RecordingFactory::<IdleSession>::default());
     let worker_factory = Arc::clone(&factory);
     let worker = std::thread::spawn(move || {
         serve_mysql_connection(

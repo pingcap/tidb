@@ -43,51 +43,47 @@ pub trait KvIterator {
     fn close(&mut self) {}
 }
 
-struct ArtBufferIterator(ArtIterator);
-
-impl KvIterator for ArtBufferIterator {
+impl KvIterator for ArtIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        ArtIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        ArtIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value().unwrap_or_default()
+        ArtIterator::value(self).unwrap_or_default()
     }
 
     fn has_value(&self) -> bool {
-        self.0.has_value()
+        ArtIterator::has_value(self)
     }
 
     fn flags(&self) -> KeyFlags {
-        self.0.flags()
+        ArtIterator::flags(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        self.0.next()
+        ArtIterator::next(self)
     }
 }
 
-struct ArtSnapshotBufferIterator(SnapshotIterator);
-
-impl KvIterator for ArtSnapshotBufferIterator {
+impl KvIterator for SnapshotIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        SnapshotIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        SnapshotIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value()
+        SnapshotIterator::value(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        self.0.next()
+        SnapshotIterator::next(self)
     }
 }
 
@@ -549,7 +545,7 @@ impl MemDb {
                 error: "pipelined memdb does not support Iter",
             });
         }
-        Box::new(ArtBufferIterator(self.art.iter(lower, upper)))
+        Box::new(self.art.iter(lower, upper))
     }
 
     /// Iterates both value-bearing and flags-only entries, matching
@@ -559,7 +555,7 @@ impl MemDb {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Box<dyn KvIterator> {
-        Box::new(ArtBufferIterator(self.art.iter_with_flags(lower, upper)))
+        Box::new(self.art.iter_with_flags(lower, upper))
     }
 
     /// Visits every entry of [`Self::iter_with_flags`] in place: a flags-only
@@ -572,7 +568,7 @@ impl MemDb {
     }
 
     pub fn iter_reverse_with_flags(&self, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(ArtBufferIterator(self.art.iter_reverse_with_flags(upper)))
+        Box::new(self.art.iter_reverse_with_flags(upper))
     }
 
     pub fn iter_reverse(&self, upper: Option<&[u8]>, lower: Option<&[u8]>) -> Box<dyn KvIterator> {
@@ -581,7 +577,7 @@ impl MemDb {
                 error: "pipelined memdb does not support IterReverse",
             });
         }
-        Box::new(ArtBufferIterator(self.art.iter_reverse(upper, lower)))
+        Box::new(self.art.iter_reverse(upper, lower))
     }
 
     pub fn staging(&self) -> usize {
@@ -1004,9 +1000,7 @@ impl MemDbSnapshot {
         upper: Option<&[u8]>,
         reverse: bool,
     ) -> Box<dyn KvIterator> {
-        Box::new(ArtSnapshotBufferIterator(
-            self.snapshot.iter(lower, upper, reverse),
-        ))
+        Box::new(self.snapshot.iter(lower, upper, reverse))
     }
 
     pub fn batched_iter(
@@ -1049,55 +1043,51 @@ impl MemDbSnapshot {
     pub fn close(self) {}
 }
 
-struct RbtBufferIterator(RbtIterator);
-
-impl KvIterator for RbtBufferIterator {
+impl KvIterator for RbtIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        RbtIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        RbtIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value().unwrap_or_default()
+        RbtIterator::value(self).unwrap_or_default()
     }
 
     fn has_value(&self) -> bool {
-        self.0.has_value()
+        RbtIterator::has_value(self)
     }
 
     fn flags(&self) -> KeyFlags {
-        self.0.flags()
+        RbtIterator::flags(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        if !self.0.valid() {
+        if !RbtIterator::valid(self) {
             return Err("iterator is finished");
         }
-        self.0.next();
+        RbtIterator::next(self);
         Ok(())
     }
 }
 
-struct RbtSnapshotBufferIterator(RbtSnapshotIterator);
-
-impl KvIterator for RbtSnapshotBufferIterator {
+impl KvIterator for RbtSnapshotIterator {
     fn valid(&self) -> bool {
-        self.0.valid()
+        RbtSnapshotIterator::valid(self)
     }
 
     fn key(&self) -> &[u8] {
-        self.0.key()
+        RbtSnapshotIterator::key(self)
     }
 
     fn value(&mut self) -> &[u8] {
-        self.0.value()
+        RbtSnapshotIterator::value(self)
     }
 
     fn next(&mut self) -> Result<(), &'static str> {
-        self.0.next()
+        RbtSnapshotIterator::next(self)
     }
 }
 
@@ -1195,19 +1185,19 @@ impl RbtMemDb {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter_with_flags(lower, upper)))
+        Box::new(self.rbt.iter_with_flags(lower, upper))
     }
 
     pub fn iter_reverse_with_flags(&self, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter_reverse_with_flags(upper)))
+        Box::new(self.rbt.iter_reverse_with_flags(upper))
     }
 
     pub fn iter(&self, lower: Option<&[u8]>, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter(lower, upper)))
+        Box::new(self.rbt.iter(lower, upper))
     }
 
     pub fn iter_reverse(&self, upper: Option<&[u8]>, lower: Option<&[u8]>) -> Box<dyn KvIterator> {
-        Box::new(RbtBufferIterator(self.rbt.iter_reverse(upper, lower)))
+        Box::new(self.rbt.iter_reverse(upper, lower))
     }
 
     pub fn staging(&mut self) -> usize {
@@ -1399,7 +1389,7 @@ impl RbtMemDbSnapshot {
         } else {
             self.snapshot.iter(lower, upper)
         };
-        Box::new(RbtSnapshotBufferIterator(iterator))
+        Box::new(iterator)
     }
 
     pub fn close(self) {}
@@ -1862,7 +1852,7 @@ impl UnionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unistore::{Mutation, MvccStore};
+    use unistore::MockEngine;
 
     trait TestMemBuffer {
         fn set_value(&mut self, key: &[u8], value: &[u8]);
@@ -2919,36 +2909,45 @@ mod tests {
     }
 
     #[test]
-    fn pipelined_memdb_can_use_the_reusable_unistore_crate_as_its_remote_backend() {
-        let store = Arc::new(MvccStore::new());
+    fn pipelined_memdb_reads_what_it_flushed_to_the_mock_store() {
+        let store = MockEngine::new();
         let remote_get = {
             let store = store.clone();
             move |keys: &[Vec<u8>]| {
                 Ok(keys
                     .iter()
-                    .filter_map(|key| store.get(key, u64::MAX).map(|value| (key.clone(), value)))
+                    .filter_map(|key| {
+                        let value = store.get(key, u64::MAX, Default::default(), &[]).unwrap();
+                        value.map(|(value, _)| (key.clone(), value))
+                    })
                     .collect())
             }
         };
-        let flush = {
-            let store = store.clone();
-            move |generation, db: Arc<MemDb>| {
-                let mut iterator = db.iter(None, None);
-                let mut mutations = Vec::new();
-                while iterator.valid() {
-                    let key = iterator.key().to_vec();
-                    let value = iterator.value().to_vec();
-                    mutations.push(if value.is_empty() {
-                        Mutation::Delete { key }
-                    } else {
-                        Mutation::Put { key, value }
-                    });
-                    iterator.next().unwrap();
-                }
-                store
-                    .commit(generation * 2 + 1, generation * 2 + 2, mutations)
-                    .map_err(|error| PipelinedError::message(error.to_string()))
+        let flush = move |generation, db: Arc<MemDb>| {
+            let mut iterator = db.iter(None, None);
+            let mut mutations = Vec::new();
+            while iterator.valid() {
+                let key = iterator.key().to_vec();
+                let value = iterator.value();
+                mutations.push(if value.is_empty() {
+                    unistore::delete_mutation(key)
+                } else {
+                    unistore::put_mutation(key, value)
+                });
+                iterator.next().unwrap();
             }
+            let keys: Vec<_> = mutations.iter().map(|mutation| mutation.key.clone()).collect();
+            let (start_version, commit_ts) = (generation * 2 + 1, generation * 2 + 2);
+            let errors = store.prewrite(&crate::proto::kvrpcpb::PrewriteRequest {
+                primary_lock: keys[0].clone(),
+                mutations,
+                start_version,
+                ..Default::default()
+            });
+            assert!(errors.iter().all(Option::is_none), "{errors:?}");
+            store
+                .commit(&keys, start_version, commit_ts)
+                .map_err(|error| PipelinedError::message(error.to_string()))
         };
         let db = new_pipelined_mem_db(remote_get, flush);
         db.set_flush_option(1, 1, 1);

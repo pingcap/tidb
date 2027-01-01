@@ -23,4 +23,3 @@ copied	STACK	crates/tidb-goruntime/src/goroutine/join_progress.rs crates/tidb-se
 copied	TYPE	crates/tidb-metrics/src/server.rs crates/tidb-server/src/extractor_handler.rs
 copied	UNSPECIFIED_NAME	crates/tidb-kv/src/mpp.rs crates/tidb-vardef/src/modes.rs
 copied	WAITING	crates/tidb-ttl/src/cache/task.rs crates/tidb-ttl/src/cache/ttlstatus.rs
-mysql	ERR_AUTOINC_READ_FAILED	crates/tidb-autoid-service/src/lib.rs

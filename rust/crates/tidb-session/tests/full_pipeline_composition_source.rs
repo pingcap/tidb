@@ -4,34 +4,23 @@
 use tidb_session::Session;
 
 fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(i) => format!("{i}"),
-                        tidb_datatype::Datum::String(s) => {
-                            format!("'{}'", String::from_utf8_lossy(&s.bytes()))
-                        }
-                        tidb_datatype::Datum::Decimal(dec) => {
-                            // SUM folds to a DECIMAL whose debug carries the
-                            // ASCII digit bytes: 70 -> [55, 48].
-                            let text = format!("{dec:?}");
-                            if text.contains("55, 48") {
-                                "70".to_owned()
-                            } else {
-                                text
-                            }
-                        }
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect(),
-        other => panic!("expected rows, got {other:?}"),
-    }
+    crate::support::lines(session, sql, |d| match d {
+        tidb_datatype::Datum::Int(i) => format!("{i}"),
+        tidb_datatype::Datum::String(s) => {
+            format!("'{}'", String::from_utf8_lossy(&s.bytes()))
+        }
+        tidb_datatype::Datum::Decimal(dec) => {
+            // SUM folds to a DECIMAL whose debug carries the
+            // ASCII digit bytes: 70 -> [55, 48].
+            let text = format!("{dec:?}");
+            if text.contains("55, 48") {
+                "70".to_owned()
+            } else {
+                text
+            }
+        }
+        other => format!("{other:?}"),
+    }, "|")
 }
 
 fn setup(session: &mut Session) {

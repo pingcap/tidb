@@ -6,25 +6,8 @@
 //! `StmtCtx.AffectedRows()` and the error code off the returned
 //! `*errors.Error`. Source-linked regressions below also cover current Go branches.
 
-use crate::tests_support::{row_text, warnings_of};
-use crate::{Session, StmtResult};
-
-/// Runs `sql` and returns its affected-row count.
-fn affected(session: &mut Session, sql: &str) -> u64 {
-    match session.run(sql).unwrap() {
-        StmtResult::Affected(count) => count,
-        other => panic!("expected an affected count from `{sql}`, got {other:?}"),
-    }
-}
-
-/// One column of a query, as text, so a comparison does not depend on which
-/// datum kind the codec hands back.
-fn column(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
+use crate::tests_support::{affected, joined_rows, row_text, warnings_of};
+use crate::Session;
 
 /// THE rule most likely to be got wrong: a target row reachable through
 /// several join paths is updated ONCE.
@@ -57,7 +40,7 @@ fn multi_table_update_writes_a_doubly_matched_row_once() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT id, x FROM a ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, x FROM a ORDER BY id"),
         ["1|11", "2|21"]
     );
 }
@@ -81,7 +64,7 @@ fn multi_table_delete_removes_a_doubly_matched_row_once() {
         affected(&mut session, "DELETE h1 FROM h1 JOIN h2 ON h1.id = h2.hid"),
         2
     );
-    assert!(column(&mut session, "SELECT id FROM h1 ORDER BY id").is_empty());
+    assert!(joined_rows(&mut session, "SELECT id FROM h1 ORDER BY id").is_empty());
 }
 
 /// Every `SET` right-hand side reads the joined row as the statement found
@@ -106,8 +89,8 @@ fn multi_table_update_reads_original_values_across_tables() {
         ),
         2
     );
-    assert_eq!(column(&mut session, "SELECT x FROM s1"), ["9"]);
-    assert_eq!(column(&mut session, "SELECT y FROM s2"), ["7"]);
+    assert_eq!(joined_rows(&mut session, "SELECT x FROM s1"), ["9"]);
+    assert_eq!(joined_rows(&mut session, "SELECT y FROM s2"), ["7"]);
 }
 
 /// The affected count is CHANGED rows summed over the target tables, not
@@ -148,11 +131,11 @@ fn multi_table_update_counts_changed_rows_only() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM q1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM q1 ORDER BY id"),
         ["1|1", "2|2"]
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM q2 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM q2 ORDER BY id"),
         ["1|5", "2|2"]
     );
 }
@@ -179,8 +162,8 @@ fn multi_table_update_counts_unchanged_targets_for_client_found_rows() {
         ),
         2
     );
-    assert_eq!(column(&mut session, "SELECT v FROM fq1"), ["1"]);
-    assert_eq!(column(&mut session, "SELECT v FROM fq2"), ["5"]);
+    assert_eq!(joined_rows(&mut session, "SELECT v FROM fq1"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT v FROM fq2"), ["5"]);
 }
 
 /// The update-once key is the target POSITION, so one physical table joined
@@ -202,7 +185,7 @@ fn multi_table_update_treats_two_aliases_of_one_table_as_two_targets() {
         4
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM z1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM z1 ORDER BY id"),
         ["1|11", "2|12"]
     );
 }
@@ -229,7 +212,7 @@ fn multi_table_update_skips_the_null_padded_side_of_an_outer_join() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id, yid, v FROM y2"), ["1|1|9"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id, yid, v FROM y2"), ["1|1|9"]);
     assert_eq!(
         affected(
             &mut session,
@@ -238,10 +221,10 @@ fn multi_table_update_skips_the_null_padded_side_of_an_outer_join() {
         3
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM y1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM y1 ORDER BY id"),
         ["1|9", "2|9"]
     );
-    assert_eq!(column(&mut session, "SELECT id, yid, v FROM y2"), ["1|1|8"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id, yid, v FROM y2"), ["1|1|8"]);
 }
 
 /// An explicitly `JOIN`ed `UPDATE` accepts `ORDER BY`/`LIMIT`, and the
@@ -271,7 +254,7 @@ fn multi_table_update_limit_caps_the_joined_rows_reached() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM g1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM g1 ORDER BY id"),
         ["1|11", "2|2", "3|3"]
     );
     assert_eq!(
@@ -282,7 +265,7 @@ fn multi_table_update_limit_caps_the_joined_rows_reached() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM g1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM g1 ORDER BY id"),
         ["1|11", "2|102", "3|103"]
     );
 }
@@ -311,11 +294,11 @@ fn multi_table_delete_removes_only_the_listed_targets() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id FROM d1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id FROM d1 ORDER BY id"),
         ["2", "3"]
     );
     assert_eq!(
-        column(&mut session, "SELECT id FROM d2 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id FROM d2 ORDER BY id"),
         ["1", "2"]
     );
 
@@ -326,8 +309,8 @@ fn multi_table_delete_removes_only_the_listed_targets() {
         ),
         2
     );
-    assert_eq!(column(&mut session, "SELECT id FROM d1 ORDER BY id"), ["3"]);
-    assert_eq!(column(&mut session, "SELECT id FROM d2 ORDER BY id"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM d1 ORDER BY id"), ["3"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM d2 ORDER BY id"), ["1"]);
 }
 
 /// `DELETE FROM a USING ...` is the same statement as `DELETE a FROM ...`,
@@ -348,9 +331,9 @@ fn multi_table_delete_using_spelling_and_duplicate_targets() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id FROM e1 ORDER BY id"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM e1 ORDER BY id"), ["2"]);
     assert_eq!(
-        column(&mut session, "SELECT id FROM e2 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id FROM e2 ORDER BY id"),
         ["1", "2"]
     );
 
@@ -361,7 +344,7 @@ fn multi_table_delete_using_spelling_and_duplicate_targets() {
         ),
         1
     );
-    assert!(column(&mut session, "SELECT id FROM e1 ORDER BY id").is_empty());
+    assert!(joined_rows(&mut session, "SELECT id FROM e1 ORDER BY id").is_empty());
 }
 
 /// Go `TestDeleteIgnoreWithFK`: a multi-table delete is one atomic statement,
@@ -392,11 +375,11 @@ fn multi_table_delete_enforces_foreign_keys_per_target_row() {
                WHERE parent.a = parent2.a";
     assert_eq!(session.run(sql).unwrap_err().to_mysql_error().code, 1451);
     assert_eq!(
-        column(&mut session, "SELECT a FROM parent ORDER BY a"),
+        joined_rows(&mut session, "SELECT a FROM parent ORDER BY a"),
         ["1", "2"]
     );
     assert_eq!(
-        column(&mut session, "SELECT a FROM parent2 ORDER BY a"),
+        joined_rows(&mut session, "SELECT a FROM parent2 ORDER BY a"),
         ["1", "2"]
     );
 
@@ -409,8 +392,8 @@ fn multi_table_delete_enforces_foreign_keys_per_target_row() {
         .collect();
     warning_codes.sort_unstable();
     assert_eq!(warning_codes, [1451, 1451]);
-    assert_eq!(column(&mut session, "SELECT a FROM parent"), ["1"]);
-    assert_eq!(column(&mut session, "SELECT a FROM parent2"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT a FROM parent"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT a FROM parent2"), ["1"]);
 }
 
 /// An alias REPLACES the target's name: `DELETE x FROM f1 AS x` deletes,
@@ -433,7 +416,7 @@ fn multi_table_delete_target_is_named_by_its_alias() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id FROM f1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id FROM f1 ORDER BY id"),
         ["2", "3"]
     );
 
@@ -453,7 +436,7 @@ fn multi_table_delete_target_is_named_by_its_alias() {
     }
     // The rejected statements changed nothing.
     assert_eq!(
-        column(&mut session, "SELECT id FROM f1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id FROM f1 ORDER BY id"),
         ["2", "3"]
     );
 
@@ -464,7 +447,7 @@ fn multi_table_delete_target_is_named_by_its_alias() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id FROM f1 ORDER BY id"), ["3"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM f1 ORDER BY id"), ["3"]);
 }
 
 /// A `SET` column the join cannot bind -- including one qualified by a table
@@ -498,7 +481,7 @@ fn multi_table_update_set_column_resolution() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM c1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM c1 ORDER BY id"),
         ["1|99", "2|99"]
     );
 }
@@ -520,7 +503,7 @@ fn multi_table_update_over_a_comma_cross_join() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM x1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM x1 ORDER BY id"),
         ["1|2", "2|4"]
     );
 }
@@ -543,7 +526,7 @@ fn multi_table_delete_over_a_left_join() {
         ),
         2
     );
-    assert_eq!(column(&mut session, "SELECT id FROM l1 ORDER BY id"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM l1 ORDER BY id"), ["1"]);
 }
 
 /// The parser carries the `ORDER BY`/`LIMIT` rules, so they hold end to end:
@@ -571,7 +554,7 @@ fn multi_table_dml_rejects_order_by_and_limit_where_mysql_does() {
         .run("UPDATE o1 JOIN o2 ON o1.id = o2.id SET o1.id = o1.id ORDER BY o1.id LIMIT 1")
         .unwrap();
     assert_eq!(
-        column(&mut session, "SELECT id FROM o1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id FROM o1 ORDER BY id"),
         ["1", "2"]
     );
 }
@@ -590,7 +573,7 @@ fn delete_ignore_matches_plain_delete_without_a_failure_to_downgrade() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id FROM j1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id FROM j1 ORDER BY id"),
         ["2", "3"]
     );
     assert_eq!(
@@ -601,7 +584,7 @@ fn delete_ignore_matches_plain_delete_without_a_failure_to_downgrade() {
         affected(&mut session, "DELETE IGNORE FROM j1 ORDER BY id LIMIT 1"),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id FROM j1 ORDER BY id"), ["3"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM j1 ORDER BY id"), ["3"]);
 
     session.run("CREATE TABLE i1 (id INT PRIMARY KEY)").unwrap();
     session.run("CREATE TABLE i2 (id INT PRIMARY KEY)").unwrap();
@@ -614,7 +597,7 @@ fn delete_ignore_matches_plain_delete_without_a_failure_to_downgrade() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id FROM i1 ORDER BY id"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM i1 ORDER BY id"), ["2"]);
 }
 
 /// A view is a readable join source but never a write target: only a source
@@ -629,7 +612,7 @@ fn multi_table_dml_keeps_view_sources_read_only() {
     session.run("INSERT INTO r1 VALUES (1,1)").unwrap();
     session.run("INSERT INTO r2 VALUES (1)").unwrap();
     session.run("CREATE VIEW rv AS SELECT * FROM r2").unwrap();
-    assert_eq!(column(&mut session, "SELECT id FROM rv"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM rv"), ["1"]);
 
     assert_eq!(
         affected(
@@ -656,7 +639,7 @@ fn multi_table_dml_keeps_view_sources_read_only() {
         1
     );
 
-    assert!(column(&mut session, "SELECT id, v FROM r1").is_empty());
+    assert!(joined_rows(&mut session, "SELECT id, v FROM r1").is_empty());
 }
 
 /// Go's `PlanBuilder.buildUsingClause` and `buildNaturalJoin` construct the
@@ -685,7 +668,7 @@ fn multi_table_dml_keeps_using_and_natural_join_rows_writable() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id, left_v FROM uj1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, left_v FROM uj1 ORDER BY id"),
         ["1|17", "2|20", "3|30"]
     );
 
@@ -697,7 +680,7 @@ fn multi_table_dml_keeps_using_and_natural_join_rows_writable() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id, left_v FROM uj1 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, left_v FROM uj1 ORDER BY id"),
         ["1|17", "3|30"]
     );
 
@@ -719,7 +702,7 @@ fn multi_table_dml_keeps_using_and_natural_join_rows_writable() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id, right_v FROM ur2 ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, right_v FROM ur2 ORDER BY id"),
         ["1|7", "2|9"]
     );
 }
@@ -745,7 +728,7 @@ fn multi_table_dml_rebinds_lateral_sources_for_every_outer_row() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM la ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM la ORDER BY id"),
         ["1|11", "2|20"]
     );
     assert_eq!(
@@ -755,7 +738,7 @@ fn multi_table_dml_rebinds_lateral_sources_for_every_outer_row() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id FROM la"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM la"), ["2"]);
 }
 
 /// A derived table is a READ source of a multi-table write, and the base
@@ -792,7 +775,7 @@ fn multi_table_update_reads_a_derived_table_and_writes_the_base_table() {
         3
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM t ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM t ORDER BY a"),
         ["1|1", "2|2", "3|3", "11|1", "12|2", "13|3"]
     );
 }
@@ -823,7 +806,7 @@ fn a_derived_table_source_is_read_once_before_any_row_is_written() {
         4
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM t ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM t ORDER BY a"),
         ["1|1", "2|1", "3|2", "11|11", "12|11", "13|12"]
     );
 }
@@ -872,7 +855,7 @@ fn a_derived_table_source_neither_over_applies_nor_repeats() {
         0
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM u ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM u ORDER BY a"),
         ["1|1", "2|2", "3|3"]
     );
     // And the shape that DOES write through an empty derived table, so the
@@ -888,7 +871,7 @@ fn a_derived_table_source_neither_over_applies_nor_repeats() {
         3
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM u ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM u ORDER BY a"),
         ["1|77", "2|77", "3|77"]
     );
 
@@ -904,7 +887,7 @@ fn a_derived_table_source_neither_over_applies_nor_repeats() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id, v FROM y ORDER BY id"),
+        joined_rows(&mut session, "SELECT id, v FROM y ORDER BY id"),
         ["1|11", "2|20"]
     );
 
@@ -917,7 +900,7 @@ fn a_derived_table_source_neither_over_applies_nor_repeats() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id FROM z ORDER BY id"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM z ORDER BY id"), ["2"]);
 }
 
 /// An outer join's NULL-padded side is still not written when one of the two
@@ -950,7 +933,7 @@ fn an_outer_join_against_a_derived_table_writes_only_the_rows_that_matched() {
         3
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM u ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM u ORDER BY a"),
         ["1|-1", "2|-1", "3|-1"]
     );
 
@@ -969,7 +952,7 @@ fn an_outer_join_against_a_derived_table_writes_only_the_rows_that_matched() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM v ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM v ORDER BY a"),
         ["1|55", "2|2", "3|3"]
     );
 }
@@ -1045,7 +1028,7 @@ fn a_derived_table_is_not_a_write_target() {
     }
     // Not one of the six refusals wrote anything.
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM t ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM t ORDER BY a"),
         ["1|1", "2|2", "3|3"]
     );
 
@@ -1059,7 +1042,7 @@ fn a_derived_table_is_not_a_write_target() {
         3
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM t ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM t ORDER BY a"),
         ["1|7", "2|7", "3|7"]
     );
 }
@@ -1091,7 +1074,7 @@ fn an_aggregate_derived_table_joins_as_one_row_and_counts_only_changes() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM x ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM x ORDER BY a"),
         ["1|3", "2|3", "3|3"]
     );
 }
@@ -1346,7 +1329,7 @@ fn multi_table_dml_explains_the_optimized_join_plan() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT a, b FROM nh ORDER BY a"),
+        joined_rows(&mut session, "SELECT a, b FROM nh ORDER BY a"),
         ["1|10", "2|20"]
     );
     assert_eq!(
@@ -1356,7 +1339,7 @@ fn multi_table_dml_explains_the_optimized_join_plan() {
         ),
         2
     );
-    assert_eq!(column(&mut session, "SELECT id FROM uj1"), ["3"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM uj1"), ["3"]);
 }
 
 // Source-derived regressions for Go master UpdateExec.mergeNonGenerated,
@@ -1376,7 +1359,7 @@ fn shared_update_record_merges_alias_columns_and_generated_indexes() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT id,x,y,g FROM merged"),
+        joined_rows(&mut session, "SELECT id,x,y,g FROM merged"),
         ["1|11|21|32"]
     );
     session.run("ADMIN CHECK TABLE merged").unwrap();
@@ -1399,7 +1382,7 @@ fn shared_update_record_checks_joined_child_and_ignore_rows() {
         .to_mysql_error();
     assert_eq!(error.code, 1452);
     assert_eq!(
-        column(&mut session, "SELECT id,pid FROM child_u ORDER BY id"),
+        joined_rows(&mut session, "SELECT id,pid FROM child_u ORDER BY id"),
         ["1|1", "2|1"]
     );
     assert_eq!(
@@ -1410,7 +1393,7 @@ fn shared_update_record_checks_joined_child_and_ignore_rows() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT id,pid FROM child_u ORDER BY id"),
+        joined_rows(&mut session, "SELECT id,pid FROM child_u ORDER BY id"),
         ["1|2", "2|1"]
     );
 }
@@ -1431,7 +1414,7 @@ fn shared_update_record_cascades_joined_parent_changes() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT pid FROM child_c"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT pid FROM child_c"), ["2"]);
 }
 
 /// Go `updateRecord` under IGNORE checks the referred side against the NEW
@@ -1454,7 +1437,7 @@ fn shared_update_record_checks_joined_parent_new_key_with_ignore() {
         ),
         1
     );
-    assert_eq!(column(&mut session, "SELECT id FROM parent_r"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM parent_r"), ["2"]);
 }
 
 #[test]
@@ -1471,7 +1454,7 @@ fn shared_update_record_checks_odku_result_instead_of_candidate() {
         .unwrap_err()
         .to_mysql_error();
     assert_eq!(error.code, 1452);
-    assert_eq!(column(&mut session, "SELECT pid FROM child_o"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT pid FROM child_o"), ["1"]);
     assert_eq!(
         affected(
             &mut session,
@@ -1497,8 +1480,8 @@ fn shared_update_record_checks_final_statement_parent_rows() {
         ),
         2
     );
-    assert_eq!(column(&mut session, "SELECT pid FROM child_f"), ["2"]);
-    assert_eq!(column(&mut session, "SELECT id FROM parent_f"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT pid FROM child_f"), ["2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT id FROM parent_f"), ["2"]);
 }
 
 #[test]
@@ -1519,7 +1502,7 @@ fn shared_update_record_odku_ignore_keeps_earlier_writes() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT id,u FROM od_ignore ORDER BY id"),
+        joined_rows(&mut session, "SELECT id,u FROM od_ignore ORDER BY id"),
         ["1|11", "2|20", "3|30"]
     );
     session.run("ADMIN CHECK TABLE od_ignore").unwrap();
@@ -1534,8 +1517,8 @@ fn dml_owner_derived_update_executes_source_once() {
     session.run("INSERT INTO owner_t VALUES (1,0)").unwrap();
     session.run("CREATE SEQUENCE owner_seq").unwrap();
     assert_eq!(affected(&mut session, "UPDATE owner_t JOIN (SELECT NEXTVAL(owner_seq) AS n LIMIT 1) d ON TRUE SET owner_t.v=d.n"), 1);
-    assert_eq!(column(&mut session, "SELECT v FROM owner_t"), ["1"]);
-    assert_eq!(column(&mut session, "SELECT LASTVAL(owner_seq)"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT v FROM owner_t"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT LASTVAL(owner_seq)"), ["1"]);
 }
 
 #[test]
@@ -1547,7 +1530,7 @@ fn dml_owner_derived_delete_executes_source_once() {
     session.run("INSERT INTO owner_t VALUES (1)").unwrap();
     session.run("CREATE SEQUENCE owner_seq").unwrap();
     assert_eq!(affected(&mut session, "DELETE owner_t FROM owner_t JOIN (SELECT NEXTVAL(owner_seq) AS n LIMIT 1) d ON owner_t.id=d.n"), 1);
-    assert_eq!(column(&mut session, "SELECT LASTVAL(owner_seq)"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT LASTVAL(owner_seq)"), ["1"]);
 }
 
 #[test]
@@ -1559,8 +1542,8 @@ fn dml_owner_lateral_update_does_not_execute_a_schema_probe() {
     session.run("INSERT INTO owner_t VALUES (1,0)").unwrap();
     session.run("CREATE SEQUENCE owner_seq").unwrap();
     assert_eq!(affected(&mut session, "UPDATE owner_t JOIN LATERAL (SELECT NEXTVAL(owner_seq) AS n WHERE owner_t.id=1 LIMIT 1) d ON TRUE SET owner_t.v=d.n"), 1);
-    assert_eq!(column(&mut session, "SELECT v FROM owner_t"), ["1"]);
-    assert_eq!(column(&mut session, "SELECT LASTVAL(owner_seq)"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT v FROM owner_t"), ["1"]);
+    assert_eq!(joined_rows(&mut session, "SELECT LASTVAL(owner_seq)"), ["1"]);
 }
 
 #[test]
@@ -1605,7 +1588,7 @@ fn dml_owner_multi_table_fk_plans_follow_resolved_targets() {
         .run("CREATE TABLE owner_p (id INT PRIMARY KEY)")
         .unwrap();
     session.run("CREATE TABLE owner_c (id INT PRIMARY KEY, pid INT, v INT, CONSTRAINT owner_fk FOREIGN KEY(pid) REFERENCES owner_p(id) ON DELETE CASCADE ON UPDATE CASCADE)").unwrap();
-    let update = column(
+    let update = joined_rows(
         &mut session,
         "EXPLAIN UPDATE owner_c c JOIN owner_p p ON c.pid=p.id SET c.pid=2",
     );
@@ -1615,7 +1598,7 @@ fn dml_owner_multi_table_fk_plans_follow_resolved_targets() {
             .any(|row| row.contains("Foreign_Key_Check") && row.contains("owner_fk")),
         "{update:?}"
     );
-    let delete = column(
+    let delete = joined_rows(
         &mut session,
         "EXPLAIN DELETE p FROM owner_p p JOIN owner_c c ON p.id=c.pid",
     );
@@ -1625,7 +1608,7 @@ fn dml_owner_multi_table_fk_plans_follow_resolved_targets() {
             .any(|row| row.contains("Foreign_Key_Cascade") && row.contains("owner_fk")),
         "{delete:?}"
     );
-    let untouched = column(
+    let untouched = joined_rows(
         &mut session,
         "EXPLAIN UPDATE owner_c c JOIN owner_p p ON c.pid=p.id SET c.v=2",
     );
@@ -1633,7 +1616,7 @@ fn dml_owner_multi_table_fk_plans_follow_resolved_targets() {
         !untouched.iter().any(|row| row.contains("Foreign_Key_")),
         "{untouched:?}"
     );
-    let aliases = column(
+    let aliases = joined_rows(
         &mut session,
         "EXPLAIN UPDATE owner_c c JOIN OWNER_C d ON c.id=d.id SET c.pid=2,d.pid=3",
     );
@@ -1646,7 +1629,7 @@ fn dml_owner_multi_table_fk_plans_follow_resolved_targets() {
         "aliases share one table FK policy: {aliases:?}"
     );
     session.run("SET foreign_key_checks=0").unwrap();
-    let disabled = column(
+    let disabled = joined_rows(
         &mut session,
         "EXPLAIN DELETE p FROM owner_p p JOIN owner_c c ON p.id=c.pid",
     );
@@ -1670,7 +1653,7 @@ fn dml_identity_batch_joined_update_keeps_hidden_columns() {
         2
     );
     assert_eq!(
-        column(&mut s, "SELECT a,v FROM t ORDER BY a"),
+        joined_rows(&mut s, "SELECT a,v FROM t ORDER BY a"),
         ["1|11", "2|21"]
     );
     s.run("ADMIN CHECK TABLE t").unwrap();
@@ -1689,7 +1672,7 @@ fn dml_identity_batch_joined_delete_keeps_hidden_columns() {
         affected(&mut s, "DELETE t FROM t JOIN c ON t.a=c.a WHERE t.a=1"),
         1
     );
-    assert_eq!(column(&mut s, "SELECT a FROM c"), ["2"]);
+    assert_eq!(joined_rows(&mut s, "SELECT a FROM c"), ["2"]);
     s.run("ADMIN CHECK TABLE t").unwrap();
 }
 
@@ -1706,7 +1689,7 @@ fn dml_identity_batch_self_join_merges_hidden_generated_values() {
         ),
         2
     );
-    assert_eq!(column(&mut s, "SELECT * FROM t"), ["1|11|22"]);
+    assert_eq!(joined_rows(&mut s, "SELECT * FROM t"), ["1|11|22"]);
     s.run("ADMIN CHECK TABLE t").unwrap();
     assert_eq!(
         affected(
@@ -1731,7 +1714,7 @@ fn dml_identity_batch_index_join_retains_hidden_columns() {
         affected(&mut s, "DELETE /*+ INL_JOIN(parent) */ parent FROM parent JOIN child ON parent.id=child.pid WHERE child.id=1"),
         1
     );
-    assert_eq!(column(&mut s, "SELECT id,pid FROM child"), ["2|2"]);
+    assert_eq!(joined_rows(&mut s, "SELECT id,pid FROM child"), ["2|2"]);
     s.run("ADMIN CHECK TABLE parent").unwrap();
     s.run("ADMIN CHECK TABLE child").unwrap();
 }
@@ -1746,10 +1729,10 @@ fn a_covering_index_join_reader_returns_the_handle_a_write_consumes_like_go() {
     s.run("CREATE TABLE t(a INT, b INT, KEY (b))").unwrap();
     s.run("INSERT INTO o VALUES (1, 1), (2, 2)").unwrap();
     s.run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").unwrap();
-    let plan = column(&mut s, "EXPLAIN DELETE /*+ INL_JOIN(t) */ t FROM t JOIN o ON o.b = t.b");
+    let plan = joined_rows(&mut s, "EXPLAIN DELETE /*+ INL_JOIN(t) */ t FROM t JOIN o ON o.b = t.b");
     assert!(plan.iter().any(|row| row.contains("IndexReader") && row.contains("(Probe)")), "{plan:?}");
     assert_eq!(affected(&mut s, "DELETE /*+ INL_JOIN(t) */ t FROM t JOIN o ON o.b = t.b"), 2);
-    assert_eq!(column(&mut s, "SELECT a, b FROM t"), ["3|3"]);
+    assert_eq!(joined_rows(&mut s, "SELECT a, b FROM t"), ["3|3"]);
     s.run("ADMIN CHECK TABLE t").unwrap();
 }
 
@@ -1781,7 +1764,7 @@ fn shared_write_allowed_rowid_assignment_does_not_move_heap_record() {
         affected(&mut session, "UPDATE t SET _tidb_rowid='not a number',a=2"),
         1
     );
-    assert_eq!(column(&mut session, "SELECT _tidb_rowid,a FROM t"), ["7|2"]);
+    assert_eq!(joined_rows(&mut session, "SELECT _tidb_rowid,a FROM t"), ["7|2"]);
 }
 #[test]
 fn shared_write_joined_rowid_scope_excludes_hidden_generated_values() {
@@ -1803,7 +1786,7 @@ fn shared_write_joined_rowid_scope_excludes_hidden_generated_values() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT _tidb_rowid,a,v FROM t"),
+        joined_rows(&mut session, "SELECT _tidb_rowid,a,v FROM t"),
         ["7|1|8"]
     );
     session.run("ADMIN CHECK TABLE t").unwrap();
@@ -1841,7 +1824,7 @@ fn shared_write_partitioned_heap_updates_repeated_handles() {
         2
     );
     assert_eq!(
-        column(&mut session, "SELECT _tidb_rowid,a,v FROM t ORDER BY a"),
+        joined_rows(&mut session, "SELECT _tidb_rowid,a,v FROM t ORDER BY a"),
         ["7|1|11", "7|11|21"]
     );
 }
@@ -1858,7 +1841,7 @@ fn shared_write_single_rowid_scope_retains_hidden_generated_tail() {
         .unwrap();
     assert_eq!(affected(&mut session, "UPDATE t SET v=_tidb_rowid+a"), 1);
     assert_eq!(
-        column(&mut session, "SELECT _tidb_rowid,a,v FROM t"),
+        joined_rows(&mut session, "SELECT _tidb_rowid,a,v FROM t"),
         ["7|1|8"]
     );
     session.run("ADMIN CHECK TABLE t").unwrap();
@@ -1892,7 +1875,7 @@ fn shared_write_rowid_assignment_stays_outside_writable_rows() {
         1
     );
     assert_eq!(
-        column(&mut session, "SELECT _tidb_rowid,a,v FROM t"),
+        joined_rows(&mut session, "SELECT _tidb_rowid,a,v FROM t"),
         ["7|1|8"]
     );
     // Go `evalDefaultExprWithPlanCtx`: the extra handle's field name has no
@@ -2037,7 +2020,7 @@ fn multi_table_delete_and_update_on_partitioned_tables_skip_extra_phys_tbl_id() 
             )
             .unwrap();
         assert_eq!(
-            column(&mut session, "select c_int, v from mp1 order by c_int"),
+            joined_rows(&mut session, "select c_int, v from mp1 order by c_int"),
             ["0|111", "1|111", "4|30"]
         );
 
@@ -2049,7 +2032,7 @@ fn multi_table_delete_and_update_on_partitioned_tables_skip_extra_phys_tbl_id() 
             )
             .unwrap();
         assert_eq!(
-            column(&mut session, "select c_int, v from mp2 order by c_int"),
+            joined_rows(&mut session, "select c_int, v from mp2 order by c_int"),
             ["0|999", "1|888", "4|300"]
         );
 
@@ -2061,11 +2044,11 @@ fn multi_table_delete_and_update_on_partitioned_tables_skip_extra_phys_tbl_id() 
             )
             .unwrap();
         assert_eq!(
-            column(&mut session, "select c_int from mp1 order by c_int"),
+            joined_rows(&mut session, "select c_int from mp1 order by c_int"),
             ["1", "4"]
         );
         assert_eq!(
-            column(&mut session, "select c_int from mp2 order by c_int"),
+            joined_rows(&mut session, "select c_int from mp2 order by c_int"),
             ["1", "4"]
         );
 
@@ -2077,8 +2060,8 @@ fn multi_table_delete_and_update_on_partitioned_tables_skip_extra_phys_tbl_id() 
             )
             .unwrap();
         session.run("commit").unwrap();
-        assert_eq!(column(&mut session, "select c_int from mp1"), ["4"]);
-        assert_eq!(column(&mut session, "select c_int from mp2"), ["4"]);
+        assert_eq!(joined_rows(&mut session, "select c_int from mp1"), ["4"]);
+        assert_eq!(joined_rows(&mut session, "select c_int from mp2"), ["4"]);
         session.run("admin check table mp1").unwrap();
         session.run("admin check table mp2").unwrap();
     }
@@ -2117,11 +2100,11 @@ fn clustered_common_handle_case_only_update_rewrites_secondary_index_restored_ha
         .unwrap();
     session.run("admin check table t_ci_pk").unwrap();
     assert_eq!(
-        column(&mut session, "select c_int, c_str from t_ci_pk use index (idx_int) order by c_int"),
+        joined_rows(&mut session, "select c_int, c_str from t_ci_pk use index (idx_int) order by c_int"),
         ["1|abc", "2|XYZ"]
     );
     assert_eq!(
-        column(&mut session, "select c_u, c_str from t_ci_pk use index (idx_u) order by c_u"),
+        joined_rows(&mut session, "select c_u, c_str from t_ci_pk use index (idx_u) order by c_u"),
         ["100|abc", "200|XYZ"]
     );
 }
@@ -2156,7 +2139,7 @@ fn partitioned_common_handle_index_join_range_only_probe_does_not_panic() {
         .unwrap();
 
     assert_eq!(
-        column(
+        joined_rows(
             &mut session,
             "select /*+ INL_HASH_JOIN(pch_t1, pch_t2) */ \
                pch_t1.c_int, pch_t1.c_str, pch_t2.c_int, pch_t2.c_str \
@@ -2167,7 +2150,7 @@ fn partitioned_common_handle_index_join_range_only_probe_does_not_panic() {
         ["2|a|1|b", "2|a|2|d", "2|c|2|d"]
     );
     assert_eq!(
-        column(
+        joined_rows(
             &mut session,
             "select /*+ INL_JOIN(pch_t1, pch_t2) */ \
                pch_t1.c_int, pch_t1.c_str, pch_t2.c_int, pch_t2.c_str \
@@ -2230,7 +2213,7 @@ fn common_handle_secondary_index_join_probes_appended_handle_columns() {
         .unwrap();
 
     assert_eq!(
-        column(
+        joined_rows(
             &mut session,
             "select /*+ INL_JOIN(chs_t1, chs_t2) */ chs_t1.c_int, chs_t1.c_str, chs_t2.c_str \
              from chs_t1, chs_t2 \
@@ -2241,7 +2224,7 @@ fn common_handle_secondary_index_join_probes_appended_handle_columns() {
         ["1|a|x"]
     );
     assert_eq!(
-        column(
+        joined_rows(
             &mut session,
             "select /*+ INL_HASH_JOIN(chs_t1, chs_t2) */ chs_t1.c_int, chs_t1.c_str, chs_t2.c_str \
              from chs_t1, chs_t2 \

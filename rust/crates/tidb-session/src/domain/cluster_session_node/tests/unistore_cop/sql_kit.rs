@@ -384,3 +384,26 @@ macro_rules! go_answers {
     };
 }
 pub(super) use go_answers;
+
+pub(crate) fn sorted(tk: &mut Session, sql: &str) -> Vec<String> {
+    let mut out = q(tk, sql).into_iter().map(|row| row.join(" ")).collect::<Vec<_>>();
+    out.sort();
+    out
+}
+
+pub(crate) fn login(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, user: &str, connection_id: u64) -> Session {
+    let identity = users
+        .authenticate_native(
+            user,
+            "127.0.0.1",
+            &super::super::node_fixture::SALT,
+            &super::super::node_fixture::scramble(b"pw", &super::super::node_fixture::SALT),
+        )
+        .unwrap_or_else(|_| panic!("{user} logs in"));
+    let mut session = stack
+        .factory
+        .open_session(super::super::node_fixture::session_context_with_identity(connection_id, identity))
+        .unwrap();
+    rows(&mut session, "USE test");
+    session
+}

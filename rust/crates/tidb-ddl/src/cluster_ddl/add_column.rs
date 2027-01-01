@@ -20,12 +20,12 @@
 
 use super::add_index::action_step;
 use super::table::{finish_table_job, job_args, update_version_and_table_info};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.AddColumn`; `built_type` is the type of a column that is
     /// not written as SQL.
     pub(super) fn add_column(
@@ -442,8 +442,7 @@ pub(super) fn rollingback_add_column(
     let write = update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::DELETE_ONLY)?;
     active.job.state = JobState::ROLLINGBACK;
     Ok(PersistedDdlActionStep { run_error: Some(DdlPlanError::from(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         )), ..action_step(write) })
 }
 

@@ -264,19 +264,11 @@ fn auto_analyze_fills_missing_partition_statistics_like_go() {
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)
         .expect("stats owner campaigns");
-    let owner_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !factory
+    tidb_goruntime::testify::eventuallyf(|| factory
         .stats_owner
         .as_ref()
         .expect("stats owner")
-        .is_owner()
-    {
-        assert!(
-            std::time::Instant::now() < owner_deadline,
-            "statistics ownership was not acquired"
-        );
-        std::thread::yield_now();
-    }
+        .is_owner(), Duration::from_secs(2), std::time::Duration::from_millis(1), "statistics ownership was not acquired");
     let mut session = factory
         .open_session(session_context(141))
         .expect("session opens");

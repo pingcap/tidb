@@ -14,6 +14,7 @@
 
 //! Material contracts from `pkg/util/rowDecoder`.
 
+use tidb_table::column::public_column_for_test as column;
 use tidb_datatype::{
     CoreTime, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration,
     SessionTimeZone, Time, TimeType,
@@ -23,22 +24,6 @@ use tidb_table::tables::TableHandle;
 use tidb_table::tables::{
     GeneratedColumnSelection, TableCommon, RowDecodeContext, RowDecoder,
 };
-
-fn column(id: i64, name: &str, field_type: FieldType) -> tidb_table::column::Column {
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-            id: id,
-            name: tidb_ast::CiString::new(name.to_owned()),
-            field_type: field_type,
-            version: 1,
-            state: tidb_model::SchemaState::PUBLIC,
-            ..tidb_model::ColumnInfo::default()
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
-}
 
 /// The table's one stored row, decoded for the columns at `keep`.
 fn only_row(
@@ -142,12 +127,11 @@ fn assert_point_chunks(
             .collect(),
     );
     let mut source = tidb_executor::batch_point_get::BatchPointGetExec::new_by_handles(
-        tidb_executor_internal_exec::ExecutorMeta::new(schema, 0, 8, 8),
-        std::sync::Arc::new(table.clone()),
+        tidb_executor_internal_exec::BaseExecutorV2::new(schema, 0, 8, 8),
         std::sync::Arc::from(storage.clone_box()),
         rows.iter().map(|(handle, _, _)| handle.clone()).collect(),
         std::sync::Arc::new(tidb_executor::point_get::PointOutput::new(
-            &table,
+            std::sync::Arc::new(table.clone()),
             (0..table.columns().len()).map(tidb_executor::access_path::HandleOutputColumn::Stored).collect(),
         )),
         query_context(zone),

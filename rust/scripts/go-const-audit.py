@@ -40,7 +40,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEDGER = os.path.join(ROOT, "docs", "parity", "go-const.tsv")
 OWNERS = ("crates/tidb-mysql/", "crates/tidb-errno/")
-TEST_FILE = re.compile(r"/(tests?|benches|testdata|examples)/|/tests?_|_tests?(_\w+)?\.rs$|/tests?\.rs$|_test_source|test_util|testkit|/mock|tidb-dxf-testutil|tidb-test-isolation|coretestsdk")
+TEST_FILE = re.compile(r"/(tests?|benches|testdata|examples)/|/tests?_|_tests?(_\w+)?\.rs$|/tests?\.rs$|_test_source|test_util|testkit|/mock|tidb-dxf-testutil|coretestsdk")
 TEST_MODULE = re.compile(r"^#\[cfg\((?:test|all\(test[^\n]*)\)\]\n(?:#\[[^\n]*\]\n)*(?:pub(?:\([a-z]+\))? )?mod \w+ \{.*?^\}\n", re.M | re.S)
 CONST = re.compile(r"^ *(?:pub(?:\([^)]*\))? )?(?:const|static) ([A-Za-z]\w*): ([^=;]+)=\s*([^;]+);", re.M)
 LITERAL = re.compile(r'^(?:b?"[^"]*"|true|false|[-+*/<() \d_.xa-fA-FiuszeE]+|(?:std::time::|core::time::)?Duration::from_\w+\([\d_ *]+\))$')
@@ -110,7 +110,8 @@ def findings(tree):
         if path.startswith(OWNERS):
             continue
         groups[name, literal].add(path)
-        if fold(name) in owned and len(name) > 6:
+        # Go's package may have an error of an error code's name.
+        if fold(name) in owned and len(name) > 6 and not (name.startswith("ERR_") and '"' in str(literal)):
             result.add(("mysql", name, path))
     for (name, _), paths in groups.items():
         if len(paths) > 1 and len(go.get(fold(name), ())) <= 1:

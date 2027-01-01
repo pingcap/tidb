@@ -10,7 +10,8 @@ use futures::FutureExt as _;
 use prost::Message as _;
 
 use super::config::{default_ru_config, DEFAULT_AVG_BATCH_PROPORTION};
-use super::context::Context;
+use crate::async_util::Cancellation;
+use crate::context::Context;
 use super::global_controller::{
     new_resource_group_controller, SelectType, DEFAULT_RESOURCE_GROUP_NAME,
 };
@@ -352,7 +353,8 @@ async fn source_go_ru_timeline_TestRUTimelineFailedWait() {
     gc.is_throttled.store(true, Ordering::SeqCst);
     let empty = TokenBucketReconfigureArgs { new_burst: 0, ..TokenBucketReconfigureArgs::default() };
     gc.request_unit_tokens.limiter.reconfigure(Instant::now(), empty, &[]);
-    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let cancel = Cancellation::default();
+    let ctx = Context::background().with_cancellation(cancel.clone());
     cancel.cancel();
     // A rejected request consumes nothing.
     let write = TestRequestInfo {

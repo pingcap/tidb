@@ -77,14 +77,10 @@ pub fn is_restricted_privilege(privilege: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use tidb_goruntime::sync::{Mutex, MutexGuard};
+    use tidb_goruntime::sync::MutexGuard;
 
     use super::*;
-    use tidb_sem_v2::{
-        Config, SysVar, SysVarRegistry, TableRestriction, VariableRestriction,
-    };
+    use tidb_sem_v2::{Config, TableRestriction, VariableRestriction};
 
     const MYSQL_TABLES: &[&str] = &[
         "expr_pushdown_blacklist",
@@ -148,29 +144,6 @@ mod tests {
         "tidb_top_sql_max_meta_count",
     ];
 
-    struct Registry(Mutex<HashMap<String, SysVar>>);
-
-    impl SysVarRegistry for Registry {
-        fn get_sys_var(&self, name: &str) -> Option<SysVar> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(name)
-                .cloned()
-        }
-
-        fn set_sys_var(&self, name: &str, value: &str) {
-            if let Some(variable) = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(name)
-            {
-                variable.value = value.to_owned();
-            }
-        }
-    }
-
     struct EnabledV2 {
         _lock: MutexGuard<'static, ()>,
     }
@@ -178,7 +151,6 @@ mod tests {
     impl Drop for EnabledV2 {
         fn drop(&mut self) {
             tidb_sem_v2::disable();
-            tidb_sem_v2::set_sys_var_registry(None);
             tidb_sem_v2::set_tidb_release_version(None);
         }
     }
@@ -190,28 +162,6 @@ mod tests {
         tidb_sem::disable();
         tidb_sem_v2::disable();
         tidb_sem_v2::set_tidb_release_version(Some("v9.0.0".to_owned()));
-
-        let mut variables = HIDDEN_VARIABLES
-            .iter()
-            .chain(["hostname", "tidb_enable_enhanced_security"].iter())
-            .map(|name| {
-                (
-                    (*name).to_owned(),
-                    SysVar {
-                        scope: 0,
-                        value: String::new(),
-                    },
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        variables.insert(
-            "tidb_enable_enhanced_security".to_owned(),
-            SysVar {
-                scope: 0,
-                value: tidb_vardef::tidb_vars::OFF.to_owned(),
-            },
-        );
-        tidb_sem_v2::set_sys_var_registry(Some(Arc::new(Registry(Mutex::new(variables)))));
 
         let tables = MYSQL_TABLES
             .iter()

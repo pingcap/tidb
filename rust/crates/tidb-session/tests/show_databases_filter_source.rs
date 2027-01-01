@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows_joined as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn like_filter_and_system_display_name() {

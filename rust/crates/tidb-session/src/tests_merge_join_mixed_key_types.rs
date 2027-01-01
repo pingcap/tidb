@@ -29,16 +29,8 @@
 //! merge walked both inputs to exhaustion and emitted NOTHING. These are
 //! the recorded answers, which are non-empty.
 
-use crate::tests_support::*;
+use crate::tests_support::joined_rows;
 use crate::*;
-
-/// The rows of one statement as `|`-joined text.
-fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 /// `int` against `int unsigned`: the pair still matches on equal values.
 #[test]
@@ -50,7 +42,7 @@ fn a_signed_key_joins_an_unsigned_key_of_the_same_value() {
     session.run("insert into t1 values (1)").unwrap();
 
     assert_eq!(
-        rows(
+        joined_rows(
             &mut session,
             "select /*+ TIDB_SMJ(t,t1) */ t.c1 from t , t1 where t.c1 = t1.c1",
         ),
@@ -81,7 +73,7 @@ fn a_mixed_sign_bigint_join_matches_only_where_compare_int_says_equal() {
         .unwrap();
 
     assert_eq!(
-        rows(
+        joined_rows(
             &mut session,
             "select t1.a, t2.a from t1 join t2 on t1.a=t2.a order by t1.a",
         ),
@@ -111,7 +103,7 @@ fn a_bigint_key_joins_a_bit_key() {
     session.run("insert into t2 values(1, 1)").unwrap();
 
     assert_eq!(
-        rows(
+        joined_rows(
             &mut session,
             "select hex(t1.a), hex(t2.a) from t1 inner join t2 on t1.a=t2.a",
         ),

@@ -28,7 +28,7 @@
 //! teeth by forcing the bad share and watching the row assertion fail while
 //! an ordinary cached-and-correct pair keeps passing.
 
-use crate::tests_support::{query_text, row_text, scalar_text};
+use crate::tests_support::{query_text, row_text, rows, scalar_text};
 use crate::*;
 
 /// A session holding `t(a int, b int, key(b))` -- the shape
@@ -55,10 +55,6 @@ fn cache_session() -> Session {
 /// Reads `@@last_plan_from_cache`, which reports the PRECEDING statement.
 fn hit(session: &mut Session) -> String {
     scalar_text(session, "select @@last_plan_from_cache").unwrap_or_default()
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
 }
 
 #[test]

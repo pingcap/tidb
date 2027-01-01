@@ -16,13 +16,7 @@
 //! and the default-restore half of its three placement-policy AST tests.
 
 use super::*;
-
-fn assert_parser_case(sql: &str, expected: Option<&str>) {
-    match expected {
-        Some(expected) => assert_eq!(r(sql), expected, "source SQL: {sql}"),
-        None => assert!(parse(sql).is_err(), "source SQL unexpectedly parsed: {sql}"),
-    }
-}
+use super::assert_parser_case;
 
 fn restore_with_mode(sql: &str, mode: tidb_ast::PlacementRestoreMode) -> String {
     let Stmt::Ddl(statement) = parse(sql).expect("parse placement policy statement") else {

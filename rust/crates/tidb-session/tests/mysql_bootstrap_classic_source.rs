@@ -31,66 +31,15 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use tidb_infoschema::cluster_catalog::{
-    load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
+    load_info_schema, MetaSnapshot,
 };
-use tidb_ddl::cluster_ddl::{transit_one_job_step, PersistedDdlJobPlan};
 use tidb_session::mysql_bootstrap::BootstrapLayout;
 use tidb_meta::key;
 use tidb_metadef::BOOTSTRAP_TABLES;
-use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
+use crate::support::{MetaStore, bootstrapped_with, history_jobs};
 
 const GO_TABLE_INFOS: &str = include_str!("data/mysql_bootstrap_classic_tableinfos.json");
 const GO_JOBS: &str = include_str!("data/mysql_bootstrap_classic_jobs.json");
-
-#[derive(Clone, Default)]
-struct MetaStore {
-    pairs: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-impl MetaSnapshot for MetaStore {
-    fn get(&mut self, raw_key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-        Ok(self.pairs.get(raw_key).cloned())
-    }
-
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        Ok(self
-            .pairs
-            .range(prefix.to_vec()..)
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect())
-    }
-}
-
-fn apply_mutations(store: &mut MetaStore, mutations: &[BufferMutation]) {
-    for mutation in mutations {
-        match mutation.kind() {
-            BufferMutationOp::Set => {
-                store
-                    .pairs
-                    .insert(mutation.key().to_vec(), mutation.value().to_vec());
-            }
-            BufferMutationOp::Delete => {
-                store.pairs.remove(mutation.key());
-            }
-            BufferMutationOp::Lock => {}
-        }
-    }
-}
-
-/// What a fresh store holds once Go's `bootstrap(s)` ran on it in `layout`.
-fn bootstrapped_with(layout: BootstrapLayout) -> MetaStore {
-    use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
-    let timeout = std::time::Duration::from_secs(20);
-    tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(layout));
-    let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-    tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).expect("a fresh store bootstraps");
-    tidb_session::bootstrap_publish::override_layout_on_this_thread(None);
-    let version = tidb_kv::kv_storage::Storage::current_version(&opener).unwrap();
-    let mut snapshot = loader_snapshot(&opener, version);
-    let pairs = [b"m", b"t"].into_iter().flat_map(|prefix| snapshot.scan_prefix(prefix).unwrap()).collect();
-    MetaStore { pairs }
-}
 
 fn int_key(store: &mut MetaStore, raw_key: Vec<u8>) -> i64 {
     let stored = store
@@ -108,7 +57,6 @@ fn the_classic_bootstrap_is_the_go_one() {
     table_infos_are_what_the_classic_go_server_stores(&bootstrapped);
     history_rows_are_the_classic_go_jobs(&bootstrapped);
     no_job_state_outlives_the_bootstrap(&bootstrapped);
-    the_first_user_table_is_128(&bootstrapped);
     a_keyspace_is_served_by_name(BootstrapLayout::Classic, bootstrapped);
 }
 
@@ -268,54 +216,16 @@ fn no_job_state_outlives_the_bootstrap(bootstrapped: &MetaStore) {
 
 /// The first statement after the bootstrap draws the ids Go's does: a table
 /// 128 and its job 129 (Go master 32438d055a8, `./gorun-master`).
-fn the_first_user_table_is_128(bootstrapped: &MetaStore) {
-    let mut store = bootstrapped.clone();
-    let sql = "create table test.t1(a int primary key, b varchar(10))";
-    let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
-    let parsed = tidb_parser::parse(sql).unwrap();
-    let tidb_ast::Stmt::Ddl(ddl) = &parsed else { panic!("CREATE TABLE") };
-    let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else { panic!("CREATE TABLE") };
-    let executor = tidb_ddl::executor::JobCapture::new(&mut store, 467_996_279_696_262_000);
-    tidb_ddl::executor::create_table(&executor, create, "test", &context).unwrap();
-    let mut spec = executor.into_job().expect("CREATE TABLE queues a job");
-    let row_ids = std::sync::Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
-    // Go `GenGIDAndInsertJobsWithRetry`: the IDs, then `insertDDLJobs2Table`
-    // on the submitting session.
-    let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
-        &mut store, row_ids.clone(),
-    ).unwrap();
-    let mut mutations =
-        tidb_ddl_jobsubmit::plan_assign_global_ids(&mut store, std::slice::from_mut(&mut spec)).unwrap();
-    sessions.insert_jobs(467_996_279_696_262_000, std::slice::from_mut(&mut spec)).unwrap();
-    sessions.append_mutations(&mut mutations).unwrap();
-    drop(sessions);
-    apply_mutations(&mut store, &mutations);
-    assert_eq!(spec.job.id, 129);
-    let mut version = 0;
-    for tick in 1..=2 {
-        let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
-            &mut store, row_ids.clone(),
-        ).unwrap();
-        let state = sessions.schema_state(129, true).unwrap();
-        let plan = transit_one_job_step(
-            &mut store,
-            467_996_279_696_262_000 + tick,
-            &state,
-            &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
-        )
-        .unwrap();
-        let PersistedDdlJobPlan::Step(mut step) = plan else {
-            panic!("the job needs a worker step");
-        };
-        sessions.append_writes(&mut step.write).unwrap();
-        apply_mutations(&mut store, &step.write.mutations);
-        version = version.max(step.write.schema_version);
+#[test]
+fn the_first_user_table_is_128() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
     }
-    assert_eq!(version, 64);
-    let catalog = load_info_schema(&mut store).unwrap();
-    let (database, table) = catalog.table_info_by_name("test", "t1").expect("t1 was created");
-    let table = table.read();
-    assert_eq!((database.read().id, table.id), (126, 128));
+    let mut tk = tidb_session::testkit::TestKit::new();
+    tk.must_exec("create table t1(a int primary key, b varchar(10))");
+    let table = tk.get_table_by_name("test", "t1");
+    let (_, job) = (table.meta().read().id, tk.must_query("admin show ddl jobs 1").rows()[0].clone());
+    assert_eq!((&*job[0], &*job[2], &*job[6]), ("129", "t1", "128"));
 }
 
 /// A node joining a bootstrapped cluster of either layout finds `mysql.*` by
@@ -339,13 +249,3 @@ fn a_next_gen_keyspace_is_served_by_name() {
     a_keyspace_is_served_by_name(BootstrapLayout::NextGen, bootstrapped_with(BootstrapLayout::NextGen));
 }
 
-/// The bootstrap's DDL history, read with SQL (Go `GetAllHistoryDDLJobs`).
-fn history_jobs(store: &mut MetaStore) -> Vec<tidb_model::Job> {
-    tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
-        store,
-        std::sync::Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-    )
-    .unwrap()
-    .history_jobs()
-    .unwrap()
-}

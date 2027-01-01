@@ -759,7 +759,7 @@ mod tests {
     use std::path::Path;
 
     use tidb_datatype::FieldTypeCode;
-    use tidb_executor_internal_exec::ExecutorMeta;
+    use tidb_executor_internal_exec::BaseExecutorV2;
     use tidb_expr::column::Column;
     use tidb_expr::expression::Expression;
     use tidb_expr::schema::Schema;
@@ -820,7 +820,7 @@ mod tests {
     /// Go `testutil.MockDataSource`: the rows in chunks of `MaxChunkSize`
     /// (32), replayed on every `Open`.
     struct MockDataSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Arc<Vec<[i64; 2]>>,
         emitted: usize,
     }
@@ -843,32 +843,20 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
     /// Go `buildSortExec` with `InitChunkSize = MaxChunkSize = 32`.
     fn build_sort_exec(case: &SortCase, memory: &StatementMemory, concurrency: usize) -> SortExec<NoColumns> {
         let source = MockDataSource {
-            meta: ExecutorMeta::new(schema(), 1, 32, 32),
+            meta: BaseExecutorV2::new(schema(), 1, 32, 32),
             rows: Arc::new(case.rows.clone()),
             emitted: 0,
         };
         let mut exec = SortExec::new(
-            ExecutorMeta::new(schema(), 0, 32, 32),
+            BaseExecutorV2::new(schema(), 0, 32, 32),
             SortCase::by_items(),
             Box::new(source),
             NoColumns,
@@ -1177,7 +1165,7 @@ mod tests {
         // 3. Mixed types: NULLs, duplicate keys, VARCHAR utf8mb4_general_ci collation,
         // ASC + DESC, multi-chunk & single-chunk, and empty input.
         struct MixedSource {
-            meta: ExecutorMeta,
+            meta: BaseExecutorV2,
             chunks: Vec<Vec<(Option<&'static str>, Option<i64>)>>,
             idx: usize,
             fail_at: Option<usize>,
@@ -1209,11 +1197,9 @@ mod tests {
                 Ok(())
             }
             fn close(&mut self) -> Result<(), ExecError> { Ok(()) }
-            fn schema(&self) -> &Schema { self.meta.schema() }
-            fn ret_field_types(&self) -> &[FieldType] { self.meta.ret_field_types() }
-            fn init_cap(&self) -> usize { self.meta.init_cap() }
-            fn max_chunk_size(&self) -> usize { self.meta.max_chunk_size() }
-            fn new_chunk(&self) -> Chunk { self.meta.new_chunk() }
+            fn base(&self) -> &BaseExecutorV2 {
+                &self.meta
+            }
         }
 
         let mut str_ft = FieldType::new(FieldTypeCode::VarString);
@@ -1228,10 +1214,10 @@ mod tests {
             ByItems { expr: Expression::Column(c1), desc: true, nulls_high: false },
         ];
         let mut mixed_exec = SortExec::new(
-            ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),
+            BaseExecutorV2::new(mixed_schema.clone(), 0, 32, 32),
             by.clone(),
             Box::new(MixedSource {
-                meta: ExecutorMeta::new(mixed_schema.clone(), 1, 32, 32),
+                meta: BaseExecutorV2::new(mixed_schema.clone(), 1, 32, 32),
                 chunks: vec![
                     vec![(Some("b"), Some(1)), (None, Some(5)), (Some("A"), Some(2))],
                     vec![(Some("a"), Some(9)), (None, None), (Some("B"), Some(3))],
@@ -1284,10 +1270,10 @@ mod tests {
 
         // 4. Empty input returns 0 rows cleanly.
         let mut empty_exec = SortExec::new(
-            ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),
+            BaseExecutorV2::new(mixed_schema.clone(), 0, 32, 32),
             by.clone(),
             Box::new(MixedSource {
-                meta: ExecutorMeta::new(mixed_schema.clone(), 1, 32, 32),
+                meta: BaseExecutorV2::new(mixed_schema.clone(), 1, 32, 32),
                 chunks: Vec::new(),
                 idx: 0,
                 fail_at: None,
@@ -1304,10 +1290,10 @@ mod tests {
 
         // 5. Child error propagation and clean close.
         let mut err_exec = SortExec::new(
-            ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),
+            BaseExecutorV2::new(mixed_schema.clone(), 0, 32, 32),
             by,
             Box::new(MixedSource {
-                meta: ExecutorMeta::new(mixed_schema, 1, 32, 32),
+                meta: BaseExecutorV2::new(mixed_schema, 1, 32, 32),
                 chunks: vec![vec![(Some("x"), Some(1))]],
                 idx: 0,
                 fail_at: Some(1),

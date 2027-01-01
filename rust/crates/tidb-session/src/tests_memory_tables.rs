@@ -16,16 +16,9 @@
 //! text names them (Go `buildMemTable` + `MemTableReaderExec`). Every expected
 //! answer below was captured from Go TiDB.
 
+use crate::tests_support::error_text;
 use crate::tests_support::*;
 use crate::*;
-
-fn error_of(session: &mut Session, sql: &str) -> String {
-    session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_string()
-}
 
 /// A write whose read half scans a memory table: Go retrieves the rows when
 /// the scan is read, whatever statement the scan sits under. The statement
@@ -142,16 +135,16 @@ fn a_missing_memory_table_is_reported_as_the_planner_resolves_it() {
             "Table 'test.x' doesn't exist",
         ),
     ] {
-        assert_eq!(error_of(&mut session, sql), expected, "{sql}");
+        assert_eq!(error_text(&mut session, sql), expected, "{sql}");
     }
     session.run("use information_schema").unwrap();
     assert_eq!(
-        error_of(&mut session, "select * from NonExistent"),
+        error_text(&mut session, "select * from NonExistent"),
         "Table 'information_schema.NonExistent' doesn't exist"
     );
     session.run("use PERFORMANCE_SCHEMA").unwrap();
     assert_eq!(
-        error_of(&mut session, "select * from NonExistent"),
+        error_text(&mut session, "select * from NonExistent"),
         "Table 'performance_schema.NonExistent' doesn't exist"
     );
 }
@@ -309,7 +302,7 @@ fn a_scan_that_is_never_read_checks_no_privilege() {
     admin.run("create user 'reader'@'%'").unwrap();
     let mut reader = authenticated_session(&registry, "reader", "%");
     assert!(
-        error_of(&mut reader, "select * from information_schema.cluster_info")
+        error_text(&mut reader, "select * from information_schema.cluster_info")
             .contains("PROCESS")
     );
     assert_eq!(

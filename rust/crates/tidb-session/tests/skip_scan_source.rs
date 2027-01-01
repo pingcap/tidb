@@ -252,12 +252,12 @@ fn test_stream_agg_skip_scan() {
 
 fn brief(tk: &mut TestKit, sql: &str) -> String {
     let rows = tk.must_query(&format!("explain format='brief' {sql}"));
-    rows.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>().join("\n")
+    rows.text()
 }
 
 fn warnings(tk: &mut TestKit) -> String {
     let rows = tk.must_query("show warnings");
-    rows.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>().join("\n")
+    rows.text()
 }
 
 fn assert_contains(text: &str, part: &str) {

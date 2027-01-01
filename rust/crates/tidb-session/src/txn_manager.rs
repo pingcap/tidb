@@ -43,7 +43,7 @@ use tidb_terror::MysqlError;
 use crate::session_traceevent::CommitTrace;
 use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
 use tidb_kv::storage::StorageError;
-use tidb_kv::transaction::SchemaLeaseChecker;
+use tidb_domain::schema_checker::SchemaChecker;
 
 use tidb_domain_core::cluster_transactions::ClusterTransactions;
 use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
@@ -82,22 +82,18 @@ impl CommitHooksSource<'_> {
 /// infoschema a write-conflict message is rewritten against
 /// (`tryReplaceWriteConflictError`, `session.go:862`).
 pub trait CommitHooks {
-    /// Go `domain.NewSchemaChecker` / `NewSchemaCheckerWithSkippedMDL` of the
-    /// transaction, if the server has a validator.
-    fn schema_lease_checker(
-        &self,
-        related_table_ids: Vec<i64>,
-        skipped_mdl_table_ids: Vec<i64>,
-    ) -> Option<Arc<dyn SchemaLeaseChecker>>;
+    /// Go `p.sctx.GetSchemaValidator()`, if the server has one.
+    fn schema_validator(&self) -> Option<&Arc<tidb_infoschema_isvalidator::SchemaValidator>>;
+    /// Go `p.GetTxnInfoSchema().SchemaMetaVersion()`: the version pinned at
+    /// `BEGIN`, or the autocommit statement's own.
+    fn schema_version(&self) -> i64;
     /// Go `SetOptionsBeforeCommit`'s `nonTempSkippedIDs`: the physical IDs of
     /// the skipped tables, temporary ones left out.
     fn non_temp_skipped_ids(&self, skipped_mdl_table_ids: &[i64]) -> Vec<i64>;
     /// Go `GetSkippedMDLTableIDs` with `HasReadOnlySkippedMDL`'s markers
     /// (fd418040e3b): the tables this connection's live transaction skipped
     /// MDL on, each with whether a read-only access skipped it.
-    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
-        Vec::new()
-    }
+    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)>;
     /// Names the tables of a write-conflict error from the transaction's
     /// infoschema.
     fn rewrite_write_conflict(&self, error: MysqlError) -> MysqlError;
@@ -925,6 +921,7 @@ impl TxnManager {
             self.enter_stale(false, ts, resource_group, Self::statement_transaction_options(session));
             return Ok(());
         }
+        session.txn_writes.enter_mdl();
         self.decide_could_retry(session, pessimistic, EnterNewTxnType::WithBeginStmt, true);
         let related = session.enter_related_table_for_read_only();
         related.before_activate();
@@ -1303,7 +1300,21 @@ impl TxnManager {
             }
         }
         let two_phase_commit = !skipped.is_empty();
-        let mut checker = hooks.schema_lease_checker(related, skipped);
+        // "Set this option for 2 phase commit to validate schema lease. When
+        // MDL is active, only tables that intentionally skipped MDL are
+        // checked via schema delta so MDL-locked tables are not falsely
+        // invalidated, while retaining all written/skipped IDs in case MDL is
+        // disabled before commit validation runs."
+        let schema_ver = hooks.schema_version();
+        let mdl = session.txn_writes.enable_mdl() && tidb_vardef::is_mdl_enabled();
+        let mut checker = hooks.schema_validator().map(|validator| {
+            let validator = Arc::clone(validator);
+            Arc::new(if mdl {
+                SchemaChecker::new_with_skipped_mdl(validator, schema_ver, related, skipped)
+            } else {
+                SchemaChecker::new(validator, schema_ver, Some(related), true)
+            })
+        });
         let source = Self::txn_source(session)?;
         // Go: "If an auto-commit optimistic transaction can retry in
         // pessimistic mode, do not resolve locks when prewrite": the retry
@@ -1318,7 +1329,7 @@ impl TxnManager {
                 transaction.set_enable_1pc(false);
             }
             if let Some(checker) = checker.take() {
-                transaction.set_schema_lease_checker(checker);
+                transaction.set_schema_lease_checker(checker, schema_ver);
             }
             transaction.set_txn_source(source);
             if let Some(renew) = renew {
@@ -1344,7 +1355,7 @@ impl TxnManager {
     /// Go `SetOptionsBeforeCommit`'s checks of a pipelined transaction.
     #[inline(never)] // seldom run: kept out of its hot caller
     fn check_pipelined_before_commit(session: &Session, commit_ts_checker: bool) -> Result<(), MysqlError> {
-        if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+        if !session.txn_writes.enable_mdl() {
             return Err(MysqlError::unknown(
                 "cannot commit pipelined transaction without Metadata Lock: MDL is OFF",
             ));
@@ -1401,7 +1412,7 @@ impl TxnManager {
     ) -> Result<
         (
             Option<CachedTableRenewLease>,
-            Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
+            Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::StagingHandle)>,
         ),
         MysqlError,
     > {
@@ -1829,14 +1840,14 @@ impl TxnEvents {
     /// transaction's budget holds it.
     /// `shared` is the statement's SQL as its observation holds it: the
     /// event shares it when it is the same text.
-    pub(crate) fn on_stmt_start(&mut self, sql: &str, shared: Option<&std::sync::Arc<str>>, mode: &str) {
+    pub(crate) fn on_stmt_start(&mut self, sql: &[u8], shared: Option<&std::sync::Arc<str>>, mode: &str) {
         if std::mem::replace(&mut self.stmt_started, true) {
             return;
         }
         let deferred_sql_bytes = self.deferred_sql_bytes;
         let text = match shared {
-            Some(shared) if **shared == *sql => EventText::Shared(std::sync::Arc::clone(shared)),
-            _ => EventText::Owned(sql.to_owned()),
+            Some(shared) if shared.as_bytes() == sql => EventText::Shared(std::sync::Arc::clone(shared)),
+            _ => EventText::Owned(String::from_utf8_lossy(sql).into_owned()),
         };
         let event = self.record_event(text);
         if mode.is_empty() || mode == tidb_vardef::tidb_vars::OFF {
@@ -1845,7 +1856,7 @@ impl TxnEvents {
         if sql.len() > MAX_DEFERRED_SQL_BYTES - deferred_sql_bytes {
             // Normalized eagerly once the budget cannot fit the statement;
             // an empty mode keeps MARKER output from being normalized again.
-            event.event = normalize_for_redact(sql, mode).into();
+            event.event = normalize_for_redact(&String::from_utf8_lossy(sql), mode).into();
         } else {
             event.redact_mode = mode.to_owned();
             self.deferred_sql_bytes += sql.len();

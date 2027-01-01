@@ -20,7 +20,7 @@ use tidb_planner_core_base::JoinType;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_datatype::Datum;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::builtin_compare::get_cmp_function;
 use tidb_expr::expression::Expression;
 use tidb_vardef::OomAction;
@@ -87,7 +87,7 @@ impl Merge {
         let (inner_table, outer_table) =
             if inner_is_left { (left_table, right_table) } else { (right_table, left_table) };
         MergeJoinExec::new(MergeJoinBuild {
-            meta: ExecutorMeta::new(schema_of(output_width), 1, CHUNK, CHUNK),
+            meta: BaseExecutorV2::new(schema_of(output_width), 1, CHUNK, CHUNK),
             children,
             compare_funcs,
             joiner,

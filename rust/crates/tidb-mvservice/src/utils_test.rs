@@ -20,7 +20,7 @@ use crate::consistenthash::ConsistentHash;
 use crate::server_maintainer::ServerInfo;
 use crate::utils::{Lessable, PriorityQueue};
 
-fn must_hash(mapping: &[(&str, u32)]) -> impl Fn(&[u8]) -> u32 + Send + Sync + 'static {
+pub(crate) fn must_hash(mapping: &[(&str, u32)]) -> impl Fn(&[u8]) -> u32 + Send + Sync + 'static {
     let mapping: HashMap<Vec<u8>, u32> = mapping.iter().map(|(k, v)| (k.as_bytes().to_vec(), *v)).collect();
     move |data: &[u8]| {
         *mapping.get(data).unwrap_or_else(|| panic!("missing hash mapping for {}", String::from_utf8_lossy(data)))

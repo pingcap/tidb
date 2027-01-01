@@ -95,23 +95,25 @@ pub fn host_stats(keyspace: &str) -> ScopedErrorStats {
     with_statistics(keyspace, |statistics| statistics.hosts.clone())
 }
 
-fn increment_summary(summary: &mut ErrorSummary, seen: SystemTime, warning: bool) {
-    if warning {
-        summary.warning_count = summary.warning_count.wrapping_add(1);
-    } else {
-        summary.error_count = summary.error_count.wrapping_add(1);
+/// The statistics of one user or host, which has them already after its
+/// first error or warning.
+fn scoped_stats<'a>(stats: &'a mut ScopedErrorStats, name: &str) -> &'a mut ErrorStats {
+    if !stats.contains_key(name) {
+        stats.insert(name.to_owned(), ErrorStats::default());
     }
-    summary.last_seen = Some(seen);
+    stats.get_mut(name).expect("inserted above")
 }
 
 fn increment(keyspace: &str, error_code: u16, user: &str, host: &str, warning: bool) {
     let seen = SystemTime::now();
     with_statistics(keyspace, |statistics| {
-        let users = statistics.users.entry(user.to_owned()).or_default();
-        let hosts = statistics.hosts.entry(host.to_owned()).or_default();
+        let users = scoped_stats(&mut statistics.users, user);
+        let hosts = scoped_stats(&mut statistics.hosts, host);
         for summaries in [&mut statistics.global, users, hosts] {
             let summary = summaries.entry(error_code).or_insert_with(|| ErrorSummary::first_seen(seen));
-            increment_summary(summary, seen, warning);
+            let count = if warning { &mut summary.warning_count } else { &mut summary.error_count };
+            *count = count.wrapping_add(1);
+            summary.last_seen = Some(seen);
         }
     });
 }

@@ -621,11 +621,7 @@ fn test_drop_affinity_table_group_moves_forward() {
                 }));
             }
             let mut tk = e.new_tk();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while tk.must_query("select count(*) from mysql.tidb_ddl_job").rows()[0][0] != "4" {
-                assert!(Instant::now() < deadline, "the statements never queued their jobs");
-                tidb_goruntime::proc::sleep(Duration::from_millis(10));
-            }
+            tidb_goruntime::testify::eventuallyf(|| tk.must_query("select count(*) from mysql.tidb_ddl_job").rows()[0][0] == "4", Duration::from_secs(10), Duration::from_millis(10), "the statements never queued their jobs");
             // PD fails for longer than the error limit. A 404 response, which
             // a deletion takes for success, must not complete the job either.
             let failures = Arc::clone(&failures);

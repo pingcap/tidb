@@ -15,30 +15,13 @@
 //! Go master `pkg/ddl/tests/materializedviewlog/materialized_view_alter_test.go`.
 
 use super::*;
-
-fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
-    (stack, users, tk)
-}
-
-fn user_session(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, connection_id: u64, user: &str) -> Session {
-    let mut session = stack
-        .factory
-        .open_session(super::super::super::node_fixture::session_context_with_identity(connection_id, log_in(users, user)))
-        .unwrap();
-    must_exec_all(&mut session, &["set tidb_mview_enable = on"]);
-    session
-}
+use super::mview_test_kit;
+use super::user_session;
+use super::rows_of;
 
 /// Go `mustExecMViewMaintenance`.
 fn must_exec_mview_maintenance(tk: &mut Session, sql: &str) {
     assert_eq!(exec_refresh_internal(tk, sql), "OK", "{sql}");
-}
-
-fn rows_of(tk: &mut Session, sql: &str) -> Vec<Vec<Option<String>>> {
-    let rows = answer(tk, sql);
-    serde_json::from_str(rows.strip_prefix("RS:").unwrap_or_else(|| panic!("{sql}: {rows}"))).unwrap()
 }
 
 #[test]

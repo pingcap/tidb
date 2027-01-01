@@ -18,7 +18,8 @@
 
 use std::collections::HashMap;
 
-use tidb_kv::storage::{MemTableStorage, StagingHandle, StorageError, StorageIterator, TableStorage};
+use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};
+use tidb_kv::StagingHandle;
 use tidb_kv::Key;
 
 /// The session's [`TemporaryTableData`] (Go `SessionVars.TemporaryTableData`),

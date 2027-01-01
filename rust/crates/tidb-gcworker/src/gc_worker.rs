@@ -14,31 +14,48 @@
 
 //! Go `pkg/store/gcworker/gc_worker.go`.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
-use tidb_goruntime::chan as mpsc;
-use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
-use tidb_goruntime::proc::JoinHandle;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Local};
+use tidb_ddl::ddl_delete_range::{
+    complete_delete_range, delete_done_record, load_delete_ranges, load_done_delete_ranges,
+    DelRangeTask,
+};
+use tidb_domain_core::domain::Domain;
+use tidb_domain_infosync::{info_syncer, tiflash_manager};
+use tidb_gocontext::{CancelFunc, Context, GoContext as _};
+use tidb_goruntime::chan as mpsc;
+use tidb_goruntime::chan::{Receiver, Sender};
+use tidb_goruntime::proc::JoinHandle;
+use tidb_goruntime::sync::Mutex;
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::pd_client::PdClient;
 use tidb_log::{Field, Value};
+use tidb_session::domain::cluster_session_node::{DomainSessions as _, SystemSqlExecutor};
+use tidb_session::domain::session_api::SessionContext;
+use tidb_sqlescape::SqlArg;
+use tidb_sqlexec::SqlExecutor as _;
+use tidb_store_driver_txn::transaction::StoreClient;
+use tikv_client::async_util::Cancellation;
 use tikv_client::pd_keyspace::is_keyspace_using_keyspace_level_gc;
 use tikv_client::proto::keyspacepb::{KeyspaceMeta, KeyspaceState};
-use tikv_client::proto::metapb;
-use tikv_client::request::Keyspace;
-
-use crate::seams::{GcError, GcKvClient, GcPdClient, GcResult, GcRuleClient, GcSession, GcSessionFactory, GcStore, GcV2Manager};
-use tidb_ddl::ddl_delete_range::DelRangeTask;
-use tikv_client::request::{MAX_KEYSPACE_ID, NULL_KEYSPACE_ID};
+use tikv_client::proto::{errorpb, kvrpcpb, metapb};
+use tikv_client::request::{Keyspace, MAX_KEYSPACE_ID, NULL_KEYSPACE_ID};
+use tikv_client::transaction::gc::{
+    new_gc_resolve_lock_max_backoffer, resolve_locks_for_range, BaseRegionLockResolver,
+    RegionLockResolver, SharedBackoffer,
+};
+use tikv_client::transaction::range_task::{RangeTaskHandler, Runner, TaskStat};
 
 pub(crate) const BOOLEAN_TRUE: &str = "true";
 pub(crate) const BOOLEAN_FALSE: &str = "false";
 
 const GC_WORKER_TICK_INTERVAL: Duration = Duration::from_secs(60);
-const GC_WORKER_LEASE: Duration = Duration::from_secs(2 * 60);
+pub(crate) const GC_WORKER_LEASE: Duration = Duration::from_secs(2 * 60);
 pub(crate) const GC_LEADER_UUID_KEY: &str = "tikv_gc_leader_uuid";
 pub(crate) const GC_LEADER_DESC_KEY: &str = "tikv_gc_leader_desc";
 pub(crate) const GC_LEADER_LEASE_KEY: &str = "tikv_gc_leader_lease";
@@ -46,7 +63,7 @@ pub(crate) const GC_LEADER_LEASE_KEY: &str = "tikv_gc_leader_lease";
 pub(crate) const GC_LAST_RUN_TIME_KEY: &str = "tikv_gc_last_run_time";
 pub(crate) const GC_RUN_INTERVAL_KEY: &str = "tikv_gc_run_interval";
 pub(crate) const GC_DEFAULT_RUN_INTERVAL: i64 = 10 * 60 * NANOS_PER_SECOND;
-const GC_WAIT_TIME: Duration = Duration::from_secs(60);
+pub(crate) const GC_WAIT_TIME: Duration = Duration::from_secs(60);
 const GC_REDO_DELETE_RANGE_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) const GC_LIFE_TIME_KEY: &str = "tikv_gc_life_time";
@@ -96,18 +113,25 @@ pub const TXN_SAFE_POINT_SYNC_WAIT_TIME: Duration = tikv_client::tikv::GC_STATE_
 /// Go's package variable `txnSafePointSyncWaitTime`, in milliseconds: how
 /// long a job waits for a new txn safe point to reach every TiDB. Tests set
 /// it to 0, as Go's do.
-static TXN_SAFE_POINT_SYNC_WAIT_TIME_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(TXN_SAFE_POINT_SYNC_WAIT_TIME.as_millis() as u64);
+static TXN_SAFE_POINT_SYNC_WAIT_TIME_MS: AtomicU64 =
+    AtomicU64::new(TXN_SAFE_POINT_SYNC_WAIT_TIME.as_millis() as u64);
 
 /// Go's `txnSafePointSyncWaitTime = d`.
 pub fn set_txn_safe_point_sync_wait_time(wait: Duration) {
     TXN_SAFE_POINT_SYNC_WAIT_TIME_MS.store(
         u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-        std::sync::atomic::Ordering::Release,
+        Ordering::Release,
     );
 }
 
+/// Go's `txnSafePointSyncWaitTime`.
+fn txn_safe_point_sync_wait_time() -> Duration {
+    Duration::from_millis(TXN_SAFE_POINT_SYNC_WAIT_TIME_MS.load(Ordering::Acquire))
+}
+
 const UNSAFE_DESTROY_RANGE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+#[cfg_attr(not(test), allow(dead_code))] // Go's tests only.
+const GC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Go `ConcurrencyDivisor`: reduces the input concurrency to avoid
 /// overwhelming the system.
@@ -116,7 +140,6 @@ pub const CONCURRENCY_DIVISOR: usize = 4;
 pub const REQUESTS_PER_THREAD: usize = 100_000;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
-
 
 /// Go `gcVariableComments`.
 pub(crate) fn gc_variable_comments(key: &str) -> &'static str {
@@ -165,7 +188,6 @@ pub(crate) fn get_time_from_ts(ts: u64) -> DateTime<FixedOffset> {
 pub(crate) fn go_time_to_ts(time: DateTime<FixedOffset>) -> u64 {
     tikv_client::oracle::go_time_to_ts(std::time::SystemTime::from(time))
 }
-
 
 /// Go `time.Now().String()`: the wall clock and the monotonic reading.
 fn go_time_now_string() -> String {
@@ -228,38 +250,56 @@ fn unsafe_destroy_range_failures_counter(label: &str) {
 /// Go `metrics.StageTotal`.
 const STAGE_TOTAL: &str = "total";
 
-/// The collaborators a GC worker reaches; see [`crate::seams`].
-#[derive(Clone)]
-pub struct GcWorkerDeps {
-    /// Go `store kv.Storage`.
-    pub store: Arc<dyn GcStore>,
-    /// Go `pdClient` and `pdGCControllerClient`.
-    pub pd: Arc<dyn GcPdClient>,
-    /// Go `tikvStore` and `regionLockResolver`.
-    pub kv: Arc<dyn GcKvClient>,
-    /// Go `createSession(store)`.
-    pub sessions: Arc<dyn GcSessionFactory>,
-    /// Go `infosync`'s rule calls.
-    pub rules: Arc<dyn GcRuleClient>,
-    /// Go `extworkload.GetManagerFromStore(store)`; `None` when disabled.
-    pub gcv2: Option<Arc<dyn GcV2Manager>>,
+/// An error of the GC worker, carrying the message Go's `errors.Trace` would
+/// have carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcError(pub String);
+
+impl GcError {
+    /// An error with `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
 }
 
-/// The part of Go's `GCWorker` a running GC job reads: identity and
-/// collaborators, never the tick state. Go's job goroutine shares the worker
-/// pointer but touches only these fields.
-pub(crate) struct GcJobContext {
+impl fmt::Display for GcError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GcError {}
+
+/// The worker's result type.
+pub type GcResult<T> = Result<T, GcError>;
+
+fn gc_error(error: impl fmt::Display) -> GcError {
+    GcError::new(error.to_string())
+}
+
+/// The part of Go's `GCWorker` a running GC job reads: identity and store,
+/// never the tick state. Go's job goroutine shares the worker pointer but
+/// touches only these fields.
+pub(crate) struct GcJobContext<S: StoreClient + 'static> {
     pub(crate) uuid: String,
     pub(crate) desc: String,
     pub(crate) keyspace_id: u32,
     /// Go `GCWorker.disableGC`: snapshot of the disable-gc startup setting.
     pub(crate) disable_gc: bool,
-    pub(crate) deps: GcWorkerDeps,
+    /// Go `store kv.Storage`, which the worker opens sessions on: its domain,
+    /// weak because the process keeps every worker as a status-variable
+    /// provider. `None` is Go's nil `store` of a job run without a worker.
+    pub(crate) dom: Option<Weak<Domain>>,
+    pub(crate) rules: Option<crate::keyspace_rules::NodeGcRules>,
+    /// Go `tikvStore`, `pdClient` and `pdGCControllerClient`.
+    pub(crate) tikv_store: TikvStore<S>,
+    /// Go `regionLockResolver`.
+    pub(crate) region_lock_resolver: Arc<dyn RegionLockResolver>,
 }
 
 /// Go `GCWorker`: periodically triggers the GC process on TiKV.
-pub struct GcWorker {
-    pub(crate) job: Arc<GcJobContext>,
+pub struct GcWorker<S: StoreClient + 'static> {
+    pub(crate) job: Arc<GcJobContext<S>>,
     pub(crate) gc_is_running: bool,
     pub(crate) last_finish: Instant,
     /// Starter unified GC skips `gcWaitTime` only before the first completed
@@ -272,51 +312,83 @@ pub struct GcWorker {
     pub(crate) in_test: bool,
 }
 
-impl GcWorker {
-    /// Go `NewGCWorker`.
-    pub fn new(deps: GcWorkerDeps) -> GcResult<Self> {
-        let version = deps.store.current_version()?;
-        let host_name =
-            tidb_goruntime::go_os::hostname().unwrap_or_else(|_| "unknown".to_owned());
-        let uuid = format!("{version:x}");
-        let keyspace_id = deps
-            .store
+/// Go `tikv.NewRegionLockResolver(identifier, store)`.
+pub(crate) fn new_region_lock_resolver<S: StoreClient + 'static>(
+    identifier: String,
+    store: &TikvStore<S>,
+) -> Arc<dyn RegionLockResolver> {
+    Arc::new(BaseRegionLockResolver::new(
+        identifier,
+        (**store.store()).clone(),
+    ))
+}
+
+/// Go's `GCWorker.uuid` and `desc` of a worker made now.
+fn worker_identity<S: StoreClient + 'static>(store: &TikvStore<S>) -> GcResult<(String, String)> {
+    let version = store.current_timestamp().map_err(GcError::new)?;
+    let host_name = tidb_goruntime::go_os::hostname().unwrap_or_else(|_| "unknown".to_owned());
+    let desc = format!(
+        "host:{host_name}, pid:{}, start at {}",
+        std::process::id(),
+        go_time_now_string()
+    );
+    Ok((format!("{version:x}"), desc))
+}
+
+impl<S: StoreClient + 'static> GcWorker<S> {
+    /// Go `NewGCWorker(store, pdClient)`: `dom` is the domain of `store`.
+    pub fn new(dom: &Arc<Domain>, store: &TikvStore<S>) -> GcResult<Self> {
+        Self::open(dom, store, None)
+    }
+
+    /// The server's GC worker. Publish PD changes through this store's journal.
+    pub fn new_with_journal(
+        dom: &Arc<Domain>,
+        store: &TikvStore<S>,
+        journal: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
+    ) -> GcResult<Self> {
+        let rules = crate::keyspace_rules::NodeGcRules {
+            journal,
+            codec: tidb_domain_infosync::info_syncer::store_codec(tidb_keyspace::KeyspaceCodec::keyspace_id(store)),
+            info_syncer: dom.info_syncer().cloned(),
+        };
+        Self::open(dom, store, Some(rules))
+    }
+
+    fn open(
+        dom: &Arc<Domain>,
+        store: &TikvStore<S>,
+        rules: Option<crate::keyspace_rules::NodeGcRules>,
+    ) -> GcResult<Self> {
+        let (uuid, desc) = worker_identity(store)?;
+        let resolver = new_region_lock_resolver(format!("gc-worker-{uuid}"), store);
+        let keyspace_id = store
+            .store()
             .keyspace_meta()
-            .as_ref()
             .map_or(NULL_KEYSPACE_ID, KeyspaceMeta::get_id);
-        let desc = format!(
-            "host:{host_name}, pid:{}, start at {}",
-            std::process::id(),
-            go_time_now_string()
-        );
-        let keyspace_name = deps.store.keyspace_meta().map(|meta| meta.name).unwrap_or_default();
-        let worker = Self::with_identity(deps, uuid, desc, keyspace_id);
+        let worker = Self::with_job(GcJobContext {
+            uuid,
+            desc,
+            keyspace_id,
+            disable_gc: tidb_config::config_tree::config::get_global_config().disable_gc,
+            rules,
+            dom: Some(Arc::downgrade(dom)),
+            tikv_store: store.clone(),
+            region_lock_resolver: resolver,
+        });
         let statistics = Arc::new(GcStatistics(Arc::clone(&worker.job)));
-        // Each keyspace runtime of a multi-keyspace node runs its own GC
-        // worker, whose `tidb_gc_*` statuses are its keyspace's (§6.8).
-        if !keyspace_name.is_empty() {
-            tidb_variable::statusvar::register_keyspace_statistics(&keyspace_name, statistics);
+        if let Some(meta) = store.store().keyspace_meta().filter(|meta| !meta.name.is_empty()) {
+            tidb_variable::statusvar::register_keyspace_statistics(&meta.name, statistics);
         } else {
             tidb_variable::statusvar::register_statistics(statistics);
         }
         Ok(worker)
     }
 
-    pub(crate) fn with_identity(
-        deps: GcWorkerDeps,
-        uuid: String,
-        desc: String,
-        keyspace_id: u32,
-    ) -> Self {
+    pub(crate) fn with_job(job: GcJobContext<S>) -> Self {
         let (done_tx, done_rx) = mpsc::unbounded();
         Self {
-            job: Arc::new(GcJobContext {
-                uuid,
-                desc,
-                keyspace_id,
-                disable_gc: tidb_config::config_tree::config::get_global_config().disable_gc,
-                deps,
-            }),
+            job: Arc::new(job),
             gc_is_running: false,
             last_finish: Instant::now(),
             has_finished_first_gc_job: false,
@@ -332,69 +404,66 @@ impl GcWorker {
     }
 
     /// Go `Start`: ticks once to initialize the configs, then once a minute
-    /// on a thread of its own until the handle is closed or dropped.
+    /// on a goroutine of its own until the handle is closed or dropped.
     pub fn start(mut self) -> GcWorkerHandle {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let ctx = tidb_kv::with_internal_source_type(&ctx, tidb_kv::INTERNAL_TXN_GC);
         let (ready_tx, ready_rx) = mpsc::unbounded();
-        let thread_cancelled = Arc::clone(&cancelled);
         let thread = tidb_goruntime::go::Builder::new()
             .name("gc-worker".to_owned())
-            .spawn(move || self.run(&thread_cancelled, ready_tx))
+            .spawn(move || self.run(&ctx, ready_tx))
             .expect("spawn the GC worker thread");
         // Go waits for the first tick, which some callers depend on.
         let _ = ready_rx.recv();
         GcWorkerHandle {
-            cancelled,
+            cancel,
             thread: Mutex::new(Some(thread)),
         }
     }
 
     /// Go `start`.
-    fn run(&mut self, cancelled: &AtomicBool, ready: Sender<()>) {
+    fn run(&mut self, ctx: &Context, ready: Sender<()>) {
         logger().info(
             "start",
-            &[category(), tidb_log::Field::string("uuid", self.job.uuid.clone())],
+            &[
+                category(),
+                tidb_log::Field::string("uuid", self.job.uuid.clone()),
+            ],
         );
-        self.tick();
+        self.tick(ctx);
         let _ = ready.send(());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut next_tick = Instant::now() + GC_WORKER_TICK_INTERVAL;
+            let ticker = mpsc::tick(GC_WORKER_TICK_INTERVAL);
+            let quit = ctx.done();
+            let done = self.done_rx.clone();
             loop {
-                if cancelled.load(Ordering::Acquire) {
-                    logger().info(
-                        "quit",
-                        &[category(), tidb_log::Field::string("uuid", self.job.uuid.clone())],
-                    );
-                    return;
-                }
-                // Wake at least once a second to notice cancellation, as Go's
-                // select notices `ctx.Done()`.
-                let wait = next_tick
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(1));
-                match self.done_rx.recv_timeout(wait) {
-                    Ok(result) => {
+                tidb_goruntime::select! {
+                    recv(ticker) -> _ => self.tick(ctx),
+                    recv(done) -> result => {
                         self.gc_is_running = false;
                         self.last_finish = Instant::now();
                         self.has_finished_first_gc_job = true;
-                        if let Err(error) = result {
+                        if let Ok(Err(error)) = result {
                             logger().error("runGCJob", &[category(), tidb_logutil::zap_error(&error)]);
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        if Instant::now() >= next_tick {
-                            self.tick();
-                            next_tick = Instant::now() + GC_WORKER_TICK_INTERVAL;
-                        }
+                    recv(quit) -> _ => {
+                        logger().info(
+                            "quit",
+                            &[category(), tidb_log::Field::string("uuid", self.job.uuid.clone())],
+                        );
+                        return;
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         }));
         if let Err(panic) = outcome {
             logger().error(
                 "gcWorker",
-                &[tidb_logutil::panic_field("r", &*panic), tidb_logutil::zap_stack()],
+                &[
+                    tidb_logutil::panic_field("r", &*panic),
+                    tidb_logutil::zap_stack(),
+                ],
             );
             tidb_metrics::panic::PANIC_TOTAL
                 .with_label_values(&["gcworker"])
@@ -413,15 +482,21 @@ impl GcWorker {
     }
 
     /// Go `tick`.
-    pub(crate) fn tick(&mut self) {
-        match self.job.check_leader() {
+    pub(crate) fn tick(&mut self, ctx: &Context) {
+        match self.job.check_leader(ctx) {
             Err(error) => {
-                logger().warn("check leader", &[category(), tidb_logutil::zap_error(&error)]);
+                logger().warn(
+                    "check leader",
+                    &[category(), tidb_logutil::zap_error(&error)],
+                );
                 gc_job_failure_counter("check_leader");
             }
             Ok(true) => {
-                if let Err(error) = self.leader_tick() {
-                    logger().warn("leader tick", &[category(), tidb_logutil::zap_error(&error)]);
+                if let Err(error) = self.leader_tick(ctx) {
+                    logger().warn(
+                        "leader tick",
+                        &[category(), tidb_logutil::zap_error(&error)],
+                    );
                 }
             }
             Ok(false) => {
@@ -447,7 +522,7 @@ impl GcWorker {
     }
 
     /// Go `leaderTick`: checks whether a GC job should start on this tick.
-    pub(crate) fn leader_tick(&mut self) -> GcResult<()> {
+    pub(crate) fn leader_tick(&mut self, ctx: &Context) -> GcResult<()> {
         if self.gc_is_running {
             logger().info(
                 "there's already a gc job running, skipped",
@@ -459,7 +534,7 @@ impl GcWorker {
             return Ok(());
         }
 
-        let concurrency = match self.job.get_gc_concurrency() {
+        let concurrency = match self.job.get_gc_concurrency(ctx) {
             Ok(concurrency) => concurrency,
             Err(error) => {
                 logger().info(
@@ -477,12 +552,12 @@ impl GcWorker {
         // Keyspaces using unified GC only poll the GC safe point of the null
         // keyspace; the null keyspace and keyspace-level GC keyspaces run the
         // whole procedure themselves.
-        let keyspace_meta = self.job.deps.store.keyspace_meta();
-        if keyspace_meta.is_some() && !is_keyspace_using_keyspace_level_gc(keyspace_meta.as_ref()) {
-            return self.run_keyspace_gc_job_in_unified_gc_mode(concurrency);
+        let keyspace_meta = self.job.keyspace_meta();
+        if keyspace_meta.is_some() && !is_keyspace_using_keyspace_level_gc(keyspace_meta) {
+            return self.run_keyspace_gc_job_in_unified_gc_mode(ctx, concurrency);
         }
 
-        let (ok, safe_point) = match self.job.prepare() {
+        let (ok, safe_point) = match self.job.prepare(ctx) {
             Ok(prepared) => prepared,
             Err(error) => {
                 gc_job_failure_counter("prepare");
@@ -517,10 +592,11 @@ impl GcWorker {
         );
         let job = Arc::clone(&self.job);
         let done = self.done_tx.clone();
+        let ctx = ctx.clone();
         tidb_goruntime::go::Builder::new()
             .name("gc-job".to_owned())
             .spawn(move || {
-                let _ = done.send(job.run_gc_job(safe_point, concurrency));
+                let _ = done.send(job.run_gc_job(&ctx, safe_point, concurrency));
             })
             .map_err(|error| GcError::new(error.to_string()))?;
         Ok(())
@@ -529,6 +605,7 @@ impl GcWorker {
     /// Go `runKeyspaceGCJobInUnifiedGCMode`.
     fn run_keyspace_gc_job_in_unified_gc_mode(
         &mut self,
+        ctx: &Context,
         concurrency: GcConcurrency,
     ) -> GcResult<()> {
         // When the worker has just started, or an old GC job has just
@@ -551,10 +628,11 @@ impl GcWorker {
 
         let job = Arc::clone(&self.job);
         let done = self.done_tx.clone();
+        let ctx = ctx.clone();
         tidb_goruntime::go::Builder::new()
             .name("gc-keyspace-delete-range".to_owned())
             .spawn(move || {
-                let _ = done.send(job.run_keyspace_delete_range(concurrency));
+                let _ = done.send(job.run_keyspace_delete_range(&ctx, concurrency));
             })
             .map_err(|error| GcError::new(error.to_string()))?;
 
@@ -563,16 +641,16 @@ impl GcWorker {
 }
 
 /// A started GC worker; dropping it stops the worker (Go `Close`) and joins
-/// its thread. A GC job already running finishes on its own thread.
+/// its goroutine. A GC job already running ends with the worker's context.
 pub struct GcWorkerHandle {
-    cancelled: Arc<AtomicBool>,
+    cancel: CancelFunc,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl GcWorkerHandle {
     /// Go `Close`: stops the background ticking.
     pub fn close(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancel.cancel();
     }
 }
 
@@ -592,9 +670,9 @@ impl Drop for GcWorkerHandle {
 
 /// The worker as a status-variable provider (Go registers the `GCWorker`
 /// itself): the GC rows of `mysql.tidb`.
-struct GcStatistics(Arc<GcJobContext>);
+struct GcStatistics<S: StoreClient + 'static>(Arc<GcJobContext<S>>);
 
-impl tidb_variable::statusvar::Statistics for GcStatistics {
+impl<S: StoreClient + 'static> tidb_variable::statusvar::Statistics for GcStatistics<S> {
     fn get_scope(&self, _status: &str) -> u8 {
         tidb_variable::statusvar::DEFAULT_STATUS_VAR_SCOPE_FLAG
     }
@@ -607,16 +685,128 @@ impl tidb_variable::statusvar::Statistics for GcStatistics {
     }
 }
 
-impl GcJobContext {
-    /// Go's `txnSafePointSyncWaitTime`.
-    pub(crate) fn txn_safe_point_sync_wait_time(&self) -> Duration {
-        Duration::from_millis(
-            TXN_SAFE_POINT_SYNC_WAIT_TIME_MS.load(std::sync::atomic::Ordering::Acquire),
+/// Internal connection ids of the GC worker's sessions, apart from the
+/// workload repository's (`1 << 62`).
+static NEXT_GC_CONNECTION_ID: AtomicU64 = AtomicU64::new((1 << 62) | (1 << 60));
+
+/// Go `createSession(store)`: an internal session of `dom` without privilege
+/// checks. It retries until one opens, as Go does, unless the domain is gone.
+pub(crate) fn create_session(dom: &Weak<Domain>) -> GcResult<SystemSqlExecutor> {
+    loop {
+        let dom = dom
+            .upgrade()
+            .ok_or_else(|| GcError::new("the domain is closed"))?;
+        let id = NEXT_GC_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+        match dom.open_session(SessionContext::internal(id)) {
+            Ok(mut session) => {
+                let vars = session.vars_mut();
+                vars.mark_common_global_loaded();
+                vars.disk_full_opt = kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
+                return Ok(SystemSqlExecutor::new(session));
+            }
+            Err(error) => logger().warn(
+                "create session",
+                &[category(), tidb_logutil::zap_error(&error)],
+            ),
+        }
+    }
+}
+
+/// Go `kv.WithInternalSourceType(context.Background(), kv.InternalTxnGC)`.
+fn gc_context() -> Context {
+    tidb_kv::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_TXN_GC)
+}
+
+/// Go `se.ExecuteInternal(ctx, "BEGIN")`.
+fn begin(ctx: &Context, se: &SystemSqlExecutor) -> GcResult<()> {
+    se.execute_internal(ctx, "BEGIN", &[])
+        .map(drop)
+        .map_err(gc_error)
+}
+
+/// Go `se.CommitTxn(ctx)`.
+fn commit_txn(se: &SystemSqlExecutor) -> GcResult<()> {
+    se.with_session(|session| session.node_conn().commit_txn())
+        .map_err(gc_error)
+}
+
+/// Go `se.RollbackTxn(ctx)`.
+fn rollback_txn(se: &SystemSqlExecutor) {
+    let _ = se.with_session(|session| session.node_conn().rollback_txn());
+}
+
+/// Go `row.GetString(0)`.
+fn get_string(value: &tidb_datatype::Datum) -> GcResult<String> {
+    match value {
+        tidb_datatype::Datum::Bytes(bytes) | tidb_datatype::Datum::Raw(bytes) => {
+            String::from_utf8(bytes.clone()).map_err(gc_error)
+        }
+        tidb_datatype::Datum::String(value) => value.as_utf8().map(str::to_owned).map_err(gc_error),
+        other => Err(GcError::new(format!("unexpected string value {other:?}"))),
+    }
+}
+
+/// `resolveLocks`' range-task handler: client-go `tikv.ResolveLocksForRange`
+/// through the worker's lock resolver.
+#[derive(Clone)]
+struct ResolveLocksHandler {
+    resolver: Arc<dyn RegionLockResolver>,
+    max_version: u64,
+    scan_limit: u32,
+    keyspace: Keyspace,
+}
+
+#[async_trait::async_trait]
+impl RangeTaskHandler for ResolveLocksHandler {
+    async fn handle(
+        &self,
+        cancellation: Cancellation,
+        range: (Vec<u8>, Vec<u8>),
+    ) -> (TaskStat, tikv_client::Result<()>) {
+        // Go's range runner sees logical PD boundaries. This native runner
+        // retains physical boundaries, so decode once before the resolver.
+        let (start, end) = match self.keyspace.decode_range(&range.0, &range.1) {
+            Ok(range) => range,
+            Err(error) => return (TaskStat::default(), Err(error)),
+        };
+        resolve_locks_for_range(
+            cancellation,
+            self.resolver.as_ref(),
+            self.max_version,
+            start,
+            end,
+            &new_gc_resolve_lock_max_backoffer,
+            self.scan_limit,
+        )
+        .await
+    }
+}
+
+impl<S: StoreClient + 'static> GcJobContext<S> {
+    /// Go `createSession(w.store)`.
+    fn create_session(&self) -> GcResult<SystemSqlExecutor> {
+        create_session(
+            self.dom
+                .as_ref()
+                .ok_or_else(|| GcError::new("the GC job has no store"))?,
         )
     }
 
-    fn session(&self) -> Box<dyn GcSession + '_> {
-        self.deps.sessions.create_session()
+    /// Go `w.store.GetCodec().GetKeyspaceMeta()`.
+    pub(crate) fn keyspace_meta(&self) -> Option<&KeyspaceMeta> {
+        self.tikv_store.store().keyspace_meta()
+    }
+
+    /// A client call that ends with `ctx`.
+    fn call<T: Send>(
+        &self,
+        ctx: &Context,
+        call: impl std::future::Future<Output = tikv_client::Result<T>> + Send,
+    ) -> GcResult<T> {
+        self.tikv_store
+            .block_on(ctx.under(call))
+            .map_err(gc_error)?
+            .map_err(gc_error)
     }
 
     /// Go `Stats`.
@@ -638,8 +828,10 @@ impl GcJobContext {
 
     /// Go `getGCSafePoint`: `UpdateGCSafePoint(0)` never lowers the GC safe
     /// point and returns the current one.
-    fn get_gc_safe_point(&self) -> GcResult<u64> {
-        self.deps.pd.update_gc_safe_point(0)
+    fn get_gc_safe_point(&self, ctx: &Context) -> GcResult<u64> {
+        self.tikv_store
+            .update_gc_safe_point(ctx, 0)
+            .map_err(gc_error)
     }
 
     /// Go `logIsGCSafePointTooEarly`.
@@ -656,10 +848,14 @@ impl GcJobContext {
     }
 
     /// Go `runKeyspaceDeleteRange`.
-    pub(crate) fn run_keyspace_delete_range(&self, concurrency: GcConcurrency) -> GcResult<()> {
+    pub(crate) fn run_keyspace_delete_range(
+        &self,
+        ctx: &Context,
+        concurrency: GcConcurrency,
+    ) -> GcResult<()> {
         // The GC safe point is updated only after the global GC resolved
         // locks globally, so the ranges below are safe to delete.
-        let safe_point = match self.get_gc_safe_point() {
+        let safe_point = match self.get_gc_safe_point(ctx) {
             Ok(safe_point) => safe_point,
             Err(error) => {
                 logger().info(
@@ -685,10 +881,7 @@ impl GcJobContext {
         }
 
         let keyspace_id = self
-            .deps
-            .store
             .keyspace_meta()
-            .as_ref()
             .map_or(NULL_KEYSPACE_ID, KeyspaceMeta::get_id);
         logger().info(
             "start keyspace delete range",
@@ -701,7 +894,7 @@ impl GcJobContext {
             ],
         );
 
-        if let Err(error) = self.delete_ranges(safe_point, concurrency) {
+        if let Err(error) = self.delete_ranges(ctx, safe_point, concurrency) {
             logger().error(
                 "delete range returns an error",
                 &[
@@ -713,7 +906,7 @@ impl GcJobContext {
             gc_job_failure_counter("delete_range");
             return Err(error);
         }
-        if let Err(error) = self.redo_delete_ranges(safe_point, concurrency) {
+        if let Err(error) = self.redo_delete_ranges(ctx, safe_point, concurrency) {
             logger().error(
                 "redo-delete range returns an error",
                 &[
@@ -733,29 +926,37 @@ impl GcJobContext {
     /// Go opens a transaction on a session here so a concurrent `gcEnable`
     /// change cannot interleave with the safe-point update; the loads and
     /// saves below run on sessions of their own, as Go's do.
-    pub(crate) fn prepare(&self) -> GcResult<(bool, u64)> {
-        let mut session = self.session();
-        session.begin()?;
-        let checked = self.check_prepare();
+    pub(crate) fn prepare(&self, ctx: &Context) -> GcResult<(bool, u64)> {
+        let se = self.create_session()?;
+        begin(ctx, &se)?;
+        let checked = self.check_prepare(ctx);
         match &checked {
-            Ok((true, _)) => session.commit()?,
-            _ => session.rollback(),
+            Ok((true, _)) => commit_txn(&se)?,
+            _ => rollback_txn(&se),
         }
         checked
     }
 
     /// Go `checkPrepare`.
-    fn check_prepare(&self) -> GcResult<(bool, u64)> {
+    fn check_prepare(&self, ctx: &Context) -> GcResult<(bool, u64)> {
         if !self.check_gc_enable()? {
-            let reason = if self.disable_gc { "disable-gc" } else { tidb_vardef::tidb_vars::TIDB_GC_ENABLE };
-            logger().warn("gc status is disabled.", &[category(), tidb_log::Field::string("reason", reason)]);
+            let reason = if self.disable_gc {
+                "disable-gc"
+            } else {
+                tidb_vardef::tidb_vars::TIDB_GC_ENABLE
+            };
+            logger().warn(
+                "gc status is disabled.",
+                &[category(), tidb_log::Field::string("reason", reason)],
+            );
             return Ok((false, 0));
         }
         let now = self.get_oracle_time()?;
         if !self.check_gc_interval(now)? {
             return Ok((false, 0));
         }
-        let Some((new_safe_point, new_safe_point_value)) = self.calc_new_txn_safe_point(now)?
+        let Some((new_safe_point, new_safe_point_value)) =
+            self.calc_new_txn_safe_point(ctx, now)?
         else {
             return Ok((false, 0));
         };
@@ -766,7 +967,10 @@ impl GcJobContext {
 
     /// Go `getOracleTime`.
     pub(crate) fn get_oracle_time(&self) -> GcResult<DateTime<FixedOffset>> {
-        Ok(get_time_from_ts(self.deps.store.current_version()?))
+        self.tikv_store
+            .current_timestamp()
+            .map(get_time_from_ts)
+            .map_err(GcError::new)
     }
 
     /// Go `checkGCEnable`.
@@ -799,7 +1003,7 @@ impl GcJobContext {
     }
 
     /// Go `getGCConcurrency`.
-    pub(crate) fn get_gc_concurrency(&self) -> GcResult<GcConcurrency> {
+    pub(crate) fn get_gc_concurrency(&self, ctx: &Context) -> GcResult<GcConcurrency> {
         let use_auto_concurrency = match self.check_use_auto_concurrency() {
             Ok(value) => value,
             Err(error) => {
@@ -822,7 +1026,7 @@ impl GcJobContext {
             });
         }
 
-        let concurrency = match self.get_stores_for_gc() {
+        let concurrency = match self.get_stores_for_gc(ctx) {
             Ok(stores) => stores.len() as i64,
             Err(error) => {
                 logger().error(
@@ -853,7 +1057,10 @@ impl GcJobContext {
         if concurrency == 0 {
             logger().error(
                 "no store is up",
-                &[category(), tidb_log::Field::string("uuid", self.uuid.clone())],
+                &[
+                    category(),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
+                ],
             );
             return Err(GcError::new("[gc worker] no store is up"));
         }
@@ -910,6 +1117,7 @@ impl GcJobContext {
     /// Go `calcNewTxnSafePoint`: `None` when the safe point does not move.
     fn calc_new_txn_safe_point(
         &self,
+        ctx: &Context,
         now: DateTime<FixedOffset>,
     ) -> GcResult<Option<(DateTime<FixedOffset>, u64)>> {
         let life_time = self.load_duration_with_default(GC_LIFE_TIME_KEY, GC_DEFAULT_LIFE_TIME)?;
@@ -919,7 +1127,7 @@ impl GcJobContext {
         // The target the txn safe point is advanced to.
         let target = go_time_to_ts(add_nanos(now, -life_time));
 
-        let new_txn_safe_point = match self.advance_txn_safe_point(target) {
+        let new_txn_safe_point = match self.advance_txn_safe_point(ctx, target) {
             Ok(value) => value,
             // Go matches the PD error text until PD client errors are typed.
             Err(error) if error.0.contains("PD:gc:ErrDecreasingTxnSafePoint") => {
@@ -938,12 +1146,18 @@ impl GcJobContext {
         // The safe point is saved as a time, which drops the logical part of
         // the timestamp, so compare in that form or an unchanged safe point
         // would keep the worker working.
-        Ok(Some((get_time_from_ts(new_txn_safe_point), new_txn_safe_point)))
+        Ok(Some((
+            get_time_from_ts(new_txn_safe_point),
+            new_txn_safe_point,
+        )))
     }
 
     /// Go `advanceTxnSafePoint`: 0 when PD did not advance it.
-    pub(crate) fn advance_txn_safe_point(&self, target: u64) -> GcResult<u64> {
-        let result = self.deps.pd.advance_txn_safe_point(target)?;
+    pub(crate) fn advance_txn_safe_point(&self, ctx: &Context, target: u64) -> GcResult<u64> {
+        let result = self
+            .tikv_store
+            .advance_txn_safe_point(ctx, self.keyspace_id, target)
+            .map_err(gc_error)?;
         let fields = |message: &str| {
             logger().info(
                 message,
@@ -973,12 +1187,21 @@ impl GcJobContext {
     /// Go `setGCWorkerServiceSafePoint`: sets `safe_point` as TiDB's service
     /// safe point (TTL max, permanently valid) and returns the minimal service
     /// safe point among all services.
-    pub(crate) fn set_gc_worker_service_safe_point(&self, safe_point: u64) -> GcResult<u64> {
-        let min_safe_point = match self.deps.pd.update_service_gc_safe_point(
-            GC_WORKER_SERVICE_SAFE_POINT_ID,
-            i64::MAX,
-            safe_point,
-        ) {
+    pub(crate) fn set_gc_worker_service_safe_point(
+        &self,
+        ctx: &Context,
+        safe_point: u64,
+    ) -> GcResult<u64> {
+        let min_safe_point = match self
+            .tikv_store
+            .update_service_gc_safe_point(
+                ctx,
+                GC_WORKER_SERVICE_SAFE_POINT_ID,
+                i64::MAX,
+                safe_point,
+            )
+            .map_err(gc_error)
+        {
             Ok(value) => value,
             Err(error) => {
                 logger().error(
@@ -1012,8 +1235,15 @@ impl GcJobContext {
     /// (every transaction with `start_ts >= safe_point` stays valid) and
     /// then as the new GC safe point (every snapshot at or above it stays
     /// consistent).
-    pub(crate) fn run_gc_job(&self, safe_point: u64, concurrency: GcConcurrency) -> GcResult<()> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail").is_some() {
+    pub(crate) fn run_gc_job(
+        &self,
+        ctx: &Context,
+        safe_point: u64,
+        concurrency: GcConcurrency,
+    ) -> GcResult<()> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail")
+            .is_some()
+        {
             return Err(GcError::new("mock failure of runGCJoB"));
         }
         let start = Instant::now();
@@ -1021,12 +1251,12 @@ impl GcJobContext {
 
         // The txn safe point is synchronized to every component after
         // `txnSafePointSyncWaitTime`; nothing GC does may start before.
-        tidb_goruntime::proc::sleep(self.txn_safe_point_sync_wait_time());
+        tidb_goruntime::proc::sleep(txn_safe_point_sync_wait_time());
 
         // Resolve locks: settle every transaction that started before the
         // txn safe point, so none of them can proceed.
         let txn_safe_point = safe_point;
-        if let Err(error) = self.resolve_locks(txn_safe_point, concurrency.v) {
+        if let Err(error) = self.resolve_locks(ctx, txn_safe_point, concurrency.v) {
             logger().warn(
                 "resolve locks returns an error",
                 &[
@@ -1042,7 +1272,7 @@ impl GcJobContext {
 
         // From here on the steps clear data, at the GC safe point.
         let gc_safe_point = safe_point;
-        if let Err(error) = self.delete_ranges(gc_safe_point, concurrency) {
+        if let Err(error) = self.delete_ranges(ctx, gc_safe_point, concurrency) {
             logger().error(
                 "delete range returns an error",
                 &[
@@ -1055,7 +1285,7 @@ impl GcJobContext {
             gc_job_failure_counter("delete_range");
             return Err(error);
         }
-        if let Err(error) = self.redo_delete_ranges(gc_safe_point, concurrency) {
+        if let Err(error) = self.redo_delete_ranges(ctx, gc_safe_point, concurrency) {
             logger().error(
                 "redo-delete range returns an error",
                 &[
@@ -1071,7 +1301,7 @@ impl GcJobContext {
 
         // Tell TiKV and TiFlash that the snapshots before the GC safe point
         // may be dropped.
-        if let Err(error) = self.broadcast_gc_safe_point(gc_safe_point) {
+        if let Err(error) = self.broadcast_gc_safe_point(ctx, gc_safe_point) {
             logger().error(
                 "failed to upload safe point to PD",
                 &[
@@ -1091,10 +1321,10 @@ impl GcJobContext {
 
     /// Go `notifyGCV2AfterGC`.
     pub(crate) fn notify_gcv_2_after_gc(&self, safe_point: u64) {
-        let Some(manager) = &self.deps.gcv2 else {
+        let Some(manager) = tidb_extworkload::get_manager_from_store() else {
             return;
         };
-        if !is_keyspace_using_keyspace_level_gc(manager.meta().as_ref()) {
+        if !is_keyspace_using_keyspace_level_gc(Some(manager.meta())) {
             return;
         }
         let role = manager.role();
@@ -1139,17 +1369,15 @@ impl GcJobContext {
     /// `calcDeleteRangeConcurrency` workers.
     pub(crate) fn delete_ranges(
         &self,
+        ctx: &Context,
         safe_point: u64,
         concurrency: GcConcurrency,
     ) -> GcResult<()> {
         gc_worker_counter("delete_range");
 
-        let (ranges, v2) = {
-            let mut session = self.session();
-            let ranges = session.load_delete_ranges(false, safe_point)?;
-            let v2 = session.is_raft_kv2()?;
-            (ranges, v2)
-        };
+        let se = self.create_session()?;
+        let ranges = load_delete_ranges(ctx, &se, safe_point).map_err(gc_error)?;
+        let v2 = tidb_ddl_util::is_raft_kv2(ctx, &se).map_err(gc_error)?;
         // Table ids whose placement rules are already GC-ed, so one table's
         // rules are not removed once per range.
         let gc_placement_rule_cache = Mutex::new(HashSet::new());
@@ -1157,14 +1385,6 @@ impl GcJobContext {
         // multi-range job (DROP DATABASE) query and delete its groups once
         // without blocking workers for other jobs during KV/PD calls.
         let gc_affinity_job_cache: GcAffinityJobCache = Mutex::new(HashMap::new());
-        // Go uses w.store.GetCodec() for all retired IDs, including the
-        // DROP DATABASE prefix. Keyspace zero is distinct from a V1 store.
-        let affinity_codec = match self.deps.store.keyspace_meta() {
-            Some(meta) => Keyspace::Enable {
-                keyspace_id: meta.get_id(),
-            },
-            None => Keyspace::Disable,
-        };
         logger().info(
             "start delete ranges",
             &[
@@ -1177,44 +1397,54 @@ impl GcJobContext {
 
         let delete_range_concurrency = calc_delete_range_concurrency(concurrency, ranges.len());
         let delete_one = |range: &DelRangeTask| {
-            let mut session = self.session();
+            let _scope = self.rules.as_ref().map(|rules| tidb_domain_infosync::info_syncer::enter(rules.info_syncer()));
+            // `createSession` fails only once the domain is closed.
+            let Ok(se) = self.create_session() else {
+                return;
+            };
             let result = if v2 {
                 // raftstore-v2 deletes the range instead, so nothing is
                 // omitted.
-                self.deps.kv.delete_range_task(
-                    &range.start_key,
-                    &range.end_key,
-                    delete_range_concurrency,
+                let range = (range.start_key.clone(), range.end_key.clone());
+                self.call(
+                    ctx,
+                    self.tikv_store
+                        .store()
+                        .delete_range_with_concurrency(range, delete_range_concurrency),
                 )
+                .map(drop)
             } else {
-                self.do_unsafe_destroy_range_request(&range.start_key, &range.end_key)
+                self.do_unsafe_destroy_range_request(ctx, &range.start_key, &range.end_key)
             };
-            let result =
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed").is_some() {
-                    Ok(Default::default())
-                } else {
-                    result
-                };
+            let result = if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed",
+            )
+            .is_some()
+            {
+                Ok(())
+            } else {
+                result
+            };
             if let Err(error) = result {
                 logger().warn(
                     "delete range failed on range",
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_log::Field::string(
+                            "startKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.start_key),
+                        ),
+                        tidb_log::Field::string(
+                            "endKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.end_key),
+                        ),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
                 return;
             }
-            if let Err(error) = do_gc_placement_rules(
-                session.as_mut(),
-                self.deps.rules.as_ref(),
-                safe_point,
-                range,
-                &gc_placement_rule_cache,
-            ) {
+            if let Err(error) = self.do_gc_placement_rules(range, &gc_placement_rule_cache) {
                 logger().warn(
                     "gc placement rules failed on range",
                     &[
@@ -1242,13 +1472,7 @@ impl GcJobContext {
                 );
                 return;
             }
-            let _info_syncer = self.deps.rules.info_syncer().map(tidb_domain_infosync::info_syncer::enter);
-            if let Err(error) = do_gc_affinity_groups(
-                session.as_mut(),
-                &affinity_codec,
-                range,
-                &gc_affinity_job_cache,
-            ) {
+            if let Err(error) = self.do_gc_affinity_groups(range, &gc_affinity_job_cache) {
                 logger().warn(
                     "gc affinity groups failed on range",
                     &[
@@ -1261,14 +1485,20 @@ impl GcJobContext {
                 );
                 return;
             }
-            if let Err(error) = session.complete_delete_range(range, !v2) {
+            if let Err(error) = complete_delete_range(&se, range, !v2) {
                 logger().error(
                     "failed to mark delete range task done",
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_log::Field::string(
+                            "startKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.start_key),
+                        ),
+                        tidb_log::Field::string(
+                            "endKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.end_key),
+                        ),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -1297,6 +1527,7 @@ impl GcJobContext {
     /// `lifetime + 24h` ago (TiKV RFC #2).
     pub(crate) fn redo_delete_ranges(
         &self,
+        ctx: &Context,
         safe_point: u64,
         concurrency: GcConcurrency,
     ) -> GcResult<()> {
@@ -1307,9 +1538,8 @@ impl GcJobContext {
             GC_REDO_DELETE_RANGE_DELAY.as_secs() as i64 * 1000,
             0,
         ));
-        let ranges = self
-            .session()
-            .load_delete_ranges(true, redo_delete_ranges_ts)?;
+        let se = self.create_session()?;
+        let ranges = load_done_delete_ranges(ctx, &se, redo_delete_ranges_ts).map_err(gc_error)?;
 
         logger().info(
             "start redo-delete ranges",
@@ -1324,28 +1554,43 @@ impl GcJobContext {
         let delete_range_concurrency = calc_delete_range_concurrency(concurrency, ranges.len());
         let redo_one = |range: &DelRangeTask| {
             if let Err(error) =
-                self.do_unsafe_destroy_range_request(&range.start_key, &range.end_key)
+                self.do_unsafe_destroy_range_request(ctx, &range.start_key, &range.end_key)
             {
                 logger().warn(
                     "redo-delete range failed on range",
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_log::Field::string(
+                            "startKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.start_key),
+                        ),
+                        tidb_log::Field::string(
+                            "endKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.end_key),
+                        ),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
                 return;
             }
-            if let Err(error) = self.session().delete_done_record(range) {
+            let deleted = self
+                .create_session()
+                .and_then(|se| delete_done_record(&se, range).map_err(gc_error));
+            if let Err(error) = deleted {
                 logger().error(
                     "failed to remove delete_range_done record",
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        tidb_log::Field::string("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
-                        tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
+                        tidb_log::Field::string(
+                            "startKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.start_key),
+                        ),
+                        tidb_log::Field::string(
+                            "endKey",
+                            tidb_goruntime::go_hex::encode_to_string(&range.end_key),
+                        ),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -1372,10 +1617,15 @@ impl GcJobContext {
 
     /// Go `doUnsafeDestroyRangeRequest`: `UnsafeDestroyRange` on every store
     /// GC must reach, each failure reported.
-    pub(crate) fn do_unsafe_destroy_range_request(&self, start: &[u8], end: &[u8]) -> GcResult<()> {
+    pub(crate) fn do_unsafe_destroy_range_request(
+        &self,
+        ctx: &Context,
+        start: &[u8],
+        end: &[u8],
+    ) -> GcResult<()> {
         // Every range reads the store list afresh, so it is less likely to be
         // stale.
-        let stores = match self.get_stores_for_gc() {
+        let stores = match self.get_stores_for_gc(ctx) {
             Ok(stores) => stores,
             Err(error) => {
                 logger().error(
@@ -1391,24 +1641,48 @@ impl GcJobContext {
             }
         };
 
+        // Go `codecV2.EncodeRequest(CmdUnsafeDestroyRange)`: a request to a
+        // store's address does not pass through the region plan's codec.
+        let kv_store = self.tikv_store.store();
+        let keyspace = kv_store.keyspace();
+        let (start_key, end_key) = keyspace.encode_range(start, end);
+        let request = kvrpcpb::UnsafeDestroyRangeRequest {
+            context: Some(kvrpcpb::Context {
+                disk_full_opt: kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32,
+                api_version: keyspace.api_version() as i32,
+                keyspace: keyspace
+                    .context_keyspace_id()
+                    .map(kvrpcpb::context::Keyspace::KeyspaceId),
+                ..kvrpcpb::Context::default()
+            }),
+            start_key,
+            end_key,
+        };
+
         let errors: Vec<String> = tidb_goruntime::thread::scope(|scope| {
             let sends: Vec<_> = stores
                 .iter()
                 .map(|store| {
+                    let mut request = request.clone();
                     scope.spawn(move || {
-                        let outcome = match self.deps.kv.unsafe_destroy_range(
-                            &store.address,
-                            start,
-                            end,
-                            UNSAFE_DESTROY_RANGE_TIMEOUT,
-                        ) {
+                        let sent = self.call(ctx, async {
+                            let resp = kv_store
+                                .send_request(
+                                    &store.address,
+                                    &mut request,
+                                    UNSAFE_DESTROY_RANGE_TIMEOUT,
+                                )
+                                .await?;
+                            Ok(resp.downcast::<kvrpcpb::UnsafeDestroyRangeResponse>().ok())
+                        });
+                        let outcome = match sent {
                             Ok(None) => Err(format!(
                                 "unsafe destroy range returns nil response from store {}",
                                 store.id
                             )),
-                            Ok(Some(error)) if !error.is_empty() => Err(format!(
-                                "unsafe destroy range failed on store {}: {error}",
-                                store.id
+                            Ok(Some(resp)) if !resp.error.is_empty() => Err(format!(
+                                "unsafe destroy range failed on store {}: {}",
+                                store.id, resp.error
                             )),
                             Ok(Some(_)) => Ok(()),
                             Err(error) => Err(error.0),
@@ -1440,8 +1714,8 @@ impl GcJobContext {
     }
 
     /// Go `getStoresForGC`: the stores the store-level GC requests go to.
-    pub(crate) fn get_stores_for_gc(&self) -> GcResult<Vec<metapb::Store>> {
-        let stores = self.deps.pd.get_all_stores()?;
+    pub(crate) fn get_stores_for_gc(&self, ctx: &Context) -> GcResult<Vec<metapb::Store>> {
+        let stores = PdClient::get_all_stores(&self.tikv_store, ctx, false).map_err(gc_error)?;
         let mut up_stores = Vec::with_capacity(stores.len());
         for store in stores {
             if needs_gc_operation_for_store(&store)? {
@@ -1466,7 +1740,9 @@ impl GcJobContext {
             }
             return (GC_DEFAULT_CONCURRENCY, Ok(()));
         }
-        let job_concurrency = match tidb_go_strconv::atoi(&value).map_err(|(_, error)| GcError::new(error.to_string())) {
+        let job_concurrency = match tidb_go_strconv::atoi(&value)
+            .map_err(|(_, error)| GcError::new(error.to_string()))
+        {
             Ok(value) => value,
             Err(error) => return (GC_DEFAULT_CONCURRENCY, Err(error)),
         };
@@ -1513,7 +1789,12 @@ impl GcJobContext {
 
     /// Go `resolveLocks`: settles every lock older than `txn_safe_point`,
     /// over the null keyspace and every keyspace using unified GC.
-    pub(crate) fn resolve_locks(&self, txn_safe_point: u64, concurrency: usize) -> GcResult<()> {
+    pub(crate) fn resolve_locks(
+        &self,
+        ctx: &Context,
+        txn_safe_point: u64,
+        concurrency: usize,
+    ) -> GcResult<()> {
         gc_worker_counter("resolve_locks");
         logger().info(
             "start resolve locks",
@@ -1527,9 +1808,10 @@ impl GcJobContext {
         let start = Instant::now();
 
         let mut runner_name = "resolve-locks-runner".to_owned();
-        let keyspace_meta = self.deps.store.keyspace_meta();
+        // Go's `w.store` is nil in a job run without a worker.
+        let keyspace_meta = self.dom.as_ref().and_then(|_| self.keyspace_meta());
         if self.keyspace_id != NULL_KEYSPACE_ID {
-            if let Some(meta) = &keyspace_meta {
+            if let Some(meta) = keyspace_meta {
                 runner_name.push('-');
                 runner_name.push_str(&meta.name);
             }
@@ -1538,32 +1820,57 @@ impl GcJobContext {
         // locks to resolve, while GC at a txn safe point keeps every
         // transaction with start ts >= the txn safe point valid.
         let mut scan_limit = tikv_client::tikv::GC_SCAN_LOCK_LIMIT;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/lowScanLockLimit", |_| scan_limit = 3);
-        let runner = self.deps.kv.resolve_locks_runner(
-            &runner_name,
-            concurrency,
-            txn_safe_point.wrapping_sub(1),
-            scan_limit,
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/gcworker/lowScanLockLimit",
+            |_| scan_limit = 3,
         );
+        let keyspace = self.tikv_store.store().keyspace();
+        let handler = ResolveLocksHandler {
+            resolver: Arc::clone(&self.region_lock_resolver),
+            max_version: txn_safe_point.wrapping_sub(1),
+            scan_limit,
+            keyspace,
+        };
+        let runner = Runner::new(
+            runner_name,
+            self.tikv_store.store().pd_client(),
+            concurrency.max(1),
+            handler,
+        );
+        // Go `RunOnRange`, whose codec PD client scopes even the full range.
+        let run_on_range = |start: &[u8], end: &[u8]| {
+            let (start, end) = keyspace.encode_range(start, end);
+            self.call(ctx, runner.run_on_range(start, end))
+        };
 
         let is_null_keyspace = keyspace_meta.is_none();
         let mut batch_size = LOAD_ALL_KEYSPACES_FOR_UNIFIED_GC_BATCH_SIZE;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize", |value| {
-            batch_size = u32::try_from(value.int()).unwrap_or_else(|_| {
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize",
+            |value| {
+                batch_size = u32::try_from(value.int()).unwrap_or_else(|_| {
                 panic!("invalid argument for failpoint overrideLoadKeyspacesBatchSize: expected integer, got {value:?}")
             });
-        });
+            },
+        );
         let mut batch_count = 0usize;
         // Go's deferred `InjectCall("getLoadKeyspacesBatchCount", n)`: tests
         // count the batches loaded.
         let record_batch_count = |mut count: usize| {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount", &mut count);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount",
+                &mut count,
+            );
         };
 
         let mut keyspace_batch = Vec::new();
         if is_null_keyspace {
             batch_count += 1;
-            match self.deps.pd.get_all_keyspaces(0, batch_size) {
+            match self
+                .tikv_store
+                .get_all_keyspaces(ctx, 0, batch_size)
+                .map_err(gc_error)
+            {
                 Ok(batch) => keyspace_batch = batch,
                 Err(error) => {
                     record_batch_count(batch_count);
@@ -1577,7 +1884,7 @@ impl GcJobContext {
         // no keyspace in the cluster at all, the whole key space is one range.
         if !is_null_keyspace || keyspace_batch.is_empty() {
             record_batch_count(batch_count);
-            if let Err(error) = runner.run_on_range(b"", b"") {
+            if let Err(error) = run_on_range(b"", b"") {
                 logger().warn(
                     "resolve locks failed",
                     &[
@@ -1622,15 +1929,21 @@ impl GcJobContext {
                 ranges.push((next_start_key, Vec::new()));
             }
             for (range_start, range_end) in &ranges {
-                if let Err(error) = runner.run_on_range(range_start, range_end) {
+                if let Err(error) = run_on_range(range_start, range_end) {
                     logger().warn(
                         "resolve locks for null keyspace sub-range failed",
                         &[
                             category(),
                             tidb_log::Field::string("uuid", self.uuid.clone()),
                             Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                            tidb_log::Field::string("subRangeStartKey", tidb_goruntime::go_hex::encode_to_string(range_start)),
-                            tidb_log::Field::string("subRangeEndKey", tidb_goruntime::go_hex::encode_to_string(range_end)),
+                            tidb_log::Field::string(
+                                "subRangeStartKey",
+                                tidb_goruntime::go_hex::encode_to_string(range_start),
+                            ),
+                            tidb_log::Field::string(
+                                "subRangeEndKey",
+                                tidb_goruntime::go_hex::encode_to_string(range_end),
+                            ),
                             tidb_logutil::zap_error(&error),
                         ],
                     );
@@ -1673,7 +1986,7 @@ impl GcJobContext {
                     }
                 };
                 let (range_start, range_end) = codec.encode_range(b"", b"");
-                if let Err(error) = runner.run_on_range(&range_start, &range_end) {
+                if let Err(error) = run_on_range(&range_start, &range_end) {
                     logger().warn(
                         "resolve locks for unified-GC keyspace failed",
                         &[
@@ -1688,13 +2001,19 @@ impl GcJobContext {
             }
 
             let next_keyspace_id = keyspace_batch
-                    .last()
-                    .expect("the loop runs only on a non-empty batch").get_id() + 1;
+                .last()
+                .expect("the loop runs only on a non-empty batch")
+                .get_id()
+                + 1;
             if next_keyspace_id > MAX_KEYSPACE_ID {
                 break;
             }
             batch_count += 1;
-            match self.deps.pd.get_all_keyspaces(next_keyspace_id, batch_size) {
+            match self
+                .tikv_store
+                .get_all_keyspaces(ctx, next_keyspace_id, batch_size)
+                .map_err(gc_error)
+            {
                 Ok(batch) => keyspace_batch = batch,
                 Err(error) => {
                     record_batch_count(batch_count);
@@ -1711,8 +2030,16 @@ impl GcJobContext {
     }
 
     /// Go `broadcastGCSafePoint`.
-    pub(crate) fn broadcast_gc_safe_point(&self, gc_safe_point: u64) -> GcResult<()> {
-        let result = match self.deps.pd.advance_gc_safe_point(gc_safe_point) {
+    pub(crate) fn broadcast_gc_safe_point(
+        &self,
+        ctx: &Context,
+        gc_safe_point: u64,
+    ) -> GcResult<()> {
+        let result = match self
+            .tikv_store
+            .advance_gc_safe_point(ctx, self.keyspace_id, gc_safe_point)
+            .map_err(gc_error)
+        {
             Ok(result) => result,
             Err(error) => {
                 logger().error(
@@ -1747,29 +2074,44 @@ impl GcJobContext {
     /// Go `doGCForRegion`: `Ok(Some(region error))`, or an error, never both.
     pub(crate) fn do_gc_for_region(
         &self,
+        bo: SharedBackoffer,
         safe_point: u64,
         region: &tikv_client::RegionVerId,
-    ) -> GcResult<Option<tikv_client::proto::errorpb::Error>> {
-        self.deps.kv.gc_region(region, safe_point)
+    ) -> GcResult<Option<errorpb::Error>> {
+        let req = kvrpcpb::GcRequest {
+            safe_point,
+            ..Default::default()
+        };
+        match self.tikv_store.block_on(
+            self.tikv_store
+                .store()
+                .send_req(bo, req, region, GC_TIMEOUT),
+        ) {
+            Ok(kvrpcpb::GcResponse {
+                error: Some(error), ..
+            }) => Err(GcError::new(format!("unexpected gc error: {error:?}"))),
+            Ok(_) => Ok(None),
+            Err(tikv_client::Error::RegionError(region_error)) => Ok(Some(*region_error)),
+            Err(error) => Err(gc_error(error)),
+        }
     }
 
     /// Go `checkLeader`: renews this worker's lease, or takes over an expired
     /// one.
-    pub(crate) fn check_leader(&self) -> GcResult<bool> {
-        let label =
-            if !is_keyspace_using_keyspace_level_gc(self.deps.store.keyspace_meta().as_ref()) {
-                "check_leader"
-            } else {
-                "check_leader_keyspace"
-            };
+    pub(crate) fn check_leader(&self, ctx: &Context) -> GcResult<bool> {
+        let label = if !is_keyspace_using_keyspace_level_gc(self.keyspace_meta()) {
+            "check_leader"
+        } else {
+            "check_leader_keyspace"
+        };
         gc_worker_counter(label);
-        let mut session = self.session();
+        let se = self.create_session()?;
 
-        session.begin()?;
+        begin(ctx, &se)?;
         let leader = match self.load_value_from_sys_table(GC_LEADER_UUID_KEY) {
             Ok(leader) => leader,
             Err(error) => {
-                session.rollback();
+                rollback_txn(&se);
                 return Err(error);
             }
         };
@@ -1779,26 +2121,29 @@ impl GcJobContext {
         );
         if leader == self.uuid {
             if let Err(error) = self.save_time(GC_LEADER_LEASE_KEY, lease_deadline()) {
-                session.rollback();
+                rollback_txn(&se);
                 return Err(error);
             }
-            session.commit()?;
+            commit_txn(&se)?;
             return Ok(true);
         }
-        session.rollback();
+        rollback_txn(&se);
 
-        session.begin()?;
+        begin(ctx, &se)?;
         let lease = match self.load_time(GC_LEADER_LEASE_KEY) {
             Ok(lease) => lease,
             Err(error) => {
-                session.rollback();
+                rollback_txn(&se);
                 return Err(error);
             }
         };
         if lease.is_none_or(|lease| lease < now()) {
             logger().debug(
                 "register as leader",
-                &[category(), tidb_log::Field::string("uuid", self.uuid.clone())],
+                &[
+                    category(),
+                    tidb_log::Field::string("uuid", self.uuid.clone()),
+                ],
             );
             gc_worker_counter("register_leader");
             let registered = self
@@ -1806,13 +2151,13 @@ impl GcJobContext {
                 .and_then(|()| self.save_value_to_sys_table(GC_LEADER_DESC_KEY, &self.desc))
                 .and_then(|()| self.save_time(GC_LEADER_LEASE_KEY, lease_deadline()));
             if let Err(error) = registered {
-                session.rollback();
+                rollback_txn(&se);
                 return Err(error);
             }
-            session.commit()?;
+            commit_txn(&se)?;
             return Ok(true);
         }
-        session.rollback();
+        rollback_txn(&se);
         Ok(false)
     }
 
@@ -1861,9 +2206,23 @@ impl GcJobContext {
 
     /// Go `loadValueFromSysTable`: the empty string when the row is missing.
     pub(crate) fn load_value_from_sys_table(&self, key: &str) -> GcResult<String> {
-        let value = self.session().load_value(key)?;
+        let rows = tidb_sqlexec::exec_sql(
+            &gc_context(),
+            &self.create_session()?,
+            "SELECT HIGH_PRIORITY (variable_value) FROM mysql.tidb WHERE variable_name=%? FOR UPDATE",
+            &[key.into()],
+        )
+        .map_err(gc_error)?;
+        let value = rows
+            .first()
+            .and_then(|row| row.first())
+            .map(get_string)
+            .transpose()?;
         match &value {
-            None => logger().debug("load kv", &[category(), tidb_log::Field::string("key", key)]),
+            None => logger().debug(
+                "load kv",
+                &[category(), tidb_log::Field::string("key", key)],
+            ),
             Some(value) => logger().debug(
                 "load kv",
                 &[
@@ -1878,9 +2237,23 @@ impl GcJobContext {
 
     /// Go `saveValueToSysTable`.
     pub(crate) fn save_value_to_sys_table(&self, key: &str, value: &str) -> GcResult<()> {
-        let result = self
-            .session()
-            .save_value(key, value, gc_variable_comments(key));
+        let comment = gc_variable_comments(key);
+        let arguments: [SqlArg<'_>; 5] = [
+            key.into(),
+            value.into(),
+            comment.into(),
+            value.into(),
+            comment.into(),
+        ];
+        let result = self.create_session().and_then(|se| {
+            se.execute_internal(
+                &gc_context(),
+                "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE variable_value = %?, comment = %?",
+                &arguments,
+            )
+            .map(drop)
+            .map_err(gc_error)
+        });
         logger().debug(
             "save kv",
             &[
@@ -1903,22 +2276,22 @@ impl GcJobContext {
     /// Go `doGCLabelRules`.
     pub(crate) fn do_gc_label_rules(&self, range: &DelRangeTask) -> GcResult<()> {
         let mut mocked = None;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob", |val| {
-            let mut job = mock_job(range.job_id, tidb_model::ActionType::ACTION_DROP_TABLE, 0);
-            job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
-                old_rule_ids: vec![val.string()],
-                ..Default::default()
-            })));
-            mocked = round_trip(job);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob",
+            |val| {
+                let mut job = mock_job(range.job_id, tidb_model::ActionType::ACTION_DROP_TABLE, 0);
+                job.fill_finished_args(Some(tidb_model::GoShared::new(
+                    tidb_model::DropTableArgs {
+                        old_rule_ids: vec![val.string()],
+                        ..Default::default()
+                    },
+                )));
+                mocked = round_trip(job);
+            },
+        );
         let mut history_job = match mocked {
             Some(job) => job,
-            None => {
-                let mut session = self.session();
-                session
-                    .history_job(range.job_id)?
-                    .ok_or_else(|| ddl_job_not_found(range.job_id))?
-            }
+            None => self.get_history_job(range.job_id)?,
         };
         if !matches!(
             history_job.type_,
@@ -1936,11 +2309,248 @@ impl GcJobContext {
             let args = args.read();
             (args.old_partition_ids.clone(), args.old_rule_ids.clone())
         };
-        // TODO in Go too: the rules are read from PD and filtered.
-        let rules = self.deps.rules.get_label_rules(&rule_ids)?;
+        #[cfg(test)]
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/holdLabelDelete").is_some() {
+            return Err(GcError::new("held back at the PD journal cutover"));
+        }
+        if let Some(node) = &self.rules {
+            let rules = node.get_label_rules(&rule_ids)?;
+            physical_table_ids.push(history_job.table_id);
+            let ids = get_gc_rules(&physical_table_ids, &rules, node.label_codec().as_ref());
+            return node.delete_label_rules(ids.iter().filter_map(|id| rules.get(id).cloned()).collect());
+        }
+        let rules = info_syncer::label_rule_manager()
+            .get_label_rules(&rule_ids)
+            .map_err(GcError::new)?;
         physical_table_ids.push(history_job.table_id);
-        let ids = get_gc_rules(&physical_table_ids, &rules, self.deps.rules.label_codec().as_ref());
-        self.deps.rules.delete_label_rules(ids.iter().filter_map(|id| rules.get(id).cloned()).collect())
+        let rule_ids = get_gc_rules(&physical_table_ids, &rules, &tidb_ddl_label::CodecV1);
+        info_syncer::label_rule_manager()
+            .update_label_rules(&tidb_ddl_label::new_rule_patch(Vec::new(), rule_ids))
+            .map_err(GcError::new)
+    }
+
+    /// Go `ddl.GetHistoryJobByID(se, jobID)`, a missing job being
+    /// `dbterror.ErrDDLJobNotFound`.
+    pub(crate) fn get_history_job(&self, job_id: i64) -> GcResult<tidb_model::Job> {
+        let dom = self
+            .dom
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| GcError::new("the domain is closed"))?;
+        let store = dom
+            .store
+            .get()
+            .ok_or_else(|| GcError::new("the domain has no store"))?;
+        tidb_ddl::real_tikv_ddl::get_history_job_by_id(&**store, job_id)
+            .map_err(gc_error)?
+            .ok_or_else(|| {
+                gc_error(tidb_dbterror::ERR_DDL_JOB_NOT_FOUND.fast_gen_by_args(&[job_id.into()]))
+            })
+    }
+
+    /// Go master `doGCAffinityGroups` (6cc48a0c639): deletes the PD affinity
+    /// groups a finished DDL job retired, once per job (the cache keeps each
+    /// job's outcome for its other ranges), after the GC safe point so FLASHBACK
+    /// and RECOVER keep them within the GC window.
+    pub(crate) fn do_gc_affinity_groups(
+        &self,
+        range: &DelRangeTask,
+        gc_affinity_job_cache: &GcAffinityJobCache,
+    ) -> GcResult<()> {
+        let job_state = {
+            let mut cache = gc_affinity_job_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                cache
+                    .entry(range.job_id)
+                    .or_insert_with(|| Arc::new(Mutex::new(None))),
+            )
+        };
+        let mut state = job_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(outcome) = state.as_ref() {
+            return outcome.clone().map_err(GcError::new);
+        }
+        let outcome = (|| -> GcResult<()> {
+            let mut injected: (i64, Option<tidb_model::Job>) = (range.job_id, None);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob",
+                &mut injected,
+            );
+            let mut history_job = match injected.1 {
+                Some(job) => job,
+                None => {
+                    if tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+                    )
+                    .is_some()
+                        || tidb_failpoint::eval(
+                            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob",
+                        )
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                    self.get_history_job(range.job_id)?
+                }
+            };
+            // Go passes `w.store.GetCodec()`.
+            let codec = self.tikv_store.store().keyspace();
+            let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(
+                &codec,
+                &mut history_job,
+            )
+            .map_err(GcError::new)?;
+            if group_ids.is_empty() {
+                return Ok(());
+            }
+            tidb_domain_affinity::delete_groups(&group_ids)
+                .map_err(|error| GcError::new(error.to_string()))
+        })();
+        *state = Some(outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
+        outcome
+    }
+
+    /// Go `doGCPlacementRules`: removes the placement rules of the physical
+    /// tables a finished job dropped. They cannot go at DROP / TRUNCATE time,
+    /// because the table can still be flashed back or recovered.
+    pub(crate) fn do_gc_placement_rules(
+        &self,
+        range: &DelRangeTask,
+        gc_placement_rule_cache: &Mutex<HashSet<i64>>,
+    ) -> GcResult<()> {
+        use tidb_model::ActionType;
+
+        let mut mocked = None;
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+            |val| {
+                mocked = mock_history_job_for_gc(range.job_id, &val);
+            },
+        );
+        let mut history_job = match mocked {
+            Some(job) => job,
+            None => self.get_history_job(range.job_id)?,
+        };
+
+        // PD drops the rules of these ids, even if some have none.
+        let decode_error = |error: serde_json::Error| GcError::new(error.to_string());
+        let missing = || GcError::new("finished job carries no arguments");
+        let mut physical_table_ids: Vec<i64> = match history_job.type_ {
+            ActionType::ACTION_DROP_TABLE
+            | ActionType::ACTION_DROP_MATERIALIZED_VIEW
+            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
+            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => {
+                let args = tidb_model::get_finished_drop_table_args(&mut history_job)
+                    .map_err(decode_error)?
+                    .ok_or_else(missing)?;
+                let mut ids = args.read().old_partition_ids.clone();
+                ids.push(history_job.table_id);
+                ids
+            }
+            // Go master: a rolled-back CREATE MATERIALIZED VIEW's table.
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
+                if history_job.is_rollback_done() && history_job.table_id != 0 {
+                    vec![history_job.table_id]
+                } else {
+                    Vec::new()
+                }
+            }
+            // Go master: the cutover's retired view and log, or a cancelled
+            // cutover's unused replacement log.
+            ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
+                let args =
+                    tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+                        &mut history_job,
+                    )
+                    .map_err(decode_error)?
+                    .ok_or_else(missing)?;
+                let args = args.read();
+                let mut ids = Vec::new();
+                if history_job.is_cancelled() {
+                    if args.new_mlog_id != 0 {
+                        ids.push(args.new_mlog_id);
+                    }
+                } else {
+                    ids.push(args.old_mview_id);
+                    if args.old_mlog_id != 0 {
+                        ids.push(args.old_mlog_id);
+                    }
+                }
+                ids
+            }
+            ActionType::ACTION_TRUNCATE_TABLE | ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
+                let args = tidb_model::get_finished_truncate_table_args(&mut history_job)
+                    .map_err(decode_error)?
+                    .ok_or_else(missing)?;
+                let mut ids = args.read().old_partition_ids.get().snapshot();
+                if history_job.type_ == ActionType::ACTION_TRUNCATE_TABLE {
+                    ids.push(history_job.table_id);
+                }
+                ids
+            }
+            ActionType::ACTION_DROP_TABLE_PARTITION
+            | ActionType::ACTION_REORGANIZE_PARTITION
+            | ActionType::ACTION_REMOVE_PARTITIONING
+            | ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
+                let args = tidb_model::get_finished_table_partition_args(&mut history_job)
+                    .map_err(decode_error)?
+                    .ok_or_else(missing)?;
+                let ids = args.read().old_physical_table_ids.get().snapshot();
+                ids
+            }
+            ActionType::ACTION_DROP_SCHEMA => {
+                let args = tidb_model::get_finished_drop_schema_args(&mut history_job)
+                    .map_err(decode_error)?
+                    .ok_or_else(missing)?;
+                let ids = args.read().all_dropped_table_ids.get().snapshot();
+                ids
+            }
+            _ => Vec::new(),
+        };
+
+        // Skip the ids already handled.
+        {
+            let cache = gc_placement_rule_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            physical_table_ids.retain(|id| !cache.contains(id));
+        }
+        if physical_table_ids.is_empty() {
+            return Ok(());
+        }
+
+        let result = match &self.rules {
+            Some(node) => node.delete_tiflash_placement_rules(&physical_table_ids).map_err(|error| error.to_string()),
+            None => tiflash_manager::delete_tiflash_placement_rules(&physical_table_ids),
+        };
+        if let Err(error) = result {
+            logger().error(
+                "delete placement rules failed",
+                &[
+                    tidb_logutil::zap_error(&error),
+                    tidb_log::Field::string("tableIDs", format!("{physical_table_ids:?}")),
+                ],
+            );
+        }
+        let bundles: Vec<_> = physical_table_ids
+            .iter()
+            .map(|&id| tidb_placement::new_bundle(id))
+            .collect();
+        if let Some(node) = &self.rules {
+            node.put_rule_bundles(bundles)?;
+        } else {
+            info_syncer::put_rule_bundles_with_default_retry(&bundles).map_err(GcError::new)?;
+        }
+
+        // Cache the ids whose rules are deleted.
+        gc_placement_rule_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(physical_table_ids);
+        Ok(())
     }
 }
 
@@ -1951,15 +2561,6 @@ fn lease_deadline() -> DateTime<FixedOffset> {
 /// Go `time.Format(tikvutil.GCTimeFormat)`.
 pub(crate) fn format_gc_time(time: DateTime<FixedOffset>) -> String {
     time.format("%Y%m%d-%H:%M:%S%.3f %z").to_string()
-}
-
-fn ddl_job_not_found(job_id: i64) -> GcError {
-    // Go `dbterror.ErrDDLJobNotFound`: 8223, "DDL Job:%v not found".
-    GcError::new(
-        tidb_dbterror::ERR_DDL_JOB_NOT_FOUND
-            .fast_gen_by_args(&[job_id.into()])
-            .to_string(),
-    )
 }
 
 /// Runs `work` on every item with at most `concurrency` running at once, as
@@ -2024,9 +2625,6 @@ pub fn needs_gc_operation_for_store(store: &metapb::Store) -> GcResult<bool> {
     }
 }
 
-/// Go `doGCPlacementRules`: removes the placement rules of the physical
-/// tables a finished job dropped. They cannot go at DROP / TRUNCATE time,
-/// because the table can still be flashed back or recovered.
 /// A finished job of `type_` for the job ID a failpoint mocks.
 fn mock_job(job_id: i64, type_: tidb_model::ActionType, table_id: i64) -> tidb_model::Job {
     let mut job = tidb_model::Job::default();
@@ -2063,16 +2661,26 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
     }
     let value = val.as_string()?;
     let job = if let Some(id) = value.strip_prefix("create-mv-rollback:") {
-        let mut job = mock_job(job_id, ActionType::ACTION_CREATE_MATERIALIZED_VIEW, id.parse().ok()?);
+        let mut job = mock_job(
+            job_id,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW,
+            id.parse().ok()?,
+        );
         job.state = tidb_model::JobState::ROLLBACK_DONE;
         job
     } else if let Some((type_, id)) = value
         .strip_prefix("drop-mview:")
         .map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW, id))
-        .or_else(|| value.strip_prefix("drop-mlog:").map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, id)))
+        .or_else(|| {
+            value
+                .strip_prefix("drop-mlog:")
+                .map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, id))
+        })
     {
         let mut job = mock_job(job_id, type_, id.parse().ok()?);
-        job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs::default())));
+        job.fill_finished_args(Some(tidb_model::GoShared::new(
+            tidb_model::DropTableArgs::default(),
+        )));
         job
     } else if let Some(values) = value.strip_prefix("mview-cutover:") {
         let values: Vec<&str> = values.split(':').collect();
@@ -2085,7 +2693,11 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
             Some(id) => id.parse().ok()?,
             None => 0,
         };
-        let mut job = mock_job(job_id, ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, old_mview_id);
+        let mut job = mock_job(
+            job_id,
+            ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+            old_mview_id,
+        );
         let new_mlog_id: i64 = match values.get(3) {
             Some(id) => {
                 job.state = tidb_model::JobState::CANCELLED;
@@ -2114,202 +2726,19 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
 /// map lock is held only to look up or insert a job's state handle, while the
 /// per-job mutex serializes ranges of the same job without blocking workers
 /// processing other jobs across KV or PD HTTP calls.
-pub(crate) type GcAffinityJobCache =
-    Mutex<HashMap<i64, Arc<Mutex<Option<Result<(), String>>>>>>;
-
-/// Go master `doGCAffinityGroups` (6cc48a0c639): deletes the PD affinity
-/// groups a finished DDL job retired, once per job (the cache keeps each
-/// job's outcome for its other ranges), after the GC safe point so FLASHBACK
-/// and RECOVER keep them within the GC window.
-pub(crate) fn do_gc_affinity_groups(
-    session: &mut dyn GcSession,
-    codec: &dyn tidb_ddl_label::LabelCodec,
-    range: &DelRangeTask,
-    gc_affinity_job_cache: &GcAffinityJobCache,
-) -> GcResult<()> {
-    let job_state = {
-        let mut cache = gc_affinity_job_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
-            cache
-                .entry(range.job_id)
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
-        )
-    };
-    let mut state = job_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(outcome) = state.as_ref() {
-        return outcome.clone().map_err(GcError::new);
-    }
-    let outcome = (|| -> GcResult<()> {
-        let mut injected: (i64, Option<tidb_model::Job>) = (range.job_id, None);
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", &mut injected);
-        let mut history_job = match injected.1 {
-            Some(job) => job,
-            None => {
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC").is_some()
-                    || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob").is_some()
-                {
-                    return Ok(());
-                }
-                session.history_job(range.job_id)?.ok_or_else(|| ddl_job_not_found(range.job_id))?
-            }
-        };
-        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(codec, &mut history_job)
-            .map_err(GcError::new)?;
-        if group_ids.is_empty() {
-            return Ok(());
-        }
-        tidb_domain_affinity::delete_groups(&group_ids).map_err(|error| GcError::new(error.to_string()))
-    })();
-    *state = Some(outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
-    outcome
-}
-
-pub(crate) fn do_gc_placement_rules(
-    session: &mut dyn GcSession,
-    rules: &dyn GcRuleClient,
-    _safe_point: u64,
-    range: &DelRangeTask,
-    gc_placement_rule_cache: &Mutex<HashSet<i64>>,
-) -> GcResult<()> {
-    use tidb_model::ActionType;
-
-    let mut mocked = None;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC", |val| {
-        mocked = mock_history_job_for_gc(range.job_id, &val);
-    });
-    let mut history_job = match mocked {
-        Some(job) => job,
-        None => session
-            .history_job(range.job_id)?
-            .ok_or_else(|| ddl_job_not_found(range.job_id))?,
-    };
-
-    // PD drops the rules of these ids, even if some have none.
-    let decode_error = |error: serde_json::Error| GcError::new(error.to_string());
-    let missing = || GcError::new("finished job carries no arguments");
-    let mut physical_table_ids: Vec<i64> = match history_job.type_ {
-        ActionType::ACTION_DROP_TABLE
-        | ActionType::ACTION_DROP_MATERIALIZED_VIEW
-        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
-        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => {
-            let args = tidb_model::get_finished_drop_table_args(&mut history_job)
-                .map_err(decode_error)?
-                .ok_or_else(missing)?;
-            let mut ids = args.read().old_partition_ids.clone();
-            ids.push(history_job.table_id);
-            ids
-        }
-        // Go master: a rolled-back CREATE MATERIALIZED VIEW's table.
-        ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
-            if history_job.is_rollback_done() && history_job.table_id != 0 {
-                vec![history_job.table_id]
-            } else {
-                Vec::new()
-            }
-        }
-        // Go master: the cutover's retired view and log, or a cancelled
-        // cutover's unused replacement log.
-        ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
-            let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut history_job)
-                .map_err(decode_error)?
-                .ok_or_else(missing)?;
-            let args = args.read();
-            let mut ids = Vec::new();
-            if history_job.is_cancelled() {
-                if args.new_mlog_id != 0 {
-                    ids.push(args.new_mlog_id);
-                }
-            } else {
-                ids.push(args.old_mview_id);
-                if args.old_mlog_id != 0 {
-                    ids.push(args.old_mlog_id);
-                }
-            }
-            ids
-        }
-        ActionType::ACTION_TRUNCATE_TABLE | ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
-            let args = tidb_model::get_finished_truncate_table_args(&mut history_job)
-                .map_err(decode_error)?
-                .ok_or_else(missing)?;
-            let mut ids = args.read().old_partition_ids.get().snapshot();
-            if history_job.type_ == ActionType::ACTION_TRUNCATE_TABLE {
-                ids.push(history_job.table_id);
-            }
-            ids
-        }
-        ActionType::ACTION_DROP_TABLE_PARTITION
-        | ActionType::ACTION_REORGANIZE_PARTITION
-        | ActionType::ACTION_REMOVE_PARTITIONING
-        | ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
-            let args = tidb_model::get_finished_table_partition_args(&mut history_job)
-                .map_err(decode_error)?
-                .ok_or_else(missing)?;
-            let ids = args.read().old_physical_table_ids.get().snapshot();
-            ids
-        }
-        ActionType::ACTION_DROP_SCHEMA => {
-            let args = tidb_model::get_finished_drop_schema_args(&mut history_job)
-                .map_err(decode_error)?
-                .ok_or_else(missing)?;
-            let ids = args.read().all_dropped_table_ids.get().snapshot();
-            ids
-        }
-        _ => Vec::new(),
-    };
-
-    // Skip the ids already handled.
-    {
-        let cache = gc_placement_rule_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        physical_table_ids.retain(|id| !cache.contains(id));
-    }
-    if physical_table_ids.is_empty() {
-        return Ok(());
-    }
-
-    if let Err(error) = rules.delete_tiflash_placement_rules(&physical_table_ids) {
-        logger().error(
-            "delete placement rules failed",
-            &[
-                tidb_logutil::zap_error(&error),
-                tidb_log::Field::string("tableIDs", format!("{physical_table_ids:?}")),
-            ],
-        );
-    }
-    let bundles = physical_table_ids
-        .iter()
-        .map(|&id| tidb_placement::new_bundle(id))
-        .collect();
-    rules.put_rule_bundles(bundles)?;
-
-    // Cache the ids whose rules are deleted.
-    gc_placement_rule_cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .extend(physical_table_ids);
-    Ok(())
-}
+pub(crate) type GcAffinityJobCache = Mutex<HashMap<i64, Arc<Mutex<Option<Result<(), String>>>>>>;
 
 /// Go `getGCRules`: the ids of the rules whose key ranges are exactly the
-/// tables `ids`, as the store's `codec` ranges them. Go compares
-/// keyspace-less ranges only, so on a next-generation kernel, whose rules
-/// range over keyspace-encoded keys (`UseKeyspaceAwareRules`), it never
-/// finds a dropped table's rule; here the ranges are the ones the rules were
-/// built with ([`tidb_ddl_label::table_range_hex`]), which a classic store's
-/// codec leaves keyspace-less (multi-keyspace design §6.2).
+/// tables `ids`, encoded with the same keyspace as the original DDL.
 pub fn get_gc_rules(
     ids: &[i64],
-    rules: &HashMap<String, tidb_ddl_label::Rule>,
+    rules: &BTreeMap<String, tidb_ddl_label::Rule>,
     codec: &dyn tidb_ddl_label::LabelCodec,
 ) -> Vec<String> {
-    let old_ranges = ids
-        .iter()
-        .map(|&id| {
-            let (start_key, end_key) = tidb_ddl_label::table_range_hex(codec, id);
-            format!("{start_key}{end_key}")
-        })
-        .collect::<HashSet<_>>();
+    let old_ranges = ids.iter().map(|&id| {
+        let (start, end) = tidb_ddl_label::table_range_hex(codec, id);
+        format!("{start}{end}")
+    }).collect::<HashSet<_>>();
 
     let mut gc_rules = Vec::new();
     for rule in rules.values() {
@@ -2339,72 +2768,101 @@ pub fn get_gc_rules(
 
 /// Go `RunGCJob`: centralized GC is gone, so it runs the distributed job.
 /// Only for the kv API and tests; never alongside a running `GcWorker`.
-pub fn run_gc_job(
-    deps: GcWorkerDeps,
+pub fn run_gc_job<S: StoreClient + 'static>(
+    ctx: &Context,
+    region_lock_resolver: Arc<dyn RegionLockResolver>,
+    store: &TikvStore<S>,
     safe_point: u64,
     identifier: &str,
     concurrency: usize,
 ) -> GcResult<()> {
-    run_distributed_gc_job(deps, safe_point, identifier, concurrency)
+    run_distributed_gc_job(
+        ctx,
+        region_lock_resolver,
+        store,
+        safe_point,
+        identifier,
+        concurrency,
+    )
+}
+
+/// The `GCWorker{tikvStore, uuid, keyspaceID, pdClient, regionLockResolver}`
+/// Go's exported job functions make, which has no `store`.
+pub(crate) fn job_without_store<S: StoreClient + 'static>(
+    region_lock_resolver: Arc<dyn RegionLockResolver>,
+    store: &TikvStore<S>,
+    identifier: &str,
+) -> GcJobContext<S> {
+    GcJobContext {
+        uuid: identifier.to_owned(),
+        desc: String::new(),
+        keyspace_id: NULL_KEYSPACE_ID,
+        disable_gc: false,
+        dom: None,
+        rules: None,
+        tikv_store: store.clone(),
+        region_lock_resolver,
+    }
 }
 
 /// Go `RunDistributedGCJob`: advances the txn safe point, resolves locks and
 /// advances the GC safe point. It may take a while because of
 /// `resolveLocks`; `concurrency` is that phase's.
-pub fn run_distributed_gc_job(
-    deps: GcWorkerDeps,
+pub fn run_distributed_gc_job<S: StoreClient + 'static>(
+    ctx: &Context,
+    region_lock_resolver: Arc<dyn RegionLockResolver>,
+    store: &TikvStore<S>,
     safe_point: u64,
     identifier: &str,
     concurrency: usize,
 ) -> GcResult<()> {
-    let worker =
-        GcWorker::with_identity(deps, identifier.to_owned(), String::new(), NULL_KEYSPACE_ID);
-    let new_txn_safe_point = worker.job.advance_txn_safe_point(safe_point)?;
-    // Let the txn safe point synchronize.
-    tidb_goruntime::proc::sleep(worker.job.txn_safe_point_sync_wait_time());
-    worker.job.resolve_locks(new_txn_safe_point, concurrency)?;
+    let job = job_without_store(region_lock_resolver, store, identifier);
+    let new_txn_safe_point = job.advance_txn_safe_point(ctx, safe_point)?;
+    // Sync txn safe point.
+    tidb_goruntime::proc::sleep(txn_safe_point_sync_wait_time());
+    job.resolve_locks(ctx, new_txn_safe_point, concurrency)?;
     let gc_safe_point = new_txn_safe_point;
-    worker.job.broadcast_gc_safe_point(gc_safe_point)
+    job.broadcast_gc_safe_point(ctx, gc_safe_point)
 }
 
 /// Go `RunResolveLocks`: resolves every lock before `safe_point`. Only for
 /// tests.
-pub fn run_resolve_locks(
-    deps: GcWorkerDeps,
+pub fn run_resolve_locks<S: StoreClient + 'static>(
+    ctx: &Context,
+    store: &TikvStore<S>,
     safe_point: u64,
     identifier: &str,
     concurrency: usize,
 ) -> GcResult<()> {
-    let worker =
-        GcWorker::with_identity(deps, identifier.to_owned(), String::new(), NULL_KEYSPACE_ID);
-    worker.job.resolve_locks(safe_point, concurrency)
+    let resolver = new_region_lock_resolver("test-resolver".to_owned(), store);
+    job_without_store(resolver, store, identifier).resolve_locks(ctx, safe_point, concurrency)
 }
 
 /// Go `MockGCWorker`: a worker that only deletes ranges, for tests.
-pub struct MockGcWorker {
-    worker: GcWorker,
+pub struct MockGcWorker<S: StoreClient + 'static> {
+    worker: GcJobContext<S>,
 }
 
-impl MockGcWorker {
-    /// Go `NewMockGCWorker`.
-    pub fn new(deps: GcWorkerDeps) -> GcResult<Self> {
-        let version = deps.store.current_version()?;
-        let host_name =
-            tidb_goruntime::go_os::hostname().unwrap_or_else(|_| "unknown".to_owned());
-        let desc = format!(
-            "host:{host_name}, pid:{}, start at {}",
-            std::process::id(),
-            go_time_now_string()
-        );
+impl<S: StoreClient + 'static> MockGcWorker<S> {
+    /// Go `NewMockGCWorker(store)`: `dom` is the domain of `store`.
+    pub fn new(dom: &Arc<Domain>, store: &TikvStore<S>) -> GcResult<Self> {
+        let (uuid, desc) = worker_identity(store)?;
         Ok(Self {
-            worker: GcWorker::with_identity(deps, format!("{version:x}"), desc, NULL_KEYSPACE_ID),
+            worker: GcJobContext {
+                dom: Some(Arc::downgrade(dom)),
+                desc,
+                // Go leaves `regionLockResolver` nil: no lock is resolved.
+                ..job_without_store(new_region_lock_resolver(String::new(), store), store, &uuid)
+            },
         })
     }
 
     /// Go `DeleteRanges`: `deleteRanges` with a concurrency of one.
-    pub fn delete_ranges(&self, safe_point: u64) -> GcResult<()> {
+    pub fn delete_ranges(&self, ctx: &Context, safe_point: u64) -> GcResult<()> {
         logger().error("deleteRanges is called", &[]);
-        self.worker.job.delete_ranges(
+        let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_GC);
+        self.worker.delete_ranges(
+            &ctx,
             safe_point,
             GcConcurrency {
                 v: 1,

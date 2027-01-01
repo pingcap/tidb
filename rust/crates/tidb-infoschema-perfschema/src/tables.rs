@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tidb_datatype::Datum;
 use tidb_domain::cluster_topology::ClusterServer;
 use tidb_profile::Collector;
-use tidb_sessmgr::processinfo::SessionManager;
+use tidb_sessmgr::processinfo::Manager;
 
 const TABLE_NAME_TIDB_PROFILE_CPU: &str = "tidb_profile_cpu";
 const TABLE_NAME_TIDB_PROFILE_MEMORY: &str = "tidb_profile_memory";
@@ -81,7 +81,7 @@ pub trait PerfSchemaContext {
     /// Go `GetSessionVars().ConnectionInfo.ClientIP`.
     fn client_ip(&self) -> Option<String>;
     /// Go `GetSessionManager()`.
-    fn session_manager(&self) -> Option<Arc<dyn SessionManager>>;
+    fn session_manager(&self) -> Option<Arc<dyn Manager>>;
     /// Go `infoschema.GetDataFromSessionVariables`.
     fn get_data_from_session_variables(&self) -> Result<Vec<Vec<Datum>>, String>;
     /// Go `infoschema.GetStoreServerInfo(ctx.GetStore())`.

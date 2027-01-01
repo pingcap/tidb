@@ -50,20 +50,7 @@
 //! rule is the row count and not the mode.
 
 use super::Session;
-use crate::tests_support::row_text;
-
-/// The warnings the last statement left, as `(code, message)`.
-fn warnings(session: &Session) -> Vec<(u16, String)> {
-    session
-        .warnings()
-        .iter()
-        .map(|w| (w.code(), w.message().to_owned()))
-        .collect()
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
+use crate::tests_support::{rows, warnings_of};
 
 /// Under the default (strict) mode every NOT NULL violation fails the
 /// statement and stores nothing.
@@ -141,7 +128,7 @@ fn non_strict_mode_warns_and_stores_the_type_zero() {
     // insert into n5 (b) values (9) -> accepted, WARN 1364, stores 0|9
     session.run("INSERT INTO n5 (b) VALUES (9)").unwrap();
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(1364, "Field 'a' doesn't have a default value".to_owned())]
     );
     assert_eq!(rows(&mut session, "SELECT a,b FROM n5"), [["0", "9"]]);
@@ -149,7 +136,7 @@ fn non_strict_mode_warns_and_stores_the_type_zero() {
     // update n5 set a = NULL -> accepted, WARN 1048, stores 0
     session.run("UPDATE n5 SET a = NULL").unwrap();
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(1048, "Column 'a' cannot be null".to_owned())]
     );
     assert_eq!(rows(&mut session, "SELECT a,b FROM n5"), [["0", "9"]]);
@@ -177,7 +164,7 @@ fn non_strict_mode_separates_a_single_row_insert_from_a_multi_row_one() {
     // Two rows: accepted, one warning, and the NULL becomes 0.
     session.run("INSERT INTO m1 VALUES (NULL,1),(2,2)").unwrap();
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [(1048, "Column 'a' cannot be null".to_owned())]
     );
     assert_eq!(
@@ -206,7 +193,7 @@ fn the_substituted_zero_has_the_columns_own_type() {
         .run("UPDATE m2 SET a=NULL, b=NULL, c=NULL, d=NULL")
         .unwrap();
     assert_eq!(
-        warnings(&session),
+        warnings_of(&session),
         [
             (1048, "Column 'a' cannot be null".to_owned()),
             (1048, "Column 'b' cannot be null".to_owned()),

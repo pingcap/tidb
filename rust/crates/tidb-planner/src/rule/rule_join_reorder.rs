@@ -163,7 +163,7 @@ fn optimize_recursive(
             return match attempt {
                 Ok(plan) => Ok(plan),
                 Err(_) if context.join_reorder_through_proj => {
-                    let fallback_context = without_projection_inline(context);
+                    let fallback_context = RuleContext { join_reorder_through_proj: false, ..context.clone() };
                     optimize_recursive(&fallback_context, original_join_root)
                 }
                 Err(error) => Err(error),
@@ -180,60 +180,6 @@ fn optimize_recursive(
     }
     plan.set_children(optimized);
     Ok(plan)
-}
-
-fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
-    RuleContext {
-        estimator_options: context.estimator_options.clone(),
-        allocator: context.allocator,
-        column_allocator: context.column_allocator,
-        builder: context.builder,
-        eval_context: context.eval_context,
-        use_plan_cache: context.use_plan_cache,
-        plan_cache_marker: context.plan_cache_marker,
-        allow_derive_topn: context.allow_derive_topn,
-        allow_agg_push_down: context.allow_agg_push_down,
-        expr_pushdown_blacklist: context.expr_pushdown_blacklist.clone(),
-        disabled_rules: context.disabled_rules.clone(),
-        statistics_load: context.statistics_load,
-        opt_index_prune_threshold: context.opt_index_prune_threshold,
-        skip_scan_enabled: context.skip_scan_enabled,
-        opt_prefix_index_single_scan: context.opt_prefix_index_single_scan,
-        index_merge_enabled: context.index_merge_enabled,
-        no_index_merge_hint: context.no_index_merge_hint,
-        in_explain_stmt: context.in_explain_stmt,
-        range_max_size: context.range_max_size,
-        selectivity_factor: context.selectivity_factor,
-        range_fallback_handler: context.range_fallback_handler,
-        always_keep_join_key: context.always_keep_join_key,
-        enable_unsafe_substitute: context.enable_unsafe_substitute,
-        enable_semi_join_rewrite: context.enable_semi_join_rewrite,
-        enable_null_aware_anti_join: context.enable_null_aware_anti_join,
-        enable_no_decorrelate_in_select: context.enable_no_decorrelate_in_select,
-        allow_eliminate_apply: context.allow_eliminate_apply,
-        prefer_index_merge_by_fix_control: context.prefer_index_merge_by_fix_control,
-        index_merge_skip_range_scan_check: context.index_merge_skip_range_scan_check,
-        index_lookup_push_down_session: context.index_lookup_push_down_session,
-        isolation_read_engines: context.isolation_read_engines,
-        tiflash_engine_removed_due_to_strict_sql_mode: context.tiflash_engine_removed_due_to_strict_sql_mode,
-        join_reorder_threshold: context.join_reorder_threshold,
-        group_ndv_skew_ratio: context.group_ndv_skew_ratio,
-        scale_ndv_skew_ratio: context.scale_ndv_skew_ratio,
-        advanced_join_reorder: context.advanced_join_reorder,
-        cartesian_join_order_threshold: context.cartesian_join_order_threshold,
-        join_reorder_through_proj: false,
-        join_reorder_through_sel: context.join_reorder_through_sel,
-        outer_join_reorder: context.outer_join_reorder,
-        advanced_join_hint: context.advanced_join_hint,
-        hint_warning_sink: context.hint_warning_sink,
-        used_stats_recorder: context.used_stats_recorder,
-        derive_stats_sink: context.derive_stats_sink,
-        mpp_enforced: context.mpp_enforced,
-        cte_optimizer: context.cte_optimizer,
-        data_source_stats: &crate::stats::CoreDataSourceStats,
-        predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
-        access_path_resolver: &crate::access_path::CoreAccessPathResolver,
-    }
 }
 
 /// Go `extractJoinGroupImpl`.
@@ -1517,13 +1463,13 @@ fn err_unknown_join_column(column: &str, place: &str) -> PlanError {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
+    use crate::rule::rule_aggregation_push_down::tests::{data_source, field_name};
     use tidb_model::TableInfoHolder;
     use super::*;
-    use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use tidb_planner_core_base::PlanIdAllocator;
-    use tidb_planner_property::stats_info::StatsInfo;
     use tidb_datatype::{
-        Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
+        Datum, FieldType, FieldTypeCode,
     };
     use tidb_expr::constant::Constant;
 
@@ -1531,27 +1477,6 @@ mod tests {
         let mut column = Column::new(id, FieldType::new(FieldTypeCode::LongLong));
         column.id = id;
         column
-    }
-
-    fn field_name(table: &str) -> FieldName {
-        FieldName::new(FieldNameMetadata {
-            table: IdentifierMetadata::new(table),
-            original_table: IdentifierMetadata::new(table),
-            column: IdentifierMetadata::new("a"),
-            original_column: IdentifierMetadata::new("a"),
-            ..FieldNameMetadata::default()
-        })
-    }
-
-    fn data_source(allocator: &PlanIdAllocator, id: i64, table: &str, rows: f64) -> LogicalPlan {
-        let mut base = BaseLogicalPlan::new(allocator, DataSource::TYPE, 1);
-        base.base.set_schema(Some(Schema::new(vec![column(id)])));
-        base.base.set_output_names(vec![field_name(table)]);
-        base.base
-            .set_stats(Some(StatsInfo::new(rows, [(id, rows)])));
-        let mut source = DataSource::new(base, id, table);
-        source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]).into());
-        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn inner_join(
@@ -1564,15 +1489,10 @@ mod tests {
             tidb_planner_core_joinorder::new_cartesian_join(context, JoinType::Inner, left, right)
                 .unwrap();
         if let Some((left, right)) = equality {
-            join.equal_conditions.push(tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![
-                    Expression::Column(column(left)),
-                    Expression::Column(column(right)),
-                ],
-            ).unwrap().into_scalar_function().unwrap().into());
+            join.equal_conditions.push(new_function_with_mock_ctx("eq", vec![
+                Expression::Column(column(left)),
+                Expression::Column(column(right)),
+            ]).into_scalar_function().unwrap().into());
         }
         LogicalPlan::Join(Box::new(join))
     }
@@ -1625,23 +1545,13 @@ mod tests {
         base.set_children(vec![child]);
         let mut projection = LogicalProjection::new(
             base,
-            vec![tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "plus",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![Expression::Column(column(1)), Expression::Column(column(1))],
-            ).unwrap()],
+            vec![new_function_with_mock_ctx("plus", vec![Expression::Column(column(1)), Expression::Column(column(1))])],
         );
         let result = try_inline_projection(&context, &mut projection).unwrap();
         assert_eq!(result.group.len(), 2);
         assert!(result.column_expressions.contains_key(&10));
 
-        projection.exprs[0] = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(column(1)), Expression::Column(column(2))],
-        ).unwrap();
+        projection.exprs[0] = new_function_with_mock_ctx("plus", vec![Expression::Column(column(1)), Expression::Column(column(2))]);
         assert!(try_inline_projection(&context, &mut projection).is_none());
     }
 
@@ -1664,18 +1574,13 @@ mod tests {
         let context = crate::rule::rule_tests::test_context(&allocator);
         let mut solver = LegacyGroupSolver::new(&context, BasicJoinGroupInfo::default(), true);
         let plan = data_source(&allocator, 1, "t", 1.0);
-        let deterministic = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![
-                Expression::Column(column(1)),
-                Expression::Constant(Constant::new(
-                    Datum::Int(1),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap();
+        let deterministic = new_function_with_mock_ctx("plus", vec![
+            Expression::Column(column(1)),
+            Expression::Constant(Constant::new(
+                Datum::Int(1),
+                FieldType::new(FieldTypeCode::LongLong),
+            )),
+        ]);
         let (plan, first) = solver
             .inject_expression(plan, deterministic.clone())
             .unwrap();

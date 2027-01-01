@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows_with_sql as rows;
+use crate::support::text_rows as rows;
 
 fn seed(session: &mut Session) {
     session.run("create table t (g int, a int, b int)").unwrap();

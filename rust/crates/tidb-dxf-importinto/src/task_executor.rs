@@ -4,6 +4,7 @@
 //! subtask's chunks into a data and an index engine and ingests them; the
 //! `post-process` step rebases the allocators and verifies the checksum.
 
+use tidb_syssession::GetSessionVars as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -98,30 +99,12 @@ pub struct ImportExecutor {
 }
 
 impl TaskExecutor for ImportExecutor {
-    fn init(&self, ctx: &Context) -> Result<(), Error> {
-        self.base.init(ctx)
-    }
-    fn run(&self) {
-        self.base.run();
-    }
-    fn get_task_base(&self) -> TaskBase {
-        self.base.get_task_base()
-    }
-    fn cancel_running_subtask(&self) {
-        self.base.cancel_running_subtask();
-    }
-    fn cancel(&self) {
-        self.base.cancel();
-    }
-    fn drain(&self) {
-        self.base.drain();
+    fn base(&self) -> &BaseTaskExecutor {
+        &self.base
     }
     fn close(&self) {
         METRICS_MANAGER.unregister(self.base.get_task_base().id);
         self.base.close();
-    }
-    fn is_retryable_error(&self, e: &(dyn std::error::Error + 'static)) -> bool {
-        tidb_dxf_taskexecutor::Extension::is_retryable_error(self, e)
     }
 }
 
@@ -883,14 +866,6 @@ impl StepExecutor for ImportStepExecutor {
         }
         Ok(())
     }
-
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> StepResult<()> {
-        Ok(())
-    }
-
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> StepResult<()> {
-        Ok(())
-    }
 }
 
 /// Go `mergeSortStepExecutor`.
@@ -982,10 +957,6 @@ impl MergeSortStepExecutor {
 }
 
 impl StepExecutor for MergeSortStepExecutor {
-    fn init(&self, _: &Context) -> StepResult<()> {
-        Ok(())
-    }
-
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> StepResult<()> {
         self.run(ctx, subtask).map_err(|e| step_err(normalize_subtask_err(e)))
     }
@@ -1001,14 +972,6 @@ impl StepExecutor for MergeSortStepExecutor {
     /// Go `Cleanup`.
     fn cleanup(&self, _: &Context) -> StepResult<()> {
         self.logger.info("cleanup subtask env", &[]);
-        Ok(())
-    }
-
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> StepResult<()> {
-        Ok(())
-    }
-
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> StepResult<()> {
         Ok(())
     }
 }
@@ -1181,14 +1144,6 @@ impl StepExecutor for WriteAndIngestStepExecutor {
         self.table_importer.cleanup(&self.logger);
         Ok(())
     }
-
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> StepResult<()> {
-        Ok(())
-    }
-
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> StepResult<()> {
-        Ok(())
-    }
 }
 
 /// The `tableImporter` Go's step executors keep from `Init` to `Cleanup`.
@@ -1262,13 +1217,6 @@ struct SessionChecksum<'a> {
     se: &'a dyn SessionContext,
 }
 
-fn storage_driver_err(e: tidb_dxf_storage::StorageError) -> tidb_driver_error::DriverError {
-    match e {
-        tidb_dxf_storage::StorageError::Terror(t) => tidb_driver_error::DriverError::from(t),
-        e => unknown_driver_error(e),
-    }
-}
-
 impl table_import::ChecksumSession for SessionChecksum<'_> {
     fn exec_sql(&self, sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
         // Go `util.WithInternalSourceType(checkCtx, tidbkv.InternalImportInto)`.
@@ -1277,7 +1225,7 @@ impl table_import::ChecksumSession for SessionChecksum<'_> {
             .map_err(tidb_driver_error::sql_exec_driver_error)
     }
     fn set_system_var(&self, name: &str, value: &str) -> Result<(), tidb_driver_error::DriverError> {
-        self.se.set_system_var(name, value).map_err(storage_driver_err)
+        self.se.set_system_var(name, value).map_err(tidb_driver_error::sql_exec_driver_error)
     }
     fn distsql_scan_concurrency(&self) -> usize {
         tidb_dxf_storage::exec_sql(self.ctx, self.se, "select @@tidb_distsql_scan_concurrency", &[])
@@ -1287,7 +1235,7 @@ impl table_import::ChecksumSession for SessionChecksum<'_> {
             .unwrap_or(15)
     }
     fn set_distsql_scan_concurrency(&self, n: usize) {
-        let _ = self.se.set_system_var("tidb_distsql_scan_concurrency", &n.to_string());
+        let _ = self.se.set_system_var("tidb_distsql_scan_concurrency", n.to_string());
     }
     fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {
         self.se.sql_killer()
@@ -1429,10 +1377,6 @@ fn unknown_driver_error(error: impl std::fmt::Display) -> tidb_driver_error::Dri
 }
 
 impl StepExecutor for PostProcessStepExecutor {
-    fn init(&self, _: &Context) -> StepResult<()> {
-        Ok(())
-    }
-
     /// Go `RunSubtask`.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> StepResult<()> {
         let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
@@ -1445,24 +1389,6 @@ impl StepExecutor for PostProcessStepExecutor {
         });
         task.end(Level::Error, as_std(&result), &[]);
         result.map_err(step_err)
-    }
-
-    fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
-        None
-    }
-
-    fn reset_summary(&self) {}
-
-    fn cleanup(&self, _: &Context) -> StepResult<()> {
-        Ok(())
-    }
-
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> StepResult<()> {
-        Ok(())
-    }
-
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> StepResult<()> {
-        Ok(())
     }
 }
 
@@ -1549,5 +1475,29 @@ mod global_sort_tests {
         // the data writer.
         assert_eq!(get_writer_memory_size_limit(&res, &plan), (1 << 30, 357_913_941));
         assert_eq!(subtask_prefix(7, 30), "7/30");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go's `mergeSortStepExecutor` embeds `BaseStepExecutor`, which refuses
+    /// a running task's new meta and resource: the framework then keeps the
+    /// slots the subtask runs with.
+    #[test]
+    fn a_running_step_refuses_a_new_meta_and_resource() {
+        let executor = MergeSortStepExecutor {
+            info: FrameworkInfoSlot::default(),
+            task_id: 1,
+            meta: TaskMeta::default(),
+            logger: tidb_logutil::bg_logger(),
+            indices_gen_kv: Arc::default(),
+            summary: Arc::default(),
+        };
+        let ctx = Context::background();
+        let resource = tidb_dxf::StepResource { cpu: tidb_dxf::Allocatable::new(1), mem: tidb_dxf::Allocatable::new(1) };
+        assert_eq!(executor.task_meta_modified(&ctx, b"{}").unwrap_err().to_string(), "not implemented");
+        assert_eq!(executor.resource_modified(&ctx, &resource).unwrap_err().to_string(), "not implemented");
     }
 }

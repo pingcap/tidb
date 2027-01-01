@@ -32,16 +32,9 @@
 
 #![cfg(test)]
 
+use crate::tests_support::joined_rows;
 use crate::tests_support::*;
 use crate::*;
-
-/// The plan rows of one statement as `|`-joined text, one string per row.
-fn plan(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 /// `r/planner/core/join_reorder2.result`'s schema: five tables with an
 /// integer-handle primary key, and data giving the LEFT OUTER join below an
@@ -109,7 +102,7 @@ fn a_derived_left_outer_join_is_modelled_and_the_join_above_hashes() {
          from t1 inner join t2 on t1.id=t2.id left join t3 on t2.id=t3.id \
          where t2.name like 'test2' or t3.name like 'test3') sub \
         inner join t4 on sub.id=t4.id";
-    let joined = plan(&mut session, &format!("explain {sql}")).join("\n");
+    let joined = joined_rows(&mut session, &format!("explain {sql}")).join("\n");
     assert!(
         joined.contains("HashJoin") && joined.contains("equal:[eq(test.t4.id, test.t1.id)]"),
         "the top join must be the recorded hash, t4 first:\n{joined}"
@@ -208,7 +201,7 @@ fn hash_join_pricing_reads_the_sessions_concurrency() {
     // settings (probe database `probe_jrc2`); that scenario needs the
     // stats-delta flush port and is not pinned here.
     session.run("set tidb_hash_join_concurrency = 1").unwrap();
-    let recorded = plan(&mut session, sql).join("\n");
+    let recorded = joined_rows(&mut session, sql).join("\n");
     assert!(
         recorded.contains("inner join, equal:[eq(test.t5.a, test.t2.a)]"),
         "at concurrency 1 the top join keeps the t5 build with the\
@@ -220,7 +213,7 @@ fn hash_join_pricing_reads_the_sessions_concurrency() {
          ordered t2/t3 scans:\n{recorded}"
     );
     session.run("set tidb_hash_join_concurrency = 5").unwrap();
-    let plain = plan(&mut session, sql).join("\n");
+    let plain = joined_rows(&mut session, sql).join("\n");
     assert!(
         plain.contains("inner join, equal:[eq(test.t5.a, test.t2.a)]"),
         "at 5 the plan keeps the t5 build, matching the live capture \
@@ -282,7 +275,7 @@ fn a_computed_projection_delivers_a_priced_receipt_and_t1_is_read_whole() {
     let sql = "select t1.*, dt.* from t1, \
         (select t2.a as key_a, t2.b * 2 as doubled_b from t2 join t3 on t2.a = t3.a) dt \
         where t1.b = dt.doubled_b";
-    let joined = plan(&mut session, &format!("explain {sql}")).join("\n");
+    let joined = joined_rows(&mut session, &format!("explain {sql}")).join("\n");
     assert!(
         joined.contains("HashJoin"),
         "the recorded OFF plan hashes over a whole read of t1:\n{joined}"
@@ -330,7 +323,7 @@ fn an_ordered_derived_child_keeps_its_ordered_scan() {
     // `a`-order of its output.
     let sql = "select dt.a, dt.d from \
         (select t2.a, t2.b, t2.b * 2 as d from t2) dt join t5 on dt.a = t5.a";
-    let joined = plan(&mut session, &format!("explain {sql}")).join("\n");
+    let joined = joined_rows(&mut session, &format!("explain {sql}")).join("\n");
     if joined.contains("MergeJoin") {
         assert!(
             !joined.contains("index:b(b)"),

@@ -21,6 +21,7 @@
 //! child-executor fixtures exercise build admission, cancellation and cleanup.
 //! This is not full SQL/spill coverage of the upstream join package.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_chunk::chunk::Chunk;
 use tidb_codec::{encode_hash_datum, CodecError, JoinKeyColumns, SerializeMode, INT_FLAG, UINT_FLAG};
 
@@ -39,11 +40,11 @@ use tidb_executor_join::outer_join_probe::OuterJoinProbe;
 use tidb_executor_join::hash_table_v2::{get_hash_table_length_by_row_len, get_hash_table_memory_usage};
 use tidb_executor_join::join_row_table::{RowTableSegment, SIZE_OF_NEXT_PTR};
 use tidb_executor_join::join_table_meta::{new_table_meta, JoinTableMeta};
-use tidb_executor_join::row_table_builder::{get_partition_mask_offset, BuildContext, PartitionInfo};
+use tidb_executor_join::row_table_builder::{get_partition_mask_offset, BuildContext, BuildPartitions};
 use tidb_planner_core_base::JoinType;
 use tidb_executor::StatementMemory;
 use tidb_executor_internal_exec::Executor;
-use tidb_executor_internal_exec::ExecutorMeta;
+use tidb_executor_internal_exec::BaseExecutorV2;
 use tidb_driver_error::ExecError;
 use tidb_vardef::OomAction;
 
@@ -64,7 +65,7 @@ struct ProbeSourceObservations {
 }
 
 struct BuildSource {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     chunks: std::collections::VecDeque<Chunk>,
     owner: std::thread::ThreadId,
     allocations: std::cell::Cell<usize>,
@@ -97,7 +98,7 @@ impl BuildSource {
             FieldType::new(FieldTypeCode::LongLong),
         )]);
         Self {
-            meta: ExecutorMeta::new(schema, 1, 32, 1024),
+            meta: BaseExecutorV2::new(schema, 1, 32, 1024),
             chunks: chunks.into(),
             owner: std::thread::current().id(),
             allocations: std::cell::Cell::new(0),
@@ -188,17 +189,8 @@ impl Executor for BuildSource {
         }
         Ok(())
     }
-    fn schema(&self) -> &tidb_expr::schema::Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
     fn new_chunk(&self) -> Chunk {
         self.allocations.set(self.allocations.get() + 1);
@@ -263,7 +255,7 @@ fn native_build_partition_spill_source() {
                 true,
             );
             let keys = key_columns(FieldTypeCode::LongLong);
-            let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
+            let context = BuildContext::new(&layout, BuildPartitions::new(concurrency), &keys);
             let chunks: Vec<_> = (0..64)
                 .map(|batch| {
                     let mut chunk =
@@ -515,7 +507,7 @@ fn native_hash_join_recursive_restore_source() {
                             })
                             .collect();
                         let mut source = BuildSource::new(chunks);
-                        source.meta = ExecutorMeta::new(
+                        source.meta = BaseExecutorV2::new(
                             Schema::new(
                                 fields
                                     .iter()
@@ -538,7 +530,7 @@ fn native_hash_join_recursive_restore_source() {
                     };
                     let make = |memory: StatementMemory| {
                         HashJoinV2Exec::new(
-                            ExecutorMeta::new(
+                            BaseExecutorV2::new(
                                 Schema::new(
                                     (0..width)
                                         .map(|index| Column::new(index, int.clone()))
@@ -761,7 +753,7 @@ fn native_hash_bucket_allocation_spill_source() {
     spill.action.set_can_spill_flag(true);
     let layout = one_int_key_layout();
     let keys = key_columns(FieldTypeCode::LongLong);
-    let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
+    let mut context = BuildContext::new(&layout, BuildPartitions::new(4), &keys);
     context.memory_tracker = Some(&tracker);
     let input = probe_chunk(&(0..4096).collect::<Vec<_>>());
     exec.begin_build(layout.null_map_length);
@@ -835,7 +827,7 @@ fn native_build_stage_consumes_child_chunks_and_links_all_rows_source() {
             let mut source = BuildSource::new(chunks);
             let ctx = HashJoinCtxV2::new(concurrency, JoinType::Inner, true);
             let mut exec = HashJoinV2Build::new(ctx, &[0], &[true]);
-            let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
+            let context = BuildContext::new(&layout, BuildPartitions::new(concurrency), &keys);
             let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
             let segments = exec
                 .fetch_and_build_hash_table(BuildInput::Child(&mut source), &context, &memory, None)
@@ -917,7 +909,7 @@ fn native_build_stage_errors_join_workers_and_release_memory_source() {
             vec![tidb_expr::expression::Expression::Constant(parameter)],
             true,
         ));
-        let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
+        let mut context = BuildContext::new(&layout, BuildPartitions::new(4), &keys);
         if matches!(mode, 2 | 3 | 6) {
             context.build_filter = Some(&filter);
         }
@@ -1014,7 +1006,7 @@ fn scan_row_table_after_probe_done(
 
 /// A row layout with one inlined fixed-width integer key and no null map,
 /// matching the fixture `base_join_probe_source.rs` already uses.
-fn one_int_key_layout() -> JoinTableMeta {
+pub(crate) fn one_int_key_layout() -> JoinTableMeta {
     let key = [FieldType::new(FieldTypeCode::LongLong)];
     JoinTableMeta {
         null_map_length: 0,
@@ -1064,7 +1056,7 @@ fn built_exec(
 ) -> (HashJoinV2Build, usize) {
     let ctx = HashJoinCtxV2::new(concurrency, join_type, true);
     let mut exec = HashJoinV2Build::new(ctx, &[0], &[true]);
-    let partition = PartitionInfo::new(exec.ctx.partition_number);
+    let partition = BuildPartitions::new(exec.ctx.partition_number);
     let serializer = key_columns(FieldTypeCode::LongLong);
     let mut build_context = BuildContext::new(layout, partition, &serializer);
     exec.begin_build(layout.null_map_length);
@@ -1669,7 +1661,7 @@ fn one_int_join(
     let int = FieldType::new(FieldTypeCode::LongLong);
     let columns = (0..2).map(|index| tidb_expr::column::Column::new(index, int.clone())).collect();
     HashJoinV2Exec::new(
-        ExecutorMeta::new(tidb_expr::schema::Schema::new(columns), 9, 3, 3),
+        BaseExecutorV2::new(tidb_expr::schema::Schema::new(columns), 9, 3, 3),
         HashJoinV2Plan {
             concurrency,
             join_type,
@@ -1750,7 +1742,7 @@ fn left_build_anti_semi_scans_unmatched_nullable_build_rows() {
         ctx
     };
     let mut exec = HashJoinV2Build::new(ctx, &[0], &[false]);
-    let partition = PartitionInfo::new(exec.ctx.partition_number);
+    let partition = BuildPartitions::new(exec.ctx.partition_number);
     let serializer = key_columns(FieldTypeCode::Null);
     let mut build_context = BuildContext::new(&layout, partition, &serializer);
     exec.begin_build(layout.null_map_length);
@@ -2116,7 +2108,7 @@ fn check_semi_family(
         vec![function("gt", vec![column(0, false), constant(10000)])],
         vectorized,
     ));
-    let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
+    let mut context = BuildContext::new(&layout, BuildPartitions::new(4), &keys);
     context.build_filter = build_filter.then_some(&filter);
     let mut source = BuildSource::new(vec![build_input.clone()]);
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
@@ -2421,7 +2413,7 @@ fn native_hash_join_executor_lifecycle_source() {
                         JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter
                     );
                     let width = if semi && !outer_semi { 1 } else { 2 };
-                    let meta = ExecutorMeta::new(
+                    let meta = BaseExecutorV2::new(
                         Schema::new(
                             (0..width)
                                 .map(|index| Column::new(index, int.clone()))
@@ -2905,12 +2897,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
         column.index = index as i64;
         Expression::Column(column)
     };
-    let predicate = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "gt",
-        FieldType::new(FieldTypeCode::Tiny),
-        vec![make_column(1), make_column(left_types.len() + 3)],
-    ).unwrap();
+    let predicate = new_function_with_mock_ctx("gt", vec![make_column(1), make_column(left_types.len() + 3)]);
     // Go createSimpleFilter: column 0 > 10000, on the preserved outer
     // side (left for inner). Rejected preserved rows must still be emitted.
     let side_filter = std::sync::Arc::new(tidb_executor_join::base_join_probe::JoinFilter::new(
@@ -3024,7 +3011,7 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
             let keys = key_columns(FieldTypeCode::LongLong);
             let mut build = BuildContext::new(
                 &layout,
-                PartitionInfo::new(exec.ctx.partition_number),
+                BuildPartitions::new(exec.ctx.partition_number),
                 &keys,
             );
             build.build_filter = build_filtered.then_some(&side_filter);
@@ -3391,7 +3378,7 @@ use tidb_charset::Collation;
                 let mut exec = HashJoinV2Build::new(ctx, indices, &vec![!nullable; fields.len()]);
                 let mut build = BuildContext::new(
                     &layout,
-                    PartitionInfo::new(exec.ctx.partition_number),
+                    BuildPartitions::new(exec.ctx.partition_number),
                     &columns,
                 );
                 exec.begin_build(layout.null_map_length);
@@ -3447,7 +3434,7 @@ use tidb_charset::Collation;
                 use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
                 let source = || {
                     let mut source = BuildSource::new(vec![input.clone()]);
-                    source.meta = ExecutorMeta::new(
+                    source.meta = BaseExecutorV2::new(
                         tidb_expr::schema::Schema::new(
                             fields
                                 .iter()
@@ -3480,7 +3467,7 @@ use tidb_charset::Collation;
                     other_condition: vec![],
                     vectorized: true,
                 };
-                let output_meta = ExecutorMeta::new(
+                let output_meta = BaseExecutorV2::new(
                     tidb_expr::schema::Schema::new(
                         (0..2)
                             .map(|index| tidb_expr::column::Column::new(index, fields[id].clone()))
@@ -3525,7 +3512,7 @@ use tidb_charset::Collation;
 }
 
 /// Go `getNextRowAddress`, reading the link at the row's start.
-fn next_row_of(row: &[u8], tag_helper: &tidb_executor_join::tagged_ptr::TagPtrHelper, hash_value: u64) -> usize {
+pub(crate) fn next_row_of(row: &[u8], tag_helper: &tidb_executor_join::tagged_ptr::TagPtrHelper, hash_value: u64) -> usize {
     let raw = usize::from_le_bytes(row[..size_of::<usize>()].try_into().unwrap());
     tidb_executor_join::join_row_table::get_next_row_address(raw, tag_helper, hash_value)
 }

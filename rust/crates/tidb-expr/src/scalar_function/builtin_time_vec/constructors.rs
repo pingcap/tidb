@@ -244,19 +244,6 @@ mod tests {
 
     #[test]
     fn unix_timestamp_decimal_packs_go_zero_and_applies_fixed_offset() {
-        struct FixedOffset;
-        impl Columns for FixedOffset {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-
-            fn time_zone(&self) -> SessionTimeZone {
-                SessionTimeZone::Fixed {
-                    name: "+05:30".into(),
-                    offset_secs: 19_800,
-                }
-            }
-        }
 
         for (fsp, coefficient, digits_int) in [(6, 1_123_456, 1), (3, 1_123, 2)] {
             let mut datetime = FieldType::new(FieldTypeCode::Datetime);
@@ -271,7 +258,7 @@ mod tests {
             let mut arg = ExpressionColumn::new(1, datetime);
             arg.index = 0;
             let expr = new_function_base(
-                &FixedOffset,
+                &tidb_expropt::mock::Context::default().with_location(SessionTimeZone::Fixed { name: "+05:30".into(), offset_secs: 19_800 }),
                 "unix_timestamp",
                 decimal.clone(),
                 vec![Expression::Column(arg)],
@@ -279,7 +266,7 @@ mod tests {
             .unwrap();
             let mut output = Chunk::new_chunk_with_capacity(&[decimal], 3);
             EvaluatorSuite::new(vec![expr], false)
-                .run(&FixedOffset, &mut input, &mut output)
+                .run(&tidb_expropt::mock::Context::default().with_location(SessionTimeZone::Fixed { name: "+05:30".into(), offset_secs: 19_800 }), &mut input, &mut output)
                 .unwrap();
             let result = output.column(0);
             assert_eq!(result.get_raw(0), [0; 40]);

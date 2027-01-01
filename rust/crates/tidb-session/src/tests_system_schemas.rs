@@ -23,7 +23,7 @@
 //! them are the opposite of what the obvious guess would be.
 
 use crate::tests_support::*;
-use tidb_kv::lock_waits::DataLockWait;
+use tidb_proto::deadlock::WaitForEntry;
 use crate::*;
 
 /// The gap this module exists for: `USE mysql` must SUCCEED.
@@ -422,10 +422,10 @@ fn workload_repository_source_tables_are_planner_visible() {
 }
 
 #[derive(Clone)]
-struct MockDataLockWaits(Vec<DataLockWait>);
+struct MockDataLockWaits(Vec<WaitForEntry>);
 
 impl DataLockWaitsProvider for MockDataLockWaits {
-    fn lock_waits(&self) -> Result<Vec<DataLockWait>, String> {
+    fn lock_waits(&self) -> Result<Vec<WaitForEntry>, String> {
         Ok(self.0.clone())
     }
 }
@@ -437,11 +437,12 @@ impl DataLockWaitsProvider for MockDataLockWaits {
 fn data_lock_waits_reads_the_storage_provider_with_go_privilege_and_encoding() {
     let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
     tag.set_sql_digest(&[0xab, 0xcd]);
-    let provider = std::sync::Arc::new(MockDataLockWaits(vec![DataLockWait {
+    let provider = std::sync::Arc::new(MockDataLockWaits(vec![WaitForEntry {
         txn: 1,
         wait_for_txn: 2,
         key: b"t\x80\x00\x00\x00\x00\x00\x03\xe7_r\x80\x00\x00\x00\x00\x00\x00\x01".to_vec(),
         resource_group_tag: tag.encode_tag_with_key(&[]),
+        ..Default::default()
     }]));
 
     let mut session = Session::new();
@@ -603,11 +604,7 @@ fn tidb_index_usage_reads_the_shared_collector_for_every_catalog_index() {
     );
     pending.flush();
     // The collector's worker merges the flushed sample on its own thread.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while collector.get_index_usage(table_id, secondary_id).query_total != 7 {
-        assert!(std::time::Instant::now() < deadline, "the worker merges the sample");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(|| collector.get_index_usage(table_id, secondary_id).query_total == 7, std::time::Duration::from_secs(30), std::time::Duration::from_millis(1), "the worker merges the sample");
     session.set_index_usage_collector(std::sync::Arc::clone(&collector));
 
     let (_, rows) = query_text(
@@ -1851,56 +1848,18 @@ fn a_metric_table_reads_prometheus_once_per_quantile_like_go() {
 /// table's PromQL, the scan's time range and `tidb_metric_query_step`.
 #[test]
 fn a_metric_table_queries_the_prometheus_pd_names_like_go() {
-    use std::io::{Read, Write};
-    use tidb_domain_infosync::prometheus_addr::{init_prometheus_addr, PrometheusEtcd};
-    fn serve(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let server = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for body in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                loop {
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
-                    let text = String::from_utf8_lossy(&request).into_owned();
-                    let Some((head, sent)) = text.split_once("\r\n\r\n") else { continue };
-                    let length = head
-                        .lines()
-                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned))
-                        .map_or(0, |length| length.parse::<usize>().unwrap());
-                    if sent.len() >= length {
-                        requests.push(format!("{} {sent}", head.lines().next().unwrap()));
-                        break;
-                    }
-                }
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-                    .unwrap();
-            }
-            requests
-        });
-        (address, server)
-    }
-    struct Etcd(String);
-    impl PrometheusEtcd for Etcd {
-        fn endpoints(&self) -> Vec<String> {
-            vec![self.0.clone()]
-        }
-        fn get(&self, _: &str, _: std::time::Duration) -> Result<Option<Vec<u8>>, String> {
-            Ok(None)
-        }
-    }
-    let (prometheus, prometheus_server) = serve(vec![
-        r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"10.0.1.1:4000","job":"tidb"},"values":[[1577103095.5,"1"],[1577103155,"NaN"]]}]}}"#.to_owned(),
-        r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#.to_owned(),
+    use tidb_executor::test_http::serve_http;
+    use tidb_domain_infosync::prometheus_addr::init_prometheus_addr;
+    let (prometheus, prometheus_server) = serve_http(vec![
+        (200, r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"10.0.1.1:4000","job":"tidb"},"values":[[1577103095.5,"1"],[1577103155,"NaN"]]}]}}"#),
+        (200, r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#),
     ]);
-    let (pd, pd_server) = serve(vec![format!(r#"{{"pd-server":{{"metric-storage":"http://{prometheus}"}}}}"#)]);
+    let pd = tidb_etcd_integration::ClusterV3::new();
+    pd.handle("/pd/api/v1/config", &format!(r#"{{"pd-server":{{"metric-storage":"{prometheus}"}}}}"#));
     let mut session = Session::new();
     // The session's domain installs its own store's etcd client, none here.
     session.run("set @@time_zone='+00:00'").unwrap();
-    init_prometheus_addr(Some(Arc::new(Etcd(pd))), &Default::default());
+    init_prometheus_addr(Some(pd.client()), &Default::default());
     session.run("set @@tidb_metric_query_step=30").unwrap();
     let sql = "select instance, job, value, time is not null from metrics_schema.up \
                where time >= '2019-12-23 12:00:00' and time <= '2019-12-23 12:30:00' and job = 'tidb'";
@@ -1913,7 +1872,6 @@ fn a_metric_table_queries_the_prometheus_pd_names_like_go() {
     let error = session.run(sql).unwrap_err().to_mysql_error();
     assert_eq!(error.code, 1105);
     assert!(error.message.starts_with("query metric error"), "{}", error.message);
-    assert_eq!(pd_server.join().unwrap(), ["GET /pd/api/v1/config HTTP/1.1 "]);
     let requests = prometheus_server.join().unwrap();
     assert_eq!(
         requests[0],

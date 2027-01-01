@@ -19,12 +19,13 @@
 //! with the schema and output names Go's own build would produce, and that
 //! [`crate::expression_rewriter`] is callable from the builder UNCHANGED.
 
+use super::test_catalog::{Harness, TestCatalog, column_names, parse_select};
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, SelectStmt, Stmt};
-use tidb_datatype::{
+use tidb_datatype::{FieldTypeFlags, 
     Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
     SessionTimeZone,
 };
@@ -33,7 +34,7 @@ use tidb_expr::schema::Schema;
 use tidb_exprctx::EvalError;
 use tidb_sessionctx::StmtContext;
 
-use tidb_infoschema::table_source::{SourceColumn, SourceTable, TableSource};
+use tidb_infoschema::table_source::{SourceColumn, SourceTable};
 use super::marker::{MarkerKind, PlanMarker};
 use super::{
     constant_is_always_false, snapshot_schema_and_names, PlanBuilder, PlanScopeResolver,
@@ -48,50 +49,12 @@ use tidb_planner_core_base::PlanIdAllocator;
 
 // ***** a TableSource implementation, which is what a downstream crate writes *****
 
-struct TestCatalog {
-    current_database: String,
-    tables: Vec<SourceTable>,
-}
-
-impl TableSource for TestCatalog {
-    fn current_database(&self) -> &str {
-        &self.current_database
-    }
-
-    fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable> {
-        self.tables.iter().find(|table| {
-            table.db_name.eq_ignore_ascii_case(db_name)
-                && table.table_name().eq_ignore_ascii_case(table_name)
-        })
-    }
-
-    fn database_exists(&self, db_name: &str) -> bool {
-        self.tables
-            .iter()
-            .any(|table| table.db_name.eq_ignore_ascii_case(db_name))
-    }
-}
-
 fn column(offset: usize, name: &str, primary: bool) -> SourceColumn {
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new({
-            let mut info = tidb_model::ColumnInfo {
-                id: offset as i64 + 1,
-                name: tidb_ast::CiString::new(name.to_owned()),
-                offset: (offset) as i64,
-                field_type: FieldType::new(FieldTypeCode::LongLong),
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            if primary {
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-            }
-            info
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
+    let mut ret_type = FieldType::new(FieldTypeCode::LongLong);
+    if primary {
+        ret_type.add_flags(FieldTypeFlags::PRI_KEY);
     }
+    super::test_catalog::column(offset, name, ret_type)
 }
 
 /// `CREATE TABLE test.t (a BIGINT PRIMARY KEY, b BIGINT, KEY idx_b(b))` and
@@ -154,46 +117,9 @@ fn catalog() -> TestCatalog {
     catalog
 }
 
-struct Harness {
-    catalog: TestCatalog,
-    ctx: StmtContext,
-    plan_ids: PlanIdAllocator,
-    column_ids: ColumnIdAllocator,
-}
-
 /// The code and text of each warning `ctx` holds, taken off it.
 fn take_warnings(ctx: &StmtContext) -> Vec<(u16, String)> {
     ctx.take_warnings().iter().map(|warning| (warning.code(), warning.message().to_string())).collect()
-}
-
-impl Harness {
-    fn new() -> Self {
-        Self {
-            catalog: catalog(),
-            ctx: StmtContext::for_query(),
-            plan_ids: PlanIdAllocator::default(),
-            column_ids: ColumnIdAllocator::new(),
-        }
-    }
-
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
-        PlanBuilder::new(
-            &self.catalog,
-            &self.ctx,
-            &self.plan_ids,
-            &self.column_ids,
-        )
-    }
-}
-
-fn parse_select(sql: &str) -> SelectStmt {
-    match tidb_parser::parse(sql).expect("the seam's SQL parses") {
-        Stmt::Query(query) => match query.into_inner() {
-            tidb_ast::QueryStmt::Select(select) => *select,
-            other => panic!("expected a SELECT, got {other:?}"),
-        },
-        other => panic!("expected a SELECT, got {other:?}"),
-    }
 }
 
 fn parse_select_with_sql_mode(sql: &str, sql_mode: tidb_mysql::SqlMode) -> SelectStmt {
@@ -206,13 +132,6 @@ fn parse_select_with_sql_mode(sql: &str, sql_mode: tidb_mysql::SqlMode) -> Selec
     }
 }
 
-fn column_names(plan: &LogicalPlan) -> Vec<String> {
-    plan.output_names()
-        .iter()
-        .map(|name| name.names.column.original.to_string())
-        .collect()
-}
-
 // ***** the seam, end to end *****
 
 #[test]
@@ -220,7 +139,7 @@ fn test_the_seam_builds_a_real_logical_plan() {
     // THE SEAM TEST. One statement, through every spine piece:
     // buildResultSetNode -> buildDataSource -> buildSelection -> buildProjection
     // -> buildSort -> buildLimit.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT a+1 FROM t WHERE b>1 ORDER BY a LIMIT 3");
     let (plan, opt_flag) = builder.build_select(&select).expect("the seam builds");
@@ -300,7 +219,7 @@ fn test_expression_rewriter_is_callable_from_the_builder_unchanged() {
     // The batch-5 rewriter's INTERFACE requirement: the builder hands it a
     // `RewriterEnv` and an `ExprRewriterPlanCtx` and nothing in that module
     // changes. Building a MaxOneRow over a built plan exercises both.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (inner, _) = builder
         .build_select(&parse_select("SELECT a FROM t"))
@@ -362,7 +281,7 @@ fn test_like_rewrite_uses_the_statement_default_escape() {
 
 #[test]
 fn test_table_source_drives_data_source_construction() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT * FROM t");
     let plan = builder
@@ -401,8 +320,8 @@ fn test_table_source_drives_data_source_construction() {
 
 #[test]
 fn test_handle_less_table_gets_the_extra_row_id_handle() {
-    let mut harness = Harness::new();
-    harness.tables_mut()[0].set_pk_is_handle(false);
+    let mut harness = Harness::new(catalog());
+    harness.catalog.tables[0].set_pk_is_handle(false);
     let mut builder = harness.builder();
     let plan = builder
         .build_data_source(&tidb_ast::TableRef {
@@ -434,7 +353,7 @@ fn test_handle_less_table_gets_the_extra_row_id_handle() {
 fn test_wildcard_expansion_skips_the_extra_columns() {
     // `unfoldWildStar` (`:4115`) excludes by column ID, which is why
     // `build_data_source` may append `_tidb_rowid` / `_tidb_commit_ts` at all.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT * FROM t"))
@@ -447,7 +366,7 @@ fn test_wildcard_expansion_skips_the_extra_columns() {
 fn test_selection_folds_an_always_false_predicate_to_a_dual() {
     // `buildSelection`'s `:1381` arm. The dual keeps the SOURCE's schema and
     // names, which is the read-after-move rule's first customer.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT a FROM t WHERE 0"))
@@ -464,7 +383,7 @@ fn test_selection_folds_an_always_false_predicate_to_a_dual() {
     assert_eq!(dual.base.base.schema().expect("a schema").len(), 3);
 
     // An always-TRUE conjunct is dropped instead, leaving no Selection at all.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT a FROM t WHERE 1"))
@@ -481,7 +400,7 @@ fn test_selection_folds_an_always_false_predicate_to_a_dual() {
 #[test]
 fn test_limit_zero_becomes_a_zero_row_dual() {
     // `buildLimit`'s `:2588` arm, the read-after-move rule's second customer.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT a FROM t LIMIT 0"))
@@ -499,7 +418,7 @@ fn test_limit_zero_becomes_a_zero_row_dual() {
 fn test_sort_resolves_a_positional_order_by() {
     // `itemTransformer` (`:2380`): a bare integer is a select-list POSITION,
     // not a constant.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT b, a FROM t ORDER BY 2"))
@@ -526,7 +445,7 @@ fn test_sort_resolves_a_positional_order_by() {
 /// reports the wrong clause for an outer name the select list does not carry.
 #[test]
 fn a_having_subquery_names_the_having_clause_for_an_unresolved_outer_column() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let error = builder
         .build_select(&parse_select(
@@ -547,7 +466,7 @@ fn a_having_subquery_names_the_having_clause_for_an_unresolved_outer_column() {
 /// and the projection fails as unknown.
 #[test]
 fn an_in_subquery_hides_the_join_s_inner_column_name() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select(
@@ -583,7 +502,7 @@ fn an_unknown_column_from_the_rewriter_keeps_its_clause() {
 
 #[test]
 fn test_projection_names_follow_go_s_two_rules() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     // A bare column keeps its origin names (`:1537`); an alias replaces only
     // ColName; an expression is named by its restored text (`:1445`).
@@ -606,7 +525,7 @@ fn test_projection_names_follow_go_s_two_rules() {
 /// table and column it came from, which `org_table` reports.
 #[test]
 fn a_merged_column_keeps_its_own_origin() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT t2.a, t2.a AS x, a FROM t t1 JOIN t t2 USING(a)"))
@@ -625,7 +544,7 @@ fn a_merged_column_keeps_its_own_origin() {
 
 #[test]
 fn test_table_alias_renames_the_output_names() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT x.a FROM t AS x"))
@@ -655,7 +574,7 @@ fn test_table_alias_renames_the_output_names() {
 
 #[test]
 fn test_no_from_clause_builds_a_one_row_dual() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT 1"))
@@ -673,8 +592,8 @@ fn test_no_from_clause_builds_a_one_row_dual() {
 
 #[test]
 fn test_generated_column_index_sets_the_gc_substitute_flag() {
-    let mut harness = Harness::new();
-    harness.tables_mut()[0].columns[1].info.write().generated_expr_string = "`a` + 1".to_owned();
+    let harness = Harness::new(catalog());
+    harness.catalog.tables[0].columns[1].info.write().generated_expr_string = "`a` + 1".to_owned();
     let mut builder = harness.builder();
     builder
         .build_select(&parse_select("SELECT a FROM t"))
@@ -686,7 +605,7 @@ fn test_generated_column_index_sets_the_gc_substitute_flag() {
 
 #[test]
 fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::new(catalog());
     let generated_select = parse_select("SELECT a + 1 FROM t");
     let tidb_ast::SelectField::Expr {
         expr: generated_expr,
@@ -695,7 +614,7 @@ fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
     else {
         panic!("expected generated expression")
     };
-    let columns = &harness.tables_mut()[0].columns;
+    let columns = &harness.catalog.tables[0].columns;
     let names: Vec<String> = columns.iter().map(|column| column.read().name.original().to_owned()).collect();
     let types: Vec<FieldType> = columns.iter().map(|column| column.read().field_type.clone()).collect();
     let built = tidb_table::generated_column::build_generated_expr(
@@ -707,7 +626,7 @@ fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
         &|_, _| Ok(Datum::Null),
     )
     .expect("the generation expression resolves");
-    let generated = &mut std::sync::Arc::make_mut(&mut harness.tables_mut()[0].columns)[1];
+    let generated = &mut std::sync::Arc::make_mut(&mut harness.catalog.tables[0].columns)[1];
     generated.info.write().generated_expr_string = built.expr_text.clone();
     generated.generated = Some(built);
 
@@ -738,10 +657,10 @@ fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
 
 #[test]
 fn test_partitioned_table_sets_the_partition_processor_flag() {
-    let mut harness = Harness::new();
-    harness.tables_mut()[0].set_is_partitioned(true);
-    harness.tables_mut()[0].set_partition_definition_names(vec!["p0".to_owned(), "p1".to_owned()]);
-    harness.tables_mut()[0].partition_def_idx = Some(1);
+    let mut harness = Harness::new(catalog());
+    harness.catalog.tables[0].set_is_partitioned(true);
+    harness.catalog.tables[0].set_partition_definition_names(vec!["p0".to_owned(), "p1".to_owned()]);
+    harness.catalog.tables[0].partition_def_idx = Some(1);
     let mut builder = harness.builder();
     builder
         .build_select(&parse_select("SELECT a FROM t"))
@@ -751,8 +670,8 @@ fn test_partitioned_table_sets_the_partition_processor_flag() {
 
 #[test]
 fn test_dynamic_partition_pruning_retains_global_index_paths() {
-    let mut harness = Harness::new();
-    let table = &mut harness.tables_mut()[0];
+    let mut harness = Harness::new(catalog());
+    let table = &mut harness.catalog.tables[0];
     table.set_is_partitioned(true);
     table.set_partition_definition_names(vec!["p0".to_owned(), "p1".to_owned()]);
     table.table_indices()[0].write().global = true;
@@ -791,15 +710,15 @@ fn test_dynamic_partition_pruning_retains_global_index_paths() {
 
 #[test]
 fn test_partition_clause_matches_partition_metadata() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let error = builder
         .build_select(&parse_select("SELECT a FROM t PARTITION (p0)"))
         .expect_err("a partition clause on a nonpartitioned table is rejected");
     assert!(error.equal(&tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED));
 
-    harness.tables_mut()[0].set_is_partitioned(true);
-    harness.tables_mut()[0].set_partition_definition_names(vec!["p0".to_owned()]);
+    harness.catalog.tables[0].set_is_partitioned(true);
+    harness.catalog.tables[0].set_partition_definition_names(vec!["p0".to_owned()]);
     let mut builder = harness.builder();
     builder
         .build_select(&parse_select("SELECT a FROM t PARTITION (P0)"))
@@ -815,7 +734,7 @@ fn test_partition_clause_matches_partition_metadata() {
 
 #[test]
 fn test_table_index_hints_filter_ordinary_planner_paths() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select("SELECT a FROM t USE INDEX (idx_b)"))
@@ -891,7 +810,7 @@ fn test_table_index_hints_filter_ordinary_planner_paths() {
 
 #[test]
 fn test_comment_index_hint_warnings_match_go() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let warnings = StmtContext::for_query();
     let mut builder = PlanBuilder::new(
         &harness.catalog,
@@ -928,8 +847,8 @@ fn test_comment_index_hint_warnings_match_go() {
 fn test_read_from_storage_is_resolved_from_plan_hints_like_go() {
     use tidb_planner_core_operator_logicalop::data_source::{PREFER_TIFLASH, PREFER_TIKV};
 
-    let mut harness = Harness::new();
-    harness.tables_mut()[0].set_tiflash_replica(Some(tidb_model::TiFlashReplicaInfo {
+    let mut harness = Harness::new(catalog());
+    harness.catalog.tables[0].set_tiflash_replica(Some(tidb_model::TiFlashReplicaInfo {
         available: true,
         ..tidb_model::TiFlashReplicaInfo::default()
     }));
@@ -1005,8 +924,8 @@ fn test_read_from_storage_is_resolved_from_plan_hints_like_go() {
 fn test_index_hints_respect_tikv_isolation_like_go() {
     use tidb_planner_util::path::AccessPath;
 
-    let mut harness = Harness::new();
-    harness.tables_mut()[0].set_tiflash_replica(Some(tidb_model::TiFlashReplicaInfo {
+    let mut harness = Harness::new(catalog());
+    harness.catalog.tables[0].set_tiflash_replica(Some(tidb_model::TiFlashReplicaInfo {
         available: true,
         ..tidb_model::TiFlashReplicaInfo::default()
     }));
@@ -1069,7 +988,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
 
 #[test]
 fn test_no_index_lookup_pushdown_matches_and_overrides_positive_hint() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let warnings = StmtContext::for_query();
     let mut builder = PlanBuilder::new(
         &harness.catalog,
@@ -1113,9 +1032,9 @@ fn test_lookup_pushdown_rejects_go_unsupported_index_metadata() {
         ),
         (false, true, "multi-valued index is not supported"),
     ] {
-        let mut harness = Harness::new();
-        harness.tables_mut()[0].table_indices()[0].write().global = global;
-        harness.tables_mut()[0].table_indices()[0].write().mv_index = multi_valued;
+        let harness = Harness::new(catalog());
+        harness.catalog.tables[0].table_indices()[0].write().global = global;
+        harness.catalog.tables[0].table_indices()[0].write().mv_index = multi_valued;
         let warnings = StmtContext::for_query();
         let mut builder = PlanBuilder::new(
             &harness.catalog,
@@ -1357,7 +1276,7 @@ fn test_fast_index_hint_check_keeps_go_smaller_boundary() {
 
 #[test]
 fn test_unknown_database_and_table_both_report_the_table() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let error = builder
         .build_select(&parse_select("SELECT a FROM nosuchdb.t"))
@@ -1383,7 +1302,7 @@ fn test_unknown_database_and_table_both_report_the_table() {
 fn test_a_marker_round_trips_through_a_clause_rewrite() {
     // The producing half: a pass substitutes a marker into the clause. The
     // reading half: `PlanScopeResolver` binds it to the producer's column.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let builder = harness.builder();
     let (schema, names) = {
         let mut builder = harness.builder();
@@ -1421,7 +1340,7 @@ fn test_a_marker_round_trips_through_a_clause_rewrite() {
 fn test_an_unbound_marker_falls_through_to_name_resolution() {
     // Rule 6 / the collision note: an undecodable-to-a-column marker is
     // resolved as an ordinary name, so a user-written `#agg#0` is not hijacked.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let builder = harness.builder();
     let (schema, names) = {
         let mut builder = harness.builder();
@@ -1466,7 +1385,7 @@ fn test_constant_is_always_false_matches_go_s_eval_bool() {
 
 #[test]
 fn test_opt_flag_accumulates_and_is_returned_beside_the_plan() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     assert_eq!(builder.get_opt_flag(), 0);
     builder.add_opt_flag(flags::DECORRELATE);
@@ -1486,7 +1405,7 @@ fn test_opt_flag_accumulates_and_is_returned_beside_the_plan() {
 
 #[test]
 fn test_select_offset_follows_the_query_block_stack() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     assert_eq!(builder.get_select_offset(), -1);
     builder.qb_offset.push(1);
@@ -1613,19 +1532,13 @@ fn plan_scope_resolver_refines_integer_string_with_live_warning_context() {
     assert_eq!(take_warnings(&warnings).len(), 2);
 }
 
-impl Harness {
-    fn tables_mut(&mut self) -> &mut Vec<SourceTable> {
-        &mut self.catalog.tables
-    }
-}
-
 #[test]
 fn a_built_data_source_enumerates_its_access_paths() {
     // Go `getPossibleAccessPaths` (`planbuilder.go:1320`) runs during
     // `buildDataSource`: the fixture table (`a BIGINT PRIMARY KEY, KEY
     // idx_b(b)`) yields the int-handle table path first, then `idx_b`.
     use tidb_planner_util::path::AccessPath;
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT * FROM t");
     let plan = builder
@@ -1650,7 +1563,7 @@ fn a_built_data_source_enumerates_its_access_paths() {
 
 #[test]
 fn use_index_merge_is_attached_to_the_matching_data_source() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT /*+ USE_INDEX_MERGE(x, idx_b) */ * FROM test.t AS x");
     let (plan, _) = builder.build_select(&select).expect("the SELECT builds");
@@ -1669,7 +1582,7 @@ fn use_index_merge_is_attached_to_the_matching_data_source() {
 
 #[test]
 fn use_index_merge_keeps_its_partition_scope() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select =
         parse_select("SELECT /*+ USE_INDEX_MERGE(x PARTITION(p1), idx_b) */ * FROM test.t AS x");
@@ -1700,7 +1613,7 @@ fn use_index_merge_keeps_its_partition_scope() {
 /// access path.
 #[test]
 fn empty_isolation_read_engines_is_the_config_default() {
-    let mut harness = Harness::new();
+    let mut harness = Harness::new(catalog());
     harness.ctx = StmtContext::for_query().with_isolation_read_engines("tikv".to_owned());
     let read = harness.builder().isolation_read;
     assert_eq!(read.value, "tikv");
@@ -1716,7 +1629,7 @@ fn empty_isolation_read_engines_is_the_config_default() {
 /// `executor.Compiler.Compile` (2026-11-14); see the captured fixture.
 #[test]
 fn test_import_into_plan_fields() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     for line in include_str!("../../testdata/import_into_plan_go.txt").lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let stmt = tidb_parser::parse(fields[0]).unwrap();
@@ -1844,7 +1757,7 @@ fn test_projection_name_index() {
             Some("Column 'a' in field list is ambiguous"),
         ),
     ];
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     for (sql, indexed, scanned, error) in cases {
         lookups.borrow_mut().clear();
         let mut builder = harness.builder();

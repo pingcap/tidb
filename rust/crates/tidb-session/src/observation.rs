@@ -845,9 +845,6 @@ impl Session {
             } else {
                 normalize_statement_digest(&text)
             };
-            if self.statement_normalized_sql.is_some() {
-                self.statement_normalized_sql = Some(normalized.clone());
-            }
             observation.source = Arc::new(tidb_sessionctx::StatementSource {
                 sql: sql.into(),
                 text: text.into(),

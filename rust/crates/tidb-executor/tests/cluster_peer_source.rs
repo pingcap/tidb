@@ -230,11 +230,7 @@ fn cluster_peer_batch_kill_and_memory_scan_share_protocol_and_fleet() {
     tidb_goruntime::thread::scope(|scope| {
         let call = scope
             .spawn(|| client.scan(&[server], 99, &columns, None, &cancelled_context, &zone, 1));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while captured.lock().unwrap().len() < 7 {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        tidb_goruntime::testify::eventually(|| captured.lock().unwrap().len() >= 7, std::time::Duration::from_secs(5), std::time::Duration::from_millis(1));
         killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
         assert!(call
             .join()

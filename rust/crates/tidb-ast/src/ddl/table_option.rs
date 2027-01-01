@@ -155,12 +155,8 @@ pub enum TableOption {
     StatsSampleRate(String),
     /// `STATS_COL_CHOICE [=] '...'`.
     StatsColChoice(String),
-    /// A constructible `STATS_COL_CHOICE = DEFAULT` Go AST node.
-    StatsColChoiceDefault,
     /// `STATS_COL_LIST [=] '...'`.
     StatsColList(String),
-    /// A constructible `STATS_COL_LIST = DEFAULT` Go AST node.
-    StatsColListDefault,
     /// `TTL [=] col + INTERVAL value unit`.
     Ttl {
         /// The row-time column name (restored back-quoted).
@@ -303,9 +299,7 @@ impl TableOption {
             Self::StatsTopN(v) => push_table_option_bare(out, "STATS_TOPN", v),
             Self::StatsSampleRate(v) => push_table_option_bare(out, "STATS_SAMPLE_RATE", v),
             Self::StatsColChoice(v) => push_table_option_string(out, "STATS_COL_CHOICE", v),
-            Self::StatsColChoiceDefault => out.push_str("STATS_COL_CHOICE = DEFAULT"),
             Self::StatsColList(v) => push_table_option_string(out, "STATS_COL_LIST", v),
-            Self::StatsColListDefault => out.push_str("STATS_COL_LIST = DEFAULT"),
             Self::Ttl {
                 column,
                 value,
@@ -418,9 +412,7 @@ crate::visitable!(enum TableOption {
     StatsTopN(_),
     StatsSampleRate(_),
     StatsColChoice(_),
-    StatsColChoiceDefault,
     StatsColList(_),
-    StatsColListDefault,
     Ttl { column: _, value, unit: _ },
     TtlEnable(_),
     TtlJobInterval(_),
@@ -447,11 +439,6 @@ mod tests {
                 TableOption::StorageClass("standard".into()),
                 "STORAGE_CLASS = 'standard'",
             ),
-            (
-                TableOption::StatsColChoiceDefault,
-                "STATS_COL_CHOICE = DEFAULT",
-            ),
-            (TableOption::StatsColListDefault, "STATS_COL_LIST = DEFAULT"),
         ] {
             assert_eq!(restore(option, RestoreFlags::DEFAULT), expected);
         }

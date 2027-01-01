@@ -28,13 +28,12 @@
 
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_expr::evaluator::{vectorizable, vectorized_filter_consider_null_in_place};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_expr::truthy_in;
 use tidb_exprctx::Columns;
 use tidb_memory::Tracker;
@@ -43,7 +42,7 @@ use crate::StatementMemory;
 
 /// Go `SelectionExec`: filters its child's rows by a conjunction of predicates.
 pub struct SelectionExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     filters: Vec<Expression>,
     fast_filters: Vec<Option<FastSelectionFilter>>,
     batched: bool,
@@ -79,7 +78,7 @@ impl<C: Columns> SelectionExec<C> {
     /// `filters`, evaluated with `ctx`.
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         filters: Vec<Expression>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -392,24 +391,8 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 
     /// Go `UnionScanExec.open`: "If the push-downed condition contains
@@ -428,6 +411,9 @@ impl<C: Columns> Drop for SelectionExec<C> {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
+    use tidb_executor_internal_exec::testutil::OneChunkSource;
+    use tidb_expr::schema::Schema;
 
     use super::*;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -437,6 +423,7 @@ mod tests {
 
     use crate::OomAction;
     use crate::StatementMemory;
+    use tidb_expropt::mock::VarMap;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
@@ -444,96 +431,6 @@ mod tests {
 
     fn string() -> FieldType {
         FieldType::new(FieldTypeCode::VarString)
-    }
-
-
-    /// Go `SessionVars.SetUserVarVal` over a test's variable map.
-    #[derive(Clone, Default)]
-    struct VarMap(std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
-
-    impl tidb_expropt::SessionVars for VarMap {
-        fn set_user_var_val(&self, name: &str, value: Datum) {
-            self.0.lock().unwrap().insert(name.to_owned(), value);
-        }
-    }
-
-    impl tidb_expropt::SessionVarsProvider for VarMap {
-        fn get_session_vars(&self) -> std::sync::Arc<dyn tidb_expropt::SessionVars> {
-            std::sync::Arc::new(self.clone())
-        }
-    }
-
-    impl VarMap {
-        fn get(&self, name: &str) -> Option<Datum> {
-            self.0.lock().unwrap().get(name).cloned()
-        }
-
-        /// Go `sessionexpr`'s session-vars provider over the map.
-        fn provider(&self, key: tidb_exprctx::OptionalEvalPropKey) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            (key == tidb_exprctx::OptionalEvalPropKey::SessionVars).then(|| {
-                std::sync::Arc::new(tidb_expropt::new_session_vars_provider(std::sync::Arc::new(self.clone())))
-                    as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
-            })
-        }
-    }
-
-    #[derive(Default)]
-    struct UserVariables(VarMap);
-
-    impl Columns for UserVariables {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn get_user_var_val(&self, name: &str) -> Option<Datum> {
-            self.0.get(&name.to_ascii_lowercase())
-        }
-
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            self.0.provider(key)
-        }
-    }
-
-    /// A test-only source that emits one prebuilt chunk, then EOF.
-    struct OneChunkSource {
-        meta: ExecutorMeta,
-        data: Option<Chunk>,
-    }
-
-    impl Executor for OneChunkSource {
-        fn open(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-            req.reset();
-            if let Some(data) = self.data.take() {
-                for r in 0..data.num_rows() {
-                    req.append_row(data.get_row(r));
-                }
-            }
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
-        }
     }
 
     fn one_long_col_schema() -> Schema {
@@ -563,44 +460,24 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 self.inner.close()
             }
-            fn schema(&self) -> &Schema {
-                self.inner.schema()
-            }
-            fn ret_field_types(&self) -> &[FieldType] {
-                self.inner.ret_field_types()
-            }
-            fn init_cap(&self) -> usize {
-                self.inner.init_cap()
-            }
-            fn max_chunk_size(&self) -> usize {
-                self.inner.max_chunk_size()
-            }
-            fn new_chunk(&self) -> Chunk {
-                self.inner.new_chunk()
+            fn base(&self) -> &BaseExecutorV2 {
+                self.inner.base()
             }
         }
-        let not_null = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "not",
-            long(),
-            vec![tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "isnull",
-                long(),
-                vec![Expression::Column(one_long_col_schema().columns[0].clone())],
-            ).unwrap()],
-        ).unwrap();
+        let not_null = new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("isnull", vec![Expression::Column(one_long_col_schema().columns[0].clone())])]);
         let mut data = Chunk::new_chunk_with_capacity(&[long()], 1);
         data.append_int64(0, 1);
         let nexts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = || nexts.load(std::sync::atomic::Ordering::SeqCst);
         let source = Counting {
             inner: OneChunkSource {
-                meta: ExecutorMeta::new(one_long_col_schema(), 0, 1, 8),
+                meta: BaseExecutorV2::new(one_long_col_schema(), 0, 1, 8),
                 data: Some(data),
             },
             nexts: std::sync::Arc::clone(&nexts),
         };
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 1, 8),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 1, 8),
             vec![not_null],
             Box::new(source),
             NoColumns,
@@ -632,23 +509,13 @@ mod tests {
                         Expression::Constant(Constant::new(Datum::Int(1), long())),
                     ],
                 ).unwrap();
-                let null_test = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "isnull",
-                    long(),
-                    vec![column],
-                ).unwrap();
+                let null_test = new_function_with_mock_ctx("isnull", vec![column]);
                 let args = if fast_first {
                     vec![null_test, assignment]
                 } else {
                     vec![assignment, null_test]
                 };
-                let filter = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "and",
-                    long(),
-                    args,
-                ).unwrap();
+                let filter = new_function_with_mock_ctx("and", args);
                 let mut data = Chunk::new_chunk_with_capacity(&[long()], 1);
                 if is_null {
                     data.append_null(0);
@@ -656,14 +523,14 @@ mod tests {
                     data.append_int64(0, 1);
                 }
                 let source = OneChunkSource {
-                    meta: ExecutorMeta::new(one_long_col_schema(), 0, 1, 8),
+                    meta: BaseExecutorV2::new(one_long_col_schema(), 0, 1, 8),
                     data: Some(data),
                 };
                 let mut selection = SelectionExec::new(
-                    ExecutorMeta::new(one_long_col_schema(), 1, 1, 8),
+                    BaseExecutorV2::new(one_long_col_schema(), 1, 1, 8),
                     vec![filter],
                     Box::new(source),
-                    UserVariables::default(),
+                    VarMap::default(),
                     StatementMemory::default(),
                 );
                 selection.open().unwrap();
@@ -685,38 +552,23 @@ mod tests {
         let integer = |value| Expression::Constant(Constant::new(Datum::Int(value), long()));
         for (name, left, right) in [("intdiv", 1, 0), ("plus", i64::MAX, 1)] {
             for fast_first in [false, true] {
-                let diagnostic = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    name,
-                    long(),
-                    vec![integer(left), integer(right)],
-                ).unwrap();
-                let null_test = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "isnull",
-                    long(),
-                    vec![Expression::Column(one_long_col_schema().columns[0].clone())],
-                ).unwrap();
+                let diagnostic = new_function_with_mock_ctx(name, vec![integer(left), integer(right)]);
+                let null_test = new_function_with_mock_ctx("isnull", vec![Expression::Column(one_long_col_schema().columns[0].clone())]);
                 let args = if fast_first {
                     vec![null_test, diagnostic]
                 } else {
                     vec![diagnostic, null_test]
                 };
-                let filter = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "and",
-                    long(),
-                    args,
-                ).unwrap();
+                let filter = new_function_with_mock_ctx("and", args);
                 let mut data = Chunk::new_chunk_with_capacity(&[long()], 1);
                 data.append_int64(0, 1);
                 let source = OneChunkSource {
-                    meta: ExecutorMeta::new(one_long_col_schema(), 0, 1, 8),
+                    meta: BaseExecutorV2::new(one_long_col_schema(), 0, 1, 8),
                     data: Some(data),
                 };
                 let ctx = crate::StmtContext::for_query();
                 let mut selection = SelectionExec::new(
-                    ExecutorMeta::new(one_long_col_schema(), 1, 1, 8),
+                    BaseExecutorV2::new(one_long_col_schema(), 1, 1, 8),
                     vec![filter],
                     Box::new(source),
                     ctx.clone(),
@@ -755,25 +607,20 @@ mod tests {
             data.append_int64(0, v);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 3, 1024),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 3, 1024),
             data: Some(data),
         };
 
         // Filter: col0 > 1 (gt(col0, 1)).
         let mut col = Column::new(1, long());
         col.index = 0;
-        let filter = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            long(),
-            vec![
-                Expression::Column(col),
-                Expression::Constant(Constant::new(Datum::Int(1), long())),
-            ],
-        ).unwrap();
+        let filter = new_function_with_mock_ctx("gt", vec![
+            Expression::Column(col),
+            Expression::Constant(Constant::new(Datum::Int(1), long())),
+        ]);
 
         let mut sel = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 3, 1024),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 3, 1024),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -799,23 +646,18 @@ mod tests {
         data.append_int64(0, 5);
         data.append_null(0); // col0 IS NULL -> gt is NULL -> rejected
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 2, 1024),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 2, 1024),
             data: Some(data),
         };
         let mut col = Column::new(1, long());
         col.index = 0;
         // col0 > 10  -> false for 5, NULL for the null row: both rejected.
-        let filter = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            long(),
-            vec![
-                Expression::Column(col),
-                Expression::Constant(Constant::new(Datum::Int(10), long())),
-            ],
-        ).unwrap();
+        let filter = new_function_with_mock_ctx("gt", vec![
+            Expression::Column(col),
+            Expression::Constant(Constant::new(Datum::Int(10), long())),
+        ]);
         let mut sel = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 2, 1024),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 2, 1024),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -834,22 +676,17 @@ mod tests {
             data.append_int64(0, value);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 8, 8),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 8, 8),
             data: Some(data),
         };
         let mut column = Column::new(1, long());
         column.index = 0;
-        let filter = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            long(),
-            vec![
-                Expression::Column(column),
-                Expression::Constant(Constant::new(Datum::Int(0), long())),
-            ],
-        ).unwrap();
+        let filter = new_function_with_mock_ctx("gt", vec![
+            Expression::Column(column),
+            Expression::Constant(Constant::new(Datum::Int(0), long())),
+        ]);
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 3, 3),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 3, 3),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -885,23 +722,18 @@ mod tests {
             data.append_int64(0, value);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 0, 64),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 0, 64),
             data: Some(data),
         };
         let mut column = Column::new(1, long());
         column.index = 0;
-        let filter = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            long(),
-            vec![
-                Expression::Column(column),
-                Expression::Constant(Constant::new(Datum::Int(-1), long())),
-            ],
-        ).unwrap();
+        let filter = new_function_with_mock_ctx("gt", vec![
+            Expression::Column(column),
+            Expression::Constant(Constant::new(Datum::Int(-1), long())),
+        ]);
         let memory = StatementMemory::new(200, OomAction::Cancel, 71);
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 0, 64),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 0, 64),
             vec![filter],
             Box::new(source),
             NoColumns,
@@ -925,7 +757,7 @@ mod tests {
             data.append_int64(0, value);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 3, 3),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 3, 3),
             data: Some(data),
         };
         let mut column = Column::new(1, long());
@@ -939,10 +771,10 @@ mod tests {
             vec![variable_name, Expression::Column(column)],
         ).unwrap();
         let mut selection = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 3, 3),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 3, 3),
             vec![filter],
             Box::new(source),
-            UserVariables::default(),
+            VarMap::default(),
             StatementMemory::default(),
         );
 
@@ -959,7 +791,7 @@ mod tests {
     }
 
     struct TransferChunkSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         data: Option<Chunk>,
     }
 
@@ -977,20 +809,8 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -999,16 +819,10 @@ mod tests {
         let make_filter = |threshold: i64| {
             let mut col = Column::new(1, long());
             col.index = 0;
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "gt",
-                long(),
-                vec![
-                    Expression::Column(col),
-                    Expression::Constant(Constant::new(Datum::Int(threshold), long())),
-                ],
-            )
-            .unwrap()
+            new_function_with_mock_ctx("gt", vec![
+                Expression::Column(col),
+                Expression::Constant(Constant::new(Datum::Int(threshold), long())),
+            ])
         };
 
         let cases: &[(&str, Vec<usize>, i64, &[i64])] = &[
@@ -1030,11 +844,11 @@ mod tests {
                 data.append_int64(0, 30);
                 data.set_sel(Some(sel_vec.clone()));
                 let source = TransferChunkSource {
-                    meta: ExecutorMeta::new(one_long_col_schema(), 0, 3, 1024),
+                    meta: BaseExecutorV2::new(one_long_col_schema(), 0, 3, 1024),
                     data: Some(data),
                 };
                 let mut exec = SelectionExec::new(
-                    ExecutorMeta::new(one_long_col_schema(), 1, batch_cap, batch_cap),
+                    BaseExecutorV2::new(one_long_col_schema(), 1, batch_cap, batch_cap),
                     vec![make_filter(threshold)],
                     Box::new(source),
                     NoColumns,
@@ -1067,7 +881,7 @@ mod tests {
     #[test]
     fn selection_exec_reuses_mask_capacity_across_chunks() {
         struct MultiChunkSource {
-            meta: ExecutorMeta,
+            meta: BaseExecutorV2,
             chunks: std::collections::VecDeque<Chunk>,
         }
         impl Executor for MultiChunkSource {
@@ -1084,20 +898,8 @@ mod tests {
             fn close(&mut self) -> Result<(), ExecError> {
                 Ok(())
             }
-            fn schema(&self) -> &Schema {
-                self.meta.schema()
-            }
-            fn ret_field_types(&self) -> &[FieldType] {
-                self.meta.ret_field_types()
-            }
-            fn init_cap(&self) -> usize {
-                self.meta.init_cap()
-            }
-            fn max_chunk_size(&self) -> usize {
-                self.meta.max_chunk_size()
-            }
-            fn new_chunk(&self) -> Chunk {
-                self.meta.new_chunk()
+            fn base(&self) -> &BaseExecutorV2 {
+                &self.meta
             }
         }
 
@@ -1110,23 +912,17 @@ mod tests {
             chunks.push_back(chunk);
         }
         let source = MultiChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, 8, 8),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, 8, 8),
             chunks,
         };
         let mut col = Column::new(1, long());
         col.index = 0;
-        let filter = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            long(),
-            vec![
-                Expression::Column(col),
-                Expression::Constant(Constant::new(Datum::Int(-1), long())),
-            ],
-        )
-        .unwrap();
+        let filter = new_function_with_mock_ctx("gt", vec![
+            Expression::Column(col),
+            Expression::Constant(Constant::new(Datum::Int(-1), long())),
+        ]);
         let mut exec = SelectionExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, 8, 8),
+            BaseExecutorV2::new(one_long_col_schema(), 1, 8, 8),
             vec![filter],
             Box::new(source),
             NoColumns,

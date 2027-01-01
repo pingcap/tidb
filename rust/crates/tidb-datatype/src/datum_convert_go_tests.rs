@@ -29,15 +29,8 @@ use crate::{parse_time, BinaryLiteralWidth, FieldTypeFlags, MysqlEnum, MysqlSet,
 /// the produced value (absent only when this crate could not produce one) and
 /// whether `DefaultStmtNoWarningContext` would have returned a non-nil error.
 fn go_convert(value: &Datum, target: &FieldType) -> (Option<Datum>, bool) {
-    match value.convert_to(target, crate::DEFAULT_STATEMENT_FLAGS) {
-        // `RoundedToScale` is Go's warning-only notice, never a returned error.
-        Ok(converted) => (
-            Some(converted.value),
-            !matches!(
-                converted.event,
-                None | Some(ScalarConversionEvent::RoundedToScale)
-            ),
-        ),
+    match value.convert_silently(target, crate::DEFAULT_STATEMENT_FLAGS) {
+        Ok(converted) => (Some(converted.value), converted.error.is_some()),
         Err(_) => (None, true),
     }
 }
@@ -111,13 +104,13 @@ fn test_convert_time() {
         for (input_kind, target_code, expected_kind) in rows {
             let input = Datum::new_time(Time::new(raw, input_kind, 0).unwrap());
             let converted = input
-                .convert_to_in(
+                .convert_silently_in(
                     &FieldType::new(target_code),
                     crate::DEFAULT_STATEMENT_FLAGS,
                     &zone,
                 )
                 .unwrap_or_else(|error| panic!("{input_kind:?} in {zone:?}: {error:?}"));
-            assert_eq!(converted.event, None, "{input_kind:?} in {zone:?}");
+            assert_eq!(converted.code(), 0, "{input_kind:?} in {zone:?}");
             let Datum::Time(value) = converted.value else {
                 panic!("{input_kind:?} in {zone:?}: expected a Time datum")
             };
@@ -475,22 +468,14 @@ fn test_convert() {
             crate::DEFAULT_STATEMENT_FLAGS.with_ignore_truncate_err(true)
         };
         let label = format!("{input:?} -> {code:?} unsigned={unsigned}");
-        let (value, failed) = match input.convert_to(&target, flags) {
-            Ok(converted) => (
-                Some(converted.value),
-                !matches!(
-                    converted.event,
-                    None | Some(ScalarConversionEvent::RoundedToScale)
-                ),
-            ),
-            Err(DatumValueError::IncorrectTemporal(value)) => (Some(Datum::new_time(value)), true),
-            Err(error) => panic!("{label}: Go returns a value beside the error: {error:?}"),
-        };
+        let converted = input
+            .convert_silently(&target, flags)
+            .unwrap_or_else(|error| panic!("{label}: Go returns a value beside the error: {error:?}"));
         if denied {
-            assert!(failed, "{label}: expected an error");
+            assert!(converted.error.is_some(), "{label}: expected an error");
         }
-        let actual = value
-            .unwrap_or_else(|| panic!("{label}: expected Go's error-side value"))
+        let actual = converted
+            .value
             .sql_string()
             .unwrap_or_else(|error| panic!("{label}: stringify failed: {error}"));
         assert_eq!(actual, expected, "{label}");
@@ -1015,7 +1000,7 @@ fn session_zone_reaches_signed_and_duration_conversion() {
         let time = Datum::Time(parse_datetime_fsp(input, TimeType::DateTime, 6));
         for (zone, expected) in [(&utc, in_utc), (&la, in_la)] {
             let got = time
-                .convert_to_in(&long_long, crate::DEFAULT_STATEMENT_FLAGS, zone)
+                .convert_silently_in(&long_long, crate::DEFAULT_STATEMENT_FLAGS, zone)
                 .unwrap_or_else(|error| panic!("{input} in {zone:?}: {error:?}"))
                 .value;
             assert_eq!(got, Datum::Int(expected), "{input} in {zone:?}");
@@ -1033,7 +1018,7 @@ fn session_zone_reaches_signed_and_duration_conversion() {
         let text = Datum::new_string_datum(input.to_string());
         for (zone, expected) in [(&utc, in_utc), (&la, in_la)] {
             let got = text
-                .convert_to_in(&duration_type, crate::DEFAULT_STATEMENT_FLAGS, zone)
+                .convert_silently_in(&duration_type, crate::DEFAULT_STATEMENT_FLAGS, zone)
                 .unwrap_or_else(|error| panic!("{input} in {zone:?}: {error:?}"))
                 .value;
             let Datum::Duration(got) = got else {

@@ -208,14 +208,22 @@ impl tidb_br::glue::Domain for BrDomain {
     /// Go `NotifyUpdateAllUsersPrivilege`.
     fn notify_update_all_users_privilege(&self) -> Result<()> {
         self.0
-            .accounts
-            .notify_all_privileges_changed()
+            .notify_update_all_users_privilege()
             .map_err(|error| -> tidb_br::errors::Error { Arc::new(error) })
     }
 
     /// Go `GetEtcdClient()`; BR's keys are not keyspace-prefixed.
-    fn etcd_client(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
-        crate::import_store::keyspace_etcd(&self.0, self.0.unprefixed_etcd_client().or_else(|| self.0.etcd_client())?)
+    fn etcd_client(&self) -> Option<Arc<tidb_pd_client::EtcdClient>> {
+        if tidb_keyspace::is_multi_keyspace_mode() {
+            return self.0.unprefixed_etcd_client();
+        }
+        self.0.unprefixed_etcd_client().or_else(|| self.0.etcd_client())
+    }
+
+    fn changefeed_keyspace(&self) -> Option<String> {
+        tidb_keyspace::is_multi_keyspace_mode().then(|| {
+            self.0.keyspace_context().as_ref().map_or_else(String::new, |ks| ks.name().to_owned())
+        })
     }
 
     /// Go `infosync.GetTiFlashProgressStores`.

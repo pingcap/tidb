@@ -51,12 +51,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_code, rows};
 use crate::*;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 #[test]
 fn on_update_current_timestamp_tracks_real_row_changes() {
@@ -184,7 +180,7 @@ fn invalid_on_update_clauses_keep_tidbs_error_boundary() {
         "CREATE TABLE bad_on_update_type (v INT ON UPDATE CURRENT_TIMESTAMP)",
         "CREATE TABLE bad_on_update_fsp (v TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP)",
     ] {
-        assert_eq!(code(&mut session, sql), Some(1294), "{sql}");
+        assert_eq!(error_code(&mut session, sql), Some(1294), "{sql}");
     }
 
     session
@@ -194,7 +190,7 @@ fn invalid_on_update_clauses_keep_tidbs_error_boundary() {
         "ALTER TABLE alter_bad_on_update MODIFY v INT ON UPDATE CURRENT_TIMESTAMP",
         "ALTER TABLE alter_bad_on_update ADD COLUMN added TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP",
     ] {
-        assert_eq!(code(&mut session, sql), Some(1294), "{sql}");
+        assert_eq!(error_code(&mut session, sql), Some(1294), "{sql}");
     }
 
     session
@@ -331,7 +327,7 @@ fn alter_column_options_preserve_computed_default_and_on_update_semantics() {
     assert!(null_cleared.contains("ON UPDATE"), "{null_cleared}");
 
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE alter_clock ADD COLUMN unsafe_token VARCHAR(64) DEFAULT (uuid())"
         ),
@@ -358,21 +354,13 @@ fn alter_column_options_preserve_computed_default_and_on_update_semantics() {
         "ALTER TABLE alter_clock MODIFY COLUMN changed_at DATETIME(3) \
          ON UPDATE CURRENT_TIMESTAMP",
     ] {
-        assert_eq!(code(&mut session, sql), Some(1294), "{sql}");
+        assert_eq!(error_code(&mut session, sql), Some(1294), "{sql}");
     }
 }
 
 /// The body of `SHOW CREATE TABLE t`, which is its second cell.
 fn show_create(session: &mut Session, table: &str) -> String {
     rows(session, &format!("SHOW CREATE TABLE {table}")).remove(0)[1].clone()
-}
-
-/// The error code a statement fails with, or `None` when it succeeded.
-fn code(session: &mut Session, sql: &str) -> Option<u16> {
-    match session.run(sql) {
-        Ok(_) => None,
-        Err(error) => Some(error.to_mysql_error().code),
-    }
 }
 
 /// `DEFAULT CURRENT_TIMESTAMP` stores Go's marker word, and every spelling of
@@ -432,7 +420,7 @@ fn the_clock_defaults_fsp_must_equal_the_columns_own() {
         "b TIMESTAMP(6) DEFAULT now()",
     ] {
         assert_eq!(
-            code(
+            error_code(
                 &mut session,
                 &format!("CREATE TABLE bad (a INT, {written})")
             ),
@@ -600,7 +588,7 @@ fn a_folded_default_stays_a_settled_literal() {
 fn a_function_off_the_whitelist_is_refused_even_when_constant() {
     let mut session = Session::new();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE t8 (a INT, b VARCHAR(10) DEFAULT (upper('ab')))"
         ),
@@ -1180,28 +1168,28 @@ fn alter_column_set_default_reaches_the_next_row_only() {
     }
 
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE db_not_exist.test_alter_column ALTER COLUMN b SET DEFAULT 'c'"
         ),
         Some(1146)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE test_not_exist ALTER COLUMN b SET DEFAULT 'c'"
         ),
         Some(1146)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE test_alter_column ALTER COLUMN col_not_exist SET DEFAULT 'c'"
         ),
         Some(1054)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE test_alter_column ALTER COLUMN col_not_exist SET DEFAULT (ABS(1))"
         ),
@@ -1209,7 +1197,7 @@ fn alter_column_set_default_reaches_the_next_row_only() {
         "the missing target must win before the independently unsupported default"
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE test_alter_column ALTER COLUMN c SET DEFAULT null"
         ),
@@ -1271,7 +1259,7 @@ fn alter_column_set_default_retains_computed_expressions() {
     assert_ne!(values[1][2], values[2][2]);
 
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE alter_default_expr ALTER COLUMN ts \
              SET DEFAULT CURRENT_TIMESTAMP"
@@ -1279,7 +1267,7 @@ fn alter_column_set_default_retains_computed_expressions() {
         Some(1064)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE alter_default_expr ALTER COLUMN ts \
              SET DEFAULT (CURRENT_TIMESTAMP)"
@@ -1291,7 +1279,7 @@ fn alter_column_set_default_retains_computed_expressions() {
         .run("CREATE TABLE alter_default_ai (id BIGINT AUTO_INCREMENT PRIMARY KEY)")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE alter_default_ai ALTER COLUMN id SET DEFAULT (uuid())"
         ),
@@ -1301,7 +1289,7 @@ fn alter_column_set_default_retains_computed_expressions() {
         .run("CREATE TABLE alter_default_ar (id BIGINT AUTO_RANDOM(5) PRIMARY KEY)")
         .unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE alter_default_ar ALTER COLUMN id SET DEFAULT 1"
         ),
@@ -1405,7 +1393,7 @@ fn str_to_date_default_reaches_every_ddl_entry_point() {
         "{definition}"
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE bad_str_to_date (\
              value VARCHAR(32) \
@@ -1414,7 +1402,7 @@ fn str_to_date_default_reaches_every_ddl_entry_point() {
         Some(3770)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE bad_str_to_date (\
              value VARCHAR(32) DEFAULT (str_to_date('1980-01-01')))"
@@ -1471,7 +1459,7 @@ fn computed_default_whitelist_evaluates_the_allowed_function_shapes() {
         ]]
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE default_function_suite ADD COLUMN unsafe_packed VARBINARY(16) \
              DEFAULT (uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db'))"
@@ -1479,7 +1467,7 @@ fn computed_default_whitelist_evaluates_the_allowed_function_shapes() {
         Some(1674)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE bad_date_format (\
              value VARCHAR(32) DEFAULT (date_format(now(),'%b %d %Y')))"
@@ -1487,7 +1475,7 @@ fn computed_default_whitelist_evaluates_the_allowed_function_shapes() {
         Some(3770)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE bad_count (value VARCHAR(64) DEFAULT (upper(1,2)))"
         ),
@@ -1580,28 +1568,28 @@ fn alter_add_and_modify_keep_computed_defaults_as_expressions() {
 fn a_column_that_cannot_hold_null_cannot_default_to_it() {
     let mut session = Session::new();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE n1 (a INT NOT NULL DEFAULT null)"
         ),
         Some(1067)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE n2 (a INT PRIMARY KEY DEFAULT null)"
         ),
         Some(1067)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE n4 (a INT DEFAULT null, PRIMARY KEY (a))"
         ),
         Some(1171)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "CREATE TABLE n8 (a INT NOT NULL DEFAULT null, PRIMARY KEY (a))"
         ),
@@ -1609,14 +1597,14 @@ fn a_column_that_cannot_hold_null_cannot_default_to_it() {
     );
     session.run("CREATE TABLE n3 (a INT NOT NULL)").unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n3 ADD COLUMN b VARCHAR(4) NOT NULL DEFAULT null"
         ),
         Some(1067)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n3 MODIFY COLUMN a INT NOT NULL DEFAULT null"
         ),
@@ -1631,11 +1619,11 @@ fn a_column_that_cannot_hold_null_cannot_default_to_it() {
         .run("CREATE TABLE n6 (a INT NULL NOT NULL)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "INSERT INTO n6 VALUES (NULL)"),
+        error_code(&mut session, "INSERT INTO n6 VALUES (NULL)"),
         Some(1048)
     );
     assert_eq!(
-        code(&mut session, "CREATE TABLE n7 (a INT NULL PRIMARY KEY)"),
+        error_code(&mut session, "CREATE TABLE n7 (a INT NULL PRIMARY KEY)"),
         Some(1171)
     );
 
@@ -1644,7 +1632,7 @@ fn a_column_that_cannot_hold_null_cannot_default_to_it() {
     // sees; merely finding any NOT NULL is not equivalent.
     session.run("CREATE TABLE n9 (a INT)").unwrap();
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n9 ADD COLUMN b INT NOT NULL NULL DEFAULT null"
         ),
@@ -1652,14 +1640,14 @@ fn a_column_that_cannot_hold_null_cannot_default_to_it() {
     );
     assert!(show_create(&mut session, "n9").contains("`b` int DEFAULT NULL"));
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n9 ADD COLUMN c INT NULL NOT NULL DEFAULT null"
         ),
         Some(1067)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n9 MODIFY COLUMN a INT NOT NULL NULL DEFAULT null"
         ),
@@ -1667,7 +1655,7 @@ fn a_column_that_cannot_hold_null_cannot_default_to_it() {
     );
     assert!(show_create(&mut session, "n9").contains("`a` int DEFAULT NULL"));
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n9 MODIFY COLUMN a INT NULL NOT NULL DEFAULT null"
         ),
@@ -1680,18 +1668,18 @@ fn a_column_that_cannot_hold_null_cannot_default_to_it() {
     // with 1067.
     session.run("CREATE TABLE n10 (a INT PRIMARY KEY)").unwrap();
     assert_eq!(
-        code(&mut session, "ALTER TABLE n10 MODIFY COLUMN a INT NULL"),
+        error_code(&mut session, "ALTER TABLE n10 MODIFY COLUMN a INT NULL"),
         Some(1171)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n10 MODIFY COLUMN a INT NULL NOT NULL"
         ),
         Some(1171)
     );
     assert_eq!(
-        code(
+        error_code(
             &mut session,
             "ALTER TABLE n10 MODIFY COLUMN a INT NULL DEFAULT null"
         ),
@@ -1782,7 +1770,7 @@ fn drop_default_preserves_the_no_default_column_state() {
             .is_ok(),
         "DROP DEFAULT must install the no-default flag"
     );
-    assert_eq!(code(&mut session, "INSERT INTO ti VALUES ()"), Some(1364));
+    assert_eq!(error_code(&mut session, "INSERT INTO ti VALUES ()"), Some(1364));
     let create = show_create(&mut session, "ti");
     assert!(create.contains("`a` int\n"), "{create}");
     session
@@ -1835,11 +1823,11 @@ fn drop_default_preserves_the_no_default_column_state() {
 fn a_bit_default_wider_than_its_column_is_refused() {
     let mut session = Session::new();
     assert_eq!(
-        code(&mut session, "CREATE TABLE n4 (a BIT(1) DEFAULT 250)"),
+        error_code(&mut session, "CREATE TABLE n4 (a BIT(1) DEFAULT 250)"),
         Some(1067)
     );
     assert_eq!(
-        code(&mut session, "CREATE TABLE n5 (a BIT(10) DEFAULT 1024)"),
+        error_code(&mut session, "CREATE TABLE n5 (a BIT(10) DEFAULT 1024)"),
         Some(1067)
     );
     session

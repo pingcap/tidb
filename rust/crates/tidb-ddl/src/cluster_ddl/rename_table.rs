@@ -19,7 +19,7 @@
 //! finishes the job with a second (`finishJobRenameTable(s)`), as TiCDC
 //! requires.
 
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::add_index::action_step;
 use super::table::{
     finish_table_job, get_table_info, get_table_info_and_cancel_fault_job, is_not_exists, job_args, update_table,
@@ -130,7 +130,7 @@ fn involving_table(schema: &CiString, table: &CiString) -> tidb_model::Involving
     }
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.renameTable`.
     pub(crate) fn rename_table(&mut self, old: &Ident, new: &Ident, is_alter_table: bool) -> ExecutorResult {
         let catalog = self.info_schema()?;

@@ -767,22 +767,6 @@ mod tests {
     use super::*;
 
     /// A warning sink, because the count and the text of what the refinement
-    /// raises IS half of what is being ported: the values below all round
-    /// trip, so a version that silently skipped the two `StrToFloat` calls
-    /// would pass every value assertion here.
-    #[derive(Default)]
-    struct Sink {
-        warnings: std::cell::RefCell<Vec<String>>,
-    }
-
-    impl Columns for Sink {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push(format!("{code} {message}"));
-        }
-    }
 
     fn int_column() -> Expression {
         let mut column = crate::column::Column::new(1, FieldType::new(FieldTypeCode::Long));
@@ -1082,7 +1066,7 @@ mod tests {
             constant.subquery_ref_id = 77;
             let target = FieldType::new(target_code).with_unsigned(unsigned);
             for op in ["lt", "le", "gt", "ge", "eq", "ne", "nulleq"] {
-                let sink = Sink::default();
+                let sink = tidb_expropt::mock::Context::default();
                 let (actual, is_exceptional) =
                     refine_compared_constant(&sink, &target, &constant, op)
                         .unwrap_or_else(|| (constant.clone(), false));
@@ -1252,7 +1236,7 @@ mod tests {
 
     /// `<int column> <op> <constant>`, refined, as `(refined arg, warnings)`.
     fn refine(op: &str, left: Expression, right: Expression) -> (Expression, Vec<String>) {
-        let sink = Sink::default();
+        let sink = tidb_expropt::mock::Context::default();
         let expr = crate::new_function::new_function_base(
             &sink,
             op,
@@ -1260,7 +1244,7 @@ mod tests {
             vec![left, right],
         )
         .unwrap();
-        (expr, sink.warnings.into_inner())
+        (expr, sink.texts())
     }
 
     fn constant_of(expr: &Expression, index: usize) -> Datum {
@@ -1336,19 +1320,10 @@ mod tests {
 
     #[test]
     fn duration_refinement_propagates_strict_conversion_errors() {
-        struct StrictSink;
-        impl Columns for StrictSink {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> tidb_exprctx::context::Level {
-                tidb_exprctx::context::Level::Error
-            }
-        }
 
         assert!(matches!(
             crate::new_function::new_function_base(
-                &StrictSink,
+                &tidb_expropt::mock::Context::new(tidb_exprctx::Level::Error),
                 "nulleq",
                 FieldType::new(FieldTypeCode::LongLong),
                 vec![duration_column(), string_constant("not-a-time")],
@@ -1432,19 +1407,6 @@ mod tests {
                 assert_eq!(converted.to_string(), value.sql_string().unwrap());
             }
         }
-        struct Parameter(Datum);
-        impl crate::Columns for Parameter {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn get_param_value(&self, order: usize) -> Result<Datum, EvalError> {
-                if order == 0 {
-                    Ok(self.0.clone())
-                } else {
-                    Err(EvalError::ParamIndexExceedParamCounts)
-                }
-            }
-        }
         for deferred in [false, true] {
             let mut parameter =
                 Constant::new(Datum::Int(1), FieldType::new(FieldTypeCode::LongLong));
@@ -1465,7 +1427,7 @@ mod tests {
                     _ => Datum::Null,
                 };
                 assert_eq!(
-                    crate::eval_expression_once(&cast, &Parameter(value)).unwrap(),
+                    crate::eval_expression_once(&cast, &tidb_expropt::mock::Context::default().with_param_list(vec![value])).unwrap(),
                     expected
                 );
             }
@@ -1572,7 +1534,7 @@ mod tests {
                 let (expr, _) = refine(operator, left, right);
                 assert!(crate::constant_fold::folds_to_constant(&expr), "{expr:?}");
                 assert_eq!(
-                    crate::eval_expression_once(&expr, &Sink::default()).unwrap(),
+                    crate::eval_expression_once(&expr, &tidb_expropt::mock::Context::default()).unwrap(),
                     Datum::Int(i64::from(expected))
                 );
             }

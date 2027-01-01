@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Schema projection for Go master buildAnalyzeSamplingPushdown.
+use crate::real_tikv_analyze::{add_new_analyze_job, AnalyzeJob, AnalyzeJobRecorder, JobType};
 use prost::Message;
 use tidb_datatype::CollationCollator;
 use super::{AnalyzeError, AnalyzePlan};
@@ -410,7 +411,7 @@ pub(crate) fn analyze_table<S>(
     killer: &tidb_sqlkiller::SqlKiller,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
-    ndv_jobs: Option<(&dyn crate::real_tikv_analyze::AnalyzeJobLifecycle, &crate::real_tikv_analyze::AnalyzeJobSpec)>,
+    ndv_jobs: Option<(&dyn AnalyzeJobRecorder, &AnalyzeJob)>,
 ) -> Result<super::AnalyzeReport, AnalyzeError>
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
@@ -514,7 +515,7 @@ fn handle_ndv_for_special_indexes<S>(
     concurrency: u64,
     cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
-    ndv_jobs: Option<(&dyn crate::real_tikv_analyze::AnalyzeJobLifecycle, &crate::real_tikv_analyze::AnalyzeJobSpec)>,
+    ndv_jobs: Option<(&dyn AnalyzeJobRecorder, &AnalyzeJob)>,
 ) -> Result<Vec<(usize, i64, tidb_stats::FmSketch)>, AnalyzeError>
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
@@ -528,7 +529,7 @@ where
     let jobs = special_indexes
         .iter()
         .map(|(_, index)| {
-            ndv_jobs.map(|(lifecycle, base)| {
+            ndv_jobs.map(|(recorder, base)| {
                 let name = table
                     .indices
                     .iter_deref()
@@ -538,23 +539,17 @@ where
                     })
                     .unwrap_or_default();
                 let auto_analyze = if statement.auto_analyze { "auto " } else { "" };
-                crate::real_tikv_analyze::AnalyzeJobHandle::pending(
-                    lifecycle,
-                    &crate::real_tikv_analyze::AnalyzeJobSpec {
-                        schema: base.schema.clone(),
-                        table: base.table.clone(),
-                        partition: base.partition.clone(),
-                        job_info: format!("{auto_analyze}analyze ndv for index {name}"),
-                    },
-                )
+                let mut job = AnalyzeJob::new(&base.db_name, &base.table_name, &base.partition_name, format!("{auto_analyze}analyze ndv for index {name}"));
+                add_new_analyze_job(recorder, &mut job);
+                job
             })
         })
         .collect::<Vec<_>>();
     let finished = (0..special_indexes.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>();
     let finish = |task: usize, failure: Option<&str>| {
-        if let (Some(job), Some((lifecycle, _))) = (&jobs[task], ndv_jobs) {
+        if let (Some(job), Some((recorder, _))) = (&jobs[task], ndv_jobs) {
             if !finished[task].swap(true, std::sync::atomic::Ordering::SeqCst) {
-                job.finish(lifecycle, failure, crate::real_tikv_analyze::AnalyzeJobKind::Table);
+                recorder.finish_analyze_job(job, failure, JobType::TableAnalysisJob);
             }
         }
     };
@@ -573,8 +568,8 @@ where
             scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                 // Go `subIndexWorkerForNDV`.
                 for task in task_rx.iter() {
-                    if let (Some(job), Some((lifecycle, _))) = (&jobs[task], ndv_jobs) {
-                        job.start(lifecycle);
+                    if let (Some(job), Some((recorder, _))) = (&jobs[task], ndv_jobs) {
+                        recorder.start_analyze_job(job);
                     }
                     let (position, index) = special_indexes[task];
                     let primary = table.is_common_handle

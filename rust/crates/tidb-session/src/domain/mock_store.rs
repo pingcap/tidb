@@ -34,6 +34,8 @@ use crate::domain::unistore_node::{
     unistore_cluster_session_stack_from, BootstrapImage, UnistoreClusterStack,
 };
 use crate::Session;
+use tidb_ddl::embedded_store::MockOptions;
+use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta};
 
 /// Go `mockstore.NewMockStore` + `session.BootstrapSession`: one embedded
 /// store and the domain booted over it.
@@ -111,8 +113,14 @@ impl MockStoreDomain {
         let mut config=testkit_config()?;
         config.global_config.keyspace_name=keyspace.to_owned();
         let users=Arc::new(users);
-        let meta=tikv_client::proto::keyspacepb::KeyspaceMeta {keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)),name:keyspace.into(),..Default::default()};
-        let mut stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,mock_tiflash,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
+        let meta = KeyspaceMeta {
+            keyspace: Some(keyspace_meta::Keyspace::Id(id)),
+            name: keyspace.into(),
+            ..Default::default()
+        };
+        let options = MockOptions::default().with_mock_tiflash(mock_tiflash).with_current_keyspace_meta(Some(meta));
+        let mut stack = unistore_cluster_session_stack_from(&config, &users, None, None, None, &options)
+            .map_err(|error| format!("unistore stack: {error:?}"))?;
         // Go's bootstrap runs `InitDistTaskLoop`. In a user keyspace that
         // only installs the DXF service task manager over the SYSTEM
         // keyspace's pool (`GetKSSessPool(SYSTEM)`, resolved through
@@ -140,12 +148,18 @@ impl MockStoreDomain {
             None => ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
                 .map_err(|error| format!("configured user store: {error:?}"))?,
         });
-        Self::boot(config, users, 0)
+        Self::boot(config, users, &MockOptions::default())
     }
 
     /// Go `testkit.CreateMockStoreAndDomainWithSchemaLease(t, lease)`:
     /// [`Self::create`] booted with `lease` as its schema lease.
     pub fn create_with_schema_lease(lease: std::time::Duration) -> Result<Arc<Self>, String> {
+        Self::create_with_options(lease, &MockOptions::default())
+    }
+
+    /// Go `mockstore.NewMockStore(options...)` and the bootstrap a test runs
+    /// on it with `lease` as the schema lease.
+    pub fn create_with_options(lease: std::time::Duration, options: &MockOptions) -> Result<Arc<Self>, String> {
         let mut config = testkit_config()?;
         config.global_config.lease = format!("{}ms", lease.as_millis());
         config.schema_lease = lease;
@@ -153,7 +167,7 @@ impl MockStoreDomain {
             ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
                 .map_err(|error| format!("configured user store: {error:?}"))?,
         );
-        Self::boot(config, users, 0)
+        Self::boot(config, users, options)
     }
 
     /// Go `CreateMockStore(t, mockstore.WithMockTiFlash(nodes))`: [`Self::create`]
@@ -163,14 +177,20 @@ impl MockStoreDomain {
             ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
                 .map_err(|error| format!("configured user store: {error:?}"))?,
         );
-        Self::boot(testkit_config()?, users, nodes)
+        Self::boot(testkit_config()?, users, &MockOptions::default().with_mock_tiflash(nodes))
     }
 
     /// [`Self::create`] whose node authenticates and keeps its accounts in
     /// `users`, as a server boots over its configured user store: what a
     /// wire-protocol test serves its connections from.
     pub fn create_with_users(users: Arc<ConfiguredUserStore>) -> Result<Arc<Self>, String> {
-        Self::boot(testkit_config()?, users, 0)
+        Self::boot(testkit_config()?, users, &MockOptions::default())
+    }
+
+    /// The booted store and its domain.
+    #[must_use]
+    pub fn stack(&self) -> &UnistoreClusterStack {
+        &self.stack
     }
 
     /// Go `StatsHandle().InitStatsDone`.
@@ -189,12 +209,12 @@ impl MockStoreDomain {
     fn boot(
         config: NodeConfig,
         users: Arc<ConfiguredUserStore>,
-        mock_tiflash: usize,
+        options: &MockOptions,
     ) -> Result<Arc<Self>, String> {
         // The fixture's accounts, taken before the node's privilege loop
         // replaces `users`' table with the store's.
         let accounts = tidb_privilege::load::cluster_image_from_registry(&users.accounts());
-        let mut stack = unistore_cluster_session_stack_for_test(&config, &users, mock_tiflash)?;
+        let mut stack = unistore_cluster_session_stack_for_test(&config, &users, options)?;
         // A node's accounts are its store's `mysql.user`: the fixture's are
         // made the store's own, as Go's tests run `CREATE USER`.
         super::cluster_session_node::provision_accounts(&stack.factory, &accounts)?;
@@ -363,11 +383,35 @@ pub(crate) fn bootstrap_image(
 pub fn unistore_cluster_session_stack_for_test(
     config: &NodeConfig,
     users: &Arc<ConfiguredUserStore>,
-    mock_tiflash: usize,
+    options: &MockOptions,
 ) -> Result<UnistoreClusterStack, String> {
-    let image = bootstrap_image(&config.cluster_security)?;
-    unistore_cluster_session_stack_from(config, users, None, None, image.as_deref(), mock_tiflash)
+    // The image holds the default keyspace's keys.
+    let keyspace = |options: &MockOptions| options.current_keyspace_meta().map(KeyspaceMeta::get_id);
+    let image = if keyspace(options) == keyspace(&MockOptions::default()) {
+        bootstrap_image(&config.cluster_security)?
+    } else {
+        None
+    };
+    unistore_cluster_session_stack_from(config, users, None, None, image.as_deref(), options)
         .map_err(|error| format!("unistore stack: {error:?}"))
+}
+
+/// [`unistore_cluster_session_stack_for_test`] of a default node, whose
+/// `root` has no password.
+pub fn unistore_stack_for_test() -> UnistoreClusterStack {
+    let config = NodeConfig::with_defaults(
+        |config| {
+            config.store = tidb_config::store::StoreType("unistore".to_owned());
+            config.port = 0;
+        },
+        NodeOptions::default(),
+    )
+    .expect("node config");
+    let users = Arc::new(
+        ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
+            .expect("configured user store"),
+    );
+    unistore_cluster_session_stack_for_test(&config, &users, &MockOptions::default()).expect("unistore stack")
 }
 
 /// `<test binary>.<identity>.bootstrap-image`, or `None` when the binary
@@ -468,7 +512,7 @@ impl NodeConn {
     }
 
     /// Go `dom.DDL()` of this mock store's domain.
-    pub(crate) fn ddl(&self) -> Arc<dyn tidb_ddl::worker::ClusterDdl> {
+    pub(crate) fn ddl(&self) -> Arc<dyn tidb_ddl::Ddl> {
         Arc::clone(&self.mock_store().stack.factory.ddl)
     }
 
@@ -477,7 +521,7 @@ impl NodeConn {
         Arc::clone(&self.mock_store().stack.mock_region_manager)
     }
 
-    /// The domain and store a GC worker over this mock store runs on (Go
+    /// The store a GC worker over this mock store runs on (Go
     /// `gcworker.NewMockGCWorker(store)`).
     pub(crate) fn gc_worker_parts(&self) -> (Arc<tidb_domain_core::domain::Domain>, tidb_ddl::embedded_store::InProcessOpener) {
         let stack = &self.mock_store().stack;
@@ -629,10 +673,11 @@ mod tests {
         let domain = Arc::downgrade(store.domain());
         drop(store);
         drop(session);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while domain.strong_count() != 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
-        }
-        assert_eq!(domain.strong_count(), 0, "the domain outlived its store");
+        tidb_goruntime::testify::eventuallyf(
+            || domain.strong_count() == 0,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(50),
+            "the domain outlived its store",
+        );
     }
 }

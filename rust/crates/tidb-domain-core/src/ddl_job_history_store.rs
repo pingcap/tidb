@@ -25,7 +25,7 @@ use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::kv_storage::Storage as _;
 
 /// Go `ddl.batchNumHistoryJobs`, the history read's page size.
-const BATCH_NUM_HISTORY_JOBS: i32 = 128;
+const BATCH_NUM_HISTORY_JOBS: usize = 128;
 
 /// Go `ddl`'s job history reader over the cluster's meta and job tables.
 pub struct ClusterDdlJobHistoryStore<S: StoreClient> {
@@ -38,35 +38,29 @@ impl<S: StoreClient> ClusterDdlJobHistoryStore<S> {
     /// A store over `opener`'s transactions and `sess_pool`'s sessions.
     pub fn new(
         opener: Arc<TikvStorage<S>>,
-            sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
+        sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) -> Self {
         Self { opener, sess_pool }
     }
 
-
+    /// Go `GetAllDDLJobs`: `select job_meta from mysql.tidb_ddl_job ... order
+    /// by job_id`.
+    fn get_all_ddl_jobs(&self) -> Result<Vec<Job>, String> {
+        let se = tidb_ddl_build::session_pool::pooled_session(self.sess_pool.as_ref()).map_err(|error| error.message)?;
+        tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(&se.session(), "1 order by job_id").map_err(|error| error.to_string())
+    }
 }
 
 impl<S> tidb_ddl::ddl_history::DdlJobHistoryStore for ClusterDdlJobHistoryStore<S>
 where
     S: StoreClient,
 {
-    fn all_ddl_jobs(&self) -> Result<(Vec<Job>, Vec<Job>), String> {
-        self.ddl_jobs_with_filter(&tidb_ddl::ddl_history::DdlJobsFilter::default())
-    }
-
     fn ddl_jobs_with_filter(
         &self,
         filter: &tidb_ddl::ddl_history::DdlJobsFilter,
+        max_num_jobs: Option<usize>,
     ) -> Result<(Vec<Job>, Vec<Job>), String> {
-        // Go `GetAllDDLJobs`: `select job_meta from mysql.tidb_ddl_job ...
-        // order by job_id`.
-        let running = if filter.skip_running_jobs {
-            Vec::new()
-        } else {
-            let se = tidb_ddl_build::session_pool::pooled_session(self.sess_pool.as_ref()).map_err(|error| error.message)?;
-            tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(&se.session(), "1 order by job_id")
-                .map_err(|error| error.to_string())?
-        };
+        let running = if filter.skip_running_jobs { Vec::new() } else { self.get_all_ddl_jobs()? };
         if filter.skip_history_jobs {
             return Ok((running, Vec::new()));
         }
@@ -79,9 +73,13 @@ where
             )?;
             let mut history = Vec::new();
             loop {
+                let wanted = max_num_jobs.map_or(BATCH_NUM_HISTORY_JOBS, |max| (max - history.len()).min(BATCH_NUM_HISTORY_JOBS));
+                if wanted == 0 {
+                    return Ok(history);
+                }
                 let mut page = Vec::new();
-                iterator.get_last_jobs(BATCH_NUM_HISTORY_JOBS, &mut page)?;
-                let last_page = page.len() < BATCH_NUM_HISTORY_JOBS as usize;
+                iterator.get_last_jobs(wanted as i32, &mut page)?;
+                let last_page = page.len() < wanted;
                 history.extend(page);
                 if last_page {
                     return Ok(history);
@@ -91,6 +89,21 @@ where
         .map_err(|error: tidb_meta::MetaError| error.to_string());
         let _ = transaction.rollback();
         Ok((running, history?))
+    }
+
+    fn iter_all_ddl_jobs(&self, finish_fn: &mut dyn FnMut(&[Job]) -> Result<bool, String>) -> Result<(), String> {
+        if finish_fn(&self.get_all_ddl_jobs()?)? {
+            return Ok(());
+        }
+        let mut transaction = self.opener.begin().map_err(|error| error.to_string())?;
+        let mut finished = Ok(false);
+        let read = tidb_ddl::ddl_history::iter_history_ddl_jobs(&Mutator::new(KvTransaction::new(&mut *transaction)), &mut |jobs| {
+            finished = finish_fn(jobs);
+            !matches!(finished, Ok(false))
+        });
+        let _ = transaction.rollback();
+        read.map_err(|error| error.to_string())?;
+        finished.map(drop)
     }
 
     fn get_ddl_info_with_new_txn(&self) -> Result<tidb_ddl::ddl_history::DdlInfo, String> {

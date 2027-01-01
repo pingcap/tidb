@@ -21,7 +21,7 @@ use tidb_goruntime::sync::{Mutex, RwLock};
 use tidb_dxf::ManagedNode;
 use tidb_log::{Field, Value};
 
-use crate::scheduler::{get_live_exec_ids, ServerInfoSource};
+use crate::scheduler::get_live_exec_ids;
 use crate::{SlotManager, TaskManager};
 
 /// Go `nodesCheckInterval`: the tick of checking the live nodes.
@@ -62,9 +62,9 @@ impl NodeManager {
     /// Go `maintainLiveNodes`: removes the dead nodes from
     /// `dist_framework_meta` (see the task executor's `recoverMetaLoop` for
     /// how a node gets there).
-    pub(crate) fn maintain_live_nodes(&self, ctx: &tidb_gocontext::Context, server_info: &dyn ServerInfoSource, task_mgr: &dyn TaskManager) {
+    pub(crate) fn maintain_live_nodes(&self, ctx: &tidb_gocontext::Context, task_mgr: &dyn TaskManager) {
         // Safe to discard errors since this function can be called at regular intervals.
-        let live_exec_ids = match get_live_exec_ids(server_info) {
+        let live_exec_ids = match get_live_exec_ids() {
             Ok(ids) => ids,
             Err(error) => {
                 self.sample_logger.warn(
@@ -167,7 +167,8 @@ mod tests {
     use tidb_dxf_storage::StorageError;
 
     use super::{filter_by_scope, NodeManager};
-    use crate::mock::{MockServerInfo, MockTaskManager};
+    use crate::mock::MockTaskManager;
+    use crate::scheduler::set_mock_server_info;
     use crate::SlotManager;
 
     fn node(id: &str, cpu_count: isize) -> ManagedNode {
@@ -182,53 +183,58 @@ mod tests {
     #[test]
     fn test_maintain_live_nodes() {
         let mock_task_mgr = MockTaskManager::default();
-        let server_info = MockServerInfo::new(&[":4000"]);
+        let _mocked = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes",
+            "return()",
+        );
+        let store = |ids: &[&str]| set_mock_server_info(ids.iter().map(|id| (*id).to_owned()).collect());
+        store(&[":4000"]);
 
         let node_mgr = NodeManager::new("");
         mock_task_mgr.expect_get_all_nodes(Err(StorageError::Other("mock error".to_owned())));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert!(node_mgr.prev_live_nodes().is_empty());
         mock_task_mgr.assert_satisfied();
         // no change
         mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0)]));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
         // run again, return fast
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
 
         // scale out 1 node
-        server_info.store(&[":4000", ":4001"]);
+        store(&[":4000", ":4001"]);
 
         // fail on clean
         mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0), node(":4001", 0), node(":4002", 0)]));
         mock_task_mgr.expect_delete_dead_nodes(Err(StorageError::Other("mock error".to_owned())));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
         // remove 1 node
         mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0), node(":4001", 0), node(":4002", 0)]));
         mock_task_mgr.expect_delete_dead_nodes(Ok(()));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000", ":4001"]));
         mock_task_mgr.assert_satisfied();
         // run again, return fast
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000", ":4001"]));
         mock_task_mgr.assert_satisfied();
 
         // scale in 1 node
-        server_info.store(&[":4000"]);
+        store(&[":4000"]);
 
         mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0), node(":4001", 0), node(":4002", 0)]));
         mock_task_mgr.expect_delete_dead_nodes(Ok(()));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
         // run again, return fast
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr);
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
     }

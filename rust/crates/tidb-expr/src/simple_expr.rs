@@ -1004,6 +1004,7 @@ pub fn column_infos_2_columns_and_names_with_collate<C: ColumnInfoSource>(
 
 #[cfg(test)]
 mod tests {
+    use crate::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_exprctx::context::NoColumns;
     use tidb_exprctx::SimplePlanColumnIdAllocator;
@@ -1525,27 +1526,10 @@ mod tests {
     /// integer through `SessionVars.SetLastInsertID` and returns it.
     #[test]
     fn info_functions_read_and_record_session_counts() {
-        use tidb_exprctx::context::Columns;
         use crate::expression::Constant;
 
-        struct CountingContext(crate::test_identity::TestSession);
-        impl Columns for CountingContext {
-            fn get(&self, _path: &[tidb_ast::Name]) -> Option<crate::Datum> {
-                None
-            }
-            fn get_optional_prop_provider(
-                &self,
-                key: tidb_exprctx::OptionalEvalPropKey,
-            ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-                self.0.props().get(key)
-            }
-        }
         let session = |prev_affected_rows, prev_last_insert_id| {
-            CountingContext(crate::test_identity::TestSession {
-                prev_affected_rows,
-                prev_last_insert_id,
-                ..Default::default()
-            })
+            crate::test_identity::TestSession { prev_affected_rows, prev_last_insert_id, ..Default::default() }
         };
 
         let row_count_type = FieldType::new(FieldTypeCode::LongLong);
@@ -1560,8 +1544,8 @@ mod tests {
             row_count_type.clone(),
             empty_args.clone(),
         ).unwrap();
-        assert_eq!(node.eval(&session(7, 0), row).unwrap(), crate::Datum::Int(7));
-        assert_eq!(node.eval(&session(0, 0), row).unwrap(), crate::Datum::Int(0));
+        assert_eq!(node.eval(&session(7, 0).context(), row).unwrap(), crate::Datum::Int(7));
+        assert_eq!(node.eval(&session(0, 0).context(), row).unwrap(), crate::Datum::Int(0));
 
         // LAST_INSERT_ID().
         let last_insert_id_type = FieldType::new(FieldTypeCode::LongLong);
@@ -1571,8 +1555,8 @@ mod tests {
             last_insert_id_type.clone(),
             empty_args,
         ).unwrap();
-        assert_eq!(node.eval(&session(0, 5), row).unwrap(), crate::Datum::UInt(5));
-        assert_eq!(node.eval(&session(0, 0), row).unwrap(), crate::Datum::UInt(0));
+        assert_eq!(node.eval(&session(0, 5).context(), row).unwrap(), crate::Datum::UInt(5));
+        assert_eq!(node.eval(&session(0, 0).context(), row).unwrap(), crate::Datum::UInt(0));
 
         // LAST_INSERT_ID(expr): records the integer for the next statement
         // boundary and returns it.
@@ -1587,9 +1571,9 @@ mod tests {
             vec![argument],
         ).unwrap();
         let context = session(0, 0);
-        let value = node.eval(&context, row).unwrap();
+        let value = node.eval(&context.context(), row).unwrap();
         assert_eq!(value, crate::Datum::UInt(42));
-        assert_eq!(context.0.last_insert_id_calls.lock().unwrap().as_slice(), &[42]);
+        assert_eq!(context.last_insert_id_calls.lock().unwrap().as_slice(), &[42]);
     }
 
     /// Go `builtinFormatBytesSig`/`builtinFormatNanoTimeSig`
@@ -1756,12 +1740,7 @@ mod tests {
     }
 
     fn eq(left: Expression, right: Expression) -> Expression {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![left, right],
-        ).unwrap()
+        new_function_with_mock_ctx("eq", vec![left, right])
     }
 
     /// Source: `pkg/expression/util_test.go::BenchmarkExtractColumns`'s

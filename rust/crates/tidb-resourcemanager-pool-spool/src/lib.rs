@@ -363,18 +363,6 @@ fn pool_concurrency_metric() -> &'static GaugeVec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-
-    fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration, interval: Duration) {
-        let deadline = Instant::now() + timeout;
-        while !condition() {
-            assert!(
-                Instant::now() < deadline,
-                "condition was not met before timeout"
-            );
-            tidb_goruntime::proc::sleep(interval);
-        }
-    }
 
     #[test]
     fn test_release_when_running_pool() {
@@ -444,29 +432,17 @@ mod tests {
         for submitter in submitters {
             submitter.join().unwrap();
         }
-        wait_until(
-            || pool.running() == 8,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| pool.running() == 8, Duration::from_secs(1), Duration::from_millis(200));
 
         pool.tune(2);
         for _ in 0..6 {
             release.send(()).unwrap();
         }
-        wait_until(
-            || pool.running() == 2,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| pool.running() == 2, Duration::from_secs(1), Duration::from_millis(200));
         for _ in 0..2 {
             release.send(()).unwrap();
         }
-        wait_until(
-            || pool.running() == 0,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| pool.running() == 0, Duration::from_secs(1), Duration::from_millis(200));
 
         let count = Arc::new(AtomicI32::new(0));
         let functions = TaskChannel::bounded(10);
@@ -478,18 +454,10 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
             }));
         }
-        wait_until(
-            || count.load(Ordering::SeqCst) == 10,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| count.load(Ordering::SeqCst) == 10, Duration::from_secs(1), Duration::from_millis(200));
         assert_eq!(2, pool.running());
         functions.close();
-        wait_until(
-            || pool.running() == 0,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| pool.running() == 0, Duration::from_secs(1), Duration::from_millis(200));
         pool.release_and_wait();
     }
 
@@ -586,34 +554,18 @@ mod tests {
         functions.send(Box::new(move || {
             let _ = ready.send(());
         }));
-        wait_until(
-            || ready_receiver.try_recv().is_ok(),
-            Duration::from_secs(1),
-            Duration::from_millis(10),
-        );
+        tidb_goruntime::testify::eventually(|| ready_receiver.try_recv().is_ok(), Duration::from_secs(1), Duration::from_millis(10));
         assert_eq!(1, pool.running());
 
         pool.tune(2);
         tidb_goruntime::proc::sleep(Duration::from_micros(100));
         assert_eq!(2, pool.running());
         pool.tune(3);
-        wait_until(
-            || pool.running() == 3,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| pool.running() == 3, Duration::from_secs(1), Duration::from_millis(200));
         pool.tune(2);
-        wait_until(
-            || pool.running() == 2,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| pool.running() == 2, Duration::from_secs(1), Duration::from_millis(200));
         pool.tune(1);
-        wait_until(
-            || pool.running() == 1,
-            Duration::from_secs(1),
-            Duration::from_millis(200),
-        );
+        tidb_goruntime::testify::eventually(|| pool.running() == 1, Duration::from_secs(1), Duration::from_millis(200));
         functions.close();
         pool.release_and_wait();
     }

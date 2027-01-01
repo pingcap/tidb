@@ -2730,11 +2730,7 @@ fn test_statements_interrupted_on_disconnect() {
             }
             raw.shutdown(std::net::Shutdown::Both).unwrap();
             recv.recv_timeout(std::time::Duration::from_secs(5)).expect("client did not fail after disconnect");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while admin.must_query(&format!("select count(*) from information_schema.processlist where id = {id}"))[0][0] != "0" {
-                assert!(std::time::Instant::now() < deadline, "{name}: disconnected session retained");
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
-            }
+            tidb_goruntime::testify::eventuallyf(|| admin.must_query(&format!("select count(*) from information_schema.processlist where id = {id}"))[0][0] == "0", std::time::Duration::from_secs(5), std::time::Duration::from_millis(50), format_args!("{name}: disconnected session retained"));
             admin.must_exec("set innodb_lock_wait_timeout = 5");
             admin.must_exec(&format!("update {table} set v = v + 1 where id = 1"));
             admin.check(&format!("select sum(if(id=1,v,0)), sum(if(id=2,v,0)), sum(if(id=3,v,0)) from {table}"), &["1 0 0"]);

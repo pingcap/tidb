@@ -6,7 +6,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_lines as strings;
+use crate::support::text_lines as strings;
 
 #[test]
 fn ttl_markers_round_trip() {

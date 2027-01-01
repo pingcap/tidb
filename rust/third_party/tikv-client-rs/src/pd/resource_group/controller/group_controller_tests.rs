@@ -13,7 +13,8 @@ use super::config::{
     default_ru_config, DEFAULT_AVG_BATCH_PROPORTION, DEFAULT_TARGET_PERIOD,
     EXTENDED_REPORTING_PERIOD_FACTOR,
 };
-use super::context::Context;
+use crate::async_util::Cancellation;
+use crate::context::Context;
 use super::global_controller::{SelectType, BIG_REQUEST_THRESHOLD};
 use super::group_controller::{
     init_counter_notify, init_metrics, new_group_cost_controller,
@@ -210,7 +211,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestRequestAn
     for (idx, (req, resp)) in test_cases.iter().enumerate() {
         let case_num = format!("case {idx}");
         let (consumption, _, _, priority) = gc
-            .on_request_wait_impl(&Context::todo(), req)
+            .on_request_wait_impl(&Context::background(), req)
             .await
             .expect(&case_num);
         assert_eq!(priority, gc.get_meta().priority);
@@ -277,7 +278,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestOnRespons
     };
 
     let (consumption, wait_time) = gc
-        .on_response_wait_impl(&Context::todo(), &req, &resp)
+        .on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     assert_eq!(wait_time, Duration::ZERO);
@@ -305,7 +306,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestOnRespons
     );
 
     let (consumption, wait_time) = gc
-        .on_response_wait_impl(&Context::todo(), &req, &resp)
+        .on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     assert_ne!(wait_time, Duration::ZERO);
@@ -323,7 +324,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestOnRespons
     let samples_before = histogram_sample_count(&gc.metrics.successful_request_duration);
     let (_, wait_time) = gc
         .on_response_wait_impl(
-            &Context::todo(),
+            &Context::background(),
             &TestRequestInfo {
                 is_write: false,
                 ..TestRequestInfo::default()
@@ -415,7 +416,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
     };
 
     let (token_delta, _, _, _) = gc
-        .on_request_wait_impl(&Context::todo(), &req)
+        .on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
 
@@ -462,7 +463,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
         ..TestResponseInfo::default()
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     gc.update_run_state();
@@ -471,7 +472,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
     gc.handle_token_bucket_response(&TokenBucketResponse::default());
 
     let (token_settlement, _) = gc
-        .on_response_wait_impl(&Context::todo(), &req, &resp)
+        .on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     let expected_token_settlement =
@@ -571,13 +572,13 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
         ..TestResponseInfo::default()
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     let tokens_after_pre_charge = available_tokens(&gc);
 
     let samples_before = histogram_sample_count(&gc.metrics.successful_request_duration);
-    gc.on_response_wait_impl(&Context::todo(), &req, &resp)
+    gc.on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     let tokens_after_settlement = available_tokens(&gc);
@@ -633,12 +634,12 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
         ..TestResponseInfo::default()
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     let tokens_after_pre_charge = available_tokens(&gc);
 
-    gc.on_response_wait_impl(&Context::todo(), &req, &resp)
+    gc.on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     let tokens_after_settlement = available_tokens(&gc);
@@ -726,7 +727,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestOnRespons
         ..TestResponseInfo::default()
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     let tokens_after_pre_charge = available_tokens(&gc);
@@ -762,7 +763,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestNegativeP
         ..TestResponseInfo::default()
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     gc.update_run_state();
@@ -771,7 +772,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestNegativeP
     gc.handle_token_bucket_response(&TokenBucketResponse::default());
 
     let (settlement_delta, _) = gc
-        .on_response_wait_impl(&Context::todo(), &req, &resp)
+        .on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     gc.run.lock().unwrap().last_request_time = Instant::now() - DEFAULT_TARGET_PERIOD;
@@ -811,12 +812,12 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
         succeed: false,
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     let tokens_after_pre_charge = available_tokens(&gc);
 
-    gc.on_response_wait_impl(&Context::todo(), &req, &resp)
+    gc.on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     let tokens_after_settlement = available_tokens(&gc);
@@ -854,13 +855,13 @@ async fn source_go_resource_group_controller_group_controller_test_TestFailedWri
         ..TestResponseInfo::default()
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     let tokens_after_reservation = available_tokens(&gc);
 
     let (refund_delta, _) = gc
-        .on_response_wait_impl(&Context::todo(), &req, &resp)
+        .on_response_wait_impl(&Context::background(), &req, &resp)
         .await
         .unwrap();
     assert!(refund_delta.w_r_u < 0.0);
@@ -894,7 +895,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestFailedWri
         ..TestResponseInfo::default()
     };
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     let tokens_after_reservation = available_tokens(&gc);
@@ -936,7 +937,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestNonCopPre
     let actual_before = counter_value(&gc.metrics.actual_bytes_counter);
     let no_precharge_before = counter_value(&gc.metrics.no_precharge_counter);
     let (delta, _, _, _) = gc
-        .on_request_wait_impl(&Context::todo(), &req)
+        .on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
     let cfg = default_ru_config();
@@ -1053,7 +1054,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestCopReadNo
     let counter_before = counter_value(&gc.metrics.no_precharge_counter);
     let residual_samples_before = histogram_sample_count(&gc.metrics.prediction_residual_bytes);
 
-    gc.on_request_wait_impl(&Context::todo(), &non_cop)
+    gc.on_request_wait_impl(&Context::background(), &non_cop)
         .await
         .unwrap();
     gc.on_response_impl(&non_cop, &resp).unwrap();
@@ -1069,7 +1070,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestCopReadNo
         "non-cop reads must not be included in paging prediction residuals"
     );
 
-    gc.on_request_wait_impl(&Context::todo(), &cop)
+    gc.on_request_wait_impl(&Context::background(), &cop)
         .await
         .unwrap();
     assert_in_delta(
@@ -1113,7 +1114,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestCopReadNo
     let counter_before = counter_value(&gc.metrics.no_precharge_counter);
     let residual_samples_before = histogram_sample_count(&gc.metrics.prediction_residual_bytes);
 
-    gc.on_request_wait_impl(&Context::todo(), &req)
+    gc.on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap();
 
@@ -1184,7 +1185,8 @@ async fn source_go_resource_group_controller_group_controller_test_TestHandleTok
         .unwrap()
         .arm(Instant::now() + Duration::from_secs(3600), 1.0);
 
-    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let cancel = Cancellation::default();
+    let ctx = Context::background().with_cancellation(cancel.clone());
     let done = {
         let gc = gc.clone();
         tokio::spawn(async move { gc.handle_token_bucket_update_event(ctx).await })
@@ -1221,7 +1223,8 @@ async fn source_go_resource_group_controller_group_controller_test_TestHandleTok
         .unwrap()
         .arm(Instant::now() + Duration::from_millis(10), threshold);
 
-    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let cancel = Cancellation::default();
+    let ctx = Context::background().with_cancellation(cancel.clone());
     let done = {
         let gc = gc.clone();
         tokio::spawn(async move { gc.handle_token_bucket_update_event(ctx).await })
@@ -1262,7 +1265,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestResourceG
     };
     // The group is throttled.
     let error = gc
-        .on_request_wait_impl(&Context::todo(), &req)
+        .on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap_err();
     assert!(is_throttled_error(&error), "{error}");
@@ -1286,7 +1289,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
 
     let before = counter_value(&gc.metrics.precharge_counter);
     let error = gc
-        .on_request_wait_impl(&Context::todo(), &req)
+        .on_request_wait_impl(&Context::background(), &req)
         .await
         .unwrap_err();
     assert!(is_throttled_error(&error), "{error}");
@@ -1466,7 +1469,8 @@ async fn source_go_resource_group_controller_group_controller_test_TestAcquireTo
 
     // A reserves with a delay and parks at the hook; only A reaches it, the
     // debt-allowed sibling B never enters wait_reservations.
-    let (ctx_a, cancel_a) = Context::with_cancel(&Context::background());
+    let cancel_a = Cancellation::default();
+    let ctx_a = Context::background().with_cancellation(cancel_a.clone());
     let (result_tx, mut result_rx) = mpsc::channel(1);
     {
         let gc = gc.clone();
@@ -1539,7 +1543,7 @@ fn threads_count_a_groups_consumption_and_penalties_apart() {
     };
     let run = |gc: &GroupCostController, store_id| {
         let request = request(store_id);
-        let (_, penalty, _, _) = futures::executor::block_on(gc.on_request_wait_impl(&Context::todo(), &request)).unwrap();
+        let (_, penalty, _, _) = futures::executor::block_on(gc.on_request_wait_impl(&Context::background(), &request)).unwrap();
         gc.on_response_impl(&request, &response).unwrap();
         penalty.r_r_u
     };

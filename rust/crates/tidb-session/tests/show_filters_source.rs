@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::text_rows as strings;
+use crate::support::text_list as strings;
 
 fn setup(session: &mut Session) {
     session.run("create database zzz_alpha").unwrap();

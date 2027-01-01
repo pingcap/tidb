@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tidb_goruntime::chan::Receiver;
 use tidb_timer::go_time::GoTime;
@@ -45,21 +45,9 @@ pub(crate) fn install_mock_time_for_test() -> (Arc<MockTimeModule>, MockTimeGuar
     (module, guard)
 }
 
-/// Go `require.Eventually` on wall time.
-pub(crate) fn eventually(mut cond: impl FnMut() -> bool, wait: Duration, tick: Duration) {
-    let deadline = Instant::now() + wait;
-    loop {
-        if cond() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "condition never satisfied");
-        tidb_goruntime::proc::sleep(tick);
-    }
-}
-
 /// Go `waitForCount`.
 pub(crate) fn wait_for_count(get: impl Fn() -> i64, want: i64) {
-    eventually(|| get() == want, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| get() == want, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
 }
 
 /// Go `waitForSignal` (the package clock's timeout).

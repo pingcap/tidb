@@ -1781,3 +1781,43 @@ fn a_prepared_statement_without_a_plan_binds_its_parameters() {
     };
     assert_eq!(rows, vec![vec![Datum::Int(10), Datum::Int(1), Datum::UInt(1)]]);
 }
+
+/// Go `SessionVars.GetMaxExecutionTime`: `max_execution_time` limits a SELECT
+/// alone. Every statement here plans past the limit.
+#[test]
+fn max_execution_time_limits_no_statement_but_select() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT)").unwrap();
+    session.run("INSERT INTO t VALUES (1, 10)").unwrap();
+    session.run("SET max_execution_time = 1").unwrap();
+    let _slow_plan = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile",
+        "sleep(20)",
+    );
+    let limited = |error: Option<DriverError>| match error {
+        None => false,
+        Some(DriverError::Mysql(error)) if error.code == 3024 => true,
+        Some(error) => panic!("{error:?}"),
+    };
+    let mut answers = Vec::new();
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT a FROM t UNION SELECT b FROM t",
+        "SHOW TABLES",
+        "SHOW TABLES WHERE 1 = 1",
+        "SHOW VARIABLES LIKE 'max_exec%'",
+        "DO (SELECT b FROM t WHERE a = 1)",
+        "SET @a = (SELECT b FROM t WHERE a = 1)",
+        "UPDATE t SET b = 1",
+        "EXPLAIN ANALYZE UPDATE t SET b = 1",
+    ] {
+        let text = limited(session.run(sql).err());
+        let prepared = limited(session.run_with_params(sql, &[]).err());
+        answers.push((sql, text, prepared));
+    }
+    let limits: Vec<_> = answers.iter().filter(|(_, text, prepared)| *text || *prepared).copied().collect();
+    assert_eq!(
+        limits,
+        [("SELECT * FROM t", true, true), ("SELECT a FROM t UNION SELECT b FROM t", true, true)]
+    );
+}

@@ -2524,10 +2524,7 @@ mod mpp_read_batch_tests {
             let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
             let attempts = fixture.attempts.clone();
             let thread = std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(1);
-                while attempts.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-                    tidb_goruntime::proc::sleep(Duration::from_millis(1));
-                }
+                tidb_goruntime::testify::eventually(|| attempts.load(Ordering::SeqCst) != 0, Duration::from_secs(1), Duration::from_millis(1));
                 tidb_goruntime::proc::sleep(Duration::from_millis(10));
                 // Go: the coordinator's `cancelFunc` after a kill.
                 cancel.cancel();

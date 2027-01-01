@@ -44,12 +44,6 @@ pub enum PlacementErrorKind {
     InvalidBundleId,
     /// Go `ErrInvalidBundleIDFormat`.
     InvalidBundleIdFormat,
-    /// Go `ErrLeaderReplicasMustOne`.
-    LeaderReplicasMustOne,
-    /// Go `ErrMissingRoleField`.
-    MissingRoleField,
-    /// Go `ErrNoRulesToDrop`.
-    NoRulesToDrop,
     /// Go `ErrInvalidPlacementOptions`.
     InvalidPlacementOptions,
     /// Go `ErrInvalidConstraintsMappingWrongSeparator`.
@@ -78,9 +72,6 @@ impl PlacementErrorKind {
             Self::InvalidConstraintsReplicas => "label constraints with invalid REPLICAS",
             Self::InvalidBundleId => "invalid bundle ID",
             Self::InvalidBundleIdFormat => "invalid bundle ID format",
-            Self::LeaderReplicasMustOne => "REPLICAS must be 1 if ROLE=leader",
-            Self::MissingRoleField => "the ROLE field is not specified",
-            Self::NoRulesToDrop => "no rule of such role to drop",
             Self::InvalidPlacementOptions => "invalid placement option",
             Self::InvalidConstraintsMappingWrongSeparator => {
                 "mappings use a colon and space (\u{201c}: \u{201d}) to mark each key/value pair"

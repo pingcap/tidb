@@ -38,20 +38,8 @@ fn hash_agg_wait_releases_sql_worker() {
         fn close(&mut self) -> Result<(), ExecError> {
             self.0.close()
         }
-        fn schema(&self) -> &Schema {
-            self.0.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.0.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.0.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.0.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.0.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            self.0.base()
         }
     }
     let (done, result) = mpsc::channel();

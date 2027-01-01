@@ -17,6 +17,8 @@
 //! disclose them in its warnings and errors.
 
 use super::*;
+use super::sql_kit::login;
+use super::table_mode::{run, text};
 
 /// Go `maskingDiagnostics`: the error a client receives, followed by the
 /// warnings of the statement, as `Level code (state): message`.
@@ -24,7 +26,7 @@ fn diagnostics(session: &mut Session, sql: &str) -> Vec<String> {
     use crate::domain::resultset_source::ResultSetSource;
     let mut out = Vec::new();
     let error = |code: u16, message: &str| {
-        format!("Error {code} ({}): {message}", tidb_mysql::errors::state::mysql_state(code))
+        format!("Error {code} ({}): {message}", tidb_mysql::errors::mysql_state(code))
     };
     // The connection parses each command at a statement boundary (Go's
     // `ResetContextOfStmt` for every statement, COMMIT included).
@@ -63,39 +65,11 @@ fn diagnostics(session: &mut Session, sql: &str) -> Vec<String> {
             "{} {} ({}): {}",
             row[0],
             code,
-            tidb_mysql::errors::state::mysql_state(code),
+            tidb_mysql::errors::mysql_state(code),
             row[2]
         ));
     }
     out
-}
-
-fn run(session: &mut Session, sql: &str) {
-    assert_eq!(super::table_mode::refusal(session, sql), None, "{sql}");
-}
-
-fn text(session: &mut Session, sql: &str) -> Vec<String> {
-    displayed(rows(session, sql))
-        .into_iter()
-        .map(|row| row.join(" "))
-        .collect()
-}
-
-fn login(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, user: &str, connection_id: u64) -> Session {
-    let identity = users
-        .authenticate_native(
-            user,
-            "127.0.0.1",
-            &super::super::node_fixture::SALT,
-            &super::super::node_fixture::scramble(b"pw", &super::super::node_fixture::SALT),
-        )
-        .unwrap_or_else(|_| panic!("{user} logs in"));
-    let mut session = stack
-        .factory
-        .open_session(super::super::node_fixture::session_context_with_identity(connection_id, identity))
-        .unwrap();
-    rows(&mut session, "USE test");
-    session
 }
 
 /// Go `prepareMaskingDiagnostics`.

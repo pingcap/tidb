@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::nullable_integer_rows as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn uservar_assigns_in_update_set() {

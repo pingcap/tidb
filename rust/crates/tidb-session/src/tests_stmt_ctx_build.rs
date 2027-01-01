@@ -439,7 +439,12 @@ fn coprocessor_read_policy_retains_settings_and_hint_deadline() {
         .unwrap();
     session.run("SET tikv_client_read_timeout = 731").unwrap();
     session.run("SET max_execution_time = 919").unwrap();
-    let retained = session.statement_context(false);
+    // The SET that ran last is no SELECT, and neither is a SHOW.
+    assert_eq!(session.statement_context(false).max_execution_time_ms(), 0);
+    let show = session.parse("SHOW TABLES").unwrap();
+    assert_eq!(session.statement_context_for_stmt(&show, false).max_execution_time_ms(), 0);
+    let select = session.parse("SELECT 1").unwrap();
+    let retained = session.statement_context_for_stmt(&select, false);
     assert_eq!(
         retained.coprocessor_read_policy().closest_read_threshold,
         8193
@@ -484,7 +489,7 @@ fn coprocessor_read_policy_retains_settings_and_hint_deadline() {
     assert_eq!(initial.coprocessor_read_policy(), &Default::default());
     session.stmt_hints.has_max_execution_time = true;
     session.stmt_hints.max_execution_time = 17;
-    assert_eq!(session.statement_context(false).max_execution_time_ms(), 17);
+    assert_eq!(session.statement_context_for_stmt(&select, false).max_execution_time_ms(), 17);
     assert_eq!(session.statement_context(true).max_execution_time_ms(), 0);
 }
 
@@ -588,7 +593,7 @@ fn a_text_statements_kept_brief_plan_holds_no_statement_observation() {
     for sql in ["SELECT c1 FROM kept_brief WHERE c1 = 1", "SELECT * FROM kept_brief WHERE id = 1"] {
         session.run(sql).unwrap();
         assert!(
-            !session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty(),
+            !session.process_plan_info.lock().unwrap().published.brief_binary_plan.is_empty(),
             "{sql}: the process row keeps its brief plan"
         );
         let spent = session.statement_handles.spent_observation.as_ref().unwrap();

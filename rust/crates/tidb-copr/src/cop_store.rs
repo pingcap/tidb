@@ -26,7 +26,7 @@ use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::lock::LockRecoveryResult;
 use tikv_client::{RegionWithLeader, SendReqOptions, SentRequest};
 
-use crate::coprocessor_request::CoprocessorRequestEnvelope;
+use crate::coprocessor_request::CopRequest;
 
 /// One task's `Backoffer` (Go `bo`), shared with the store's sender and lock
 /// resolver.
@@ -56,7 +56,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
     fn send(
         &self,
         backoffer: &CopBackoffer,
-        request: &CoprocessorRequestEnvelope,
+        request: CopRequest,
         context: tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
@@ -101,9 +101,7 @@ pub trait NativeCopStore: Send + Sync + 'static {
 
     /// Go `RegionCache.OnBucketVersionNotMatch(ctx, version, keys)`: the
     /// region's buckets are those TiKV reports, unless newer ones are cached.
-    fn on_bucket_version_not_match(&self, region: (u64, u64, u64), version: u64, keys: Vec<Vec<u8>>) {
-        let _ = (region, version, keys);
-    }
+    fn on_bucket_version_not_match(&self, region: (u64, u64, u64), version: u64, keys: Vec<Vec<u8>>);
 
     /// Go `RegionCache.InvalidateCachedRegion(region)`.
     fn invalidate_region(&self, region: (u64, u64, u64));
@@ -218,14 +216,14 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     fn send(
         &self,
         backoffer: &CopBackoffer,
-        request: &CoprocessorRequestEnvelope,
+        request: CopRequest,
         context: tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
         timeout: Duration,
         kv_context: &tidb_kv::StatementKvContext,
         options: SendReqOptions,
     ) -> SentRequest<CoprocessorResponse> {
-        let mut request = request.to_proto_for_keyspace(self.store().keyspace());
+        let mut request = request.into_pb_for_keyspace(self.store().keyspace());
         request.context = Some(context);
         let region = tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2);
         let store = self.store();

@@ -271,41 +271,6 @@ impl Index {
             .map(|position| self.prefix_length(position))
             .collect()
     }
-
-    /// Go `IndexInfo.HasPrefixIndex`: any key part stores less than its whole
-    /// column.
-    ///
-    /// Go consults this to REFUSE a plan shape outright -- `PointGetPlan`
-    /// declines such an index (`pkg/planner/core/point_get_plan.go`), because
-    /// an entry found by a prefix does not prove the row matches.
-    #[must_use]
-    pub fn has_prefix_index(&self) -> bool {
-        self.prefix_lengths()
-            .iter()
-            .any(|length| *length != UNSPECIFIED_LENGTH)
-    }
-
-    /// Whether this index stores enough of the column at `offset` to ANSWER a
-    /// read of it, which is Go's `isIndexColsCoveringCol`
-    /// (`pkg/planner/core/operator/logicalop/logical_datasource.go`): the key
-    /// part must have no declared length, or a length that already reaches
-    /// the column's own `Flen`.
-    ///
-    /// `column_flen` is the indexed column's `FieldType::flen`. A key part
-    /// that stores less than that holds a CUT value, and answering from it
-    /// returns `'abc'` where the row holds `'abcdef'`.
-    #[must_use]
-    pub fn covers(&self, offset: usize, column_flen: i64) -> bool {
-        self.column_offsets
-            .iter()
-            .enumerate()
-            .any(|(position, indexed)| {
-                *indexed == offset && {
-                    let length = self.prefix_length(position);
-                    length == UNSPECIFIED_LENGTH || length == column_flen
-                }
-            })
-    }
 }
 
 /// A column of a [`TableCommon`]: Go's `table.Column`, whose `ColumnInfo` is

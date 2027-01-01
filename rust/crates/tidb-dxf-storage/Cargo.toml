@@ -13,11 +13,12 @@ workspace = true
 [features]
 # Test-only fault injection: Go's `failpoint.Inject`s.
 failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
+# Go `pkg/domain/sqlsvrapi/mock` for other packages' tests.
+mock = ["dep:tidb-owner", "dep:tidb-variable"]
 
 [dependencies]
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-meta = { path = "../tidb-meta" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 chrono.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
@@ -40,6 +41,8 @@ tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-model = { path = "../tidb-model" }
+tidb-owner = { path = "../tidb-owner", optional = true }
+tidb-variable = { path = "../tidb-variable", optional = true }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
@@ -49,12 +52,15 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
-tidb-dxf-storage = { path = ".", features = ["failpoints"] }
+tidb-dxf-storage = { path = ".", features = ["failpoints", "mock"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
+tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
+tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
@@ -67,7 +73,9 @@ tidb-sem-v2 = { path = "../tidb-sem-v2", features = ["intest"] }
 tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
 tidb-sessionstates = { path = "../tidb-sessionstates", features = ["failpoints"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }
+tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }

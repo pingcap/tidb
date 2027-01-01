@@ -21,7 +21,7 @@
 use tidb_jemalloc as _;
 
 use tidb_proto::{coprocessor, errorpb, metapb};
-use tidb_unistore_kverrors::KvError;
+use tidb_proto::kvrpcpb::KvPair;
 
 /// Go `LocateExtraRegionResult`: the result of `LocateExtraRegion`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,22 +64,6 @@ pub trait ExtraDbReaderProvider {
         &'s self,
         ctx: &GetExtraDbReaderContext,
     ) -> Result<Box<dyn DbReader + 's>, errorpb::Error>;
-}
-
-/// One `kvrpcpb.KvPair` reduced to what this slice produces: a key with a
-/// value, or a key with the blocking lock as its error.
-#[derive(Clone, Debug, PartialEq)]
-pub struct KvPair {
-    /// The key.
-    pub key: Vec<u8>,
-    /// The committed value; empty when `error` carries the answer.
-    pub value: Vec<u8>,
-    /// Go `Error *kvrpcpb.KeyError`, carried as the store error it converts
-    /// from — a blocking lock under SI, an `RcCheckTs` conflict otherwise.
-    pub error: Option<Box<KvError>>,
-    /// The version's commit ts, answered only when the request sets
-    /// `NeedCommitTs` (Go `requestCtx.returnCommitTS`).
-    pub commit_ts: u64,
 }
 
 /// Go `dbreader.DBReader` as the coprocessor reads through it: the committed

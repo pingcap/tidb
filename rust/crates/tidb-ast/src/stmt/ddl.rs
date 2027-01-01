@@ -187,8 +187,6 @@ pub enum DdlStmt {
     CreateTable(Box<CreateTableStmt>),
     /// A `CREATE [OR REPLACE] VIEW` statement.
     CreateView(Box<CreateViewStmt>),
-    /// An `ALTER VIEW` statement.
-    AlterView(Box<crate::ddl::AlterViewStmt>),
     /// A standalone `CREATE [UNIQUE] INDEX` statement.
     CreateIndex(Box<CreateIndexStmt>),
     /// A standalone `DROP INDEX` statement.
@@ -453,7 +451,6 @@ impl DdlStmt {
         match self {
             Self::CreateTable(table) => table.restore_into_with_context(out, context),
             Self::CreateView(view) => view.restore_into(out, context),
-            Self::AlterView(view) => view.restore_into(out, context),
             Self::CreateIndex(index) => index.restore_into_with_context(out, context),
             Self::DropIndex(index) => index.restore_into_with_context(out, context),
             Self::CreateDatabase {
@@ -581,7 +578,6 @@ crate::visitable!(enum DatabaseOption {
 
 crate::visitable!(enum DdlStmt {
     CreateTable(child),
-    AlterView(child),
     CreateView(child),
     CreateIndex(child),
     DropIndex(child),

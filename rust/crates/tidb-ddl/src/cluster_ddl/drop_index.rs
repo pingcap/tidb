@@ -19,7 +19,7 @@
 
 use super::add_index::{waiting_step, action_step, modify_index_args, drop_index_column_flag, get_partition_ids, remove_dependent_hidden_columns, remove_index_info};
 use super::table::{job_args, update_version_and_table_info};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
@@ -44,7 +44,7 @@ fn check_is_drop_primary_key(
     Ok(is_pk)
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.dropIndex`, shared with `DropPrimaryKey`.
     pub(crate) fn drop_index(
         &mut self,

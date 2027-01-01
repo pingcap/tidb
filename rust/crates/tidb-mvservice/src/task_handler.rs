@@ -43,6 +43,12 @@ pub enum MvsError {
     Other(String),
 }
 
+impl From<tidb_syssession::SysSessionError> for MvsError {
+    fn from(error: tidb_syssession::SysSessionError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
 impl std::fmt::Display for MvsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -109,14 +115,14 @@ pub struct MlogAnalyzeTask {
 #[allow(clippy::missing_errors_doc)]
 pub trait MVTaskHandler: Send + Sync {
     /// Go `RefreshMV`.
-    fn refresh_mv(&self, ctx: &Context, pool: &dyn SessionPool, mview_id: i64) -> Result<GoTime, MvsError>;
+    fn refresh_mv(&self, ctx: &Context, pool: &SessionPool, mview_id: i64) -> Result<GoTime, MvsError>;
     /// Go `PurgeMVLog`.
-    fn purge_mv_log(&self, ctx: &Context, pool: &dyn SessionPool, mlog_id: i64) -> Result<GoTime, MvsError>;
+    fn purge_mv_log(&self, ctx: &Context, pool: &SessionPool, mlog_id: i64) -> Result<GoTime, MvsError>;
     /// Go `TryBackoffRefreshManualCancel`.
     fn try_backoff_refresh_manual_cancel(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         mview_id: i64,
         next_refresh: &GoTime,
     ) -> (bool, GoTime, Option<MvsError>);
@@ -124,7 +130,7 @@ pub trait MVTaskHandler: Send + Sync {
     fn try_backoff_purge_manual_cancel(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         mlog_id: i64,
         next_purge: &GoTime,
     ) -> (bool, GoTime, Option<MvsError>);
@@ -132,52 +138,52 @@ pub trait MVTaskHandler: Send + Sync {
     fn sync_mv_refresh_alert_states(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         updated_at: &GoTime,
         states: &[RefreshAlertTask],
     ) -> Result<(), MvsError>;
     /// Go `CleanupStaleMVRefreshAlerts`.
-    fn cleanup_stale_mv_refresh_alerts(&self, ctx: &Context, pool: &dyn SessionPool) -> Result<(), MvsError>;
+    fn cleanup_stale_mv_refresh_alerts(&self, ctx: &Context, pool: &SessionPool) -> Result<(), MvsError>;
     /// Go `LoadAllTiDBMVLogPurge`.
     fn load_all_tidb_mv_log_purge(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
     ) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError>;
     /// Go `LoadAllTiDBMVLogAccumulationTasks`.
     fn load_all_tidb_mv_log_accumulation_tasks(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
     ) -> Result<HashMap<i64, MlogAccumulationTask>, MvsError>;
     /// Go `LoadTiDBMVLogAccumulationRowCounts`.
     fn load_tidb_mv_log_accumulation_row_counts(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         tasks: &HashMap<i64, MlogAccumulationTask>,
     ) -> Result<HashMap<i64, u64>, MvsError>;
     /// Go `LoadAllTiDBMVLogAnalyzeTasks`.
     fn load_all_tidb_mv_log_analyze_tasks(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
     ) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError>;
     /// Go `AnalyzeMVLog`.
-    fn analyze_mv_log(&self, ctx: &Context, pool: &dyn SessionPool, mlog_id: i64) -> Result<(), MvsError>;
+    fn analyze_mv_log(&self, ctx: &Context, pool: &SessionPool, mlog_id: i64) -> Result<(), MvsError>;
     /// Go `LoadAllTiDBMVRefresh`.
     fn load_all_tidb_mv_refresh(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
     ) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError>;
     /// Go `GetCurrentTSO`.
-    fn get_current_tso(&self, ctx: &Context, pool: &dyn SessionPool) -> Result<u64, MvsError>;
+    fn get_current_tso(&self, ctx: &Context, pool: &SessionPool) -> Result<u64, MvsError>;
     /// Go `PurgeMVHistoryBeforeTSO`.
     fn purge_mv_history_before_tso(
         &self,
         ctx: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         current_tso: u64,
         mview_refresh_retention: i64,
         mlog_purge_retention: i64,

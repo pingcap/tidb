@@ -47,6 +47,7 @@ impl RecordedDdlSession {
         // version before every fixture step instead of moving its timestamps.
         if !before.is_empty() {
             let handler = &stack.handler;
+            let keyspace = stack.opener.store().store().keyspace();
             handler
                 .store
                 .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
@@ -54,19 +55,19 @@ impl RecordedDdlSession {
                         .iter()
                         .map(|(key, value)| tidb_proto::KvrpcMutation {
                             op: tidb_proto::KvrpcOp::Put as i32,
-                            key: key.clone(),
+                            key: keyspace.encode_key(key),
                             value: value.clone(),
                             ..Default::default()
                         })
                         .collect(),
-                    primary_lock: before.keys().next().unwrap().clone(),
+                    primary_lock: keyspace.encode_key(before.keys().next().unwrap()),
                     start_version: 1,
                     ..Default::default()
                 })
                 .map_err(error)?;
             handler
                 .store
-                .commit(&before.keys().cloned().collect::<Vec<_>>(), 1, 2)
+                .commit(&before.keys().map(|key| keyspace.encode_key(key)).collect::<Vec<_>>(), 1, 2)
                 .map_err(error)?;
         }
         let pool = super::NodeDdlSessionPool::for_store(

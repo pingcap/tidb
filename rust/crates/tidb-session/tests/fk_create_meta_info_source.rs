@@ -41,45 +41,9 @@
 
 use crate::support::testkit::TestKit;
 use tidb_infoschema::TableEntry;
-
-/// Go `tbl.Meta().ForeignKeys` (the public ones), in the shapes the
-/// assertions read.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-struct ForeignKeyView {
-    version: i64,
-    name: String,
-    cols: Vec<String>,
-    ref_schema: String,
-    ref_table: String,
-    ref_cols: Vec<String>,
-    on_delete: tidb_ast::ReferOptionType,
-    on_update: tidb_ast::ReferOptionType,
-}
-
-fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
-    let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
-    };
-    table
-        .meta()
-        .read()
-        .foreign_keys
-        .iter_deref()
-        .map(|fk| fk.read().clone())
-        .filter(|fk| fk.state == tidb_model::SchemaState::PUBLIC)
-        .map(|fk| ForeignKeyView {
-            version: fk.version,
-            name: fk.name.original().to_owned(),
-            cols: names(fk.cols.snapshot()),
-            ref_schema: fk.ref_schema.original().to_owned(),
-            ref_table: fk.ref_table.original().to_owned(),
-            ref_cols: names(fk.ref_cols.snapshot()),
-            on_delete: fk.on_delete.into(),
-            on_update: fk.on_update.into(),
-        })
-        .collect()
-}
+use crate::support::ForeignKeyView;
+use crate::support::foreign_keys;
+use crate::support::referred_foreign_keys;
 
 /// Go `getTableInfo(t, dom, db, table).ForeignKeys`.
 fn foreign_keys_of(tk: &TestKit, db: &str, table: &str) -> Vec<ForeignKeyView> {
@@ -95,36 +59,6 @@ fn index_names(tk: &TestKit, db: &str, table: &str) -> Vec<String> {
         TableEntry::Kv(table) => table.indexes().iter().map(|index| index.read().name.original().to_owned()).collect(),
         other => panic!("expected a storage-backed table {db}.{table}, got {other:?}"),
     }
-}
-
-/// Go `getTableInfoReferredForeignKeys`: every `(child_db, child_table,
-/// constraint)` in the domain's current schema whose constraint names
-/// `db.table` as its referenced table. Go's registry is populated at DDL
-/// time; this tier's equivalent (the one its own FK checks use) resolves on
-/// demand, so the same query is a scan over the schema's enumeration — which
-/// is sorted, while Go's list is registration-ordered. Every assertion below
-/// only orders children whose two orders coincide, or is order-agnostic.
-fn referred_foreign_keys(tk: &TestKit, db: &str, table: &str) -> Vec<(String, String, ForeignKeyView)> {
-    let catalog = tk.info_schema();
-    let mut found = Vec::new();
-    for child_db in catalog.database_names() {
-        let Some(tables) = catalog.table_names(&child_db) else {
-            continue;
-        };
-        for child_table in tables {
-            let Some(TableEntry::Kv(child)) = catalog.table_in(&child_db, &child_table) else {
-                continue;
-            };
-            for foreign_key in foreign_keys(&child) {
-                if foreign_key.ref_schema.eq_ignore_ascii_case(db)
-                    && foreign_key.ref_table.eq_ignore_ascii_case(table)
-                {
-                    found.push((child_db.clone(), child_table.clone(), foreign_key.clone()));
-                }
-            }
-        }
-    }
-    found
 }
 
 // --- TestCreateTableWithForeignKeyMetaInfo

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The per-statement evaluation context, which is Go's `StatementContext`.
+//! Go `pkg/sessionctx/stmtctx/stmtctx.go`: the per-statement context
+//! (`StatementContext`).
 
 use tidb_exprctx::TruncateFlags as _;
 use tidb_hack::shared::Shared;
@@ -367,14 +368,12 @@ pub trait TxnPlanAdvisor: Send + Sync + std::fmt::Debug {
 
     /// Go `AdviseWarmup`, which `AdviseOptimizeWithPlanAndThenWarmUp` runs
     /// after the advice: the transaction requests its timestamp now.
-    fn advise_warmup(&self) {}
+    fn advise_warmup(&self);
 
     /// Go `ActivateTxn`'s `prepareTxn` -> `sctx.PrepareTSFuture`: a
     /// transaction not yet prepared requests its timestamp, its future
     /// pipelined as `pipelined` answers (asked only then).
-    fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>) {
-        let _ = pipelined;
-    }
+    fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>);
 }
 
 /// Go `ExecStmt.getMaxExecutionTime`'s DML exemptions, decided from the
@@ -672,7 +671,7 @@ impl CachedStmtCtx {
             strict,
             ignore_err,
             strict_sql_mode,
-            StatementClass::Other,
+            StatementClass::Write,
             memory,
             session,
         )
@@ -710,7 +709,7 @@ impl CachedStmtCtx {
                     memory,
                     session,
                 );
-                return StmtContext(arc_data, handles);
+                return StmtContext(arc_data, handles, None);
             }
         }
 
@@ -755,7 +754,7 @@ impl CachedStmtCtx {
         if !matches!(statement_class, StatementClass::Select) {
             data.set_strict_sql_mode(strict_sql_mode);
         }
-        StmtContext(Shared::new(data), handles)
+        StmtContext(Shared::new(data), handles, None)
     }
 }
 
@@ -1111,11 +1110,17 @@ impl StmtCells {
     }
 }
 
-/// The statement's shared data and its handles into the session's observation
-/// of it. Every executor keeps a context, so it is two pointers and a copy
-/// counts two references, however much a statement carries.
+/// The statement's shared data, its handles into the session's observation
+/// of it, and the store its readers use instead of the statement's
+/// ([`StmtContext::statement_read_view`]). Every executor keeps a context, so
+/// it is a few pointers and a copy counts references, however much a
+/// statement carries.
 #[derive(Clone)]
-pub struct StmtContext(Shared<StmtContextData>, Option<Arc<StatementHandles>>);
+pub struct StmtContext(
+    Shared<StmtContextData>,
+    Option<Arc<StatementHandles>>,
+    Option<Arc<dyn tidb_kv::storage::TableStorage>>,
+);
 
 impl Default for StmtContext {
     /// Go `NewStmtCtx`'s error levels, over zero values.
@@ -1127,7 +1132,7 @@ impl Default for StmtContext {
             truncate: levels.get(ErrGroup::Truncate),
             ..StmtContextData::default()
         };
-        Self(Shared::new(data), None)
+        Self(Shared::new(data), None, None)
     }
 }
 
@@ -2890,9 +2895,6 @@ pub struct StmtContextData {
     txn_cached_tables: tidb_tblctx::temporary_table::CachedTables,
     /// Go `sctx.Txn()`, see [`StmtContextSessionState::txn_store`].
     txn_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
-    /// The statement's for-update store while [`Self::txn_store`] is its
-    /// read-timestamp view ([`StmtContext::statement_read_view`]).
-    for_update_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
     /// Go `!SessionVars.InRestrictedSQL && SessionVars.PrimaryKeyRequired`
     /// (`@@sql_require_primary_key`), which `NewMetaBuildContextWithSctx`
     /// hands to DDL as `WithPrimaryKeyRequired`.
@@ -3005,6 +3007,8 @@ pub struct StmtContextData {
     /// keeping `TableIDs`/`IndexNames`/stats.
     publish_brief_binary_plan: bool,
     in_execute: bool,
+    /// Go `StmtCtx.TaskID`.
+    task_id: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`: a cached plan's
     /// normalized form and digest, computed once for the cache entry and
     /// copied onto each hit (`stmtCtx.SetPlanDigest`).
@@ -3264,7 +3268,6 @@ impl StmtContextData {
         self.protected_table_mode = None;
         self.prepared_params = None;
         self.txn_store = None;
-        self.for_update_store = None;
         self.txn_plan_advisor = None;
         self.hypo_indexes = None;
         self.hypo_tiflash_replicas = None;
@@ -3736,6 +3739,14 @@ context_configuration! {
     #[must_use]
     pub fn with_brief_binary_plan(mut self, publish: bool) -> Self {
         self.publish_brief_binary_plan = publish;
+        self
+    }
+
+    /// Go `StmtCtx.TaskID`: the unique ID of the statement's execution, by
+    /// which TiKV schedules its reads.
+    #[must_use]
+    pub fn with_task_id(mut self, task_id: u64) -> Self {
+        self.task_id = task_id;
         self
     }
 
@@ -4489,7 +4500,6 @@ statement_context_fields! {
             txn_temporary_tables: session.txn_temporary_tables,
             txn_cached_tables: session.txn_cached_tables,
             txn_store: session.txn_store,
-            for_update_store: None,
             primary_key_required: false,
             enable_check_constraint: false,
             enable_mview: false,
@@ -4527,6 +4537,7 @@ statement_context_fields! {
             straight_join_order: false,
             publish_brief_binary_plan: true,
             in_execute: false,
+            task_id: 0,
             cached_plan_digest: None,
             rpc_interceptor: Default::default(),
             sequences: session.sequences,
@@ -4550,7 +4561,7 @@ statement_context_fields! {
             always_warn_skip_plan_cache: false,
 
             recycle: RecycleTarget(None),
-            statement_class: StatementClass::Other,
+            statement_class: StatementClass::Write,
             chunk_allocator: None,
             result_write_chunk: None,
     }
@@ -4628,6 +4639,7 @@ impl StmtContext {
                 session,
             )),
             handles,
+            None,
         )
     }
 
@@ -4968,11 +4980,11 @@ impl StmtContext {
 
     /// Go's `Flags.IgnoreZeroInDate` for this statement.
     ///
-    /// A `SELECT` gets the literal `true` its `ResetContextOfStmt` arm
-    /// writes; every other class gets `GetTypeFlagsForInsert`'s mode rule,
-    /// which [`tidb_util::misc::get_type_flags_for_insert`] already owns.
+    /// The SELECT, SHOW, SPLIT and `default` arms of `ResetContextOfStmt`
+    /// write a literal `true`; a write gets `GetTypeFlagsForInsert`'s mode
+    /// rule, which [`tidb_util::misc::get_type_flags_for_insert`] already owns.
     fn ignore_zero_in_date(&self) -> bool {
-        if self.statement_class == StatementClass::Select {
+        if matches!(self.statement_class, StatementClass::Select | StatementClass::Other) {
             return true;
         }
         tidb_util::misc::get_type_flags_for_insert(
@@ -6616,18 +6628,15 @@ impl StmtContext {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Go `SetProcessInfo`: a statement without a plan (a binary
             // protocol EXECUTE's `currentPlan` is nil) keeps the last valid
-            // plan, its brief binary plan and its `RuntimeStatsColl`, so
-            // `EXPLAIN FOR CONNECTION` can still query it.
-            if plan.plan.is_none()
-                && !plan.explain_marker
-                && cell.previous_plan.is_some()
-                && !cell.previous_brief_binary_plan.is_empty()
+            // plan and what renders it, so `EXPLAIN FOR CONNECTION` can still
+            // query it.
+            let last = &cell.previous;
+            if plan.published.plan.is_none()
+                && !plan.published.explain_marker
+                && last.plan.is_some()
+                && (!last.brief_binary_plan.is_empty() || last.plan_explain_rows.as_ref().is_some_and(|rows| !rows.is_empty()))
             {
-                plan.plan = cell.previous_plan.clone();
-                plan.brief_binary_plan = cell.previous_brief_binary_plan.clone();
-                plan.runtime_stats_coll = cell.previous_runtime_stats_coll.clone();
-                plan.stats_info = cell.previous_stats_info.clone();
-                plan.in_execute = cell.previous_in_execute;
+                plan.published = last.clone();
                 plan.plan_retained = true;
             }
             *cell = plan;
@@ -6684,7 +6693,7 @@ impl StmtContext {
     /// place.
     #[must_use]
     pub fn for_deferred_rendering(&self) -> Self {
-        Self(self.0.clone(), None)
+        Self(self.0.clone(), None, None)
     }
 
     /// Records every coprocessor response this statement reads in `stats`
@@ -6740,6 +6749,12 @@ impl StmtContext {
     #[must_use]
     pub fn publishes_brief_binary_plan(&self) -> bool {
         self.publish_brief_binary_plan
+    }
+
+    /// See [`Self::with_task_id`].
+    #[must_use]
+    pub fn task_id(&self) -> u64 {
+        self.task_id
     }
 
     /// Whether this statement is a text `EXECUTE` (see [`Self::with_in_execute`]).
@@ -7702,6 +7717,7 @@ impl StmtContext {
     pub fn snapshot_read_options(&self, avg_row_bytes: f64) -> tidb_kv::SnapshotReadOptions {
         tidb_kv::SnapshotReadOptions {
             rpc_interceptor: self.rpc_interceptor(),
+            task_id: self.task_id,
             is_staleness: self.is_staleness,
             rc_check_ts: self.rc_check_ts,
             weak_consistency: self.weak_consistency,
@@ -8217,50 +8233,51 @@ impl StmtContext {
     /// write through; `None` for a statement no session runs.
     #[must_use]
     pub fn txn_store(&self) -> Option<Arc<dyn tidb_kv::storage::TableStorage>> {
-        self.txn_store.clone()
+        self.readers_store().cloned()
     }
 
     /// [`Self::txn_store`] borrowed, for a caller that only reads through it.
     #[must_use]
     pub fn txn_store_ref(&self) -> Option<&dyn tidb_kv::storage::TableStorage> {
-        self.txn_store.as_deref()
+        self.readers_store().map(|store| &**store)
+    }
+
+    /// The store this context's readers use: its read view, or else the
+    /// statement's own.
+    fn readers_store(&self) -> Option<&Arc<dyn tidb_kv::storage::TableStorage>> {
+        self.2.as_ref().or(self.txn_store.as_ref())
     }
 
     /// Go `executorBuilder.getSnapshot` outside `inSelectLockStmt` (and the
     /// insert / update / delete flags): this statement with its readers on the
     /// read-timestamp view of its store, when the statement reads at two
-    /// timestamps; [`Self::for_update_view`] returns to the for-update store.
+    /// timestamps; [`Self::for_update_view`] returns to the statement's own.
     #[must_use]
     pub fn statement_read_view(&self) -> Option<Self> {
-        let store = self.txn_store.as_ref()?;
-        let view = store.statement_read_view()?;
-        let mut ctx = self.clone();
-        let data = &mut ctx.0;
-        data.for_update_store = data.txn_store.replace(Arc::from(view));
-        Some(ctx)
+        let view = self.readers_store()?.statement_read_view()?;
+        Some(Self(self.0.clone(), self.1.clone(), Some(view)))
     }
 
     /// This statement with its readers on the snapshot it has now, whatever
     /// transaction it goes on in ([`tidb_kv::storage::TableStorage::own_snapshot_view`]).
     #[must_use]
     pub fn own_snapshot_view(&self) -> Option<Self> {
-        let view = self.txn_store.as_ref()?.own_snapshot_view()?;
+        let view = Arc::from(self.readers_store()?.own_snapshot_view()?);
         let mut ctx = self.clone();
-        ctx.0.txn_store = Some(Arc::from(view));
+        if ctx.2.is_some() {
+            ctx.2 = Some(view);
+        } else {
+            ctx.0.txn_store = Some(view);
+        }
         Some(ctx)
     }
 
     /// Go `executorBuilder.getSnapshot` inside `inSelectLockStmt`: this
-    /// statement on its for-update store, when [`Self::statement_read_view`]
-    /// moved its readers off it.
+    /// statement on its own store, the for-update one, when
+    /// [`Self::statement_read_view`] moved its readers off it.
     #[must_use]
     pub fn for_update_view(&self) -> Option<Self> {
-        let store = self.for_update_store.clone()?;
-        let mut ctx = self.clone();
-        let data = &mut ctx.0;
-        data.txn_store = Some(store);
-        data.for_update_store = None;
-        Some(ctx)
+        self.2.is_some().then(|| Self(self.0.clone(), self.1.clone(), None))
     }
 
     /// The statement runs over `store`, as Go's `sctx.Txn()` (a test
@@ -8268,6 +8285,7 @@ impl StmtContext {
     #[must_use]
     pub fn with_txn_store(mut self, store: Box<dyn tidb_kv::storage::TableStorage>) -> Self {
         self.txn_store = Some(Arc::from(store));
+        self.2 = None;
         self
     }
 
@@ -9096,7 +9114,7 @@ impl Columns for StmtContext {
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date())
             .with_allow_negative_to_unsigned(matches!(
                 self.statement_class,
-                StatementClass::Select | StatementClass::Delete | StatementClass::Other,
+                StatementClass::Select | StatementClass::Delete | StatementClass::Other | StatementClass::Write,
             ))
     }
 

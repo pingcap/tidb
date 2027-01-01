@@ -77,6 +77,12 @@ impl From<tidb_syssession::SysSessionError> for TimerError {
     }
 }
 
+impl From<Box<dyn std::error::Error + Send + Sync>> for TimerError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
 impl From<tidb_gocontext::CtxError> for TimerError {
     fn from(error: tidb_gocontext::CtxError) -> Self {
         Self::Message(error.to_string())

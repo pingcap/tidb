@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tidb_log::{
-    AtomicLevel, Entry, Field, Level, Logger as ZapLogger, LoggerOptions, TextEncoder, TextIoCore,
+    AtomicLevel, Core, Entry, Field, Level, Logger as ZapLogger, LoggerOptions, TextEncoder,
     Value, WriteSyncer,
 };
 
@@ -544,15 +544,15 @@ pub struct FilterEntry {
 /// A logging core which writes only callers containing an allowed package.
 #[derive(Clone)]
 pub struct FilterCore {
-    core: TextIoCore,
+    core: Arc<dyn Core>,
     filters: Arc<Vec<String>>,
 }
 
 impl FilterCore {
     /// Creates a filtered wrapper around `core`.
-    pub fn new(core: TextIoCore, allow_packages: impl IntoIterator<Item = String>) -> Self {
+    pub fn new(core: impl Core, allow_packages: impl IntoIterator<Item = String>) -> Self {
         Self {
-            core,
+            core: Arc::new(core),
             filters: Arc::new(allow_packages.into_iter().collect()),
         }
     }
@@ -735,6 +735,7 @@ pub fn begin_logutil_task(logger: tidb_logutil::Logger, name: &str) -> Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_log::TextIoCore;
 
     fn number_fields() -> Vec<Field> {
         vec![

@@ -30,16 +30,9 @@
 
 #![cfg(test)]
 
+use crate::tests_support::joined_rows;
 use crate::tests_support::*;
 use crate::*;
-
-/// The plan rows of one statement as `|`-joined text, one string per row.
-fn plan(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
 
 fn plan_shape(rows: Vec<String>) -> Vec<String> {
     rows.into_iter()
@@ -110,7 +103,7 @@ fn a_derived_table_is_its_subquery_s_own_plan() {
             .collect::<Vec<_>>()
             .join("|")
     };
-    let shape: Vec<String> = plan(&mut session, "explain select * from (select * from t) x")
+    let shape: Vec<String> = joined_rows(&mut session, "explain select * from (select * from t) x")
         .into_iter()
         .map(|row| strip_id(&row))
         .collect();
@@ -143,7 +136,7 @@ fn a_derived_table_is_its_subquery_s_own_plan() {
 fn a_nested_derived_table_nests_the_subtree() {
     let mut session = derived_session();
     assert_eq!(
-        plan(
+        joined_rows(
             &mut session,
             "explain select * from (select * from (select * from t) y) x"
         ),
@@ -167,7 +160,7 @@ fn a_nested_derived_table_nests_the_subtree() {
 fn a_derived_table_over_no_table_reaches_table_dual() {
     let mut session = derived_session();
     assert_eq!(
-        plan(&mut session, "explain select * from (select 1 as one) x"),
+        joined_rows(&mut session, "explain select * from (select 1 as one) x"),
         vec![
             "Projection_4|1.00|root||1->Column#1",
             "└─TableDual_5|1.00|root||rows:1",
@@ -212,7 +205,7 @@ fn a_derived_table_over_no_table_reaches_table_dual() {
 fn two_derived_tables_join_without_a_base_table() {
     let mut session = derived_session();
     assert_eq!(
-        plan_shape(plan(
+        plan_shape(joined_rows(
             &mut session,
             "explain select * from (select * from t) x, (select * from t) y where x.a = y.b"
         )),
@@ -286,7 +279,7 @@ fn two_derived_tables_join_without_a_base_table() {
 fn a_derived_table_keeps_its_own_order_by_limit() {
     let mut session = derived_session();
     assert_eq!(
-        plan(
+        joined_rows(
             &mut session,
             "explain select x.a from (select a from t order by a desc limit 2) x"
         ),
@@ -340,7 +333,7 @@ fn explain_analyze_meters_inside_the_derived_table() {
 #[test]
 fn a_set_operation_derived_table_keeps_its_union_plan() {
     let mut session = derived_session();
-    let rows = plan(
+    let rows = joined_rows(
         &mut session,
         "explain select * from (select * from t union all select a,b,c from t) x",
     );

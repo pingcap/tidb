@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A table stored as real TiKV-format key/value bytes, plus the scan executor
-//! that reads it back -- the storage-backed leg of the deployment ladder.
+//! Go `pkg/table/tables/tables.go`: a table stored as TiKV-format key/value
+//! bytes, plus the scan executor that reads it back.
 //!
 //! Rows are written with the transcreated codecs: record keys through
 //! `tidb_tablecodec::table_key::encode_row_key_with_handle` (`t{tid}_r{handle}`)
@@ -84,11 +84,9 @@ use std::{borrow::Cow, collections::HashSet, sync::{Arc, LazyLock, OnceLock}};
 use smallvec::SmallVec;
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
 use tidb_datatype::{new_collation_enabled, Datum, SessionTimeZone};
-use tidb_expr::expression::Expression;
 
 pub use index_entries::gen_index_key;
 pub use index_entries::index_entry_handle;
-pub use index_entries::IndexEntryForCheck;
 pub use index_entries::IndexExistence;
 use tidb_hack::GoToLower;
 use tidb_tablecodec::encode_table_row;
@@ -418,13 +416,7 @@ impl CreateIdxOpt {
 #[derive(Clone, Debug)]
 struct KvCheckConstraint {
     name: String,
-    expr: Expression,
-    dependencies: Vec<String>,
-    source: tidb_ast::Expr,
-    build_zone: tidb_datatype::SessionTimeZone,
-    build_like_default_escape: u8,
-    zone_sensitive: bool,
-    like_default_escape_sensitive: bool,
+    expression: crate::generated_column::StoredExpression,
 }
 
 /// The lightweight evaluation context used by a partial-index predicate.
@@ -2196,13 +2188,13 @@ impl TableCommon {
         }
         Ok(KvCheckConstraint {
             name: name.to_owned(),
-            expr,
-            dependencies: resolver.dependency_names(),
-            source: expression.clone(),
-            build_zone: zone.clone(),
-            build_like_default_escape: like_default_escape,
-            zone_sensitive: resolver.zone_was_read(),
-            like_default_escape_sensitive: resolver.like_default_escape_was_read(),
+            expression: crate::generated_column::StoredExpression::new(
+                expr,
+                expression,
+                &resolver,
+                zone,
+                like_default_escape,
+            ),
         })
     }
 
@@ -2216,7 +2208,7 @@ impl TableCommon {
             let compile = |qualifier| {
                 self.compile_check_constraint_in(
                     &constraint.name,
-                    &constraint.source,
+                    &constraint.expression.source,
                     &ctx.time_zone(),
                     ctx.like_default_escape(),
                     qualifier,
@@ -2224,21 +2216,18 @@ impl TableCommon {
             };
             let evaluate = |constraint: &KvCheckConstraint| {
                 crate::generated_column::eval_over_dependencies(
-                    &constraint.expr,
-                    &constraint.dependencies,
+                    &constraint.expression.expr,
+                    &constraint.expression.dependencies,
                     &*self.public_columns,
                     row,
                     ctx,
                 )
             };
             let table = || self.meta.read().name.original().to_owned();
-            let value = if (constraint.zone_sensitive && constraint.build_zone != ctx.time_zone())
-                || (constraint.like_default_escape_sensitive
-                    && constraint.build_like_default_escape != ctx.like_default_escape())
-            {
-                evaluate(&compile(table())?)
-            } else {
+            let value = if constraint.expression.is_built_for(&ctx.time_zone(), ctx.like_default_escape()) {
                 evaluate(constraint)
+            } else {
+                evaluate(&compile(table())?)
             };
             // Go builds the expression for each row, in the current database,
             // which an error names. It is built that way only for the error.
@@ -3188,7 +3177,7 @@ impl TableCommon {
         else {
             return;
         };
-        if let [source] = generated.dependencies.as_slice() {
+        if let [source] = generated.expression.dependencies.as_slice() {
             let source = source.go_to_lower();
             self.mv_key_part_sources.insert(index.read().id, source);
         }
@@ -3224,9 +3213,6 @@ impl TableCommon {
         &self.indexes
     }
 
-    /// Compiles and records a partial-index predicate beside the index
-    /// metadata. The predicate is evaluated for every backfill and row write;
-    /// a false/NULL result means that row has no entry in the partial index.
     /// Go `IndexInfo.ConditionExprString`: the partial-index predicate as
     /// SHOW CREATE TABLE prints it, restored with Go's index-condition flags
     /// (`RestoreStringSingleQuotes | RestoreKeyWordLowercase |
@@ -3243,6 +3229,7 @@ impl TableCommon {
             .get(&index_id)
             .map(|condition| {
                 condition
+                    .expression
                     .source
                     .restore_with_flags(crate::generated_column::generated_restore_flags())
             })
@@ -3288,15 +3275,9 @@ impl TableCommon {
         self.partial_index_condition_texts.remove(&index_id);
     }
 
-    /// Whether a row belongs in an index's partial predicate. A NULL result
+    /// Go `MeetPartialCondition`: whether `row` belongs in `index`. A NULL result
     /// follows Go's `EvalBool` rule for index conditions and is treated as
     /// false, so `WHERE b IS NOT NULL` excludes NULL rows.
-    /// Go `IndexInfo.HasCondition`: whether `index_id` is a partial index.
-    pub fn index_has_condition(&self, index_id: i64) -> bool {
-        self.partial_index_conditions.contains_key(&index_id)
-    }
-
-    /// Whether `row` satisfies `index`'s partial-index condition.
     pub fn index_condition_holds(
         &self,
         index: &Index,
@@ -3312,8 +3293,8 @@ impl TableCommon {
             zone,
         };
         let value = crate::generated_column::eval_over_dependencies(
-            &condition.expr,
-            &condition.dependencies,
+            &condition.expression.expr,
+            &condition.expression.dependencies,
             &*self.public_columns,
             row,
             &context,
@@ -3358,7 +3339,7 @@ impl TableCommon {
                 _ => false,
             }
         }
-        if !collect(&condition.source, &mut not_null) {
+        if !collect(&condition.expression.source, &mut not_null) {
             return false;
         }
         offsets.iter().all(|offset| {
@@ -3588,7 +3569,7 @@ impl TableCommon {
     /// its indexes are written (and, with the mutation checker on, checked).
     pub(crate) fn with_staging<T>(
         store: &dyn TableStorage,
-        write: impl FnOnce(tidb_kv::storage::StagingHandle) -> Result<T, KvTableError>,
+        write: impl FnOnce(tidb_kv::StagingHandle) -> Result<T, KvTableError>,
     ) -> Result<T, KvTableError> {
         let sh = store.staging();
         let written = write(sh);
@@ -4219,7 +4200,7 @@ fn sync_fixture_generation(
     }
     info.generated_expr_string = generated.expr_text.clone();
     info.generated_stored = generated.stored;
-    for dependency in &generated.dependencies {
+    for dependency in &generated.expression.dependencies {
         info.dependences.insert(dependency.go_to_lower());
     }
 }

@@ -23,6 +23,8 @@ use tidb_parser::auth::{RoleIdentity, UserIdentity};
 /// The session variables a test session's builtins read.
 #[derive(Clone, Default)]
 pub(crate) struct TestSession {
+    /// Go `SessionVars.CurrentDB`.
+    pub(crate) current_db: Option<String>,
     /// The matched account, `user@host`.
     pub(crate) current_user: Option<String>,
     /// The login, `user@host`; defaults to the account.
@@ -133,6 +135,11 @@ impl tidb_expropt::SessionVarsProvider for Vars {
 }
 
 impl TestSession {
+    /// A statement of this session.
+    pub(crate) fn context(&self) -> tidb_expropt::mock::Context {
+        tidb_expropt::mock::Context::default().with_optional_property(self.props()).with_current_db(self.current_db.clone())
+    }
+
     /// The session's providers. An unmatched login has empty
     /// `AuthUsername` / `AuthHostname`; there is no user when neither
     /// identity is given.

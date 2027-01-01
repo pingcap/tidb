@@ -58,7 +58,7 @@ fn encode_row_from_old(
         column_ids.push(
             column_id
                 .as_int()
-                .ok_or(RowPackageError::UnsupportedDatum("old row column ID"))?,
+                .ok_or(RowPackageError::Datatype("old row column ID".to_owned()))?,
         );
         let (remainder, value) = decode_one(input)?;
         input = remainder;

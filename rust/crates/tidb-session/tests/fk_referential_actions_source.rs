@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::nullable_integer_rows_with_sql as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn on_delete_cascade_removes_dependents() {

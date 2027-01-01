@@ -24,16 +24,14 @@
 //! - [`ttlstatus`] <- `ttlstatus.go`
 //!
 //! This remains a partial package because the two cache `Update` methods are
-//! transcreated against trait boundaries (`TtlInfoSchema`, `Session`) rather
-//! than a real `infoschema.InfoSchema` transcreation, which this workspace
-//! does not have to depend on. The reason is *not* that most of Go's tests
+//! transcreated against the `Session` trait. The reason is *not* that most of Go's tests
 //! need `testkit`: `base.go`'s and `table.go`'s whole content, both row
 //! decoders, and every SQL statement builder that does not encode datums came
 //! across, and they are covered by direct assertions here. The boundary is:
 //!
 //! - The `Update` methods of [`infoschema::InfoSchemaCache`] and
-//!   [`ttlstatus::TableStatusCache`] drive their info-schema traversal through
-//!   those traits; the traversal logic itself is ported.
+//!   [`ttlstatus::TableStatusCache`] drive their traversal through
+//!   that trait; the traversal logic itself is ported.
 //! The task statement builder now uses `tidb-codec` for scan-range encoding,
 //! and `RowToTTLTask` decodes both ranges and `TTLTaskState` with the same
 //! persisted contracts as Go.

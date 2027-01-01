@@ -22,41 +22,15 @@
 
 use tidb_ast::{
     AdminStmt, DeleteKind, DeleteStmt, DmlStmt, ExplainStmt, ExplainTarget, InsertStmt, LockKind,
-    LockWait, NodeBox, QueryStmt, SelectFieldList, SelectLock, SelectStatementKind, SelectStmt,
+    LockWait, NodeBox, QueryStmt, SelectFieldList, SelectLock, SelectStmt,
     SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, Stmt,
     TableRef, TraceStmt, UpdateKind, UpdateStmt,
 };
 
 fn empty_select() -> SelectStmt {
     SelectStmt {
-        kind: SelectStatementKind::Select,
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
         priority: tidb_mysql::Priority::None,
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: SelectFieldList::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: tidb_ast::QueryBlockOffset::default(),
-        as_view_schema: false,
+        ..Default::default()
     }
 }
 

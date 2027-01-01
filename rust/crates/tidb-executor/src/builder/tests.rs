@@ -41,7 +41,7 @@ fn an_analyzed_statement_reports_its_drain_and_close_errors() {
 #[test]
 fn a_slow_limit_close_records_its_span() {
     struct SlowClose {
-        meta: tidb_executor_internal_exec::ExecutorMeta,
+        meta: tidb_executor_internal_exec::BaseExecutorV2,
         close_for: Duration,
     }
     impl Executor for SlowClose {
@@ -56,20 +56,14 @@ fn a_slow_limit_close_records_its_span() {
             tidb_goruntime::proc::sleep(self.close_for);
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
         fn init_cap(&self) -> usize {
             1
         }
         fn max_chunk_size(&self) -> usize {
             1
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
         }
     }
     let spans = Arc::new(Mutex::new(Vec::new()));
@@ -82,7 +76,7 @@ fn a_slow_limit_close_records_its_span() {
     for close_for in [Duration::from_millis(3), Duration::ZERO] {
         let mut limit = SqlKillerCheckExec {
             child: Box::new(SlowClose {
-                meta: tidb_executor_internal_exec::ExecutorMeta::new(Schema::new(Vec::new()), 1, 1, 1),
+                meta: tidb_executor_internal_exec::BaseExecutorV2::new(Schema::new(Vec::new()), 1, 1, 1),
                 close_for,
             }),
             memory: Some(crate::StatementMemory::default()),
@@ -385,7 +379,7 @@ fn metered_executor_records_sql_killer_precheck_failures() {
     let ctx = crate::StmtContext::for_query_with_memory(memory.clone())
         .with_executor_runtime_stats_source(Some(coll.clone()));
     let child = PanickingExec {
-        meta: ExecutorMeta::new(empty_schema(), 1, 1, 1),
+        meta: BaseExecutorV2::new(empty_schema(), 1, 1, 1),
         panic_at: PanicAt::Close,
     };
     let mut executor = ExecutorBuilder::new(&SessionExtendedInfoSchema::new(), &ctx).meter(&plan, Box::new(child));
@@ -405,7 +399,7 @@ fn metered_executor_records_sql_killer_precheck_failures() {
 }
 
 struct KillOnNextExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     memory: crate::StatementMemory,
 }
 
@@ -425,24 +419,8 @@ impl Executor for KillOnNextExec {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -461,7 +439,7 @@ fn checked_executor(child: Box<dyn Executor>, memory: crate::StatementMemory) ->
 fn executor_rechecks_sql_killer_after_next() {
     let memory = crate::StatementMemory::default();
     let child = KillOnNextExec {
-        meta: ExecutorMeta::new(empty_schema(), 1, 1, 1),
+        meta: BaseExecutorV2::new(empty_schema(), 1, 1, 1),
         memory: memory.clone(),
     };
     let mut executor = checked_executor(Box::new(child), memory);
@@ -483,7 +461,7 @@ enum PanicAt {
 }
 
 struct PanickingExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     panic_at: PanicAt,
 }
 
@@ -512,24 +490,8 @@ impl Executor for PanickingExec {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -539,7 +501,7 @@ fn built_executor_recovers_open_next_and_close_panics() {
     let build = |panic_at| {
         checked_executor(
             Box::new(PanickingExec {
-                meta: ExecutorMeta::new(empty_schema(), 1, 1, 1),
+                meta: BaseExecutorV2::new(empty_schema(), 1, 1, 1),
                 panic_at,
             }),
             memory.clone(),
@@ -575,7 +537,7 @@ fn metered_executor_records_lifecycle_time_when_child_panics() {
         let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
         let ctx = crate::StmtContext::for_query().with_executor_runtime_stats_source(Some(coll.clone()));
         let child = PanickingExec {
-            meta: ExecutorMeta::new(empty_schema(), 1, 1, 1),
+            meta: BaseExecutorV2::new(empty_schema(), 1, 1, 1),
             panic_at,
         };
         let executor = ExecutorBuilder::new(&SessionExtendedInfoSchema::new(), &ctx).meter(&dual(1, 1), Box::new(child));
@@ -706,7 +668,7 @@ fn the_start_brief_plan_has_no_runtime_stats_whenever_it_is_read() {
         .record(Duration::from_millis(3), 1);
     let with_stats = tidb_planner::flat_plan::get_brief_binary_plan(&ctx, &plan, &catalog, &[], false);
     assert_ne!(start, with_stats, "the recorded statistics change an encoding made now");
-    assert_eq!(&*info.brief_binary_plan.get(), start.as_str());
+    assert_eq!(&*info.published.brief_binary_plan.get(), start.as_str());
 }
 
 fn dual(id: i32, rows: usize) -> PhysicalPlan {
@@ -828,22 +790,6 @@ fn cached_physical_union_and_max_one_row_build_directly() {
     ));
 }
 
-fn long_column(name: &str, id: i64) -> tidb_table::column::Column {
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-            id: id,
-            name: tidb_ast::CiString::new(name.to_owned()),
-            field_type: FieldType::new(FieldTypeCode::LongLong),
-            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-            state: tidb_model::SchemaState::PUBLIC,
-            ..tidb_model::ColumnInfo::default()
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
-}
-
 fn two_long_schema() -> Schema {
     Schema::new(
         [1, 2]
@@ -887,7 +833,7 @@ fn table_reader_build_records_go_stmtctx_table_access() {
         "reader",
         crate::TableCommon::new(
             table_id,
-            vec![long_column("id", 1), long_column("value", 2)],
+            vec![tidb_table::column::public_column_for_test(1, "id", FieldType::new(FieldTypeCode::LongLong)), tidb_table::column::public_column_for_test(2, "value", FieldType::new(FieldTypeCode::LongLong))],
         ),
     );
     let mut scan = table_scan(1, table_id, 1, 1);

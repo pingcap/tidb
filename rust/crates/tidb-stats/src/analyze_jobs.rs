@@ -50,14 +50,15 @@ pub fn go_zero_time() -> DateTime<Utc> {
         .expect("year 1 is representable by chrono")
 }
 
-/// Source analyze-job kind values (`iota + 1`).
+/// Go `JobType`: whether finishing a job also flushes its residual
+/// processed-row count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(isize)]
 pub enum JobType {
-    /// Analyze one table or partition.
-    TableAnalysis = 1,
-    /// Merge statistics at global scope.
-    GlobalStatsMerge = 2,
+    /// Go `TableAnalysisJob`: a table, partition, or independent-index
+    /// analysis.
+    TableAnalysisJob = 1,
+    /// Go `GlobalStatsMergeJob`: a partition-to-global statistics merge.
+    GlobalStatsMergeJob,
 }
 
 /// One persisted row selected for Go's `SHOW ANALYZE STATUS` helper.
@@ -156,41 +157,58 @@ impl AnalyzeProgress {
     }
 }
 
-/// Metadata describing one analyze job.
-#[derive(Debug)]
+/// Go `AnalyzeJob`: one row of `mysql.analyze_jobs`, published before its
+/// analysis starts. Go's `SampleRateReason` is left out: nothing sets it.
+#[derive(Debug, Default)]
 pub struct AnalyzeJob {
-    /// Wall-clock time at which the job started.
-    pub start_time: DateTime<Utc>,
-    /// Wall-clock time at which the job ended.
-    pub end_time: DateTime<Utc>,
-    /// Storage identifier assigned to this job, when persisted.
+    /// Go `ID`: the row's, once inserted.
     pub id: Option<u64>,
-    /// Database containing the analyzed table.
+    /// Go `DBName`, stored in `table_schema`.
     pub db_name: String,
-    /// Table being analyzed.
+    /// Go `TableName`, stored in `table_name`.
     pub table_name: String,
-    /// Partition being analyzed, if any.
+    /// Go `PartitionName`, empty for a nonpartition/global job.
     pub partition_name: String,
-    /// Human-readable analyze operation description.
+    /// Go `JobInfo`.
     pub job_info: String,
-    /// Explanation for the selected sample rate.
-    pub sample_rate_reason: String,
-    /// Concurrent processed-row progress.
+    /// Go `Progress`.
     pub progress: AnalyzeProgress,
+    /// Go `StartTime` and `EndTime`, which the job's worker sets.
+    times: Mutex<[Option<DateTime<Utc>>; 2]>,
 }
 
-impl Default for AnalyzeJob {
-    fn default() -> Self {
+impl AnalyzeJob {
+    /// The job of a physical table, not inserted yet.
+    #[must_use]
+    pub fn new(db_name: &str, table_name: &str, partition_name: &str, job_info: String) -> Self {
         Self {
-            start_time: go_zero_time(),
-            end_time: go_zero_time(),
-            id: None,
-            db_name: String::new(),
-            table_name: String::new(),
-            partition_name: String::new(),
-            job_info: String::new(),
-            sample_rate_reason: String::new(),
-            progress: AnalyzeProgress::default(),
+            db_name: db_name.to_owned(),
+            table_name: table_name.to_owned(),
+            partition_name: partition_name.to_owned(),
+            job_info,
+            ..Self::default()
         }
+    }
+
+    /// Go `job.StartTime = time.Now()`, which is also the time of the
+    /// progress's last dump.
+    pub fn start(&self) -> DateTime<Utc> {
+        let now = Utc::now();
+        self.progress.set_last_dump_time(now);
+        self.times.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[0] = Some(now);
+        now
+    }
+
+    /// Go `job.EndTime = time.Now()`.
+    pub fn end(&self) -> DateTime<Utc> {
+        let now = Utc::now();
+        self.times.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[1] = Some(now);
+        now
+    }
+
+    /// `StartTime` and `EndTime`, each Go's zero time until it is set.
+    pub fn start_and_end_time(&self) -> [DateTime<Utc>; 2] {
+        let times = *self.times.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        times.map(|time| time.unwrap_or_else(go_zero_time))
     }
 }

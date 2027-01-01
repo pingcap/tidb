@@ -73,24 +73,9 @@ pub struct TableRef {
     pub identity: TableIdentity,
     /// The dotted name path, e.g. `["db", "t"]` or `["t"]`.
     pub name: crate::NamePath,
-    /// An optional `PARTITION (name, ...)` clause restricting which
-    /// partitions the query targets — empty if not written. Parses
-    /// BEFORE the alias (confirmed via `godump restore`: `t PARTITION
-    /// (p0) AS x` is the only order accepted; `t AS x PARTITION (p0)` is
-    /// a genuine `ParseError`) — the OPPOSITE relative position from
-    /// [`TableRef::hints`], which parse AFTER the alias. Partition names
-    /// must be PLAIN identifiers, unlike an index hint's own
-    /// keyword-tolerant names (confirmed via `godump restore`:
-    /// `PARTITION (key)`/`PARTITION (primary)`/`PARTITION (asc)` are all
-    /// genuine `ParseError`s, though `key`/`primary`/`asc` are all valid
-    /// INDEX hint names). ALWAYS `Unsupported` at execution time if
-    /// non-empty, unconditionally (unlike `hints`' own narrower
-    /// divergence): this crate never implements `CREATE TABLE ...
-    /// PARTITION BY` at all, so EVERY table here is permanently
-    /// "non-partitioned" — real MySQL/TiDB's own error for this exact
-    /// situation (`PARTITION () clause on non partitioned table`,
-    /// confirmed via `gorun`) therefore applies universally, with no
-    /// per-table validation needed the way index-hint names would need.
+    /// The `PARTITION (name, ...)` clause, empty when none is written. It
+    /// stands before the alias, where index hints stand after it, and its
+    /// names are plain identifiers: `PARTITION (key)` is a syntax error.
     pub partitions: Vec<String>,
     /// The table alias, if present.
     pub alias: Option<crate::Name>,

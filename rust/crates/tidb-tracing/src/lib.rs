@@ -292,42 +292,6 @@ pub struct TraceInfo {
     pub connection_id: u64,
 }
 
-/// Go `CETraceRecord`: one expression and its cardinality-estimation result.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
-pub struct CeTraceRecord {
-    /// Table the expression was estimated against.
-    pub table_name: String,
-    /// Estimation type.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// Restored expression text.
-    pub expr: String,
-    /// Table ID; excluded from the JSON form by Go's `json:"-"` tag.
-    #[serde(skip)]
-    pub table_id: i64,
-    /// Estimated row count.
-    pub row_count: u64,
-}
-
-/// Go's intentionally empty optimizer trace marker.
-pub struct OptimizeTracer;
-
-/// Go `DedupCETrace`: keeps the first occurrence of each distinct record,
-/// preserving input order.
-pub fn dedup_ce_trace(records: &[Arc<CeTraceRecord>]) -> Vec<Arc<CeTraceRecord>> {
-    let mut seen = std::collections::HashSet::with_capacity_and_hasher(
-        records.len(),
-        foldhash::fast::RandomState::default(),
-    );
-    let mut deduped = Vec::with_capacity(records.len());
-    for record in records {
-        if seen.insert(record.as_ref()) {
-            deduped.push(Arc::clone(record));
-        }
-    }
-    deduped
-}
-
 /// Go `basictracer.RawSpan`: what a finished span hands its recorder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawSpan {

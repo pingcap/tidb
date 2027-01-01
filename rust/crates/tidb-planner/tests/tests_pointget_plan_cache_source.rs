@@ -55,25 +55,20 @@ fn point_get_column(offset: usize, name: &str, primary: bool) -> SourceColumn {
     let mut ret_type = tidb_datatype::FieldType::new(FieldTypeCode::Long);
     ret_type.set_flen(11);
     ret_type.set_decimal(0);
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new({
-            let mut info = tidb_model::ColumnInfo {
-                id: (offset + 1) as i64,
-                name: tidb_ast::CiString::new(name.to_owned()),
-                offset: (offset) as i64,
-                field_type: ret_type,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            if primary {
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-            }
-            info
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
+    tidb_table::column::Column::new(tidb_model::GoShared::new({
+        let mut info = tidb_model::ColumnInfo {
+            id: (offset + 1) as i64,
+            name: tidb_ast::CiString::new(name.to_owned()),
+            offset: (offset) as i64,
+            field_type: ret_type,
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        };
+        if primary {
+            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+        }
+        info
+    }))
 }
 
 /// `t (c1 int primary key, c2 int)` as declared at `point_get_plan_test.go:273`.

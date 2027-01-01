@@ -126,6 +126,8 @@ pub struct TxnWrites {
     pub table_delta_map: TableDeltaMap,
     /// Go `InsertTTLRowsCount`: how many rows were inserted into TTL tables.
     insert_ttl_rows_count: AtomicU64,
+    /// Go `EnableMDL`: whether the transaction takes metadata locks.
+    enable_mdl: std::sync::atomic::AtomicBool,
     /// Go `pessimisticLockCache` and `CurrentStmtPessimisticLockCache`.
     pub pessimistic_lock_cache: Arc<PessimisticLockCache>,
 }
@@ -139,6 +141,18 @@ pub struct TxnWritesSavepoint {
 }
 
 impl TxnWrites {
+    /// Go `TxnCtx.EnableMDL`: the metadata lock's switch as the transaction
+    /// began. One switched on later cannot make up for the locks it did not
+    /// take.
+    pub fn enable_mdl(&self) -> bool {
+        self.enable_mdl.load(Ordering::Relaxed)
+    }
+
+    /// Go `EnterNewTxn`'s `sessVars.TxnCtx.EnableMDL = vardef.IsMDLEnabled()`.
+    pub fn enter_mdl(&self) {
+        self.enable_mdl.store(tidb_vardef::is_mdl_enabled(), Ordering::Relaxed);
+    }
+
     /// Go `TxnCtx.InsertTTLRowsCount++`.
     pub fn add_insert_ttl_row(&self) {
         self.insert_ttl_rows_count.fetch_add(1, Ordering::Relaxed);

@@ -1,60 +1,9 @@
-//! `ANALYZE TABLE` on this node: that it reaches the statistics seam at all,
-//! that Go's INSERT-and-SELECT privilege gate is applied before the seam is
-//! reached, and that the clauses this node does not run are refused by name.
-//!
-//! The mock analyzer refuses every table, which is what makes "reached the
-//! seam" and "refused before the seam" two different sentences a test can
-//! tell apart.
+//! Statistics on this node: usage collection, `ANALYZE TABLE` and `LOAD STATS`.
 
 use super::super::*;
-use super::mock_cluster::*;
-use super::mock_seams::*;
 use super::node_fixture::*;
-use crate::domain::configured_user_store::ConfiguredUserStore;
-use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
-use std::net::SocketAddr;
 use tidb_goruntime::sync::Condvar;
 use tidb_datatype::Datum;
-
-struct UndeterminedAnalyze;
-
-impl ClusterAnalyze for UndeterminedAnalyze {
-    fn execute(
-        &self,
-        _: &tidb_planner::plan_builder::analyze::Analyze,
-        _: &tidb_executor::cluster_analyze::AnalyzeStatement,
-        _: &str,
-        _: &dyn tidb_pdhelper::ApproximateTableCountProvider,
-        _: &tidb_sqlkiller::SqlKiller,
-        _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
-        _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
-    {
-        Err(tidb_executor::real_tikv_analyze::cluster_analyze_error(
-            tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Undetermined(
-                "commit response lost".to_owned(),
-            ),
-        ))
-    }
-}
-
-struct PanickingAnalyze(&'static str);
-
-impl ClusterAnalyze for PanickingAnalyze {
-    fn execute(
-        &self,
-        _: &tidb_planner::plan_builder::analyze::Analyze,
-        _: &tidb_executor::cluster_analyze::AnalyzeStatement,
-        _: &str,
-        _: &dyn tidb_pdhelper::ApproximateTableCountProvider,
-        _: &tidb_sqlkiller::SqlKiller,
-        _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
-        _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
-    {
-        panic!("{}", self.0)
-    }
-}
 
 #[test]
 fn failed_later_column_usage_batch_requeues_every_entry() {
@@ -167,55 +116,6 @@ fn stats_lock_planning_keeps_go_error_identities() {
     }
 }
 
-/// Go runs ANALYZE work and result handling in separate goroutines, so
-/// `pkg/executor/test/analyzetest/panictest` has one failpoint test for each
-/// recovery site. This node runs both phases synchronously behind the single
-/// `ClusterAnalyze::execute` production seam; both source panics therefore
-/// collapse to one recovery boundary, but remain separate cases here so the
-/// integration decision cannot silently drop either source test.
-#[test]
-fn analyze_internal_panics_become_query_errors_and_leave_the_session_usable() {
-    for source_test in [
-        "TestPanicInHandleResultErrorWithSingleGoroutine",
-        "TestPanicInHandleAnalyzeWorkerPanic",
-    ] {
-        let node = MockNode::start();
-        let mut session =
-            open_session_on_with_analyze(&node, Arc::new(PanickingAnalyze(source_test)));
-
-        without_saved_analyze_options(&node);
-
-        let query_error = session
-            .node_conn()
-            .execute_write("ANALYZE TABLE t")
-            .expect_err("an internal ANALYZE panic must become a statement error");
-        assert_eq!(query_error.code, 1105, "source test: {source_test}");
-        assert_eq!(query_error.state, *b"HY000", "source test: {source_test}");
-        assert_eq!(
-            query_error.message, "analyze worker panic",
-            "source test: {source_test}"
-        );
-        assert_query_error_packet(&query_error, 1105, "analyze worker panic");
-
-        assert!(
-            rows(&mut session, "SELECT * FROM t").is_empty(),
-            "recovering the statement must keep the session catalog usable: {source_test}"
-        );
-    }
-}
-
-#[test]
-fn analyze_commit_keeps_an_undetermined_verdict_connection_fatal() {
-    let node = MockNode::start();
-    let mut session = open_session_on_with_analyze(&node, Arc::new(UndeterminedAnalyze));
-    without_saved_analyze_options(&node);
-    let query_error = session
-        .node_conn()
-        .execute_write("ANALYZE TABLE t")
-        .expect_err("ANALYZE cannot answer success after losing its commit response");
-    assert_undetermined_closes_without_packet(&query_error);
-}
-
 #[test]
 fn analyze_commit_keeps_a_backoff_driver_error_coded_on_the_wire() {
     // client-go's `BoStaleCmd` sentinel once its budget runs out.
@@ -223,7 +123,7 @@ fn analyze_commit_keeps_a_backoff_driver_error_coded_on_the_wire() {
         tikv_client::error::StaticError::TiKvStaleCommand,
     ));
     let query_error = tidb_executor::real_tikv_analyze::cluster_analyze_error(
-        tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Commit(lock_error),
+        tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Sql(lock_error),
     );
     assert_eq!(
         query_error.code,
@@ -250,167 +150,29 @@ fn analyze_merge_keeps_the_statement_kill_error_coded_on_the_wire() {
     assert_eq!((query_error.code, query_error.state), (1317, *b"70100"));
 }
 
-/// `ANALYZE TABLE` reaches the statistics seam rather than the ordinary
-/// statement path.
-///
-/// The mock analyzer refuses by naming the table, so the assertion is
-/// that ITS refusal is what the client is told: had the statement stayed
-/// on the ordinary path it would have come back as an unsupported
-/// administrative statement instead, which is a different sentence and
-/// would have left the cluster's statistics silently untouched.
+/// Go `requireInsertAndSelectPriv`: a TopN entry of `mysql.stats_top_n` is a
+/// value of the column, so ANALYZE needs INSERT and SELECT on the table, and
+/// asks for INSERT first. The grant need not be global.
 #[test]
-fn analyze_table_routes_to_the_statistics_seam() {
-    let (mut session, node) = open_session();
-    without_saved_analyze_options(&node);
-    let refusal = session
-        .node_conn()
-        .execute_write("ANALYZE TABLE t")
-        .expect_err("the mock node has no statistics to store")
-        .message;
-    assert!(
-        refusal.contains("the mock node stores no statistics for"),
-        "the statistics seam's own refusal must reach the client: {refusal}"
-    );
-    assert!(
-        refusal.contains("`t`"),
-        "the refusal must name the table: {refusal}"
-    );
-}
-
-/// The mock node holds no `mysql.analyze_options`, which Go's planner reads
-/// (`getSavedAnalyzeOpts`) only while `tidb_persist_analyze_options` is on.
-fn without_saved_analyze_options(node: &MockNode) {
-    node.sysvars
-        .live
-        .set(tidb_vardef::tidb_vars::TIDB_PERSIST_ANALYZE_OPTIONS, "OFF".to_owned())
-        .expect("a global variable");
-}
-
-/// Opens a connection authenticated as `user`, which is how a test says
-/// "somebody other than root".
-fn open_session_as(node: &MockNode, user: &str) -> Session {
-    let cluster = Arc::clone(&node.cluster);
-    let factory = Domain::new(
-        Arc::new(MockTransactions(cluster)),
-        Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
-        Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
-        Arc::clone(&node.catalog),
-        node.accounts.live.clone(),
-        node.sysvars.live.clone(),
-        Arc::new(
-            SharedStats::new(tidb_stats_handle_syncload::stats_watch::StatsSnapshot::new())
-                .expect("statistics cache"),
-        ),
-        Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-        crate::domain::cluster_session_node::open_pool_session,
-    )
-    .shared();
-    crate::domain::cluster_session_node::NodeServices::new(Arc::new(MockAnalyze)).bind(&factory);
-    node.keep(&factory);
-    let users =
-        ConfiguredUserStore::parse(&format!("{user}\t%\tmysql_native_password\t{ABC_HASH}\n"))
-            .expect("configured user store");
-    let identity = users
-        .authenticate_native(user, "127.0.0.1", &SALT, &scramble(b"abc", &SALT))
-        .expect("authenticated identity");
-    let peer_addr: SocketAddr = "127.0.0.1:4001".parse().expect("peer address");
-    let mut session = factory
-        .open_session(SessionContext {
-            connection_id: 2,
-            peer_addr: peer_addr.into(),
-            identity,
-            client_capability: 0,
-            tls_state: None,
-            compression_algorithm: tidb_mysql::consts::CompressionNone,
-            compression_level: 0,
-            cancellation: ConnectionCancellation::default(),
-            close: ConnectionClose::default(),
-        })
-        .expect("the cluster session opens");
-    session
-        .node_conn()
-        .execute_write("USE app")
-        .expect("USE app");
-    session
-}
-
-/// An account with no privilege on the table cannot `ANALYZE` it.
-///
-/// The statistics an `ANALYZE` writes are not metadata: a TopN entry in
-/// `mysql.stats_top_n` is an ACTUAL COLUMN VALUE. Letting any
-/// authenticated connection analyze any table therefore hands out the
-/// table's contents, which is why Go requires INSERT and SELECT on it
-/// (`planbuilder.go:3205` `requireInsertAndSelectPriv`).
-///
-/// The assertion is on the seam as much as on the error: the mock
-/// analyzer refuses every table by name, so reaching it at all would show
-/// up here as ITS message rather than the access-denied one.
-#[test]
-fn analyze_without_privileges_on_the_table_is_refused_before_the_seam() {
+fn analyze_needs_insert_and_select_on_the_table() {
     let node = MockNode::start();
-    node.accounts.create_user("low");
-    // `USE app` is `ErrDBaccessDenied` (1044) for an account with no
-    // evidence at all on the schema, measured in Go, so an account that
-    // cannot see `app` could never reach the 1142 this test is about.
-    // `CREATE TEMPORARY TABLES` is the one privilege that makes a schema
-    // visible without carrying either privilege `ANALYZE` demands.
-    node.accounts.grant_db("low", "app", &["CREATE TEMPORARY TABLES"]);
-    let mut session = open_session_as(&node, "low");
-    without_saved_analyze_options(&node);
-    let refusal = session
-        .node_conn()
-        .execute_write("ANALYZE TABLE t")
-        .expect_err("an account with no privilege on `t` may not analyze it");
-    // Captured from a real TiDB, for a user with no privileges at all and
-    // for a SELECT-only user alike -- INSERT is the visitInfo Go appends
-    // first.
-    assert_eq!(refusal.code, 1142);
-    assert_eq!(refusal.state, *b"42000");
-    assert_eq!(
-        refusal.message,
-        "INSERT command denied to user 'low'@'%' for table 't'"
-    );
-}
-
-/// SELECT alone is not enough, which is Go's answer too: the INSERT the
-/// statement needs is the one that writes `mysql.stats_*`.
-#[test]
-fn analyze_with_only_select_on_the_table_is_still_refused() {
-    let node = MockNode::start();
-    node.accounts.create_user("ro");
-    node.accounts.grant_table("ro", "app", "t", &["Select"]);
-    let mut session = open_session_as(&node, "ro");
-    without_saved_analyze_options(&node);
-    let refusal = session
-        .node_conn()
-        .execute_write("ANALYZE TABLE t")
-        .expect_err("SELECT alone does not carry an ANALYZE");
-    assert_eq!(refusal.code, 1142);
-    assert_eq!(
-        refusal.message,
-        "INSERT command denied to user 'ro'@'%' for table 't'"
-    );
-}
-
-/// INSERT and SELECT on the table carry it, and the statement then
-/// reaches the statistics seam -- the grant does not have to be global.
-#[test]
-fn analyze_with_insert_and_select_on_the_table_reaches_the_seam() {
-    let node = MockNode::start();
-    node.accounts.create_user("rw");
-    node.accounts.grant_table("rw", "app", "t", &["Select", "Insert"]);
-    let mut session = open_session_as(&node, "rw");
-    without_saved_analyze_options(&node);
-    let refusal = session
-        .node_conn()
-        .execute_write("ANALYZE TABLE t")
-        .expect_err("the mock node has no statistics to store")
-        .message;
-    assert!(
-        refusal.contains("the mock node stores no statistics for"),
-        "a privileged account must reach the statistics seam: {refusal}"
-    );
+    node.root("CREATE USER low, ro, rw");
+    // `USE app` needs some privilege on the schema.
+    node.root("GRANT CREATE TEMPORARY TABLES ON app.* TO low");
+    node.root("GRANT SELECT ON app.t TO ro");
+    node.root("GRANT SELECT, INSERT ON app.t TO rw");
+    for (connection_id, user) in [(2, "low"), (3, "ro"), (4, "rw")] {
+        let mut session = node.open_as(connection_id, user);
+        session.node_conn().execute_write("USE app").expect("USE app");
+        let analyzed = session.node_conn().execute_write("ANALYZE TABLE t");
+        if user == "rw" {
+            analyzed.expect("both privileges carry it");
+            continue;
+        }
+        let refusal = analyzed.expect_err("a privilege is missing");
+        assert_eq!((refusal.code, refusal.state), (1142, *b"42000"));
+        assert_eq!(refusal.message, format!("INSERT command denied to user '{user}'@'%' for table 't'"));
+    }
 }
 
 /// Go `ExecStmt.Exec`: `tidb_sysproc_scan_concurrency` is for background

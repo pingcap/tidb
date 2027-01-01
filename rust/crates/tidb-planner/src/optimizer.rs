@@ -308,7 +308,7 @@ pub fn prepare_possible_properties_for(
     ctx: &StmtContext,
     plan: LogicalPlan,
 ) -> LogicalPlan {
-    let tiflash_in_isolation_read = crate::access_path::IsolationRead::reads_tiflash(
+    let tiflash_in_isolation_read = crate::access_path::IsolationReadEngines::reads_tiflash(
         ctx.isolation_read_engines(),
         ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
     );
@@ -1470,19 +1470,14 @@ mod statistics_initialization_tests {
     fn unfiltered_table_path_count_uses_realtime_row_count() {
         let table = TableCommon::new(
             7,
-            vec![tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: FieldType::new(FieldTypeCode::LongLong),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }],
+            vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: FieldType::new(FieldTypeCode::LongLong),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            }))],
         );
         let mut catalog = tidb_infoschema_perfschema::mock_catalog();
         let table_info = table.meta();
@@ -1560,19 +1555,14 @@ mod statistics_initialization_tests {
         let field_type = FieldType::new(FieldTypeCode::LongLong);
         let mut table = TableCommon::new(
             7,
-            vec![tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: field_type.clone(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }],
+            vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: field_type.clone(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            }))],
         );
         table.add_index(
             Index {
@@ -1807,19 +1797,14 @@ mod statistics_initialization_tests {
         let field_type = FieldType::new(FieldTypeCode::LongLong);
         let mut table = TableCommon::new(
             7,
-            vec![tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: field_type.clone(),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }],
+            vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: field_type.clone(),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            }))],
         );
         table.add_index(
             Index {

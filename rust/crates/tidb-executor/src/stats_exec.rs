@@ -69,23 +69,6 @@ pub trait StatsStatementService {
     ) -> Result<String, DriverError>;
     /// Go `LoadStatsFromJSON` for one parsed, non-null dump.
     fn load_stats(&self, json: &JsonTable) -> Result<(), DriverError>;
-
-    /// Go `getStatsForTable` for the plan replayer: the named table's
-    /// statistics as JSON (`DumpStatsToJSON(..., true)`).
-    fn plan_replayer_stats_json(&self, _db: &str, _table: &str) -> Result<Option<JsonTable>, DriverError> {
-        Err(DriverError::unsupported("this node has no statistics to dump"))
-    }
-
-    /// Go `dumpStatsMemStatus`'s lines for the named table -- each index's
-    /// and column's `<name>=<StatusToString>` -- or `None` without cached
-    /// statistics.
-    fn plan_replayer_stats_mem(
-        &self,
-        _db: &str,
-        _table: &str,
-    ) -> Result<Option<(Vec<String>, Vec<String>)>, DriverError> {
-        Ok(None)
-    }
 }
 
 /// Go's statistics-statement executors over the session.

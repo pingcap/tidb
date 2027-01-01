@@ -16,23 +16,9 @@
 //! functions): the statements, their refusals and what the other DDL jobs do
 //! to a table's policies, pinned by a Go testkit run of the same statements.
 
-use super::table_mode::refusal;
+use super::table_mode::{refused, run};
+use crate::tests_support::joined_rows as text;
 use super::*;
-
-fn text(session: &mut Session, sql: &str) -> Vec<String> {
-    displayed(rows(session, sql))
-        .into_iter()
-        .map(|row| row.join("|"))
-        .collect()
-}
-
-fn refused(session: &mut Session, sql: &str) -> String {
-    refusal(session, sql).unwrap_or_else(|| panic!("{sql} ran"))
-}
-
-fn run(session: &mut Session, sql: &str) {
-    assert_eq!(refusal(session, sql), None, "{sql}");
-}
 
 /// Go's `CreateMaskingPolicy`, `AddMaskingPolicy`, `AlterTableMaskingPolicyState`,
 /// `ModifyMaskingPolicyExpression` and `ModifyMaskingPolicyRestrictOn` with
@@ -765,11 +751,7 @@ fn test_masking_policy_modify_column_guard_charset_legacy_metadata() {
             })
             .unwrap();
         stack.workers.reloader.waker().nudge();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while stack.factory.catalog.get_latest().schema_meta_version() < version {
-            assert!(std::time::Instant::now() < deadline, "the legacy table did not load");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventuallyf(|| stack.factory.catalog.get_latest().schema_meta_version() >= version, std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "the legacy table did not load");
         tk.must_exec("create masking policy p_legacy_charset on t_legacy_charset(c) as mask_full(c)");
         tk.must_get_err_code(
             "alter table t_legacy_charset modify column c varchar(20) collate utf8mb4_general_ci",

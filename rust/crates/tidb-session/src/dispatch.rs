@@ -62,33 +62,8 @@ pub(crate) fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Result<Stmt, Driv
     Ok(Stmt::Query(tidb_ast::NodeBox::new(tidb_ast::QueryStmt::Select(
         Box::new(tidb_ast::SelectStmt {
             kind: tidb_ast::SelectStatementKind::Do,
-            is_in_braces: false,
-            with_before_braces: false,
-            with: None,
-            hints: Default::default(),
-            priority: Default::default(),
-            sql_small_result: false,
-            sql_big_result: false,
-            sql_buffer_result: false,
-            sql_no_cache: false,
-            straight_join: false,
-            calc_found_rows: false,
-            distinct: false,
-            all: false,
             fields,
-            values: Vec::new(),
-            from: None,
-            where_clause: None,
-            group_by: Vec::new(),
-            rollup: false,
-            having: None,
-            windows: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            lock: None,
-            into_outfile: None,
-            query_block_offset: tidb_ast::QueryBlockOffset::default(),
-            as_view_schema: false,
+            ..Default::default()
         }),
     ))))
 }
@@ -107,6 +82,19 @@ fn cached_query(stmt: &Stmt) -> &tidb_ast::QueryStmt {
         unreachable!("a cached query plan's statement is a query")
     };
     query
+}
+
+/// Go `buildMemArbitratorDigestID`: the digest profile of a normalized
+/// statement in the database it runs in.
+pub(crate) fn build_mem_arbitrator_digest_id(normalized_sql: &str, current_db: &str) -> u64 {
+    if normalized_sql.is_empty() {
+        return tidb_memory::INVALID_DIGEST_ID;
+    }
+    let mut builder = tidb_memory::DigestIdBuilder::default();
+    builder.add_string("db");
+    builder.add_string(&tidb_hack::go_to_lower_cow(current_db));
+    builder.add_string(normalized_sql);
+    builder.sum64()
 }
 
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
@@ -287,6 +275,16 @@ impl MdlTableLocks<'_> {
         table_id: i64,
         follow_rename: bool,
     ) -> Result<Option<bool>, DriverError> {
+        // Go's branch without MDL: the table is not bound, or a DDL would
+        // wait for this transaction once the lock is switched on.
+        if !self.session.takes_mdl() {
+            self.first_access_for_read_only(catalog, db, table_id)?;
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/planner/core/afterCheckSchemaReadOnlyWithoutMDL",
+                &mut tidb_hack::go_to_lower(db),
+            );
+            return Ok(None);
+        }
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session skips
         // (fd418040e3b).
         let mut skipped_read_only = false;
@@ -306,20 +304,11 @@ impl MdlTableLocks<'_> {
         if !self.session.mdl_statement_tables.write().insert(table_id) {
             return Ok(None);
         }
-        if self.latest.is_some() {
-            // Go publishes the access before it reads the latest schema:
-            // "Either the DDL sees this transaction, or this access sees its
-            // published flag."
-            self.publish_for_read_only(table_id);
-            self.store_for_read_only(catalog, db);
-        } else {
-            // Go's branch without MDL.
-            self.first_access_for_read_only(catalog, db, table_id)?;
-            tidb_failpoint::inject_call(
-                "github.com/pingcap/tidb/pkg/planner/core/afterCheckSchemaReadOnlyWithoutMDL",
-                &mut tidb_hack::go_to_lower(db),
-            );
-        }
+        // Go publishes the access before it reads the latest schema: "Either
+        // the DDL sees this transaction, or this access sees its published
+        // flag."
+        self.publish_for_read_only(table_id);
+        self.store_for_read_only(catalog, db);
         let bound = self.sink.reserve_table(table_id);
         let (table_id, version, changed) = match self.latest {
             Some(latest) if bound.is_none() => {
@@ -1072,7 +1061,7 @@ impl Session {
         let started = tidb_goruntime::time::Instant::now();
         let cache_hit = execution.cache_hit();
         let parameters = execution.parameters();
-        self.set_statement_arbitration_key(prepared.sql());
+        self.set_mem_arbitrator_digest_id(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
@@ -2211,17 +2200,18 @@ impl Session {
         self.finish_statement_execution(result)
     }
 
-    // Go keys memory arbitration by StatementContext.SQLDigest's normalized
-    // OriginalSQL, not binding normalization of a restored AST. The caller
-    // supplies PREPARE's original text, so bound values do not change the key.
-    fn set_statement_arbitration_key(&mut self, sql: &str) {
-        self.current_sql_digest_key = if self.session_memory.arbitrator_enabled() {
-            // `begin_statement_execution` normalized this statement already.
-            self.statement_normalized_sql
-                .take()
-                .unwrap_or_else(|| tidb_parser::normalize(sql, tidb_parser::RedactionMode::Enabled))
+    /// Go `ExecuteStmt`'s `digestID`, over `StatementContext.SQLDigest`'s
+    /// normalized text of `sql`. The caller supplies PREPARE's original text,
+    /// so bound values do not change the ID.
+    fn set_mem_arbitrator_digest_id(&mut self, sql: &str) {
+        self.mem_arbitrator_digest_id = if self.session_memory.arbitrator_enabled() {
+            let normalized = match self.current_statement_observation_identity(sql) {
+                Some((normalized, _)) => std::borrow::Cow::Borrowed(normalized),
+                None => tidb_parser::normalize(sql, tidb_parser::RedactionMode::Enabled).into(),
+            };
+            build_mem_arbitrator_digest_id(&normalized, &self.statement_db())
         } else {
-            String::new()
+            tidb_memory::INVALID_DIGEST_ID
         };
     }
 
@@ -2435,7 +2425,7 @@ impl Session {
         // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
         // warnings before it staying.
         let warnings_start = self.warnings.len();
-        self.set_statement_arbitration_key(sql);
+        self.set_mem_arbitrator_digest_id(sql);
         // Go `ResetContextOfStmt`: every statement's `StmtCtx.ResourceGroupName`
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
         // after binding selection, below).
@@ -2704,7 +2694,11 @@ impl Session {
         // after binding selection.  Activating the original tree first can
         // leak its group (and warning) when a binding supplies another hint.
         self.activate_statement_resource_group();
-        self.bind_variables(&mut stmt)?;
+        // A cached plan's statement reads no variable (Go's
+        // `cacheableChecker` refuses `*ast.VariableExpr`).
+        if dml_plan.is_none() {
+            self.bind_variables(&mut stmt)?;
+        }
         self.try_add_extra_limit(&mut stmt);
         // Only an allocating INSERT sets it; every other statement reports 0.
         self.vars.statement_insert_id = 0;
@@ -3295,8 +3289,9 @@ impl tidb_executor::builder::BuildSession for Session {
     }
 
     fn alter_ddl_job(&mut self, alter: &tidb_planner::common_plans::AlterDdlJob) -> Result<(), DriverError> {
-        match self.domain_services() {
-            Some(services) => services.ddl.alter_ddl_job(alter),
+        match self.ddl_job_session()? {
+            Some(sess) => tidb_executor::operate_ddl_jobs::process_alter_ddl_job_config(&sess, alter.job_id, &alter.options)
+                .map_err(DriverError::Mysql),
             None => Err(DriverError::Mysql(tidb_executor::operate_ddl_jobs::ddl_job_not_running(alter.job_id))),
         }
     }

@@ -535,14 +535,6 @@ mod tests {
         }
     }
 
-    fn wait_until(mut done: impl FnMut() -> bool) {
-        let started = std::time::Instant::now();
-        while !done() {
-            assert!(started.elapsed() < Duration::from_secs(5), "timed out");
-            std::thread::yield_now();
-        }
-    }
-
     /// Go `kv.IsTxnRetryableError` tells the errors apart by identity: a
     /// schema change is not one, though its text also says to try again later.
     #[test]
@@ -578,7 +570,7 @@ mod tests {
         let remote = FakeRemote::default();
         refused.init(Box::new(remote.clone()));
         refused.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
-        wait_until(|| remote.calls.lock().unwrap().len() == 1 && refused.token.lock().unwrap().is_some());
+        tidb_goruntime::testify::eventually(|| remote.calls.lock().unwrap().len() == 1 && refused.token.lock().unwrap().is_some(), Duration::from_secs(5), Duration::from_millis(1));
         assert_eq!(refused.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries().len()), None);
 
         let table = Arc::new(CachedTable::new(42));
@@ -587,11 +579,11 @@ mod tests {
         assert_eq!(table.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries().len()), None);
         table.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
         let lease = lease_from_ts(ts, lease_duration);
-        wait_until(|| {
+        tidb_goruntime::testify::eventually(|| {
             table
                 .load_cache_data()
                 .is_some_and(|data| data.mem_buffer.is_some())
-        });
+        }, Duration::from_secs(5), Duration::from_millis(1));
         assert_eq!(remote.calls.lock().unwrap()[..], [format!("read 42 {lease}")]);
         // The rows of table 42 alone, read at the load's start ts.
         let (rows, loading) = table.try_read_from_cache(77, lease_duration);
@@ -625,7 +617,7 @@ mod tests {
         assert!(table.try_read_from_cache(early, lease_duration).0.is_some());
         let late = (10_000 - 1_000) << 18;
         assert!(table.try_read_from_cache(late, lease_duration).0.is_some());
-        wait_until(|| table.load_cache_data().is_some_and(|data| data.lease != lease));
+        tidb_goruntime::testify::eventually(|| table.load_cache_data().is_some_and(|data| data.lease != lease), Duration::from_secs(5), Duration::from_millis(1));
         assert_eq!(remote.calls.lock().unwrap()[..], [format!("renew-read 42 {lease}")]);
         assert_eq!(table.load_cache_data().unwrap().lease, lease_from_ts(late, lease_duration));
     }
@@ -652,7 +644,7 @@ mod tests {
             } else {
                 table.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
             }
-            wait_until(|| remote.calls.lock().unwrap().len() == 1);
+            tidb_goruntime::testify::eventually(|| remote.calls.lock().unwrap().len() == 1, Duration::from_secs(5), Duration::from_millis(1));
             std::thread::sleep(Duration::from_millis(50));
             assert!(table.take_state_remote_handle_no_wait().is_none(), "renews: {renews}");
             drop(data);

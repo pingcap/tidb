@@ -66,7 +66,7 @@ fn node_and_authority_failures_are_combined_after_factory_drop() {
         events.lock().unwrap().push("node_run");
         drop(factory);
         Err(RunConfiguredNodeError::Node(Box::new(
-            SqlNodeError::WorkerQueueClosed,
+            SqlNodeError::Tls("no certificate".to_owned()),
         )))
     });
 
@@ -122,7 +122,7 @@ fn post_connect_early_node_failure_still_shuts_down_authority() {
         |factory| {
             drop(factory);
             Err(RunConfiguredNodeError::Node(Box::new(
-            SqlNodeError::WorkerQueueClosed,
+            SqlNodeError::Tls("no certificate".to_owned()),
         )))
         },
     );

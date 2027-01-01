@@ -14,10 +14,9 @@
 
 //! Real multi-region normal optimistic 2PC and rollback proof.
 
-use crate::realtikv_fixture::CommitMutations;
+use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use tidb_codec::encode_bytes;
@@ -109,11 +108,7 @@ fn publish_phase(directory: &Path, name: &str, body: &str) {
 
 fn wait_for_phase(directory: &Path, name: &str) {
     let path = directory.join(name);
-    let deadline = Instant::now() + PHASE_TIMEOUT;
-    while !path.is_file() {
-        assert!(Instant::now() < deadline, "timed out waiting for {name}");
-        thread::sleep(Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| path.is_file(), PHASE_TIMEOUT, Duration::from_millis(100), format_args!("timed out waiting for {name}"));
 }
 
 #[test]

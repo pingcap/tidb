@@ -1,11 +1,8 @@
 //! DROP COLUMN referenced by a generated column: refused with Go's
 //! "Column 'a' has a generated column dependency."
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn generated_base_column_cannot_be_dropped() {

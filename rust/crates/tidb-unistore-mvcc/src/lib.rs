@@ -15,11 +15,9 @@
 //! Go `pkg/store/mockstore/unistore/tikv/mvcc` — the MVCC value encodings the
 //! unistore engine is built from.
 //!
-//! LANDS AS A COMPLETE PACKAGE, three files to three modules:
+//! Two of its files are here:
 //! * this file — `mvcc.go` (188 lines): the lock record, the DB user meta,
 //!   and the extra-transaction-status key.
-//! * [`db_writer`] — `db_writer.go` (69): the writer/batch/latch seams and
-//!   the engine bundle.
 //! * [`tikv`] — `tikv.go` (129): the TiKV-shaped write-CF and lock-CF value
 //!   encodings `load_dump` reads and writes.
 //!
@@ -38,16 +36,14 @@
 //!
 //! * `kvrpcpb.LockInfo` / `kvrpcpb.Op` are the real
 //!   [`tidb_proto::KvrpcLockInfo`] / [`tidb_proto::KvrpcOp`].
-//! * `badger.DB` / `badger.Txn` (the committed-data engine) are unported;
-//!   [`db_writer::DBBundle`] and [`db_writer::DBSnapshot`] carry the engine
-//!   GENERICALLY so the bundle's shape survives without inventing one.
+//! * `db_writer.go`'s interfaces have one implementation each, the write
+//!   batch and writer of `tidb-unistore-tikv`, whose types are used directly.
 //! * `y.SafeCopy` is a plain owned copy.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod db_writer;
 pub mod tikv;
 
 use tidb_proto::{KvrpcLockInfo, KvrpcOp};
@@ -371,28 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn write_cf_parse_keeps_the_short_value_prefix_go_does_not_strip() {
-        // `ParseWriteCFValue` reads type + uvarint and calls EVERYTHING after
-        // the uvarint `ShortVal` — including the `('v', len)` prefix
-        // `EncodeWriteCFValue` wrote. Parse and encode are NOT inverses in
-        // Go, and must not become inverses here.
-        let encoded = tikv::encode_write_cf_value(tikv::WRITE_TYPE_PUT, 42, b"abc");
-        let parsed = tikv::parse_write_cf_value(&encoded).expect("valid");
-        assert_eq!(parsed.write_type, tikv::WRITE_TYPE_PUT);
-        assert_eq!(parsed.start_ts, 42);
-        assert_eq!(parsed.short_val, b"\x76\x03abc", "prefix retained");
-    }
-
-    #[test]
-    fn write_cf_rejects_what_go_rejects() {
-        assert_eq!(
-            tikv::parse_write_cf_value(&[]),
-            Err(tikv::ERR_INVALID_WRITE_CF_VALUE)
-        );
-        assert_eq!(
-            tikv::parse_write_cf_value(b"X\x01"),
-            Err(tikv::ERR_INVALID_WRITE_CF_VALUE)
-        );
+    fn write_cf_value_is_type_start_ts_and_short_value() {
+        assert_eq!(tikv::encode_write_cf_value(tikv::WRITE_TYPE_PUT, 42, b"abc"), b"P\x2av\x03abc");
+        assert_eq!(tikv::encode_write_cf_value(tikv::WRITE_TYPE_DELETE, 42, b""), b"D\x2a");
     }
 
     #[test]

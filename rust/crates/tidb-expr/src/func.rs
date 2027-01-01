@@ -88,34 +88,15 @@ pub(crate) fn get_schema_and_sequence(value: &Datum) -> Result<Vec<String>, Eval
 mod tests {
     use super::*;
 
-    use std::cell::RefCell;
 
     
 
-    #[derive(Default)]
-    struct PacketLimit {
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-
-    impl Columns for PacketLimit {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn max_allowed_packet(&self) -> u64 {
-            3
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-    }
 
     /// Go `TestInsertBinarySig`: all seven source rows, including the one
     /// result that crosses the signature's three-byte packet limit.
     #[test]
     fn test_insert_binary_sig() {
-        let ctx = PacketLimit::default();
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(3);
         let binary = |value: &str| Datum::new_bytes_datum(value.as_bytes().to_vec());
         let rows = [
             (

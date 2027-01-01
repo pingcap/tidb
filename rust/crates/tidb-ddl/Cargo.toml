@@ -12,6 +12,8 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+tidb-syssession = { path = "../tidb-syssession" }
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-size = { path = "../tidb-size" }
 tidb-store-helper = { path = "../tidb-store-helper" }
@@ -22,7 +24,6 @@ tidb-stats = { path = "../tidb-stats" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
 foldhash.workspace = true
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-go-semver = { path = "../tidb-go-semver" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
@@ -37,8 +38,6 @@ tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
 tidb-ingestor-engineapi = { path = "../tidb-ingestor-engineapi" }
 tidb-objstore = { path = "../tidb-objstore" }
-tidb-dxf-metering = { path = "../tidb-dxf-metering" }
-tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
 tidb-lightning-metric = { path = "../tidb-lightning-metric" }
 tidb-lightning-common = { path = "../tidb-lightning-common" }
@@ -145,6 +144,7 @@ tokio = { workspace = true }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 [dev-dependencies]
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
@@ -169,14 +169,17 @@ tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
 tidb-domain-core = { path = "../tidb-domain-core", features = ["test-util"] }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["failpoints", "mock"] }
-tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
+tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpoints"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
+tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec", features = ["test-util"] }
+tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
@@ -196,7 +199,9 @@ tidb-sessmgr = { path = "../tidb-sessmgr", features = ["test-util"] }
 tidb-set = { path = "../tidb-set", features = ["failpoints", "intest"] }
 tidb-sli = { path = "../tidb-sli", features = ["failpoints"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }
+tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-systimemon = { path = "../tidb-systimemon", features = ["intest"] }
 tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }

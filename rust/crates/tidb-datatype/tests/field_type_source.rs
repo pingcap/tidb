@@ -32,7 +32,7 @@ use tidb_parser_types::parser_types_errors::ERR_INVALID_DEFAULT;
 use tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE;
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_datatype::VAR_STORAGE_LEN;
-use tidb_mysql::errors::{errcode, errname};
+use tidb_mysql::errors::{errcode, message_by_code};
 use tidb_terror::TerrorClass;
 
 fn all_types() -> Vec<FieldType> {
@@ -134,31 +134,27 @@ fn parser_str_to_type() {
 
 #[test]
 fn parser_exported_error_prototypes_match_source() {
-    for (error, code, message) in [
+    for (error, code) in [
         (
             &*ERR_INVALID_DEFAULT,
             errcode::ErrInvalidDefault,
-            errname::ErrInvalidDefault,
         ),
         (
             &*ERR_DATA_OUT_OF_RANGE,
             errcode::ErrDataOutOfRange,
-            errname::ErrDataOutOfRange,
         ),
         (
             &*ERR_TRUNCATED_WRONG_VALUE,
             errcode::ErrTruncatedWrongValue,
-            errname::ErrTruncatedWrongValue,
         ),
         (
             &*ERR_ILLEGAL_VALUE_FOR_TYPE,
             errcode::ErrIllegalValueForType,
-            errname::ErrIllegalValueForType,
         ),
     ] {
         assert_eq!(error.class(), TerrorClass::Types);
         assert_eq!(error.code().value(), isize::try_from(code).unwrap());
-        assert_eq!(error.message(), message.raw);
+        assert_eq!(error.message(), message_by_code(code).unwrap().raw);
         assert_eq!(error.to_sql_error().code, code);
     }
 }

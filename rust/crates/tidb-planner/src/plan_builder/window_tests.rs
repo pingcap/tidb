@@ -30,88 +30,26 @@
 //!
 //! What each group proves is named on the group.
 
+use super::test_catalog::{Harness, TestCatalog, bigint, column, operator_names, parse_query, varchar};
 use tidb_model::TableInfoHolder;
 use tidb_ast::{
-    Expr, FrameBound as AstFrameBound, FrameKind, OrderItem, QueryStmt, Stmt, WindowDef,
-    WindowFrame as AstWindowFrame, WindowSpec,
+    Expr, FrameBound as AstFrameBound, FrameKind, OrderItem, WindowDef,
+    FrameClause, WindowSpec,
 };
-use tidb_datatype::{FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
+use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_sessionctx::StmtContext;
 
-use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceTable;
-use tidb_infoschema::table_source::SourceColumn;
 use super::window::{
     get_all_by_items, bound_type_of, compare_items,
     un_bounded, merge_window_spec, spec_equal, get_window_name, NamedWindowSpec,
 };
-use super::PlanBuilder;
-use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameType, LogicalWindow};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_base::PlanError;
 
 // ***** the harness *****
-
-struct TestCatalog {
-    current_database: String,
-    tables: Vec<SourceTable>,
-}
-
-impl TableSource for TestCatalog {
-    fn current_database(&self) -> &str {
-        &self.current_database
-    }
-
-    fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable> {
-        self.tables.iter().find(|table| {
-            table.db_name.eq_ignore_ascii_case(db_name)
-                && table.table_name().eq_ignore_ascii_case(table_name)
-        })
-    }
-
-    fn database_exists(&self, db_name: &str) -> bool {
-        self.tables
-            .iter()
-            .any(|table| table.db_name.eq_ignore_ascii_case(db_name))
-    }
-}
-
-fn column(offset: usize, name: &str, ret_type: FieldType) -> SourceColumn {
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new({
-            let info = tidb_model::ColumnInfo {
-                id: offset as i64 + 1,
-                name: tidb_ast::CiString::new(name.to_owned()),
-                offset: (offset) as i64,
-                field_type: ret_type,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            info
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
-}
-
-fn bigint() -> FieldType {
-    let mut ft = FieldType::new(FieldTypeCode::LongLong);
-    ft.set_flen(20);
-    ft.set_decimal(0);
-    ft
-}
-
-fn varchar(flen: i64) -> FieldType {
-    let mut ft = FieldType::new(FieldTypeCode::Varchar);
-    ft.set_flen(flen);
-    ft.set_decimal(UNSPECIFIED_LENGTH);
-    ft.set_charset_name("utf8mb4");
-    ft.set_collation_name("utf8mb4_bin");
-    ft
-}
 
 fn datetime() -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::Datetime);
@@ -138,42 +76,8 @@ fn catalog() -> TestCatalog {
     }
 }
 
-struct Harness {
-    catalog: TestCatalog,
-    ctx: StmtContext,
-    plan_ids: PlanIdAllocator,
-    column_ids: ColumnIdAllocator,
-}
-
-impl Harness {
-    fn new() -> Self {
-        Self {
-            catalog: catalog(),
-            ctx: StmtContext::for_query(),
-            plan_ids: PlanIdAllocator::default(),
-            column_ids: ColumnIdAllocator::new(),
-        }
-    }
-
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
-        PlanBuilder::new(
-            &self.catalog,
-            &self.ctx,
-            &self.plan_ids,
-            &self.column_ids,
-        )
-    }
-}
-
-fn parse_query(sql: &str) -> QueryStmt {
-    match tidb_parser::parse(sql).expect("the seam's SQL parses") {
-        Stmt::Query(query) => query.into_inner(),
-        other => panic!("expected a query, got {other:?}"),
-    }
-}
-
 fn try_build(sql: &str) -> Result<LogicalPlan, PlanError> {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let query = parse_query(sql);
     builder.build_query_stmt(&query, false)
@@ -188,14 +92,6 @@ fn build_err(sql: &str) -> String {
         Ok(_) => panic!("{sql} should have been refused"),
         Err(error) => error.message().to_owned(),
     }
-}
-
-fn operator_names(plan: &LogicalPlan) -> Vec<String> {
-    let mut names = vec![plan.tp().to_owned()];
-    for child in plan.children() {
-        names.extend(operator_names(child));
-    }
-    names
 }
 
 /// Every `LogicalWindow` on the way down, root first.
@@ -531,7 +427,7 @@ fn test_row_number_takes_the_pipelined_default_frame() {
 #[test]
 fn test_a_non_frame_function_without_the_pipelined_variable_loses_its_frame() {
     // Rule 3 alone, with rule 4 switched off: RANK never keeps a frame.
-    let mut harness = Harness::new();
+    let mut harness = Harness::new(catalog());
     harness.ctx = StmtContext::for_query().with_vars(|vars| vars.enable_pipelined_window_exec = false);
     let mut builder = harness.builder();
     let query = parse_query(
@@ -926,7 +822,7 @@ fn test_all_by_items_is_partition_then_order() {
             expr: Expr::Column(tidb_ast::name_path(["b"])),
             desc: true,
         }],
-        frame: Some(AstWindowFrame {
+        frame: Some(FrameClause {
             kind: FrameKind::Rows,
             start: AstFrameBound::UnboundedPreceding,
             end: AstFrameBound::CurrentRow,

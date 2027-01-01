@@ -560,7 +560,7 @@ mod setup_log_tests {
     /// over `log.file.filename`, `log.level` and `log.slow-query-file`.
     #[test]
     fn log_flags_override_the_config_file() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -608,7 +608,7 @@ mod setup_log_tests {
     /// Without the flags, the config file names the log file and level.
     #[test]
     fn config_file_names_the_log_file_and_level() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -633,31 +633,6 @@ mod setup_log_tests {
     }
 }
 
-// Tests of process-global sysvar hooks must not share those hooks with other
-// simulated nodes. Run the original test body in its own harness process;
-// threads created inside the body still exercise the real publication races.
-#[cfg(test)]
-pub(crate) fn isolate_process_globals() -> bool {
-    const MARKER: &str = "TIDB_SERVER_ISOLATED_GLOBALS_TEST";
-    let thread = std::thread::current();
-    let name = thread.name().expect("named Rust test thread");
-    if std::env::var(MARKER).as_deref() == Ok(name) {
-        return false;
-    }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", name, "--nocapture"])
-        .env(MARKER, name)
-        .output()
-        .expect("start isolated global-state test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "isolated test {name} failed or was not selected: {}\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
-}
 pub(crate) use tidb_session::domain::{log_mysql_listening, log_status_listen, log_status_listen_failed, open_spill_storage, MemoryArbitratorAuthority};
 pub(crate) use tidb_logutil::zap_error;
 pub(crate) use tidb_logutil::zap_stack;

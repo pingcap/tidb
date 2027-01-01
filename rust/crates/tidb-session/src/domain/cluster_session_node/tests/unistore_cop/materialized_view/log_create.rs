@@ -16,12 +16,7 @@
 
 use super::create::persisted_table;
 use super::*;
-
-fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
-    (stack, users, tk)
-}
+use super::mview_test_kit;
 
 fn region_names(tk: &mut Session, table: &str) -> Vec<String> {
     let rows = answer(tk, &format!("show table `{table}` regions"));

@@ -15,46 +15,26 @@
 //! Go `pkg/expression/exprstatic/evalctx.go`: the static evaluation context.
 //!
 //! See the module header of [`super`] for the package's boundaries and the
-//! two structural adaptations (the warning bridge, and `CurrentTime`
-//! returning an instant).
+//! structural adaptations (`CurrentTime` returns an instant).
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use chrono::{DateTime, Utc};
-use tidb_datatype::{str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum, STRICT_FLAGS};
-use tidb_context::ConversionWarningAppender;
-use tidb_errctx::{
-    new_context_with_levels, Context as ErrCtxContext, LevelMap, SharedError,
-    WarnAppender as ErrCtxWarnAppender,
-};
-use tidb_terror::TerrorError;
+use tidb_datatype::{ConversionContext, ConversionFlags, ConversionLocation, Datum, STRICT_FLAGS};
+use tidb_errctx::{new_context_with_levels, Context as ErrCtxContext, LevelMap};
 use tidb_mysql::consts::{get_sql_mode, DefaultSQLMode, SqlMode};
 use tidb_context::WarnHandler;
-use tidb_context::{gen_context_id, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr};
-use tidb_timeutil::{parse_time_zone, zone_name, SessionTimeZone};
-use tidb_vardef::defaults::{
-    DEF_DEFAULT_WEEK_FORMAT, DEF_DIV_PRECISION_INCREMENT, DEF_GROUP_CONCAT_MAX_LEN,
-    DEF_TIDB_REDACT_LOG, DEF_TIMESTAMP,
-};
-use tidb_vardef::tidb_vars::{
-    DIV_PRECISION_INCREMENT, TIDB_ENABLE_NOOP_FUNCS, TIDB_REDACT_LOG, TIDB_SYSDATE_IS_NOW,
-};
+use tidb_context::{gen_context_id, SqlWarn, StaticWarnHandler, WarnErr};
+use tidb_timeutil::{zone_name, SessionTimeZone};
+use tidb_vardef::defaults::{DEF_DEFAULT_WEEK_FORMAT, DEF_DIV_PRECISION_INCREMENT, DEF_TIDB_REDACT_LOG};
 
 use tidb_exprctx::{
     OptionalEvalPropKey, OptionalEvalPropKeySet, ERR_PARAM_INDEX_EXCEED_PARAM_COUNTS,
 };
 use tidb_expropt::{DynOptionalEvalPropProvider, EvalPropContext, OptionalEvalPropProviders};
-use tidb_vardef::sysvar::{
-    CHARACTER_SET_CONNECTION, COLLATION_CONNECTION, DEFAULT_COLLATION_FOR_UTF8MB4,
-    DEFAULT_WEEK_FORMAT, GROUP_CONCAT_MAX_LEN, MAX_ALLOWED_PACKET, SQL_MODE_VAR, TIMESTAMP,
-    TIME_ZONE, WINDOWING_USE_HIGH_PRECISION,
-};
 use tidb_variable::user_vars::{UserVars, UserVarsReader};
-use tidb_variable::vars::SessionVars;
-use tidb_hack::go_to_lower;
 
 /// boundary: Go `vardef.DefMaxAllowedPacket`, which is
 /// `config.DefMaxAllowedPacket` (`64 << 20`). `tidb-vardef` ports only
@@ -133,41 +113,6 @@ impl TimeOnce {
         };
         *cached = Some(time);
         Ok(time)
-    }
-}
-
-/// The one sink Go reaches by passing the `EvalContext` itself to
-/// `types.NewContext` and `errctx.NewContext`: every warning raised through
-/// the type context, the error context or the eval context lands in the
-/// context's own [`WarnHandler`].
-struct WarnBridge(Arc<dyn WarnHandler + Send + Sync>);
-
-impl WarnAppender for WarnBridge {
-    fn append_warning(&self, err: WarnErr) {
-        self.0.append_warning(err);
-    }
-
-    fn append_note(&self, err: WarnErr) {
-        self.0.append_note(err);
-    }
-}
-
-impl ConversionWarningAppender for WarnBridge {
-    fn append_conversion_warning(&self, warning: TerrorError) {
-        self.0.append_warning(WarnErr::Terror(warning));
-    }
-}
-
-impl ErrCtxWarnAppender for WarnBridge {
-    /// `errctx` hands over an opaque `SharedError`, so a typed terror that
-    /// arrived that way is flattened to its message. Go keeps the error value
-    /// itself; only the `SQLWarn.Err` identity differs, never the text.
-    fn append_warning(&self, err: SharedError) {
-        self.0.append_warning(WarnErr::Message(err.to_string()));
-    }
-
-    fn append_note(&self, err: SharedError) {
-        self.0.append_note(WarnErr::Message(err.to_string()));
     }
 }
 
@@ -321,10 +266,6 @@ pub fn default_sql_mode() -> SqlMode {
 pub struct EvalContext {
     id: u64,
     state: EvalCtxState,
-    /// The shared sink of [`EvalContext::type_ctx`] and
-    /// [`EvalContext::err_ctx`], rebuilt whenever the handler may have
-    /// changed. Go instead passes the context itself to both.
-    bridge: Arc<WarnBridge>,
 }
 
 impl fmt::Debug for EvalContext {
@@ -372,8 +313,7 @@ impl EvalContext {
     }
 
     fn seal(id: u64, state: EvalCtxState) -> EvalContext {
-        let bridge = Arc::new(WarnBridge(Arc::clone(&state.warn_handler)));
-        EvalContext { id, state, bridge }
+        EvalContext { id, state }
     }
 
     /// Go `CtxID`.
@@ -394,7 +334,7 @@ impl EvalContext {
         ConversionContext::new(
             self.state.flags,
             ConversionLocation::named(zone_name(&self.state.location)),
-            &*self.bridge,
+            &*self.state.warn_handler,
         )
     }
 
@@ -407,7 +347,7 @@ impl EvalContext {
     /// Go `ErrCtx`.
     #[must_use]
     pub fn err_ctx(&self) -> ErrCtxContext {
-        new_context_with_levels(self.state.level_map, Arc::clone(&self.bridge) as _)
+        new_context_with_levels(self.state.level_map, Arc::clone(&self.state.warn_handler) as _)
     }
 
     /// The level map of [`EvalContext::err_ctx`], Go `ErrCtx().LevelMap()`.
@@ -543,42 +483,6 @@ impl EvalContext {
     pub fn get_warn_handler(&self) -> &Arc<dyn WarnHandler + Send + Sync> {
         &self.state.warn_handler
     }
-
-    /// Go `LoadSystemVars`.
-    pub fn load_system_vars(
-        &self,
-        sys_vars: &HashMap<String, String>,
-    ) -> Result<EvalContext, EvalCtxError> {
-        let session_vars = new_session_vars_with_system_variables(sys_vars)?;
-        Ok(self.load_session_vars_internal(&session_vars, sys_vars))
-    }
-
-    pub(super) fn load_session_vars_internal(
-        &self,
-        session_vars: &dyn SessionVarsSnapshot,
-        sys_vars: &HashMap<String, String>,
-    ) -> EvalContext {
-        let mut opts: Vec<EvalCtxOption> = Vec::with_capacity(8);
-        for (name, val) in sys_vars {
-            match go_to_lower(name).as_str() {
-                TIME_ZONE => opts.push(with_location(session_vars.location())),
-                SQL_MODE_VAR => opts.push(with_sql_mode(session_vars.sql_mode())),
-                TIMESTAMP => opts.push(with_current_time(current_time_func_from_string_val(val))),
-                MAX_ALLOWED_PACKET => {
-                    opts.push(with_max_allowed_packet(session_vars.max_allowed_packet()));
-                }
-                TIDB_REDACT_LOG => {
-                    opts.push(with_enable_redact_log(session_vars.enable_redact_log()));
-                }
-                DEFAULT_WEEK_FORMAT => opts.push(with_default_week_format_mode(val.clone())),
-                DIV_PRECISION_INCREMENT => opts.push(with_div_precision_increment(
-                    session_vars.div_precision_increment(),
-                )),
-                _ => {}
-            }
-        }
-        self.apply(opts)
-    }
 }
 
 impl tidb_exprctx::ParamValues for EvalContext {
@@ -598,294 +502,20 @@ impl EvalPropContext for EvalContext {
     }
 }
 
-/// Go `EvalContext.currentTimeFuncFromStringVal`: reads `@@timestamp`.
-fn current_time_func_from_string_val(val: &str) -> CurrentTimeFn {
-    let val = val.to_owned();
-    Arc::new(move || {
-        if val == DEF_TIMESTAMP {
-            return Ok(Utc::now());
-        }
-
-        // Go uses `types.StrictContext`, under which a truncation is an error.
-        let converted = str_to_float(&val, false);
-        if converted.event.is_some() {
-            return Err(EvalCtxError::new(
-                tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-                    .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&val)))
-                    .to_string(),
-            ));
-        }
-
-        let seconds = converted.value.trunc();
-        let fractional = converted.value - seconds;
-        #[allow(clippy::cast_possible_truncation)]
-        let nanos = (fractional * 1e9) as i64;
-        #[allow(clippy::cast_possible_truncation)]
-        DateTime::from_timestamp(seconds as i64, nanos.unsigned_abs() as u32)
-            .ok_or_else(|| EvalCtxError::new(format!("timestamp out of range: '{val}'")))
-    })
-}
-
-/// boundary: Go `variable.SessionVars`, narrowed to the fields the two files
-/// of this package read after loading a system-variable map.
-pub trait SessionVarsSnapshot {
-    /// Go `SessionVars.Location()`.
-    fn location(&self) -> SessionTimeZone;
-    /// Go `SessionVars.SQLMode`.
-    fn sql_mode(&self) -> SqlMode;
-    /// Go `SessionVars.MaxAllowedPacket`.
-    fn max_allowed_packet(&self) -> u64;
-    /// Go `SessionVars.EnableRedactLog`.
-    fn enable_redact_log(&self) -> String;
-    /// Go `SessionVars.DivPrecisionIncrement`.
-    fn div_precision_increment(&self) -> i64;
-    /// Go `SessionVars.GetCharsetInfo()`.
-    fn charset_info(&self) -> (String, String);
-    /// Go `SessionVars.DefaultCollationForUTF8MB4`.
-    fn default_collation_for_utf8mb4(&self) -> String;
-    /// Go `SessionVars.GetSystemVar(name)`.
-    fn get_system_var(&self, name: &str) -> Option<String>;
-    /// Go `SessionVars.SysdateIsNow`.
-    fn sysdate_is_now(&self) -> bool;
-    /// Go `SessionVars.NoopFuncsMode`.
-    fn noop_funcs_mode(&self) -> i64;
-    /// Go `SessionVars.WindowingUseHighPrecision`.
-    fn windowing_use_high_precision(&self) -> bool;
-    /// Go `SessionVars.GroupConcatMaxLen`.
-    fn group_concat_max_len(&self) -> u64;
-}
-
-/// The registry default of a variable Go's `variable.NewSessionVars(nil)`
-/// starts from, unless `SetSystemVar` stored another value.
-fn session_value(vars: &SessionVars, name: &str) -> String {
-    vars.stored_session_value(name).map(str::to_owned).unwrap_or_else(|| {
-        tidb_variable::sysvar::get_sys_var(name).map_or_else(String::new, |def| def.value.to_owned())
-    })
-}
-
-impl SessionVarsSnapshot for SessionVars {
-    /// Go `SessionVars.Location()`: the `time_zone` its `SetSession`
-    /// parsed (`timeutil.ParseTimeZone`, which names a fixed offset "").
-    fn location(&self) -> SessionTimeZone {
-        parse_time_zone(&session_value(self, TIME_ZONE)).unwrap_or(SessionTimeZone::Local)
-    }
-
-    fn sql_mode(&self) -> SqlMode {
-        SessionVars::sql_mode(self)
-    }
-
-    fn max_allowed_packet(&self) -> u64 {
-        SessionVars::max_allowed_packet(self)
-    }
-
-    fn enable_redact_log(&self) -> String {
-        SessionVars::enable_redact_log(self).to_owned()
-    }
-
-    fn div_precision_increment(&self) -> i64 {
-        session_value(self, DIV_PRECISION_INCREMENT).parse().unwrap_or(DEF_DIV_PRECISION_INCREMENT)
-    }
-
-    /// Go `SessionVars.GetCharsetInfo`: `character_set_connection` and
-    /// `collation_connection`.
-    fn charset_info(&self) -> (String, String) {
-        (
-            session_value(self, CHARACTER_SET_CONNECTION),
-            session_value(self, COLLATION_CONNECTION),
-        )
-    }
-
-    fn default_collation_for_utf8mb4(&self) -> String {
-        session_value(self, DEFAULT_COLLATION_FOR_UTF8MB4)
-    }
-
-    /// Go `SessionVars.GetSystemVar`: the value stored for the variable.
-    fn get_system_var(&self, name: &str) -> Option<String> {
-        self.stored_session_value(&go_to_lower(name)).map(str::to_owned)
-    }
-
-    fn sysdate_is_now(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&session_value(self, TIDB_SYSDATE_IS_NOW))
-    }
-
-    fn noop_funcs_mode(&self) -> i64 {
-        tidb_opt_on_off_warn(&session_value(self, TIDB_ENABLE_NOOP_FUNCS))
-    }
-
-    fn windowing_use_high_precision(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&session_value(self, WINDOWING_USE_HIGH_PRECISION))
-    }
-
-    fn group_concat_max_len(&self) -> u64 {
-        session_value(self, GROUP_CONCAT_MAX_LEN).parse().unwrap_or(DEF_GROUP_CONCAT_MAX_LEN)
-    }
-}
-
-/// Go `newSessionVarsWithSystemVariables`: `variable.NewSessionVars(nil)`
-/// with each variable `SetSystemVar`'d -- `tidb_redact_log` through its
-/// `SetGlobalFromHook` -- and the connection charset, then collation, last
-/// because they overwrite each other.
-pub fn new_session_vars_with_system_variables(
-    vars: &HashMap<String, String>,
-) -> Result<SessionVars, EvalCtxError> {
-    let mut session_vars = SessionVars::new();
-    let error = |error: tidb_terror::MysqlError| EvalCtxError::new(error.error_string());
-    let mut cs: Option<(&str, &str)> = None;
-    let mut col: Option<(&str, &str)> = None;
-    for (name, val) in vars {
-        match go_to_lower(name).as_str() {
-            CHARACTER_SET_CONNECTION => cs = Some((name, val)),
-            COLLATION_CONNECTION => col = Some((name, val)),
-            TIDB_REDACT_LOG => {
-                if let Some(set_global) =
-                    tidb_variable::sysvar::get_sys_var(name).and_then(|def| def.set_global)
-                {
-                    set_global(&mut session_vars, val).map_err(error)?;
-                }
-            }
-            _ => session_vars.set_system_var(name, val.clone()).map_err(error)?,
-        }
-    }
-    if let Some((name, val)) = cs {
-        session_vars.set_system_var(name, val.to_owned()).map_err(error)?;
-    }
-    if let Some((name, val)) = col {
-        session_vars.set_system_var(name, val.to_owned()).map_err(error)?;
-    }
-    Ok(session_vars)
-}
-
-/// boundary: Go `exprctx.StaticConvertibleEvalContext`, narrowed to the
-/// methods [`make_eval_context_static`] calls. Go's version embeds the
-/// `exprctx.EvalContext` umbrella interface, which [`tidb_exprctx`] does not
-/// carry yet; the accessors below stand for the `TypeCtx()`/`ErrCtx()` parts
-/// of it that survive into a static snapshot.
-pub trait StaticConvertibleEvalContext {
-    /// Go `EvalContext.SQLMode`.
-    fn sql_mode(&self) -> SqlMode;
-    /// Go `EvalContext.TypeCtx().Flags()`.
-    fn type_flags(&self) -> ConversionFlags;
-    /// Go `EvalContext.TypeCtx().Location()`.
-    fn location(&self) -> SessionTimeZone;
-    /// Go `EvalContext.ErrCtx().LevelMap()`.
-    fn err_level_map(&self) -> LevelMap;
-    /// Go `EvalContext.CurrentDB`.
-    fn current_db(&self) -> String;
-    /// Go `EvalContext.CurrentTime`.
-    fn current_time(&self) -> Result<DateTime<Utc>, EvalCtxError>;
-    /// Go `EvalContext.GetMaxAllowedPacket`.
-    fn get_max_allowed_packet(&self) -> u64;
-    /// Go `EvalContext.GetDefaultWeekFormatMode`.
-    fn get_default_week_format_mode(&self) -> String;
-    /// Go `EvalContext.GetDivPrecisionIncrement`.
-    fn get_div_precision_increment(&self) -> i64;
-    /// Go `EvalContext.GetTiDBRedactLog`.
-    fn get_tidb_redact_log(&self) -> String;
-    /// Go `EvalContext.GetUserVarsReader`.
-    fn get_user_vars_reader(&self) -> Arc<dyn UserVarsReader + Send + Sync>;
-    /// Go `StaticConvertibleEvalContext.AllParamValues`.
-    fn all_param_values(&self) -> Vec<Datum>;
-    /// Go `StaticConvertibleEvalContext.GetWarnHandler`.
-    fn get_warn_handler(&self) -> Arc<dyn WarnHandler + Send + Sync>;
-}
-
-impl StaticConvertibleEvalContext for EvalContext {
-    fn sql_mode(&self) -> SqlMode {
-        EvalContext::sql_mode(self)
-    }
-
-    fn type_flags(&self) -> ConversionFlags {
-        EvalContext::type_flags(self)
-    }
-
-    fn location(&self) -> SessionTimeZone {
-        EvalContext::location(self).clone()
-    }
-
-    fn err_level_map(&self) -> LevelMap {
-        EvalContext::err_level_map(self)
-    }
-
-    fn current_db(&self) -> String {
-        EvalContext::current_db(self).to_owned()
-    }
-
-    fn current_time(&self) -> Result<DateTime<Utc>, EvalCtxError> {
-        EvalContext::current_time(self)
-    }
-
-    fn get_max_allowed_packet(&self) -> u64 {
-        EvalContext::get_max_allowed_packet(self)
-    }
-
-    fn get_default_week_format_mode(&self) -> String {
-        EvalContext::get_default_week_format_mode(self).to_owned()
-    }
-
-    fn get_div_precision_increment(&self) -> i64 {
-        EvalContext::get_div_precision_increment(self)
-    }
-
-    fn get_tidb_redact_log(&self) -> String {
-        EvalContext::get_tidb_redact_log(self).to_owned()
-    }
-
-    fn get_user_vars_reader(&self) -> Arc<dyn UserVarsReader + Send + Sync> {
-        Arc::clone(EvalContext::get_user_vars_reader(self))
-    }
-
-    fn all_param_values(&self) -> Vec<Datum> {
-        EvalContext::all_param_values(self).to_vec()
-    }
-
-    fn get_warn_handler(&self) -> Arc<dyn WarnHandler + Send + Sync> {
-        Arc::clone(EvalContext::get_warn_handler(self))
-    }
-}
-
-/// Go `MakeEvalContextStatic`: converts a `StaticConvertibleEvalContext` into
-/// an [`EvalContext`].
-#[must_use]
-pub fn make_eval_context_static(ctx: &dyn StaticConvertibleEvalContext) -> EvalContext {
-    // Go's TODO stands: no optional eval property provider is suitable for a
-    // static context yet, so the snapshot carries none.
-    let props: Vec<Arc<dyn DynOptionalEvalPropProvider>> = Vec::new();
-
-    // Go wraps the current time in a closure that captures the value, not the
-    // source context, so a later statement cannot move it.
-    let captured = ctx.current_time();
-
-    EvalContext::new([
-        with_warn_handler(ctx.get_warn_handler()),
-        with_sql_mode(ctx.sql_mode()),
-        with_type_flags(ctx.type_flags()),
-        with_location(ctx.location()),
-        with_err_level_map(ctx.err_level_map()),
-        with_current_db(ctx.current_db()),
-        with_current_time(Arc::new(move || captured.clone())),
-        with_max_allowed_packet(ctx.get_max_allowed_packet()),
-        with_default_week_format_mode(ctx.get_default_week_format_mode()),
-        with_div_precision_increment(ctx.get_div_precision_increment()),
-        with_param_list(&ctx.all_param_values()),
-        with_user_vars_reader(Arc::from(ctx.get_user_vars_reader().clone_reader())),
-        with_optional_property(props),
-        with_enable_redact_log(ctx.get_tidb_redact_log()),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_context::WarnAppender;
     use tidb_expropt::{
         CurrentUserPropProvider, CurrentUserPropReader, DdlOwnerInfoProvider, DdlOwnerPropReader,
         InfoSchemaPropProvider,
     };
     use tidb_infoschema_context::MetaOnlyInfoSchema;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tidb_errctx::{ErrGroup, Level};
-    use tidb_terror::TerrorCode;
+    use tidb_errctx::{ErrGroup, Level, SharedError};
+    use tidb_terror::{TerrorCode, TerrorError};
     use tidb_mysql::consts::{
-        ModeAllowInvalidDates, ModeNoZeroDate, ModeOnlyFullGroupBy, ModeStrictTransTables,
+        ModeNoZeroDate, ModeStrictTransTables,
     };
     use tidb_parser::auth::{RoleIdentity, UserIdentity};
 
@@ -1296,7 +926,8 @@ mod tests {
         );
     }
 
-    // Go `TestUpdateStaticEvalContext`. Go's `deeptest` reflection walk over
+    // Go `TestUpdateStaticEvalContext`. Go's reflection walk
+    // (`deeptest`'s `assertDeepClonedEqual`) over
     // `evalCtxState` has no Rust counterpart; the fields it compares are
     // asserted directly.
     #[test]
@@ -1355,6 +986,30 @@ mod tests {
         check_options_static_eval_ctx(&ctx3, &opt_state);
     }
 
+    /// The evaluator reads each value the context holds, not a default.
+    #[test]
+    fn the_evaluator_sees_what_the_context_holds() {
+        let time = DateTime::from_timestamp(1_000_000_000, 7).unwrap();
+        let ctx = EvalContext::new([
+            with_current_time(Arc::new(move || Ok(time))),
+            with_location(tz("Asia/Shanghai")),
+            with_param_list(&[Datum::Int(5)]),
+            with_enable_redact_log("MARKER"),
+            with_sql_mode(tidb_mysql::consts::ModeNoUnsignedSubtraction),
+            with_type_flags(STRICT_FLAGS.with_cast_time_to_year_through_concat(true)),
+            with_err_level_map(LevelMap::strict().with_err_group_level(tidb_errctx::ErrGroup::BadNull, tidb_exprctx::Level::Warn)),
+        ]);
+        let columns: &dyn tidb_exprctx::Columns = &ctx;
+        assert_eq!(columns.context_id(), ctx.ctx_id());
+        assert_eq!(columns.now(), Some((1_000_000_000, 7, 8 * 3600)));
+        assert_eq!(columns.get_param_value(0), Ok(Datum::Int(5)));
+        assert_eq!(columns.get_param_value(1), Err(tidb_exprctx::EvalError::ParamIndexExceedParamCounts));
+        assert_eq!((columns.tidb_redact_log().as_str(), &*columns.tidb_redact_log_ref()), ("MARKER", "MARKER"));
+        assert!(columns.no_unsigned_subtraction());
+        assert!(columns.cast_time_to_year_through_concat());
+        assert_eq!(columns.bad_null_level(), tidb_exprctx::Level::Warn);
+    }
+
     // Go `TestParamList`. Go's `variable.PlanCacheParamList` is the boundary
     // named in the module header; the datum slice it hands over is the input
     // here, and mutating the slice afterwards stands for `Reset`/`Append`.
@@ -1378,240 +1033,6 @@ mod tests {
             ERR_PARAM_INDEX_EXCEED_PARAM_COUNTS
         );
     }
-
-    // Go `TestMakeEvalContextStatic`. Go drives the comparison with
-    // `deeptest.AssertDeepClonedEqual`; the fields that walk covers are
-    // compared field by field here.
-    #[test]
-    fn make_eval_context_static_copies_every_field() {
-        let params = vec![Datum::Int(1)];
-
-        let user_vars = Arc::new(UserVars::new());
-        user_vars.set_user_var_val("a", Datum::Bytes(b"v1".to_vec()));
-        user_vars.set_user_var_val("b", Datum::Int(2));
-
-        let obj = EvalContext::new([
-            with_warn_handler(Arc::new(StaticWarnHandler::new(16))),
-            with_sql_mode(ModeNoZeroDate | ModeStrictTransTables),
-            with_type_flags(
-                STRICT_FLAGS
-                    .with_allow_negative_to_unsigned(true)
-                    .with_skip_ascii_check(true),
-            ),
-            with_err_level_map(LevelMap::strict()),
-            with_location(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)),
-            with_current_db("db1"),
-            with_current_time(Arc::new(|| Ok(Utc::now()))),
-            with_max_allowed_packet(12345),
-            with_default_week_format_mode("3"),
-            with_div_precision_increment(5),
-            with_param_list(&params),
-            with_user_vars_reader(Arc::clone(&user_vars) as _),
-            with_optional_property(vec![Arc::new(DdlOwnerInfoProvider::new(|| true))]),
-            with_enable_redact_log("test"),
-        ]);
-        obj.append_warning(WarnErr::from("test warning"));
-
-        // Go first proves every field differs from a default context.
-        let default_ctx = EvalContext::new([]);
-        assert_ne!(obj.sql_mode(), default_ctx.sql_mode());
-        assert_ne!(obj.type_flags(), default_ctx.type_flags());
-        assert_ne!(obj.current_db(), default_ctx.current_db());
-        assert_ne!(
-            obj.get_max_allowed_packet(),
-            default_ctx.get_max_allowed_packet()
-        );
-        assert_ne!(
-            obj.get_default_week_format_mode(),
-            default_ctx.get_default_week_format_mode()
-        );
-        assert_ne!(
-            obj.get_div_precision_increment(),
-            default_ctx.get_div_precision_increment()
-        );
-        assert_ne!(obj.get_tidb_redact_log(), default_ctx.get_tidb_redact_log());
-        assert_ne!(
-            obj.all_param_values().len(),
-            default_ctx.all_param_values().len()
-        );
-
-        let static_obj = make_eval_context_static(&obj);
-
-        assert_eq!(static_obj.sql_mode(), obj.sql_mode());
-        assert_eq!(static_obj.type_flags(), obj.type_flags());
-        assert_eq!(static_obj.err_level_map(), obj.err_level_map());
-        assert_eq!(static_obj.location(), obj.location());
-        assert_eq!(static_obj.current_db(), obj.current_db());
-        assert_eq!(
-            static_obj.get_max_allowed_packet(),
-            obj.get_max_allowed_packet()
-        );
-        assert_eq!(
-            static_obj.get_default_week_format_mode(),
-            obj.get_default_week_format_mode()
-        );
-        assert_eq!(
-            static_obj.get_div_precision_increment(),
-            obj.get_div_precision_increment()
-        );
-        assert_eq!(static_obj.get_tidb_redact_log(), obj.get_tidb_redact_log());
-        assert_eq!(static_obj.all_param_values(), obj.all_param_values());
-        assert_ne!(static_obj.ctx_id(), obj.ctx_id());
-
-        // The warning handler is shared, not cloned.
-        assert!(Arc::ptr_eq(
-            static_obj.get_warn_handler(),
-            obj.get_warn_handler()
-        ));
-
-        // The user variables are cloned, not shared.
-        assert!(!Arc::ptr_eq(
-            static_obj.get_user_vars_reader(),
-            obj.get_user_vars_reader()
-        ));
-        assert_eq!(
-            static_obj.get_user_vars_reader().get_user_var_val("a"),
-            Some(Datum::Bytes(b"v1".to_vec()))
-        );
-        assert_eq!(
-            static_obj.get_user_vars_reader().get_user_var_val("b"),
-            Some(Datum::Int(2))
-        );
-
-        let old_time = obj.current_time().unwrap();
-        let new_time = static_obj.current_time().unwrap();
-        assert_eq!(old_time.timestamp(), new_time.timestamp());
-
-        // No optional property is copied yet.
-        assert_ne!(
-            static_obj.get_optional_prop_set(),
-            obj.get_optional_prop_set()
-        );
-        assert_eq!(
-            static_obj.get_optional_prop_set(),
-            OptionalEvalPropKeySet(0)
-        );
-    }
-
-    // Go `TestEvalCtxLoadSystemVars`.
-    #[test]
-    fn eval_ctx_load_system_vars() {
-        // Go `t.Cleanup(func() { errors.RedactLogEnabled.Store(originalRedactLog) })`.
-        struct RestoreRedaction(tidb_mysql::errors::RedactionMode);
-        impl Drop for RestoreRedaction {
-            fn drop(&mut self) {
-                tidb_mysql::errors::set_redaction_mode(self.0);
-            }
-        }
-        let _restore = RestoreRedaction(tidb_mysql::errors::redaction_mode());
-        let vars: Vec<(&str, &str)> = vec![
-            ("time_zone", "Europe/Berlin"),
-            ("sql_mode", "ALLOW_INVALID_DATES,ONLY_FULL_GROUP_BY"),
-            ("timestamp", "1234567890.123456"),
-            // Upper case on purpose: the name is folded.
-            ("MAX_ALLOWED_PACKET", "524288"),
-            ("TIDB_REDACT_LOG", "MARKER"),
-            ("default_week_format", "5"),
-            ("div_precision_increment", "12"),
-        ];
-
-        let mut vars_map = HashMap::new();
-        for (name, val) in &vars {
-            vars_map.insert((*name).to_owned(), (*val).to_owned());
-        }
-        let session_vars = new_session_vars_with_system_variables(&vars_map).unwrap();
-
-        let default_eval_ctx = EvalContext::new([]);
-        let ctx = default_eval_ctx.load_system_vars(&vars_map).unwrap();
-        assert!(ctx.ctx_id() > default_eval_ctx.ctx_id());
-
-        // Every variable-related field changed...
-        assert_ne!(ctx.location(), default_eval_ctx.location());
-        assert_ne!(ctx.sql_mode(), default_eval_ctx.sql_mode());
-        assert_ne!(
-            ctx.get_max_allowed_packet(),
-            default_eval_ctx.get_max_allowed_packet()
-        );
-        assert_ne!(
-            ctx.get_tidb_redact_log(),
-            default_eval_ctx.get_tidb_redact_log()
-        );
-        assert_ne!(
-            ctx.get_default_week_format_mode(),
-            default_eval_ctx.get_default_week_format_mode()
-        );
-        assert_ne!(
-            ctx.get_div_precision_increment(),
-            default_eval_ctx.get_div_precision_increment()
-        );
-        assert_ne!(
-            ctx.current_time().unwrap().timestamp(),
-            default_eval_ctx.current_time().unwrap().timestamp()
-        );
-
-        // ...and every unrelated field did not.
-        assert_eq!(ctx.type_flags(), default_eval_ctx.type_flags());
-        assert_eq!(ctx.err_level_map(), default_eval_ctx.err_level_map());
-        assert_eq!(ctx.current_db(), default_eval_ctx.current_db());
-        assert_eq!(ctx.all_param_values(), default_eval_ctx.all_param_values());
-        assert!(Arc::ptr_eq(
-            ctx.get_warn_handler(),
-            default_eval_ctx.get_warn_handler()
-        ));
-        assert!(Arc::ptr_eq(
-            ctx.get_user_vars_reader(),
-            default_eval_ctx.get_user_vars_reader()
-        ));
-        assert_eq!(
-            ctx.get_optional_prop_set(),
-            default_eval_ctx.get_optional_prop_set()
-        );
-
-        // Each variable's own assertion, against the session snapshot.
-        assert_eq!(zone_name(ctx.location()), "Europe/Berlin");
-        assert_eq!(
-            zone_name(ctx.location()),
-            zone_name(&session_vars.location())
-        );
-
-        assert_eq!(ctx.sql_mode(), ModeAllowInvalidDates | ModeOnlyFullGroupBy);
-        assert_eq!(ctx.sql_mode(), session_vars.sql_mode());
-
-        assert_eq!(
-            ctx.current_time().unwrap().timestamp_micros(),
-            1_234_567_890_123_456
-        );
-
-        assert_eq!(ctx.get_max_allowed_packet(), 524_288);
-        assert_eq!(
-            ctx.get_max_allowed_packet(),
-            session_vars.max_allowed_packet()
-        );
-
-        assert_eq!(ctx.get_tidb_redact_log(), "MARKER");
-        assert_eq!(ctx.get_tidb_redact_log(), session_vars.enable_redact_log());
-
-        assert_eq!(ctx.get_default_week_format_mode(), "5");
-        assert_eq!(
-            ctx.get_default_week_format_mode(),
-            session_vars.get_system_var(DEFAULT_WEEK_FORMAT).unwrap()
-        );
-
-        assert_eq!(ctx.get_div_precision_increment(), 12);
-        assert_eq!(
-            ctx.get_div_precision_increment(),
-            i64::from(session_vars.div_precision_increment())
-        );
-
-        // `@@timestamp` set to its default means "now".
-        let mut default_timestamp = HashMap::new();
-        default_timestamp.insert("timestamp".to_owned(), DEF_TIMESTAMP.to_owned());
-        let ctx = default_eval_ctx
-            .load_system_vars(&default_timestamp)
-            .unwrap();
-        let now = ctx.current_time().unwrap();
-        assert!((now.timestamp() - Utc::now().timestamp()).abs() <= 5);
-    }
 }
 
 /// Go's `EvalContext` interface over a static context: what the evaluator
@@ -1622,6 +1043,44 @@ mod tests {
 impl tidb_exprctx::Columns for EvalContext {
     fn get(&self, _path: &[tidb_exprctx::Name]) -> Option<Datum> {
         None
+    }
+
+    fn context_id(&self) -> u64 {
+        self.ctx_id()
+    }
+
+    fn now(&self) -> Option<(i64, u32, i32)> {
+        let now = self.current_time().ok()?;
+        let offset = chrono::Offset::fix(&chrono::TimeZone::offset_from_utc_datetime(self.location(), &now.naive_utc()));
+        Some((now.timestamp(), now.timestamp_subsec_nanos(), offset.local_minus_utc()))
+    }
+
+    fn get_param_value(&self, idx: usize) -> Result<Datum, tidb_exprctx::EvalError> {
+        self.state.param_list.get(idx).cloned().ok_or(tidb_exprctx::EvalError::ParamIndexExceedParamCounts)
+    }
+
+    fn tidb_redact_log(&self) -> String {
+        self.get_tidb_redact_log().to_owned()
+    }
+
+    fn tidb_redact_log_ref(&self) -> std::borrow::Cow<'_, str> {
+        self.get_tidb_redact_log().into()
+    }
+
+    fn no_unsigned_subtraction(&self) -> bool {
+        self.sql_mode().has_no_unsigned_subtraction_mode()
+    }
+
+    fn cast_time_to_year_through_concat(&self) -> bool {
+        self.type_flags().cast_time_to_year_through_concat()
+    }
+
+    fn get_optional_prop_provider(&self, key: OptionalEvalPropKey) -> Option<Arc<dyn DynOptionalEvalPropProvider>> {
+        EvalContext::get_optional_prop_provider(self, key)
+    }
+
+    fn bad_null_level(&self) -> tidb_exprctx::Level {
+        self.err_level_map().get(tidb_errctx::ErrGroup::BadNull)
     }
 
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {

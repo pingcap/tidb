@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_string_rows_with_sql as rows;
+use crate::support::tagged_rows as rows;
 
 #[test]
 fn string_min_max_lexicographic() {

@@ -2,31 +2,8 @@
 //! sorts the joined values and SEPARATOR changes the glue; BIT_AND/BIT_OR/
 //! BIT_XOR fold {3,1,2} to 0/3/0.
 
+use crate::support::quoted_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(i) => format!("{i}"),
-                        tidb_datatype::Datum::UInt(i) => format!("{i}"),
-                        tidb_datatype::Datum::Null => "NULL".to_owned(),
-                        tidb_datatype::Datum::String(s) => {
-                            format!("'{}'", String::from_utf8_lossy(&s.bytes()))
-                        }
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 fn seed(session: &mut Session) {
     session.run("create table t (g int, v int)").unwrap();

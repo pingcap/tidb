@@ -39,7 +39,6 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tikv-client.workspace = true
 tidb-autoid = { path = "../tidb-autoid" }
 tidb-kv = { path = "../tidb-kv" }
-chrono = { workspace = true }
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 crc32fast = { workspace = true }
 tidb-hack = { path = "../tidb-hack" }
@@ -71,10 +70,13 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
+tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
+tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
@@ -86,6 +88,7 @@ tidb-sem-compat = { path = "../tidb-sem-compat", features = ["intest"] }
 tidb-sem-v2 = { path = "../tidb-sem-v2", features = ["intest"] }
 tidb-sessionstates = { path = "../tidb-sessionstates", features = ["failpoints"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }
+tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-table = { path = ".", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }

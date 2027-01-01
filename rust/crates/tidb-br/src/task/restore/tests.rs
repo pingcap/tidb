@@ -14,6 +14,7 @@
 
 //! Go `br/pkg/task/restore_test.go`: the snapshot restore task's checks.
 
+use crate::restore::snap_client::client::tests::table;
 use tidb_ast::CiString;
 use tidb_model::{ActionType, DBInfo, GoShared, Job, TableInfo, TiFlashReplicaInfo};
 use tidb_proto::backup::File;
@@ -295,17 +296,6 @@ fn db(name: &str, id: i64) -> DBInfo {
         name: CiString::new(name),
         ..Default::default()
     }
-}
-
-fn table(db: &DBInfo, id: i64, name: &str) -> metautil::Table {
-    metautil::Table::with_schema(
-        db.clone(),
-        TableInfo {
-            id,
-            name: CiString::new(name),
-            ..Default::default()
-        },
-    )
 }
 
 /// Go `VerifyDBAndTableInBackup`: the `restore db` / `restore table`

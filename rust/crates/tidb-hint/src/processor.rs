@@ -597,6 +597,7 @@ pub fn restore_optimizer_hints(hints: &[Hint]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::tests::read_from_storage;
     use super::*;
 
     #[test]
@@ -648,26 +649,6 @@ mod tests {
                 expected,
                 "{sql}, {target}"
             );
-        }
-    }
-
-    fn read_from_storage(store: &str, tables: &[&str]) -> Hint {
-        Hint {
-            name: "READ_FROM_STORAGE".to_owned(),
-            written_name: None,
-            kind: HintKind::ReadFromStorage {
-                qb_name: None,
-                store: store.to_owned(),
-                tables: tables
-                    .iter()
-                    .map(|table| HintTable {
-                        db_name: None,
-                        name: (*table).to_owned(),
-                        qb_name: None,
-                        partitions: Vec::new(),
-                    })
-                    .collect(),
-            },
         }
     }
 

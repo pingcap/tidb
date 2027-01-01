@@ -34,15 +34,18 @@ mod tests {
         ConversionLocation, DatumKind, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone,
         DEFAULT_STATEMENT_FLAGS,
     };
-    use tidb_context::ConversionWarningAppender;
+    use tidb_context::{WarnAppender, WarnErr};
     use std::cell::RefCell;
 
     #[derive(Default)]
     struct Warnings(RefCell<Vec<String>>);
 
-    impl ConversionWarningAppender for Warnings {
-        fn append_conversion_warning(&self, error: TerrorError) {
+    impl WarnAppender for Warnings {
+        fn append_warning(&self, error: WarnErr) {
             self.0.borrow_mut().push(error.to_string());
+        }
+        fn append_note(&self, error: WarnErr) {
+            panic!("a conversion appends no note: {error}");
         }
     }
 
@@ -198,9 +201,6 @@ mod tests {
             let result = input
                 .convert_to_in_context(&FieldType::new(code), &context, SessionTimeZone::utc_ref())
                 .unwrap();
-            assert!(input
-                .convert_to(&FieldType::new(code), crate::STRICT_FLAGS)
-                .is_err());
             assert_eq!(result.value, Datum::Null);
             let error = result.error.unwrap().to_sql_error();
             assert_eq!(error.code, 1105);
@@ -565,7 +565,6 @@ mod tests {
                     if mode == 0 { 1292 } else { 1690 }
                 );
                 assert_eq!(warnings.0.borrow().len(), usize::from(mode == 1));
-                assert_eq!(input.convert_to(&field, flags).unwrap().value, expected);
             }
             for code in [FieldTypeCode::Double, FieldTypeCode::NewDecimal] {
                 let field = FieldType::new(code);
@@ -955,9 +954,9 @@ mod tests {
     }
 }
 
-/// Shared conversion stages use this sink for diagnostic identity before
-/// reducing their low-level result to the legacy single-event interface.
-/// Disabled sinks do not build messages or allocate warning containers.
+/// What one conversion reports: its error, and its warnings to the context.
+/// The scalar conversions whose caller builds the error itself have no context;
+/// no message is built for them.
 pub(crate) struct Diagnostics<'a, 'w> {
     context: Option<&'a ConversionContext<'w>>,
     pub(crate) error: Option<TerrorError>,
@@ -975,32 +974,14 @@ impl<'a, 'w> Diagnostics<'a, 'w> {
 
     /// The binary literal owner applies HandleTruncate before target bounds.
     /// A downgraded error must permit the next conversion stage to run.
-    pub(super) fn binary_integer(
-        &mut self,
-        value: &crate::BinaryLiteral,
-        flags: crate::ConversionFlags,
-    ) -> (u64, bool) {
-        if let Some(context) = self.context {
-            let (value, error) = value.to_int_with_context(context);
-            let failed = error.is_some();
-            if self.error.is_none() {
-                self.error = error;
-            }
-            (value, failed)
-        } else {
-            let (value, error) = value.to_int_with_policy(
-                crate::TruncationPolicy::new(
-                    flags.ignore_truncate_err(),
-                    flags.truncate_as_warning(),
-                ),
-                |_| {},
-            );
-            (value, error.is_some())
+    pub(super) fn binary_integer(&mut self, value: &crate::BinaryLiteral) -> (u64, bool) {
+        let context = self.context.expect("a datum is converted in a context");
+        let (value, error) = value.to_int_with_context(context);
+        let failed = error.is_some();
+        if self.error.is_none() {
+            self.error = error;
         }
-    }
-
-    pub(super) fn enabled(&self) -> bool {
-        self.context.is_some()
+        (value, failed)
     }
 
     pub(crate) fn unhandled(&mut self, event: Option<&ScalarConversionEvent>) {

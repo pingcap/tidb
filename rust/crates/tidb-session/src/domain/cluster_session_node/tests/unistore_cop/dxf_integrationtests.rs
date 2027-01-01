@@ -447,11 +447,7 @@ fn test_on_task_error() {
                 &[],
             )
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while tm.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap().base.state != TASK_STATE_AWAITING_RESOLUTION {
-            assert!(std::time::Instant::now() < deadline, "the task did not await resolution");
-            tidb_goruntime::proc::sleep(Duration::from_millis(100));
-        }
+        tidb_goruntime::testify::eventuallyf(|| tm.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap().base.state == TASK_STATE_AWAITING_RESOLUTION, Duration::from_secs(10), Duration::from_millis(100), "the task did not await resolution");
         subtask_err_retryable.store(true, Ordering::SeqCst);
         (task_id, registered)
     };
@@ -666,15 +662,6 @@ fn test_tidb_max_dist_task_nodes_settings() {
     assert_eq!(max_nodes(&mut tk), vec![vec!["128".to_owned()]]);
 }
 
-/// Go `require.Eventually`.
-fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + timeout;
-    while !condition() {
-        assert!(std::time::Instant::now() < deadline, "the condition was not met in {timeout:?}");
-        tidb_goruntime::proc::sleep(tick);
-    }
-}
-
 /// Go `collectedRuntimeInfo`.
 #[derive(Default)]
 struct CollectedRuntimeInfo {
@@ -791,10 +778,10 @@ fn prepare_modify_task_test(task_mgr: Arc<TaskManager>, node_count: usize) -> Mo
 /// the executor to have started when the modification lands; a slow debug
 /// build under load loses the race.
 fn wait_for_running_subtask(runtime_info: &CollectedRuntimeInfo) {
-    eventually(Duration::from_secs(10), Duration::from_millis(10), || {
+    tidb_goruntime::testify::eventually(|| {
         runtime_info.active_subtask_count.load(Ordering::SeqCst) >= 1
             || !runtime_info.subtask_infos.lock().unwrap().is_empty()
-    });
+    }, Duration::from_secs(10), Duration::from_millis(10));
 }
 
 fn modify_required_slots(prev_state: TaskState, to: i64) -> ModifyParam {
@@ -874,9 +861,9 @@ fn test_modify_task_concurrency_and_meta() {
         // wait task move to 'modifying' state
         modify_sync_ch.send(()).unwrap();
         // wait task move back to 'running' state
-        eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+        tidb_goruntime::testify::eventually(|| {
             c.task_mgr.get_task_by_id(&tidb_gocontext::Context::background(), task.base.id).unwrap().base.state == TASK_STATE_RUNNING
-        });
+        }, Duration::from_secs(10), Duration::from_millis(100));
         // finish StepTwo
         finish_subtasks(subtask_ch, 3);
         let task2_base = testutil::wait_task_done(&c.ctx, &task.base.key);
@@ -895,9 +882,9 @@ fn test_modify_task_concurrency_and_meta() {
                 if runtime_info.subtask_infos.lock().unwrap().len() == 3 {
                     task_mgr.modify_task_by_id(&tidb_gocontext::Context::background(), task_id, &modify_required_slots(TASK_STATE_RUNNING, 7)).unwrap();
                     // wait task move back to 'running' state
-                    eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+                    tidb_goruntime::testify::eventually(|| {
                         task_mgr.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap().base.state == TASK_STATE_RUNNING
-                    });
+                    }, Duration::from_secs(10), Duration::from_millis(100));
                 }
             }).unwrap();
         }
@@ -1047,9 +1034,9 @@ fn test_modify_task_concurrency_and_meta() {
         };
         c.task_mgr.modify_task_by_id(&tidb_gocontext::Context::background(), task.base.id, &param).unwrap();
         let expected_meta = format!("modify_max_write_speed={speed}").into_bytes();
-        eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+        tidb_goruntime::testify::eventually(|| {
             runtime_info.meta() == expected_meta && runtime_info.curr_task_concurrency.load(Ordering::SeqCst) == to_slots
-        });
+        }, Duration::from_secs(10), Duration::from_millis(100));
         t.test_modify_when_subtask_run.store(false, Ordering::SeqCst);
         t.modify_wait_ch.send(()).unwrap();
         // finish subtasks
@@ -1090,10 +1077,10 @@ fn test_modify_task_concurrency_and_meta() {
         // wait task move to 'modifying' state
         modify_sync_ch.send(()).unwrap();
         // wait task move back to 'running' state, and modified
-        eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+        tidb_goruntime::testify::eventually(|| {
             let got_task = c.task_mgr.get_task_by_id(&tidb_gocontext::Context::background(), task.base.id).unwrap();
             got_task.base.state == TASK_STATE_RUNNING && got_task.base.max_node_count == 200
-        });
+        }, Duration::from_secs(10), Duration::from_millis(100));
         // finish StepTwo
         finish_subtasks(subtask_ch, 3);
         let task2_base = testutil::wait_task_done(&c.ctx, &task.base.key);
@@ -1142,22 +1129,22 @@ fn test_modify_task_max_node_count_for_subtask_balance() {
         ))
     };
     // only 1 subtask can be running at the same time
-    eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+    tidb_goruntime::testify::eventually(|| {
         runtime_info.active_subtask_count.load(Ordering::SeqCst) == 1
-    });
+    }, Duration::from_secs(10), Duration::from_millis(100));
     assert_eq!(exec_ids(&mut session), vec![vec!["1".to_owned()]]);
     // task move to 'modifying' state
     modify_sync_ch.send(()).unwrap();
     modify_sync_ch.send(()).unwrap();
     // wait task move back to 'running' state, and modified
-    eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+    tidb_goruntime::testify::eventually(|| {
         let got_task = c.task_mgr.get_task_by_id(&tidb_gocontext::Context::background(), task.base.id).unwrap();
         got_task.base.state == TASK_STATE_RUNNING && got_task.base.max_node_count == 2
-    });
+    }, Duration::from_secs(10), Duration::from_millis(100));
     // now 2 subtask can be running at the same time
-    eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+    tidb_goruntime::testify::eventually(|| {
         runtime_info.active_subtask_count.load(Ordering::SeqCst) == 2
-    });
+    }, Duration::from_secs(10), Duration::from_millis(100));
     assert_eq!(exec_ids(&mut session), vec![vec!["2".to_owned()]]);
     // finish StepOne
     finish_subtasks(subtask_ch, 2);
@@ -1284,15 +1271,15 @@ fn test_gc() {
     submit_task_and_check_success_for_basic(&c.ctx, "😊", &c.test_context);
 
     let mgr = tidb_dxf_storage::get_task_manager().unwrap();
-    eventually(Duration::from_secs(10), Duration::from_millis(500), || {
+    tidb_goruntime::testify::eventually(|| {
         testutil::get_subtasks_from_history(&tidb_gocontext::Context::background(), &mgr).is_ok_and(|cnt| cnt == 4)
-    });
+    }, Duration::from_secs(10), Duration::from_millis(500));
 
     ch_tx.send(()).unwrap();
 
-    eventually(Duration::from_secs(10), Duration::from_millis(500), || {
+    tidb_goruntime::testify::eventually(|| {
         testutil::get_subtasks_from_history(&tidb_gocontext::Context::background(), &mgr).is_ok_and(|cnt| cnt == 0)
-    });
+    }, Duration::from_secs(10), Duration::from_millis(500));
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/historySubtaskTableGcInterval");
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/dxf/framework/storage/subtaskHistoryKeepSeconds");
 }
@@ -1601,16 +1588,16 @@ impl ResourceCtrlCaseContext {
 
     /// Go `waitTotalSubtaskCount`.
     fn wait_total_subtask_count(&self, target: i32) {
-        eventually(Duration::from_secs(10), Duration::from_millis(200), || {
+        tidb_goruntime::testify::eventually(|| {
             self.total_subtask_count.load(Ordering::SeqCst) == target
-        });
+        }, Duration::from_secs(10), Duration::from_millis(200));
     }
 
     /// Go `waitSubtaskCntByTask`.
     fn wait_subtask_cnt_by_task(&self, task_id: i64, subtask_cnt: usize) {
-        eventually(Duration::from_secs(10), Duration::from_millis(200), || {
+        tidb_goruntime::testify::eventually(|| {
             self.channel_map.read().unwrap().get(&task_id).map_or(0, std::collections::HashMap::len) == subtask_cnt
-        });
+        }, Duration::from_secs(10), Duration::from_millis(200));
     }
 
     /// Go `continueAllSubtasks`.
@@ -1637,11 +1624,11 @@ impl ResourceCtrlCaseContext {
 
     /// Go `waitNewSubtasksNotIn`.
     fn wait_new_subtasks_not_in(&self, task_id: i64, old: Option<&std::collections::HashSet<i64>>, count: usize) {
-        eventually(Duration::from_secs(10), Duration::from_millis(200), || {
+        tidb_goruntime::testify::eventually(|| {
             let new_subtasks: Vec<i64> =
                 self.channel_map.read().unwrap().get(&task_id).map(|m| m.keys().copied().collect()).unwrap_or_default();
             new_subtasks.iter().filter(|id| old.is_none_or(|old| !old.contains(id))).count() == count
-        });
+        }, Duration::from_secs(10), Duration::from_millis(200));
     }
 
     /// Go `waitTasks`.

@@ -220,23 +220,32 @@ pub struct BindingUsageTimes {
 
 
 impl Binding {
-    /// Go UpdateLastUsedAt on a successful global match.
-    pub fn mark_used(&self) {
-        self.usage.lock().unwrap().last_used_at = Some(chrono::Utc::now());
+    /// Go `UpdateLastUsedAt(&now)`.
+    pub fn update_last_used_at(&self, now: chrono::DateTime<chrono::Utc>) {
+        self.usage.lock().unwrap().last_used_at = Some(now);
     }
-    /// Snapshot fields required by Go's batched usage writer.
-    pub fn usage_snapshot(&self) -> crate::binding_utils::UsageInfo {
-        let usage = self.usage.lock().unwrap();
-        crate::binding_utils::UsageInfo {
-            sql_digest: self.sql_digest.clone(),
-            plan_digest: self.plan_digest.clone(),
-            last_used_at: usage.last_used_at,
-            last_saved_at: usage.last_saved_at,
-        }
+
+    /// Go `UpdateLastSavedAt(&now)`.
+    pub fn update_last_saved_at(&self, now: chrono::DateTime<chrono::Utc>) {
+        self.usage.lock().unwrap().last_saved_at = Some(now);
     }
-    /// Publish a successful storage write without losing newer planner usage.
-    pub fn mark_usage_saved(&self, saved: chrono::DateTime<chrono::Utc>) {
-        self.usage.lock().unwrap().last_saved_at = Some(saved);
+
+    /// Go `UsageInfo.LastUsedAt.Load()`: `None` when it was never used.
+    #[must_use]
+    pub fn last_used_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.usage.lock().unwrap().last_used_at
+    }
+
+    /// Go `UsageInfo.LastSavedAt.Load()`: `None` when it was never saved.
+    #[must_use]
+    pub fn last_saved_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.usage.lock().unwrap().last_saved_at
+    }
+
+    /// Go `IsBindingEnabled`.
+    #[must_use]
+    pub fn is_binding_enabled(&self) -> bool {
+        self.status == STATUS_ENABLED || self.status == STATUS_USING
     }
 }
 
@@ -305,7 +314,7 @@ impl SessionBindings {
             tidb_datatype::parse_datetime(text, &chrono::Utc, true, true).map_or(0, |parsed| parsed.time.go_raw())
         };
         let states: Vec<BindingState> = self
-            .all_sorted()
+            .get_all_session_bindings()
             .into_iter()
             .map(|binding| BindingState {
                 original_sql: binding.original_sql.clone(),
@@ -417,19 +426,6 @@ impl SessionBindings {
     /// Go `GetAllSessionBindings`.
     pub fn get_all_session_bindings(&self) -> Vec<&Binding> {
         self.bindings.values().collect()
-    }
-
-    /// Go `fetchShowBind`'s order: descending update time, then descending
-    /// create time.
-    pub fn all_sorted(&self) -> Vec<&Binding> {
-        let mut all: Vec<&Binding> = self.bindings.values().collect();
-        all.sort_by(|left, right| {
-            right
-                .update_time
-                .cmp(&left.update_time)
-                .then_with(|| right.create_time.cmp(&left.create_time))
-        });
-        all
     }
 
     /// Go `MatchSessionBinding`: every binding sharing the statement's no-DB
@@ -623,50 +619,25 @@ mod binding_tests {
 pub trait BindingMatchContext {
     /// Go `SessionVars`' session binding handle.
     fn session_bindings(&self) -> &SessionBindings;
-    /// Go `GetBindingHandle(sctx)`'s cache: `None` when the session reads
-    /// `mysql.bind_info` itself (outside any domain), `Some(None)` for Go's
-    /// nil handle.
-    fn global_binding_cache(&self) -> Option<Option<crate::binding_cache::SharedBindingCache>>;
-    /// Whether no global binding can match, when that is known without
-    /// taking a handle on the shared cache: `Some(true)` for an empty cache
-    /// or Go's nil handle, `None` when [`Self::global_binding_cache`] must
-    /// decide. A statement with no bindings to match stops here.
-    fn global_bindings_empty(&self) -> Option<bool> {
-        None
-    }
-    /// The global bindings read from `mysql.bind_info`.
-    ///
-    /// # Errors
-    ///
-    /// The read's failure.
-    fn load_global_bindings(&mut self) -> Result<SessionBindings, DriverError>;
+    /// Go `GetBindingHandle(sctx)`: `None` until the domain has made its
+    /// handle.
+    fn binding_handle(&self) -> Option<&crate::binding_handle::BindingHandle>;
     /// Go `SessionVars.CurrentDB`.
     fn current_db(&self) -> &str;
     /// Go `EnableFuzzyBinding`.
     fn fuzzy_binding_enabled(&self) -> bool;
-    /// Go `vardef.EnableBindingUsage`.
-    fn binding_usage_enabled(&self) -> bool;
 }
 
 /// Go `matchSQLBindingCore`: the session binding, else the global one,
 /// matching the statement's no-DB digest and tables -- the matched
 /// binding's hints and bind SQL.
 pub fn match_sql_binding_core<C: BindingMatchContext + ?Sized>(
-    ctx: &mut C,
+    ctx: &C,
     stmt: &Stmt,
 ) -> Option<(tidb_hint::HintsSet, String)> {
-    if ctx.session_bindings().is_empty() && ctx.global_bindings_empty() == Some(true) {
-        return None;
-    }
-    let source = ctx.global_binding_cache();
-    let global = source.clone().flatten().map(|cache| cache.load());
-    let has_global = match (&source, &global) {
-        (_, Some(cache)) => cache.size() != 0,
-        // A session outside any domain reads `mysql.bind_info` itself;
-        // Go's nil handle matches no global binding.
-        (source, None) => source.is_none(),
-    };
-    if ctx.session_bindings().is_empty() && !has_global {
+    let session_bindings = ctx.session_bindings();
+    let global_handle = ctx.binding_handle().filter(|handle| handle.size() != 0);
+    if session_bindings.is_empty() && global_handle.is_none() {
         return None;
     }
     let no_db_digest = no_db_digest(stmt);
@@ -674,29 +645,18 @@ pub fn match_sql_binding_core<C: BindingMatchContext + ?Sized>(
     // Go `crossDBMatchBindings` reads `EnableFuzzyBinding` at MATCH
     // time, so flipping the switch changes what an existing wildcard
     // binding does without touching the row.
-    let fuzzy_enabled = ctx.fuzzy_binding_enabled();
-    let current_db = ctx.current_db().to_owned();
-    // Session bindings shadow global ones, which is Go's order:
-    // `getBindingFromSession` first, the domain handle only on a miss.
-    let (hints, bind_sql) =
-        match ctx.session_bindings().match_session_binding(&no_db_digest, &table_names, &current_db, fuzzy_enabled) {
-            Some(matched) => (matched.hints.clone(), matched.bind_sql.clone()),
-            None if global.is_some() => {
-                let matched =
-                    global.as_ref()?.matching_binding(&no_db_digest, &table_names, &current_db, fuzzy_enabled)?;
-                if ctx.binding_usage_enabled() {
-                    matched.mark_used();
-                }
-                (matched.hints.clone(), matched.bind_sql.clone())
-            }
-            None if source.is_some() => return None,
-            None => {
-                let global = ctx.load_global_bindings().ok()?;
-                let matched = global.match_session_binding(&no_db_digest, &table_names, &current_db, fuzzy_enabled)?;
-                (matched.hints.clone(), matched.bind_sql.clone())
-            }
-        };
-    Some((hints, bind_sql))
+    let (current_db, fuzzy_enabled) = (ctx.current_db(), ctx.fuzzy_binding_enabled());
+    // Session bindings shadow global ones.
+    if let Some(matched) =
+        session_bindings.match_session_binding(&no_db_digest, &table_names, current_db, fuzzy_enabled)
+    {
+        return Some((matched.hints.clone(), matched.bind_sql.clone()));
+    }
+    let matched = global_handle?.matching_binding(&no_db_digest, &table_names, current_db, fuzzy_enabled)?;
+    if tidb_vardef::ENABLE_BINDING_USAGE.load(std::sync::atomic::Ordering::Relaxed) {
+        matched.update_last_used_at(chrono::Utc::now());
+    }
+    Some((matched.hints.clone(), matched.bind_sql.clone()))
 }
 
 /// Go `RestoreDBForBinding(stmt, "db")` of every kind of statement

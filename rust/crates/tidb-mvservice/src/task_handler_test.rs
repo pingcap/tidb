@@ -108,7 +108,7 @@ fn running(helper: Arc<MockMVServiceHelper>) -> Arc<MVService> {
 }
 
 fn wait_finished(svc: &MVService, expected: i64) {
-    eventually(|| svc.combined_task_executor_metrics().finished_count == expected, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| svc.combined_task_executor_metrics().finished_count == expected, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
 }
 
 fn purge_task(svc: &Arc<MVService>, id: i64, next: GoTime) -> Arc<MlogPurgeTask> {
@@ -144,7 +144,7 @@ fn task_result_purge() {
     let svc = running(Arc::default());
     let task = purge_task(&svc, 301, mvs_now());
     wait_finished(&svc, 1);
-    eventually(|| pending_purge(&svc, 301).is_none(), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| pending_purge(&svc, 301).is_none(), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert_eq!(task.retry_count(), 0);
     assert_eq!(svc.metrics.mv_log_count.load(SeqCst), 0);
     svc.close_task_executors();
@@ -189,7 +189,7 @@ fn task_result_purge() {
     purge_task(&svc, 307, mvs_now().add(-MINUTE));
     wait_finished(&svc, 1);
     assert_eq!(helper.purge_manual_cancel_backoff_calls.load(SeqCst), 1);
-    eventually(|| pending_purge(&svc, 307).is_none(), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| pending_purge(&svc, 307).is_none(), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     svc.close_task_executors();
 
     // manual_cancel_without_persist_uses_local_backoff
@@ -214,7 +214,7 @@ fn task_result_refresh() {
     let svc = running(Arc::default());
     let task = refresh_task(&svc, 401, mvs_now());
     wait_finished(&svc, 1);
-    eventually(|| pending_refresh(&svc, 401).is_none(), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| pending_refresh(&svc, 401).is_none(), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert_eq!(task.retry_count(), 0);
     assert_eq!(svc.metrics.mv_count.load(SeqCst), 0);
     svc.close_task_executors();
@@ -356,12 +356,12 @@ fn test_mv_service_notify_ddl_change_triggers_fetch() {
     assert_eq!(0, helper.fetch_view_calls.load(SeqCst));
 
     svc.notify_ddl_change();
-    eventually(
+    tidb_goruntime::testify::eventually(
         || helper.fetch_logs_calls.load(SeqCst) > 0 && helper.fetch_view_calls.load(SeqCst) > 0,
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,
     );
-    eventually(|| helper.run_event_count(MV_RUN_EVENT_FETCH_BY_DDL) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| helper.run_event_count(MV_RUN_EVENT_FETCH_BY_DDL) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
 }
 
 /// Go `TestMVServiceServerRefreshWithoutPeriodicFetch`.
@@ -418,22 +418,22 @@ fn test_mv_service_server_refresh_without_periodic_fetch() {
         let running = run_mv_service_for_test(&svc, cancel);
 
         // Go `waitInitialServerRefresh`.
-        eventually(|| helper.server_refresh_calls.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+        tidb_goruntime::testify::eventually(|| helper.server_refresh_calls.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
         assert_eq!(0, helper.run_event_count(MV_RUN_EVENT_SERVER_CHANGED), "{}", tc.name);
         assert_eq!(0, helper.fetch_logs_calls.load(SeqCst), "{}", tc.name);
         assert_eq!(0, helper.fetch_view_calls.load(SeqCst), "{}", tc.name);
 
         if tc.advance_second_refresh {
             module.advance(cfg.server_refresh_interval);
-            eventually(|| helper.server_refresh_calls.load(SeqCst) > 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+            tidb_goruntime::testify::eventually(|| helper.server_refresh_calls.load(SeqCst) > 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
         }
         if tc.expect_server_changed {
-            eventually(|| helper.run_event_count(MV_RUN_EVENT_SERVER_CHANGED) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+            tidb_goruntime::testify::eventually(|| helper.run_event_count(MV_RUN_EVENT_SERVER_CHANGED) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
         } else {
             assert_eq!(0, helper.run_event_count(MV_RUN_EVENT_SERVER_CHANGED), "{}", tc.name);
         }
         if tc.expect_server_refresh_err {
-            eventually(
+            tidb_goruntime::testify::eventually(
                 || helper.run_event_count(MV_RUN_EVENT_SERVER_REFRESH_ERROR) > 0,
                 TEST_EVENTUALLY_WAIT,
                 TEST_EVENTUALLY_TICK,
@@ -442,7 +442,7 @@ fn test_mv_service_server_refresh_without_periodic_fetch() {
             assert_eq!(0, helper.run_event_count(MV_RUN_EVENT_SERVER_REFRESH_ERROR), "{}", tc.name);
         }
         if tc.expect_meta_fetch {
-            eventually(
+            tidb_goruntime::testify::eventually(
                 || helper.fetch_logs_calls.load(SeqCst) > 0 && helper.fetch_view_calls.load(SeqCst) > 0,
                 TEST_EVENTUALLY_WAIT,
                 TEST_EVENTUALLY_TICK,
@@ -561,14 +561,14 @@ fn test_mv_service_maintenance_timer_triggers_history_gc() {
     let _running = run_mv_service_for_test(&svc, cancel);
 
     assert_eq!(0, helper.history_gc_calls.load(SeqCst));
-    eventually(|| helper.server_refresh_calls.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| helper.server_refresh_calls.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
 
     module.advance(DEFAULT_MV_HISTORY_GC_INTERVAL + cfg.basic_interval);
-    eventually(|| helper.history_gc_calls.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| helper.history_gc_calls.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert_eq!(1 << 40, helper.last_history_gc_current_tso.load(SeqCst));
     assert_eq!(DEFAULT_MV_HISTORY_GC_RETENTION, helper.last_mview_history_gc_retention.load(SeqCst));
     assert_eq!(DEFAULT_MV_HISTORY_GC_RETENTION, helper.last_mlog_history_gc_retention.load(SeqCst));
-    eventually(
+    tidb_goruntime::testify::eventually(
         || helper.task_duration_count(MV_TASK_DURATION_TYPE_HISTORY_GC, MV_DURATION_RESULT_SUCCESS) > 0,
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,
@@ -616,7 +616,7 @@ fn test_mv_service_maybe_gcmv_history_reports_metrics() {
     let _serial = serial();
     let _clock = install_mock_time_for_test();
     let failed = |helper: &MockMVServiceHelper| helper.task_duration_count(MV_TASK_DURATION_TYPE_HISTORY_GC, MV_DURATION_RESULT_FAILED) > 0;
-    let wait = |cond: &dyn Fn() -> bool| eventually(cond, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    let wait = |cond: &dyn Fn() -> bool| tidb_goruntime::testify::eventually(cond, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
 
     // "success"
     let (helper, svc) = history_gc_service(|knobs| knobs.current_tso = 1 << 40, None);
@@ -710,7 +710,7 @@ fn test_mv_service_m_log_analyze_scan_submits_tasks() {
 
     let now = mvs_now();
     svc.maybe_scan_mlog_analyze(&now);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || helper.analyze_mlog_calls.load(SeqCst) == 1 && svc.metrics.mv_log_analyze_task_count.load(SeqCst) == 0,
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,
@@ -718,7 +718,7 @@ fn test_mv_service_m_log_analyze_scan_submits_tasks() {
     assert_eq!(101, helper.last_analyze_id.load(SeqCst));
     assert_eq!(0, svc.metrics.mv_log_analyze_task_count.load(SeqCst));
     assert_eq!(unix_milli(&now.add(MLOG_ANALYZE_SCAN_INTERVAL)), svc.next_mlog_analyze_scan_millis.load(SeqCst));
-    eventually(|| !svc.mlog_analyze_scan_running.load(SeqCst), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| !svc.mlog_analyze_scan_running.load(SeqCst), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert_eq!(1, helper.task_duration_count(MV_FETCH_TYPE_MLOG_ANALYZE, MV_DURATION_RESULT_SUCCESS));
 
     svc.maybe_scan_mlog_analyze(&now.add(MLOG_ANALYZE_SCAN_INTERVAL - SECOND));
@@ -739,7 +739,7 @@ fn test_mv_service_m_log_analyze_scan_failure_waits_until_next_interval() {
 
     let now = mvs_now();
     svc.maybe_scan_mlog_analyze(&now);
-    eventually(|| !svc.mlog_analyze_scan_running.load(SeqCst), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| !svc.mlog_analyze_scan_running.load(SeqCst), TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert_eq!(1, helper.fetch_analyze_task_calls.load(SeqCst));
     assert_eq!(0, helper.analyze_mlog_calls.load(SeqCst));
     assert_eq!(unix_milli(&now.add(MLOG_ANALYZE_SCAN_INTERVAL)), svc.next_mlog_analyze_scan_millis.load(SeqCst));
@@ -767,15 +767,15 @@ fn test_mv_service_m_log_analyze_task_dedup_and_no_immediate_retry() {
     svc.mlog_analyze_executor.run();
 
     svc.analyze_mv_log(vec![101, 101]);
-    eventually(|| helper.analyze_mlog_calls.load(SeqCst) == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| helper.analyze_mlog_calls.load(SeqCst) == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     entered.recv_timeout(TEST_EVENTUALLY_WAIT).expect("the analyze task starts");
     assert_eq!(1, svc.metrics.mv_log_analyze_task_count.load(SeqCst));
     assert_eq!(0, svc.mlog_analyze_executor.metrics.counters.failed_count.load(SeqCst));
 
     block_tx.send(()).unwrap();
-    eventually(|| svc.metrics.mv_log_analyze_task_count.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| svc.metrics.mv_log_analyze_task_count.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     assert_eq!(1, helper.analyze_mlog_calls.load(SeqCst));
-    eventually(
+    tidb_goruntime::testify::eventually(
         || svc.mlog_analyze_executor.metrics.counters.failed_count.load(SeqCst) == 1,
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,

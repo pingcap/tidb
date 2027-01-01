@@ -24,12 +24,15 @@ use tidb_ast::{
     Expr, Hint, HintKind, HintTable, Join, JoinNode, QueryStmt, SelectStmt,
     SetOprTermBody, Stmt, TableRef, Visitable, Visitor,
 };
-use tidb_driver_error::DriverError;
+use tidb_driver_error::{sql_exec_driver_error, DriverError};
+use tidb_syssession::GetSessionVars as _;
 use tidb_vardef::defaults as def;
 use tidb_vardef::tidb_vars as vars;
 
 use crate::binding::Binding;
-use crate::binding_auto::{BindingPlanInfo, PlanExploreSession, PlanExploreSessionPool};
+use crate::binding_auto::BindingPlanInfo;
+use crate::binding_handle::{BindingSessionContext, BindingSessionPool};
+use crate::binding_utils::{call_with_sctx, without_plan_baselines};
 
 /// Go `Binding.Source` of a generated plan candidate.
 pub const SOURCE_GENERATED: &str = "generated";
@@ -47,8 +50,8 @@ fn plain_error(message: impl Into<String>) -> DriverError {
 /// # Errors
 ///
 /// A plan generation error.
-pub fn generate(
-    pool: &dyn PlanExploreSessionPool,
+pub(crate) fn generate(
+    s_pool: &BindingSessionPool,
     default_schema: &str,
     sql: &str,
     charset: &str,
@@ -61,53 +64,50 @@ pub fn generate(
     if sql.len() < PREFIX.len() || !sql.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes()) {
         return Ok(Vec::new()); // not a SELECT statement
     }
-    let mut plans = Vec::new();
-    pool.call_with_sctx(&mut |sctx| {
-        let orig_redact_log = sctx.enable_redact_log();
-        sctx.set_enable_redact_log(redact_log);
-        let generated = generate_plans_in(sctx, default_schema, sql, charset, collation, &mut plans);
-        sctx.set_enable_redact_log(&orig_redact_log);
-        generated
-    })?;
-    Ok(plans)
+    call_with_sctx(s_pool, false, |sctx| {
+        let set_redact_log = |redact_log: String| {
+            sctx.session_vars(|vars| {
+                let previous = vars.enable_redact_log().to_owned();
+                vars.set_enable_redact_log(redact_log);
+                Ok::<_, tidb_sqlexec::SqlExecError>(previous)
+            })
+            .map_err(sql_exec_driver_error)
+        };
+        let orig_redact_log = set_redact_log(redact_log.to_owned())?;
+        // `generatePlanWithSCtx` changes the session's `CurrentDB` for the
+        // hints' check too; Go leaves the pooled session with it.
+        let plans = crate::binding_utils::in_current_db(sctx, default_schema, || {
+            generate_plans_in(sctx, default_schema, sql, charset, collation)
+        });
+        set_redact_log(orig_redact_log)?;
+        plans
+    })
 }
 
+/// The part of `planGenerator.Generate` its session runs.
 fn generate_plans_in(
-    sctx: &mut dyn PlanExploreSession,
+    sctx: &dyn BindingSessionContext,
     default_schema: &str,
     sql: &str,
     charset: &str,
     collation: &str,
-    plans: &mut Vec<BindingPlanInfo>,
-) -> Result<(), DriverError> {
-    const PREFIX: &str = "SELECT";
-    let gened_plans = generate_plan_with_sctx(sctx, default_schema, sql, charset, collation)?;
-    {
-        *plans = Vec::with_capacity(gened_plans.len());
-        for gened_plan in gened_plans {
-            let binding_sql = format!(
-                "{} /*+ {} */ {}",
-                &sql[..PREFIX.len()],
-                gened_plan.plan_hints,
-                &sql[PREFIX.len()..]
-            );
+) -> Result<Vec<BindingPlanInfo>, DriverError> {
+    let (select, rest) = sql.split_at("SELECT".len());
+    generate_plan_with_sctx(sctx, default_schema, sql, charset, collation)?
+        .into_iter()
+        .map(|gened_plan| {
             let mut binding = Binding {
                 original_sql: sql.to_owned(),
-                bind_sql: binding_sql,
+                bind_sql: format!("{select} /*+ {} */ {rest}", gened_plan.plan_hints),
                 db: default_schema.to_owned(),
                 source: SOURCE_GENERATED,
                 plan_digest: gened_plan.plan_digest.clone(),
                 ..Binding::default()
             };
             prepare_hints(&mut binding, &mut |sql| check_binding_validation(sctx, sql))?;
-            plans.push(BindingPlanInfo {
-                binding,
-                plan: gened_plan.plan_text(),
-                ..BindingPlanInfo::default()
-            });
-        }
-    }
-    Ok(())
+            Ok(BindingPlanInfo { binding, plan: gened_plan.plan_text(), ..BindingPlanInfo::default() })
+        })
+        .collect()
 }
 
 /// Go `prepareHints` (`binding.go`): the binding's hints, tables and digest
@@ -166,15 +166,10 @@ pub fn check_hinted_sql(sql: &str, charset: &str, collation: &str, db: &str) -> 
 
 /// Go `checkBindingValidation` (`binding.go`): `EXPLAIN FORMAT='hint'` of the
 /// bind SQL, an internal statement planned without bindings.
-pub(crate) fn check_binding_validation<R>(sctx: &mut R, binding_sql: &str) -> Result<(), DriverError>
-where
-    R: crate::binding_utils::InternalSqlRunner + ?Sized,
-{
-    let use_plan_baselines = sctx.use_plan_baselines();
-    sctx.set_use_plan_baselines(false);
-    let explained = crate::binding_utils::exec(sctx, &format!("EXPLAIN FORMAT='hint' {binding_sql}"), &[]);
-    sctx.set_use_plan_baselines(use_plan_baselines);
-    explained.map(|_| ())
+pub(crate) fn check_binding_validation(sctx: &dyn BindingSessionContext, binding_sql: &str) -> Result<(), DriverError> {
+    without_plan_baselines(sctx, || {
+        crate::binding_utils::exec(sctx, &format!("EXPLAIN FORMAT='hint' {binding_sql}"), &[]).map(drop)
+    })
 }
 
 /// Go `hasParam`: whether the statement holds a `?` parameter marker.
@@ -342,20 +337,49 @@ impl State {
 
 /// Go `generatePlanWithSCtx`.
 fn generate_plan_with_sctx(
-    sctx: &mut dyn PlanExploreSession,
+    sctx: &dyn BindingSessionContext,
     default_schema: &str,
     sql: &str,
     _charset: &str,
     _collation: &str,
 ) -> Result<Vec<GenedPlan>, DriverError> {
     let stmt = tidb_parser::parse(sql).map_err(|error| plain_error(error.message))?;
-    sctx.set_current_db(default_schema);
-    sctx.set_cost_model_version(2); // cost factors only work on cost model v2
-    let (vars, fixes) = sctx.record_relevant_opt_vars_and_fixes(&stmt)?;
+    restoring_explored_settings(sctx, || explore_plans(sctx, default_schema, sql, &stmt))
+}
+
+/// `explore` with Go `defer restoreExploredSettings(vars)()`: everything plan
+/// generation may change on the session is put back after it.
+fn restoring_explored_settings<T>(
+    sctx: &dyn BindingSessionContext,
+    explore: impl FnOnce() -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    let names = [vars::TIDB_COST_MODEL_VERSION, vars::TIDB_OPT_FIX_CONTROL];
+    let names = names.into_iter().chain(EXPLORE_VARS.iter().map(|(name, _)| *name));
+    let values = names
+        .map(|name| Ok((name, sctx.get_system_var(name)?)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_exec_driver_error)?;
+    let explored = explore();
+    for (name, value) in values {
+        sctx.set_system_var(name, value).map_err(sql_exec_driver_error)?;
+    }
+    explored
+}
+
+/// The search of `generatePlanWithSCtx`.
+fn explore_plans(
+    sctx: &dyn BindingSessionContext,
+    default_schema: &str,
+    sql: &str,
+    stmt: &Stmt,
+) -> Result<Vec<GenedPlan>, DriverError> {
+    // Cost factors only work on cost model v2.
+    sctx.set_system_var(vars::TIDB_COST_MODEL_VERSION, "2").map_err(sql_exec_driver_error)?;
+    let (vars, fixes) = sctx.record_relevant_opt_vars_and_fixes(stmt)?;
     // The optimizer records every variable relevant to this statement; only
     // tune the known ones.
     let (vars, fixes) = explorable_vars_and_fixes(vars, fixes);
-    let table_names = extract_select_table_names(default_schema, &stmt);
+    let table_names = extract_select_table_names(default_schema, stmt);
     // Enumerate all possible leading-2 table pairs.
     let mut possible_leading2 = Vec::with_capacity(8);
     for i in 0..table_names.len() {
@@ -366,8 +390,8 @@ fn generate_plan_with_sctx(
             possible_leading2.push([Some(table_names[i].clone()), Some(table_names[j].clone())]);
         }
     }
-    let index_hint_options = extract_select_index_hints(sctx, default_schema, &stmt);
-    let possible_no_decorrelate_qbs = extract_no_decorrelate_qbs(&stmt);
+    let index_hint_options = extract_select_index_hints(sctx, default_schema, stmt);
+    let possible_no_decorrelate_qbs = extract_no_decorrelate_qbs(stmt);
     breadth_first_plan_search(
         sctx,
         sql,
@@ -381,7 +405,7 @@ fn generate_plan_with_sctx(
 
 /// Go `breadthFirstPlanSearch`.
 fn breadth_first_plan_search(
-    sctx: &mut dyn PlanExploreSession,
+    sctx: &dyn BindingSessionContext,
     sql: &str,
     vars: &[String],
     fixes: &[u64],
@@ -404,12 +428,16 @@ fn breadth_first_plan_search(
             state_list.push_back(state);
         }
     };
+    // Fix controls which aren't explored keep the values configured by the user.
+    let base_fix_control = sctx
+        .session_vars(|vars| Ok::<_, tidb_sqlexec::SqlExecError>(vars.optimizer_fix_control().as_map().clone()))
+        .map_err(sql_exec_driver_error)?;
     let (max_plans, max_explore_state) = (30, 10000);
     while visited_plans.len() < max_plans && visited_states.len() < max_explore_state {
         let Some(curr_state) = state_list.pop_front() else {
             break;
         };
-        let plan = gen_plan_under_state(sctx, sql, &curr_state)?;
+        let plan = gen_plan_under_state(sctx, sql, &curr_state, &base_fix_control)?;
         visited_plans.insert(plan.plan_digest.clone(), plan);
 
         // In each step, adjust one variable, fix or join order.
@@ -444,24 +472,27 @@ fn breadth_first_plan_search(
 /// again for every state: Go plans one tree for all, and leaves a state's
 /// `NO_DECORRELATE` hint in it for the states after it.
 fn gen_plan_under_state(
-    sctx: &mut dyn PlanExploreSession,
+    sctx: &dyn BindingSessionContext,
     sql: &str,
     state: &State,
+    base_fix_control: &BTreeMap<u64, String>,
 ) -> Result<GenedPlan, DriverError> {
     let mut stmt = tidb_parser::parse(sql).map_err(|error| plain_error(error.message))?;
     for (var_name, value) in state.var_names.iter().zip(&state.var_values) {
         explore_var(var_name)?;
-        sctx.set_opt_var(var_name, *value)?;
+        let text = match value {
+            OptVarValue::Float(value) => value.to_string(),
+            OptVarValue::Bool(value) => if *value { "ON" } else { "OFF" }.to_owned(),
+        };
+        sctx.set_system_var(var_name, text).map_err(sql_exec_driver_error)?;
     }
 
-    let fix_control = state
-        .fix_ids
-        .iter()
-        .zip(&state.fix_values)
-        .map(|(fix_id, fix_val)| format!("{fix_id}:{fix_val}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    sctx.set_optimizer_fix_control(&fix_control)?;
+    let mut fix_control: BTreeMap<u64, &str> =
+        base_fix_control.iter().map(|(fix_id, fix_val)| (*fix_id, fix_val.as_str())).collect();
+    fix_control.extend(state.fix_ids.iter().copied().zip(state.fix_values.iter().map(String::as_str)));
+    let fix_control =
+        fix_control.iter().map(|(fix_id, fix_val)| format!("{fix_id}:{fix_val}")).collect::<Vec<_>>().join(",");
+    sctx.set_system_var(vars::TIDB_OPT_FIX_CONTROL, fix_control).map_err(sql_exec_driver_error)?;
 
     if let Stmt::Query(query) = &mut stmt {
         if let QueryStmt::Select(select) = query.as_mut() {
@@ -906,7 +937,7 @@ fn collect_join_predicates(join: &Join, extractor: &mut PredicateColumnExtractor
 /// Go `extractSelectIndexHints`: per FROM table, the index hints worth
 /// trying (an empty option first, so no index path is forced).
 fn extract_select_index_hints(
-    sctx: &mut dyn PlanExploreSession,
+    sctx: &dyn BindingSessionContext,
     default_schema: &str,
     stmt: &Stmt,
 ) -> Vec<Vec<Option<IndexHint>>> {
@@ -940,7 +971,9 @@ fn extract_select_index_hints(
             hint_options.push(options);
             continue;
         };
-        let use_invisible = sctx.optimizer_use_invisible_indexes();
+        let use_invisible = sctx
+            .get_system_var(vars::TIDB_OPT_USE_INVISIBLE_INDEXES)
+            .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
         let table_info = table_info.read();
         let mut seen = HashSet::new();
         for index in table_info.indices.iter_deref() {

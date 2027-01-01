@@ -728,7 +728,7 @@ pub const fn new_empty_allocator() -> EmptyAllocator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Go `allocator.Reset` rebuilds a type's free list in `allocColumns`
@@ -762,7 +762,7 @@ mod tests {
 
     static CONFIG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn fields() -> Vec<FieldType> {
+    pub(crate) fn fields() -> Vec<FieldType> {
         vec![
             FieldType::new(FieldTypeCode::Varchar),
             FieldType::new(FieldTypeCode::Json),

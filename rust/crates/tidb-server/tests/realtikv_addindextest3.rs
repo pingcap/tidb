@@ -1353,11 +1353,7 @@ fn test_merge_temp_index_stuck() {
             });
         }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while exec_cnt.load(Ordering::SeqCst) < 5000 {
-            assert!(std::time::Instant::now() < deadline, "the workload ran {} batches", exec_cnt.load(Ordering::SeqCst));
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
-        }
+        tidb_goruntime::testify::eventually(|| exec_cnt.load(Ordering::SeqCst) >= 5000, std::time::Duration::from_secs(30), std::time::Duration::from_millis(300));
         tk.must_exec("alter table t add index idx_a(a);");
         tk.must_exec("admin check index t idx_a;");
         // stopWorkload: close(done)

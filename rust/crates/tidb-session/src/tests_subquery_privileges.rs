@@ -18,7 +18,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::tests_support::{authenticated_session, query_text, session_as};
+use crate::tests_support::{authenticated_session, error_of, query_text, session_as};
 use crate::Session;
 
 /// How long the tests' `SLEEP(1)` takes when it runs.
@@ -28,11 +28,6 @@ fn run_all(session: &mut Session, statements: &[&str]) {
     for sql in statements {
         session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
-}
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).err().unwrap_or_else(|| panic!("{sql} was accepted")).to_mysql_error();
-    (error.code, error.message)
 }
 
 /// The rows of `sql`, each column split by a space, as Go's `testkit.Rows`.

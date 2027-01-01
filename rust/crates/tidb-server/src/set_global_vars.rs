@@ -186,7 +186,7 @@ fn seed_process_settings(config: &NodeConfig) {
     // Go `plannercore.AllowCartesianProduct.Store(cfg.Performance.CrossJoin)`.
     tidb_planner::optimizer::ALLOW_CARTESIAN_PRODUCT.store(source.performance.cross_join, std::sync::atomic::Ordering::Relaxed);
     // Go `bindinfo.Lease = parseDuration(cfg.Performance.BindInfoLease)`.
-    tidb_bindinfo::binding_operator::set_lease(config.bind_info_lease);
+    tidb_bindinfo::binding_handle::set_lease(config.bind_info_lease);
     tidb_stats::RATIO_OF_PSEUDO_ESTIMATE.store(source.performance.pseudo_estimate_ratio);
     // Go `atomic.StoreUint64(&transaction.CommitMaxBackoff,
     // uint64(parseDuration(cfg.TiKVClient.CommitTimeout).Seconds()*1000))`.
@@ -255,7 +255,7 @@ mod tests {
     /// default to `vardef.EnableResourceControl` (false until then).
     #[test]
     fn set_global_vars_runs_no_set_global_hook_before_the_domain() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let config = NodeConfig::with_defaults(
@@ -377,7 +377,7 @@ mod tests {
         // package's 0.7; `tikv-client.commit-timeout` defaults to 41s.
         assert_eq!(tidb_stats::RATIO_OF_PSEUDO_ESTIMATE.load(), 0.8);
         assert_eq!(tikv_client::COMMIT_MAX_BACKOFF.load(Relaxed), 41_000);
-        assert_eq!(tidb_bindinfo::binding_operator::lease(), std::time::Duration::from_secs(3));
+        assert_eq!(tidb_bindinfo::binding_handle::lease(), std::time::Duration::from_secs(3));
         assert!(tidb_datatype::strict_integer_display_width());
         let globals = configure(|config| {
             config.version_comment = "mine".to_owned();
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(globals.get("version_comment").expect("readable"), "mine");
         assert_eq!(tidb_stats::RATIO_OF_PSEUDO_ESTIMATE.load(), 0.5);
         assert_eq!(tikv_client::COMMIT_MAX_BACKOFF.load(Relaxed), 9_000);
-        assert_eq!(tidb_bindinfo::binding_operator::lease(), std::time::Duration::from_secs(7));
+        assert_eq!(tidb_bindinfo::binding_handle::lease(), std::time::Duration::from_secs(7));
         assert!(!tidb_planner::optimizer::ALLOW_CARTESIAN_PRODUCT.load(Relaxed));
         assert!(!tidb_datatype::strict_integer_display_width());
         configure(|_| {});
@@ -402,7 +402,7 @@ mod tests {
     /// mem-quota-query default, the socket value, and the hostname.
     #[test]
     fn set_global_vars_matches_gos_table() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let _restore_alarm_ratio =

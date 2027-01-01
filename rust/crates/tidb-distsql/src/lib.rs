@@ -19,9 +19,8 @@
 //! result iteration. Its production adapter now retains the PD-backed region
 //! cache and BatchCommands-first TiKV transport used by the bounded read-only
 //! SQL node; topology, selection, retry, lock recovery, and cancellation stay
-//! in their existing single owners. The shared [`DistSqlContext::request`]
-//! remains the single source of session request metadata rather than
-//! inventing a second replica-read or paging contract.
+//! in their existing single owners. [`DistSQLContext`] is the one source of
+//! session request metadata.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -32,7 +31,6 @@ mod context;
 pub mod select_result_stats;
 mod distsql_runtime;
 mod envelope;
-mod execution;
 pub mod query_runtime;
 mod request_builder;
 mod select_iter;
@@ -41,13 +39,11 @@ mod table_handle_ranges;
 mod transport;
 
 pub use chunk_decode::decode_default_rows;
-pub use context::{set_tiflash_conf_vars_in_context, DistSQLContext, DistSqlContext, SessionContext, TiFlashConfVars, DEFAULT_DIST_SQL_CONCURRENCY};
+pub use context::{set_tiflash_conf_vars_in_context, DistSQLContext, TiFlashConfVars, DEFAULT_DIST_SQL_CONCURRENCY};
 #[cfg(test)]
 use tidb_mysql::Priority;
 pub use distsql_runtime::{analyze_request_source, analyze_result_metadata, checksum_result_metadata, mpp_result_metadata, select_result_metadata, select_with_runtime_stats, set_encode_type, system_endian, EncodeType, SelectInput, SelectResultMetadata, SystemEndian, ANALYZE_RESULT_LABEL, CHECKSUM_RESULT_LABEL, DAG_RESULT_LABEL, GENERAL_SQL_TYPE, INTERNAL_SQL_TYPE, INTERNAL_TXN_STATS_SOURCE, MPP_RESULT_LABEL};
 pub use envelope::{ExecutorKind, ExecutorShape, RequestEnvelope, ESTIMATED_REGION_ROW_COUNT};
-pub use execution::{CpuUsage, ExecutionState, KillHandle};
-use tidb_kv::CancelHandle;
 use tidb_kv::PartitionIdAndRanges;
 use tidb_kv::KvRequestMetadata;
 pub use query_runtime::{checksum, select_with_runtime_stats_over_client, InjectedQueryRuntime, QueryDispatch, QueryResponse, QueryResultContext};
@@ -68,7 +64,7 @@ use tidb_kv::StoreLabel;
 use tidb_kv::StoreType;
 pub use transport::RegionTaskRequest;
 use tidb_kv::TransportRequest;
-use tidb_context::{Warning, WarningCollector};
+use tidb_context::WarningCollector;
 
 pub mod remote_scan;
 #[cfg(test)]

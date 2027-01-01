@@ -138,6 +138,7 @@ impl StatementLifecycle<'_> {
     ) -> Result<(), MysqlError> {
         self.attach_txn_footprint();
         self.begin_autocommit_statement_locks(false);
+        self.session.txn_writes.enter_mdl();
         self.enter_implicit_provider(true, false, resource_group, read_ts);
         // Go `isOptimisticTxnRetryable`: never for `EnterNewTxnDefault`.
         self.txn.decide_could_retry(self.session, false, EnterNewTxnType::Default, false);

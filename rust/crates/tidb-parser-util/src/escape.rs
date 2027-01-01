@@ -54,7 +54,7 @@ mod tests {
 
     // Go: pkg/parser/util/escape_test.go, TestUnescapeChar.
     #[test]
-    fn unescape_char_go_table() {
+    fn test_unescape_char() {
         let cases: &[(u8, &[u8])] = &[
             // Standard single-byte escapes
             (b'n', b"\n"),
@@ -78,6 +78,28 @@ mod tests {
         ];
         for (input, want) in cases {
             assert_eq!(&unescape_char(*input), want, "UnescapeChar({input:?})");
+        }
+    }
+
+    #[test]
+    fn every_byte_has_the_exact_go_result() {
+        for byte in u8::MIN..=u8::MAX {
+            let actual = unescape_char(byte);
+            let expected = match byte {
+                b'n' => vec![b'\n'],
+                b'0' => vec![0],
+                b'b' => vec![8],
+                b'Z' => vec![26],
+                b'r' => vec![b'\r'],
+                b't' => vec![b'\t'],
+                b'%' | b'_' => vec![b'\\', byte],
+                _ => vec![byte],
+            };
+            assert_eq!(actual, expected, "input {byte:#04x}");
+            let mut prefixed = b"prefix".to_vec();
+            append_unescaped_char(&mut prefixed, byte);
+            assert_eq!(&prefixed[..6], b"prefix");
+            assert_eq!(&prefixed[6..], expected, "input {byte:#04x}");
         }
     }
 }

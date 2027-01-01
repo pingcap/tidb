@@ -18,10 +18,11 @@
 
 mod fakecluster;
 
+use crate::test_storage::HookedStorage;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fakecluster::{Cluster, StoreHook};
 use tidb_gocontext::Context;
@@ -190,18 +191,6 @@ fn update_check_point_lag_limit(adv: &CheckpointAdvancer, limit: Duration) {
     adv.update_config(Arc::new(CommandConfig { check_point_lag_limit: limit, ..CommandConfig::default() }));
 }
 
-/// Go `require.Eventually`.
-fn eventually(timeout: Duration, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if f() {
-            return;
-        }
-        tidb_goruntime::proc::sleep(Duration::from_millis(100));
-    }
-    panic!("condition not met within {timeout:?}");
-}
-
 /// Go `shouldFinishInTime`.
 fn should_finish_in_time<T: Send + 'static>(d: Duration, name: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = tidb_goruntime::chan::bounded(1);
@@ -267,78 +256,6 @@ fn test_tick() {
     cancel.cancel();
 }
 
-/// Go `countingStorage` and `writeRecordStorage`: counts closes and
-/// writes; `fail_writes` is Go's `writeFailStorage`.
-struct RecordStorage {
-    inner: Arc<dyn tidb_objstore::storeapi::Storage>,
-    close_count: Arc<AtomicI32>,
-    write_count: Arc<AtomicI32>,
-    on_write: Option<Box<dyn Fn() + Send + Sync>>,
-    fail_writes: bool,
-}
-
-impl tidb_objstore::storeapi::Storage for RecordStorage {
-    fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> tidb_objstore::error::Result<()> {
-        if let Some(on_write) = &self.on_write {
-            on_write();
-        }
-        if self.fail_writes {
-            return Err(tidb_objstore::Error::other("injected external storage error"));
-        }
-        self.write_count.fetch_add(1, Ordering::SeqCst);
-        self.inner.write_file(ctx, name, data)
-    }
-    fn read_file(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<Vec<u8>> {
-        self.inner.read_file(ctx, name)
-    }
-    fn file_exists(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<bool> {
-        self.inner.file_exists(ctx, name)
-    }
-    fn delete_file(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<()> {
-        self.inner.delete_file(ctx, name)
-    }
-    fn open(
-        &self,
-        ctx: &Context,
-        path: &str,
-        option: Option<&tidb_objstore::storeapi::ReaderOption>,
-    ) -> tidb_objstore::error::Result<Box<dyn tidb_objstore::objectio::Reader>> {
-        self.inner.open(ctx, path, option)
-    }
-    fn delete_files(&self, ctx: &Context, names: &[String]) -> tidb_objstore::error::Result<()> {
-        self.inner.delete_files(ctx, names)
-    }
-    fn walk_dir(
-        &self,
-        ctx: &Context,
-        opt: Option<&tidb_objstore::storeapi::WalkOption>,
-        f: &mut dyn FnMut(&str, i64) -> tidb_objstore::error::Result<()>,
-    ) -> tidb_objstore::error::Result<()> {
-        self.inner.walk_dir(ctx, opt, f)
-    }
-    fn uri(&self) -> String {
-        self.inner.uri()
-    }
-    fn create(
-        &self,
-        ctx: &Context,
-        path: &str,
-        option: Option<&tidb_objstore::storeapi::WriterOption>,
-    ) -> tidb_objstore::error::Result<Box<dyn tidb_objstore::objectio::Writer>> {
-        self.inner.create(ctx, path, option)
-    }
-    fn rename(&self, ctx: &Context, old_file_name: &str, new_file_name: &str) -> tidb_objstore::error::Result<()> {
-        self.inner.rename(ctx, old_file_name, new_file_name)
-    }
-    fn presign_file(&self, ctx: &Context, file_name: &str, expire: Duration) -> tidb_objstore::error::Result<String> {
-        self.inner.presign_file(ctx, file_name, expire)
-    }
-    fn close(&self) {
-        self.close_count.fetch_add(1, Ordering::SeqCst);
-        self.inner.close();
-    }
-}
-
 struct StorageCounters {
     create: Arc<AtomicI32>,
     close: Arc<AtomicI32>,
@@ -351,12 +268,19 @@ fn install_record_storage(adv: &CheckpointAdvancer, fail_writes: bool) -> Storag
     adv.set_create_global_checkpoint_storage(Arc::new(move |ctx, backend| {
         create.fetch_add(1, Ordering::SeqCst);
         let inner = tidb_objstore::create(ctx, backend, false).map_err(|e| errors::errorf(e.to_string()))?;
-        Ok(Arc::new(RecordStorage {
+        let (close, write) = (Arc::clone(&close), Arc::clone(&write));
+        Ok(Arc::new(HookedStorage {
             inner,
-            close_count: Arc::clone(&close),
-            write_count: Arc::clone(&write),
-            on_write: None,
-            fail_writes,
+            on_write: Box::new(move |_, _| {
+                if fail_writes {
+                    return Err(tidb_objstore::Error::other("injected external storage error"));
+                }
+                write.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            on_close: Box::new(move || {
+                close.fetch_add(1, Ordering::SeqCst);
+            }),
         }) as Arc<dyn tidb_objstore::storeapi::Storage>)
     }));
     counters
@@ -418,12 +342,13 @@ fn test_tick_ignores_global_checkpoint_storage_failure() {
     adv.set_create_global_checkpoint_storage(Arc::new(move |ctx, backend| {
         let inner = tidb_objstore::create(ctx, backend, false).map_err(|e| errors::errorf(e.to_string()))?;
         let (flag, cluster) = (Arc::clone(&flag), Arc::clone(&cluster));
-        Ok(Arc::new(RecordStorage {
+        Ok(Arc::new(HookedStorage {
             inner,
-            close_count: Arc::default(),
-            write_count: Arc::default(),
-            on_write: Some(Box::new(move || flag.store(cluster.lock().service_gc_safe_point_set, Ordering::SeqCst))),
-            fail_writes: true,
+            on_write: Box::new(move |_, _| {
+                flag.store(cluster.lock().service_gc_safe_point_set, Ordering::SeqCst);
+                Err(tidb_objstore::Error::other("injected external storage error"))
+            }),
+            on_close: Box::new(|| {}),
         }) as Arc<dyn tidb_objstore::storeapi::Storage>)
     }));
     adv.start_task_listener(&ctx);
@@ -520,7 +445,7 @@ fn test_gc_service_safe_point() {
     assert_eq!(c.lock().service_gc_safe_point, cp - 1);
     assert!(c.lock().service_gc_safe_point_set);
     env.unregister_task();
-    eventually(Duration::from_secs(3), || c.lock().service_gc_safe_point_deleted);
+    tidb_goruntime::testify::eventually(|| c.lock().service_gc_safe_point_deleted, Duration::from_secs(3), Duration::from_millis(100));
 }
 
 fn kr(s: &str, e: &str) -> Range {
@@ -709,9 +634,9 @@ fn test_remove_task_and_flush() {
     tidb_failpoint::enable(fp, "pause").unwrap();
     c.flush_all();
     env.unregister_task();
-    eventually(Duration::from_secs(10), || !adv.has_task());
+    tidb_goruntime::testify::eventually(|| !adv.has_task(), Duration::from_secs(10), Duration::from_millis(100));
     tidb_failpoint::disable(fp);
-    eventually(Duration::from_secs(10), || !adv.has_subscriptions());
+    tidb_goruntime::testify::eventually(|| !adv.has_subscriptions(), Duration::from_secs(10), Duration::from_millis(100));
 }
 
 fn minutes(n: u64) -> Duration {
@@ -771,7 +696,7 @@ fn test_check_point_lagged() {
     c.advance_cluster_time_by(minutes(3), false);
     assert_lagged(adv.on_tick(&ctx));
     // Once paused, ticks are skipped.
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_ok(), Duration::from_secs(5), Duration::from_millis(100));
     cancel.cancel();
 }
 
@@ -790,14 +715,14 @@ fn test_check_point_resume() {
     adv.on_tick(&ctx).unwrap();
     c.advance_cluster_time_by(minutes(2), false);
     assert_lagged(adv.on_tick(&ctx));
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_ok(), Duration::from_secs(5), Duration::from_millis(100));
     // The checkpoint is fixed and the task resumed.
     c.advance_checkpoint_by(minutes(1));
     env.resume_task();
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_ok(), Duration::from_secs(5), Duration::from_millis(100));
     // In time the checkpoint exceeds the limit again.
     c.advance_cluster_time_by(minutes(2), false);
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_err_and(|e| e.to_string().contains("lagged too large")));
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_err_and(|e| e.to_string().contains("lagged too large")), Duration::from_secs(5), Duration::from_millis(100));
     cancel.cancel();
 }
 
@@ -816,30 +741,30 @@ fn test_unregister_after_pause() {
     let adv = new_advancer(&env);
     update_check_point_lag_limit(&adv, minutes(1));
     adv.start_task_listener(&ctx);
-    eventually(Duration::from_secs(5), || adv.has_task());
+    tidb_goruntime::testify::eventually(|| adv.has_task(), Duration::from_secs(5), Duration::from_millis(100));
     // A lagged checkpoint pauses the task, even at the start ts.
     c.advance_cluster_time_by(minutes(1), false);
     adv.on_tick(&ctx).unwrap();
     env.pause();
     c.advance_cluster_time_by(minutes(1), false);
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_ok(), Duration::from_secs(5), Duration::from_millis(100));
     env.unregister_task();
-    eventually(Duration::from_secs(5), || !adv.has_task());
+    tidb_goruntime::testify::eventually(|| !adv.has_task(), Duration::from_secs(5), Duration::from_millis(100));
     env.put_task();
-    eventually(Duration::from_secs(5), || adv.has_task());
-    eventually(Duration::from_secs(5), || lagged_err(&adv.on_tick(&ctx)));
+    tidb_goruntime::testify::eventually(|| adv.has_task(), Duration::from_secs(5), Duration::from_millis(100));
+    tidb_goruntime::testify::eventually(|| lagged_err(&adv.on_tick(&ctx)), Duration::from_secs(5), Duration::from_millis(100));
     env.unregister_task();
-    eventually(Duration::from_secs(5), || !adv.has_task());
+    tidb_goruntime::testify::eventually(|| !adv.has_task(), Duration::from_secs(5), Duration::from_millis(100));
     c.advance_cluster_time_by(minutes(1), true);
     adv.on_tick(&ctx).unwrap();
     env.pause();
     c.advance_cluster_time_by(minutes(1), false);
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_ok(), Duration::from_secs(5), Duration::from_millis(100));
     env.unregister_task();
-    eventually(Duration::from_secs(5), || !adv.has_task());
+    tidb_goruntime::testify::eventually(|| !adv.has_task(), Duration::from_secs(5), Duration::from_millis(100));
     env.put_task();
-    eventually(Duration::from_secs(5), || adv.has_task());
-    eventually(Duration::from_secs(5), || lagged_err(&adv.on_tick(&ctx)));
+    tidb_goruntime::testify::eventually(|| adv.has_task(), Duration::from_secs(5), Duration::from_millis(100));
+    tidb_goruntime::testify::eventually(|| lagged_err(&adv.on_tick(&ctx)), Duration::from_secs(5), Duration::from_millis(100));
     cancel.cancel();
 }
 
@@ -927,7 +852,7 @@ fn test_add_task_with_long_run_task3() {
     env_advance_checkpoint_by(&env, minutes(1));
     assert_lagged(adv.on_tick(&ctx));
     // No error once paused.
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_ok(), Duration::from_secs(5), Duration::from_millis(100));
     cancel.cancel();
 }
 
@@ -989,16 +914,16 @@ fn test_gc_checkpoint() {
     let env = TestEnv::with_ranges(&c, Vec::new(), ts_at(Duration::ZERO));
     let adv = new_advancer(&env);
     adv.start_task_listener(&ctx);
-    eventually(Duration::from_secs(5), || adv.has_task());
+    tidb_goruntime::testify::eventually(|| adv.has_task(), Duration::from_secs(5), Duration::from_millis(100));
     c.advance_cluster_time_by(minutes(1), false);
     c.advance_checkpoint_by(minutes(1));
     env.pause();
     c.lock().service_gc_safe_point = ts_at(minutes(2));
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
+    tidb_goruntime::testify::eventually(|| adv.on_tick(&ctx).is_ok(), Duration::from_secs(5), Duration::from_millis(100));
     env.resume_task();
-    eventually(Duration::from_secs(5), || {
+    tidb_goruntime::testify::eventually(|| {
         adv.on_tick(&ctx).is_err_and(|e| e.to_string().contains("greater than the target"))
-    });
+    }, Duration::from_secs(5), Duration::from_millis(100));
     cancel.cancel();
 }
 
@@ -1015,12 +940,12 @@ fn new_subscriber(c: &Arc<Cluster>) -> FlushSubscriber {
 fn collect_checkpoint_spans(sub: &FlushSubscriber, checkpoint: u64) -> ValueSortedFull {
     let mut observed = sorted(ValuedFull::new_full_with(&crate::spans::full(), 1));
     let events = sub.events();
-    eventually(Duration::from_secs(3), || {
+    tidb_goruntime::testify::eventually(|| {
         while let Ok(event) = events.try_recv() {
             observed.merge(event);
         }
         observed.min_value() >= checkpoint
-    });
+    }, Duration::from_secs(3), Duration::from_millis(100));
     observed
 }
 
@@ -1090,11 +1015,7 @@ fn test_encounter_error() {
     );
 
     c.flush_all();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while sub.pending_errors().is_ok() {
-        assert!(std::time::Instant::now() < deadline, "the stream's error was never pending");
-        tidb_goruntime::proc::sleep(Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| !sub.pending_errors().is_ok(), Duration::from_secs(3), Duration::from_millis(100), "the stream's error was never pending");
     sub.handle_errors();
     sub.pending_errors().unwrap();
 }

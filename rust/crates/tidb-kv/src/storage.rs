@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::{
-    GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever,
+    GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever, StagingHandle,
 };
 
 /// A failure reported by a storage backend.
@@ -176,10 +176,6 @@ where
         KvIterator::close(self);
     }
 }
-
-/// A statement stage of a [`TableStorage`] (Go `kv.StagingHandle`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StagingHandle(pub usize);
 
 /// The key/value backend a table's rows and index entries live in.
 ///
@@ -552,7 +548,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// elsewhere (see [`Self::has_external_statement_rollback`]) stages
     /// nothing.
     fn staging(&self) -> StagingHandle {
-        StagingHandle(0)
+        StagingHandle::INVALID
     }
 
     /// Go `MemBuffer.Cleanup(h)`: drops every write made since `handle`.
@@ -596,7 +592,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// through (Go `executorBuilder.getSnapshot` without `inSelectLockStmt`),
     /// over the same staged writes. `None` when the statement read at one
     /// timestamp only.
-    fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
+    fn statement_read_view(&self) -> Option<std::sync::Arc<dyn TableStorage>> {
         None
     }
 
@@ -727,12 +723,15 @@ impl TableStorage for MemTableStorage {
     fn staging(&self) -> StagingHandle {
         let mut st = self.state.write();
         st.stages.push(Vec::new());
-        StagingHandle(st.stages.len())
+        StagingHandle::new(st.stages.len())
     }
 
     fn cleanup(&self, handle: StagingHandle) {
+        let Some(first) = handle.index() else {
+            return;
+        };
         let mut st = self.state.write();
-        while st.stages.len() >= handle.0 && handle.0 > 0 {
+        while st.stages.len() >= first {
             let Some(stage) = st.stages.pop() else {
                 break;
             };
@@ -759,11 +758,9 @@ impl TableStorage for MemTableStorage {
         inspect: &mut dyn FnMut(&Key, crate::KeyFlags, &[u8]),
     ) {
         let (mut inner, keys) = self.state.with(|st| {
-            if handle.0 == 0 || st.stages.len() < handle.0 {
-                return (st.inner.clone(), Vec::new());
-            }
+            let stages = handle.index().and_then(|first| st.stages.get(first - 1..)).unwrap_or_default();
             // The map behind `MemStorage` is shared; this clone reads it.
-            (st.inner.clone(), st.stages[handle.0 - 1..].iter().flatten().map(|(key, _)| key.clone()).collect())
+            (st.inner.clone(), stages.iter().flatten().map(|(key, _)| key.clone()).collect::<Vec<_>>())
         });
         let mut seen = std::collections::HashSet::new();
         for key in &keys {
@@ -779,7 +776,7 @@ impl TableStorage for MemTableStorage {
 
     fn release(&self, handle: StagingHandle) {
         let mut st = self.state.write();
-        if handle.0 == 0 || st.stages.len() != handle.0 {
+        if handle.index() != Some(st.stages.len()) {
             return;
         }
         let Some(stage) = st.stages.pop() else {

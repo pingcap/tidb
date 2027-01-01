@@ -537,19 +537,11 @@ pub fn is_const_null(expr: &Expression) -> bool {
 
 #[cfg(test)]
 mod mutable_constant_tests {
+    use crate::testutil::new_function_with_mock_ctx;
     use super::*;
     use crate::constant::{Constant, ParamMarker};
     use tidb_datatype::{FieldType, FieldTypeCode};
 
-    struct Strict;
-    impl Columns for Strict {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> tidb_exprctx::context::Level {
-            tidb_exprctx::context::Level::Error
-        }
-    }
 
     fn literal(value: Datum) -> Expression {
         Expression::Constant(Constant::new(
@@ -574,12 +566,7 @@ mod mutable_constant_tests {
 
     #[test]
     fn remove_mutable_const_preserves_go_error_value_and_traversal() {
-        let overflow = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![literal(Datum::Int(i64::MAX)), literal(Datum::Int(1))],
-        ).unwrap();
+        let overflow = new_function_with_mock_ctx("plus", vec![literal(Datum::Int(i64::MAX)), literal(Datum::Int(1))]);
         let mut nested_overflow = constant(&deferred(overflow.clone())).clone();
         nested_overflow.param_marker = None;
         let mut conversion = constant(&deferred(literal(Datum::new_string_datum("12ab")))).clone();
@@ -590,15 +577,10 @@ mod mutable_constant_tests {
             (Expression::Constant(conversion), Datum::new_string_datum("12ab")),
         ] {
             let mut root = [
-                crate::new_function::new_function_base(
-                    &crate::NoColumns,
-                    "plus",
-                    FieldType::new(FieldTypeCode::LongLong),
-                    vec![deferred(literal(Datum::Int(7))), deferred(source)],
-                ).unwrap(),
+                new_function_with_mock_ctx("plus", vec![deferred(literal(Datum::Int(7))), deferred(source)]),
                 deferred(literal(Datum::Int(8))),
             ];
-            let error = remove_mutable_const(&mut root, &Strict).unwrap_err();
+            let error = remove_mutable_const(&mut root, &tidb_expropt::mock::Context::new(tidb_exprctx::Level::Error)).unwrap_err();
             if expected == Datum::new_string_datum("12ab") {
                 assert!(matches!(error, EvalError::Conversion(_)), "{error:?}");
             } else {
@@ -625,7 +607,7 @@ mod mutable_constant_tests {
                 unreachable!()
             };
             failed.deferred_expr = Some(Box::new(literal(Datum::Int(11))));
-            remove_mutable_const(&mut root, &Strict).unwrap();
+            remove_mutable_const(&mut root, &tidb_expropt::mock::Context::new(tidb_exprctx::Level::Error)).unwrap();
             let Expression::ScalarFunction(function) = &root[0] else {
                 unreachable!()
             };
@@ -650,7 +632,7 @@ mod mutable_constant_tests {
             deferred(literal(Datum::Null)),
             Expression::Constant(parameter),
         ];
-        remove_mutable_const(&mut args, &Strict).unwrap();
+        remove_mutable_const(&mut args, &tidb_expropt::mock::Context::new(tidb_exprctx::Level::Error)).unwrap();
         assert_eq!(constant(&args[0]).value, Datum::Null);
         assert_eq!(constant(&args[1]).value, Datum::Int(99));
         assert!(args.iter().all(|arg| {

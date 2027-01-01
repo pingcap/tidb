@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows_joined as rows;
+use crate::support::text_rows as rows;
 
 fn visibility(session: &mut Session) -> String {
     let index_rows = rows(session, "show index from t");

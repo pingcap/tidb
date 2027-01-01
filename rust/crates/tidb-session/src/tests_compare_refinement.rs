@@ -58,7 +58,7 @@
 //! :1239): `gt(executor__partition__partition_with_expression.trange.a, 10)`.
 
 use super::Session;
-use crate::tests_support::row_text;
+use crate::tests_support::{row_text, warning_texts};
 
 /// The three tables of `TestDynamicPruneModeWithExpression`
 /// (`tests/integrationtest/t/executor/partition/partition_with_expression.test`
@@ -78,14 +78,6 @@ fn partition_session() -> Session {
             .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
     session
-}
-
-fn warning_texts(session: &Session) -> Vec<String> {
-    session
-        .warnings()
-        .iter()
-        .map(|w| format!("{} {}", w.code(), w.message()))
-        .collect()
 }
 
 #[test]

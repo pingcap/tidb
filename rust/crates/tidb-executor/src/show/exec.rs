@@ -53,11 +53,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         include_local: bool,
         body: impl FnOnce(&mut crate::SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError>;
-    /// Go `GlobalBindingHandle`'s bindings, loaded from the domain's cache
-    /// or the binding storage.
-    fn load_global_bindings(
-        &mut self,
-    ) -> Result<tidb_bindinfo::binding::SessionBindings, DriverError>;
+    /// Go `domain.GetDomain(e.Ctx()).BindingHandle()`.
+    ///
+    /// # Errors
+    ///
+    /// The domain has not made it yet.
+    fn binding_handle(&self) -> Result<std::sync::Arc<tidb_bindinfo::binding_handle::BindingHandle>, DriverError>;
     /// Go `SessionBindingHandle`: the session's own bindings.
     fn session_bindings_mut(&mut self) -> &mut tidb_bindinfo::binding::SessionBindings;
     /// Go `e.Ctx().Txn(true)`'s start timestamp (`fetchShowMasterStatus`).
@@ -195,7 +196,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// What the instance-wide `information_schema` readers read of this
     /// session.
     fn viewer_state(&self) -> crate::memtable_reader::ViewerState;
-    /// Go `SessionManager`: this server's process registry.
+    /// Go `sessmgr.Manager`: this server's process registry.
     fn process_registry(&self) -> Option<tidb_sessmgr::ProcessRegistry>;
     /// Go `fetchShowSessionStates` over `EncodeStates`.
     fn fetch_show_session_states(&self) -> Result<Vec<Vec<Datum>>, DriverError>;
@@ -554,9 +555,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
 
     /// Go `ShowExec.fetchShowImportJobs`: the import jobs this user may
     /// see, or the one `job_id` names.
-    fn fetch_show_import_jobs(&mut self, _job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Ok(Vec::new())
-    }
+    fn fetch_show_import_jobs(&mut self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError>;
 
     /// Go master `ShowExec.fetchAll`'s materialized view arms (SHOW
     /// MATERIALIZED VIEWS / VIEW LOGS / CREATE MATERIALIZED VIEW (LOG) /
@@ -564,15 +563,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn fetch_show_materialized_view(
         &mut self,
         contents: &ShowContents,
-        _extractor: crate::show::Extractor<'_>,
-    ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Err(DriverError::unsupported(format!("SHOW {:?} on this tier", contents.tp)))
-    }
+        extractor: crate::show::Extractor<'_>,
+    ) -> Result<Vec<Vec<Datum>>, DriverError>;
 
     /// Go `ShowExec.fetchShowImportGroups`.
-    fn fetch_show_import_groups(&mut self, _group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Ok(Vec::new())
-    }
+    fn fetch_show_import_groups(&mut self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
 
     /// Go `ShowExec.fetchAll`: the rows of one planned SHOW, by its type.
     fn fetch_all(&mut self, leaf: &tidb_planner_core_operator_physicalop::PhysicalShow) -> Result<Vec<Vec<Datum>>, DriverError> {
@@ -1075,46 +1070,50 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .collect()
     }
 
-    /// Go `ShowExec.fetchShowBindingCacheStatus`: the cache count is the
-    /// enabled/`using` bindings the handle holds, the table count is
-    /// `count(*)` over the same statuses, and the usage is the sum of
-    /// `Binding.size()` -- each string field's byte length plus two 16-byte
-    /// `types.Time` stamps (the `ID` a fresh binding carries is empty).
-    /// This tier's cache IS the table, so the two counts agree by
-    /// construction; on real TiDB they differ only while the cache lags a
-    /// peer's write. Captured: a fresh store answers
-    /// `0|0|0 Bytes|64 MB`, one binding `1|1|156 Bytes|64 MB`.
+    /// Go `ShowExec.fetchShowBindingCacheStatus`: the enabled bindings of the
+    /// cache and of `mysql.bind_info`, and the memory the cache uses and may.
     fn fetch_show_binding_cache_status(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
-        use tidb_bindinfo::binding::STATUS_USING;
-        let loaded = self.load_global_bindings()?;
-        let all = loaded.all_sorted();
-        // A DISABLED row counts in NEITHER column but still holds cache
-        // memory (captured: disabling flips `1|1|156 Bytes` to
-        // `0|0|157 Bytes` -- one byte more, `disabled` over `enabled`).
-        let live = all
-            .iter()
-            .filter(|binding| {
-                binding.status == tidb_bindinfo::binding::STATUS_ENABLED
-                    || binding.status == STATUS_USING
-            })
-            .count();
-        let usage: i64 = all
-            .iter()
-            .map(|binding| tidb_bindinfo::binding_cache::binding_size(binding))
-            .sum();
-        let quota = self
-            .session_vars()
-            .system_value("tidb_mem_quota_binding_cache")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(64 << 20);
-        let count = i64::try_from(live).unwrap_or(i64::MAX);
+        let ctx = tidb_kv::with_internal_source_type(&self.execution_context(), tidb_kv::INTERNAL_TXN_BIND_INFO);
+        let rows = self.exec_restricted_sql_with_options(
+            &ctx,
+            &[],
+            "SELECT count(*) FROM mysql.bind_info where status = 'enabled' or status = 'using';",
+            &[],
+        )?;
+        let handle = self.binding_handle()?;
+        let num_bindings = handle.get_all_bindings().iter().filter(|binding| binding.is_binding_enabled()).count();
         Ok(vec![vec![
-            Datum::Int(count),
-            Datum::Int(count),
-            Datum::new_string_datum(tidb_memory::format_bytes(usage)),
-            Datum::new_string_datum(tidb_memory::format_bytes(quota)),
+            Datum::Int(num_bindings as i64),
+            Datum::Int(rows[0][0].get_int64()),
+            Datum::new_string_datum(tidb_memory::format_bytes(handle.mem_usage())),
+            Datum::new_string_datum(tidb_memory::format_bytes(handle.mem_capacity())),
         ]])
+    }
+
+    /// Go `visibleChecker`: whether the user may read every existing table
+    /// `binding`'s statement names.
+    fn binding_is_visible(&mut self, binding: &tidb_bindinfo::binding::Binding) -> Result<bool, DriverError> {
+        let stmt = tidb_parser::parse_with_sql_mode_and_connection(
+            &binding.bind_sql,
+            tidb_mysql::ModeNone,
+            &binding.charset,
+            &binding.collation,
+        )
+        .map_err(|error| {
+            DriverError::Mysql(crate::MysqlError::unknown(error.compatibility_message(&binding.bind_sql)))
+        })?;
+        if self.privilege_context().is_none() {
+            return Ok(true);
+        }
+        for (schema, table) in tidb_bindinfo::binding::collect_table_names(&stmt) {
+            let schema = if schema.is_empty() { binding.db.clone() } else { schema };
+            if self.with_catalog_scope(true, |catalog| Ok(catalog.table_exists(&schema, &table)))?
+                && !self.has_any_scoped_privilege(&schema, &table, tidb_mysql::SelectPriv.0)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Go `ShowExec.fetchShowBind`: the GLOBAL or SESSION bindings, one row
@@ -1136,14 +1135,24 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             )
             .map_or(Datum::Null, |parsed| Datum::Time(parsed.time))
         };
-        let global;
-        let listed = if global_scope {
-            global = self.load_global_bindings()?;
-            global.all_sorted()
+        let mut bindings = if global_scope {
+            self.binding_handle()?.get_all_bindings()
         } else {
-            self.session_bindings_mut().all_sorted()
+            let bindings = self.session_bindings_mut().get_all_session_bindings();
+            bindings.into_iter().map(|binding| std::sync::Arc::new(binding.clone())).collect()
         };
-        let rows = listed
+        // "For the different origin_sql, sort the bindings according to their
+        // max update time."
+        bindings.sort_by(|left, right| {
+            (&right.update_time, &right.create_time).cmp(&(&left.update_time, &left.create_time))
+        });
+        let mut visible = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            if self.binding_is_visible(&binding)? {
+                visible.push(binding);
+            }
+        }
+        let rows = visible
             .into_iter()
             .map(|binding| {
                 vec![

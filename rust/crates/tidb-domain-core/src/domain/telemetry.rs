@@ -16,6 +16,7 @@
 //! `telemetry.ReportInterval` and a sub-window rotation every
 //! `telemetry.SubWindowSize`, on one internal session.
 
+use tidb_syssession::GetSessionVars as _;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -36,19 +37,24 @@ impl TelemetrySession {
     fn with_context<T>(&self, callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>) -> Result<T, String> {
         crate::sys_session::with_context(&self.session, callback)
     }
+
+    /// The session's `name`, empty when the session cannot answer.
+    fn system_var(&self, name: &str) -> String {
+        self.with_context(|context| context.get_system_var(name).map_err(|error| error.to_string())).unwrap_or_default()
+    }
 }
 
 impl tidb_telemetry::Session for TelemetrySession {
     fn get_global_sys_var(&self, name: &str) -> Result<String, String> {
-        self.with_context(|context| context.global_system_var(name).map_err(|error| error.to_string()))
+        self.with_context(|context| context.get_global_system_var(name).map_err(|error| error.to_string()))
     }
 
     fn cost_model_version(&self) -> i64 {
-        self.with_context(|context| Ok(context.cost_model_version())).unwrap_or(0)
+        self.system_var(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION).parse().unwrap_or(0)
     }
 
     fn enable_paging(&self) -> bool {
-        self.with_context(|context| Ok(context.enable_paging())).unwrap_or(false)
+        tidb_vardef::option_values::tidb_opt_on(&self.system_var(tidb_vardef::tidb_vars::TIDB_ENABLE_PAGING))
     }
 
     fn exec_restricted_sql(&self, sql: &str) -> Result<Vec<Vec<Datum>>, String> {

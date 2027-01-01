@@ -83,14 +83,14 @@ pub fn rehash(old_hash_value: u64) -> u64 {
 
 /// Partition geometry derived from the join's build concurrency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PartitionInfo {
+pub struct BuildPartitions {
     /// Number of build partitions, a power of two capped at 16.
     pub partition_number: usize,
     /// Right shift that turns a hash value into a partition index.
     pub partition_mask_offset: usize,
 }
 
-impl PartitionInfo {
+impl BuildPartitions {
     /// `HashJoinCtxV2.SetupPartitionInfo` for a given concurrency.
     #[must_use]
     pub const fn new(concurrency: usize) -> Self {
@@ -144,7 +144,7 @@ pub struct BuildContext<'a> {
     /// Row layout the emitted bytes must follow.
     pub meta: &'a JoinTableMeta,
     /// Partition geometry for this join.
-    pub partition: PartitionInfo,
+    pub partition: BuildPartitions,
     /// Serializer for join keys.
     pub key_serializer: &'a JoinKeyColumns,
     /// Build expressions, evaluated chunk-wide; `None` keeps every row.
@@ -165,7 +165,7 @@ impl<'a> BuildContext<'a> {
     #[must_use]
     pub fn new(
         meta: &'a JoinTableMeta,
-        partition: PartitionInfo,
+        partition: BuildPartitions,
         key_serializer: &'a JoinKeyColumns,
     ) -> Self {
         Self {
@@ -386,7 +386,7 @@ impl RowTableBuilder {
     }
 
     /// `initHashValueAndPartIndexForOneChunk`.
-    pub fn init_hash_value_and_part_index_for_one_chunk(&mut self, partition: PartitionInfo) {
+    pub fn init_hash_value_and_part_index_for_one_chunk(&mut self, partition: BuildPartitions) {
         let mut fake_part_index = 0_u64;
         for logical_row_index in 0..self.used_rows.len() {
             let physical_row_index = self.used_rows[logical_row_index];

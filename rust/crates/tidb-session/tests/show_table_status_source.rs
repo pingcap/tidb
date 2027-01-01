@@ -6,7 +6,13 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows as strings;
+fn strings(session: &mut Session, sql: &str) -> Vec<String> {
+    let cell = |value: &tidb_datatype::Datum| match value {
+        tidb_datatype::Datum::Int(value) => format!("Int({value})"),
+        value => crate::support::text(value),
+    };
+    crate::support::lines(session, sql, cell, "|")
+}
 
 #[test]
 fn table_status_reports_next_auto_increment_and_rows() {

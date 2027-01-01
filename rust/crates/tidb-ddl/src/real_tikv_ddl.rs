@@ -287,20 +287,14 @@ pub trait IndexBackfiller: Sync {
     ///
     /// # Errors
     /// The worker stopped or lost the ownership.
-    fn check_owner(&self) -> Result<(), String> {
-        Ok(())
-    }
+    fn check_owner(&self) -> Result<(), String>;
 
     /// Go `w.sessPool`: the worker's sessions, which a RECOVER step reaches
     /// GC through. `None` for a worker without one.
-    fn session_pool(&self) -> Option<Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>> {
-        None
-    }
+    fn session_pool(&self) -> Option<Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>>;
 
     /// Go `jobCtx.oldDDLCtx.startMode`.
-    fn start_mode(&self) -> crate::StartMode {
-        crate::StartMode::Normal
-    }
+    fn start_mode(&self) -> crate::StartMode;
 
     /// Go `ddlCtx.schemaVersionManager`: the DDL's one, shared by every job.
     fn schema_version_manager(&self) -> Arc<crate::SchemaVersionManager>;
@@ -314,28 +308,20 @@ pub trait IndexBackfiller: Sync {
 
     /// Go `jobCtx.store`'s region cache and PD client. `None` for a worker
     /// without one.
-    fn region_store(&self) -> Option<Arc<dyn tidb_kv::region_map::RegionStore>> {
-        None
-    }
+    fn region_store(&self) -> Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
 
     /// Go `ddlCtx.autoidCli`: the AutoID service a job's rebase goes
     /// through. `None` for a worker without one.
-    fn auto_id_client(&self) -> Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
-        None
-    }
+    fn auto_id_client(&self) -> Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>;
 
     /// Go `checkForNullValue`'s query: whether `schema`.`table` holds a
     /// NULL in column `column_id`, read on a pooled session.
     fn has_null_value(
         &self,
-        _schema: &str,
-        _table: &tidb_model::TableInfo,
-        _column_id: i64,
-    ) -> Result<bool, MysqlError> {
-        Err(tidb_terror::MysqlError::unknown(
-            "this path cannot read a table's rows",
-        ))
-    }
+        schema: &str,
+        table: &tidb_model::TableInfo,
+        column_id: i64,
+    ) -> Result<bool, MysqlError>;
 
     /// Go's backfill workers' `BackfillData` for one batch: reads and writes
     /// through `store`, the batch's transaction, which the caller commits with
@@ -351,13 +337,9 @@ pub trait IndexBackfiller: Sync {
     /// `writeChunk` encodes a scanned chunk's rows with.
     fn ingest_chunk_encoder(
         &self,
-        _reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
-        _cop_ctx: Arc<tidb_ddl_copr::CopContext>,
-    ) -> Result<Box<dyn IngestChunkEncoder>, MysqlError> {
-        Err(tidb_terror::MysqlError::unknown(
-            "this path cannot encode index entries",
-        ))
-    }
+        reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
+        cop_ctx: Arc<tidb_ddl_copr::CopContext>,
+    ) -> Result<Box<dyn IngestChunkEncoder>, MysqlError>;
 
     /// The node's live row-ID allocators, for the `mysql.*` rows the owner
     /// inserts (Go's internal INSERTs: the reorg handle, the delete ranges).
@@ -841,7 +823,7 @@ fn run_delivered_job<S: StoreClient>(
         advisory_locks: Default::default(),
     };
     let mut schema_state = crate::cluster_ddl::DdlJobSchemaState::new(
-        tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()), job_w.clone(), worker,
+        tidb_vardef::is_mdl_enabled(), job_w.clone(), worker,
     );
     schema_state.info_cache = schema_sync.info_cache();
     schema_state.vardef = vardef;
@@ -1205,7 +1187,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
 ) -> Result<(), ClusterDdlError> {
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStepAndWaitSync", &mut ());
     let job = tidb_model::GoShared::clone(job_w.job.as_ref().expect("a delivered job"));
-    schema_state.mdl_enabled = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
+    schema_state.mdl_enabled = tidb_vardef::is_mdl_enabled();
     schema_state.delivered_job = job_w.clone();
     wait_previous_version_synced(opener, schema_state, &job.read(), schema_sync)?;
 

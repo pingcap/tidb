@@ -1652,8 +1652,8 @@ fn is_non_null_constant(expr: &Expression) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::testutil::new_function_with_mock_ctx;
     use tidb_chunk::chunk::Chunk;
-    use std::cell::RefCell;
 
     use super::*;
     use crate::column::Column;
@@ -1662,21 +1662,6 @@ mod tests {
 
     #[test]
     fn string_division_preserves_go_decimal_parser_diagnostics() {
-        struct Context {
-            level: crate::Level,
-            warnings: std::cell::RefCell<Vec<(u16, String)>>,
-        }
-        impl crate::Columns for Context {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> crate::Level {
-                self.level
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.warnings.borrow_mut().push((code, message.to_owned()));
-            }
-        }
         use crate::Level::{Error, Ignore, Warn};
         for (case, text) in [
             "",
@@ -1692,10 +1677,7 @@ mod tests {
         {
             for level in [Error, Warn, Ignore] {
                 for vectorized in [false, true] {
-                    let ctx = Context {
-                        level,
-                        warnings: Default::default(),
-                    };
+                    let ctx = tidb_expropt::mock::Context::new(level);
                     let field = FieldType::new(FieldTypeCode::VarString);
                     let args = (0..2)
                         .map(|index| {
@@ -1785,26 +1767,6 @@ mod tests {
 
     #[test]
     fn string_arithmetic_preserves_go_cast_and_batch_order() {
-        #[derive(Default)]
-        struct Context {
-            errors: bool,
-            warnings: std::cell::RefCell<Vec<(u16, String)>>,
-        }
-        impl crate::Columns for Context {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> crate::Level {
-                if self.errors {
-                    crate::Level::Error
-                } else {
-                    crate::Level::Warn
-                }
-            }
-            fn append_warning(&self, code: u16, message: &str) {
-                self.warnings.borrow_mut().push((code, message.to_owned()));
-            }
-        }
         let mut mismatches = Vec::new();
         for name in ["plus", "minus", "mul", "div", "intdiv", "mod"] {
             for mode in ["warnings", "nulls", "error"] {
@@ -1843,10 +1805,7 @@ mod tests {
                     if selected {
                         chunk.set_sel(Some(vec![1, 0]));
                     }
-                    let ctx = Context {
-                        errors: mode == "error",
-                        ..Context::default()
-                    };
+                    let ctx = tidb_expropt::mock::Context::new(if mode == "error" { crate::Level::Error } else { crate::Level::Warn });
                     let scalar = || {
                         (0..2)
                             .map(|i| expression.eval(&ctx, chunk.get_row(i)))
@@ -1946,37 +1905,11 @@ mod tests {
         FieldType::new(FieldTypeCode::Double)
     }
 
-    struct PacketColumns {
-        limit: u64,
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
 
-    #[derive(Default)]
-    struct WarningColumns {
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-
-    impl Columns for WarningColumns {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-
-        fn warning_count(&self) -> usize {
-            self.warnings.borrow().len()
-        }
-
-        fn truncate_warnings(&self, bookmark: usize) {
-            self.warnings.borrow_mut().truncate(bookmark);
-        }
-    }
 
     #[test]
     fn logical_and_interval_skip_unreachable_warning_arguments() {
-        let ctx = WarningColumns::default();
+        let ctx = tidb_expropt::mock::Context::default();
         let integer = |value| Expression::Constant(Constant::new(Datum::Int(value), ft()));
         let division = || {
             let mut decimal = FieldType::new(FieldTypeCode::NewDecimal);
@@ -2037,26 +1970,9 @@ mod tests {
         );
     }
 
-    impl Columns for PacketColumns {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn max_allowed_packet(&self) -> u64 {
-            self.limit
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
     #[test]
     fn concat_family_stops_at_the_packet_limit_before_later_arguments() {
-        let ctx = PacketColumns {
-            limit: 3,
-            warnings: RefCell::new(Vec::new()),
-        };
+        let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(3);
         let string =
             |value: &[u8]| Expression::Constant(Constant::new(Datum::new_string_datum(value), text_ft()));
         let unsupported = crate::new_function::new_function_base(
@@ -2818,11 +2734,6 @@ use tidb_charset::Collation;
         assert_eq!(dec.to_string(), "1");
     }
 
-    fn empty_row() -> tidb_chunk::row::Row<'static> {
-        let chunk = Box::leak(Box::new(tidb_chunk::chunk::Chunk::new_empty_chunk(&[])));
-        chunk.get_row(0)
-    }
-
     /// Go `builtinTiDBIsDDLOwnerSig.evalInt` (`builtin_info.go:627`) reads
     /// the `DDLOwnerInfo` optional eval prop and answers 1/0, never NULL.
     /// A context without the provider fails with Go's `getPropProvider`
@@ -2830,14 +2741,9 @@ use tidb_charset::Collation;
     /// argument is 1582, the same refusal the other zero-arg builtins raise.
     #[test]
     fn tidb_is_ddl_owner_reports_the_missing_provider_like_go() {
-        let function = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "tidb_is_ddl_owner",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![],
-        ).unwrap();
+        let function = new_function_with_mock_ctx("tidb_is_ddl_owner", vec![]);
         let error = function
-            .eval(&tidb_exprctx::context::NoColumns, empty_row())
+            .eval(&tidb_exprctx::context::NoColumns, crate::tests::empty_row())
             .unwrap_err();
         assert!(
             matches!(

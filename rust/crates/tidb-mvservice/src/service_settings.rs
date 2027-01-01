@@ -176,7 +176,7 @@ pub fn split_task_concurrency(total: i64, refresh_ratio: f64) -> (i64, i64) {
 /// # Panics
 /// A configuration the setters refuse, as Go's constructor panics.
 #[must_use]
-pub fn new_mv_service(ctx: Context, se: Arc<dyn SessionPool>, helper: Arc<dyn Helper>, cfg: Config) -> Arc<MVService> {
+pub fn new_mv_service(ctx: Context, se: Arc<SessionPool>, helper: Arc<dyn Helper>, cfg: Config) -> Arc<MVService> {
     let cfg = normalize_mv_service_config(cfg);
     let (refresh_concurrency, purge_concurrency) =
         split_task_concurrency(cfg.task_max_concurrency, cfg.refresh_task_concurrency_ratio);

@@ -26,11 +26,10 @@
 
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::ColumnSwapHelper;
-use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
 
 const INVALID_INLINE_PROJECTION: &str =
@@ -76,7 +75,7 @@ impl InlineProjection {
 
 /// Go `LimitExec`: skips `begin` child rows, emits rows until `end`.
 pub struct LimitExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     inline_projection: InlineProjection,
     /// Go `begin`: the offset -- rows `[0, begin)` are skipped.
     begin: u64,
@@ -113,13 +112,13 @@ impl LimitExec {
     /// wrapping `offset + count` makes `end` 0, `cursor >= end` true on the
     /// first call, and the statement return NOTHING.
     #[must_use]
-    pub fn new(meta: ExecutorMeta, offset: u64, count: u64, child: Box<dyn Executor>) -> Self {
+    pub fn new(meta: BaseExecutorV2, offset: u64, count: u64, child: Box<dyn Executor>) -> Self {
         let inline_projection = InlineProjection::derive(meta.schema(), child.schema());
         Self::with_projection(meta, offset, count, child, inline_projection)
     }
 
     fn with_projection(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         offset: u64,
         count: u64,
         child: Box<dyn Executor>,
@@ -308,29 +307,14 @@ impl Executor for LimitExec {
         closed
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_executor_internal_exec::testutil::{OneChunkSource, drain};
     use super::*;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
@@ -339,51 +323,11 @@ mod tests {
         FieldType::new(FieldTypeCode::Long)
     }
 
-    /// A test-only source that emits one prebuilt chunk, then EOF (same helper
-    /// pattern as the selection tests).
-    struct OneChunkSource {
-        meta: ExecutorMeta,
-        data: Option<Chunk>,
-    }
-
-    impl Executor for OneChunkSource {
-        fn open(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-            req.reset();
-            if let Some(data) = self.data.take() {
-                for r in 0..data.num_rows() {
-                    req.append_row(data.get_row(r));
-                }
-            }
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
-        }
-    }
-
     /// A deterministic multi-batch source whose `open` rewinds it. Fixed
     /// batch boundaries let the tests force Limit's partial-copy and
     /// whole-owner-transfer paths independently of required-row negotiation.
     struct ReplaySource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         batches: Vec<Vec<Vec<i64>>>,
         next_batch: usize,
     }
@@ -391,7 +335,7 @@ mod tests {
     impl ReplaySource {
         fn new(schema: Schema, batches: Vec<Vec<Vec<i64>>>) -> Self {
             ReplaySource {
-                meta: ExecutorMeta::new(schema, 0, 8, 8),
+                meta: BaseExecutorV2::new(schema, 0, 8, 8),
                 batches,
                 next_batch: 0,
             }
@@ -422,24 +366,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -470,7 +398,7 @@ mod tests {
     ) -> LimitExec {
         let source = ReplaySource::new(child_schema, batches);
         LimitExec::new(
-            ExecutorMeta::new(output_schema, 1, 8, 8),
+            BaseExecutorV2::new(output_schema, 1, 8, 8),
             offset,
             count,
             Box::new(source),
@@ -495,11 +423,11 @@ mod tests {
             data.append_int64(0, v);
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(one_long_col_schema(), 0, n as usize, 1024),
+            meta: BaseExecutorV2::new(one_long_col_schema(), 0, n as usize, 1024),
             data: Some(data),
         };
         LimitExec::new(
-            ExecutorMeta::new(one_long_col_schema(), 1, n as usize, 1024),
+            BaseExecutorV2::new(one_long_col_schema(), 1, n as usize, 1024),
             offset,
             count,
             Box::new(source),
@@ -507,20 +435,7 @@ mod tests {
     }
 
     fn collect(exec: &mut LimitExec) -> Vec<i64> {
-        exec.open().unwrap();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                out.push(req.get_row(r).get_int64(0));
-            }
-        }
-        exec.close().unwrap();
-        out
+        drain(exec, |row| row.get_int64(0))
     }
 
     #[test]

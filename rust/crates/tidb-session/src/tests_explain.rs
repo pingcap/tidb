@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use crate::tests_support::mask_durations;
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use crate::tests_support::*;
 use crate::*;
@@ -338,7 +339,7 @@ fn process_stats_info_reports_the_get_stats_table_version() {
             .process_plan_info
             .lock()
             .unwrap()
-            .stats_info
+            .published.stats_info
             .get("stats_info_src")
             .copied()
     };
@@ -368,7 +369,7 @@ fn a_binary_execute_row_reports_the_stats_of_the_plan_it_keeps() {
     session.run("CREATE TABLE stats_binary (a BIGINT PRIMARY KEY)").unwrap();
     let prepared = session.prepare_stmt("SELECT a FROM stats_binary WHERE a > ?").unwrap();
     let values = [tidb_param::PreparedValue::SignedLongLong(1)];
-    let row = |session: &Session| session.process_plan_info.lock().unwrap().stats_info.clone();
+    let row = |session: &Session| session.process_plan_info.lock().unwrap().published.stats_info.clone();
     session.execute_prepared_stmt(&prepared, &values).unwrap();
     assert!(row(&session).is_empty(), "a binary EXECUTE's row has no plan: {:?}", row(&session));
     session.run("SELECT * FROM stats_kept").unwrap();
@@ -392,7 +393,7 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     let counter = Arc::clone(&encodings);
     {
         let mut locked = cell.lock().unwrap();
-        locked.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::text("start".to_owned());
+        locked.published.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::text("start".to_owned());
         locked.brief_plan_source = Some(tidb_stmtctx::BriefPlanSource::from_fn(move || {
             assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -402,8 +403,8 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     session.materialize_brief_binary_plan_if_pending();
     // Go `SetProcessInfo`'s retention check asks for emptiness under the
     // lock: it must not encode.
-    assert!(!cell.lock().unwrap().brief_binary_plan.is_empty());
-    let published = cell.lock().unwrap().brief_binary_plan.clone();
+    assert!(!cell.lock().unwrap().published.brief_binary_plan.is_empty());
+    let published = cell.lock().unwrap().published.brief_binary_plan.clone();
     assert_eq!(&*published.get(), "plan");
     assert_eq!(&*published.get(), "plan");
     assert_eq!(encodings.load(std::sync::atomic::Ordering::Relaxed), 1, "encoded once, by the first reader");
@@ -413,7 +414,7 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     session.process_plan_info.lock().unwrap().brief_plan_source =
         Some(tidb_stmtctx::BriefPlanSource::from_fn(|| panic!("an empty brief plan must not re-encode")));
     session.materialize_brief_binary_plan_if_pending();
-    assert!(session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty());
+    assert!(session.process_plan_info.lock().unwrap().published.brief_binary_plan.is_empty());
 }
 
 #[test]
@@ -435,7 +436,7 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     session.run("INSERT INTO src VALUES (1)").unwrap();
 
     session.run("SELECT * FROM src USE INDEX ()").unwrap();
-    let select_info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+    let select_info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41)
         .expect("registered process");
     let select_plan = select_info.brief_binary_plan.get().to_string();
     let select_rows =
@@ -453,12 +454,12 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     session
         .run("SELECT a FROM src USE INDEX (ia) WHERE a > 0")
         .unwrap();
-    let index_info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+    let index_info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41)
         .expect("registered process");
     assert_eq!(index_info.index_names, ["src:ia"]);
 
     session.run("INSERT INTO dst SELECT a FROM src").unwrap();
-    let insert_plan = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+    let insert_plan = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41)
         .expect("registered process")
         .brief_binary_plan
         .get()
@@ -4283,32 +4284,12 @@ fn a_reader_decodes_into_its_consumers_chunk_like_go() {
     }
 }
 
-/// `text` with every duration (`583ns`, `6.42µs`, `1.2ms`, `0s`) as `D`, so
-/// execution info can be compared by shape.
-fn mask_durations(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
-        out.push_str(&rest[..start]);
-        let number = rest[start..]
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .map_or(rest.len(), |end| start + end);
-        let unit = ["ns", "µs", "ms", "s"]
-            .into_iter()
-            .find(|unit| rest[number..].starts_with(unit));
-        match unit {
-            Some(unit) => {
-                out.push('D');
-                rest = &rest[number + unit.len()..];
-            }
-            None => {
-                out.push_str(&rest[start..number]);
-                rest = &rest[number..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// Execution info has one shape whether its tasks took a millisecond or not.
+#[test]
+fn masked_execution_info_keeps_its_shape_on_a_slow_machine() {
+    let fast = mask_durations("cop_task: {num: 1, max: 270µs, proc_keys: 0, copr_cache_hit_ratio: 0.00}");
+    let slow = "cop_task: {num: 1, max: 1.27ms, proc_keys: 0, tot_proc: 1ms, tot_wait: 2ms, copr_cache_hit_ratio: 0.00}";
+    assert_eq!(mask_durations(slow), fast);
 }
 
 /// Go `InsertExec` / `ReplaceExec`: the `Insert_1` row carries the
@@ -6044,7 +6025,7 @@ fn binary_prepared_execution_keeps_plan_detail_out_of_the_process_list() {
     session
         .run("SELECT a FROM src USE INDEX (ia) WHERE a > 0")
         .unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 42)
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 42)
         .expect("registered process");
     let kept = tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
         .unwrap();
@@ -6054,7 +6035,7 @@ fn binary_prepared_execution_keeps_plan_detail_out_of_the_process_list() {
     // The span ends with the EXECUTE; an ordinary statement publishes again.
     session.set_binary_prepared_execution(false);
     session.run("SELECT * FROM src USE INDEX ()").unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 42)
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 42)
         .expect("registered process");
     assert!(!info.brief_binary_plan.is_empty());
 }
@@ -6070,7 +6051,7 @@ fn the_plan_of_a_connection_keeps_costs_and_cte_numbers() {
     session
         .run("with recursive c as (select 1 n union all select n+1 from c where n<5) select * from c")
         .unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 45).unwrap();
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 45).unwrap();
     let rows = |format| {
         tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), format, false)
             .unwrap()
@@ -6105,7 +6086,7 @@ fn the_brief_plan_carries_the_commit_stats_of_an_autocommit_write() {
     session.run("CREATE TABLE brief_commit (a INT PRIMARY KEY, b INT)").unwrap();
     session.run("INSERT INTO brief_commit VALUES (1, 0)").unwrap();
     session.run("UPDATE brief_commit SET b = 1 WHERE a = 1").unwrap();
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44).unwrap();
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 44).unwrap();
     let rows =
         tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
             .unwrap();
@@ -6152,7 +6133,7 @@ fn prepared_explain_constants_follow_current_parameters() {
                 _ => vec![vec![number_text.as_str(), word]],
             };
             assert_eq!(actual, expected, "{query}");
-            let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 43)
+            let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 43)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
                 info.brief_binary_plan.get().to_string(),
@@ -6233,7 +6214,7 @@ fn prepared_explain_index_probe_strings_match_go() {
                 row_text(session.run("EXECUTE s USING @x")),
                 vec![vec![word]]
             );
-            let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44)
+            let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 44)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
                 info.brief_binary_plan.get().to_string(),

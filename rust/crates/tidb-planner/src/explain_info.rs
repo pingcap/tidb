@@ -1041,6 +1041,7 @@ impl crate::memtable_predicate_extractor::MemTableExplainEnv for MemTableExplain
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::constant::Constant;
@@ -1061,13 +1062,7 @@ mod tests {
     }
 
     fn function(name: &str, left: i64, right: i64) -> Expression {
-        tidb_expr::new_function_base(
-            &NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(column(left)), Expression::Column(column(right))],
-        )
-        .unwrap()
+        new_function_with_mock_ctx(name, vec![Expression::Column(column(left)), Expression::Column(column(right))])
     }
 
     fn equal(name: &str, left: i64, right: i64) -> SharedScalarFunction {

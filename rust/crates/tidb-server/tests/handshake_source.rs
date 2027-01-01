@@ -26,6 +26,7 @@ use tidb_server::handshake::{
     DEFAULT_COLLATION_ID, 
 };
 use tidb_server::handshake::{HandshakeError, InitialHandshake};
+use crate::support::response_header;
 
 fn lenenc(value: usize) -> Vec<u8> {
     if value <= 250 {
@@ -37,15 +38,6 @@ fn lenenc(value: usize) -> Vec<u8> {
     } else {
         panic!("test helper only supports short lengths")
     }
-}
-
-fn response_header(capability: u32, collation: u8) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(&capability.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    bytes.push(collation);
-    bytes.extend_from_slice(&[0; 23]);
-    bytes
 }
 
 #[test]

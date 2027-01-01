@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows_with_sql as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn add_and_truncate_partition_lifecycle() {
@@ -87,15 +87,15 @@ fn truncate_partition_keeps_the_tables_update_ts() {
         .unwrap();
     let create_time = "select create_time from information_schema.tables \
                        where table_schema = 'test' and table_name = 't'";
-    let created = crate::support::text_rows(&mut session, create_time);
+    let created = crate::support::text_list(&mut session, create_time);
     // CREATE_TIME has second precision.
     tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1100));
     session.run("alter table t truncate partition p1").unwrap();
-    assert_eq!(crate::support::text_rows(&mut session, create_time), created);
+    assert_eq!(crate::support::text_list(&mut session, create_time), created);
     session
         .run("alter table t add partition (partition p2 values less than (30))")
         .unwrap();
-    assert_ne!(crate::support::text_rows(&mut session, create_time), created);
+    assert_ne!(crate::support::text_list(&mut session, create_time), created);
 }
 
 /// Go `onTruncateTable` re-creates the table under its new id from the old
@@ -111,13 +111,13 @@ fn truncate_and_rename_table_keep_the_tables_update_ts() {
              where table_schema = 'test' and table_name = '{table}'"
         )
     };
-    let created = crate::support::text_rows(&mut session, &create_time("t"));
+    let created = crate::support::text_list(&mut session, &create_time("t"));
     // CREATE_TIME has second precision.
     tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1100));
     session.run("truncate table t").unwrap();
-    assert_eq!(crate::support::text_rows(&mut session, &create_time("t")), created);
+    assert_eq!(crate::support::text_list(&mut session, &create_time("t")), created);
     session.run("rename table t to t2").unwrap();
-    assert_eq!(crate::support::text_rows(&mut session, &create_time("t2")), created);
+    assert_eq!(crate::support::text_list(&mut session, &create_time("t2")), created);
     session.run("alter table t2 add column b int").unwrap();
-    assert_ne!(crate::support::text_rows(&mut session, &create_time("t2")), created);
+    assert_ne!(crate::support::text_list(&mut session, &create_time("t2")), created);
 }

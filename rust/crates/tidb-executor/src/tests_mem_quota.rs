@@ -20,22 +20,10 @@ use tidb_memory::Tracker;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_variable::mem_quota::KillStop;
 
-#[derive(Default)]
-struct NoopMemStateRecorder;
-
-impl tidb_memory::RecordMemState for NoopMemStateRecorder {
-    fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
-        Ok(None)
-    }
-
-    fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
-        Ok(())
-    }
-}
-
+use tidb_memory::NoRecorder;
 fn test_mem_arbitrator() -> Arc<tidb_memory::MemArbitrator> {
     let arbitrator =
-        tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoopMemStateRecorder));
+        tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoRecorder));
     assert!(arbitrator.auto_run(
         tidb_memory::MemArbitratorActions::default(),
         tidb_memory::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -86,12 +74,12 @@ fn nolimit_skips_global_memory_arbitration_but_reserve_promotes_immediately() {
     let session = SessionMemory::new(4096, OomAction::Cancel, 98)
         .with_mem_arbitrator(Arc::clone(&arbitrator));
 
-    let bypass = session.statement_with_arbitration(None, 0, "");
+    let bypass = session.statement_with_arbitration(None, 0, tidb_memory::INVALID_DIGEST_ID);
     let _ = bypass.operator_tracker(3).consume(8);
     assert!(arbitrator.find_root_pool(98).entry.is_none());
     bypass.finish_statement();
 
-    let reserved = session.statement_with_arbitration(Some(true), 64, "");
+    let reserved = session.statement_with_arbitration(Some(true), 64, tidb_memory::INVALID_DIGEST_ID);
     let pool = arbitrator
         .find_root_pool(98)
         .entry
@@ -110,11 +98,11 @@ fn a_reserved_statement_accounts_its_arbitration_wait() {
     let arbitrator = test_mem_arbitrator();
     let session = SessionMemory::new(4096, OomAction::Cancel, 99)
         .with_mem_arbitrator(Arc::clone(&arbitrator));
-    let bypass = session.statement_with_arbitration(None, 0, "");
+    let bypass = session.statement_with_arbitration(None, 0, tidb_memory::INVALID_DIGEST_ID);
     assert_eq!(bypass.stmt_tracker().mem_arbitration(), std::time::Duration::ZERO);
     bypass.finish_statement();
 
-    let reserved = session.statement_with_arbitration(Some(true), 64, "");
+    let reserved = session.statement_with_arbitration(Some(true), 64, tidb_memory::INVALID_DIGEST_ID);
     let tracker = Arc::clone(reserved.stmt_tracker());
     let waited = tracker.mem_arbitration();
     assert!(waited > std::time::Duration::ZERO, "{waited:?}");

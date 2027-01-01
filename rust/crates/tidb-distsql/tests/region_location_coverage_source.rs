@@ -15,16 +15,10 @@
 //! Exact generated cases from
 //! `pkg/store/copr/region_cache_test.go::TestValidateLocationCoverage`.
 
-use tidb_copr::region_task::RegionTaskEnvelope;
+use crate::region_task_builder_source::kr;
+use tidb_copr::region_task::CopTask;
 use tidb_copr::region_location::RegionTaskLocation;
 use tidb_kv::KeyRange;
-
-fn kr(start: &str, end: &str) -> KeyRange {
-    KeyRange {
-        start_key: start.as_bytes().to_vec().into(),
-        end_key: end.as_bytes().to_vec().into(),
-    }
-}
 
 fn kl(start: &str, end: &str, region_id: u64) -> Option<RegionTaskLocation> {
     Some(RegionTaskLocation {
@@ -241,7 +235,7 @@ fn validate_location_coverage_preserves_every_original_generated_case() {
 
     assert_eq!(cases.len(), 32, "original generated case count changed");
     for case in cases {
-        let task = RegionTaskEnvelope {
+        let task = CopTask {
             ranges: case.ranges.into(),
             ..Default::default()
         };
@@ -256,7 +250,7 @@ fn validate_location_coverage_preserves_every_original_generated_case() {
 
 #[test]
 fn null_locations_are_invalid_even_when_non_null_neighbors_cover_the_range() {
-    let task = RegionTaskEnvelope {
+    let task = CopTask {
         ranges: vec![kr("a", "z")].into(),
         ..Default::default()
     };
@@ -265,5 +259,5 @@ fn null_locations_are_invalid_even_when_non_null_neighbors_cover_the_range() {
 
     // Go's empty-range fast path compares slice lengths, so one nil location
     // is still an extraneous location rather than an empty location list.
-    assert!(!RegionTaskEnvelope::default().locations_cover_ranges(&[None]));
+    assert!(!CopTask::default().locations_cover_ranges(&[None]));
 }

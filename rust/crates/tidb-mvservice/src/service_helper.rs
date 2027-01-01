@@ -27,6 +27,7 @@ use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_model::TableInfo;
 use tidb_sqlescape::SqlArg;
+use tidb_syssession::GetSessionVars as _;
 use tidb_timer::go_time::{GoTime, MINUTE};
 
 use crate::server_maintainer::{ServerDiscovery, ServerInfo};
@@ -53,29 +54,19 @@ const MV_LOG_PURGE_HISTORY_ORPHANED_REASON: &str = "task heartbeat expired befor
 /// (`ExecOptionUseCurSession`), the latest schema without the session's
 /// temporary tables, its variables and store.
 #[allow(clippy::missing_errors_doc)]
-pub trait MVServiceSessionContext: Send + Sync {
-    /// Go `se.(sessionctx.Context)` as the statistics packages read it
-    /// (`statsutil.UpdateSCtxVarsForStats`, `lockstats.QueryLockedTables`,
-    /// `statsautoanalyzeexec`): the same session.
-    fn stats_session(&self) -> &dyn MVServiceStatsSession;
+pub trait MVServiceSessionContext:
+    tidb_stats_handle_util::StatsSessionContext + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext
+{
     /// Go `GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx,
     /// ExecOptionUseCurSession, sql, args...)` under
     /// `kv.InternalTxnMViewMaintenance`.
     fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError>;
     /// Go `GetSQLExecutor().ExecuteInternal(ctx, sql)`.
     fn execute_internal(&self, sql: &str) -> Result<(), MvsError>;
-    /// Go `GetSessionVars().StmtCtx.AffectedRows()` of the last statement.
-    fn affected_rows(&self) -> u64;
     /// Go `GetLatestISWithoutSessExt().TableByID(id).Meta()`.
     fn table_info_by_id(&self, id: i64) -> Option<TableInfo>;
     /// Go `GetLatestISWithoutSessExt().SchemaByID(id).Name.L`.
     fn schema_name_by_id(&self, id: i64) -> Option<String>;
-    /// Go `GetSessionVars().GetGlobalSystemVar(ctx, name)`.
-    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError>;
-    /// Go `GetSessionVars().GetSystemVar(name)`.
-    fn system_var(&self, name: &str) -> Option<String>;
-    /// Go `GetSessionVars().SetSystemVar(name, value)`.
-    fn set_system_var(&self, name: &str, value: &str) -> Result<(), MvsError>;
     /// Go `GetStore().CurrentVersion(kv.GlobalTxnScope).Ver`.
     fn store_current_version(&self) -> Result<u64, MvsError>;
     /// Go `GetSessionVars().StmtCtx`'s statement time (the session's
@@ -84,21 +75,7 @@ pub trait MVServiceSessionContext: Send + Sync {
 }
 
 /// Go `basic.SessionPool` of system sessions.
-pub trait SessionPool: Send + Sync {
-    /// Go `pool.Get()` .. `pool.Put(se)` around `f`.
-    fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError>;
-}
-
-/// The statistics session surface of a pooled system session.
-pub trait MVServiceStatsSession:
-    tidb_stats_handle_util::StatsSessionContext + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext
-{
-}
-
-impl<T> MVServiceStatsSession for T where
-    T: tidb_stats_handle_util::StatsSessionContext + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext + ?Sized
-{
-}
+pub type SessionPool = dyn tidb_syssession::SessionPool<dyn MVServiceSessionContext>;
 
 /// The part of Go `statstypes.StatsHandle` the MV log analysis uses: the
 /// cached statistics and (Go `AutoAnalyzeProcIDGenerator`) the auto
@@ -130,19 +107,6 @@ pub struct ServiceHelper {
     /// The keyspace's values of the vardef global statics (Go
     /// `vardef.RunAutoAnalyze`), design §6.3.
     pub vardef: Arc<tidb_vardef::VardefSnapshot>,
-}
-
-/// Go `pool.Get()` .. `pool.Put` around one call that answers a value.
-fn with_session<T>(
-    pool: &dyn SessionPool,
-    mut f: impl FnMut(&dyn MVServiceSessionContext) -> Result<T, MvsError>,
-) -> Result<T, MvsError> {
-    let mut out = None;
-    pool.with_session(&mut |sctx| {
-        out = Some(f(sctx)?);
-        Ok(())
-    })?;
-    out.ok_or_else(|| MvsError::Other("mv service: no system session".to_owned()))
 }
 
 /// Go `execRCRestrictedSQLWithSession`: logs a failure.
@@ -415,7 +379,7 @@ fn apply_mv_maintenance_session_var_best_effort(
     if origin == target {
         return;
     }
-    match sctx.set_system_var(name, &target) {
+    match sctx.set_system_var(name, target.as_str()) {
         Ok(()) => restores.push((name.to_owned(), origin)),
         Err(err) => bg_logger().warn(
             "mv service: failed to apply session var from global setting, fallback to current session value",
@@ -430,7 +394,7 @@ fn apply_mv_maintenance_session_var_best_effort(
 
 fn restore_session_vars(sctx: &dyn MVServiceSessionContext, restores: Vec<(String, String)>) {
     for (name, origin) in restores.into_iter().rev() {
-        if let Err(err) = sctx.set_system_var(&name, &origin) {
+        if let Err(err) = sctx.set_system_var(&name, origin.as_str()) {
             bg_logger().warn(
                 "mv service: failed to restore session var after maintenance",
                 &[
@@ -467,7 +431,7 @@ fn apply_mv_refresh_session_vars_from_global(sctx: &dyn MVServiceSessionContext)
         let Some(target) = get_global_system_var_best_effort(sctx, name) else {
             continue;
         };
-        let origin = sctx.system_var(name).unwrap_or_default();
+        let origin = sctx.get_system_var(name).unwrap_or_default();
         apply_mv_maintenance_session_var_best_effort(sctx, name, origin, target, &mut restores);
     }
     restores
@@ -489,7 +453,7 @@ fn apply_mv_maintenance_session_vars_from_global(sctx: &dyn MVServiceSessionCont
         let Some(target) = get_global_system_var_best_effort(sctx, name) else {
             continue;
         };
-        let origin = sctx.system_var(name).unwrap_or_default();
+        let origin = sctx.get_system_var(name).unwrap_or_default();
         apply_mv_maintenance_session_var_best_effort(sctx, name, origin, target, &mut restores);
     }
     restores
@@ -521,7 +485,7 @@ impl ServiceHelper {
         if self.mlog_analyze_stopped(ctx) {
             return false;
         }
-        let parameters = tidb_stats_handle_autoanalyze_exec::get_auto_analyze_parameters(sctx.stats_session());
+        let parameters = tidb_stats_handle_autoanalyze_exec::get_auto_analyze_parameters(sctx);
         let get = |name: &str| parameters.get(name).cloned().unwrap_or_default();
         let (start, end) = match tidb_stats_handle_autoanalyze_exec::parse_auto_analysis_window(
             &get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_START_TIME),
@@ -615,7 +579,7 @@ fn derive_materialized_schedule_next_time_for_manual_cancel(
 
 /// Go `tryBackoffMVTaskManualCancel`.
 pub(crate) fn try_backoff_mv_task_manual_cancel(
-    pool: &dyn SessionPool,
+    pool: &SessionPool,
     lock_sql: &str,
     update_sql: &str,
     object_id: i64,
@@ -628,7 +592,7 @@ pub(crate) fn try_backoff_mv_task_manual_cancel(
     if next_time.is_zero() {
         return (false, GoTime::zero(), Some(MvsError::Other("mv service manual cancel backoff target time is invalid".to_owned())));
     }
-    let result = with_session(pool, |sctx| {
+    let result = pool.call(|sctx| {
         sctx.execute_internal("BEGIN PESSIMISTIC")?;
         let outcome = (|| -> Result<(bool, GoTime, bool), MvsError> {
             let rows = match sctx.exec_restricted_sql(lock_sql, &[SqlArg::Signed(object_id)]) {
@@ -796,12 +760,12 @@ fn purge_mv_history_by_count_limit_in_batches(
 impl MVTaskHandler for ServiceHelper {
     /// Go `RefreshMV`: one `REFRESH MATERIALIZED VIEW ... FAST` and the
     /// view's next refresh time; a zero time stops scheduling it.
-    fn refresh_mv(&self, _: &Context, pool: &dyn SessionPool, mview_id: i64) -> Result<GoTime, MvsError> {
+    fn refresh_mv(&self, _: &Context, pool: &SessionPool, mview_id: i64) -> Result<GoTime, MvsError> {
         const REFRESH_MV_SQL: &str = "REFRESH MATERIALIZED VIEW %n.%n FAST";
         const FIND_NEXT_TIME_SQL: &str = "SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? AND NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
         let start_at = mvs_now();
         let mut names = (String::new(), String::new());
-        let result = with_session(pool, |sctx| {
+        let result = pool.call(|sctx| {
             let Some((schema_name, mview_name, _, _)) = resolve_mv_identity_by_id(sctx, mview_id)? else {
                 return Ok(GoTime::zero());
             };
@@ -838,12 +802,12 @@ impl MVTaskHandler for ServiceHelper {
 
     /// Go `PurgeMVLog`: one `PURGE MATERIALIZED VIEW LOG ON <base>` and the
     /// log's next purge time.
-    fn purge_mv_log(&self, _: &Context, pool: &dyn SessionPool, mlog_id: i64) -> Result<GoTime, MvsError> {
+    fn purge_mv_log(&self, _: &Context, pool: &SessionPool, mlog_id: i64) -> Result<GoTime, MvsError> {
         const PURGE_MV_LOG_SQL: &str = "PURGE MATERIALIZED VIEW LOG ON %n.%n";
         const FIND_NEXT_TIME_SQL: &str = "SELECT NEXT_PURGE_UNIX_SECONDS FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID = %? AND NEXT_PURGE_UNIX_SECONDS IS NOT NULL";
         let start_at = mvs_now();
         let mut names = (String::new(), String::new());
-        let result = with_session(pool, |sctx| {
+        let result = pool.call(|sctx| {
             if mlog_id <= 0 {
                 return Err(MvsError::Other("materialized view log id is invalid".to_owned()));
             }
@@ -901,7 +865,7 @@ impl MVTaskHandler for ServiceHelper {
     fn try_backoff_refresh_manual_cancel(
         &self,
         _: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         mview_id: i64,
         next_refresh: &GoTime,
     ) -> (bool, GoTime, Option<MvsError>) {
@@ -918,7 +882,7 @@ impl MVTaskHandler for ServiceHelper {
     fn try_backoff_purge_manual_cancel(
         &self,
         _: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         mlog_id: i64,
         next_purge: &GoTime,
     ) -> (bool, GoTime, Option<MvsError>) {
@@ -935,14 +899,14 @@ impl MVTaskHandler for ServiceHelper {
     fn sync_mv_refresh_alert_states(
         &self,
         _: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         updated_at: &GoTime,
         states: &[RefreshAlertTask],
     ) -> Result<(), MvsError> {
         if states.is_empty() {
             return Ok(());
         }
-        with_session(pool, |sctx| {
+        pool.call(|sctx| {
             let mut resolved_ids = Vec::with_capacity(states.len());
             let mut upsert_states = Vec::with_capacity(states.len());
             for state in states {
@@ -966,17 +930,17 @@ impl MVTaskHandler for ServiceHelper {
         })
     }
 
-    fn cleanup_stale_mv_refresh_alerts(&self, _: &Context, pool: &dyn SessionPool) -> Result<(), MvsError> {
-        with_session(pool, |sctx| {
+    fn cleanup_stale_mv_refresh_alerts(&self, _: &Context, pool: &SessionPool) -> Result<(), MvsError> {
+        pool.call(|sctx| {
             exec_rc_restricted_sql_with_session(sctx, build_clear_disabled_mv_refresh_alert_level_sql(), &[])?;
             exec_rc_restricted_sql_with_session(sctx, build_cleanup_stale_mv_refresh_alert_sql(), &[])?;
             Ok(())
         })
     }
 
-    fn load_all_tidb_mv_log_purge(&self, _: &Context, pool: &dyn SessionPool) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
+    fn load_all_tidb_mv_log_purge(&self, _: &Context, pool: &SessionPool) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
         const SQL: &str = "SELECT NEXT_PURGE_UNIX_SECONDS, MLOG_ID FROM mysql.tidb_mlog_purge_info WHERE NEXT_PURGE_UNIX_SECONDS IS NOT NULL";
-        let rows = with_session(pool, |sctx| exec_rc_restricted_sql_with_session(sctx, SQL, &[]))?;
+        let rows = pool.call(|sctx| exec_rc_restricted_sql_with_session(sctx, SQL, &[]))?;
         let mut new_pending = HashMap::with_capacity(rows.len());
         for row in rows {
             let (Some(next), Some(mlog_id)) = (row.first().and_then(Datum::int_bits), row.get(1).and_then(Datum::int_bits)) else {
@@ -995,10 +959,10 @@ impl MVTaskHandler for ServiceHelper {
     fn load_all_tidb_mv_log_accumulation_tasks(
         &self,
         _: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
     ) -> Result<HashMap<i64, MlogAccumulationTask>, MvsError> {
         const FETCH_SQL: &str = "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info";
-        with_session(pool, |sctx| {
+        pool.call(|sctx| {
             let rows = exec_rc_restricted_sql_with_session(sctx, FETCH_SQL, &[])?;
             let mut tasks = HashMap::new();
             for row in rows {
@@ -1029,16 +993,16 @@ impl MVTaskHandler for ServiceHelper {
     fn load_tidb_mv_log_accumulation_row_counts(
         &self,
         _: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         tasks: &HashMap<i64, MlogAccumulationTask>,
     ) -> Result<HashMap<i64, u64>, MvsError> {
         const COUNT_SQL: &str = "SELECT /*+ read_from_storage(tiflash[%n.%n]) */ COUNT(*) FROM %n.%n";
         if tasks.is_empty() {
             return Ok(HashMap::new());
         }
-        with_session(pool, |sctx| {
+        pool.call(|sctx| {
             let concurrency = tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY;
-            let origin = sctx.system_var(concurrency).unwrap_or_default();
+            let origin = sctx.get_system_var(concurrency).unwrap_or_default();
             let mut restores = Vec::new();
             apply_mv_maintenance_session_var_best_effort(sctx, concurrency, origin, "1".to_owned(), &mut restores);
             Self::run_with_restores(sctx, restores, || {
@@ -1076,19 +1040,19 @@ impl MVTaskHandler for ServiceHelper {
     }
 
     /// Go `LoadAllTiDBMVLogAnalyzeTasks`: the MV logs that currently need analyze.
-    fn load_all_tidb_mv_log_analyze_tasks(&self, ctx: &Context, pool: &dyn SessionPool) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError> {
+    fn load_all_tidb_mv_log_analyze_tasks(&self, ctx: &Context, pool: &SessionPool) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError> {
         const FETCH_SQL: &str = "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info";
         if self.mlog_analyze_stopped(ctx) {
             return Ok(HashMap::new());
         }
         let stats_handle = self.get_stats_handle()?;
-        with_session(pool, |sctx| {
+        pool.call(|sctx| {
             let mut tasks = HashMap::new();
             if !self.can_analyze_mlog(ctx, sctx) {
                 return Ok(tasks);
             }
             let locked_tables =
-                tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx.stats_session()).map_err(sql_exec_error)?;
+                tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx).map_err(sql_exec_error)?;
             let rows = exec_rc_restricted_sql_with_session(sctx, FETCH_SQL, &[])?;
             let ratio = read_mlog_auto_analyze_ratio(sctx);
             let min_count = tidb_stats::AUTO_ANALYZE_MIN_CNT.load(std::sync::atomic::Ordering::SeqCst);
@@ -1116,7 +1080,7 @@ impl MVTaskHandler for ServiceHelper {
     }
 
     /// Go `AnalyzeMVLog`: one `ANALYZE TABLE` of the MV log.
-    fn analyze_mv_log(&self, ctx: &Context, pool: &dyn SessionPool, mlog_id: i64) -> Result<(), MvsError> {
+    fn analyze_mv_log(&self, ctx: &Context, pool: &SessionPool, mlog_id: i64) -> Result<(), MvsError> {
         const ANALYZE_MLOG_SQL: &str = "ANALYZE TABLE %n.%n";
         if self.mlog_analyze_stopped(ctx) {
             return Ok(());
@@ -1125,8 +1089,8 @@ impl MVTaskHandler for ServiceHelper {
         let Some(sys_proc_tracker) = &self.sys_proc_tracker else {
             return Err(MvsError::Other("mv service sys process tracker is nil".to_owned()));
         };
-        with_session(pool, |sctx| {
-            let stats_sctx = sctx.stats_session();
+        pool.call(|sctx| {
+            let stats_sctx = sctx;
             let _restore_stats_vars =
                 tidb_stats_handle_util::update_sctx_vars_for_stats(stats_sctx).map_err(sql_exec_error)?;
 
@@ -1151,7 +1115,9 @@ impl MVTaskHandler for ServiceHelper {
             if !self.can_analyze_mlog(ctx, sctx) {
                 return Ok(());
             }
-            let table_stats_ver = tidb_stats_handle_util::StatsSessionContext::analyze_version(stats_sctx);
+            let table_stats_ver = stats_sctx
+                .session_vars(|vars| Ok::<_, tidb_sqlexec::SqlExecError>(vars.analyze_version()))
+                .map_err(sql_exec_error)?;
             let need_version_rewrite_warn = !tidb_stats::analyze_version_matches(
                 Some(i64::from(stats_tbl.stats_ver)),
                 stats_tbl.pseudo,
@@ -1171,12 +1137,12 @@ impl MVTaskHandler for ServiceHelper {
         })
     }
 
-    fn load_all_tidb_mv_refresh(&self, _: &Context, pool: &dyn SessionPool) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
+    fn load_all_tidb_mv_refresh(&self, _: &Context, pool: &SessionPool) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
         const SQL: &str = "SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
 FROM mysql.tidb_mview_refresh_info AS i
 LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
 WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
-        with_session(pool, |sctx| {
+        pool.call(|sctx| {
             let rows = exec_rc_restricted_sql_with_session(sctx, SQL, &[])?;
             let mut new_pending = HashMap::with_capacity(rows.len());
             for row in rows {
@@ -1214,8 +1180,8 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
         })
     }
 
-    fn get_current_tso(&self, _: &Context, pool: &dyn SessionPool) -> Result<u64, MvsError> {
-        with_session(pool, |sctx| {
+    fn get_current_tso(&self, _: &Context, pool: &SessionPool) -> Result<u64, MvsError> {
+        pool.call(|sctx| {
             let version = sctx.store_current_version()?;
             if version == 0 {
                 return Err(MvsError::Other("get current tso failed: invalid version".to_owned()));
@@ -1227,7 +1193,7 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
     fn purge_mv_history_before_tso(
         &self,
         _: &Context,
-        pool: &dyn SessionPool,
+        pool: &SessionPool,
         current_tso: u64,
         mview_refresh_retention: i64,
         mlog_purge_retention: i64,
@@ -1246,7 +1212,7 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
             // Go `oracle.GetTimeFromTS`: the local wall clock of the physical part.
             mvs_unix_milli(physical)
         };
-        with_session(pool, |sctx| {
+        pool.call(|sctx| {
             let mut purge_errs = Vec::new();
             let heartbeat = time_arg(&heartbeat_cutoff);
             if let Err(err) = exec_in_batches(sctx, &build_mark_refresh_history_running_rows_orphaned_sql(), heartbeat.clone()) {
@@ -1324,7 +1290,7 @@ pub struct ServerViews {
 pub fn register_mv_service(
     ctx: Context,
     register_handler: impl FnOnce(tidb_ddl_notifier::HandlerId, tidb_ddl_notifier::Handler),
-    se: Arc<dyn SessionPool>,
+    se: Arc<SessionPool>,
     servers: ServerViews,
     stats_handle_getter: Option<StatsHandleGetter>,
     sys_proc_tracker: Option<Arc<dyn tidb_sqlexec::Tracker>>,

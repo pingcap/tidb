@@ -168,7 +168,7 @@ impl Default for ProcessInfo {
 // `ShowProcessList`'s `map[uint64]*ProcessInfo` flattens to a vec of
 // snapshots.
 /// The session-manager seam over Go `sessmgr.Manager`.
-pub trait SessionManager: Send + Sync {
+pub trait Manager: Send + Sync {
     /// Go `Manager.ShowProcessList`.
     fn show_process_list(&self) -> Vec<Arc<ProcessInfo>>;
     /// Go `Manager.GetProcessInfo`.

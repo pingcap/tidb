@@ -32,19 +32,14 @@ use tidb_kv::Key;
             ["id", "v"]
                 .iter()
                 .enumerate()
-                .map(|(i, name)| tidb_table::column::Column {
-                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                        id: i as i64 + 1,
-                        name: tidb_ast::CiString::new(name.to_string()),
-                        field_type: FieldType::new(FieldTypeCode::LongLong),
-                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    }),
-                    generated: None,
-                    default_value: None,
-                    origin_default: None,
-                })
+                .map(|(i, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    id: i as i64 + 1,
+                    name: tidb_ast::CiString::new(name.to_string()),
+                    field_type: FieldType::new(FieldTypeCode::LongLong),
+                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                })))
                 .collect(),
         );
         table.set_pk_handle_offset(0);
@@ -72,6 +67,38 @@ use tidb_kv::Key;
             false,
         );
         table
+    }
+
+    /// Go `executorBuilder.getSnapshot`: a reader outside a locking subtree
+    /// reads at the statement's read timestamp, one inside it at the
+    /// for-update timestamp. Both are contexts over the statement's own data,
+    /// not copies of it.
+    #[test]
+    fn a_read_view_changes_the_store_and_shares_the_statement() {
+        let slot = Arc::new(SwappableSnapshot::new());
+        let ctx = crate::StmtContext::default()
+            .with_txn_store(Box::new(storage(&[(b"k", b"for update")]).0.with_read_view_slot(Arc::clone(&slot))));
+        assert!(ctx.statement_read_view().is_none() && ctx.for_update_view().is_none());
+        assert!(slot.bind(Arc::new(SharedMockSnapshot::default())).is_none());
+        let views = [ctx.statement_read_view(), ctx.statement_read_view()].map(Option::unwrap);
+        drop(slot.unbind());
+        assert!(ctx.statement_read_view().is_none());
+        // The next statement's snapshot is read through the same view.
+        let next = Arc::new(SharedMockSnapshot::new(MockSnapshot {
+            data: [(b"k".to_vec(), b"read".to_vec())].into(),
+            ..MockSnapshot::default()
+        }));
+        assert!(slot.bind(Arc::clone(&next) as _).is_none());
+
+        let value = |ctx: &crate::StmtContext| ctx.txn_store_ref().unwrap().get(&key(b"k")).unwrap();
+        let reader = ctx.statement_read_view().unwrap();
+        let locker = reader.clone().for_update_view().unwrap();
+        assert_eq!((value(&ctx), value(&reader), value(&locker)), (b"for update".to_vec(), b"read".to_vec(), b"for update".to_vec()));
+        assert!(locker.for_update_view().is_none());
+        assert_eq!((value(&views[0]), value(&views[1]), next.lock().unwrap().gets.len()), (b"read".to_vec(), b"read".to_vec(), 3));
+        for view in [&reader, &locker] {
+            assert!(std::ptr::eq(&raw const **view, &raw const *ctx));
+        }
     }
 
     #[test]
@@ -165,19 +192,14 @@ use tidb_kv::Key;
             ["v", "payload"]
                 .iter()
                 .enumerate()
-                .map(|(i, name)| tidb_table::column::Column {
-                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                        id: i as i64 + 1,
-                        name: tidb_ast::CiString::new(name.to_string()),
-                        field_type: FieldType::new(FieldTypeCode::LongLong),
-                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    }),
-                    generated: None,
-                    default_value: None,
-                    origin_default: None,
-                })
+                .map(|(i, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    id: i as i64 + 1,
+                    name: tidb_ast::CiString::new(name.to_string()),
+                    field_type: FieldType::new(FieldTypeCode::LongLong),
+                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                })))
                 .collect(),
         );
         let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
@@ -330,19 +352,14 @@ use tidb_kv::Key;
             let (mut store, snapshot, buffer) = storage(&[]);
             let mut table = TableCommon::new(
                 42,
-                vec![tidb_table::column::Column {
-                    info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                        id: 1,
-                        name: tidb_ast::CiString::new("a"),
-                        field_type: FieldType::new(FieldTypeCode::LongLong),
-                        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    }),
-                    generated: None,
-                    default_value: None,
-                    origin_default: None,
-                }],
+                vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                    id: 1,
+                    name: tidb_ast::CiString::new("a"),
+                    field_type: FieldType::new(FieldTypeCode::LongLong),
+                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                }))],
             );
             for (id, unique) in [(1, true), (2, false)] {
                 table.add_index(
@@ -523,19 +540,14 @@ use tidb_kv::Key;
         let store = ClusterTableStorage::new(buffer.clone(), handle);
         let mut table = TableCommon::new(
             42,
-            vec![tidb_table::column::Column {
-                info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    field_type: FieldType::new(FieldTypeCode::LongLong),
-                    version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }],
+            vec![tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                field_type: FieldType::new(FieldTypeCode::LongLong),
+                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            }))],
         );
         let ctx = crate::StmtContext::default().with_txn_store(Box::new(store.clone()));
         let row = [Datum::Int(7)];
@@ -661,19 +673,14 @@ use tidb_kv::Key;
                     ["id", "v"]
                         .into_iter()
                         .enumerate()
-                        .map(|(i, name)| tidb_table::column::Column {
-                            info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                                id: i as i64 + 1,
-                                name: tidb_ast::CiString::new(name.to_owned()),
-                                field_type: FieldType::new(FieldTypeCode::LongLong),
-                                version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
-                                state: tidb_model::SchemaState::PUBLIC,
-                                ..tidb_model::ColumnInfo::default()
-                            }),
-                            generated: None,
-                            default_value: None,
-                            origin_default: None,
-                        })
+                        .map(|(i, name)| tidb_table::column::Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                            id: i as i64 + 1,
+                            name: tidb_ast::CiString::new(name.to_owned()),
+                            field_type: FieldType::new(FieldTypeCode::LongLong),
+                            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+                            state: tidb_model::SchemaState::PUBLIC,
+                            ..tidb_model::ColumnInfo::default()
+                        })))
                         .collect(),
                 );
                 table.set_name("index_errors");

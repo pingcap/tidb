@@ -234,7 +234,7 @@ impl LogicalCTE {
         &mut self,
         self_schema: &Schema,
         reloads: &[bool],
-        env: &crate::rewrite::DeriveStatsEnv<'_>,
+        context: &crate::plan_context::RuleContext<'_>,
     ) -> Result<(StatsInfo, bool), PlanError> {
         let missing = |what: &str| PlanError::internal(format!("LogicalCTE.DeriveStats: {what} is nil"));
         if !matches!(reloads, [true]) {
@@ -244,9 +244,7 @@ impl LogicalCTE {
         }
         let class = self.cte.clone().ok_or_else(|| missing("CTEClass"))?;
         if class.read().unwrap().seed_part_physical_plan.is_none() {
-            if let Some((context, optimizer)) =
-                env.rule_context.and_then(|context| context.cte_optimizer.map(|optimizer| (context, optimizer)))
-            {
+            if let Some(optimizer) = context.cte_optimizer {
                 optimizer.optimize_cte(&class, self.seed_stat.as_ref(), context)?;
             }
         }
@@ -282,7 +280,7 @@ impl LogicalCTE {
             recursive,
             class.is_distinct,
             self_schema,
-            env.group_ndv_skew_ratio,
+            context.group_ndv_skew_ratio,
         ))
     }
 

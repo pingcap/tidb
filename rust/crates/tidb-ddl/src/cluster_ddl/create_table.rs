@@ -17,7 +17,7 @@
 //! `onCreateTable` publishes it (`createTable`), through delete-only first
 //! when it has foreign keys (`createTableWithForeignKeys`).
 
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::add_index::action_step;
 use super::table::{
     check_constraint_names_not_exists, check_table_not_exists, err_database_not_exists, err_table_exists,
@@ -30,7 +30,7 @@ use crate::{CreateTableConfig, OnExist};
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateView`, whose caller built the view's `TableInfo`.
     pub(crate) fn create_view(&mut self, schema: &str, or_replace: bool, info: &TableInfo) -> ExecutorResult {
         self.create_table_with_info(

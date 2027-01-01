@@ -43,14 +43,13 @@ use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker};
 
@@ -213,7 +212,7 @@ pub fn compare_rows<C: Columns>(
 
 /// Go `SortExec`: one or more sorted runs, merged.
 pub struct SortExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Shared immutable sort keys (by-items, compiled comparators, eval ctx,
     /// statement memory, output field types, spill storage) for parallel workers.
     keys: Arc<SortKeys<C>>,
@@ -278,7 +277,7 @@ where
     /// omitting it.
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         by_items: Vec<ByItems>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -655,24 +654,8 @@ where
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -683,7 +666,10 @@ fn log_panic(panic: &(dyn std::any::Any + Send)) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
+    use tidb_executor_internal_exec::testutil::{OneChunkSource, drain, int_row};
+    use tidb_expr::schema::Schema;
     use super::*;
     use tidb_vardef::OomAction;
     use tidb_datatype::{FieldType, FieldTypeCode};
@@ -697,53 +683,13 @@ mod tests {
         FieldType::new(FieldTypeCode::Long)
     }
 
-    /// A test-only source that emits one prebuilt chunk, then EOF (same
-    /// helper pattern as the limit/selection tests).
-    struct OneChunkSource {
-        meta: ExecutorMeta,
-        data: Option<Chunk>,
-    }
-
-    impl Executor for OneChunkSource {
-        fn open(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-            req.reset();
-            if let Some(data) = self.data.take() {
-                for r in 0..data.num_rows() {
-                    req.append_row(data.get_row(r));
-                }
-            }
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
-        }
-    }
-
     /// A test-only source that emits `rows` in chunks of `chunk_size`, so a
     /// sort sees several child chunks -- which is what lets a spill produce
     /// more than one NON-EMPTY sorted run. A single-chunk source cannot: the
     /// spill fires after the only chunk is in, leaving one full run and one
     /// empty one, and a merge over that is not a merge at all.
     struct ManyChunkSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Vec<Vec<Option<i64>>>,
         emitted: usize,
         chunk_size: usize,
@@ -771,20 +717,8 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -797,13 +731,13 @@ mod tests {
     ) -> SortExec<NoColumns> {
         let n_cols = rows.first().map_or(1, Vec::len);
         let source = ManyChunkSource {
-            meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, chunk_size),
+            meta: BaseExecutorV2::new(schema_of(n_cols), 0, 4, chunk_size),
             rows: rows.to_vec(),
             emitted: 0,
             chunk_size,
         };
         SortExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 1024),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 1024),
             by,
             Box::new(source),
             NoColumns,
@@ -811,7 +745,7 @@ mod tests {
         )
     }
 
-    fn schema_of(n_cols: usize) -> Schema {
+    pub(crate) fn schema_of(n_cols: usize) -> Schema {
         let cols = (0..n_cols)
             .map(|i| {
                 let mut c = Column::new(i as i64 + 1, long());
@@ -828,16 +762,11 @@ mod tests {
         Expression::Column(c)
     }
 
-    fn scalar_plus_col_expr(idx: usize) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![
-                col_expr(idx),
-                Expression::Constant(Constant::new(Datum::Int(1), long())),
-            ],
-        ).unwrap()
+    pub(crate) fn scalar_plus_col_expr(idx: usize) -> Expression {
+        new_function_with_mock_ctx("plus", vec![
+            col_expr(idx),
+            Expression::Constant(Constant::new(Datum::Int(1), long())),
+        ])
     }
 
     /// Builds a sort over one chunk whose rows are given per column as
@@ -855,11 +784,11 @@ mod tests {
             }
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, 1024),
+            meta: BaseExecutorV2::new(schema_of(n_cols), 0, 4, 1024),
             data: Some(data),
         };
         SortExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 1024),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 1024),
             by,
             Box::new(source),
             NoColumns,
@@ -886,11 +815,11 @@ mod tests {
             }
         }
         let source = OneChunkSource {
-            meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, 1024),
+            meta: BaseExecutorV2::new(schema_of(n_cols), 0, 4, 1024),
             data: Some(data),
         };
         SortExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 1024),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 1024),
             by,
             Box::new(source),
             NoColumns,
@@ -976,32 +905,8 @@ mod tests {
         assert_eq!(out[4095], vec![Some(4095)]);
     }
 
-    fn collect(exec: &mut SortExec<NoColumns>) -> Vec<Vec<Option<i64>>> {
-        exec.open().unwrap();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                let row = req.get_row(r);
-                out.push(
-                    (0..exec.ret_field_types().len())
-                        .map(|c| {
-                            if row.is_null(c) {
-                                None
-                            } else {
-                                Some(row.get_int64(c))
-                            }
-                        })
-                        .collect(),
-                );
-            }
-        }
-        exec.close().unwrap();
-        out
+    fn collect(exec: &mut dyn Executor) -> Vec<Vec<Option<i64>>> {
+        drain(exec, int_row)
     }
 
     fn rows1(vals: &[Option<i64>]) -> Vec<Vec<Option<i64>>> {
@@ -1219,7 +1124,7 @@ mod tests {
     /// lock is the CRATE's rather than this module's.
     use crate::test_temp_storage::{scratch_dir as scratch_temp_dir, storage as test_storage};
 
-    fn spill_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    pub(crate) fn spill_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir)
             .map(|entries| {
                 entries
@@ -1566,13 +1471,13 @@ mod tests {
         let memory = StatementMemory::new(1 << 16, OomAction::Cancel, 42)
             .with_spill_storage(test_storage(&dir));
         let source = ManyChunkSource {
-            meta: ExecutorMeta::new(schema_of(2), 0, 4, 256),
+            meta: BaseExecutorV2::new(schema_of(2), 0, 4, 256),
             rows,
             emitted: 0,
             chunk_size: 256,
         };
         let mut exec = SortExec::new(
-            ExecutorMeta::new(schema_of(1), 1, 4, 256),
+            BaseExecutorV2::new(schema_of(1), 1, 4, 256),
             vec![ByItems {
                 expr: col_expr(1),
                 desc: false,

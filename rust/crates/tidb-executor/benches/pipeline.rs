@@ -59,7 +59,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_variable::mem_quota::StatementMemory;
 use tidb_vardef::OomAction;
 use tidb_expr::column::Column;
@@ -752,7 +752,7 @@ fn bench_read_task_setup() {
 /// and probes each once; a repeated key would fan every probe row out into
 /// dozens of matches and measure the output path instead of the probe.
 struct Sequence {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     types: Vec<FieldType>,
     next: i64,
     end: i64,
@@ -763,7 +763,7 @@ impl Sequence {
     fn new(rows: usize, ndv: i64) -> Self {
         let types = wide_types();
         Sequence {
-            meta: ExecutorMeta::new(schema_of(&types), 0, CHUNK, CHUNK),
+            meta: BaseExecutorV2::new(schema_of(&types), 0, CHUNK, CHUNK),
             types,
             next: 0,
             end: rows as i64,
@@ -797,20 +797,14 @@ impl Executor for Sequence {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
     fn ret_field_types(&self) -> &[FieldType] {
         &self.types
     }
     fn new_chunk(&self) -> Chunk {
         Chunk::new_chunk_with_capacity(&self.types, CHUNK)
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
     }
 }
 
@@ -882,7 +876,7 @@ fn benchmark_hash_join_exec() {
                 )
             };
             HashJoinV1Exec::new(HashJoinV1Build {
-                meta: ExecutorMeta::new(schema_of(&out_types), 1, CHUNK, CHUNK),
+                meta: BaseExecutorV2::new(schema_of(&out_types), 1, CHUNK, CHUNK),
                 children: [
                     Box::new(Sequence::new(rows, keys as i64)),
                     Box::new(Sequence::new(probe_rows, keys as i64)),
@@ -1008,7 +1002,7 @@ fn bench_hash_join_v2_probe() {
         };
         let join = |probe_rows: usize| {
             HashJoinV2Exec::new(
-                ExecutorMeta::new(schema_of(&out_types), 1, CHUNK, CHUNK),
+                BaseExecutorV2::new(schema_of(&out_types), 1, CHUNK, CHUNK),
                 HashJoinV2Plan {
                     concurrency: 1,
                     join_type: JoinType::Inner,

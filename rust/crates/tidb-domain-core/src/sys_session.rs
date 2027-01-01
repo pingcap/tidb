@@ -25,7 +25,7 @@ use tidb_datatype::Datum;
 pub trait DomainSysSession:
     tidb_stats_handle_util::StatsSessionContext
     + tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext
-    + tidb_ttl_ttlworker::SysSessionContext
+    + tidb_ttl::session::SessionContext
 {
     /// Go `GetSessionVars` fields captured by internal DDL job construction.
     fn ddl_statement_context(&self) -> Result<tidb_sessionctx::StmtContext, String>;
@@ -67,15 +67,6 @@ pub trait DomainSysSession:
     /// statement on a session without a domain; `None` ends the binding.
     fn bind_analyze_stats_handle(&self, handle: Option<AnalyzeHandleWithoutCache>);
 
-    /// Go `GetSessionVars().EnableNonPreparedPlanCache = enabled`.
-    fn set_enable_non_prepared_plan_cache(&self, enabled: bool);
-
-    /// Go `GetSessionVars().CostModelVersion`.
-    fn cost_model_version(&self) -> i64;
-
-    /// Go `GetSessionVars().EnablePaging`.
-    fn enable_paging(&self) -> bool;
-
     /// Go `ddlHandlerImpl.HandleDDLEvent`'s statistics writes for one schema
     /// change, in this session's transaction.
     fn handle_stats_ddl_event(
@@ -83,8 +74,17 @@ pub trait DomainSysSession:
         event: &tidb_ddl_notifier::SchemaChangeEvent,
     ) -> Result<(), String>;
 
+    /// `pkg/bindinfo`'s view of this session.
+    fn binding_session(&self) -> &(dyn tidb_bindinfo::binding_handle::BindingSessionContext + 'static);
+
     /// Go master `pkg/mvservice`'s view of this session.
-    fn mv_service_session(&self) -> &dyn tidb_mvservice::MVServiceSessionContext;
+    fn mv_service_session(&self) -> &(dyn tidb_mvservice::MVServiceSessionContext + 'static);
+
+    /// `pkg/workloadlearning`'s view of this session.
+    fn workload_learning_session(&self) -> &(dyn tidb_workloadlearning::Session + 'static);
+
+    /// Go `infoschema.SysVarHiddenForSem(sctx, name)`.
+    fn sys_var_hidden_for_sem(&self, name: &str) -> bool;
 
     /// The session package's own view of this session, which only it
     /// downcasts.

@@ -20,10 +20,9 @@
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_expr::schema::Schema;
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_kv::region_map::RegionStore;
 use tidb_table::tables::{RowDecodeContext, TableCommon, TableHandle};
 
@@ -250,7 +249,7 @@ fn sort_ranges(ranges: &mut [SampleRange], is_desc: bool) {
 
 /// Go `TableSampleExecutor`.
 pub struct TableSampleExecutor {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `sampler`.
     sampler: Box<dyn RowSampler>,
 }
@@ -258,7 +257,7 @@ pub struct TableSampleExecutor {
 impl TableSampleExecutor {
     /// Go `buildTableSample`'s executor.
     #[must_use]
-    pub(crate) fn new(meta: ExecutorMeta, sampler: Box<dyn RowSampler>) -> Self {
+    pub(crate) fn new(meta: BaseExecutorV2, sampler: Box<dyn RowSampler>) -> Self {
         Self { meta, sampler }
     }
 }
@@ -280,23 +279,7 @@ impl Executor for TableSampleExecutor {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

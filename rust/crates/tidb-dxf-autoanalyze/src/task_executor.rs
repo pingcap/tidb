@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use tidb_domain_core::domain::Domain;
 use tidb_domain_core::sys_session::DomainSysSession;
-use tidb_dxf::{StepResource, Subtask, Task, TaskBase};
-use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
+use tidb_dxf::{Subtask, Task};
+use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor};
 use tidb_dxf_storage::SessionContext;
 use tidb_dxf_taskexecutor::{BaseStepExecutor, BaseTaskExecutor, Error, Extension, Param, TaskExecutor, TaskTable};
 use tidb_gocontext::Context;
@@ -84,29 +84,8 @@ impl Extension for TaskExecutorImpl {
 
 /// Go's embedded `*taskexecutor.BaseTaskExecutor`.
 impl TaskExecutor for TaskExecutorImpl {
-    fn init(&self, ctx: &Context) -> Result<(), Error> {
-        TaskExecutor::init(&self.base, ctx)
-    }
-    fn run(&self) {
-        self.base.run();
-    }
-    fn get_task_base(&self) -> TaskBase {
-        self.base.get_task_base()
-    }
-    fn cancel_running_subtask(&self) {
-        TaskExecutor::cancel_running_subtask(&self.base);
-    }
-    fn cancel(&self) {
-        TaskExecutor::cancel(&self.base);
-    }
-    fn drain(&self) {
-        TaskExecutor::drain(&self.base);
-    }
-    fn close(&self) {
-        TaskExecutor::close(&self.base);
-    }
-    fn is_retryable_error(&self, err: &(dyn StdError + 'static)) -> bool {
-        Extension::is_retryable_error(self, err)
+    fn base(&self) -> &BaseTaskExecutor {
+        &self.base
     }
 }
 
@@ -126,9 +105,6 @@ impl StepExecFrameworkInfo for StepExecutorImpl {
 }
 
 impl StepExecutor for StepExecutorImpl {
-    fn init(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
-        self.base.init(ctx)
-    }
     /// Runs the analyze statement in the task keyspace.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
         let meta: TaskMeta = serde_json::from_slice(&subtask.meta)?;
@@ -161,21 +137,6 @@ impl StepExecutor for StepExecutorImpl {
         fields.extend(result.as_ref().err().map(tidb_logutil::zap_error));
         tidb_logutil::bg_logger().info("dist auto analyze subtask finished", &fields);
         result
-    }
-    fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
-        self.base.realtime_summary()
-    }
-    fn reset_summary(&self) {
-        self.base.reset_summary();
-    }
-    fn cleanup(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
-        self.base.cleanup(ctx)
-    }
-    fn task_meta_modified(&self, ctx: &Context, new_meta: &[u8]) -> tidb_dxf_execute::Result<()> {
-        self.base.task_meta_modified(ctx, new_meta)
-    }
-    fn resource_modified(&self, ctx: &Context, new_resource: &StepResource) -> tidb_dxf_execute::Result<()> {
-        self.base.resource_modified(ctx, new_resource)
     }
 }
 

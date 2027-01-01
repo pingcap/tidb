@@ -31,98 +31,10 @@
 //!   [`Columns::block_encryption_mode`], so each mode's vectors run under a
 //!   context pinned to that mode.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
+use crate::builtin_ext::crypto::tests::password_context;
+use tidb_expropt::mock::Context;
 use super::*;
 use crate::{BlockEncryptionMode, Columns};
-use tidb_ast::{QueryStmt, SelectField, Stmt};
-use tidb_datatype::{FieldType, SessionTimeZone};
-
-/// The AES mode snapshot plus warning sink.
-struct ModeContext {
-    warnings: RefCell<Vec<(u16, String)>>,
-    mode: BlockEncryptionMode,
-}
-
-impl Columns for ModeContext {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-
-    fn block_encryption_mode(&self) -> BlockEncryptionMode {
-        self.mode
-    }
-}
-
-/// The `validate_password.*` global-variable reader, mirroring Go's mock
-/// accessor seeded by `TestValidatePasswordStrength`
-/// (`dictionary = '1234'`) plus the enabled/disabled switch.
-struct PasswordGlobals {
-    globals: HashMap<String, String>,
-    /// `SessionVars.User`: the matched identity CURRENT_USER reports.
-    current_user: Option<String>,
-    /// `SessionVars.User.LoginString()` for USER()/the check-user-name arm.
-    login_user: Option<String>,
-}
-
-impl Columns for PasswordGlobals {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn get_optional_prop_provider(
-        &self,
-        key: tidb_exprctx::OptionalEvalPropKey,
-    ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-        // Go's mock `GlobalVarsAccessor` holds the globals.
-        crate::test_identity::TestSession {
-            current_user: self.current_user.clone(),
-            login_user: self.login_user.clone(),
-            global_vars: Some(self.globals.clone()),
-            ..crate::test_identity::TestSession::default()
-        }
-        .props()
-        .get(key)
-    }
-}
-
-fn password_globals(enabled: bool) -> PasswordGlobals {
-    let mut globals = HashMap::from([
-        ("validate_password.dictionary".to_owned(), "1234".to_owned()),
-        ("validate_password.policy".to_owned(), "MEDIUM".to_owned()),
-        (
-            "validate_password.check_user_name".to_owned(),
-            "ON".to_owned(),
-        ),
-        ("validate_password.length".to_owned(), "8".to_owned()),
-        (
-            "validate_password.mixed_case_count".to_owned(),
-            "1".to_owned(),
-        ),
-        ("validate_password.number_count".to_owned(), "1".to_owned()),
-        (
-            "validate_password.special_char_count".to_owned(),
-            "1".to_owned(),
-        ),
-    ]);
-    globals.insert(
-        "validate_password.enable".to_owned(),
-        if enabled { "ON" } else { "OFF" }.to_owned(),
-    );
-    PasswordGlobals {
-        globals,
-        // Go sets SessionVars.User to {Username: "testuser"} for this test;
-        // the mocked accessor shapes the same identities the sibling
-        // `builtin_ext/crypto.rs` fixture uses.
-        current_user: Some("testuser@%".to_owned()),
-        login_user: Some("testuser@127.0.0.1".to_owned()),
-    }
-}
 
 fn call(name: &str, vals: &[Datum], ctx: &dyn Columns) -> Datum {
     crate::builtin_ext::crypto::dispatch(name, vals, ctx)
@@ -175,7 +87,7 @@ fn gbk(hex: &str) -> Datum {
     Datum::new_bytes_datum(decode_hex(hex))
 }
 
-fn bytes_of(d: &Datum) -> Vec<u8> {
+pub(crate) fn bytes_of(d: &Datum) -> Vec<u8> {
     match d {
         Datum::String(value) => value.bytes().to_vec(),
         Datum::Bytes(value) => value.clone(),
@@ -191,7 +103,7 @@ fn decode_hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-fn hex_upper(bytes: &[u8]) -> String {
+pub(crate) fn hex_upper(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 16] = b"0123456789ABCDEF";
     let mut output = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
@@ -523,11 +435,8 @@ fn parse_mode(value: &str) -> BlockEncryptionMode {
     BlockEncryptionMode::parse(value).unwrap_or_else(|| panic!("unparsed mode {value}"))
 }
 
-fn aes_context(mode_value: &str) -> ModeContext {
-    ModeContext {
-        warnings: RefCell::new(Vec::new()),
-        mode: parse_mode(mode_value),
-    }
+fn aes_context(mode_value: &str) -> tidb_expropt::mock::Context {
+    tidb_expropt::mock::Context::default().with_block_encryption_mode(parse_mode(mode_value))
 }
 
 fn eval_encrypt_with_mode(origin: &str, params: &[&str], mode_value: &str) -> Datum {
@@ -1021,48 +930,7 @@ fn gsk_one_two_three_bytes() -> Vec<u8> {
 /// unrepresentable-character error can be asserted through the live SQL path.
 #[test]
 fn encoding_error_rows_follow_session_charset_conversion() {
-    struct GbkSession;
-
-    impl crate::column_resolver::ColumnResolver for GbkSession {
-        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
-            None
-        }
-
-        fn time_zone(&self) -> SessionTimeZone {
-            SessionTimeZone::utc()
-        }
-
-        fn connection_charset_info(&self) -> (&str, &str) {
-            ("gbk", "gbk_bin")
-        }
-    }
-
-    impl Columns for GbkSession {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn connection_charset_info(&self) -> (&str, &str) {
-            ("gbk", "gbk_bin")
-        }
-    }
-
-    let eval = |sql: &str| {
-        let statement = tidb_parser::parse(&format!("SELECT {sql}")).expect("parse");
-        let Stmt::Query(query) = statement else {
-            panic!("expected query")
-        };
-        let QueryStmt::Select(select) = query.into_inner() else {
-            panic!("expected SELECT")
-        };
-        let SelectField::Expr { expr, .. } = &select.fields[0] else {
-            panic!("expected expression")
-        };
-        let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
-        let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
-        chunk.set_num_virtual_rows(1);
-        rewritten.eval(&GbkSession, chunk.get_row(0))
-    };
+    let eval = eval_in_gbk;
 
     // Go's valid GBK rows are encoded before MD5/PASSWORD see the bytes.
     assert_eq!(
@@ -1266,7 +1134,7 @@ fn test_validate_password_strength() {
 
     // Disable password validation: every non-NULL row answers NewDatum(0)
     // and the NULL row stays NULL (the expect column IS nil there).
-    let disabled = password_globals(false);
+    let disabled = password_context(false);
     for (input, _) in &rows {
         let out = call("VALIDATE_PASSWORD_STRENGTH", &[input.clone()], &disabled);
         if matches!(input, Datum::Null) {
@@ -1278,7 +1146,7 @@ fn test_validate_password_strength() {
 
     // Enable password validation: each row answers its Go expectation
     // (including the NULL row, whose expect is nil -> NULL).
-    let enabled = password_globals(true);
+    let enabled = password_context(true);
     for (input, expect) in &rows {
         let want = match expect {
             Some(value) => Datum::Int(*value),
@@ -1355,7 +1223,7 @@ fn uncompress_rejects_payload_deeper_than_declared_length() {
     let mut framed = 32u32.to_le_bytes().to_vec();
     framed.extend_from_slice(&stream);
 
-    let warnings = WarningSink::default();
+    let warnings = Context::default();
     let out = try_call("UNCOMPRESS", &[Datum::new_bytes_datum(framed)], &warnings)
         .expect("malformed-but-complete frames evaluate");
     assert_eq!(
@@ -1366,25 +1234,12 @@ fn uncompress_rejects_payload_deeper_than_declared_length() {
 
     // requireLastZlibWarning(t, ctx, errZlibZBuf): the last statement warning
     // is the Z_BUF_ERROR twin (TiDB errno 1258/ZlibZBuf).
-    let logged = warnings.0.borrow();
+    let logged = warnings.warnings.borrow();
     assert!(
         logged.iter().any(|(code, _)| *code == 1258),
         "expected a ZlibZBuf warning among {:?}",
         logged.iter().map(|(c, _)| c).collect::<Vec<_>>()
     );
-}
-
-#[derive(Default)]
-struct WarningSink(RefCell<Vec<(u16, String)>>);
-
-impl Columns for WarningSink {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.0.borrow_mut().push((code, message.to_owned()));
-    }
 }
 
 /// GO PORT of `pkg/expression/builtin_encryption_test.go:804
@@ -1405,11 +1260,11 @@ fn uncompress_rejects_handcrafted_payload_larger_than_declared_length() {
     let raw = decoder.finish().expect("inflate finish");
     assert_eq!(raw, vec![b'A'; 1024]);
 
-    let warnings = WarningSink::default();
+    let warnings = Context::default();
     let out = try_call("UNCOMPRESS", &[Datum::new_bytes_datum(payload)], &warnings)
         .expect("well-formed-but-overlong frames evaluate");
     assert_eq!(out, Datum::Null);
-    let logged = warnings.0.borrow();
+    let logged = warnings.warnings.borrow();
     assert!(
         logged.iter().any(|(code, _)| *code == 1258),
         "expected ZlibZBuf warning among {logged:?}"

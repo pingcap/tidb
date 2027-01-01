@@ -3,13 +3,10 @@
 //! place. Note the schema: the PK includes the partition column, which the
 //! CREATE-time unique-key rule (1503) requires.
 
+use crate::support::error;
 use tidb_session::Session;
 
-use crate::support::debug_rows_with_sql as rows;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
+use crate::support::debug_rows as rows;
 
 #[test]
 fn out_of_range_move_refused() {

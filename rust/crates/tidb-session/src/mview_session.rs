@@ -40,7 +40,9 @@ impl Session {
 impl tidb_executor::mview::MvSession for Session {
     fn open_refresh_system_session(&self) -> Result<Self, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
-        self.system_session_domain()?.open_system_session().map_err(tidb_driver_error::DriverError::from)
+        let mut session = self.system_session_domain()?.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_MVIEW_MAINTENANCE);
+        Ok(session)
     }
 
     fn can_write_read_only_schema(&self, database: &str) -> bool {
@@ -241,7 +243,7 @@ impl tidb_executor::mview::MvSession for Session {
         Ok(running_domain(self)?.get_snapshot_meta(ts))
     }
 
-    fn ddl_service(&self) -> Option<Arc<dyn tidb_executor::ddl_exec::DdlService + Send + Sync>> {
+    fn ddl_executor(&self) -> Option<Arc<dyn tidb_ddl::Ddl>> {
         self.domain_services().map(|services| Arc::clone(&services.ddl))
     }
 
@@ -272,6 +274,6 @@ pub(crate) fn validate_snapshot_gc(session: &crate::Session, ts: u64) -> Result<
     crate::gcutil::validate_snapshot(restricted.as_ref(), ts)
 }
 
-fn running_domain(session: &crate::Session) -> Result<std::sync::Arc<tidb_domain_core::domain::Domain>, String> {
+pub(crate) fn running_domain(session: &crate::Session) -> Result<std::sync::Arc<tidb_domain_core::domain::Domain>, String> {
     session.domain_handle().ok_or_else(|| "the session has no domain".to_owned())
 }

@@ -43,6 +43,15 @@ mirror  a struct repeats a struct of the model or the syntax tree (`MIRRORED`):
         Go hands the model's own type around, so a private one is a copy that
         is filled in at every call. A name that Go declares too is Go's own
         type, unless it is the name of the one it repeats.
+proto   a struct repeats a generated protobuf message (`src/generated` of a
+        crate or of the client): the same three or more fields, or four that
+        make 60% of both, or five that make 85% of its own. Go hands the
+        message itself on. A name that Go declares too is Go's own type,
+        unless it is the message's.
+owner   more places declare a type of this name (two words or more) than Go
+        packages do: one Go type has one Rust type, and a crate that needs it
+        depends on the crate that ports it. A type that ports another package's,
+        or is ours alone, has a name of its own.
 cast    two enums model one thing: a function turns each variant of one into the
         variant of that name of the other, and they share 60% of the variants
         of the larger; or two functions write such a conversion of two enums.
@@ -85,7 +94,8 @@ idiom   a run of 14 tokens, whatever its texts, stands in more than 12 functions
         everybody writes by hand what should be one function. The key is the
         code itself.
 hand    a function does by hand what a helper of this repository does (`HAND`):
-        a list read or written with its separators, a lookup by name or ID.
+        a list read or written with its separators, a lookup by name or ID; in
+        test code (`TEST_HAND`), a loop that polls until a deadline.
 std     a crate writes a function of Go's standard library again: an error text
         of `strconv`, `net/url`, `encoding/hex` and the like, or their digit
         tables, outside the crate that ports it (`STD`).
@@ -100,10 +110,42 @@ idle    the port of a Go function, by its name or by the first words of its
         A function Go itself only tests is allowed.
 dead    a function no program reaches that ports nothing: remove it. One that
         another unreached function calls is part of that one, so not listed.
-        Also a type that no program names and Go does not declare; a re-export
-        is no use of it.
+        Also a type that no program names; a re-export is no use of it. When Go
+        declares the type, the live code holds the same state in some other one.
+unmade  an enum has variants that the product code only matches and never makes:
+        the rule that made them moved elsewhere, and the arms answer nothing. Not
+        a variant that Go declares as a constant. The size is the number of them.
+spare   a trait's method has a body that every implementation, of the tests too,
+        replaces: an answer no one gets ("not supported", none, zero). Without it
+        the compiler asks the next implementation for its own. The size is the
+        number of such methods.
+relay   three or more methods of an `impl`, and 60% of them, only call the method
+        of their name of one other value (`self.inner.next()`): Go embeds that
+        value or hands it on. Give the trait a method that returns the value and
+        default bodies that ask it (`Executor::base`), or drop the wrapper: one
+        that forgets a method answers with the trait's default. Also the methods
+        that only hand `self` to the free function of their name
+        (`executor::drop_table(self, …)`): the function is the method. The key is the
+        type and the trait; the size, the number of methods.
+hidden  an `impl` keeps the default of a trait's method, which answers without
+        `self` (none, zero, false), while its type has a field or a method of
+        that name: a reader of the trait does not see the value (the evaluator
+        found no clock in a context that holds one). Override the method, or give
+        it no default. The size is the number of such methods.
+seam    a trait with one implementation in the product and another in tests,
+        and no Go interface of its name: Go calls the one type, and its tests
+        run that type over a mock store or a fake at the edge. The fake decides
+        what the test sees, so a wrong product implementation passes. Call the
+        type; keep a trait only where Go has the interface or the crate below
+        cannot name the type. The size is the number of the trait's methods.
+double  a function or `impl` of 50 tokens or more in test code, most of which (60%
+        in runs of 20) is written in another test file too: a helper, a mock or
+        a whole test. A test stays beside the code it tests; a helper moves to the
+        crate's shared test module, or to the crate that owns what it mocks,
+        under its `intest`, `mock` or `test-util` feature. The size is the tokens
+        of the copies.
 
-All but `std`, `twin`, `idle` and `dead` also compare the vendored client
+All but `std`, `twin`, `idle`, `dead`, `unmade` and `spare` also compare the vendored client
 (third_party/tikv-client-rs) with the crates and with itself; its Go is client-go
 and the PD client, read from the module cache at the versions of go.mod.
 scripts/tests/test_go_copy_audit.py plants a copy for each kind.
@@ -113,6 +155,7 @@ A pair that ports two Go functions which are copies in Go too is not reported.
 The fix is to call one of them: move it to the lowest crate both can use. The baseline is
 docs/parity/go-copy.tsv: kind, key, size, reason. It may only shrink.
 """
+import bisect
 import collections
 import difflib
 import functools
@@ -132,7 +175,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "double")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -164,6 +207,9 @@ TYPE_NAMED, TYPE_MEMBERS = (10, 0.5), (25, 0.8)
 TYPE_FIELDS = 3
 # The crates whose structs are not to be restated, and how much of one is a copy.
 MIRRORED, MIRROR_FIELDS, MIRROR_SHARE = ("tidb-model", "tidb-ast"), 3, 0.6
+# `proto`: fields equal to all of a message's; (shared, share of both); (shared, share
+# of the struct's own).
+PROTO_ALL, PROTO_BOTH, PROTO_OWN = 3, (4, 0.6), (5, 0.85)
 # `cast`: variants turned by one function, and the share of the larger enum.
 CAST_VARIANTS, CAST_SHARE = 2, 0.6
 # `enum`: the variants shared, and their share of the larger enum's.
@@ -546,7 +592,7 @@ TAKES_SELF = re.compile(r"\bfn\s+\w+\s*(?:<[^{;]*?>)?\s*\(\s*(?:&\s*(?:'\w+\s+)?
 CALLED_ON = re.compile(r'(?<!\.)\.\s*([a-z_]\w*)')
 IN_PATH = re.compile(r'::\s*([a-z_]\w*)')
 # Support for tests is no product code, whichever crate holds it.
-FOR_TESTS = re.compile(r'test|mock')
+FOR_TESTS = re.compile(r'test|mock|-integration/')
 # One function or type: the crate, file and line it is in, its code lines, the type
 # and the trait it belongs to, whether other crates see it, and the names it uses;
 # `.name` for one that is only called on a value, so names no free function,
@@ -561,10 +607,29 @@ def names_in(code):
     return free | {'.' + name for name in called - free} | {'::' + name for name in IN_PATH.findall(code)}
 
 
+def imported_from(line):
+    """(a name, the module right before it) of each name a `use` brings in."""
+    parents, word = [""], ""
+    for part in re.findall(r'\w+|::|[{},;]', re.sub(r'^.*?\buse\b', '', line, flags=re.S)):
+        if part == '::':
+            parents[-1], word = word, ""
+        elif part == '{':
+            parents.append(parents[-1])
+        elif part in '},;':
+            if word:
+                yield word, parents[-1]
+            word = ""
+            if part == '}':
+                parents.pop()
+            parents[-1] = parents[-2] if len(parents) > 1 and part == ',' else parents[-1]
+        elif part != "as" and not word:
+            word = part
+
+
 def items():
     """The functions and the types of the crates as Items, and what is reached
-    first: the items no one has to name, and crate -> the names in its constants,
-    macros and attributes."""
+    first: the items no one has to name, and (crate, file) -> the names in its
+    constants, macros and attributes."""
     functions, types, first, loose = [], [], [], collections.defaultdict(set)
     bodies = collections.defaultdict(list)
     for path, _, _, start, name, _, end in functions_of(CRATES):
@@ -599,9 +664,9 @@ def items():
             if m.group(1) == "trait":
                 first.append(item)
             rest = rest[:m.start()] + rest[end:]
-        loose[crate].update(names_in(IMPL.sub(' ', IMPORT.sub(' ', rest))))
+        loose[crate, path].update(names_in(IMPL.sub(' ', IMPORT.sub(' ', rest))))
         for m in SERDE.finditer(text):
-            loose[crate].update(WORD.findall(m.group(0)))
+            loose[crate, path].update(WORD.findall(m.group(0)))
     return functions, types, first, loose
 
 
@@ -616,7 +681,7 @@ def reached():
 @functools.lru_cache
 def reached_in(_):
     functions, types, first, loose = items()
-    crates, renamed = collections.defaultdict(set), collections.defaultdict(set)
+    crates, renamed, imported = (collections.defaultdict(set) for _ in range(3))
     known = {item.crate.replace('-', '_'): item.crate for item in functions + types}
     for path, _, code in sources(CRATES):
         crate = path.split(os.sep)[0]
@@ -624,6 +689,8 @@ def reached_in(_):
         for line in IMPORT.findall(code):
             for name, other in re.findall(r'(\w+)\s+as\s+(\w+)', line):
                 renamed[crate, other].add(name)
+            for name, parent in imported_from(line):
+                imported[path, name].add(parent)
     named, typed, methods = (collections.defaultdict(list) for _ in range(3))
     for which, item in enumerate(functions):
         named[item.name].append(which)
@@ -658,9 +725,15 @@ def reached_in(_):
                 if method in waiting:
                     reach(method)
 
+    def meant(which, of, name, place, elsewhere):
+        """Of the items of one name, those that the file means: its own, but not where
+        it imports that one under another name; else those of the module it imports."""
+        modules = imported.get((place, name), ())
+        module = lambda path: re.sub(r'(?:/src)?(?:/mod|/lib)?\.rs$', '', path).split('/')[-1].replace('-', '_')
+        return [one for one in which if file_of(of[one]) == place and not elsewhere] \
+            or [one for one in which if module(file_of(of[one])) in modules] or which
+
     def mention(word, crate, place):
-        """A file's own item is meant before one of the same name elsewhere, but
-        not where the file imports that one under another name."""
         word, on_value, in_path = word.lstrip('.:'), word[0] == '.', word[0] == ':'
         for name in (word, *renamed.get((crate, word), ())):
             elsewhere = in_path or name != word
@@ -671,10 +744,10 @@ def reached_in(_):
                     reach(which)
                 elif not on_value and (item.crate == crate or item.public and item.crate in crates[crate]):
                     free.append(which)
-            for which in [one for one in free if file_of(functions[one]) == place and not elsewhere] or free:
+            for which in meant(free, functions, name, place, elsewhere):
                 reach(which)
             seen = [which for which in typed.get(name, ()) if types[which].crate == crate or types[which].crate in crates[crate]]
-            for which in [one for one in seen if types[one].place == place and not elsewhere] or seen:
+            for which in meant(seen, types, name, place, elsewhere):
                 reach_type(which)
 
     starts = {id(item) for item in first}
@@ -691,9 +764,9 @@ def reached_in(_):
     for which, item in enumerate(functions):
         if id(item) in starts or item.trait and item.name not in asked[item.trait]:
             reach(which)
-    for crate, names in loose.items():
+    for (crate, place), names in loose.items():
         for word in names:
-            mention(word, crate, "")
+            mention(word, crate, place)
     while work:
         item = work.pop()
         for word in item.words:
@@ -772,19 +845,373 @@ def unreached(tree):
             told.add((item.crate, item.owner))
             yield ("idle" if names else "dead"), f"{item.crate}::{item.name}", item.place, item.lines, \
                 [place for name in sorted(names) for place in citing[name]]
-    # A type of Go's is judged by its functions, as is one with a function told
-    # above, and one that other unreached code names is part of that code.
-    declared = go_types(tree)
-    named = collections.defaultdict(set)
-    for item in (*(item for item in functions if item.place not in live), *types):
-        for word in item.words:
-            named[word.lstrip('.:')].add(item.owner or item.name)
+    # A type with a function told above goes with it.
     for item in types:
-        if item.name.lower() not in declared and (item.crate, item.name) not in told and not named[item.name] - {item.name} and not FOR_TESTS.search(f"{item.place} {item.name}".lower()):
+        if (item.crate, item.name) not in told and not FOR_TESTS.search(f"{item.place} {item.name}".lower()):
             yield "dead", f"{item.crate}::{item.name}", item.place, 1, []
     for name, place in idle_traits():
-        if name.lower() not in declared and not FOR_TESTS.search(f"{place} {name}".lower()):
+        if not FOR_TESTS.search(f"{place} {name}".lower()):
             yield "dead", f"{place.split(os.sep)[0]}::{name}", place, 1, []
+
+
+METHOD = re.compile(r'\bfn\s+(\w+)')
+
+
+def methods(code, start):
+    """(method, offset, whether it has a body) of the block that opens at `start`."""
+    end, at = shape.close(code, start), start + 1
+    while m := METHOD.search(code, at, end):
+        depth, at = 0, m.end()
+        while depth or code[at] not in '{;':
+            depth += (code[at] in '([') - (code[at] in ')]')
+            at += 1
+        yield m.group(1), m.start(), code[at] == '{'
+        at = shape.close(code, at) if code[at] == '{' else at
+
+
+def implemented(header):
+    """The trait of `impl<..> path::Trait<..> for Type {`, or None."""
+    at = re.search(r'\s+for\b(?!\s*<)', header).start()
+    if header[at - 1] == '>':
+        depth = 0
+        while True:
+            at -= 1
+            depth += (header[at] == '>' and header[at - 1] != '-') - (header[at] == '<')
+            if not depth:
+                break
+    name = re.search(r'(\w+)\s*$', header[:at])
+    return name and name.group(1)
+
+
+def spare():
+    """(trait, places) of the default bodies that every implementation replaces."""
+    given, alias = collections.defaultdict(list), {}
+    for root in (CRATES, CLIENT, os.path.join(os.path.dirname(CRATES), "difftests")):
+        for folder, folders, names in os.walk(root):
+            folders[:] = [name for name in folders if name != "target"]
+            for name in names:
+                if name.endswith(".rs"):
+                    text = shape.read(os.path.join(folder, name))
+                    if " for " not in text and " as " not in text:
+                        continue
+                    code = shape.blank(text, shape.RUST_TOKEN)
+                    alias.update((other, trait) for line in IMPORT.findall(code) for trait, other in re.findall(r'(\w+)\s+as\s+([A-Z]\w*)', line))
+                    for m in TRAIT_IMPL.finditer(code):
+                        given[implemented(m.group(0))].append({method for method, _, _ in methods(code, m.end() - 1)})
+    for other, trait in alias.items():
+        given[trait] += given[other]
+    declared = collections.defaultdict(list)
+    for path, text, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        for m in TRAIT.finditer(code):
+            declared[m.group(1)].append((path, code, m.end() - 1))
+    for trait, places in declared.items():
+        # Two traits of one name: which one a type implements is not told.
+        if len(places) > 1 or not given[trait]:
+            continue
+        path, code, start = places[0]
+        replaced = set.intersection(*given[trait])
+        if own := [f"{path}:{code.count(chr(10), 0, at) + 1}:{method}" for method, at, body in methods(code, start) if body and method in replaced]:
+            yield f"{path.split(os.sep)[0]}::{trait}", own
+
+
+RELAYED, RELAY_SHARE = 3, 0.6
+
+
+def relayed(name, body):
+    """The value whose method `name` this body calls with its own arguments, and nothing else;
+    `self` when it hands itself to the function `name`."""
+    code = re.sub(r'\s+|\bmut\s|\.await\b', '', body)
+    code = re.sub(rf"^\w+::{name}\(&?((?:mut)?self\.[\w.]+)(?:,|(?=\)))", rf"\1.{name}(", code)
+    code = re.sub(rf"^(?:\w+::)*{name}\(&?(?:mut)?self(?:,|(?=\)))", f"self.{name}(", code)
+    to, call, rest = code.partition(f".{name}(")
+    if not call or not re.fullmatch(r'self(?:\.[\w.()&?]*)?', to):
+        return None
+    end = shape.close("(" + rest, 0) - 1
+    if not re.fullmatch(r'(?:&?\*?\w*(?:,|$))*', rest[:end - 1] if rest[end - 1:end] == ')' else rest[:end]):
+        return None
+    after = rest[end:].lstrip(')') if rest[end - 1:end] != ')' else rest[end:]
+    return to if re.fullmatch(r'(?:\?|;|\.(?:map_err|map)\([\w:]+\)|\.into\(\)|\.cloned\(\))?', after) else None
+
+
+def relays(interfaces):
+    """(type and trait, number of methods, place) of the blocks that forward to one value."""
+    for path, text, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        for m in IMPL.finditer(code):
+            given, calls = 0, collections.Counter()
+            for name, at, body in methods(code, m.end() - 1):
+                if not body:
+                    continue
+                given, depth, start = given + 1, 0, at
+                while depth or code[start] != '{':
+                    depth += (code[start] in '([') - (code[start] in ')]')
+                    start += 1
+                end = shape.close(code, start)
+                if end - start < 400:
+                    calls[relayed(name, code[start + 1:end].rstrip().removesuffix('}'))] += 1
+            calls.pop(None, None)
+            if calls and (most := max(calls.values())) >= max(RELAYED, RELAY_SHARE * given):
+                header = re.sub(r'\s+', ' ', m.group(0))
+                trait = implemented(header) if TRAIT_IMPL.match(header) else None
+                # Go's type has the interface's methods; here a block hands them to the type's own.
+                if calls["self"] == most and trait and trait.split("::")[-1].lower() in interfaces:
+                    continue
+                kind = re.match(r"(?:.*\bfor(?!\s*<))?.*?((?:\w+::)*\w+)\s*(?:<.*>)?\s*(?:where\b.*)?\{$", re.sub(r'^\s*(?:unsafe )?impl\b', '', header))
+                name = f"{path.split(os.sep)[0]}::{kind.group(1).split('::')[-1] if kind else re.sub(r'[^$]*', '', header)[:1] + 'type'}" + (f"/{trait}" if trait else "")
+                yield name, most, f"{path}:{code.count(chr(10), 0, m.start()) + 1}"
+
+
+GETTER = re.compile(r'^(?:get|is)_')
+SELF_TYPE = re.compile(r"\bfor\s+&?(?:'\w+\s+)?(?:mut\s+)?((?:\w+::)*\w+)")
+STRUCT = re.compile(r'\bstruct\s+(\w+)[^{;(]*\{')
+FIELD = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:', re.M)
+
+
+def hidden():
+    """(type and trait, number of methods, place) of the blocks that keep a trait's default for a value their type has."""
+    plain = lambda name: GETTER.sub('', name).replace('_', '')
+    defaults, held, blocks = collections.defaultdict(dict), collections.defaultdict(set), []
+    for path, _, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        crate = path.split(os.sep)[0]
+        for m in TRAIT.finditer(code):
+            defaults[m.group(1)].setdefault(crate, set())
+            for name, at, body in methods(code, m.end() - 1):
+                # `at` is where the parameters begin.
+                start = code.find('{', at) if body else -1
+                if start >= 0 and 'self' in code[at:start] and 'self' not in code[start:shape.close(code, start)]:
+                    defaults[m.group(1)][crate].add(name)
+        for m in STRUCT.finditer(code):
+            held[crate, m.group(1)].update(plain(name) for name in FIELD.findall(code[m.end():shape.close(code, m.end() - 1)]))
+        for m in IMPL.finditer(code):
+            header = re.sub(r'\s+', ' ', m.group(0))
+            given = [name for name, at, _ in methods(code, m.end() - 1) if 'self' in code[at:code.find(')', at)]]
+            if TRAIT_IMPL.match(header):
+                if of := SELF_TYPE.search(header):
+                    blocks.append((crate, of.group(1).split('::')[-1], implemented(header), given, f"{path}:{code.count(chr(10), 0, m.start()) + 1}"))
+            elif of := re.match(r"\s*impl\s*(?:<[^{]*?>\s+(?=[A-Z]))?((?:\w+::)*\w+)", header):
+                held[crate, of.group(1).split('::')[-1]].update(map(plain, given))
+    for crate, name, trait, given, place in blocks:
+        # The crate's own trait of that name, or those of the others.
+        kept = defaults[trait].get(crate) if crate in defaults[trait] else set().union(*defaults[trait].values())
+        if missed := [method for method in kept - set(given) if plain(method) in held[crate, name]]:
+            yield f"{crate}::{name}/{trait}", len(missed), f"{place} {' '.join(sorted(missed))}"
+
+
+GO_INTERFACE = re.compile(r'^\s*(?:type\s+)?(\w+)(?:\[[^\]\n]*\])?\s+interface\s*\{', re.M)
+
+
+def go_interfaces(tree):
+    """The lower-case names of Go's interfaces."""
+    interfaces = set()
+    for root in (*go_parts(tree), *client_go(tree)):
+        for path in shape.files(root, ".go", {"testdata"}):
+            if not path.endswith("_test.go"):
+                interfaces.update(name.lower() for name in GO_INTERFACE.findall(shape.blank(shape.read(path), shape.GO_TOKEN)))
+    return interfaces
+
+
+def seams(interfaces):
+    """(trait, number of methods, place and fakes) of the traits that one product type and some fakes implement."""
+    declared, real, alias = collections.defaultdict(list), collections.Counter(), {}
+    for path, _, code in itertools.chain(sources(CRATES), sources(CLIENT)):
+        alias.update((other, trait) for line in IMPORT.findall(code) for trait, other in re.findall(r'(\w+)\s+as\s+([A-Z]\w*)', line))
+        if FOR_TESTS.search(path):
+            continue
+        for m in TRAIT.finditer(code):
+            declared[m.group(1)].append((path, code, m.start(1), m.end() - 1))
+        real.update(implemented(m.group(0)) for m in TRAIT_IMPL.finditer(code))
+    every = collections.Counter()
+    for root in (CRATES, CLIENT):
+        for path in shape.files(root, ".rs", {"target", "generated"}):
+            every.update(implemented(m.group(0)) for m in TRAIT_IMPL.finditer(shape.blank(shape.read(path), shape.RUST_TOKEN)))
+    for counts in (real, every):
+        for other, trait in alias.items():
+            counts[trait] += counts.pop(other, 0) if other != trait else 0
+    for trait, places in declared.items():
+        path, code, name, start = places[0]
+        if len(places) == 1 and real[trait] == 1 and every[trait] > 1 and trait.lower() not in interfaces:
+            yield f"{path.split(os.sep)[0]}::{trait}", sum(1 for _ in methods(code, start)), \
+                f"{path}:{code.count(chr(10), 0, name) + 1} fakes: {every[trait] - 1}"
+
+
+# As `HAND`, for the helpers of test code: (helper, home, code).
+TEST_HAND = [(helper, home, re.compile(code)) for helper, home, code in (
+    ("eventually", "tidb-goruntime/",
+     r'while\b(?:[^{}"]|"[^"\n]*")*?(?:&& (?:std::time::)?Instant::now\(\) < \w+ \{|\{\s*assert!\(\s*(?:std::time::)?Instant::now\(\) < \w+\b[^;]*;)'
+     r'\s*[\w:]*(?:sleep\([^;]*\)|yield_now\(\));\s*\}'),
+)]
+
+
+DOUBLE = 50, 1500
+DOUBLE_RUN = 20
+DOUBLE_SHARE = 0.6
+DOUBLE_SHARED = 100
+TEST_ITEM = re.compile(r'^( *)(?:pub(?:\([^)]*\))? )?(?:(?:unsafe |async |const )*fn (\w+)|impl\b[^\n{;]*)', re.M)
+TEST_TOKEN = re.compile(r'[A-Za-z_]\w*|\d[\w.]*|"[^"\n]*"|[^\s\w]')
+
+
+def test_blocks(bounds):
+    """(name, path, line, text, tokens) of the outermost functions and `impl`s of test code whose tokens are in `bounds`."""
+    product = {path: code for path, _, code in shape.product_sources(CRATES)}
+    for path in shape.files(CRATES, ".rs", {"target", "generated"}):
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        path = os.path.relpath(path, CRATES)
+        code, taken = product.get(path), 0
+        for m in TEST_ITEM.finditer(text):
+            # The product's code is not blank in `code`.
+            if m.start() < taken or code is not None and not code[m.end(1)].isspace():
+                continue
+            brace, close = text.find('{', m.end()), text.find(f"\n{m[1]}}}\n", m.end())
+            # `;` ends a declaration, but not in an array's type.
+            if brace < 0 or close < brace or ';' in re.sub(r'\[[^\[\]]*\]', '', text[m.end():brace]):
+                continue
+            body = [token for line in text[m.start():close].split('\n') if not line.lstrip().startswith('//')
+                    for token in TEST_TOKEN.findall(line)]
+            if bounds[0] <= len(body) <= bounds[1]:
+                taken = close
+                file = os.path.basename(path).removesuffix('.rs')
+                name = m[2] or ' '.join(m[0].split()[1:])
+                yield f"{path.split(os.sep)[0]}/{file}::{name}", path, text.count(chr(10), 0, m.start()) + 1, text[m.start():close], body
+
+
+def doubles():
+    """(key, tokens, places) of the test code that is written in several files."""
+    items = [(name, f"{path}:{line}", body) for name, path, line, _, body in test_blocks(DOUBLE)]
+    seen = collections.defaultdict(set)
+    for which, (_, _, body) in enumerate(items):
+        for at in range(len(body) - DOUBLE_RUN + 1):
+            seen[hash(tuple(body[at:at + DOUBLE_RUN]))].add(which)
+    shared, group = collections.Counter(), list(range(len(items)))
+    for which in seen.values():
+        # What a hundred items share is a literal's or a call's shape.
+        if len(which) <= DOUBLE_SHARED:
+            shared.update(itertools.combinations(sorted(which), 2))
+
+    def head(which):
+        while group[which] != which:
+            which = group[which]
+        return which
+    file = lambda which: items[which][1].rsplit(':', 1)[0]
+    for (one, two), runs in shared.items():
+        longest = max(len(items[one][2]), len(items[two][2]))
+        if file(one) != file(two) and runs >= DOUBLE_SHARE * (longest - DOUBLE_RUN + 1):
+            group[head(two)] = head(one)
+    groups = collections.defaultdict(list)
+    for which in range(len(items)):
+        groups[head(which)].append(which)
+    for members in groups.values():
+        if len(members) > 1:
+            yield (" ".join(sorted({items[which][0].replace(' ', '_') for which in members})),
+                   sum(len(items[which][2]) for which in members[1:]), [items[which][1] for which in members])
+
+
+def go_constants(tree):
+    """The names of Go's constants and variables, in lower case."""
+    names = set()
+    for part in ("pkg", "br", "cmd", "lightning", "dumpling"):
+        for path in shape.files(os.path.join(tree, part), ".go", {"testdata"}):
+            if not path.endswith("_test.go"):
+                code = shape.blank(shape.read(path), shape.GO_TOKEN)
+                names.update(name.lower() for name in re.findall(r'^(?:const|var)[ \t]+([A-Za-z]\w*)', code, re.M))
+                for m in re.finditer(r'^(?:const|var)[ \t]*\(\n(.*?)^\)', code, re.M | re.S):
+                    names.update(name.lower() for name in re.findall(r'^\t([A-Za-z]\w*)', m.group(1), re.M))
+    return names
+
+
+PATTERN_NEXT = re.compile(r'\s*(=>|\|(?!\|)|if\b|=(?![=>]))')
+
+
+def brackets(code):
+    """Of each closing bracket, where it was opened; and the other way round."""
+    pairs, stack = {}, []
+    for m in re.finditer(r'[(\[{}\])]', code):
+        if m.group(0) in '([{':
+            stack.append(m.start())
+        elif stack:
+            pairs[m.start()] = stack.pop()
+            pairs[pairs[m.start()]] = m.start()
+    return pairs
+
+
+def in_pattern(code, end, pairs, around):
+    """Whether the path that ends at `end` stands in a pattern, not in a value."""
+    held = re.match(r'\s*[({]', code[end:end + 200])
+    if held and pairs.get(end + held.end() - 1):
+        end = pairs[end + held.end() - 1] + 1
+    while True:
+        if PATTERN_NEXT.match(code, end):
+            return True
+        opened = around(end)
+        if opened is None:
+            return False
+        before = code[max(opened - 120, 0):opened].rstrip()
+        if code[opened] == '{':
+            # A field of a struct, or a statement of a block.
+            depth, last = 0, opened + 1
+            for at in range(opened + 1, end):
+                depth += (code[at] in '([{') - (code[at] in ')]}')
+                if code[at] == ',' and not depth:
+                    last = at + 1
+            if not re.match(r'\s*\w+\s*:(?!:)', code[last:end]):
+                return False
+        elif before.endswith('!'):
+            # `matches!(value, PATTERN)`
+            depth, comma = 0, False
+            for char in code[opened + 1:end]:
+                depth += (char in '([{') - (char in ')]}')
+                comma |= char == ',' and not depth
+            return bool(re.search(r'\b(?:debug_)?(?:assert_)?matches!$', before)) and comma
+        end = pairs.get(opened, len(code)) + 1
+
+
+def unmade(tree):
+    """(enum, places) of the variants that no product code makes."""
+    enums, bodies = [], collections.defaultdict(list)
+    for path, text, code in sources(CRATES):
+        for m in ENUM.finditer(code):
+            opened, end = m.end() - 1, shape.close(code, m.end() - 1)
+            bodies[path].append((m.start(), end))
+            head = text[shape.doc_start(text, m.start()):m.start()]
+            if re.search(r'Deserialize|FromPrimitive|EnumString|EnumIter', head) or FOR_TESTS.search(f"{path} {m.group(1)}".lower()):
+                continue
+            chosen = set(re.findall(r'#\[default\]\s*(\w+)', code[opened:end]))
+            enums.append((m.group(1), path, text, opened, end, variants(code, opened) - chosen))
+    known = {variant for *_, names in enums for variant in names}
+    made = collections.defaultdict(set)
+    for path, _, code in sources(CRATES):
+        alias = {other: name for line in IMPORT.findall(code) for name, other in re.findall(r'(\w+)\s+as\s+(\w+)', line)}
+        code = IMPORT.sub(lambda m: re.sub(r'\S', ' ', m.group(0)), code)
+        pairs, spans = brackets(code), None
+        for m in re.finditer(r'\b[A-Z]\w*\b', code):
+            if m.group(0) not in known or any(start < m.start() < end for start, end in bodies[path]):
+                continue
+            if spans is None:
+                opens = sorted((a, b) for a, b in pairs.items() if a < b)
+                spans = [a for a, _ in opens]
+
+            def around(at):
+                which = bisect.bisect_left(spans, at) - 1
+                while which >= 0 and opens[which][1] < at:
+                    which -= 1
+                return spans[which] if which >= 0 else None
+
+            if not in_pattern(code, m.end(), pairs, around):
+                of = re.search(r'(\w+)\s*(?:::<[^>]*>\s*)?(?:<[^<>]*>\s*)?::\s*$', code[max(m.start() - 80, 0):m.start()])
+                made[m.group(0)].add(alias.get(of.group(1), of.group(1)) if of else "")
+    constants, names = go_constants(tree), {name for name, *_ in enums}
+    for name, path, text, opened, end, own in enums:
+        first = re.match(r'[A-Z][a-z0-9]*', name)
+        places = []
+        for variant in own:
+            # Made under this name, by itself, or under an alias of the enum.
+            if any(of in (name, "Self", "") or of not in names for of in made[variant]):
+                continue
+            if {variant.lower(), (name + variant).lower(), ((first.group(0) if first else "") + variant).lower()} & constants:
+                continue
+            at = re.search(rf'^\s*(?:#\[[^\]]*\]\s*)*{variant}\b', shape.blank(text, shape.RUST_TOKEN)[opened:end], re.M)
+            places.append(f"{path}:{text.count(chr(10), 0, opened + (at.end() if at else 0)) + 1}:{variant}")
+        if places:
+            yield f"{path.split(os.sep)[0]}::{name}", sorted(places)
 
 
 def idle_ports(tree):
@@ -1044,6 +1471,53 @@ def mirrors(types, declared):
         ours = short.lower() in declared and short != original.split("::")[1]
         if shared >= max(MIRROR_FIELDS, MIRROR_SHARE * len(fields)) and not ours:
             yield name, original, shared, place, home
+
+
+def messages():
+    """The generated protobuf messages: (name, place, fields)."""
+    for root in (CRATES, CLIENT):
+        for path in shape.files(root, ".rs", {"target"}):
+            if f"{os.sep}generated{os.sep}" in path:
+                code = shape.blank(shape.read(path), shape.RUST_TOKEN)
+                for m in TYPE.finditer(code):
+                    if m.group(1) == "struct":
+                        inside = code[m.end():shape.close(code, m.end() - 1) - 1]
+                        fields = {f.group(1) for f in re.finditer(r'^\s*pub (?:r#)?(\w+):', inside, re.M)}
+                        yield m.group(2), f"{os.path.relpath(path, os.path.dirname(root))}:{code.count(chr(10), 0, m.start()) + 1}", fields
+
+
+def owners(declared):
+    """(name, places): the types of this name are more than Go's."""
+    places, words = collections.defaultdict(list), {}
+    for path, _, code in sources(CRATES):
+        if not FOR_TESTS.search(path):
+            for m in TYPE_ITEM.finditer(code):
+                name = m.group(2).lower()
+                words[name] = max(words.get(name, 0), len(re.findall(r'[A-Z]+(?![a-z])|[A-Z][a-z0-9]*', m.group(2))))
+                places[name].append(f"{path}:{code.count(chr(10), 0, m.start()) + 1}")
+    for name, here in places.items():
+        if words[name] >= 2 and name in declared and len(here) > len(declared[name]):
+            yield name, here
+
+
+def protobuf_copies(types, declared):
+    """(struct, the message it repeats, fields shared, place, place)."""
+    known = [each for each in messages() if len(each[2]) >= 2]
+    for name, place, kind, members in types:
+        short = name.split("::")[1]
+        if kind != "struct":
+            continue
+        fields, best = set(members), ()
+        for message, home, theirs in known:
+            shared, named = len(fields & theirs), short.lower() == message.lower()
+            if short.lower() in declared and not named:
+                continue
+            if (fields == theirs and shared >= PROTO_ALL
+                    or shared >= PROTO_BOTH[0] and shared >= PROTO_BOTH[1] * len(fields | theirs)
+                    or shared >= PROTO_OWN[0] and shared >= PROTO_OWN[1] * len(fields)):
+                best = max(best, (named, shared / len(fields | theirs), shared, message, home))
+        if best:
+            yield name, best[3], best[2], place, best[4]
 
 
 ENUM = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?enum\s+(\w+)[^;{(]*\{', re.M)
@@ -1361,6 +1835,14 @@ def copies(tree):
         if ("type", pair(one, two, here, there)) not in found:
             found["mirror", f"{one} {two}"] = size, f"{here} {there}"
 
+    # A protobuf message written again.
+    for one, message, size, here, there in protobuf_copies(types, declared):
+        found["proto", f"{one} {message}"] = size, f"{here} {there}"
+
+    # A Go type with more than one owner.
+    for name, places in owners(declared):
+        found["owner", name] = len(places), " ".join(places)
+
     # An enum written again, and turned into the first.
     for one, two, size, places in casts(declared):
         found["cast", f"{one} {two}"] = size, " ".join(places)
@@ -1409,6 +1891,11 @@ def copies(tree):
                     key = "hand", f"{helper} {crate}::{name}@{os.path.basename(path)}"
                     found[key] = times + found.get(key, (0,))[0], f"{path}:{text.count(chr(10), 0, start) + 1}"
 
+    for name, path, line, text, _ in test_blocks((0, math.inf)):
+        for helper, home, by_hand in TEST_HAND:
+            if not path.startswith(home) and (times := len(by_hand.findall(text))):
+                found["hand", f"{helper} {name}"] = times, f"{path}:{line}"
+
     for (name, crate), places in standard_library().items():
         found["std", f"{name} {crate}"] = len(places), " ".join(places)
 
@@ -1420,6 +1907,26 @@ def copies(tree):
     for kind, name, place, lines, live in unreached(tree):
         where = f"{place} live: {' '.join(live[:3]) or 'none'}" if kind == "idle" else place
         found[kind, name] = max(found.get((kind, name), (0, "")), (lines, where))
+
+    for name, places in unmade(tree):
+        if ("dead", name) not in found:
+            size, where = found.get(("unmade", name), (0, ""))
+            found["unmade", name] = size + len(places), " ".join([*where.split(), *places])
+
+    for name, places in spare():
+        found["spare", name] = len(places), " ".join(places)
+
+    interfaces = go_interfaces(tree)
+    for name, size, place in relays(interfaces):
+        size_so_far, where = found.get(("relay", name), (0, ""))
+        found["relay", name] = size_so_far + size, f"{where} {place}".strip()
+    for name, size, place in hidden():
+        found["hidden", name] = size, place
+    for name, size, place in seams(interfaces):
+        found["seam", name] = size, place
+
+    for name, size, places in doubles():
+        found["double", name] = size, " ".join(places)
 
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
@@ -1438,7 +1945,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "double"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]

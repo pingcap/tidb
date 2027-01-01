@@ -111,6 +111,24 @@ fn alter_table_mode_runs_as_a_persisted_job_like_go() {
     );
 }
 
+/// Go `tk.MustExec(sql)`, for a statement that `refusal` watches.
+pub(super) fn run(session: &mut Session, sql: &str) {
+    assert_eq!(refusal(session, sql), None, "{sql}");
+}
+
+/// The refusal of `sql`.
+pub(super) fn refused(session: &mut Session, sql: &str) -> String {
+    refusal(session, sql).unwrap_or_else(|| panic!("{sql} ran"))
+}
+
+/// Go `tk.MustQuery(sql).Rows()`, a line for each row.
+pub(super) fn text(session: &mut Session, sql: &str) -> Vec<String> {
+    displayed(rows(session, sql))
+        .into_iter()
+        .map(|row| row.join(" "))
+        .collect()
+}
+
 /// What `sql` is refused with (`code|message`), `None` when it runs.
 pub(super) fn refusal(session: &mut Session, sql: &str) -> Option<String> {
     use crate::domain::resultset_source::ResultSetSource;

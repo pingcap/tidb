@@ -108,149 +108,22 @@ pub fn gen_holder_id(component: &str, task_id: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use tidb_goruntime::sync::Mutex;
 
-    use tidb_domain_sqlsvrapi::{KsRuntimeHandle, Runtime, Server};
+    use tidb_dxf_storage::mock::{new_session_pool_for_store, MockRuntime, MockRuntimeHandle, MockServer, MockSession};
     use tidb_dxf_storage::{Result, SessionContext, StorageError};
 
     use super::{acquire_task_runtime, check_task_runtime, SessionProvider, TaskRuntime};
 
-    /// Go `utilmock.NewContext()` with a store of the keyspace and the
-    /// server bound.
-    struct MockSession {
-        keyspace: String,
-        server: Option<Arc<dyn Server<dyn SessionContext>>>,
-    }
-
-    impl tidb_syssession::SessionContext for MockSession {
-        fn close(&self) {}
-        fn rollback_txn(&self, _: &dyn tidb_sqlexec::ExecutionContext) {}
-        fn has_prepared_txn_future(&self) -> bool {
-            false
-        }
-        fn txn_valid(&self) -> std::result::Result<bool, tidb_sqlexec::SqlExecError> {
-            Ok(false)
-        }
-        fn sql_executor(&self) -> Arc<dyn tidb_sqlexec::SqlExecutor> {
-            unreachable!("the tests run no SQL")
-        }
-        fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-            unreachable!("the tests run no SQL")
-        }
-        fn register_internal_session(&self) {}
-        fn unregister_internal_session(&self) {}
-        fn contains_internal_session(&self) -> bool {
-            false
-        }
-        fn store_internal_session(&self) -> bool {
-            true
-        }
-    }
-
-    impl SessionContext for MockSession {
-        fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {
-            Arc::default()
-        }
-        fn commit_txn(&self, _: &dyn tidb_sqlexec::ExecutionContext) -> Result<()> {
-            Ok(())
-        }
-        fn txn_entry_size_limit(&self) -> u64 {
-            0
-        }
-        fn set_txn_entry_size_limit(&self, _: u64) {}
-        fn global_txn_entry_size_limit(&self) -> u64 {
-            0
-        }
-        fn affected_rows(&self) -> u64 {
-            0
-        }
-        fn mem_quota_query(&self) -> i64 {
-            0
-        }
-        fn set_system_var(&self, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn store_keyspace(&self) -> String {
-            self.keyspace.clone()
-        }
-        fn get_store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
-            panic!("unexpected GetStore")
-        }
-
-        fn get_sql_server(&self) -> Arc<dyn Server<dyn SessionContext>> {
-            Arc::clone(self.server.as_ref().expect("a server is bound"))
-        }
-    }
-
-    /// Go `newCheckTaskRuntimeSessionPool`: one session of the store's
-    /// keyspace.
-    fn new_check_task_runtime_session_pool(keyspace: &str) -> Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
-        let keyspace = keyspace.to_owned();
-        Arc::new(tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
-            Ok(Arc::new(MockSession { keyspace: keyspace.clone(), server: None }) as Arc<dyn SessionContext>)
-        }))
-    }
-
-    /// Go `sqlsvrapimock.MockRuntime` (and `MockKSRuntimeHandle`).
-    struct MockRuntime {
-        keyspace: String,
-        se_pool: Option<Arc<dyn tidb_syssession::Pool<dyn SessionContext>>>,
-        released: AtomicBool,
-    }
-
     fn mock_runtime(keyspace: &str, se_pool: Option<Arc<dyn tidb_syssession::Pool<dyn SessionContext>>>) -> Arc<MockRuntime> {
-        Arc::new(MockRuntime { keyspace: keyspace.to_owned(), se_pool, released: AtomicBool::new(false) })
+        Arc::new(MockRuntime { keyspace: keyspace.to_owned(), se_pool })
     }
 
-    impl Runtime<dyn SessionContext> for MockRuntime {
-        fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
-        fn store_keyspace(&self) -> String {
-            self.keyspace.clone()
-        }
-        fn sys_session_pool(&self) -> Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
-            Arc::clone(self.se_pool.as_ref().expect("the test sets a session pool"))
-        }
-    }
-
-    impl KsRuntimeHandle<dyn SessionContext> for MockRuntime {
-        fn release(&self, close_if_idle: bool) {
-            assert!(!close_if_idle, "Go expects Release(false)");
-            assert!(!self.released.swap(true, Ordering::SeqCst), "released once");
-        }
-        fn as_runtime(self: Arc<Self>) -> Arc<dyn Runtime<dyn SessionContext>> {
-            self
-        }
-    }
-
-    /// Go `sqlsvrapimock.MockServer`.
-    struct MockServer {
-        runtime: Option<Arc<MockRuntime>>,
-        acquired: Mutex<Option<std::result::Result<Arc<MockRuntime>, String>>>,
-    }
-
-    impl Server<dyn SessionContext> for MockServer {
-    fn get_ddl_owner_mgr(&self) -> Option<std::sync::Arc<dyn tidb_owner::Manager>> {
-        panic!("the test does not expect GetDDLOwnerMgr")
-    }
-        fn get_runtime(&self) -> Arc<dyn Runtime<dyn SessionContext>> {
-            Arc::clone(self.runtime.as_ref().expect("the test expects GetRuntime")) as Arc<dyn Runtime<dyn SessionContext>>
-        }
-        fn acquire_ks_runtime(
-            &self,
-            target_ks: &str,
-            holder_id: &str,
-        ) -> std::result::Result<Arc<dyn KsRuntimeHandle<dyn SessionContext>>, String> {
-            assert_eq!((target_ks, holder_id), ("task_ks", "holder"));
-            self.acquired
-                .lock()
-                .unwrap()
-                .take()
-                .expect("the test expects AcquireKSRuntime once")
-                .map(|handle| handle as Arc<dyn KsRuntimeHandle<dyn SessionContext>>)
-        }
+    /// Go `mockServer.EXPECT().AcquireKSRuntime("task_ks", "holder")`.
+    fn acquiring(answer: std::result::Result<Arc<MockRuntimeHandle>, String>) -> Arc<MockServer> {
+        Arc::new(MockServer { acquire: Mutex::new([answer].into()), ..MockServer::default() })
     }
 
     /// Go `taskSessionProvider`.
@@ -271,12 +144,12 @@ mod tests {
     /// Go `newTaskSessionProvider`.
     fn new_task_session_provider(server: Arc<MockServer>, current_ks: &str) -> TaskSessionProvider {
         TaskSessionProvider {
-            se: Some(MockSession { keyspace: current_ks.to_owned(), server: Some(server) }),
+            se: Some(MockSession::new(current_ks, Some(server))),
             err: None,
         }
     }
 
-    fn same(runtime: &TaskRuntime, expected: &Arc<MockRuntime>) -> bool {
+    fn same<T>(runtime: &TaskRuntime, expected: &Arc<T>) -> bool {
         std::ptr::addr_eq(Arc::as_ptr(runtime), Arc::as_ptr(expected))
     }
 
@@ -285,24 +158,24 @@ mod tests {
     fn test_acquire_task_runtime() {
         // current keyspace uses server runtime
         let runtime = mock_runtime("task_ks", None);
-        let server = Arc::new(MockServer { runtime: Some(Arc::clone(&runtime)), acquired: Mutex::new(None) });
+        let server = Arc::new(MockServer { runtime: Some(Arc::<MockRuntime>::clone(&runtime)), ..MockServer::default() });
         let (got_runtime, release_runtime) =
             acquire_task_runtime(&new_task_session_provider(server, "task_ks"), "task_ks", "holder").unwrap();
         assert!(same(&got_runtime, &runtime));
         release_runtime();
 
         // different keyspace acquires and releases handle
-        let runtime_handle = mock_runtime("task_ks", None);
-        let server = Arc::new(MockServer { runtime: None, acquired: Mutex::new(Some(Ok(Arc::clone(&runtime_handle)))) });
+        let runtime_handle = Arc::new(MockRuntimeHandle { keyspace: "task_ks".to_owned(), released: Default::default() });
+        let server = acquiring(Ok(Arc::clone(&runtime_handle)));
         let (got_runtime, release_runtime) =
-            acquire_task_runtime(&new_task_session_provider(server, "current_ks"), "task_ks", "holder").unwrap();
+            acquire_task_runtime(&new_task_session_provider(Arc::clone(&server), "current_ks"), "task_ks", "holder").unwrap();
+        assert_eq!(*server.acquired.lock().unwrap(), [("task_ks".to_owned(), "holder".to_owned())]);
         assert!(same(&got_runtime, &runtime_handle));
         release_runtime();
-        assert!(runtime_handle.released.load(Ordering::SeqCst));
+        assert_eq!(runtime_handle.released.load(Ordering::SeqCst), 1);
 
         // acquire error
-        let server =
-            Arc::new(MockServer { runtime: None, acquired: Mutex::new(Some(Err("ks runtime not found".to_owned()))) });
+        let server = acquiring(Err("ks runtime not found".to_owned()));
         let error = acquire_task_runtime(&new_task_session_provider(server, "current_ks"), "task_ks", "holder")
             .err()
             .unwrap();
@@ -320,7 +193,7 @@ mod tests {
     #[test]
     fn test_check_task_runtime() {
         // valid runtime
-        let runtime = mock_runtime("task_ks", Some(new_check_task_runtime_session_pool("task_ks")));
+        let runtime = mock_runtime("task_ks", Some(new_session_pool_for_store("task_ks")));
         check_task_runtime(runtime.as_ref(), "task_ks").unwrap();
 
         // store keyspace mismatch
@@ -329,7 +202,7 @@ mod tests {
         assert!(error.to_string().contains("store keyspace mismatch with task: store_ks vs task_ks"), "{error}");
 
         // session keyspace mismatch
-        let runtime = mock_runtime("task_ks", Some(new_check_task_runtime_session_pool("session_ks")));
+        let runtime = mock_runtime("task_ks", Some(new_session_pool_for_store("session_ks")));
         let error = check_task_runtime(runtime.as_ref(), "task_ks").unwrap_err();
         assert!(error.to_string().contains("invalid task runtime with mismatched keyspace: task_ks vs session_ks"), "{error}");
     }

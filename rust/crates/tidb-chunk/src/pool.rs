@@ -519,22 +519,10 @@ pub(crate) fn put_chunk_from_pool(init_capacity: usize, fields: &[FieldType], ch
 
 #[cfg(test)]
 mod tests {
+    use crate::alloc::tests::fields;
     use super::*;
     use std::sync::Arc;
     use tidb_datatype::FieldTypeCode;
-
-    fn fields() -> Vec<FieldType> {
-        vec![
-            FieldType::new(FieldTypeCode::Varchar),
-            FieldType::new(FieldTypeCode::Json),
-            FieldType::new(FieldTypeCode::Float),
-            FieldType::new(FieldTypeCode::NewDecimal),
-            FieldType::new(FieldTypeCode::Double),
-            FieldType::new(FieldTypeCode::LongLong),
-            FieldType::new(FieldTypeCode::Timestamp),
-            FieldType::new(FieldTypeCode::Datetime),
-        ]
-    }
 
     /// Go `TestNewPool` and `TestPoolGetChunk`.
     #[test]

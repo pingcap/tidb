@@ -186,21 +186,16 @@ fn test_fix_admin_alter_ddl_jobs() {
             tk2.must_exec(&format!("admin alter ddl jobs {job_id} thread = {worker_cnt}"));
             tk2.must_exec(&format!("admin alter ddl jobs {job_id} batch_size = {batch_size}"));
             tk2.must_exec(&format!("admin alter ddl jobs {job_id} max_write_speed = {max_write_speed}"));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !(real_worker_cnt.load(Ordering::SeqCst) == worker_cnt
-                && real_batch_size.load(Ordering::SeqCst) == batch_size
-                && real_max_write_speed.load(Ordering::SeqCst) == max_write_speed)
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "{}: thread {} batch_size {} max_write_speed {}",
-                    tc.stuck_fp,
-                    real_worker_cnt.load(Ordering::SeqCst),
-                    real_batch_size.load(Ordering::SeqCst),
-                    real_max_write_speed.load(Ordering::SeqCst)
-                );
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-            }
+            tidb_goruntime::testify::eventuallyf(
+                || {
+                    real_worker_cnt.load(Ordering::SeqCst) == worker_cnt
+                        && real_batch_size.load(Ordering::SeqCst) == batch_size
+                        && real_max_write_speed.load(Ordering::SeqCst) == max_write_speed
+                },
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_millis(100),
+                tc.stuck_fp,
+            );
             drop(ch_tx);
             ddl.join().unwrap();
         });

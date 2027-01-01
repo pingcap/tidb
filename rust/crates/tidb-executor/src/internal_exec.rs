@@ -17,13 +17,12 @@
 //! trace region. It needs the statement context, so it lives beside the
 //! executors and not in `tidb-executor-internal-exec`.
 
+use tidb_executor_internal_exec::BaseExecutorV2;
 use std::sync::Arc;
 use std::time::Duration;
 use tidb_goruntime::time::Instant;
 use tidb_executor_internal_exec::Executor;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
-use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use crate::builder::uses_hash_join_v2;
 
@@ -272,24 +271,8 @@ impl Executor for SqlKillerCheckExec {
         result
     }
 
-    fn schema(&self) -> &Schema {
-        self.child.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.child.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.child.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.child.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.child.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.child.base()
     }
 
     /// Go `Recreated`'s new `BaseExecutor`: the statement's memory, runtime

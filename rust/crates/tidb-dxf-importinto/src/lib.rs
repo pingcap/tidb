@@ -70,9 +70,7 @@ pub trait ImportStore: Send + Sync {
     ///
     /// # Errors
     /// `storage` is no store this instance can import into.
-    fn for_storage(&self, _storage: &dyn tidb_kv::kv_storage::Storage) -> Result<Option<Arc<dyn ImportStore>>, String> {
-        Ok(None)
-    }
+    fn for_storage(&self, storage: &dyn tidb_kv::kv_storage::Storage) -> Result<Option<Arc<dyn ImportStore>>, String>;
     /// Go `ingestctrl.NewBackend`'s import client over the store's PD.
     ///
     /// # Errors
@@ -96,7 +94,11 @@ pub trait ImportStore: Send + Sync {
     ///
     /// # Errors
     /// The client could not be made.
-    fn etcd(&self) -> Result<Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>, String>;
+    fn etcd(&self) -> Result<Option<Arc<tidb_pd_client::EtcdClient>>, String>;
+    /// The cluster's unprefixed client and the task's tenant for TiCDC.
+    fn changefeed_scope(&self) -> Result<Option<(Arc<tidb_pd_client::EtcdClient>, String)>, String> {
+        Ok(None)
+    }
     /// Go `infosync.GetServerInfo()`: this instance's server info JSON.
     fn local_server_info(&self) -> Option<serde_json::Value>;
     /// Go `GetPDClient().GetClusterID(ctx)`.
@@ -116,14 +118,10 @@ pub trait ImportStore: Send + Sync {
     ///
     /// # Errors
     /// No store answered.
-    fn region_split_size_keys(&self) -> Result<(i64, i64), String> {
-        Err("get region split size and keys failed".to_owned())
-    }
+    fn region_split_size_keys(&self) -> Result<(i64, i64), String>;
     /// Go `kv.Storage`'s `Begin` and `GetSnapshot`, which the conflict
     /// steps read and delete rows through. `None` for a store without TiKV.
-    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
-        None
-    }
+    fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>>;
     /// Go `ingestctrl.NewTiKVChecksumManagerForImportInto` of the default
     /// resource group.
     ///
@@ -131,12 +129,10 @@ pub trait ImportStore: Send + Sync {
     /// The store has no TiKV to read a checksum from.
     fn checksum_manager_for_import_into(
         &self,
-        _task_id: i64,
-        _dist_sql_scan_concurrency: u64,
-        _backoff_weight: i32,
-    ) -> Result<tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager, String> {
-        Err("the store of this instance has no TiKV".to_owned())
-    }
+        task_id: i64,
+        dist_sql_scan_concurrency: u64,
+        backoff_weight: i32,
+    ) -> Result<tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager, String>;
 }
 
 static STORE: RwLock<Option<Arc<dyn ImportStore>>> = RwLock::new(None);

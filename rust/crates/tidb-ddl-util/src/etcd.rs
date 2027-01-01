@@ -14,39 +14,20 @@
 
 //! Go `PutKVToEtcd` of `pkg/ddl/util/util.go`.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_pd_client::{EtcdClient, KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL};
-
-/// Go `(*clientv3.Client).Put`.
-pub trait EtcdPut {
-    /// Puts `key` once, within `timeout`, under `lease` unless that is `None`.
-    ///
-    /// # Errors
-    /// The request failed.
-    fn put(&self, key: &str, value: &[u8], lease: Option<i64>, timeout: Duration) -> Result<(), String>;
-}
-
-impl EtcdPut for EtcdClient {
-    fn put(&self, key: &str, value: &[u8], lease: Option<i64>, timeout: Duration) -> Result<(), String> {
-        match lease {
-            Some(lease) => self.put_with_lease_with_timeout(key.as_bytes(), value, lease, timeout),
-            None => self.put_with_timeout(key.as_bytes(), value, timeout),
-        }
-        .map_err(|error| error.to_string())
-    }
-}
 
 /// Go `PutKVToEtcd`: puts `key` under `lease` unless that is `None`, up to
 /// `retry_cnt` times.
 ///
 /// # Errors
 /// `ctx` ended, or the last attempt failed.
-pub fn put_kv_to_etcd<E: EtcdPut + ?Sized>(
+pub fn put_kv_to_etcd(
     ctx: &Context,
-    etcd: &E,
+    etcd: &EtcdClient,
     retry_cnt: usize,
     key: &str,
     value: &[u8],
@@ -68,7 +49,11 @@ pub fn put_kv_to_etcd<E: EtcdPut + ?Sized>(
         let timeout = ctx.deadline().map_or(KEY_OP_DEFAULT_TIMEOUT, |deadline| {
             deadline.saturating_duration_since(Instant::now()).min(KEY_OP_DEFAULT_TIMEOUT)
         });
-        result = etcd.put(key, value, lease, timeout);
+        result = match lease {
+            Some(lease) => etcd.put_with_lease_with_timeout(key.as_bytes(), value, lease, timeout),
+            None => etcd.put_with_timeout(key.as_bytes(), value, timeout),
+        }
+        .map_err(String::from);
         let Err(error) = &result else {
             return result;
         };

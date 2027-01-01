@@ -15,6 +15,7 @@
 //! Cases from Go `TestVectorizable` and `TestEvalExpr`.
 //! `TestExpressionMemeoryUsage` remains a separate coverage obligation.
 
+use crate::testutil::new_function_with_mock_ctx;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Decimal, FieldType, FieldTypeCode, MySqlDuration, Time, TimeType};
 
@@ -44,12 +45,7 @@ use crate::expression::Expression;
 #[test]
 fn test_vectorizable_over_go_expression_table() {
     fn raw(name: &str, args: Vec<Expression>) -> Expression {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            args,
-        ).unwrap()
+        new_function_with_mock_ctx(name, args)
     }
     fn column(unique_id: i64, code: FieldTypeCode) -> Expression {
         Expression::Column(Column::new(unique_id, FieldType::new(code)))

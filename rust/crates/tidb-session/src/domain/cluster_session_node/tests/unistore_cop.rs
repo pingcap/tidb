@@ -20,6 +20,7 @@
 //! client -- never fails in-tree. This module builds the same stack `--store unistore`
 //! boots and pins those plans.
 
+use crate::tests_support::mask_durations;
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use crate::domain::cluster_session_node::DomainSessions as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
@@ -165,6 +166,11 @@ mod fix_a87;
 mod fix_a88;
 mod fix_a89;
 mod fix_a90;
+mod fix_a91;
+mod fix_a92;
+mod fix_a93;
+mod fix_a94;
+mod split_policy;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;
@@ -214,6 +220,7 @@ mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
 mod plan_answers;
+mod plan_replayer;
 mod plan_costs;
 mod plan_enumeration;
 mod planner_core_tests;
@@ -223,6 +230,7 @@ mod select_answers;
 mod server_answers;
 mod stored_rows;
 mod ttl_scan_planner_contracts;
+mod ru_stats_test;
 mod select_clauses;
 mod select_into;
 mod session_schema_changes;
@@ -310,7 +318,7 @@ pub(super) fn cop_backed_stack_with_config(
     // Go testkit's `CreateMockStore` over the bootstrapped image
     // (`tryMakeImage`), as every mock store here starts: the bootstrap's
     // dozens of DDL jobs run once per test binary, not once per test.
-    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0)
+    let mut stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, &tidb_ddl::embedded_store::MockOptions::default())
         .expect("unistore stack");
     start_dist_task_loop_on_next_gen(&mut stack);
     (stack, users)
@@ -399,11 +407,7 @@ fn a_ddl_step_announces_its_version_to_the_reload_loop() {
     let mut session = stack.factory.open_session(session_context(131)).unwrap();
     let before = stack.workers.reloader.stats().nudged;
     rows(&mut session, "create table test.announce_t (a int)");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while stack.workers.reloader.stats().nudged == before {
-        assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
-    }
+    tidb_goruntime::testify::eventuallyf(|| stack.workers.reloader.stats().nudged != before, std::time::Duration::from_secs(3), std::time::Duration::from_millis(5), "no schema version was announced to the reload loop");
 }
 
 /// A node over a store bootstrapped in either kernel's layout serves the
@@ -414,7 +418,7 @@ fn a_ddl_step_announces_its_version_to_the_reload_loop() {
 #[test]
 fn a_node_serves_a_store_of_either_layout_by_name() {
     use crate::mysql_bootstrap::BootstrapLayout;
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     for (layout, first_user_table) in [
@@ -576,7 +580,7 @@ fn expression_defaults_and_the_clustered_mode_follow_go() {
 
 #[test]
 fn shared_session_activation_inherits_globals_and_obeys_set() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
@@ -1124,7 +1128,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         resource_group: &str,
         approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
@@ -1187,7 +1191,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         resource_group: &str,
         approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
@@ -1522,20 +1526,12 @@ fn uninitialized_statistics_remain_hidden_and_pseudo() {
 /// that grant, which the statement summary records.
 #[test]
 fn statement_summary_records_the_memory_arbitration_wait() {
-    struct Recorder;
-    impl tidb_memory::RecordMemState for Recorder {
-        fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
-            Ok(None)
-        }
-        fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
-            Ok(())
-        }
-    }
+    use tidb_memory::NoRecorder;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(82)).expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE arb (id BIGINT PRIMARY KEY)");
-    let arbitrator = tidb_memory::MemArbitrator::new(1 << 30, 4, 3, 0, Box::new(Recorder));
+    let arbitrator = tidb_memory::MemArbitrator::new(1 << 30, 4, 3, 0, Box::new(NoRecorder));
     assert!(arbitrator.auto_run(
         tidb_memory::MemArbitratorActions::default(),
         tidb_memory::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -3913,7 +3909,7 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         resource_group: &str,
         approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
         killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
+        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
     {
@@ -6541,10 +6537,8 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
     assert_eq!(column.top_n.as_ref().map(|top_n| top_n.num()), Some(3));
 }
 
-fn workload_learning_pool(stack: &UnistoreClusterStack) -> Arc<dyn tidb_workloadlearning::SessionPool> {
-    Arc::new(tidb_domain_core::domain::workload_learning::SysSessionPool(
-        stack.factory.advanced_sys_session_pool(),
-    ))
+fn workload_learning_pool(stack: &UnistoreClusterStack) -> Arc<tidb_workloadlearning::SessionPool> {
+    tidb_domain_core::domain::workload_learning::workload_learning_sessions(stack.factory.advanced_sys_session_pool())
 }
 
 fn workload_metric(table: &str, scan_time: i64, mem_usage: i64, read_frequency: i64, read_cost: f64) -> tidb_workloadlearning::TableReadCostMetrics {
@@ -6683,7 +6677,7 @@ fn the_sysvar_loop_builds_the_cache_before_it_starts_as_go() {
         "REPLACE INTO mysql.global_variables VALUES ('tidb_mem_quota_query', '536870913')",
     );
     let live = crate::GlobalSysvars::from_cluster_rows([]);
-    let _reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
+    let _reloader = tidb_domain_core::sysvar_cache::load_sys_var_cache_loop(
         live.clone(),
         stack.factory.advanced_sys_session_pool(),
         Duration::from_secs(3600),
@@ -6715,7 +6709,7 @@ fn test_rebuild_secure_transport() {
     );
     let live = crate::GlobalSysvars::new();
     tidb_tls::REQUIRE_SECURE_TRANSPORT.store(false, Ordering::SeqCst);
-    let mut reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
+    let mut reloader = tidb_domain_core::sysvar_cache::load_sys_var_cache_loop(
         live.clone(),
         stack.factory.advanced_sys_session_pool(),
         Duration::from_secs(3600),
@@ -6768,11 +6762,7 @@ fn the_sysvar_reload_reads_a_peers_row_through_the_domains_sessions_as_go() {
     );
     let reloads = stack.loops.sysvar_reloader.stats().reloads;
     stack.loops.sysvar_reloader.waker().nudge();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stack.loops.sysvar_reloader.stats().reloads == reloads {
-        assert!(std::time::Instant::now() < deadline, "the sysvar reload did not run");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| stack.loops.sysvar_reloader.stats().reloads != reloads, Duration::from_secs(5), Duration::from_millis(10), "the sysvar reload did not run");
     assert_eq!(
         displayed(rows(&mut session, "SELECT @@global.tidb_mem_quota_query")),
         [["536870912"]]
@@ -7100,7 +7090,7 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
             .expect("configured user store")
             .with_global_vars(globals),
     );
-    let stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, 0).expect("unistore stack");
+    let stack = crate::domain::mock_store::unistore_cluster_session_stack_for_test(&config, &users, &tidb_ddl::embedded_store::MockOptions::default()).expect("unistore stack");
     let mut session = stack.factory.open_session(session_context(1154)).unwrap();
     for sql in [
         "USE test",
@@ -7115,29 +7105,6 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
     rows(&mut session, "set global tidb_enable_foreign_key = OFF");
     assert_eq!(displayed(rows(&mut session, "select @@global.tidb_enable_foreign_key")), [["0"]]);
     rows(&mut session, "set global tidb_enable_foreign_key = ON");
-}
-
-fn mask_durations(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
-        out.push_str(&rest[..start]);
-        let number = rest[start..]
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .map_or(rest.len(), |end| start + end);
-        match ["ns", "µs", "ms", "s"].into_iter().find(|unit| rest[number..].starts_with(unit)) {
-            Some(unit) => {
-                out.push('D');
-                rest = &rest[number + unit.len()..];
-            }
-            None => {
-                out.push_str(&rest[start..number]);
-                rest = &rest[number..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Go `SessionVars.InTxn` under autocommit=0: the pending transaction a

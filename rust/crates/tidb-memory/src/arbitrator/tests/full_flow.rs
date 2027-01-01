@@ -717,7 +717,7 @@ fn mem_arbitrator() {
             }
         );
 
-        let digest_id1 = hash_str("test");
+        let digest_id1 = build_digest_id(&["test"]);
         let digest_id2 = digest_id1 + 1;
         assert!(m.get_digest_profile_cache(digest_id1, 1).is_none());
         assert_eq!(m.digest_num.load(SeqCst), 0);

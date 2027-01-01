@@ -21,6 +21,7 @@
 
 #![cfg(test)]
 
+use crate::tests_support::{access_objects, error_of};
 use crate::tests_support::*;
 use crate::*;
 
@@ -37,19 +38,6 @@ fn folding_session() -> Session {
         )
         .unwrap();
     session
-}
-
-/// The access object column of every `EXPLAIN` row.
-fn access_objects(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(sql))
-        .into_iter()
-        .map(|row| row[3].clone())
-        .collect()
-}
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).unwrap_err().to_mysql_error();
-    (error.code, error.message)
 }
 
 /// Go `HintedIndex.Match` / `getPathByIndexName`: `TΣ` names `tσ` and `éx`

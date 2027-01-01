@@ -14,31 +14,10 @@
 
 //! Go master `pkg/ddl/tests/materializedviewlog/materialized_view_drop_test.go`.
 
+use super::drop::pause_first_retry;
 use super::create::new_mview_test_kit;
 use super::*;
-
-fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
-    (stack, users, tk)
-}
-
-/// A `beforeRunOneJobStep` callback pausing the first retry of the job
-/// `matches` picks.
-fn pause_retry(matches: impl Fn(&tidb_model::Job) -> bool + Send + Sync + 'static) -> (Latch, Latch, tidb_failpoint::Guard) {
-    let (started, allow) = (Latch::default(), Latch::default());
-    let guard = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", {
-        let (started, allow) = (started.clone(), allow.clone());
-        move |job| {
-            let job = job.downcast_mut::<tidb_model::Job>().unwrap();
-            if matches(job) {
-                started.open();
-                allow.wait();
-            }
-        }
-    });
-    (started, allow, guard)
-}
+use super::mview_test_kit;
 
 #[test]
 fn test_drop_materialized_view_log_recheck_with_concurrent_create_materialized_view() {
@@ -82,7 +61,7 @@ fn test_drop_materialized_view_log_purge_info_failure_rolls_back_metadata() {
         "github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoErr",
         r#"1*return("mock purge info delete error")"#,
     );
-    let (retry_started, allow_retry, _pause) = pause_retry(move |job| {
+    let (retry_started, allow_retry, _pause) = pause_first_retry(move |job| {
         job.type_ == tidb_model::ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
             && job.table_id == mlog_id
             && job.schema_state == tidb_model::SchemaState::DELETE_ONLY
@@ -105,7 +84,7 @@ fn test_drop_materialized_view_log_notify_failure_rolls_back_metadata() {
     must_exec_all(&mut tk, &["create table t_drop_mlog_notify_atomic (a int)", "create materialized view log on t_drop_mlog_notify_atomic (a)"]);
     let mlog_id = latest_table(&stack, "$mlog$t_drop_mlog_notify_atomic").id;
     let _notify = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/asyncNotifyEventError", "1*return()");
-    let (retry_started, allow_retry, _pause) = pause_retry(move |job| {
+    let (retry_started, allow_retry, _pause) = pause_first_retry(move |job| {
         job.type_ == tidb_model::ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG && job.table_id == mlog_id && job.error_count > 0
     });
     let mut tk_inspect = new_mview_test_kit(&stack, 3103);

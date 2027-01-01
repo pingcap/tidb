@@ -16,6 +16,7 @@
 //! this crate until Go's `SessionVars` is ported into `tidb-variable`.
 
 use tidb_variable::sysvar::*;
+use crate::tests_support::mock_session_vars;
 
 #[test]
 fn setter_scope_contract_matches_go() {
@@ -91,14 +92,3 @@ fn sem_enable_and_disable_change_new_session_defaults() {
     );
 }
 
-/// `SessionVars` over a fresh domain's GLOBAL tier (Go's
-/// `GlobalVarsAccessor`, with its scope checks and SetGlobal hooks), as a
-/// session installs it.
-fn mock_session_vars() -> tidb_variable::vars::SessionVars {
-    let mut vars = tidb_variable::vars::SessionVars::new();
-    vars.seed_from_globals(std::sync::Arc::new(
-        tidb_domain::global_sysvars::GlobalSysvars::new(),
-    ))
-    .expect("the domain's GLOBAL tier seeds a session");
-    vars
-}

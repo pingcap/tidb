@@ -63,18 +63,6 @@ impl Drop for ErrorCountLimit {
     }
 }
 
-/// Go `ddl.GetHistoryJobByID`.
-fn history_job(tk: &mut crate::testkit::TestKit, job_id: i64) -> Job {
-    let hex = tk
-        .must_query(&format!("select hex(job_meta) from mysql.tidb_ddl_history where job_id = {job_id}"))
-        .rows()[0][0]
-        .clone();
-    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-    let mut job = Job::default();
-    job.decode(&bytes).unwrap();
-    job
-}
-
 /// Go `meta.NewMutator(txn).GetTable`: the durable table, non-public
 /// columns and indexes included.
 pub(super) fn durable_table(stack: &UnistoreClusterStack, tk: &mut crate::testkit::TestKit, name: &str) -> TableInfo {
@@ -164,7 +152,7 @@ fn test_multi_schema_rollback_sub_job_panic_advances_and_finishes() {
     assert_eq!(column_names(&durable), ["id", "c1"]);
     assert!(durable.indices.is_empty(), "rollback must remove the non-public unique index");
 
-    let history = history_job(&mut tk, job_id);
+    let history = tk.get_history_job_by_id(job_id);
     assert_eq!(history.state, JobState::ROLLBACK_DONE);
     assert!(history.error.is_some());
     assert_eq!(sub_states(&history), [JobState::ROLLBACK_DONE, JobState::ROLLBACK_DONE]);
@@ -230,7 +218,7 @@ fn test_multi_schema_cancelling_sub_job_panics_past_limit() {
     assert_eq!(column_names(&durable), ["id", "c1"]);
     assert!(durable.indices.is_empty());
 
-    let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+    let history = kit.get_history_job_by_id(job_id.load(Ordering::SeqCst));
     assert_eq!(history.state, JobState::ROLLBACK_DONE);
     assert!(history.error.is_some());
     assert!(history.error_count > 2);
@@ -283,7 +271,7 @@ fn test_multi_schema_non_revertible_sub_job_panics_past_limit() {
     assert!(durable.indices.is_empty());
     assert_eq!(durable.comment, "done");
 
-    let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+    let history = kit.get_history_job_by_id(job_id.load(Ordering::SeqCst));
     assert_eq!(history.state, JobState::SYNCED);
     assert_eq!(history.error_count, 3);
     kit.must_exec("ADMIN CHECK TABLE t4");
@@ -323,7 +311,7 @@ fn test_step_savepoint_panic() {
         let error = kit.exec_to_err("ALTER TABLE t ADD COLUMN b INT").expect("the job is cancelled");
         assert!(error.to_string().contains("Cancelled DDL job"), "{error}");
         assert_eq!(*retry.lock().unwrap(), Some((JobState::CANCELLING, 0, 1)));
-        let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+        let history = kit.get_history_job_by_id(job_id.load(Ordering::SeqCst));
         assert_eq!(history.state, JobState::CANCELLED);
         assert!(history.error.is_some());
         assert_eq!(column_names(&durable_table(&stack, &mut kit, "t")), ["a"]);
@@ -350,7 +338,7 @@ fn test_step_savepoint_panic() {
         error.to_string().contains("panic in handling DDL logic and error count beyond the limitation 0, cancelled"),
         "{error}"
     );
-    let history = history_job(&mut kit, job_id.load(Ordering::SeqCst));
+    let history = kit.get_history_job_by_id(job_id.load(Ordering::SeqCst));
     assert_eq!(history.state, JobState::CANCELLED);
 }
 
@@ -386,7 +374,7 @@ fn test_multi_schema_revertible_sub_job_panic_rolls_back() {
     let error = tk.exec_to_err("ALTER TABLE t ADD COLUMN c2 INT, ADD INDEX idx(c1)").expect("the job rolls back");
     assert!(error.to_string().contains("Cancelled DDL job"), "{error}");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    let history = history_job(&mut tk, job_id.load(Ordering::SeqCst));
+    let history = tk.get_history_job_by_id(job_id.load(Ordering::SeqCst));
     assert_eq!(history.state, JobState::ROLLBACK_DONE);
     assert!(history.error.is_some());
     let durable = durable_table(&stack, &mut tk, "t");
@@ -567,7 +555,7 @@ fn test_rollback_panic_recovery_of_add_index() {
         assert!(state.retried_after_panic);
         state.job_id
     };
-    let history = history_job(&mut tk, job_id);
+    let history = tk.get_history_job_by_id(job_id);
     assert_eq!((history.state, history.schema_state), (JobState::ROLLBACK_DONE, tidb_model::SchemaState::NONE));
     assert!(durable_table(&stack, &mut tk, "rollback_probe").indices.is_empty());
 
@@ -607,7 +595,7 @@ fn test_rollback_panic_recovery_of_add_primary_key() {
         assert_eq!(state.panic_times.len(), 1);
         state.job_id
     };
-    let history = history_job(&mut tk, job_id);
+    let history = tk.get_history_job_by_id(job_id);
     assert_eq!((history.state, history.schema_state), (JobState::ROLLBACK_DONE, tidb_model::SchemaState::NONE));
     let table = durable_table(&stack, &mut tk, "pk_rollback_probe");
     assert!(table.indices.is_empty());
@@ -649,7 +637,7 @@ fn test_repeated_rollback_panics_end_at_the_error_limit() {
     };
     assert_eq!(times.len(), 3);
     assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= retry_wait), "{times:?}");
-    let history = history_job(&mut kit, job_id);
+    let history = kit.get_history_job_by_id(job_id);
     assert_eq!((history.state, history.error_count), (JobState::CANCELLED, 4));
 }
 
@@ -698,7 +686,7 @@ fn test_rollback_panic_with_a_failed_job_update_paces_retries() {
     assert_eq!((update_fails, times.len()), (2, 3));
     // Each failed update after a panic waits too.
     assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= retry_wait), "{times:?}");
-    assert_eq!(history_job(&mut kit, job_id).state, JobState::ROLLBACK_DONE);
+    assert_eq!(kit.get_history_job_by_id(job_id).state, JobState::ROLLBACK_DONE);
     assert!(durable_table(&stack, &mut kit, "rollback_update_err_probe").indices.is_empty());
 }
 

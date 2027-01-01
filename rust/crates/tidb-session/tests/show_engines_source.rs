@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::text_rows as strings;
+use crate::support::text_list as strings;
 
 #[test]
 fn show_engines_lists_innodb_as_default() {

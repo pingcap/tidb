@@ -464,7 +464,6 @@ pub(crate) fn update_slow_query_key(key: &mut SlowQueryKey, field: &str, value: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     // Go's `TestSlowQueryCacheDiagnosticModeDoesNotStartOrEnqueue` and
     // `TestSlowQueryCacheLookupRespectsContext` have no counterpart: this
@@ -496,15 +495,6 @@ mod tests {
     fn start_slow_query_cache_for_test(cache: &SlowQueryCache) -> Started<'_> {
         cache.start();
         Started(cache)
-    }
-
-    /// Go `require.Eventually(cond, time.Second, 5*time.Millisecond)`.
-    fn eventually(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !condition() {
-            assert!(Instant::now() < deadline, "condition never held");
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
     }
 
     fn memory_usage(cache: &SlowQueryCache) -> i64 {
@@ -747,10 +737,10 @@ mod tests {
         assert_eq!(cache.write_tx.len(), 2);
 
         let _started = start_slow_query_cache_for_test(&cache);
-        eventually(|| {
+        tidb_goruntime::testify::eventually(|| {
             let got = cache.get_unredacted_queries(vec![first.clone(), second.clone()]);
             cache.write_tx.is_empty() && got.as_deref() == Some(&[first_sql.clone(), second_sql.clone()][..])
-        });
+        }, Duration::from_secs(1), Duration::from_millis(5));
         assert_eq!(memory_usage(&cache), first_mem + second_mem);
 
         // The budget is full. The producer still queues, and the worker
@@ -758,11 +748,11 @@ mod tests {
         let extra_key = slow_query_key_of(3, 1.0, "extra");
         let extra_sql = "x";
         assert!(cache.try_to_cache(task(&extra_key, extra_sql)));
-        eventually(|| {
+        tidb_goruntime::testify::eventually(|| {
             let got = cache.get_unredacted_queries(vec![first.clone(), second.clone(), extra_key.clone()]);
             cache.write_tx.is_empty()
                 && got.as_deref() == Some(&[String::new(), second_sql.clone(), extra_sql.to_owned()][..])
-        });
+        }, Duration::from_secs(1), Duration::from_millis(5));
         assert_eq!(memory_usage(&cache), second_mem + get_slow_query_value_mem_usage(&extra_key, extra_sql));
         assert!(cache.lock().frozen);
 
@@ -776,10 +766,10 @@ mod tests {
         assert_eq!(dropped.write_tx.len(), 1);
         assert_eq!(memory_usage(&dropped), 0);
         let _dropped_started = start_slow_query_cache_for_test(&dropped);
-        eventually(|| {
+        tidb_goruntime::testify::eventually(|| {
             let got = dropped.get_unredacted_queries(vec![dropped_key.clone()]);
             dropped.write_tx.is_empty() && got.as_deref() == Some(&[String::new()][..]) && memory_usage(&dropped) == 0
-        });
+        }, Duration::from_secs(1), Duration::from_millis(5));
 
         // Capacity evicts the older statement. Bytes are charged only when
         // the worker stores a slot, then released when that slot is
@@ -794,10 +784,10 @@ mod tests {
         assert!(ring.try_to_cache(task(&newer, newer_sql)));
         assert_eq!(memory_usage(&ring), 0);
         let _ring_started = start_slow_query_cache_for_test(&ring);
-        eventually(|| {
+        tidb_goruntime::testify::eventually(|| {
             let got = ring.get_unredacted_queries(vec![older.clone(), newer.clone()]);
             ring.write_tx.is_empty() && got.as_deref() == Some(&[String::new(), newer_sql.to_owned()][..])
-        });
+        }, Duration::from_secs(1), Duration::from_millis(5));
         assert_eq!(memory_usage(&ring), newer_mem);
     }
 
@@ -813,7 +803,7 @@ mod tests {
 
         let key = slow_query_key_of(7, 1.5, "0123456789abcdef");
         cache.put_into_cache(key.clone(), "select 1;".to_owned());
-        eventually(|| cache.get_unredacted_queries(vec![key.clone()]) == Some(vec!["select 1;".to_owned()]));
+        tidb_goruntime::testify::eventually(|| cache.get_unredacted_queries(vec![key.clone()]) == Some(vec!["select 1;".to_owned()]), Duration::from_secs(1), Duration::from_millis(5));
     }
 
     #[test]

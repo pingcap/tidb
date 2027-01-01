@@ -806,7 +806,7 @@ fn upgrade_to_ver57(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 /// Go `insertBuiltinBindInfoRow`.
 pub(crate) fn insert_builtin_bind_info_row(s: &mut dyn UpgradeSession) -> UpgradeResult {
     use tidb_bindinfo::binding::STATUS_BUILTIN;
-    use tidb_bindinfo::binding_utils::BUILTIN_PSEUDO_SQL_4_BIND_LOCK;
+    use tidb_bindinfo::binding_handle::BUILTIN_PSEUDO_SQL_4_BIND_LOCK;
     must_execute(
         s,
         r#"INSERT HIGH_PRIORITY INTO mysql.bind_info(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source)
@@ -857,7 +857,7 @@ fn upgrade_to_ver67(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver67_in_txn(s: &mut dyn UpgradeSession) -> UpgradeResult {
-    must_execute(s, tidb_bindinfo::binding_utils::LOCK_BIND_INFO_SQL, &[])?;
+    must_execute(s, tidb_bindinfo::binding_handle::LOCK_BIND_INFO_SQL, &[])?;
     let rows = s
         .execute_internal(
             "SELECT bind_sql, default_db, status, create_time, charset, collation, source

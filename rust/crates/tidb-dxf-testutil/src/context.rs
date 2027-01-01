@@ -52,19 +52,6 @@ struct Nodes {
     nodes: Vec<TidbNode>,
 }
 
-/// The server infos the scheduler managers would read; the nodes' exec IDs
-/// come from Go's `scheduler.MockServerInfo` instead
-/// (`mockTaskExecutorNodes`).
-struct NoServerInfo;
-
-impl tidb_dxf_scheduler::ServerInfoSource for NoServerInfo {
-    fn get_all_server_info(
-        &self,
-    ) -> Result<HashMap<String, tidb_domain_serverinfo::serverinfo::ServerInfo>, String> {
-        Err("the DXF test context mocks the task executor nodes".to_owned())
-    }
-}
-
 /// Go `TestDXFContext`.
 pub struct TestDxfContext {
     /// Go `Ctx`.
@@ -212,7 +199,6 @@ impl TestDxfContext {
             Arc::clone(&self.task_mgr) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
             id,
             node_resource(self.mock_cpu_num),
-            Arc::new(NoServerInfo),
         );
         sch_mgr.start();
         sch_mgr

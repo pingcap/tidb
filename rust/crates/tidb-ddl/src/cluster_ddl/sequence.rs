@@ -17,14 +17,14 @@
 //! `ActionAlterSequence` job; the owner applies either in one step.
 
 use super::create_table::{args_table, publish_new_object};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::{check_table_not_exists, finish_table_job, job_args, update_version_and_table_info};
 use super::*;
 use crate::executor::{ident_of, ExecutorStore};
 use crate::{CreateTableConfig, OnExist};
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateSequence`.
     pub(crate) fn create_sequence(&mut self, statement: &tidb_ast::CreateSequenceStmt) -> ExecutorResult {
         let (schema, name) = split_name(&statement.name, self.current_db)?;

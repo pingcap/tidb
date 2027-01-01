@@ -49,17 +49,17 @@ async fn source_lock_prewrite(
         .filter(|key| **key != primary)
         .cloned()
         .collect::<Vec<_>>();
-    let request = unistore::PrewriteRequest {
+    let request = kvrpcpb::PrewriteRequest {
         mutations: mutations
             .into_iter()
             .map(|(key, value)| match value {
-                Some(value) => unistore::TxnMutation::put(key, value),
-                None => unistore::TxnMutation::delete(key),
+                Some(value) => unistore::put_mutation(key, value),
+                None => unistore::delete_mutation(key),
             })
             .collect(),
-        primary: primary.clone(),
-        start_ts,
-        ttl,
+        primary_lock: primary.clone(),
+        start_version: start_ts,
+        lock_ttl: ttl,
         min_commit_ts,
         use_async_commit: async_commit,
         secondaries,
@@ -559,14 +559,14 @@ async fn source_go_integration_tests_lock_test_TestCheckTxnStatusNoWait() {
         .version();
     assert!(cluster
         .engine()
-        .prewrite(&unistore::PrewriteRequest {
-            mutations: vec![unistore::TxnMutation::put(
+        .prewrite(&kvrpcpb::PrewriteRequest {
+            mutations: vec![unistore::put_mutation(
                 secondary.clone(),
                 b"secondary".to_vec(),
             )],
-            primary: primary.clone(),
-            start_ts,
-            ttl: 100_000,
+            primary_lock: primary.clone(),
+            start_version: start_ts,
+            lock_ttl: 100_000,
             min_commit_ts,
             ..Default::default()
         })
@@ -596,14 +596,14 @@ async fn source_go_integration_tests_lock_test_TestCheckTxnStatusNoWait() {
     assert!(resolver.is_error_not_found(&missing_primary));
     assert!(cluster
         .engine()
-        .prewrite(&unistore::PrewriteRequest {
-            mutations: vec![unistore::TxnMutation::put(
+        .prewrite(&kvrpcpb::PrewriteRequest {
+            mutations: vec![unistore::put_mutation(
                 primary.clone(),
                 b"primary".to_vec(),
             )],
-            primary: primary.clone(),
-            start_ts,
-            ttl: 100_000,
+            primary_lock: primary.clone(),
+            start_version: start_ts,
+            lock_ttl: 100_000,
             min_commit_ts,
             ..Default::default()
         })
@@ -721,7 +721,7 @@ async fn source_go_integration_tests_lock_test_TestBatchResolveLocks() {
         .scan_locks(b"~lock/batch-resolve/", b"~lock/batch-resolve0", u64::MAX)
         .unwrap()
         .into_iter()
-        .map(source_proto_shared_lock)
+        .map(crate::mock::mocktikv::proto_lock_info)
         .collect::<Vec<_>>();
     assert_eq!(locks.len(), 4);
     let region = crate::pd::PdClient::region_for_key(&*pd, &Key::from(b"~lock/batch-resolve/k1".to_vec()))
@@ -761,11 +761,11 @@ async fn source_go_integration_tests_lock_test_TestZeroMinCommitTS() {
         .version();
     assert!(cluster
         .engine()
-        .prewrite(&unistore::PrewriteRequest {
-            mutations: vec![unistore::TxnMutation::put(key.clone(), b"value".to_vec())],
-            primary: key.clone(),
-            start_ts,
-            ttl: 1_000,
+        .prewrite(&kvrpcpb::PrewriteRequest {
+            mutations: vec![unistore::put_mutation(key.clone(), b"value".to_vec())],
+            primary_lock: key.clone(),
+            start_version: start_ts,
+            lock_ttl: 1_000,
             min_commit_ts: 0,
             ..Default::default()
         })
@@ -787,7 +787,7 @@ async fn source_go_integration_tests_lock_test_TestZeroMinCommitTS() {
         .unwrap();
     assert!(ttl > 0);
     assert_eq!(commit_ts, 0);
-    assert_eq!(action, unistore::Action::MinCommitTsPushed);
+    assert_eq!(action, kvrpcpb::Action::MinCommitTsPushed);
     cluster
         .engine()
         .rollback(std::slice::from_ref(&key), start_ts)
@@ -810,11 +810,11 @@ async fn source_lock_prepare_fallback_async_commit(
         .unwrap()
         .version();
     assert_eq!(
-        cluster.engine().prewrite(&unistore::PrewriteRequest {
-            mutations: vec![unistore::TxnMutation::put(primary.clone(), b"1".to_vec(),)],
-            primary: primary.clone(),
-            start_ts,
-            ttl: 0,
+        cluster.engine().prewrite(&kvrpcpb::PrewriteRequest {
+            mutations: vec![unistore::put_mutation(primary.clone(), b"1".to_vec(),)],
+            primary_lock: primary.clone(),
+            start_version: start_ts,
+            lock_ttl: 0,
             min_commit_ts,
             use_async_commit: true,
             secondaries: vec![secondary.clone()],
@@ -823,11 +823,11 @@ async fn source_lock_prepare_fallback_async_commit(
         vec![None]
     );
     assert_eq!(
-        cluster.engine().prewrite(&unistore::PrewriteRequest {
-            mutations: vec![unistore::TxnMutation::put(secondary.clone(), b"2".to_vec(),)],
-            primary: primary.clone(),
-            start_ts,
-            ttl: 0,
+        cluster.engine().prewrite(&kvrpcpb::PrewriteRequest {
+            mutations: vec![unistore::put_mutation(secondary.clone(), b"2".to_vec(),)],
+            primary_lock: primary.clone(),
+            start_version: start_ts,
+            lock_ttl: 0,
             min_commit_ts,
             use_async_commit: false,
             ..Default::default()
@@ -860,7 +860,7 @@ async fn source_go_integration_tests_lock_test_TestCheckLocksFallenBackFromAsync
         .engine()
         .check_txn_status_with_force_sync(&primary, start_ts, 0, u64::MAX, true, true, false)
         .unwrap();
-    assert_eq!(action, unistore::Action::TtlExpireRollback);
+    assert_eq!(action, kvrpcpb::Action::TtlExpireRollback);
 }
 
 #[test]
@@ -877,7 +877,7 @@ fn source_go_integration_tests_lock_test_TestResolveTxnFallenBackFromAsyncCommit
             tokio::time::sleep(Duration::from_millis(2)).await;
             let mut primary_end = primary.clone();
             primary_end.push(0);
-            let lock = source_proto_shared_lock(
+            let lock = crate::mock::mocktikv::proto_lock_info(
                 cluster
                     .engine()
                     .scan_locks(&primary, &primary_end, u64::MAX)
@@ -916,7 +916,7 @@ async fn source_go_integration_tests_lock_test_TestBatchResolveTxnFallenBackFrom
         .scan_locks(b"~lock/batch-fallback/", b"~lock/batch-fallback0", u64::MAX)
         .unwrap()
         .into_iter()
-        .map(source_proto_shared_lock)
+        .map(crate::mock::mocktikv::proto_lock_info)
         .collect::<Vec<_>>();
     let region = crate::pd::PdClient::region_for_key(&*pd, &Key::from(primary.clone()))
         .await
@@ -1008,7 +1008,7 @@ fn source_lock_info(
         .scan_locks(key, &end, u64::MAX)
         .unwrap();
     assert_eq!(locks.len(), 1, "expected one lock for {key:?}");
-    source_proto_shared_lock(locks.remove(0))
+    crate::mock::mocktikv::proto_lock_info(locks.remove(0))
 }
 
 #[tokio::test]
@@ -1391,20 +1391,20 @@ fn source_go_integration_tests_lock_with_tikv_test_TestPrewriteCheckForUpdateTS(
             let (_, conflicting_commit_ts) =
                 source_lock_put(&pd, failed_key.clone(), b"v2".to_vec()).await;
             assert!(conflicting_commit_ts > expected_for_update_ts);
-            let (errors, _) = cluster.engine().pessimistic_lock(&unistore::PessimisticLockRequest {
-                mutations: vec![unistore::TxnMutation {
-                    op: unistore::Op::PessimisticLock,
+            let (errors, _) = cluster.engine().pessimistic_lock(&kvrpcpb::PessimisticLockRequest {
+                mutations: vec![kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::PessimisticLock as i32,
                     key: failed_key.clone(),
                     value: Vec::new(),
-                    assertion: unistore::Assertion::None,
+                    assertion: kvrpcpb::Assertion::None as i32,
                 }],
-                primary: failed_key.clone(),
-                start_ts,
+                primary_lock: failed_key.clone(),
+                start_version: start_ts,
                 for_update_ts: conflicting_commit_ts,
-                ttl: 3_000,
+                lock_ttl: 3_000,
                 min_commit_ts: conflicting_commit_ts.saturating_add(1),
                 wait_timeout: 0,
-                wake_up_mode: unistore::PessimisticWakeUpMode::ForceLock,
+                wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock as i32,
                 ..Default::default()
             });
             assert_eq!(errors, [None]);
@@ -1486,20 +1486,20 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestCheckTxnStatusSentT
         .unwrap()
         .version();
     let lock_request = |keys: Vec<Vec<u8>>, primary: Vec<u8>| {
-        unistore::PessimisticLockRequest {
+        kvrpcpb::PessimisticLockRequest {
             mutations: keys
                 .into_iter()
-                .map(|key| unistore::TxnMutation {
-                    op: unistore::Op::PessimisticLock,
+                .map(|key| kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::PessimisticLock as i32,
                     key,
                     value: Vec::new(),
-                    assertion: unistore::Assertion::None,
+                    assertion: kvrpcpb::Assertion::None as i32,
                 })
                 .collect(),
-            primary,
-            start_ts,
+            primary_lock: primary,
+            start_version: start_ts,
             for_update_ts,
-            ttl: 3_000,
+            lock_ttl: 3_000,
             min_commit_ts: for_update_ts.saturating_add(1),
             wait_timeout: 0,
             ..Default::default()
@@ -1522,19 +1522,19 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestCheckTxnStatusSentT
         .all(|error| error.is_none()));
     assert!(cluster
         .engine()
-        .prewrite(&unistore::PrewriteRequest {
+        .prewrite(&kvrpcpb::PrewriteRequest {
             mutations: vec![
-                unistore::TxnMutation::put(key1.clone(), b"v1-1".to_vec()),
-                unistore::TxnMutation::put(key3.clone(), b"v3-1".to_vec()),
+                unistore::put_mutation(key1.clone(), b"v1-1".to_vec()),
+                unistore::put_mutation(key3.clone(), b"v3-1".to_vec()),
             ],
-            primary: key3.clone(),
-            start_ts,
-            ttl: 3_000,
+            primary_lock: key3.clone(),
+            start_version: start_ts,
+            lock_ttl: 3_000,
             for_update_ts,
             min_commit_ts: for_update_ts.saturating_add(1),
             pessimistic_actions: vec![
-                unistore::PessimisticAction::DoCheck,
-                unistore::PessimisticAction::DoCheck,
+                kvrpcpb::prewrite_request::PessimisticAction::DoPessimisticCheck as i32,
+                kvrpcpb::prewrite_request::PessimisticAction::DoPessimisticCheck as i32,
             ],
             ..Default::default()
         })
@@ -1587,17 +1587,17 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestBatchResolveLocks()
         assert_eq!(
             cluster
                 .engine()
-                .pessimistic_lock(&unistore::PessimisticLockRequest {
-                    mutations: vec![unistore::TxnMutation {
-                        op: unistore::Op::PessimisticLock,
+                .pessimistic_lock(&kvrpcpb::PessimisticLockRequest {
+                    mutations: vec![kvrpcpb::Mutation {
+                        op: kvrpcpb::Op::PessimisticLock as i32,
                         key: key.clone(),
                         value: Vec::new(),
-                        assertion: unistore::Assertion::None,
+                        assertion: kvrpcpb::Assertion::None as i32,
                     }],
-                    primary: key.clone(),
-                    start_ts,
+                    primary_lock: key.clone(),
+                    start_version: start_ts,
                     for_update_ts: start_ts,
-                    ttl: 10,
+                    lock_ttl: 10,
                     min_commit_ts: start_ts.saturating_add(1),
                     wait_timeout: 0,
                     ..Default::default()
@@ -1626,7 +1626,7 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestBatchResolveLocks()
         .scan_locks(b"~lock/tikv-batch/", b"~lock/tikv-batch0", u64::MAX)
         .unwrap()
         .into_iter()
-        .map(source_proto_shared_lock)
+        .map(crate::mock::mocktikv::proto_lock_info)
         .collect::<Vec<_>>();
     assert_eq!(locks.len(), 3);
     assert_eq!(
@@ -1677,21 +1677,21 @@ fn source_go_integration_tests_lock_with_tikv_test_TestPessimisticRollbackWithRe
             let pessimistic_keys = (0..pessimistic_count)
                 .map(|index| format!("{prefix}p{index:04}").into_bytes())
                 .collect::<Vec<_>>();
-            let (errors, _) = cluster.engine().pessimistic_lock(&unistore::PessimisticLockRequest {
+            let (errors, _) = cluster.engine().pessimistic_lock(&kvrpcpb::PessimisticLockRequest {
                 mutations: pessimistic_keys
                     .iter()
                     .cloned()
-                    .map(|key| unistore::TxnMutation {
-                        op: unistore::Op::PessimisticLock,
+                    .map(|key| kvrpcpb::Mutation {
+                        op: kvrpcpb::Op::PessimisticLock as i32,
                         key,
                         value: Vec::new(),
-                        assertion: unistore::Assertion::None,
+                        assertion: kvrpcpb::Assertion::None as i32,
                     })
                     .collect(),
-                primary: pessimistic_keys[0].clone(),
-                start_ts,
+                primary_lock: pessimistic_keys[0].clone(),
+                start_version: start_ts,
                 for_update_ts: start_ts,
-                ttl: 10,
+                lock_ttl: 10,
                 min_commit_ts: start_ts.saturating_add(1),
                 wait_timeout: 0,
                 ..Default::default()
@@ -1704,15 +1704,15 @@ fn source_go_integration_tests_lock_with_tikv_test_TestPessimisticRollbackWithRe
             if !prewrite_keys.is_empty() {
                 assert!(cluster
                     .engine()
-                    .prewrite(&unistore::PrewriteRequest {
+                    .prewrite(&kvrpcpb::PrewriteRequest {
                         mutations: prewrite_keys
                             .iter()
                             .cloned()
-                            .map(|key| unistore::TxnMutation::put(key, b"value".to_vec()))
+                            .map(|key| unistore::put_mutation(key, b"value".to_vec()))
                             .collect(),
-                        primary: prewrite_keys[0].clone(),
-                        start_ts,
-                        ttl: 10,
+                        primary_lock: prewrite_keys[0].clone(),
+                        start_version: start_ts,
+                        lock_ttl: 10,
                         min_commit_ts: start_ts.saturating_add(1),
                         ..Default::default()
                     })
@@ -1748,7 +1748,7 @@ fn source_go_integration_tests_lock_with_tikv_test_TestPessimisticRollbackWithRe
                 .scan_locks(prefix.as_bytes(), &end, u64::MAX)
                 .unwrap();
             assert_eq!(locks.len(), prewrite_count, "{case}");
-            assert!(locks.iter().all(|lock| lock.lock_type == unistore::Op::Put));
+            assert!(locks.iter().all(|lock| lock.lock_type() == kvrpcpb::Op::Put));
             if !prewrite_keys.is_empty() {
                 cluster
                     .engine()
@@ -1924,7 +1924,7 @@ async fn source_go_integration_tests_lock_test_TestResolveLockWithTiKVSideAsync(
             .scan_locks(prefix.as_bytes(), &end, u64::MAX)
             .unwrap()
             .into_iter()
-            .map(source_proto_shared_lock)
+            .map(crate::mock::mocktikv::proto_lock_info)
             .map(|mut lock| {
                 lock.txn_size = threshold.saturating_add(1);
                 lock

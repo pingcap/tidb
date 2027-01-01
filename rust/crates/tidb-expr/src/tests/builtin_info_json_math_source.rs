@@ -16,6 +16,8 @@
 //! `origin/master`, sorted by file path then line). Each test re-derives its
 //! intent from the Go source it exercises.
 
+use crate::testutil::new_function_with_mock_ctx;
+use crate::tests::builtin_math_misc_op_source::const_arg;
 use super::{chunk_e, e, eval_builtin_func};
 use crate::constant::{Constant, ParamMarker};
 use crate::expression::Expression;
@@ -69,22 +71,6 @@ fn uint_ft() -> FieldType {
 
 fn real_ft() -> FieldType {
     FieldType::new(FieldTypeCode::Double)
-}
-
-fn const_arg(datum: Datum) -> Expression {
-    let field_type = match &datum {
-        Datum::Null => FieldType::new(FieldTypeCode::Null),
-        Datum::Int(_) => int_ft(),
-        Datum::UInt(_) => uint_ft(),
-        Datum::Float32(_) | Datum::Real(_) => real_ft(),
-        Datum::String(_) | Datum::Bytes(_) => text_ft(),
-        Datum::Decimal(_) => FieldType::new(FieldTypeCode::NewDecimal),
-        Datum::Duration(_) => FieldType::new(FieldTypeCode::Duration),
-        Datum::Time(time) => FieldType::new(time.kind().into()),
-        Datum::Json(_) => FieldType::new(FieldTypeCode::Json),
-        other => panic!("no test mapping for {other:?}"),
-    };
-    Expression::Constant(crate::constant::Constant::new(datum, field_type))
 }
 
 fn eval_as(name: &str, args: Vec<Datum>, ret_type: FieldType, ctx: &impl Columns) -> Datum {
@@ -1487,7 +1473,7 @@ fn json_schema_valid() {
 #[test]
 fn json_schema_valid_cache() {
     let args = vec![const_arg(json_s("{}")), const_arg(json_s("{}"))];
-    let function = crate::new_function::new_function_base(&crate::NoColumns, "json_schema_valid", int_ft(), args).unwrap().into_scalar_function().unwrap();
+    let function = new_function_with_mock_ctx("json_schema_valid", args).into_scalar_function().unwrap();
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
     // Get the function and eval once, ensuring it is cached
     assert_eq!(function.eval(&NoColumns, empty.get_row(0)).unwrap(), Datum::Int(1));
@@ -1535,12 +1521,7 @@ fn json_schema_valid_cache_replaces_context_only_schema() {
 
     let mut schema = Constant::new(json_s(r#"{"type":"object"}"#), text_ft());
     schema.param_marker = Some(ParamMarker { order: 0 });
-    let function = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "json_schema_valid",
-        int_ft(),
-        vec![Expression::Constant(schema), const_arg(json_s("[]"))],
-    ).unwrap().into_scalar_function().unwrap();
+    let function = new_function_with_mock_ctx("json_schema_valid", vec![Expression::Constant(schema), const_arg(json_s("[]"))]).into_scalar_function().unwrap();
     let row = tidb_chunk::row::Row::empty();
     assert_eq!(
         function

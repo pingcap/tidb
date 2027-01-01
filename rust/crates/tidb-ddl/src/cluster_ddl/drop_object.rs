@@ -17,7 +17,7 @@
 //! owner steps through `onDropTableOrView`
 //! -- write-only, delete-only, gone -- leaving the rows to the delete range.
 
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::*;
 use crate::executor::{ident_of, ExecutorStore};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use tidb_infoschema::infoschema_errors::{
 };
 use tidb_terror::MysqlError;
 
-/// Go `objectType`: what [`Executor::drop_table_object`] drops.
+/// Go `objectType`: what [`StatementRun::drop_table_object`] drops.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjectType {
     /// Go `tableObject`.
@@ -44,7 +44,7 @@ pub(crate) enum ObjectType {
     MaterializedViewShadow,
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// The names a DROP statement writes, each under its schema or the
     /// current one.
     pub(crate) fn drop_targets(&self, paths: &[tidb_ast::NamePath]) -> ExecutorResult<Vec<(String, String)>> {
@@ -204,16 +204,15 @@ fn admin_check_table_before_drop(
     );
     let pool = sess_pool.ok_or_else(|| MysqlError::unknown("the DDL session pool has no sessions"))?;
     let session = tidb_ddl_session::PooledSession::get(pool).map_err(|error| MysqlError::unknown(error.to_string()))?;
+    use tidb_syssession::GetSessionVars as _;
     // Some features (e.g. partial index) don't support admin check with
     // `tidb_enable_fast_table_check = OFF`, so it is temporarily enabled in
     // the internal DDL session and restored afterward.
     let set_fast_table_check = |value: &str| {
-        let mut previous = Ok(String::new());
-        session.with_session_vars(&mut |vars| {
-            previous = vars
-                .set_system_var_with_old_state_as_ret(tidb_vardef::tidb_vars::TIDB_FAST_CHECK_TABLE, value.to_owned());
-        });
-        previous
+        session.session_vars(|vars| {
+            vars.set_system_var_with_old_state_as_ret(tidb_vardef::tidb_vars::TIDB_FAST_CHECK_TABLE, value.to_owned())
+        })
+        .map_err(|error| MysqlError::of_cause(error.as_ref()))
     };
     let checked = set_fast_table_check("ON").and_then(|previous| {
         let checked = session.session().execute(

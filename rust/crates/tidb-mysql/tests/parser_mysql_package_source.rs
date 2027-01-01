@@ -81,14 +81,18 @@ fn test_sql_mode() {
 }
 
 #[test]
-fn error_codes_resolve_to_the_original_catalog_entries() {
-    use tidb_mysql::errors::{entry_by_code, CATALOG};
+fn every_error_code_finds_its_message_and_state() {
+    use tidb_mysql::errors::{errname::MYSQL_ERR_NAME, message_by_code, mysql_state, DEFAULT_MYSQL_STATE, MYSQL_STATE};
 
-    for entry in CATALOG {
-        assert!(std::ptr::eq(entry_by_code(entry.code).unwrap(), entry));
+    for (code, message) in MYSQL_ERR_NAME {
+        assert_eq!(message_by_code(*code), Some(message));
+    }
+    for (code, state) in MYSQL_STATE {
+        assert_eq!(mysql_state(*code), *state);
     }
     for missing in [0, 999, 2500, u16::MAX] {
-        assert!(entry_by_code(missing).is_none());
+        assert!(message_by_code(missing).is_none());
+        assert_eq!(mysql_state(missing), DEFAULT_MYSQL_STATE);
     }
 }
 

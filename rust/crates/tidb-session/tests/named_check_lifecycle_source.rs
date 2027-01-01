@@ -5,7 +5,7 @@
 
 use tidb_session::Session;
 
-use crate::support::integer_rows_with_sql as rows;
+use crate::support::text_rows as rows;
 
 #[test]
 fn named_check_lifecycle() {

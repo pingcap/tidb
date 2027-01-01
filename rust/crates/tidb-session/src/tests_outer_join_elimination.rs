@@ -50,21 +50,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::cell_text;
+use crate::tests_support::{cell_text, sorted_rows};
 use crate::{Session, StmtResult};
-
-/// The rows of `sql`, sorted, `|`-joined per row -- the shape `gorun` prints.
-fn rows(session: &mut Session, sql: &str) -> Vec<String> {
-    let mut out = match session.run(sql).unwrap() {
-        StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| row.iter().map(cell_text).collect::<Vec<_>>().join("|"))
-            .collect::<Vec<_>>(),
-        other => panic!("expected rows from `{sql}`, got {other:?}"),
-    };
-    out.sort();
-    out
-}
 
 /// The base tables the plan for `sql` accesses, sorted and deduplicated.
 ///
@@ -141,14 +128,14 @@ fn a_unique_inner_key_drops_the_inner_table_and_keeps_every_row() {
     let mut session = eliminable_session();
     // gorun: RS:1|1;2|2;3|3, plan reads e1 only.
     let sql = "select e1.a, e1.b from e1 left outer join e2 on e1.a = e2.a";
-    assert_eq!(rows(&mut session, sql), ["1|1", "2|2", "3|3"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "2|2", "3|3"]);
     assert_eq!(tables_read(&mut session, sql), ["e1"]);
 
     // The `distinct` variant of the same statement: TiDB eliminates it on the
     // SAME ground -- `e2.a` is a PRIMARY KEY -- not on its duplicate-agnostic
     // one, which is why it closes here too.
     let sql = "select distinct e1.a, e1.b from e1 left outer join e2 on e1.a = e2.a";
-    assert_eq!(rows(&mut session, sql), ["1|1", "2|2", "3|3"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "2|2", "3|3"]);
     assert_eq!(tables_read(&mut session, sql), ["e1"]);
 }
 
@@ -159,14 +146,14 @@ fn a_nullable_unique_key_still_eliminates_and_a_null_safe_one_does_not() {
     // hold NULL in the unique column and `=` never matches them, so the
     // at-most-one-match guarantee survives the nullability.
     let sql = "select n1.a, n1.b from n1 left outer join n2 on n1.a = n2.a";
-    assert_eq!(rows(&mut session, sql), ["1|1", "2|3", "NULL|2"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "2|3", "NULL|2"]);
     assert_eq!(tables_read(&mut session, sql), ["n1"]);
 
     // gorun: RS:1|1;2|3;<nil>|2;<nil>|2 -- FOUR rows. `<=>` matches the outer
     // NULL against BOTH inner NULLs, so the join duplicates and the inner
     // table must stay.
     let sql = "select n1.a, n1.b from n1 left outer join n2 on n1.a <=> n2.a";
-    assert_eq!(rows(&mut session, sql), ["1|1", "2|3", "NULL|2", "NULL|2"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "2|3", "NULL|2", "NULL|2"]);
     assert_eq!(tables_read(&mut session, sql), ["n1", "n2"]);
 }
 
@@ -176,20 +163,20 @@ fn a_non_unique_or_partially_matched_key_keeps_the_join() {
     // gorun: RS:1|1;1|1;2|2;<nil>|3, plan reads d1 AND d2. `d1`'s row 1
     // matches both of `d2`'s `a = 1` rows.
     let sql = "select d1.a, d1.b from d1 left outer join d2 on d1.a = d2.a";
-    assert_eq!(rows(&mut session, sql), ["1|1", "1|1", "2|2", "NULL|3"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "1|1", "2|2", "NULL|3"]);
     assert_eq!(tables_read(&mut session, sql), ["d1", "d2"]);
 
     // gorun: RS:1|1;2|2;<nil>|3, plan reads u1 only -- BOTH parts of
     // `uk(a, b)` are join keys.
     let sql = "select u1.a, u1.b from u1 left outer join u2 on u1.a = u2.a and u1.b = u2.b";
-    assert_eq!(rows(&mut session, sql), ["1|1", "2|2", "NULL|3"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "2|2", "NULL|3"]);
     assert_eq!(tables_read(&mut session, sql), ["u1"]);
 
     // gorun: RS:1|1;1|1;2|2;<nil>|3, plan reads u1 AND u2 -- only the leading
     // part of `uk(a, b)` is a join key, so the prefix is not unique and the
     // outer row duplicates.
     let sql = "select u1.a, u1.b from u1 left outer join u2 on u1.a = u2.a";
-    assert_eq!(rows(&mut session, sql), ["1|1", "1|1", "2|2", "NULL|3"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "1|1", "2|2", "NULL|3"]);
     assert_eq!(tables_read(&mut session, sql), ["u1", "u2"]);
 }
 
@@ -198,13 +185,13 @@ fn a_referenced_inner_column_keeps_the_join() {
     let mut session = eliminable_session();
     // The select list names `e2.b`, so the inner side contributes a column.
     let sql = "select e1.a, e2.b from e1 left outer join e2 on e1.a = e2.a";
-    assert_eq!(rows(&mut session, sql), ["1|10", "2|NULL", "3|30"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|10", "2|NULL", "3|30"]);
     assert_eq!(tables_read(&mut session, sql), ["e1", "e2"]);
 
     // A `WHERE` over the inner side does too -- and it changes the answer,
     // which is what makes eliminating it a wrong plan rather than a slow one.
     let sql = "select e1.a, e1.b from e1 left outer join e2 on e1.a = e2.a where e2.b > 10";
-    assert_eq!(rows(&mut session, sql), ["3|3"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["3|3"]);
     assert_eq!(tables_read(&mut session, sql), ["e1", "e2"]);
 
     // `*` reads the inner side's whole width.
@@ -219,7 +206,7 @@ fn distinct_over_a_non_unique_key_eliminates_the_inner_table() {
     // duplicate-agnostic outer-join ground. DISTINCT removes the duplicates
     // the join would create, so the inner table is not observable.
     let sql = "select distinct d1.a, d1.b from d1 left outer join d2 on d1.a = d2.a";
-    assert_eq!(rows(&mut session, sql), ["1|1", "2|2", "NULL|3"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|1", "2|2", "NULL|3"]);
     assert_eq!(tables_read(&mut session, sql), ["d1"]);
 }
 
@@ -267,7 +254,7 @@ fn an_empty_inner_side_becomes_a_typed_null_projection() {
         session.run(sql).unwrap();
     }
     let sql = "select z1.a, z2.b from z1 left join z2 on false";
-    assert_eq!(rows(&mut session, sql), ["1|NULL", "2|NULL"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1|NULL", "2|NULL"]);
     assert_eq!(tables_read(&mut session, sql), ["z1"]);
 }
 
@@ -285,7 +272,7 @@ fn row_number_one_makes_the_inner_partition_unique() {
     let sql = "select t1.a from t1_window t1 use index(idx_a) left join \
         (select a, row_number() over(partition by a order by c desc) as rn from t2_window) t2 \
         on t1.a = t2.a and t2.rn = 1 where t1.a = 1";
-    assert_eq!(rows(&mut session, sql), ["1"]);
+    assert_eq!(sorted_rows(&mut session, sql), ["1"]);
     assert_eq!(tables_read(&mut session, sql), ["t1"]);
 }
 
@@ -314,7 +301,7 @@ fn an_uncorrelated_in_subquery_uses_tidbs_join_and_preserves_null_semantics() {
     // gorun: RS:1;3 -- `c1 = 2` is NOT selected: `2 in (1, NULL, 3, 3)` is
     // UNKNOWN, not true, and `c1 = 4` is not among the values at all.
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "select c1 from s1 where c1 in (select c2 from s2)"
         ),
@@ -329,7 +316,7 @@ fn an_uncorrelated_in_subquery_uses_tidbs_join_and_preserves_null_semantics() {
     );
     // gorun: RS: (no rows).
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "select c1 from s1 where c1 in (select c2 from s2 where c2 is null)"
         ),
@@ -338,7 +325,7 @@ fn an_uncorrelated_in_subquery_uses_tidbs_join_and_preserves_null_semantics() {
     session.run("delete from s2").unwrap();
     // gorun: RS: (no rows).
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "select c1 from s1 where c1 in (select c2 from s2)"
         ),
@@ -370,7 +357,7 @@ fn a_correlated_scalar_aggregate_answers_tidbs_rows_through_an_apply() {
     }
     // gorun: RS:1;1;1.
     assert_eq!(
-        rows(
+        sorted_rows(
             &mut session,
             "select (select count(1) k from t1 s where s.c1 = t1.c1 having k != 0) from t1"
         ),

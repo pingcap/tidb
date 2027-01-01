@@ -21,7 +21,7 @@
 //! PD + TiKV playground and read the committed rows back at the derived commit
 //! timestamp, which is the only way to show the derivation was correct.
 
-use crate::realtikv_fixture::CommitMutations;
+use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;

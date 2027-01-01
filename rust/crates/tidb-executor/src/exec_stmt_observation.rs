@@ -499,9 +499,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// statement's own domain's resource-group controller (its keyspace's).
     fn observed_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion;
     /// Borrowed variant of [`Self::observed_resource_group`] to avoid per-statement allocation.
-    fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Owned(self.observed_resource_group())
-    }
+    fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str>;
     /// The start timestamp of the transaction the statement ended, if it
     /// ended one.
     fn statement_ended_txn_start_ts(&self) -> Option<u64>;
@@ -533,9 +531,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// The user the statement summary records.
     fn summary_user(&self) -> String;
     /// Borrowed variant of [`Self::summary_user`] to avoid per-statement allocation.
-    fn summary_user_str(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Owned(self.summary_user())
-    }
+    fn summary_user_str(&self) -> std::borrow::Cow<'_, str>;
     /// The statement's published plan (Go `StmtCtx`'s plan fields).
     fn process_plan_info_cell(&self) -> &Arc<Mutex<crate::ProcessPlanInfo>>;
 
@@ -839,9 +835,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // Go `SQLCPUUsages.GetCPUUsages()`: every coprocessor
             // response's process time (`selectResult.updateCopRuntimeStats`)
             // and every point reader's (`PointGetExecutor.Close`).
-            cpu_usages: tidb_variable::slow_log::CpuUsages {
-                tikv_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tikv_cpu_time()).unwrap_or(0)),
-                tidb_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tidb_cpu_time()).unwrap_or(0)),
+            cpu_usages: tidb_ppcpuusage::CpuUsages {
+                tikv_cpu_time: self.sql_tikv_cpu_time(),
+                tidb_cpu_time: self.sql_tidb_cpu_time(),
             },
             storage_kv,
             storage_mpp,
@@ -994,10 +990,11 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             return;
         }
         let plan = cell
+            .published
             .plan
             .as_ref()
             .and_then(|plan| plan.get::<tidb_planner_core_operator_physicalop::PhysicalPlan>());
-        let coll = cell.runtime_stats_coll.as_ref().and_then(|coll| {
+        let coll = cell.published.runtime_stats_coll.as_ref().and_then(|coll| {
             coll.get::<tidb_execdetails::runtime_stats::RuntimeStatsColl>()
         });
         if let (Some(plan), Some(coll)) = (plan, coll) {
@@ -1522,14 +1519,28 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         start_ts: u64,
         is_continues_capture: bool,
     ) {
+        // Go `[]ast.StmtNode{stmtNode}`, an EXECUTE's being the prepared
+        // statement: the statement's original text either way.
+        let exec_stmt = match self.parse_plan_replayer_sql(&observation.source.text.to_string()) {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                tidb_logutil::with_category(&tidb_logutil::bg_logger(), "plan-replayer-capture").warn(
+                    "fail to find prepared ast for dumping plan replayer",
+                    &[
+                        tidb_log::Field::string("sqlDigest", key.sql_digest),
+                        tidb_log::Field::string("planDigest", key.plan_digest),
+                        tidb_logutil::zap_error(error),
+                    ],
+                );
+                return;
+            }
+        };
         self.send_task(tidb_domain::plan_replayer::PlanReplayerDumpTask {
             key,
             start_ts,
             session_bindings: self.session_binding_records(),
             session_vars: self.plan_replayer_session_vars(),
-            // Go `[]ast.StmtNode{stmtNode}`, an EXECUTE's being the prepared
-            // statement: the statement's original text either way.
-            exec_stmts: vec![observation.source.text.to_string()],
+            exec_stmts: vec![exec_stmt],
             // Go `getEncodedPlan(stmtCtx, false)`.
             encoded_plan: plan.plan_source.as_ref().map(tidb_stmtctx::PlanSource::render).unwrap_or_default().0,
             analyze: false,

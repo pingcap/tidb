@@ -111,7 +111,7 @@ impl Table {
 }
 
 /// Go `ChecksumStats`.
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ChecksumStats {
     /// Go `Crc64Xor`.
     pub crc64_xor: u64,

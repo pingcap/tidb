@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::quoted_string_integer_rows_with_sql as rows;
+use crate::support::quoted_rows as rows;
 
 #[test]
 fn default_bin_is_strict_and_ci_collation_relaxes() {

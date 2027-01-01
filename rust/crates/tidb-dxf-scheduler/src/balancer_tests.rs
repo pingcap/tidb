@@ -14,6 +14,7 @@
 
 //! Go `balancer_test.go`.
 
+use crate::slots::tests::slots;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,10 +30,6 @@ use crate::{NodeManager, Scheduler, SlotManager, TaskManager};
 
 fn st(id: i64, exec_id: &str, state: &SubtaskState) -> SubtaskBase {
     SubtaskBase { id, exec_id: exec_id.to_owned(), state: state.clone(), ..SubtaskBase::default() }
-}
-
-fn slots(entries: &[(&str, isize)]) -> HashMap<String, isize> {
-    entries.iter().map(|(id, n)| ((*id).to_owned(), *n)).collect()
 }
 
 fn strs(ids: &[&str]) -> Vec<String> {
@@ -624,7 +621,6 @@ fn test_balance_multiple_tasks() {
         Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
         "1",
         tidb_dxf::NODE_RESOURCE_FOR_TEST.clone(),
-        Arc::new(crate::mock::MockServerInfo::new(&[])),
     );
     manager.slot_mgr().update_capacity(16);
     let node = |id: &str| ManagedNode { id: id.to_owned(), ..ManagedNode::default() };
@@ -729,7 +725,6 @@ fn run_balance_with_tasks(
         Arc::clone(&mock_task_mgr) as Arc<dyn TaskManager>,
         "1",
         tidb_dxf::NODE_RESOURCE_FOR_TEST.clone(),
-        Arc::new(crate::mock::MockServerInfo::new(&[])),
     );
     manager.slot_mgr().update_capacity(capacity);
     manager

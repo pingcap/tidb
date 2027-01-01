@@ -16,16 +16,9 @@
 //! `GetSession` hooks) or refuses at WRITE time (its `Validation` hooks),
 //! rather than storing in the variable table.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{one, row_text};
 use crate::Session;
-
-fn one(session: &mut Session, sql: &str) -> String {
-    row_text(session.run(sql))
-        .into_iter()
-        .next()
-        .and_then(|row| row.into_iter().next())
-        .unwrap_or_default()
-}
+use crate::tests_support::mock_session_vars;
 
 /// Go `pkg/sessionctx/variable/sysvar_test.go::TestCollationServer`: the
 /// validation canonicalizes case, unknown names return 1273, and the session
@@ -988,18 +981,6 @@ fn session_plan_cache_capacity_follows_set() {
     assert_eq!(session.session_plan_cache_capacity(), 7);
     session.run("SET SESSION tidb_session_plan_cache_size = 9").unwrap();
     assert_eq!(session.session_plan_cache_capacity(), 9);
-}
-
-/// `SessionVars` over a fresh domain's GLOBAL tier (Go's
-/// `GlobalVarsAccessor`, with its scope checks and SetGlobal hooks), as a
-/// session installs it.
-fn mock_session_vars() -> tidb_variable::vars::SessionVars {
-    let mut vars = tidb_variable::vars::SessionVars::new();
-    vars.seed_from_globals(std::sync::Arc::new(
-        tidb_domain::global_sysvars::GlobalSysvars::new(),
-    ))
-    .expect("the domain's GLOBAL tier seeds a session");
-    vars
 }
 
 /// Go `StmtCtx.SetVarHintRestore`: a `SET_VAR` overlay ends with its

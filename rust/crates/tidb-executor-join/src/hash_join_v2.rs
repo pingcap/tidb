@@ -31,8 +31,8 @@ use tidb_driver_error::panic_recovery::{recover_and_log, recover_worker_panic};
 use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::{ExecutorRuntimeStatsSource, HashStateRuntimeStats, JoinedRowsRuntimeStats};
 use tidb_execdetails::RuntimeStats;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_expr::{expression::Expression, schema::Schema};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
+use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
 use tidb_goruntime::goroutine::GiveBack;
@@ -63,7 +63,7 @@ use crate::join_row_table::{RowTable, RowTableSegment};
 use crate::join_table_meta::{new_table_meta, JoinTableMeta};
 use tidb_planner_core_base::JoinType;
 use crate::outer_join_probe::OuterJoinProbe;
-use crate::row_table_builder::{BuildContext, BuildFilter, PartitionInfo, RowTableBuildError, RowTableBuilder};
+use crate::row_table_builder::{BuildContext, BuildFilter, BuildPartitions, RowTableBuildError, RowTableBuilder};
 use crate::tagged_ptr::TagPtrHelper;
 
 /// Go `memory.LabelForHashTableInHashJoinV2` (`util/memory/tracker.go:934`).
@@ -777,7 +777,7 @@ fn build_error(error: RowTableBuildError) -> ExecError {
 #[derive(Clone)]
 struct BuildWorkerRun {
     meta: Arc<JoinTableMeta>,
-    partition: PartitionInfo,
+    partition: BuildPartitions,
     key_serializer: Arc<JoinKeyColumns>,
     build_filter: Option<BuildFilter>,
     memory_tracker: Arc<Tracker>,
@@ -1504,7 +1504,7 @@ impl BuildState {
         shared: &HashJoinV2Shared<C>,
         input: BuildInput<'_>,
     ) -> Result<(), ExecError> {
-        let partition = PartitionInfo::new(shared.plan.concurrency);
+        let partition = BuildPartitions::new(shared.plan.concurrency);
         let mut context = BuildContext::new(&shared.meta, partition, &shared.build_keys);
         context.build_filter = shared.build_filter.as_ref();
         self.build.fetch_and_build_hash_table(input, &context, &shared.memory, Some(&mut self.spill))?;
@@ -1548,7 +1548,7 @@ type SharedBuildState = Arc<OnceLock<BuildState>>;
 
 /// Go `HashJoinV2Exec`.
 pub struct HashJoinV2Exec<C> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     plan: Arc<HashJoinV2Plan>,
     /// Go `Children`, left then right; lent to the goroutines that read them.
     children: [Option<Box<dyn Executor>>; 2],
@@ -1572,7 +1572,7 @@ pub struct HashJoinV2Exec<C> {
 impl<C> HashJoinV2Exec<C> {
     /// Go `buildHashJoinV2FromChildExecs`' `&HashJoinV2Exec{…}`.
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         plan: HashJoinV2Plan,
         left: Box<dyn Executor>,
         right: Box<dyn Executor>,
@@ -2219,24 +2219,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV2Exec<C> 
         self.close_owned()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 

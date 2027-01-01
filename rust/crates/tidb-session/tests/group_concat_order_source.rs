@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_rows_with_sql as rows;
+use crate::support::tagged_rows as rows;
 
 #[test]
 fn order_distinct_and_separator() {

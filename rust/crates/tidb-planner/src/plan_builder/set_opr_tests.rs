@@ -25,88 +25,26 @@
 //!
 //! What each group proves is named on the group.
 
+use super::test_catalog::{Harness, TestCatalog, bigint, column, find, operator_names, parse_query, varchar};
 use tidb_model::TableInfoHolder;
-use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{
     FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
 };
 use tidb_sessionctx::StmtContext;
 use tidb_intset::FastIntSet;
 
-use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceTable;
-use tidb_infoschema::table_source::SourceColumn;
 use super::set_opr::union_join_field_type;
 use super::PlanBuilder;
-use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_base::PlanError;
 
 // ***** the catalogue *****
-
-struct TestCatalog {
-    current_database: String,
-    tables: Vec<SourceTable>,
-}
-
-impl TableSource for TestCatalog {
-    fn current_database(&self) -> &str {
-        &self.current_database
-    }
-
-    fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable> {
-        self.tables.iter().find(|table| {
-            table.db_name.eq_ignore_ascii_case(db_name)
-                && table.table_name().eq_ignore_ascii_case(table_name)
-        })
-    }
-
-    fn database_exists(&self, db_name: &str) -> bool {
-        self.tables
-            .iter()
-            .any(|table| table.db_name.eq_ignore_ascii_case(db_name))
-    }
-}
-
-fn column(offset: usize, name: &str, ret_type: FieldType) -> SourceColumn {
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new({
-            let info = tidb_model::ColumnInfo {
-                id: offset as i64 + 1,
-                name: tidb_ast::CiString::new(name.to_owned()),
-                offset: (offset) as i64,
-                field_type: ret_type,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            info
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
-}
-
-fn bigint() -> FieldType {
-    let mut ft = FieldType::new(FieldTypeCode::LongLong);
-    ft.set_flen(20);
-    ft.set_decimal(0);
-    ft
-}
 
 fn unsigned_bigint(flen: i64) -> FieldType {
     let mut ft = bigint();
     ft.set_flen(flen);
     ft.add_flags(FieldTypeFlags::UNSIGNED);
-    ft
-}
-
-fn varchar(flen: i64) -> FieldType {
-    let mut ft = FieldType::new(FieldTypeCode::Varchar);
-    ft.set_flen(flen);
-    ft.set_decimal(UNSPECIFIED_LENGTH);
-    ft.set_charset_name("utf8mb4");
-    ft.set_collation_name("utf8mb4_bin");
     ft
 }
 
@@ -140,40 +78,6 @@ fn catalog() -> TestCatalog {
     }
 }
 
-struct Harness {
-    catalog: TestCatalog,
-    ctx: StmtContext,
-    plan_ids: PlanIdAllocator,
-    column_ids: ColumnIdAllocator,
-}
-
-impl Harness {
-    fn new() -> Self {
-        Self {
-            catalog: catalog(),
-            ctx: StmtContext::for_query(),
-            plan_ids: PlanIdAllocator::default(),
-            column_ids: ColumnIdAllocator::new(),
-        }
-    }
-
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
-        PlanBuilder::new(
-            &self.catalog,
-            &self.ctx,
-            &self.plan_ids,
-            &self.column_ids,
-        )
-    }
-}
-
-fn parse_query(sql: &str) -> QueryStmt {
-    match tidb_parser::parse(sql).expect("the seam's SQL parses") {
-        Stmt::Query(query) => query.into_inner(),
-        other => panic!("expected a query, got {other:?}"),
-    }
-}
-
 fn build_in(
     builder: &mut PlanBuilder<'_, TestCatalog>,
     sql: &str,
@@ -183,35 +87,19 @@ fn build_in(
 }
 
 fn build(sql: &str) -> LogicalPlan {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     build_in(&mut builder, sql)
         .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()))
 }
 
 fn build_err(sql: &str) -> String {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     match build_in(&mut builder, sql) {
         Ok(_) => panic!("{sql} should have been refused"),
         Err(error) => error.message().to_owned(),
     }
-}
-
-/// The first operator of the given kind on the way down from the root.
-fn find<'a>(plan: &'a LogicalPlan, tp: &str) -> Option<&'a LogicalPlan> {
-    if plan.tp() == tp {
-        return Some(plan);
-    }
-    plan.children().iter().find_map(|child| find(child, tp))
-}
-
-fn operator_names(plan: &LogicalPlan) -> Vec<String> {
-    let mut names = vec![plan.tp().to_owned()];
-    for child in plan.children() {
-        names.extend(operator_names(child));
-    }
-    names
 }
 
 // ***** UNION vs UNION ALL: the de-duplication SHAPE *****
@@ -741,7 +629,7 @@ fn test_no_sequence_is_built_unless_mpp_shared_cte_execution_is_on() {
     let plan = build(sql);
     assert!(!operator_names(&plan).iter().any(|tp| tp == "Sequence"));
 
-    let mut harness = Harness::new();
+    let mut harness = Harness::new(catalog());
     harness.ctx = StmtContext::for_query().with_vars(|vars| vars.enable_mpp_shared_cte_execution = true);
     let mut builder = harness.builder();
     let plan = build_in(&mut builder, sql).expect("the sequence form builds");

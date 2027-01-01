@@ -612,21 +612,12 @@ crate::visitable!(struct ForeignKeyConstraintDefinition {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests_ddl_package_source::named_part;
     use super::*;
     use crate::{
         AlterTableAction, AlterTableStmt, CreateIndexStmt, CreateTableStmt, TemporaryKeyword,
         IndexPart, TableConstraint,
     };
-
-    fn column(name: &str) -> IndexPart {
-        IndexPart::Column {
-            qualifier: Default::default(),
-            name: name.to_string(),
-            prefix_len: None,
-            desc: false,
-            parsers: Vec::new(),
-        }
-    }
 
     fn restore_create_index(stmt: CreateIndexStmt) -> String {
         let mut out = String::new();
@@ -736,7 +727,7 @@ mod tests {
             if_not_exists: false,
             name: "ident".to_string(),
             table: crate::name_path(["d_n", "t_n"]),
-            parts: vec![column("ident"), column("ident")],
+            parts: vec![named_part("ident"), named_part("ident")],
             options: IndexOptions {
                 index_type: Some(IndexType::HASH),
                 ..IndexOptions::default()
@@ -785,7 +776,7 @@ mod tests {
             if_not_exists: false,
             name: "i".to_string(),
             table: crate::name_path(["t"]),
-            parts: vec![column("a")],
+            parts: vec![named_part("a")],
             options: IndexOptions {
                 add_columnar_replica_on_demand: 1,
                 ..IndexOptions::default()
@@ -803,7 +794,7 @@ mod tests {
             if_not_exists: false,
             name: "idx".to_string(),
             table: crate::name_path(["t"]),
-            parts: vec![column("a")],
+            parts: vec![named_part("a")],
             options: IndexOptions::default(),
             online: IndexOnlineDdl {
                 algorithm: AlgorithmType::Inplace,
@@ -824,7 +815,7 @@ mod tests {
             if_not_exists: true,
             name: Some("full_id".to_string()),
             is_empty_index: false,
-            parts: vec![column("parent_id")],
+            parts: vec![named_part("parent_id")],
             options: IndexOptions::default(),
         };
         assert_eq!(fulltext.restore(), "FULLTEXT `full_id`(`parent_id`)");
@@ -834,7 +825,7 @@ mod tests {
             if_not_exists: false,
             name: None,
             is_empty_index: false,
-            parts: vec![column("id")],
+            parts: vec![named_part("id")],
             options: IndexOptions {
                 key_block_size: Some(32),
                 index_type: Some(IndexType::HASH),
@@ -852,7 +843,7 @@ mod tests {
             if_not_exists: false,
             name: None,
             is_empty_index: false,
-            parts: vec![column("a")],
+            parts: vec![named_part("a")],
             options: IndexOptions {
                 add_columnar_replica_on_demand: 1,
                 ..IndexOptions::default()
@@ -874,7 +865,7 @@ mod tests {
                     desc: false,
                     parsers: Vec::new(),
                 },
-                column("hello"),
+                named_part("hello"),
             ],
             reference: ReferenceDef {
                 table: Some(crate::name_path(["parent"])),
@@ -905,7 +896,7 @@ mod tests {
             if_not_exists: false,
             name: Some("full_id".to_string()),
             is_empty_index: false,
-            parts: vec![column("parent_id")],
+            parts: vec![named_part("parent_id")],
             options: IndexOptions::default(),
         }));
         assert_eq!(
@@ -926,7 +917,7 @@ mod tests {
                 }],
                 reference: ReferenceDef {
                     table: Some(crate::name_path(["parent"])),
-                    parts: Some(vec![column("id")]),
+                    parts: Some(vec![named_part("id")]),
                     match_type: MatchType::Simple,
                     on_delete: Some(ReferOptionType::Cascade),
                     on_update: None,
@@ -949,7 +940,7 @@ mod tests {
                     if_not_exists: true,
                     name: Some("c_idx".to_string()),
                     is_empty_index: false,
-                    parts: vec![column("a")],
+                    parts: vec![named_part("a")],
                     options: IndexOptions {
                         index_type: Some(IndexType::INVERTED),
                         comment: Some("a".to_string()),
@@ -959,10 +950,10 @@ mod tests {
                 AlterTableAction::AddForeignKey(ForeignKeyConstraintDefinition {
                     name: Some("fk".to_string()),
                     if_not_exists: true,
-                    parts: vec![column("a")],
+                    parts: vec![named_part("a")],
                     reference: ReferenceDef {
                         table: Some(crate::name_path(["p"])),
-                        parts: Some(vec![column("id")]),
+                        parts: Some(vec![named_part("id")]),
                         match_type: MatchType::None,
                         on_delete: None,
                         on_update: Some(ReferOptionType::SetNull),

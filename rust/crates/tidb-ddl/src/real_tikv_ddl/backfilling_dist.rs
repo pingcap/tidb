@@ -135,21 +135,15 @@ struct BackfillScheduler<S: StoreClient> {
     meta: RwLock<Option<BackfillTaskMeta>>,
 }
 impl<S: StoreClient> Scheduler for BackfillScheduler<S> {
+    fn base(&self) -> &BaseScheduler {
+        &self.base
+    }
     fn init(&self) -> Result<(), Error> {
         self.base.init()?;
         let meta =
             serde_json::from_slice(&self.base.get_task().meta).map_err(|e| Arc::new(e) as Error)?;
         *self.meta.write().unwrap() = Some(meta);
         Ok(())
-    }
-    fn schedule_task(&self) {
-        self.base.schedule_task();
-    }
-    fn close(&self) {
-        self.base.close();
-    }
-    fn get_task(&self) -> Arc<Task> {
-        self.base.get_task()
     }
 }
 impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
@@ -802,7 +796,7 @@ fn task_indexes(table: &tidb_model::TableInfo, meta: &BackfillTaskMeta) -> Vec<t
 }
 
 /// Go `mergeSortExecutor`.
-struct MergeSortStepExecutor<S: StoreClient> {
+struct MergeSortExecutor<S: StoreClient> {
     info: FrameworkInfoSlot,
     ddl: Arc<BackfillDdl<S>>,
     table: tidb_model::TableInfo,
@@ -813,13 +807,13 @@ struct MergeSortStepExecutor<S: StoreClient> {
     merge_op: Mutex<Option<Arc<tidb_ingestor_globalsort::MergeOperator>>>,
 }
 
-impl<S: StoreClient> StepExecFrameworkInfo for MergeSortStepExecutor<S> {
+impl<S: StoreClient> StepExecFrameworkInfo for MergeSortExecutor<S> {
     fn framework_info_slot(&self) -> &FrameworkInfoSlot {
         &self.info
     }
 }
 
-impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
+impl<S: StoreClient> StepExecutor for MergeSortExecutor<S> {
     fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("merge sort executor init subtask exec env", &[]);
         Ok(())
@@ -889,10 +883,6 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
 
     fn cleanup(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("merge cleanup subtask exec env", &[]);
-        Ok(())
-    }
-
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> tidb_dxf_execute::Result<()> {
         Ok(())
     }
 
@@ -1428,31 +1418,13 @@ struct BackfillDistExecutor<S: StoreClient> {
     meta: RwLock<Option<BackfillTaskMeta>>,
 }
 impl<S: StoreClient> TaskExecutor for BackfillDistExecutor<S> {
+    fn base(&self) -> &BaseTaskExecutor {
+        &self.base
+    }
     fn init(&self, ctx: &Context) -> Result<(), Error> {
         self.base.init(ctx)?;
         *self.meta.write().unwrap() = Some(execution_meta(&self.task.meta)?);
         Ok(())
-    }
-    fn run(&self) {
-        self.base.run();
-    }
-    fn get_task_base(&self) -> TaskBase {
-        self.base.get_task_base()
-    }
-    fn cancel_running_subtask(&self) {
-        self.base.cancel_running_subtask();
-    }
-    fn cancel(&self) {
-        self.base.cancel();
-    }
-    fn drain(&self) {
-        self.base.drain();
-    }
-    fn close(&self) {
-        self.base.close();
-    }
-    fn is_retryable_error(&self, e: &(dyn std::error::Error + 'static)) -> bool {
-        tidb_dxf_taskexecutor::Extension::is_retryable_error(self, e)
     }
 }
 impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S> {
@@ -1498,7 +1470,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                 summary: Arc::new(SubtaskSummary::default()),
                 total_rows: AtomicI64::new(0),
             })),
-            BACKFILL_STEP_MERGE_SORT => Ok(Arc::new(MergeSortStepExecutor {
+            BACKFILL_STEP_MERGE_SORT => Ok(Arc::new(MergeSortExecutor {
                 info: FrameworkInfoSlot::default(),
                 ddl,
                 indexes: task_indexes(&table, &meta),

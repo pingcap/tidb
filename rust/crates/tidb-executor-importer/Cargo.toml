@@ -8,10 +8,10 @@ repository.workspace = true
 description = "Go pkg/executor/importer: IMPORT INTO's plan, controller, data-file discovery and table import (Rust rewrite)."
 
 [dependencies]
+tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
-utf8_iter = "1"
 tidb-ast = { path = "../tidb-ast" }
 tidb-br = { path = "../tidb-br" }
 tidb-cdcutil = { path = "../tidb-cdcutil" }
@@ -21,7 +21,6 @@ tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-dumpformat-parquetfile = { path = "../tidb-dumpformat-parquetfile" }
 tidb-dxf = { path = "../tidb-dxf" }
@@ -94,14 +93,17 @@ tidb-ddl-serverstate = { path = "../tidb-ddl-serverstate", features = ["failpoin
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["failpoints", "mock"] }
-tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
+tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpoints"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
+tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
@@ -122,8 +124,10 @@ tidb-sessmgr = { path = "../tidb-sessmgr", features = ["test-util"] }
 tidb-set = { path = "../tidb-set", features = ["failpoints", "intest"] }
 tidb-sli = { path = "../tidb-sli", features = ["failpoints"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }
+tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn", features = ["test-util"] }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-systimemon = { path = "../tidb-systimemon", features = ["intest"] }
 tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }

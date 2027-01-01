@@ -536,7 +536,6 @@ pub struct Session {
     /// every user and its announcement to every node of the cluster after
     /// FLUSH PRIVILEGES. `None` for a session with no domain, which reloads
     /// its own registry.
-    privilege_change_notifier: Option<Arc<dyn Fn() -> Result<(), DriverError> + Send + Sync>>,
     /// The users an account executor named to Go's `NotifyUpdatePrivilege`
     /// while its system session's transaction is open; notified once it
     /// commits.
@@ -569,18 +568,10 @@ pub struct Session {
     /// statement tracker after execution; this slot lets the result keep the
     /// same tracker the executor used.
     statement_result_authority: std::cell::RefCell<Option<ResultMaterializationAuthority>>,
-    /// Go `digestKey := normalizedSQL` (`session.go`, the arbitrator
-    /// registration): the current statement's normalized text, which keys
-    /// the memory arbitrator's digest profile so a repeat of the same
-    /// statement reserves its previous peak up front. It uses ordinary
-    /// normalization of the original SQL, including for cached point reads;
-    /// no AST restoration or binding-specific database qualification is needed.
-    /// It is computed only while the arbitrator is enabled.
-    current_sql_digest_key: String,
-    /// The running statement's normalized text, computed once at statement
-    /// start with its digest (Go `StatementContext.SQLDigest`) and consumed by the
-    /// memory arbitration key; `None` when arbitration is off.
-    statement_normalized_sql: Option<String>,
+    /// Go `ExecuteStmt`'s `digestID`: the memory arbitrator's profile of the
+    /// current statement, by which a repeat of it reserves its previous peak
+    /// up front. It is computed only while the arbitrator is enabled.
+    mem_arbitrator_digest_id: u64,
     statement_observation: Option<tidb_executor::exec_stmt_observation::StatementObservation>,
     /// Whether the running statement's record set was detached for a lazy
     /// cursor (Go `execStmtResult.TryDetach`): only its `finishStmt` runs,
@@ -814,8 +805,6 @@ pub struct Session {
     /// `tryLockMDLAndUpdateSchemaIfNecessary` reads a changed table from.
     /// Absent on a tier whose catalog is not a cluster's.
     latest_info_schema: Option<std::sync::Arc<dyn LatestInfoSchema>>,
-    /// Go `executor.TakeSnapshot`, which the workload repository installs.
-    take_snapshot: Option<tidb_executor::admin::TakeSnapshot>,
     /// Go Domain's node-global index-usage collector, read by
     /// `information_schema.TIDB_INDEX_USAGE`.
     index_usage_collector: Arc<tidb_stats_handle_usage_indexusage::Collector>,
@@ -1058,13 +1047,11 @@ pub struct Session {
     prepared_params: Option<Arc<[Datum]>>,
     /// Go's `sessionBindingHandle` (`pkg/bindinfo/session_handle.go`): the
     /// SQL bindings created with `CREATE [SESSION] BINDING`. Session-scoped
-    /// and unshared. Cluster GLOBAL bindings use the node cache below.
+    /// and unshared.
     session_bindings: binding::SessionBindings,
-    /// Where Go's global binding handle comes from (see
-    /// [`crate::binding_arm::GlobalBindingSource`]).
-    global_binding_source: crate::binding_arm::GlobalBindingSource,
-    /// Independent transaction owner for cluster global-binding commands.
-    global_binding_writer: Option<Arc<dyn crate::binding_arm::GlobalBindingWriter>>,
+    /// Go `domain.GetDomain(sctx).BindingHandle()`, read at each use: empty
+    /// while the domain starts, when no global binding matches.
+    global_binding_slot: tidb_domain_core::domain::BindingHandleSlot,
     /// Go's `DefaultExprPushDownBlacklist` and
     /// `DefaultDisabledLogicalRulesList`, published by `ADMIN RELOAD` and
     /// empty until then -- so an `INSERT` into `mysql.expr_pushdown_blacklist`
@@ -1219,7 +1206,6 @@ impl Session {
             from_remote: false,
             domain_services: None,
             bound_analyze_stats_handle: None,
-            privilege_change_notifier: None,
             pending_privilege_users: None,
             context_values: HashMap::new(),
             executor_first_run_breakpoint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1232,8 +1218,7 @@ impl Session {
                 0,
             ),
             statement_result_authority: std::cell::RefCell::new(None),
-            current_sql_digest_key: String::new(),
-            statement_normalized_sql: None,
+            mem_arbitrator_digest_id: tidb_memory::INVALID_DIGEST_ID,
             statement_observation: None,
             statement_detached: false,
             statement_is_staleness: false,
@@ -1314,7 +1299,6 @@ impl Session {
             server_id_getter: Arc::new(|| tidb_globalconn::SERVER_ID_FOR_STANDALONE),
             cluster_schema_version: None,
             latest_info_schema: None,
-            take_snapshot: None,
             index_usage_collector: Arc::new(tidb_stats_handle_usage_indexusage::Collector::new()),
             session_index_usage_collector: None,
             data_lock_waits: None,
@@ -1390,8 +1374,7 @@ impl Session {
             protocol_session_states: Default::default(),
             prepared_params: None,
             session_bindings: binding::SessionBindings::default(),
-            global_binding_source: crate::binding_arm::GlobalBindingSource::Storage,
-            global_binding_writer: None,
+            global_binding_slot: Default::default(),
             pushdown_blacklists: blacklist::PushdownBlacklists::default(),
             client_local_file_reader: None,
             stmt_ctx_shared: Arc::default(),
@@ -1542,7 +1525,6 @@ mod tiflash_cluster;
 mod execute_prepared;
 mod field_list;
 mod prepare_build;
-pub use binding_arm::GlobalBindingWriter;
 use tidb_executor::blacklist;
 /// Go `pkg/testkit` for this crate's tests and its integration suites.
 #[cfg(any(test, feature = "testkit"))]
@@ -1550,10 +1532,8 @@ pub mod testkit;
 pub mod bootstrap;
 mod classify;
 pub mod session_errors;
-mod ddl_jobs;
 pub mod ddl_service;
 pub mod domain_services;
-pub mod stored_state_service;
 pub mod analyze_service;
 mod import_into;
 pub mod import_query;
@@ -1629,18 +1609,12 @@ pub trait LatestInfoSchema: Send + Sync {
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
 
     /// The latest schema's version.
-    fn schema_meta_version(&self) -> i64 {
-        self.latest().schema_meta_version()
-    }
+    fn schema_meta_version(&self) -> i64;
 
     /// The latest schema's version while its names resolve as in `image`.
-    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
-        self.latest().version_of_image(image)
-    }
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64>;
     /// Lends the index view of [`Self::latest`].
-    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
-        read(self.latest().latest_index_schema());
-    }
+    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>));
     /// Go `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(.., dbID, info), info)`.
     ///
     /// # Errors
@@ -1942,6 +1916,7 @@ impl Session {
         // the statement was found to use is bound before planning. One only
         // the planner reaches has not been refreshed: at 0 it holds back
         // every DDL, and the next statement that names it refreshes it.
+        let takes_mdl = self.takes_mdl();
         let refreshes = self.latest_info_schema_for_mdl().is_some();
         let sink = self.mdl_related_tables.clone()?;
         let locked = self.mdl_statement_tables.clone();
@@ -1951,6 +1926,12 @@ impl Session {
             .as_ref()
             .map(tidb_sessmgr::ProcessGuard::transaction_updater);
         Some(std::sync::Arc::new(move |table_id: i64| {
+            if !takes_mdl {
+                if let Some(process) = &process {
+                    process.transaction_related_table(table_id);
+                }
+                return;
+            }
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
             if mode.skips_lock(|| is_ddl_system_table_id(table_id), || sink.related_table(table_id).is_some(), |read_only| {
@@ -1969,13 +1950,16 @@ impl Session {
     }
 
     /// The latest schema Go `tryLockMDLAndUpdateSchemaIfNecessary` refreshes
-    /// a table from, past its early returns: no MDL, a `tidb_snapshot`
-    /// schema, a staleness transaction.
+    /// a table from, past its early returns ([`Self::takes_mdl`]).
     pub(crate) fn latest_info_schema_for_mdl(&self) -> Option<&std::sync::Arc<dyn LatestInfoSchema>> {
-        self.latest_info_schema
-            .as_ref()
-            .filter(|_| tidb_vardef::is_mdl_enabled(false))
-            .filter(|_| self.reads_current_schema())
+        self.latest_info_schema.as_ref().filter(|_| self.takes_mdl())
+    }
+
+    /// Whether the transaction's tables take the metadata lock: Go
+    /// `TxnCtx.EnableMDL`, and neither a `tidb_snapshot` schema nor a
+    /// staleness transaction.
+    pub(crate) fn takes_mdl(&self) -> bool {
+        self.txn_writes.enable_mdl() && self.reads_current_schema()
     }
 
     /// Go's `SnapshotInfoschema == nil && !TxnCtx.IsStaleness`.
@@ -2086,12 +2070,6 @@ impl Session {
         source: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     ) {
         self.cluster_schema_version = Some(source);
-    }
-
-    /// Binds Go `executor.TakeSnapshot`, which `ADMIN CREATE WORKLOAD
-    /// SNAPSHOT` runs.
-    pub fn set_take_snapshot(&mut self, take_snapshot: tidb_executor::admin::TakeSnapshot) {
-        self.take_snapshot = Some(take_snapshot);
     }
 
     /// Installs the Domain-owned index-usage collector shared by every
@@ -2441,8 +2419,8 @@ impl Session {
             .process_plan_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cell.plan.is_none() {
-            cell.explain_marker = true;
+        if cell.published.plan.is_none() {
+            cell.published.explain_marker = true;
         }
     }
 
@@ -2465,7 +2443,7 @@ impl Session {
                 .process_plan_info
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cell.brief_binary_plan = cell.brief_binary_plan.re_encoded(source);
+            cell.published.brief_binary_plan = cell.published.brief_binary_plan.re_encoded(source);
         }
     }
 
@@ -3008,7 +2986,7 @@ impl Session {
 
     /// Go `dom.DDL()` of this session's mock store.
     #[doc(hidden)]
-    pub fn ddl_for_test(&self) -> Arc<dyn tidb_ddl::worker::ClusterDdl> {
+    pub fn ddl_for_test(&self) -> Arc<dyn tidb_ddl::Ddl> {
         self.node().ddl()
     }
 
@@ -3197,13 +3175,13 @@ impl Session {
     /// keeps its own because it is being retried.
     fn new_stmt_ctx(&mut self, sql: &str) -> bool {
         self.reset_for_retry();
+        self.vars.stmt_ctx_task_id = tidb_stmtctx::allocate_task_id();
         if std::mem::take(&mut self.retrying_statement) {
             self.statement_message.clear();
             self.statement_affected_rows = 0;
             return false;
         }
         self.mdl_tables_recorded_by_plan_cache = false;
-        self.vars.stmt_ctx_task_id += 1;
         // The new `StmtCtx` below starts with no warnings: any the stash
         // still holds belong to an earlier statement, maybe another session's.
         drop(tidb_context::fold_warnings::take_fold_warnings());
@@ -3247,7 +3225,8 @@ impl Session {
         self.begin_text_statement_boundary(stmt);
     }
 
-    /// Go `StmtCtx.TaskID`: another one once a statement has begun.
+    /// Go `StmtCtx.TaskID`: another one once a statement has begun or is
+    /// executed again.
     #[must_use]
     pub const fn stmt_ctx_task_id(&self) -> u64 {
         self.vars.stmt_ctx_task_id
@@ -3350,23 +3329,11 @@ impl Session {
         // than in one front end's command loop.
         // The process registry reuses the server-held PREPARE digest, and
         // normalizes ordinary statements only when it publishes a new one.
-        // Materialize normalized SQL here only when memory arbitration needs
-        // the text as well; pass its digest through to avoid a second hash.
-        let arbitrated = self.session_memory.arbitrator_enabled();
         let observation = self.current_statement_observation_identity(sql);
         // Go publishes `stmtNode.Text()` (`SetProcessInfo`).
         let text = self.statement_text(sql);
-        let normalized = arbitrated.then(|| {
-            observation.map_or_else(
-                || normalize_statement_digest(&text),
-                |(normalized, digest)| (normalized.to_owned(), digest.clone()),
-            )
-        });
         if let Some(guard) = &self.process {
-            let digest = normalized
-                .as_ref()
-                .map(|(_, digest)| digest.shared_str())
-                .or_else(|| observation.map(|(_, digest)| digest.shared_str()));
+            let digest = observation.map(|(_, digest)| digest.shared_str());
             // Go reads these off typed `SessionVars` fields; the snapshot is
             // their parsed form, refreshed only when the variable table
             // changes, so a statement start does not re-parse five values.
@@ -3387,11 +3354,6 @@ impl Session {
                 },
             );
         }
-        self.statement_normalized_sql = if arbitrated {
-            normalized.map(|(text, _)| text)
-        } else {
-            None
-        };
     }
 
     /// Go `SessionVars.MemDBFootprint`: the transaction buffer's memory tracker.
@@ -3714,15 +3676,7 @@ mod session_source_tests {
             3
         );
 
-        struct Recorder;
-        impl tidb_memory::RecordMemState for Recorder {
-            fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-            fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
+        use tidb_memory::NoRecorder;
         let mut session = Session::new();
         session
             .run("CREATE TABLE t (id BIGINT PRIMARY KEY)")
@@ -3732,18 +3686,18 @@ mod session_source_tests {
         session
             .run("SET tidb_mem_arbitrator_wait_averse='nolimit'")
             .unwrap();
-        let arbitrator = tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(Recorder));
+        let arbitrator = tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoRecorder));
         arbitrator.set_work_mode(tidb_memory::ArbitratorWorkMode::Standard);
         session.set_mem_arbitrator(arbitrator.clone());
+        let digest_id = |sql: &str, db: &str| {
+            crate::dispatch::build_mem_arbitrator_digest_id(&tidb_parser::normalize_digest(sql).0, db)
+        };
         for sql in [
             "SELECT id FROM t WHERE id IN (1, 2)",
             "SELECT /* comment */ id AS n FROM t WHERE id = 1",
         ] {
             session.run(sql).unwrap();
-            assert_eq!(
-                session.current_sql_digest_key,
-                tidb_parser::normalize_digest(sql).0
-            );
+            assert_eq!(session.mem_arbitrator_digest_id, digest_id(sql, "test"));
         }
         // An EXECUTE's key is its prepared statement's digest.
         let sql = "SELECT id FROM t WHERE id = ?";
@@ -3751,13 +3705,16 @@ mod session_source_tests {
         session.run("SET @id = 1").unwrap();
         session.run("SELECT 7").unwrap();
         session.run("EXECUTE s USING @id").unwrap();
-        assert_eq!(
-            session.current_sql_digest_key,
-            tidb_parser::normalize_digest(sql).0
-        );
+        assert_eq!(session.mem_arbitrator_digest_id, digest_id(sql, "test"));
+        // Another database's statement of the same text has its own profile.
+        session.run("CREATE DATABASE Other").unwrap();
+        session.run("USE Other").unwrap();
+        session.run("SELECT 1").unwrap();
+        assert_eq!(session.mem_arbitrator_digest_id, digest_id("SELECT 1", "other"));
+        assert_ne!(session.mem_arbitrator_digest_id, digest_id("SELECT 1", "test"));
         arbitrator.set_work_mode(tidb_memory::ArbitratorWorkMode::Disable);
         session.run("SELECT 2").unwrap();
-        assert!(session.current_sql_digest_key.is_empty());
+        assert_eq!(session.mem_arbitrator_digest_id, tidb_memory::INVALID_DIGEST_ID);
     }
 
     #[test]
@@ -3794,7 +3751,7 @@ mod session_source_tests {
     }
 }
 
-mod tests_stored_state_service;
+mod tests_analyze_service;
 pub mod mysql_bootstrap;
 pub mod upgrade_def;
 pub mod upgrade_run;
@@ -3802,7 +3759,6 @@ pub mod sync_upgrade;
 pub mod bootstrap_publish;
 pub mod starter_bootstrap_file;
 pub mod ddl_session_pool;
-pub mod cluster_sysvar_writer;
 use tidb_variable::sysvar;
 
 
@@ -4108,6 +4064,8 @@ tidb_planner_init::link!();
 /// transaction prepares.
 struct PipelinedDmlDecision {
     bulk_dml_enabled: bool,
+    /// Go `TxnCtx.EnableMDL`.
+    enable_mdl: bool,
     config: tidb_variable::session_vars::PipelinedDmlConfig,
     read_only: bool,
     in_dml_stmt: bool,
@@ -4155,7 +4113,7 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
             warn("Pipelined DML is not supported in this deployment. Fallback to standard mode");
             return None;
         }
-        if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+        if !self.enable_mdl {
             warn("Pipelined DML can not be used without Metadata Lock. Fallback to standard mode");
             return None;
         }
@@ -4322,6 +4280,7 @@ impl StatementHandles {
 impl PipelinedDmlDecision {
     fn same_facts(&self, other: &Self) -> bool {
         self.bulk_dml_enabled == other.bulk_dml_enabled
+            && self.enable_mdl == other.enable_mdl
             && self.config == other.config
             && self.read_only == other.read_only
             && self.in_dml_stmt == other.in_dml_stmt
@@ -4342,6 +4301,7 @@ impl PipelinedDmlDecision {
             tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(this).batch_dml_vars();
         PipelinedDmlDecision {
             bulk_dml_enabled: this.vars.bulk_dml_enabled(),
+            enable_mdl: this.txn_writes.enable_mdl(),
             config: this.vars.pipelined_dml_config(),
             read_only: this.statement_read_only,
             in_dml_stmt: this.statement_class.is_dml(),

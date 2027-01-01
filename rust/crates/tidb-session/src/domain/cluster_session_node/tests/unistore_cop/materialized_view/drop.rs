@@ -31,7 +31,7 @@ fn persisted_database_exists(session: &mut Session, db_id: i64) -> bool {
 
 /// A `beforeRunOneJobStep` callback pausing the first retry (error count
 /// above zero) of the job `matches` picks.
-fn pause_first_retry(
+pub(crate) fn pause_first_retry(
     matches: impl Fn(&tidb_model::Job) -> bool + Send + Sync + 'static,
 ) -> (Latch, Latch, tidb_failpoint::Guard) {
     let (started, allow) = (Latch::default(), Latch::default());

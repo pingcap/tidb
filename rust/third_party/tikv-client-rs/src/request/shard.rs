@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
+use futures::{stream, StreamExt};
 
 use super::plan::PreserveShard;
 use super::plan::ValidateSnapshotVisibility;
@@ -635,6 +636,53 @@ pub trait Batchable {
     fn item_size(item: &Self::Item) -> u64;
 }
 
+/// The shards of one region's group of keys.
+pub(crate) type RegionShards<S> = Vec<Result<(S, RegionWithLeader)>>;
+
+/// A request's shards: its sorted keys grouped by region (client-go
+/// `GroupSortedMutationsByRegion`), each group expanded into the region's
+/// batches by `expand`. A key whose region cannot be located fails the
+/// shards with that error, as it fails client-go's action.
+pub(crate) fn shard_stream<'a, K, S>(
+    keys: Vec<K>,
+    pd_client: &'a Arc<impl PdClient>,
+    mut expand: impl FnMut(Vec<K>, RegionWithLeader) -> RegionShards<S> + Send + 'a,
+) -> BoxStream<'a, Result<(S, RegionWithLeader)>>
+where
+    K: AsRef<crate::Key> + Send + Sync + 'static,
+    S: Send + 'a,
+{
+    crate::store::region_stream_for_keys::<K, K, _>(keys.into_iter(), pd_client.as_ref())
+        .flat_map(move |group| {
+            stream::iter(match group {
+                Ok((keys, region)) => expand(keys, region),
+                Err(error) => vec![Err(error)],
+            })
+        })
+        .boxed()
+}
+
+/// One region's batches of at most `batch_size` items from `batcher`, each
+/// shard owning its region (the last takes it, the others clone it).
+pub(crate) fn region_batches<T, S>(
+    batches: Vec<Vec<T>>,
+    region: RegionWithLeader,
+    mut shard: impl FnMut(Vec<T>) -> S,
+) -> RegionShards<S> {
+    let batch_count = batches.len();
+    let mut region = Some(region);
+    let mut out = Vec::with_capacity(batch_count);
+    for (idx, batch) in batches.into_iter().enumerate() {
+        let batch_region = if idx + 1 == batch_count {
+            region.take().expect("last batch owns region")
+        } else {
+            region.as_ref().expect("region available").clone()
+        };
+        out.push(Ok((shard(batch), batch_region)));
+    }
+    out
+}
+
 pub(crate) fn key_batches<T>(items: Vec<T>, limit: isize) -> Vec<Vec<T>> {
     if items.is_empty() {
         return Vec::new();
@@ -733,7 +781,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             request_shard_identity: self.request_shard_identity.clone(),
             decorated_shard_identity,
             kv_client: self.kv_client.clone(),
-            target: self.target.clone(),
+            target: self.target,
             forwarded_host: self.forwarded_host.clone(),
             replica_read_config: self.replica_read_config.clone(),
             snapshot_replica_read_base_config: self.snapshot_replica_read_base_config.clone(),
@@ -769,7 +817,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.region_with_leader = Some(store.region_with_leader.clone());
         self.kv_client = Some(store.client.clone());
-        self.target = store.target.clone();
+        self.target = store.target;
         self.forwarded_host = store.forwarded_host.clone();
         self.store_health = store.health_status.clone();
         self.record_client_side_slow_score = store.measures_slow_score_with(&self.request);
@@ -1125,7 +1173,7 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for ResolveLock<P, PdC> {
         owner: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     ) {
         self.inner.set_snapshot_retry_owner(Arc::clone(&owner));
-        self.env_mut().resolve_locks_context.retry_owner = Some(Arc::clone(&owner));
+        self.retry_owner = Some(Arc::clone(&owner));
         if let Some(backoff) = self.snapshot_lock_backoff.as_mut() {
             backoff.set_owner(owner);
             backoff.clear_stats();

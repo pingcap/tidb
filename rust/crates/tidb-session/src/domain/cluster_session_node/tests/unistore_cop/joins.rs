@@ -21,12 +21,7 @@
 
 use super::sql_kit::*;
 use super::*;
-
-fn sorted(tk: &mut Session, sql: &str) -> Vec<String> {
-    let mut out = q(tk, sql).into_iter().map(|row| row.join(" ")).collect::<Vec<_>>();
-    out.sort();
-    out
-}
+use super::sql_kit::sorted;
 
 /// The NATURAL RIGHT JOIN from integrationtest/planner/core/expression_rewriter.
 #[test]

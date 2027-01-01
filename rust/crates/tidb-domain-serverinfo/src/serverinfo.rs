@@ -16,8 +16,6 @@
 //! `syncer.go` etcd half — topology session, TTL refresh, stale-info cleanup,
 //! and server-info registration — lives in [`crate::serverinfo_syncer`],
 //! while status endpoint claims live in [`crate::status_endpoint_claim`].
-//! The source integration suite (`syncer_test.go`) runs an embedded etcd
-//! cluster; Rust exercises the same state machine through its `EtcdOps` seam.
 //!
 //! The model's wire behavior is exact, including its two quirks:
 //! * `ServerInfo.Marshal` reads `ServerIDGetter()` into `JSONServerID`

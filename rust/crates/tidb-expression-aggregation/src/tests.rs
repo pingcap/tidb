@@ -241,15 +241,6 @@ fn type_infer_4_avg_sum_widens_a_decimal_column() {
 
 #[test]
 fn type_infer_4_avg_scale() {
-    struct Increment(u32);
-    impl tidb_exprctx::context::Columns for Increment {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
-            None
-        }
-        fn div_precision_increment(&self) -> u32 {
-            self.0
-        }
-    }
     for (name, scale, increment, want_flen, want_avg_scale) in [
         ("normal", 2, 4, 44, 6),
         ("at_limit", 26, 4, 44, 30),
@@ -258,7 +249,7 @@ fn type_infer_4_avg_scale() {
         ("zero_increment", 30, 0, 40, 30),
         ("max_increment", 30, 30, 65, 30),
     ] {
-        let ctx = Increment(increment);
+        let ctx = tidb_expropt::mock::Context::default().with_div_precision_increment(increment);
         let mut arg_type = FieldType::new(FieldTypeCode::NewDecimal);
         arg_type.set_flen(40);
         arg_type.set_decimal(scale);
@@ -924,16 +915,6 @@ fn approx_percentile_reads_constants_like_go_eval_int() {
 
 #[test]
 fn approx_percentile_rechecks_contextual_constants() {
-    struct Percentage(i64);
-    impl tidb_exprctx::Columns for Percentage {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn get_param_value(&self, order: usize) -> Result<Datum, tidb_exprctx::EvalError> {
-            assert_eq!(order, 0);
-            Ok(Datum::Int(self.0))
-        }
-    }
     let mut percentage = Constant::new(Datum::Int(1), FieldType::new(FieldTypeCode::LongLong));
     percentage.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
     let args = vec![
@@ -941,14 +922,14 @@ fn approx_percentile_rechecks_contextual_constants() {
         Expression::Constant(percentage),
     ];
     assert!(AggFuncDesc::new(
-        &Percentage(50),
+        &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(50)]),
         names::APPROX_PERCENTILE,
         args.clone(),
         false
     )
     .is_ok());
     assert_eq!(
-        AggFuncDesc::new(&Percentage(101), names::APPROX_PERCENTILE, args, false).unwrap_err(),
+        AggFuncDesc::new(&tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(101)]), names::APPROX_PERCENTILE, args, false).unwrap_err(),
         AggDescError::ApproxPercentileOutOfRange(101)
     );
 }

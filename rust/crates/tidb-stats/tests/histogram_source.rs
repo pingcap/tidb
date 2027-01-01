@@ -26,9 +26,10 @@
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
 use tidb_stats::histogram::{
-    deep_slice, merge_histograms, value_to_string, Bucket, Histogram, OutOfRangeContext, TopNMergeEntry,
+    deep_slice, merge_histograms, value_to_string, Bucket, Histogram, OutOfRangeContext,
 };
 use tidb_stats::row_estimate::default_row_est;
+use tidb_stats::TopNEntry;
 
 const EPS: f64 = 1e-9;
 
@@ -201,26 +202,13 @@ fn source_topn_removal_matches_go_boundaries() {
             ndv,
         );
     }
-    bulk.remove_values(
+    bulk.remove_vals(
         &[
-            TopNMergeEntry {
-                value: Datum::Bytes(vec![2]),
-                count: 2,
-            },
-            TopNMergeEntry {
-                value: Datum::Bytes(vec![6]),
-                count: 3,
-            },
-            TopNMergeEntry {
-                value: Datum::Bytes(vec![8]),
-                count: 4,
-            },
-            TopNMergeEntry {
-                value: Datum::Bytes(vec![9]),
-                count: 5,
-            },
+            TopNEntry { encoded: vec![2], count: 2 },
+            TopNEntry { encoded: vec![6], count: 3 },
+            TopNEntry { encoded: vec![8], count: 4 },
+            TopNEntry { encoded: vec![9], count: 5 },
         ],
-        Collation::Binary,
     )
     .unwrap();
     assert_eq!(

@@ -15,7 +15,8 @@
 //! Natural-precision vectors from `pkg/util/codec/codec_test.go::TestDecimal`.
 
 use tidb_codec::{decode_one, encode_key};
-use tidb_datatype::{Datum, Decimal};
+use tidb_datatype::Datum;
+use crate::support::parse_decimal;
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/decimal_keys.hex");
@@ -52,29 +53,6 @@ fn error_in_decode_decimal_fails_decode_one() {
     assert!(decode_one(&encoded).is_err());
 }
 
-fn parse_decimal(literal: &str) -> Decimal {
-    match literal.strip_prefix('-') {
-        Some(magnitude) => Decimal::from_literal(magnitude).negate(),
-        None => Decimal::from_literal(literal),
-    }
-}
-
 fn fixture(name: &str) -> Vec<u8> {
-    let prefix = format!("{name}=");
-    let hex = FIXTURE
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .unwrap_or_else(|| panic!("fixture has no {name} entry"));
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
-        .collect()
-}
-
-fn nibble(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        _ => panic!("non-hex fixture byte {byte}"),
-    }
+    crate::support::fixture(FIXTURE, name)
 }

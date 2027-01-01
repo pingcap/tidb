@@ -47,7 +47,7 @@ use tidb_datatype::FieldTypeFlags;
 use tidb_goruntime::GoString;
 use tidb_parser_types::parser_types_errors::ERR_INVALID_DEFAULT;
 use tidb_datatype::strict_integer_display_width;
-use tidb_mysql::errors::{errname, FormatArg};
+use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
 
 pub use crate::go_any::{ColumnDefaultValue, GoAny};
@@ -818,11 +818,7 @@ impl ColumnInfo {
             return Ok(());
         }
 
-        let formatted = ERR_INVALID_DEFAULT.fast_gen(
-            errname::ErrInvalidDefault.raw,
-            &[FormatArg::from(self.name.original())],
-        );
-        Err(ERR_INVALID_DEFAULT.gen_with_stack(formatted.message().to_owned()))
+        Err(ERR_INVALID_DEFAULT.gen_with_stack_by_args(&[FormatArg::from(self.name.original())]))
     }
 
     /// Go `GetTypeDesc`: the column type description.

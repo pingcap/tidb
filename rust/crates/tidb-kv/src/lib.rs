@@ -116,12 +116,12 @@ pub use inner_txn::{
     LongRunningInnerTxn, PerKeyspace, StartTsGuard, ACTIVE_START_TS, GLOBAL_INNER_TXN_START_TS,
     TIME_TO_PRINT_LONG_INTERNAL_TXN,
 };
-pub use iteration::{next_until, walk_mem_buffer, KvIterator, KvRetriever};
+pub use iteration::KvIterator;
 pub use key::{key_range_slice_mem_usage, Entry, Key, KeyRange};
 pub use key_flags::{AssertionState, FlagsOp, KeyFlags};
 pub use keyspace::{is_system_ks, is_user_ks, SYSTEM_KEYSPACE};
 pub use kv_api::{
-    Client, ClientSendOption, CopErrorResponse, Mutator, Response, Retriever, RetrieverMutator, StagingHandle,
+    Client, CopErrorResponse, Mutator, Response, Retriever, StagingHandle,
 };
 pub use store_type::StoreType;
 pub use kv_contract::{
@@ -140,14 +140,14 @@ pub use kv_response::{
     ResponseRuntimeStats,
 };
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
-pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
+pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskStates, MppVersion};
 pub use new_txn::{
     run_in_new_txn, set_txn_resource_group, MAX_RETRY_CNT,
 };
 pub use option::{
     get_internal_source_type, PessimisticLockResourceGroupTagger, ReplicaReadType,
     RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, SqlDigestTagger, KeyspaceSqlDigestTagger, StatementKvContext, WriteRunawayPolicy, StatementTagger,
-    StatementKvContextCell, StatementLockDetails, StatementResourceGroupTagger, StatementTaggers, TxnSizeLimits, INTERNAL_DDL_NOTIFIER,
+    StatementKvContextCell, StatementLockDetails, StatementResourceGroupTagger, StatementTaggers, INTERNAL_DDL_NOTIFIER,
     INTERNAL_DIST_TASK, INTERNAL_IMPORT_INTO, INTERNAL_LOAD_DATA, INTERNAL_TIMER,
     INTERNAL_TXN_ADMIN, INTERNAL_TXN_BACKFILL_DDL_PREFIX, INTERNAL_TXN_BIND_INFO,
     INTERNAL_TXN_BOOTSTRAP, INTERNAL_TXN_BR, INTERNAL_TXN_CACHE_TABLE, INTERNAL_TXN_DDL,

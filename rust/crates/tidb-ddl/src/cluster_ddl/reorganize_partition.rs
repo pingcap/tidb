@@ -35,7 +35,7 @@ use super::partition::{
     update_adding_partition_info, PartitionRules, TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL,
 };
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use crate::executor::ExecutorStore;
 use tidb_ddl_build::ddl_executor::{
     build_added_partition_info, check_and_normalize_reorg_partition_definitions, get_reorganized_definitions,
@@ -68,7 +68,7 @@ fn get_partition_info_type_none() -> PartitionInfo {
     }
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.AlterTablePartitioning`.
     pub(super) fn alter_table_partitioning(
         &mut self,
@@ -122,7 +122,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         self.reorganize_partition_job(
             ActionType::ACTION_ALTER_TABLE_PARTITIONING,
             (&schema, &meta),
-            partition_names(&old),
+            old.partition_names(),
             part_info,
         )?;
         self.append_statistics_outdated("new");
@@ -174,7 +174,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 return Err(tidb_dbterror::ERR_DROP_LAST_PARTITION.gen_with_stack_by_args(&[]).into());
             }
         }
-        self.reorganize_partitions(ident, &partition_names(partition), &PartitionSpec { num, ..*spec })
+        self.reorganize_partitions(ident, &partition.partition_names(), &PartitionSpec { num, ..*spec })
     }
 
     /// Go `executor.ReorganizePartitions`: the partitions `names` replaced by
@@ -237,7 +237,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         };
         let mut partition = partition.read().clone();
         refuse_affinity(&meta, "REMOVE PARTITIONING")?;
-        let part_names = partition_names(&partition);
+        let part_names = partition.partition_names();
         partition.partition_type = tidb_ast::PartitionType::NONE;
         meta.partition = Some(GoShared::new(partition));
         let collapsed = [tidb_ast::PartitionDefinition {
@@ -290,16 +290,6 @@ impl<E: ExecutorStore> Executor<'_, E> {
             ),
         );
     }
-}
-
-/// The names of every partition of `partition`.
-fn partition_names(partition: &PartitionInfo) -> Vec<String> {
-    partition
-        .definitions
-        .snapshot()
-        .iter()
-        .map(|definition| definition.name.lowercase().to_owned())
-        .collect()
 }
 
 /// Go `checkReorgPartitionNames`.
@@ -1025,7 +1015,7 @@ fn do_partition_reorg_work(
     let run = run_reorg_job(snapshot, active, outcome, |active, stage| {
         // The handle names the phase it is in.
         let phase = match &stage {
-            ReorgStageRequest::Run(handle) if handle.element_type != COLUMN_ELEMENT_KEY => {
+            ReorgStageRequest::Run(handle) if handle.element.type_key != COLUMN_ELEMENT_KEY => {
                 if phase_scope(info, PartitionReorgPhase::AddingIndexes).0.contains(&handle.physical_id) {
                     PartitionReorgPhase::AddingIndexes
                 } else {
@@ -1179,27 +1169,14 @@ pub(super) fn on_rollback_reorganize_partition(
     }
     txn.set_job_args(&args);
     rollback_reorganize_partition_with_err(txn, active, DdlPlanError::from(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         ))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::storage_class_interval_recalc::tests::table_info;
     use super::*;
-
-    fn table_info(sql: &str) -> TableInfo {
-        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql} is DDL") };
-        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else { panic!("{sql} creates a table") };
-        tidb_ddl_build::table_info_build::build_table_info_from_ast(
-            create,
-            "utf8mb4",
-            "utf8mb4_bin",
-            &tidb_metabuild::Context::new([]),
-            false,
-        )
-        .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
-    }
 
     fn job(action: ActionType) -> ActiveDdlJob {
         let mut job = Job::default();

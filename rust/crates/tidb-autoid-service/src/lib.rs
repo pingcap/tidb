@@ -397,7 +397,7 @@ impl Service {
     /// The campaign cannot start.
     pub fn new(
         self_addr: &str,
-        owner_store: Arc<dyn tidb_owner::OwnerStore>,
+        owner_store: Arc<tidb_pd_client::EtcdClient>,
         store: Arc<dyn Storage>,
         keyspace_id: u32,
     ) -> Result<Arc<Self>, String> {
@@ -414,7 +414,7 @@ impl Service {
     pub fn new_with_context(
         ctx: &tidb_gocontext::Context,
         self_addr: &str,
-        owner_store: Arc<dyn tidb_owner::OwnerStore>,
+        owner_store: Arc<tidb_pd_client::EtcdClient>,
         store: Arc<dyn Storage>,
         keyspace_id: u32,
     ) -> Result<Arc<Self>, String> {
@@ -1013,70 +1013,25 @@ mod autoid_test {
         );
     }
 
-    /// An election store that keeps the keys it is asked to create.
-    #[derive(Default)]
-    struct CampaignKeys(tidb_goruntime::sync::Mutex<Vec<Vec<u8>>>);
-
-    impl tidb_util::etcd::LeaseClient for CampaignKeys {
-        fn lease_grant(&self, _: i64) -> Result<i64, String> {
-            Ok(1)
-        }
-        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
-            Ok(10)
-        }
-        fn lease_revoke(&self, _: i64) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    impl tidb_owner::OwnerStore for CampaignKeys {
-        fn create_with_lease(&self, key: &[u8], _: &[u8], _: i64) -> Result<bool, String> {
-            self.0.lock().unwrap().push(key.to_vec());
-            Err("no election here".to_owned())
-        }
-        fn get_prefix_metadata(&self, _: &[u8]) -> Result<Vec<tidb_pd_client::EtcdKeyValue>, String> {
-            Err("no election here".to_owned())
-        }
-        fn get_prefix_metadata_with_revision(
-            &self,
-            _: &[u8],
-        ) -> Result<(Vec<tidb_pd_client::EtcdKeyValue>, i64), String> {
-            Err("no election here".to_owned())
-        }
-        fn delete(&self, _: &[u8]) -> Result<(), String> {
-            Ok(())
-        }
-        fn compare_and_put_with_lease(&self, _: &[u8], _: i64, _: &[u8], _: i64) -> Result<bool, String> {
-            Err("no election here".to_owned())
-        }
-        fn delete_keys_and_put_with_lease(&self, _: Vec<Vec<u8>>, _: &[u8], _: &[u8], _: i64) -> Result<(), String> {
-            Err("no election here".to_owned())
-        }
-        fn watch(&self, _: &[u8], _: i64) -> Result<tidb_owner::OwnerWatch, String> {
-            Err("no election here".to_owned())
-        }
-    }
-
     /// Go `NewWithContext` campaigns at `GetAutoIDServiceLeaderEtcdPath` of
     /// its keyspace, where the clients look the leader up.
     #[test]
     fn the_service_campaigns_at_the_path_of_its_keyspace() {
         for (keyspace_id, path) in [(NULLSPACE, "tidb/autoid/leader/"), (5, "/tidb/autoid/leader/")] {
-            let keys = Arc::new(CampaignKeys::default());
-            let service = Service::new("addr", keys.clone(), store(), keyspace_id).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while keys.0.lock().unwrap().is_empty() {
-                assert!(std::time::Instant::now() < deadline, "no campaign");
-                tidb_goruntime::proc::sleep(Duration::from_millis(5));
-            }
+            let cluster = tidb_etcd_integration::ClusterV3::new();
+            let client = cluster.client();
+            let service = Service::new("addr", client.clone(), store(), keyspace_id).unwrap();
+            let leader = || client.get_prefix(path.as_bytes()).unwrap().pop();
+            eventually(|| leader().is_some_and(|(_, id)| id == b"addr"));
             service.close();
-            let key = String::from_utf8(keys.0.lock().unwrap()[0].clone()).unwrap();
-            assert!(key.starts_with(path), "{key}");
         }
     }
 
-    /// Go `TestGRPC`: the elected service answers over gRPC. Go campaigns on
-    /// an embedded etcd cluster; here the owner crate's mock manager elects.
+    fn eventually(condition: impl FnMut() -> bool) {
+        tidb_goruntime::testify::eventually(condition, Duration::from_secs(60), Duration::from_millis(5));
+    }
+
+    /// Go `TestGRPC`: the elected service answers over gRPC.
     #[test]
     fn test_grpc() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1084,22 +1039,9 @@ mod autoid_test {
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let manager: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::MockManager::new(
-            tidb_owner::Context::background(),
-            addr.clone(),
-            Some("autoid_test_grpc"),
-            tidb_autoid::cluster_auto_id::AUTO_ID_LEADER_PATH,
-        ));
-        let service = Service::new_with_cli(&tidb_gocontext::Context::background(), &addr, manager, None, store(), NULLSPACE).unwrap();
-        let mut i = 0;
-        while !service.is_owner() {
-            tidb_goruntime::proc::sleep(Duration::from_millis(100));
-            i += 1;
-            if i >= 20 {
-                break;
-            }
-        }
-        assert!(i < 20);
+        let cluster = tidb_etcd_integration::ClusterV3::new();
+        let service = Service::new(&addr, cluster.client(), store(), NULLSPACE).unwrap();
+        eventually(|| service.is_owner());
 
         let server = autoid::auto_id_alloc_server::AutoIdAllocServer::new(GrpcService(Arc::clone(&service)));
         runtime.spawn(

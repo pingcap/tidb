@@ -345,14 +345,6 @@ impl StepExecutor for CollectConflictsStepExecutor {
         self.table_importer.cleanup(&self.logger);
         Ok(())
     }
-
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> StepResult<()> {
-        Ok(())
-    }
-
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> StepResult<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

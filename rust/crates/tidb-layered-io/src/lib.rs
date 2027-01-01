@@ -24,6 +24,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+#[cfg(feature = "mock")]
+pub mod mock;
+
 use std::fmt;
 use std::io::{self, Write};
 

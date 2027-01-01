@@ -376,18 +376,7 @@ mod tests {
     use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
     use tidb_goruntime::sync::Mutex;
-    use std::time::{Duration, Instant};
-
-    fn eventually(cond: impl Fn() -> bool) {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(1) {
-            if cond() {
-                return;
-            }
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
-        assert!(cond(), "condition not met within 1s");
-    }
+    use std::time::Duration;
 
     // Go `TestBasic`. Go's terminal `io.EOF` error becomes Rust's `Ok(0)`.
     #[test]
@@ -497,12 +486,12 @@ use tidb_goruntime::chan as mpsc;
         // prefetch = 10B, so the two ping-pong buffers are 5B each.
         let mut prefetch_reader = new_reader(frag, 10, 10, || Ok(()));
         // With no read yet, one ping-pong buffer is fully filled.
-        eventually(|| i.load(Ordering::SeqCst) == 5);
+        tidb_goruntime::testify::eventually(|| i.load(Ordering::SeqCst) == 5, Duration::from_secs(1), Duration::from_millis(10));
         // After a small read, one buffer serves the read and the other fills.
         let mut buf = [0u8; 2];
         assert_eq!(prefetch_reader.read(&mut buf).unwrap(), 2);
         assert_eq!(&buf[..2], b"01");
-        eventually(|| i.load(Ordering::SeqCst) == 10);
+        tidb_goruntime::testify::eventually(|| i.load(Ordering::SeqCst) == 10, Duration::from_secs(1), Duration::from_millis(10));
     }
 
     #[test]

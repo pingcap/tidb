@@ -70,7 +70,8 @@ use tidb_kv::Key;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
 use tidb_kv::table_info_cache::TableInfoCache;
-use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorage};
+use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+use tidb_kv::StagingHandle;
 
 
 /// A whole [`MutationBuffer`] as of one moment: what
@@ -1443,10 +1444,32 @@ struct ClusterTableStorageShared {
     /// Go `BufferBatchGetter`'s middle layer, a locking point read's lock
     /// cache.
     lock_cache: Option<Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>>,
+    node: Arc<NodeHandles>,
+    read_view_slot: Option<Arc<SwappableSnapshot>>,
+    read_view: ReadView,
+}
+
+/// The node's handles, which every session holds. They are set as the
+/// session opens and shared from there, so a view of its storage (each
+/// locking read makes one) counts a reference of the session's own, not one
+/// on each handle all sessions count on.
+#[derive(Clone, Debug, Default)]
+struct NodeHandles {
     mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     client: Option<Arc<dyn tidb_kv::Client>>,
     kv_storage: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
-    read_view_slot: Option<Arc<SwappableSnapshot>>,
+}
+
+/// This storage over its read-view slot, made by the first statement that
+/// reads there: its parts are the session's, the same for every statement.
+#[derive(Debug, Default)]
+struct ReadView(std::sync::OnceLock<Arc<ClusterTableStorageShared>>);
+
+/// A copy is made to change a part, which the view would not have.
+impl Clone for ReadView {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// A table's storage over the session transaction: reads through its
@@ -1483,6 +1506,13 @@ impl ClusterTableStorage {
         }
     }
 
+    /// The parts, to change one: a read view made of the old ones goes.
+    fn shared_mut(&mut self) -> &mut ClusterTableStorageShared {
+        let shared = Arc::make_mut(&mut self.shared);
+        shared.read_view = ReadView::default();
+        shared
+    }
+
     fn is_truncated(&self) -> bool {
         self.truncated.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1496,10 +1526,9 @@ impl ClusterTableStorage {
                 transaction: Arc::clone(&snapshot),
                 snapshot,
                 lock_cache: None,
-                mpp_client: None,
-                client: None,
-                kv_storage: None,
+                node: Arc::default(),
                 read_view_slot: None,
+                read_view: ReadView::default(),
             }),
             truncated: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1509,7 +1538,7 @@ impl ClusterTableStorage {
     /// reads through while a statement has it bound.
     #[must_use]
     pub fn with_read_view_slot(mut self, slot: Arc<SwappableSnapshot>) -> Self {
-        Arc::make_mut(&mut self.shared).read_view_slot = Some(slot);
+        self.shared_mut().read_view_slot = Some(slot);
         self
     }
 
@@ -1540,7 +1569,7 @@ impl ClusterTableStorage {
     /// TiFlash for.
     #[must_use]
     pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
-        Arc::make_mut(&mut self.shared).mpp_client = Some(mpp);
+        Arc::make_mut(&mut self.shared_mut().node).mpp_client = Some(mpp);
         self
     }
 
@@ -1553,14 +1582,14 @@ impl ClusterTableStorage {
     /// the executor's remote scan for how the two are merged.
     #[must_use]
     pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
-        Arc::make_mut(&mut self.shared).client = Some(client);
+        Arc::make_mut(&mut self.shared_mut().node).client = Some(client);
         self
     }
 
     /// Gives this session's tables the node's storage (Go `sctx.GetStore()`).
     #[must_use]
     pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::kv_storage::Storage>) -> Self {
-        Arc::make_mut(&mut self.shared).kv_storage = Some(storage);
+        Arc::make_mut(&mut self.shared_mut().node).kv_storage = Some(storage);
         self
     }
 
@@ -1648,18 +1677,18 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn staging(&self) -> StagingHandle {
-        StagingHandle(self.shared.buffer.staging())
+        StagingHandle::new(self.shared.buffer.staging())
     }
 
     fn cleanup(&self, handle: StagingHandle) {
-        if handle.0 != 0 {
-            self.shared.buffer.cleanup(handle.0);
+        if let Some(stage) = handle.index() {
+            self.shared.buffer.cleanup(stage);
         }
     }
 
     fn release(&self, handle: StagingHandle) {
-        if handle.0 != 0 {
-            self.shared.buffer.release_staging(handle.0);
+        if let Some(stage) = handle.index() {
+            self.shared.buffer.release_staging(stage);
         }
     }
 
@@ -1668,8 +1697,8 @@ impl TableStorage for ClusterTableStorage {
         handle: StagingHandle,
         inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8]),
     ) {
-        if handle.0 != 0 {
-            self.shared.buffer.inspect_stage(handle.0, inspect);
+        if let Some(stage) = handle.index() {
+            self.shared.buffer.inspect_stage(stage, inspect);
         }
     }
 
@@ -1917,7 +1946,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
-        self.shared.kv_storage.clone()
+        self.shared.node.kv_storage.clone()
     }
 
     fn with_cache_table_snapshot(
@@ -1939,11 +1968,11 @@ impl TableStorage for ClusterTableStorage {
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
     fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
-        self.shared.client.clone().filter(|_| !self.is_truncated())
+        self.shared.node.client.clone().filter(|_| !self.is_truncated())
     }
 
     fn get_mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
-        self.shared.mpp_client.clone()
+        self.shared.node.mpp_client.clone()
     }
 
     fn key_count(&self) -> usize {
@@ -1975,15 +2004,18 @@ impl TableStorage for ClusterTableStorage {
         Some(Box::new(self.over(next)))
     }
 
-    fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
+    fn statement_read_view(&self) -> Option<Arc<dyn TableStorage>> {
         let slot = self.shared.read_view_slot.as_ref()?;
         if !slot.is_bound() {
             return None;
         }
-        let mut next = (*self.shared).clone();
-        next.snapshot = Arc::clone(slot) as Arc<dyn ClusterSnapshot>;
-        next.read_view_slot = None;
-        Some(Box::new(self.over(next)))
+        let view = self.shared.read_view.0.get_or_init(|| {
+            let mut next = (*self.shared).clone();
+            next.snapshot = Arc::clone(slot) as Arc<dyn ClusterSnapshot>;
+            next.read_view_slot = None;
+            Arc::new(next)
+        });
+        Some(Arc::new(Self { shared: Arc::clone(view), truncated: self.is_truncated().into() }))
     }
 }
 

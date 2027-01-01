@@ -7,22 +7,10 @@ use crate::tests_support::*;
 use crate::*;
 use std::sync::Arc;
 
-#[derive(Default)]
-struct NoopMemStateRecorder;
-
-impl tidb_memory::RecordMemState for NoopMemStateRecorder {
-    fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
-        Ok(None)
-    }
-
-    fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
-        Ok(())
-    }
-}
-
+use tidb_memory::NoRecorder;
 fn test_mem_arbitrator() -> Arc<tidb_memory::MemArbitrator> {
     let arbitrator =
-        tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoopMemStateRecorder));
+        tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoRecorder));
     assert!(arbitrator.auto_run(
         tidb_memory::MemArbitratorActions::default(),
         tidb_memory::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -783,8 +771,8 @@ fn evicted_process_plan_info_is_freed_after_the_response() {
     let watch = std::sync::Arc::downgrade(&old);
     {
         let mut cell = session.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cell.plan = Some(tidb_stmtctx::process_plan::StoredPlan::new(std::sync::Arc::new(1u8)));
-        cell.previous_runtime_stats_coll = Some(tidb_stmtctx::process_plan::StoredPlan::new(old));
+        cell.published.plan = Some(tidb_stmtctx::process_plan::StoredPlan::new(std::sync::Arc::new(1u8)));
+        cell.previous.runtime_stats_coll = Some(tidb_stmtctx::process_plan::StoredPlan::new(old));
     }
     session.begin_process_plan_info();
     assert!(watch.upgrade().is_some(), "freed on the request path");
@@ -795,8 +783,8 @@ fn evicted_process_plan_info_is_freed_after_the_response() {
     let watch = std::sync::Arc::downgrade(&old);
     {
         let mut cell = session.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cell.plan = Some(tidb_stmtctx::process_plan::StoredPlan::new(std::sync::Arc::new(1u8)));
-        cell.previous_runtime_stats_coll = Some(tidb_stmtctx::process_plan::StoredPlan::new(old));
+        cell.published.plan = Some(tidb_stmtctx::process_plan::StoredPlan::new(std::sync::Arc::new(1u8)));
+        cell.previous.runtime_stats_coll = Some(tidb_stmtctx::process_plan::StoredPlan::new(old));
     }
     session.begin_process_plan_info();
     session.begin_process_plan_info();
@@ -813,7 +801,7 @@ fn a_finished_statement_leaves_no_plan_source_on_its_process_row() {
     session.run("INSERT INTO t VALUES (1, 10)").unwrap();
     session.run("SELECT b FROM t WHERE a = 1").unwrap();
     let cell = session.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(cell.plan.is_some(), "the process row keeps the published plan (Go `SetProcessInfo`)");
+    assert!(cell.published.plan.is_some(), "the process row keeps the published plan (Go `SetProcessInfo`)");
     assert!(cell.plan_source.is_none(), "but no longer holds a source rendering it");
     // Go's `ExecStmt` (the summary's and the slow log's `LazyInfo`) goes
     // with the statement: a cached plan the next execution rebuilds in

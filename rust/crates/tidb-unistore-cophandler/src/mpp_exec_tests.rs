@@ -36,7 +36,7 @@ use tidb_unistore_tikv::mvcc_store::MvccStore;
 const TABLE_ID: i64 = 90;
 const INDEX_ID: i64 = 1;
 
-fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
+pub(crate) fn put(store: &mut MvccStore, key: Vec<u8>, value: Vec<u8>) {
     store
         .prewrite(&tidb_proto::kvrpcpb::PrewriteRequest {
             mutations: vec![KvrpcMutation {
@@ -98,7 +98,7 @@ fn seed_big(store: &mut MvccStore) {
     seed(store, &rows);
 }
 
-fn column(id: i64, tp: i32, pk_handle: bool) -> tipb::ColumnInfo {
+pub(crate) fn column(id: i64, tp: i32, pk_handle: bool) -> tipb::ColumnInfo {
     tipb::ColumnInfo {
         column_id: Some(id),
         tp: Some(tp),

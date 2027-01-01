@@ -68,6 +68,9 @@ impl StdError for Annotated {
 }
 
 impl Scheduler for SchedulerImpl {
+    fn base(&self) -> &BaseScheduler {
+        &self.base
+    }
     fn init(&self) -> Result<(), Error> {
         let task_meta: TaskMeta = serde_json::from_slice(&self.base.get_task().meta)
             .map_err(|cause| Arc::new(Annotated { message: "unmarshal task meta failed", cause }) as Error)?;
@@ -76,15 +79,6 @@ impl Scheduler for SchedulerImpl {
 
         self.base.set_extension(self.this.clone());
         self.base.init()
-    }
-    fn schedule_task(&self) {
-        self.base.schedule_task();
-    }
-    fn close(&self) {
-        self.base.close();
-    }
-    fn get_task(&self) -> Arc<Task> {
-        self.base.get_task()
     }
 }
 

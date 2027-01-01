@@ -32,8 +32,6 @@ pub enum Error {
     InvalidGroupSettings,
     /// Go `ErrTooLongResourceGroupName`.
     TooLongResourceGroupName,
-    /// Go `ErrInvalidResourceGroupFormat`.
-    InvalidResourceGroupFormat,
     /// Go `ErrInvalidResourceGroupDuplicatedMode`.
     InvalidResourceGroupDuplicatedMode,
     /// Go `ErrUnknownResourceGroupMode`.
@@ -53,7 +51,6 @@ impl std::fmt::Display for Error {
         formatter.write_str(match self {
             Self::InvalidGroupSettings => "invalid group settings",
             Self::TooLongResourceGroupName => "resource group name too long",
-            Self::InvalidResourceGroupFormat => "group settings with invalid format",
             Self::InvalidResourceGroupDuplicatedMode => {
                 "cannot set RU mode and Raw mode options at the same time"
             }
@@ -169,10 +166,6 @@ mod error_literal_tests {
             (
                 Error::TooLongResourceGroupName,
                 "resource group name too long",
-            ),
-            (
-                Error::InvalidResourceGroupFormat,
-                "group settings with invalid format",
             ),
             (
                 Error::InvalidResourceGroupDuplicatedMode,

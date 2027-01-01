@@ -418,6 +418,7 @@ impl FunctionClass for IfNullFunctionClass {
 
 #[cfg(test)]
 mod infer_type_4_control_funcs_tests {
+    use crate::result_type::tests::concat_flen_tests::arg;
     use super::*;
     use tidb_datatype::{FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
 
@@ -427,13 +428,6 @@ mod infer_type_4_control_funcs_tests {
     }
     use crate::constant::Constant;
     use tidb_datatype::Datum;
-
-    fn arg(code: FieldTypeCode, flen: i64, decimal: i64) -> Expression {
-        let mut ft = FieldType::new(code);
-        ft.set_flen(flen);
-        ft.set_decimal(decimal);
-        Expression::Constant(Constant::new(Datum::Null, ft))
-    }
 
     fn typed(code: FieldTypeCode) -> Expression {
         arg(code, UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH)

@@ -21,7 +21,8 @@ use tidb_mysql::types::{
     TypeMediumBlob, TypeNewDecimal, TypeSet, TypeString, TypeTimestamp, TypeVarchar, TypeYear,
     UniqueKeyFlag, UnsignedFlag, ZerofillFlag,
 };
-use tidb_schemacmp::{IncompatibleError, Lattice, Typ, Value};
+use tidb_schemacmp::{Lattice, Typ, Value};
+use crate::support::assert_regexp;
 
 const BINARY: &str = "binary";
 
@@ -373,14 +374,6 @@ struct Case {
     compare_error: &'static str,
     join: Option<FieldType>,
     join_error: &'static str,
-}
-
-fn assert_regexp(pattern: &str, error: &IncompatibleError) {
-    let re = regex::Regex::new(pattern).expect("the Go test pattern compiles");
-    assert!(
-        re.is_match(&error.to_string()),
-        "error {error:?} does not match {pattern:?}"
-    );
 }
 
 // Go `TestTypeCompareJoin`.

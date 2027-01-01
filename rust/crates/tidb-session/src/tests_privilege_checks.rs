@@ -15,22 +15,13 @@
 //! Privilege checks and SHOW GRANTS as `privilege/privileges.test` records
 //! them on this branch's Go.
 
-use crate::tests_support::{authenticated_session, row_text, session_as, session_with_privileges};
+use crate::tests_support::{authenticated_session, error_of, row_text, session_as, session_with_privileges};
 use crate::Session;
 
 fn setup() -> (tidb_privilege::PrivilegeRegistry, Session) {
     let registry = tidb_privilege::PrivilegeRegistry::default();
     let root = authenticated_session(&registry, "root", "%");
     (registry, root)
-}
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"));
-    let mysql = error.to_mysql_error();
-    (mysql.code, mysql.message)
 }
 
 /// Go master `showGrants` (#70774) escapes the account and each role as
@@ -312,18 +303,23 @@ fn stats_lock_names_the_table_as_written_and_refuses_memory_databases() {
 }
 
 /// Go `executeFlush` for PRIVILEGES calls `NotifyUpdateAllUsersPrivilege`,
-/// which reloads this node AND announces the change to every peer.
+/// and an account statement `NotifyUpdatePrivilege`: each reloads this node
+/// AND announces the change to every peer.
 #[test]
-fn flush_privileges_announces_the_reload_to_peers() {
+fn privilege_changes_are_announced_to_peers() {
     let mut session = Session::new();
-    let announced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = std::sync::Arc::clone(&announced);
-    session.set_privilege_change_notifier(std::sync::Arc::new(move || {
-        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }));
-    session.run("FLUSH PRIVILEGES").unwrap();
-    assert_eq!(announced.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let cluster = tidb_etcd_integration::ClusterV3::new();
+    let node = crate::domain::mock_store::domain_of(&session).expect("a session on a store");
+    node.factory().install_etcd_client(cluster.client());
+    let etcd = cluster.client();
+    for (sql, event) in [
+        ("FLUSH PRIVILEGES", r#"{"All":true,"ServerID":0,"UserList":null}"#),
+        ("CREATE USER announced", r#"{"All":false,"ServerID":0,"UserList":["announced"]}"#),
+    ] {
+        session.run(sql).unwrap();
+        let stored = etcd.get(b"/tidb/privilege").unwrap().expect("the change is announced");
+        assert_eq!(String::from_utf8(stored).unwrap(), event, "{sql}");
+    }
 }
 
 /// Go `buildSet` checks every GLOBAL assignment's privilege before any

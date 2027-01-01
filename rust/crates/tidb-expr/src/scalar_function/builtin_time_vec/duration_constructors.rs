@@ -299,18 +299,8 @@ mod tests {
 
     #[test]
     fn sec_to_time_clips_go_overflow_diagnostic() {
-        struct Strict;
-        impl Columns for Strict {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
-                None
-            }
 
-            fn truncate_level(&self) -> crate::Level {
-                crate::Level::Error
-            }
-        }
-
-        let error = crate::time_fn::sec_to_time_overflow(1e300, &Strict)
+        let error = crate::time_fn::sec_to_time_overflow(1e300, &tidb_expropt::mock::Context::new(crate::Level::Error))
             .unwrap_err()
             .to_sql_error();
         assert_eq!(error.code, 1292);

@@ -1,6 +1,7 @@
 use crate::kv::codec;
-use crate::proto::{errorpb, kvrpcpb};
-use unistore::{IsolationLevel, MockEngine};
+use crate::proto::kvrpcpb::{self, IsolationLevel};
+use crate::proto::errorpb;
+use unistore::MockEngine;
 
 use super::cluster::{region_contains, Cluster};
 
@@ -27,7 +28,7 @@ impl Session {
             end_key: Vec::new(),
             raw_start_key: Vec::new(),
             raw_end_key: Vec::new(),
-            isolation: IsolationLevel::SnapshotIsolation,
+            isolation: IsolationLevel::Si,
             resolved_locks: Vec::new(),
         }
     }
@@ -139,10 +140,10 @@ impl Session {
         self.end_key = region.end_key;
         self.raw_start_key = decode_key(&self.start_key);
         self.raw_end_key = decode_key(&self.end_key);
-        self.isolation = if context.isolation_level == kvrpcpb::IsolationLevel::Rc as i32 {
-            IsolationLevel::ReadCommitted
+        self.isolation = if context.isolation_level() == IsolationLevel::Rc {
+            IsolationLevel::Rc
         } else {
-            IsolationLevel::SnapshotIsolation
+            IsolationLevel::Si
         };
         self.resolved_locks.clone_from(&context.resolved_locks);
         None

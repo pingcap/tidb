@@ -41,7 +41,7 @@ tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = ".", features = ["failpoints", "intest"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }

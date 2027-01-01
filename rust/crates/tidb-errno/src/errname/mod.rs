@@ -3,24 +3,14 @@
 
 //! Direct message and redaction catalog from `pkg/errno/errname.go`.
 
-use tidb_mysql::errors::{CatalogEntry, ErrMessage};
-
-// The messages and `CATALOG` are generated from Go's errname.go by
-// rust/scripts/generate-errno.py.
 mod catalog_generated;
 
-pub use catalog_generated::*;
+pub use catalog_generated::MYSQL_ERR_NAME;
 
-/// Finds the source entry registered for `code`.
+/// Go `MySQLErrName[code]`.
 #[must_use]
-pub fn entry_by_code(code: u16) -> Option<&'static CatalogEntry> {
-    CATALOG.iter().find(|entry| entry.code == code)
-}
-
-/// Finds the source message registered for `code`.
-#[must_use]
-pub fn message_by_code(code: u16) -> Option<&'static ErrMessage> {
-    entry_by_code(code).map(|entry| &entry.message)
+pub fn message_by_code(code: u16) -> Option<&'static tidb_mysql::errors::ErrMessage> {
+    tidb_mysql::errors::find_by_code(MYSQL_ERR_NAME, code)
 }
 
 #[cfg(test)]
@@ -76,18 +66,17 @@ mod tests {
     /// verb that can print a string.
     #[test]
     fn test_redact_args_use_string_verbs() {
-        for entry in super::CATALOG {
-            let message = &entry.message;
+        for (code, message) in super::MYSQL_ERR_NAME {
             if message.redact_arg_pos.is_empty() {
                 continue;
             }
             let verbs = verbs(message.raw);
             for &pos in message.redact_arg_pos {
-                assert!(pos < verbs.len(), "ErrCode {}: redacted argument {pos} out of range in {:?}", entry.code, message.raw);
+                assert!(pos < verbs.len(), "ErrCode {}: redacted argument {pos} out of range in {:?}", code, message.raw);
                 assert!(
                     matches!(verbs[pos], 's' | 'v' | 'q'),
                     "ErrCode {}: redacted argument {pos} uses %{} in {:?}",
-                    entry.code,
+                    code,
                     verbs[pos],
                     message.raw
                 );

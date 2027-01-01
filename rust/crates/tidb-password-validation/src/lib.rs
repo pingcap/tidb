@@ -30,15 +30,6 @@ use tidb_vardef::sysvar::{
 const MAX_PWD_VALIDATION_LENGTH: usize = 100;
 const MIN_PWD_VALIDATION_LENGTH: usize = 4;
 
-/// Go `variable.GlobalVarAccessor`'s `GetGlobalSysVar`: reads a global
-/// system variable's source-form string value.
-pub trait GlobalVarAccessor {
-    /// The accessor's read-error type (a TiDB error in production).
-    type Error;
-    /// Returns the global value of `name`, or the accessor's error.
-    fn get_global_sys_var(&self, name: &str) -> Result<String, Self::Error>;
-}
-
 /// The two username spellings stored on Go's `auth.UserIdentity`.
 pub struct PasswordUser {
     /// The connection login username (`UserIdentity.Username`).
@@ -81,12 +72,11 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for PwdError<E> {
 
 /// Go `ValidateDictionaryPassword`: rejects a password containing any
 /// dictionary word (returns `Ok(false)` when a word is contained).
-pub fn validate_dictionary_password<A: GlobalVarAccessor>(
+pub fn validate_dictionary_password<E>(
     pwd: &GoString,
-    accessor: &A,
-) -> Result<bool, PwdError<A::Error>> {
-    let dictionary = accessor
-        .get_global_sys_var(VALIDATE_PASSWORD_DICTIONARY)
+    get_global_sys_var: &dyn Fn(&str) -> Result<String, E>,
+) -> Result<bool, PwdError<E>> {
+    let dictionary = get_global_sys_var(VALIDATE_PASSWORD_DICTIONARY)
         .map_err(PwdError::Accessor)?;
     let mut words = dictionary
         .split(';')
@@ -137,14 +127,13 @@ pub fn validate_dictionary_password<A: GlobalVarAccessor>(
 
 /// Go `ValidateUserNameInPassword`: returns a warning if the password
 /// contains the (possibly byte-reversed) current user name.
-pub fn validate_user_name_in_password<A: GlobalVarAccessor>(
+pub fn validate_user_name_in_password<E>(
     pwd: &GoString,
     current_user: Option<&PasswordUser>,
-    accessor: &A,
-) -> Result<String, PwdError<A::Error>> {
+    get_global_sys_var: &dyn Fn(&str) -> Result<String, E>,
+) -> Result<String, PwdError<E>> {
     let pwd_bytes = pwd.as_bytes();
-    let check_user_name = accessor
-        .get_global_sys_var(VALIDATE_PASSWORD_CHECK_USER_NAME)
+    let check_user_name = get_global_sys_var(VALIDATE_PASSWORD_CHECK_USER_NAME)
         .map_err(PwdError::Accessor)?;
     if let Some(user) = current_user {
         if tidb_opt_on(&check_user_name) {
@@ -187,12 +176,11 @@ pub fn validate_user_name_in_password<A: GlobalVarAccessor>(
 }
 
 /// Go `ValidatePasswordLowPolicy`: enforces the minimum length (in runes).
-pub fn validate_password_low_policy<A: GlobalVarAccessor>(
+pub fn validate_password_low_policy<E>(
     pwd: &GoString,
-    accessor: &A,
-) -> Result<String, PwdError<A::Error>> {
-    let validate_length: i64 = accessor
-        .get_global_sys_var(VALIDATE_PASSWORD_LENGTH)
+    get_global_sys_var: &dyn Fn(&str) -> Result<String, E>,
+) -> Result<String, PwdError<E>> {
+    let validate_length: i64 = get_global_sys_var(VALIDATE_PASSWORD_LENGTH)
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
@@ -236,14 +224,13 @@ impl CharacterCounts {
 
 /// Go `ValidatePasswordMediumPolicy`: enforces mixed-case, digit, and
 /// special-character minimum counts.
-pub fn validate_password_medium_policy<A: GlobalVarAccessor>(
+pub fn validate_password_medium_policy<E>(
     pwd: &GoString,
-    accessor: &A,
-) -> Result<String, PwdError<A::Error>> {
+    get_global_sys_var: &dyn Fn(&str) -> Result<String, E>,
+) -> Result<String, PwdError<E>> {
     let mut chars = go_chars(pwd);
     let mut counts = CharacterCounts::default();
-    let mixed_case_count: i64 = accessor
-        .get_global_sys_var(VALIDATE_PASSWORD_MIXED_CASE_COUNT)
+    let mixed_case_count: i64 = get_global_sys_var(VALIDATE_PASSWORD_MIXED_CASE_COUNT)
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
@@ -261,8 +248,7 @@ pub fn validate_password_medium_policy<A: GlobalVarAccessor>(
         ));
     }
 
-    let require_number_count: i64 = accessor
-        .get_global_sys_var(VALIDATE_PASSWORD_NUMBER_COUNT)
+    let require_number_count: i64 = get_global_sys_var(VALIDATE_PASSWORD_NUMBER_COUNT)
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
@@ -273,8 +259,7 @@ pub fn validate_password_medium_policy<A: GlobalVarAccessor>(
         ));
     }
 
-    let require_special_char_count: i64 = accessor
-        .get_global_sys_var(VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT)
+    let require_special_char_count: i64 = get_global_sys_var(VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT)
         .map_err(PwdError::Accessor)?
         .parse()
         .map_err(PwdError::ParseInt)?;
@@ -288,20 +273,19 @@ pub fn validate_password_medium_policy<A: GlobalVarAccessor>(
 }
 
 /// Go `ValidatePassword`: full policy check (LOW -> MEDIUM -> STRONG).
-pub fn validate_password<A: GlobalVarAccessor>(
+pub fn validate_password<E>(
     pwd: &GoString,
     current_user: Option<&PasswordUser>,
-    accessor: &A,
-) -> Result<(), PwdError<A::Error>> {
-    let validate_policy = accessor
-        .get_global_sys_var(VALIDATE_PASSWORD_POLICY)
+    get_global_sys_var: &dyn Fn(&str) -> Result<String, E>,
+) -> Result<(), PwdError<E>> {
+    let validate_policy = get_global_sys_var(VALIDATE_PASSWORD_POLICY)
         .map_err(PwdError::Accessor)?;
 
-    let warn = validate_user_name_in_password(pwd, current_user, accessor)?;
+    let warn = validate_user_name_in_password(pwd, current_user, get_global_sys_var)?;
     if !warn.is_empty() {
         return Err(PwdError::NotValid(warn));
     }
-    let warn = validate_password_low_policy(pwd, accessor)?;
+    let warn = validate_password_low_policy(pwd, get_global_sys_var)?;
     if !warn.is_empty() {
         return Err(PwdError::NotValid(warn));
     }
@@ -309,7 +293,7 @@ pub fn validate_password<A: GlobalVarAccessor>(
         return Ok(());
     }
 
-    let warn = validate_password_medium_policy(pwd, accessor)?;
+    let warn = validate_password_medium_policy(pwd, get_global_sys_var)?;
     if !warn.is_empty() {
         return Err(PwdError::NotValid(warn));
     }
@@ -317,7 +301,7 @@ pub fn validate_password<A: GlobalVarAccessor>(
         return Ok(());
     }
 
-    if !validate_dictionary_password(pwd, accessor)? {
+    if !validate_dictionary_password(pwd, get_global_sys_var)? {
         return Err(PwdError::NotValid(
             "Password contains word in the dictionary".to_owned(),
         ));
@@ -339,14 +323,12 @@ mod tests {
         fn set(&mut self, name: &str, value: &str) {
             self.0.insert(name.to_owned(), value.to_owned());
         }
-    }
 
-    impl GlobalVarAccessor for MapAccessor {
-        type Error = Infallible;
-        fn get_global_sys_var(&self, name: &str) -> Result<String, Infallible> {
+        fn get(&self, name: &str) -> Result<String, Infallible> {
             Ok(self.0.get(name).cloned().unwrap_or_default())
         }
     }
+
 
     fn user(username: &str, auth_username: &str) -> PasswordUser {
         PasswordUser {
@@ -378,7 +360,7 @@ mod tests {
             ("abcd123。，；！", false),
         ] {
             assert_eq!(
-                validate_dictionary_password(&password(pwd), &acc).unwrap(),
+                validate_dictionary_password(&password(pwd), &|name| acc.get(name)).unwrap(),
                 expected,
                 "{pwd}"
             );
@@ -391,11 +373,11 @@ mod tests {
         let literal = "\u{10ff80}abc";
         acc.set(VALIDATE_PASSWORD_DICTIONARY, literal);
         let invalid = GoString::from(vec![0x80, b'a', b'b', b'c']);
-        assert!(validate_dictionary_password(&invalid, &acc).unwrap());
-        assert!(!validate_dictionary_password(&password(literal), &acc).unwrap());
+        assert!(validate_dictionary_password(&invalid, &|name| acc.get(name)).unwrap());
+        assert!(!validate_dictionary_password(&password(literal), &|name| acc.get(name)).unwrap());
         acc.set(VALIDATE_PASSWORD_DICTIONARY, "�abc");
-        assert!(validate_dictionary_password(&password(literal), &acc).unwrap());
-        assert!(!validate_dictionary_password(&invalid, &acc).unwrap());
+        assert!(validate_dictionary_password(&password(literal), &|name| acc.get(name)).unwrap());
+        assert!(!validate_dictionary_password(&invalid, &|name| acc.get(name)).unwrap());
     }
 
     #[test]
@@ -409,7 +391,7 @@ mod tests {
             ("o--renwo", "Password Contains Reversed User Name"),
         ] {
             assert_eq!(
-                validate_user_name_in_password(&password(pwd), Some(&u), &acc).unwrap(),
+                validate_user_name_in_password(&password(pwd), Some(&u), &|name| acc.get(name)).unwrap(),
                 expected
             );
         }
@@ -435,7 +417,7 @@ mod tests {
         acc.set(VALIDATE_PASSWORD_CHECK_USER_NAME, "ON");
         for (pwd, warn) in cases {
             assert_eq!(
-                validate_user_name_in_password(&password(pwd), Some(&u), &acc).unwrap(),
+                validate_user_name_in_password(&password(pwd), Some(&u), &|name| acc.get(name)).unwrap(),
                 warn,
                 "{pwd}"
             );
@@ -445,7 +427,7 @@ mod tests {
         acc.set(VALIDATE_PASSWORD_CHECK_USER_NAME, "OFF");
         for (pwd, _) in cases {
             assert_eq!(
-                validate_user_name_in_password(&password(pwd), Some(&u), &acc).unwrap(),
+                validate_user_name_in_password(&password(pwd), Some(&u), &|name| acc.get(name)).unwrap(),
                 "",
                 "{pwd}"
             );
@@ -458,17 +440,17 @@ mod tests {
         let mut acc = MapAccessor::default();
         acc.set(VALIDATE_PASSWORD_LENGTH, "8");
         assert_eq!(
-            validate_password_low_policy(&password("1234"), &acc).unwrap(),
+            validate_password_low_policy(&password("1234"), &|name| acc.get(name)).unwrap(),
             "Require Password Length: 8"
         );
         assert_eq!(
-            validate_password_low_policy(&password("12345678"), &acc).unwrap(),
+            validate_password_low_policy(&password("12345678"), &|name| acc.get(name)).unwrap(),
             ""
         );
 
         acc.set(VALIDATE_PASSWORD_LENGTH, "12");
         assert_eq!(
-            validate_password_low_policy(&password("12345678"), &acc).unwrap(),
+            validate_password_low_policy(&password("12345678"), &|name| acc.get(name)).unwrap(),
             "Require Password Length: 12"
         );
     }
@@ -482,23 +464,23 @@ mod tests {
         acc.set(VALIDATE_PASSWORD_NUMBER_COUNT, "3");
 
         assert_eq!(
-            validate_password_medium_policy(&password("!@A123"), &acc).unwrap(),
+            validate_password_medium_policy(&password("!@A123"), &|name| acc.get(name)).unwrap(),
             "Require Password Lowercase Count: 1"
         );
         assert_eq!(
-            validate_password_medium_policy(&password("!@a123"), &acc).unwrap(),
+            validate_password_medium_policy(&password("!@a123"), &|name| acc.get(name)).unwrap(),
             "Require Password Uppercase Count: 1"
         );
         assert_eq!(
-            validate_password_medium_policy(&password("!@Aa12"), &acc).unwrap(),
+            validate_password_medium_policy(&password("!@Aa12"), &|name| acc.get(name)).unwrap(),
             "Require Password Digit Count: 3"
         );
         assert_eq!(
-            validate_password_medium_policy(&password("!Aa123"), &acc).unwrap(),
+            validate_password_medium_policy(&password("!Aa123"), &|name| acc.get(name)).unwrap(),
             "Require Password Non-alphanumeric Count: 2"
         );
         assert_eq!(
-            validate_password_medium_policy(&password("!@Aa123"), &acc).unwrap(),
+            validate_password_medium_policy(&password("!@Aa123"), &|name| acc.get(name)).unwrap(),
             ""
         );
     }
@@ -517,19 +499,19 @@ mod tests {
         acc.set(VALIDATE_PASSWORD_DICTIONARY, "");
 
         acc.set(VALIDATE_PASSWORD_POLICY, "LOW");
-        assert!(validate_password(&password("1234"), Some(&u), &acc).is_err());
-        assert!(validate_password(&password("user1234"), Some(&u), &acc).is_err());
-        assert!(validate_password(&password("authuser1234"), Some(&u), &acc).is_err());
-        assert!(validate_password(&password("User1234"), Some(&u), &acc).is_ok());
+        assert!(validate_password(&password("1234"), Some(&u), &|name| acc.get(name)).is_err());
+        assert!(validate_password(&password("user1234"), Some(&u), &|name| acc.get(name)).is_err());
+        assert!(validate_password(&password("authuser1234"), Some(&u), &|name| acc.get(name)).is_err());
+        assert!(validate_password(&password("User1234"), Some(&u), &|name| acc.get(name)).is_ok());
 
         acc.set(VALIDATE_PASSWORD_POLICY, "MEDIUM");
-        assert!(validate_password(&password("User1234"), Some(&u), &acc).is_err());
-        assert!(validate_password(&password("!User1234"), Some(&u), &acc).is_ok());
-        assert!(validate_password(&password("！User1234"), Some(&u), &acc).is_ok());
+        assert!(validate_password(&password("User1234"), Some(&u), &|name| acc.get(name)).is_err());
+        assert!(validate_password(&password("!User1234"), Some(&u), &|name| acc.get(name)).is_ok());
+        assert!(validate_password(&password("！User1234"), Some(&u), &|name| acc.get(name)).is_ok());
 
         acc.set(VALIDATE_PASSWORD_POLICY, "STRONG");
         acc.set(VALIDATE_PASSWORD_DICTIONARY, "User");
-        assert!(validate_password(&password("!User1234"), Some(&u), &acc).is_err());
-        assert!(validate_password(&password("!ABcd1234"), Some(&u), &acc).is_ok());
+        assert!(validate_password(&password("!User1234"), Some(&u), &|name| acc.get(name)).is_err());
+        assert!(validate_password(&password("!ABcd1234"), Some(&u), &|name| acc.get(name)).is_ok());
     }
 }

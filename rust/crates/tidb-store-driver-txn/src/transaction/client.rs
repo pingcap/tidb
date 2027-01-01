@@ -539,11 +539,12 @@ impl<S: PdClient> TikvTxn<S> {
             .set_commit_timestamp_upper_bound_check(move |commit_ts| (check.0)(commit_ts));
     }
 
-    /// Go `txn.SetOption(kv.SchemaChecker, checker)`.
-    pub fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
+    /// Go `txn.SetOption(kv.SchemaChecker, checker)`, with the version the
+    /// transaction started at (client-go's `SetSchemaVer`).
+    pub fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>, schema_ver: i64) {
         self.kv_txn
             .inner_mut()
-            .set_schema_version(Arc::new(DriverSchemaVersion));
+            .set_schema_version(Arc::new(IntSchemaVer(schema_ver)));
         self.kv_txn
             .inner_mut()
             .set_schema_lease_checker(Arc::new(DriverSchemaChecker { checker }));
@@ -637,10 +638,11 @@ impl<S: PdClient> TikvTxn<S> {
         self.kv_rollback().map_err(Self::transaction_error)
     }
 }
-struct DriverSchemaVersion;
-impl tikv_client::transaction::SchemaVersion for DriverSchemaVersion {
+/// Go `intSchemaVer`.
+struct IntSchemaVer(i64);
+impl tikv_client::transaction::SchemaVersion for IntSchemaVer {
     fn schema_meta_version(&self) -> i64 {
-        0
+        self.0
     }
 }
 struct DriverSchemaChecker {
@@ -650,16 +652,16 @@ impl tikv_client::transaction::SchemaLeaseChecker for DriverSchemaChecker {
     fn check_by_schema_version(
         &self,
         timestamp: u64,
-        _version: &dyn tikv_client::transaction::SchemaVersion,
+        start_schema_ver: &dyn tikv_client::transaction::SchemaVersion,
     ) -> tikv_client::Result<tikv_client::transaction::RelatedSchemaChange> {
         // Go returns the checker's error itself; the commit's error carries it.
         self.checker
-            .check_by_schema_ver(timestamp)
+            .check_by_schema_ver(timestamp, start_schema_ver.schema_meta_version())
             .map_err(|error| tikv_client::Error::External(Box::new(error)))?;
         Ok(tikv_client::transaction::RelatedSchemaChange {
             physical_table_ids: Vec::new(),
             action_types: Vec::new(),
-            latest_info_schema: Arc::new(DriverSchemaVersion),
+            latest_info_schema: Arc::new(IntSchemaVer(start_schema_ver.schema_meta_version())),
         })
     }
 }
@@ -687,6 +689,10 @@ impl<S: PdClient> TikvTxn<S> {
         keys: &[impl AsRef<[u8]>],
         call: &tidb_gocontext::Context,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // An UPDATE of a row `SELECT ... FOR UPDATE` locked: nothing to send.
+        if self.kv_txn.inner_mut().lock_held_keys(lock_ctx, keys) {
+            return Ok(());
+        }
         self.calls.set(call);
         self.apply_statement_kv_context();
         if lock_ctx.for_update_ts > 0 && self.check_existence {

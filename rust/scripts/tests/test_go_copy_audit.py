@@ -409,8 +409,8 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
                 "b/src/main.rs": "pub use a::Spare;\nfn main() { let kept: Option<a::Kept> = None; }\n"}
         # An import and its own `impl` are no use of it.
         self.assertEqual(dead(rust), {"a::Spare"})
-        # A type of Go's is judged by its functions.
-        self.assertEqual(dead(rust, {"x/x.go": "package x\n\ntype Spare[T any] struct {\n}\n"}), set())
+        # Nor is it an excuse that Go declares the type: the live code holds its state elsewhere.
+        self.assertEqual(dead(rust, {"x/x.go": "package x\n\ntype Spare[T any] struct {\n}\n"}), {"a::Spare"})
         rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, a::Spare)> = None; }\n"
         self.assertEqual(dead(rust), set())
         # A trait that only its implementations name, and whose methods nothing calls.
@@ -421,6 +421,143 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         self.assertEqual(dead(rust), set())
         rust["b/src/main.rs"] = "fn main() { let kept: Option<(a::Kept, &dyn a::Paged)> = None; }\n"
         self.assertEqual(dead(rust), set())
+
+    def test_a_variant_nothing_makes(self):
+        unmade = lambda made, matched, go=None, head="": {key: size for (kind, key), (size, _) in self.copies(
+            {"a/src/lib.rs": f"{head}pub enum Refusal {{\n    Busy,\n    Gone(u64),\n    Late {{ by: u64 }},\n}}\n"
+             f"pub fn make(it: &It) -> Refusal {{\n    {made}\n}}\npub fn say(it: &Refusal) -> &str {{\n    {matched}\n}}\n",
+             "b/src/main.rs": "fn main() { a::say(&a::make(1)); }\n"}, go).items() if kind == "unmade"}
+        say = "match it { Refusal::Busy => A, Refusal::Gone(_) | Refusal::Late { .. } => B }"
+        row = lambda size: {"a::Refusal": size}
+        self.assertEqual(unmade("Refusal::Busy", say), row(2))
+        # The tests of a value are patterns too.
+        self.assertEqual(unmade("Refusal::Busy", "if let Refusal::Gone(it) = it { return A } matches!(it, Refusal::Late { by: 1 })"), row(2))
+        # Values: of an arm, after a guard, in a call, in the last line of a block before another.
+        self.assertEqual(unmade("if it.n == LIMIT {\n        return Err(Refusal::Gone(1));\n    }\n    match it { One => Refusal::Busy, _ if it.late() => Refusal::Late { by: 1 } }", say), {})
+        self.assertEqual(unmade("let by = Some(Refusal::Late { by: 1 });\n    it.map(Refusal::Gone).unwrap_or(Refusal::Busy)", say), {})
+        # Under another name.
+        other = "use Refusal as Kind;\npub enum Kind { One }\n"
+        self.assertEqual(unmade("[Kind::Busy, Kind::Gone(1), Kind::Late { by: 1 }]", say, head=other).get("a::Refusal"), None)
+        # Go declares the constant; only a comment names the variant.
+        go = {"x/x.go": "package x\n\nconst (\n\tRefusalGone = iota\n\tLate\n)\n"}
+        self.assertEqual(unmade("Refusal::Busy // or Refusal::Late", say, go), {})
+
+    def test_a_default_body_every_implementation_replaces(self):
+        trait = "pub trait Store {\n    fn get(&self, key: [u8; 4]) -> u64;\n    fn wait(&self) -> u64 {\n        0\n    }\n}\n"
+        full = "impl Store for {} {{\n    fn get(&self, key: [u8; 4]) -> u64 {{ self.0 }}\n    fn wait(&self) -> u64 {{ self.1 }}\n}}\n"
+        short = "impl a::Store for {} {{\n    fn get(&self, key: [u8; 4]) -> u64 {{ self.0 }}\n}}\n"
+        spare = lambda rust: {key: size for (kind, key), (size, _) in self.copies(rust).items() if kind == "spare"}
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live")}), {"a::Store": 1})
+        # One takes it, here in a test's own file.
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live"), "b/tests/all.rs": short.format("Fake")}), {})
+        renamed = "use a::Store as Holder;\n" + short.format("Fake").replace("a::Store", "Holder")
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live"), "b/tests/all.rs": renamed}), {})
+        bounds = "impl<V: Of<u8>> a::Store<V> for Fake<V> {\n    fn get(&self, key: [u8; 4]) -> u64 { self.0 }\n}\n"
+        self.assertEqual(spare({"a/src/lib.rs": trait + full.format("Live") + bounds}), {})
+        # A method without a body, and a trait nothing implements.
+        self.assertEqual(spare({"a/src/lib.rs": trait.replace(" {\n        0\n    }", ";") + full.format("Live")}), {})
+        self.assertEqual(spare({"a/src/lib.rs": trait}), {})
+
+    def test_test_code_written_in_two_files(self):
+        double = lambda rust: {key for (kind, key), _ in self.copies(rust).items() if kind == "double"}
+        helper = """fn {0}(session: &mut Session, sql: &str) -> Vec<String> {{
+    let mut out = match session.run(sql).unwrap() {{
+        StmtResult::Rows(rows) => rows.into_iter().map(|row| row.join("|")).collect::<Vec<_>>(),
+        other => panic!("expected rows, got {{other:?}}"),
+    }};
+    out.{1}();
+    out
+}}
+"""
+        module = "#[cfg(test)]\nmod tests {{\n{0}}}\n"
+        inside = "".join(f"    {line}\n" for line in helper.format("rows", "sort").splitlines())
+        # Two files of one crate, an inline test module, a renamed and edited copy.
+        self.assertEqual(double({"a/tests/one.rs": helper.format("rows", "sort"), "a/tests/two.rs": helper.format("rows", "sort")}),
+                         {"a/one::rows a/two::rows"})
+        self.assertEqual(double({"a/src/lib.rs": module.format(inside), "b/tests/all.rs": helper.format("lines_of", "dedup")}),
+                         {"a/lib::rows b/all::lines_of"})
+        # A mock is one copy, not one for each method.
+        mock = lambda name: f"impl Store for {name} {{\n{inside}}}\n"
+        self.assertEqual(double({"a/tests/one.rs": mock("Fake"), "b/tests/all.rs": mock("Empty")}), {"a/one::Store_for_Fake b/all::Store_for_Empty"})
+        self.assertEqual(double({"a/src/lib.rs": mock("Real"), "b/src/lib.rs": mock("Other")}), set())
+        # An array in the signature.
+        salt = "pub fn {0}(reader: &mut Reader) -> [u8; 20] {{\n" + "".join(f"    let part{at} = reader.take({at}, HANDSHAKE_{at});\n" for at in range(9)) + "    join()\n}}\n"
+        self.assertEqual(double({"a/tests/one.rs": salt.format("salt"), "b/tests/all.rs": salt.format("salt_of")}), {"a/one::salt b/all::salt_of"})
+        # Product code is the other kinds' matter; one file alone, and a different body.
+        self.assertEqual(double({"a/src/lib.rs": inside, "b/tests/all.rs": helper.format("rows", "sort")}), set())
+        self.assertEqual(double({"a/tests/one.rs": helper.format("rows", "sort") + helper.format("sorted", "sort")}), set())
+        self.assertEqual(double({"a/tests/one.rs": helper.format("rows", "sort"), "a/tests/two.rs": ADD}), set())
+
+    def test_a_test_that_does_by_hand_what_a_helper_does(self):
+        by_hand = lambda rust: {key for kind, key in self.found(rust) if kind == "hand"}
+        wait = "fn {0}(done: &Flag) {{\n    let deadline = Instant::now() + SOON;\n    while !done.load() {1}\n}}\n"
+        for loop in ('{ assert!(std::time::Instant::now() < deadline, "{} left", done.left()); proc::sleep(TICK); }',
+                     "&& Instant::now() < deadline { std::thread::yield_now(); }"):
+            self.assertEqual(by_hand({"a/tests/one.rs": wait.format("finished", loop)}), {"eventually a/one::finished"})
+            self.assertEqual(by_hand({"tidb-goruntime/tests/one.rs": wait.format("finished", loop)}), set())
+            # The product's wait has its own rules.
+            self.assertEqual(by_hand({"a/src/lib.rs": wait.format("finished", loop)}), set())
+        # A loop that does more than wait.
+        self.assertEqual(by_hand({"a/tests/one.rs": wait.format("finished", "{ assert!(Instant::now() < deadline); done.nudge(); sleep(TICK); }")}), set())
+
+    def test_an_implementation_that_only_forwards(self):
+        relay = lambda rust: {key: size for (kind, key), (size, _) in self.copies(rust).items() if kind == "relay"}
+        method = "    fn {0}(&self, at: u64) -> u64 {{\n        {1}\n    }}\n"
+        block = lambda *calls: "impl a::Store for Outer<'_> {\n" + "".join(method.format(*call) for call in calls) + "}\n"
+        calls = [("get", "self.inner.get(at)"), ("put", "self.inner.put(at)"), ("wait", "Store::wait(&self.inner, at)")]
+        own = [("name", "self.0 + at"), ("size", "self.1 * at")]
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls)}), {"a::Outer/Store": 3})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls, *own)}), {"a::Outer/Store": 3})
+        # The method hands itself to the function of its name; one that calls another function is its own.
+        self.assertEqual(relay({"a/src/lib.rs": block(*((name, f"executor::{name}(self, at)") for name, _ in calls))}), {"a::Outer/Store": 3})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2], ("wait", "executor::sleep(self, at)"))}), {})
+        # A Go interface: the block hands its methods to the type's own.
+        self.assertEqual({key for kind, key in self.copies({"a/src/lib.rs": block(*((name, f"self.{name}(at)") for name, _ in calls))},
+                          {"pkg/a/a.go": "package a\ntype Store interface {\n}\n"}) if kind == "relay"}, set())
+        # Half of the block is its own, two methods are few, and one calls another method.
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls, *own, ("last", "at"))}), {})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2])}), {})
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2], ("wait", "self.inner.get(at)"))}), {})
+        # Two values, and the borrowed form of a type.
+        self.assertEqual(relay({"a/src/lib.rs": block(*calls[:2], ("wait", "self.other.wait(at)"))}), {})
+        self.assertEqual(relay({"a/src/lib.rs": block(*((name, f"(**self).{name}(at)") for name, _ in calls))}), {})
+
+    def test_a_trait_default_hides_a_value(self):
+        hidden = lambda rust: {key: (size, where) for (kind, key), (size, where) in self.copies(rust).items() if kind == "hidden"}
+        trait = "pub trait Columns {\n    fn location(&self) -> Zone;\n    fn params(&self) -> usize {\n        0\n    }\n" \
+                "    fn clock(&self) -> usize {\n        self.params()\n    }\n}\n"
+        given = "impl Columns for Context<'_> {{\n    fn location(&self) -> Zone {{\n        self.zone\n    }}\n{0}}}\n"
+        params = "    fn params(&self) -> usize {\n        self.params\n    }\n"
+        field = "pub struct Context<'a> {\n    pub params: usize,\n    clock: usize,\n}\n"
+        method = "pub struct Context<'a>(usize);\nimpl<'a> Context<'a> {\n    pub fn get_params(&self) -> usize {\n        self.0\n    }\n}\n"
+        # A field or a method of the default's name; `clock` answers with `self`.
+        for held in (field, method):
+            self.assertEqual(hidden({"a/src/lib.rs": trait, "b/src/lib.rs": held + given.format("")}),
+                             {"b::Context/Columns": (1, f"b/src/lib.rs:{5 if held is field else 7} params")})
+            self.assertEqual(hidden({"a/src/lib.rs": trait, "b/src/lib.rs": held + given.format(params)}), {})
+        # A type that has no such value, and a namesake in another crate.
+        self.assertEqual(hidden({"a/src/lib.rs": trait, "b/src/lib.rs": "pub struct Context(usize);\n" + given.format(""), "c/src/lib.rs": field}), {})
+
+    def test_a_trait_only_a_fake_shares(self):
+        def seam(rust, go={}):
+            return {key: (size, where) for (kind, key), (size, where) in self.copies(rust, go).items() if kind == "seam"}
+        trait = "pub trait StatsDeps {\n    fn now(&self) -> u64;\n    fn rows(&self) -> u64;\n}\n"
+        real = "impl<S> StatsDeps\n    for Cluster<S>\nwhere\n    S: Send,\n{\n    fn now(&self) -> u64 {\n        self.now\n    }\n}\n"
+        fake = "#[cfg(test)]\nmod tests {\n    impl StatsDeps for Fake {\n        fn now(&self) -> u64 {\n            1\n        }\n    }\n}\n"
+        self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real}), {"a::StatsDeps": (2, "a/src/lib.rs:1 fakes: 1")})
+        # No fake, two product types, or a Go interface.
+        self.assertEqual(seam({"a/src/lib.rs": trait, "b/src/lib.rs": real}), {})
+        self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real + real.replace("Cluster", "Local")}), {})
+        self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real}, {"pkg/a/a.go": "package a\ntype statsDeps interface {\n}\n"}), {})
+
+    def test_files_about_generated_columns_are_product_code(self):
+        rust = {"a/src/generated_column.rs": COMPARE.format(name="compare", trim="trim", decode="decode", weigh="weigh", order="Ordering"),
+                "a/src/lib.rs": "mod generated_column;\n"}
+        twice = {**rust, "b/src/lib.rs": rust["a/src/generated_column.rs"].replace("fn compare", "fn order")}
+        self.assertIn(("same", "a::compare b::order"), self.found(twice))
+        # What a tool wrote is no one's copy.
+        made = {("b/src/order_generated.rs" if path == "b/src/lib.rs" else path): text for path, text in twice.items()}
+        self.assertNotIn(("same", "a::compare b::order"), self.found(made))
 
     def test_code_no_program_reaches(self):
         body = "(it: &It) -> u64 {{\n        {call}(it);\n        it.count()\n    }}\n"
@@ -472,6 +609,23 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         self.assertEqual(dead(rust), set())
         # Support for tests has only tests to call it.
         rust = {"c/src/lib.rs": function("mock_row", "open"), "b/src/main.rs": "fn main() {}\n"}
+        self.assertEqual(dead(rust), set())
+
+    def test_code_behind_the_name_of_live_code(self):
+        # What a `use` line says about where each of its names is.
+        self.assertEqual(sorted(audit.imported_from("use a::{one::Heap, two::{Pile, Row as R}, three::add};")),
+                         [("Heap", "one"), ("Pile", "two"), ("Row", "two"), ("add", "three")])
+        dead = lambda rust: {(key, os.path.basename(where.split(":")[0])) for (kind, key), (_, where) in self.copies(rust).items() if kind == "dead"}
+        heap = "pub struct Heap {\n    pages: u64,\n}\n"
+        rust = {"a/src/one.rs": heap, "a/src/two.rs": heap.replace("pages", "slots"),
+                "b/src/main.rs": "use a::two::Heap;\nfn main() { let heap: Option<Heap> = None; }\n"}
+        self.assertEqual(dead(rust), {("a::Heap", "one.rs")})
+        function = "pub fn second(it: &It) -> u64 {{\n    {}(it);\n    it.count()\n}}\n"
+        rust = {"a/src/one.rs": function.format("open"), "a/src/two.rs": function.format("close"),
+                "b/src/main.rs": "use a::{one::second, Heap};\nfn main() { second(1); }\n"}
+        self.assertEqual(dead(rust), {("a::second", "two.rs")})
+        # A name from the crate's root says nothing about the module.
+        rust["b/src/main.rs"] = "use a::second;\nfn main() { second(1); }\n"
         self.assertEqual(dead(rust), set())
 
     def test_two_names_that_say_the_same(self):
@@ -580,6 +734,29 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         self.assertIn("type", {kind for kind, _ in self.found(rust)})
         go = {f"{package}/x.go": f"package {package}\n\ntype ParsedRow struct {{\n}}\n" for package in ("one", "two")}
         self.assertNotIn("type", {kind for kind, _ in self.found(rust, go)})
+
+    def test_a_protobuf_message_written_again(self):
+        struct = lambda name, fields: f"pub struct {name} {{\n" + "".join(f"    pub {field}: u64,\n" for field in fields.split()) + "}\n"
+        client = {"kvproto/src/generated/kvrpcpb.rs": struct("WaitForEntry", "txn wait_for_txn key tag")}
+        found = lambda name, fields, go=None: {key for kind, key in self.found({"a/src/lib.rs": struct(name, fields)}, go, client)
+                                               if kind == "proto"}
+        key = "a::LockWait WaitForEntry"
+        self.assertEqual(found("LockWait", "txn wait_for_txn key tag"), {key})
+        self.assertEqual(found("LockWait", "txn wait_for_txn key tag seen"), {key})
+        # Most of it is its own, or Go has the type too.
+        self.assertEqual(found("LockWait", "txn key seen kept width"), set())
+        go = {"a/x.go": "package a\n\ntype LockWait struct {\n}\n"}
+        self.assertEqual(found("LockWait", "txn wait_for_txn key tag", go), set())
+
+    def test_a_go_type_with_two_owners(self):
+        rust = {"a/src/lib.rs": "pub trait WarnAppender {\n    fn append(&self);\n}\npub struct State {\n    n: u64,\n}\n",
+                "b/src/lib.rs": "pub struct WarnAppender {\n    level: u8,\n}\nstruct State {\n    m: u8,\n}\n"}
+        types = "package p\n\ntype WarnAppender interface {\n}\n\ntype State struct {\n}\n"
+        owned = lambda go: {key for kind, key in self.found(rust, go) if kind == "owner"}
+        self.assertEqual(owned({"x/x.go": types}), {"warnappender"})
+        # Go has two as well, or none.
+        self.assertEqual(owned({"x/x.go": types, "y/y.go": types}), set())
+        self.assertEqual(owned({}), set())
 
     def test_an_enum_turned_into_its_copy(self):
         one = "pub enum Lane {\n    Fast,\n    Slow,\n    Parked,\n}\n"

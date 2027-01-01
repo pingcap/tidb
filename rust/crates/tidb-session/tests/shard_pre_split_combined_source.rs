@@ -5,7 +5,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_lines as strings;
+use crate::support::text_lines as strings;
 
 #[test]
 fn shard_and_pre_split_share_one_comment() {

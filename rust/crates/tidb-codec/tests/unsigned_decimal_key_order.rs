@@ -72,7 +72,7 @@
 //! across the whole index and only the order-preserving payload varies:
 //!
 //! ```text
-//! decimal(11,1)  -10 = 06 0b 01 7f ff ff ff f5 ff
+//! parse_decimal(11,1)  -10 = 06 0b 01 7f ff ff ff f5 ff
 //!                 -1 = 06 0b 01 7f ff ff ff fe ff
 //!               -0.5 = 06 0b 01 7f ff ff ff ff fa
 //!                  0 = 06 0b 01 80 00 00 00 00 00
@@ -87,24 +87,18 @@
 //! finds natural-precision keys out of order recognises it as the documented
 //! shape rather than rediscovering it as a corruption.
 
+use crate::support::parse_decimal;
 use tidb_codec::{encode_decimal_fixed, encode_key};
-use tidb_datatype::{Datum, Decimal};
-
-fn decimal(literal: &str) -> Decimal {
-    match literal.strip_prefix('-') {
-        Some(magnitude) => Decimal::from_literal(magnitude).negate(),
-        None => Decimal::from_literal(literal),
-    }
-}
+use tidb_datatype::Datum;
 
 fn key(literal: &str) -> Vec<u8> {
-    encode_key(&[Datum::new_decimal(decimal(literal))]).unwrap()
+    encode_key(&[Datum::new_decimal(parse_decimal(literal))]).unwrap()
 }
 
 /// The key an INDEX column builds: one schema-fixed precision for every row.
 fn column_key(literal: &str, precision: i64, scale: i64) -> Vec<u8> {
     let mut buffer = vec![0x06];
-    encode_decimal_fixed(&mut buffer, &decimal(literal), precision, scale).unwrap();
+    encode_decimal_fixed(&mut buffer, &parse_decimal(literal), precision, scale).unwrap();
     buffer
 }
 
@@ -137,7 +131,7 @@ fn column_precision_decimal_keys_sort_in_value_order_across_zero() {
     }
 }
 
-/// The exact Go `decimal(11,1)` bytes for the same ladder, so the sort above
+/// The exact Go `parse_decimal(11,1)` bytes for the same ladder, so the sort above
 /// cannot be satisfied by some other encoding that merely happens to order.
 #[test]
 fn column_precision_decimal_keys_are_the_go_bytes() {

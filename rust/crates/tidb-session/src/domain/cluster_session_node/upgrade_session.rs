@@ -15,6 +15,7 @@
 //! Go `runInBootstrapSession`'s session: one internal session of the domain,
 //! as `pkg/session/upgrade_def.go` reaches it through `sessionapi.Session`.
 
+use tidb_syssession::GetSessionVars as _;
 use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
 
@@ -262,10 +263,9 @@ fn bootstrap_session<'a>(
     // Go's bootstrap and upgrade run under `kv.InternalTxnBootstrap`.
     cluster_stats_session(&*context).state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_BOOTSTRAP);
     // For the bootstrap SQLs, the following variables should be compatible with old TiDB versions.
-    cluster_stats_session(&*context).set_var(
-        tidb_vardef::tidb_vars::TIDB_ENABLE_CLUSTERED_INDEX,
-        "INT_ONLY",
-    );
+    context
+        .set_system_var(tidb_vardef::tidb_vars::TIDB_ENABLE_CLUSTERED_INDEX, "INT_ONLY")
+        .map_err(|error| error.to_string())?;
     Ok(BootstrapSession {
         context,
         store,

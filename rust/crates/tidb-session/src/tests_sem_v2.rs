@@ -41,7 +41,6 @@ fn configured_sem_v2_policy_reaches_statement_hint_and_privilege_gates() {
 fn configured_sem_v2_policy_child() {
     tidb_sem::disable();
     tidb_sem_v2::disable();
-    tidb_sem_v2::install_variable_registry();
 
     let config = tidb_sem_v2::Config {
         version: "1.0".to_owned(),
@@ -131,7 +130,6 @@ fn subquery_pre_evaluation_reads_no_hidden_variable() {
 fn subquery_pre_evaluation_reads_no_hidden_variable_child() {
     tidb_sem::disable();
     tidb_sem_v2::disable();
-    tidb_sem_v2::install_variable_registry();
     let privileges = tidb_privilege::PrivilegeRegistry::default();
     let mut root = bootstrap_session(&privileges);
     for sql in [
@@ -194,7 +192,6 @@ fn restricted_hints_are_ignored_with_one_warning() {
 fn restricted_hints_are_ignored_with_one_warning_child() {
     tidb_sem::disable();
     tidb_sem_v2::disable();
-    tidb_sem_v2::install_variable_registry();
     let mut session = bootstrap_session(&tidb_privilege::PrivilegeRegistry::default());
     for sql in [
         "create database d",

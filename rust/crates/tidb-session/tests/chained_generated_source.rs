@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::tagged_integer_rows as rows;
+use crate::support::tagged_rows as rows;
 
 fn setup(session: &mut Session) {
     session

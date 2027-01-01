@@ -26,6 +26,7 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use tidb_kv::INTERNAL_TXN_DDL;
+use tikv_client::proto::kvrpcpb::DiskFullOpt;
 use tidb_metrics::ddl::DDL_JOB_TABLE_DURATION;
 use tidb_datatype::Datum;
 use tidb_sqlexec::{ExecutionContext, RecordSet};
@@ -106,14 +107,13 @@ pub trait Transaction: Send + Sync {
     fn start_ts(&self) -> u64;
 }
 
-/// Exact `sessionctx.Context` capabilities used by this Go package.
-pub trait SessionContext: Send + Sync + 'static {
+/// The `sessionctx.Context` operations used by this package beyond
+/// `pkg/session/syssession`'s.
+pub trait SessionContext: tidb_syssession::SessionContext + 'static {
     /// Go `sessiontxn.NewTxn`.
     fn new_txn(&self, context: &dyn ExecutionContext) -> Result<()>;
     /// Go `EnterNewTxn` with `ast.Pessimistic`.
     fn enter_new_pessimistic_txn(&self, context: &dyn ExecutionContext) -> Result<()>;
-    /// Go `SessionVars.SetInTxn`.
-    fn set_in_txn(&self, in_txn: bool);
     /// Go `StmtCommit`.
     fn stmt_commit(&self, context: &dyn ExecutionContext);
     /// Go `CommitTxn`.
@@ -122,8 +122,6 @@ pub trait SessionContext: Send + Sync + 'static {
     fn txn(&self, active: bool) -> Result<Option<Arc<dyn Transaction>>>;
     /// Go `StmtRollback`.
     fn stmt_rollback(&self, context: &dyn ExecutionContext, is_pessimistic_retry: bool);
-    /// Go `RollbackTxn`.
-    fn rollback_txn(&self, context: &dyn ExecutionContext);
     /// Request source carried by the caller's context, if present.
     fn request_source(&self, context: &dyn ExecutionContext) -> Option<String>;
     /// Go `GetClient()`: the coprocessor client of the session's store (a test
@@ -141,39 +139,11 @@ pub trait SessionContext: Send + Sync + 'static {
         query: &str,
         arguments: &[SqlArg<'_>],
     ) -> std::result::Result<Option<Box<dyn RecordSet>>, tidb_sqlexec::SqlExecError>;
-    /// Sets `ServerStatusAutocommit`.
-    fn set_autocommit(&self, enabled: bool);
-    /// Sets `InRestrictedSQL`.
-    fn set_restricted_sql(&self, enabled: bool);
-    /// Sets Go master `SessionVars.InMViewMaintenance`, answering the value
-    /// it replaces (a session that runs no materialized view maintenance
-    /// keeps none).
-    fn swap_in_mview_maintenance(&self, _enabled: bool) -> bool {
-        false
-    }
-    /// Go `sessionctx.Context.GetSessionVars()`: runs `f` on the session's
-    /// variables, answering whether the session has any (a test double
-    /// keeps none).
-    fn with_session_vars(&self, _f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> bool {
-        false
-    }
     /// Go `GetSessionVars().StmtCtx.GetWarnings()`: the last statement's
     /// warnings (a test double keeps none).
     fn statement_warnings(&self) -> Vec<tidb_context::SqlWarn> {
         Vec::new()
     }
-    /// Copies the session location to the statement context.
-    fn set_statement_timezone_to_session_location(&self);
-    /// Sets `DiskFullOpt_AllowedOnAlmostFull`.
-    fn allow_on_almost_full(&self);
-    /// Clears the disk-full option.
-    fn clear_disk_full_option(&self);
-    /// Go `infosync.StoreInternalSession`.
-    fn register_internal_session(&self);
-    /// Go `infosync.DeleteInternalSession`.
-    fn delete_internal_session(&self);
-    /// Go `pools.Resource.Close`.
-    fn close(&self);
 }
 
 /// Go `*sess.Session` over a pooled `sessionctx.Context`.
@@ -201,15 +171,18 @@ impl<C: SessionContext + ?Sized> Session<C> {
     /// Go `Begin`.
     pub fn begin(&self, context: &dyn ExecutionContext) -> Result<()> {
         self.context.new_txn(context)?;
-        self.context.set_in_txn(true);
-        Ok(())
+        self.set_in_txn()
     }
 
     /// Go `BeginPessimistic`.
     pub fn begin_pessimistic(&self, context: &dyn ExecutionContext) -> Result<()> {
         self.context.enter_new_pessimistic_txn(context)?;
-        self.context.set_in_txn(true);
-        Ok(())
+        self.set_in_txn()
+    }
+
+    /// Go `SessionVars.SetInTxn(true)`.
+    fn set_in_txn(&self) -> Result<()> {
+        self.context.with_session_vars(&mut |vars| vars.set_in_txn(true)).map_err(Error::from_source)
     }
 
     /// Go `Commit`.
@@ -486,6 +459,11 @@ impl Drop for PooledSession {
     }
 }
 
+/// Go `SessionVars.ClearDiskFullOpt`; a closed session has none.
+fn clear_disk_full_opt(context: &(impl SessionContext + ?Sized)) {
+    let _ = context.with_session_vars(&mut |vars| vars.disk_full_opt = DiskFullOpt::NotAllowedOnFull);
+}
+
 struct PoolState {
     closed: bool,
 }
@@ -521,10 +499,15 @@ impl<C: SessionContext + ?Sized, P: ResourcePool<C>> Pool<C, P> {
         // `ResourcePool::get` returns a typed `Arc<C>`, so that failure path
         // is structurally impossible.
         let context = self.resource_pool.get()?;
-        context.set_autocommit(true);
-        context.set_restricted_sql(true);
-        context.set_statement_timezone_to_session_location();
-        context.allow_on_almost_full();
+        // The session's statements read its zone, so Go's
+        // `StmtCtx.SetTimeZone(Location())` has nothing to copy.
+        context
+            .with_session_vars(&mut |vars| {
+                vars.restore_autocommit_status(tidb_mysql::ServerStatusAutocommit.into());
+                vars.restricted_sql = true;
+                vars.disk_full_opt = DiskFullOpt::AllowedOnAlmostFull;
+            })
+            .map_err(Error::from_source)?;
         context.register_internal_session();
         Ok(context)
     }
@@ -535,9 +518,9 @@ impl<C: SessionContext + ?Sized, P: ResourcePool<C>> Pool<C, P> {
             .txn(false)
             .is_ok_and(|txn| txn.is_some_and(|txn| txn.valid())));
         context.rollback_txn(&tidb_sqlexec::BackgroundContext);
-        context.clear_disk_full_option();
+        clear_disk_full_opt(&*context);
         self.resource_pool.put(Some(Arc::clone(&context)));
-        context.delete_internal_session();
+        context.unregister_internal_session();
     }
 
     /// Go `Destroy`.
@@ -546,8 +529,8 @@ impl<C: SessionContext + ?Sized, P: ResourcePool<C>> Pool<C, P> {
             .txn(false)
             .is_ok_and(|txn| txn.is_some_and(|txn| txn.valid())));
         context.rollback_txn(&tidb_sqlexec::BackgroundContext);
-        context.clear_disk_full_option();
-        context.delete_internal_session();
+        clear_disk_full_opt(&*context);
+        context.unregister_internal_session();
         match self.resource_pool.destroy_mode() {
             DestroyMode::Destroyable => self.resource_pool.destroy(context),
             DestroyMode::ResourcePool => {

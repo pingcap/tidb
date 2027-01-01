@@ -24,9 +24,7 @@ fn column(v: &crate::column::Column) -> usize {
     if let Some(generated) = &v.generated {
         bytes += size_of::<crate::generated_column::GeneratedColumnDefinition>()
             + generated.expr_text.capacity()
-            + strings(&generated.dependencies)
-            + (generated.expr.memory_usage() as usize)
-                .saturating_sub(std::mem::size_of_val(&generated.expr));
+            + generated.expression.heap_bytes();
     }
     if let Some(default) = &v.default_value {
         bytes += match default {
@@ -41,7 +39,7 @@ fn column(v: &crate::column::Column) -> usize {
     bytes
 }
 fn constraint(v: &KvCheckConstraint) -> usize {
-    v.name.capacity() + strings(&v.dependencies) + v.expr.memory_usage() as usize
+    v.name.capacity() + v.expression.heap_bytes()
 }
 fn partition(v: &crate::partition_routing::PartitionExpr) -> usize {
     use crate::partition_routing::PartitionKind;

@@ -236,52 +236,24 @@ impl tidb_dxf_scheduler::Extension for MockSchedulerExtension {
 /// Go `mock.MockScheduler`: its `Extension` methods are the scheduler
 /// extension mock's, on the same receiver.
 pub struct MockScheduler {
-    ext: MockSchedulerExtension,
+    ext: Arc<MockSchedulerExtension>,
 }
 
 impl MockScheduler {
     /// Go `mock.NewMockScheduler`.
     #[must_use]
     pub fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ext: MockSchedulerExtension { ctrl: Receiver::new(ctrl) } })
-    }
-}
-
-impl tidb_dxf_scheduler::Extension for MockScheduler {
-    fn on_tick(&self, ctx: &Context, task: &Task) {
-        self.ext.on_tick(ctx, task);
-    }
-    fn on_next_subtasks_batch(
-        &self,
-        ctx: &Context,
-        task_handle: &dyn TaskHandle,
-        task: &mut Task,
-        node_cnt: usize,
-        next_step: Step,
-    ) -> Result<Vec<Vec<u8>>, tidb_dxf_scheduler::Error> {
-        self.ext.on_next_subtasks_batch(ctx, task_handle, task, node_cnt, next_step)
-    }
-    fn on_done(&self, ctx: &Context, task_handle: &dyn TaskHandle, task: &mut Task) -> Result<(), tidb_dxf_scheduler::Error> {
-        self.ext.on_done(ctx, task_handle, task)
-    }
-    fn get_eligible_instances(&self, ctx: &Context, task: &Task) -> Result<Vec<String>, tidb_dxf_scheduler::Error> {
-        self.ext.get_eligible_instances(ctx, task)
-    }
-    fn is_retryable_err(&self, err: &(dyn StdError + 'static)) -> bool {
-        self.ext.is_retryable_err(err)
-    }
-    fn get_next_step(&self, task: &TaskBase) -> Step {
-        self.ext.get_next_step(task)
-    }
-    fn on_prepare(&self, ctx: &Context, task_handle: &dyn TaskHandle, task: &mut Task) -> Result<(), tidb_dxf_scheduler::Error> {
-        self.ext.on_prepare(ctx, task_handle, task)
-    }
-    fn modify_meta(&self, old_meta: &[u8], modifies: &[Modification]) -> Result<Vec<u8>, tidb_dxf_scheduler::Error> {
-        self.ext.modify_meta(old_meta, modifies)
+        Arc::new(Self { ext: MockSchedulerExtension::new(ctrl) })
     }
 }
 
 impl tidb_dxf_scheduler::Scheduler for MockScheduler {
+    fn base(&self) -> &tidb_dxf_scheduler::BaseScheduler {
+        unreachable!("the mock answers every method")
+    }
+    fn extension(&self) -> Arc<dyn tidb_dxf_scheduler::Extension> {
+        Arc::<MockSchedulerExtension>::clone(&self.ext)
+    }
     /// `Init`.
     fn init(&self) -> Result<(), tidb_dxf_scheduler::Error> {
         self.ext.ctrl.call("Init", &())

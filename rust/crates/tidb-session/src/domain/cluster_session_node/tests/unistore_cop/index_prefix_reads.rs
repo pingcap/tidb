@@ -23,15 +23,10 @@
 
 use super::sql_kit::*;
 use super::*;
+use super::sql_kit::sorted;
 
 fn prefix_table(tk: &mut Session) {
     exec_all(tk, &["CREATE TABLE t (a VARCHAR(20), b INT, KEY idx (a(3)))", "INSERT INTO t VALUES ('abcdef', 1), ('abcxyz', 2), ('zzz', 3)"]);
-}
-
-fn sorted(tk: &mut Session, sql: &str) -> Vec<String> {
-    let mut out = q(tk, sql).into_iter().map(|row| row.join(" ")).collect::<Vec<_>>();
-    out.sort();
-    out
 }
 
 #[test]

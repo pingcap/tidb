@@ -15,15 +15,15 @@ fn the_last_ddl_info_reports_the_finished_jobs_sequence_number() {
     session.run("CREATE DATABASE d_seq").unwrap();
     for seq_num in [41, 7, 7] {
         let parsed = drop_database(&mut session, "d_seq");
-        let service = Fake(Ok(ClusterDdlReport::Applied {
+        let report = ClusterDdlReport::Applied {
             schema_version: 9,
             created_id: None,
             warnings: Vec::new(),
             seq_num,
-        }));
+        };
         session.begin_ddl_statement(&parsed).unwrap();
         session
-            .run_executor_statement("DROP DATABASE d_seq", &parsed, &service)
+            .run_executor_call("DROP DATABASE d_seq", &parsed, |_| Ok(report))
             .unwrap();
         assert_eq!(
             row_text(session.run("SELECT @@tidb_last_ddl_info")),
@@ -35,9 +35,10 @@ fn the_last_ddl_info_reports_the_finished_jobs_sequence_number() {
     // An error before the job reached history leaves the last info, as Go's
     // nil `historyJob` does.
     let parsed = drop_database(&mut session, "d_seq");
-    let service = Fake(Err((1105, "the owner is gone")));
     session
-        .run_executor_statement("DROP DATABASE d_seq", &parsed, &service)
+        .run_executor_call("DROP DATABASE d_seq", &parsed, |_| {
+            Err(tidb_terror::MysqlError::sql_error(1105, "the owner is gone"))
+        })
         .unwrap_err();
     assert_eq!(
         row_text(session.run("SELECT @@tidb_last_ddl_info")),

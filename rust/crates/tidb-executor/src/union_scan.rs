@@ -109,17 +109,16 @@ use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::MutRow;
-use tidb_datatype::{Datum, FieldType, FieldTypeFlags};
+use tidb_datatype::{Datum, FieldTypeFlags};
 use tidb_charset::Collation;
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_tablecodec::table_key::encode_row_key_with_handle;
 use tidb_kv::mem_buffer::MemBufferSnapshot;
 
 use crate::bad_null::get_zero_value;
 use tidb_table::column::cast_value;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_executor_join::joiner::eval_bool;
 use tidb_table::tables::TableHandle;
@@ -189,7 +188,7 @@ impl CompareExec {
 /// from distsql request."
 pub struct UnionScanExec<C: Columns> {
     /// Go embedded `exec.BaseExecutor`.
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `Children(0)`, the snapshot side.
     child: Box<dyn Executor>,
     /// Go `memBufSnap` (:42). A deleted key's entry is an empty value, which
@@ -241,7 +240,7 @@ pub type BuildAddedRows =
 /// What `UnionScanExec` is built from (Go `executorBuilder.buildUnionScanFromReader`).
 pub struct UnionScanSpec<C: Columns> {
     /// Go `exec.NewBaseExecutor(sctx, v.Schema(), v.ID(), reader)`.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     /// Go `Children(0)`.
     pub child: Box<dyn Executor>,
     /// Go `us.memBufSnap`.
@@ -525,29 +524,15 @@ impl<C: Columns + Send> Executor for UnionScanExec<C> {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
+    use tidb_datatype::FieldType;
 
     use super::*;
     use tidb_datatype::FieldTypeCode;
@@ -559,11 +544,11 @@ mod tests {
     }
 
     /// A two-column `(handle, payload)` schema, which is all these tests need.
-    fn meta() -> ExecutorMeta {
+    fn meta() -> BaseExecutorV2 {
         let mut schema = Schema::default();
         schema.columns.push(Column::new(1, long()));
         schema.columns.push(Column::new(2, long()));
-        ExecutorMeta::new(schema, 1, 4, 32)
+        BaseExecutorV2::new(schema, 1, 4, 32)
     }
 
     fn row(handle: i64, payload: i64) -> Vec<Datum> {
@@ -573,7 +558,7 @@ mod tests {
     /// A child that hands out one prebuilt BATCH per `next` call, then empty
     /// chunks -- the shape `getSnapshotRow`'s refill loop (:253) reacts to.
     struct BatchSource {
-        types: Vec<FieldType>,
+        meta: BaseExecutorV2,
         batches: Vec<Vec<Vec<Datum>>>,
         cursor: usize,
         closed: bool,
@@ -582,7 +567,7 @@ mod tests {
     impl BatchSource {
         fn new(batches: Vec<Vec<Vec<Datum>>>) -> Self {
             BatchSource {
-                types: vec![long(), long()],
+                meta: meta(),
                 batches,
                 cursor: 0,
                 closed: false,
@@ -611,24 +596,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            unreachable!("union scan never asks its child for a schema")
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            &self.types
-        }
-
-        fn init_cap(&self) -> usize {
-            4
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            32
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            Chunk::new(&self.types, 4, 32)
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -848,7 +817,7 @@ mod tests {
             column.id = id;
             schema.columns.push(column);
         }
-        let meta = ExecutorMeta::new(schema, 1, 4, 32);
+        let meta = BaseExecutorV2::new(schema, 1, 4, 32);
         let mut exec = UnionScanExec::new(UnionScanSpec {
             meta: meta.clone(),
             child: Box::new(BatchSource::new(Vec::new())),

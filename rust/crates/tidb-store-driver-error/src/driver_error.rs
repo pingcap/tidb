@@ -16,37 +16,19 @@
 //! vendored client's, found along the error's chain as Go's `errors.Is` /
 //! `errors.As` find them) as TiDB reports them.
 
-
 use tidb_errno as tidb;
-use tidb_mysql::errors::{ErrMessage, FormatArg};
-use tidb_terror::{TerrorClass, TerrorCode, TerrorError, ERR_RESULT_UNDETERMINED};
+use tidb_mysql::errors::FormatArg;
+use tidb_terror::{TerrorClass, TerrorError, ERR_RESULT_UNDETERMINED};
 use tidb_kv::{
     ERR_CANNOT_SET_NIL_VALUE, ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN, ERR_KEY_TOO_LARGE,
     ERR_NOT_EXIST, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT_IN_TIDB,
 };
 use tikv_client::error::{self as tikverr, StaticError};
 
-fn catalog_error(
-    class: TerrorClass,
-    code: u16,
-    message: ErrMessage,
-    arguments: &[FormatArg],
-) -> ConvertedDriverError {
-    let prototype = TerrorError::registered_standard(
-        class,
-        TerrorCode::new(
-            isize::try_from(code).expect("MySQL error code must fit the source int domain"),
-        ),
-        message,
-    );
-    let error = if arguments.is_empty() {
-        prototype
-    } else {
-        prototype.fast_gen(message.raw, arguments)
-    };
-    ConvertedDriverError::Terror(error)
+fn catalog_error(class: TerrorClass, code: u16, arguments: &[FormatArg]) -> ConvertedDriverError {
+    let error = tidb_dbterror::ErrClass(class).new_std(code);
+    ConvertedDriverError::Terror(if arguments.is_empty() { error } else { error.fast_gen_by_args(arguments) })
 }
-
 
 /// TiDB's error for a client error, or the client error as it is.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,115 +98,90 @@ pub fn to_tidb_err(err: &(dyn std::error::Error + 'static)) -> ConvertedDriverEr
         return ConvertedDriverError::Terror(ERR_INVALID_TXN.clone());
     }
     if is(err, StaticError::TiKvServerTimeout) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVServerTimeout, tidb::errname::ErrTiKVServerTimeout, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVServerTimeout, &[]);
     }
     if let Some(timeout) = find::<tikverr::PdServerTimeoutError>(err) {
-        return catalog_error(
-            TerrorClass::TiKv,
-            tidb::errcode::ErrPDServerTimeout,
-            tidb::errname::ErrPDServerTimeout,
-            &[timeout.to_string().as_str().into()],
-        );
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrPDServerTimeout, &[timeout.to_string().as_str().into()]);
     }
     if is(err, StaticError::TiFlashServerTimeout) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiFlashServerTimeout, tidb::errname::ErrTiFlashServerTimeout, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiFlashServerTimeout, &[]);
     }
     // `sqlkiller`'s signals: QueryInterrupted 1, MaxExecTimeExceeded 2,
     // QueryMemoryExceeded 3, ServerMemoryExceeded 4, RunawayQueryExceeded 5.
     if is_interrupted(err, 1) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrQueryInterrupted, tidb::errname::ErrQueryInterrupted, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrQueryInterrupted, &[]);
     }
     if is_interrupted(err, 2) {
-        return catalog_error(TerrorClass::Executor, tidb::errcode::ErrMaxExecTimeExceeded, tidb::errname::ErrMaxExecTimeExceeded, &[]);
+        return catalog_error(TerrorClass::Executor, tidb::errcode::ErrMaxExecTimeExceeded, &[]);
     }
     if is_interrupted(err, 3) {
         // connection id is unknown in client, which should be logged or filled by upper layers
-        return catalog_error(TerrorClass::Executor, tidb::errcode::ErrMemoryExceedForQuery, tidb::errname::ErrMemoryExceedForQuery, &[(-1_i64).into()]);
+        return catalog_error(TerrorClass::Executor, tidb::errcode::ErrMemoryExceedForQuery, &[(-1_i64).into()]);
     }
     if is_interrupted(err, 4) {
         // connection id is unknown in client, which should be logged or filled by upper layers
-        return catalog_error(TerrorClass::Executor, tidb::errcode::ErrMemoryExceedForInstance, tidb::errname::ErrMemoryExceedForInstance, &[(-1_i64).into()]);
+        return catalog_error(TerrorClass::Executor, tidb::errcode::ErrMemoryExceedForInstance, &[(-1_i64).into()]);
     }
     if is_interrupted(err, 5) {
-        return catalog_error(
-            TerrorClass::Executor,
-            tidb::errcode::ErrResourceGroupQueryRunawayInterrupted,
-            tidb::errname::ErrResourceGroupQueryRunawayInterrupted,
-            &["exceed tidb side".into()],
-        );
+        return catalog_error(TerrorClass::Executor, tidb::errcode::ErrResourceGroupQueryRunawayInterrupted, &["exceed tidb side".into()]);
     }
     if is(err, StaticError::TiKvServerBusy) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVServerBusy, tidb::errname::ErrTiKVServerBusy, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVServerBusy, &[]);
     }
     if is(err, StaticError::TiFlashServerBusy) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiFlashServerBusy, tidb::errname::ErrTiFlashServerBusy, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiFlashServerBusy, &[]);
     }
     if let Some(aborted) = find::<tikverr::TransactionAbortedByGcError>(err) {
-        return catalog_error(
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTxnAbortedByGC,
-            tidb::errname::ErrTxnAbortedByGC,
-            &[
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTxnAbortedByGC, &[
                 aborted.transaction_start_timestamp.into(),
                 go_time_string(aborted.transaction_start_time).as_str().into(),
                 aborted.transaction_safe_point.into(),
                 go_time_string(aborted.transaction_safe_point_time).as_str().into(),
-            ],
-        );
+            ]);
     }
     #[allow(deprecated)]
     if let Some(too_early) = find::<tikverr::GcTooEarlyError>(err) {
         // The old error type doesn't contain the exact value of txn start ts
         // and the (GC or txn) safe point; pass "<unknown>" for the values.
-        return catalog_error(
-            TerrorClass::TiKv,
-            tidb::errcode::ErrTxnAbortedByGC,
-            tidb::errname::ErrTxnAbortedByGC,
-            &[
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTxnAbortedByGC, &[
                 "<unknown>".into(),
                 go_time_string(too_early.transaction_start).as_str().into(),
                 "<unknown>".into(),
                 go_time_string(too_early.gc_safe_point).as_str().into(),
-            ],
-        );
+            ]);
     }
     if is(err, StaticError::TiKvStaleCommand) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVStaleCommand, tidb::errname::ErrTiKVStaleCommand, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVStaleCommand, &[]);
     }
     if is(err, StaticError::TiKvMaxTimestampNotSynced) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVMaxTimestampNotSynced, tidb::errname::ErrTiKVMaxTimestampNotSynced, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVMaxTimestampNotSynced, &[]);
     }
     if is(err, StaticError::LockAcquireFailedNoWait) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrLockAcquireFailAndNoWaitSet, tidb::errname::ErrLockAcquireFailAndNoWaitSet, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrLockAcquireFailAndNoWaitSet, &[]);
     }
     if is(err, StaticError::ResolveLockTimeout) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrResolveLockTimeout, tidb::errname::ErrResolveLockTimeout, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrResolveLockTimeout, &[]);
     }
     if is(err, StaticError::LockWaitTimeout) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrLockWaitTimeout, tidb::errname::ErrLockWaitTimeout, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrLockWaitTimeout, &[]);
     }
     if is(err, StaticError::RegionUnavailable) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrRegionUnavailable, tidb::errname::ErrRegionUnavailable, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrRegionUnavailable, &[]);
     }
     if let Some(limit) = find::<tikverr::TokenLimitError>(err) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVStoreLimit, tidb::errname::ErrTiKVStoreLimit, &[limit.store_id.into()]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrTiKVStoreLimit, &[limit.store_id.into()]);
     }
     if is(err, StaticError::Unknown) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrUnknown, tidb::errname::ErrUnknown, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrUnknown, &[]);
     }
     if let Some(missing) = find::<tikv_client::pd_errs::ClientGetResourceGroupError>(err) {
-        return catalog_error(
-            TerrorClass::TiKv,
-            tidb::errcode::ErrResourceGroupNotExists,
-            tidb::errname::ErrResourceGroupNotExists,
-            &[missing.resource_group_name.as_str().into()],
-        );
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrResourceGroupNotExists, &[missing.resource_group_name.as_str().into()]);
     }
     if is_pd_error(err, tikv_client::pd_errs::ERR_CLIENT_RESOURCE_GROUP_CONFIG_UNAVAILABLE) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrResourceGroupConfigUnavailable, tidb::errname::ErrResourceGroupConfigUnavailable, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrResourceGroupConfigUnavailable, &[]);
     }
     if is_pd_error(err, tikv_client::pd_errs::ERR_CLIENT_RESOURCE_GROUP_THROTTLED) {
-        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrResourceGroupThrottled, tidb::errname::ErrResourceGroupThrottled, &[]);
+        return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrResourceGroupThrottled, &[]);
     }
     ConvertedDriverError::Passthrough
 }

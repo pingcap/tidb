@@ -21,15 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::domain::resultset_source::ResultSetSource as _;
-use crate::tests_support::row_text;
+use crate::tests_support::{row_text, rows};
 use crate::Session;
 
 fn found_rows(session: &mut Session) -> Vec<Vec<String>> {
     row_text(session.run("select found_rows()"))
-}
-
-fn run(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
 }
 
 #[test]
@@ -52,23 +48,23 @@ fn sql_calc_found_rows_planning_and_close() {
                 ("select 1".to_owned(), "1"),
                 (format!("explain analyze {cte}select SQL_CALC_FOUND_ROWS n from c limit 35"), "70"),
             ] {
-                run(&mut session, &query);
+                rows(&mut session, &query);
                 assert_eq!(found_rows(&mut session), vec![vec![count]], "{query}");
             }
         }
     }
     // explain counts
     for prefix in ["explain ", "describe ", "explain format='brief' "] {
-        run(&mut session, "select SQL_CALC_FOUND_ROWS id from found_rows where id<=2 limit 0");
-        run(&mut session, &format!("{prefix}{sql}"));
+        rows(&mut session, "select SQL_CALC_FOUND_ROWS id from found_rows where id<=2 limit 0");
+        rows(&mut session, &format!("{prefix}{sql}"));
         assert_eq!(found_rows(&mut session), vec![vec!["2"]], "{prefix}");
     }
     // explain analyze count
-    run(&mut session, &format!("explain analyze {sql}"));
+    rows(&mut session, &format!("explain analyze {sql}"));
     assert_eq!(found_rows(&mut session), vec![vec!["3"]]);
-    run(&mut session, "explain analyze select SQL_CALC_FOUND_ROWS id from found_rows where id<0");
+    rows(&mut session, "explain analyze select SQL_CALC_FOUND_ROWS id from found_rows where id<0");
     assert_eq!(found_rows(&mut session), vec![vec!["0"]]);
-    let plan_rows = run(&mut session, "explain analyze select id from found_rows").len();
+    let plan_rows = rows(&mut session, "explain analyze select id from found_rows").len();
     assert_eq!(found_rows(&mut session), vec![vec![plan_rows.to_string()]]);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -79,10 +75,10 @@ fn sql_calc_found_rows_planning_and_close() {
             counted.fetch_add(1, Ordering::SeqCst);
         },
     );
-    run(&mut session, &format!("explain {sql}"));
+    rows(&mut session, &format!("explain {sql}"));
     session.run(&format!("prepare st from '{sql}'")).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "EXPLAIN and PREPARE must not execute data");
-    assert_eq!(run(&mut session, "execute st"), vec![vec!["1"]]);
+    assert_eq!(rows(&mut session, "execute st"), vec![vec!["1"]]);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(found_rows(&mut session), vec![vec!["3"]]);
     // Closing an unread result must release the data child without counting.
@@ -92,6 +88,6 @@ fn sql_calc_found_rows_planning_and_close() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(guard);
     // A later normal statement does not inherit an unpublished count.
-    run(&mut session, "select 1");
+    rows(&mut session, "select 1");
     assert_eq!(found_rows(&mut session), vec![vec!["1"]]);
 }

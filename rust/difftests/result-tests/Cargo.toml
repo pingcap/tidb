@@ -27,7 +27,7 @@ tidb-config = { path = "../../crates/tidb-config" }
 
 [dev-dependencies]
 tidb-util = { path = "../../crates/tidb-util" }
-tidb-expr = { path = "../../crates/tidb-expr" }
+tidb-expr = { path = "../../crates/tidb-expr", features = ["test-util"] }
 tidb-parser = { path = "../../crates/tidb-parser" }
 tidb-jemalloc = { path = "../../crates/tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../../crates/tidb-planner-init" }
@@ -44,16 +44,19 @@ tidb-dev-unify = { path = "../../crates/tidb-dev-unify" }
 tidb-disk = { path = "../../crates/tidb-disk", features = ["failpoints", "intest"] }
 tidb-domain-core = { path = "../../crates/tidb-domain-core", features = ["test-util"] }
 tidb-dxf-scheduler = { path = "../../crates/tidb-dxf-scheduler", features = ["failpoints", "mock"] }
-tidb-dxf-storage = { path = "../../crates/tidb-dxf-storage", features = ["failpoints"] }
+tidb-dxf-storage = { path = "../../crates/tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-dxf-taskexecutor = { path = "../../crates/tidb-dxf-taskexecutor", features = ["failpoints"] }
 tidb-encrypt = { path = "../../crates/tidb-encrypt", features = ["testexport"] }
 tidb-executor = { path = "../../crates/tidb-executor", features = ["test-util"] }
+tidb-executor-internal-exec = { path = "../../crates/tidb-executor-internal-exec", features = ["test-util"] }
 tidb-expression-aggregation = { path = "../../crates/tidb-expression-aggregation", features = ["test-util"] }
+tidb-expropt = { path = "../../crates/tidb-expropt", features = ["mock"] }
 tidb-failpoint = { path = "../../crates/tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../../crates/tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-goruntime = { path = "../../crates/tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../../crates/tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../../crates/tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../../crates/tidb-kv", features = ["failpoints"] }
+tidb-layered-io = { path = "../../crates/tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../../crates/tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../../crates/tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../../crates/tidb-memory", features = ["failpoints", "intest"] }
@@ -75,8 +78,10 @@ tidb-sessmgr = { path = "../../crates/tidb-sessmgr", features = ["test-util"] }
 tidb-set = { path = "../../crates/tidb-set", features = ["failpoints", "intest"] }
 tidb-sli = { path = "../../crates/tidb-sli", features = ["failpoints"] }
 tidb-spill-storage = { path = "../../crates/tidb-spill-storage", features = ["failpoints", "intest"] }
+tidb-sqlexec = { path = "../../crates/tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../../crates/tidb-sqlkiller", features = ["failpoints", "intest"] }
 tidb-store-driver-txn = { path = "../../crates/tidb-store-driver-txn", features = ["test-util"] }
+tidb-syssession = { path = "../../crates/tidb-syssession", features = ["mock"] }
 tidb-systimemon = { path = "../../crates/tidb-systimemon", features = ["intest"] }
 tidb-table = { path = "../../crates/tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../../crates/tidb-traceevent", features = ["intest"] }

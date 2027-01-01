@@ -82,7 +82,7 @@ impl OnDuplicate {
         }
         let assigned: Vec<usize> = on_duplicate.iter().map(|assignment| assignment.offset).collect();
         let column_types: Vec<FieldType> =
-            layout.column_list.iter().map(|(_, field_type)| field_type.clone()).collect();
+            layout.target.columns.iter().map(|(_, field_type)| field_type.clone()).collect();
         Ok(Some(Self {
             assignments: on_duplicate
                 .iter()
@@ -263,7 +263,7 @@ impl<'v, 'a> InsertExec<'v, 'a> {
         let sql_row = |row: &[Datum], extra_handle: Option<Datum>| -> Vec<Datum> {
             row[..public].iter().cloned().chain(extra_handle).collect()
         };
-        let old_handle = layout.extra_handle_offset.map(|_| {
+        let old_handle = layout.target.extra_handle_offset.map(|_| {
             Datum::Int(
                 crate::driver::extra_handle_value(handle).expect("heap row has an integer handle"),
             )
@@ -294,7 +294,7 @@ impl<'v, 'a> InsertExec<'v, 'a> {
                     .value
                     .eval_datum(ctx, chunk.get_row(0))
                     .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
-                let (name, field_type) = &layout.column_list[assignment.offset];
+                let (name, field_type) = &layout.target.columns[assignment.offset];
                 let value = cast_value_for_assignment(value, field_type, name, idx_in_batch, ctx)?;
                 complete_new_warnings(ctx, warn_cnt, &value, field_type, name, idx_in_batch);
                 warn_cnt = ctx.warning_count();
@@ -308,8 +308,8 @@ impl<'v, 'a> InsertExec<'v, 'a> {
         on_duplicate.on_update_now.apply(old_row, &mut new_data, ctx, Some(updated.get_row(0)))?;
         let outcome = UpdateRecords::new(e.fk).with_mlogs(e.mlogs).write(
             e.catalog,
-            &layout.database,
-            &layout.table_name,
+            &layout.target.database,
+            &layout.target.table,
             handle,
             old_row,
             &mut new_data,
@@ -343,7 +343,7 @@ impl<'a> InsertCommon<'a> for InsertExec<'_, 'a> {
         let ctx = self.values.ctx;
         let layout = self.values.layout;
         tidb_tracing::thread_event(|| {
-            format!("insert {} rows into table `{}`", rows.len(), layout.table_name.to_lowercase())
+            format!("insert {} rows into table `{}`", rows.len(), layout.target.table.to_lowercase())
         });
         let _collect_runtime_stats = self.values.collect_snapshot_stats();
         self.values.record_rows += rows.len() as u64;

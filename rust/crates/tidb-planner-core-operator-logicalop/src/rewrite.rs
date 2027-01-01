@@ -1923,54 +1923,6 @@ pub fn split_cnf(predicates: &[Expression]) -> Vec<Expression> {
 ///   the two scans that means fabricating an estimate, so they refuse until
 ///   the access-path/selectivity machinery lands. Refusing is the safe
 ///   direction.
-/// What a `DeriveStats` walk reads off Go's `p.SCtx()`, handed to every
-/// operator's derivation and to core's [`DataSourceStatsDeriver`].
-pub struct DeriveStatsEnv<'a> {
-    /// Go `expression.DefaultExprPushDownBlacklist`, read while deriving ranges.
-    pub expr_pushdown_blacklist: &'a tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    /// The statement's evaluation context (Go `SCtx().GetExprCtx().GetEvalCtx()`).
-    pub eval_context: &'a dyn tidb_exprctx::Columns,
-    /// Go `SCtx().GetExprCtx()`'s construction half.
-    pub builder: &'a dyn tidb_expr::expr_util::FunctionBuilder,
-    /// The session's estimator switches (Go `SessionVars` risk ratios and objective).
-    pub estimator_options: &'a tidb_planner_cardinality::row_count_estimator::EstimatorOptions,
-    /// Go `SCtx().GetSessionVars().TiDBOptJoinReorderThreshold`, read by
-    /// `cardinality.EstimateFullJoinRowCount`.
-    pub join_reorder_threshold: i32,
-    /// Go `SCtx().GetSessionVars().RiskGroupNDVSkewRatio`, read by
-    /// `cardinality.EstimateColsNDVWithMatchedLen`.
-    pub group_ndv_skew_ratio: f64,
-    /// Go `SessionVars.RiskScaleNDVSkewRatio`.
-    pub scale_ndv_skew_ratio: f64,
-    /// Go `SessionVars.OptPrefixIndexSingleScan`.
-    pub opt_prefix_index_single_scan: bool,
-    /// Go `SessionVars.GetEnableIndexMerge()`.
-    pub index_merge_enabled: bool,
-    /// Go `StmtCtx.UseCache()`.
-    pub use_plan_cache: bool,
-    /// Go `SessionVars.RangeMaxSize`; zero means unlimited.
-    pub range_max_size: i64,
-    /// Go `SessionVars.SelectivityFactor`.
-    pub selectivity_factor: f64,
-    /// The statement's ranger fallback handler.
-    pub range_fallback_handler: Option<&'a tidb_context::RangeFallbackHandler>,
-    /// The rule context whose [`CteOptimizer`](super::plan_context::CteOptimizer)
-    /// `LogicalCTE.DeriveStats` runs lazily; `None` for the context-free
-    /// entry points, where an unoptimized CTE class refuses.
-    pub rule_context: Option<&'a RuleContext<'a>>,
-}
-
-impl DeriveStatsEnv<'_> {
-    /// Go `sctx.SetSkipPlanCache` for the ranger, gated on `UseCache` as
-    /// Go's tracker is.
-    #[must_use]
-    pub fn plan_cache_marker(&self) -> Option<&dyn tidb_planner_core_base::PlanCacheMarker> {
-        self.rule_context
-            .and_then(|context| context.plan_cache_marker)
-            .filter(|_| self.use_plan_cache)
-    }
-}
-
 /// Go `utilfuncp.DeriveStats4DataSource`, which `core` fills with
 /// `deriveStats4DataSource` (`core/stats.go`): a `DataSource`'s statistics
 /// from its pushed-down conditions, then its access paths
@@ -1986,15 +1938,14 @@ pub trait DataSourceStatsDeriver {
         &self,
         source: &mut super::data_source::DataSource,
         self_schema: &Schema,
-        env: &DeriveStatsEnv<'_>,
+        context: &RuleContext<'_>,
     ) -> Result<(StatsInfo, bool), PlanError>;
 }
 
 struct DeriveStatsFold<'a> {
-    env: DeriveStatsEnv<'a>,
+    context: &'a RuleContext<'a>,
     /// The first failure, per the module header's first-failure discipline.
     failure: RewriteFailure,
-    data_source_stats: &'a dyn DataSourceStatsDeriver,
     /// The cascades memo's derivation (`GroupExpression.DeriveLogicalProp`):
     /// each operator's `DeriveStats` sees nil reloads and no column groups,
     /// where `RecursiveDeriveStats` hands down `ExtractColGroups` and
@@ -2087,18 +2038,18 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
 
         let result = match &mut node {
             // -- Overrides that exist in this port -------------------------
-            LogicalPlan::DataSource(op) => self.data_source_stats.derive_stats_4_data_source(
+            LogicalPlan::DataSource(op) => self.context.data_source_stats.derive_stats_4_data_source(
                 op,
                 &self_schema,
-                &self.env,
+                self.context,
                 ),
-            LogicalPlan::Selection(op) => op.derive_stats_with_scale_ndv_skew_ratio(&child_stats, &reloads, self.env.scale_ndv_skew_ratio)
+            LogicalPlan::Selection(op) => op.derive_stats_with_scale_ndv_skew_ratio(&child_stats, &reloads, self.context.scale_ndv_skew_ratio)
                 .ok_or_else(|| stats_arity("LogicalSelection.DeriveStats")),
             LogicalPlan::Projection(op) => op.derive_stats_with_group_ndv_skew_ratio(
                 &child_stats,
                 &self_schema,
                 &reloads,
-                self.env.group_ndv_skew_ratio,
+                self.context.group_ndv_skew_ratio,
                 )
                 .ok_or_else(|| stats_arity("LogicalProjection.DeriveStats")),
             // `EqualCondOutCnt` comes before the branches on the join type.
@@ -2113,8 +2064,8 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
                         &right_keys,
                         &[],
                         &[],
-                        self.env.group_ndv_skew_ratio,
-                        self.env.join_reorder_threshold,
+                        self.context.group_ndv_skew_ratio,
+                        self.context.join_reorder_threshold,
                     );
                     op.derive_stats(&child_stats, &self_schema, equal_cond_out_cnt, &reloads)
                 }
@@ -2135,8 +2086,8 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
                             &right_keys,
                             &[],
                             &[],
-                            self.env.group_ndv_skew_ratio,
-                            self.env.join_reorder_threshold,
+                            self.context.group_ndv_skew_ratio,
+                            self.context.join_reorder_threshold,
                         )
                     });
                     let outer_len = child_schemas[0].columns.len();
@@ -2149,7 +2100,7 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
                 &child_stats,
                 &self_schema,
                 &reloads,
-                self.env.group_ndv_skew_ratio,
+                self.context.group_ndv_skew_ratio,
                 )
                 .ok_or_else(|| stats_arity("LogicalAggregation.DeriveStats")),
             LogicalPlan::Limit(op) => op.derive_stats(&child_stats, &reloads)
@@ -2203,7 +2154,7 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
                 })
             }
 
-            LogicalPlan::CTE(op) => op.derive_stats(&self_schema, &reloads, &self.env),
+            LogicalPlan::CTE(op) => op.derive_stats(&self_schema, &reloads, self.context),
             // -- Go overrides NOT yet ported: refuse, never fall through ---
             LogicalPlan::TableScan(_) => unported_stats(
                 "deriveStats4LogicalTableScan (core/stats.go): needs \
@@ -2262,33 +2213,7 @@ fn derive_stats_with_context(
     context: &RuleContext<'_>,
     memo: bool,
 ) -> (LogicalPlan, Result<(StatsInfo, bool), PlanError>) {
-    let env = DeriveStatsEnv {
-        expr_pushdown_blacklist: &context.expr_pushdown_blacklist,
-        eval_context: context.eval_context,
-        builder: context.builder,
-        estimator_options: &context.estimator_options,
-        join_reorder_threshold: context.join_reorder_threshold,
-        group_ndv_skew_ratio: context.group_ndv_skew_ratio,
-        scale_ndv_skew_ratio: context.scale_ndv_skew_ratio,
-        opt_prefix_index_single_scan: context.opt_prefix_index_single_scan,
-        index_merge_enabled: context.index_merge_enabled,
-        use_plan_cache: context.use_plan_cache,
-        range_max_size: context.range_max_size,
-        selectivity_factor: context.selectivity_factor,
-        range_fallback_handler: context.range_fallback_handler,
-        rule_context: Some(context),
-    };
-    derive_stats_in(plan, col_groups, env, context.data_source_stats, memo)
-}
-
-fn derive_stats_in(
-    plan: LogicalPlan,
-    col_groups: Vec<Vec<tidb_expr::column::Column>>,
-    env: DeriveStatsEnv<'_>,
-    data_source_stats: &dyn DataSourceStatsDeriver,
-    memo: bool,
-) -> (LogicalPlan, Result<(StatsInfo, bool), PlanError>) {
-    let mut fold = DeriveStatsFold { env, failure: RewriteFailure::default(), data_source_stats, memo };
+    let mut fold = DeriveStatsFold { context, failure: RewriteFailure::default(), memo };
     let (plan, (stats, reload, _schema)) = fold_owned(&mut fold, plan, col_groups);
     match fold.failure.take() {
         Some(error) => (plan, Err(error)),

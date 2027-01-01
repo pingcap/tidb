@@ -17,15 +17,12 @@
 //! `TestDuplicateExpressionIndexOrdering`, `TestExpressionIndexMergeSort`
 //! and `integration_test.go`'s issue 67981 plans.
 
+use crate::tests_support::rows;
 use crate::tests_support::*;
 use crate::*;
 
 fn plan(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
     row_text(session.run(&format!("explain format='brief' {sql}")))
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
 }
 
 /// `integration_test.go` issue 67981: `g` and the hidden column behind

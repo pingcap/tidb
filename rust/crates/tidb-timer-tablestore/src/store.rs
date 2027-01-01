@@ -20,7 +20,7 @@
 //! owner: `tidb-sqlexec` for SQL execution, [`Row`]/[`Datum`] for the values
 //! this package reads from `pkg/util/chunk.Row`,
 //! [`SysSession`]/[`SessionPool`] for `pkg/session/syssession`,
-//! and [`SessionContext`] for `pkg/sessionctx.Context`'s session variables.
+//! and its [`SessionContext`] for `pkg/sessionctx.Context`.
 
 use std::sync::Arc;
 
@@ -43,7 +43,10 @@ use tidb_timer::timer::{
     TimerSpec,
 };
 use tidb_pd_client::EtcdClient;
+use tidb_syssession::{GetSessionVars as _, SessionContext};
+use tidb_vardef::option_values::tidb_opt_on;
 use tidb_vardef::sysvar::TIME_ZONE;
+use tidb_vardef::tidb_vars::TIDB_ENABLE_INDEX_MERGE;
 
 use super::sql::{
     build_delete_timer_sql, build_insert_timer_sql, build_select_timer_sql, build_update_timer_sql,
@@ -77,20 +80,7 @@ pub fn execute_sql(
         &tikv_client::trace::TraceContext::new(),
         INTERNAL_TIMER,
     );
-    tidb_sqlexec::exec_sql(&ctx, exec, sql, args).map_err(|error| TimerError::message(error.to_string()))
-}
-
-/// `boundary:` Go `pkg/sessionctx.Context`, restricted to the session
-/// variables `listWithSctx` touches.
-pub trait SessionContext: tidb_syssession::SessionContext {
-    /// Go `sessVars.GetEnableIndexMerge()`.
-    fn get_enable_index_merge(&self) -> bool;
-    /// Go `sessVars.SetEnableIndexMerge(v)`.
-    fn set_enable_index_merge(&self, enable: bool);
-    /// Go `sessVars.Location()`.
-    fn location(&self) -> SessionTimeZone;
-    /// Go `sessVars.GetGlobalSystemVar(ctx, name)`.
-    fn get_global_system_var(&self, name: &str) -> Result<String>;
+    Ok(tidb_sqlexec::exec_sql(&ctx, exec, sql, args)?)
 }
 
 /// Go `pkg/session/syssession.Session` retaining the concrete session-context
@@ -209,13 +199,13 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
         // Enable index merge is used to make sure filtering timers with tags
         // quickly. Currently, we are using multi-value index to index tags for
         // timers which requires index merge enabled.
-        let restore_index_merge = !sctx.get_enable_index_merge();
+        let restore_index_merge = !tidb_opt_on(&sctx.get_system_var(TIDB_ENABLE_INDEX_MERGE)?);
         if restore_index_merge {
-            sctx.set_enable_index_merge(true);
+            sctx.set_system_var(TIDB_ENABLE_INDEX_MERGE, "ON")?;
         }
         let result = self.list_with_sctx_inner(sctx, cond);
         if restore_index_merge {
-            sctx.set_enable_index_merge(false);
+            sctx.set_system_var(TIDB_ENABLE_INDEX_MERGE, "OFF")?;
         }
         result
     }

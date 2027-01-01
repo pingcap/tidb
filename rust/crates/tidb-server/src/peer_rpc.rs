@@ -542,40 +542,17 @@ mod tests {
         }
     }
 
-    struct Discovery(Vec<(String, Vec<u8>)>);
-    impl tidb_util::etcd::LeaseClient for Discovery {
-        fn lease_grant(&self, _: i64) -> Result<i64, String> {
-            Err("read-only discovery".into())
+    /// An etcd member that `servers` registered with.
+    fn discovery(
+        servers: impl IntoIterator<Item = tidb_domain_serverinfo::serverinfo::ServerInfo>,
+    ) -> tidb_etcd_integration::ClusterV3 {
+        let cluster = tidb_etcd_integration::ClusterV3::new();
+        let client = cluster.client();
+        for mut info in servers {
+            let key = tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path(&info.static_info.id);
+            client.put(key.as_bytes(), &info.marshal().unwrap()).unwrap();
         }
-        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
-            Err("read-only discovery".into())
-        }
-        fn lease_revoke(&self, _: i64) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-    }
-
-    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for Discovery {
-        fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-        fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-            Ok(self
-                .0
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
-                .cloned()
-                .collect())
-        }
-        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-        fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
-        fn delete_prefix(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
-            Err("read-only discovery".into())
-        }
+        cluster
     }
 
     // Go infoschema_reader.go uses SQLDigestTextRetriever for all three readers.
@@ -764,20 +741,21 @@ mod tests {
                 rows
             }
             "DATA_LOCK_WAITS" => {
-                struct Waits(Vec<tidb_kv::lock_waits::DataLockWait>);
+                struct Waits(Vec<tidb_proto::deadlock::WaitForEntry>);
                 impl tidb_kv::lock_waits::DataLockWaitsProvider for Waits {
-                    fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
+                    fn lock_waits(&self) -> Result<Vec<tidb_proto::deadlock::WaitForEntry>, String> {
                         Ok(self.0.clone())
                     }
                 }
                 let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                 tag.set_sql_digest(&[0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x44]);
                 session.set_data_lock_waits_provider(Arc::new(Waits(vec![
-                    tidb_kv::lock_waits::DataLockWait {
+                    tidb_proto::deadlock::WaitForEntry {
                         txn: 1,
                         wait_for_txn: 2,
                         key: vec![],
                         resource_group_tag: tag.encode_tag_with_key(&[]),
+                        ..Default::default()
                     },
                 ])));
                 let tidb_session::StmtResult::Rows(rows) = session
@@ -907,21 +885,21 @@ mod tests {
 
     #[test]
     fn digest_projection_batch_skips_unselected_transaction_history() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         digest_reader_persistent_case("TIDB_TRX", false, true);
     }
     #[test]
     fn digest_projection_batch_skips_unselected_deadlock_history() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         digest_reader_persistent_case("DEADLOCKS", false, true);
     }
     #[test]
     fn digest_projection_batch_skips_unselected_lock_wait_history() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         digest_reader_persistent_case("DATA_LOCK_WAITS", false, true);
@@ -929,21 +907,21 @@ mod tests {
 
     #[test]
     fn digest_readers_batch_transaction_persistent() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         digest_reader_persistent_case("TIDB_TRX", false, false);
     }
     #[test]
     fn digest_readers_batch_deadlock_persistent() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         digest_reader_persistent_case("DEADLOCKS", false, false);
     }
     #[test]
     fn digest_readers_batch_lock_wait_persistent() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         digest_reader_persistent_case("DATA_LOCK_WAITS", false, false);
@@ -951,7 +929,7 @@ mod tests {
 
     #[test]
     fn digest_readers_batch_persisted_history_all_consumers() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         for table in ["TIDB_TRX", "DEADLOCKS", "DATA_LOCK_WAITS"] {
@@ -965,7 +943,7 @@ mod tests {
     /// first, then the cluster's, then the histories for what remains.
     #[test]
     fn digest_text_retrieval_runs_gos_restricted_queries() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use std::collections::HashMap;
@@ -1080,9 +1058,9 @@ mod tests {
         session.set_user(tidb_parser::auth::UserIdentity::authenticated("digest_reader", "localhost", "digest_reader", "%"));
         session.set_process_privilege(true);
         session.set_restricted_sql_executor(sql.clone());
-        struct Waits(Vec<tidb_kv::lock_waits::DataLockWait>);
+        struct Waits(Vec<tidb_proto::deadlock::WaitForEntry>);
         impl tidb_kv::lock_waits::DataLockWaitsProvider for Waits {
-            fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
+            fn lock_waits(&self) -> Result<Vec<tidb_proto::deadlock::WaitForEntry>, String> {
                 Ok(self.0.clone())
             }
         }
@@ -1093,7 +1071,7 @@ mod tests {
                     .map(|digest| {
                         let mut tag = tidb_kv::ResourceGroupTagBuilder::new(None);
                         tag.set_sql_digest(digest);
-                        tidb_kv::lock_waits::DataLockWait {
+                        tidb_proto::deadlock::WaitForEntry {
                             resource_group_tag: tag.encode_tag_with_key(&[]),
                             ..Default::default()
                         }
@@ -1511,19 +1489,9 @@ mod tests {
             info
         };
         let owner = server("owner-node", 7, owner_addr);
-        let discovery = Arc::new(Discovery(
-            [owner.clone(), server("other-node", 9, other_addr)]
-                .into_iter()
-                .map(|mut info| {
-                    (
-                        tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path(&info.static_info.id),
-                        info.marshal().unwrap(),
-                    )
-                })
-                .collect(),
-        ));
+        let discovery = discovery([owner.clone(), server("other-node", 9, other_addr)]);
         session.set_server_info_syncer(Arc::new(
-            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(owner, Some(discovery)),
+            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(owner, Some(discovery.client())),
         ));
         session.set_cluster_peer_client(Arc::new(peer_client()));
         session.set_ddl_owner_manager(Arc::new(FixedOwner));
@@ -1608,7 +1576,7 @@ mod tests {
 
     #[test]
     fn cluster_diagnostics_batch_live_registry_catalog_and_collector() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use tidb_deadlockhistory::{
@@ -2102,10 +2070,7 @@ mod tests {
         // Exercise SQL -> discovered peer -> receiver, excluding an unpublished
         // local identity. This is a discovery fixture, not another RPC harness.
         address.static_info.id = "remote-summary".into();
-        let discovery = Arc::new(Discovery(vec![(
-            tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path("remote-summary"),
-            address.marshal().unwrap(),
-        )]));
+        let discovery = discovery([address.clone()]);
         let mut local = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         local.static_info.id = "unpublished-local".into();
         local.static_info.ip = "127.0.0.1".into();
@@ -2114,7 +2079,7 @@ mod tests {
         origin.attach_privileges(privileges.clone());
         origin.set_server_info_syncer(Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(
             local,
-            Some(discovery),
+            Some(discovery.client()),
         )));
         origin.set_cluster_peer_client(outbound.clone());
         for table in [
@@ -2142,7 +2107,7 @@ mod tests {
 
     #[test]
     fn cluster_summary_batch_persistent_owner_and_eviction_rows() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use tidb_stmtsummary::v2::stmtsummary::{
@@ -2783,17 +2748,14 @@ mod tests {
         remote.static_info.id = "slow-remote".into();
         remote.static_info.ip = addr.ip().to_string();
         remote.static_info.status_port = addr.port() as usize;
-        let discovery = Arc::new(Discovery(vec![(
-            tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path("slow-remote"),
-            remote.marshal().unwrap(),
-        )]));
+        let discovery = discovery([remote.clone()]);
         let mut local = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         local.static_info.id = "slow-local".into();
         local.static_info.ip = "127.0.0.1".into();
         let mut session = Session::with_catalog(store.shared_catalog());
         session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
         session.set_server_info_syncer(Arc::new(
-            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(local, Some(discovery)),
+            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(local, Some(discovery.client())),
         ));
         session.set_cluster_peer_client(Arc::new(peer_client()));
         session.run("SET @@time_zone='+00:00'").unwrap();

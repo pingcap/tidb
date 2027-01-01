@@ -325,15 +325,6 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
     use crate::expression::vec_eval_rows;
     use tidb_charset::Collation;
     use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
-    struct Strict;
-    impl crate::Columns for Strict {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> crate::Level {
-            crate::Level::Error
-        }
-    }
     let cases = [
         ("literal_unsigned", "max", ["error"; 6]),
         (
@@ -555,7 +546,7 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
                 let right = column(1, integer.clone());
                 let output = FieldType::new(C::Unspecified);
                 let expr = match crate::new_function::new_function(
-                    &Strict,
+                    &tidb_expropt::mock::Context::new(crate::Level::Error),
                     op,
                     output,
                     vec![left, right],
@@ -570,9 +561,9 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
                 input.append_datum(0, &value);
                 input.append_datum(1, &right_value);
                 let result = if vectorized {
-                    vec_eval_rows(&expr, &Strict, &input).map(|mut batch| batch.remove(0))
+                    vec_eval_rows(&expr, &tidb_expropt::mock::Context::new(crate::Level::Error), &input).map(|mut batch| batch.remove(0))
                 } else {
-                    expr.eval(&Strict, input.get_row(0))
+                    expr.eval(&tidb_expropt::mock::Context::new(crate::Level::Error), input.get_row(0))
                 };
                 let actual = result
                     .map(|value| value.sql_string().unwrap())
@@ -688,24 +679,8 @@ fn hybrid_arithmetic_preserves_null_and_selection_order() {
 /// Pinned Go arithmetic values and conversion warnings for typed temporal/JSON columns.
 #[test]
 fn temporal_json_arithmetic_uses_go_numeric_casts() {
+    use tidb_expropt::mock::Context;
     use crate::expression::vec_eval_rows;
-    #[derive(Default)]
-    struct Context(std::cell::RefCell<Vec<(u16, String)>>, bool);
-    impl crate::Columns for Context {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> crate::Level {
-            if self.1 {
-                crate::Level::Error
-            } else {
-                crate::Level::Warn
-            }
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
     let cases = temporal_json_arithmetic_cases();
     let mut failures = Vec::new();
     for (name, expected) in cases {
@@ -716,7 +691,7 @@ fn temporal_json_arithmetic_uses_go_numeric_casts() {
         {
             for vectorized in [false, true] {
                 for strict in [false, true] {
-                    let context = Context(Default::default(), strict);
+                    let context = Context::new(if strict { crate::Level::Error } else { crate::Level::Warn });
                     let column = |index, field| {
                         let mut column = crate::column::Column::new(index + 1, field);
                         column.index = index;
@@ -778,8 +753,8 @@ fn temporal_json_arithmetic_uses_go_numeric_casts() {
                         Ok(expected[index].to_owned())
                     };
                     let warnings = if strict { vec![] } else { warnings };
-                    if actual != wanted || *context.0.borrow() != warnings {
-                        failures.push(format!("{name}/{op}/{vectorized}/{strict}: value={actual:?}, warnings={:?}; want {wanted:?}, {warnings:?}",context.0.borrow()));
+                    if actual != wanted || *context.warnings.borrow() != warnings {
+                        failures.push(format!("{name}/{op}/{vectorized}/{strict}: value={actual:?}, warnings={:?}; want {wanted:?}, {warnings:?}",context.warnings.borrow()));
                     }
                 }
             }
@@ -927,20 +902,8 @@ fn temporal_json_arithmetic_fixture(name: &str) -> (FieldType, Datum) {
 
 #[test]
 fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() {
+    use tidb_expropt::mock::Context;
     use crate::expression::vec_eval_rows;
-    #[derive(Default)]
-    struct Context(std::cell::RefCell<Vec<(u16, String)>>);
-    impl crate::Columns for Context {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> crate::Level {
-            crate::Level::Warn
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
     let metadata = [
         (
             "date",
@@ -1118,7 +1081,7 @@ fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() 
                         "{name}/{op}: metadata {actual_meta:?}; want {wanted:?}"
                     ));
                 }
-                let build_warnings = std::mem::take(&mut *context.0.borrow_mut());
+                let build_warnings = std::mem::take(&mut *context.warnings.borrow_mut());
                 let expected_warning = match name {
                     "json_string" if op == "intdiv" => {
                         Some((1265, "Data truncated for column '%s' at row %d".to_owned()))
@@ -1160,10 +1123,10 @@ fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() 
                     .iter()
                     .map(|v| v.sql_string().unwrap())
                     .collect::<Vec<_>>();
-                if actual != vec![values[index]; 2] || !context.0.borrow().is_empty() {
+                if actual != vec![values[index]; 2] || !context.warnings.borrow().is_empty() {
                     failures.push(format!(
                         "{name}/{op}/{vectorized}: values {actual:?}, runtime warnings {:?}",
-                        context.0.borrow()
+                        context.warnings.borrow()
                     ));
                 }
             }
@@ -1174,23 +1137,7 @@ fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() 
 
 #[test]
 fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
-    #[derive(Default)]
-    struct Context(std::cell::RefCell<Vec<(u16, String)>>, bool);
-    impl crate::Columns for Context {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> crate::Level {
-            if self.1 {
-                crate::Level::Error
-            } else {
-                crate::Level::Warn
-            }
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
+    use tidb_expropt::mock::Context;
     let literal = |value, field| Expression::Constant(crate::constant::Constant::new(value, field));
     for (name, values) in [
         ("json_null", ["0", "0", "2"]),
@@ -1212,7 +1159,7 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
     ] {
         for strict in [false, true] {
             for (op, value) in ["intdiv", "div", "plus"].into_iter().zip(values) {
-                let context = Context(Default::default(), strict);
+                let context = Context::new(if strict { crate::Level::Error } else { crate::Level::Warn });
                 let left = match name {
                     "real_expr" => crate::new_function::new_function_base(
                         &crate::NoColumns,
@@ -1309,7 +1256,7 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
                     vec![]
                 };
                 assert_eq!(
-                    std::mem::take(&mut *context.0.borrow_mut()),
+                    std::mem::take(&mut *context.warnings.borrow_mut()),
                     expected_build,
                     "{name}/{op}/{strict}"
                 );
@@ -1339,7 +1286,7 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
                         warning.clone().into_iter().collect()
                     };
                     assert_eq!(
-                        std::mem::take(&mut *context.0.borrow_mut()),
+                        std::mem::take(&mut *context.warnings.borrow_mut()),
                         expected_warnings,
                         "{name}/{op}/{strict}"
                     );
@@ -1351,20 +1298,8 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
 
 #[test]
 fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
+    use tidb_expropt::mock::Context;
     use crate::expression::vec_eval_rows;
-    #[derive(Default)]
-    struct Context(std::cell::RefCell<Vec<(u16, String)>>);
-    impl crate::Columns for Context {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn truncate_level(&self) -> crate::Level {
-            crate::Level::Warn
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
     for kind in ["valid", "invalid", "null"] {
         for (op, expected_values) in [
             ("plus", ["5", "9"]),
@@ -1390,7 +1325,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                         vec![cast(0), cast(1)],
                     )
                     .unwrap();
-                    assert!(context.0.borrow().is_empty());
+                    assert!(context.warnings.borrow().is_empty());
                     let mut input =
                         tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[string.clone(), string], 2);
                     input.append_datum(0, &Datum::new_string_datum(r#""2tail""#));
@@ -1477,7 +1412,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                             }
                         })
                         .collect::<Vec<_>>();
-                    assert_eq!(*context.0.borrow(), warnings, "{label}");
+                    assert_eq!(*context.warnings.borrow(), warnings, "{label}");
                 }
             }
         }
@@ -1543,7 +1478,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                         vec![]
                     };
                     assert_eq!(
-                        *context.0.borrow(),
+                        *context.warnings.borrow(),
                         warnings,
                         "binary={binary}/parse={parse}/{op}/{vectorized}"
                     );

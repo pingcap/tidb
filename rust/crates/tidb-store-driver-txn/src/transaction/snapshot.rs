@@ -128,6 +128,7 @@ impl<S: PdClient> TikvSnapshot<S> {
             let state = self.read_state();
             if let Some(options) = &state.read_options {
                 apply_read_options(&snapshot, options);
+                snapshot.set_task_id(options.task_id);
             }
         }
         snapshot.set_snapshot_runtime_stats(Some(self.active_stats()));
@@ -164,6 +165,9 @@ impl<S: PdClient> TikvSnapshot<S> {
         // handles of its own: Go sets one option for each of those.
         if !state.read_options.as_ref().is_some_and(|installed| installed.same_rules(options)) {
             apply_read_options(self.kv_snapshot(), options);
+        }
+        if state.read_options.as_ref().map(|installed| installed.task_id) != Some(options.task_id) {
+            self.kv_snapshot().set_task_id(options.task_id);
         }
         self.set_reader_stats(&mut state, options.runtime_stats.as_ref().map(|stats| Arc::clone(&stats.0)));
         state.rpc_interceptor = Some(options.rpc_interceptor.clone());
@@ -423,6 +427,7 @@ fn point_get_at<S: PdClient>(
     let calls = CallSlot::default();
     let snapshot = kv_snapshot(store, read_ts, &calls);
     apply_read_options(&snapshot, options);
+    snapshot.set_task_id(options.task_id);
     let stats = options
         .runtime_stats
         .as_ref()

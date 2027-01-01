@@ -58,7 +58,7 @@ pub use consistenthash::ConsistentHash;
 pub use executor::{TaskExecutor, TaskFn};
 pub use metrics_reporter::MetricsReporter;
 pub use service_helper::{
-    latest_server_infos_by_instance, need_analyze_mlog, read_mlog_auto_analyze_ratio, resolve_mv_log_identity_by_id, MLogStats, should_handle_mv_create_event, MVServiceStatsHandle, MVServiceStatsSession, StatsHandleGetter, register_mv_service, ServerViews, MVServiceSessionContext, ServiceHelper, SessionPool,
+    latest_server_infos_by_instance, need_analyze_mlog, read_mlog_auto_analyze_ratio, resolve_mv_log_identity_by_id, MLogStats, should_handle_mv_create_event, MVServiceStatsHandle, StatsHandleGetter, register_mv_service, ServerViews, MVServiceSessionContext, ServiceHelper, SessionPool,
 };
 pub use server_maintainer::{int64_key_to_binary_bytes, AvailableKey, ServerConsistentHash, ServerDiscovery, ServerInfo};
 pub use service::{

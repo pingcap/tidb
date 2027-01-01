@@ -14,6 +14,7 @@
 
 #![allow(missing_docs)]
 
+use tidb_session::testkit::scramble;
 use sha1::{Digest, Sha1};
 use tidb_server::{
     new_auth_salt, NativePasswordHash, NativePasswordHashError,
@@ -124,24 +125,6 @@ fn test_new_conn_auth_salt() {
     assert!(salts.iter().flatten().all(|byte| *byte != 0 && *byte != b'$' && *byte < 0x80));
     assert_eq!(salts.iter().collect::<std::collections::HashSet<_>>().len(), salts.len());
     assert!(salts.iter().flatten().any(|byte| *byte == 0x7f));
-}
-
-fn scramble(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut hasher = Sha1::new();
-    hasher.update(salt);
-    hasher.update(stage_two);
-    let challenge = hasher.finalize();
-    let mut response = [0; 20];
-    for ((destination, stage_one), challenge) in response
-        .iter_mut()
-        .zip(stage_one.iter())
-        .zip(challenge.iter())
-    {
-        *destination = stage_one ^ challenge;
-    }
-    response
 }
 
 fn encode_hex_upper(bytes: &[u8]) -> String {

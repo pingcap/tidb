@@ -15,7 +15,7 @@
 //! Direct obligations from `pkg/expression/simple_rewriter_test.go`.
 
 use tidb_datatype::{
-    contains_column, FieldName, FieldNameMetadata, IdentifierMetadata, QualifiedColumnName,
+    FieldName, FieldNameMetadata, IdentifierMetadata, QualifiedColumnName,
     EMPTY_NAME,
 };
 use tidb_expr::{find_field_name, find_field_name_idx_by_col_name};
@@ -144,7 +144,6 @@ fn field_name_source_helpers_and_unusable_filter_are_shared() {
     let names = vec![unusable, visible.clone()];
     let column = QualifiedColumnName::new("db", "tbl", "col");
 
-    assert!(contains_column(&names, &column));
     assert_eq!(find_field_name(&names, &column).unwrap(), Some(1));
     assert_eq!(find_field_name_idx_by_col_name(&names, "col"), Some(0));
     assert_eq!(visible.display_name(), "db.tbl.col");

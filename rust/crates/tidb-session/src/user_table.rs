@@ -22,7 +22,7 @@
 //!
 //! On a node, as in Go, `mysql.user` IS the storage: an account statement
 //! validates against the stored accounts, writes these rows on a system
-//! session (an installed [`AccountSqlSession`]) inside its own
+//! session ([`AccountSql`]) inside its own
 //! transaction, and after the commit the node's live privilege cache reloads
 //! from the tables (Go `NotifyUpdatePrivilege`). A session without one writes
 //! the rows into its own catalog through [`Session::run_internal_write`].
@@ -36,16 +36,6 @@
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use crate::*;
-
-/// Go `sysSession.GetSQLExecutor()` as an account executor uses it: the
-/// system session its `mysql.*` SQL runs on, inside the statement's own
-/// transaction (Go `executeCreateUser` and friends).
-pub trait AccountSqlSession: Send {
-    /// Runs one statement and answers its rows (none for a write). `ctx`
-    /// holds the details of the ctx Go's executor passes; `None` for its
-    /// `context.Background()`.
-    fn execute(&mut self, sql: &str, ctx: Option<StatementCtxDetails>) -> Result<Vec<Vec<Datum>>, DriverError>;
-}
 
 /// The values of a statement's ctx that its KV requests are charged to.
 #[derive(Clone, Default)]
@@ -64,7 +54,7 @@ pub struct StatementCtxDetails {
 
 /// The system session of the account statement that is running.
 pub(crate) struct AccountSql {
-    pub(crate) system: Box<dyn AccountSqlSession>,
+    pub(crate) system: Box<Session>,
     /// The statement's ctx while the executor passes it on; Go's others run
     /// their SQL under `context.Background()`.
     pub(crate) ctx: Option<StatementCtxDetails>,
@@ -72,7 +62,17 @@ pub(crate) struct AccountSql {
 
 impl AccountSql {
     pub(crate) fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
-        self.system.execute(sql, self.ctx.clone())
+        self.execute_under(sql, self.ctx.clone())
+    }
+
+    /// Runs one statement and answers its rows (none for a write). `ctx`
+    /// holds the details of the ctx Go's executor passes; `None` for its
+    /// `context.Background()`.
+    fn execute_under(&mut self, sql: &str, ctx: Option<StatementCtxDetails>) -> Result<Vec<Vec<Datum>>, DriverError> {
+        if let Some(ctx) = ctx {
+            self.system.enter_statement_ctx(ctx);
+        }
+        Ok(self.system.node_conn().execute_internal(sql)?)
     }
 }
 
@@ -173,8 +173,8 @@ impl tidb_executor::simple::account_tables::AccountSession for Session {
             self.pending_privilege_users.get_or_insert_with(Vec::new).extend(users);
             return Ok(());
         }
-        match self.domain_services.as_ref() {
-            Some(services) => services.accounts.notify_update_privilege(&users),
+        match self.domain_handle() {
+            Some(domain) => Ok(domain.notify_update_privilege(users)?),
             None => Ok(()),
         }
     }
@@ -186,7 +186,7 @@ impl tidb_executor::simple::account_tables::AccountSession for Session {
     fn run_user_table_write_on_statement_ctx(&mut self, sql: &str) -> Result<(), DriverError> {
         let ctx = self.statement_ctx_details();
         match self.account_sql.as_mut() {
-            Some(account) => account.system.execute(sql, ctx).map(|_| ()),
+            Some(account) => account.execute_under(sql, ctx).map(|_| ()),
             None => self.run_user_table_write(sql),
         }
     }
@@ -235,5 +235,110 @@ impl tidb_executor::simple::account_tables::AccountSession for Session {
 
     fn user_resource_group_attribute(&self, name: &str, is_role: bool) -> Result<String, DriverError> {
         Session::user_resource_group_attribute(self, name, is_role)
+    }
+}
+
+impl Session {
+    /// Whether the account statement's executor passes its own ctx to the
+    /// system session (`executeAlterUser`, `executeSetPwd`,
+    /// `setDefaultRoleForCurrentUser`); the others start from
+    /// `context.Background()`.
+    fn runs_account_sql_on_statement_ctx(&self, stmt: &tidb_ast::Stmt) -> bool {
+        match stmt {
+            tidb_ast::Stmt::Admin(admin) => matches!(admin.as_ref(), tidb_ast::AdminStmt::AlterUser(_)),
+            tidb_ast::Stmt::Session(session) => match session.as_ref() {
+                tidb_ast::SessionStmt::SetPassword(_) => true,
+                tidb_ast::SessionStmt::SetDefaultRole(set) => match (set.users.as_slice(), self.vars.user.as_deref()) {
+                    ([target], Some(user)) => target.user == user.username && target.host == user.auth_hostname,
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// How the account statement's executor opens its transaction. One that
+    /// changes a row by what it read of it either locks the row at the read
+    /// (`executeAlterUser`, `executeSetPwd` and `executeRenameUser`, the
+    /// first two reading committed data) or fails at COMMIT when another
+    /// statement changed the row meanwhile (the optimistic `begin`).
+    fn account_transaction_opening(stmt: &tidb_ast::Stmt) -> &'static [&'static str] {
+        const LOCK_LATEST: &[&str] = &["set tx_isolation = 'READ-COMMITTED'", "BEGIN PESSIMISTIC"];
+        match stmt {
+            tidb_ast::Stmt::Admin(admin) => match admin.as_ref() {
+                tidb_ast::AdminStmt::AlterUser(_) => LOCK_LATEST,
+                tidb_ast::AdminStmt::RenameUser { .. } => &["BEGIN PESSIMISTIC"],
+                _ => &["begin"],
+            },
+            tidb_ast::Stmt::Session(session) if matches!(session.as_ref(), tidb_ast::SessionStmt::SetPassword(_)) => {
+                LOCK_LATEST
+            }
+            _ => &["begin"],
+        }
+    }
+
+    /// Go's account executors (`SimpleExec`'s user, role and password arms,
+    /// `GrantExec`, `RevokeExec`) over the domain's privilege tables: the
+    /// executor takes a system session, runs its SQL in one
+    /// transaction against the stored accounts, commits, then
+    /// `NotifyUpdatePrivilege`. The executor's checks and reads go to the live privilege cache,
+    /// as Go's `privilege.GetPrivilegeManager` does. Without domain services (an
+    /// in-process session) the executor runs on the session's own registry.
+    pub(crate) fn with_account_service<T>(
+        &mut self,
+        stmt: &tidb_ast::Stmt,
+        run: impl FnOnce(&mut Session) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        if self.domain_services.is_none() {
+            return run(self);
+        }
+        use crate::domain::cluster_session_node::DomainSessions as _;
+        let domain = self.system_session_domain()?;
+        let mut system = domain.open_system_session()?;
+        // Go's privilege SQL runs under `kv.InternalTxnPrivilege`.
+        system.set_internal_request_source(tidb_kv::INTERNAL_TXN_PRIVILEGE);
+        let mut system = AccountSql {
+            system: Box::new(system),
+            ctx: self.statement_ctx_details().filter(|_| self.runs_account_sql_on_statement_ctx(stmt)),
+        };
+        for sql in Self::account_transaction_opening(stmt) {
+            system.execute(sql)?;
+        }
+        self.account_sql = Some(system);
+        self.pending_privilege_users = None;
+        let applied = run(self);
+        let notified = self.pending_privilege_users.take();
+        let mut system = self
+            .account_sql
+            .take()
+            .expect("the system session stays installed for the statement");
+        let output = match applied {
+            Ok(output) => output,
+            Err(error) => {
+                // Any error rolls the internal transaction back. When that
+                // fails too, GRANT and REVOKE log it, the others answer it.
+                let Err(rollback) = system.execute("ROLLBACK") else {
+                    return Err(error);
+                };
+                if !matches!(
+                    stmt,
+                    tidb_ast::Stmt::Admin(admin)
+                        if matches!(admin.as_ref(), tidb_ast::AdminStmt::Grant(_) | tidb_ast::AdminStmt::Revoke(_))
+                ) {
+                    return Err(rollback.into());
+                }
+                tidb_logutil::bg_logger().error(
+                    "rollback error occur at grant privilege",
+                    &[tidb_logutil::zap_error(DriverError::from(rollback).error_string())],
+                );
+                return Err(error);
+            }
+        };
+        system.execute("COMMIT")?;
+        if let Some(users) = notified {
+            domain.notify_update_privilege(users)?;
+        }
+        Ok(output)
     }
 }

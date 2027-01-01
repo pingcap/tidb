@@ -179,7 +179,7 @@ mio = { version = "=1.2.2", default-features = false, features = ["net", "os-ext
 nix = { version = "=0.31.3", features = ["feature", "fs", "memoffset", "net", "process", "pthread", "resource", "sched", "signal", "socket", "user"] }
 nom = { version = "=7.1.3", features = ["alloc", "std"] }
 num-bigint = { version = "=0.4.8", features = ["std"] }
-num-integer = { version = "=0.1.46", features = ["i128", "std"] }
+num-integer = { version = "=0.1.46", default-features = false, features = ["i128", "std"] }
 num-traits = { version = "=0.2.19", features = ["i128", "libm", "std"] }
 object-0_40_0 = { version = "=0.40.0", default-features = false, features = ["archive", "coff", "elf", "macho", "pe", "read_core", "unaligned", "xcoff"], package = "object" }
 oid-registry = { version = "=0.8.1", features = ["crypto", "kdf", "nist_algs", "pkcs1", "pkcs12", "pkcs7", "pkcs9", "registry", "x509", "x962"] }

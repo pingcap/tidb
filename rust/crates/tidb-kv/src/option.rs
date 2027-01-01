@@ -14,15 +14,6 @@
 
 //! Complete option-key and replica-read contracts from `pkg/kv/option.go`.
 
-/// Mem-buffer entry and total-size limits.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TxnSizeLimits {
-    /// Maximum one-entry size.
-    pub entry: u64,
-    /// Maximum total transaction size.
-    pub total: u64,
-}
-
 /// Replica selection for KV reads.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReplicaReadType(u8);
@@ -121,6 +112,8 @@ pub struct SnapshotReadOptions {
     /// Go `kv.RPCInterceptor`: the statement's interceptor (TopSQL's KV
     /// execution counter); clones retain the same interceptor.
     pub rpc_interceptor: RpcInterceptorOption,
+    /// Go `kv.TaskID`: the unique ID of the statement's execution.
+    pub task_id: u64,
     /// Go IsStalenessReadOnly; independent of replica read preference.
     pub is_staleness: bool,
     /// Go `snapshot.SetOption(kv.IsolationLevel, kv.RCCheckTS)`: the read
@@ -152,13 +145,14 @@ pub struct SnapshotReadOptions {
 }
 
 impl SnapshotReadOptions {
-    /// Whether both read by the same rules. The handles a statement brings
-    /// of its own (its interceptor, KV context and reader's statistics) are
-    /// not rules: they differ between statements that read alike.
+    /// Whether both read by the same rules. What a statement brings of its own
+    /// (its interceptor, task ID, KV context and reader's statistics) are not
+    /// rules: they differ between statements that read alike.
     #[must_use]
     pub fn same_rules(&self, other: &Self) -> bool {
         let Self {
             rpc_interceptor: _,
+            task_id: _,
             is_staleness,
             rc_check_ts,
             weak_consistency,

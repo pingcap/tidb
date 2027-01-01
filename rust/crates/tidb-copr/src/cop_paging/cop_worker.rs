@@ -48,10 +48,10 @@ use super::{
 };
 use crate::cop_store::{CopBackoffer, NativeCopStore};
 use crate::copr_cache::{CoprCacheLookup, CoprCacheRequestContext, CoprCacheResponseContext};
-use crate::coprocessor_request::CoprocessorRequestEnvelope;
+use crate::coprocessor_request::CopRequest;
 use crate::region_location::validate_skip_buckets_coverage;
 use crate::range_diagnostics::{compare_range_order, range_issues};
-use crate::region_task::{build_region_tasks_for_ranges, RegionTaskEnvelope};
+use crate::region_task::{build_region_tasks_for_ranges, CopTask};
 
 /// Go `minLogCopTaskTime`.
 const MIN_LOG_COP_TASK_TIME: Duration = Duration::from_millis(300);
@@ -73,7 +73,7 @@ pub(super) struct CopTaskResult {
     pub(super) response: Option<CopResponse>,
     pub(super) batch_responses: Vec<CopResponse>,
     /// The tasks to send before the task's later ones.
-    pub(super) remains: Vec<RegionTaskEnvelope>,
+    pub(super) remains: Vec<CopTask>,
 }
 
 /// Go `requestLockHints`: the lock hints carried by the RPC that produced a
@@ -107,7 +107,7 @@ pub(super) fn build_cop_tasks<S: NativeCopStore + ?Sized>(
     hints: Option<&[usize]>,
     shared: Option<&Arc<PartitionedKeyRanges>>,
     opt: BuildCopTaskOpt,
-) -> Result<Vec<RegionTaskEnvelope>, NativeCopError> {
+) -> Result<Vec<CopTask>, NativeCopError> {
     let started = Instant::now();
     if tidb_traceevent::is_enabled(TraceCategory::KV_REQUEST) {
         trace_build_ranges(metadata, kv_context, ranges);
@@ -224,7 +224,7 @@ fn build_sorted_cop_tasks<S: NativeCopStore + ?Sized>(
     hints: Option<&[usize]>,
     shared: Option<&Arc<PartitionedKeyRanges>>,
     opt: BuildCopTaskOpt,
-) -> Result<Vec<RegionTaskEnvelope>, NativeCopError> {
+) -> Result<Vec<CopTask>, NativeCopError> {
     let mut bounds = ranges.iter().map(|range| {
         let range = range.borrow();
         (range.start_key.as_slice(), range.end_key.as_slice())
@@ -298,7 +298,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopShared<S> {
         metadata: &KvRequestMetadata,
         ranges: &[impl Borrow<KeyRange> + Sync],
         opt: BuildCopTaskOpt,
-    ) -> Result<Vec<RegionTaskEnvelope>, NativeCopError> {
+    ) -> Result<Vec<CopTask>, NativeCopError> {
         let mut tasks = build_cop_tasks(
             self.store.as_ref(),
             metadata,
@@ -343,7 +343,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopShared<S> {
 
     /// Go `ReplicaReadType`, `StaleRead`, `BusyThresholdMs` and the store
     /// selector options of `handleTaskOnce`'s request.
-    fn replica_read(&self, task: &RegionTaskEnvelope) -> ReplicaReadConfig {
+    fn replica_read(&self, task: &CopTask) -> ReplicaReadConfig {
         let metadata = &self.metadata;
         // A task that met a lock reads the leader, stale read or not
         // (`DisableStaleReadMeetLock`).
@@ -376,7 +376,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     pub(super) fn handle_task_once(
         &mut self,
         backoffer: &CopBackoffer,
-        mut task: RegionTaskEnvelope,
+        mut task: CopTask,
     ) -> Result<CopTaskResult, NativeCopError> {
         let shared = Arc::clone(&self.shared);
         let metadata = &shared.metadata;
@@ -411,10 +411,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             }
             max_keys_read = (metadata.max_keys_read - scanned).max(1);
         }
-        let mut request = CoprocessorRequestEnvelope::from_metadata_with_ranges(metadata, task.ranges.clone())
-            .with_paging_size(task.paging_size)
-            .with_max_keys_read(max_keys_read)
-            .with_batch_tasks(task.batch_task_list.iter().map(RegionTaskEnvelope::to_proto).collect());
+        let mut request = CopRequest::from_metadata(metadata, task.ranges.clone());
+        request.pb.paging_size = task.paging_size;
+        request.pb.max_keys_read = max_keys_read;
+        request.pb.tasks = task.to_pb_batch_tasks();
         let lookup = shared.cache.as_ref().and_then(|cache| {
             cache.prepare_request(
                 &mut request,
@@ -481,7 +481,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let started = Instant::now();
         let sent = shared.store.send(
             backoffer,
-            &request,
+            request,
             context,
             region_of(&task),
             timeout.min(tidb_kv::rpc::time_until_deadline(&shared.call)),
@@ -555,7 +555,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     /// request with no limiter passes its failpoint here.
     fn request_attempt_limiter(
         &self,
-        request: &CoprocessorRequestEnvelope,
+        request: &CopRequest,
         context: &tidb_proto::KvrpcContext,
     ) -> Option<Arc<CopRequestAttemptLimiter>> {
         let shared = &self.shared;
@@ -563,7 +563,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let observed = (tidb_failpoint::eval(ON_BEFORE_SEND_REQ_CTX).is_some()
             || tidb_failpoint::eval(ON_BEFORE_ACQUIRE_COPR_REQUEST_LIMITER).is_some())
         .then(|| {
-            let mut req = request.to_proto();
+            let mut req = request.clone().into_pb();
             req.context = Some(context.clone());
             req
         });
@@ -623,7 +623,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         rpc_addr: Option<&StoreAddr>,
         response: &mut CoprocessorResponse,
         lookup: Option<&CoprCacheLookup>,
-        task: &mut RegionTaskEnvelope,
+        task: &mut CopTask,
         cost: Duration,
         paging: bool,
     ) -> Result<CopTaskResult, NativeCopError> {
@@ -671,7 +671,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         rpc_addr: Option<&StoreAddr>,
         response: &mut CoprocessorResponse,
         lookup: Option<&CoprCacheLookup>,
-        task: &mut RegionTaskEnvelope,
+        task: &mut CopTask,
         cost: Duration,
     ) -> Result<CopTaskResult, NativeCopError> {
         let shared = Arc::clone(&self.shared);
@@ -769,7 +769,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         lock_hints: &mut RequestLockHints,
         rpc_addr: Option<&StoreAddr>,
         response: &mut CoprocessorResponse,
-        task: &mut RegionTaskEnvelope,
+        task: &mut CopTask,
     ) -> Result<CopTaskResult, NativeCopError> {
         let shared = Arc::clone(&self.shared);
         let metadata = &shared.metadata;
@@ -871,9 +871,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         backoffer: &CopBackoffer,
         lock_hints: &mut RequestLockHints,
         rpc_addr: Option<&StoreAddr>,
-        mut remains: Vec<RegionTaskEnvelope>,
+        mut remains: Vec<CopTask>,
         response: &mut CoprocessorResponse,
-        task: &mut RegionTaskEnvelope,
+        task: &mut CopTask,
     ) -> Result<CopTaskResult, NativeCopError> {
         let children = std::mem::take(&mut task.batch_task_list);
         let (batch_responses, remain_children) =
@@ -892,7 +892,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     #[cold]
     fn rebuild_store_batch_after_region_cache_miss(
         &mut self,
-        task: &RegionTaskEnvelope,
+        task: &CopTask,
     ) -> Result<CopTaskResult, NativeCopError> {
         let mut ranges: Vec<KeyRange> = task
             .ranges
@@ -928,8 +928,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         lock_hints: &mut RequestLockHints,
         rpc_addr: Option<&StoreAddr>,
         response: &mut CoprocessorResponse,
-        children: Vec<RegionTaskEnvelope>,
-    ) -> Result<(Vec<CopResponse>, Vec<RegionTaskEnvelope>), NativeCopError> {
+        children: Vec<CopTask>,
+    ) -> Result<(Vec<CopResponse>, Vec<CopTask>), NativeCopError> {
         if children.is_empty() {
             return Ok(Default::default());
         }
@@ -950,9 +950,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         lock_hints: &mut RequestLockHints,
         rpc_addr: Option<&StoreAddr>,
         response: &mut CoprocessorResponse,
-        children: Vec<RegionTaskEnvelope>,
+        children: Vec<CopTask>,
         served: &mut Vec<CopResponse>,
-    ) -> Result<Vec<RegionTaskEnvelope>, NativeCopError> {
+    ) -> Result<Vec<CopTask>, NativeCopError> {
         let shared = Arc::clone(&self.shared);
         let metadata = &shared.metadata;
         let batched = children.len();
@@ -1070,9 +1070,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     fn handle_batch_cop_region_error(
         &mut self,
         backoffer: &CopBackoffer,
-        task: &RegionTaskEnvelope,
+        task: &CopTask,
         mut region_error: Box<tidb_proto::errorpb::Error>,
-    ) -> Result<Vec<RegionTaskEnvelope>, NativeCopError> {
+    ) -> Result<Vec<CopTask>, NativeCopError> {
         let shared = &self.shared;
         let reason = format!(
             "{}, error:{}",
@@ -1107,7 +1107,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
 
     /// Go `handleBatchCopOtherError`.
     #[cold]
-    fn handle_batch_cop_other_error(&self, task: &RegionTaskEnvelope, other_error: String) -> NativeCopError {
+    fn handle_batch_cop_other_error(&self, task: &CopTask, other_error: String) -> NativeCopError {
         tidb_logutil::bg_logger().warn(
             "other error",
             &[
@@ -1126,7 +1126,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         backoffer: &CopBackoffer,
         lock_hints: &mut RequestLockHints,
         lock: &KvrpcLockInfo,
-        task: &RegionTaskEnvelope,
+        task: &CopTask,
     ) -> Result<(), NativeCopError> {
         let shared = &self.shared;
         // Be care that we didn't redact the SQL statement because the log is
@@ -1189,7 +1189,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     /// Go `handleCopCache`.
     fn handle_cop_cache(
         &self,
-        task: &RegionTaskEnvelope,
+        task: &CopTask,
         response: &mut CoprocessorResponse,
         lookup: Option<&CoprCacheLookup>,
         detail: Option<&mut ResponseRuntimeStats>,
@@ -1353,7 +1353,7 @@ fn can_rebuild_whole_store_batch(
     metadata: &KvRequestMetadata,
     rpc_addr: Option<&StoreAddr>,
     response: &CoprocessorResponse,
-    task: &RegionTaskEnvelope,
+    task: &CopTask,
 ) -> bool {
     rpc_addr.is_none()
         && metadata.allow_batch_task_data_merge
@@ -1374,7 +1374,7 @@ fn other_error_of(other_error: String) -> NativeCopError {
 }
 
 /// What the logs of a batched task's failures name about it.
-fn batched_task_fields(start_ts: u64, task: &RegionTaskEnvelope) -> [tidb_log::Field; 9] {
+fn batched_task_fields(start_ts: u64, task: &CopTask) -> [tidb_log::Field; 9] {
     let region = region_of(task);
     let (start, end) = first_start_and_last_end(task);
     [
@@ -1391,7 +1391,7 @@ fn batched_task_fields(start_ts: u64, task: &RegionTaskEnvelope) -> [tidb_log::F
 }
 
 /// The task's first start key and last end key, empty without ranges.
-fn first_start_and_last_end(task: &RegionTaskEnvelope) -> (&[u8], &[u8]) {
+fn first_start_and_last_end(task: &CopTask) -> (&[u8], &[u8]) {
     match task.ranges.len() {
         0 => (&[], &[]),
         count => (

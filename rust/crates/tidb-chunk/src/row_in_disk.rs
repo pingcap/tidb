@@ -518,13 +518,15 @@ impl<R: ReadAt, C: AsRef<[u8]>> ReadAt for ReaderWithCache<R, C> {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests_encrypted_disk::{encrypted_chunks, encrypted_go_vector, fixture_cipher};
     use super::*;
     use std::io;
     use tidb_datatype::{BinaryJSON, FieldTypeCode as C};
-    use tidb_layered_io::{ReadAtError, ReadAtResult};
+    use tidb_layered_io::{mock::MemoryFile, ReadAtError, ReadAtResult};
 
+    /// A file one of whose reads fails.
     struct SliceReadAt {
-        bytes: Vec<u8>,
+        file: MemoryFile,
         fail_at: Option<i64>,
     }
 
@@ -533,22 +535,7 @@ mod tests {
             if self.fail_at == Some(offset) {
                 return ReadAtResult::io(0, io::Error::other("injected read failure"));
             }
-            let Ok(offset) = usize::try_from(offset) else {
-                return ReadAtResult::io(
-                    0,
-                    io::Error::new(io::ErrorKind::InvalidInput, "negative offset"),
-                );
-            };
-            let available = self.bytes.len().saturating_sub(offset);
-            let count = available.min(destination.len());
-            if count > 0 {
-                destination[..count].copy_from_slice(&self.bytes[offset..offset + count]);
-            }
-            if count < destination.len() {
-                ReadAtResult::eof(count)
-            } else {
-                ReadAtResult::ok(count)
-            }
+            self.file.read_at(destination, offset)
         }
     }
 
@@ -559,43 +546,11 @@ mod tests {
     /// output.
     const GO_VECTORS: &str =
         include_str!("../../../difftests/chunk-tests/fixtures/row_in_disk_vectors.tsv");
-    const ENCRYPTED_GO_VECTORS: &str =
-        include_str!("../../../difftests/chunk-tests/fixtures/encrypted_spill_vectors.tsv");
-
     fn go_vector(key: &str) -> &'static str {
         GO_VECTORS
             .lines()
             .find_map(|line| line.strip_prefix(key)?.strip_prefix('\t'))
             .unwrap_or_else(|| panic!("fixture line {key} missing"))
-    }
-
-    fn encrypted_go_vector(key: &str) -> &'static str {
-        ENCRYPTED_GO_VECTORS
-            .lines()
-            .find_map(|line| line.strip_prefix(key)?.strip_prefix('\t'))
-            .unwrap_or_else(|| panic!("encrypted fixture line {key} missing"))
-    }
-
-    fn bytes_of(hex: &str) -> Vec<u8> {
-        hex.as_bytes()
-            .chunks_exact(2)
-            .map(|pair| {
-                u8::from_str_radix(std::str::from_utf8(pair).expect("hex pair"), 16)
-                    .expect("hex byte")
-            })
-            .collect()
-    }
-
-    fn fixture_cipher(key: &str) -> tidb_encrypt::CtrCipher {
-        let specification = encrypted_go_vector(key);
-        let (key_hex, nonce_hex) = specification
-            .strip_prefix("key=")
-            .and_then(|value| value.split_once(",nonce="))
-            .expect("key and nonce fixture");
-        let key: [u8; 16] = bytes_of(key_hex).try_into().expect("AES-128 key");
-        let nonce: [u8; 8] = bytes_of(nonce_hex).try_into().expect("CTR nonce");
-        tidb_encrypt::CtrCipher::new_for_test(key, u64::from_be_bytes(nonce))
-            .expect("fixture cipher")
     }
 
     fn hex_of(bytes: impl AsRef<[u8]>) -> String {
@@ -656,25 +611,6 @@ mod tests {
                 let n = chk_idx * 50 + row_idx;
                 chk.append_string(0, "z".repeat(n % 17));
                 chk.append_int64(1, n as i64);
-            }
-            chunks.push(chk);
-        }
-        (fields, chunks)
-    }
-
-    fn encrypted_case() -> (Vec<FieldType>, Vec<Chunk>) {
-        let fields = vec![FieldType::new(C::Varchar), FieldType::new(C::LongLong)];
-        let mut chunks = Vec::new();
-        for chunk_idx in 0..9usize {
-            let mut chk = Chunk::new_chunk_with_capacity(&fields, 32);
-            for row_idx in 0..32usize {
-                let ordinal = chunk_idx * 32 + row_idx;
-                chk.append_string(0, "x".repeat(ordinal % 31 + 1));
-                if ordinal % 11 == 5 {
-                    chk.append_null(1);
-                } else {
-                    chk.append_int64(1, (ordinal * 17) as i64 - 9);
-                }
             }
             chunks.push(chk);
         }
@@ -815,7 +751,7 @@ mod tests {
     fn reader_with_cache_matches_the_source_boundary_table() {
         let reader = ReaderWithCache::new(
             SliceReadAt {
-                bytes: b"abcdefgh".to_vec(),
+                file: MemoryFile::new("abcdefgh"),
                 fail_at: Some(99),
             },
             b"ijkl",
@@ -848,7 +784,7 @@ mod tests {
 
         let cache_only = ReaderWithCache::new(
             SliceReadAt {
-                bytes: Vec::new(),
+                file: MemoryFile::default(),
                 fail_at: None,
             },
             b"cache",
@@ -919,7 +855,7 @@ mod tests {
         let storage = isolated_storage("encrypted-rows", SpillEncryptionMethod::Plaintext);
         let dir = storage.path().to_path_buf();
 
-        let (fields, chunks) = encrypted_case();
+        let (fields, chunks) = encrypted_chunks();
         let mut container = DataInDiskByRows::new(fields, Arc::clone(&storage));
         container
             .data_file

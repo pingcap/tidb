@@ -203,10 +203,6 @@ pub enum NodeConfigError {
     HelpRequested,
     /// A required option was omitted.
     MissingOption(&'static str),
-    /// One option appeared more than once.
-    DuplicateOption(String),
-    /// The bounded executable does not implement this option.
-    UnknownOption(String),
     /// The TOML file could not be read or decoded.
     ConfigFile {
         /// Configured path.
@@ -216,8 +212,6 @@ pub enum NodeConfigError {
     },
     /// Configuration validation succeeded; the executable must exit without booting.
     ConfigCheckSucceeded,
-    /// An option did not have a following value.
-    MissingValue(String),
     /// An option value was malformed or outside the admitted domain.
     InvalidValue {
         /// Option name.
@@ -235,13 +229,10 @@ impl fmt::Display for NodeConfigError {
         match self {
             Self::HelpRequested => formatter.write_str("help requested"),
             Self::MissingOption(option) => write!(formatter, "missing required option {option}"),
-            Self::DuplicateOption(option) => write!(formatter, "duplicate option {option}"),
-            Self::UnknownOption(option) => write!(formatter, "unsupported option {option}"),
             Self::ConfigFile { path, reason } => {
                 write!(formatter, "cannot load config {}: {reason}", path.display())
             }
             Self::ConfigCheckSucceeded => formatter.write_str("config check successful"),
-            Self::MissingValue(option) => write!(formatter, "missing value for {option}"),
             Self::InvalidValue { option, reason } => {
                 write!(formatter, "invalid value for {option}: {reason}")
             }

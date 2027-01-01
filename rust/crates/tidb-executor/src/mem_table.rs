@@ -15,11 +15,10 @@
 //! The row source used by Go's `executorBuilder.buildMemTable` path after a
 //! `PhysicalMemTable` resolves its virtual-table rows.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType};
-use tidb_expr::schema::Schema;
+use tidb_datatype::Datum;
 
 /// Builds a memory-table scan's rows when it is first read (Go's
 /// `MemTableReaderExec.Next` calling `retriever.retrieve`).
@@ -36,7 +35,7 @@ pub(crate) const MAX_COUNT: usize = 1024;
 
 /// A source that emits the given rows once, then EOF.
 pub struct MemTableSourceExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     rows: MemTableRows,
     /// Go `rowIdx`: how many rows were emitted.
     row_idx: usize,
@@ -45,7 +44,7 @@ pub struct MemTableSourceExec {
 impl MemTableSourceExec {
     /// Builds a source over `rows` (each row one `Datum` per schema column).
     #[must_use]
-    pub fn new(meta: ExecutorMeta, rows: Vec<Vec<Datum>>) -> Self {
+    pub fn new(meta: BaseExecutorV2, rows: Vec<Vec<Datum>>) -> Self {
         MemTableSourceExec {
             meta,
             rows: MemTableRows::Ready(rows),
@@ -57,7 +56,7 @@ impl MemTableSourceExec {
     /// read, as Go's `MemTableReaderExec` does: a scan never read retrieves
     /// nothing.
     #[must_use]
-    pub fn lazy(meta: ExecutorMeta, retrieve: MemTableRowsFn) -> Self {
+    pub fn lazy(meta: BaseExecutorV2, retrieve: MemTableRowsFn) -> Self {
         MemTableSourceExec {
             meta,
             rows: MemTableRows::Pending(Some(retrieve)),
@@ -97,39 +96,25 @@ impl Executor for MemTableSourceExec {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
+    use tidb_datatype::FieldType;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
 
-    fn meta() -> ExecutorMeta {
+    fn meta() -> BaseExecutorV2 {
         let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
         column.index = 0;
-        ExecutorMeta::new(Schema::new(vec![column]), 0, 4, 1024)
+        BaseExecutorV2::new(Schema::new(vec![column]), 0, 4, 1024)
     }
 
     /// Go `memtableRetriever.retrieve`: at most `maxCount` rows a `Next`.

@@ -674,13 +674,10 @@ mod tests {
 
         let longlong = FieldType::new(FieldTypeCode::LongLong);
         let converted = Datum::new_binary_literal(payload)
-            .convert_to(&longlong, ConversionFlags::default())
+            .convert_silently(&longlong, ConversionFlags::default())
             .unwrap();
         assert_eq!(converted.value, Datum::Int(i64::MAX));
-        assert!(matches!(
-            converted.event,
-            Some(ScalarConversionEvent::Overflow(_))
-        ));
+        assert_eq!(converted.code(), 1690);
     }
 
     #[test]

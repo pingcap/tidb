@@ -20,22 +20,7 @@
 use super::*;
 use tidb_ast::{QueryStmt, SelectField, Stmt};
 
-/// A [`Columns`] fixture with a fixed clock but no columns — for
-/// testing `NOW()`/`CURRENT_TIMESTAMP()` and friends directly, since
-/// `e`/`v`'s `NoColumns` has no session by design (see
-/// `now_current_timestamp` below for that boundary case). Fields:
-/// `(utc_secs, nanos, tz_offset_seconds)`.
-struct FixedClock(i64, u32, i32);
-impl Columns for FixedClock {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((self.0, self.1, self.2))
-    }
-}
-
-fn e_at(expr: &str, clock: &FixedClock) -> String {
+fn e_at(expr: &str, clock: &tidb_expropt::mock::Context) -> String {
     let stmt = tidb_parser::parse(&format!("select {expr}")).expect("parse");
     let Stmt::Query(query) = stmt else {
         panic!("expected Query")
@@ -111,7 +96,7 @@ fn now_current_timestamp() {
     // 1700000000.123456 (Unix epoch, UTC) -- matches the exact value
     // probed via `gorun` for the `rust/difftests/corpus/table/
     // now_current_timestamp.txt` topic.
-    let clock = FixedClock(1_700_000_000, 123_456_000, 0);
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 123_456_000, 0);
     assert_eq!(e_at("now()", &clock), "STR:2023-11-14 22:13:20");
     // NOW and CURRENT_TIMESTAMP are true synonyms; CURRENT_TIMESTAMP
     // also parses with no `()` at all.
@@ -192,8 +177,8 @@ fn current_timestamp_time_zone_source() {
     // The Go helper test sets @@timestamp=1234 and then flips @@time_zone.
     // `FixedClock` carries the same two observable inputs into Rust's
     // current-timestamp seam: the instant and the session zone offset.
-    let utc = FixedClock(1_234, 0, 0);
-    let plus_eight = FixedClock(1_234, 0, 8 * 3_600);
+    let utc = tidb_expropt::mock::Context::default().with_current_time(1_234, 0, 0);
+    let plus_eight = tidb_expropt::mock::Context::default().with_current_time(1_234, 0, 8 * 3_600);
 
     assert_eq!(e_at("current_timestamp", &utc), "STR:1970-01-01 00:20:34");
     assert_eq!(
@@ -210,7 +195,7 @@ fn current_timestamp_time_zone_source() {
 fn test_current_date() {
     // A nonzero `time_zone` offset (+05:30, matching the epoch/offset probed
     // via `gorun`) shifts CURRENT_DATE's local rendering.
-    let clock = FixedClock(1_700_000_000, 654_321_000, 19_800);
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_321_000, 19_800);
     assert_eq!(e_at("curdate()", &clock), "STR:2023-11-15");
     assert_eq!(e_at("current_date", &clock), "STR:2023-11-15");
     assert_eq!(e_at("current_date()", &clock), "STR:2023-11-15");
@@ -222,7 +207,7 @@ fn test_current_date() {
 #[test]
 fn test_current_time() {
     // The same nonzero `time_zone` offset shifts CURRENT_TIME.
-    let clock = FixedClock(1_700_000_000, 654_321_000, 19_800);
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_321_000, 19_800);
     assert_eq!(e_at("curtime()", &clock), "DUR:03:43:20");
     assert_eq!(e_at("current_time", &clock), "DUR:03:43:20");
     // TestCurrentTime's explicit precision table.
@@ -240,14 +225,14 @@ fn test_current_time() {
     // TRUNCATES, but an EXPLICIT argument (even literally `0`)
     // ROUNDS. UTC offset 0 here isolates the effect from the
     // time_zone shift above.
-    let utc = FixedClock(1_700_000_000, 654_321_000, 0);
+    let utc = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_321_000, 0);
     assert_eq!(e_at("curtime()", &utc), "DUR:22:13:20"); // truncates
     assert_eq!(e_at("curtime(0)", &utc), "DUR:22:13:21"); // rounds up
 }
 
 #[test]
 fn test_utc_date() {
-    let clock = FixedClock(1_700_000_000, 654_321_000, 19_800);
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_321_000, 19_800);
     assert_eq!(e_at("utc_date()", &clock), "STR:2023-11-14");
 }
 
@@ -256,7 +241,7 @@ fn utc_timestamp_rounding() {
     // The RAW UTC clock, ignoring `time_zone` entirely -- with a
     // nonzero offset, `UTC_TIMESTAMP()` still reports the SAME value
     // it would at offset 0 (confirmed via `gorun`).
-    let clock = FixedClock(1_700_000_000, 654_321_000, 19_800);
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_321_000, 19_800);
     // UTC_TIMESTAMP() ALWAYS ROUNDS (ties away from zero), for BOTH
     // the 0-arg and explicit-arg forms alike -- unlike NOW's uniform
     // truncation, and unlike CURTIME/UTC_TIME's 0-arg/explicit-arg
@@ -282,7 +267,7 @@ fn utc_timestamp_rounding() {
 
 #[test]
 fn test_utc_time() {
-    let clock = FixedClock(1_700_000_000, 654_321_000, 19_800);
+    let clock = tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 654_321_000, 19_800);
     // UTC_TIME has the SAME 0-arg-truncates/explicit-arg-rounds split
     // as CURTIME.
     assert_eq!(e_at("utc_time()", &clock), "DUR:22:13:20");

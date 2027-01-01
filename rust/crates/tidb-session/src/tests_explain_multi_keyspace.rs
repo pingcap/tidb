@@ -25,16 +25,16 @@ fn the_finished_statement_brief_plan_follows_the_published_plan() {
     assert!(matches!(registry.plan_of(41), tidb_sessmgr::ProcessPlan::Explain));
 
     session.run("SELECT a FROM src WHERE a > 1").unwrap();
-    let expected = session.process_plan_info.lock().unwrap().brief_binary_plan.clone();
+    let expected = session.process_plan_info.lock().unwrap().published.brief_binary_plan.get();
     assert!(!expected.is_empty());
     session.set_binary_prepared_execution(true);
     session.run("SELECT * FROM src").unwrap();
     session.set_binary_prepared_execution(false);
-    let tidb_sessmgr::ProcessPlan::Plan(kept) = registry.plan_of(41) else {
+    let tidb_sessmgr::ProcessPlan::Plan { published: kept, .. } = registry.plan_of(41) else {
         panic!("the binary EXECUTE keeps the last valid plan");
     };
-    assert_eq!(kept.brief_binary_plan, expected);
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
+    assert_eq!(kept.brief_binary_plan.get(), expected);
+    let info = tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41)
         .expect("registered process");
-    assert_eq!(info.brief_binary_plan, expected);
+    assert_eq!(info.brief_binary_plan.get(), expected);
 }

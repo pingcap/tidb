@@ -1582,7 +1582,7 @@ pub trait MlogPurgeExec: MvSession {
         };
         let throttle_config = throttle_config();
 
-        if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+        if !tidb_vardef::is_mdl_enabled() {
             return Err(plain("PURGE MATERIALIZED VIEW LOG requires tidb_enable_metadata_lock to be ON"));
         }
         // The purge-info row lock and checkpoint are kept in this

@@ -3,16 +3,10 @@
 //! session with no current schema — the next query fails with 1046 ("No
 //! database selected").
 
+use crate::support::error;
 use tidb_session::Session;
 
-use crate::support::integer_rows as rows;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session
-        .run(sql)
-        .expect_err(sql)
-        .to_string()
-}
+use crate::support::text_rows as rows;
 
 #[test]
 fn use_and_drop_database_errors() {

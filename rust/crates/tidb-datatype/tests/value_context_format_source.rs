@@ -18,21 +18,9 @@
 //! test therefore follows its real source path independently; this target must
 //! never grow a synthetic FieldType/Datum/conversion/format pipeline.
 
-use tidb_goruntime::sync::Mutex;
-
 use tidb_datatype::{parse_hex_str, ConversionContext, ConversionLocation, Datum, DatumKind, FieldType, FieldTypeCode, STRICT_FLAGS};
 use tidb_parser_format::output_format;
-use tidb_context::ConversionWarningAppender;
-use tidb_terror::TerrorError;
-
-#[derive(Default)]
-struct WarningStore(Mutex<Vec<TerrorError>>);
-
-impl ConversionWarningAppender for WarningStore {
-    fn append_conversion_warning(&self, warning: TerrorError) {
-        self.0.lock().unwrap().push(warning);
-    }
-}
+use tidb_context::{StaticWarnHandler, WarnErr, WarnHandlerExt};
 
 /// `FieldType.String` is the real consumer of `OutputFormat` for ENUM/SET
 /// declaration elements. Arbitrary Datum strings are not part of this path.
@@ -50,7 +38,7 @@ fn field_type_metadata_owns_output_format() {
 #[test]
 fn conversion_generated_truncation_uses_context_warning_port() {
     let literal = parse_hex_str("0x1010ffff8080ff12ff").unwrap();
-    let warnings = WarningStore::default();
+    let warnings = StaticWarnHandler::default();
     let context = ConversionContext::new(
         STRICT_FLAGS.with_truncate_as_warning(true),
         ConversionLocation::UTC,
@@ -60,9 +48,9 @@ fn conversion_generated_truncation_uses_context_warning_port() {
     let (value, error) = literal.to_int_with_context(&context);
     assert_eq!(value, u64::MAX);
     assert!(error.is_none());
-    let retained = warnings.0.lock().unwrap();
+    let retained = warnings.get_warnings();
     assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0].rfc_code(), "types:1292");
+    assert!(matches!(&retained[0].err, WarnErr::Terror(error) if error.rfc_code() == "types:1292"));
 }
 
 /// Datum rendering and sentinel ordering remain Datum-owned. No invented

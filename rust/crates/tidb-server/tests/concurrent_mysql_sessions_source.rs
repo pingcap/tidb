@@ -5,18 +5,17 @@
 
 #![allow(missing_docs)]
 
-use crate::result_rows::bigint;
+use tidb_session::testkit::scramble;
+use crate::result_rows::{bigint, id_field};
 use tidb_chunk::chunk::Chunk;
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
+use tidb_executor::adapter::ResultFieldMetadata;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Barrier;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use sha1::{Digest, Sha1};
-use tidb_datatype::FieldTypeCode;
 use tidb_mysql::consts::{
     ClientConnectAtts, ClientDeprecateEOF, ClientLocalFiles, ClientPluginAuth, ClientProtocol41,
     ClientSecureConnection,
@@ -27,19 +26,17 @@ use tidb_mysql::consts::ComPing;
 use tidb_mysql::consts::ComQuery;
 use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{ActiveQueryCancellation, ConcurrentSqlNode, ConfiguredUserStore, ConnectionCancellation, NodeConfig, QueryCancellationLease, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{ActiveQueryCancellation, ConcurrentSqlNode, ConnectionCancellation, NodeConfig, QueryCancellationLease, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
 use tidb_terror::MysqlError;
 use tidb_globalconn::{parse_conn_id, Gcid};
+use crate::support::{alice, write_packet};
 
 
 struct Session;
 
 impl QuerySession for Session {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -103,19 +100,6 @@ fn config_with_token_limit(limit: &str) -> NodeConfig {
     config
 }
 
-fn users() -> ConfiguredUserStore {
-    ConfiguredUserStore::parse(
-        "alice\t%\tmysql_native_password\t*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\n",
-    )
-    .unwrap()
-}
-
-fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
 fn handshake_fields(initial: &[u8]) -> (u32, [u8; 20]) {
     assert_eq!(initial[0], 10);
     let version_end = initial[1..]
@@ -133,20 +117,6 @@ fn handshake_fields(initial: &[u8]) -> (u32, [u8; 20]) {
     (connection_id, salt)
 }
 
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
-}
-
 fn authenticate_ping_quit(address: std::net::SocketAddr) -> u32 {
     let mut client = TcpStream::connect(address).unwrap();
     let mut reader = PacketReader::new(client.try_clone().unwrap());
@@ -157,7 +127,7 @@ fn authenticate_ping_quit(address: std::net::SocketAddr) -> u32 {
         | ClientPluginAuth
         | ClientConnectAtts
         | ClientDeprecateEOF;
-    let auth = native_response(b"secret", &salt);
+    let auth = scramble(b"secret", &salt);
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -192,7 +162,7 @@ fn authenticate(address: std::net::SocketAddr) -> (TcpStream, PacketReader<TcpSt
         | ClientConnectAtts
         | ClientLocalFiles
         | ClientDeprecateEOF;
-    let auth = native_response(b"secret", &salt);
+    let auth = scramble(b"secret", &salt);
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -251,21 +221,7 @@ impl ResultSetSource for BlockingResultSet {
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        Ok(vec![ResultFieldMetadata {
-            schema: "campaign21".into(),
-            table: "rows".into(),
-            org_table: "rows".into(),
-            name: "id".into(),
-            org_name: "id".into(),
-            empty_org_name: false,
-            field_type: ResultFieldTypeMetadata {
-                code: FieldTypeCode::LongLong,
-                flags: 0x0003,
-                flen: Some(20),
-                decimal: Some(0),
-                collation: tidb_charset::Collation::Binary,
-            },
-        }])
+        Ok(id_field("campaign21"))
     }
 
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
@@ -284,10 +240,7 @@ struct BlockingQuerySession {
 
 impl QuerySession for BlockingQuerySession {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -328,7 +281,7 @@ fn command_token_streaming_case(max_connections: usize) {
     });
     let mut config = config_with_token_limit("1");
     config.max_connections = max_connections;
-    let node = ConcurrentSqlNode::bind(&config, factory, users().into()).unwrap();
+    let node = ConcurrentSqlNode::bind(&config, factory, alice().into()).unwrap();
     let address = node.local_addr().unwrap();
     let shutdown = node.shutdown_handle();
     let server = std::thread::spawn(move || node.run());
@@ -338,18 +291,11 @@ fn command_token_streaming_case(max_connections: usize) {
         0,
         &[&[ComQuery][..], b"select blocked"].concat(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !state.entered.load(Ordering::Acquire) {
-        assert!(
-            Instant::now() < deadline,
-            "first result stream did not start"
-        );
-        std::thread::yield_now();
-    }
+    tidb_goruntime::testify::eventuallyf(|| state.entered.load(Ordering::Acquire), Duration::from_secs(5), Duration::from_millis(1), "first result stream did not start");
 
     // An independent server gets its own permit even while this one is busy.
     let other =
-        ConcurrentSqlNode::bind(&config, Arc::new(CommandFailureFactory), users().into()).unwrap();
+        ConcurrentSqlNode::bind(&config, Arc::new(CommandFailureFactory), alice().into()).unwrap();
     let other_address = other.local_addr().unwrap();
     let other_shutdown = other.shutdown_handle();
     let other_server = std::thread::spawn(move || other.run());
@@ -437,7 +383,7 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
     let node = ConcurrentSqlNode::bind(
         &config_with_token_limit("1"),
         Arc::new(CommandFailureFactory),
-        users().into(),
+        alice().into(),
     )
     .unwrap();
     let address = node.local_addr().unwrap();
@@ -541,7 +487,7 @@ fn fixed_workers_hold_three_authenticated_sessions_concurrently_and_drain_all() 
         opening: AtomicUsize::new(0),
         max_opening: AtomicUsize::new(0),
     });
-    let node = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::new(users())).unwrap();
+    let node = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::new(alice())).unwrap();
     let address = node.local_addr().unwrap();
     let tracker = node.tracker();
     let server = std::thread::spawn(move || node.serve_connections(3).unwrap());
@@ -605,7 +551,7 @@ fn shutdown_stops_acceptance_and_forces_a_stalled_connection_after_grace() {
         opening: AtomicUsize::new(0),
         max_opening: AtomicUsize::new(0),
     });
-    let node = ConcurrentSqlNode::bind(&config, factory, Arc::new(users()))
+    let node = ConcurrentSqlNode::bind(&config, factory, Arc::new(alice()))
         .unwrap()
         .with_shutdown_grace(Duration::from_millis(20));
     let address = node.local_addr().unwrap();
@@ -614,11 +560,7 @@ fn shutdown_stops_acceptance_and_forces_a_stalled_connection_after_grace() {
     let server = std::thread::spawn(move || node.run().unwrap());
 
     let client = TcpStream::connect(address).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while tracker.active() != 1 {
-        assert!(Instant::now() < deadline, "connection was not admitted");
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(|| tracker.active() == 1, Duration::from_secs(2), Duration::from_millis(1), "connection was not admitted");
     shutdown.shutdown();
     server.join().unwrap();
     drop(client);
@@ -643,7 +585,7 @@ fn forced_shutdown_cancels_an_inflight_com_query_before_joining_worker() {
     let factory = Arc::new(BlockingQueryFactory {
         state: Arc::clone(&state),
     });
-    let node = ConcurrentSqlNode::bind(&config, factory, Arc::new(users()))
+    let node = ConcurrentSqlNode::bind(&config, factory, Arc::new(alice()))
         .unwrap()
         .with_shutdown_grace(Duration::from_millis(20));
     let address = node.local_addr().unwrap();
@@ -655,14 +597,7 @@ fn forced_shutdown_cancels_an_inflight_com_query_before_joining_worker() {
     let mut query = vec![ComQuery];
     query.extend_from_slice(b"SELECT id FROM campaign21.rows");
     write_packet(&mut client, 0, &query);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !state.entered.load(Ordering::Acquire) {
-        assert!(
-            Instant::now() < deadline,
-            "ComQuery did not enter result pulling"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventuallyf(|| state.entered.load(Ordering::Acquire), Duration::from_secs(2), Duration::from_millis(1), "ComQuery did not enter result pulling");
 
     // A second connection waits on the same command owner. Cancelling its
     // running peer must release admission so the shutdown barrier can retire
@@ -692,7 +627,7 @@ fn command_dispatch_exports_success_and_error_counters() {
         opening: AtomicUsize::new(0),
         max_opening: AtomicUsize::new(0),
     });
-    let node = ConcurrentSqlNode::bind(&config(), factory, Arc::new(users())).unwrap();
+    let node = ConcurrentSqlNode::bind(&config(), factory, Arc::new(alice())).unwrap();
     let address = node.local_addr().unwrap();
     let tracker = node.tracker();
     let shutdown = node.shutdown_handle();
@@ -705,11 +640,7 @@ fn command_dispatch_exports_success_and_error_counters() {
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0xff);
     write_packet(&mut client, 0, &[ComQuit]);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while tracker.completed() == 0 {
-        assert!(Instant::now() < deadline);
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventually(|| tracker.completed() != 0, Duration::from_secs(3), Duration::from_millis(1));
     shutdown.shutdown();
     server.join().unwrap();
     let text = prometheus::TextEncoder::new()
@@ -752,10 +683,7 @@ impl QuerySession for MetricsSession {
         "metrics-statement-hint"
     }
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
     fn execute_stmt<'a>(
         &'a mut self,
@@ -792,7 +720,7 @@ impl QuerySession for MetricsSession {
 #[test]
 fn query_metrics_use_post_dispatch_group_and_exclude_text_ddl() {
     let node =
-        ConcurrentSqlNode::bind(&config(), Arc::new(MetricsFactory), Arc::new(users())).unwrap();
+        ConcurrentSqlNode::bind(&config(), Arc::new(MetricsFactory), Arc::new(alice())).unwrap();
     let address = node.local_addr().unwrap();
     let tracker = node.tracker();
     let shutdown = node.shutdown_handle();
@@ -813,11 +741,7 @@ fn query_metrics_use_post_dispatch_group_and_exclude_text_ddl() {
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
     write_packet(&mut client, 0, &[ComQuit]);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while tracker.completed() == 0 {
-        assert!(Instant::now() < deadline);
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventually(|| tracker.completed() != 0, Duration::from_secs(3), Duration::from_millis(1));
     shutdown.shutdown();
     server.join().unwrap();
     let text = prometheus::TextEncoder::new()
@@ -848,7 +772,7 @@ fn query_metrics_use_post_dispatch_group_and_exclude_text_ddl() {
 #[test]
 fn prepared_execute_exports_cached_statement_label() {
     let node =
-        ConcurrentSqlNode::bind(&config(), Arc::new(MetricsFactory), Arc::new(users())).unwrap();
+        ConcurrentSqlNode::bind(&config(), Arc::new(MetricsFactory), Arc::new(alice())).unwrap();
     let address = node.local_addr().unwrap();
     let tracker = node.tracker();
     let shutdown = node.shutdown_handle();
@@ -869,11 +793,7 @@ fn prepared_execute_exports_cached_statement_label() {
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
     write_packet(&mut client, 0, &[ComQuit]);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while tracker.completed() == 0 {
-        assert!(Instant::now() < deadline);
-        tidb_goruntime::proc::sleep(Duration::from_millis(1));
-    }
+    tidb_goruntime::testify::eventually(|| tracker.completed() != 0, Duration::from_secs(3), Duration::from_millis(1));
     shutdown.shutdown();
     server.join().unwrap();
     let text = prometheus::TextEncoder::new()
@@ -918,9 +838,9 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
         opening: AtomicUsize::new(0),
         max_opening: AtomicUsize::new(0),
     });
-    let node = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::new(users())).unwrap();
+    let node = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::new(alice())).unwrap();
     // A live socket is never taken over.
-    let error = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::new(users()))
+    let error = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::new(alice()))
         .err()
         .expect("the second node refuses the live socket");
     assert!(format!("{error:?}").contains("exists and is functional"), "{error:?}");
@@ -944,7 +864,7 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(b"alice\0");
     response.push(20);
-    response.extend_from_slice(&native_response(b"secret", &salt));
+    response.extend_from_slice(&scramble(b"secret", &salt));
     response.extend_from_slice(b"mysql_native_password\0");
     response.push(0);
     let send = |client: &mut UnixStream, sequence: u8, payload: &[u8]| {
@@ -961,11 +881,7 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     send(&mut client, 0, &[ComQuit]);
     // The live-socket check dialed the socket too (Go's `net.Dial`), so the
     // client is the second connection served.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while tracker.completed() < 2 {
-        assert!(Instant::now() < deadline, "the client was never served");
-        tidb_goruntime::proc::sleep(Duration::from_millis(5));
-    }
+    tidb_goruntime::testify::eventuallyf(|| tracker.completed() >= 2, Duration::from_secs(5), Duration::from_millis(5), "the client was never served");
     shutdown.shutdown();
     server.join().unwrap().unwrap();
 
@@ -992,7 +908,7 @@ fn a_regular_file_at_the_socket_path_is_refused_like_go() {
         opening: AtomicUsize::new(0),
         max_opening: AtomicUsize::new(0),
     });
-    let error = ConcurrentSqlNode::bind(&config, factory, Arc::new(users()))
+    let error = ConcurrentSqlNode::bind(&config, factory, Arc::new(alice()))
         .err()
         .expect("a regular file is not taken over");
     assert!(format!("{error:?}").contains("instead of a socket file"), "{error:?}");
@@ -1104,7 +1020,7 @@ fn a_statement_its_transaction_retries_is_re_run_once_before_the_client_sees_it(
     let node = ConcurrentSqlNode::bind(
         &config(),
         Arc::new(RetryFactory(Arc::clone(&log))),
-        users().into(),
+        alice().into(),
     )
     .unwrap();
     let address = node.local_addr().unwrap();
@@ -1209,7 +1125,7 @@ fn run_classified(sql: &str, retrying: bool, classify_error: bool) -> (Vec<u8>, 
     let node = ConcurrentSqlNode::bind(
         &config(),
         Arc::new(ClassifyFactory { log: Arc::clone(&log), retrying, classify_error }),
-        users().into(),
+        alice().into(),
     )
     .unwrap();
     let address = node.local_addr().unwrap();
@@ -1375,7 +1291,7 @@ fn a_tiflash_timeout_falls_back_to_tikv_once() {
     let node = ConcurrentSqlNode::bind(
         &config(),
         Arc::new(FallbackFactory(Arc::clone(&log))),
-        users().into(),
+        alice().into(),
     )
     .unwrap();
     let address = node.local_addr().unwrap();
@@ -1422,7 +1338,7 @@ fn a_tiflash_timeout_falls_back_to_tikv_once() {
 #[test]
 fn a_binary_execute_retries_and_falls_back_once_like_go() {
     fn run<F: QuerySessionFactory + 'static>(factory: F) {
-        let node = ConcurrentSqlNode::bind(&config(), Arc::new(factory), users().into()).unwrap();
+        let node = ConcurrentSqlNode::bind(&config(), Arc::new(factory), alice().into()).unwrap();
         let address = node.local_addr().unwrap();
         let shutdown = node.shutdown_handle();
         let server = std::thread::spawn(move || node.serve_connections(1));

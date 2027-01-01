@@ -994,7 +994,8 @@ impl LogicalOptRule for AggregationPushDownSolver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_model::TableInfoHolder;
     use super::*;
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
@@ -1015,7 +1016,7 @@ mod tests {
         Column::new(id, field_type)
     }
 
-    fn field_name(table: &str) -> FieldName {
+    pub(crate) fn field_name(table: &str) -> FieldName {
         FieldName::new(FieldNameMetadata {
             table: IdentifierMetadata::new(table),
             original_table: IdentifierMetadata::new(table),
@@ -1025,7 +1026,7 @@ mod tests {
         })
     }
 
-    fn data_source(allocator: &PlanIdAllocator, id: i64, table: &str, rows: f64) -> LogicalPlan {
+    pub(crate) fn data_source(allocator: &PlanIdAllocator, id: i64, table: &str, rows: f64) -> LogicalPlan {
         let mut base = BaseLogicalPlan::new(allocator, DataSource::TYPE, 1);
         base.base.set_schema(Some(Schema::new(vec![column(id)])));
         base.base.set_output_names(vec![field_name(table)]);
@@ -1079,12 +1080,7 @@ mod tests {
         base.base.set_schema(Some(schema));
         let mut join = LogicalJoin::new(base, join_type);
         if let Some((l, r)) = equality {
-            join.equal_conditions.push(tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![Expression::Column(column(l)), Expression::Column(column(r))],
-            ).unwrap().into_scalar_function().unwrap().into());
+            join.equal_conditions.push(new_function_with_mock_ctx("eq", vec![Expression::Column(column(l)), Expression::Column(column(r))]).into_scalar_function().unwrap().into());
         }
         join.base.set_children(vec![left, right]);
         LogicalPlan::Join(Box::new(join))
@@ -1387,12 +1383,7 @@ mod tests {
         let source = data_source(&allocator, 1, "a", 10.0);
         let projection = projection_node(
             &allocator,
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "plus",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![Expression::Column(column(1)), Expression::Column(column(1))],
-            ).unwrap(),
+            new_function_with_mock_ctx("plus", vec![Expression::Column(column(1)), Expression::Column(column(1))]),
             source,
         );
         let plan = aggregation_node(
@@ -1421,12 +1412,7 @@ mod tests {
         let source = data_source(&allocator, 1, "a", 10.0);
         let projection = projection_node(
             &allocator,
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "sleep",
-                FieldType::new(FieldTypeCode::LongLong),
-                vec![Expression::Column(column(1))],
-            ).unwrap(),
+            new_function_with_mock_ctx("sleep", vec![Expression::Column(column(1))]),
             source,
         );
         let plan = aggregation_node(

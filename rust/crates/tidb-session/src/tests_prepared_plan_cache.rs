@@ -20,7 +20,7 @@ use tidb_planner::optimize::PlanCacheContext as _;
 use tidb_executor::compiler::PreparedAstCompile;
 use tidb_datatype::Datum;
 
-use crate::tests_support::row_text;
+use crate::tests_support::{row_text, show_warnings};
 use crate::Session;
 
 #[test]
@@ -204,7 +204,7 @@ fn the_second_execute_of_a_cacheable_statement_reports_a_hit() {
     for _ in 0..2 {
         session.run("EXECUTE range_cost USING @w,@d,@last").unwrap();
         let info =
-            tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41).unwrap();
+            tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 41).unwrap();
         let plan = tidb_plancodec::decode_binary_plan_for_connection(
             info.brief_binary_plan.get().to_string(),
             "row",
@@ -1520,7 +1520,7 @@ fn held_prepared_execution_reuses_published_digest() {
     // Statement summary now legitimately materializes normalized SQL too.
     // Assert the published PREPARE identity, not a zero-normalizer-call count.
     assert_eq!(
-        tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 91)
+        tidb_sessmgr::processinfo::Manager::get_process_info(&registry, 91)
             .unwrap()
             .digest,
         &*digest
@@ -2275,10 +2275,6 @@ fn a_plan_reading_now_is_reused() {
     assert_eq!(last_plan_from_cache(&mut session), [["1"]]);
 }
 
-fn warnings(session: &mut Session) -> Vec<Vec<String>> {
-    row_text(session.run("show warnings"))
-}
-
 /// Go's `PlanCacheTracker.SetSkipPlanCache` warns why an EXECUTE skipped the
 /// prepared plan cache; the reason had been recorded silently.
 #[test]
@@ -2290,7 +2286,7 @@ fn a_skipped_execute_says_why() {
     session.run("set tidb_enable_plan_cache_for_param_limit = off").unwrap();
     session.run("execute l using @n").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2315,7 +2311,7 @@ fn explain_format_plan_cache_plans_through_the_cache() {
         .run("explain format = 'plan_cache' select * from (select * from t) tx")
         .unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2438,7 +2434,7 @@ fn bit_column_in_drops_a_negative_parameter_without_caching() {
         .unwrap();
     session.run("EXECUTE stmt USING @a,@b,@c,@d,@e,@f").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2598,7 +2594,7 @@ fn an_empty_index_range_plans_a_table_dual() {
     session.run("set @a=-32373, @b='545:50:46.85487'").unwrap();
     session.run("execute stmt using @a, @b").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2671,7 +2667,7 @@ fn a_rebuild_that_skips_the_cache_refuses_the_hit() {
     session.run("set @x='x'").unwrap();
     session.run("execute stmt using @x, @x, @x, @x").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2699,7 +2695,7 @@ fn ignore_plan_cache_hints_say_where_they_came_from() {
         .unwrap();
     session.run("execute st using @a").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2711,7 +2707,7 @@ fn ignore_plan_cache_hints_say_where_they_came_from() {
         .unwrap();
     session.run("execute st using @a").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2740,7 +2736,7 @@ fn a_prefix_index_plan_fails_its_rebuild_on_the_next_hit() {
     session.run("execute st using @a").unwrap();
     session.run("execute st using @a").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2769,7 +2765,7 @@ fn an_empty_index_merge_partial_is_a_full_scan_the_cache_refuses() {
         .unwrap();
     session.run("execute stmt using @a,@b,@c,@d,@e,@f").unwrap();
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [[
             "Warning",
             "1105",
@@ -2795,7 +2791,7 @@ fn a_recursive_cte_seed_over_a_parameter_is_cached() {
         row_text(session.run("execute stmt using @d, @a")),
         [["1"], ["2"], ["3"], ["4"], ["5"]]
     );
-    assert!(warnings(&mut session).is_empty());
+    assert!(show_warnings(&mut session).is_empty());
     assert_eq!(
         row_text(session.run("execute stmt using @d, @b")),
         [["1"], ["2"], ["3"], ["4"]]
@@ -2855,7 +2851,7 @@ fn an_empty_index_merge_partial_reads_nothing() {
     assert_eq!(cache_flag(&mut session), "1");
     assert!(row_text(session.run("execute s3 using @b3,@a3")).is_empty());
     assert_eq!(
-        warnings(&mut session),
+        show_warnings(&mut session),
         [
             [
                 "Warning",
@@ -3712,30 +3708,22 @@ fn mdl_name_ids_follow_the_catalog() {
 /// moved, the name is looked up there.
 #[test]
 fn the_mdl_schema_check_looks_up_only_a_moved_schema() {
-    struct Latest(std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>);
-    impl crate::LatestInfoSchema for Latest {
-        fn latest(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-            std::sync::Arc::clone(&self.0)
-        }
-        fn table_from_meta(&self, _: &tidb_model::TableInfo, _: i64) -> Result<tidb_table::tables::TableCommon, String> {
-            unreachable!("no index changed")
-        }
-    }
+    use crate::tests_support::FixedLatestInfoSchema;
     let mut session = Session::new();
     session.run("create table mdl_same_t (a int)").unwrap();
     let mut own = session.lock_catalog().unwrap().clone();
     let id = own.related_table_id_for_mdl("test", "mdl_same_t").unwrap().unwrap();
     // An ID no table has: an answer that carries it was not looked up.
     let unresolved = i64::MAX;
-    let check = |own: &mut tidb_infoschema::SessionExtendedInfoSchema, latest: &Latest| {
+    let check = |own: &mut tidb_infoschema::SessionExtendedInfoSchema, latest: &FixedLatestInfoSchema| {
         crate::dispatch::update_schema_if_necessary(own, latest, "test", "mdl_same_t", unresolved, false).unwrap()
     };
-    let latest = Latest(std::sync::Arc::new(own.clone()));
+    let latest = FixedLatestInfoSchema(std::sync::Arc::new(own.clone()));
     let version = latest.0.schema_meta_version();
     assert_eq!(check(&mut own, &latest), (unresolved, version, false));
 
     session.run("create table mdl_other_t (a int)").unwrap();
-    let latest = Latest(std::sync::Arc::new(session.lock_catalog().unwrap().clone()));
+    let latest = FixedLatestInfoSchema(std::sync::Arc::new(session.lock_catalog().unwrap().clone()));
     let version = latest.0.schema_meta_version();
     assert_eq!(check(&mut own, &latest), (id, version, false));
 }

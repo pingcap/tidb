@@ -270,6 +270,15 @@ impl Error {
 
 // Preserve client-go's terminal error identity across the native retry boundary.
 // TiDB dispatches SQL error codes by type, never by the displayed message.
+impl From<gostd::context::CtxError> for Error {
+    fn from(error: gostd::context::CtxError) -> Self {
+        match error {
+            gostd::context::CtxError::Canceled => Self::ContextCanceled,
+            gostd::context::CtxError::DeadlineExceeded => Self::ContextDeadlineExceeded,
+        }
+    }
+}
+
 impl From<crate::retry::RetryError> for Error {
     #[cold]
     fn from(error: crate::retry::RetryError) -> Self {

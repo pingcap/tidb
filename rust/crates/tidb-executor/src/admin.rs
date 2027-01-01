@@ -75,12 +75,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// # Errors
     /// The activation's.
     fn txn(&mut self) -> Result<std::sync::Arc<dyn tidb_kv::storage::TableStorage>, DriverError>;
-    /// Go `SQLBindExec.reloadBindings`: `BindingHandle().
-    /// LoadFromStorageToCache(true, false)`.
-    fn reload_bindings(&mut self) -> Result<(), DriverError>;
-    /// Go `DDLJobRetriever.initial`: the running jobs, then the meta
-    /// history newest first, read on a fresh system-session transaction.
-    fn all_ddl_jobs(&mut self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError>;
     /// Resolves a written table path against the current database.
     fn split_table_path(
         &self,
@@ -243,10 +237,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         kind: tidb_ast::AdminDdlJobControlKind,
         job_ids: &[i64],
-    ) -> Result<Vec<Option<String>>, DriverError> {
-        let _ = kind;
-        Ok(ddl_jobs_not_found(job_ids))
-    }
+    ) -> Result<Vec<Option<String>>, DriverError>;
 
     /// Go `CommandDDLJobsExec` (`pkg/executor/operate_ddl_jobs.go`): one
     /// `(JOB_ID, RESULT)` row per requested id, `successful` or the id's
@@ -348,12 +339,16 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 usize::try_from(offset.saturating_add(*count)).unwrap_or(usize::MAX)
             }
         };
-        let (running, history) = self.all_ddl_jobs()?;
+        let (running, history) = crate::ddl_jobs::ddl_jobs_with_filter(
+            self.ddl_job_history_store(),
+            &tidb_ddl::ddl_history::DdlJobsFilter::default(),
+            Some(history_limit),
+        )?;
         // Deduplicated by job id, running jobs first.
         let mut seen = std::collections::BTreeSet::new();
         let jobs = running
             .iter()
-            .chain(history.iter().take(history_limit))
+            .chain(&history)
             .filter(|job| seen.insert(job.id))
             .collect::<Vec<_>>();
         let text = |value: &str| Datum::Bytes(value.as_bytes().to_vec());
@@ -430,7 +425,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let plan_id = leaf.base.base.id();
             // Go `ShowDDLJobsExec.Next`: every running job, then at most
             // `job_number` history jobs.
-            let (running, history) = self.all_ddl_jobs()?;
+            let (running, history) = crate::ddl_jobs::ddl_jobs_with_filter(
+                self.ddl_job_history_store(),
+                &tidb_ddl::ddl_history::DdlJobsFilter::default(),
+                Some(job_number),
+            )?;
             // Go `ShowDDLJobsExec.Open`: names resolve through the
             // statement's InfoSchema (`DDLJobRetriever.is = e.is`), times
             // through the session's zone (`TZLoc`).
@@ -438,7 +437,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let rows = self.with_catalog_mut(|catalog| {
                 Ok(running
                     .iter()
-                    .chain(history.iter().take(job_number))
+                    .chain(&history)
                     .flat_map(|job| crate::ddl_jobs::ddl_job_rows(job, true, catalog, &tz))
                     .collect::<Vec<_>>())
             })?;
@@ -544,7 +543,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let start_ts = store.start_ts();
         let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
         // Go `newBaseExecutor`: the session's `AllocPool`.
-        let meta = tidb_executor_internal_exec::ExecutorMeta::new(schema.clone(), 0, init_cap, max_chunk_size)
+        let meta = tidb_executor_internal_exec::BaseExecutorV2::new(schema.clone(), 0, init_cap, max_chunk_size)
             .with_alloc_pool(ctx.get_chunk_allocator());
         let field_types = meta.ret_field_types().to_vec();
         let mut exec = crate::check_index_range::CheckIndexRangeExec::new(
@@ -815,24 +814,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `SimpleExec.executeFlush`'s `FlushPrivileges` arm: reload the
     /// privilege cache and notify the domain.
     fn flush_privileges(&mut self) -> Result<(), DriverError>;
-    /// Go `ShowDDLExec`'s rows: the DDL owner, this node and the running
-    /// jobs.
     /// Go `ddl.OwnerManager`, when this node runs DDL.
     fn ddl_owner_manager(&self) -> Option<&std::sync::Arc<dyn tidb_owner::Manager>>;
     /// Go `GetDDLInfoWithNewTxn`'s store.
     fn ddl_job_history_store(&self) -> Option<&std::sync::Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>;
     /// The cluster's schema version, for a session with no DDL (0 without one).
     fn cluster_schema_version(&self) -> i64;
-    /// Go `ShowDDLExec.Next` (`executor/show_ddl.go`): one row describing the
-    /// DDL owner and this node.
-    ///
-    /// Two of Go's six columns are structurally empty here rather than
-    /// invented. `RUNNING_JOBS` and `QUERY` join the owner's in-flight job
-    /// list, and this node publishes a catalog change in one transaction
-    /// instead of queueing a job, so no later statement can ever observe one
-    /// in flight. The owner columns name THIS node: it runs no election
-    /// (`pkg/owner` is unported), and every catalog change it accepts, it
-    /// performs itself, which is what a single-node deployment reports.
     /// Go `ShowDDLExec` as `buildShowDDL` prepares it: the owner from the
     /// DDL owner manager (`GetOwnerID`, its address from
     /// `infosync.GetServerInfoByID`), this node's id, and `GetDDLInfoWithNewTxn`'s
@@ -1052,7 +1039,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 Ok(Some(StmtOutput::Done(true)))
             }
             tidb_ast::AdminStmt::Reload(tidb_ast::AdminReloadKind::Bindings) => {
-                self.reload_bindings()?;
+                // Go `SQLBindExec.reloadBindings`.
+                self.binding_handle()?.load_from_storage_to_cache(true, false)?;
                 Ok(Some(StmtOutput::Done(true)))
             }
             // Go `plugin.ChangeDisableFlagAndFlush`: no plugin is loaded
@@ -1064,7 +1052,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 None => Ok(Some(StmtOutput::Done(true))),
             },
             tidb_ast::AdminStmt::BindingControl(kind) => match kind {
-                tidb_ast::AdminBindingControlKind::Flush => Ok(Some(StmtOutput::Done(true))),
+                // Go `SQLBindExec.flushBindings`.
+                tidb_ast::AdminBindingControlKind::Flush => {
+                    self.binding_handle()?.load_from_storage_to_cache(false, false)?;
+                    Ok(Some(StmtOutput::Done(true)))
+                }
                 tidb_ast::AdminBindingControlKind::Capture => {
                     Err(DriverError::unsupported("Auto Capture is not supported"))
                 }
@@ -1271,7 +1263,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // that session rendered without them, as a snapshot; the formats
         // that need the plan itself are not available (checked before the
         // format is, as Go builds the plan before it renders it).
-        if let tidb_sessmgr::ProcessPlan::Plan(published) = &plan {
+        if let tidb_sessmgr::ProcessPlan::Plan { published, .. } = &plan {
             if published.redact_plan_values {
                 let rows = published
                     .plan_explain_rows
@@ -1300,15 +1292,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ))));
             }
         };
-        let tidb_sessmgr::PublishedPlan {
-            plan,
-            runtime_stats_coll,
-            statement_memory,
-            brief_binary_plan,
-            in_execute,
-            ..
-        } = match plan {
-            tidb_sessmgr::ProcessPlan::Plan(published) => published,
+        let (plan, runtime_stats_coll, brief_binary_plan, in_execute, statement_memory) = match plan {
+            tidb_sessmgr::ProcessPlan::Plan {
+                published:
+                    tidb_stmtctx::process_plan::PublishedPlan {
+                        plan: Some(plan), runtime_stats_coll, brief_binary_plan, in_execute, ..
+                    },
+                statement_memory,
+            } => (plan, runtime_stats_coll, brief_binary_plan, in_execute, statement_memory),
             // An `Explain` plan renders nothing, under the analyze
             // header of the format.
             _ => {
@@ -1558,29 +1549,13 @@ pub(crate) fn secondary_index_not_found(index: &str, table: &str) -> DriverError
 pub(crate) fn admin_check_error(error: crate::admin_check::AdminCheckError) -> DriverError {
     use crate::admin_check::AdminCheckError;
     match error {
-        AdminCheckError::CountMismatch {
-            table_count,
-            index,
-            index_count,
-        } => DriverError::from(
-            crate::admin_errors::ERR_ADMIN_CHECK_TABLE.gen_with_stack(format!(
-                "table count {table_count} != index({index}) count {index_count}"
-            )),
-        ),
         AdminCheckError::Report(error) => DriverError::from(error),
-        AdminCheckError::UnknownIndex { index, .. } => DriverError::from(
-            crate::ExecError::internal(format!("secondary index {index} does not exist")),
-        ),
-        AdminCheckError::NotStored(detail) | AdminCheckError::Decode(detail) => {
+        AdminCheckError::Decode(detail) => {
             DriverError::unsupported(detail)
         }
         AdminCheckError::NotNullWithoutValue { column, handle } => DriverError::from(crate::ExecError::internal(
             format!("Column {column} define as not null, but can't find the value where handle is {handle}"),
         )),
-        AdminCheckError::PartialIndexWithoutFastCheck => DriverError::from(
-            crate::executor_errors::ERR_CHECK_PARTIAL_INDEX_WITHOUT_FAST_CHECK
-                .gen_with_stack_by_args(&[]),
-        ),
     }
 }
 

@@ -22,7 +22,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
 use tidb_executor::mem_table::MemTableSourceExec;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor_windows::WindowPlan;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
@@ -100,7 +100,7 @@ fn unbounded_rows_frame() -> WindowFrame {
 
 /// Go `windows.Build(sctx, v, childExec, forcePipelined)`.
 fn window<C: Columns + Send + 'static>(
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     ctx: C,
     partition_by: Vec<Expression>,
     order_by: Vec<usize>,
@@ -164,24 +164,8 @@ impl Executor for ChunkedSource {
         self.inner.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.inner.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.inner.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.inner.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.inner.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.inner.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.inner.base()
     }
 }
 
@@ -193,7 +177,7 @@ fn completed_output_chunk_precedes_later_child_error() {
     // end, so the first chunk is returned before fetching the failing third.
     let child = ChunkedSource {
         inner: MemTableSourceExec::new(
-            ExecutorMeta::new(schema(2), 2, 1, 1),
+            BaseExecutorV2::new(schema(2), 2, 1, 1),
             vec![
                 vec![Datum::Int(1), Datum::Int(10)],
                 vec![Datum::Int(2), Datum::Int(20)],
@@ -205,7 +189,7 @@ fn completed_output_chunk_precedes_later_child_error() {
         fail_after: Some(2),
     };
     let mut executor = window(
-        ExecutorMeta::new(schema(3), 1, 1, 1),
+        BaseExecutorV2::new(schema(3), 1, 1, 1),
         NoColumns,
         vec![column(0)],
         vec![],
@@ -228,7 +212,7 @@ fn completed_output_chunk_precedes_later_child_error() {
 fn incomplete_output_chunk_does_not_return_a_finished_partition() {
     let child = ChunkedSource {
         inner: MemTableSourceExec::new(
-            ExecutorMeta::new(schema(2), 1, 2, 2),
+            BaseExecutorV2::new(schema(2), 1, 2, 2),
             vec![
                 vec![Datum::Int(1), Datum::Int(10)],
                 vec![Datum::Int(2), Datum::Int(20)],
@@ -240,7 +224,7 @@ fn incomplete_output_chunk_does_not_return_a_finished_partition() {
         fail_after: Some(1),
     };
     let mut executor = window(
-        ExecutorMeta::new(schema(3), 2, 1, 1),
+        BaseExecutorV2::new(schema(3), 2, 1, 1),
         NoColumns,
         vec![column(0)],
         vec![],
@@ -275,7 +259,7 @@ fn window_chunks_preserve_partitions_peers_projection_and_reopen() {
     {
         let child = ChunkedSource {
             inner: MemTableSourceExec::new(
-                ExecutorMeta::new(schema(2), 1, 1, chunk_size),
+                BaseExecutorV2::new(schema(2), 1, 1, chunk_size),
                 rows.clone(),
             ),
             calls: 0,
@@ -288,7 +272,7 @@ fn window_chunks_preserve_partitions_peers_projection_and_reopen() {
             column.index = index;
         }
         let mut executor = window(
-            ExecutorMeta::new(output_schema, 2, 1, 1),
+            BaseExecutorV2::new(output_schema, 2, 1, 1),
             NoColumns,
             vec![column(0)],
             vec![1],
@@ -354,9 +338,9 @@ fn moving_count_matches_rows_frame_results() {
     let rows = (0..100)
         .map(|value| vec![Datum::Int(1), Datum::Int(value)])
         .collect();
-    let child = MemTableSourceExec::new(ExecutorMeta::new(schema(2), 7, 7, 7), rows);
+    let child = MemTableSourceExec::new(BaseExecutorV2::new(schema(2), 7, 7, 7), rows);
     let mut executor = window(
-        ExecutorMeta::new(schema(3), 8, 8, 8),
+        BaseExecutorV2::new(schema(3), 8, 8, 8),
         NoColumns,
         vec![column(0)],
         vec![1],
@@ -421,11 +405,11 @@ impl Columns for CountedParameters {
 fn moving_count_evaluates_only_entering_and_leaving_rows() {
     let evaluations = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let child = MemTableSourceExec::new(
-        ExecutorMeta::new(schema(1), 1, 100, 100),
+        BaseExecutorV2::new(schema(1), 1, 100, 100),
         (0..100).map(|i| vec![Datum::Int(i)]).collect(),
     );
     let mut executor = window(
-        ExecutorMeta::new(schema(2), 2, 100, 100),
+        BaseExecutorV2::new(schema(2), 2, 100, 100),
         CountedParameters(evaluations.clone()),
         vec![],
         vec![],
@@ -473,7 +457,7 @@ fn moving_aggregates_nulls_empty_frames_chunks_and_partitions() {
         {
             let child = ChunkedSource {
                 inner: MemTableSourceExec::new(
-                    ExecutorMeta::new(schema(2), 1, chunk_size, chunk_size),
+                    BaseExecutorV2::new(schema(2), 1, chunk_size, chunk_size),
                     rows.clone(),
                 ),
                 calls: 0,
@@ -500,7 +484,7 @@ fn moving_aggregates_nulls_empty_frames_chunks_and_partitions() {
                 desc("bit_xor", vec![column(1)]),
             ];
             let mut executor = window(
-                ExecutorMeta::new(output_schema, 2, chunk_size, chunk_size),
+                BaseExecutorV2::new(output_schema, 2, chunk_size, chunk_size),
                 NoColumns,
                 vec![column(0)],
                 vec![],
@@ -595,7 +579,7 @@ fn pipelined_ready_chunk_precedes_later_same_partition_error() {
     for (ordered, unbounded_start) in [(false, false), (true, false), (false, true), (true, true)] {
         let child = ChunkedSource {
             inner: MemTableSourceExec::new(
-                ExecutorMeta::new(schema(1), 1, 1, 1),
+                BaseExecutorV2::new(schema(1), 1, 1, 1),
                 (1..=4).map(|i| vec![Datum::Int(i)]).collect(),
             ),
             calls: 0,
@@ -603,7 +587,7 @@ fn pipelined_ready_chunk_precedes_later_same_partition_error() {
             chunk_size: 1,
             fail_after: Some(3),
         };
-        let meta = ExecutorMeta::new(schema(2), 2, 1, 1);
+        let meta = BaseExecutorV2::new(schema(2), 2, 1, 1);
         let ctx = tidb_sessionctx::StmtContext::for_query().with_vars(|vars| vars.enable_pipelined_window_exec = false);
         let start = if unbounded_start { unbounded(BoundType::Preceding) } else { current_row() };
         let plan = WindowPlan {
@@ -646,14 +630,14 @@ fn pipelined_ready_chunk_precedes_later_same_partition_error() {
 #[test]
 fn upstream_ordered_window_partitioned_row_number() {
     let child = MemTableSourceExec::new(
-        ExecutorMeta::new(schema(2), 1, 4, 4),
+        BaseExecutorV2::new(schema(2), 1, 4, 4),
         [[1, 1], [1, 2], [2, 1], [2, 2]]
             .into_iter()
             .map(|row| row.into_iter().map(Datum::Int).collect())
             .collect(),
     );
     let mut executor = tidb_executor_windows::build_ordered(
-        ExecutorMeta::new(schema(3), 2, 4, 4),
+        BaseExecutorV2::new(schema(3), 2, 4, 4),
         tidb_sessionctx::StmtContext::for_query().with_vars(|vars| vars.enable_pipelined_window_exec = false),
         WindowPlan {
             partition_by: vec![column(0)],
@@ -692,7 +676,7 @@ fn partition_aggregates_are_evaluated_once_across_chunks() {
         let evaluations = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let child = ChunkedSource {
             inner: MemTableSourceExec::new(
-                ExecutorMeta::new(schema(1), 1, 12, 12),
+                BaseExecutorV2::new(schema(1), 1, 12, 12),
                 (0..12).map(|i| vec![Datum::Int(i / 4)]).collect(),
             ),
             calls: 0,
@@ -701,7 +685,7 @@ fn partition_aggregates_are_evaluated_once_across_chunks() {
             fail_after: None,
         };
         let mut executor = window(
-            ExecutorMeta::new(schema(3), 2, 3, 3),
+            BaseExecutorV2::new(schema(3), 2, 3, 3),
             CountedParameters(evaluations.clone()),
             vec![column(0)],
             vec![],
@@ -751,11 +735,11 @@ fn partition_update_precedes_lead_lag_result_evaluation() {
     for pipelined in [false, true] {
         let calls = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let child = MemTableSourceExec::new(
-            ExecutorMeta::new(schema(1), 1, 2, 2),
+            BaseExecutorV2::new(schema(1), 1, 2, 2),
             vec![vec![Datum::Int(1)], vec![Datum::Int(2)]],
         );
         let mut executor = window(
-            ExecutorMeta::new(schema(4), 2, 2, 2),
+            BaseExecutorV2::new(schema(4), 2, 2, 2),
             CountedParameters(calls.clone()),
             vec![],
             vec![],
@@ -795,7 +779,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
             None
         }
         fn get_param_value(&self, _: usize) -> Result<Datum, EvalError> {
-            Err(EvalError::UnknownColumn("later window update".into()))
+            Err(EvalError::FunctionNotExists("later window update".into()))
         }
     }
     let mut ty = FieldType::new(FieldTypeCode::NewDecimal);
@@ -807,7 +791,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
         // The retained SUM fits nine decimal words; AVG division reports
         // truncation only when AppendFinalResult2Chunk is reached.
         let child = MemTableSourceExec::new(
-            ExecutorMeta::new(Schema::new(vec![input.clone()]), 1, 1, 1),
+            BaseExecutorV2::new(Schema::new(vec![input.clone()]), 1, 1, 1),
             vec![vec![Datum::Decimal(Decimal::from_literal(&format!(
                 "5{}",
                 "0".repeat(80)
@@ -818,7 +802,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
         let avg = desc("avg", vec![Expression::Column(input.clone())]);
         output_schema.columns[1].ret_type = Some(tidb_datatype::SharedFieldType::new(avg.base.ret_type.clone()));
         let mut executor = window(
-            ExecutorMeta::new(output_schema, 2, 1, 1),
+            BaseExecutorV2::new(output_schema, 2, 1, 1),
             FailingParameter,
             vec![],
             vec![],
@@ -837,7 +821,7 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
             );
         } else {
             assert!(
-                matches!(error, ExecError::Eval(EvalError::UnknownColumn(ref name)) if name == "later window update"),
+                matches!(error, ExecError::Eval(EvalError::FunctionNotExists(ref name)) if name == "later window update"),
                 "{error:?}"
             );
         }
@@ -856,7 +840,7 @@ fn go_window_leaf_vectors_use_the_live_chunk_executor() {
                 let function = function();
                 let child = ChunkedSource {
                     inner: MemTableSourceExec::new(
-                        ExecutorMeta::new(schema(1), 1, chunk_size, chunk_size),
+                        BaseExecutorV2::new(schema(1), 1, chunk_size, chunk_size),
                         input
                             .iter()
                             .map(|v| vec![v.map_or(Datum::Null, Datum::Int)])
@@ -870,7 +854,7 @@ fn go_window_leaf_vectors_use_the_live_chunk_executor() {
                 let mut output_schema = schema(2);
                 output_schema.columns[1].ret_type = Some(tidb_datatype::SharedFieldType::new(function.base.ret_type.clone()));
                 let mut executor = window(
-                    ExecutorMeta::new(output_schema, 2, chunk_size, chunk_size),
+                    BaseExecutorV2::new(output_schema, 2, chunk_size, chunk_size),
                     NoColumns,
                     vec![],
                     if ordered { vec![0] } else { vec![] },
@@ -1031,10 +1015,10 @@ fn window_tracks_memory_usage() {
         let stmt = tidb_memory::Tracker::new(-1, -1);
         let tracker = tidb_memory::Tracker::new(5, -1);
         let child = MemTableSourceExec::new(
-            ExecutorMeta::new(schema(1), 1, 1, 1),
+            BaseExecutorV2::new(schema(1), 1, 1, 1),
             (1..=64).map(|i| vec![Datum::Int(i % 7)]).collect(),
         );
-        let meta = ExecutorMeta::new(schema(2), 2, 1, 1);
+        let meta = BaseExecutorV2::new(schema(2), 2, 1, 1);
         let ctx = tidb_sessionctx::StmtContext::for_query();
         let plan = WindowPlan {
             partition_by: vec![],

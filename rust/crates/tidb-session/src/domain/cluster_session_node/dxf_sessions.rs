@@ -16,40 +16,16 @@
 //! reaches it through `sessionctx.Context`.
 
 use tidb_dxf_storage::{Result, StorageError};
-use tidb_vardef::tidb_vars::{TIDB_MEM_QUOTA_QUERY, TIDB_TXN_ENTRY_SIZE_LIMIT};
 
 use super::sessions::ClusterStatsSessionContext;
-use super::ttl_sessions::{read_global, read_number};
 
 impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     fn commit_txn(&self, _context: &dyn tidb_sqlexec::ExecutionContext) -> Result<()> {
         tidb_domain_core::sys_session::DomainSysSession::commit_txn(self).map_err(StorageError::Other)
     }
 
-    fn txn_entry_size_limit(&self) -> u64 {
-        read_number(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT, 0)
-    }
-
-    fn set_txn_entry_size_limit(&self, limit: u64) {
-        self.set_var(TIDB_TXN_ENTRY_SIZE_LIMIT, limit.to_string());
-    }
-
-    /// Go `vardef.TxnEntrySizeLimit`, which the global variable's `SetGlobal`
-    /// stores.
-    fn global_txn_entry_size_limit(&self) -> u64 {
-        read_global(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT).ok().and_then(|value| value.parse().ok()).unwrap_or(0)
-    }
-
-    fn affected_rows(&self) -> u64 {
-        tidb_stats_handle_util::StatsSessionContext::affected_rows(self)
-    }
-
-    fn mem_quota_query(&self) -> i64 {
-        read_number(&self.state, TIDB_MEM_QUOTA_QUERY, tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY)
-    }
-
     fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
-        self.with_session(|session| Ok(session.session.sql_killer())).expect("a pooled system session is open")
+        std::sync::Arc::clone(&self.killer)
     }
 
     /// Go `session.GetStore().GetKeyspace`: the opened store owns the identity.
@@ -80,9 +56,6 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
             .map_err(|error| StorageError::Other(error.message))
     }
 
-    fn set_system_var(&self, name: &str, value: &str) -> Result<()> {
-        super::ttl_sessions::write_system(&self.state, name, value).map_err(|error| StorageError::Other(error.to_string()))
-    }
 }
 
 /// Go `executor.RunImportQuery` on a DXF worker's system session `sctx`: the

@@ -134,7 +134,7 @@ pub struct StatusRoutes {
     /// Go `FlashReplicaDeprecatedHandler`'s store.
     pub flash_replica_deprecated: Option<crate::tikv_handler::FlashReplicaDeprecated>,
     /// Go `s.dom.GetExtractHandle()` for `/extract_task/dump`.
-    pub extract_handle: Option<Arc<tidb_domain::extract::ExtractHandle>>,
+    pub extract_handle: Option<Arc<tidb_domain_core::domain::extract::ExtractHandle>>,
     /// Go `ProfileHandler`'s session for `/metrics/profile`.
     pub metrics_profile: Option<crate::tikv_handler::MetricsProfileSession>,
     /// Go `TestHandler`'s `gcworker.RunResolveLocks` over the node's store,
@@ -1031,7 +1031,7 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
     let config = tidb_config::config_tree::config::get_global_config();
     let address = config.advertise_address.clone();
     let status_port = config.status.status_port;
-    let local_addr = tidb_domain::plan_replayer::join_host_port(&address, status_port as u64);
+    let local_addr = tidb_go_net::join_host_port(&address, status_port as u64);
     let storage = match tidb_planner_extstore::keyspaces::storage_for_download(&file.file_path) {
         Ok(storage) => storage,
         Err(error) => return write_error(error),
@@ -1087,7 +1087,7 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
         if topo.ip == address && topo.status_port as usize == status_port {
             continue;
         }
-        let remote_addr = tidb_domain::plan_replayer::join_host_port(&topo.ip, topo.status_port as u64);
+        let remote_addr = tidb_go_net::join_host_port(&topo.ip, topo.status_port as u64);
         let url = format!("{scheme}://{remote_addr}/{}?forward=true", file.url_path);
         let response = match client.get(&url).send() {
             Ok(response) => response,
@@ -1722,11 +1722,7 @@ mod tests {
         let busy = traceevent_response("");
         assert_eq!(busy.status(), 429);
         drop(first);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while TRACEEVENT_STREAMING.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(std::time::Instant::now() < deadline, "the stream released its slot");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
-        }
+        tidb_goruntime::testify::eventuallyf(|| !TRACEEVENT_STREAMING.load(std::sync::atomic::Ordering::SeqCst), std::time::Duration::from_secs(5), std::time::Duration::from_millis(20), "the stream released its slot");
         let bad = traceevent_response("{not json");
         assert_eq!(bad.status(), 400);
         assert!(!TRACEEVENT_STREAMING.load(std::sync::atomic::Ordering::SeqCst));
@@ -2695,7 +2691,7 @@ mod schema_route_tests {
     /// configured ones into the global config, which the answer shows.
     #[test]
     fn the_labels_route_merges_posted_labels_into_the_config() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
@@ -2752,10 +2748,7 @@ mod schema_route_tests {
         let syncer = tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None);
         let owner = tidb_owner::MockManager::new(tidb_owner::Context::background(), "node-1", None, tidb_ddl_util::DDL_OWNER_KEY);
         tidb_owner::Manager::campaign_owner(&owner, &[]).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !tidb_owner::Manager::is_owner(&owner) && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventually(|| tidb_owner::Manager::is_owner(&owner), std::time::Duration::from_secs(5), std::time::Duration::from_millis(10));
         let manager: &dyn tidb_owner::Manager = &owner;
         let one: serde_json::Value =
             serde_json::from_str(&server_info_response(Some(&syncer), Some(manager)).unwrap()).unwrap();
@@ -2790,8 +2783,15 @@ mod schema_route_tests {
     struct RecordingHistory(tidb_goruntime::sync::Mutex<Vec<(i64, i32)>>);
 
     impl tidb_ddl::ddl_history::DdlJobHistoryStore for RecordingHistory {
-        fn all_ddl_jobs(&self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
+        fn ddl_jobs_with_filter(
+            &self,
+            _: &tidb_ddl::ddl_history::DdlJobsFilter,
+            _: Option<usize>,
+        ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
             Ok((Vec::new(), Vec::new()))
+        }
+        fn iter_all_ddl_jobs(&self, _: &mut dyn FnMut(&[tidb_model::Job]) -> Result<bool, String>) -> Result<(), String> {
+            Ok(())
         }
         fn scan_history_ddl_jobs(&self, start_job_id: i64, limit: i32) -> Result<Vec<tidb_model::Job>, String> {
             self.0.lock().unwrap().push((start_job_id, limit));
@@ -3259,7 +3259,7 @@ mod schema_route_tests {
     /// Go's `serveError` does.
     #[test]
     fn debug_pprof_profile_serves_a_gzipped_cpu_profile() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use prost::Message as _;
@@ -3328,7 +3328,7 @@ mod schema_route_tests {
     /// timestamped `tidb_debug` name.
     #[test]
     fn debug_zip_serves_the_profile_config_and_version() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use std::io::Read as _;

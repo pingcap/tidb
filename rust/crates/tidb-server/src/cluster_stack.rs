@@ -436,7 +436,7 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
 
     fn acquire_lock(&self) -> Result<Box<dyn FnOnce() + Send>, String> {
         tidb_session::bootstrap::acquire_lock(
-            self.process.options.etcd.clone().map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
+            self.process.options.etcd.clone(),
         )
     }
 
@@ -486,7 +486,7 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
         tidb_logutil::bg_logger().info("[upgrade] get owner lock to upgrade", &[]);
         release_lock = Some(
             tidb_session::bootstrap::acquire_lock(
-                process.options.etcd.clone().map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
+                process.options.etcd.clone(),
             )
             .map_err(|error| engine_error(format!("[upgrade] get owner lock failed: {error}")))?,
         );

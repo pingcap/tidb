@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The wired execution engine from `pkg/executor`: the [`Executor`] trait, the
-//! shared [`ExecutorMeta`] base state, and concrete operators.
+//! shared [`BaseExecutorV2`] base state, and concrete operators.
 //!
 //! This crate is the execution *spine* -- the pull-based `Open`/`Next(chunk)`/
 //! `Close` driver that ties parsed plans to results, a native-boundary split of
@@ -156,7 +156,7 @@ pub mod driver;
 pub mod explain;
 mod batch_checker;
 pub(crate) mod foreign_key;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 #[cfg(test)]
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;
@@ -226,6 +226,8 @@ pub mod traffic;
 pub mod union_scan;
 pub mod view;
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_http;
 #[cfg(any(test, feature = "test-util"))]
 pub use ddl::run_create_table_on;
 #[cfg(any(test, feature = "test-util"))]
@@ -368,8 +370,6 @@ use tidb_mathutil::MysqlRng;
 pub use view::{resolve_view_definition, try_fill_view_column_type};
 
 /// Explicit isolated spill authorities for executor tests.
-#[cfg(test)]
-mod tests_executor_internal_source;
 #[cfg(test)]
 mod tests_executor_part22_source;
 #[cfg(test)]

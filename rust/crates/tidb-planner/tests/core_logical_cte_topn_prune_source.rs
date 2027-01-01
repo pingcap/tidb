@@ -40,7 +40,6 @@ use tidb_goruntime::sync::RwLock;
 
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
-use tidb_expr::expr_util::builder::RealFunctionBuilder;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
@@ -70,65 +69,13 @@ fn schema_of(ids: &[i64]) -> Schema {
     Schema::new(ids.iter().copied().map(column).collect())
 }
 
-fn test_context<'a>(allocator: &'a PlanIdAllocator) -> RuleContext<'a> {
-    static COLUMN_ALLOCATOR: tidb_planner_core_base::ColumnIdAllocator =
-        tidb_planner_core_base::ColumnIdAllocator::new();
+fn test_context(allocator: &PlanIdAllocator) -> RuleContext<'_> {
     RuleContext {
-        estimator_options: Default::default(),
-        allocator,
-        column_allocator: &COLUMN_ALLOCATOR,
-        builder: {
-            static BUILDER: RealFunctionBuilder<'static, tidb_exprctx::NoColumns> =
-                RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
-            &BUILDER
-        },
-        eval_context: &tidb_exprctx::NoColumns,
-        use_plan_cache: false,
-        plan_cache_marker: None,
-        // Go's `AllowDeriveTopN` defaults ON.
-        allow_derive_topn: true,
-        allow_agg_push_down: false,
-        expr_pushdown_blacklist: Default::default(),
-        disabled_rules: Default::default(),
-        statistics_load: None,
-        opt_index_prune_threshold: 20,
-        skip_scan_enabled: &|| false,
-        opt_prefix_index_single_scan: true,
-        index_merge_enabled: true,
-        no_index_merge_hint: false,
-        in_explain_stmt: false,
-        range_max_size: 0,
-        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
-        range_fallback_handler: None,
-        always_keep_join_key: true,
-        enable_unsafe_substitute: false,
-        enable_semi_join_rewrite: false,
-        // Go's `OptimizerEnableNAAJ` defaults ON.
-        enable_null_aware_anti_join: true,
-        enable_no_decorrelate_in_select: false,
-        allow_eliminate_apply: true,
-        prefer_index_merge_by_fix_control: false,
-        index_merge_skip_range_scan_check: true,
-        index_lookup_push_down_session: Default::default(),
-        isolation_read_engines: "tikv,tiflash,tidb",
-        tiflash_engine_removed_due_to_strict_sql_mode: false,
-        join_reorder_threshold: 0,
         group_ndv_skew_ratio: 0.0,
-        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-        advanced_join_reorder: true,
-        cartesian_join_order_threshold: 0.0,
-        join_reorder_through_proj: false,
-        join_reorder_through_sel: false,
-        outer_join_reorder: true,
-        advanced_join_hint: true,
-        hint_warning_sink: None,
-        used_stats_recorder: None,
-        cte_optimizer: None,
-        derive_stats_sink: None,
-        mpp_enforced: false,
         data_source_stats: &tidb_planner::stats::CoreDataSourceStats,
         predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &tidb_planner::access_path::CoreAccessPathResolver,
+        ..tidb_planner_core_operator_logicalop::test_support::test_context(allocator)
     }
 }
 

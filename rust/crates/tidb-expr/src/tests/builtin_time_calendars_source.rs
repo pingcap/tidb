@@ -21,7 +21,6 @@
 
 use super::*;
 use tidb_datatype::SessionTimeZone;
-use std::cell::RefCell;
 use tidb_datatype::{Time, TimeType};
 
 /// A session pinned to UTC with a FIXED statement clock: everything Go's
@@ -794,25 +793,11 @@ fn time_format_hour_family_rows_match_master() {
 /// builtins render the fixed instant in Tokyo exactly.
 #[test]
 fn with_time_zone_clock_builtins_render_the_session_zone() {
-    struct TokyoClock(i64);
-
-    impl Columns for TokyoClock {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn now(&self) -> Option<(i64, u32, i32)> {
-            // tz_offset_seconds mirrors Go's session Location: +09:00.
-            Some((self.0, 0, 9 * 3600))
-        }
-
-        fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Tokyo").unwrap())
-        }
-    }
-
     // 2021-03-01 08:01:09 UTC == 2021-03-01 17:01:09 Tokyo.
-    let ctx = TokyoClock(1_614_585_669);
+    // The offset is that of Go\'s session Location: +09:00.
+    let ctx = tidb_expropt::mock::Context::default()
+        .with_current_time(1_614_585_669, 0, 9 * 3600)
+        .with_location(tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Tokyo").unwrap()));
 
     // SYSDATE(2) reads the host clock in the session zone: Go asserts it
     // sits within two seconds of `time.Now().In(loc)`.
@@ -911,12 +896,6 @@ fn tidb_parse_tso_logical_consecutive_tso_counters() {
 /// GO PORT of `builtin_time_test.go:3546 TestTiDBBoundedStaleness`.
 #[test]
 fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
-    // Go's test injects the SafeTS (`injectSafeTS`) as the TSO of a UTC
-    // wall clock and evaluates in UTC; here the store answers it through
-    // Go's KV-store provider.
-    struct SafeTsContext {
-        props: tidb_expropt::OptionalEvalPropProviders,
-    }
 
     struct SafeTsStore(u64);
 
@@ -926,12 +905,12 @@ fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
         }
     }
 
-    impl SafeTsContext {
-        fn new(safe: Time) -> Self {
+    impl SafeTsStore {
+        fn context(safe: Time) -> tidb_expropt::mock::Context {
             let mut props = crate::test_identity::TestSession::default().props();
             let store: std::sync::Arc<dyn tidb_expropt::KvStorage> = std::sync::Arc::new(SafeTsStore(Self::tso(safe)));
             props.add(std::sync::Arc::new(tidb_expropt::KvStorePropProvider::new(move || std::sync::Arc::clone(&store))));
-            SafeTsContext { props }
+            tidb_expropt::mock::Context::default().with_location(tidb_datatype::SessionTimeZone::utc()).with_optional_property(props)
         }
 
         fn tso(safe: Time) -> u64 {
@@ -954,28 +933,11 @@ fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
         }
     }
 
-    impl Columns for SafeTsContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-            tidb_datatype::SessionTimeZone::utc()
-        }
-
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            self.props.get(key)
-        }
-    }
-
     let left = Time::from_date_checked(2015, 9, 21, 9, 53, 4, 0, TimeType::DateTime, 0).unwrap();
     let right = Time::from_date_checked(2025, 1, 2, 10, 0, 0, 0, TimeType::DateTime, 0).unwrap();
     let safe =
         Time::from_date_checked(2020, 6, 7, 8, 9, 10, 123_000, TimeType::DateTime, 6).unwrap();
-    let ctx = SafeTsContext::new(safe);
+    let ctx = SafeTsStore::context(safe);
     assert_eq!(
         dispatched(
             "TIDB_BOUNDED_STALENESS",
@@ -987,7 +949,7 @@ fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
         )
     );
 
-    let before = SafeTsContext::new(
+    let before = SafeTsStore::context(
         Time::from_date_checked(2015, 9, 21, 9, 53, 3, 0, TimeType::DateTime, 0).unwrap(),
     );
     assert_eq!(
@@ -1001,7 +963,7 @@ fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
         )
     );
 
-    let after = SafeTsContext::new(
+    let after = SafeTsStore::context(
         Time::from_date_checked(2025, 1, 2, 10, 0, 1, 0, TimeType::DateTime, 0).unwrap(),
     );
     assert_eq!(
@@ -1047,35 +1009,23 @@ fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
 /// count and content.
 #[test]
 fn str_datetime_add_duration_warns_once_with_frozen_arg_text() {
-    struct WarnSink(RefCell<Vec<String>>);
-
-    impl Columns for WarnSink {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, _code: u16, message: &str) {
-            self.0.borrow_mut().push(message.to_string());
-        }
-    }
-
-    let sink = WarnSink(RefCell::new(Vec::new()));
+    let sink = tidb_expropt::mock::Context::default();
     let zero_duration = v("'00:00:00'");
     let result = eval_builtin_func("ADDTIME", &[Datum::new_string_datum("abc"), zero_duration], &sink)
         .unwrap()
         .unwrap();
     assert!(result.is_null());
-    let warnings = sink.0.borrow();
+    let warnings = sink.warnings.borrow();
     assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
     assert!(
-        warnings[0].contains("abc"),
+        warnings[0].1.contains("abc"),
         "warning carries the argument: {}",
-        warnings[0]
+        warnings[0].1
     );
     assert!(
-        warnings[0].starts_with("Incorrect datetime value: "),
+        warnings[0].1.starts_with("Incorrect datetime value: "),
         "Go's strDatetimeAddDuration message shape: {}",
-        warnings[0]
+        warnings[0].1
     );
 }
 
@@ -1085,26 +1035,12 @@ fn str_datetime_add_duration_warns_once_with_frozen_arg_text() {
 /// and a session-less resolver reports Go's zero TSO state.
 #[test]
 fn current_tso_reports_session_transaction_tso() {
-    struct SessionTso(i64);
 
-    impl Columns for SessionTso {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            crate::test_identity::TestSession { current_ts: self.0, ..Default::default() }.props().get(key)
-        }
-    }
-
-    let ctx = SessionTso(452_605_852_463_012_352);
+    let ctx = crate::test_identity::TestSession { current_ts: 452_605_852_463_012_352, ..Default::default() }.context();
     assert_eq!(
         dispatched("TIDB_CURRENT_TSO", &[], &ctx),
         Datum::Int(452_605_852_463_012_352)
     );
     // No active transaction: Go's zero value.
-    assert_eq!(dispatched("TIDB_CURRENT_TSO", &[], &SessionTso(0)), Datum::Int(0));
+    assert_eq!(dispatched("TIDB_CURRENT_TSO", &[], &crate::test_identity::TestSession::default().context()), Datum::Int(0));
 }

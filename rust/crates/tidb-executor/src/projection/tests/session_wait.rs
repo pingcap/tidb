@@ -33,7 +33,7 @@ fn check_projection_wait(hold_slot: bool) {
     proc::spawn(2 * 1024 * 1024, move || {
         let (source, _) = NumberSource::new(1, 1);
         let mut exec = ProjectionExec::new(
-            ExecutorMeta::new(Schema::new(vec![Column::new(3, long())]), 8, 1, 1024),
+            BaseExecutorV2::new(Schema::new(vec![Column::new(3, long())]), 8, 1, 1024),
             vec![int_const(7)],
             source,
             NoColumns,

@@ -429,7 +429,7 @@ get_global! { |vd|
     get_tidb_analyze_sampled_ndv_threshold => vd.analyze_sampled_ndv_threshold().load(SeqCst).to_string();
     get_tidb_enable_auto_analyze_priority_queue => bool_to_on_off(true);
     get_tidb_committer_concurrency => tidb_tikvutil::COMMITTER_CONCURRENCY.load(SeqCst).to_string();
-    get_tidb_enable_metadata_lock => bool_to_on_off(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()));
+    get_tidb_enable_metadata_lock => bool_to_on_off(tidb_vardef::is_mdl_enabled());
     get_tidb_schema_cache_size => tidb_vardef::SCHEMA_CACHE_SIZE_ORIGIN_TEXT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

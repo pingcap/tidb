@@ -26,7 +26,7 @@ mod session_token;
 
 pub use session_states::{
     decode_session_states, Empty, HypoIndexMap, HypoTiFlashReplicaMap, JsonDatum, LastDDLInfo,
-    PreparedStmtInfo, QueryInfo, SessionStateType, SessionStates,
+    PreparedStmtInfo, QueryInfo, SessionStates,
 };
 pub use session_token::{
     create_session_token, get_load_cert_interval, reload_signing_cert, set_cert_path,

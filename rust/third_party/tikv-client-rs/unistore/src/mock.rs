@@ -1,8 +1,9 @@
 //! Stateful TiKV-compatible MVCC and raw-KV engine used by mock protocol adapters.
 //!
 //! The behavior is transcreated from client-go's pinned
-//! `internal/mockstore/mocktikv` package. Protocol-specific protobuf conversion
-//! remains in the consuming client crate so this storage engine stays reusable.
+//! `internal/mockstore/mocktikv` package, and takes the requests and answers the
+//! locks of kvproto as it does; the client crate turns its errors into
+//! `KeyError`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -14,6 +15,14 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use kvproto::deadlock::WaitForEntry;
+use kvproto::kvrpcpb::prewrite_request::PessimisticAction;
+use kvproto::kvrpcpb::{
+    Action, Assertion, AssertionLevel, IsolationLevel, LockInfo, Mutation, MvccValue, MvccWrite, Op,
+    PessimisticLockKeyResult, PessimisticLockKeyResultType, PessimisticLockRequest,
+    PessimisticLockWakeUpMode, PrewriteRequest,
+};
+
 use crate::DeadlockDetector;
 
 const SHORT_VALUE_MAX_LEN: usize = 64;
@@ -21,151 +30,38 @@ const MAX_MARSHALLED_SLICE: usize = 10 * 1024 * 1024;
 type PersistedRawEntries = Vec<(Vec<u8>, Vec<u8>)>;
 type PersistedRawColumnFamilies = Vec<(String, PersistedRawEntries)>;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[repr(i32)]
-pub enum Op {
-    Put = 0,
-    Delete = 1,
-    Lock = 2,
-    Rollback = 3,
-    Insert = 4,
-    PessimisticLock = 5,
-    CheckNotExists = 6,
-    SharedLock = 7,
-    SharedPessimisticLock = 8,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum IsolationLevel {
-    #[default]
-    SnapshotIsolation,
-    ReadCommitted,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Assertion {
-    #[default]
-    None,
-    Exist,
-    NotExist,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum AssertionLevel {
-    #[default]
-    Off,
-    Fast,
-    Strict,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PessimisticAction {
-    #[default]
-    Skip,
-    DoCheck,
-    ConstraintCheck,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ForUpdateTsConstraint {
-    pub index: u32,
-    pub expected_for_update_ts: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PessimisticWakeUpMode {
-    #[default]
-    Normal,
-    ForceLock,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Action {
-    #[default]
-    NoAction,
-    TtlExpireRollback,
-    LockNotExistRollback,
-    MinCommitTsPushed,
-    TtlExpirePessimisticRollback,
-    LockNotExistDoNothing,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TxnMutation {
-    pub op: Op,
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
-    pub assertion: Assertion,
-}
-
-impl TxnMutation {
-    pub fn put(key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
-        Self {
-            op: Op::Put,
-            key: key.into(),
-            value: value.into(),
-            assertion: Assertion::None,
-        }
-    }
-
-    pub fn delete(key: impl Into<Vec<u8>>) -> Self {
-        Self {
-            op: Op::Delete,
-            key: key.into(),
-            value: Vec::new(),
-            assertion: Assertion::None,
-        }
+/// A mutation that stores `value` under `key`.
+pub fn put_mutation(key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Mutation {
+    Mutation {
+        op: Op::Put as i32,
+        key: key.into(),
+        value: value.into(),
+        ..Default::default()
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PrewriteRequest {
-    pub mutations: Vec<TxnMutation>,
-    pub primary: Vec<u8>,
-    pub start_ts: u64,
-    pub ttl: u64,
-    pub txn_size: u64,
-    pub for_update_ts: u64,
-    pub min_commit_ts: u64,
-    pub pessimistic_actions: Vec<PessimisticAction>,
-    pub for_update_ts_constraints: Vec<ForUpdateTsConstraint>,
-    pub assertion_level: AssertionLevel,
-    pub resolved_locks: Vec<u64>,
-    pub use_async_commit: bool,
-    pub try_one_pc: bool,
-    pub secondaries: Vec<Vec<u8>>,
-    pub max_commit_ts: u64,
+/// A mutation that deletes `key`.
+pub fn delete_mutation(key: impl Into<Vec<u8>>) -> Mutation {
+    Mutation {
+        op: Op::Del as i32,
+        key: key.into(),
+        ..Default::default()
+    }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PessimisticLockRequest {
-    pub mutations: Vec<TxnMutation>,
-    pub primary: Vec<u8>,
-    pub start_ts: u64,
-    pub for_update_ts: u64,
-    pub ttl: u64,
-    pub min_commit_ts: u64,
-    pub wait_timeout: i64,
-    pub return_values: bool,
-    pub check_existence: bool,
-    pub lock_only_if_exists: bool,
-    pub wake_up_mode: PessimisticWakeUpMode,
-    pub resource_group_tag: Vec<u8>,
-}
+mod op_serde {
+    //! The operation of a persisted lock, by its number.
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum PessimisticLockKeyResultType {
-    Normal,
-    LockedWithConflict,
-    Failed,
-}
+    use kvproto::kvrpcpb::Op;
+    use serde::{Deserialize as _, Deserializer, Serializer};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PessimisticLockKeyResult {
-    pub result_type: PessimisticLockKeyResultType,
-    pub value: Vec<u8>,
-    pub existence: bool,
-    pub locked_with_conflict_ts: u64,
+    pub fn serialize<S: Serializer>(op: &Op, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(*op as i32)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Op, D::Error> {
+        Op::try_from(i32::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -217,6 +113,7 @@ pub struct LockRecord {
     pub start_ts: u64,
     pub primary: Vec<u8>,
     pub value: Vec<u8>,
+    #[serde(with = "op_serde")]
     pub op: Op,
     pub ttl: u64,
     pub for_update_ts: u64,
@@ -251,18 +148,8 @@ impl LockRecord {
         let start_ts = read_u64(&mut input)?;
         let primary = read_slice(&mut input)?;
         let value = read_slice(&mut input)?;
-        let op = match read_i32(&mut input)? {
-            0 => Op::Put,
-            1 => Op::Delete,
-            2 => Op::Lock,
-            3 => Op::Rollback,
-            4 => Op::Insert,
-            5 => Op::PessimisticLock,
-            6 => Op::CheckNotExists,
-            7 => Op::SharedLock,
-            8 => Op::SharedPessimisticLock,
-            value => return Err(MockError::Decode(format!("invalid lock op {value}"))),
-        };
+        let op = read_i32(&mut input)?;
+        let op = Op::try_from(op).map_err(|_| MockError::Decode(format!("invalid lock op {op}")))?;
         let ttl = read_u64(&mut input)?;
         let for_update_ts = read_u64(&mut input)?;
         let txn_size = read_u64(&mut input)?;
@@ -297,7 +184,7 @@ impl LockRecord {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pair {
     pub key: Vec<u8>,
     pub value: Vec<u8>,
@@ -305,35 +192,7 @@ pub struct Pair {
     pub error: Option<MockError>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LockInfo {
-    pub primary: Vec<u8>,
-    pub start_ts: u64,
-    pub key: Vec<u8>,
-    pub ttl: u64,
-    pub txn_size: u64,
-    pub lock_type: Op,
-    pub for_update_ts: u64,
-    pub min_commit_ts: u64,
-    pub use_async_commit: bool,
-    pub secondaries: Vec<Vec<u8>>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MvccWrite {
-    pub write_type: Op,
-    pub start_ts: u64,
-    pub commit_ts: u64,
-    pub short_value: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MvccValue {
-    pub start_ts: u64,
-    pub value: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MvccInfo {
     pub lock: Option<LockRecord>,
     pub shared_locks: Vec<LockRecord>,
@@ -341,9 +200,9 @@ pub struct MvccInfo {
     pub values: Vec<MvccValue>,
 }
 
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, Error, PartialEq)]
 pub enum MockError {
-    #[error("key is locked, key: {:?}, primary: {:?}, txnStartTS: {}, forUpdateTs: {}, LockType: {:?}", .0.key, .0.primary, .0.start_ts, .0.for_update_ts, .0.lock_type)]
+    #[error("key is locked, key: {:?}, primary: {:?}, txnStartTS: {}, forUpdateTs: {}, LockType: {:?}", .0.key, .0.primary_lock, .0.lock_version, .0.lock_for_update_ts, .0.lock_type())]
     Locked(LockInfo),
     #[error("key is locked by shared lock holders, key: {key:?}")]
     SharedLocked { key: Vec<u8>, locks: Vec<LockInfo> },
@@ -370,7 +229,7 @@ pub enum MockError {
         lock_ts: u64,
         lock_key: Vec<u8>,
         deadlock_key_hash: u64,
-        wait_chain: Vec<crate::WaitForEntry>,
+        wait_chain: Vec<WaitForEntry>,
     },
     #[error("commit ts expired")]
     CommitTsExpired {
@@ -652,15 +511,15 @@ impl MockEngine {
         for mutation in request
             .mutations
             .iter()
-            .filter(|mutation| mutation.op != Op::CheckNotExists)
+            .filter(|mutation| mutation.op() != Op::CheckNotExists)
         {
-            if let Err(error) = commit_key(&mut state, &mutation.key, request.start_ts, commit_ts) {
+            if let Err(error) = commit_key(&mut state, &mutation.key, request.start_version, commit_ts) {
                 state.entries = original;
                 errors = vec![Some(error)];
                 break;
             }
         }
-        state.deadlock_detector.clean_up(request.start_ts);
+        state.deadlock_detector.clean_up(request.start_version);
         errors
     }
 
@@ -682,10 +541,8 @@ impl MockEngine {
                 Err(error) => {
                     errors.push(Some(error));
                     results.push(PessimisticLockKeyResult {
-                        result_type: PessimisticLockKeyResultType::Failed,
-                        value: Vec::new(),
-                        existence: false,
-                        locked_with_conflict_ts: 0,
+                        r#type: PessimisticLockKeyResultType::LockResultFailed as i32,
+                        ..Default::default()
                     });
                     if request.wait_timeout < 0 {
                         break;
@@ -694,7 +551,7 @@ impl MockEngine {
             }
         }
         let any_error = errors.iter().any(Option::is_some);
-        if any_error && request.wake_up_mode != PessimisticWakeUpMode::ForceLock {
+        if any_error && request.wake_up_mode() != PessimisticLockWakeUpMode::WakeUpModeForceLock {
             state.entries = original;
         }
         (errors, results)
@@ -1266,15 +1123,16 @@ impl MockEngine {
             writes: writes
                 .iter()
                 .map(|write| MvccWrite {
-                    write_type: match write.write_type {
+                    r#type: match write.write_type {
                         WriteType::Put => Op::Put,
-                        WriteType::Delete => Op::Delete,
+                        WriteType::Delete => Op::Del,
                         WriteType::Rollback => Op::Rollback,
                         WriteType::Lock => Op::Lock,
-                    },
+                    } as i32,
                     start_ts: write.start_ts,
                     commit_ts: write.commit_ts,
                     short_value: short_value(&write.value),
+                    ..Default::default()
                 })
                 .collect(),
             values: writes
@@ -1347,7 +1205,7 @@ fn get_from_state(
     let Some(entry) = state.entries.get(key) else {
         return Ok(None);
     };
-    if isolation == IsolationLevel::SnapshotIsolation {
+    if isolation == IsolationLevel::Si {
         if let Some(lock) = entry.lock.as_ref() {
             if lock.start_ts <= read_ts
                 && !matches!(lock.op, Op::Lock | Op::PessimisticLock)
@@ -1379,30 +1237,31 @@ fn shared_lock_error(key: &[u8], locks: impl Iterator<Item = LockRecord>) -> Moc
 
 fn lock_info(key: &[u8], lock: &LockRecord) -> LockInfo {
     LockInfo {
-        primary: lock.primary.clone(),
-        start_ts: lock.start_ts,
+        primary_lock: lock.primary.clone(),
+        lock_version: lock.start_ts,
         key: key.to_vec(),
-        ttl: lock.ttl,
+        lock_ttl: lock.ttl,
         txn_size: lock.txn_size,
-        lock_type: lock.op,
-        for_update_ts: lock.for_update_ts,
+        lock_type: lock.op as i32,
+        lock_for_update_ts: lock.for_update_ts,
         min_commit_ts: lock.min_commit_ts,
         use_async_commit: lock.use_async_commit,
         secondaries: lock.secondaries.clone(),
+        ..Default::default()
     }
 }
 
 fn check_insert_or_not_exists(
     state: &State,
-    mutation: &TxnMutation,
+    mutation: &Mutation,
     request: &PrewriteRequest,
 ) -> Option<MockError> {
     match get_from_state(
         state,
         &mutation.key,
-        request.start_ts,
-        IsolationLevel::SnapshotIsolation,
-        &request.resolved_locks,
+        request.start_version,
+        IsolationLevel::Si,
+        request.context.as_ref().map_or(&[], |context| &context.resolved_locks),
     ) {
         Ok(Some(_)) => Some(MockError::KeyAlreadyExists {
             key: mutation.key.clone(),
@@ -1414,12 +1273,12 @@ fn check_insert_or_not_exists(
 
 fn prewrite_mutation(
     state: &mut State,
-    mutation: &TxnMutation,
+    mutation: &Mutation,
     request: &PrewriteRequest,
     pessimistic_action: PessimisticAction,
     expected_for_update_ts: Option<u64>,
 ) -> Option<MockError> {
-    let mut ttl = request.ttl;
+    let mut ttl = request.lock_ttl;
     let mut min_commit_ts = request.min_commit_ts;
     let existing_lock = state
         .entries
@@ -1431,11 +1290,11 @@ fn prewrite_mutation(
         .map(|entry| entry.shared_locks.values().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
     if let Some(lock) = existing_lock.as_ref() {
-        if lock.start_ts != request.start_ts {
+        if lock.start_ts != request.start_version {
             let mut lock = lock.clone();
             if matches!(
                 pessimistic_action,
-                PessimisticAction::DoCheck | PessimisticAction::ConstraintCheck
+                PessimisticAction::DoPessimisticCheck | PessimisticAction::DoConstraintCheck
             ) {
                 lock.ttl = 0;
             }
@@ -1451,10 +1310,10 @@ fn prewrite_mutation(
         }
     }
 
-    let shared_mutation = mutation.op == Op::SharedLock;
+    let shared_mutation = mutation.op() == Op::SharedLock;
     let own_shared_lock = shared_locks
         .iter()
-        .find(|lock| lock.start_ts == request.start_ts);
+        .find(|lock| lock.start_ts == request.start_version);
     if shared_mutation {
         if let Some(lock) = own_shared_lock {
             ttl = ttl.max(lock.ttl);
@@ -1462,7 +1321,7 @@ fn prewrite_mutation(
         } else if expected_for_update_ts.is_some()
             || matches!(
                 pessimistic_action,
-                PessimisticAction::DoCheck | PessimisticAction::ConstraintCheck
+                PessimisticAction::DoPessimisticCheck | PessimisticAction::DoConstraintCheck
             )
         {
             return Some(MockError::Abort("pessimistic lock not found".to_owned()));
@@ -1473,7 +1332,7 @@ fn prewrite_mutation(
         && (expected_for_update_ts.is_some()
             || matches!(
                 pessimistic_action,
-                PessimisticAction::DoCheck | PessimisticAction::ConstraintCheck
+                PessimisticAction::DoPessimisticCheck | PessimisticAction::DoConstraintCheck
             ))
     {
         return Some(MockError::Abort("pessimistic lock not found".to_owned()));
@@ -1484,9 +1343,9 @@ fn prewrite_mutation(
         if let Some(error) = check_conflict_and_assertion(
             entry,
             mutation,
-            request.start_ts,
-            request.start_ts,
-            request.assertion_level,
+            request.start_version,
+            request.start_version,
+            request.assertion_level(),
             false,
             false,
         )
@@ -1495,33 +1354,33 @@ fn prewrite_mutation(
             return Some(error);
         }
     }
-    let op = if mutation.op == Op::Insert {
+    let op = if mutation.op() == Op::Insert {
         Op::Put
     } else {
-        mutation.op
+        mutation.op()
     };
     let lock = LockRecord {
-        start_ts: request.start_ts,
-        primary: request.primary.clone(),
+        start_ts: request.start_version,
+        primary: request.primary_lock.clone(),
         value: mutation.value.clone(),
         op,
         ttl,
         for_update_ts: request.for_update_ts,
         txn_size: request.txn_size,
-        min_commit_ts: if request.primary == mutation.key {
+        min_commit_ts: if request.primary_lock == mutation.key {
             min_commit_ts
         } else {
             0
         },
         use_async_commit: request.use_async_commit,
-        secondaries: if request.primary == mutation.key {
+        secondaries: if request.primary_lock == mutation.key {
             request.secondaries.clone()
         } else {
             Vec::new()
         },
     };
     if shared_mutation {
-        entry.shared_locks.insert(request.start_ts, lock);
+        entry.shared_locks.insert(request.start_version, lock);
     } else {
         entry.lock = Some(lock);
     }
@@ -1531,21 +1390,17 @@ fn prewrite_mutation(
 fn prewrite_locked(state: &mut State, request: &PrewriteRequest) -> Vec<Option<MockError>> {
     let mut errors = Vec::with_capacity(request.mutations.len());
     for (index, mutation) in request.mutations.iter().enumerate() {
-        if mutation.op == Op::CheckNotExists {
+        if mutation.op() == Op::CheckNotExists {
             errors.push(check_insert_or_not_exists(state, mutation, request));
             continue;
         }
-        if mutation.op == Op::Insert && request.for_update_ts == 0 {
+        if mutation.op() == Op::Insert && request.for_update_ts == 0 {
             if let Some(error) = check_insert_or_not_exists(state, mutation, request) {
                 errors.push(Some(error));
                 continue;
             }
         }
-        let action = request
-            .pessimistic_actions
-            .get(index)
-            .copied()
-            .unwrap_or_default();
+        let action = request.pessimistic_actions().nth(index).unwrap_or_default();
         let expected_for_update_ts = request
             .for_update_ts_constraints
             .iter()
@@ -1564,7 +1419,7 @@ fn prewrite_locked(state: &mut State, request: &PrewriteRequest) -> Vec<Option<M
 
 fn pessimistic_lock_mutation(
     state: &mut State,
-    mutation: &TxnMutation,
+    mutation: &Mutation,
     request: &PessimisticLockRequest,
 ) -> Result<PessimisticLockKeyResult, MockError> {
     if request.lock_only_if_exists && !request.return_values {
@@ -1572,21 +1427,23 @@ fn pessimistic_lock_mutation(
             "LockOnlyIfExists is set for LockKeys but ReturnValues is not set".to_owned(),
         ));
     }
-    let shared_request = mutation.op == Op::SharedPessimisticLock;
+    let resource_group_tag =
+        request.context.as_ref().map(|context| &context.resource_group_tag).cloned().unwrap_or_default();
+    let shared_request = mutation.op() == Op::SharedPessimisticLock;
     if let Some(lock) = state
         .entries
         .get(&mutation.key)
         .and_then(|entry| entry.lock.as_ref())
         .cloned()
     {
-        if lock.start_ts != request.start_ts {
+        if lock.start_ts != request.start_version {
             let key_hash = farmhash::fingerprint64(&mutation.key);
             if let Err(error) = state.deadlock_detector.detect_with_context(
-                request.start_ts,
+                request.start_version,
                 lock.start_ts,
                 key_hash,
                 mutation.key.clone(),
-                request.resource_group_tag.clone(),
+                resource_group_tag.clone(),
             ) {
                 return Err(MockError::Deadlock {
                     lock_ts: lock.start_ts,
@@ -1606,15 +1463,15 @@ fn pessimistic_lock_mutation(
             .unwrap_or_default();
         if let Some(lock) = shared_locks
             .iter()
-            .find(|lock| lock.start_ts != request.start_ts)
+            .find(|lock| lock.start_ts != request.start_version)
         {
             let key_hash = farmhash::fingerprint64(&mutation.key);
             if let Err(error) = state.deadlock_detector.detect_with_context(
-                request.start_ts,
+                request.start_version,
                 lock.start_ts,
                 key_hash,
                 mutation.key.clone(),
-                request.resource_group_tag.clone(),
+                resource_group_tag.clone(),
             ) {
                 return Err(MockError::Deadlock {
                     lock_ts: lock.start_ts,
@@ -1631,10 +1488,10 @@ fn pessimistic_lock_mutation(
         entry,
         mutation,
         request.for_update_ts,
-        request.start_ts,
+        request.start_version,
         AssertionLevel::Off,
         request.lock_only_if_exists,
-        request.wake_up_mode == PessimisticWakeUpMode::ForceLock,
+        request.wake_up_mode() == PessimisticLockWakeUpMode::WakeUpModeForceLock,
     );
     let conflict_commit_ts = match conflict {
         Some(MockError::Conflict {
@@ -1650,25 +1507,25 @@ fn pessimistic_lock_mutation(
         let prior_for_update_ts = if shared_request {
             entry
                 .shared_locks
-                .get(&request.start_ts)
+                .get(&request.start_version)
                 .map_or(0, |lock| lock.for_update_ts)
         } else {
             entry.lock.as_ref().map_or(0, |lock| lock.for_update_ts)
         };
         if prior_for_update_ts < request.for_update_ts
-            || (shared_request && !entry.shared_locks.contains_key(&request.start_ts))
+            || (shared_request && !entry.shared_locks.contains_key(&request.start_version))
             || (!shared_request && entry.lock.is_none())
         {
             let lock = LockRecord {
-                start_ts: request.start_ts,
-                primary: request.primary.clone(),
+                start_ts: request.start_version,
+                primary: request.primary_lock.clone(),
                 value: Vec::new(),
                 op: if shared_request {
                     Op::SharedPessimisticLock
                 } else {
                     Op::PessimisticLock
                 },
-                ttl: request.ttl,
+                ttl: request.lock_ttl,
                 for_update_ts: request.for_update_ts.max(conflict_commit_ts),
                 txn_size: 0,
                 min_commit_ts: request.min_commit_ts,
@@ -1676,27 +1533,28 @@ fn pessimistic_lock_mutation(
                 secondaries: Vec::new(),
             };
             if shared_request {
-                entry.shared_locks.insert(request.start_ts, lock);
+                entry.shared_locks.insert(request.start_version, lock);
             } else {
                 entry.lock = Some(lock);
             }
         }
     }
     Ok(PessimisticLockKeyResult {
-        result_type: if conflict_commit_ts == 0 {
-            PessimisticLockKeyResultType::Normal
+        r#type: if conflict_commit_ts == 0 {
+            PessimisticLockKeyResultType::LockResultNormal as i32
         } else {
-            PessimisticLockKeyResultType::LockedWithConflict
+            PessimisticLockKeyResultType::LockResultLockedWithConflict as i32
         },
         value: value.unwrap_or_default(),
         existence: exists,
         locked_with_conflict_ts: conflict_commit_ts,
+        ..Default::default()
     })
 }
 
 fn check_conflict_and_assertion(
     entry: &Entry,
-    mutation: &TxnMutation,
+    mutation: &Mutation,
     conflict_ts: u64,
     start_ts: u64,
     assertion_level: AssertionLevel,
@@ -1756,7 +1614,7 @@ fn check_conflict_and_assertion(
         .find(|write| matches!(write.write_type, WriteType::Put | WriteType::Delete))
         .and_then(|write| (write.write_type == WriteType::Put).then(|| write.value.clone()));
     let exists = latest_value.is_some();
-    if mutation.op == Op::PessimisticLock && mutation.assertion == Assertion::NotExist && exists {
+    if mutation.op() == Op::PessimisticLock && mutation.assertion() == Assertion::NotExist && exists {
         return (
             None,
             Some(match conflict {
@@ -1770,8 +1628,8 @@ fn check_conflict_and_assertion(
             }),
         );
     }
-    if assertion_level != AssertionLevel::Off && mutation.op != Op::PessimisticLock {
-        let failed = match mutation.assertion {
+    if assertion_level != AssertionLevel::Off && mutation.op() != Op::PessimisticLock {
+        let failed = match mutation.assertion() {
             Assertion::Exist => !exists,
             Assertion::NotExist => exists,
             Assertion::None => false,
@@ -1782,7 +1640,7 @@ fn check_conflict_and_assertion(
                 Some(MockError::AssertionFailed {
                     start_ts,
                     key: mutation.key.clone(),
-                    assertion: mutation.assertion,
+                    assertion: mutation.assertion(),
                     existing_start_ts: newest.map_or(0, |write| write.start_ts),
                     existing_commit_ts: newest.map_or(0, |write| write.commit_ts),
                 }),
@@ -2002,20 +1860,20 @@ mod tests {
         shared: bool,
     ) -> PessimisticLockRequest {
         PessimisticLockRequest {
-            mutations: vec![TxnMutation {
-                op: if shared {
+            mutations: vec![Mutation {
+                op: (if shared {
                     Op::SharedPessimisticLock
                 } else {
                     Op::PessimisticLock
-                },
+                }) as i32,
                 key: key.to_vec(),
                 value: Vec::new(),
-                assertion: Assertion::None,
+                assertion: Assertion::None as i32,
             }],
-            primary: primary.to_vec(),
-            start_ts,
+            primary_lock: primary.to_vec(),
+            start_version: start_ts,
             for_update_ts,
-            ttl: 3_000,
+            lock_ttl: 3_000,
             ..Default::default()
         }
     }
@@ -2039,7 +1897,7 @@ mod tests {
         assert_eq!(locks.len(), 2);
         assert!(locks
             .iter()
-            .all(|lock| lock.lock_type == Op::SharedPessimisticLock));
+            .all(|lock| lock.lock_type() == Op::SharedPessimisticLock));
 
         let (errors, _) =
             engine.pessimistic_lock(&pessimistic_lock_request(key, b"p3", 30, 31, false));
@@ -2050,15 +1908,15 @@ mod tests {
 
         assert_eq!(
             engine.prewrite(&PrewriteRequest {
-                mutations: vec![TxnMutation {
-                    op: Op::SharedLock,
+                mutations: vec![Mutation {
+                    op: Op::SharedLock as i32,
                     key: key.to_vec(),
                     value: Vec::new(),
-                    assertion: Assertion::None,
+                    assertion: Assertion::None as i32,
                 }],
-                primary: b"p1".to_vec(),
-                start_ts: 10,
-                pessimistic_actions: vec![PessimisticAction::DoCheck],
+                primary_lock: b"p1".to_vec(),
+                start_version: 10,
+                pessimistic_actions: vec![PessimisticAction::DoPessimisticCheck as i32],
                 ..Default::default()
             }),
             [None]
@@ -2066,7 +1924,7 @@ mod tests {
         engine.commit(&[key.to_vec()], 10, 40).unwrap();
         let locks = engine.scan_locks(key, b"shared\0", u64::MAX).unwrap();
         assert_eq!(locks.len(), 1);
-        assert_eq!(locks[0].start_ts, 20);
+        assert_eq!(locks[0].lock_version, 20);
 
         assert_eq!(
             engine.pessimistic_rollback(&[], &[], &[key.to_vec()], 20, 21),
@@ -2095,19 +1953,19 @@ mod tests {
         ));
         assert!(matches!(
             errors.as_slice(),
-            [Some(MockError::Locked(LockInfo { start_ts: 10, .. }))]
+            [Some(MockError::Locked(LockInfo { lock_version: 10, .. }))]
         ));
         let locks = engine.scan_locks(key, b"exclusive\0", u64::MAX).unwrap();
         assert_eq!(locks.len(), 1);
-        assert_eq!(locks[0].start_ts, 10);
-        assert_eq!(locks[0].lock_type, Op::PessimisticLock);
+        assert_eq!(locks[0].lock_version, 10);
+        assert_eq!(locks[0].lock_type(), Op::PessimisticLock);
     }
 
     fn put(engine: &MockEngine, key: &[u8], value: &[u8], start_ts: u64, commit_ts: u64) {
         let errors = engine.prewrite(&PrewriteRequest {
-            mutations: vec![TxnMutation::put(key, value)],
-            primary: key.to_vec(),
-            start_ts,
+            mutations: vec![put_mutation(key, value)],
+            primary_lock: key.to_vec(),
+            start_version: start_ts,
             ..Default::default()
         });
         assert_eq!(errors, vec![None]);
@@ -2116,9 +1974,9 @@ mod tests {
 
     fn delete(engine: &MockEngine, key: &[u8], start_ts: u64, commit_ts: u64) {
         let errors = engine.prewrite(&PrewriteRequest {
-            mutations: vec![TxnMutation::delete(key)],
-            primary: key.to_vec(),
-            start_ts,
+            mutations: vec![delete_mutation(key)],
+            primary_lock: key.to_vec(),
+            start_version: start_ts,
             min_commit_ts: start_ts + 1,
             ..Default::default()
         });
@@ -2136,11 +1994,11 @@ mod tests {
         engine.prewrite(&PrewriteRequest {
             mutations: pairs
                 .iter()
-                .map(|(key, value)| TxnMutation::put(*key, *value))
+                .map(|(key, value)| put_mutation(*key, *value))
                 .collect(),
-            primary: primary.to_vec(),
-            start_ts,
-            ttl,
+            primary_lock: primary.to_vec(),
+            start_version: start_ts,
+            lock_ttl: ttl,
             min_commit_ts: start_ts + 1,
             ..Default::default()
         })
@@ -2148,7 +2006,7 @@ mod tests {
 
     fn get(engine: &MockEngine, key: &[u8], ts: u64) -> Result<Option<Vec<u8>>, MockError> {
         engine
-            .get(key, ts, IsolationLevel::SnapshotIsolation, &[])
+            .get(key, ts, IsolationLevel::Si, &[])
             .map(|value| value.map(|value| value.0))
     }
 
@@ -2160,14 +2018,14 @@ mod tests {
     ) -> Option<MockError> {
         engine
             .pessimistic_lock(&PessimisticLockRequest {
-                mutations: vec![TxnMutation {
-                    op: Op::PessimisticLock,
+                mutations: vec![Mutation {
+                    op: Op::PessimisticLock as i32,
                     key: key.to_vec(),
                     value: Vec::new(),
-                    assertion: Assertion::None,
+                    assertion: Assertion::None as i32,
                 }],
-                primary: key.to_vec(),
-                start_ts,
+                primary_lock: key.to_vec(),
+                start_version: start_ts,
                 for_update_ts,
                 ..Default::default()
             })
@@ -2191,7 +2049,7 @@ mod tests {
             end,
             limit,
             ts,
-            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Si,
             &[],
             reverse,
         );
@@ -2233,12 +2091,12 @@ mod tests {
         assert_eq!(
             engine.prewrite(&PrewriteRequest {
                 mutations: vec![
-                    TxnMutation::put(primary.clone(), b"p".to_vec()),
-                    TxnMutation::put(secondary.clone(), b"s".to_vec()),
+                    put_mutation(primary.clone(), b"p".to_vec()),
+                    put_mutation(secondary.clone(), b"s".to_vec()),
                 ],
-                primary: primary.clone(),
-                start_ts,
-                ttl: 100,
+                primary_lock: primary.clone(),
+                start_version: start_ts,
+                lock_ttl: 100,
                 min_commit_ts: start_ts + 5,
                 use_async_commit: true,
                 secondaries: vec![secondary.clone()],
@@ -2304,35 +2162,35 @@ mod tests {
         put(&engine, b"a", b"v2", 3, 4);
         assert_eq!(
             engine
-                .get(b"a", 2, IsolationLevel::SnapshotIsolation, &[])
+                .get(b"a", 2, IsolationLevel::Si, &[])
                 .unwrap(),
             Some((b"v1".to_vec(), 2))
         );
 
         let errors = engine.prewrite(&PrewriteRequest {
-            mutations: vec![TxnMutation::put(b"a", b"v3"), TxnMutation::put(b"b", b"v3")],
-            primary: b"a".to_vec(),
-            start_ts: 5,
-            ttl: 100,
+            mutations: vec![put_mutation(b"a", b"v3"), put_mutation(b"b", b"v3")],
+            primary_lock: b"a".to_vec(),
+            start_version: 5,
+            lock_ttl: 100,
             min_commit_ts: 6,
             ..Default::default()
         });
         assert_eq!(errors, vec![None, None]);
         assert!(matches!(
-            engine.get(b"b", 10, IsolationLevel::SnapshotIsolation, &[]),
+            engine.get(b"b", 10, IsolationLevel::Si, &[]),
             Err(MockError::Locked(_))
         ));
         engine.resolve_lock(b"", b"", 5, 8).unwrap();
         assert_eq!(
             engine
-                .get(b"b", 8, IsolationLevel::SnapshotIsolation, &[])
+                .get(b"b", 8, IsolationLevel::Si, &[])
                 .unwrap(),
             Some((b"v3".to_vec(), 8))
         );
         engine.gc(b"", b"", 7).unwrap();
         assert_eq!(
             engine
-                .get(b"a", 2, IsolationLevel::SnapshotIsolation, &[])
+                .get(b"a", 2, IsolationLevel::Si, &[])
                 .unwrap(),
             None
         );
@@ -2368,14 +2226,14 @@ mod tests {
         let engine = MockEngine::new();
         put(&engine, b"key", b"value", 5, 10);
         let errors = engine.prewrite(&PrewriteRequest {
-            mutations: vec![TxnMutation {
-                op: Op::Lock,
+            mutations: vec![Mutation {
+                op: Op::Lock as i32,
                 key: b"key".to_vec(),
                 value: Vec::new(),
-                assertion: Assertion::None,
+                assertion: Assertion::None as i32,
             }],
-            primary: b"key".to_vec(),
-            start_ts: 20,
+            primary_lock: b"key".to_vec(),
+            start_version: 20,
             min_commit_ts: 21,
             ..Default::default()
         });
@@ -2896,7 +2754,7 @@ mod tests {
         let pairs = engine.batch_get(
             &[b"k1".to_vec(), b"k2".to_vec(), b"k3".to_vec()],
             5,
-            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Si,
             &[],
         );
         assert!(pairs.iter().all(|pair| pair.error.is_none()));
@@ -2929,7 +2787,7 @@ mod tests {
         assert_eq!(
             locks
                 .iter()
-                .map(|lock| (lock.key.as_slice(), lock.start_ts))
+                .map(|lock| (lock.key.as_slice(), lock.lock_version))
                 .collect::<Vec<_>>(),
             vec![(b"p1".as_slice(), 5), (b"p2".as_slice(), 5)]
         );
@@ -2939,7 +2797,7 @@ mod tests {
             b"",
             3,
             10,
-            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Si,
             &[],
             false,
         );
@@ -2950,7 +2808,7 @@ mod tests {
             b"",
             3,
             10,
-            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Si,
             &[5],
             false,
         );
@@ -2978,7 +2836,7 @@ mod tests {
         let lock_tuples = |locks: Vec<LockInfo>| {
             locks
                 .into_iter()
-                .map(|lock| (lock.key, lock.primary, lock.start_ts))
+                .map(|lock| (lock.key, lock.primary_lock, lock.lock_version))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -3017,12 +2875,12 @@ mod tests {
             b"",
             3,
             10,
-            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Si,
             &[],
             false,
         );
         let start_ts = match pairs[0].error.as_ref() {
-            Some(MockError::Locked(LockInfo { start_ts, .. })) => *start_ts,
+            Some(MockError::Locked(LockInfo { lock_version, .. })) => *lock_version,
             other => panic!("expected the first pair to be locked, got {other:?}"),
         };
         assert!(matches!(pairs[1].error, Some(MockError::Locked(_))));
@@ -3032,7 +2890,7 @@ mod tests {
             b"",
             3,
             10,
-            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Si,
             &[start_ts],
             false,
         );
@@ -3187,7 +3045,7 @@ mod tests {
             .scan_locks(b"", b"", 30)
             .unwrap()
             .into_iter()
-            .map(|lock| (lock.key, lock.primary, lock.start_ts))
+            .map(|lock| (lock.key, lock.primary_lock, lock.lock_version))
             .collect::<Vec<_>>();
         assert_eq!(
             remaining,
@@ -3343,13 +3201,13 @@ mod tests {
         assert!(get(&engine, b"key", 20).is_err());
         assert_eq!(
             engine
-                .get(b"key", 12, IsolationLevel::ReadCommitted, &[])
+                .get(b"key", 12, IsolationLevel::Rc, &[])
                 .unwrap(),
             Some((b"v1".to_vec(), 10))
         );
         assert_eq!(
             engine
-                .get(b"key", 20, IsolationLevel::ReadCommitted, &[])
+                .get(b"key", 20, IsolationLevel::Rc, &[])
                 .unwrap(),
             Some((b"v1".to_vec(), 10))
         );
@@ -3422,9 +3280,9 @@ mod tests {
             Action::LockNotExistRollback
         );
         let errors = engine.prewrite(&PrewriteRequest {
-            mutations: vec![TxnMutation::put(b"missing", b"val")],
-            primary: b"missing".to_vec(),
-            start_ts: 4,
+            mutations: vec![put_mutation(b"missing", b"val")],
+            primary_lock: b"missing".to_vec(),
+            start_version: 4,
             min_commit_ts: 6,
             ..Default::default()
         });
@@ -3511,9 +3369,9 @@ mod tests {
             (0, 0, Action::LockNotExistRollback)
         );
         let errors = engine.prewrite(&PrewriteRequest {
-            mutations: vec![TxnMutation::put(b"txnNotFound", b"val")],
-            primary: b"txnNotFound".to_vec(),
-            start_ts: 4,
+            mutations: vec![put_mutation(b"txnNotFound", b"val")],
+            primary_lock: b"txnNotFound".to_vec(),
+            start_version: 4,
             min_commit_ts: 6,
             ..Default::default()
         });
@@ -3601,16 +3459,16 @@ mod tests {
         let engine = MockEngine::new();
         put(&engine, b"exists", b"value", 1, 2);
         let (errors, results) = engine.pessimistic_lock(&PessimisticLockRequest {
-            mutations: vec![TxnMutation {
-                op: Op::PessimisticLock,
+            mutations: vec![Mutation {
+                op: Op::PessimisticLock as i32,
                 key: b"exists".to_vec(),
                 value: Vec::new(),
-                assertion: Assertion::None,
+                assertion: Assertion::None as i32,
             }],
-            primary: b"exists".to_vec(),
-            start_ts: 5,
+            primary_lock: b"exists".to_vec(),
+            start_version: 5,
             for_update_ts: 5,
-            ttl: 100,
+            lock_ttl: 100,
             return_values: true,
             ..Default::default()
         });
@@ -3621,14 +3479,14 @@ mod tests {
 
         let lock = |engine: &MockEngine, key: &[u8], start_ts, for_update_ts| {
             engine.pessimistic_lock(&PessimisticLockRequest {
-                mutations: vec![TxnMutation {
-                    op: Op::PessimisticLock,
+                mutations: vec![Mutation {
+                    op: Op::PessimisticLock as i32,
                     key: key.to_vec(),
                     value: Vec::new(),
-                    assertion: Assertion::None,
+                    assertion: Assertion::None as i32,
                 }],
-                primary: key.to_vec(),
-                start_ts,
+                primary_lock: key.to_vec(),
+                start_version: start_ts,
                 for_update_ts,
                 ..Default::default()
             })
@@ -3654,11 +3512,11 @@ mod tests {
 
         assert!(matches!(
             pessimistic_lock(&engine, b"a", 10, 21),
-            Some(MockError::Locked(LockInfo { start_ts: 20, .. }))
+            Some(MockError::Locked(LockInfo { lock_version: 20, .. }))
         ));
         assert!(matches!(
             pessimistic_lock(&engine, b"b", 10, 31),
-            Some(MockError::Locked(LockInfo { start_ts: 30, .. }))
+            Some(MockError::Locked(LockInfo { lock_version: 30, .. }))
         ));
         assert!(matches!(
             pessimistic_lock(&engine, b"c", 20, 22),

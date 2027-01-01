@@ -5,135 +5,22 @@
 
 #![allow(missing_docs)]
 
-use crate::result_rows::{bigint, fill};
-use tidb_chunk::chunk::Chunk;
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
-use std::collections::VecDeque;
+use tidb_mysql::consts::{ClientConnectAtts, ComPing, ComQuery, ComQuit};
+use tidb_protocol::{DEFAULT_MAX_ALLOWED_PACKET, PacketReader};
+use tidb_session::testkit::scramble;
+use crate::result_rows::Rows;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
-use sha1::{Digest, Sha1};
-use tidb_datatype::Datum;
-use tidb_mysql::consts::{
-    ClientConnectAtts, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
-    ClientSecureConnection,
-};
-use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
-use tidb_mysql::consts::ComPing;
-use tidb_mysql::consts::ComQuery;
-use tidb_mysql::consts::ComQuit;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession};
 use tidb_terror::MysqlError;
+use crate::support::{RecordingFactory, handshake_response, handshake_salt, write_packet};
 
 const NATIVE_PLUGIN: &str = "mysql_native_password";
 const ALICE_STAGE_TWO: &str = "*14E65567ABDB5135D0CFD9A70B3032C179A49EE7";
 
 fn users() -> ConfiguredUserStore {
     ConfiguredUserStore::parse(&format!("alice\t%\t{NATIVE_PLUGIN}\t{ALICE_STAGE_TWO}\n")).unwrap()
-}
-
-fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
-    let mut writer = PacketWriter::with_sequence(stream, sequence);
-    writer.write_packet(payload).unwrap();
-    writer.flush().unwrap();
-}
-
-fn handshake_salt(initial: &[u8]) -> [u8; 20] {
-    assert_eq!(initial[0], 10);
-    let version_end = initial[1..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|offset| offset + 1)
-        .unwrap();
-    let first = version_end + 1 + 4;
-    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
-    let mut salt = [0; 20];
-    salt[..8].copy_from_slice(&initial[first..first + 8]);
-    salt[8..].copy_from_slice(&initial[second..second + 12]);
-    salt
-}
-
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
-}
-
-fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
-    let capabilities = ClientProtocol41
-        | ClientSecureConnection
-        | ClientPluginAuth
-        | ClientConnectAtts
-        | ClientDeprecateEOF;
-    let mut response = Vec::new();
-    response.extend_from_slice(&capabilities.to_le_bytes());
-    response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
-    response.push(46);
-    response.extend_from_slice(&[0; 23]);
-    response.extend_from_slice(user.as_bytes());
-    response.push(0);
-    response.push(u8::try_from(auth.len()).unwrap());
-    response.extend_from_slice(auth);
-    response.extend_from_slice(plugin.as_bytes());
-    response.push(0);
-    response.push(0);
-    response
-}
-
-struct Rows {
-    rows: VecDeque<Vec<Datum>>,
-}
-
-impl ResultSetSource for Rows {
-    fn new_chunk(&self) -> Chunk {
-        Chunk::new(self.field_types(), 8, 8)
-    }
-
-    fn field_types(&self) -> &[tidb_datatype::FieldType] {
-        bigint()
-    }
-
-    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
-        fill(chunk, self.rows.drain(..));
-        Ok(())
-    }
-
-    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        Ok(vec![ResultFieldMetadata {
-            schema: "campaign21".into(),
-            table: "rows".into(),
-            org_table: "rows".into(),
-            name: "id".into(),
-            org_name: "id".into(),
-            empty_org_name: false,
-            field_type: ResultFieldTypeMetadata {
-                code: tidb_datatype::FieldTypeCode::LongLong,
-                flags: 0x0003,
-                flen: Some(20),
-                decimal: Some(0),
-                collation: tidb_charset::Collation::Binary,
-            },
-        }])
-    }
-
-    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -163,22 +50,9 @@ impl QuerySession for Session {
         assert!(self.initialized, "the handshake collation precedes every command");
         assert_eq!(sql, "select id from campaign21.rows");
         Ok(Some(QueryResult::new(Box::new(Rows {
-            rows: [vec![Datum::Int(42)]].into(),
+            schema: "campaign21",
+            ids: vec![42],
         }))))
-    }
-}
-
-#[derive(Default)]
-struct RecordingFactory {
-    contexts: Mutex<Vec<SessionContext>>,
-}
-
-impl QuerySessionFactory for RecordingFactory {
-    type Session = Session;
-
-    fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
-        self.contexts.lock().unwrap().push(context);
-        Ok(Session::default())
     }
 }
 
@@ -190,7 +64,7 @@ fn native_nonroot_auth_query_ping_quit_publishes_canonical_session_identity() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let tracker = Arc::new(ConnectionTracker::default());
-    let factory = Arc::new(RecordingFactory::default());
+    let factory = Arc::new(RecordingFactory::<Session>::default());
     let worker_tracker = Arc::clone(&tracker);
     let worker_factory = Arc::clone(&factory);
     let worker = std::thread::spawn(move || {
@@ -222,7 +96,7 @@ fn native_nonroot_auth_query_ping_quit_publishes_canonical_session_identity() {
     write_packet(
         &mut client,
         1,
-        &handshake_response("alice", NATIVE_PLUGIN, &native_response(b"secret", &salt)),
+        &handshake_response("alice", NATIVE_PLUGIN, &scramble(b"secret", &salt), ClientConnectAtts),
     );
     reader.set_sequence(2);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
@@ -269,7 +143,7 @@ fn nonnative_client_plugin_runs_real_auth_switch_packet_sequence() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let tracker = Arc::new(ConnectionTracker::default());
-    let factory = Arc::new(RecordingFactory::default());
+    let factory = Arc::new(RecordingFactory::<Session>::default());
     let worker_tracker = Arc::clone(&tracker);
     let worker_factory = Arc::clone(&factory);
     let worker = std::thread::spawn(move || {
@@ -301,13 +175,13 @@ fn nonnative_client_plugin_runs_real_auth_switch_packet_sequence() {
     write_packet(
         &mut client,
         1,
-        &handshake_response("alice", "caching_sha2_password", b"ignored"),
+        &handshake_response("alice", "caching_sha2_password", b"ignored", ClientConnectAtts),
     );
     reader.set_sequence(2);
     let switch = AuthSwitchRequest::parse_payload(&reader.read_packet().unwrap()).unwrap();
     assert_eq!(switch.client_plugin, NATIVE_PLUGIN);
     assert_eq!(switch.auth_data, salt);
-    write_packet(&mut client, 3, &native_response(b"secret", &salt));
+    write_packet(&mut client, 3, &scramble(b"secret", &salt));
     reader.set_sequence(4);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
     write_packet(&mut client, 0, &[ComQuit]);
@@ -333,7 +207,7 @@ fn fake_user_and_fake_auth_switch_like_go() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let tracker = Arc::new(ConnectionTracker::default());
-        let factory = Arc::new(RecordingFactory::default());
+        let factory = Arc::new(RecordingFactory::<Session>::default());
         let worker_tracker = Arc::clone(&tracker);
         let worker_factory = Arc::clone(&factory);
         let worker = std::thread::spawn(move || {
@@ -353,7 +227,7 @@ fn fake_user_and_fake_auth_switch_like_go() {
         let mut reader = PacketReader::new(client.try_clone().unwrap());
         reader.set_sequence(0);
         let salt = handshake_salt(&reader.read_packet().unwrap());
-        write_packet(&mut client, 1, &handshake_response("alice", NATIVE_PLUGIN, &native_response(b"secret", &salt)));
+        write_packet(&mut client, 1, &handshake_response("alice", NATIVE_PLUGIN, &scramble(b"secret", &salt), ClientConnectAtts));
         reader.set_sequence(2);
         let reply = reader.read_packet().unwrap();
         client.shutdown(std::net::Shutdown::Both).unwrap();
@@ -371,7 +245,7 @@ fn rejected_packet(user: &str, password: Option<&[u8]>) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let tracker = Arc::new(ConnectionTracker::default());
-    let factory = Arc::new(RecordingFactory::default());
+    let factory = Arc::new(RecordingFactory::<Session>::default());
     let worker_tracker = Arc::clone(&tracker);
     let worker_factory = Arc::clone(&factory);
     let worker = std::thread::spawn(move || {
@@ -401,12 +275,12 @@ fn rejected_packet(user: &str, password: Option<&[u8]>) -> Vec<u8> {
     reader.set_sequence(0);
     let salt = handshake_salt(&reader.read_packet().unwrap());
     let auth = password
-        .map(|password| native_response(password, &salt).to_vec())
+        .map(|password| scramble(password, &salt).to_vec())
         .unwrap_or_default();
     write_packet(
         &mut client,
         1,
-        &handshake_response(user, NATIVE_PLUGIN, &auth),
+        &handshake_response(user, NATIVE_PLUGIN, &auth, ClientConnectAtts),
     );
     reader.set_sequence(2);
     let error = reader.read_packet().unwrap();

@@ -261,11 +261,11 @@ fn test_m_view_refresh_source_info_recovery_atomicity() {
 /// Go `mviewRefreshSourceSnapshot`: the snapshot with some tables replaced
 /// (`None` hides one), as `TableByID` reads them.
 struct ReplacedSnapshot {
-    inner: Box<dyn tidb_executor::mview::mview_refresh::RefreshSourceSchema>,
+    inner: Box<dyn tidb_planner::mview::InfoSchema>,
     replaced: std::collections::HashMap<i64, Option<tidb_model::GoShared<tidb_model::TableInfo>>>,
 }
 
-impl tidb_executor::mview::mview_refresh::RefreshSourceSchema for ReplacedSnapshot {
+impl tidb_planner::mview::InfoSchema for ReplacedSnapshot {
     fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
         match self.replaced.get(&id) {
             Some(table) => table.clone(),
@@ -286,7 +286,7 @@ fn replace_snapshot(
     mview_id: i64,
     mlog_id: i64,
     plan_mlog_table_id: Option<&mut i64>,
-    snapshot: &mut Box<dyn tidb_executor::mview::mview_refresh::RefreshSourceSchema>,
+    snapshot: &mut Box<dyn tidb_planner::mview::InfoSchema>,
 ) {
     let mv = snapshot.table_info_by_id(mview_id).expect("the view").read().clone_like_go();
     let source_id = mv.materialized_view.as_ref().unwrap().read().base_table_ids.iter().copied().next().unwrap();
@@ -341,7 +341,7 @@ fn replace_snapshot(
 /// A placeholder snapshot while [`replace_snapshot`] swaps the real one.
 struct EmptySnapshot;
 
-impl tidb_executor::mview::mview_refresh::RefreshSourceSchema for EmptySnapshot {
+impl tidb_planner::mview::InfoSchema for EmptySnapshot {
     fn table_info_by_id(&self, _: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
         None
     }

@@ -102,7 +102,7 @@ const REFRESH_RULES_TICK: u64 = 10;
 /// (`GetTiFlashStoresStat`, `CalculateTiFlashProgress`, ...), that is
 /// through the node's installed TiFlash replica manager -- PD's, or the mock
 /// over a `MockTiFlash`.
-pub struct TiFlashReplicaManager {
+pub struct TiFlashPoller {
     catalog: Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
     ddl: Arc<dyn TiFlashReplicaControl>,
     state: Mutex<PollState>,
@@ -567,7 +567,7 @@ impl Drop for TiFlashReplicaPoller {
     }
 }
 
-impl TiFlashReplicaManager {
+impl TiFlashPoller {
     /// The poller over the node's catalog and DDL executor.
     pub fn new(
         catalog: Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
@@ -888,7 +888,7 @@ impl TiFlashReplicaManager {
     }
 }
 
-impl Drop for TiFlashReplicaManager {
+impl Drop for TiFlashPoller {
     fn drop(&mut self) {
         let _scope = self.scope.as_ref().map(KeyspaceScope::enter);
         tidb_domain_infosync::info_syncer::clean_tiflash_progress_cache();
@@ -956,7 +956,7 @@ mod tests {
         stores: impl Fn() -> Result<pd_http::StoresInfo, String> + Send + Sync + 'static,
         ddl: Arc<dyn TiFlashReplicaControl>,
         pd_http_client: pd_http::Client,
-    ) -> TiFlashReplicaManager {
+    ) -> TiFlashPoller {
         tidb_domain_infosync::info_syncer::init_tiflash_replica_manager(Some(Arc::new(TestManager {
             stores,
             pd: tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(
@@ -965,7 +965,7 @@ mod tests {
             ),
             mock: Default::default(),
         })));
-        TiFlashReplicaManager::new(catalog, ddl)
+        TiFlashPoller::new(catalog, ddl)
     }
     /// Go `infosync.CalculateTiFlashProgress`: `(full, one replica)`.
     fn progress(table_id: i64, replica_count: u64, stores: &[pd_http::StoreInfo]) -> Result<(f64, f64), String> {
@@ -1011,7 +1011,7 @@ mod tests {
         .unwrap()
     }
 
-    fn manager(ddl: Arc<Ddl>, calls: Arc<AtomicUsize>) -> TiFlashReplicaManager {
+    fn manager(ddl: Arc<Ddl>, calls: Arc<AtomicUsize>) -> TiFlashPoller {
         let catalog = Arc::new(tidb_infoschema_issyncer::catalog_watch::InfoCache::new(
             tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
                 vec![],
@@ -1281,7 +1281,7 @@ mod tests {
                     &tidb_pd_client::ClusterSecurity::plaintext(),
                 ),
             )));
-            TiFlashReplicaManager::new(replica_catalog(&[(66661, false)]), ddl)
+            TiFlashPoller::new(replica_catalog(&[(66661, false)]), ddl)
         };
         poller.refresh_tiflash_ticker().unwrap();
         assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(66661), Some(0.5));
@@ -1481,7 +1481,7 @@ mod tests {
         http: &HttpFixture,
         ddl: Arc<Ddl>,
         tables: &[(i64, bool)],
-    ) -> TiFlashReplicaManager {
+    ) -> TiFlashPoller {
         let store = http.store();
         test_poller(
             replica_catalog(tables),
@@ -1798,27 +1798,10 @@ mod tests {
         assert!(requests[0].0.ends_with("&count"));
     }
 
-    /// Points the global logger at a fresh file and returns the file.
-    fn capture_log(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "tidb-{name}-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut file = tidb_logutil::new_file_log_config(300);
-        file.filename = path.to_string_lossy().into_owned();
-        let config = tidb_logutil::new_log_config("info", "text", "", "", file, false);
-        tidb_logutil::init_logger(&config).unwrap();
-        path
-    }
-
     /// Go `ComputeTiFlashStatus` warns on a count mismatch and keeps the IDs.
     #[test]
     fn sync_status_count_mismatch_logs_go_warning() {
-        let path = capture_log("tiflash-sync-status");
+        let path = tidb_logutil::capture_log("tiflash-sync-status");
         assert_eq!(
             parse_sync_status("3\n1009 1010\n").unwrap(),
             vec![1009, 1010]

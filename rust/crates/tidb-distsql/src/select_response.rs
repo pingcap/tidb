@@ -39,7 +39,7 @@ use tidb_kv::QueryResponseError;
 use tidb_kv::ResponseRuntimeStats;
 use tidb_kv::storage::StorageError;
 use crate::select_iter::SelectResultRow;
-use crate::Warning;
+use tidb_context::Warning;
 use crate::WarningCollector;
 
 use tidb_copr::response_channel::*;

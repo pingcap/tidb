@@ -307,7 +307,7 @@ pub use index::{
 // source family can evolve without reopening this shared DDL root.
 #[path = "ddl/create_view.rs"]
 mod create_view;
-pub use create_view::{AlterViewStmt, CreateViewStmt};
+pub use create_view::CreateViewStmt;
 
 /// A standalone `DROP INDEX [IF EXISTS] name ON table` statement.
 ///

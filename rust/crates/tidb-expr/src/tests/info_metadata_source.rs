@@ -19,20 +19,7 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
 use tidb_expr::column_resolver::{rewrite_expr, rewrite_expr_resolved, ColumnResolver};
 use tidb_exprctx::NoColumns;
-
-fn parse_expr(sql_expr: &str) -> tidb_ast::Expr {
-    let statement = tidb_parser::parse(&format!("SELECT {sql_expr}")).expect("parses");
-    let tidb_ast::Stmt::Query(query) = statement else {
-        panic!("expected a query")
-    };
-    let tidb_ast::QueryStmt::Select(select) = &*query else {
-        panic!("expected a SELECT")
-    };
-    let tidb_ast::SelectField::Expr { expr, .. } = &select.fields.fields()[0] else {
-        panic!("expected an expression field")
-    };
-    expr.clone()
-}
+use super::parse_expr;
 
 fn rewrite(sql_expr: &str) -> tidb_expr::expression::Expression {
     rewrite_expr(&parse_expr(sql_expr)).expect("rewrites")

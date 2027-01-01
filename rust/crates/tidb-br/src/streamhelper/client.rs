@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use prost::Message as _;
+use tidb_pd_client::EtcdClient;
 use tidb_proto::backup::StreamBackupTaskInfo;
 
 use super::models::{pause, prefix_of_task, ranges_of, Range};
@@ -30,63 +31,6 @@ use crate::errors::{self, Result};
 pub const SEVERITY_ERROR: &str = "ERROR";
 /// Go `SeverityManual`.
 pub const SEVERITY_MANUAL: &str = "MANUAL";
-
-/// A prefix read: the pairs in key order and the response revision.
-pub type PrefixRead = (Vec<(Vec<u8>, Vec<u8>)>, i64);
-
-/// The `clientv3.Client` calls log backup makes: reads with the response
-/// revision, puts, deletes and prefix watches.
-pub trait MetaStore: Send + Sync {
-    /// Go `Get(key)`: the value, `None` when absent.
-    ///
-    /// # Errors
-    /// The request error.
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
-    /// Go `Get(ctx, key)` under a ctx that times out after `timeout`.
-    ///
-    /// # Errors
-    /// The request error; a timeout is a [`RetryableMetaError`].
-    fn get_with_timeout(&self, key: &[u8], timeout: std::time::Duration) -> Result<Option<Vec<u8>>>;
-    /// Go `Get(prefix, WithPrefix())`: the pairs in key order and the
-    /// response header revision.
-    ///
-    /// # Errors
-    /// The request error.
-    fn get_prefix(&self, prefix: &[u8]) -> Result<PrefixRead>;
-    /// Go `Get(from, WithRange(to), WithLimit(limit))`: at most `limit`
-    /// pairs of `[from, to)` in key order, and the response's `More`.
-    ///
-    /// # Errors
-    /// The request error.
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)>;
-    /// Go `Put`.
-    ///
-    /// # Errors
-    /// The request error.
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<()>;
-    /// Go `Put(ctx, key, value)` under a ctx that times out after `timeout`.
-    ///
-    /// # Errors
-    /// The request error; a timeout is a [`RetryableMetaError`].
-    fn put_with_timeout(&self, key: &[u8], value: &[u8], timeout: std::time::Duration) -> Result<()>;
-    /// Go `Delete`.
-    ///
-    /// # Errors
-    /// The request error.
-    fn delete(&self, key: &[u8]) -> Result<()>;
-    /// Go `Watch(prefix, WithPrefix(), WithRev(rev))`: each response handed
-    /// to `on_response` until the handle is dropped or `is_cancelled`.
-    ///
-    /// # Errors
-    /// The watch cannot be created.
-    fn watch_prefix(
-        &self,
-        prefix: &[u8],
-        start_revision: i64,
-        is_cancelled: Box<dyn Fn() -> bool + Send>,
-        on_response: Box<dyn Fn(&tidb_pd_client::WatchResponse) + Send>,
-    ) -> Result<Box<dyn Send>>;
-}
 
 /// An etcd request that timed out or found no reachable member: Go's
 /// `context.DeadlineExceeded` and `codes.Unavailable`, which the advancer's
@@ -102,7 +46,8 @@ impl std::fmt::Display for RetryableMetaError {
 
 impl std::error::Error for RetryableMetaError {}
 
-fn etcd_error(e: tidb_pd_client::EtcdError) -> errors::Error {
+/// `e` as BR's error.
+pub(super) fn etcd_error(e: tidb_pd_client::EtcdError) -> errors::Error {
     match &e {
         tidb_pd_client::EtcdError::Unreachable { code, .. }
             if ["timeout", "DeadlineExceeded", "Unavailable"].contains(&code.as_str()) =>
@@ -110,50 +55,6 @@ fn etcd_error(e: tidb_pd_client::EtcdError) -> errors::Error {
             Arc::new(RetryableMetaError(e.to_string()))
         }
         _ => errors::errorf(e.to_string()),
-    }
-}
-
-impl MetaStore for tidb_pd_client::EtcdClient {
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Self::get(self, key).map_err(etcd_error)
-    }
-
-    fn get_with_timeout(&self, key: &[u8], timeout: std::time::Duration) -> Result<Option<Vec<u8>>> {
-        Self::get_with_timeout(self, key, timeout).map_err(etcd_error)
-    }
-
-    fn get_prefix(&self, prefix: &[u8]) -> Result<PrefixRead> {
-        let (kvs, revision) = self.get_prefix_metadata_with_revision(prefix).map_err(etcd_error)?;
-        Ok((kvs.into_iter().map(|kv| (kv.key, kv.value)).collect(), revision))
-    }
-
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
-        Self::scan(self, from, to, i64::try_from(limit).unwrap_or(i64::MAX)).map_err(etcd_error)
-    }
-
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        Self::put(self, key, value).map_err(etcd_error)
-    }
-
-    fn put_with_timeout(&self, key: &[u8], value: &[u8], timeout: std::time::Duration) -> Result<()> {
-        Self::put_with_timeout(self, key, value, timeout).map_err(etcd_error)
-    }
-
-    fn delete(&self, key: &[u8]) -> Result<()> {
-        Self::delete(self, key).map_err(etcd_error)
-    }
-
-    fn watch_prefix(
-        &self,
-        prefix: &[u8],
-        start_revision: i64,
-        is_cancelled: Box<dyn Fn() -> bool + Send>,
-        on_response: Box<dyn Fn(&tidb_pd_client::WatchResponse) + Send>,
-    ) -> Result<Box<dyn Send>> {
-        let watcher = self
-            .watch_prefix_responses(prefix.to_vec(), start_revision, is_cancelled, on_response)
-            .map_err(etcd_error)?;
-        Ok(Box::new(watcher))
     }
 }
 
@@ -217,7 +118,7 @@ pub fn pause_with_error_severity() -> PauseTaskOption {
 #[derive(Clone)]
 pub struct MetaDataClient {
     /// Go's embedded `*clientv3.Client`.
-    pub client: Arc<dyn MetaStore>,
+    pub client: Arc<EtcdClient>,
 }
 
 /// Go `Task`: a task read from the metadata, bound to its client.
@@ -231,7 +132,7 @@ pub struct Task {
 impl MetaDataClient {
     /// Go `NewMetaDataClient`.
     #[must_use]
-    pub fn new(client: Arc<dyn MetaStore>) -> Self {
+    pub fn new(client: Arc<EtcdClient>) -> Self {
         Self { client }
     }
 
@@ -247,7 +148,7 @@ impl MetaDataClient {
         let data = serde_json::to_vec(&p).map_err(|e| errors::errorf(e.to_string()))?;
         self.client
             .put(pause(task_name).as_bytes(), &data)
-            .map_err(|e| errors::annotate(e, format!("failed to pause task {task_name}")))
+            .map_err(|e| errors::annotate(etcd_error(e), format!("failed to pause task {task_name}")))
     }
 
     /// Go `TaskByInfo`.
@@ -261,11 +162,11 @@ impl MetaDataClient {
     /// # Errors
     /// The read or decode error.
     pub fn get_all_tasks_with_revision(&self) -> Result<(Vec<Task>, i64)> {
-        let (kvs, revision) = self.client.get_prefix(prefix_of_task().as_bytes())?;
+        let (kvs, revision) = self.client.get_prefix_metadata_with_revision(prefix_of_task().as_bytes()).map_err(etcd_error)?;
         let tasks = kvs
             .into_iter()
-            .map(|(_, v)| {
-                StreamBackupTaskInfo::decode(v.as_slice())
+            .map(|kv| {
+                StreamBackupTaskInfo::decode(kv.value.as_slice())
                     .map(|info| self.task_by_info(info))
                     .map_err(|e| errors::errorf(e.to_string()))
             })
@@ -289,7 +190,7 @@ impl Task {
     /// The read error.
     pub fn ranges(&self) -> Result<Vec<Range>> {
         let prefix = ranges_of(&self.info.name);
-        let kvs = scan_etcd_prefix(&*self.cli.client, &prefix)
+        let kvs = scan_etcd_prefix(&self.cli.client, &prefix)
             .all_pages(64)
             .map_err(|e| errors::annotate(e, format!("failed to fetch ranges of task {}", self.info.name)))?;
         Ok(kvs

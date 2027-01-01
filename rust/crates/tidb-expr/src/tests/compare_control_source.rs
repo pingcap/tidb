@@ -19,38 +19,20 @@
 //! mirrors what Go's `Expression.StringWithCtx` prints for the same tree
 //! (`columns` keep their type code, constants their datum label).
 
-use std::cell::RefCell;
 
 use super::{chunk_e, e};
 use crate::builtin_compare::refine_comparisons;
 use crate::expression::Expression;
 use crate::column_resolver::{rewrite_expr_resolved, ColumnResolver};
-use crate::{Columns, Datum};
 use tidb_ast::{QueryStmt, SelectField, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 
-/// Statement context fixture: warning sink plus a pinned clock at
-/// 2020-10-10 00:00:00 UTC, matching the sibling modules' convention for Go
+/// A statement whose clock is pinned at 2020-10-10 00:00:00 UTC, for Go
 /// fixtures that derive temporals from `time.Now()` at package init
-/// (`pkg/expression/builtin_cast_test.go:256-276`). Every temporal
-/// expectation below quotes THAT day ("curTimeString" == 2020-10-10 12:59:59).
-#[derive(Default)]
-pub(crate) struct Ctx {
-    pub warnings: RefCell<Vec<(u16, String)>>,
-}
-
-impl Columns for Ctx {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((1_602_288_000, 0, 0))
-    }
+/// (`pkg/expression/builtin_cast_test.go:256-276`): every temporal
+/// expectation quotes that day.
+pub(crate) fn clock_ctx() -> tidb_expropt::mock::Context {
+    tidb_expropt::mock::Context::default().with_current_time(1_602_288_000, 0, 0)
 }
 
 /// Resolves the single `mysql.TypeLong NOT NULL` column `a` of Go's
@@ -76,7 +58,7 @@ impl ColumnResolver for IntColA {
     }
 
     fn fold_constant(&self, expression: &mut Expression, mode: crate::ConstantFoldMode) {
-        crate::fold_constant_in_mode(expression, &Ctx::default(), mode);
+        crate::fold_constant_in_mode(expression, &clock_ctx(), mode);
     }
 }
 
@@ -97,7 +79,7 @@ impl ColumnResolver for DecColD {
     }
 
     fn fold_constant(&self, expression: &mut Expression, mode: crate::ConstantFoldMode) {
-        crate::fold_constant_in_mode(expression, &Ctx::default(), mode);
+        crate::fold_constant_in_mode(expression, &clock_ctx(), mode);
     }
 }
 
@@ -117,7 +99,7 @@ impl ColumnResolver for TypedColB {
     }
 
     fn fold_constant(&self, expression: &mut Expression, mode: crate::ConstantFoldMode) {
-        crate::fold_constant_in_mode(expression, &Ctx::default(), mode);
+        crate::fold_constant_in_mode(expression, &clock_ctx(), mode);
     }
 }
 
@@ -209,7 +191,7 @@ fn test_compare_function_with_refine() {
     ];
 
     for (case, want_shape) in rows {
-        let ctx = Ctx::default();
+        let ctx = clock_ctx();
         let mut built = rewritten(case, &IntColA(true));
         refine_comparisons(&mut built, &ctx).unwrap_or_else(|err| panic!("{case}: {err:?}"));
         assert_eq!(shape(&built), want_shape, "{case}");
@@ -339,7 +321,7 @@ fn test_compare() {
     // - `<datetime column> <cmp> <const>`: the comparison builder folds the
     //   constant cast through its statement context.
     let mut built = rewritten("b < '2020-01-01'", &TypedColB(FieldTypeCode::Datetime));
-    refine_comparisons(&mut built, &Ctx::default()).unwrap();
+    refine_comparisons(&mut built, &clock_ctx()).unwrap();
     assert_eq!(
         shape(&built),
         "lt(col(Some(Datetime)), Const:STR:2020-01-01 00:00:00.000000)"
@@ -347,7 +329,7 @@ fn test_compare() {
     // - `<json column> <cmp> <const int expression>`: Go re-types the int
     //   constant to JSON (the null-equal bytes keep the same ordering).
     let mut built = rewritten("b < 1", &TypedColB(FieldTypeCode::Json));
-    refine_comparisons(&mut built, &Ctx::default()).unwrap();
+    refine_comparisons(&mut built, &clock_ctx()).unwrap();
     assert_eq!(
         shape(&built),
         // The int constant keeps its INT label inside the structural cast;
@@ -708,7 +690,7 @@ fn test_issue46475() {
 /// which this pair satisfies -- v>0 and no NOT NULL flag).
 #[test]
 fn test_refine_args_with_nullable_column() {
-    let ctx = Ctx::default();
+    let ctx = clock_ctx();
     let mut built = rewritten(
         "cast('9223372036854775808' as unsigned) = a",
         &IntColA(false),
@@ -749,11 +731,11 @@ fn test_refine_args_with_cast_enum() {
         }
 
         fn fold_constant(&self, expression: &mut Expression, mode: crate::ConstantFoldMode) {
-            crate::fold_constant_in_mode(expression, &Ctx::default(), mode);
+            crate::fold_constant_in_mode(expression, &clock_ctx(), mode);
         }
     }
 
-    let ctx = Ctx::default();
+    let ctx = clock_ctx();
     let mut built = rewritten("cast('0' as unsigned) = e", &EnumColA);
     refine_comparisons(&mut built, &ctx).unwrap_or_else(|err| panic!("{err:?}"));
     // Nothing fires: the sign-refinement pass leaves the tree alone.

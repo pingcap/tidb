@@ -7,7 +7,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_lines as strings;
+use crate::support::text_lines as strings;
 
 #[test]
 fn non_function_expression_default_folds() {

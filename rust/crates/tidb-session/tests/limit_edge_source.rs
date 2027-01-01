@@ -2,27 +2,8 @@
 //! the row count yields everything, `LIMIT offset, count` skips the offset
 //! and keeps the remainder, and a negative bound refuses at parse.
 
+use crate::support::try_tagged as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql) {
-        Ok(tidb_session::StmtResult::Rows(rows)) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        Ok(_) => "done".to_owned(),
-        Err(e) => format!("ERR {}", e.to_string()),
-    }
-}
 
 fn setup(session: &mut Session) {
     session.run("create table t (id int primary key)").unwrap();

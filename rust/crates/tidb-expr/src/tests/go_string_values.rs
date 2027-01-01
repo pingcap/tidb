@@ -18,24 +18,12 @@
 //! (`kindToFieldType`, `evaluator_test.go:33`), one evaluation over an empty
 //! row, results presented as the function's declared type.
 
+use crate::tests::go_control_op_math_values::eval_as;
 use super::*;
-use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, StringDatum};
+use tidb_datatype::{FieldType, FieldTypeCode as C, StringDatum};
 use tidb_charset::Collation;
 
-use crate::expression::Expression;
-
-fn const_arg(datum: Datum) -> Expression {
-    let field_type = match &datum {
-        Datum::Null => FieldType::new(C::Null),
-        Datum::Int(_) => FieldType::new(C::LongLong),
-        Datum::UInt(_) => FieldType::new(C::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED),
-        Datum::Float32(_) | Datum::Real(_) => FieldType::new(C::Double),
-        Datum::String(_) | Datum::Bytes(_) => FieldType::new(C::VarString),
-        Datum::Decimal(_) => FieldType::new(C::NewDecimal),
-        other => panic!("no test mapping for {other:?}"),
-    };
-    Expression::Constant(crate::constant::Constant::new(datum, field_type))
-}
+use super::const_arg;
 
 fn eval_string_sig(name: &str, args: Vec<Datum>) -> Result<Datum, crate::EvalError> {
     let mut ret = FieldType::new(C::VarString);
@@ -54,15 +42,7 @@ fn eval_string_sig(name: &str, args: Vec<Datum>) -> Result<Datum, crate::EvalErr
 }
 
 fn eval_int_sig(name: &str, args: Vec<Datum>) -> Result<Datum, crate::EvalError> {
-    let function = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        name,
-        FieldType::new(C::LongLong),
-        args.into_iter().map(const_arg).collect(),
-    ).unwrap().into_scalar_function().unwrap();
-    let cols = tidb_exprctx::context::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
-    let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
-    function.eval(&cols, empty.get_row(0))
+    eval_as(name, args, FieldType::new(C::LongLong))
 }
 
 fn s(v: &str) -> Datum {
@@ -156,18 +136,6 @@ fn go_test_repeat() {
     // `string_packet`'s own tests under a controlled context; through the
     // default session the same rows simply repeat.
     {
-        struct SmallPacket;
-        impl tidb_exprctx::context::Columns for SmallPacket {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-                tidb_datatype::SessionTimeZone::utc()
-            }
-            fn max_allowed_packet(&self) -> u64 {
-                1000
-            }
-        }
         let function = crate::new_function::new_function_base(
             &crate::NoColumns,
             "repeat",
@@ -176,7 +144,7 @@ fn go_test_repeat() {
         ).unwrap().into_scalar_function().unwrap();
         let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
         let value = function
-            .eval(&SmallPacket, empty.get_row(0))
+            .eval(&tidb_expropt::mock::Context::default().with_location(tidb_datatype::SessionTimeZone::utc()).with_max_allowed_packet(1000), empty.get_row(0))
             .unwrap_or_else(|e| panic!("repeat over packet: {e:?}"));
         assert!(value.is_null(), "past the packet bound repeat answers NULL");
     }

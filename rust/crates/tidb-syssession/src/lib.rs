@@ -18,6 +18,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+#[cfg(feature = "mock")]
+pub mod mock;
+
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -30,9 +33,11 @@ use tidb_ast::Stmt;
 use tidb_datatype::Datum;
 use tidb_resolve::ResultFieldRef;
 use tidb_sqlexec::{
-    ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecutor,
+    ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecError, SqlExecutor,
 };
+pub use tidb_variable::SessionVars;
 use tidb_sqlescape::SqlArg;
+use tidb_timeutil::SessionTimeZone;
 
 /// Maximum size of a system-session pool.
 pub const POOL_MAX_SIZE: usize = 1024 * 1024 * 1024;
@@ -56,11 +61,29 @@ impl fmt::Display for SysSessionError {
 
 impl Error for SysSessionError {}
 
+impl From<SysSessionError> for String {
+    fn from(error: SysSessionError) -> Self {
+        error.0
+    }
+}
+
 /// Result returned by this package.
 pub type Result<T> = std::result::Result<T, SysSessionError>;
 
+/// Go `variable.SessionVarsProvider`; its callers use [`GetSessionVars`].
+pub trait SessionVarsProvider {
+    /// Go `GetSessionVars().StmtCtx.AffectedRows()`: the rows the last
+    /// statement changed.
+    fn affected_rows(&self) -> u64;
+    /// Go `GetSessionVars()`: runs `f` on the session's variables.
+    ///
+    /// # Errors
+    /// The session is closed.
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut SessionVars)) -> std::result::Result<(), SqlExecError>;
+}
+
 /// The `sessionctx.Context` operations used by this package.
-pub trait SessionContext: Send + Sync {
+pub trait SessionContext: SessionVarsProvider + Send + Sync {
     /// Closes the underlying context.
     fn close(&self);
     /// Rolls back its current transaction.
@@ -87,6 +110,54 @@ pub trait SessionContext: Send + Sync {
         databases
     }
 }
+
+/// Go `sctx.GetSessionVars()`'s reads and writes by name.
+pub trait GetSessionVars: SessionVarsProvider {
+    /// What `f` answers for the session's variables.
+    ///
+    /// # Errors
+    /// The session is closed, or `f`'s error.
+    fn session_vars<T, E: Into<SqlExecError>>(
+        &self,
+        f: impl FnOnce(&mut SessionVars) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, SqlExecError> {
+        let (mut f, mut answer) = (Some(f), None);
+        self.with_session_vars(&mut |vars| answer = f.take().map(|f| f(vars)))?;
+        answer.expect("the session runs the callback").map_err(Into::into)
+    }
+
+    /// Go `SessionVars.GetSessionOrGlobalSystemVar`.
+    ///
+    /// # Errors
+    /// The variable is unknown.
+    fn get_system_var(&self, name: &str) -> std::result::Result<String, SqlExecError> {
+        self.session_vars(|vars| vars.get_system(name))
+    }
+
+    /// Go `SessionVars.GetGlobalSystemVar`.
+    ///
+    /// # Errors
+    /// The variable is unknown, or its stored value cannot be read.
+    fn get_global_system_var(&self, name: &str) -> std::result::Result<String, SqlExecError> {
+        self.session_vars(|vars| vars.get_global(name))
+    }
+
+    /// Go `SessionVars.Location()`; UTC for a closed session.
+    fn location(&self) -> SessionTimeZone {
+        self.session_vars(|vars| Ok::<_, SqlExecError>(vars.session_time_zone().into()))
+            .unwrap_or(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC))
+    }
+
+    /// Go `SessionVars.SetSystemVar`.
+    ///
+    /// # Errors
+    /// The variable refuses the value.
+    fn set_system_var(&self, name: &str, value: impl Into<String>) -> std::result::Result<(), SqlExecError> {
+        self.session_vars(|vars| vars.set_system(name, value.into()))
+    }
+}
+
+impl<C: SessionVarsProvider + ?Sized> GetSessionVars for C {}
 
 /// Go `privilege.WithInternalSchemaReadOnlyBypass` (bf712cf67f6):
 /// "authorizes a trusted internal operation for the specified databases. The
@@ -972,6 +1043,76 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
     }
 }
 
+/// Go `util.SessionPool` for a package that uses a session only as a `V`.
+pub trait SessionPool<V: ?Sized>: Send + Sync {
+    /// Go `pool.Get()`, `f`, then `pool.Put(se)`, or `pool.Destroy(se)` when
+    /// `f` answers false.
+    ///
+    /// # Errors
+    /// No session could be got.
+    fn with_session(&self, f: &mut dyn FnMut(&V) -> bool) -> Result<()>;
+}
+
+impl<V: ?Sized> dyn SessionPool<V> + '_ {
+    /// `f` on a pooled session, which goes back whatever `f` answers.
+    ///
+    /// # Errors
+    /// No session could be got, or `f`'s error.
+    pub fn call<T, E: From<SysSessionError>>(&self, f: impl FnOnce(&V) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+        self.run(f, |_| true)
+    }
+
+    /// `f` on a pooled session, which is destroyed when `f` fails.
+    ///
+    /// # Errors
+    /// No session could be got, or `f`'s error.
+    pub fn call_or_destroy<T, E: From<SysSessionError>>(
+        &self,
+        f: impl FnOnce(&V) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.run(f, std::result::Result::is_ok)
+    }
+
+    fn run<T, E: From<SysSessionError>>(
+        &self,
+        f: impl FnOnce(&V) -> std::result::Result<T, E>,
+        keeps: fn(&std::result::Result<T, E>) -> bool,
+    ) -> std::result::Result<T, E> {
+        let (mut f, mut answer) = (Some(f), None);
+        self.with_session(&mut |session| {
+            answer = f.take().map(|f| f(session));
+            answer.as_ref().is_none_or(keeps)
+        })?;
+        answer.unwrap_or_else(|| Err(SysSessionError::new("the session pool ran nothing").into()))
+    }
+}
+
+/// An [`AdvancedSessionPool`] whose sessions `view` shows as `V`s.
+pub struct SessionPoolView<C: SessionContext + ?Sized + 'static, V: ?Sized> {
+    pool: Arc<AdvancedSessionPool<C>>,
+    view: fn(&C, &mut dyn FnMut(&V)),
+}
+
+impl<C: SessionContext + ?Sized + 'static, V: ?Sized> SessionPoolView<C, V> {
+    /// The sessions of `pool` as `view` shows them.
+    pub fn new(pool: Arc<AdvancedSessionPool<C>>, view: fn(&C, &mut dyn FnMut(&V))) -> Self {
+        Self { pool, view }
+    }
+}
+
+impl<C: SessionContext + ?Sized + 'static, V: ?Sized> SessionPool<V> for SessionPoolView<C, V> {
+    fn with_session(&self, f: &mut dyn FnMut(&V) -> bool) -> Result<()> {
+        let mut keep = true;
+        let returned = self.pool.with_session(|session| {
+            session.with_session_context(|context| {
+                (self.view)(context, &mut |view| keep = f(view));
+                if keep { Ok(()) } else { Err(SysSessionError::new("the session is not reused")) }
+            })
+        });
+        if keep { returned.map_err(|error| SysSessionError::new(error.to_string())) } else { Ok(()) }
+    }
+}
+
 struct CloseUnlessReturned<C: SessionContext + ?Sized + 'static> {
     internal: Option<Arc<InternalSession<C>>>,
 }
@@ -1277,6 +1418,17 @@ mod tests {
                 store_calls: AtomicUsize::new(0),
                 stored: AtomicBool::new(false),
             }
+        }
+    }
+
+    impl SessionVarsProvider for MockContext {
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+
+        fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> std::result::Result<(), tidb_sqlexec::SqlExecError> {
+            f(&mut tidb_variable::SessionVars::new());
+            Ok(())
         }
     }
 

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use tidb_domain_core::domain::Domain;
 use tidb_domain_core::node_config::NodeConfig;
-use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, EtcdOps, Syncer, SyncerRunner};
+use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, Syncer, SyncerRunner};
 use tidb_pd_client::EtcdClient;
 use tidb_store_driver_txn::transaction::{StoreClient, TikvStorage};
 use tidb_terror::MysqlError;
@@ -168,7 +168,7 @@ fn new_owner_manager<S: StoreClient>(
     match &options.etcd {
         Some(client) => Arc::new(tidb_owner::OwnerManager::new(
             tidb_owner::Context::background(),
-            Arc::clone(client) as Arc<dyn tidb_owner::OwnerStore>,
+            Arc::clone(client),
             prompt,
             id,
             owner_key,
@@ -217,7 +217,7 @@ fn global_info_syncer_init<S: StoreClient>(
     // `GetPrometheusAddr` finds the `metrics_schema` tables' Prometheus
     // through etcd.
     prometheus_addr::init_prometheus_addr(
-        options.etcd.clone().map(|client| client as Arc<dyn prometheus_addr::PrometheusEtcd>),
+        options.etcd.clone(),
         &config.cluster_security,
     );
     // PD's schedule configuration, which FLASHBACK CLUSTER closes and
@@ -246,18 +246,14 @@ fn global_info_syncer_init<S: StoreClient>(
         options.unprefixed_etcd.as_ref()
     };
     let server_info = Arc::new(
-        Syncer::new_with_status_endpoint_claim(info, options.etcd.as_ref().map(etcd_ops), config.report_status)
-            .get_etcd_client_for_min_start_ts(min_start_ts_etcd.map(etcd_ops)),
+        Syncer::new_with_status_endpoint_claim(info, options.etcd.clone(), config.report_status)
+            .get_etcd_client_for_min_start_ts(min_start_ts_etcd.cloned()),
     );
     if !options.users.global_vars().vardef().is_per_keyspace() {
         set_global_syncer(Some(Arc::clone(&server_info)));
     }
     syncer.init_server_info_syncer(Some(Arc::clone(&server_info)));
     server_info
-}
-
-fn etcd_ops(client: &Arc<EtcdClient>) -> Arc<dyn EtcdOps> {
-    Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(Arc::clone(client)))
 }
 
 /// Go `InfoSyncer.infoCache`, the domain's `InfoCache` as `infoschemaMinTS`.
@@ -282,7 +278,7 @@ fn report_min_start_ts<S: StoreClient + 'static>(
     move || {
         let keyspace_id = opener.keyspace_id();
         let active = tidb_kv::ACTIVE_START_TS.snapshot_for(keyspace_id);
-        let pl = tidb_sessmgr::processinfo::SessionManager::show_process_list(&processes);
+        let pl = tidb_sessmgr::processinfo::Manager::show_process_list(&processes);
         let internal = processes
             .internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
         // Go `store.CurrentVersion(kv.GlobalTxnScope)`.
@@ -373,10 +369,10 @@ where
     // is `serverIDForStandalone`.
     let server_identity = (config.global_config.enable_global_kill && etcd.is_some()).then(|| {
         if let (Some(process), Some(client)) = (&options.process_identity, etcd) {
-            return tidb_domain::server_id::ServerIdAuthority::new_tenant_reservation(etcd_ops(client), Arc::clone(process));
+            return tidb_domain::server_id::ServerIdAuthority::new_tenant_reservation(Arc::clone(client), Arc::clone(process));
         }
         tidb_domain::server_id::ServerIdAuthority::new(
-            etcd.as_ref().map(etcd_ops),
+            etcd.clone(),
             config.global_config.enable_32bits_connection_id,
         )
     });
@@ -447,6 +443,7 @@ where
         .with_auto_ids(Arc::clone(&options.auto_id_service))
         .with_region_store(Arc::clone(&options.region_store)),
     );
+    register_switch_mdl(&cluster_ddl, &users.global_vars());
     // Go `copr.MPPClient` over the store.
     let mpp_client: Arc<dyn tidb_kv::MppClient> = {
         let catalog = Arc::clone(&catalog);
@@ -457,16 +454,6 @@ where
     let mut factory = Domain::new(
         Arc::new(RealClusterTransactions::new(opener.clone(), txn_timeout)),
         Arc::clone(&cluster_ddl) as _,
-        Arc::new(
-            tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(users.accounts(), etcd.clone())
-                .with_server_id(Arc::clone(&server_id)),
-        ),
-        Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
-            Arc::new(opener.clone()),
-            users.global_vars(),
-            etcd.clone(),
-            Arc::clone(&ddl_session_pool) as _,
-        )),
         Arc::clone(&catalog),
         users.accounts(),
         users.global_vars(),
@@ -596,7 +583,7 @@ where
         ddl.new_del_range_manager().map_err(engine_error)?;
     }
     ddl.start(start_mode, options.config.run_ddl).map_err(engine_error)?;
-    let tiflash_replica_poll = tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(
+    let tiflash_replica_poll = tidb_ddl::tiflash_replica_manager::TiFlashPoller::new(
         Arc::clone(&factory.catalog),
         Arc::clone(&ddl) as _,
     )
@@ -625,7 +612,7 @@ where
         &resource_groups.store,
         &resource_groups.controller,
     );
-    factory.start_ru_stats_writer(Arc::new(options.opener.clone()));
+    factory.start_ru_stats_writer(Arc::clone(&options.resource_group_provider));
     let replica_read_checker =
         crate::domain::cluster_topology::ReplicaReadChecker::start(cluster_topology, options.users.global_vars())
             .map_err(engine_error)?;
@@ -667,7 +654,7 @@ pub struct SessionLoops {
     /// Go `loadStatsWorker`.
     pub stats_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
     /// Go `globalBindHandleWorkerLoop`.
-    _binding_reloader: tidb_bindinfo::cluster_binding_seam::BindingReloader,
+    _global_bind_handle_worker_loop: Option<tidb_domain_core::domain::DomainLoop>,
     /// Go `asyncLoadHistogram`.
     pub async_stats_loader: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoader,
 }
@@ -697,7 +684,7 @@ where
     );
     // Each rebuild reads `mysql.global_variables` through the domain's
     // sessions; the first runs before this returns.
-    let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop(
+    let sysvar_reloader = tidb_domain_core::sysvar_cache::load_sys_var_cache_loop(
         users.global_vars(),
         factory.advanced_sys_session_pool(),
         real_tikv_node::sysvar_reload_interval(config.schema_lease),
@@ -706,22 +693,12 @@ where
     let sysvar_watcher = real_tikv_node::spawn_sysvar_watch(etcd.as_deref(), Some(&sysvar_reloader));
     // After the sysvar cache, which sizes the binding cache
     // (`tidb_mem_quota_binding_cache`).
-    let binding_reloader = crate::domain::cluster_session_node::init_binding_handle(
-        factory,
-        new_owner_manager(
-            options,
-            factory
-                .server_info()
-                .expect("a started domain has its server info")
-                .get_local_server_info()
-                .static_info
-                .id
-                .clone(),
-            "bindinfo",
-            "/tidb/bindinfo/owner",
-        ),
-    )
-    .map_err(engine_error)?;
+    let global_bind_handle_worker_loop = factory
+        .init_binding_handle(|prompt, owner_key| {
+            let server_info = factory.server_info().expect("a started domain has its server info");
+            new_owner_manager(options, server_info.get_local_server_info().static_info.id.clone(), prompt, owner_key)
+        })
+        .map_err(engine_error)?;
     let global_config = tidb_config::config_tree::config::get_global_config();
     if global_config.disaggregated_tiflash && !global_config.use_auto_scaler {
         // Weak: the loop must not hold the store past its close.
@@ -772,7 +749,7 @@ where
         _sysvar_watcher: sysvar_watcher,
         sysvar_reloader,
         stats_reloader,
-        _binding_reloader: binding_reloader,
+        _global_bind_handle_worker_loop: global_bind_handle_worker_loop,
         async_stats_loader,
     })
 }
@@ -804,9 +781,12 @@ pub fn start_server_loops(
     if tidb_config::config_tree::config::get_global_config().enable_telemetry {
         factory.telemetry_loop();
     }
-    cluster_session_node::start_plan_replayer_handle(factory);
+    factory.setup_plan_replayer_handle();
+    factory.start_plan_replayer_handle();
+    factory.setup_dump_file_gc_checker();
+    factory.dump_file_gc_checker_loop();
     cluster_session_node::bootstrap_sql_file(factory);
-    cluster_session_node::setup_extract_handle(factory);
+    factory.setup_extract_handle();
     factory.setup_workload_based_learning_worker();
     Ok(ServerLoops {
         _ttl_job_manager: factory.start_ttl_job_manager(),
@@ -816,3 +796,21 @@ pub fn start_server_loops(
 
 #[path = "unistore_node_keyspace.rs"]
 mod multi_keyspace;
+
+/// Go `newDDL`'s `variable.SwitchMDL = d.SwitchMDL`: the `SetGlobal` of
+/// `tidb_enable_metadata_lock` in this domain's cache.
+pub(crate) fn register_switch_mdl<S: tidb_store_driver_txn::transaction::StoreClient>(
+    ddl: &Arc<tidb_ddl::worker::RealClusterDdl<S>>,
+    globals: &tidb_domain::global_sysvars::GlobalSysvars,
+) {
+    let ddl = Arc::downgrade(ddl);
+    globals.register_set_global_hook(
+        tidb_vardef::tidb_vars::TIDB_ENABLE_MDL,
+        Arc::new(move |value: &str| {
+            if let Some(ddl) = ddl.upgrade() {
+                ddl.switch_mdl(tidb_vardef::option_values::tidb_opt_on(value))?;
+            }
+            Ok(())
+        }),
+    );
+}

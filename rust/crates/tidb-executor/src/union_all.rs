@@ -24,10 +24,8 @@ use tidb_goruntime::goroutine::GiveBack;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::select_biased;
 
-use crate::{ExecError, Executor, ExecutorMeta};
+use crate::{ExecError, Executor, BaseExecutorV2};
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
-use tidb_expr::schema::Schema;
 
 /// Go `UnionExec`: pulls all its children's output. Its `resultPuller`
 /// workers take children from `childIDChan` one at a time, each filling its
@@ -35,7 +33,7 @@ use tidb_expr::schema::Schema;
 /// of different children interleave, and a child never sees the parent's
 /// chunk.
 pub struct UnionExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// A child is `None` while a puller holds it: Go's `resultPuller` takes
     /// a child ID from `childIDChan` and is then the only one to call that
     /// child, until `Close` has waited for every puller.
@@ -70,7 +68,7 @@ struct UnionWorkerResult {
 
 impl UnionExec {
     /// Go `buildUnionAll`: `Concurrency` is `UnionConcurrency()`.
-    pub fn new(meta: ExecutorMeta, children: Vec<Box<dyn Executor>>, concurrency: usize) -> Self {
+    pub fn new(meta: BaseExecutorV2, children: Vec<Box<dyn Executor>>, concurrency: usize) -> Self {
         Self {
             meta,
             children: children.into_iter().map(Some).collect(),
@@ -313,23 +311,7 @@ impl Executor for UnionExec {
         first_err.map_or(Ok(()), Err)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

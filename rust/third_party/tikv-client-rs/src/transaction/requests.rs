@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
-use futures::stream::{self};
 use futures::StreamExt;
 
 use crate::collect_single;
@@ -30,7 +29,7 @@ use crate::request::RangeRequest;
 use crate::request::ResponseWithShard;
 use crate::request::Shardable;
 use crate::request::SingleKey;
-use crate::request::{Batchable, StoreRequest};
+use crate::request::{region_batches, shard_stream, Batchable, RegionShards, StoreRequest};
 use crate::reversible_range_request;
 use crate::shardable_key;
 use crate::shardable_keys;
@@ -72,10 +71,7 @@ macro_rules! collect_pairs {
             type Out = Vec<KvPair>;
 
             fn merge(&self, input: Vec<Result<kvrpcpb::$response>>) -> Result<Self::Out> {
-                input
-                    .into_iter()
-                    .flat_map_ok(|response| response.pairs.into_iter().map(Into::into))
-                    .collect()
+                Collect::pairs(input, |response| response.pairs)
             }
         }
     };
@@ -323,32 +319,6 @@ impl_txn_v2_response!(
     }
 );
 
-/// The shards of one region's group of keys.
-pub(super) type RegionShards<S> = Vec<Result<(S, RegionWithLeader)>>;
-
-/// A request's shards: its sorted keys grouped by region (client-go
-/// `GroupSortedMutationsByRegion`), each group expanded into the region's
-/// batches by `expand`. A key whose region cannot be located fails the
-/// shards with that error, as it fails client-go's action.
-fn shard_stream<'a, K, S>(
-    keys: Vec<K>,
-    pd_client: &'a Arc<impl PdClient>,
-    mut expand: impl FnMut(Vec<K>, RegionWithLeader) -> RegionShards<S> + Send + 'a,
-) -> BoxStream<'a, Result<(S, RegionWithLeader)>>
-where
-    K: AsRef<Key> + Send + Sync + 'static,
-    S: Send + 'a,
-{
-    region_stream_for_keys::<K, K, _>(keys.into_iter(), pd_client.as_ref())
-        .flat_map(move |group| {
-            stream::iter(match group {
-                Ok((keys, region)) => expand(keys, region),
-                Err(error) => vec![Err(error)],
-            })
-        })
-        .boxed()
-}
-
 /// [`shard_stream`]'s shards on the caller's goroutine: the groups come
 /// from the region cache without a wait (client-go's grouping is a plain
 /// call), and only a cache miss waits for PD.
@@ -370,27 +340,6 @@ where
         }
     }
     shards
-}
-
-/// One region's batches of at most `batch_size` items from `batcher`, each
-/// shard owning its region (the last takes it, the others clone it).
-fn region_batches<T, S>(
-    batches: Vec<Vec<T>>,
-    region: RegionWithLeader,
-    mut shard: impl FnMut(Vec<T>) -> S,
-) -> RegionShards<S> {
-    let batch_count = batches.len();
-    let mut region = Some(region);
-    let mut out = Vec::with_capacity(batch_count);
-    for (idx, batch) in batches.into_iter().enumerate() {
-        let batch_region = if idx + 1 == batch_count {
-            region.take().expect("last batch owns region")
-        } else {
-            region.as_ref().expect("region available").clone()
-        };
-        out.push(Ok((shard(batch), batch_region)));
-    }
-    out
 }
 
 /// Go `batched.appendBatchMutationsBySize`'s batch size.
@@ -421,19 +370,11 @@ fn split_region_batch_get_keys(
         return vec![Ok((keys, region))];
     }
     let batch_count = keys.len().div_ceil(SNAPSHOT_BATCH_GET_SIZE);
-    let mut batches = Vec::with_capacity(batch_count);
-    let mut iter = keys.into_iter();
-    let mut region = Some(region);
-    for idx in 0..batch_count {
-        let batch: Vec<Vec<u8>> = iter.by_ref().take(SNAPSHOT_BATCH_GET_SIZE).collect();
-        let batch_region = if idx + 1 == batch_count {
-            region.take().expect("last batch owns region")
-        } else {
-            region.as_ref().expect("region available").clone()
-        };
-        batches.push(Ok((batch, batch_region)));
-    }
-    batches
+    let mut keys = keys.into_iter();
+    let batches = (0..batch_count)
+        .map(|_| keys.by_ref().take(SNAPSHOT_BATCH_GET_SIZE).collect())
+        .collect();
+    region_batches(batches, region, |batch| batch)
 }
 
 fn sorted_keys(mut keys: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
@@ -552,15 +493,11 @@ shardable_range!(kvrpcpb::ScanRequest);
 
 collect_pairs!(ScanResponse);
 
-/// Scan response whose pair errors remain available to the snapshot scanner.
-/// Region retry may inspect only the response-level error; pair errors are
-/// source-owned iterator entries and are recovered with point reads.
+/// A scan's response that leaves the errors of its pairs to the snapshot
+/// scanner, which reads those keys again one by one: the retry sees the error
+/// of the whole response only.
 #[derive(Clone)]
-pub(crate) struct ScannerBatchResponse {
-    pub(crate) pairs: Vec<kvrpcpb::KvPair>,
-    region_error: Option<crate::proto::errorpb::Error>,
-    error: Option<kvrpcpb::KeyError>,
-}
+pub(crate) struct ScannerBatchResponse(kvrpcpb::ScanResponse);
 
 #[derive(Clone, Copy)]
 pub(crate) struct PreserveScannerPairErrors;
@@ -569,32 +506,27 @@ impl Process<kvrpcpb::ScanResponse> for PreserveScannerPairErrors {
     type Out = ScannerBatchResponse;
 
     fn process(&self, input: Result<kvrpcpb::ScanResponse>) -> Result<Self::Out> {
-        let response = input?;
-        Ok(ScannerBatchResponse {
-            pairs: response.pairs,
-            region_error: response.region_error.map(|error| *error),
-            error: response.error.map(|error| *error),
-        })
+        input.map(ScannerBatchResponse)
     }
 }
 
 impl HasKeyErrors for ScannerBatchResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        self.error.take().map(|error| vec![error.into()])
+        self.0.error.take().map(|error| vec![(*error).into()])
     }
 }
 
 impl HasRegionError for ScannerBatchResponse {
     fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
-        self.region_error.take()
+        self.0.region_error()
     }
 
     fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
-        self.region_error = Some(error);
+        self.0.set_region_error(error);
     }
 
     fn has_region_error(&self) -> bool {
-        self.region_error.is_some()
+        self.0.has_region_error()
     }
 }
 
@@ -627,7 +559,7 @@ impl Merge<ResponseWithShard<ScannerBatchResponse, (Vec<u8>, Vec<u8>)>>
             ));
         }
         Ok(ScannerRegionBatch {
-            pairs: response.0.pairs,
+            pairs: response.0 .0.pairs,
             range: response.1,
         })
     }
@@ -2244,16 +2176,9 @@ fn flush_shards<'a>(
 ) -> BoxStream<'a, Result<(Vec<kvrpcpb::Mutation>, RegionWithLeader)>> {
     mutations.sort_by(|a, b| a.key.cmp(&b.key));
     let batch_size = two_pc_batch_size();
-    region_stream_for_keys(mutations.into_iter(), pd_client.as_ref())
-        .flat_map(move |result| match result {
-            Ok((mutations, region)) => {
-                stream::iter(kvrpcpb::FlushRequest::batches(mutations, batch_size))
-                    .map(move |batch| Ok((batch, region.clone())))
-                    .boxed()
-            }
-            Err(error) => stream::iter([Err(error)]).boxed(),
-        })
-        .boxed()
+    shard_stream(mutations, pd_client, move |mutations, region| {
+        region_batches(kvrpcpb::FlushRequest::batches(mutations, batch_size), region, |batch| batch)
+    })
 }
 
 impl Batchable for kvrpcpb::FlushRequest {
@@ -2305,14 +2230,7 @@ impl Shardable for kvrpcpb::BufferBatchGetRequest {
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         let mut keys = self.keys.clone();
         keys.sort();
-        region_stream_for_keys(keys.into_iter(), pd_client.as_ref())
-            .flat_map(|result| match result {
-                Ok((keys, region)) => {
-                    stream::iter(split_region_batch_get_keys(keys, region)).boxed()
-                }
-                Err(error) => stream::iter([Err(error)]).boxed(),
-            })
-            .boxed()
+        shard_stream(keys, pd_client, split_region_batch_get_keys)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {

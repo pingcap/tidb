@@ -834,6 +834,7 @@ fn collect_column_stats_usage(
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_model::TableInfoHolder;
     use std::cell::{Cell, RefCell};
 
@@ -882,15 +883,7 @@ mod tests {
     }
 
     fn eq(left: i64, right: i64) -> ScalarFunction {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(column(left)),
-                Expression::Column(column(right)),
-            ],
-        ).unwrap().into_scalar_function().unwrap()
+        new_function_with_mock_ctx("eq", vec![Expression::Column(column(left)), Expression::Column(column(right))]).into_scalar_function().unwrap()
     }
 
     fn source(plan_id: i32, table_id: i64, columns: &[(i64, i64)]) -> LogicalPlan {
@@ -1197,12 +1190,7 @@ mod tests {
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ];
-        source.pushed_down_conds = vec![tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![Expression::Column(first.clone()), Expression::Column(first)],
-        ).unwrap()].into();
+        source.pushed_down_conds = vec![new_function_with_mock_ctx("eq", vec![Expression::Column(first.clone()), Expression::Column(first)])].into();
 
         let (returned, changed) = CollectPredicateColumnsPoint
             .optimize(&context, plan)

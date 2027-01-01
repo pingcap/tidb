@@ -128,6 +128,7 @@ impl LogicalPlan {
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_model::TableInfoHolder;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
@@ -168,12 +169,7 @@ mod tests {
     }
 
     fn scalar(name: &str, args: Vec<Expression>) -> ScalarFunction {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            args,
-        ).unwrap().into_scalar_function().unwrap()
+        new_function_with_mock_ctx(name, args).into_scalar_function().unwrap()
     }
 
     fn aggregate(name: &str, args: Vec<Expression>) -> AggFuncDesc {
@@ -289,15 +285,10 @@ mod tests {
         let mut join = LogicalJoin::new(BaseLogicalPlan::default(), JoinType::Inner);
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
-        join.equal_conditions.push(tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(column(1)),
-                Expression::Column(column(10)),
-            ],
-        ).unwrap().into_scalar_function().unwrap().into());
+        join.equal_conditions.push(new_function_with_mock_ctx("eq", vec![
+            Expression::Column(column(1)),
+            Expression::Column(column(10)),
+        ]).into_scalar_function().unwrap().into());
 
         let fd = LogicalPlan::Join(Box::new(join)).extract_fd(&tidb_exprctx::NoColumns, &column_ids());
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));

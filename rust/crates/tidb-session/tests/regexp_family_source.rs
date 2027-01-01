@@ -2,31 +2,8 @@
 //! character-class substitution, REGEXP_SUBSTR extracting the first match,
 //! REGEXP_INSTR's 1-based position, and the case-insensitive REGEXP_LIKE.
 
+use crate::support::try_tagged_60 as try_sql;
 use tidb_session::Session;
-
-fn try_sql(session: &mut Session, sql: &str) -> String {
-    match session.run(sql) {
-        Ok(tidb_session::StmtResult::Rows(rows)) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        tidb_datatype::Datum::String(v) => {
-                            format!("s:{}", String::from_utf8_lossy(v.bytes()))
-                        }
-                        tidb_datatype::Datum::Null => "Null".to_owned(),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        Ok(_) => "done".to_owned(),
-        Err(e) => format!("ERR {}", &e.to_string()[..60.min(e.to_string().len())]),
-    }
-}
 
 #[test]
 fn regexp_operators_and_functions() {

@@ -29,7 +29,7 @@ use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 
 use crate::backpressure::TaskBackpressureController;
 use crate::executor::TaskExecutor;
-use crate::server_maintainer::{int64_key_to_binary_bytes, ServerConsistentHash, ServerDiscovery, ServerInfo};
+use crate::server_maintainer::{int64_key_to_binary_bytes, ServerConsistentHash, ServerDiscovery};
 use crate::task_handler::{is_mv_task_canceled_manually, MVTaskHandler, MvsError};
 use crate::service_helper::SessionPool;
 use crate::time_proxy::{mvs_now, mvs_since, mvs_unix_milli, mvs_until, unix_milli, MvsTimer};
@@ -49,23 +49,6 @@ pub trait MVMetricsReporter: Send + Sync {
 pub trait Helper: ServerDiscovery + MVTaskHandler + MVMetricsReporter {}
 
 impl<T: ServerDiscovery + MVTaskHandler + MVMetricsReporter> Helper for T {}
-
-/// The helper as the hash ring's [`ServerDiscovery`].
-struct HelperDiscovery(Arc<dyn Helper>);
-
-impl ServerDiscovery for HelperDiscovery {
-    fn server_filter(&self, server: &ServerInfo) -> bool {
-        self.0.server_filter(server)
-    }
-
-    fn get_server_info(&self) -> Result<ServerInfo, String> {
-        self.0.get_server_info()
-    }
-
-    fn get_all_server_info(&self, ctx: &Context) -> Result<HashMap<String, ServerInfo>, String> {
-        self.0.get_all_server_info(ctx)
-    }
-}
 
 /// Go `DefaultMVRefreshTaskTimeout`.
 pub const DEFAULT_MV_REFRESH_TASK_TIMEOUT: i64 = 5 * MINUTE;
@@ -339,18 +322,18 @@ pub struct ServiceMetrics {
 }
 
 /// Go `mviewRefreshMu` / `mlogPurgeMu`: the pending tasks and their heap.
-pub(crate) struct TaskQueue<T> {
+pub(crate) struct PendingTasks<T> {
     pub(crate) pending: HashMap<i64, Item>,
     pub(crate) prio: PriorityQueue<Arc<T>>,
 }
 
-impl<T> Default for TaskQueue<T> {
+impl<T> Default for PendingTasks<T> {
     fn default() -> Self {
         Self { pending: HashMap::new(), prio: PriorityQueue::default() }
     }
 }
 
-impl<T> TaskQueue<T>
+impl<T> PendingTasks<T>
 where
     Arc<T>: Lessable,
 {
@@ -402,7 +385,7 @@ struct RefreshAlertExecutionState {
 /// Go `MVService`: the in-memory scheduler and executor for MV
 /// refresh/purge tasks.
 pub struct MVService {
-    pub(crate) sys_session_pool: Arc<dyn SessionPool>,
+    pub(crate) sys_session_pool: Arc<SessionPool>,
     pub(crate) last_meta_fetch_millis: AtomicI64,
     pub(crate) ctx: Context,
     pub(crate) sch: ServerConsistentHash,
@@ -438,16 +421,16 @@ pub struct MVService {
     /// Go `metrics`.
     pub metrics: ServiceMetrics,
 
-    pub(crate) mview_refresh_mu: Mutex<TaskQueue<MViewTask>>,
+    pub(crate) mview_refresh_mu: Mutex<PendingTasks<MViewTask>>,
     pub(crate) mview_refresh_alert_mu: Mutex<HashMap<i64, Arc<MViewTask>>>,
-    pub(crate) mlog_purge_mu: Mutex<TaskQueue<MlogPurgeTask>>,
+    pub(crate) mlog_purge_mu: Mutex<PendingTasks<MlogPurgeTask>>,
     mlog_analyze_tasks: Mutex<HashSet<i64>>,
 }
 
 impl MVService {
     pub(crate) fn construct(
         ctx: Context,
-        se: Arc<dyn SessionPool>,
+        se: Arc<SessionPool>,
         helper: Arc<dyn Helper>,
         replicas: i64,
         executors: (Arc<TaskExecutor>, Arc<TaskExecutor>, Arc<TaskExecutor>),
@@ -457,7 +440,7 @@ impl MVService {
         Self {
             sys_session_pool: se,
             last_meta_fetch_millis: AtomicI64::new(0),
-            sch: ServerConsistentHash::new(ctx.clone(), replicas, Arc::new(HelperDiscovery(Arc::clone(&helper)))),
+            sch: ServerConsistentHash::new(ctx.clone(), replicas, Arc::<dyn Helper>::clone(&helper)),
             ctx,
             next_refresh_alert_scan_millis: AtomicI64::new(0),
             next_mv_log_accumulation_scan_millis: AtomicI64::new(0),
@@ -483,9 +466,9 @@ impl MVService {
             retry_max_delay_millis: AtomicI64::new(0),
             backpressure_cfg: RwLock::new(TaskBackpressureConfig::default()),
             metrics: ServiceMetrics::default(),
-            mview_refresh_mu: Mutex::new(TaskQueue::default()),
+            mview_refresh_mu: Mutex::new(PendingTasks::default()),
             mview_refresh_alert_mu: Mutex::new(HashMap::new()),
-            mlog_purge_mu: Mutex::new(TaskQueue::default()),
+            mlog_purge_mu: Mutex::new(PendingTasks::default()),
             mlog_analyze_tasks: Mutex::new(HashSet::new()),
         }
     }

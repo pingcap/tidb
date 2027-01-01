@@ -213,8 +213,6 @@ pub struct DecodeRowOptions<'a> {
 /// Errors returned by the complete rowcodec boundary.
 #[derive(Debug)]
 pub enum RowPackageError {
-    /// A datum kind does not match the operation.
-    UnsupportedDatum(&'static str),
     /// Go `encodeValueDatum` received a kind outside its switch.
     UnsupportedEncodeType(u8),
     /// Go `multierr.Append` accumulated several encoding errors.
@@ -243,8 +241,6 @@ pub enum RowPackageError {
     },
     /// Error returned by Go's default datum/bytes callback.
     DefaultValue(MysqlError),
-    /// A persisted scalar is malformed.
-    InvalidValue(&'static str),
     /// A lower-level row framing error.
     Decode(crate::RowDecodeError),
     /// A scalar codec error.
@@ -256,7 +252,6 @@ pub enum RowPackageError {
 impl fmt::Display for RowPackageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedDatum(kind) => write!(formatter, "unsupported row datum {kind}"),
             Self::UnsupportedEncodeType(kind) => write!(formatter, "unsupport encode type {kind}"),
             Self::EncodeErrors(errors) => {
                 for (index, error) in errors.iter().enumerate() {
@@ -286,7 +281,6 @@ impl fmt::Display for RowPackageError {
                 "encode datum({datum}) as {field_type} for checksum: {cause}"
             ),
             Self::DefaultValue(error) => formatter.write_str(&error.message),
-            Self::InvalidValue(kind) => write!(formatter, "invalid persisted {kind} value"),
             Self::Decode(error) => error.fmt(formatter),
             Self::Codec(error) => error.fmt(formatter),
             Self::Datatype(error) => formatter.write_str(error),

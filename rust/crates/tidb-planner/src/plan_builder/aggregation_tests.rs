@@ -17,11 +17,12 @@
 //!
 //! What each group proves is named on the group.
 
+use super::test_catalog::{Harness, TestCatalog, find, parse_select};
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
 
-use tidb_ast::{Expr, SelectStmt, Stmt};
+use tidb_ast::{Expr, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -29,11 +30,9 @@ use tidb_sessionctx::StmtContext;
 use tidb_intset::FastIntSet;
 
 use tidb_infoschema::table_source::SourceTable;
-use tidb_infoschema::table_source::TableSource;
 use tidb_infoschema::table_source::SourceColumn;
 use super::marker::{MarkerKind, PlanMarker};
 use super::{PlanBuilder, ProjectionField};
-use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_physicalop::{
@@ -42,54 +41,12 @@ use tidb_planner_core_operator_physicalop::{
 
 // ***** the catalogue *****
 
-struct TestCatalog {
-    current_database: String,
-    tables: Vec<SourceTable>,
-}
-
-impl TableSource for TestCatalog {
-    fn current_database(&self) -> &str {
-        &self.current_database
-    }
-
-    fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable> {
-        self.tables.iter().find(|table| {
-            table.db_name.eq_ignore_ascii_case(db_name)
-                && table.table_name().eq_ignore_ascii_case(table_name)
-        })
-    }
-
-    fn database_exists(&self, db_name: &str) -> bool {
-        self.tables
-            .iter()
-            .any(|table| table.db_name.eq_ignore_ascii_case(db_name))
-    }
-}
-
 fn column(offset: usize, name: &str, primary: bool) -> SourceColumn {
     let mut ret_type = FieldType::new(FieldTypeCode::LongLong);
     if primary {
-        ret_type.set_flag(ret_type.flags() | FieldTypeFlags::NOT_NULL | FieldTypeFlags::PRI_KEY);
+        ret_type.add_flags(FieldTypeFlags::NOT_NULL | FieldTypeFlags::PRI_KEY);
     }
-    tidb_table::column::Column {
-        info: tidb_model::GoShared::new({
-            let mut info = tidb_model::ColumnInfo {
-                id: offset as i64 + 1,
-                name: tidb_ast::CiString::new(name.to_owned()),
-                offset: (offset) as i64,
-                field_type: ret_type,
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            if primary {
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-            }
-            info
-        }),
-        generated: None,
-        default_value: None,
-        origin_default: None,
-    }
+    super::test_catalog::column(offset, name, ret_type)
 }
 
 /// `CREATE TABLE test.t (a BIGINT PRIMARY KEY, b BIGINT, c BIGINT)`.
@@ -130,45 +87,8 @@ fn catalog() -> TestCatalog {
     catalog
 }
 
-struct Harness {
-    catalog: TestCatalog,
-    ctx: StmtContext,
-    plan_ids: PlanIdAllocator,
-    column_ids: ColumnIdAllocator,
-}
-
-impl Harness {
-    fn new() -> Self {
-        Self {
-            catalog: catalog(),
-            ctx: StmtContext::for_query(),
-            plan_ids: PlanIdAllocator::default(),
-            column_ids: ColumnIdAllocator::new(),
-        }
-    }
-
-    fn builder(&self) -> PlanBuilder<'_, TestCatalog> {
-        PlanBuilder::new(
-            &self.catalog,
-            &self.ctx,
-            &self.plan_ids,
-            &self.column_ids,
-        )
-    }
-}
-
-fn parse_select(sql: &str) -> SelectStmt {
-    match tidb_parser::parse(sql).expect("the seam's SQL parses") {
-        Stmt::Query(query) => match query.into_inner() {
-            tidb_ast::QueryStmt::Select(select) => *select,
-            other => panic!("expected a SELECT, got {other:?}"),
-        },
-        other => panic!("expected a SELECT, got {other:?}"),
-    }
-}
-
 fn build(sql: &str) -> LogicalPlan {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select(sql);
     builder
@@ -178,7 +98,7 @@ fn build(sql: &str) -> LogicalPlan {
 }
 
 fn build_err(sql: &str) -> String {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select(sql);
     match builder.build_select(&select) {
@@ -190,7 +110,7 @@ fn build_err(sql: &str) -> String {
 #[test]
 fn extract_fd_source_projection_and_aggregation_cases() {
     let build_with_fd_expression_ids = |sql: &str| {
-        let mut harness = Harness::new();
+        let mut harness = Harness::new(catalog());
         harness.ctx = StmtContext::for_query().with_vars(|vars| vars.new_only_full_group_by_check = true);
         let mut builder = harness.builder();
         builder
@@ -225,7 +145,7 @@ fn extract_fd_source_projection_and_aggregation_cases() {
     ));
     assert!(grouped_fd.group_by_cols().has(2));
 
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     harness.catalog.tables[0].table_indices()[0].write().unique = true;
     let mut builder = harness.builder();
     let (filtered, _) = builder
@@ -233,14 +153,6 @@ fn extract_fd_source_projection_and_aggregation_cases() {
         .expect("nullable unique key query builds");
     let filtered_fd = filtered.extract_fd(&tidb_exprctx::NoColumns, &tidb_planner_core_base::ColumnIdAllocator::new());
     assert!(filtered_fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([1, 3])));
-}
-
-/// The first operator of the given kind on the way down from the root.
-fn find<'a>(plan: &'a LogicalPlan, tp: &str) -> Option<&'a LogicalPlan> {
-    if plan.tp() == tp {
-        return Some(plan);
-    }
-    plan.children().iter().find_map(|child| find(child, tp))
 }
 
 // ***** GROUP BY + aggregate builds a LogicalAggregation *****
@@ -398,7 +310,7 @@ fn test_having_resolves_an_alias_to_the_fields_expression_inside_an_aggregate() 
     // Go's `:2896` arm: `having sum(x) < 0` over `select a+1 as x` builds
     // `sum(a+1)`, which is only possible before the projection exists.
     // ONLY_FULL_GROUP_BY refuses the nonaggregated `a`, so it is off here.
-    let mut harness = Harness::new();
+    let mut harness = Harness::new(catalog());
     harness.ctx = StmtContext::for_query().with_only_full_group_by(false);
     let mut builder = harness.builder();
     let plan = builder
@@ -425,7 +337,7 @@ fn test_the_agg_marker_round_trips_through_build_aggregation() {
     // `#agg#i`. The reading half: `agg_marker_columns` binds `i` through
     // `aggIndexMap` to the aggregation's schema, and `build_projection`
     // resolves the marker to that column.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT count(a), count(a) FROM t GROUP BY b");
     let plan = builder
@@ -478,7 +390,7 @@ fn test_the_having_marker_is_never_read_as_the_agg_marker() {
 
 #[test]
 fn test_a_having_column_reference_becomes_a_column_marker() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT b AS x FROM t GROUP BY b HAVING x > 1");
     let plan = builder
@@ -515,7 +427,7 @@ fn test_a_having_group_by_column_resolves_through_the_source_plan() {
     // the SOURCE plan and `resolveFromPlan` appends an auxiliary select field.
     // Without that, `select count(*) from t group by a having a > 1` was 1054
     // even though `a` is grouped, because `a` is not in the select list.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT COUNT(*) FROM t GROUP BY a HAVING a > 1");
     let plan = builder
@@ -558,7 +470,7 @@ fn test_a_correlated_aggregate_is_lifted_into_the_outer_select_list() {
     // OUTER block's `a`, so Go evaluates it in the OUTER block and records it
     // in `correlatedAggMapper`. Here it becomes an auxiliary outer field and a
     // `#corragg#0` marker inside the subquery.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT (SELECT count(a)) FROM t");
     let plan = builder
@@ -599,7 +511,7 @@ fn test_a_correlated_aggregate_is_lifted_into_the_outer_select_list() {
 fn test_an_aggregate_over_the_subquerys_own_columns_is_not_lifted() {
     // The other side of the same rule: `count(x.a)` over the subquery's own
     // FROM stays where it is written.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT (SELECT count(x.a) FROM t x) FROM t");
     let plan = builder
@@ -783,7 +695,7 @@ fn grouping_sql_preserves_argument_order_and_wide_rollup_mode() {
 
 #[test]
 fn grouping_sql_retains_source_validation_errors() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let args = vec!["b"; 65].join(",");
     for (sql, expected) in [
         (
@@ -831,7 +743,7 @@ fn group_by_error_names_auxiliary_order_by_column() {
         ("SELECT b FROM t GROUP BY b ORDER BY c", "test.t.c"),
         ("SELECT b FROM t AS x GROUP BY b ORDER BY x.c", "test.x.c"),
     ] {
-        let mut harness = Harness::new();
+        let mut harness = Harness::new(catalog());
         harness.ctx = StmtContext::for_query().with_vars(|vars| vars.new_only_full_group_by_check = true);
         let mut builder = harness.builder();
         let Err(error) = builder.build_select(&parse_select(sql)) else {
@@ -933,7 +845,7 @@ fn test_a_wildcard_is_checked_column_by_column_without_the_extra_handle() {
 fn test_clearing_the_sql_mode_restores_the_permissive_behaviour() {
     // The whole rule is gated on `SQLMode.HasOnlyFullGroupBy()`, which is what
     // clearing the mode turns off.
-    let mut harness = Harness::new();
+    let mut harness = Harness::new(catalog());
     harness.ctx = StmtContext::for_query().with_only_full_group_by(false);
     let mut builder = harness.builder();
     let select = parse_select("SELECT b, c FROM t GROUP BY b");
@@ -1020,7 +932,7 @@ fn test_add_alias_name_gives_every_field_an_explicit_alias() {
     // under `AsViewSchema` a repeated anonymous name is renamed.
     let mut select = parse_select("SELECT t.b, 1, 1, (b), b+1 AS x FROM t");
     select.as_view_schema = true;
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let plan = builder.build_table_refs(select.from.as_ref()).expect("FROM");
     let mut fields = PlanBuilder::<TestCatalog>::unfold_wild_star(&select.fields, &plan).unwrap();
@@ -1040,7 +952,7 @@ fn test_add_alias_name_gives_every_field_an_explicit_alias() {
 
 #[test]
 fn test_build_distinct_reports_every_child_column() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT * FROM t");
     let child = builder
@@ -1087,7 +999,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
     // is what later fires the :4620 trim, whose fresh-id schema renders the
     // agg output as `Column#77->Column#81`. Reusing the select field here
     // keeps the schema narrow and the trim never fires.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let mut builder = harness.builder();
     let select = parse_select("SELECT a, SUM(b) FROM t GROUP BY a ORDER BY SUM(b) DESC");
     let plan = builder
@@ -1115,7 +1027,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
 
 #[test]
 fn aggregation_build_initializes_declared_index_keys_before_statistics() {
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let (plan, _) = harness
         .builder()
         .build_select(&parse_select("SELECT b, COUNT(*) FROM t GROUP BY b"))
@@ -1224,7 +1136,7 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
         assert_eq!(col_pos.start, 0);
         (col_pos.kept.as_deref().map(|kept| (kept.to_vec(), col_pos.handle_cols.get_col(0).index)), read_width(&root))
     };
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     assert_eq!(
         build_delete(&harness, "DELETE FROM t WHERE b = 1", false),
         (Some((vec![0, 1], 0)), 2)
@@ -1240,13 +1152,13 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
         (None, 3)
     );
     // A partitioned table and a partial index decline it too.
-    let mut partitioned = Harness::new();
+    let mut partitioned = Harness::new(catalog());
     partitioned.catalog.tables[0].set_is_partitioned(true);
     assert_eq!(
         build_delete(&partitioned, "DELETE FROM t", false),
         (None, 3)
     );
-    let partial = Harness::new();
+    let partial = Harness::new(catalog());
     partial.catalog.tables[0].table_indices()[0].write().condition_expr_string = "`c` > 0".to_owned();
     assert_eq!(
         build_delete(&partial, "DELETE FROM t", false),
@@ -1254,7 +1166,7 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     );
     // Go `hasMLog`: a table whose DML writes a materialized view log keeps
     // its whole row, which the log's tracked columns are read from.
-    let logged = Harness::new();
+    let logged = Harness::new(catalog());
     logged.catalog.tables[0].table_info.as_ref().expect("the harness table has its TableInfo").write().materialized_view_base =
         Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewBaseInfo { mlog_id: 9, ..Default::default() }));
     assert_eq!(
@@ -1263,7 +1175,7 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     );
     // A heap table (no integer primary key, no common handle) also reads
     // `_tidb_rowid`.
-    let mut heap = Harness::new();
+    let mut heap = Harness::new(catalog());
     heap.catalog.tables[0].set_pk_is_handle(false);
     heap.catalog.tables[0].columns[0]
         .info
@@ -1283,7 +1195,7 @@ fn multi_table_delete_lays_out_each_target_in_the_pruned_read() {
     // its columns and handle sit in a row of the pruned read.
     let build = |targets: &str, has_fk: bool| {
         let sql = format!("DELETE {targets} FROM t AS t1, t AS t2");
-        let (root, _) = build_dml(&Harness::new(), &sql, false, has_fk)
+        let (root, _) = build_dml(&Harness::new(catalog()), &sql, false, has_fk)
             .unwrap_or_else(|error| panic!("should build: {}", error.message()));
         (read_width(&root), root.tbl_col_pos_infos.clone())
     };
@@ -1308,7 +1220,7 @@ fn update_lowers_every_assignment_over_the_read_not_only_those_with_subqueries()
     // Go `buildUpdateLists` rewrites each SET expression against the frozen
     // UPDATE input, so `SET b = c + 1` is a planner expression over the read's
     // row as every other SET expression is, after the read is built.
-    let (root, _) = build_dml(&Harness::new(), "UPDATE t SET c = c + 1, b = b * 2 WHERE a = 1", false, false)
+    let (root, _) = build_dml(&Harness::new(catalog()), "UPDATE t SET c = c + 1, b = b * 2 WHERE a = 1", false, false)
         .unwrap_or_else(|error| panic!("should build: {}", error.message()));
     assert_eq!(root.update_assigns.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
     let expressions = &root.update_expressions;
@@ -1326,7 +1238,7 @@ fn build_ordered_list_rewrites_over_the_point_plan() {
     // own schema (the table's columns in order) and cast to its target column,
     // a bare DEFAULT is the assigned column's. The point plan names no
     // `_tidb_rowid`, assigned or read.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let (plan, _) = harness.builder().build_select(&parse_select("SELECT * FROM t")).unwrap();
     let mut schema = plan.schema().unwrap().clone();
     let mut names = plan.output_names().to_vec();
@@ -1364,7 +1276,7 @@ fn multi_table_delete_targets_resolve_as_collect_table_name_does() {
     // Go `buildDelete` over `collectTableName`: a target names a source by its
     // alias, or `schema.table` when the source has none; only a base table is
     // updatable.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let resolve = |sql: &str| {
         let statement = tidb_parser::parse(sql).expect("the DELETE parses");
         let Stmt::Dml(dml) = statement else {
@@ -1411,7 +1323,7 @@ fn multi_table_delete_targets_resolve_as_collect_table_name_does() {
 fn update_set_columns_resolve_to_the_updatable_base_tables() {
     // Go `buildUpdateLists`: each SET column is found among the read's output
     // names and its source must be a base table of the outer FROM.
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let resolve = |sql: &str| {
         let (root, _) = build_dml(&harness, sql, false, false)?;
         Ok::<_, PlanError>(root.update_assigns.iter().map(|assign| (assign.table, assign.column)).collect::<Vec<_>>())
@@ -1441,7 +1353,7 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
     // only the columns the SET expressions read from the others;
     // `buildUpdateTblColPosInfos` says where each updated table's row sits.
     use tidb_planner_core_operator_physicalop::UpdateAssign;
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let build = |sql: &str| {
         let (root, _) = build_dml(&harness, sql, false, false)?;
         Ok::<_, PlanError>((
@@ -1485,7 +1397,7 @@ fn write_visits_follow_the_targets_the_builder_resolved() {
     // subquery is visited after it; `buildDelete` appends `DeletePriv` per
     // target with the `ErrTableaccessDenied` authErr.
     use super::visit_info::VisitAuthError;
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let visits = |sql: &str| {
         build_dml(&harness, sql, false, false)
             .unwrap_or_else(|error| panic!("{sql} should build: {}", error.message()))
@@ -1547,7 +1459,7 @@ fn insert_values_are_expressions_over_the_target() {
         let values = builder.build_values_list_of_insert(&insert, &target)?;
         Ok::<_, tidb_planner_core_base::PlanError>((target, values))
     };
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let (target, values) = build(&harness, "INSERT INTO t (c, a) VALUES (1 + 1, DEFAULT), (3, 4)").unwrap();
     assert_eq!(target.offsets, vec![2, 0]);
     assert_eq!(values.lists.len(), 2);
@@ -1562,7 +1474,7 @@ fn insert_values_are_expressions_over_the_target() {
     let error = build(&harness, "INSERT INTO t (nope) VALUES (1)").err().unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
-    let generated = Harness::new();
+    let generated = Harness::new(catalog());
     generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
     let (_, values) = build(&generated, "INSERT INTO t VALUES (1, 2, DEFAULT)").unwrap();
     assert!(values.lists[0][2].is_none(), "a generated column's own DEFAULT");
@@ -1605,7 +1517,7 @@ fn insert_on_duplicate_assignments_resolve_over_schema4_on_duplicate() {
         let target = builder.resolve_insert_target(&insert)?;
         builder.resolve_on_duplicate(&insert, &target, None)
     };
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let assigns = build(
         &harness,
         "INSERT INTO t VALUES (1, 2, 3) ON DUPLICATE KEY UPDATE b = b + VALUES(c), c = DEFAULT",
@@ -1628,7 +1540,7 @@ fn insert_on_duplicate_assignments_resolve_over_schema4_on_duplicate() {
     .unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
-    let generated = Harness::new();
+    let generated = Harness::new(catalog());
     generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
     let assigns = build(
         &generated,
@@ -1660,7 +1572,7 @@ fn single_table_update_assignments_resolve_to_table_columns() {
             root.update_expressions.iter().map(Option::is_some).collect::<Vec<_>>(),
         ))
     };
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     assert_eq!(resolve(&harness, "UPDATE t SET c = DEFAULT, b = 1", false).unwrap(), (vec![2, 1], vec![true, true]));
     assert_eq!(resolve(&harness, "UPDATE t AS x SET x.b = 1", false).unwrap().0, vec![1]);
     let error = resolve(&harness, "UPDATE t AS x SET t.b = 1", false).err().unwrap();
@@ -1668,7 +1580,7 @@ fn single_table_update_assignments_resolve_to_table_columns() {
     let error = resolve(&harness, "UPDATE t SET nope = 1", false).err().unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
-    let generated = Harness::new();
+    let generated = Harness::new(catalog());
     generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
     assert_eq!(
         resolve(&generated, "UPDATE t SET c = DEFAULT", false).unwrap(),
@@ -1681,7 +1593,7 @@ fn single_table_update_assignments_resolve_to_table_columns() {
         "The value specified for generated column 'c' in table 't' is not allowed."
     );
 
-    let mut heap = Harness::new();
+    let mut heap = Harness::new(catalog());
     heap.catalog.tables[0].set_pk_is_handle(false);
     let error = resolve(&heap, "UPDATE t SET _tidb_rowid = 1", false).err().unwrap();
     assert_eq!(
@@ -1705,7 +1617,7 @@ fn insert_on_duplicate_columns_follow_the_resolved_assignments() {
         };
         insert
     };
-    let generated = Harness::new();
+    let generated = Harness::new(catalog());
     generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
     let insert = parse("INSERT INTO t VALUES (1, 2, DEFAULT) ON DUPLICATE KEY UPDATE C = DEFAULT, b = 1");
     let builder = generated.builder();
@@ -1721,7 +1633,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
     // Go `resolveGeneratedColumns`: each generated column's expression is
     // rewritten over the table's own schema, so its columns index the stored
     // row; a column that is not generated has none.
-    let mut generated = Harness::new();
+    let mut generated = Harness::new(catalog());
     let expression = {
         let select = parse_select("SELECT a + b");
         match select.fields.iter().next() {
@@ -1763,7 +1675,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
     indexes.sort_unstable();
     assert_eq!(indexes, vec![0, 1], "`a + b` reads the stored row's first two columns");
 
-    let plain = Harness::new();
+    let plain = Harness::new(catalog());
     let mut builder = plain.builder();
     let target = builder.resolve_insert_target(&insert).unwrap();
     assert!(builder.resolve_generated_columns(&target).unwrap().is_empty());
@@ -1777,7 +1689,7 @@ fn test_get_insert_col_expr_deep_copies_value_expr_field_type() {
     use tidb_datatype::Datum;
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
-    let harness = Harness::new();
+    let harness = Harness::new(catalog());
     let Stmt::Dml(dml) = tidb_parser::parse("insert into t(a) values (1)").unwrap() else {
         panic!("INSERT");
     };

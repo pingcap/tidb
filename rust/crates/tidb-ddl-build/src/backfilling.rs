@@ -114,6 +114,7 @@ pub(crate) fn iterate_snapshot_keys<R>(
         batch.read_bytes += (key.len() + iter.value().len()) as u64;
         let record = read(&key, iter.value())?;
         records.push((key, record));
+        // Go `kv.NextUntil(it, util.RowKeyPrefixFilter(it.Key()))`: a row is one key.
         iter.next()?;
     }
     iter.close();

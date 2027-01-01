@@ -450,32 +450,6 @@ mod vector_result_type_tests {
 mod info_source_tests {
 
     use super::*;
-    use crate::Columns;
-
-    struct LastInsertColumns(crate::test_identity::TestSession);
-
-    impl LastInsertColumns {
-        fn new(previous: u64) -> Self {
-            Self(crate::test_identity::TestSession { prev_last_insert_id: previous, ..Default::default() })
-        }
-
-        fn published(&self) -> Option<u64> {
-            *self.0.last_insert_id.lock().unwrap()
-        }
-    }
-
-    impl Columns for LastInsertColumns {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn get_optional_prop_provider(
-            &self,
-            key: tidb_exprctx::OptionalEvalPropKey,
-        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            self.0.props().get(key)
-        }
-    }
 
     /// Go `TestLastInsertID`: both arities' wire metadata and the complete
     /// source value matrix, including float rounding and two's-complement
@@ -504,23 +478,23 @@ mod info_source_tests {
             (1, vec![], 1, None),
             (u64::MAX, vec![], u64::MAX, None),
         ] {
-            let ctx = LastInsertColumns::new(previous);
+            let session = crate::test_identity::TestSession { prev_last_insert_id: previous, ..Default::default() };
             assert_eq!(
-                crate::tests::eval_builtin_func("LAST_INSERT_ID", &args, &ctx)
+                crate::tests::eval_builtin_func("LAST_INSERT_ID", &args, &session.context())
                     .expect("LAST_INSERT_ID must be dispatched")
                     .expect("source row must evaluate"),
                 Datum::UInt(expected)
             );
-            assert_eq!(ctx.published(), published);
+            assert_eq!(*session.last_insert_id.lock().unwrap(), published);
         }
     }
 }
 
 #[cfg(test)]
-mod concat_flen_tests {
+pub(crate) mod concat_flen_tests {
     use super::*;
 
-    fn arg(code: FieldTypeCode, flen: i64, decimal: i64) -> Expression {
+    pub(crate) fn arg(code: FieldTypeCode, flen: i64, decimal: i64) -> Expression {
         let mut ft = FieldType::new(code);
         ft.set_flen(flen);
         ft.set_decimal(decimal);
@@ -665,16 +639,10 @@ mod concat_flen_tests {
 /// not pass.
 #[cfg(test)]
 mod go_string_flen_tests {
+    use super::concat_flen_tests::arg;
     use super::*;
 
     const UNSPECIFIED: i64 = tidb_datatype::UNSPECIFIED_LENGTH;
-
-    fn typed(code: FieldTypeCode, flen: i64, decimal: i64) -> Expression {
-        let mut ft = FieldType::new(code);
-        ft.set_flen(flen);
-        ft.set_decimal(decimal);
-        Expression::Constant(Constant::new(Datum::Null, ft))
-    }
 
     fn literal(value: Datum, code: FieldTypeCode, flen: i64) -> Expression {
         let mut ft = FieldType::new(code);
@@ -685,43 +653,43 @@ mod go_string_flen_tests {
 
     /// `c_char char(20)`.
     fn c_char() -> Expression {
-        typed(FieldTypeCode::String, 20, UNSPECIFIED)
+        arg(FieldTypeCode::String, 20, UNSPECIFIED)
     }
     /// `c_binary binary(20)`.
     fn c_binary() -> Expression {
-        typed(FieldTypeCode::String, 20, UNSPECIFIED)
+        arg(FieldTypeCode::String, 20, UNSPECIFIED)
     }
     /// `c_int_d int`.
     fn c_int_d() -> Expression {
-        typed(FieldTypeCode::Long, 11, 0)
+        arg(FieldTypeCode::Long, 11, 0)
     }
     /// `c_double_d double`.
     fn c_double_d() -> Expression {
-        typed(FieldTypeCode::Double, UNSPECIFIED, UNSPECIFIED)
+        arg(FieldTypeCode::Double, UNSPECIFIED, UNSPECIFIED)
     }
     /// `c_float_d float`.
     fn c_float_d() -> Expression {
-        typed(FieldTypeCode::Float, UNSPECIFIED, UNSPECIFIED)
+        arg(FieldTypeCode::Float, UNSPECIFIED, UNSPECIFIED)
     }
     /// `c_decimal decimal(6, 3)`.
     fn c_decimal() -> Expression {
-        typed(FieldTypeCode::NewDecimal, 6, 3)
+        arg(FieldTypeCode::NewDecimal, 6, 3)
     }
     /// `c_text_d text`.
     fn c_text_d() -> Expression {
-        typed(FieldTypeCode::Blob, 65535, UNSPECIFIED)
+        arg(FieldTypeCode::Blob, 65535, UNSPECIFIED)
     }
     /// `c_datetime datetime(2)`.
     fn c_datetime() -> Expression {
-        typed(FieldTypeCode::Datetime, UNSPECIFIED, 2)
+        arg(FieldTypeCode::Datetime, UNSPECIFIED, 2)
     }
     /// `c_set set('a', 'b', 'c')`.
     fn c_set() -> Expression {
-        typed(FieldTypeCode::Set, 5, UNSPECIFIED)
+        arg(FieldTypeCode::Set, 5, UNSPECIFIED)
     }
     /// `c_enum enum('a', 'b', 'c')`.
     fn c_enum() -> Expression {
-        typed(FieldTypeCode::Enum, 1, UNSPECIFIED)
+        arg(FieldTypeCode::Enum, 1, UNSPECIFIED)
     }
 
     #[track_caller]
@@ -787,13 +755,13 @@ mod go_string_flen_tests {
         // `index i((lower(mediumtext_col)))` a 3757 rather than an accept.
         assert_go(
             "lower",
-            &[typed(FieldTypeCode::MediumBlob, 16_777_215, UNSPECIFIED)],
+            &[arg(FieldTypeCode::MediumBlob, 16_777_215, UNSPECIFIED)],
             FieldTypeCode::MediumBlob,
             16_777_215,
         );
         assert_go(
             "lower",
-            &[typed(
+            &[arg(
                 FieldTypeCode::LongBlob,
                 MaxLongBlobWidth,
                 UNSPECIFIED,
@@ -805,7 +773,7 @@ mod go_string_flen_tests {
         // third refusal (3761).
         assert_go(
             "lower",
-            &[typed(FieldTypeCode::Varchar, 0, UNSPECIFIED)],
+            &[arg(FieldTypeCode::Varchar, 0, UNSPECIFIED)],
             FieldTypeCode::VarString,
             0,
         );
@@ -819,7 +787,7 @@ mod go_string_flen_tests {
     #[test]
     fn the_promotion_thresholds_are_inclusive() {
         let at = |flen: i64| {
-            builtin_return_type("lower", &[typed(FieldTypeCode::Varchar, flen, UNSPECIFIED)])
+            builtin_return_type("lower", &[arg(FieldTypeCode::Varchar, flen, UNSPECIFIED)])
                 .unwrap()
                 .code()
         };
@@ -907,8 +875,8 @@ mod go_string_flen_tests {
             "replace",
             &[
                 c_char(),
-                typed(FieldTypeCode::Varchar, 2, UNSPECIFIED),
-                typed(FieldTypeCode::Varchar, 5, UNSPECIFIED),
+                arg(FieldTypeCode::Varchar, 2, UNSPECIFIED),
+                arg(FieldTypeCode::Varchar, 5, UNSPECIFIED),
             ],
             FieldTypeCode::VarString,
             50,
@@ -978,7 +946,7 @@ mod go_string_flen_tests {
             &[
                 c_int_d(),
                 c_char(),
-                typed(FieldTypeCode::Varchar, UNSPECIFIED, UNSPECIFIED),
+                arg(FieldTypeCode::Varchar, UNSPECIFIED, UNSPECIFIED),
             ],
             FieldTypeCode::VarString,
             UNSPECIFIED,

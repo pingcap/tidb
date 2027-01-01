@@ -51,17 +51,19 @@ pub struct TestKit {
     prepared: Vec<Option<crate::domain::session_api::PreparedGeneral>>,
 }
 
-/// Go `require.Eventually(cond, 5*time.Second, 10*time.Millisecond)`.
-#[track_caller]
-pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !condition() {
-        assert!(std::time::Instant::now() < deadline, "condition never satisfied: {what}");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 impl TestKit {
+    /// Go `ddl.GetHistoryJobByID`.
+    pub fn get_history_job_by_id(&mut self, job_id: i64) -> tidb_model::Job {
+        let hex = self
+            .must_query(&format!("select hex(job_meta) from mysql.tidb_ddl_history where job_id = {job_id}"))
+            .rows()[0][0]
+            .clone();
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let mut job = tidb_model::Job::default();
+        job.decode(&bytes).unwrap();
+        job
+    }
+
     /// Go `testkit.CreateMockStore(t)` + `testkit.NewTestKit(t, store)` +
     /// `tk.MustExec("use test")`, the prologue nearly every Go test opens
     /// with.
@@ -367,10 +369,10 @@ impl TestKit {
     /// most five seconds.
     #[track_caller]
     pub fn eventually_must_query_and_check(&mut self, sql: &str, expected: &[&str]) {
-        eventually(sql, || {
+        tidb_goruntime::testify::eventuallyf(|| {
             let got: Vec<String> = self.must_query(sql).rows.iter().map(|row| row.join(" ")).collect();
             got == expected
-        });
+        }, std::time::Duration::from_secs(5), std::time::Duration::from_millis(10), sql);
     }
 
     /// Go `tk.MustQueryWithContext(ctx, sql)` with a ctx carrying
@@ -570,6 +572,18 @@ impl TestKit {
     }
 }
 
+/// The answer of a `mysql_native_password` client to `salt`.
+#[must_use]
+pub fn scramble(password: &[u8], salt: &[u8]) -> [u8; 20] {
+    let stage_one = tidb_parser::auth::sha1_hash(password);
+    let stage_two = tidb_parser::auth::sha1_hash(&stage_one);
+    let mut response = tidb_parser::auth::sha1_hash(&[salt, &stage_two].concat());
+    for (byte, stage_one) in response.iter_mut().zip(stage_one) {
+        *byte ^= stage_one;
+    }
+    response
+}
+
 /// Go `testkit.Result`: a query's rows rendered as Go's
 /// `session.ResultSetToStringSlice` renders them (`Datum.ToString`, NULL as
 /// `<nil>`).
@@ -676,6 +690,12 @@ impl TkResult {
     #[must_use]
     pub fn rows(&self) -> &[Vec<String>] {
         &self.rows
+    }
+
+    /// Go `testdata.ConvertRowsToStrings`, a line for each row.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.rows.iter().map(|row| row.join(" ")).collect::<Vec<_>>().join("\n")
     }
 
     /// Go `res.CheckAt(cols, expected)`.
@@ -982,4 +1002,58 @@ pub fn integrationtest_stats_fixture(name: &str) -> std::path::PathBuf {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/integrationtest");
     ensure_stats_fixtures_unzipped(&dir);
     dir.join("s").join(name)
+}
+
+/// Go `ChangeGCSafePoint`.
+pub fn change_gc_safe_point(tk: &mut TestKit, at: chrono::DateTime<chrono::Local>, enable: &str, life_time: &str) {
+    let last_safe_point = at.format("%Y%m%d-%H:%M:%S %z").to_string();
+    for (name, value) in [
+        ("tikv_gc_safe_point", last_safe_point.as_str()),
+        ("tikv_gc_enable", enable),
+        ("tikv_gc_life_time", life_time),
+    ] {
+        tk.must_exec(&format!(
+            "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('{name}', '{value}', '') \
+             ON DUPLICATE KEY UPDATE variable_value = '{value}'"
+        ));
+    }
+}
+
+/// Go `tb.Meta()` of `db.table` in the latest schema.
+pub fn table_meta(tk: &TestKit, db: &str, table: &str) -> tidb_model::TableInfo {
+    match tk.get_table_by_name(db, table) {
+        TableEntry::Kv(table) => table.meta().read().clone(),
+        other => panic!("{db}.{table} is not a stored table: {other:?}"),
+    }
+}
+
+/// Go `TempDisableEmulatorGC`: the emulator restored on drop.
+pub struct TempDisableEmulatorGc(bool);
+
+impl TempDisableEmulatorGc {
+    /// Turns the emulator off until the value is dropped.
+    pub fn new() -> Self {
+        let origin = tidb_ddl_util::is_emulator_gc_enable();
+        tidb_ddl_util::emulator_gc_disable();
+        Self(origin)
+    }
+}
+
+impl Drop for TempDisableEmulatorGc {
+    fn drop(&mut self) {
+        if self.0 {
+            tidb_ddl_util::emulator_gc_enable();
+        } else {
+            tidb_ddl_util::emulator_gc_disable();
+        }
+    }
+}
+
+/// Go `affinityPolicies`: the balance policy of each group in PD, or
+/// "missing" for a group PD does not have.
+pub fn affinity_policies(ids: &[String]) -> Vec<String> {
+    let groups = tidb_domain_affinity::get_groups(ids).unwrap();
+    ids.iter()
+        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.balance_policy.clone()))
+        .collect()
 }

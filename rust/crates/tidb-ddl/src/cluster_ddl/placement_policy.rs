@@ -21,7 +21,7 @@
 //! `onDropPlacementPolicy` takes it through write-only and delete-only.
 
 use super::add_index::action_step;
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
@@ -154,7 +154,7 @@ fn build_policy_info(
     })
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `checkIgnorePlacementDDL`: under `tidb_placement_mode = 'IGNORE'` a
     /// placement statement changes nothing and notes so.
     pub(super) fn check_ignore_placement_ddl(&self) -> bool {

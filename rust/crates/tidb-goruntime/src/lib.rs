@@ -46,6 +46,9 @@ pub mod huge_text;
 pub mod proc;
 pub mod sync;
 pub mod tenant;
+
+#[cfg(any(test, feature = "testify"))]
+pub mod testify;
 pub mod deferred_drop;
 mod block_profile;
 mod cgroup;

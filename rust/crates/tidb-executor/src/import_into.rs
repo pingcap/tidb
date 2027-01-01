@@ -455,9 +455,10 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
         // Go `CreateSession(userSctx)`: the prechecks read the system tables
         // with an internal session.
         let etcd = store.etcd().map_err(other)?;
+        let changefeed_scope = store.changefeed_scope().map_err(other)?;
         with_task_manager_session(|se| {
             let conn = se.sql_executor();
-            let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
+            let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref(), changefeed_scope: changefeed_scope.as_ref() };
             if use_async_prepare {
                 controller.check_requirements_before_init_data_files(ctx, &pre)?;
             } else {
@@ -496,13 +497,13 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
         // Go `CreateSession(userSctx)`: the prechecks and `InitTiKVConfigs`
         // run on an internal session; Go `store.NewEtcdCli` answers no client
         // for a store without one.
-        let etcd = match tidb_dxf_importinto::import_store() {
-            Ok(store) => store.etcd().map_err(other)?,
-            Err(_) => None,
+        let (etcd, changefeed_scope) = match tidb_dxf_importinto::import_store() {
+            Ok(store) => (store.etcd().map_err(other)?, store.changefeed_scope().map_err(other)?),
+            Err(_) => (None, None),
         };
         with_task_manager_session(|se| {
             let conn = se.sql_executor();
-            let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
+            let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref(), changefeed_scope: changefeed_scope.as_ref() };
             controller.check_requirements(ctx, &pre)?;
             controller.plan.is_raft_kv2 =
                 tidb_ddl_util::is_raft_kv2(ctx, conn.as_ref()).map_err(other)?;

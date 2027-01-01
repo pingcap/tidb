@@ -64,12 +64,12 @@ fn verbose_warn(message: &str, fields: &[Field]) {
 
 /// Go `Handle`: the entry point of the workload-based learning tasks.
 pub struct Handle {
-    sys_session_pool: Arc<dyn SessionPool>,
+    sys_session_pool: Arc<SessionPool>,
 }
 
 impl Handle {
     /// Go `NewWorkloadLearningHandle`.
-    pub fn new(pool: Arc<dyn SessionPool>) -> Self {
+    pub fn new(pool: Arc<SessionPool>) -> Self {
         Self {
             sys_session_pool: pool,
         }
@@ -99,7 +99,7 @@ impl Handle {
         let end_time = Local::now().naive_local();
         let start_time = end_time - Days::new(7);
         let mut result = None;
-        let outcome = self.sys_session_pool.with_session(&mut |session| {
+        let outcome: Result<(), String> = self.sys_session_pool.call_or_destroy(|session| {
             // Go's deferred Put/Destroy reads the function's `err`: only the
             // snapshot lookups and the history query assign it.
             let start_snapshot_id = find_closest_snapshot_id_by_time(session, start_time).map_err(|error| {
@@ -209,7 +209,7 @@ impl Handle {
         _start_time: NaiveDateTime,
         _end_time: NaiveDateTime,
     ) {
-        let outcome = self.sys_session_pool.with_session(&mut |session| {
+        let outcome: Result<(), String> = self.sys_session_pool.call_or_destroy(|session| {
             // Go's deferred Put/Destroy reads the function's `err`: the new
             // transaction, its start timestamp and the commit assign it.
             session.new_txn().map_err(|error| {

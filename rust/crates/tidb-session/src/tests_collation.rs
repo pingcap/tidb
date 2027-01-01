@@ -8,7 +8,7 @@
 //! collation, and the exact 1267/1271/1253 error texts.
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text};
 use crate::*;
 
 /// The fixture the capture used: the same four values in a
@@ -32,11 +32,6 @@ fn collation_session() -> Session {
 
 fn one(session: &mut Session, sql: &str) -> String {
     row_text(session.run(sql))[0][0].clone()
-}
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).unwrap_err().to_mysql_error();
-    (error.code, error.message)
 }
 
 /// Go `FoldConstant` copies an expression's coercibility onto the replacement

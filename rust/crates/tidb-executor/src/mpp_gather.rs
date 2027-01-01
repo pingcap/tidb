@@ -24,7 +24,7 @@ use tidb_datatype::FieldType;
 use tidb_distsql::mpp_result_metadata;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::schema::Schema;
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader};
 use tidb_kv::{KeyRange, MppClient, MppQueryId, QueryResponseError};
@@ -53,7 +53,7 @@ pub(crate) fn collect_plan_ids(plan: &PhysicalPlan, ids: &mut Vec<isize>) {
 
 /// Go `MPPGather`.
 pub struct MppGather {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     ctx: crate::StmtContext,
     /// Go `is`.
     is: tidb_infoschema::SessionExtendedInfoSchema,
@@ -146,7 +146,7 @@ impl MppGather {
     /// # Errors
     /// The store has no MPP client, or the gather's shape is refused.
     pub fn build(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         ctx: &crate::StmtContext,
         is: &tidb_infoschema::SessionExtendedInfoSchema,
         v: &PhysicalTableReader,
@@ -411,23 +411,7 @@ impl Executor for MppGather {
         }
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

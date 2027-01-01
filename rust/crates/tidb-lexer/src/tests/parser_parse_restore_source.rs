@@ -29,16 +29,9 @@
 //! Parse/restore/AST-shape checks live with their owning crates and are
 //! deliberately not represented here.
 
+use crate::tests::lexer_source::tokens;
 use super::*;
 use tidb_parser_tidb::{can_parse_feature, FEATURE_ID_RESOURCE_GROUP, FEATURE_ID_TTL};
-
-fn tokens(sql: &str) -> Vec<Token> {
-    Lexer::new(sql)
-        .tokenize()
-        .into_iter()
-        .filter(|token| token.kind != TokenKind::Eof)
-        .collect()
-}
 
 fn first_kind(sql: &str) -> TokenKind {
     Lexer::new(sql).next_token().kind

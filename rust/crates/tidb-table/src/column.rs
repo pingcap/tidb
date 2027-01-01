@@ -68,7 +68,7 @@ impl Column {
     /// Go `Column.GeneratedExpr`: the parsed generation expression.
     #[must_use]
     pub fn generated_expr(&self) -> Option<&tidb_ast::Expr> {
-        self.generated.as_ref().map(|generated| &generated.source)
+        self.generated.as_ref().map(|generated| &generated.expression.source)
     }
 }
 
@@ -470,15 +470,7 @@ fn cast_contextual_value(
     force_ignore: bool,
     flags: tidb_datatype::ConversionFlags,
 ) -> Result<Datum, CastError> {
-    use tidb_terror::TerrorError;
-    #[derive(Default)]
-    struct Warnings(std::cell::RefCell<Vec<TerrorError>>);
-    impl tidb_context::ConversionWarningAppender for Warnings {
-        fn append_conversion_warning(&self, warning: TerrorError) {
-            self.0.borrow_mut().push(warning);
-        }
-    }
-    let warnings = Warnings::default();
+    let warnings = tidb_context::StaticWarnHandler::default();
     let zone = ctx.session_zone();
     let context = tidb_datatype::ConversionContext::new(
         flags,
@@ -492,9 +484,9 @@ fn cast_contextual_value(
     };
     // Conversion stages may emit several warnings before the final error.
     // Preserve their order and let the caller complete their text.
-    for warning in warnings.0.into_inner() {
+    for warning in warnings.into_warnings() {
         let reported =
-            completion.complete_warning(warning.to_sql_error(), warning_source, field, column, row);
+            completion.complete_warning(warning.err.to_sql_error(), warning_source, field, column, row);
         ctx.append_sql_warn(tidb_context::SqlWarn::of_error(tidb_context::WarningLevel::Warning, &reported));
     }
     let converted = match result {
@@ -834,5 +826,19 @@ pub fn json_write_error(error: &tidb_datatype::DatumValueError) -> Option<tidb_e
         }
         _ => None,
     }
+}
+
+/// A public column of the newest version, as `CREATE TABLE` leaves it.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn public_column_for_test(id: i64, name: &str, field_type: tidb_datatype::FieldType) -> Column {
+    Column::new(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+        id,
+        name: tidb_ast::CiString::new(name),
+        field_type,
+        version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+        state: tidb_model::SchemaState::PUBLIC,
+        ..tidb_model::ColumnInfo::default()
+    }))
 }
 

@@ -56,8 +56,8 @@ pub fn run_insert_stmt(
     run_insert_stmt_with_physical(insert, catalog, current_db, ctx, None, None)
 }
 
-/// Go `Compiler.Compile` for an INSERT: `buildInsert`'s target resolution,
-/// then `planner.Optimize`; the plan [`run_insert_stmt_with_physical`]
+/// Go `Compiler.Compile` for an INSERT: `planner.Optimize`, then what
+/// `initInsertColumns` refuses as the executor is built; the plan [`run_insert_stmt_with_physical`]
 /// executes.
 ///
 /// # Errors
@@ -69,10 +69,10 @@ pub fn compile_insert_plan(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
     let region = super::start_optimize_region();
     let (physical, _) = super::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
     region.end();
+    let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
     // Go's `Insert` plan keeps its `Columns`: the execution reads the target
     // resolved here.
     layout.keep_in(&dml_root(&physical, "Insert")?.exec_memo);
@@ -241,61 +241,6 @@ fn build_dml_visit_info(
     Ok(visits)
 }
 
-/// Go `buildSelectPlanOfInsert`: once the select's width matches the target's,
-/// a generated column among the targets is refused. The order is Go's own --
-/// `insert into t (b) select * from t` over a generated `b` is a count error,
-/// `insert into t select * from t` the generated-column one.
-fn refuse_generated_insert_select_targets(layout: &InsertTargetLayout) -> Result<(), DriverError> {
-    for &offset in &layout.target_offsets {
-        if layout.generated_targets[offset] {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[
-                    (layout.column_list[offset].0.clone()).into(),
-                    layout.table_name.clone().into(),
-                ]),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Go's `buildInsert` checks the target and the width of every row before it
-/// plans anything, so `EXPLAIN INSERT` refuses what the statement would. The
-/// executor's own check lives in `execute_insert`, after the source ran.
-pub(crate) fn validate_insert_for_explain(
-    insert: &tidb_ast::InsertStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-    select_width: Option<usize>,
-) -> Result<(), DriverError> {
-    let layout = resolve_insert_target(insert, catalog, current_db, ctx)?;
-    let target_width = layout.target_offsets.len();
-    if insert.source.is_some() {
-        if select_width.is_some_and(|width| width != target_width) {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_WRONG_VALUE_COUNT_ON_ROW
-                    .gen_with_stack_by_args(&[1.into()]),
-            ));
-        }
-        return refuse_generated_insert_select_targets(&layout);
-    }
-    let names_a_column = insert.set_syntax || !insert.columns.is_empty();
-    let mut previous_width = target_width;
-    for (index, values) in insert.rows.iter().enumerate() {
-        let width = values.len();
-        let expected = if index == 0 { target_width } else { previous_width };
-        if (index > 0 || names_a_column || width > 0) && width != expected {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_WRONG_VALUE_COUNT_ON_ROW
-                    .gen_with_stack_by_args(&[(index + 1).into()]),
-            ));
-        }
-        previous_width = width;
-    }
-    Ok(())
-}
-
 /// What `buildInsert` plans besides the source: each VALUES list as the
 /// planner's expressions, the ON DUPLICATE KEY UPDATE assignments, and how many
 /// of an `INSERT ... SELECT`'s outputs fill the insert.
@@ -344,7 +289,7 @@ fn run_insert_exec(
     };
     let mlogs = MLogTables::wrap(
         catalog,
-        [(layout.database.as_str(), layout.table_name.as_str())],
+        [(layout.target.database.as_str(), layout.target.table.as_str())],
         if insert.replace { MLogSourceStmt::Replace } else { MLogSourceStmt::Insert },
     )?;
     let fk =

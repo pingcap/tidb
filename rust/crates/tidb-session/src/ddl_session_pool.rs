@@ -143,19 +143,14 @@ impl NodeDdlSessionPool {
             Arc::new(tidb_ddl_systable::MinJobIdRefresher::new()),
             worker_pool.clone(), Arc::clone(&row_ids),
         ));
+        crate::domain::new_domain::register_switch_mdl(&ddl, &globals);
         let domain = Domain::new(
             Arc::new(RealClusterTransactions::new(opener.clone(), timeout)), Arc::clone(&ddl) as _,
-            Arc::new(tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
-                privileges.clone(), None,
-            )),
-            Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
-                Arc::new(opener.clone()), globals.clone(), None, worker_pool.clone(),
-            )),
             catalog, privileges, globals.clone(), Arc::clone(&stats), row_ids,
             crate::domain::cluster_session_node::open_pool_session,
         ).with_schema_validator(schema_validator)
         .with_kv_client(opener.copr_store().get_client()).shared();
-        tidb_domain_core::cluster_sysvar_seam::bind_sys_session_pool(&globals, &domain.advanced_sys_session_pool());
+        tidb_domain_core::sysvar_cache::bind_sys_session_pool(&globals, &domain.advanced_sys_session_pool());
         crate::domain::cluster_session_node::NodeServices::new(Arc::new(
             tidb_executor::cluster_analyze_seam::RealClusterAnalyze::new(
                 Arc::new(opener), stats, timeout, std::time::Duration::ZERO,

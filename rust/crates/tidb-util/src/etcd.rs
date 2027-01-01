@@ -39,45 +39,10 @@ const RETRY_CONN_WAIT: Duration = Duration::from_millis(500);
 /// client (`pkg/store/etcd.go`), and one second.
 const FIRST_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// The lease calls a [`Session`] makes of `clientv3.Client`.
-pub trait LeaseClient: Send + Sync + 'static {
-    /// `Lease.Grant`, answering the lease.
-    fn lease_grant(&self, ttl: i64) -> Result<i64, String>;
-    /// One request of `Lease.KeepAlive`, answering the TTL in seconds: zero
-    /// once the server no longer has the lease.
-    fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String>;
-    /// `Lease.Revoke`.
-    fn lease_revoke(&self, lease: i64) -> Result<(), String>;
-    /// `Lease.KeepAliveOnce`.
-    fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
-        match self.lease_keep_alive_ttl(lease)? {
-            0 => Err("etcdserver: requested lease not found".to_owned()),
-            _ => Ok(()),
-        }
-    }
-}
-
-impl LeaseClient for EtcdClient {
-    fn lease_grant(&self, ttl: i64) -> Result<i64, String> {
-        EtcdClient::lease_grant(self, ttl).map(|(lease, _)| lease).map_err(|error| error.to_string())
-    }
-
-    fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
-        match self.lease_keep_alive_once(lease) {
-            Err(EtcdError::LeaseExpired) => Ok(0),
-            other => other.map_err(|error| error.to_string()),
-        }
-    }
-
-    fn lease_revoke(&self, lease: i64) -> Result<(), String> {
-        EtcdClient::lease_revoke(self, lease).map_err(|error| error.to_string())
-    }
-}
-
 /// `concurrency.Session`: a lease kept alive until the context ends, the
 /// session is orphaned or closed, or the server no longer has the lease.
 pub struct Session {
-    client: Arc<dyn LeaseClient>,
+    client: Arc<EtcdClient>,
     lease: i64,
     /// Ends with the keepalive.
     context: Context,
@@ -86,17 +51,17 @@ pub struct Session {
 
 impl Session {
     /// `concurrency.NewSession(client, WithTTL(ttl), WithContext(ctx))`.
-    pub fn new(ctx: &Context, client: Arc<dyn LeaseClient>, ttl: i64) -> Result<Self, String> {
+    pub fn new(ctx: &Context, client: Arc<EtcdClient>, ttl: i64) -> Result<Self, String> {
         if let Some(error) = ctx.err() {
             return Err(error.to_string());
         }
-        let lease = client.lease_grant(ttl)?;
+        let (lease, _) = client.lease_grant(ttl)?;
         let (context, cancel) = Context::with_cancel(ctx);
         let (keeper_client, keeper_context, keeper_cancel) = (Arc::clone(&client), context.clone(), cancel.clone());
         tidb_goruntime::go::Builder::new()
             .name("etcd-session".to_owned())
             .spawn(move || {
-                keep_alive(keeper_client.as_ref(), lease, &keeper_context);
+                keep_alive(&keeper_client, lease, &keeper_context);
                 keeper_cancel.cancel();
             })
             .map_err(|error| error.to_string())?;
@@ -130,7 +95,7 @@ impl Session {
     /// `Session.Close`: orphans the session and revokes its lease.
     pub fn close(&self) -> Result<(), String> {
         self.orphan();
-        self.client.lease_revoke(self.lease)
+        Ok(self.client.lease_revoke(self.lease)?)
     }
 }
 
@@ -144,15 +109,13 @@ impl Drop for Session {
 /// `recvKeepAlive` and `deadlineLoop`): a request every third of the TTL and
 /// another every `retryConnWait` while one is unanswered, until the server
 /// answers that the lease is gone or a whole TTL passes without an answer.
-fn keep_alive(client: &dyn LeaseClient, lease: i64, ctx: &Context) {
+fn keep_alive(client: &EtcdClient, lease: i64, ctx: &Context) {
     let mut deadline = Instant::now() + FIRST_KEEP_ALIVE_TIMEOUT;
     while ctx.err().is_none() {
-        let wait = match client.lease_keep_alive_ttl(lease) {
+        let wait = match client.lease_keep_alive_once(lease) {
+            Err(EtcdError::LeaseExpired) => return,
             Ok(ttl) => {
-                let Some(ttl) = u64::try_from(ttl).ok().filter(|ttl| *ttl > 0) else {
-                    return;
-                };
-                let ttl = Duration::from_secs(ttl);
+                let ttl = Duration::from_secs(ttl.unsigned_abs());
                 deadline = Instant::now() + ttl;
                 ttl / 3
             }
@@ -167,7 +130,7 @@ fn keep_alive(client: &dyn LeaseClient, lease: i64, ctx: &Context) {
 pub fn new_session(
     ctx: &Context,
     log_prefix: &str,
-    etcd_cli: &Arc<dyn LeaseClient>,
+    etcd_cli: &Arc<EtcdClient>,
     retry_cnt: u64,
     ttl: i64,
 ) -> Result<Session, String> {
@@ -181,7 +144,7 @@ pub fn new_session_with_metric_label(
     ctx: &Context,
     log_prefix: &str,
     metric_label: &str,
-    etcd_cli: &Arc<dyn LeaseClient>,
+    etcd_cli: &Arc<EtcdClient>,
     retry_cnt: u64,
     ttl: i64,
 ) -> Result<Session, String> {
@@ -237,52 +200,40 @@ fn context_done(ctx: &Context, err: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-    use tidb_goruntime::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tidb_etcd_integration::{Call, ClusterV3, Status};
+    use tidb_goruntime::testify::eventually;
 
-    #[derive(Default)]
-    struct Leases {
-        grant_failures: AtomicI64,
-        keep_alive_failures: AtomicI64,
-        keep_alives: AtomicI64,
-        expired: AtomicBool,
-        revoked: Mutex<Vec<i64>>,
+    fn session(cluster: &ClusterV3, label: &str, retry_cnt: u64) -> Result<Session, String> {
+        new_session_with_metric_label(&Context::background(), "[etcd-test] one", label, &cluster.client(), retry_cnt, 60)
     }
 
-    impl LeaseClient for Leases {
-        fn lease_grant(&self, _ttl: i64) -> Result<i64, String> {
-            if self.grant_failures.fetch_sub(1, Ordering::SeqCst) > 0 {
-                return Err("etcd is not ready".to_owned());
+    /// Fails the first `failures` requests that `counts` picks, and counts
+    /// them all.
+    fn fail_first(
+        cluster: &ClusterV3,
+        failures: usize,
+        counts: impl Fn(&Call<'_>) -> bool + Send + Sync + 'static,
+    ) -> Arc<AtomicUsize> {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        cluster.intercept(move |call, _| {
+            if counts(&call) && counter.fetch_add(1, Ordering::SeqCst) < failures {
+                return Err(Status::unavailable("etcd is not ready"));
             }
-            Ok(7)
-        }
-
-        fn lease_keep_alive_ttl(&self, _lease: i64) -> Result<i64, String> {
-            self.keep_alives.fetch_add(1, Ordering::SeqCst);
-            if self.keep_alive_failures.fetch_sub(1, Ordering::SeqCst) > 0 {
-                return Err("transport is closing".to_owned());
-            }
-            Ok(i64::from(!self.expired.load(Ordering::SeqCst)))
-        }
-
-        fn lease_revoke(&self, lease: i64) -> Result<(), String> {
-            self.revoked.lock().unwrap().push(lease);
             Ok(())
-        }
-    }
-
-    fn session(leases: &Arc<Leases>, label: &str, retry_cnt: u64) -> Result<Session, String> {
-        let client = Arc::clone(leases) as Arc<dyn LeaseClient>;
-        new_session_with_metric_label(&Context::background(), "[etcd-test] one", label, &client, retry_cnt, 1)
+        });
+        seen
     }
 
     /// Two failed grants are retried, and each attempt is observed under the
     /// metric label, not the log prefix.
     #[test]
     fn a_new_session_is_retried_and_measured() {
-        let leases = Arc::new(Leases { grant_failures: 2.into(), ..Leases::default() });
-        let created = session(&leases, "etcd-test-retry", NEW_SESSION_DEFAULT_RETRY_CNT).unwrap();
-        assert_eq!(created.lease(), 7);
+        let is_grant = |call: &Call<'_>| matches!(call, Call::LeaseGrant(_));
+        let cluster = ClusterV3::new();
+        fail_first(&cluster, 2, is_grant);
+        session(&cluster, "etcd-test-retry", NEW_SESSION_DEFAULT_RETRY_CNT).unwrap();
         let count = |result| {
             tidb_metrics::owner::NEW_SESSION_DURATION
                 .with_label_values(&["etcd-test-retry", result])
@@ -290,37 +241,41 @@ mod tests {
         };
         assert_eq!((count("err"), count("ok")), (2, 1));
 
-        let leases = Arc::new(Leases { grant_failures: 9.into(), ..Leases::default() });
-        let error = session(&leases, "etcd-test-fail", NEW_SESSION_DEFAULT_RETRY_CNT).err();
-        assert_eq!(error.as_deref(), Some("etcd is not ready"));
-        assert_eq!(leases.grant_failures.load(Ordering::SeqCst), 6);
+        let grants = fail_first(&cluster, 9, is_grant);
+        let error = session(&cluster, "etcd-test-fail", NEW_SESSION_DEFAULT_RETRY_CNT).err().unwrap();
+        assert!(error.contains("etcd is not ready"), "{error}");
+        assert_eq!(grants.load(Ordering::SeqCst), 3);
     }
 
     /// One unanswered keepalive does not end a session; the server's answer
     /// that the lease is gone does.
     #[test]
     fn only_a_lost_lease_ends_a_session() {
-        let leases = Arc::new(Leases { keep_alive_failures: 1.into(), ..Leases::default() });
-        let created = session(&leases, "etcd-test-keep", 1).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while leases.keep_alives.load(Ordering::SeqCst) < 3 {
-            assert!(!created.is_done(), "a failed keepalive ended the session");
-            assert!(Instant::now() < deadline);
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
-        leases.expired.store(true, Ordering::SeqCst);
-        assert!(created.done().recv_timeout(Duration::from_secs(10)).is_err());
-        assert!(created.is_done());
+        let cluster = ClusterV3::new();
+        let is_keep_alive = |call: &Call<'_>| matches!(call, Call::LeaseKeepAlive(_));
+        let keep_alives = fail_first(&cluster, 1, is_keep_alive);
+        let kept = session(&cluster, "etcd-test-keep", 1).unwrap();
+        eventually(|| keep_alives.load(Ordering::SeqCst) == 2, Duration::from_secs(60), Duration::from_millis(5));
+        assert!(!kept.is_done(), "a failed keepalive ended the session");
+
+        let keep_alives = fail_first(&cluster, 1, is_keep_alive);
+        let lost = session(&cluster, "etcd-test-keep", 1).unwrap();
+        eventually(|| keep_alives.load(Ordering::SeqCst) == 1, Duration::from_secs(60), Duration::from_millis(5));
+        cluster.client().lease_revoke(lost.lease()).unwrap();
+        assert!(lost.done().recv_timeout(Duration::from_secs(60)).is_err());
+        assert!(lost.is_done());
     }
 
     #[test]
     fn close_revokes_and_orphan_does_not() {
-        let leases = Arc::new(Leases::default());
-        session(&leases, "etcd-test-close", 1).unwrap().orphan();
-        assert!(leases.revoked.lock().unwrap().is_empty());
-        let created = session(&leases, "etcd-test-close", 1).unwrap();
+        let cluster = ClusterV3::new();
+        let revokes = fail_first(&cluster, 0, |call| matches!(call, Call::LeaseRevoke(_)));
+        session(&cluster, "etcd-test-close", 1).unwrap().orphan();
+        assert_eq!(revokes.load(Ordering::SeqCst), 0);
+        let created = session(&cluster, "etcd-test-close", 1).unwrap();
         created.close().unwrap();
         assert!(created.is_done());
-        assert_eq!(*leases.revoked.lock().unwrap(), [7]);
+        assert_eq!(revokes.load(Ordering::SeqCst), 1);
+        assert!(cluster.client().put_with_lease(b"/leased", b"", created.lease()).is_err());
     }
 }

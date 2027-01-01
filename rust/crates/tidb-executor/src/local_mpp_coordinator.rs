@@ -43,7 +43,7 @@ use tidb_proto::mpp::{ReportTaskStatusRequest, TaskMeta};
 use tidb_proto::tipb::{self, EncodeType, ExecType};
 use tidb_kv::{
     KeyRange, MppBuildTasksRequest, MppClient, MppError, MppQueryId, MppRpcError,
-    MppStoreTask, MppTaskLocation, MppTaskState, MppVersion, QueryResponseError, QueryResultSubset,
+    MppStoreTask, MppTaskLocation, MppTaskStates, MppVersion, QueryResponseError, QueryResultSubset,
 };
 use tikv_client::tikv::Backoffer;
 
@@ -492,7 +492,7 @@ pub struct CoordinatorReports {
     closed: Arc<AtomicBool>,
     /// Go `mppReqs`' states under Go `mu`, which orders a task's dispatch
     /// against the gather's cancel.
-    tasks: Mutex<MppTaskStates>,
+    tasks: Mutex<DispatchedTasks>,
     dispatch_failed: AtomicBool,
     all_reports_handled: AtomicBool,
     mu: Mutex<Reports>,
@@ -503,8 +503,8 @@ pub struct CoordinatorReports {
 /// Each dispatch request's store, its meta and its state (Go
 /// `MPPDispatchRequest.State`), in dispatch order.
 #[derive(Default)]
-struct MppTaskStates {
-    tasks: Vec<(TaskMeta, MppTaskState)>,
+struct DispatchedTasks {
+    tasks: Vec<(TaskMeta, MppTaskStates)>,
 }
 
 impl CoordinatorReports {
@@ -512,7 +512,7 @@ impl CoordinatorReports {
         self.mu.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_tasks(&self) -> tidb_goruntime::sync::MutexGuard<'_, MppTaskStates> {
+    fn lock_tasks(&self) -> tidb_goruntime::sync::MutexGuard<'_, DispatchedTasks> {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -525,10 +525,10 @@ impl CoordinatorReports {
         let Some((_, state)) = tasks.tasks.get_mut(index) else {
             return false;
         };
-        if *state != MppTaskState::Ready {
+        if *state != MppTaskStates::Ready {
             return false;
         }
-        *state = MppTaskState::Running;
+        *state = MppTaskStates::Running;
         true
     }
 
@@ -539,15 +539,15 @@ impl CoordinatorReports {
             let mut tasks = self.lock_tasks();
             match tasks.tasks.first() {
                 None => return,
-                Some((_, MppTaskState::Cancelled)) => return,
+                Some((_, MppTaskStates::Cancelled)) => return,
                 Some(_) => {}
             }
             let mut store_addresses = HashMap::new();
             for (meta, state) in &mut tasks.tasks {
-                if *state == MppTaskState::Running {
+                if *state == MppTaskStates::Running {
                     store_addresses.insert(meta.address.clone(), true);
                 }
-                *state = MppTaskState::Cancelled;
+                *state = MppTaskStates::Cancelled;
             }
             tidb_kv::CancelMppTasksParam {
                 store_addresses,
@@ -1040,7 +1040,7 @@ fn dispatch_all(
 ) {
     reports.lock_tasks().tasks = mpp_reqs
         .iter()
-        .map(|task| (task.meta.clone(), MppTaskState::Ready))
+        .map(|task| (task.meta.clone(), MppTaskStates::Ready))
         .collect();
     tidb_goruntime::thread::scope(|scope| {
         for (index, task) in mpp_reqs.into_iter().enumerate() {
@@ -1493,7 +1493,7 @@ mod tests {
         TaskMeta { task_id, address: address.to_owned(), start_ts: 7, gather_id: 3, ..TaskMeta::default() }
     }
 
-    fn reports_with(tasks: &[(i64, &str, MppTaskState)]) -> CoordinatorReports {
+    fn reports_with(tasks: &[(i64, &str, MppTaskStates)]) -> CoordinatorReports {
         let reports = CoordinatorReports::default();
         reports.lock_tasks().tasks =
             tasks.iter().map(|&(id, address, state)| (task_meta(id, address), state)).collect();
@@ -1505,7 +1505,7 @@ mod tests {
     fn test_dispatch_cancel_race() {
         // cancel wins: holding the coordinator lock, the dispatch cannot
         // inspect the task until cancellation has changed its state.
-        let reports = Arc::new(reports_with(&[(1, "a", MppTaskState::Ready)]));
+        let reports = Arc::new(reports_with(&[(1, "a", MppTaskStates::Ready)]));
         let mut guard = reports.lock_tasks();
         let (started, dispatch_started) = tidb_goruntime::chan::unbounded();
         let dispatch = {
@@ -1516,16 +1516,16 @@ mod tests {
             })
         };
         dispatch_started.recv().unwrap();
-        guard.tasks[0].1 = MppTaskState::Cancelled;
+        guard.tasks[0].1 = MppTaskStates::Cancelled;
         drop(guard);
         assert!(!dispatch.join().unwrap());
-        assert_eq!(reports.lock_tasks().tasks[0].1, MppTaskState::Cancelled);
+        assert_eq!(reports.lock_tasks().tasks[0].1, MppTaskStates::Cancelled);
 
         // dispatch wins: the task is running when cancellation, under the
         // same lock, collects the stores to cancel.
-        let reports = reports_with(&[(1, "a", MppTaskState::Ready)]);
+        let reports = reports_with(&[(1, "a", MppTaskStates::Ready)]);
         assert!(reports.try_start_dispatch(0));
-        assert_eq!(reports.lock_tasks().tasks[0].1, MppTaskState::Running);
+        assert_eq!(reports.lock_tasks().tasks[0].1, MppTaskStates::Running);
     }
 
     /// Go `MPPClient` as `cancelMppTasks` calls it: the cancels it was sent.
@@ -1584,10 +1584,10 @@ mod tests {
         let recorder = Arc::new(CancelRecorder::default());
         let client: Arc<dyn MppClient> = Arc::clone(&recorder) as Arc<dyn MppClient>;
         let reports = reports_with(&[
-            (1, "a", MppTaskState::Running),
-            (2, "b", MppTaskState::Ready),
-            (3, "a", MppTaskState::Running),
-            (4, "c", MppTaskState::Running),
+            (1, "a", MppTaskStates::Running),
+            (2, "b", MppTaskStates::Ready),
+            (3, "a", MppTaskStates::Running),
+            (4, "c", MppTaskStates::Running),
         ]);
         reports.cancel_mpp_tasks(&client);
         reports.cancel_mpp_tasks(&client);
@@ -1597,7 +1597,7 @@ mod tests {
         stores.sort();
         assert_eq!(stores, ["a", "c"]);
         assert_eq!(sent[0].requests[0].start_ts, 7);
-        assert!(reports.lock_tasks().tasks.iter().all(|(_, state)| *state == MppTaskState::Cancelled));
+        assert!(reports.lock_tasks().tasks.iter().all(|(_, state)| *state == MppTaskStates::Cancelled));
         assert!(!reports.try_start_dispatch(1));
     }
 
@@ -1607,7 +1607,7 @@ mod tests {
     fn test_send_error_cancels_running_tasks() {
         let recorder = Arc::new(CancelRecorder::default());
         let client: Arc<dyn MppClient> = Arc::clone(&recorder) as Arc<dyn MppClient>;
-        let reports = reports_with(&[(1, "a", MppTaskState::Running), (2, "b", MppTaskState::Running)]);
+        let reports = reports_with(&[(1, "a", MppTaskStates::Running), (2, "b", MppTaskStates::Running)]);
         let (resp_tx, resp_rx) = tidb_goruntime::chan::bounded(1);
         send_error(&resp_tx, &reports, &client, &MppError::Other("dispatch failed".to_owned()));
         assert!(matches!(resp_rx.try_recv(), Ok(Err(QueryResponseError::Source(message))) if message == "dispatch failed"));

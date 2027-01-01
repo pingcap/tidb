@@ -28,29 +28,10 @@ use crate::infer_pushdown::{
 };
 use tidb_kv::store_type::StoreType;
 use crate::scalar_function::ScalarFunction;
+use super::MockContext;
+use super::gen_column;
 
 const NONE: Vec<String> = Vec::new();
-
-/// Go `mock.NewContext()`: a statement context with a clock.
-struct MockContext;
-
-impl tidb_exprctx::Columns for MockContext {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((1_700_000_000, 0, 0))
-    }
-}
-
-/// Go `genColumn`.
-fn gen_column(tp: FieldTypeCode, id: i64) -> Column {
-    let mut column = Column::default();
-    column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(tp)));
-    column.id = id;
-    column.index = id;
-    column
-}
 
 /// Go `column.RetType`.
 fn ret_type(column: &mut Column) -> &mut FieldType {

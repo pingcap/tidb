@@ -546,6 +546,12 @@ impl PartitionInfo {
         crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
+    /// The lower-case names of the partitions, in definition order.
+    #[must_use]
+    pub fn partition_names(&self) -> Vec<String> {
+        self.definitions.map_visible(|definition| definition.name.lowercase().to_owned())
+    }
+
     /// Go `PartitionInfo.Clone`: Columns uses `slices.Clone`; definition
     /// containers are always freshly `make`d and element-cloned; all other
     /// slice/map headers deliberately remain shallow aliases.

@@ -26,11 +26,9 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{AggFunc, PartialResult};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
-use tidb_datatype::FieldType;
 use tidb_memory::Tracker;
 
 /// Go `streamAggMemDeltaFlushThreshold` (1KB).
@@ -38,7 +36,7 @@ const STREAM_AGG_MEM_DELTA_FLUSH_THRESHOLD: i64 = 1 << 10;
 
 /// Go `StreamAggExec`.
 pub struct StreamAggExec<C: Columns + 'static> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     child: Box<dyn Executor>,
     ctx: C,
 
@@ -77,7 +75,7 @@ impl<C: Columns + 'static> StreamAggExec<C> {
     /// to (`None` where `tidb_track_aggregate_memory_usage` is off).
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(meta: ExecutorMeta, child: Box<dyn Executor>, ctx: C, group_checker: VecGroupChecker, agg_funcs: Vec<Box<dyn AggFunc>>, default_val: Option<Chunk>, mem_tracker: Arc<Tracker>, stmt_mem_tracker: Option<Arc<Tracker>>) -> Self {
+    pub fn new(meta: BaseExecutorV2, child: Box<dyn Executor>, ctx: C, group_checker: VecGroupChecker, agg_funcs: Vec<Box<dyn AggFunc>>, default_val: Option<Chunk>, mem_tracker: Arc<Tracker>, stmt_mem_tracker: Option<Arc<Tracker>>) -> Self {
         // Go's `childResult` is nil until `OpenSelf` takes it from the pool.
         let child_result = Chunk::default();
         Self {
@@ -257,23 +255,7 @@ impl<C: Columns + Send + 'static> Executor for StreamAggExec<C> {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

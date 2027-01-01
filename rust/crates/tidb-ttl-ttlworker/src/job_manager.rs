@@ -32,6 +32,7 @@ use tidb_pd_client::EtcdClient;
 use tidb_timer::client::new_default_timer_client;
 use tidb_timer::go_time::GoTime;
 use tidb_timer::store::TimerStore;
+use tidb_syssession::GetSessionVars as _;
 use tidb_ttl::cache::infoschema::InfoSchemaCache;
 use tidb_ttl::cache::table::{KeyLocation, PhysicalTable, RegionCache};
 use tidb_ttl::cache::task::{self as cache_task, TaskStatus};
@@ -54,7 +55,7 @@ use crate::session::{eval_expire_time, with_session, SessionPool, SysSessionPool
 use crate::task_manager::{get_max_running_tasks_limit, new_task_manager, TaskManager};
 use crate::timer::{new_ttl_timer_runtime, within_ttl_job_schedule_window, TtlJobAdapter, TtlJobTrace, TtlTimerRuntime};
 use crate::timer_sync::{new_ttl_timer_syncer, TtlTimersSyncer};
-use crate::worker::{BaseWorker, WorkerStatus};
+use crate::worker::{BaseWorker, Worker as _, WorkerStatus};
 use crate::{
     go_time_to_mysql, int_field, session_now, uint_field, wrap_execute_sql, Result,
     Session, Store, SysSessionContext,
@@ -363,7 +364,7 @@ impl JobManager {
             if let Some(etcd_cli) = &etcd_cli {
                 let manager: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::OwnerManager::new(
                     tidb_owner::Context::background(),
-                    Arc::clone(etcd_cli) as Arc<dyn tidb_owner::OwnerStore>,
+                    Arc::clone(etcd_cli),
                     TTL_JOB_MANAGER_PROMPT,
                     id,
                     TTL_JOB_MANAGER_LEADER_PATH,
@@ -422,7 +423,7 @@ impl JobManager {
 
     /// Go `Start`.
     pub fn start(&self) {
-        self.base.start();
+        Arc::clone(&self.base).start();
     }
 
     /// Go `Stop`.
@@ -662,9 +663,9 @@ impl JobManagerState {
         }
 
         let is = se.get_latest_info_schema();
-        if is.0.schema_meta_version() > last_sync_ver || since_last_sync > 2 * tidb_timer::go_time::MINUTE {
+        if is.schema_meta_version() > last_sync_ver || since_last_sync > 2 * tidb_timer::go_time::MINUTE {
             // only sync timer when information schema version upgraded, or it has not been synced for more than 2 minutes.
-            syncer.sync_timers(&self.ctx, is.0.as_ref());
+            syncer.sync_timers(&self.ctx, &is);
         }
     }
 
@@ -956,7 +957,7 @@ impl JobManagerState {
             }
         };
 
-        let location = se.get_session_vars().location();
+        let location = se.location();
         let mut all_tasks = Vec::with_capacity(rows.len());
         for r in &rows {
             match Task::from_row(&location, r) {
@@ -1238,7 +1239,7 @@ impl JobManagerState {
                     return Err(SessionError(format!("couldn't lock timeout TTL job for table id '{table_id}'")));
                 };
 
-                let location = se.get_session_vars().location();
+                let location = se.location();
                 job_id = table_status.current_job_id.clone();
                 job_start = status_time(&table_status.current_job_start_time, &location);
                 expire_time = status_time(&table_status.current_job_ttl_expire, &location);
@@ -1282,8 +1283,8 @@ impl JobManagerState {
 
                 expire_time = eval_expire_time(&self.ctx, table, se, now).map_err(SessionError)?;
 
-                debug_assert_eq!(se.get_session_vars().location(), *now.location());
-                debug_assert_eq!(se.get_session_vars().location(), *expire_time.location());
+                debug_assert_eq!(se.location(), *now.location());
+                debug_assert_eq!(se.location(), *expire_time.location());
 
                 let (sql, args) = set_table_status_owner_sql(job_id, table.id, now, now, &expire_time, &self.id);
                 self.exec(se, sql, &args).map_err(SessionError)?;
@@ -1293,7 +1294,7 @@ impl JobManagerState {
 
                 let region_cache = self.store.as_deref().map(StoreRegionCache);
                 let region_cache = region_cache.as_ref().map(|cache| cache as &dyn RegionCache);
-                let time_zone = SessionTimeZone::from(se.get_session_vars().location());
+                let time_zone = SessionTimeZone::from(se.location());
                 let split_cnt = get_scan_split_cnt(&se.get_store()) as i64;
                 let mut ranges = None;
                 let mut scan_index_id = None;
@@ -1455,10 +1456,10 @@ impl JobManagerState {
             return Ok(());
         }
 
-        debug_assert_eq!(se.get_session_vars().location(), *now.location());
+        debug_assert_eq!(se.location(), *now.location());
         let (sql, args) = update_heart_beat_sql(job.table_id, now, &self.id);
         se.execute_sql(ctx, sql, &args).map_err(|err| wrap_execute_sql(err, sql))?;
-        let affected_rows = se.get_session_vars().affected_rows();
+        let affected_rows = se.affected_rows();
         if affected_rows != 1 {
             return Err(format!(
                 "fail to update job heartbeat, maybe the owner is not myself ({}), affected rows: {affected_rows}",
@@ -1584,7 +1585,7 @@ GROUP BY
 
     let is = se.get_latest_info_schema();
     let mut no_record_tables = Vec::new();
-    for (db_name, tables) in is.0.list_ttl_tables() {
+    for (db_name, tables) in is.list_tables_with_special_attribute(|table| table.ttl_info.is_some()) {
         for tbl_info in tables {
             let info = tbl_info.read();
             let interval = info
@@ -1668,7 +1669,7 @@ impl ManagerJobAdapter {
     /// Go `canSubmitJobWithSession`.
     fn can_submit_job_with_session(&self, table_id: i64, physical_id: i64, se: &Session) -> Result<bool> {
         let is = se.get_latest_info_schema();
-        let Some(tbl_info) = is.0.table_by_id(table_id) else {
+        let Some(tbl_info) = is.table_info_by_id(table_id) else {
             return Ok(false);
         };
 

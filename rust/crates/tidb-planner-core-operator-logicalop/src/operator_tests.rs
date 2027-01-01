@@ -20,6 +20,7 @@
 //! no session for. Each test therefore states the CONTRACT of one ported Go
 //! body directly: what it classifies, what it keeps, what it drops.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_planner_property::SortItem;
@@ -105,7 +106,7 @@ fn tiny() -> FieldType {
 }
 
 fn call(name: &str, args: Vec<Expression>) -> ScalarFunction {
-    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, tiny(), args).unwrap().into_scalar_function().unwrap()
+    new_function_with_mock_ctx(name, args).into_scalar_function().unwrap()
 }
 
 fn eq(left: Expression, right: Expression) -> Expression {
@@ -2826,27 +2827,13 @@ fn cte_derive_stats_maps_seed_ndvs_positionally_and_publishes_the_seed_stat() {
     // Go caches the CTE result until reload, independently of the publication
     // slot. A reload must observe NDV changes even when the seed count is equal.
     let updated_seed = StatsInfo::new(300.0, [(10_i64, 90.0), (11, 9.0)]);
-    let env = crate::rewrite::DeriveStatsEnv {
-        expr_pushdown_blacklist: &Default::default(),
-        eval_context: &tidb_exprctx::NoColumns,
-        builder: &tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
-        estimator_options: &Default::default(),
-        join_reorder_threshold: 0,
-        group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-        opt_prefix_index_single_scan: true,
-        index_merge_enabled: true,
-        use_plan_cache: false,
-        range_max_size: 0,
-        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
-        range_fallback_handler: None,
-        rule_context: None,
-    };
-    let (cached, derived) = c.derive_stats(&self_schema, &[false], &env).unwrap();
+    let allocator = PlanIdAllocator::new();
+    let context = crate::test_support::test_context(&allocator);
+    let (cached, derived) = c.derive_stats(&self_schema, &[false], &context).unwrap();
     assert!(!derived);
     assert_eq!(cached.col_ndvs()[&20], 30.0);
     // Without its plans, a reload has nothing to derive from.
-    assert!(c.derive_stats(&self_schema, &[true], &env).is_err());
+    assert!(c.derive_stats(&self_schema, &[true], &context).is_err());
     let (updated, derived) =
         c.set_stats_of_parts(&updated_seed, &seed_schema, None, false, &self_schema, tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO);
     assert!(derived);

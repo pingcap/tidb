@@ -18,27 +18,7 @@
 //! tests, while this one is the parser-test source leaf.  It intentionally
 //! checks Go's ordinary parser restore, not `RestoreTiDBSpecialComment`.
 
-use super::*;
-
-type Case = (&'static str, bool, &'static str);
-
-fn assert_cases(cases: &[Case]) {
-    for (sql, accepted, expected) in cases {
-        match (parse(sql), accepted) {
-            (Ok(statement), true) => {
-                assert_eq!(statement.restore(), *expected, "source SQL: {sql}")
-            }
-            (Err(_), false) => {}
-            (Ok(statement), false) => {
-                panic!(
-                    "Go rejects but Rust accepted {sql}: {}",
-                    statement.restore()
-                )
-            }
-            (Err(error), true) => panic!("Go accepts but Rust rejected {sql}: {error:?}"),
-        }
-    }
-}
+use super::{Case, assert_cases};
 
 fn assert_source_cases(cases: &[Case], expected_count: usize) {
     assert_eq!(cases.len(), expected_count, "source-row count changed");

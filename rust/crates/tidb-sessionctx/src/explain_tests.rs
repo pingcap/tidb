@@ -17,6 +17,7 @@
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::explain::{physical_expression_text_with_columns, ExpressionTextStyle};
     use tidb_expr::expression::Expression;
@@ -40,22 +41,12 @@ mod tests {
             ))
         };
         let mut deferred = Constant::new(Datum::Int(-1), FieldType::new(FieldTypeCode::LongLong));
-        deferred.deferred_expr = Some(Box::new(tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![integer(40), integer(2)],
-        ).unwrap()));
+        deferred.deferred_expr = Some(Box::new(new_function_with_mock_ctx("plus", vec![integer(40), integer(2)])));
         deferred.subquery_ref_id = 7;
         let mut missing = parameter.clone();
         missing.param_marker = Some(ParamMarker { order: 1 });
         let mut overflow = Constant::new(Datum::Int(-1), FieldType::new(FieldTypeCode::LongLong));
-        overflow.deferred_expr = Some(Box::new(tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![integer(i64::MAX), integer(1)],
-        ).unwrap()));
+        overflow.deferred_expr = Some(Box::new(new_function_with_mock_ctx("plus", vec![integer(i64::MAX), integer(1)])));
         overflow.subquery_ref_id = 8;
         let mut converted = Constant::new(
             Datum::new_string_datum("stale"),

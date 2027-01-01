@@ -19,23 +19,12 @@
 //! job. Like Go's packages, they run one at a time (`cargo nextest run -j 1
 //! ... -E 'test(realtikv_)'`): they share the cluster and its databases.
 
+use tidb_session::testkit::go_string;
 use tidb_server::ClusterServerSession;
 use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use tidb_session::domain::resultset_source::ResultSetSource as _;
 use tidb_session::domain::session_api::SessionContext;
 use tidb_session::Session;
-
-/// Go `session.ResultSetToStringSlice`'s rendering of one datum: NULL is
-/// `<nil>`, anything else `Datum.ToString`.
-fn go_string(datum: &tidb_datatype::Datum) -> String {
-    if datum.is_null() {
-        return "<nil>".to_owned();
-    }
-    let bytes = datum
-        .to_bytes()
-        .unwrap_or_else(|error| panic!("Datum.ToString of {datum:?}: {error:?}"));
-    String::from_utf8_lossy(&bytes).into_owned()
-}
 
 /// Go `realtikvtest.CreateMockStoreAndSetup`: the domain over the cluster,
 /// `None` when no cluster is configured.
@@ -82,6 +71,14 @@ impl RealTiKV {
         // set it to default value.
         tk.must_exec("set global innodb_lock_wait_timeout = 50");
         tk.must_exec("use test");
+        // Each of Go's packages starts on its own cluster; here they share
+        // one, and a `RESTORE DATABASE *` meets every database left on it.
+        for row in tk.must_query("show databases") {
+            let database = row[0].to_lowercase();
+            if database != "test" && !tidb_metadef::db::is_mem_or_sys_db(&database) {
+                tk.must_exec(&format!("drop database `{}`", row[0]));
+            }
+        }
         // Go's cleanup unless `retainData`: no DXF task, no DDL job, and no
         // table or view in `test` survives from an earlier test.
         tk.must_exec("delete from mysql.tidb_global_task;");
@@ -172,9 +169,8 @@ impl RealTiKV {
 
     /// Go `gcworker.RunResolveLocks` using this domain's shared storage authority.
     pub(crate) fn run_resolve_locks(&self, safe_point: u64) {
-        let deps = tidb_gcworker::node::gc_worker_deps(&self.stack.factory, &self.tikv_store,
-            std::sync::Arc::new(self.authority.transaction_opener()));
-        tidb_gcworker::run_resolve_locks(deps, safe_point, "gc-worker-test-batch-resolve-locks", 1).unwrap();
+        let ctx = tidb_gocontext::Context::background();
+        tidb_gcworker::run_resolve_locks(&ctx, &self.tikv_store, safe_point, "gc-worker-test-batch-resolve-locks", 1).unwrap();
     }
 
     /// Go `startTiDBServer` / `openDB`: a real TCP connection over this domain.

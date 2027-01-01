@@ -721,6 +721,7 @@ fn is_deferred_functions(name: &str, arg_count: usize) -> bool {
 
 #[cfg(test)]
 mod deferred_function_tests {
+    use crate::testutil::new_function_with_mock_ctx;
     use tidb_exprctx::Columns;
     use super::*;
     use tidb_exprctx::context::NoColumns;
@@ -728,35 +729,7 @@ mod deferred_function_tests {
     
     use tidb_datatype::FieldType;
 
-    /// A context whose statement clock the test pins, so NOW() evaluations
-    /// are deterministic and two executions can observe the difference.
-    struct WarningCollector(std::cell::RefCell<Vec<(u16, String)>>);
 
-    impl Columns for WarningCollector {
-        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn now(&self) -> Option<(i64, u32, i32)> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-        fn warning_count(&self) -> usize {
-            self.0.borrow().len()
-        }
-    }
-
-    struct Clock(u64);
-
-    impl Columns for Clock {
-        fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn now(&self) -> Option<(i64, u32, i32)> {
-            Some((self.0 as i64, 0, 0))
-        }
-    }
 
     #[test]
     fn folding_preserves_first_positive_subquery_reference() {
@@ -830,11 +803,16 @@ mod deferred_function_tests {
     fn interval_scope_does_not_raise_child_warnings_during_fold() {
         // INTERVAL(1, 0, <cast that warns 1292>): the cast child must not be
         // folded, so the fold itself must not append the 1292 warning.
-        let mut expr = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "interval",
-            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-            vec![
+        let mut expr = new_function_with_mock_ctx("interval", vec![
+            Expression::Constant(crate::constant::Constant::new(
+                Datum::Int(1),
+                FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            )),
+            Expression::Constant(crate::constant::Constant::new(
+                Datum::Int(0),
+                FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            )),
+            new_function_with_mock_ctx("intdiv", vec![
                 Expression::Constant(crate::constant::Constant::new(
                     Datum::Int(1),
                     FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
@@ -843,29 +821,14 @@ mod deferred_function_tests {
                     Datum::Int(0),
                     FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 )),
-                crate::new_function::new_function_base(
-                    &crate::NoColumns,
-                    "intdiv",
-                    FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                    vec![
-                        Expression::Constant(crate::constant::Constant::new(
-                            Datum::Int(1),
-                            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                        )),
-                        Expression::Constant(crate::constant::Constant::new(
-                            Datum::Int(0),
-                            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                        )),
-                    ],
-                ).unwrap(),
-            ],
-        ).unwrap();
-        let warnings = WarningCollector(std::cell::RefCell::new(Vec::new()));
+            ]),
+        ]);
+        let warnings = tidb_expropt::mock::Context::default();
         fold_constant_in_mode(&mut expr, &warnings, ConstantFoldMode::Normal);
         assert!(
-            warnings.0.borrow().is_empty(),
+            warnings.warnings.borrow().is_empty(),
             "child warnings leaked into the fold: {:?}",
-            warnings.0.borrow()
+            warnings.warnings.borrow()
         );
     }
 
@@ -874,12 +837,7 @@ mod deferred_function_tests {
     /// leave that reader runtime-bound rather than freezing NULL.
     #[test]
     fn last_insert_id_requires_runtime_session_state() {
-        let mut expr = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "last_insert_id",
-            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-            vec![],
-        ).unwrap();
+        let mut expr = new_function_with_mock_ctx("last_insert_id", vec![]);
         fold_constant_in_mode(&mut expr, &NoColumns, ConstantFoldMode::Normal);
         assert!(matches!(expr, Expression::ScalarFunction(_)));
     }
@@ -908,12 +866,7 @@ mod deferred_function_tests {
             }
         }
 
-        let mut expr = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "last_insert_id",
-            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-            vec![],
-        ).unwrap();
+        let mut expr = new_function_with_mock_ctx("last_insert_id", vec![]);
         let context = SessionColumns(crate::test_identity::TestSession {
             prev_last_insert_id: 7,
             ..Default::default()
@@ -931,20 +884,6 @@ mod deferred_function_tests {
     /// side effect when the generic folder is called with a session context.
     #[test]
     fn last_insert_id_argument_folds_and_publishes_during_construction() {
-        struct RecordingColumns(crate::test_identity::TestSession);
-
-        impl Columns for RecordingColumns {
-            fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-
-            fn get_optional_prop_provider(
-                &self,
-                key: tidb_exprctx::OptionalEvalPropKey,
-            ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-                self.0.props().get(key)
-            }
-        }
 
         let int_type = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
         let mut expr = crate::new_function::new_function_base(
@@ -956,11 +895,11 @@ mod deferred_function_tests {
                 int_type,
             ))],
         ).unwrap();
-        let context = RecordingColumns(crate::test_identity::TestSession::default());
-        fold_constant_in_mode(&mut expr, &context, ConstantFoldMode::Normal);
+        let context = crate::test_identity::TestSession::default();
+        fold_constant_in_mode(&mut expr, &context.context(), ConstantFoldMode::Normal);
 
         assert!(matches!(expr, Expression::Constant(_)));
-        assert_eq!(*context.0.last_insert_id.lock().unwrap(), Some(42));
+        assert_eq!(*context.last_insert_id.lock().unwrap(), Some(42));
     }
 
     /// Go's information builtins carry `CurrentDB`, `CurrentUserPropReader`,
@@ -1002,33 +941,23 @@ mod deferred_function_tests {
     fn benchmark_scope_keeps_its_subtree_unfolded() {
         // BENCHMARK(1, CAST('x' AS SIGNED)): the inner cast folds only if the
         // walk descends into the unfoldable parent's children.
-        let inner = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-            vec![
-                Expression::Constant(crate::constant::Constant::new(
-                    Datum::Int(1),
-                    FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                )),
-                Expression::Constant(crate::constant::Constant::new(
-                    Datum::Int(2),
-                    FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap();
-        let mut expr = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "benchmark",
-            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-            vec![
-                Expression::Constant(crate::constant::Constant::new(
-                    Datum::Int(1),
-                    FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                )),
-                inner,
-            ],
-        ).unwrap();
+        let inner = new_function_with_mock_ctx("plus", vec![
+            Expression::Constant(crate::constant::Constant::new(
+                Datum::Int(1),
+                FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            )),
+            Expression::Constant(crate::constant::Constant::new(
+                Datum::Int(2),
+                FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            )),
+        ]);
+        let mut expr = new_function_with_mock_ctx("benchmark", vec![
+            Expression::Constant(crate::constant::Constant::new(
+                Datum::Int(1),
+                FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            )),
+            inner,
+        ]);
         fold_constant_in_mode(&mut expr, &NoColumns, ConstantFoldMode::Normal);
 
         // The benchmark's cast argument must still be a scalar function.
@@ -1052,7 +981,7 @@ mod deferred_function_tests {
 
         // Fold once under clock 1000.
         let mut expr = now_node.clone();
-        fold_constant_in_mode(&mut expr, &Clock(1000), ConstantFoldMode::Try);
+        fold_constant_in_mode(&mut expr, &tidb_expropt::mock::Context::default().with_current_time(1000, 0, 0), ConstantFoldMode::Try);
 
         // The folded constant must carry the deferred provenance: evaluating
         // the SAME folded node under a LATER statement clock must serve the
@@ -1062,7 +991,7 @@ mod deferred_function_tests {
         // folding-time value (00:16:40) must not be served again.
         let later_value = expr
             .eval(
-                &Clock(5000),
+                &tidb_expropt::mock::Context::default().with_current_time(5000, 0, 0),
                 tidb_chunk::chunk::Chunk::new(&[], 1, 1).get_row(0),
             )
             .unwrap();
@@ -1074,7 +1003,7 @@ mod deferred_function_tests {
         // And the first execution's own value stayed at its own clock.
         let first_value = expr
             .eval(
-                &Clock(1000),
+                &tidb_expropt::mock::Context::default().with_current_time(1000, 0, 0),
                 tidb_chunk::chunk::Chunk::new(&[], 1, 1).get_row(0),
             )
             .unwrap();

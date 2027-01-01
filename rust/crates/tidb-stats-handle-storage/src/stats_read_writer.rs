@@ -132,7 +132,7 @@ fn wrap_txn(
 pub fn save_analyze_result_to_storage(
     pool: &dyn StatsSessionPool,
     lease: Duration,
-    results: &AnalyzeResults<'_>,
+    results: &AnalyzeResults,
     analyze_snapshot: bool,
 ) -> Result<u64, MysqlError> {
     let start = Instant::now();
@@ -140,7 +140,7 @@ pub fn save_analyze_result_to_storage(
         save::save_analyze_result_to_storage(sctx, results, analyze_snapshot)
     })?;
     if stats_ver != 0 {
-        handle_slow_stats_saving(pool, lease, results.stats.table_id, start)?;
+        handle_slow_stats_saving(pool, lease, results.table_id.get_statistics_id(), start)?;
     }
     Ok(stats_ver)
 }

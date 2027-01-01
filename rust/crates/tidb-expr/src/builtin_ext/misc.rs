@@ -764,7 +764,7 @@ fn hex_pair(high: u8, low: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use tidb_expropt::mock::Context;
 
     use super::hash_uint64;
     use crate::Datum;
@@ -775,19 +775,6 @@ mod tests {
     }
     use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
 use tidb_charset::Collation;
-
-    #[derive(Default)]
-    struct WarningContext(RefCell<Vec<(u16, String)>>);
-
-    impl crate::Columns for WarningContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
 
     /// Exact scalar vectors from `TestAnyValue` in
     /// `pkg/expression/builtin_miscellaneous_test.go`. Each Go signature's
@@ -1308,7 +1295,7 @@ use tidb_charset::Collation;
                 Datum::UInt(hash_uint64((-2_i64) as u64) % 256),
             ),
         ] {
-            let ctx = WarningContext::default();
+            let ctx = Context::default();
             let value = crate::tests::eval_builtin_func(
                 name,
                 &[Datum::new_string_datum("18446744073709551614".to_owned())],
@@ -1318,7 +1305,7 @@ use tidb_charset::Collation;
             .expect("the implicit cast must evaluate");
             assert_eq!(value, expected);
             assert_eq!(
-                *ctx.0.borrow(),
+                *ctx.warnings.borrow(),
                 vec![(
                     8030,
                     "Cast to signed converted positive out-of-range integer to its negative complement"
@@ -1327,7 +1314,7 @@ use tidb_charset::Collation;
             );
         }
 
-        let ctx = WarningContext::default();
+        let ctx = Context::default();
         let value = crate::tests::eval_builtin_func(
             "VITESS_HASH",
             &[Datum::new_string_datum("18446744073709551616".to_owned())],
@@ -1337,7 +1324,7 @@ use tidb_charset::Collation;
         .expect("the overflowing implicit cast must retain its best-effort value");
         assert_eq!(value, Datum::UInt(hash_uint64(u64::MAX)));
         assert_eq!(
-            *ctx.0.borrow(),
+            *ctx.warnings.borrow(),
             vec![(
                 1292,
                 "Truncated incorrect INTEGER value: '18446744073709551616'".to_owned(),

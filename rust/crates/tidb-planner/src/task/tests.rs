@@ -28,6 +28,7 @@ fn attach(
 }
 
 mod attach_tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, PhysicalSelection, PhysicalSort};
     use tidb_planner_core_base::PlanIdAllocator;
@@ -768,15 +769,10 @@ mod attach_tests {
         let outer_keys = vec![column(1), column(2)];
         let inner_keys = vec![column(11), column(12)];
         let equality = |left: &Column, right: &Column| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![
-                    Expression::Column(left.clone()),
-                    Expression::Column(right.clone()),
-                ],
-            ).unwrap().into_scalar_function().unwrap()
+            new_function_with_mock_ctx("eq", vec![
+                Expression::Column(left.clone()),
+                Expression::Column(right.clone()),
+            ]).into_scalar_function().unwrap()
         };
         let child = |columns: Vec<Column>| {
             let mut base = op_with_stats("TableDual", 1.0);
@@ -878,15 +874,10 @@ mod attach_tests {
         let outer_keys = vec![column(1)];
         let inner_keys = vec![column(11)];
         let ty = FieldType::new(FieldTypeCode::LongLong);
-        let equality_against_constant = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(outer_keys[0].clone()),
-                Expression::Constant(Constant::new(Datum::Int(5), ty)),
-            ],
-        ).unwrap().into_scalar_function().unwrap();
+        let equality_against_constant = new_function_with_mock_ctx("eq", vec![
+            Expression::Column(outer_keys[0].clone()),
+            Expression::Constant(Constant::new(Datum::Int(5), ty)),
+        ]).into_scalar_function().unwrap();
         let child = |columns: Vec<Column>| {
             let mut base = op_with_stats("TableDual", 1.0);
             base.base.set_schema(Some(Schema::new(columns)));

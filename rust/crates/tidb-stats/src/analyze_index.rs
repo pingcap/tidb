@@ -120,7 +120,7 @@ impl AnalyzeIndexResult {
         if let Some(topn) = statistics.topn.as_ref().filter(|topn| topn.total_count() > 0) {
             // The accumulator's merge keeps its owned TopN in byte order.
             statistics.histogram
-                .remove_index_topn(topn.entries())
+                .remove_vals(topn.entries())
                 .map_err(AnalyzeIndexMergeError::Histogram)?;
         }
         statistics.histogram.standardize_for_v2_analyze_index();

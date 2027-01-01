@@ -404,4 +404,4 @@ pub(crate) fn builtin_return_type(name: &str, args: &[crate::expression::Express
 
 #[cfg(test)]
 #[path = "result_type_tests.rs"]
-mod tests;
+pub(crate) mod tests;

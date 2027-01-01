@@ -28,7 +28,7 @@ use tidb_ddl_jobsubmit::JobSpec;
 use tidb_model::{ColumnInfo, Ident, IndexColumn, MultiSchemaInfo};
 use tidb_mysql::consts::PrimaryKeyName;
 
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::modify_column::column_not_exists;
 use super::multi_schema_change::{check_mview_min_max_indexes, collect_sub_job};
 use super::*;
@@ -775,7 +775,7 @@ impl MultiSchemaPlanner {
     /// them as one job.
     pub(super) fn execute<E: ExecutorStore>(
         self,
-        executor: &mut Executor<'_, E>,
+        executor: &mut StatementRun<'_, E>,
         ident: &Ident,
         alter: &AlterTableStmt,
     ) -> ExecutorResult {
@@ -1029,7 +1029,7 @@ impl MultiSchemaBuildCtx {
     }
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `submitOrCollect`.
     pub(super) fn submit_or_collect(&mut self, job: Job, args: JobArgsValue) -> ExecutorResult {
         match &mut self.bctx {

@@ -38,6 +38,8 @@ pub mod builtin_arithmetic;
 mod builtin_cast_semantics;
 #[cfg(test)]
 mod test_identity;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testutil;
 mod chunk_executor;
 pub mod builtin_compare;
 pub mod builtin_cast;

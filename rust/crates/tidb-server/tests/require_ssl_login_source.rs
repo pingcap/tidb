@@ -29,12 +29,12 @@
 
 #![allow(missing_docs)]
 
+use tidb_session::testkit::scramble;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sha1::{Digest, Sha1};
 use tidb_mysql::consts::{
     ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41, ClientSSL,
     ClientSecureConnection,
@@ -48,6 +48,9 @@ use tidb_terror::MysqlError;
 use tidb_privilege::encode_password;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_domain::global_sysvars::GlobalSysvars;
+use crate::support::{client_session, handshake_salt};
+use crate::support::write_self_signed_pem;
+use crate::support::temporary_directory;
 
 const NATIVE: &str = "mysql_native_password";
 
@@ -64,10 +67,7 @@ impl QuerySession for Session {
     }
 
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-        // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(crate::support::any_statement(sql))
     }
 
     fn execute_stmt<'a>(
@@ -131,34 +131,6 @@ fn store(global_vars: GlobalSysvars) -> ConfiguredUserStore {
     };
     ConfiguredUserStore::from_accounts(tidb_privilege::load::registry_from_cluster(&rows).registry)
         .with_global_vars(global_vars)
-}
-
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
-}
-
-fn handshake_salt(initial: &[u8]) -> [u8; 20] {
-    let version_end = initial[1..]
-        .iter()
-        .position(|byte| *byte == 0)
-        .map(|offset| offset + 1)
-        .unwrap();
-    let first = version_end + 1 + 4;
-    let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
-    let mut salt = [0; 20];
-    salt[..8].copy_from_slice(&initial[first..first + 8]);
-    salt[8..].copy_from_slice(&initial[second..second + 12]);
-    salt
 }
 
 fn base_capabilities(with_ssl: bool) -> u32 {
@@ -258,7 +230,7 @@ fn login_plaintext(address: SocketAddr, user: &str, password: &[u8]) -> Vec<u8> 
     writer
         .write_packet(&handshake_response(
             user,
-            &native_response(password, &salt),
+            &scramble(password, &salt),
             false,
         ))
         .unwrap();
@@ -311,7 +283,7 @@ fn open_tls_session(
         writer
             .write_packet(&handshake_response(
                 user,
-                &native_response(password, &salt),
+                &scramble(password, &salt),
                 true,
             ))
             .unwrap();
@@ -413,7 +385,7 @@ fn open_plaintext_session(address: SocketAddr, user: &str, password: &[u8]) -> (
     let salt = handshake_salt(&reader.read_packet().unwrap());
     let mut writer = PacketWriter::with_sequence(&mut client, 1);
     writer
-        .write_packet(&handshake_response(user, &native_response(password, &salt), false))
+        .write_packet(&handshake_response(user, &scramble(password, &salt), false))
         .unwrap();
     writer.flush().unwrap();
     reader.set_sequence(2);
@@ -521,7 +493,7 @@ fn a_require_ssl_account_is_refused_in_the_clear_and_admitted_over_tls() {
 fn only_a_logged_in_tls_connection_is_counted() {
     // The TLS counters start at zero only in a fresh process. Other tests
     // in this binary also log in over TLS.
-    if tidb_test_isolation::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let counted = || {
@@ -593,48 +565,3 @@ fn require_secure_transport_refuses_every_plaintext_login() {
     std::fs::remove_dir_all(&server.directory).ok();
 }
 
-/// A client that trusts exactly the certificate the server was given, so the
-/// handshake proves the server's material rather than a disabled verifier.
-fn client_session(cert_path: &Path) -> rustls::ClientConnection {
-    let mut roots = rustls::RootCertStore::empty();
-    let file = std::fs::File::open(cert_path).expect("open certificate");
-    for certificate in rustls_pemfile::certs(&mut std::io::BufReader::new(file)) {
-        roots
-            .add(certificate.expect("PEM certificate"))
-            .expect("trust the server certificate");
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    rustls::ClientConnection::new(
-        Arc::new(config),
-        "localhost".try_into().expect("server name"),
-    )
-    .expect("client session")
-}
-
-fn write_self_signed_pem(directory: &Path) -> (PathBuf, PathBuf) {
-    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .expect("generate certificate");
-    let cert_path = directory.join("cert.pem");
-    let key_path = directory.join("key.pem");
-    std::fs::write(&cert_path, certified.cert.pem()).expect("write certificate");
-    std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write key");
-    (cert_path, key_path)
-}
-
-fn temporary_directory(label: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!(
-        "tidb-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).expect("create temporary directory");
-    directory
-}

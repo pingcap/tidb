@@ -19,6 +19,7 @@ test-util = [
 ]
 
 [dependencies]
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-size = { path = "../tidb-size" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 tidb-go-net = { path = "../tidb-go-net" }
@@ -39,7 +40,6 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-br = { path = "../tidb-br" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-table-filter = { path = "../tidb-table-filter" }
-tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
@@ -65,7 +65,6 @@ tidb-stats-asyncload = { path = "../tidb-stats-asyncload" }
 tidb-stats-util = { path = "../tidb-stats-util" }
 tidb-stats-handle-globalstats = { path = "../tidb-stats-handle-globalstats" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
-tidb-sessionexpr = { path = "../tidb-sessionexpr" }
 tidb-executor-aggfuncs = { path = "../tidb-executor-aggfuncs" }
 tidb-executor-internal-applycache = { path = "../tidb-executor-internal-applycache" }
 tidb-executor-internal-vecgroupchecker = { path = "../tidb-executor-internal-vecgroupchecker" }
@@ -104,12 +103,10 @@ tidb-lock = { path = "../tidb-lock" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tidb-session-cursor = { path = "../tidb-session-cursor" }
 tidb-txninfo = { path = "../tidb-txninfo" }
-tidb-planner-costusage = { path = "../tidb-planner-costusage" }
 tidb-planner-indexadvisor = { path = "../tidb-planner-indexadvisor" }
 tidb-context = { path = "../tidb-context" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-execdetails = { path = "../tidb-execdetails" }
-tidb-filter = { path = "../tidb-filter" }
 tidb-format = { path = "../tidb-format" }
 tidb-globalconn = { path = "../tidb-globalconn" }
 tidb-logutil = { path = "../tidb-logutil" }
@@ -216,7 +213,6 @@ tidb-parser = { path = "../tidb-parser" }
 tidb-planner = { path = "../tidb-planner" }
 tidb-mviewutil = { path = "../tidb-mviewutil" }
 tidb-planner-util = { path = "../tidb-planner-util" }
-tidb-telemetry = { path = "../tidb-telemetry" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-resourcegroup-ruv2 = { path = "../tidb-resourcegroup-ruv2" }
 tidb-proto = { path = "../tidb-proto" }
@@ -234,6 +230,9 @@ tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
+tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
+tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec", features = ["test-util"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 # The integration tests build their tables with the test-only in-process
@@ -266,14 +265,15 @@ tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
 tidb-domain-core = { path = "../tidb-domain-core", features = ["test-util"] }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["failpoints", "mock"] }
-tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
+tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints", "mock"] }
 tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpoints"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }
@@ -293,7 +293,9 @@ tidb-sessmgr = { path = "../tidb-sessmgr", features = ["test-util"] }
 tidb-set = { path = "../tidb-set", features = ["failpoints", "intest"] }
 tidb-sli = { path = "../tidb-sli", features = ["failpoints"] }
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }
+tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-systimemon = { path = "../tidb-systimemon", features = ["intest"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }

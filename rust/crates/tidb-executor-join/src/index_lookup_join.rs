@@ -35,9 +35,8 @@ use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController;
 use tidb_executor_internal_exec::fast_bytes_map::FastBytesMap;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;
@@ -102,7 +101,7 @@ impl InnerCtx {
 /// What [`IndexLookUpJoin::new`] takes from the physical join.
 pub struct IndexLookUpJoinBuild<C: Columns> {
     /// The join's executor metadata.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     /// The outer child.
     pub outer: Box<dyn Executor>,
     /// Go `OuterCtx`.
@@ -133,7 +132,7 @@ pub struct IndexLookUpJoinBuild<C: Columns> {
 
 /// The pieces both index lookup joins build from an [`IndexLookUpJoinBuild`].
 pub(crate) struct IndexLookUpJoinParts<C: Columns> {
-    pub(crate) meta: ExecutorMeta,
+    pub(crate) meta: BaseExecutorV2,
     pub(crate) outer: Box<dyn Executor>,
     pub(crate) shared: Arc<IndexTaskShared<C>>,
     pub(crate) joiner: Box<dyn Joiner>,
@@ -277,7 +276,7 @@ type InnerTask = (OuterResult, TrackerCharge, Sender<Result<LookUpJoinTask, Exec
 
 /// Go `IndexLookUpJoin`.
 pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `Children(0)`, lent to the outer worker while it runs.
     outer_child: Option<Box<dyn Executor>>,
     outer_worker: Option<GoHandle<Box<dyn Executor>>>,
@@ -1243,24 +1242,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         Some(self)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 

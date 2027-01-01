@@ -207,22 +207,5 @@ fn go_float_bytes_sort_like_the_values() {
 }
 
 fn fixture(name: &str) -> Vec<u8> {
-    let prefix = format!("{name}=");
-    let hex = FIXTURE
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .unwrap_or_else(|| panic!("fixture has no {name} entry"));
-    assert!(hex.len() % 2 == 0, "{name} is not whole bytes");
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
-        .collect()
-}
-
-fn nibble(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        _ => panic!("fixture is not lowercase hex"),
-    }
+    crate::support::fixture(FIXTURE, name)
 }

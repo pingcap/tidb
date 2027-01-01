@@ -17,8 +17,9 @@
 //! `index.getIndexedValue` expansion. Every expected answer is a Go oracle
 //! run on this branch.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{plan_tree, row_text};
 use crate::Session;
+use crate::tests_support::index_entry_count;
 
 fn error_text(session: &mut Session, sql: &str) -> String {
     session
@@ -26,29 +27,6 @@ fn error_text(session: &mut Session, sql: &str) -> String {
         .expect_err("the statement must fail")
         .to_mysql_error()
         .message
-}
-
-/// The stored entry count of one index of `test.<table>`.
-fn index_entry_count(session: &mut Session, table: &str, index: &str) -> usize {
-    let store = session.transaction_store().expect("a node session has a store");
-    session
-        .with_committed_catalog_mut(|catalog| {
-            let Some(tidb_infoschema::TableEntry::Kv(stored)) = catalog.table_mut_in("test", table)
-            else {
-                panic!("{table} is not stored as bytes");
-            };
-            let stored = std::sync::Arc::make_mut(stored);
-            let index = stored
-                .index_list_for_check()
-                .into_iter()
-                .find(|candidate| candidate.read().name.original().eq_ignore_ascii_case(index))
-                .expect("the index exists");
-            let id = index.read().id;
-            Ok(stored.index_entries_for_check(&*store, id)
-                .expect("entries readable")
-                .len())
-        })
-        .unwrap()
 }
 
 /// `[1,2,2]` files two keys, NULL one, `[]` none and the scalar `7` one (Go
@@ -336,15 +314,6 @@ fn array_elements_keep_their_type() {
             .unwrap();
         session.run("admin check table t").unwrap();
     }
-}
-
-/// The access objects and ranges of each `EXPLAIN FORMAT='plan_tree'` row:
-/// what `planner/core/indexmerge_path.result` records.
-fn plan_tree(session: &mut Session, sql: &str) -> Vec<String> {
-    row_text(session.run(&format!("explain format='plan_tree' {sql}")))
-        .into_iter()
-        .map(|row| format!("{} {} {}", row[0].trim(), row[2], row[3]))
-        .collect()
 }
 
 /// Go `generateORIndexMerge` over an MV index (`initUnfinishedPathsFromExpr`

@@ -1703,6 +1703,21 @@ pub fn global_logger_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, (
         .unwrap_or_else(|error| error.into_inner())
 }
 
+/// Points the global logger at a fresh file and returns the file.
+#[cfg(any(test, feature = "intest"))]
+#[doc(hidden)]
+pub fn capture_log(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "tidb-{name}-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let mut file = new_file_log_config(300);
+    file.filename = path.to_string_lossy().into_owned();
+    init_logger(&new_log_config("info", "text", "", "", file, false)).unwrap();
+    path
+}
+
 /// Go `util.WaitGroupWrapper.RunWithLog`'s body: a panic is logged, not
 /// propagated.
 pub fn run_with_log(f: impl FnOnce()) {

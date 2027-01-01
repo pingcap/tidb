@@ -107,21 +107,13 @@ pub trait Domain: Send + Sync {
     /// The transaction's or `f`'s error.
     fn run_in_new_meta_txn(
         &self,
-        _f: &mut dyn FnMut(&dyn GlobalIdAllocator) -> Result<()>,
-    ) -> Result<()> {
-        Err(crate::errors::errorf(
-            "RunInNewTxn is not supported by this domain",
-        ))
-    }
+        f: &mut dyn FnMut(&dyn GlobalIdAllocator) -> Result<()>,
+    ) -> Result<()>;
     /// Go `InfoSchema()`: the latest schema.
     ///
     /// # Errors
     /// The schema cannot be loaded.
-    fn info_schema(&self) -> Result<Arc<dyn InfoSchema>> {
-        Err(crate::errors::errorf(
-            "InfoSchema is not supported by this domain",
-        ))
-    }
+    fn info_schema(&self) -> Result<Arc<dyn InfoSchema>>;
     /// Go `StatsHandle().LoadStatsFromJSONNoUpdate(ctx, InfoSchema(),
     /// jsonTbl, 0)`: a table's statistics, its `database_name` /
     /// `table_name` naming the target table.
@@ -130,13 +122,9 @@ pub trait Domain: Send + Sync {
     /// The load error.
     fn load_stats_from_json_no_update(
         &self,
-        _ctx: &Context,
-        _json_table: &tidb_stats_util::JsonTable,
-    ) -> Result<()> {
-        Err(crate::errors::errorf(
-            "LoadStatsFromJSONNoUpdate is not supported by this domain",
-        ))
-    }
+        ctx: &Context,
+        json_table: &tidb_stats_util::JsonTable,
+    ) -> Result<()>;
     /// Go `StatsHandle().LoadStatsFromJSONConcurrently(ctx, table, tasks, 0)`:
     /// each `(physical ID, statistics)` partition task into `table`.
     ///
@@ -144,34 +132,26 @@ pub trait Domain: Send + Sync {
     /// The load error.
     fn load_partition_stats_from_json(
         &self,
-        _ctx: &Context,
-        _table: &TableInfo,
-        _tasks: Vec<(i64, tidb_stats_util::JsonTable)>,
-    ) -> Result<()> {
-        Err(crate::errors::errorf(
-            "LoadStatsFromJSONConcurrently is not supported by this domain",
-        ))
-    }
+        ctx: &Context,
+        table: &TableInfo,
+        tasks: Vec<(i64, tidb_stats_util::JsonTable)>,
+    ) -> Result<()>;
     /// Go `StatsHandle().SaveMetaToStorage(false, updates...)`.
     ///
     /// # Errors
     /// The write error.
-    fn save_meta_to_storage(&self, _updates: &[tidb_stats_handle_types::MetaUpdate]) -> Result<()> {
-        Err(crate::errors::errorf(
-            "SaveMetaToStorage is not supported by this domain",
-        ))
-    }
+    fn save_meta_to_storage(&self, updates: &[tidb_stats_handle_types::MetaUpdate]) -> Result<()>;
     /// Go `NotifyUpdateAllUsersPrivilege`.
     ///
     /// # Errors
     /// The notification error.
-    fn notify_update_all_users_privilege(&self) -> Result<()> {
-        Err(crate::errors::errorf(
-            "NotifyUpdateAllUsersPrivilege is not supported by this domain",
-        ))
-    }
+    fn notify_update_all_users_privilege(&self) -> Result<()>;
     /// Go `GetEtcdClient()`: PD's etcd, `None` without one.
-    fn etcd_client(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
+    fn etcd_client(&self) -> Option<Arc<tidb_pd_client::EtcdClient>> {
+        None
+    }
+    /// A shared node checks only its own changefeeds in the cluster's etcd.
+    fn changefeed_keyspace(&self) -> Option<String> {
         None
     }
     /// Go `Store().GetCodec()`, as the region label rules encode ranges.
@@ -182,21 +162,13 @@ pub trait Domain: Send + Sync {
     ///
     /// # Errors
     /// PD's error.
-    fn update_label_rules(&self, _patch: &tidb_ddl_label::LabelRulePatch) -> Result<()> {
-        Err(crate::errors::errorf(
-            "UpdateLabelRules is not supported by this domain",
-        ))
-    }
+    fn update_label_rules(&self, patch: &tidb_ddl_label::LabelRulePatch) -> Result<()>;
     /// Go `infosync.GetTiFlashProgressStores`: the TiFlash write stores and
     /// the TiKV stores.
     ///
     /// # Errors
     /// PD's error.
-    fn tiflash_progress_stores(&self) -> Result<TiFlashProgressStores> {
-        Err(crate::errors::errorf(
-            "GetTiFlashProgressStores is not supported by this domain",
-        ))
-    }
+    fn tiflash_progress_stores(&self) -> Result<TiFlashProgressStores>;
     /// Go `infosync.MustGetTiFlashProgress(ctx, id, replicaCount, tiflash,
     /// tikv)`: the replica sync progress of a physical table, in `[0, 1]`.
     ///
@@ -204,15 +176,11 @@ pub trait Domain: Send + Sync {
     /// PD's or a store's error.
     fn tiflash_progress(
         &self,
-        _ctx: &Context,
-        _physical_id: i64,
-        _replica_count: u64,
-        _stores: &TiFlashProgressStores,
-    ) -> Result<f64> {
-        Err(crate::errors::errorf(
-            "MustGetTiFlashProgress is not supported by this domain",
-        ))
-    }
+        ctx: &Context,
+        physical_id: i64,
+        replica_count: u64,
+        stores: &TiFlashProgressStores,
+    ) -> Result<f64>;
 }
 /// Go `Glue`.
 pub trait Glue: Send + Sync {
@@ -248,14 +216,7 @@ pub trait Glue: Send + Sync {
     fn get_client(&self) -> GlueClient;
 }
 
-/// Go `ddl.CreateTableOption`s BR passes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CreateTableConfig {
-    /// Go `ddl.WithOnExist(ddl.OnExistIgnore)`.
-    pub on_exist_ignore: bool,
-    /// Go `ddl.WithIDAllocated(true)`: the table IDs are preallocated.
-    pub id_allocated: bool,
-}
+pub use tidb_ddl_util::{CreateTableConfig, OnExist};
 
 /// Go `Session`.
 pub trait Session: Send {

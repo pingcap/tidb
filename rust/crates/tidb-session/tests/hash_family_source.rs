@@ -3,7 +3,7 @@
 
 use tidb_session::Session;
 
-use crate::support::try_tagged_rows_60 as try_sql;
+use crate::support::try_tagged_60 as try_sql;
 
 #[test]
 fn reference_digest_vectors() {
@@ -25,7 +25,7 @@ fn reference_digest_vectors() {
 
     // The standard CRC-32 check value for "abc"; Go `crc32FunctionClass`
     // adds the unsigned flag to the result.
-    assert_eq!(try_sql(&mut session, "select crc32('abc')"), "UInt(891568578)");
+    assert_eq!(try_sql(&mut session, "select crc32('abc')"), "u:891568578");
 
     // NULL in, NULL out.
     assert_eq!(try_sql(&mut session, "select md5(null)"), "Null");

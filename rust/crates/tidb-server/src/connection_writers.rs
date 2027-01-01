@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn error_packets_apply_configured_suffixes_and_preserve_raw_bytes() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let _restore = ConfigRestore(Some(get_global_config().into()));

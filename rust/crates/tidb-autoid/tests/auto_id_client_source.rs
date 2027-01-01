@@ -256,11 +256,7 @@ fn auto_id_owner_sql_kill_interrupts_service_discovery() {
     let memory = tidb_variable::mem_quota::StatementMemory::default();
     let call = AutoIdCall::statement(&memory);
     let worker = std::thread::spawn(move || alloc.alloc(&call, 1, 1, 1));
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while leader.lookups.load(Ordering::SeqCst) == 0 {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+    tidb_goruntime::testify::eventually(|| leader.lookups.load(Ordering::SeqCst) != 0, Duration::from_secs(2), std::time::Duration::from_millis(1));
     memory
         .sql_killer()
         .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);

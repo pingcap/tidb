@@ -22,6 +22,7 @@
 //! decisions directly on hand-built plans: which node ends up where, which
 //! predicate travels how far, which column survives.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
 use tidb_planner_core_base::PlanCacheMarker;
@@ -31,7 +32,6 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
-use tidb_expr::expr_util::builder::RealFunctionBuilder;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
@@ -55,65 +55,16 @@ use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPartitionUnionAll, LogicalPlan, LogicalUnionScan};
 
-pub(crate) const TEST_BUILDER: RealFunctionBuilder<'static, tidb_exprctx::NoColumns> = RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
+pub(crate) use tidb_planner_core_operator_logicalop::test_support::TEST_BUILDER;
 
 /// A [`RuleContext`] over a caller-owned allocator, for tests elsewhere in the
 /// crate as well as this file.
 pub(crate) fn test_context(allocator: &PlanIdAllocator) -> RuleContext<'_> {
-    static COLUMN_ALLOCATOR: tidb_planner_core_base::ColumnIdAllocator =
-        tidb_planner_core_base::ColumnIdAllocator::new();
     RuleContext {
-        estimator_options: Default::default(),
-        allocator,
-        column_allocator: &COLUMN_ALLOCATOR,
-        builder: &TEST_BUILDER,
-        eval_context: &tidb_exprctx::NoColumns,
-        use_plan_cache: false,
-        plan_cache_marker: None,
-        // Go's `AllowDeriveTopN` defaults ON in `sessionVars`.
-        allow_derive_topn: true,
-        expr_pushdown_blacklist: Default::default(),
-        disabled_rules: DisabledLogicalRules::default(),
-        statistics_load: None,
-        opt_index_prune_threshold: 20,
-        skip_scan_enabled: &|| false,
-        opt_prefix_index_single_scan: true,
-        index_merge_enabled: true,
-        no_index_merge_hint: false,
-        in_explain_stmt: false,
-        range_max_size: 0,
-        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
-        range_fallback_handler: None,
-        always_keep_join_key: true,
-        enable_unsafe_substitute: false,
-        enable_semi_join_rewrite: false,
-        // Go's `OptimizerEnableNAAJ` defaults ON in `sessionVars`.
-        enable_null_aware_anti_join: true,
-        enable_no_decorrelate_in_select: false,
-        allow_eliminate_apply: true,
-        prefer_index_merge_by_fix_control: false,
-        index_merge_skip_range_scan_check: true,
-        index_lookup_push_down_session: Default::default(),
-        isolation_read_engines: "tikv,tiflash,tidb",
-        tiflash_engine_removed_due_to_strict_sql_mode: false,
-        join_reorder_threshold: 0,
-        group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
-        allow_agg_push_down: false,
-        advanced_join_reorder: true,
-        cartesian_join_order_threshold: 0.0,
-        join_reorder_through_proj: false,
-        join_reorder_through_sel: false,
-        outer_join_reorder: true,
-        advanced_join_hint: true,
-        hint_warning_sink: None,
-        used_stats_recorder: None,
-        derive_stats_sink: None,
-        mpp_enforced: false,
-        cte_optimizer: None,
         data_source_stats: &crate::stats::CoreDataSourceStats,
         predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &crate::access_path::CoreAccessPathResolver,
+        ..tidb_planner_core_operator_logicalop::test_support::test_context(allocator)
     }
 }
 
@@ -121,7 +72,7 @@ fn int_type() -> FieldType {
     FieldType::new(FieldTypeCode::Long)
 }
 
-fn column(id: i64) -> Column {
+pub(crate) fn column(id: i64) -> Column {
     let mut col = Column::default();
     col.unique_id = id;
     col.id = id;
@@ -139,55 +90,30 @@ fn schema_of(ids: &[i64]) -> Schema {
 
 /// `col(id) = <constant>`, the shape `extractOnCondition` files onto one side.
 fn eq_const(id: i64, value: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        int_type(),
-        vec![
-            col_expr(id),
-            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-        ],
-    ).unwrap()
+    new_function_with_mock_ctx("eq", vec![
+        col_expr(id),
+        Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+    ])
 }
 
 fn not_ne_const(id: i64, value: i64) -> Expression {
-    let not_equal = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "ne",
-        int_type(),
-        vec![
-            col_expr(id),
-            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-        ],
-    ).unwrap();
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "not",
-        int_type(),
-        vec![not_equal],
-    ).unwrap()
+    let not_equal = new_function_with_mock_ctx("ne", vec![
+        col_expr(id),
+        Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+    ]);
+    new_function_with_mock_ctx("not", vec![not_equal])
 }
 
 /// `col(left) = col(right)`, the shape that becomes an `EqualCondition`.
 fn eq_cols(left: i64, right: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        int_type(),
-        vec![col_expr(left), col_expr(right)],
-    ).unwrap()
+    new_function_with_mock_ctx("eq", vec![col_expr(left), col_expr(right)])
 }
 
 fn gt_const(id: i64, value: i64) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "gt",
-        int_type(),
-        vec![
-            col_expr(id),
-            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-        ],
-    ).unwrap()
+    new_function_with_mock_ctx("gt", vec![
+        col_expr(id),
+        Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+    ])
 }
 
 fn const_true() -> Expression {
@@ -198,7 +124,7 @@ fn const_false() -> Expression {
     Expression::Constant(Constant::new_zero())
 }
 
-fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
+pub(crate) fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
     let mut base = BaseLogicalPlan::new(allocator, tp, 0);
     base.base.set_schema(schema);
     base
@@ -798,16 +724,10 @@ fn predicate_push_down_splits_an_inner_join_condition_by_side() {
     join.set_children(vec![left, right]);
     // WHERE left.a > 7 AND right.c > 9
     let gt_const = |id: i64, value: i64| {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            int_type(),
-            vec![
-                col_expr(id),
-                Expression::Constant(Constant::new(Datum::Int(value), int_type())),
-            ],
-        )
-        .unwrap()
+        new_function_with_mock_ctx("gt", vec![
+            col_expr(id),
+            Expression::Constant(Constant::new(Datum::Int(value), int_type())),
+        ])
     };
     let root = selection_over(&allocator, vec![gt_const(1, 7), gt_const(3, 9)], join);
 
@@ -855,18 +775,8 @@ fn predicate_push_down_drops_not_is_null_for_a_not_null_child_column() {
         JoinType::Inner,
     )));
     join.set_children(vec![left, right]);
-    let is_null = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "isnull",
-        int_type(),
-        vec![Expression::Column(left_column)],
-    ).unwrap();
-    let not_is_null = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "not",
-        int_type(),
-        vec![is_null],
-    ).unwrap();
+    let is_null = new_function_with_mock_ctx("isnull", vec![Expression::Column(left_column)]);
+    let not_is_null = new_function_with_mock_ctx("not", vec![is_null]);
     let root = selection_over(&allocator, vec![not_is_null], join);
 
     let out = push(&ctx, root);
@@ -1219,10 +1129,6 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
     out.dismantle();
 }
 
-fn logical_fn(name: &str, args: Vec<Expression>) -> Expression {
-    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, int_type(), args).unwrap()
-}
-
 /// An aggregation over a two-column source whose outputs are `first_row(a)`
 /// (column 1, also the group-by column) and `count(b)` (column 9).
 fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
@@ -1253,10 +1159,10 @@ fn predicate_push_down_relaxes_a_dnf_with_an_unpushable_branch_below_an_aggregat
     // original stays above.
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let dnf = logical_fn(
+    let dnf = new_function_with_mock_ctx(
         "or",
         vec![
-            logical_fn("and", vec![eq_const(1, 7), gt_const(9, 3)]),
+            new_function_with_mock_ctx("and", vec![eq_const(1, 7), gt_const(9, 3)]),
             eq_const(1, 8),
         ],
     );
@@ -1285,7 +1191,7 @@ fn predicate_push_down_moves_a_fully_pushable_dnf_below_an_aggregate() {
     // and nothing is left above.
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let dnf = logical_fn("or", vec![eq_const(1, 7), eq_const(1, 8)]);
+    let dnf = new_function_with_mock_ctx("or", vec![eq_const(1, 7), eq_const(1, 8)]);
     let root = selection_over(&allocator, vec![dnf], grouped_count_over_source(&allocator));
 
     let out = push(&ctx, root);

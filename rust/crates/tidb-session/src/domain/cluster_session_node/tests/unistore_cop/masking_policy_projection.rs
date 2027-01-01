@@ -16,28 +16,14 @@
 //! applied to query results (AT RESULT), with predicates, joins, grouping and
 //! set operators comparing raw values.
 
-use super::table_mode::refusal;
+use super::table_mode::{refused, run, text};
 use super::*;
-
-fn text(session: &mut Session, sql: &str) -> Vec<String> {
-    displayed(rows(session, sql))
-        .into_iter()
-        .map(|row| row.join(" "))
-        .collect()
-}
+use super::sql_kit::login;
 
 fn sorted(session: &mut Session, sql: &str) -> Vec<String> {
     let mut rows = text(session, sql);
     rows.sort();
     rows
-}
-
-fn run(session: &mut Session, sql: &str) {
-    assert_eq!(refusal(session, sql), None, "{sql}");
-}
-
-fn refused(session: &mut Session, sql: &str) -> String {
-    refusal(session, sql).unwrap_or_else(|| panic!("{sql} ran"))
 }
 
 fn open() -> (UnistoreClusterStack, Session) {
@@ -533,23 +519,6 @@ fn masking_policy_stored_scalar_subquery_values() {
     run(&mut tk, "create table t_copy(id int primary key, c varchar(10))");
     run(&mut tk, "insert into t_copy values (1, (select c from t_stored where id = 1))");
     assert_eq!(text(&mut tk, "select c from t_copy"), ["XXXXXX"]);
-}
-
-fn login(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, user: &str, connection_id: u64) -> Session {
-    let identity = users
-        .authenticate_native(
-            user,
-            "127.0.0.1",
-            &super::super::node_fixture::SALT,
-            &super::super::node_fixture::scramble(b"pw", &super::super::node_fixture::SALT),
-        )
-        .unwrap_or_else(|_| panic!("{user} logs in"));
-    let mut session = stack
-        .factory
-        .open_session(super::super::node_fixture::session_context_with_identity(connection_id, identity))
-        .unwrap();
-    rows(&mut session, "USE test");
-    session
 }
 
 const MASKED_COLUMN_DENIED: &str = "8278|";

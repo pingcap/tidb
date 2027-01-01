@@ -14,6 +14,7 @@
 
 //! Go master `pkg/mvservice/server_maintainer_test.go`.
 
+use crate::utils_test::must_hash;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -60,11 +61,6 @@ fn info(id: &str) -> ServerInfo {
     ServerInfo { id: id.to_owned(), ..ServerInfo::default() }
 }
 
-fn mapping_hash(mapping: &[(&str, u32)]) -> impl Fn(&[u8]) -> u32 + Send + Sync + 'static {
-    let mapping: HashMap<Vec<u8>, u32> = mapping.iter().map(|(k, v)| (k.as_bytes().to_vec(), *v)).collect();
-    move |data: &[u8]| *mapping.get(data).unwrap_or_else(|| panic!("missing hash mapping for {data:?}"))
-}
-
 /// Go `newServerConsistentHashForTest`.
 fn new_server_consistent_hash_for_test(
     mapping: &[(&str, u32)],
@@ -74,7 +70,7 @@ fn new_server_consistent_hash_for_test(
 ) -> ServerConsistentHash {
     let sch = ServerConsistentHash::new(Context::background(), 1, helper);
     let mut state = sch.mu.write().unwrap();
-    state.chash.set_hash_func(mapping_hash(mapping));
+    state.chash.set_hash_func(must_hash(mapping));
     state.id = self_id.to_owned();
     ServerConsistentHash::rebuild_locked(&mut state, server_ids.iter().map(|id| ((*id).to_owned(), info(id))).collect());
     drop(state);

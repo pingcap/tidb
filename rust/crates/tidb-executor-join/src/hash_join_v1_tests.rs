@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::expression::Expression;
 use tidb_vardef::OomAction;
 use tidb_variable::mem_quota::StatementMemory;
@@ -139,7 +139,7 @@ impl HashJoin {
             (outer, Vec::new(), Vec::new())
         };
         HashJoinV1Exec::new(HashJoinV1Build {
-            meta: ExecutorMeta::new(schema_of(output_width), 1, CHUNK, CHUNK),
+            meta: BaseExecutorV2::new(schema_of(output_width), 1, CHUNK, CHUNK),
             children: children.map(|child| Box::new(child) as Box<dyn Executor>),
             build_child_idx: usize::from(!build_is_left),
             build_keys,

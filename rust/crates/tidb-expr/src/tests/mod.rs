@@ -16,13 +16,17 @@
 
 use super::*;
 use tidb_ast::{QueryStmt, SelectField, Stmt};
+use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+
+use crate::column::Column;
+use crate::expression::Expression;
 
 mod advisory_get_lock_integration_source;
 mod aggregation_arithmetic_cast_source;
 mod benchmark_source;
 mod binary_string_signature;
 mod builtin_info_json_math_source;
-mod builtin_math_misc_op_source;
+pub(crate) mod builtin_math_misc_op_source;
 mod builtin_string_time_source;
 mod builtin_time_calendars_source;
 mod builtin_vectorized_time_infra_source;
@@ -35,7 +39,7 @@ mod context_override_values_source;
 mod control;
 mod builtin_convert_charset_source;
 mod convert_using_signature_source;
-mod crypto_encryption_source;
+pub(crate) mod crypto_encryption_source;
 mod datetime;
 mod etint_argument;
 mod etstring_argument;
@@ -52,7 +56,7 @@ mod cast_class_source;
 mod function_class_source;
 mod function_traits_source;
 mod go_arithmetic_values;
-mod go_control_op_math_values;
+pub(crate) mod go_control_op_math_values;
 mod go_string_values;
 mod go_time_values;
 mod hash_group_key_codec_matrix_source;
@@ -72,6 +76,50 @@ mod timestamp_weight_string_class_source;
 mod util_filter_condition_source;
 mod vectorizable_and_chunk_eval_source;
 mod vector_float32_class_kernels_source;
+
+/// `SELECT sql` of a session whose `character_set_connection` is gbk, as Go's
+/// `ctx.GetSessionVars().SetSystemVar(vardef.CharacterSetConnection, "gbk")`.
+pub(crate) fn eval_in_gbk(sql: &str) -> Result<Datum, EvalError> {
+    struct GbkSession;
+
+    impl crate::column_resolver::ColumnResolver for GbkSession {
+        fn resolve(&self, _: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
+            None
+        }
+
+        fn time_zone(&self) -> tidb_timeutil::SessionTimeZone {
+            tidb_timeutil::SessionTimeZone::utc()
+        }
+
+        fn connection_charset_info(&self) -> (&str, &str) {
+            ("gbk", "gbk_bin")
+        }
+    }
+
+    impl Columns for GbkSession {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
+            None
+        }
+
+        fn connection_charset_info(&self) -> (&str, &str) {
+            ("gbk", "gbk_bin")
+        }
+    }
+
+    let Stmt::Query(query) = tidb_parser::parse(&format!("SELECT {sql}")).expect("parse") else {
+        panic!("expected query")
+    };
+    let QueryStmt::Select(select) = query.into_inner() else {
+        panic!("expected SELECT")
+    };
+    let SelectField::Expr { expr, .. } = &select.fields[0] else {
+        panic!("expected expression")
+    };
+    let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
+    let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
+    chunk.set_num_virtual_rows(1);
+    rewritten.eval(&GbkSession, chunk.get_row(0))
+}
 
 /// The type Go `datumsToConstants` (`evaluator_test.go:79`) gives a datum
 /// through `kindToFieldType` (`:33`). It starts as Go's zero `FieldType` --
@@ -173,6 +221,22 @@ pub(crate) fn eval_builtin_func_over(
     );
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
     Some(function.eval(cols, empty.get_row(0)))
+}
+
+/// Go `mock.NewContext()`: a statement context with a clock, whose flags are
+/// `types.DefaultStmtFlags`: a truncation is an error.
+pub(crate) struct MockContext;
+
+impl Columns for MockContext {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
+        None
+    }
+    fn now(&self) -> Option<(i64, u32, i32)> {
+        Some((1_700_000_000, 0, 0))
+    }
+    fn truncate_level(&self) -> tidb_exprctx::Level {
+        tidb_exprctx::Level::Error
+    }
 }
 
 /// [`eval_builtin_func`] for an argument count the class accepts.
@@ -2685,5 +2749,104 @@ fn test_soundex() {
     for b in 0x80..=0xFFu8 {
         let expect = if latin1_letter(b) { vec![b, b'1', b'2', b'0'] } else { b"A120".to_vec() };
         assert_eq!(soundex(&[b, b'a', b'b', b'c'], SoundexMode::Latin1), expect, "latin1 byte {b:#x}");
+    }
+}
+
+/// One constant argument typed by its datum kind -- Go `kindToFieldType`
+/// (`evaluator_test.go:33`).
+pub(crate) fn const_arg(datum: Datum) -> Expression {
+    let field_type = match &datum {
+        Datum::Null => FieldType::new(FieldTypeCode::Null),
+        Datum::Int(_) => FieldType::new(FieldTypeCode::LongLong),
+        Datum::UInt(_) => FieldType::new(FieldTypeCode::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED),
+        Datum::Float32(_) | Datum::Real(_) => FieldType::new(FieldTypeCode::Double),
+        Datum::String(_) | Datum::Bytes(_) => FieldType::new(FieldTypeCode::VarString),
+        Datum::Decimal(_) => FieldType::new(FieldTypeCode::NewDecimal),
+        other => panic!("no test mapping for {other:?}"),
+    };
+    Expression::Constant(crate::constant::Constant::new(datum, field_type))
+}
+
+pub(crate) fn empty_row() -> tidb_chunk::row::Row<'static> {
+    let chunk = Box::leak(Box::new(tidb_chunk::chunk::Chunk::new_empty_chunk(&[])));
+    chunk.get_row(0)
+}
+
+/// Go `function.(*ScalarFunction).Function.PbCode()`.
+pub(crate) fn pb_code(function: &Expression) -> tidb_proto::tipb::ScalarFuncSig {
+    match function {
+        Expression::ScalarFunction(function) => function.pb_code(),
+        _ => tidb_proto::tipb::ScalarFuncSig::Unspecified,
+    }
+}
+
+/// Go `genColumn`.
+pub(crate) fn gen_column(tp: FieldTypeCode, id: i64) -> Column {
+    let mut column = Column::default();
+    column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(tp)));
+    column.id = id;
+    column.index = id;
+    column
+}
+
+pub(crate) fn parse_expr(sql_expr: &str) -> tidb_ast::Expr {
+    let statement = tidb_parser::parse(&format!("SELECT {sql_expr}")).expect("parses");
+    let tidb_ast::Stmt::Query(query) = statement else {
+        panic!("expected a query")
+    };
+    let tidb_ast::QueryStmt::Select(select) = &*query else {
+        panic!("expected a SELECT")
+    };
+    let tidb_ast::SelectField::Expr { expr, .. } = &select.fields.fields()[0] else {
+        panic!("expected an expression field")
+    };
+    expr.clone()
+}
+
+/// Evaluates `sql` over one row of typed columns through the rewrite-then-
+/// evaluate path a table-backed query takes. This is how an argument's FIELD
+/// TYPE reaches operator dispatch from inside this crate: an `UNSIGNED`
+/// flag or a declared width travels there, never on a `Datum`.
+pub(crate) fn chunk_row_value(sql: &str, columns: &[(&str, FieldType, Datum)]) -> String {
+    struct Resolver(Vec<(String, FieldType)>);
+    impl crate::column_resolver::ColumnResolver for Resolver {
+        fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType, i64)> {
+            let name = path.last()?;
+            let index = self.0.iter().position(|(n, _)| n == name)?;
+            Some((index, self.0[index].1.clone(), index as i64 + 1))
+        }
+        fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
+            tidb_datatype::SessionTimeZone::utc()
+        }
+    }
+
+    let resolver = Resolver(
+        columns
+            .iter()
+            .map(|(name, ft, _)| ((*name).to_owned(), ft.clone()))
+            .collect(),
+    );
+    let field_types: Vec<FieldType> = columns.iter().map(|(_, ft, _)| ft.clone()).collect();
+    let stmt = tidb_parser::parse(&format!("select {sql}")).expect("parse");
+    let Stmt::Query(query) = stmt else {
+        panic!("not a query")
+    };
+    let QueryStmt::Select(select) = query.into_inner() else {
+        panic!("not a select")
+    };
+    let SelectField::Expr { expr, .. } = &select.fields[0] else {
+        panic!("no field expression")
+    };
+    let rewritten = match crate::column_resolver::rewrite_expr_resolved(expr, &resolver) {
+        Ok(rewritten) => rewritten,
+        Err(err) => return format!("{err:?}"),
+    };
+    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&field_types, 1);
+    for (index, (_, _, value)) in columns.iter().enumerate() {
+        chunk.append_datum(index, value);
+    }
+    match rewritten.eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0)) {
+        Ok(value) => value.label(),
+        Err(err) => format!("{err:?}"),
     }
 }

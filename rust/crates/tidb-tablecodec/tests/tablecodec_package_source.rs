@@ -49,7 +49,7 @@ use tidb_tablecodec::table_key::decode_meta_key;
 use tidb_tablecodec::table_key::decode_index_id;
 use tidb_tablecodec::table_key::cut_row_key_prefix;
 use tidb_tablecodec::table_key::cut_index_prefix;
-use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
+use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_current_temp_index_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, TableKeyRange, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
 use tidb_tablecodec::table_key::is_index_key;
 use tidb_tablecodec::table_key::is_temp_index_key;
 use tidb_tablecodec::table_key::is_untouched_index_kv;
@@ -839,11 +839,10 @@ fn test_temp_index_value_codec() {
         value
     }));
 
-    let history = TempIndexValue {
-        elements: vec![first],
-    };
-    assert!(!history.is_empty());
-    assert_eq!(history.current().unwrap().key_version, b'm');
+    let current = decode_current_temp_index_value(&encoded).unwrap().unwrap();
+    assert_eq!(current.key_version, b'm');
+    assert!(current.handle.is_none());
+    assert!(!current.delete);
 }
 
 /// Source: `tablecodec_test.go::TestV2TableCodec`.
@@ -1014,7 +1013,7 @@ fn test_unique_global_index_key_with_null_values() {
     )
     .unwrap();
     assert!(value.contains(&PARTITION_ID_FLAG));
-    let partition_id = split_index_value(&value).unwrap().partition_id.unwrap();
+    let partition_id = split_index_value(&value).partition_id.unwrap();
     assert_eq!(decode_int(&partition_id).unwrap(), (&[][..], 42));
 
     let (table, legacy) = global_index_metadata(0);
@@ -1220,7 +1219,7 @@ fn restored_values_use_exact_collation_spelling() {
             &[],
         )
         .unwrap();
-        let restored = split_index_value(&value).unwrap().restored_values.unwrap();
+        let restored = split_index_value(&value).restored_values.unwrap();
         let decoded =
             decode_table_row_to_map(&restored, &BTreeMap::from([(7, field_type)]), Some(&UTC))
                 .unwrap();
@@ -1396,7 +1395,7 @@ fn clustered_v1_uses_changing_index_field_type() {
         &[],
     )
     .unwrap();
-    let restored = split_index_value(&value).unwrap().restored_values.unwrap();
+    let restored = split_index_value(&value).restored_values.unwrap();
     assert_eq!(
         decode_table_row_to_map(
             &restored,
@@ -1427,7 +1426,7 @@ fn clustered_v1_uses_changing_index_field_type() {
         &[],
     )
     .unwrap();
-    assert!(split_index_value(&value).unwrap().restored_values.is_none());
+    assert!(split_index_value(&value).restored_values.is_none());
 }
 
 /// Source support: temporary-index untouched suffix.

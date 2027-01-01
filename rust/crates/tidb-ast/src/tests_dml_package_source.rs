@@ -19,42 +19,12 @@
 
 #![cfg(test)]
 
+use crate::tests_ddl_package_source::{check_expr, CheckVisitor};
 use crate::{
     Assignment, DeleteKind, DeleteStmt, DmlStmt, Expr, ImportIntoStmt, ImportSource, JoinNode,
     Limit, OnDuplicateKeyHandlingType, LoadDataStmt, NodeBox, OrderItem, QueryStmt, SelectField,
     SetOprStmt, Stmt, TableRef, UpdateKind, UpdateStmt,
 };
-
-fn check_expr() -> Expr {
-    Expr::Column(crate::name_path(["__check"]))
-}
-
-#[derive(Default)]
-struct CheckVisitor {
-    enter_count: usize,
-    leave_count: usize,
-}
-
-impl crate::Visitor for CheckVisitor {
-    fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-        if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
-            if path == &vec!["__check".to_string()] {
-                self.enter_count += 1;
-                return true;
-            }
-        }
-        false
-    }
-
-    fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
-        if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
-            if path == &vec!["__check".to_string()] {
-                self.leave_count += 1;
-            }
-        }
-        true
-    }
-}
 
 /// A row target: a whole statement or one of the bare payload nodes Go's
 /// table drives directly.
@@ -96,39 +66,6 @@ fn join_with_on(on: Option<Expr>) -> Box<crate::Join> {
         natural: false,
         explicit_parens: false,
     })
-}
-
-fn empty_select() -> crate::SelectStmt {
-    crate::SelectStmt {
-        kind: Default::default(),
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: Default::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: crate::QueryBlockOffset::default(),
-        as_view_schema: false,
-    }
 }
 
 fn query(select: crate::SelectStmt) -> Target {
@@ -255,7 +192,7 @@ fn dml_visitor_cover() {
     );
 
     // {&GroupByClause{Items:[ce, ce]}} — clause children live on SELECT.
-    let mut grouped = empty_select();
+    let mut grouped = crate::SelectStmt::default();
     grouped.group_by = vec![
         crate::GroupByItem {
             expr: ce.clone(),
@@ -269,7 +206,7 @@ fn dml_visitor_cover() {
     check_row("group by", query(grouped), 2);
 
     // {&HavingClause{Expr: ce}}
-    let mut having = empty_select();
+    let mut having = crate::SelectStmt::default();
     having.having = Some(ce.clone());
     check_row("having", query(having), 1);
 
@@ -277,7 +214,7 @@ fn dml_visitor_cover() {
     check_row("join left only", Target::Join(join_with_on(None)), 0);
 
     // {&Limit{Count: ce, Offset: ce}}
-    let limited = empty_select();
+    let limited = crate::SelectStmt::default();
     let mut limited = query(limited);
     if let Target::Statement(Stmt::Query(boxed)) = &mut limited {
         if let QueryStmt::Select(select) = &mut **boxed {
@@ -297,7 +234,7 @@ fn dml_visitor_cover() {
     );
 
     // {&OrderByClause{Items:[ce, ce]}}
-    let mut ordered = empty_select();
+    let mut ordered = crate::SelectStmt::default();
     ordered.order_by = vec![
         OrderItem {
             expr: ce.clone(),
@@ -311,7 +248,7 @@ fn dml_visitor_cover() {
     check_row("order by", query(ordered), 2);
 
     // {&SelectField{Expr: ce, WildCard}} — one projected expression field.
-    let mut fielded = empty_select();
+    let mut fielded = crate::SelectStmt::default();
     fielded.fields.push(SelectField::Expr {
         expr: ce.clone(),
         alias: None,
@@ -319,7 +256,7 @@ fn dml_visitor_cover() {
     check_row("select field", query(fielded), 1);
 
     // {&TableName{}}, {&TableSource{}}, {&WildCardField{}} — zero-value rows.
-    let wildcard_fielded = empty_select();
+    let wildcard_fielded = crate::SelectStmt::default();
     let mut wildcard_fielded = query(wildcard_fielded);
     if let Target::Statement(Stmt::Query(boxed)) = &mut wildcard_fielded {
         if let QueryStmt::Select(select) = &mut **boxed {
@@ -349,7 +286,7 @@ fn dml_visitor_cover() {
         replace: false,
     };
     let _ = inserted;
-    let insert_values = empty_select();
+    let insert_values = crate::SelectStmt::default();
     let mut insert_values = query(insert_values);
     if let Target::Statement(Stmt::Query(boxed)) = &mut insert_values {
         if let QueryStmt::Select(select) = &mut **boxed {
@@ -393,11 +330,11 @@ fn dml_visitor_cover() {
     check_row("update", stmt_dml(DmlStmt::Update(Box::new(update))), 1);
 
     // {&SelectStmt{}}, {&FieldList{}}
-    check_row("empty select", query(empty_select()), 0);
+    check_row("empty select", query(crate::SelectStmt::default()), 0);
 
     // {&WindowSpec{}}, {&PartitionByClause{}}, {&FrameClause{}},
     // {&FrameBound{}} — zero-expression window payloads traverse untouched.
-    let mut windows = empty_select();
+    let mut windows = crate::SelectStmt::default();
     windows.windows = vec![(
         "w".to_string(),
         crate::WindowDef {
@@ -405,7 +342,7 @@ fn dml_visitor_cover() {
             spec: crate::WindowSpec {
                 partition_by: Vec::new(),
                 order_by: Vec::new(),
-                frame: Some(crate::WindowFrame {
+                frame: Some(crate::FrameClause {
                     kind: crate::FrameKind::Rows,
                     start: crate::FrameBound::UnboundedPreceding,
                     end: crate::FrameBound::CurrentRow,

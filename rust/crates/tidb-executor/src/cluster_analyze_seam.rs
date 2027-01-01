@@ -15,7 +15,7 @@
 //! The route an `ANALYZE TABLE` takes when the statistics live in the
 //! cluster, not in this process.
 //!
-//! This is `ClusterDdl`'s shape rather than
+//! This is `tidb_ddl::Executor`'s shape rather than
 //! `ClusterAccountWriter`'s, and the difference says something real. An
 //! account statement runs *through the session driver* against a scratch
 //! registry, because the driver is what knows that `GRANT SELECT ON *.*`
@@ -52,7 +52,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use crate::cluster_analyze::AnalyzeStatement;
 use tidb_infoschema::cluster_catalog::load_info_schema;
 use crate::real_tikv_analyze::{
-    analyze_exec_next, AnalyzeExecReport, AnalyzeJobLifecycle,
+    analyze_exec_next, AnalyzeExecReport, AnalyzeJobRecorder,
 };
 use tidb_pdhelper::ApproximateTableCountProvider;
 use tidb_infoschema_issyncer::real_tikv_catalog::loader_snapshot;
@@ -84,7 +84,7 @@ pub trait ClusterAnalyze: Send + Sync {
         resource_group: &str,
         approximate_counts: &dyn ApproximateTableCountProvider,
         killer: &SqlKiller,
-        jobs: &dyn AnalyzeJobLifecycle,
+        jobs: &dyn AnalyzeJobRecorder,
         stats_pool: &dyn StatsSessionPool,
     ) -> Result<AnalyzeExecReport, MysqlError>;
 
@@ -218,7 +218,7 @@ where
         resource_group: &str,
         approximate_counts: &dyn ApproximateTableCountProvider,
         killer: &SqlKiller,
-        jobs: &dyn AnalyzeJobLifecycle,
+        jobs: &dyn AnalyzeJobRecorder,
         stats_pool: &dyn StatsSessionPool,
     ) -> Result<AnalyzeExecReport, MysqlError> {
         analyze_exec_next(
@@ -311,7 +311,7 @@ impl<S: StoreClient> ClusterAnalyze for ClusterAnalyzeWithoutCache<S> {
         resource_group: &str,
         approximate_counts: &dyn ApproximateTableCountProvider,
         killer: &SqlKiller,
-        jobs: &dyn AnalyzeJobLifecycle,
+        jobs: &dyn AnalyzeJobRecorder,
         stats_pool: &dyn StatsSessionPool,
     ) -> Result<AnalyzeExecReport, MysqlError> {
         analyze_exec_next(

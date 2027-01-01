@@ -15,24 +15,11 @@
 //! Table AFFINITY and the ENGINE_ATTRIBUTE storage classes, as
 //! `ddl/affinity.test` and `ddl/storage_class.test` record.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text, rows};
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
 
 fn create_text(session: &mut Session, table: &str) -> String {
     row_text(session.run(&format!("show create table {table}")))[0][1].clone()
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
 }
 
 /// Go `config.UpdateGlobal(... EnableStorageClass ...)` under
@@ -86,21 +73,21 @@ fn affinity_reads_back_and_refuses_what_go_refuses() {
         ]
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table tx (a int) affinity = 'invalid_affinity'"
         ),
         (8266, "Invalid AFFINITY 'invalid_affinity'".to_owned())
     );
     assert_eq!(
-        code(&mut session, "alter table t1 affinity = 'partition'"),
+        error_of(&mut session, "alter table t1 affinity = 'partition'"),
         (
             8266,
             "Can not set AFFINITY='partition' on a non-partition table.".to_owned()
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create temporary table temp1 (a int) affinity = 'table'"
         ),
@@ -110,7 +97,7 @@ fn affinity_reads_back_and_refuses_what_go_refuses() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table tp1 add partition (partition p2 values less than (30))"
         ),
@@ -164,7 +151,7 @@ fn table_storage_class_follows_the_engine_attribute() {
         .unwrap();
     assert_eq!(table_class(&mut session), "STANDARD");
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             r#"create table u (a int) ENGINE_ATTRIBUTE = '{"storage_class": "AI"}'"#
         ),
@@ -174,7 +161,7 @@ fn table_storage_class_follows_the_engine_attribute() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             r#"create table u (a int) ENGINE_ATTRIBUTE = '{' ENGINE_ATTRIBUTE = '{"storage_class": "IA"}'"#
         ),
@@ -184,7 +171,7 @@ fn table_storage_class_follows_the_engine_attribute() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             r#"alter table t STORAGE_CLASS = 'STANDARD', ENGINE_ATTRIBUTE = '{"storage_class": "IA"}'"#
         ),
@@ -220,7 +207,7 @@ fn partition_storage_classes_follow_their_scope() {
         vec![vec!["p0", "IA"], vec!["p1", "IA"], vec!["p2", "STANDARD"]]
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             r#"alter table t ENGINE_ATTRIBUTE = '[{"tier":"IA"}]'"#
         ),
@@ -247,7 +234,7 @@ fn partition_storage_classes_follow_their_scope() {
     );
     session.run("drop table t").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             r#"create table t (a int, b int) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "less_than":"(2,2)"}}' partition by range columns (a, b) (partition p0 values less than (1,1), partition p1 values less than (2,2))"#
         ),
@@ -258,7 +245,7 @@ fn partition_storage_classes_follow_their_scope() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             r#"create table t (a int) ENGINE_ATTRIBUTE = '{"storage_class": {"tier":"IA", "names_in":["p0"]}}' partition by hash (a) partitions 2"#
         ),
@@ -598,7 +585,7 @@ fn storage_class_admission() {
     let _config = with_storage_class(false);
     let mut session = Session::new();
     // Admission is controlled only by the server configuration.
-    assert_eq!(code(&mut session, "SET GLOBAL tidb_enable_storage_class = ON").0, 1193);
+    assert_eq!(error_of(&mut session, "SET GLOBAL tidb_enable_storage_class = ON").0, 1193);
 
     let options = [
         "STORAGE_CLASS = 'IA'",
@@ -613,7 +600,7 @@ fn storage_class_admission() {
     ];
     let partition = " PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20))";
     let denied = |session: &mut Session, sql: &str| {
-        let (_, message) = code(session, sql);
+        let (_, message) = error_of(session, sql);
         assert!(message.contains("enable-storage-class"), "{sql}: {message}");
     };
     session.run(&format!("CREATE TABLE existing (id INT){partition}")).unwrap();
@@ -631,11 +618,11 @@ fn storage_class_admission() {
     // Go `alterTable` resolves the table and checks the cross-spec conflict
     // before any specification's admission.
     assert_eq!(
-        code(&mut session, "ALTER TABLE nonexist COMMENT='changed' STORAGE_CLASS='IA'"),
+        error_of(&mut session, "ALTER TABLE nonexist COMMENT='changed' STORAGE_CLASS='IA'"),
         (1146, "Table 'test.nonexist' doesn't exist".to_owned())
     );
     assert_eq!(
-        code(&mut session, r#"ALTER TABLE existing ENGINE_ATTRIBUTE = '{"storage_class": "STANDARD"}', STORAGE_CLASS = 'IA'"#),
+        error_of(&mut session, r#"ALTER TABLE existing ENGINE_ATTRIBUTE = '{"storage_class": "STANDARD"}', STORAGE_CLASS = 'IA'"#),
         (8271, "Invalid storage class: can not specify 'ENGINE_ATTRIBUTE' and 'STORAGE_CLASS' together".to_owned())
     );
     denied(&mut session, "ALTER TABLE existing ADD COLUMN v INT, STORAGE_CLASS='IA'");

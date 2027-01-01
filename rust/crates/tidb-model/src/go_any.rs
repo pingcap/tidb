@@ -316,10 +316,6 @@ pub enum GoJsonProjection {
     Array(Vec<GoAny>),
     /// A Go struct's JSON fields in source order.
     Struct(Vec<(String, GoAny)>),
-    /// A custom non-byte slice and its child interfaces.
-    ReferencedArray(GoJsonReference, Vec<GoAny>),
-    /// A custom map and its already ordered JSON fields.
-    ReferencedObject(GoJsonReference, Vec<(GoString, GoAny)>),
     /// A custom pointer and its loaded pointee interface.
     ReferencedPointer(GoJsonReference, GoAny),
     /// Built-in model `[]interface{}`; its elements are loaded after the
@@ -471,12 +467,6 @@ impl GoJsonTraversal<'_> {
                 self.schedule_array(None, values, work)?;
             }
             GoJsonProjection::Struct(fields) => self.schedule_struct(fields, work),
-            GoJsonProjection::ReferencedArray(reference, values) => {
-                self.schedule_array(Some(reference), values, work)?;
-            }
-            GoJsonProjection::ReferencedObject(reference, fields) => {
-                self.schedule_go_object(Some(reference), fields, work)?;
-            }
             GoJsonProjection::ReferencedPointer(reference, value) => {
                 self.schedule_pointer(reference, value, work)?;
             }
@@ -548,20 +538,6 @@ impl GoJsonTraversal<'_> {
         work.push(GoJsonWork::ExitReference(seen_reference));
         work.push(GoJsonWork::FinishArray(values.len()));
         work.extend(values.into_iter().rev().map(GoJsonWork::Project));
-    }
-
-    fn schedule_go_object(
-        &mut self,
-        reference: Option<GoJsonReference>,
-        fields: Vec<(GoString, GoAny)>,
-        work: &mut Vec<GoJsonWork>,
-    ) -> Result<(), GoAnyJsonError> {
-        let seen_reference = match &reference {
-            Some(reference) => self.enter_reference(reference)?,
-            None => None,
-        };
-        self.schedule_go_object_after_enter(seen_reference, fields, work);
-        Ok(())
     }
 
     fn schedule_go_object_after_enter(

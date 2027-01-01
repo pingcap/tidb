@@ -92,6 +92,7 @@ pub fn reset_not_null_flag(schema: &mut tidb_expr::schema::Schema, start: usize,
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::expression::{Column, Constant};
@@ -124,12 +125,6 @@ mod tests {
         Expression::Constant(Constant::new(Datum::Null, int_type()))
     }
 
-    /// Go's rewriter names every operator as a builtin; the proof reads the
-    /// name and the arguments, exactly as Go's does.
-    fn call(name: &str, args: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, int_type(), args).unwrap()
-    }
-
     /// Does the predicate prove `a` NOT NULL?
     fn rejects(predicate: &Expression) -> bool {
         is_null_rejected(&tidb_exprctx::NoColumns, predicate, A)
@@ -144,33 +139,33 @@ mod tests {
     fn matches_the_recorded_boundary() {
         let accepted = [
             // `a IS NOT NULL`, which is also the rewrite of `NOT (a IS NULL)`.
-            call("not", vec![call("isnull", vec![column(A)])]),
+            new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("isnull", vec![column(A)])]),
             // `a > 3`
-            call("gt", vec![column(A), int(3)]),
+            new_function_with_mock_ctx("gt", vec![column(A), int(3)]),
             // `a = 3`
-            call("eq", vec![column(A), int(3)]),
+            new_function_with_mock_ctx("eq", vec![column(A), int(3)]),
             // `a BETWEEN 3 AND 6`
-            call(
+            new_function_with_mock_ctx(
                 "and",
                 vec![
-                    call("ge", vec![column(A), int(3)]),
-                    call("le", vec![column(A), int(6)]),
+                    new_function_with_mock_ctx("ge", vec![column(A), int(3)]),
+                    new_function_with_mock_ctx("le", vec![column(A), int(6)]),
                 ],
             ),
             // `a <> 3`
-            call("ne", vec![column(A), int(3)]),
+            new_function_with_mock_ctx("ne", vec![column(A), int(3)]),
             // `a IN (3,4)`
-            call("in", vec![column(A), int(3), int(4)]),
+            new_function_with_mock_ctx("in", vec![column(A), int(3), int(4)]),
             // `a IS TRUE`
-            call("istrue", vec![column(A)]),
+            new_function_with_mock_ctx("istrue", vec![column(A)]),
             // `(a <> 3) IS TRUE`
-            call("istrue", vec![call("ne", vec![column(A), int(3)])]),
+            new_function_with_mock_ctx("istrue", vec![new_function_with_mock_ctx("ne", vec![column(A), int(3)])]),
             // `a IS FALSE`
-            call("isfalse", vec![column(A)]),
+            new_function_with_mock_ctx("isfalse", vec![column(A)]),
             // `(a <> 3) IS FALSE`
-            call("isfalse", vec![call("ne", vec![column(A), int(3)])]),
+            new_function_with_mock_ctx("isfalse", vec![new_function_with_mock_ctx("ne", vec![column(A), int(3)])]),
             // `a LIKE "%abc%"`, whose third argument is the escape character.
-            call(
+            new_function_with_mock_ctx(
                 "like",
                 vec![column(A), text("%abc%"), int(i64::from(b'\\'))],
             ),
@@ -182,15 +177,15 @@ mod tests {
         let refused = [
             // `a <=> NULL`: the NULL-safe operator answers TRUE for a NULL
             // operand, which is the whole point of it.
-            call("nulleq", vec![column(A), null()]),
+            new_function_with_mock_ctx("nulleq", vec![column(A), null()]),
             // `a IS NOT TRUE`: NULL IS NOT TRUE is TRUE, so nothing is rejected.
-            call("not", vec![call("istrue", vec![column(A)])]),
+            new_function_with_mock_ctx("not", vec![new_function_with_mock_ctx("istrue", vec![column(A)])]),
             // `a IS NULL` turns NULL into TRUE.
-            call("isnull", vec![column(A)]),
+            new_function_with_mock_ctx("isnull", vec![column(A)]),
             // A predicate over another column says nothing about `a`.
-            call("gt", vec![column(B), int(3)]),
+            new_function_with_mock_ctx("gt", vec![column(B), int(3)]),
             // A predicate over no column at all.
-            call("eq", vec![int(1), int(1)]),
+            new_function_with_mock_ctx("eq", vec![int(1), int(1)]),
         ];
         for predicate in &refused {
             assert!(!rejects(predicate), "{predicate:?} should prove nothing");
@@ -200,14 +195,14 @@ mod tests {
     /// A conjunction inherits any one side's proof; a disjunction needs both.
     #[test]
     fn combines_over_and_or() {
-        let a_gt_3 = call("gt", vec![column(A), int(3)]);
-        let a_lt_1 = call("lt", vec![column(A), int(1)]);
-        let b_lt_1 = call("lt", vec![column(B), int(1)]);
+        let a_gt_3 = new_function_with_mock_ctx("gt", vec![column(A), int(3)]);
+        let a_lt_1 = new_function_with_mock_ctx("lt", vec![column(A), int(1)]);
+        let b_lt_1 = new_function_with_mock_ctx("lt", vec![column(B), int(1)]);
 
-        assert!(rejects(&call("and", vec![a_gt_3.clone(), b_lt_1.clone()])));
-        assert!(rejects(&call("and", vec![b_lt_1.clone(), a_gt_3.clone()])));
-        assert!(rejects(&call("or", vec![a_gt_3.clone(), a_lt_1])));
-        assert!(!rejects(&call("or", vec![a_gt_3, b_lt_1])));
+        assert!(rejects(&new_function_with_mock_ctx("and", vec![a_gt_3.clone(), b_lt_1.clone()])));
+        assert!(rejects(&new_function_with_mock_ctx("and", vec![b_lt_1.clone(), a_gt_3.clone()])));
+        assert!(rejects(&new_function_with_mock_ctx("or", vec![a_gt_3.clone(), a_lt_1])));
+        assert!(!rejects(&new_function_with_mock_ctx("or", vec![a_gt_3, b_lt_1])));
     }
 
     /// The multi-column shape an outer join uses: `a` and `b` are the whole
@@ -217,15 +212,15 @@ mod tests {
     fn rejects_over_a_whole_nullified_schema() {
         let schema = [A, B];
         assert!(is_null_rejected_by(&tidb_exprctx::NoColumns, 
-            &call("gt", vec![column(B), int(3)]),
+            &new_function_with_mock_ctx("gt", vec![column(B), int(3)]),
             &schema
         ));
         assert!(!is_null_rejected_by(&tidb_exprctx::NoColumns, 
-            &call("gt", vec![column(B), int(3)]),
+            &new_function_with_mock_ctx("gt", vec![column(B), int(3)]),
             &[A]
         ));
         assert!(!is_null_rejected_by(&tidb_exprctx::NoColumns, 
-            &call("isnull", vec![column(B)]),
+            &new_function_with_mock_ctx("isnull", vec![column(B)]),
             &schema
         ));
     }

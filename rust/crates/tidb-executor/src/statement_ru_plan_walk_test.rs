@@ -17,6 +17,7 @@
 //! the runtime evidence. Go's fixture adds the statement's frontend and
 //! coprocessor-response units on top; these cases assert the walk's.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use super::*;
 use std::time::Duration;
 use tidb_execdetails::runtime_stats::{HashStateRuntimeStats, JoinedRowsRuntimeStats, WriteRuntimeStats};
@@ -41,13 +42,7 @@ fn column() -> Expression {
 
 fn eq() -> tidb_expr::expression::ScalarFunction {
     let long = || tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny),
-        vec![Expression::Column(Column::new(1, long())), Expression::Column(Column::new(2, long()))],
-    )
-    .unwrap()
+    new_function_with_mock_ctx("eq", vec![Expression::Column(Column::new(1, long())), Expression::Column(Column::new(2, long()))])
     .into_scalar_function()
     .unwrap()
 }

@@ -15,6 +15,7 @@
 //! Semantic tests for the physical plan tree. Written, not transcreated; see
 //! the note in `tidb_planner_core_operator_logicalop::tests`.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_planner_core_base::PlanTree;
 use crate::plan_cache_rebuild::RebuildPlanForCache;
 use crate::post_optimize::{eliminate_physical_projection, eliminate_union_scan_and_lock, remove_union_scans};
@@ -81,13 +82,7 @@ fn build_parameters() -> [Datum; 4] {
 
 /// `isnull(column)`: a projection item that is neither a column nor a constant.
 fn is_null_of(column: Column) -> Expression {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "isnull",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![Expression::Column(column)],
-    )
-    .unwrap()
+    new_function_with_mock_ctx("isnull", vec![Expression::Column(column)])
 }
 
 fn parameter_condition(name: &str, column: Column, order: i64) -> Expression {
@@ -632,6 +627,42 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
     );
 }
 
+/// What `c_w_id = w_id AND w_id = ?` leaves for `c_w_id`, `CAST(? AS INT)`,
+/// has one value in every statement when the parameter is an integer: a
+/// rebuild needs no statement for it. For any other value, and for a function
+/// that reads its statement, it needs one.
+#[test]
+fn a_rebuild_casts_an_integer_parameter_without_a_statement() {
+    use crate::plan_cache_rebuild::{rebuild_evaluate, CachedPlanRebuildContext};
+    let evaluate = |expression: &Expression, values: &[Datum]| {
+        let needs_statement = std::sync::atomic::AtomicBool::new(false);
+        let value = rebuild_evaluate(expression, None, &CachedPlanRebuildContext::new(values), &needs_statement);
+        assert_eq!(value.is_err(), needs_statement.into_inner());
+        value.ok()
+    };
+    let cast = tidb_expr::builtin_cast::build_cast_function(
+        &tidb_expr::UnfoldedBuildContext,
+        parameter_value(0),
+        FieldType::new(FieldTypeCode::Long),
+    )
+    .unwrap();
+    assert!(matches!(&cast, Expression::ScalarFunction(function) if function.func_name.lowercase() == "cast"));
+    // Folded into a constant, it stays as the constant's deferred expression.
+    let mut folded = Constant::new(Datum::Int(0), FieldType::new(FieldTypeCode::Long));
+    folded.deferred_expr = Some(Box::new(cast.clone()));
+    for value in [7, -8] {
+        assert_eq!(evaluate(&cast, &[Datum::Int(value)]), Some(Datum::Int(value)));
+        assert_eq!(evaluate(&Expression::Constant(folded.clone()), &[Datum::Int(value)]), Some(Datum::Int(value)));
+    }
+    let text = Datum::String(tidb_datatype::StringDatum::new(b"7".to_vec(), tidb_charset::Collation::DEFAULT));
+    assert_eq!(evaluate(&cast, &[text]), None);
+    let from_unixtime = new_function_with_mock_ctx("from_unixtime", vec![Expression::Constant(Constant::new(
+        Datum::Int(7),
+        FieldType::new(FieldTypeCode::LongLong),
+    ))]);
+    assert_eq!(evaluate(&from_unixtime, &[]), None);
+}
+
 /// Go `buildRangesForBatchGet` on a fast batch plan (`IndexValueParams`):
 /// the DNF the planner expands `(a, b) IN ((?, ?), (?, ?))` into rebuilds one
 /// point per item, unioned in encoded key order like the detacher's DNF path.
@@ -644,22 +675,12 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
     let first = Column::new(3, int_type.clone());
     let second = Column::new(4, int_type);
     let conjunction = |orders: [i64; 2]| {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "and",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                parameter_condition("eq", first.clone(), orders[0]),
-                parameter_condition("eq", second.clone(), orders[1]),
-            ],
-        ).unwrap()
+        new_function_with_mock_ctx("and", vec![
+            parameter_condition("eq", first.clone(), orders[0]),
+            parameter_condition("eq", second.clone(), orders[1]),
+        ])
     };
-    let dnf = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "or",
-        FieldType::new(FieldTypeCode::Tiny),
-        vec![conjunction([0, 1]), conjunction([2, 3])],
-    ).unwrap();
+    let dnf = new_function_with_mock_ctx("or", vec![conjunction([0, 1]), conjunction([2, 3])]);
     let template_range = tidb_ranger::types::Range {
         low_val: vec![Datum::Int(0), Datum::Int(0)].into(),
         high_val: vec![Datum::Int(0), Datum::Int(0)].into(),
@@ -1636,12 +1657,7 @@ fn published_blacklist_prevents_remote_candidate_enumeration() {
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalProjection, LogicalSelection};
     let allocator = PlanIdAllocator::new();
     let col = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
-    let expression = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "gt",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![Expression::Column(col.clone()), Expression::Column(col)],
-    ).unwrap();
+    let expression = new_function_with_mock_ctx("gt", vec![Expression::Column(col.clone()), Expression::Column(col)]);
     let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
     base.set_has_tiflash(true);
     let selection = LogicalSelection::new(base, vec![expression.clone()]);

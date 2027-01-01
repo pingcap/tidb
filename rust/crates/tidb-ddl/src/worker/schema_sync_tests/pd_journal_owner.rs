@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-use super::{becomes_owner, new_ddl};
+use super::new_ddl;
 
 /// The domain has not supplied its syncer yet. Observe the journal worker's
 /// first request for it without connecting to PD or changing process settings.
@@ -53,7 +53,7 @@ fn ddl_start_keeps_the_pd_journal_listener_on_each_election() {
     let timeout = Duration::from_secs(10);
     let scheduled = || ddl.scheduler.worker.lock().unwrap().is_some();
     let elected = |previous| {
-        assert!(becomes_owner(ddl.owner.as_ref(), timeout));
+        tidb_goruntime::testify::eventually(|| ddl.owner.is_owner(), timeout, Duration::from_millis(10));
         let deadline = Instant::now() + timeout;
         while !scheduled() {
             assert!(Instant::now() < deadline, "the owner starts its job scheduler");

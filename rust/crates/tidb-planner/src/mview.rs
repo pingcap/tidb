@@ -70,21 +70,22 @@ pub const DIFF_OP_UPDATE: i64 = 3;
 /// charset).
 pub type Parse<'a> = &'a dyn Fn(&str) -> Result<Stmt, String>;
 
-/// Go `infoschema.InfoSchema` as this package reads it.
-pub trait InfoSchema {
-    /// Go `TableInfoByID`.
-    fn table_info_by_id(&self, id: i64) -> Option<TableInfo>;
+/// Go `infoschema.InfoSchema` as the materialized-view code reads it; a test
+/// substitutes tables by wrapping it, as Go's tests wrap the interface.
+pub trait InfoSchema: Send + Sync {
+    /// Go `TableByID(id).Meta()`.
+    fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<TableInfo>>;
     /// Go `TableItemByID(id).DBName.O`.
-    fn table_item_db_name(&self, id: i64) -> Option<String>;
+    fn schema_name_by_table_id(&self, id: i64) -> Option<String>;
 }
 
 impl InfoSchema for tidb_infoschema::SessionExtendedInfoSchema {
-    fn table_info_by_id(&self, id: i64) -> Option<TableInfo> {
-        tidb_infoschema::SessionExtendedInfoSchema::table_info_by_id(self, id).map(|table| table.read().clone_like_go())
+    fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<TableInfo>> {
+        tidb_infoschema::SessionExtendedInfoSchema::table_info_by_id(self, id)
     }
 
-    fn table_item_db_name(&self, id: i64) -> Option<String> {
-        self.schema_name_by_table_id(id)
+    fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
+        tidb_infoschema::SessionExtendedInfoSchema::schema_name_by_table_id(self, id)
     }
 }
 
@@ -433,6 +434,7 @@ pub fn resolve_fast_refresh_source(is: &dyn InfoSchema, mv: &TableInfo) -> Resul
     let base_table_id = info.base_table_ids[0];
     let base_table = is
         .table_info_by_id(base_table_id)
+        .map(|table| table.read().clone_like_go())
         .ok_or_else(|| format!("base table id {base_table_id} not found in infoschema"))?;
     if base_table.state != tidb_model::SchemaState::PUBLIC {
         return Err(format!("source object {} is not public", base_table.name.original()));
@@ -448,6 +450,7 @@ pub fn resolve_fast_refresh_source(is: &dyn InfoSchema, mv: &TableInfo) -> Resul
     }
     let mlog_table = is
         .table_info_by_id(mlog_table_id)
+        .map(|table| table.read().clone_like_go())
         .ok_or_else(|| format!("materialized view log table id {mlog_table_id} not found in infoschema"))?;
     if mlog_table.state != tidb_model::SchemaState::PUBLIC {
         return Err(format!("materialized view log {} is not public", mlog_table.name.original()));
@@ -1682,7 +1685,7 @@ fn group_key_base_col_names_at_offsets(mv_sel: &SelectStmt, group_key_offsets: &
 
 /// Go master `dbNameByTableID`.
 fn db_name_by_table_id(is: &dyn InfoSchema, table_id: i64) -> Result<String, String> {
-    match is.table_item_db_name(table_id) {
+    match is.schema_name_by_table_id(table_id) {
         None => Err(format!("table id {table_id} not found in infoschema")),
         Some(name) if name.is_empty() => Err(format!("table id {table_id} has empty schema name in infoschema")),
         Some(name) => Ok(name),
@@ -1691,8 +1694,7 @@ fn db_name_by_table_id(is: &dyn InfoSchema, table_id: i64) -> Result<String, Str
 
 /// Go master `hasColumn`.
 fn has_column(t: &TableInfo, col_name: &str) -> bool {
-    let col_name = tidb_hack::go_to_lower(col_name);
-    t.columns.iter_deref().any(|c| c.read().name.lowercase() == col_name)
+    tidb_model::column::find_column_info(&t.columns, col_name).is_some()
 }
 
 /// Go `ast.TableName{Schema, Name}`.
@@ -2176,6 +2178,7 @@ fn estimate_mlog_commit_ts_selectivity(
 /// Go master `planner/mview/stats_test.go`.
 #[cfg(test)]
 mod mlog_commit_ts_stats_tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::{
         estimate_mlog_commit_ts_selectivity, extract_mlog_commit_ts_filter_bound, normalize_mlog_commit_ts_inclusive_lower,
         split_mlog_commit_ts_filter_selectivity, MLogCommitTSFilterWindow,
@@ -2203,7 +2206,7 @@ mod mlog_commit_ts_stats_tests {
     }
 
     fn function(name: &str, left: Expression, right: Expression) -> Expression {
-        tidb_expr::new_function_base(&NoColumns, name, FieldType::new(FieldTypeCode::Tiny), vec![left, right]).unwrap()
+        new_function_with_mock_ctx(name, vec![left, right])
     }
 
     /// Go's `mlogStatsTestContext`: a planning context carrying the window.

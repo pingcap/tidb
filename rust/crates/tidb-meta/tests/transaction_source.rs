@@ -1027,11 +1027,6 @@ fn declared_meta_errors_keep_source_codes_and_context_messages() {
             "[meta:1146]table doesn't exist",
         ),
         (
-            MetaError::DdlReorgElementNotExist,
-            8235,
-            "[meta:8235]DDL reorg element does not exist",
-        ),
-        (
             MetaError::PolicyExists,
             8238,
             "[meta:8238]policy already exists",
@@ -1060,11 +1055,6 @@ fn declared_meta_errors_keep_source_codes_and_context_messages() {
             MetaError::MaskingPolicyIdNotExists(10),
             8269,
             "masking policy id : 10 doesn't exist: [meta:8269]masking policy doesn't exist",
-        ),
-        (
-            MetaError::MaskingPolicyExpressionInvalidColumn,
-            8275,
-            "[meta:8275]masking policy expression can only reference the target column '%-.64s'",
         ),
     ];
     for (error, code, message) in rows {

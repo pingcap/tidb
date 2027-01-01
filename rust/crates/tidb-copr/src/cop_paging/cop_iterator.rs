@@ -53,9 +53,7 @@ pub trait CopTaskSource: tidb_kv::Response {
     /// end after draining): `next` without a wait on the network.
     fn try_next_ready(
         &mut self,
-    ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
-        None
-    }
+    ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>>;
     /// Go `len(copIterator.tasks)`.
     fn task_count(&self) -> usize;
     /// Whether any task still has a response to deliver.
@@ -94,7 +92,7 @@ pub(crate) trait CopWorkerSource: CopTaskSource + Sized {
     /// Go `kv.Request.RequestSource`.
     fn request_source(&self) -> &tidb_kv::RequestSource;
     fn into_tasks(self) -> Vec<Self>;
-    fn task(&self) -> &crate::region_task::RegionTaskEnvelope;
+    fn task(&self) -> &crate::region_task::CopTask;
     fn start_worker(&mut self);
 }
 
@@ -1266,7 +1264,7 @@ mod tests {
     struct PagedTasks {
         pages: Vec<usize>,
         progress: Arc<Progress>,
-        task: crate::region_task::RegionTaskEnvelope,
+        task: crate::region_task::CopTask,
         source: tidb_kv::RequestSource,
         worker: bool,
     }
@@ -1350,7 +1348,7 @@ mod tests {
                 })
                 .collect()
         }
-        fn task(&self) -> &crate::region_task::RegionTaskEnvelope {
+        fn task(&self) -> &crate::region_task::CopTask {
             &self.task
         }
         fn start_worker(&mut self) {
@@ -1359,11 +1357,7 @@ mod tests {
     }
 
     fn wait_for(count: &std::sync::atomic::AtomicUsize, want: usize) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while count.load(Ordering::SeqCst) != want {
-            assert!(std::time::Instant::now() < deadline, "{} of {want}", count.load(Ordering::SeqCst));
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| count.load(Ordering::SeqCst) == want, std::time::Duration::from_secs(20), std::time::Duration::from_millis(1), want);
     }
 
     fn drain(mut response: Box<dyn ConcurrentRead + Send>, progress: &Progress) -> usize {

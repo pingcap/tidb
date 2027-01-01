@@ -385,7 +385,7 @@ impl Session {
     ) -> Result<Option<ResourceGroupInfo>, DriverError> {
         check_resource_control_enabled()?;
         if stmt.name.go_to_lower() == DEFAULT_RESOURCE_GROUP_NAME {
-            return Err(plain_error("can't drop reserved resource group"));
+            return Err(plain_error(&tidb_ddl_resourcegroup::Error::DroppingInternalResourceGroup.to_string()));
         }
         let Some(existing) = self.existing_resource_group(&stmt.name, stmt.if_exists)? else {
             return Ok(None);

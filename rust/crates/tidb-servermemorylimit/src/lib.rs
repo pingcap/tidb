@@ -30,7 +30,7 @@ use tidb_log::{Field, Value};
 
 use tidb_logutil::bg_logger;
 use tidb_memory::Tracker;
-use tidb_sessmgr::processinfo::{ProcessInfo, SessionManager};
+use tidb_sessmgr::processinfo::{ProcessInfo, Manager};
 use tidb_sqlkiller::KillSignal;
 
 // Process global Observation indicators for memory limit (Go package vars).
@@ -74,7 +74,7 @@ impl SessionToBeKilled {
 /// Handler for the server memory limit.
 pub struct Handle {
     exit: mpsc::Receiver<()>,
-    session_manager: Option<Arc<dyn SessionManager>>,
+    session_manager: Option<Arc<dyn Manager>>,
 }
 
 /// Builds a new server memory limit handler.
@@ -87,7 +87,7 @@ pub fn new_server_memory_limit_handle(exit: mpsc::Receiver<()>) -> Handle {
 
 impl Handle {
     /// Sets the manager used to fetch all active sessions.
-    pub fn set_session_manager(&mut self, manager: Arc<dyn SessionManager>) -> &mut Self {
+    pub fn set_session_manager(&mut self, manager: Arc<dyn Manager>) -> &mut Self {
         self.session_manager = Some(manager);
         self
     }
@@ -122,7 +122,7 @@ fn truncate_chars(s: &str, n: usize) -> &str {
     }
 }
 
-fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn SessionManager) {
+fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn Manager) {
     let now = Utc::now();
     if s.is_killing {
         'check: {

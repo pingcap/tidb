@@ -93,38 +93,6 @@ impl CreateViewStmt {
     }
 }
 
-/// `ALTER VIEW name [(cols)] AS query` — the view-definition modification.
-///
-/// go `ast.AlterViewStmt` carries the same shape minus the CREATE-time
-/// algorithm/definer/security clauses, which `ALTER VIEW` does not take.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AlterViewStmt {
-    /// The view name path.
-    pub name: crate::NamePath,
-    /// Optional output column names, in written order.
-    pub columns: Vec<String>,
-    /// The replacement view query.
-    pub query: crate::NodeBox<QueryStmt>,
-}
-
-impl AlterViewStmt {
-    /// Restores `ALTER VIEW name [(cols)] AS query`, matching go's
-    /// `AlterViewStmt.Restore`.
-    pub fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
-        out.push_str("ALTER VIEW ");
-        crate::select::restore_table_name(&self.name, out, context);
-        if !self.columns.is_empty() {
-            out.push_str(" (");
-            restore_list(out, self.columns.iter(), ",", |out, column| write_name(out, column));
-            out.push(')');
-        }
-        out.push_str(" AS ");
-        self.query.restore_into_with_context(out, context);
-    }
-}
-
-crate::visitable!(struct AlterViewStmt { name: _, columns: _, query });
-
 crate::visitable!(struct CreateViewStmt {
     or_replace: _, algorithm, definer, security, name: _, columns: _, query, check_option,
 });

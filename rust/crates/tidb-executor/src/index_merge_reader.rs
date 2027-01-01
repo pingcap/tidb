@@ -152,7 +152,7 @@ use tidb_datatype::{Datum, FieldType};
 use tidb_charset::Collation;
 use tidb_expr::schema::Schema;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_planner_core_operator_physicalop::PushedDownLimit;
 use tidb_table::tables::TableHandle;
@@ -777,7 +777,7 @@ struct MergeTableTask {
 /// The partial paths are the union or intersection operands; the table is the
 /// one every path indexes, and every surviving handle is read from it.
 pub struct IndexMergeReaderExecutor {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `table`.
     table: TableCommon,
     /// The statement's context, whose memory the merge charges.
@@ -829,7 +829,7 @@ pub struct IndexMergeReaderExecutor {
 /// over its handles.
 pub(crate) struct FinalTableReader {
     /// Go `BuildNewBaseExecutorV2(..., e.Schema(), e.getTablePlanRootID())`.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     pub ctx: crate::StmtContext,
     pub client: std::sync::Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`, the table scan first.
@@ -872,7 +872,7 @@ impl IndexMergeReaderExecutor {
     /// is load-bearing (Go: `*val == len(w.indexMerge.partialPlans)`, :1483).
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         table: TableCommon,
         decode_context: RowDecodeContext,
         partials: Vec<Box<dyn PartialHandleSource>>,
@@ -1453,24 +1453,8 @@ impl Executor for IndexMergeReaderExecutor {
         self.close_partials()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -1823,7 +1807,7 @@ mod tests {
         intersection: bool,
     ) -> IndexMergeReaderExecutor {
         IndexMergeReaderExecutor::new(
-            ExecutorMeta::new(Schema::new(Vec::new()), 1, 32, 1024),
+            BaseExecutorV2::new(Schema::new(Vec::new()), 1, 32, 1024),
             TableCommon::new(1, Vec::new()),
             RowDecodeContext::for_query(&crate::StmtContext::for_query()),
             partials,
@@ -2944,7 +2928,7 @@ impl PartialHandleSource for PartialIndexWorker {
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/testIndexMergePartialIndexWorkerCoprLeak");
         }
         if results.len() > 1 && !self.by_items.is_empty() {
-            let meta = ExecutorMeta::new(
+            let meta = BaseExecutorV2::new(
                 Schema::new(Vec::new()),
                 self.plan_id,
                 self.max_chunk_size,

@@ -58,7 +58,6 @@ mod mysql_time;
 mod numeric_helper;
 mod overflow;
 mod session_time_zone;
-mod source_string;
 mod str_to_date;
 mod time_parse;
 mod truncate;
@@ -146,10 +145,10 @@ pub use datum::{
     DatumKind, DatumStringError, DatumValueError, StringDatum, EMPTY_DATUM_SIZE,
 };
 pub use datum_convert::{
-    change_reverse_result_by_upper_lower_bound, get_max_value, get_min_value,
-    produce_dec_with_specified_tp, produce_float_with_specified_tp,
+    get_max_value, get_min_value,
+    produce_dec_with_specified_tp,
     produce_float_with_type_in_context, produce_string_with_type,
-    produce_str_with_specified_tp, DatumConversion, RoundingType,
+    produce_str_with_specified_tp, DatumConversion,
 };
 pub use datum_eval::{compute_plus, DatumArithmeticError};
 pub use decimal::Decimal;
@@ -177,7 +176,7 @@ pub use explain_format::{
     EXPLAIN_FORMAT_TRADITIONAL, EXPLAIN_FORMAT_TRUE_CARD_COST, EXPLAIN_FORMAT_VERBOSE,
 };
 pub use field_name::{
-    contains_column, FieldName, FieldNameMetadata, IdentifierMetadata, OutputNames, QualifiedColumnName,
+    FieldName, FieldNameMetadata, IdentifierMetadata, OutputNames, QualifiedColumnName,
     EMPTY_NAME,
 };
 pub use field_type::{
@@ -214,7 +213,6 @@ pub use overflow::{
     sub_int_with_uint, sub_uint64, sub_uint_with_int, OverflowError,
 };
 pub use session_time_zone::{SessionTimeZone, SessionTimeZoneOffset};
-pub use source_string::{HackedStr, PlainStr, SourceString};
 pub use str_to_date::{get_format_type, is_go_punctuation};
 pub use time_parse::{
     adjust_year, extract_datetime_num, extract_duration_num, extract_duration_value, is_clock_unit,

@@ -17,12 +17,9 @@
 //! INDEX` and `CREATE VECTOR INDEX`. Every answer below was captured from
 //! gorun on a store without TiFlash.
 
+use crate::tests_support::{error_of, exec, rows};
 use super::Session;
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).expect_err(sql).to_mysql_error();
-    (error.code, error.message)
-}
+use crate::tests_support::index_entry_count;
 
 #[test]
 fn a_columnar_index_is_checked_against_its_table_like_go() {
@@ -91,20 +88,10 @@ fn mock_tiflash_session() -> Session {
     session
 }
 
-fn exec(session: &mut Session, sql: &str) {
-    if let Err(error) = session.run(sql) {
-        panic!("{sql}: {:?}", error.to_mysql_error());
-    }
-}
-
 #[track_caller]
 fn must_contain_err_msg(session: &mut Session, sql: &str, expected: &str) {
     let (code, message) = error_of(session, sql);
     assert!(message.contains(expected), "{sql}: {code} {message}");
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    crate::tests_support::row_text(session.run(sql))
 }
 
 /// The last history job as `type|state|row count`.
@@ -321,11 +308,7 @@ fn add_vector_index_simple_like_go() {
 /// status` job for the newly available mock replica has synced; the poll
 /// submits nothing more for that table afterwards.
 fn wait_tiflash_replica_status_updated(session: &mut Session) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !last_job(session).starts_with("update tiflash replica status|synced|") {
-        assert!(std::time::Instant::now() < deadline, "no TiFlash replica status update was synced");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| last_job(session).starts_with("update tiflash replica status|synced|"), std::time::Duration::from_secs(30), std::time::Duration::from_millis(100), "no TiFlash replica status update was synced");
 }
 
 /// Go `TestAddColumnarIndexSimple` (`pkg/ddl/index_modify_test.go`).
@@ -558,27 +541,6 @@ fn add_vector_index_rollback_like_go() {
     exec(session, add);
     assert_eq!(last_job(session), "add columnar index|synced|4");
     assert_eq!(index_names(session, "t1"), ["c1|BTREE", "v_idx|VECTOR"]);
-}
-
-/// The stored entry count of one index of `test.<table>`.
-fn index_entry_count(session: &mut Session, table: &str, index: &str) -> usize {
-    let store = session.transaction_store().expect("a node session has a store");
-    session
-        .with_committed_catalog_mut(|catalog| {
-            let Some(tidb_infoschema::TableEntry::Kv(stored)) = catalog.table_mut_in("test", table)
-            else {
-                panic!("{table} is not stored as bytes");
-            };
-            let stored = std::sync::Arc::make_mut(stored);
-            let index = stored
-                .index_list_for_check()
-                .into_iter()
-                .find(|candidate| candidate.read().name.original().eq_ignore_ascii_case(index))
-                .expect("the index exists");
-            let id = index.read().id;
-            Ok(stored.index_entries_for_check(&*store, id).expect("entries readable").len())
-        })
-        .unwrap()
 }
 
 /// Go's `addIndices`, `rebuildUpdateRecordIndices` and `removeRowIndices`

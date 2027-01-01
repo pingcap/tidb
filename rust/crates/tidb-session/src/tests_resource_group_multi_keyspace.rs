@@ -64,7 +64,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
         "{bootstrapped:?}"
     );
 
-    run(&mut session, "use test");
+    exec(&mut session, "use test");
     for sql in [
         "create resource group rg_journal ru_per_sec = 100",
         "create placement policy p_journal followers = 2",
@@ -73,7 +73,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
         "alter range global placement policy p_journal",
         "alter resource group rg_journal ru_per_sec = 200",
     ] {
-        run(&mut session, sql);
+        exec(&mut session, sql);
     }
     let table_id: i64 =
         crate::tests_support::row_text(session.run(
@@ -131,7 +131,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
         "drop resource group rg_journal",
         "alter range global placement policy default",
     ] {
-        run(&mut session, sql);
+        exec(&mut session, sql);
     }
     let journaled = journal_records(&store);
     for key in [&written[0], &written[3]] {
@@ -155,7 +155,7 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
             &mut |txn| txn.delete(&cutover),
         )
         .unwrap();
-    run(&mut session, "create table t_unseeded (c int)");
+    exec(&mut session, "create table t_unseeded (c int)");
     for sql in [
         "alter table t_unseeded attributes = 'merge_option=deny'",
         "alter range meta placement policy p_journal",

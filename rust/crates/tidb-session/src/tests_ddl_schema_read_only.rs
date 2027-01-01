@@ -16,16 +16,7 @@
 //! and `pkg/ddl/executor_test.go`.
 
 use super::Session;
-use crate::tests_support::row_text;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).expect_err(sql).to_mysql_error();
-    (error.code, error.message)
-}
+use crate::tests_support::{error_of, rows};
 
 /// Go `enableReadOnlyDDLFp`: the drain reads the local `TIDB_TRX`.
 fn enable_read_only_ddl_fp() -> tidb_failpoint::Guard {

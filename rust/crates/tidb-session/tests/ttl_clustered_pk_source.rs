@@ -2,11 +2,8 @@
 //! whose CLUSTERED primary key contains a FLOAT or DOUBLE column is refused
 //! with 8153; an integer or non-clustered PK is fine.
 
+use crate::support::error;
 use tidb_session::Session;
-
-fn error(session: &mut Session, sql: &str) -> String {
-    session.run(sql).expect_err(sql).to_string()
-}
 
 #[test]
 fn float_clustered_pk_refused_for_ttl() {

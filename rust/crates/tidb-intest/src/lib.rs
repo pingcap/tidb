@@ -59,6 +59,34 @@ pub fn set_in_test(in_test: bool) {
     ENABLE_INTERNAL_CHECK.store(enabled, Ordering::Relaxed);
 }
 
+/// Runs the current test's body in a test process of its own and answers
+/// `true`; there it answers `false`, and the body runs. For a test of
+/// process-wide hooks, which must not share them with the nodes other tests
+/// simulate; threads the body starts still race on the hooks.
+#[cfg(any(test, feature = "intest"))]
+#[must_use]
+pub fn isolate_process_globals() -> bool {
+    const MARKER: &str = "TIDB_ISOLATED_GLOBALS_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named Rust test thread");
+    if std::env::var(MARKER).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", name, "--nocapture"])
+        .env(MARKER, name)
+        .output()
+        .expect("start isolated global-state test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "isolated test {name} failed or was not selected: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 /// Go's `intest || enableassert` build tags.
 fn tagged_assertions() -> bool {
     in_test() || cfg!(feature = "enableassert")

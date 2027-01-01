@@ -40,7 +40,7 @@ pub enum WorkerStatus {
 /// Go `worker`.
 pub trait Worker: Send + Sync {
     /// Go `Start`.
-    fn start(&self);
+    fn start(self: Arc<Self>);
     /// Go `Stop`.
     fn stop(&self);
     /// Go `Status`.
@@ -113,82 +113,6 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Go `Start`.
-    pub fn start(self: &Arc<Self>) {
-        let mut state = self.lock();
-        if state.status != WorkerStatus::Created {
-            return;
-        }
-        let worker = Arc::clone(self);
-        tidb_goruntime::go::Builder::new()
-            .name("ttl-worker".to_owned())
-            .spawn(move || worker.run_loop())
-            .expect("ttl worker thread spawns");
-        state.status = WorkerStatus::Running;
-    }
-
-    /// Go `Stop`.
-    pub fn stop(&self) {
-        let mut state = self.lock();
-        match state.status {
-            WorkerStatus::Created => {
-                self.cancel.cancel();
-                Self::to_stopped(&mut state, None);
-                drop(state);
-                self.mark_finished();
-            }
-            WorkerStatus::Running => {
-                self.cancel.cancel();
-                state.status = WorkerStatus::Stopping;
-            }
-            WorkerStatus::Stopping | WorkerStatus::Stopped => {}
-        }
-    }
-
-    /// Go `Status`.
-    pub fn status(&self) -> WorkerStatus {
-        self.lock().status
-    }
-
-    /// Go `Error`.
-    pub fn error(&self) -> Option<String> {
-        self.lock().err.clone()
-    }
-
-    /// Go `WaitStopped`: waits for the loop to return, at most `timeout`
-    /// and no longer than `ctx` lives.
-    pub fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), CtxError> {
-        // consider the situation when the worker has stopped, but the context
-        // has also stopped. We should return without error
-        if self.status() == WorkerStatus::Stopped {
-            return Ok(());
-        }
-        let deadline = std::time::Instant::now() + timeout;
-        let (finished, changed) = &self.finished;
-        let mut is_finished = finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ctx_err = None;
-        while !*is_finished {
-            if let Some(err) = ctx.err() {
-                ctx_err = Some(err);
-                break;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                ctx_err = Some(CtxError::DeadlineExceeded);
-                break;
-            }
-            is_finished = changed
-                .wait_timeout(is_finished, (deadline - now).min(Duration::from_millis(10)))
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-        drop(is_finished);
-        if self.status() != WorkerStatus::Stopped {
-            return Err(ctx_err.unwrap_or(CtxError::DeadlineExceeded));
-        }
-        Ok(())
-    }
-
     /// Go `Send`.
     pub fn send(&self) -> Sender<M> {
         self.ch.0.clone()
@@ -230,6 +154,80 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
     }
 }
 
+impl<M: Send + 'static, S: Send + 'static> Worker for BaseWorker<M, S> {
+    fn start(self: Arc<Self>) {
+        let mut state = self.lock();
+        if state.status != WorkerStatus::Created {
+            return;
+        }
+        let worker = Arc::clone(&self);
+        tidb_goruntime::go::Builder::new()
+            .name("ttl-worker".to_owned())
+            .spawn(move || worker.run_loop())
+            .expect("ttl worker thread spawns");
+        state.status = WorkerStatus::Running;
+    }
+
+    fn stop(&self) {
+        let mut state = self.lock();
+        match state.status {
+            WorkerStatus::Created => {
+                self.cancel.cancel();
+                Self::to_stopped(&mut state, None);
+                drop(state);
+                self.mark_finished();
+            }
+            WorkerStatus::Running => {
+                self.cancel.cancel();
+                state.status = WorkerStatus::Stopping;
+            }
+            WorkerStatus::Stopping | WorkerStatus::Stopped => {}
+        }
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.lock().status
+    }
+
+    fn error(&self) -> Option<String> {
+        self.lock().err.clone()
+    }
+
+    /// Go `WaitStopped`: waits for the loop to return, at most `timeout`
+    /// and no longer than `ctx` lives.
+    fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), CtxError> {
+        // consider the situation when the worker has stopped, but the context
+        // has also stopped. We should return without error
+        if self.status() == WorkerStatus::Stopped {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let (finished, changed) = &self.finished;
+        let mut is_finished = finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ctx_err = None;
+        while !*is_finished {
+            if let Some(err) = ctx.err() {
+                ctx_err = Some(err);
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                ctx_err = Some(CtxError::DeadlineExceeded);
+                break;
+            }
+            is_finished = changed
+                .wait_timeout(is_finished, (deadline - now).min(Duration::from_millis(10)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        drop(is_finished);
+        if self.status() != WorkerStatus::Stopped {
+            return Err(ctx_err.unwrap_or(CtxError::DeadlineExceeded));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tidb_gocontext::GoContext as _;
@@ -246,7 +244,7 @@ mod tests {
             Err("loop error".to_owned())
         }));
         assert_eq!(worker.status(), WorkerStatus::Created);
-        worker.start();
+        Arc::clone(&worker).start();
         assert_eq!(worker.status(), WorkerStatus::Running);
         assert!(worker
             .wait_stopped(&Context::background(), Duration::from_millis(20))

@@ -287,7 +287,7 @@ impl ColumnSwapHelper {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use tidb_datatype::{CoreTime, FieldType, FieldTypeCode, Time, TimeType};
@@ -367,7 +367,7 @@ mod tests {
     /// Go `getChk`'s chunk shape: `newChunkWithInitCap(numRows, 0, 0, 8, 8,
     /// sizeTime, 0)` -- two var-length columns, two 8-byte columns, one Time
     /// column, one var-length column.
-    fn chk_fields() -> Vec<FieldType> {
+    pub(crate) fn chk_fields() -> Vec<FieldType> {
         vec![
             FieldType::new(FieldTypeCode::VarString),
             FieldType::new(FieldTypeCode::VarString),

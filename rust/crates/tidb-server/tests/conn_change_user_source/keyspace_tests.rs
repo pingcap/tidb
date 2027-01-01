@@ -10,7 +10,7 @@ use super::*;
 fn a_change_of_user_stays_in_the_connections_keyspace() {
     // The mode is process-wide and every login reads it, so the test runs in
     // its own process.
-    if tidb_test_isolation::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     tidb_keyspace::set_multi_keyspace_mode(true);
@@ -46,7 +46,7 @@ fn a_change_of_user_stays_in_the_connections_keyspace() {
 fn a_reset_after_a_change_of_user_keeps_the_user_and_its_keyspace() {
     // The mode is process-wide and every login reads it, so the test runs in
     // its own process.
-    if tidb_test_isolation::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     tidb_keyspace::set_multi_keyspace_mode(true);

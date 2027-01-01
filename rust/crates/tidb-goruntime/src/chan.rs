@@ -700,6 +700,60 @@ pub fn tick(period: Duration) -> Receiver<Instant> {
     timer(Timer::Tick { period, next: Mutex::new(Instant::now() + period) })
 }
 
+/// Go `time.Ticker`: [`tick`] whose period can change, from another goroutine
+/// too.
+#[derive(Debug)]
+pub struct Ticker {
+    /// Go `Ticker.C`.
+    pub c: Receiver<Instant>,
+    periods: Sender<Option<Duration>>,
+}
+
+impl Ticker {
+    /// Go `time.NewTicker(d)`; `None` is a ticker already stopped.
+    #[must_use]
+    pub fn new(period: Option<Duration>) -> Self {
+        let (ticks, c) = bounded(1);
+        let (periods, changes) = bounded::<Option<Duration>>(0);
+        drop(crate::go::spawn(move || {
+            let running = |period: Option<Duration>| period.map_or_else(never, tick);
+            let mut timer = running(period);
+            loop {
+                crate::select! {
+                    recv(changes) -> period => match period {
+                        Ok(period) => timer = running(period),
+                        // The ticker is gone.
+                        Err(_) => return,
+                    },
+                    recv(timer) -> at => {
+                        // A tick that finds the last one unread is dropped.
+                        let _ = at.map(|at| ticks.try_send(at));
+                    }
+                }
+            }
+        }));
+        Self { c, periods }
+    }
+
+    /// Go `Ticker.Reset(d)`: the next tick comes after `period`, and none of
+    /// the old period does.
+    pub fn reset(&self, period: Duration) {
+        self.change(Some(period));
+    }
+
+    /// Go `Ticker.Stop()`: no tick comes any more.
+    pub fn stop(&self) {
+        self.change(None);
+    }
+
+    fn change(&self, period: Option<Duration>) {
+        // The timer goroutine has taken the period when this returns, so only
+        // a tick sent before it can be left.
+        let _ = self.periods.send(period);
+        let _ = self.c.try_recv();
+    }
+}
+
 /// Go's nil channel: a receive never completes.
 #[must_use]
 pub fn never<T>() -> Receiver<T> {
@@ -1769,5 +1823,28 @@ mod tests {
             goroutine_ping_pong(true),
             goroutine_ping_pong(false)
         );
+    }
+
+    /// Go `Ticker`: a reset ends the old period and its unread tick; a stopped
+    /// ticker never ticks.
+    #[test]
+    fn a_reset_ticker_keeps_its_new_period() {
+        let ticker = Ticker::new(None);
+        assert!(ticker.c.recv_timeout(Duration::from_millis(20)).is_err());
+
+        ticker.reset(Duration::from_millis(1));
+        for _ in 0..3 {
+            ticker.c.recv().unwrap();
+        }
+
+        let reset = Instant::now();
+        ticker.reset(Duration::from_millis(50));
+        ticker.c.recv().unwrap();
+        assert!(reset.elapsed() >= Duration::from_millis(50));
+
+        ticker.reset(Duration::from_millis(1));
+        crate::proc::sleep(Duration::from_millis(10));
+        ticker.stop();
+        assert!(ticker.c.recv_timeout(Duration::from_millis(20)).is_err());
     }
 }

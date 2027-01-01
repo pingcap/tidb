@@ -16,6 +16,7 @@
 //! either Go table have one obvious Rust landing point.
 
 use super::*;
+use super::assert_parser_case;
 
 /// `admin_query_parser.go` keeps DROP as a compatibility fallback distinct
 /// from the normal REMOVE grammar. Preserve the complete source branch,
@@ -36,13 +37,6 @@ fn query_watch_drop_fallback_matches_go() {
 fn query_watch_zero_value_options_match_go() {
     assert!(parse("query watch add action unknown").is_err());
     assert!(parse("query watch add sql text unknown to x").is_err());
-}
-
-fn assert_parser_case(sql: &str, expected: Option<&str>) {
-    match expected {
-        Some(expected) => assert_eq!(r(sql), expected, "source SQL: {sql}"),
-        None => assert!(parse(sql).is_err(), "source SQL unexpectedly parsed: {sql}"),
-    }
 }
 
 #[test]

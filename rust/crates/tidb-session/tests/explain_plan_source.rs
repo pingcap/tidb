@@ -4,7 +4,7 @@
 
 use tidb_session::Session;
 
-use crate::support::byte_rows as rows;
+use crate::support::text_list as rows;
 
 #[test]
 fn explain_renders_the_plan_tree() {

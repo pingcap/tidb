@@ -710,7 +710,7 @@ pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
     /// closes before it waits for its connections.
     auto_id: Option<Arc<tidb_autoid_service::Service>>,
     /// Go `Server` as a session manager, for the standby controller.
-    session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>>,
+    session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::Manager>>,
     _server_memory_limit: Option<HandleRunner>,
     _memory_usage_alarm: Option<HandleRunner>,
 }
@@ -719,7 +719,7 @@ pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
 /// handle runs until its domain closes the exit it was built over.
 pub(crate) fn run_expensive_query_handle(
     handle: Arc<tidb_expensivequery::Handle>,
-    manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>,
+    manager: Arc<dyn tidb_sessmgr::processinfo::Manager>,
 ) {
     handle.set_session_manager(manager);
     tidb_goruntime::go::spawn(move || handle.run());
@@ -734,7 +734,7 @@ struct HandleRunner {
 
 impl HandleRunner {
     /// Go `servermemorylimit.Handle`'s.
-    fn start_server_memory_limit(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
+    fn start_server_memory_limit(manager: Arc<dyn tidb_sessmgr::processinfo::Manager>) -> Self {
         let (exit, receiver) = mpsc::unbounded();
         let mut handle = tidb_servermemorylimit::new_server_memory_limit_handle(receiver);
         handle.set_session_manager(manager);
@@ -757,7 +757,7 @@ impl Drop for HandleRunner {
 
 impl HandleRunner {
     /// Go `memoryusagealarm.Handle`'s.
-    fn start_memory_usage_alarm(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
+    fn start_memory_usage_alarm(manager: Arc<dyn tidb_sessmgr::processinfo::Manager>) -> Self {
         let (exit, receiver) = tidb_goruntime::chan::unbounded();
         let handle = tidb_memoryusagealarm::Handle::new(
             receiver,
@@ -1587,8 +1587,6 @@ pub enum SqlNodeError {
     Listener(std::io::Error),
     /// A fixed connection worker could not be created.
     WorkerSpawn(std::io::Error),
-    /// Every fixed worker exited before the accepted socket was handed off.
-    WorkerQueueClosed,
     /// A worker exited while the accept loop still expected it to serve.
     WorkerTerminated {
         /// Fixed worker index.
@@ -1616,7 +1614,6 @@ impl fmt::Display for SqlNodeError {
             Self::Bind(error) => write!(formatter, "failed to bind SQL listener: {error}"),
             Self::Listener(error) => write!(formatter, "SQL listener failed: {error}"),
             Self::WorkerSpawn(error) => write!(formatter, "failed to spawn SQL worker: {error}"),
-            Self::WorkerQueueClosed => formatter.write_str("SQL worker queue closed"),
             Self::WorkerTerminated { index, panicked } => write!(
                 formatter,
                 "SQL worker {index} terminated while admission was active (panicked={panicked})"
@@ -1642,8 +1639,7 @@ impl std::error::Error for SqlNodeError {
         match self {
             Self::Bind(error) | Self::Listener(error) | Self::WorkerSpawn(error) => Some(error),
             Self::Connection(error) => Some(error),
-            Self::WorkerQueueClosed
-            | Self::WorkerTerminated { .. }
+            Self::WorkerTerminated { .. }
             | Self::WorkersPanicked { .. }
             | Self::Tls(_)
             | Self::Multiple(_) => None,
@@ -1668,7 +1664,6 @@ pub(crate) fn prepare_accepted_stream(stream: &ClientSocket) -> Result<(), SqlNo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::QuerySession;
     use crate::node_config::MemoryArbitratorConfig;
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr};
@@ -1710,7 +1705,7 @@ mod tests {
     fn cluster_lifecycle_batch_unclaimed_identity_closes_before_handshake() {
         struct LostFactory(Arc<tidb_domain::server_id::ServerIdAuthority>);
         impl QuerySessionFactory for LostFactory {
-            type Session = UnusedSession;
+            type Session = crate::domain_test_support::NoSession;
             fn open_session(&self, _: SessionContext) -> Result<Self::Session, MysqlError> {
                 panic!("unclaimed identity must not authenticate a session")
             }
@@ -1722,9 +1717,7 @@ mod tests {
             tidb_pd_client::EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .unwrap();
         let identity = tidb_domain::server_id::ServerIdAuthority::new(
-            Some(Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(
-                Arc::new(client),
-            ))),
+            Some(Arc::new(client)),
             true,
         );
         let users =
@@ -1749,29 +1742,10 @@ mod tests {
         assert_eq!(tracker.accepted(), 0);
     }
 
-    struct UnusedSession;
-
-    impl QuerySession for UnusedSession {
-        fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
-            // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
-        }
-
-        fn execute_stmt<'a>(
-            &'a mut self,
-            _sql: &str,
-            _stmt: &tidb_ast::Stmt,
-        ) -> Result<Option<QueryResult<'a>>, MysqlError> {
-            panic!("the drain regression never completes authentication")
-        }
-    }
-
     struct UnusedFactory;
 
     impl QuerySessionFactory for UnusedFactory {
-        type Session = UnusedSession;
+        type Session = crate::domain_test_support::NoSession;
 
         fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
             panic!("the drain regression never completes authentication")
@@ -1948,11 +1922,7 @@ mod tests {
         });
 
         let stalled_client = TcpStream::connect(address).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while tracker.active() != 1 {
-            assert!(Instant::now() < deadline, "first worker did not start");
-            tidb_goruntime::proc::sleep(Duration::from_millis(1));
-        }
+        tidb_goruntime::testify::eventuallyf(|| tracker.active() == 1, Duration::from_secs(2), Duration::from_millis(1), "first worker did not start");
         let failed_setup_client = TcpStream::connect(address).unwrap();
         server.join().unwrap().unwrap();
 
@@ -2128,7 +2098,7 @@ mod tests {
     /// Go `TestSeverHealth`: a server is healthy while it runs.
     #[test]
     fn test_sever_health() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use crate::standby_node::SERVER_HEALTH;
@@ -2142,11 +2112,7 @@ mod tests {
         assert!(!SERVER_HEALTH.load(Ordering::Acquire), "server should not be healthy");
         let shutdown = node.shutdown_handle();
         let server = std::thread::spawn(move || node.run());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !SERVER_HEALTH.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "server should be healthy");
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventuallyf(|| SERVER_HEALTH.load(Ordering::Acquire), Duration::from_secs(5), Duration::from_millis(5), "server should be healthy");
         shutdown.shutdown();
         server.join().unwrap().unwrap();
         assert!(!SERVER_HEALTH.load(Ordering::Acquire));
@@ -2155,7 +2121,7 @@ mod tests {
     /// Go `TestStartShutdownMarksUnhealthyBeforeStarterCallback`.
     #[test]
     fn test_start_shutdown_marks_unhealthy_before_starter_callback() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use crate::standby_node::{set_server_standby_controller, StandbyController, SERVER_HEALTH};
@@ -2227,11 +2193,7 @@ mod tests {
         // returns without ever handing a socket to a worker.
         let tracker = node.tracker();
         let server = std::thread::spawn(move || node.serve_connections(1).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !server.is_finished() {
-            assert!(Instant::now() < deadline, "shutdown did not stop admission");
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+        tidb_goruntime::testify::eventuallyf(|| server.is_finished(), Duration::from_secs(2), Duration::from_millis(5), "shutdown did not stop admission");
         server.join().unwrap();
         assert_eq!(tracker.accepted(), 0);
     }

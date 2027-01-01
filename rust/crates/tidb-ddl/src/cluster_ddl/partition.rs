@@ -26,7 +26,7 @@
 
 use super::add_index::{action_step, run_reorg_job, AddIndexReorg, ReorgOutcome, ReorgRun};
 use super::table::{finish_table_job, job_args, update_version_and_table_info, update_version_and_table_info_with_check};
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_ddl_build::partition::get_ids;
@@ -41,7 +41,7 @@ fn admission(error: tidb_terror::MysqlError) -> DdlPlanError {
     DdlPlanError::Admission(error)
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.AddTablePartitions`.
     pub(super) fn add_table_partitions(
         &mut self,
@@ -1694,7 +1694,7 @@ pub(super) fn rollingback_add_table_partition(
     if info.get_partition_info().is_none_or(|partition| partition.read().adding_definitions.is_empty()) {
         return Err(cancelled_ddl_job(active));
     }
-    let cancelled = tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw);
+    let cancelled = tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone();
     convert_add_table_partition_job2_rollback_job(txn, active, &mut info, cancelled.into())
 }
 

@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn runtime_settings_share_owners_and_preserve_go_field_order() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let original = tidb_config::config_tree::config::retain_global_config();
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn transaction_observation_batch_settings_share_recorder_and_ordered_failures() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         use tidb_txninfo::RECORDER;

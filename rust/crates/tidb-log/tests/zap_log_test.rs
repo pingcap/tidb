@@ -14,7 +14,7 @@ use tidb_jemalloc as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_log::{
     init_logger, init_test_logger, Config, Field, FileLogConfig, Level, LoggerOptions, MemorySink,
@@ -41,17 +41,6 @@ fn file_config(path: &Path) -> Config {
         },
         ..Config::default()
     }
-}
-
-fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        tidb_goruntime::proc::sleep(Duration::from_millis(20));
-    }
-    assert!(condition(), "condition was not met before timeout");
 }
 
 #[test]
@@ -256,11 +245,11 @@ fn test_buffered_log() {
     let (logger, _) = init_logger(&cfg).unwrap();
     logger.info("first message", &[]);
     assert!(!Path::new(&cfg.file.filename).exists());
-    wait_until(Duration::from_secs(5), || {
+    tidb_goruntime::testify::eventually(|| {
         fs::read_to_string(&cfg.file.filename)
             .map(|s| s.contains("first message"))
             .unwrap_or(false)
-    });
+    }, Duration::from_secs(5), Duration::from_millis(20));
 
     let long = "x".repeat(200);
     for _ in 0..20 {
@@ -269,11 +258,11 @@ fn test_buffered_log() {
             &[Field::new("msg", Value::Str(long.clone()))],
         );
     }
-    wait_until(Duration::from_secs(1), || {
+    tidb_goruntime::testify::eventually(|| {
         fs::read_to_string(&cfg.file.filename)
             .map(|s| s.contains("big message"))
             .unwrap_or(false)
-    });
+    }, Duration::from_secs(1), Duration::from_millis(20));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -292,11 +281,11 @@ fn test_buffered_log_with_rotate() {
             &[Field::new("msg", Value::Str(large.clone()))],
         );
     }
-    wait_until(Duration::from_secs(5), || {
+    tidb_goruntime::testify::eventually(|| {
         fs::read_dir(&dir)
             .map(|it| it.count() >= 2)
             .unwrap_or(false)
-    });
+    }, Duration::from_secs(5), Duration::from_millis(20));
     let total: u64 = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().metadata().unwrap().len())
@@ -397,14 +386,14 @@ fn test_rotate_log_with_compress() {
     }
     // Waiting rotation finished, it's async.
     let mut files: Vec<_> = Vec::new();
-    wait_until(Duration::from_secs(30), || {
+    tidb_goruntime::testify::eventually(|| {
         files = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
         // Two files are also the log and its backup before the compression.
         files.len() == 2
             && files
                 .iter()
                 .any(|file| file.path().extension().is_some_and(|ext| ext == "gz"))
-    });
+    }, Duration::from_secs(30), Duration::from_millis(20));
     assert!(files
         .iter()
         .all(|file| file.metadata().unwrap().len() < 512 * 1024));
@@ -475,7 +464,7 @@ fn test_rotate_backup_name_uses_timestamp_format() {
     let long = "x".repeat(600 * 1024);
     logger.info("seed", &[Field::new("msg", Value::Str(long.clone()))]);
     logger.info("rotate me", &[Field::new("msg", Value::Str(long))]);
-    wait_until(Duration::from_secs(5), || {
+    tidb_goruntime::testify::eventually(|| {
         let names: Vec<String> = fs::read_dir(&dir)
             .map(|entries| {
                 entries
@@ -494,6 +483,6 @@ fn test_rotate_backup_name_uses_timestamp_format() {
                     })
                     .is_some()
         })
-    });
+    }, Duration::from_secs(5), Duration::from_millis(20));
     fs::remove_dir_all(dir).unwrap();
 }

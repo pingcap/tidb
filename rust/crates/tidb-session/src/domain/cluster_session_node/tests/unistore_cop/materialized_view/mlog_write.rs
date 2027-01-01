@@ -69,7 +69,7 @@ fn next_conn_id() -> u64 {
 }
 /// Go `tk.MustQuery(sql).Rows()[0][column].(string)`.
 fn cell(tk: &mut Session, sql: &str, column: usize) -> String {
-    super::refresh::rows_of(tk, sql)[0][column].clone().expect("a non-NULL cell")
+    super::rows_of(tk, sql)[0][column].clone().expect("a non-NULL cell")
 }
 
 #[test]
@@ -807,7 +807,7 @@ const MLOG_ROWS: &str = "select id, tracked, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW`
 /// Go `disableMDLForExistingMLogTest`: "Model a legacy installation whose
 /// MLogs already exist with MDL disabled."
 fn disable_mdl_for_existing_mlog_test() -> RestoreMdl {
-    let restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let restore = RestoreMdl(tidb_vardef::is_mdl_enabled());
     tidb_vardef::set_enable_mdl(false);
     restore
 }

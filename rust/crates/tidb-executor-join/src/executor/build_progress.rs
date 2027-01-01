@@ -16,6 +16,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tidb_expr::column::Column;
+use tidb_expr::schema::Schema;
 use tidb_exprctx::NoColumns;
 use tidb_goruntime::{chan, proc};
 
@@ -27,7 +28,7 @@ enum Input {
 }
 
 struct Child {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     input: Input,
 }
 
@@ -58,20 +59,8 @@ impl Executor for Child {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -80,7 +69,7 @@ fn build_progress_on_probe_error() {
     proc::spawn(STACK, || {
         let key = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
         let meta =
-            |id| ExecutorMeta::new(Schema::new(vec![Column::new(id, key.clone())]), id, 32, 32);
+            |id| BaseExecutorV2::new(Schema::new(vec![Column::new(id, key.clone())]), id, 32, 32);
         let (started, ready) = chan::bounded(1);
         let (tx, rx) = chan::bounded(1);
         let released = Arc::new(AtomicBool::new(false));

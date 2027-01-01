@@ -14,6 +14,36 @@
 
 //! Go `pkg/statistics/analyze.go`: the resolved options of an ANALYZE.
 
+/// Go `NonPartitionTableID`.
+pub const NON_PARTITION_TABLE_ID: i64 = -1;
+
+/// Go `AnalyzeTableID`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AnalyzeTableID {
+    /// Go `TableID`: the logical table.
+    pub table_id: i64,
+    /// Go `PartitionID`, [`NON_PARTITION_TABLE_ID`] for the table itself.
+    pub partition_id: i64,
+}
+
+impl AnalyzeTableID {
+    /// Go `IsPartitionTable`.
+    #[must_use]
+    pub const fn is_partition_table(self) -> bool {
+        self.partition_id != NON_PARTITION_TABLE_ID
+    }
+
+    /// Go `GetStatisticsID`.
+    #[must_use]
+    pub const fn get_statistics_id(self) -> i64 {
+        if self.is_partition_table() {
+            self.partition_id
+        } else {
+            self.table_id
+        }
+    }
+}
+
 /// Go `HistogramOptions`: the limits and the adjustments allowed for one
 /// physical target. Workers must not infer the policy from process globals:
 /// the statement may belong to another keyspace or predate a settings change.

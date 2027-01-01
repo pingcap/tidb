@@ -279,11 +279,7 @@ fn test_drop_materialized_view_rechecks_owned_log() {
     // CREATE."
     let mut tk_drop = new_mview_test_kit(&stack, 3204);
     let drop_mv = std::thread::spawn(move || answer(&mut tk_drop, "drop materialized view mv_drop_mlog"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") != "2" {
-        assert!(std::time::Instant::now() < deadline, "the DROP was never queued");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") == "2", std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "the DROP was never queued");
     drop(allow_create);
     assert_eq!(create.join().unwrap(), "OK");
     let error = drop_mv.join().unwrap();

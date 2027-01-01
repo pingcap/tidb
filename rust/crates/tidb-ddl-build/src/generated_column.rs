@@ -100,71 +100,6 @@ use tidb_terror::MysqlError;
 
 use tidb_datatype::FieldType;
 
-/// Go `expression.IllegalFunctions4GeneratedColumns`.
-const DISALLOWED_FUNCTIONS: &[&str] = &[
-    "benchmark",
-    "connection_id",
-    "curdate",
-    "current_date",
-    "current_resource_group",
-    "current_role",
-    "current_time",
-    "current_timestamp",
-    "current_user",
-    "curtime",
-    "database",
-    "found_rows",
-    "get_lock",
-    "getvar",
-    "is_free_lock",
-    "is_used_lock",
-    "json_merge",
-    "last_insert_id",
-    "load_file",
-    "localtime",
-    "localtimestamp",
-    "name_const",
-    "now",
-    "rand",
-    "random_bytes",
-    "release_all_locks",
-    "release_lock",
-    "row_count",
-    "row",
-    "schema",
-    "session_user",
-    "setvar",
-    "sleep",
-    "sysdate",
-    "system_user",
-    "tidb_bounded_staleness",
-    "tidb_current_tso",
-    "tidb_is_ddl_owner",
-    "tidb_row_checksum",
-    "tidb_version",
-    "unix_timestamp",
-    "user",
-    "utc_date",
-    "utc_time",
-    "utc_timestamp",
-    "uuid",
-    "uuid_v4",
-    "uuid_v7",
-    "uuid_short",
-    "values",
-    "version",
-    "version_with_update",
-];
-
-/// Whether `name` may not appear in a generated column (Go
-/// `expression.IllegalFunctions4GeneratedColumns`).
-pub fn is_disallowed_generated_function(name: &str) -> bool {
-    DISALLOWED_FUNCTIONS
-        .iter()
-        .any(|blocked| name.eq_ignore_ascii_case(blocked))
-}
-
-
 use tidb_table::generated_column::*;
 
 /// Go `findDependedColumnNames` over `FindColumnNamesInExpr`: whether the
@@ -279,6 +214,44 @@ pub fn check_auto_increment_ref(
     }
 }
 
+/// Go `columnGenerationInDDL`: a column as the check of generated columns sees it.
+pub struct ColumnGenerationInDdl {
+    /// Its place in the table.
+    pub position: i64,
+    /// Whether it is a generated column.
+    pub generated: bool,
+    /// The lowercase names of the columns its expression reads.
+    pub dependences: Vec<String>,
+}
+
+/// Go `verifyColumnGeneration`: the generated column `col_name` reads columns
+/// that exist, and generated ones only if they are before it.
+///
+/// # Errors
+/// 1054 or 3107.
+pub fn verify_column_generation(
+    col_name_2_generation: &std::collections::HashMap<String, ColumnGenerationInDdl>,
+    col_name: &str,
+) -> Result<(), MysqlError> {
+    let attribute = &col_name_2_generation[col_name];
+    if !attribute.generated {
+        return Ok(());
+    }
+    for dep_col in &attribute.dependences {
+        let Some(attr) = col_name_2_generation.get(dep_col) else {
+            return Err(bad_generated_column_field(dep_col));
+        };
+        if attr.generated && attribute.position <= attr.position {
+            return Err(generated_column_non_prior());
+        }
+    }
+    Ok(())
+}
+
+fn generated_column_non_prior() -> MysqlError {
+    MysqlError::from_terror(&tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR.gen_with_stack_by_args(&[]))
+}
+
 /// Go `checkDependedColExist` over the table's `Cols()`.
 fn check_depended_col_exist(depend_cols: &[String], tb_info: &tidb_model::TableInfo) -> Result<(), MysqlError> {
     let visible = |name: &str| tb_info.find_public_column_by_name(name).is_some_and(|column| !column.read().hidden);
@@ -289,7 +262,7 @@ fn check_depended_col_exist(depend_cols: &[String], tb_info: &tidb_model::TableI
 }
 
 /// Go `ErrBadField.GenWithStackByArgs(name, "generated column function")`.
-fn bad_generated_column_field(name: &str) -> MysqlError {
+pub(crate) fn bad_generated_column_field(name: &str) -> MysqlError {
     MysqlError::from_terror(
         &tidb_dbterror::ERR_BAD_FIELD.gen_with_stack_by_args(&[name.into(), "generated column function".into()]),
     )
@@ -310,16 +283,17 @@ fn verify_column_generation_single(
             && col.offset >= pos
             && depend_col_names.iter().any(|name| name == col.name.lowercase())
         {
-            return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR.gen_with_stack_by_args(&[]),
-            ));
+            return Err(generated_column_non_prior());
         }
     }
     Ok(())
 }
 
 /// Go `findPositionRelativeColumn`.
-fn find_position_relative_column(
+///
+/// # Errors
+/// 1054 for an unknown column after which to put it.
+pub fn find_position_relative_column(
     tb_info: &tidb_model::TableInfo,
     pos: &tidb_ast::ColumnPosition,
 ) -> Result<i64, MysqlError> {

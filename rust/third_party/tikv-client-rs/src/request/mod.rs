@@ -38,7 +38,7 @@ pub(crate) use self::plan_builder::NoTarget;
 pub use self::plan_builder::PlanBuilder;
 pub(crate) use self::plan_builder::Targetted;
 pub use self::plan_builder::SingleKey;
-pub(crate) use self::shard::key_batches;
+pub(crate) use self::shard::{key_batches, region_batches, shard_stream, RegionShards};
 pub use self::shard::Batchable;
 pub use self::shard::RangeRequest;
 pub use self::shard::RegionPinned;

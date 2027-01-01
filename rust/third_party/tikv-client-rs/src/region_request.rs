@@ -67,7 +67,7 @@ impl RpcContext {
             address: if forwarded {
                 store.forwarded_host.as_str().into()
             } else {
-                store.target.clone()
+                store.target
             },
             access_mode: if endpoint_type.is_tiflash_related() {
                 AccessMode::TiFlashOnly
@@ -76,7 +76,7 @@ impl RpcContext {
             },
             endpoint_type: Some(endpoint_type),
             proxy_store_id,
-            proxy_address: proxy_store_id.map(|_| store.target.clone()),
+            proxy_address: proxy_store_id.map(|_| store.target),
         }
     }
 

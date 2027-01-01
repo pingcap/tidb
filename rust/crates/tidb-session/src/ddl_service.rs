@@ -18,12 +18,10 @@
 //! transaction, builds a job, hands it to the `ddl` package and then copies the
 //! job's outcome (warnings, the last-DDL record, a dropped current database)
 //! back onto the session. Here the statement kinds that reach the cluster's
-//! stored schema call their Go-named executor methods through a
-//! [`tidb_executor::ddl_exec::DdlService`]; `DDLExec.Next` around that call is
+//! stored schema call their Go-named executor methods through
+//! [`tidb_ddl::Executor`]; `DDLExec.Next` around that call is
 //! `tidb_executor::ddl_exec::DdlExecSession`, whose session state this module
-//! implements, so that the
-//! production node, and later the in-process tier, differ only in the service
-//! they hand in and in how they commit the open transaction.
+//! implements.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_driver_error::DriverError;
@@ -32,6 +30,23 @@ use tidb_sessionctx::StmtContext;
 use crate::Session;
 
 impl Session {
+    /// The system session `AlterDDLJobExec` and `CommandDDLJobsExec` change
+    /// jobs on (`GetSysSession`), under Go's `kv.WithInternalSourceType(ctx,
+    /// kv.InternalTxnDDL)`; `None` without a domain.
+    pub(crate) fn ddl_job_session(&self) -> Result<Option<tidb_ddl_session::DdlSession>, DriverError> {
+        use crate::domain::cluster_session_node::DomainSessions as _;
+        let Some(services) = self.domain_services() else {
+            return Ok(None);
+        };
+        let domain = services
+            .domain
+            .upgrade()
+            .ok_or_else(|| DriverError::unsupported("the node's domain is closed"))?;
+        let mut session = domain.open_system_session().map_err(DriverError::from)?;
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
+        Ok(Some(crate::ddl_session_pool::ddl_session(session)))
+    }
+
     /// Go `preprocessor.Enter`: inPrepare sets inCreateOrDropTable for
     /// ALTER TABLE and CREATE INDEX, so neither records a resolved name.
     pub(crate) fn ddl_names_skipped_in_prepare(&self, stmt: &tidb_ast::Stmt) -> bool {

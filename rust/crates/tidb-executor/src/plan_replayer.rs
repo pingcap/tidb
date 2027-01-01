@@ -16,7 +16,7 @@
 //! DUMP EXPLAIN [ANALYZE]` over one statement, a list of statements or a
 //! client's file, `PLAN REPLAYER CAPTURE [REMOVE]`, `PLAN REPLAYER LOAD`) and
 //! the `PlanReplayerDumpInfo` that waits on the session for the client's
-//! file. The archive itself is `tidb_domain::plan_replayer`'s
+//! file. The archive itself is `tidb_domain_core::domain::plan_replayer_dump`'s
 //! `DumpPlanReplayerInfo`, which the session runs as Go's `sctx`.
 
 use tidb_datatype::Datum;
@@ -110,18 +110,20 @@ pub trait PlanReplayerSession {
     /// The session variables a dump task records.
     fn plan_replayer_session_vars(&self) -> replayer::PlanReplayerSessionVars;
     /// Go `domain.DumpPlanReplayerInfo(ctx, sctx, task)` with this session
-    /// as `sctx`, writing the archive to `zf`.
+    /// as `sctx`.
     ///
     /// # Errors
     ///
     /// The dump's failure.
-    fn dump_plan_replayer_info(
-        &mut self,
-        task: &mut replayer::PlanReplayerDumpTask,
-        zf: &mut dyn tidb_replayer::WriteCloser,
-    ) -> Result<(), replayer::PlanReplayerError>;
+    fn dump_plan_replayer_info(&mut self, task: &mut replayer::PlanReplayerDumpTask) -> Result<(), MysqlError>;
     /// Go `SessionVars.LastPlanReplayerToken`.
     fn set_last_plan_replayer_token(&mut self, token: String);
+    /// Go `domain.CheckPlanReplayerTaskExists(ctx, sctx, sqlDigest, planDigest)`.
+    ///
+    /// # Errors
+    ///
+    /// The query's failure.
+    fn check_plan_replayer_task_exists(&mut self, sql_digest: &str, plan_digest: &str) -> Result<bool, MysqlError>;
     /// Go `ExecRestrictedSQL` on the session's restricted executor.
     ///
     /// # Errors
@@ -134,13 +136,12 @@ pub trait PlanReplayerSession {
     ///
     /// The collector's failure.
     fn collect_plan_replayer_task(&self) -> Result<(), DriverError>;
-    /// Go `GetRestrictedSQLExecutor().ParseWithParams(sql)`: the parse
-    /// error's text when `sql` does not parse.
+    /// Go `GetRestrictedSQLExecutor().ParseWithParams(sql)`.
     ///
     /// # Errors
     ///
     /// The parse error's text.
-    fn parse_plan_replayer_sql(&mut self, sql: &str) -> Result<(), String>;
+    fn parse_plan_replayer_sql(&self, sql: &str) -> Result<tidb_ast::Stmt, String>;
 }
 
 /// Go `PlanReplayerExec` and `PlanReplayerLoadExec` over a session.
@@ -195,12 +196,18 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
                     )));
                 }
                 let exec_stmts = match target.as_ref() {
-                    // Go `execStmt.Text()`: the statement's own source text.
-                    tidb_ast::PlanReplayerTarget::Statement(statement) => {
-                        let text = String::from_utf8_lossy(statement.text()).into_owned();
-                        Some(vec![if text.is_empty() { statement.restore() } else { text }])
+                    tidb_ast::PlanReplayerTarget::Statement(statement) => Some(vec![statement.as_ref().clone()]),
+                    tidb_ast::PlanReplayerTarget::Statements(statements) => {
+                        // Parse multiple SQL strings from StmtList
+                        let parse = |sql: &String| {
+                            self.parse_plan_replayer_sql(sql).map_err(|error| {
+                                DriverError::Mysql(MysqlError::unknown(format!(
+                                    "plan replayer: failed to parse SQL: {sql}, error: {error}"
+                                )))
+                            })
+                        };
+                        Some(statements.iter().map(parse).collect::<Result<Vec<_>, _>>()?)
                     }
-                    tidb_ast::PlanReplayerTarget::Statements(statements) => Some(statements.clone()),
                     // A file's statements arrive with the client's file; Go's
                     // builder ignores the slow-query selector.
                     tidb_ast::PlanReplayerTarget::File(_) | tidb_ast::PlanReplayerTarget::SlowQuery { .. } => None,
@@ -301,13 +308,9 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
                 continue;
             }
             // Go `GetRestrictedSQLExecutor().ParseWithParams`.
-            if let Err(error) = self.parse_plan_replayer_sql(s) {
-                return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(format!(
-                    "parse sql error, sql:{s}, err:{}",
-                    error
-                ))));
-            }
-            exec_stmts.push(s.to_owned());
+            exec_stmts.push(self.parse_plan_replayer_sql(s).map_err(|error| {
+                DriverError::Mysql(MysqlError::unknown(format!("parse sql error, sql:{s}, err:{error}")))
+            })?);
         }
         self.plan_replayer_dump(dump_info, exec_stmts).map(drop)
     }
@@ -319,32 +322,26 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
     fn plan_replayer_dump(
         &mut self,
         dump_info: &mut PlanReplayerDumpInfo,
-        exec_stmts: Vec<String>,
+        exec_stmts: Vec<tidb_ast::Stmt>,
     ) -> Result<String, DriverError> {
         let mut task = replayer::PlanReplayerDumpTask {
-            file_name: Some(dump_info.file_name.clone()),
+            file_name: dump_info.file_name.clone(),
+            zf: dump_info.file.take(),
             start_ts: dump_info.start_ts,
             analyze: dump_info.analyze,
             session_vars: self.plan_replayer_session_vars(),
             exec_stmts,
             ..replayer::PlanReplayerDumpTask::default()
         };
-        let mut file = dump_info.file.take().expect("the dump's file is open");
-        self.dump_plan_replayer_info(&mut task, file.as_mut()).map_err(|error| {
-            DriverError::Mysql(match error {
-                replayer::PlanReplayerError::Sql(error) => *error,
-                error => tidb_terror::MysqlError::unknown(error.to_string()),
-            })
-        })?;
-        let token = task.presigned_url.filter(|url| !url.is_empty()).unwrap_or_else(|| dump_info.file_name.clone());
+        self.dump_plan_replayer_info(&mut task).map_err(DriverError::Mysql)?;
+        let token = if task.presigned_url.is_empty() { task.file_name } else { task.presigned_url };
         self.set_last_plan_replayer_token(token.clone());
         Ok(token)
     }
 
     /// Go `PlanReplayerExec.registerCaptureTask`.
     fn register_capture_task(&mut self, sql_digest: &str, plan_digest: &str) -> Result<(), DriverError> {
-        let exists = self.exec_restricted_sql(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY, &replayer::check_plan_replayer_task_exists_sql(sql_digest, plan_digest))?;
-        if !exists.is_empty() {
+        if self.check_plan_replayer_task_exists(sql_digest, plan_digest).map_err(DriverError::Mysql)? {
             return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(
                 "plan replayer capture task already exists",
             )));

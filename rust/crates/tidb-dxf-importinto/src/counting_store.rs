@@ -39,6 +39,26 @@ impl CountingImportStore {
 }
 
 impl ImportStore for CountingImportStore {
+    fn for_storage(&self, _storage: &dyn tidb_kv::kv_storage::Storage) -> Result<Option<Arc<dyn ImportStore>>, String> {
+        self.called();
+        Err("counting import store".to_owned())
+    }
+
+    fn checksum_manager_for_import_into(
+        &self,
+        _task_id: i64,
+        _dist_sql_scan_concurrency: u64,
+        _backoff_weight: i32,
+    ) -> Result<tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager, String> {
+        self.called();
+        Err("counting import store".to_owned())
+    }
+
+    fn changefeed_scope(&self) -> Result<Option<(Arc<tidb_pd_client::EtcdClient>, String)>, String> {
+        self.called();
+        Ok(None)
+    }
+
     fn import_client(&self) -> Result<Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>, String> {
         self.called();
         Err("counting import store".to_owned())
@@ -60,7 +80,7 @@ impl ImportStore for CountingImportStore {
         Err("counting import store".to_owned())
     }
 
-    fn etcd(&self) -> Result<Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>, String> {
+    fn etcd(&self) -> Result<Option<Arc<tidb_pd_client::EtcdClient>>, String> {
         self.called();
         Ok(None)
     }

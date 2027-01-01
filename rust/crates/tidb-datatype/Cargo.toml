@@ -27,8 +27,6 @@ chrono.workspace = true
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 itoa = "1"
 memchr = "2"
-num-bigint = "0.4"
-num-integer = "0.1"
 ryu.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
@@ -51,7 +49,7 @@ tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }

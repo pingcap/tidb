@@ -599,7 +599,8 @@ mod write_conflict_rewrite_tests {
         encode_index_seek_key, encode_row_key_with_handle, hex, TableHandle,
     };
     use tidb_store_driver_txn::txn_error::{new_write_conflict_args, pretty_write_key};
-    use tidb_kv::driver::transaction_error::{RedactArg, WriteConflict};
+    use tidb_kv::driver::transaction_error::RedactArg;
+    use tidb_proto::kvrpcpb::WriteConflict;
 use tidb_mysql::errors::RedactionMode;
 
     use super::try_replace_write_conflict_error;
@@ -614,7 +615,8 @@ use tidb_mysql::errors::RedactionMode;
                 conflict_commit_ts: 12,
                 key: key.to_vec(),
                 primary: primary.to_vec(),
-                reason: "Optimistic".to_owned(),
+                reason: tidb_proto::kvrpcpb::write_conflict::Reason::Optimistic.into(),
+                ..Default::default()
             },
             redaction,
         );

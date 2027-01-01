@@ -2,29 +2,8 @@
 //! OCTET_LENGTH counts bytes ('中a' = 2 chars, 4 bytes); SUBSTRING/MID are
 //! character-positioned; CONVERT ... USING transcodes.
 
+use crate::support::tagged_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        tidb_datatype::Datum::String(v) => {
-                            format!("s:{}", String::from_utf8_lossy(v.bytes()))
-                        }
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 #[test]
 fn char_vs_byte_lengths() {

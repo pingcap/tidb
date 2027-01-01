@@ -16,6 +16,7 @@
 //! `mockFlashbackTest` stands for the TiKV the job requires and
 //! `injectSafeTS` for the stores' resolved timestamp.
 
+use crate::tests_support::{error_of, exec, rows};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,21 +34,6 @@ fn enable_call(name: &str, callback: impl Fn(&mut Job) + Send + Sync + 'static) 
     tidb_failpoint::enable_call_for_test(&format!("github.com/pingcap/tidb/pkg/ddl/{name}"), move |job: &mut dyn Any| {
         callback(job.downcast_mut::<Job>().expect("the step's job"))
     })
-}
-
-fn exec(session: &mut Session, sql: &str) {
-    if let Err(error) = session.run(sql) {
-        panic!("{sql}: {:?}", error.to_mysql_error());
-    }
-}
-
-fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session.run(sql).expect_err(sql).to_mysql_error();
-    (error.code, error.message)
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    crate::tests_support::row_text(session.run(sql))
 }
 
 /// `show variables like '<name>'`'s value.

@@ -15,14 +15,14 @@
 //! The `kvrpcpb.Context` of a coprocessor task's request.
 
 use tidb_kv::{driver::options::get_tikv_replica_read_type, KvRequestMetadata};
-use tidb_proto::{KvrpcContext, KvrpcPeer, KvrpcRegionEpoch, KvrpcRequestOrigin, KvrpcResourceControlContext};
+use tidb_proto::{KvrpcContext, KvrpcRequestOrigin, KvrpcResourceControlContext};
 
-use crate::region_task::RegionTaskEnvelope;
+use crate::region_task::CopTask;
 
 /// Go `handleTaskOnce`'s request context, before the sender picks a replica
 /// and fills in what it knows.
 pub(super) fn build_tikv_unary_context(
-    task: &RegionTaskEnvelope,
+    task: &CopTask,
     metadata: &KvRequestMetadata,
     cluster_id: u64,
 ) -> KvrpcContext {
@@ -55,16 +55,8 @@ pub(super) fn build_tikv_unary_context(
     };
     KvrpcContext {
         region_id: task.region_id,
-        region_epoch: task.region_epoch.map(|epoch| KvrpcRegionEpoch {
-            conf_ver: epoch.conf_ver,
-            version: epoch.version,
-        }),
-        peer: task.peer.map(|peer| KvrpcPeer {
-            id: peer.id,
-            store_id: peer.store_id,
-            role: peer.role,
-            is_witness: peer.is_witness,
-        }),
+        region_epoch: task.region_epoch,
+        peer: task.peer,
         priority: metadata.priority.raw() as i32,
         isolation_level: metadata.isolation_level.raw() as i32,
         not_fill_cache: metadata.not_fill_cache,

@@ -30,45 +30,6 @@ pub const WRITE_TYPE_DELETE: WriteType = b'D';
 /// `WriteTypePut`.
 pub const WRITE_TYPE_PUT: WriteType = b'P';
 
-/// Go `WriteCFValue` (`tikv.go:40`).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WriteCfValue {
-    /// `Type`.
-    pub write_type: WriteType,
-    /// `StartTS`.
-    pub start_ts: u64,
-    /// `ShortVal`.
-    pub short_val: Vec<u8>,
-}
-
-/// Go `errInvalidWriteCFValue`, kept as its exact text.
-pub const ERR_INVALID_WRITE_CF_VALUE: &str = "invalid write CF value";
-
-/// Go `ParseWriteCFValue` (`tikv.go:48`).
-///
-/// One Go quirk is preserved by shape: Go returns `ShortVal` as whatever
-/// bytes FOLLOW the uvarint — it does not check the `v` short-value prefix
-/// [`EncodeWriteCFValue`] writes, so the parsed `ShortVal` of an encoded
-/// short value still CONTAINS the `('v', len)` prefix. Parse and encode are
-/// not inverses in Go, and are not inverses here.
-pub fn parse_write_cf_value(data: &[u8]) -> Result<WriteCfValue, &'static str> {
-    if data.is_empty() {
-        return Err(ERR_INVALID_WRITE_CF_VALUE);
-    }
-    let write_type = data[0];
-    match write_type {
-        WRITE_TYPE_PUT | WRITE_TYPE_DELETE | WRITE_TYPE_LOCK | WRITE_TYPE_ROLLBACK => {}
-        _ => return Err(ERR_INVALID_WRITE_CF_VALUE),
-    }
-    let (short_val, start_ts) =
-        tidb_codec::decode_uvarint(&data[1..]).map_err(|_| ERR_INVALID_WRITE_CF_VALUE)?;
-    Ok(WriteCfValue {
-        write_type,
-        start_ts,
-        short_val: short_val.to_vec(),
-    })
-}
-
 /// Go `shortValuePrefix` / `forUpdatePrefix` / `minCommitTsPrefix`
 /// (`tikv.go:63-65`).
 const SHORT_VALUE_PREFIX: u8 = b'v';

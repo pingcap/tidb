@@ -31,14 +31,14 @@ use tidb_model::job_enums::modify_type;
 
 use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, run_reorg_job, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, ReorgRun, ReorgWork, ReorgOutcome, ReorgStageRequest};
 use super::table::{job_args, revertible_point_with_table, update_version_and_table_info, update_version_and_table_info_with_check};
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::*;
 use crate::executor::ExecutorStore;
 use tidb_model::Ident;
 use tidb_mysql::types::TypeNull;
 
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.ModifyColumn`.
     pub(super) fn modify_column(
         &mut self,
@@ -382,7 +382,6 @@ fn get_modifiable_column_job(
     check_modify_generated_column(
         stored,
         schema,
-        offset,
         &col,
         &new_col,
         column,
@@ -1260,7 +1259,7 @@ fn convert_origin_default_strictly(
             &tidb_datatype::ConversionContext::new(
                 flags,
                 tidb_datatype::ConversionLocation::UTC,
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
+                &tidb_context::IGNORE_WARN,
             ),
             tidb_datatype::SessionTimeZone::utc_ref(),
         )
@@ -3161,9 +3160,9 @@ fn do_modify_column_type_with_data(
                     if active.job.snapshot_version != 0 && changing_indexes.len() == 1 {
                         // The current index worker builds all changing indexes together, so
                         // only a single index can resume from a legacy index checkpoint.
-                        if add_index::find_ddl_reorg_handle(txn, active)?.is_some_and(|element| {
-                            element.element_type == tidb_meta::element::INDEX_ELEMENT_KEY
-                                && element.element_id == changing_indexes[0].read().id
+                        if add_index::find_ddl_reorg_handle(txn, active)?.is_some_and(|handle| {
+                            handle.element.type_key == tidb_meta::element::INDEX_ELEMENT_KEY
+                                && handle.element.id == changing_indexes[0].read().id
                         }) {
                             stage = tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX;
                         }
@@ -3429,8 +3428,7 @@ pub(super) fn rollingback_modify_column(
     let target = get_modify_column_info(txn, active, &mut args)?;
     let cancelled = || {
         DdlPlanError::from(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         )
     };
     match args.modify_column_type {

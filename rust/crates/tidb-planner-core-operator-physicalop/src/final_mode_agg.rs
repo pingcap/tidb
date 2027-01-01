@@ -1095,6 +1095,7 @@ pub fn new_partial_aggregate(
 }
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use std::collections::HashMap;
 
     use super::*;
@@ -1130,11 +1131,7 @@ mod tests {
         let blacklist = HashMap::from([("sum".into(), blacklist_store_mask("tiflash"))]);
         assert!(check_agg_can_push_cop_tikv(std::slice::from_ref(&sum), &[], &blacklist, &|_| {}));
         assert!(!check_can_push_down_to_mpp(std::slice::from_ref(&sum), &[], &blacklist, &|_| {}));
-        let expr = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt", FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(a.clone()), Expression::Column(a.clone())],
-        ).unwrap();
+        let expr = new_function_with_mock_ctx("gt", vec![Expression::Column(a.clone()), Expression::Column(a.clone())]);
         let count = AggFuncDesc::new(&ctx(), names::COUNT, vec![expr.clone()], false).unwrap();
         let blacklist = HashMap::from([("gt.gtint".into(), blacklist_store_mask("tikv,tiflash,tidb"))]);
         for check in [check_agg_can_push_cop_tikv, check_can_push_down_to_mpp] {
@@ -1177,11 +1174,7 @@ mod tests {
     fn three_stages_follow_the_switch_and_take_any_ordinary_argument() {
         let a = bigint_col(1);
         let distinct = agg(names::COUNT, &a, true);
-        let computed = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus", FieldType::new(FieldTypeCode::LongLong),
-            vec![Expression::Column(a.clone()), Expression::Column(a.clone())],
-        ).unwrap();
+        let computed = new_function_with_mock_ctx("plus", vec![Expression::Column(a.clone()), Expression::Column(a.clone())]);
         let sum = AggFuncDesc::new(&ctx(), names::SUM, vec![computed.clone()], false).unwrap();
         let funcs = [distinct.clone(), sum];
         assert!(can_use_3_stage_4_single_distinct_agg(&funcs, &[], true));

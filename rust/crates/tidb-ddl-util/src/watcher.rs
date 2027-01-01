@@ -22,18 +22,6 @@ use tidb_goruntime::sync::RwLock;
 use tidb_metrics::ddl::{DDL_DEPLOY_SYNCER_DURATION, SYNCER_REWATCH};
 use tidb_pd_client::{EtcdClient, WatchChan, WatchOptions};
 
-/// clientv3 `Watcher`, which a test's etcd implements too.
-pub trait EtcdWatch: Send + Sync {
-    /// Go `Watch(ctx, key, opts...)`.
-    fn watch(&self, ctx: &Context, key: &str, options: WatchOptions) -> WatchChan;
-}
-
-impl EtcdWatch for EtcdClient {
-    fn watch(&self, ctx: &Context, key: &str, options: WatchOptions) -> WatchChan {
-        EtcdClient::watch(self, ctx, key, options)
-    }
-}
-
 /// Go `watcher`: the current watch of one etcd path.
 #[derive(Clone, Debug, Default)]
 pub struct Watcher(Arc<RwLock<Option<WatchChan>>>);
@@ -45,18 +33,18 @@ impl Watcher {
     }
 
     /// Go `Watch`: watches the etcd path.
-    pub fn watch(&self, ctx: &Context, etcd_cli: &dyn EtcdWatch, path: &str) {
+    pub fn watch(&self, ctx: &Context, etcd_cli: &EtcdClient, path: &str) {
         self.replace(Some(etcd_cli.watch(ctx, path, WatchOptions::default())));
     }
 
     /// Go `Rewatch`: rewatches the etcd path. There is no channel until the
     /// new watch exists, so nobody reads the end of the old one again.
-    pub fn rewatch(&self, ctx: &Context, etcd_cli: Arc<dyn EtcdWatch>, path: &str) {
+    pub fn rewatch(&self, ctx: &Context, etcd_cli: Arc<EtcdClient>, path: &str) {
         let start_time = Instant::now();
         self.replace(None);
         let (watcher, ctx, path) = (self.clone(), ctx.clone(), path.to_owned());
         tidb_goruntime::goroutine::spawn(move || {
-            watcher.watch(&ctx, etcd_cli.as_ref(), &path);
+            watcher.watch(&ctx, &etcd_cli, &path);
             tidb_ddl_logutil::ddl_logger().info("syncer rewatch global info finished", &[]);
             DDL_DEPLOY_SYNCER_DURATION
                 .with_label_values(&[SYNCER_REWATCH, "ok"])

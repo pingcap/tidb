@@ -16,38 +16,16 @@
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use tidb_expropt::mock::Context;
 
     use crate::{Datum, EvalError};
     use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, VectorFloat32};
-
-    #[derive(Default)]
-    struct WarningContext(RefCell<Vec<(u16, String)>>);
-
-    impl crate::Columns for WarningContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
 
     /// Go `BuildCastFunction4Union` over a constant, evaluated under strict
     /// flags: every `inUnion` branch of the int, real and decimal cast
     /// signatures (`builtin_cast.go`), as a Go probe printed them.
     #[test]
     fn in_union_casts_answer_like_go() {
-        struct Strict;
-        impl crate::Columns for Strict {
-            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-                None
-            }
-            fn truncate_level(&self) -> crate::Level {
-                crate::Level::Error
-            }
-        }
         enum Want {
             I(i64),
             U(u64),
@@ -202,7 +180,7 @@ mod tests {
                 tp,
             )
             .expect("UNION cast builds");
-            let got = cast.eval(&Strict, tidb_chunk::row::Row::empty());
+            let got = cast.eval(&tidb_expropt::mock::Context::new(crate::Level::Error), tidb_chunk::row::Row::empty());
             let label = format!("{kind}:{value} -> {target}: {got:?}");
             match (want, got) {
                 (I(want), Ok(Datum::Int(got))) => assert_eq!(got, want, "{label}"),
@@ -263,7 +241,7 @@ mod tests {
         assert_eq!(ordinary.func_name.original(), "cast");
         assert_eq!(
             ordinary
-                .eval(&WarningContext::default(), tidb_chunk::row::Row::empty())
+                .eval(&Context::default(), tidb_chunk::row::Row::empty())
                 .expect("ordinary cast evaluates"),
             Datum::UInt(u64::MAX)
         );
@@ -276,7 +254,7 @@ mod tests {
         assert_eq!(in_union.func_name.original(), "cast");
         assert_eq!(
             in_union
-                .eval(&WarningContext::default(), tidb_chunk::row::Row::empty())
+                .eval(&Context::default(), tidb_chunk::row::Row::empty())
                 .expect("UNION cast evaluates"),
             Datum::UInt(0)
         );
@@ -294,14 +272,14 @@ mod tests {
             FieldType::new(FieldTypeCode::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED),
         )
         .expect("string UNION cast builds");
-        let warnings = WarningContext::default();
+        let warnings = Context::default();
         assert_eq!(
             string_cast
                 .eval(&warnings, tidb_chunk::row::Row::empty())
                 .expect("string UNION cast evaluates"),
             Datum::UInt(0)
         );
-        assert!(warnings.0.borrow().is_empty());
+        assert!(warnings.warnings.borrow().is_empty());
     }
 
     #[test]
@@ -329,21 +307,21 @@ mod tests {
             negative_fn.func_name.original(),
             "cast"
         );
-        let warnings = WarningContext::default();
+        let warnings = Context::default();
         assert_eq!(
             negative
                 .eval(&warnings, tidb_chunk::row::Row::empty())
                 .expect("negative string UNION decimal cast evaluates"),
             Datum::Decimal(tidb_datatype::Decimal::from_string("0").0)
         );
-        assert!(warnings.0.borrow().is_empty());
+        assert!(warnings.warnings.borrow().is_empty());
 
         let positive =
             crate::wrap_cast::build_cast_function_4_union(&crate::builtin::UnfoldedBuildContext, source("1.256"), target)
                 .expect("positive string UNION decimal cast builds");
         assert_eq!(
             positive
-                .eval(&WarningContext::default(), tidb_chunk::row::Row::empty())
+                .eval(&Context::default(), tidb_chunk::row::Row::empty())
                 .expect("positive string UNION decimal cast evaluates"),
             Datum::Decimal(tidb_datatype::Decimal::from_literal("1.26"))
         );
@@ -368,7 +346,7 @@ mod tests {
         assert_eq!(function.func_name.original(), "cast");
         assert_eq!(
             wrapped
-                .eval(&WarningContext::default(), tidb_chunk::row::Row::empty())
+                .eval(&Context::default(), tidb_chunk::row::Row::empty())
                 .expect("signed integer UNION decimal cast evaluates"),
             Datum::Decimal(tidb_datatype::Decimal::from_literal("-12.00"))
         );

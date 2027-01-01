@@ -1997,10 +1997,7 @@ mod external_tests {
         let scans = || client.scans.lock().unwrap().len();
         let waiting = tidb_goruntime::thread::scope(|scope| {
             let import = scope.spawn(|| ingestor.ingest_external_engine(&ctx, &mut engine, 96 << 20, 960_000));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while scans() < 2 && std::time::Instant::now() < deadline {
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
-            }
+            tidb_goruntime::testify::eventually(|| scans() >= 2, std::time::Duration::from_secs(10), std::time::Duration::from_millis(1));
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
             let waiting = scans();
             client.hold.store(false, Ordering::SeqCst);

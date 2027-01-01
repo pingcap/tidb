@@ -64,7 +64,7 @@ pub(crate) fn init_log_backup(
     };
     let env = ClusterEnv::tidb_env(
         Arc::new(store.clone()),
-        MetaDataClient::new(Arc::clone(&etcd) as Arc<dyn tidb_br::streamhelper::MetaStore>),
+        MetaDataClient::new(Arc::clone(&etcd)),
         Arc::new(TikvLockResolver::new(store)),
         keepalive,
         security.clone(),
@@ -75,7 +75,7 @@ pub(crate) fn init_log_backup(
     let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
     let owner: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::OwnerManager::new(
         tidb_owner::Context::background(),
-        etcd as Arc<dyn tidb_owner::OwnerStore>,
+        etcd,
         OWNER_PROMPT,
         owner_id_for_log_backup(),
         OWNER_PATH,

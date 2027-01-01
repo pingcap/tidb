@@ -20,7 +20,7 @@ use prost::Message;
 use tidb_codec::{encode_int, encode_key};
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
-use tidb_distsql::{build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, ExecutorKind, ExecutorShape, RequestBuilder, RequestEnvelope, TableRangeSpec, DEFAULT_DIST_SQL_CONCURRENCY};
+use tidb_distsql::{build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges, table_ranges_to_kv_ranges, DistSQLContext, ExecutorKind, ExecutorShape, RequestBuilder, RequestEnvelope, TableRangeSpec, DEFAULT_DIST_SQL_CONCURRENCY};
 use tidb_kv::GLOBAL_REPLICA_SCOPE;
 use tidb_placement::DC_LABEL_KEY;
 use tidb_kv::KeyRange;
@@ -119,7 +119,7 @@ fn finish_default_dag_request(builder: &mut RequestBuilder) -> KvRequestMetadata
         .set_dag_request(RequestEnvelope::new(Vec::new()), DAG_BYTES)
         .set_desc(false)
         .set_keep_order(false)
-        .set_from_context(&DistSqlContext::new());
+        .set_from_session_vars(&DistSQLContext::default(), None);
     let request = builder.build().expect("DAG request");
     assert_eq!(request.request_type, RequestType::Dag);
     assert_eq!(request.data.as_deref(), Some(DAG_BYTES));
@@ -226,9 +226,10 @@ fn test_request_builder_7() {
         ReplicaReadType::Follower,
         ReplicaReadType::Mixed,
     ] {
-        let mut context = DistSqlContext::new();
-        context.request.replica_read = replica;
-        let mut builder = RequestBuilder::from_context(&context);
+        let mut context = DistSQLContext::default();
+        context.replica_read = replica;
+        let mut builder = RequestBuilder::new();
+        builder.set_from_session_vars(&context, None);
         builder.set_concurrency(10);
         let request = builder.build().expect("replica request");
         assert_eq!(request.replica_read, replica);
@@ -247,9 +248,10 @@ fn test_request_builder_7() {
 // Go pkg/distsql/request_builder_test.go::TestRequestBuilder8.
 #[test]
 fn test_request_builder_8() {
-    let mut context = DistSqlContext::new();
-    context.request.resource_group_name = "test".to_owned();
-    let mut builder = RequestBuilder::from_context(&context);
+    let mut context = DistSQLContext::default();
+    context.resource_group_name = "test".to_owned();
+    let mut builder = RequestBuilder::new();
+    builder.set_from_session_vars(&context, None);
     let request = builder.build().expect("default request");
     assert_eq!(request.resource_group_name, "test");
     assert_eq!(
@@ -259,18 +261,17 @@ fn test_request_builder_8() {
 }
 
 #[test]
-fn batch_request_options_round_trip_from_context_and_builder() {
-    let mut context = DistSqlContext::new();
-    context.request.store_batch_size = 3;
-    context.request.allow_batch_task_data_merge = true;
-    context.request.execute_batch_tasks_serially = true;
+fn batch_request_options_come_from_the_builder() {
+    let mut context = DistSQLContext::default();
+    context.store_batch_size = 3;
 
-    let request = RequestBuilder::from_context(&context)
+    let request = RequestBuilder::new()
+        .set_from_session_vars(&context, None)
         .build()
         .expect("context batch options");
     assert_eq!(request.store_batch_size, 3);
-    assert!(request.allow_batch_task_data_merge);
-    assert!(request.execute_batch_tasks_serially);
+    assert!(!request.allow_batch_task_data_merge);
+    assert!(!request.execute_batch_tasks_serially);
 
     let mut builder = RequestBuilder::new();
     builder
@@ -286,13 +287,14 @@ fn batch_request_options_round_trip_from_context_and_builder() {
 // Go pkg/distsql/request_builder_test.go::TestRequestBuilderKeepsPagingSizeBytesWhenPagingDisabled.
 #[test]
 fn test_request_builder_keeps_paging_size_bytes_when_paging_disabled() {
-    let mut context = DistSqlContext::new();
-    context.request.paging = tidb_kv::Paging {
+    let mut context = DistSQLContext::default();
+    context.paging = tidb_kv::Paging {
         enabled: false,
         size_bytes: 4 * 1024 * 1024,
         ..tidb_kv::Paging::session_defaults()
     };
-    let mut builder = RequestBuilder::from_context(&context);
+    let mut builder = RequestBuilder::new();
+    builder.set_from_session_vars(&context, None);
     let request = builder.build().expect("session projection");
     assert!(!request.paging.enabled);
     assert_eq!(request.paging.size_bytes, 4 * 1024 * 1024);
@@ -301,9 +303,10 @@ fn test_request_builder_keeps_paging_size_bytes_when_paging_disabled() {
 // Go pkg/distsql/request_builder_test.go::TestRequestBuilderTiKVClientReadTimeout.
 #[test]
 fn test_request_builder_tikv_client_read_timeout() {
-    let mut context = DistSqlContext::new();
-    context.request.tikv_client_read_timeout_ms = 100;
-    let mut builder = RequestBuilder::from_context(&context);
+    let mut context = DistSQLContext::default();
+    context.tikv_client_read_timeout_ms = 100;
+    let mut builder = RequestBuilder::new();
+    builder.set_from_session_vars(&context, None);
     let request = builder.build().expect("session projection");
     assert_eq!(request.tikv_client_read_timeout_ms, 100);
 }
@@ -311,9 +314,10 @@ fn test_request_builder_tikv_client_read_timeout() {
 // Go pkg/distsql/request_builder_test.go::TestRequestBuilderMaxExecutionTime.
 #[test]
 fn test_request_builder_max_execution_time() {
-    let mut context = DistSqlContext::new();
-    context.request.max_execution_time_ms = 100;
-    let mut builder = RequestBuilder::from_context(&context);
+    let mut context = DistSQLContext::default();
+    context.max_execution_time_ms = 100;
+    let mut builder = RequestBuilder::new();
+    builder.set_from_session_vars(&context, None);
     let request = builder.build().expect("session projection");
     assert_eq!(request.max_execution_time_ms, 100);
 }
@@ -334,7 +338,7 @@ fn test_scan_limit_concurrency() {
         let mut builder = RequestBuilder::new();
         builder
             .set_dag_request(dag, DAG_BYTES)
-            .set_from_context(&DistSqlContext::new());
+            .set_from_session_vars(&DistSQLContext::default(), None);
         let request = builder.build().expect("scan limit");
         assert_eq!(request.concurrency, expected);
         assert_eq!(request.limit_size, limit);
@@ -354,7 +358,7 @@ fn test_index_look_up_push_down_scan_concurrency() {
         let mut builder = RequestBuilder::new();
         builder
             .set_dag_request(dag, DAG_BYTES)
-            .set_from_context(&DistSqlContext::new());
+            .set_from_session_vars(&DistSQLContext::default(), None);
         assert_eq!(
             builder.build().expect("lookup").concurrency,
             expected
@@ -365,8 +369,8 @@ fn test_index_look_up_push_down_scan_concurrency() {
 // Go pkg/distsql/request_builder_test.go::TestScanLimitConcurrencyWithRowCountUpperBound (e48ac5fef19).
 #[test]
 fn test_scan_limit_concurrency_with_row_count_upper_bound() {
-    let context = DistSqlContext::new();
-    let default_concurrency = context.request.dist_sql_concurrency as isize;
+    let context = DistSQLContext::default();
+    let default_concurrency = context.dist_sql_concurrency as isize;
     for (name, bound, concurrency) in [
         ("NoBound", None, 1),
         ("BoundBelowLimit", Some(35), default_concurrency),
@@ -379,7 +383,7 @@ fn test_scan_limit_concurrency_with_row_count_upper_bound() {
             Some(bound) => builder.set_dag_request_bytes_with_row_count_upper_bound(&dag, DAG_BYTES.to_vec().into(), bound),
             None => builder.set_dag_request(dag, DAG_BYTES),
         };
-        builder.set_from_context(&context);
+        builder.set_from_session_vars(&context, None);
         assert_eq!(builder.build().expect(name).concurrency, concurrency, "{name}");
     }
 
@@ -394,7 +398,7 @@ fn test_scan_limit_concurrency_with_row_count_upper_bound() {
     let mut builder = RequestBuilder::new();
     builder
         .set_dag_request_bytes_with_row_count_upper_bound(&dag, DAG_BYTES.to_vec().into(), 1)
-        .set_from_context(&context);
+        .set_from_session_vars(&context, None);
     assert_eq!(builder.build().expect("lookup").concurrency, 1);
 }
 
@@ -439,14 +443,14 @@ fn dag_concurrency_preserves_builder_call_order() {
             ExecutorShape::limit(1, None),
         ])
     };
-    let mut context = DistSqlContext::new();
-    context.request.dist_sql_concurrency = 4;
+    let mut context = DistSQLContext::default();
+    context.dist_sql_concurrency = 4;
 
     let mut dag_then_context = RequestBuilder::new();
     dag_then_context
         .set_partition_key_ranges(ranges.clone())
         .set_dag_request(small_limit(), DAG_BYTES)
-        .set_from_context(&context);
+        .set_from_session_vars(&context, None);
     assert_eq!(
         dag_then_context.build().unwrap().concurrency,
         4,
@@ -455,7 +459,7 @@ fn dag_concurrency_preserves_builder_call_order() {
 
     let mut context_then_dag = RequestBuilder::new();
     context_then_dag
-        .set_from_context(&context)
+        .set_from_session_vars(&context, None)
         .set_partition_key_ranges(ranges)
         .set_dag_request(small_limit(), DAG_BYTES);
     assert_eq!(
@@ -476,28 +480,29 @@ fn dag_concurrency_preserves_builder_call_order() {
     default_scan
         .set_keep_order(true)
         .set_dag_request(ordered_scan(), DAG_BYTES)
-        .set_from_context(&DistSqlContext::new());
+        .set_from_session_vars(&DistSQLContext::default(), None);
     assert_eq!(default_scan.build().unwrap().concurrency, 2);
 
-    let mut explicit_context = DistSqlContext::new();
-    explicit_context.request.dist_sql_concurrency = 4;
+    let mut explicit_context = DistSQLContext::default();
+    explicit_context.dist_sql_concurrency = 4;
     let mut explicit_scan = RequestBuilder::new();
     explicit_scan
         .set_keep_order(true)
         .set_dag_request(ordered_scan(), DAG_BYTES)
-        .set_from_context(&explicit_context);
+        .set_from_session_vars(&explicit_context, None);
     assert_eq!(explicit_scan.build().unwrap().concurrency, 4);
 }
 
 #[test]
 fn complete_metadata_setters_and_read_consistency_reach_transport_snapshot() {
-    let mut context = DistSqlContext::new();
-    context.request.weak_consistency = true;
-    context.request.rc_check_ts = true;
-    context.request.replica_read = ReplicaReadType::Follower;
-    context.request.paging.size_bytes = 4096;
+    let mut context = DistSQLContext::default();
+    context.weak_consistency = true;
+    context.rc_check_ts = true;
+    context.replica_read = ReplicaReadType::Follower;
+    context.paging.size_bytes = 4096;
 
-    let mut builder = RequestBuilder::from_context(&context);
+    let mut builder = RequestBuilder::new();
+    builder.set_from_session_vars(&context, None);
     builder
         .set_start_ts(42)
         .set_store_type(StoreType::TiFlash)
@@ -558,17 +563,17 @@ fn complete_metadata_setters_and_read_consistency_reach_transport_snapshot() {
         }]
     );
 
-    let mut rc_check = DistSqlContext::new();
-    rc_check.request.rc_check_ts = true;
-    rc_check.request.replica_read = ReplicaReadType::Follower;
-    let request = RequestBuilder::from_context(&rc_check).build().unwrap();
+    let mut rc_check = DistSQLContext::default();
+    rc_check.rc_check_ts = true;
+    rc_check.replica_read = ReplicaReadType::Follower;
+    let request = RequestBuilder::new().set_from_session_vars(&rc_check, None).build().unwrap();
     assert_eq!(request.isolation_level, IsolationLevel::RcCheckTs);
     assert_eq!(request.replica_read, ReplicaReadType::Leader);
 
     let mut analyze = RequestBuilder::new();
     analyze
         .set_analyze_request([], IsolationLevel::ReadCommitted)
-        .set_from_context(&DistSqlContext::new());
+        .set_from_session_vars(&DistSQLContext::default(), None);
     assert_eq!(
         analyze.build().unwrap().isolation_level,
         IsolationLevel::ReadCommitted

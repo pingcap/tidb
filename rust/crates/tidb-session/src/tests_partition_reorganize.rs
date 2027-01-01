@@ -17,17 +17,8 @@
 //! `ddl/db_integration.test`, `ddl/db_partition.test` and
 //! `globalindex/ddl.test` record.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text};
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
 
 fn sorted(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
     let mut rows = row_text(session.run(sql));
@@ -101,7 +92,7 @@ fn reorganize_partition_refuses_what_go_refuses() {
         .unwrap();
     session.run("insert into t values (5), (15), (25)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t reorganize partition p0, p2 into (partition p0 values less than (30))"
         ),
@@ -111,14 +102,14 @@ fn reorganize_partition_refuses_what_go_refuses() {
         )
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t reorganize partition px into (partition p0 values less than (10))"
         ),
         (1567, "Incorrect partition name".to_owned())
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t reorganize partition p0, p0 into (partition p0 values less than (10))"
         ),
@@ -126,7 +117,7 @@ fn reorganize_partition_refuses_what_go_refuses() {
     );
     // The replaced run must end where it ended before.
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t reorganize partition p0 into (partition p0 values less than (5))"
         )
@@ -135,7 +126,7 @@ fn reorganize_partition_refuses_what_go_refuses() {
     );
     // The last partition may move its end, but not past a row.
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t reorganize partition p2 into (partition p2 values less than (21))"
         ),
@@ -145,7 +136,7 @@ fn reorganize_partition_refuses_what_go_refuses() {
         .run("create table h (id int) partition by hash (id) partitions 2")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table h reorganize partition p0 into (partition p0)"
         ),
@@ -169,7 +160,7 @@ fn reorganized_rows_do_not_fall_into_an_untouched_default_partition() {
         .run("insert into t values (0), (4), (1), (2)")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table t reorganize partition p0 into (partition p0 values in (0))"
         ),
@@ -200,7 +191,7 @@ fn partition_by_repartitions_and_recreates_global_indexes() {
     };
     let before = table_id(&mut session);
     assert_eq!(
-        code(&mut session, "alter table t partition by hash (b) partitions 3"),
+        error_of(&mut session, "alter table t partition by hash (b) partitions 3"),
         (
             8264,
             "Global Index is needed for index 'a', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption".to_owned()
@@ -235,7 +226,7 @@ fn partition_by_repartitions_and_recreates_global_indexes() {
         sorted(&mut session, "select b from t use index (a) where a = 2"),
         vec![vec!["20"]]
     );
-    assert_eq!(code(&mut session, "insert into t values (2, 99)").0, 1062);
+    assert_eq!(error_of(&mut session, "insert into t values (2, 99)").0, 1062);
     session.run("admin check table t").unwrap();
 
     session.run("alter table t remove partitioning").unwrap();
@@ -248,7 +239,7 @@ fn partition_by_repartitions_and_recreates_global_indexes() {
     );
     session.run("admin check table t").unwrap();
     assert_eq!(
-        code(&mut session, "alter table t remove partitioning"),
+        error_of(&mut session, "alter table t remove partitioning"),
         (
             1505,
             "Partition management on a not partitioned table is not possible".to_owned()
@@ -297,7 +288,7 @@ fn global_indexes_need_a_partitioned_table() {
         "Unsupported Global Index on non-partitioned table".to_owned(),
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table t (a int, b int, unique index idx (a) global)"
         ),
@@ -305,11 +296,11 @@ fn global_indexes_need_a_partitioned_table() {
     );
     session.run("create table t (a int, b int)").unwrap();
     assert_eq!(
-        code(&mut session, "alter table t add index idx (b) global"),
+        error_of(&mut session, "alter table t add index idx (b) global"),
         unsupported
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table c (a int, b int, primary key (a) global) partition by hash (a) partitions 2"
         ),
@@ -344,7 +335,7 @@ fn interval_partitioning_generates_and_moves_its_ends() {
         vec![vec!["150"], vec!["250"]]
     );
     assert_eq!(
-        code(&mut session, "alter table t last partition less than (500)"),
+        error_of(&mut session, "alter table t last partition less than (500)"),
         (
             8200,
             "Unsupported LAST PARTITION when MAXVALUE partition exists".to_owned()
@@ -365,7 +356,7 @@ fn interval_partitioning_generates_and_moves_its_ends() {
         "{text}"
     );
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "create table x (id int) partition by range (id) interval (100) first partition less than (100) last partition less than (250)"
         ),
@@ -389,7 +380,7 @@ fn first_partition_less_than_keeps_a_refused_request() {
         .unwrap();
     session.run("insert into t_first values (null), (5), (25), (45), (100)").unwrap();
     assert_eq!(
-        code(&mut session, "alter table test.t_first first partition less than (35)"),
+        error_of(&mut session, "alter table test.t_first first partition less than (35)"),
         (8200, "Unsupported INTERVAL: expr (35) not matching FIRST + n INTERVALs (10 + n * 10)".to_owned())
     );
     session.run("alter table test.t_first first partition less than (30)").unwrap();

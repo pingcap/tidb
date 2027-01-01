@@ -20,10 +20,9 @@ use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{AggFunc, AggFuncUpdateContext, PartialResult};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::column::Column;
 use tidb_exprctx::Columns;
@@ -160,7 +159,7 @@ fn index_row<'a>(rows: &[Row<'a>], u: u64) -> Result<Row<'a>, ExecError> {
 
 /// Go `WindowExec`: the executor for window functions.
 pub struct WindowExec<C: Columns> {
-    pub(crate) meta: ExecutorMeta,
+    pub(crate) meta: BaseExecutorV2,
     pub(crate) ctx: C,
     pub(crate) child: Box<dyn Executor>,
 
@@ -334,7 +333,7 @@ impl<C: Columns + 'static> WindowExec<C> {
 
 /// Go `copyChk`: the output's passthrough columns reference the child's.
 pub(crate) fn copy_chk(
-    meta: &ExecutorMeta,
+    meta: &BaseExecutorV2,
     num_window_funcs: usize,
     src: &mut Chunk,
     dst: &mut Chunk,
@@ -398,24 +397,8 @@ impl<C: Columns + Send + 'static> Executor for WindowExec<C> {
         self.child.close()
     }
 
-    fn schema(&self) -> &tidb_expr::schema::Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 

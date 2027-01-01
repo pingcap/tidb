@@ -24,11 +24,7 @@ fn mpp_session(tk: &mut TestKit) {
 
 fn plan_tree(tk: &mut TestKit, sql: &str) -> String {
     tk.must_query(&format!("explain format = 'plan_tree' {sql}"))
-        .rows()
-        .iter()
-        .map(|row| row.join(" "))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .text()
 }
 
 /// Go `TestMPPProjectionDropsShuffleKey`.

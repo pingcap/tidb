@@ -8,6 +8,10 @@ use super::tests::test_io;
 use super::*;
 
 /// Go `TestSetEtcdCliByNamespace`: the unprefixed client sees prefix + key.
+fn key_value(key: &[u8], value: &[u8]) -> EtcdKeyValue {
+    EtcdKeyValue { key: key.to_vec(), value: value.to_vec(), create_revision: 1, mod_revision: 1, lease: 0 }
+}
+
 #[test]
 fn test_set_etcd_cli_by_namespace() {
     let server = MockEtcd::start();

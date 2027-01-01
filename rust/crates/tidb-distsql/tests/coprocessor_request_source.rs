@@ -15,7 +15,7 @@
 //! Source-contract tests for the pre-region coprocessor request wire leaf.
 
 use prost::Message;
-use tidb_copr::coprocessor_request::CoprocessorRequestEnvelope;
+use tidb_copr::coprocessor_request::CopRequest;
 use tidb_distsql::KvRequestBuilder;
 use tidb_kv::KeyRange;
 use tidb_kv::RequestType;
@@ -37,22 +37,24 @@ fn coprocessor_request_uses_source_field_numbers_and_preserves_payload() {
         .set_execute_batch_tasks_serially(true);
     let metadata = builder.build().expect("metadata");
 
-    let envelope = CoprocessorRequestEnvelope::from_metadata(
+    let mut request = CopRequest::from_metadata(
         &metadata,
         vec![KeyRange {
             start_key: vec![1].into(),
             end_key: vec![2, 3].into(),
-        }],
-    )
-    .with_context(KvrpcContext {
-        region_id: 9,
-        ..KvrpcContext::default()
-    })
-    .with_paging_size(7)
-    .with_cache_version(17)
-    .with_max_keys_read(257);
+        }]
+        .into(),
+    );
+    request.pb = CoprocessorRequest {
+        context: Some(KvrpcContext { region_id: 9, ..Default::default() }),
+        paging_size: 7,
+        is_cache_enabled: true,
+        cache_if_match_version: 17,
+        max_keys_read: 257,
+        ..request.pb
+    };
 
-    let encoded = envelope.encode_to_vec();
+    let encoded = request.into_pb().encode_to_vec();
     let expected = vec![
         0x0a, 0x02, 0x08, 0x09, // context.region_id = 9
         0x10, 0x67, // tp = 2
@@ -83,57 +85,4 @@ fn coprocessor_request_uses_source_field_numbers_and_preserves_payload() {
     assert!(encoded.windows(2).any(|window| window == [0x98, 0x01]));
     // The source leaves field 11/14/15 for transport-owned task metadata;
     // this projection does not fabricate those messages.
-}
-
-#[test]
-fn coprocessor_request_encoding_matches_the_derived_message_for_every_range_shape() {
-    // The envelope writes its bytes without materialising a
-    // `coprocessor.Request`; an unbounded range's empty boundary and a
-    // populated context must encode exactly as `prost` derives them.
-    let mut builder = KvRequestBuilder::new();
-    builder
-        .set_request_type(RequestType::Dag)
-        .set_start_ts(7)
-        .set_data(vec![9; 40]);
-    let metadata = builder.build().expect("metadata");
-    let ranges = vec![
-        KeyRange {
-            start_key: vec![1, 2].into(),
-            end_key: vec![].into(),
-        },
-        KeyRange {
-            start_key: vec![].into(),
-            end_key: vec![3].into(),
-        },
-        KeyRange {
-            start_key: vec![0x80; 300].into(),
-            end_key: vec![0x81; 300].into(),
-        },
-    ];
-    let envelope = CoprocessorRequestEnvelope::from_metadata(&metadata, ranges.clone())
-        .with_context(KvrpcContext {
-            region_id: 300,
-            ..KvrpcContext::default()
-        })
-        .with_paging_size(128);
-    let derived = CoprocessorRequest {
-        context: Some(KvrpcContext {
-            region_id: 300,
-            ..KvrpcContext::default()
-        }),
-        tp: RequestType::Dag.raw(),
-        data: vec![9; 40].into(),
-        ranges: ranges
-            .iter()
-            .map(|range| tidb_proto::CoprocessorKeyRange {
-                start: range.start_key.to_vec().into(),
-                end: range.end_key.to_vec().into(),
-            })
-            .collect(),
-        start_ts: 7,
-        paging_size: 128,
-        ..CoprocessorRequest::default()
-    }
-    .encode_to_vec();
-    assert_eq!(envelope.encode_to_vec(), derived);
 }

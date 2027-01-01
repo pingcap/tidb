@@ -1419,13 +1419,15 @@ fn get_recover_table_by_table_name<S: MetaSnapshot>(
         &[]
     };
     let get_table = |ts: u64, schema_id: i64, table_id: i64| snapshot_table(store, ts, schema_id, table_id);
-    if let Err(error) = get_drop_or_truncate_table_info_from_jobs_by_store(
-        &history_ddl_jobs(snapshot)?,
-        gc_safe_point,
-        &get_table,
-        &mut handle_job_and_table_info,
-        extra_job_types,
-    ) {
+    if let Err(error) = iter_history_ddl_jobs(snapshot, &mut |_, jobs| {
+        get_drop_or_truncate_table_info_from_jobs_by_store(
+            jobs,
+            gc_safe_point,
+            &get_table,
+            &mut handle_job_and_table_info,
+            extra_job_types,
+        )
+    }) {
         if error.equal(&tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD) {
             return Err(unknown(format!(
                 "Can't find dropped/truncated table '{table}' in GC safe point {}",
@@ -1522,89 +1524,95 @@ fn get_recover_db_by_name<S: MetaSnapshot>(
     store: &dyn tidb_kv::kv_storage::Storage,
 ) -> Result<tidb_model::RecoverSchemaInfo, DdlPlanError> {
     let lower = schema_name.go_to_lower();
-    for job in history_ddl_jobs(snapshot)? {
-        if job.type_ != ActionType::ACTION_DROP_SCHEMA {
-            continue;
-        }
-        let snapshot_ts = get_recover_snapshot_ts(&job);
-        // Check the GC safe point for reading the snapshot.
-        if let Err(error) = tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point) {
-            let tidb_gcutil::Error::SnapshotTooOld { safe_point_time } = error else {
-                return Err(unknown(error.to_string()));
+    let start_ts = snapshot.start_ts();
+    let mut found = None;
+    iter_history_ddl_jobs(snapshot, &mut |reader, jobs| {
+        for job in jobs {
+            if job.type_ != ActionType::ACTION_DROP_SCHEMA {
+                continue;
+            }
+            let snapshot_ts = get_recover_snapshot_ts(job);
+            // Check the GC safe point for reading the snapshot.
+            if let Err(error) = tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point) {
+                let tidb_gcutil::Error::SnapshotTooOld { safe_point_time } = error else {
+                    return Err(unknown(error.to_string()));
+                };
+                return Err(unknown(format!(
+                    "Can't find dropped database '{schema_name}' in GC safe point {safe_point_time}"
+                )));
+            }
+            // A drop that failed under a parallel DDL leaves no schema at its
+            // snapshot; it is skipped.
+            let Some(schema_info) = get_snapshot_meta(store, snapshot_ts).database(job.schema_id)? else {
+                continue;
             };
-            return Err(unknown(format!(
-                "Can't find dropped database '{schema_name}' in GC safe point {safe_point_time}"
-            )));
+            if schema_info.name.lowercase() != lower {
+                continue;
+            }
+            // Go master: the job's submission snapshot can precede the last
+            // refresh/purge. Recover both metadata and maintenance state
+            // immediately before the transaction that removed the database and
+            // its maintenance records.
+            let schema_version = job.binlog_info.as_ref().map_or(0, |info| info.read().schema_version);
+            if schema_version <= 0 {
+                return Err(unknown("flashback database: dropped database has no final schema version".to_owned()));
+            }
+            let diff = reader
+                .schema_diff(schema_version)
+                .map_err(|error| DdlPlanError::Meta(tidb_infoschema::cluster_catalog::reader_error(reader, error)))?;
+            if !diff.as_ref().is_some_and(|diff| {
+                diff.version == schema_version
+                    && diff.action_type == ActionType::ACTION_DROP_SCHEMA
+                    && diff.schema_id == job.schema_id
+            }) {
+                return Err(unknown("flashback database: final drop schema diff is missing or inconsistent".to_owned()));
+            }
+            let commit_ts = tidb_meta::transaction::get_schema_diff_commit_ts(store, schema_version, start_ts).map_err(snapshot_error).map_err(|error| {
+                unknown(format!("flashback database: cannot determine drop commit timestamp: {error}"))
+            })?;
+            if commit_ts <= job.start_ts {
+                return Err(unknown("flashback database: invalid drop commit timestamp".to_owned()));
+            }
+            let snapshot_ts = commit_ts - 1;
+            let Some(schema_info) = get_snapshot_meta(store, snapshot_ts)
+                .database(job.schema_id)?
+                .filter(|schema_info| schema_info.name.lowercase() == lower)
+            else {
+                return Err(unknown("flashback database: schema metadata missing before drop commit".to_owned()));
+            };
+            found = Some(tidb_model::RecoverSchemaInfo {
+                db_info: Some(GoShared::new(schema_info)),
+                recover_table_infos: None,
+                load_tables_on_execute: true,
+                drop_job_id: job.id,
+                snapshot_ts,
+                old_schema_name: tidb_ast::CiString::new(schema_name),
+            });
+            return Ok(true);
         }
-        // A drop that failed under a parallel DDL leaves no schema at its
-        // snapshot; it is skipped.
-        let Some(schema_info) = get_snapshot_meta(store, snapshot_ts).database(job.schema_id)? else {
-            continue;
-        };
-        if schema_info.name.lowercase() != lower {
-            continue;
-        }
-        // Go master: the job's submission snapshot can precede the last
-        // refresh/purge. Recover both metadata and maintenance state
-        // immediately before the transaction that removed the database and
-        // its maintenance records.
-        let schema_version = job.binlog_info.as_ref().map_or(0, |info| info.read().schema_version);
-        if schema_version <= 0 {
-            return Err(unknown("flashback database: dropped database has no final schema version".to_owned()));
-        }
-        let start_ts = snapshot.start_ts();
-        let diff = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |reader| reader.schema_diff(schema_version))
-            .map_err(DdlPlanError::Meta)?;
-        if !diff.as_ref().is_some_and(|diff| {
-            diff.version == schema_version
-                && diff.action_type == ActionType::ACTION_DROP_SCHEMA
-                && diff.schema_id == job.schema_id
-        }) {
-            return Err(unknown("flashback database: final drop schema diff is missing or inconsistent".to_owned()));
-        }
-        let commit_ts = tidb_meta::transaction::get_schema_diff_commit_ts(store, schema_version, start_ts).map_err(snapshot_error).map_err(|error| {
-            unknown(format!("flashback database: cannot determine drop commit timestamp: {error}"))
-        })?;
-        if commit_ts <= job.start_ts {
-            return Err(unknown("flashback database: invalid drop commit timestamp".to_owned()));
-        }
-        let snapshot_ts = commit_ts - 1;
-        let Some(schema_info) = get_snapshot_meta(store, snapshot_ts)
-            .database(job.schema_id)?
-            .filter(|schema_info| schema_info.name.lowercase() == lower)
-        else {
-            return Err(unknown("flashback database: schema metadata missing before drop commit".to_owned()));
-        };
-        return Ok(tidb_model::RecoverSchemaInfo {
-            db_info: Some(GoShared::new(schema_info)),
-            recover_table_infos: None,
-            load_tables_on_execute: true,
-            drop_job_id: job.id,
-            snapshot_ts,
-            old_schema_name: tidb_ast::CiString::new(schema_name),
-        });
-    }
-    Err(unknown(format!(
-        "Can't find dropped database: {schema_name} in DDL history jobs"
-    )))
+        Ok(false)
+    })?;
+    found.ok_or_else(|| {
+        unknown(format!(
+            "Can't find dropped database: {schema_name} in DDL history jobs"
+        ))
+    })
 }
 
-/// Go `IterHistoryDDLJobs`' order: the history newest first, in batches of
-/// `DefNumHistoryJobs`.
-fn history_ddl_jobs<S: MetaSnapshot>(snapshot: &mut S) -> Result<Vec<Job>, DdlPlanError> {
+/// Go `IterHistoryDDLJobs` over `snapshot`, whose reader `finish_fn` gets too.
+fn iter_history_ddl_jobs<S: MetaSnapshot>(
+    snapshot: &mut S,
+    finish_fn: &mut dyn FnMut(&tidb_infoschema::cluster_catalog::MetaReader<'_, S>, &[Job]) -> Result<bool, DdlPlanError>,
+) -> Result<(), DdlPlanError> {
+    let mut finished = Ok(false);
     tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |reader| {
-        let mut iterator = reader.get_last_history_ddl_jobs_iterator::<Job>()?;
-        let mut jobs = Vec::new();
-        loop {
-            let mut batch = Vec::new();
-            tidb_meta::transaction::LastJobIterator::get_last_jobs(&mut iterator, 10, &mut batch)?;
-            if batch.is_empty() {
-                return Ok(jobs);
-            }
-            jobs.extend(batch);
-        }
+        crate::ddl_history::iter_history_ddl_jobs(reader, &mut |jobs| {
+            finished = finish_fn(reader, jobs);
+            !matches!(finished, Ok(false))
+        })
     })
-    .map_err(DdlPlanError::Meta)
+    .map_err(DdlPlanError::Meta)?;
+    finished.map(drop)
 }
 
 #[cfg(test)]
@@ -1693,14 +1701,6 @@ mod recover_gc_barrier_tests {
         result
     }
 
-    fn eventually(mut condition: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !condition() {
-            assert!(std::time::Instant::now() < deadline, "condition never held");
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// Go `TestRecoverGCBarrierUsesActualKeyspaceAndRenews` (d2d8d42b916):
     /// the barrier is set in the store's keyspace, renewed in the
     /// background, and deleted.
@@ -1715,7 +1715,7 @@ mod recover_gc_barrier_tests {
         // Background renewer updates the barrier independently while work runs.
         with_renew_interval(Duration::from_millis(15), || {
             let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), job_id, 150);
-            eventually(|| store.barriers.lock().unwrap().first().is_some_and(|barrier| barrier.2 == 150));
+            tidb_goruntime::testify::eventually(|| store.barriers.lock().unwrap().first().is_some_and(|barrier| barrier.2 == 150), Duration::from_secs(2), Duration::from_millis(10));
             assert_eq!(renewer.renew_err(), None);
         });
         assert_eq!(store.barriers.lock().unwrap().len(), 1);
@@ -1736,7 +1736,7 @@ mod recover_gc_barrier_tests {
         set_recover_gc_barrier(Some(store.as_ref()), 7, 100).unwrap();
         with_renew_interval(Duration::from_millis(15), || {
             let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), 7, 100);
-            eventually(|| renewer.renew_err().is_some());
+            tidb_goruntime::testify::eventually(|| renewer.renew_err().is_some(), Duration::from_secs(2), Duration::from_millis(10));
             assert_eq!(renewer.renew_err().as_deref(), Some("injected renew failure"));
         });
     }

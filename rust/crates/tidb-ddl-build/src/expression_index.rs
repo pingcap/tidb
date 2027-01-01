@@ -177,7 +177,6 @@ use tidb_model::table_info::TableInfo;
 use tidb_mysql::consts::MaxColumnNameLength;
 use tidb_terror::MysqlError;
 
-use crate::generated_column::is_disallowed_generated_function;
 use tidb_table::generated_column::TableColumnResolver;
 use tidb_expr::column_resolver::rewrite_expr_resolved;
 use tidb_expr::EvalErrorSql;
@@ -500,7 +499,7 @@ impl AdmissibilityScan<'_> {
             self.agg_func = true;
             return false;
         }
-        if is_disallowed_generated_function(&name)
+        if tidb_expr::expr_util::predicates::is_illegal_function_4_generated_columns(&name)
             || tidb_expr::builtin_registry::function_class(&name).is_none()
         {
             self.illegal_func = true;

@@ -34,7 +34,7 @@ pub use util::{
     exec_with_opts, exec_with_opts_with_ctx, get_current_prune_mode, get_start_ts,
     is_special_global_index, update_sctx_vars_for_stats, wrap_txn,
     RestoreStatsVars, StatsSessionContext,
-    StatsSessionVarsSnapshot,
+   
     FLAG_WRAP_TXN, STATS_CONTEXT, STATS_META_HISTORY_SOURCE_ANALYZE,
     STATS_META_HISTORY_SOURCE_EXTENDED_STATS, STATS_META_HISTORY_SOURCE_FLUSH_STATS,
     STATS_META_HISTORY_SOURCE_LOAD_STATS, STATS_META_HISTORY_SOURCE_SCHEMA_CHANGE,

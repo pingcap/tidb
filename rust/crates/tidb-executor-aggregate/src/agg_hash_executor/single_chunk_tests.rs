@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::{column::Column, expression::Expression, schema::Schema};
 use tidb_exprctx::NoColumns;
 use tidb_variable::mem_quota::StatementMemory;
@@ -27,7 +27,7 @@ use tidb_variable::mem_quota::StatementMemory;
 type Batches = Vec<Vec<Option<i64>>>;
 
 struct Input {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     rounds: VecDeque<Batches>,
     batches: VecDeque<Vec<Option<i64>>>,
     reads: Arc<AtomicUsize>,
@@ -62,20 +62,8 @@ impl Executor for Input {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -85,7 +73,7 @@ fn grouped(
 ) -> (HashAggExec<NoColumns>, Arc<AtomicUsize>) {
     let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
     column.index = 0;
-    let meta = || ExecutorMeta::new(Schema::new(vec![column.clone()]), 0, 2, 4);
+    let meta = || BaseExecutorV2::new(Schema::new(vec![column.clone()]), 0, 2, 4);
     let key = Expression::Column(column.clone());
     let desc = tidb_expression_aggregation::AggFuncDesc::new(
         &NoColumns,

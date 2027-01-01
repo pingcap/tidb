@@ -29,6 +29,7 @@
 //! (pkg/executor/executor_required_rows_test.go:246); this port uses the same shipped
 //! 1024 (`tidb-vardef::defaults::DEF_MAX_CHUNK_SIZE`).
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
@@ -37,7 +38,7 @@ use tidb_expr::schema::Schema;
 
 use tidb_exprctx::NoColumns;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use crate::limit::LimitExec;
 use tidb_variable::mem_quota::StatementMemory;
@@ -67,8 +68,8 @@ fn source_schema() -> Schema {
     Schema::new(vec![first, second])
 }
 
-fn source_meta(init_cap: usize) -> ExecutorMeta {
-    ExecutorMeta::new(source_schema(), 1, init_cap, MAX_CHUNK_SIZE)
+fn source_meta(init_cap: usize) -> BaseExecutorV2 {
+    BaseExecutorV2::new(source_schema(), 1, init_cap, MAX_CHUNK_SIZE)
 }
 
 fn by_items_over(column_offsets: &[usize]) -> Vec<ByItems> {
@@ -104,7 +105,7 @@ enum RowGenerator {
 
 /// Go `requiredRowsDataSource` (pkg/executor/executor_required_rows_test.go:53-130).
 struct RequiredRowsDataSource {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     total_rows: usize,
     count: usize,
     expected_rows_ret: Option<Vec<usize>>,
@@ -194,24 +195,8 @@ impl Executor for RequiredRowsDataSource {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -520,18 +505,13 @@ fn selection_required_rows() {
                 // (pkg/executor/executor_required_rows_test.go:482-490).
                 let mut column = Column::new(2, long());
                 column.index = 1;
-                let filter = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "eq",
-                    long(),
-                    vec![
-                        Expression::Column(column),
-                        Expression::Constant(Constant::new(
-                            Datum::Int(value),
-                            FieldType::new(FieldTypeCode::Tiny),
-                        )),
-                    ],
-                ).unwrap();
+                let filter = new_function_with_mock_ctx("eq", vec![
+                    Expression::Column(column),
+                    Expression::Constant(Constant::new(
+                        Datum::Int(value),
+                        FieldType::new(FieldTypeCode::Tiny),
+                    )),
+                ]);
                 (ds as Box<dyn Executor>, vec![filter])
             }
         };

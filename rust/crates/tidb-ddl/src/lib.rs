@@ -27,7 +27,6 @@
 //! * [`schema_sync`] is the non-owner's MDL loop (`MDLCheckLoop`): it
 //!   acknowledges each loaded schema version to the owner's
 //!   `WaitVersionSynced`, held back by the node's [`schema_sync::SchemaPinRegistry`].
-//! * [`etcd_ops`] binds the syncers' etcd surface to the real client.
 //! * [`embedded_store`] is `mockstore.NewMockStore` over unistore: the store
 //!   the bootstrap and every in-process test run the worker on.
 //!
@@ -71,7 +70,6 @@ pub mod real_tikv_ddl;
 pub mod placement_delivery;
 pub mod tiflash_replica_manager;
 pub mod embedded_store;
-pub mod etcd_ops;
 pub mod owner_mgr;
 pub mod schema_sync;
 pub mod worker;
@@ -80,11 +78,10 @@ pub mod testutil;
 mod index_auto_presplit;
 mod index_presplit;
 
-pub use worker::{ClusterDdl, RealClusterDdl};
+pub use worker::{Ddl, RealClusterDdl};
 /// Go `ddl.DefaultAnalyzeCheckInterval`.
 pub use cluster_ddl::analyze::DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS;
-/// Go `executor`'s statement methods, over any [`ExecutorStore`].
-pub use worker::{executor, ExecutorStore};
+pub use worker::executor::{self, Executor, ExecutorStore};
 
 /// Go `JobWrapper`: a job, typed arguments and its ID-allocation ownership.
 pub use tidb_ddl_jobsubmit::JobSpec as JobWrapper;
@@ -101,42 +98,7 @@ pub fn sys_tbl_mgr(
         .map_err(|error| tidb_ddl_systable::SystemTableManagerError::Sql(error.message))
 }
 
-/// Go `OnExist`: what creating an object does on a name collision.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OnExist {
-    /// Go `OnExistError`: throws an error on name collision.
-    #[default]
-    Error,
-    /// Go `OnExistIgnore`: skips creating the new object.
-    Ignore,
-    /// Go `OnExistReplace`: replaces the old object by the new object. This
-    /// is only supported by VIEWs at the moment; for other object types it
-    /// is equivalent to `Error`.
-    Replace,
-}
-
-impl OnExist {
-    /// What a statement's IF NOT EXISTS asks for.
-    #[must_use]
-    pub fn if_not_exists(if_not_exists: bool) -> Self {
-        if if_not_exists {
-            Self::Ignore
-        } else {
-            Self::Error
-        }
-    }
-}
-
-/// Go `CreateTableConfig`: the configuration of `CreateTableWithInfo`
-/// (Go's `WithOnExist` / `WithIDAllocated` options set its fields).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CreateTableConfig {
-    /// Go `OnExist`.
-    pub on_exist: OnExist,
-    /// Go `IDAllocated`: the job has allocated all IDs for the tables it
-    /// affects, so DDL does not allocate them again. Only BR uses it.
-    pub id_allocated: bool,
-}
+pub use tidb_ddl_util::{CreateTableConfig, OnExist};
 
 /// Go `ddl.StartMode`: the mode a node starts its DDL in. `Upgrade` forces
 /// the node to be the DDL owner, and outside `Normal` the masking-policy
@@ -171,31 +133,6 @@ impl StartMode {
     }
 }
 
-/// Tests of process-global sysvar hooks must not share those hooks with other
-/// simulated nodes. Runs the original test body in its own harness process.
-#[cfg(test)]
-pub(crate) fn isolate_process_globals() -> bool {
-    const MARKER: &str = "TIDB_DDL_ISOLATED_GLOBALS_TEST";
-    let thread = std::thread::current();
-    let name = thread.name().expect("named Rust test thread");
-    if std::env::var(MARKER).as_deref() == Ok(name) {
-        return false;
-    }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", name, "--nocapture"])
-        .env(MARKER, name)
-        .output()
-        .expect("start isolated global-state test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "isolated test {name} failed or was not selected: {}\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
-}
-
 /// Go distributed backfill task metadata and executor.
 pub mod backfilling_dist_executor;
 /// Go distributed backfill scheduler.
@@ -212,7 +149,7 @@ pub static ENABLE_SPLIT_TABLE_REGION: std::sync::atomic::AtomicU32 = std::sync::
 /// the allowed clock drift, after which such a transaction's `maxCommitTS`
 /// has passed and it falls back to a 2PC commit that checks the schema.
 pub(crate) fn delay_for_async_commit() {
-    if tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+    if tidb_vardef::is_mdl_enabled() {
         return;
     }
     let config = tikv_client::config::get_global_config();

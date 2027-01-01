@@ -69,34 +69,20 @@ pub(crate) struct RecordingSession {
     affected_rows: u64,
     /// Go `withMockInfoSchema`'s tables, in schema `test`.
     pub(crate) tables: HashMap<i64, TableInfo>,
-    pub(crate) global_vars: HashMap<String, String>,
-    pub(crate) global_var_errs: HashMap<String, MvsError>,
-    /// Go `faultyGlobalAccessor.failAfter`: a variable's reads fail after
-    /// this many succeed.
-    pub(crate) global_var_fail_after: HashMap<String, usize>,
-    global_var_get_calls: HashMap<String, usize>,
-    /// The values a session variable refuses (Go `SetSystemVar`'s validation
-    /// of `not-a-float`, `bad-quota`, ...).
-    pub(crate) invalid_system_var_values: Vec<(String, String)>,
-    pub(crate) system_vars: HashMap<String, String>,
+    /// Go `GetSessionVars()`.
+    pub(crate) vars: tidb_variable::SessionVars,
+    /// Its `GlobalVarsAccessor`.
+    pub(crate) globals: Arc<tidb_variable::MockGlobalAccessor>,
     /// The listed session variables' values at each restricted statement
     /// (Go's `restricted*` slices).
     pub(crate) watched_vars: Vec<String>,
     pub(crate) restricted_var_values: Vec<HashMap<String, Option<String>>>,
     pub(crate) store_version: u64,
-    /// Go `StatementContext.TimeZone()`.
-    statement_time_zone: String,
 }
 
 /// Go `recordingSessionContext`: one session that is also its own
 /// restricted SQL executor.
 pub(crate) struct RecordingSessionContext(pub(crate) Arc<Mutex<RecordingSession>>);
-
-/// Go `mock.NewContext()`'s variables: a variable the test did not set
-/// holds its default, GLOBAL or session.
-fn sys_var_default(name: &str) -> Option<String> {
-    tidb_variable::sysvar::get_sys_var(name).map(|definition| definition.value.to_owned())
-}
 
 impl RecordingSession {
     /// Go `ExecRestrictedSQL`: records the statement, its arguments and the
@@ -104,7 +90,7 @@ impl RecordingSession {
     fn exec_restricted(&mut self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError> {
         self.executed_restricted_sql.push(sql.to_owned());
         self.executed_restricted_args.push(args.iter().map(arg_text).collect());
-        let values = self.watched_vars.iter().map(|name| (name.clone(), self.system_vars.get(name).cloned())).collect();
+        let values = self.watched_vars.iter().map(|name| (name.clone(), self.vars.get_system(name).ok())).collect();
         self.restricted_var_values.push(values);
         let affected = match self.restricted_affected_rows.get(sql).cloned() {
             Some(seq) => {
@@ -122,39 +108,6 @@ impl RecordingSession {
         Ok(self.restricted_rows.get(sql).cloned().unwrap_or_default())
     }
 
-    /// Go `faultyGlobalAccessor.GetGlobalSysVar` over
-    /// `variable.NewMockGlobalAccessor4Tests()`.
-    fn global_system_var(&mut self, name: &str) -> Result<String, MvsError> {
-        let calls = {
-            let calls = self.global_var_get_calls.entry(name.to_owned()).or_default();
-            *calls += 1;
-            *calls
-        };
-        if let Some(&ok_after) = self.global_var_fail_after.get(name) {
-            if calls > ok_after {
-                return Err(self
-                    .global_var_errs
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| MvsError::Other("mock global read failure".to_owned())));
-            }
-        } else if let Some(err) = self.global_var_errs.get(name) {
-            return Err(err.clone());
-        }
-        Ok(self.global_vars.get(name).cloned().or_else(|| sys_var_default(name)).unwrap_or_default())
-    }
-
-    fn system_var(&self, name: &str) -> Option<String> {
-        self.system_vars.get(name).cloned().or_else(|| sys_var_default(name))
-    }
-
-    fn set_system_var(&mut self, name: &str, value: &str) -> Result<(), MvsError> {
-        if self.invalid_system_var_values.iter().any(|(n, v)| n == name && v == value) {
-            return Err(MvsError::Other(format!("invalid value {value} for {name}")));
-        }
-        self.system_vars.insert(name.to_owned(), value.to_owned());
-        Ok(())
-    }
 }
 
 fn arg_text(arg: &SqlArg<'_>) -> String {
@@ -167,10 +120,6 @@ fn arg_text(arg: &SqlArg<'_>) -> String {
 }
 
 impl MVServiceSessionContext for RecordingSessionContext {
-    fn stats_session(&self) -> &dyn crate::service_helper::MVServiceStatsSession {
-        self
-    }
-
     fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError> {
         self.0.lock().unwrap().exec_restricted(sql, args)
     }
@@ -181,28 +130,12 @@ impl MVServiceSessionContext for RecordingSessionContext {
         s.exec_errs.get(sql).cloned().map_or(Ok(()), Err)
     }
 
-    fn affected_rows(&self) -> u64 {
-        self.0.lock().unwrap().affected_rows
-    }
-
     fn table_info_by_id(&self, id: i64) -> Option<TableInfo> {
         self.0.lock().unwrap().tables.get(&id).map(TableInfo::clone_like_go)
     }
 
     fn schema_name_by_id(&self, _id: i64) -> Option<String> {
         Some("test".to_owned())
-    }
-
-    fn get_global_system_var(&self, name: &str) -> Result<String, MvsError> {
-        self.0.lock().unwrap().global_system_var(name)
-    }
-
-    fn system_var(&self, name: &str) -> Option<String> {
-        self.0.lock().unwrap().system_var(name)
-    }
-
-    fn set_system_var(&self, name: &str, value: &str) -> Result<(), MvsError> {
-        self.0.lock().unwrap().set_system_var(name, value)
     }
 
     fn store_current_version(&self) -> Result<u64, MvsError> {
@@ -282,6 +215,17 @@ impl tidb_sqlexec::SqlExecutor for RecordingExecutor {
     }
 }
 
+impl tidb_syssession::SessionVarsProvider for RecordingSessionContext {
+    fn affected_rows(&self) -> u64 {
+        self.0.lock().unwrap().affected_rows
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> Result<(), tidb_sqlexec::SqlExecError> {
+        f(&mut self.0.lock().unwrap().vars);
+        Ok(())
+    }
+}
+
 impl tidb_syssession::SessionContext for RecordingSessionContext {
     fn close(&self) {}
 
@@ -314,118 +258,10 @@ impl tidb_syssession::SessionContext for RecordingSessionContext {
     fn store_internal_session(&self) -> bool {
         true
     }
+
 }
 
-const ON_OFF: [&str; 2] = ["OFF", "ON"];
-
-impl RecordingSessionContext {
-    fn stats_var(&self, name: &str) -> String {
-        self.0.lock().unwrap().system_var(name).unwrap_or_default()
-    }
-
-    fn set_stats_var(&self, name: &str, value: impl Into<String>) {
-        self.0.lock().unwrap().system_vars.insert(name.to_owned(), value.into());
-    }
-}
-
-/// Go `GetSessionVars()` as the statistics packages read and write it, over
-/// the recorded session variables.
 impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
-    fn global_system_var(&self, name: &str) -> Result<String, tidb_sqlexec::SqlExecError> {
-        self.0.lock().unwrap().global_system_var(name).map_err(exec_error)
-    }
-
-    fn set_analyze_partition_concurrency(&self, concurrency: i64) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY, concurrency.to_string());
-    }
-
-    fn set_analyze_version(&self, version: i64) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION, version.to_string());
-    }
-
-    fn set_analyze_store_batch_size(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE, value);
-        Ok(())
-    }
-
-    fn set_partition_prune_mode(&self, mode: &str) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE, mode);
-    }
-
-    fn partition_prune_mode(&self) -> String {
-        self.stats_var(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
-    }
-
-    fn set_enable_analyze_snapshot(&self, enabled: bool) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, ON_OFF[usize::from(enabled)]);
-    }
-
-    fn set_analyze_skip_column_types(&self, value: std::collections::BTreeSet<String>) {
-        self.set_stats_var(
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES,
-            value.into_iter().collect::<Vec<_>>().join(","),
-        );
-    }
-
-    fn set_skip_missing_partition_stats(&self, enabled: bool) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS, ON_OFF[usize::from(enabled)]);
-    }
-
-    fn set_lock_wait_timeout(&self, milliseconds: i64) {
-        self.set_stats_var("innodb_lock_wait_timeout", (milliseconds / 1_000).to_string());
-    }
-
-    fn set_time_zone(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
-        self.set_stats_var("time_zone", value);
-        Ok(())
-    }
-
-    fn location(&self) -> String {
-        self.stats_var("time_zone")
-    }
-
-    fn set_statement_time_zone(&self, value: &str) {
-        self.0.lock().unwrap().statement_time_zone = value.to_owned();
-    }
-
-    fn statement_time_zone(&self) -> String {
-        self.0.lock().unwrap().statement_time_zone.clone()
-    }
-
-    fn system_var(&self, name: &str) -> Option<String> {
-        self.0.lock().unwrap().system_var(name)
-    }
-
-    fn analyze_skip_column_types(&self) -> std::collections::BTreeSet<String> {
-        tidb_variable::varsutil::parse_analyze_skip_column_types(
-            &self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES),
-        )
-    }
-
-    fn enable_analyze_snapshot(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.stats_var(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT))
-    }
-
-    fn skip_missing_partition_stats(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.stats_var(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS))
-    }
-
-    fn analyze_partition_concurrency(&self) -> i64 {
-        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY).parse().unwrap_or_default()
-    }
-
-    fn analyze_version(&self) -> i64 {
-        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION).parse().unwrap_or_default()
-    }
-
-    fn analyze_store_batch_size(&self) -> i64 {
-        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE).parse().unwrap_or_default()
-    }
-
-    fn lock_wait_timeout(&self) -> i64 {
-        self.stats_var("innodb_lock_wait_timeout").parse::<i64>().unwrap_or_default() * 1_000
-    }
-
     fn transaction_start_ts(&self, _active: bool) -> Result<u64, tidb_sqlexec::SqlExecError> {
         Ok(0)
     }
@@ -434,44 +270,31 @@ impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
         Ok(self.0.lock().unwrap().store_version)
     }
 
-    fn affected_rows(&self) -> u64 {
-        self.0.lock().unwrap().affected_rows
-    }
-
     fn latest_table_meta_by_id(&self, _table_id: i64) -> Option<tidb_model::GoShared<TableInfo>> {
         None
     }
 }
 
-impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for RecordingSessionContext {
-    fn partition_prune_mode(&self) -> String {
-        tidb_stats_handle_util::StatsSessionContext::partition_prune_mode(self)
-    }
-
-    fn enable_analyze_snapshot(&self) -> bool {
-        tidb_stats_handle_util::StatsSessionContext::enable_analyze_snapshot(self)
-    }
-}
+impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for RecordingSessionContext {}
 
 /// Go `recordingSessionPool`: the one session, `onGet` called first.
 pub(crate) struct RecordingSessionPool(pub(crate) Arc<RecordingSessionContext>, pub(crate) Option<Box<dyn Fn() + Send + Sync>>);
 
-impl SessionPool for RecordingSessionPool {
-    fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
+impl tidb_syssession::SessionPool<dyn MVServiceSessionContext> for RecordingSessionPool {
+    fn with_session(&self, f: &mut dyn FnMut(&(dyn MVServiceSessionContext + 'static)) -> bool) -> tidb_syssession::Result<()> {
         if let Some(on_get) = &self.1 {
             on_get();
         }
-        f(self.0.as_ref())
+        f(self.0.as_ref());
+        Ok(())
     }
 }
 
 /// `newRecordingSessionContext()` and its pool, as `SessionPool`.
 fn new_recording_session() -> (Arc<RecordingSessionContext>, RecordingSessionPool) {
-    let se = Arc::new(RecordingSessionContext(Arc::new(Mutex::new(RecordingSession {
-        // Go `mock.NewContext()`'s statement context zone.
-        statement_time_zone: "UTC".to_owned(),
-        ..RecordingSession::default()
-    }))));
+    let mut session = RecordingSession { globals: Arc::new(tidb_variable::MockGlobalAccessor::new()), ..RecordingSession::default() };
+    session.vars.set_global_vars_accessor(session.globals.clone());
+    let se = Arc::new(RecordingSessionContext(Arc::new(Mutex::new(session))));
     (Arc::clone(&se), RecordingSessionPool(Arc::clone(&se), None))
 }
 
@@ -692,7 +515,7 @@ fn test_mv_service_refresh_alert_corrects_a_delayed_checkers_write() {
     let next = now.add(24 * 60 * MINUTE);
     let (se, pool) = new_recording_session();
     with_mock_info_schema(&se, vec![alerting_mv()]);
-    let pool: Arc<dyn SessionPool> = Arc::new(pool);
+    let pool: Arc<SessionPool> = Arc::new(pool);
     let new_checker = |id: &str| {
         let svc = crate::service_settings::new_mv_service(
             Context::background(),
@@ -1114,7 +937,7 @@ fn test_server_helper_load_tidb_mv_log_accumulation_row_counts() {
     let (se, pool) = new_recording_session();
     {
         let mut s = se.0.lock().unwrap();
-        s.system_vars.insert(concurrency.to_owned(), "7".to_owned());
+        s.vars.set_system(concurrency, "7".to_owned()).unwrap();
         s.watched_vars = vec![concurrency.to_owned()];
         s.restricted_rows.insert(TEST_SQL_COUNT_MV_LOG_ROWS.to_owned(), vec![ints(&[Some(50)])]);
     }
@@ -1127,7 +950,7 @@ fn test_server_helper_load_tidb_mv_log_accumulation_row_counts() {
     assert_eq!(vec![TEST_SQL_COUNT_MV_LOG_ROWS.to_owned()], s.executed_restricted_sql);
     assert_eq!(vec!["test", "mlog1", "test", "mlog1"], s.executed_restricted_args[0]);
     assert_eq!(Some("1".to_owned()), s.restricted_var_values[0][concurrency]);
-    assert_eq!(Some("7"), s.system_vars.get(concurrency).map(String::as_str));
+    assert_eq!("7", s.vars.get_system(concurrency).unwrap());
     assert_eq!(HashMap::from([(201, 50)]), got);
 }
 
@@ -1232,7 +1055,7 @@ fn refresh_session_var_names() -> Vec<&'static str> {
 fn set_session_vars(se: &RecordingSessionContext, vars: &[(&str, &str)]) {
     let mut s = se.0.lock().unwrap();
     for (name, value) in vars {
-        s.system_vars.insert((*name).to_owned(), (*value).to_owned());
+        s.vars.set_system(name, (*value).to_owned()).unwrap();
     }
 }
 
@@ -1259,7 +1082,7 @@ fn test_server_helper_refresh_mv_uses_global_refresh_session_vars() {
     use tidb_vardef::tidb_vars as v;
     let (se, pool, expected_next_refresh) = refresh_mv_ready_session();
     {
-        let mut s = se.0.lock().unwrap();
+        let s = se.0.lock().unwrap();
         for (name, value) in [
             (v::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, "536870912"),
             (v::TIDB_MAX_TIFLASH_THREADS, "8"),
@@ -1274,7 +1097,7 @@ fn test_server_helper_refresh_mv_uses_global_refresh_session_vars() {
             (v::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA, "64gib"),
             (v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES, "tikv"),
         ] {
-            s.global_vars.insert(name.to_owned(), value.to_owned());
+            s.globals.set_global_sys_var_only(name, value.to_owned()).unwrap();
         }
     }
     let session = [
@@ -1323,7 +1146,7 @@ fn test_server_helper_refresh_mv_uses_global_refresh_session_vars() {
     // The session's own values come back.
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(value, s.vars.get_system(name).unwrap(), "{name}");
     }
 }
 
@@ -1332,13 +1155,9 @@ fn test_server_helper_refresh_mv_best_effort_when_global_session_vars_unavailabl
     use tidb_vardef::tidb_vars as v;
     let (se, pool, expected_next_refresh) = refresh_mv_ready_session();
     {
-        let mut s = se.0.lock().unwrap();
-        s.global_var_errs.insert(v::TIDB_MAX_TIFLASH_THREADS.to_owned(), MvsError::Other("mock global read failure".to_owned()));
-        s.global_var_errs.insert(
-            v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(),
-            MvsError::Other("mock global read failure".to_owned()),
-        );
-        s.global_var_fail_after.insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), 1);
+        let s = se.0.lock().unwrap();
+        s.globals.fail_after(v::TIDB_MAX_TIFLASH_THREADS, 0);
+        s.globals.fail_after(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES, 1);
         for (name, value) in [
             (v::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, "536870912"),
             (v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES, "tidb"),
@@ -1352,13 +1171,8 @@ fn test_server_helper_refresh_mv_best_effort_when_global_session_vars_unavailabl
             (v::TIDB_MVIEW_MAINTAIN_IMPORT_THREADS, "12"),
             (v::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA, "bad-quota"),
         ] {
-            s.global_vars.insert(name.to_owned(), value.to_owned());
+            s.globals.set_global_sys_var_only(name, value.to_owned()).unwrap();
         }
-        // Go's `SetSystemVar` refuses these values.
-        s.invalid_system_var_values = vec![
-            (v::TIFLASH_QUERY_SPILL_RATIO.to_owned(), "not-a-float".to_owned()),
-            (v::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA.to_owned(), "bad-quota".to_owned()),
-        ];
     }
     let session = [
         (v::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, "268435456"),
@@ -1400,7 +1214,7 @@ fn test_server_helper_refresh_mv_best_effort_when_global_session_vars_unavailabl
     }
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(value, s.vars.get_system(name).unwrap(), "{name}");
     }
 }
 
@@ -1428,10 +1242,6 @@ fn purge_mv_log_ready_session() -> (Arc<RecordingSessionContext>, RecordingSessi
     {
         let mut s = se.0.lock().unwrap();
         s.watched_vars = purge_session_var_names().iter().map(|n| (*n).to_owned()).collect();
-        s.system_vars.insert(
-            tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(),
-            DEFAULT_ISOLATION_READ_ENGINES.to_owned(),
-        );
     }
     (se, pool)
 }
@@ -1441,7 +1251,7 @@ fn test_server_helper_purge_mv_log_uses_global_maintain_mem_quota() {
     use tidb_vardef::tidb_vars as v;
     let (se, pool) = purge_mv_log_ready_session();
     {
-        let mut s = se.0.lock().unwrap();
+        let s = se.0.lock().unwrap();
         for (name, value) in [
             (v::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, "536870912"),
             (v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES, "tikv"),
@@ -1450,7 +1260,7 @@ fn test_server_helper_purge_mv_log_uses_global_maintain_mem_quota() {
             (v::TIDB_MLOG_PURGE_RATE_BUDGET_RATIO, "0.75"),
             (v::TIDB_MLOG_PURGE_DELETE_TIFLASH_THREADS, "3"),
         ] {
-            s.global_vars.insert(name.to_owned(), value.to_owned());
+            s.globals.set_global_sys_var_only(name, value.to_owned()).unwrap();
         }
     }
     let session = [
@@ -1483,7 +1293,7 @@ fn test_server_helper_purge_mv_log_uses_global_maintain_mem_quota() {
     assert_eq!(MvsError::Other("mock purge failure".to_owned()), err);
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(value, s.vars.get_system(name).unwrap(), "{name}");
     }
 }
 
@@ -1492,12 +1302,12 @@ fn test_server_helper_purge_mv_log_best_effort_when_global_maintain_mem_quota_un
     use tidb_vardef::tidb_vars as v;
     let (se, pool) = purge_mv_log_ready_session();
     {
-        let mut s = se.0.lock().unwrap();
+        let s = se.0.lock().unwrap();
         for name in purge_session_var_names() {
-            s.global_var_errs.insert(name.to_owned(), MvsError::Other("mock global read failure".to_owned()));
+            s.globals.fail_after(name, 0);
         }
-        s.global_var_fail_after.insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), 1);
-        s.global_vars.insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), "tidb".to_owned());
+        s.globals.fail_after(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES, 1);
+        s.globals.set_global_sys_var_only(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES, "tidb".to_owned()).unwrap();
     }
     let session = [
         (v::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, "268435456"),
@@ -1524,12 +1334,9 @@ fn test_server_helper_purge_mv_log_best_effort_when_global_maintain_mem_quota_un
     }
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(value, s.vars.get_system(name).unwrap(), "{name}");
     }
-    assert_eq!(
-        Some(DEFAULT_ISOLATION_READ_ENGINES),
-        s.system_vars.get(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES).map(String::as_str)
-    );
+    assert_eq!(DEFAULT_ISOLATION_READ_ENGINES, s.vars.get_system(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES).unwrap());
 }
 
 use crate::service::DEFAULT_MV_HISTORY_GC_MAX_RECORDS;
@@ -1982,17 +1789,19 @@ fn test_server_helper_analyze_mv_log_temporarily_updates_stats_session_vars() {
     let (se, pool) = new_recording_session();
     let (_, mlog_table) = build_mock_mv_base_and_mv_log_tables(101, 201, &[101]);
     with_mock_info_schema(&se, vec![mlog_table]);
+    let session_vars = [
+        (v::TIDB_ANALYZE_PARTITION_CONCURRENCY, "0"),
+        (v::TIDB_ANALYZE_VERSION, "1"),
+        (v::TIDB_ENABLE_ANALYZE_SNAPSHOT, "OFF"),
+        (v::TIDB_PARTITION_PRUNE_MODE, "static"),
+        (v::TIDB_ANALYZE_SKIP_COLUMN_TYPES, "json"),
+    ];
     {
         let mut s = se.0.lock().unwrap();
         s.watched_vars = vec![v::TIDB_ANALYZE_PARTITION_CONCURRENCY.to_owned()];
-        for (name, session) in [
-            (v::TIDB_ANALYZE_PARTITION_CONCURRENCY, "0"),
-            (v::TIDB_ANALYZE_VERSION, "1"),
-            (v::TIDB_ENABLE_ANALYZE_SNAPSHOT, "OFF"),
-            (v::TIDB_PARTITION_PRUNE_MODE, "static"),
-            (v::TIDB_ANALYZE_SKIP_COLUMN_TYPES, "json"),
-        ] {
-            s.system_vars.insert(name.to_owned(), session.to_owned());
+        for (name, session) in session_vars {
+            // Go assigns the fields.
+            s.vars.set_system_var_without_validation(name, session.to_owned()).unwrap();
         }
         for (name, global) in [
             (v::TIDB_ANALYZE_PARTITION_CONCURRENCY, "3"),
@@ -2001,7 +1810,7 @@ fn test_server_helper_analyze_mv_log_temporarily_updates_stats_session_vars() {
             (v::TIDB_PARTITION_PRUNE_MODE, "dynamic"),
             (v::TIDB_ANALYZE_SKIP_COLUMN_TYPES, "blob"),
         ] {
-            s.global_vars.insert(name.to_owned(), global.to_owned());
+            s.globals.set_global_sys_var_only(name, global.to_owned()).unwrap();
         }
     }
     let handle = Arc::new(RecordingStatsHandle::default());
@@ -2020,14 +1829,10 @@ fn test_server_helper_analyze_mv_log_temporarily_updates_stats_session_vars() {
     assert_eq!(vec!["test".to_owned(), "mlog1".to_owned()], s.executed_restricted_args[analyze_idx]);
     assert_eq!(Some("3"), s.restricted_var_values[analyze_idx][v::TIDB_ANALYZE_PARTITION_CONCURRENCY].as_deref());
     drop(s);
-    assert_eq!(0, tidb_stats_handle_util::StatsSessionContext::analyze_partition_concurrency(se.as_ref()));
-    assert_eq!(1, tidb_stats_handle_util::StatsSessionContext::analyze_version(se.as_ref()));
-    assert!(!tidb_stats_handle_util::StatsSessionContext::enable_analyze_snapshot(se.as_ref()));
-    assert_eq!("static", tidb_stats_handle_util::StatsSessionContext::partition_prune_mode(se.as_ref()));
-    assert_eq!(
-        std::collections::BTreeSet::from(["json".to_owned()]),
-        tidb_stats_handle_util::StatsSessionContext::analyze_skip_column_types(se.as_ref())
-    );
+    let s = se.0.lock().unwrap();
+    for (name, value) in session_vars {
+        assert_eq!(value, s.vars.get_system(name).unwrap(), "{name}");
+    }
 }
 
 #[test]
@@ -2053,12 +1858,12 @@ fn test_server_helper_m_log_analyze_rechecks_eligibility() {
         if stats.analyzed {
             handle.0.lock().unwrap().insert(201, analyzed_stats(row_count));
         }
-        se.0.lock().unwrap().global_vars.insert(ratio_var.to_owned(), "0.5".to_owned());
+        se.0.lock().unwrap().globals.set_global_sys_var_only(ratio_var, "0.5".to_owned()).unwrap();
         let tasks = helper.load_all_tidb_mv_log_analyze_tasks(&Context::background(), &pool).unwrap();
         assert!(tasks.contains_key(&201), "{name}");
 
         // Change the configuration or cached statistics after the task was selected.
-        se.0.lock().unwrap().global_vars.insert(ratio_var.to_owned(), ratio.to_owned());
+        se.0.lock().unwrap().globals.set_global_sys_var_only(ratio_var, ratio.to_owned()).unwrap();
         handle.0.lock().unwrap().insert(201, stats);
         helper.analyze_mv_log(&Context::background(), &pool, 201).unwrap();
         assert_eq!(want_analyze, contains_analyze_sql(&se), "{name}");
@@ -2132,7 +1937,7 @@ fn test_server_helper_m_log_analyze_stops_queued_tasks() {
     ));
     stopped.store(true, SeqCst);
     release_tx.send(()).unwrap();
-    crate::test_helpers_test::eventually(
+    tidb_goruntime::testify::eventually(
         || executor.metrics.counters.finished_count.load(SeqCst) == 2,
         crate::test_helpers_test::TEST_EVENTUALLY_WAIT,
         crate::test_helpers_test::TEST_EVENTUALLY_TICK,

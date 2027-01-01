@@ -123,14 +123,7 @@ fn schema_cache_size_switches_domain_loader_mode() {
             .execute_write(&format!("SET INSTANCE tidb_schema_cache_size = '{size}'"))
             .unwrap();
         stack.workers.reloader.waker().nudge();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while stack.factory.catalog.get_latest().is_v2() != v2 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "schema cache mode did not reload"
-            );
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventuallyf(|| stack.factory.catalog.get_latest().is_v2() == v2, Duration::from_secs(10), Duration::from_millis(10), "schema cache mode did not reload");
         assert!(!displayed(rows(
             &mut session,
             "SELECT variable_name FROM mysql.global_variables LIMIT 1"

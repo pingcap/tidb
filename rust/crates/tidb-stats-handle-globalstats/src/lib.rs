@@ -26,7 +26,7 @@ use std::fmt;
 use tidb_datatype::DatumValueError;
 use tidb_mysql::errors::SqlError;
 
-use tidb_stats::histogram::{GlobalMergeError, Histogram, HistogramMergeError};
+use tidb_stats::histogram::{GlobalMergeError, Histogram};
 
 /// A failure while partition stats are merged into global stats.
 #[derive(Debug)]
@@ -37,8 +37,6 @@ pub enum GlobalStatsMergeError {
     Merge(GlobalMergeError),
     /// The decoded value could not be compared.
     Datum(DatumValueError),
-    /// Partition histograms could not be merged.
-    Histogram(HistogramMergeError),
 }
 
 impl fmt::Display for GlobalStatsMergeError {
@@ -47,7 +45,6 @@ impl fmt::Display for GlobalStatsMergeError {
             Self::Killed(error) => error.message.fmt(formatter),
             Self::Merge(error) => error.fmt(formatter),
             Self::Datum(error) => error.fmt(formatter),
-            Self::Histogram(error) => error.fmt(formatter),
         }
     }
 }
@@ -67,12 +64,6 @@ impl From<GlobalMergeError> for GlobalStatsMergeError {
 impl From<DatumValueError> for GlobalStatsMergeError {
     fn from(error: DatumValueError) -> Self {
         Self::Datum(error)
-    }
-}
-
-impl From<HistogramMergeError> for GlobalStatsMergeError {
-    fn from(error: HistogramMergeError) -> Self {
-        Self::Histogram(error)
     }
 }
 

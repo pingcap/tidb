@@ -99,11 +99,11 @@ enum HistogramScalars {
 pub struct HistogramBuckets {
     entries: Option<Arc<Vec<Bucket>>>,
     scalars: Option<HistogramScalars>,
-    prefix: Option<BucketPrefix>,
+    prefix: Option<HistogramPrefix>,
 }
 
 #[derive(Clone, Copy)]
-struct BucketPrefix {
+struct HistogramPrefix {
     len: std::num::NonZeroUsize,
     capacity: usize,
 }
@@ -271,51 +271,6 @@ pub struct Histogram {
     /// Go's `Bounds`/`Buckets`/`Scalars` allocation, which
     /// [`Histogram::memory_usage`] reports.
     pub allocation: HistogramAllocation,
-}
-
-/// A TopN value reintroduced while partition histograms are merged.
-///
-/// This is the output boundary of Go `topNMetaToDatum`: column values are
-/// decoded, while index values remain encoded key bytes inside a `Datum`.
-/// Tablecodec framing itself remains outside this crate.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TopNMergeEntry {
-    /// Value compared with histogram bounds.
-    pub value: Datum,
-    /// Number of rows represented by this value.
-    pub count: u64,
-}
-
-/// Failure from source-shaped histogram merging.
-#[derive(Debug, Clone, PartialEq)]
-pub enum HistogramMergeError {
-    /// Go: `expBucketNumber can not be zero`.
-    ZeroExpectedBuckets,
-    /// Go: `not enough buckets to merge`.
-    NotEnoughBuckets,
-    /// Go: `illegal bucket order`.
-    IllegalBucketOrder,
-    /// A datum comparison failed.
-    Datum(DatumValueError),
-}
-
-impl fmt::Display for HistogramMergeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ZeroExpectedBuckets => formatter.write_str("expBucketNumber can not be zero"),
-            Self::NotEnoughBuckets => formatter.write_str("not enough buckets to merge"),
-            Self::IllegalBucketOrder => formatter.write_str("illegal bucket order"),
-            Self::Datum(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for HistogramMergeError {}
-
-impl From<DatumValueError> for HistogramMergeError {
-    fn from(error: DatumValueError) -> Self {
-        Self::Datum(error)
-    }
 }
 
 /// Go `ValueToString`: a possible encoded index value as Go's diagnostic
@@ -680,45 +635,17 @@ impl Histogram {
         bucket.repeat = repeat;
     }
 
-    /// Removes sorted decoded TopN values from the histogram, Go
-    /// `RemoveVals` at the post-tablecodec boundary.
-    pub fn remove_values(
-        &mut self,
-        values: &[TopNMergeEntry],
-        collation: Collation,
-    ) -> Result<(), DatumValueError> {
-        self.remove_sorted_values(
-            values,
-            |bound, entry| bound.compare(&entry.value, collation),
-            |entry| entry.count,
-        )
-    }
-
-    /// Removes the already sorted, encoded index TopN keys from the buckets.
-    pub(crate) fn remove_index_topn(
-        &mut self,
-        values: &[TopNEntry],
-    ) -> Result<(), DatumValueError> {
-        self.remove_sorted_values(
-            values,
-            |bound, entry| match bound {
-                Datum::Bytes(bytes) => Ok(bytes.cmp(&entry.encoded)),
-                _ => bound.compare(&Datum::Bytes(entry.encoded.clone()), Collation::Binary),
-            },
-            |entry| entry.count,
-        )
-    }
-
-    fn remove_sorted_values<T>(
-        &mut self,
-        values: &[T],
-        compare: impl Fn(&Datum, &T) -> Result<Ordering, DatumValueError>,
-        count: impl Fn(&T) -> u64,
-    ) -> Result<(), DatumValueError> {
+    /// Go `RemoveVals`: removes the already sorted, encoded TopN values from
+    /// the buckets.
+    pub fn remove_vals(&mut self, val_cnt_pairs: &[TopNEntry]) -> Result<(), DatumValueError> {
+        let compare = |bound: &Datum, entry: &TopNEntry| match bound {
+            Datum::Bytes(bytes) => Ok(bytes.as_slice().cmp(&entry.encoded)),
+            _ => bound.compare(&Datum::Bytes(entry.encoded.clone()), Collation::Binary),
+        };
         let mut total_sub_count = 0_i64;
         let mut value_index = 0_usize;
         for bucket in &mut self.buckets {
-            while let Some(value) = values.get(value_index) {
+            while let Some(value) = val_cnt_pairs.get(value_index) {
                 if compare(&bucket.lower_bound, value)? == Ordering::Greater {
                     value_index += 1;
                     continue;
@@ -727,7 +654,7 @@ impl Histogram {
                 if upper_order == Ordering::Less {
                     break;
                 }
-                total_sub_count = total_sub_count.wrapping_add(count(value) as i64);
+                total_sub_count = total_sub_count.wrapping_add(value.count as i64);
                 if bucket.ndv > 0 {
                     bucket.ndv -= 1;
                 }
@@ -778,7 +705,7 @@ impl Histogram {
         if bucket_count != original_len {
             let backing = self.buckets.entries.as_ref().expect("histogram has buckets");
             if bucket_count >= backing.len().div_ceil(2) {
-                histogram.buckets.prefix = Some(BucketPrefix {
+                histogram.buckets.prefix = Some(HistogramPrefix {
                     len: std::num::NonZeroUsize::new(bucket_count).expect("nonempty prefix"),
                     capacity: original_len,
                 });

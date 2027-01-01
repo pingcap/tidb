@@ -29,16 +29,8 @@
 //!
 //! Go reaches every statement through `pkg/ttl/session.Session` over a
 //! `sessionctx.Context` from `syssession.Pool`. Here that is
-//! [`tidb_ttl::session::Session`] with the associated types fixed below
-//! ([`Session`]), over a pool whose contexts implement
-//! [`SysSessionContext`]: the timer table store's view of the session plus
-//! the TTL session context the pool's owner builds for it.
-//!
-//! `// boundary:` Go's `ExecuteSQL(ctx, ...)` takes the caller's context, so
-//! a `ttlInternalSQLTimeout` context bounds the statement; the Rust
-//! `Session::execute_sql` takes none, so those timeouts are not created and
-//! a statement runs to completion (a cancelled scan still stops through
-//! `KillStmt`, exactly as Go stops it).
+//! [`tidb_ttl::session::Session`] over a pool whose contexts implement
+//! [`SysSessionContext`].
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -56,14 +48,9 @@ pub mod timer;
 pub mod timer_sync;
 pub mod worker;
 
-use std::sync::Arc;
 
-use tidb_ast::CiString;
 use tidb_datatype::{CoreTime, Time, TimeType};
-use tidb_model::{GoShared, TableInfo};
 use tidb_timer::go_time::GoTime;
-use tidb_timeutil::SessionTimeZone;
-use tidb_ttl::cache::infoschema::TtlInfoSchema;
 
 pub use job_manager::JobManager;
 
@@ -73,162 +60,16 @@ pub type Error = String;
 /// This package's `Result`.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// `// boundary:` Go `*variable.SessionVars`, restricted to the fields
-/// `pkg/ttl/ttlworker` reads or writes.
-pub trait SessionVars: Send + Sync {
-    /// Go `StatementContext.AffectedRows()` of the last statement.
-    fn affected_rows(&self) -> u64;
-    /// Go `Location()`.
-    fn location(&self) -> SessionTimeZone;
-    /// Go `RetryLimit`.
-    fn retry_limit(&self) -> i64;
-    /// Go `Enable1PC`.
-    fn enable_1pc(&self) -> bool;
-    /// Go `EnableAsyncCommit`.
-    fn enable_async_commit(&self) -> bool;
-    /// Go's `IsolationReadEngines` holding all of `kv.TiDB`, `kv.TiKV` and
-    /// `kv.TiFlash`.
-    fn isolation_read_engines_are_all(&self) -> bool;
-    /// Go `DistSQLScanConcurrency()`.
-    fn distsql_scan_concurrency(&self) -> i64;
-    /// Go `EnablePaging`.
-    fn enable_paging(&self) -> bool;
-    /// Go `InternalSQLScanUserTable`.
-    fn internal_sql_scan_user_table(&self) -> bool;
-    /// Go `InternalSQLScanUserTable = value`.
-    fn set_internal_sql_scan_user_table(&self, value: bool);
-    /// The session's keyspace's values of the vardef global statics (Go
-    /// `vardef.TTL*`), which a multi-keyspace node keeps per keyspace
-    /// (design §6.3).
-    fn vardef(&self) -> std::sync::Arc<tidb_vardef::VardefSnapshot> {
-        tidb_vardef::snapshot::process()
-    }
-}
+pub use tidb_ttl::session::Store;
 
-/// `// boundary:` Go `infoschema.InfoSchema` (behind
-/// `infoschemacontext.MetaOnlyInfoSchema`), restricted to what this package
-/// and `pkg/ttl/cache` call.
-pub trait InfoSchema: Send + Sync {
-    /// Go `SchemaMetaVersion()`.
-    fn schema_meta_version(&self) -> i64;
-    /// Go `ListTablesWithSpecialAttribute(TTLAttribute)`: every table with a
-    /// `TTLInfo`, grouped by schema name.
-    fn list_ttl_tables(&self) -> Vec<(CiString, Vec<GoShared<TableInfo>>)>;
-    /// Go `TableInfoByName(schema, table)`.
-    fn table_info_by_name(&self, schema: &CiString, table: &CiString) -> Result<GoShared<TableInfo>>;
-    /// Go `TableByID(ctx, id)`'s `Meta()`.
-    fn table_by_id(&self, id: i64) -> Option<GoShared<TableInfo>>;
-}
-
-/// The info schema a [`Session`] hands out.
-#[derive(Clone)]
-pub struct InfoSchemaRef(pub Arc<dyn InfoSchema>);
-
-impl TtlInfoSchema for InfoSchemaRef {
-    fn schema_meta_version(&self) -> i64 {
-        self.0.schema_meta_version()
-    }
-
-    fn list_ttl_tables(&self) -> Vec<(CiString, Vec<GoShared<TableInfo>>)> {
-        self.0.list_ttl_tables()
-    }
-}
-
-/// Go `kv.Storage` as this package uses it: the store's region access when
-/// it is a `tikv.Storage`, `None` when Go's type assertion would fail.
-pub type Store = Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
-
-/// Go's `sessionctx.Context` as `pkg/ttl/session` drives it, with this
-/// package's row, store, info-schema and session-variable types.
-pub trait TtlSessionContext:
-    tidb_ttl::session::SessionContext<
-        Store = Store,
-        InfoSchema = InfoSchemaRef,
-        SessionVars = dyn SessionVars,
-    > + Send
-    + Sync
-{
-}
-
-impl<T> TtlSessionContext for T where
-    T: tidb_ttl::session::SessionContext<
-            Store = Store,
-            InfoSchema = InfoSchemaRef,
-                SessionVars = dyn SessionVars,
-        > + Send
-        + Sync
-{
-}
-
-/// A shared [`TtlSessionContext`], which [`tidb_ttl::session::TtlSession`]
-/// wraps as Go's `session.NewSession(sctx, ...)` does.
-pub struct SctxRef(pub Arc<dyn TtlSessionContext>);
-
-impl tidb_ttl::session::SessionContext for SctxRef {
-    type Store = Store;
-    type InfoSchema = InfoSchemaRef;
-    type SessionVars = dyn SessionVars;
-
-    fn get_store(&self) -> Store {
-        self.0.get_store()
-    }
-
-    fn get_latest_info_schema(&self) -> InfoSchemaRef {
-        self.0.get_latest_info_schema()
-    }
-
-    fn get_txn_info_schema(&self) -> InfoSchemaRef {
-        self.0.get_txn_info_schema()
-    }
-
-    fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
-        self.0.get_sql_executor()
-    }
-
-    fn get_session_vars(&self) -> &(dyn SessionVars + 'static) {
-        self.0.get_session_vars()
-    }
-
-    fn swap_ttl_job_id(&self, job_id: String) -> String {
-        self.0.swap_ttl_job_id(job_id)
-    }
-
-    fn get_global_system_var(&self, name: &str) -> tidb_ttl::session::Result<String> {
-        self.0.get_global_system_var(name)
-    }
-
-    fn get_session_or_global_system_var(&self, name: &str) -> tidb_ttl::session::Result<String> {
-        self.0.get_session_or_global_system_var(name)
-    }
-
-    fn time_zone(&self) -> Option<SessionTimeZone> {
-        self.0.time_zone()
-    }
-
-    fn location(&self) -> SessionTimeZone {
-        self.0.location()
-    }
-
-    fn sql_killer(&self) -> &tidb_sqlkiller::SqlKiller {
-        self.0.sql_killer()
-    }
-}
-
-/// Go `pkg/ttl/session.Session` with this package's associated types.
-pub type Session = dyn tidb_ttl::session::Session<
-        Store = Store,
-        InfoSchema = InfoSchemaRef,
-        SessionVars = dyn SessionVars,
-    > + Send
-    + Sync;
+/// Go `pkg/ttl/session.Session`.
+pub type Session<'a> = dyn tidb_ttl::session::Session + Send + Sync + 'a;
 
 /// The `sessionctx.Context` a `syssession.Pool` hands out, as this package
-/// needs it: the timer table store's session surface, plus the session the
-/// TTL statements run on.
-pub trait SysSessionContext: tidb_timer_tablestore::store::SessionContext {
-    /// The session's context as `pkg/ttl/session.NewSession` wraps it.
-    fn ttl_session_context(&self) -> Arc<dyn TtlSessionContext>;
-}
+/// needs it.
+pub trait SysSessionContext: tidb_syssession::SessionContext + tidb_ttl::session::SessionContext {}
+
+impl<C: tidb_syssession::SessionContext + tidb_ttl::session::SessionContext + ?Sized> SysSessionContext for C {}
 
 /// Go `se.Now()` as a Go `time.Time`.
 pub fn session_now(se: &Session) -> GoTime {

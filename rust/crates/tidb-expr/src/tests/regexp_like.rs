@@ -14,6 +14,7 @@
 
 //! Rewritten-expression coverage for `REGEXP_LIKE`.
 
+use crate::testutil::new_function_with_mock_ctx;
 use super::{chunk_e, e};
 
 /// Scalar rows from `pkg/expression/builtin_regexp_test.go:210`
@@ -52,26 +53,14 @@ fn regexp_like_with_column_patterns_matches_each_row() {
         column.index = index;
         Expression::Column(column)
     };
-    let function = crate::new_function::new_function_base(
-        &NoColumns,
-        "regexp_like",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![column(0), column(1)],
-    )
-    .unwrap();
-    let constant = crate::new_function::new_function_base(
-        &NoColumns,
-        "regexp_like",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![
-            column(0),
-            Expression::Constant(Constant::new(
-                Datum::new_string_datum(r"\p{Tai_Yo}+"),
-                string_type.clone(),
-            )),
-        ],
-    )
-    .unwrap();
+    let function = new_function_with_mock_ctx("regexp_like", vec![column(0), column(1)]);
+    let constant = new_function_with_mock_ctx("regexp_like", vec![
+        column(0),
+        Expression::Constant(Constant::new(
+            Datum::new_string_datum(r"\p{Tai_Yo}+"),
+            string_type.clone(),
+        )),
+    ]);
     let rows = [
         ("prefixſKtail", "(?i)sk", 1),
         ("prefixſKtail", "(?-i)sk", 0),

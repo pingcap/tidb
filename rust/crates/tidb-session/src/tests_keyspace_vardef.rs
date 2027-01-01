@@ -104,7 +104,10 @@ fn ttl_decisions_follow_the_keyspace_settings() {
         let pool = SysSessionPool::new(domain.advanced_sys_session_pool(), domain.vardef());
         let mut session_switch = None;
         pool.with_session(&mut |se| {
-            session_switch = Some(se.get_session_vars().vardef().enable_ttl_job().load(SeqCst));
+            se.with_session_vars(&mut |vars| {
+                session_switch = Some(vars.vardef().enable_ttl_job().load(SeqCst));
+            })
+            .unwrap();
             Ok(())
         })
         .unwrap();

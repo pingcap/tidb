@@ -20,6 +20,8 @@
 //! none of it reachable from this crate. Each expectation cites the Go rule
 //! it checks instead.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
+use crate::rule::rule_tests::base;
 use tidb_model::TableInfoHolder;
 use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode};
@@ -40,7 +42,7 @@ use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 fn column(id: i64) -> Column {
     let mut col = Column::default();
@@ -51,12 +53,6 @@ fn column(id: i64) -> Column {
 
 fn schema_of(ids: &[i64]) -> Schema {
     Schema::new(ids.iter().map(|id| column(*id)).collect())
-}
-
-fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLogicalPlan {
-    let mut base = BaseLogicalPlan::new(allocator, tp, 0);
-    base.base.set_schema(schema);
-    base
 }
 
 /// Table statistics as Go's `initStats` attaches them: always with a
@@ -174,15 +170,7 @@ fn derive_with_group_ndv_skew_ratio(
 /// `col(left) = col(right)` as the `ScalarFunction` an `EqualCondition`
 /// holds.
 fn eq_condition(left: i64, right: i64) -> ScalarFunction {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "eq",
-        FieldType::new(FieldTypeCode::Long),
-        vec![
-            Expression::Column(column(left)),
-            Expression::Column(column(right)),
-        ],
-    ).unwrap().into_scalar_function().unwrap()
+    new_function_with_mock_ctx("eq", vec![Expression::Column(column(left)), Expression::Column(column(right))]).into_scalar_function().unwrap()
 }
 
 #[test]
@@ -622,18 +610,13 @@ fn eq_condition_to_constant(col: i64, value: i64) -> ScalarFunction {
 }
 
 fn comparison_condition_to_constant(name: &str, col: i64, value: i64) -> ScalarFunction {
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        name,
-        FieldType::new(FieldTypeCode::Long),
-        vec![
-            Expression::Column(column(col)),
-            Expression::Constant(tidb_expr::constant::Constant::new(
-                tidb_datatype::Datum::new_int(value),
-                FieldType::new(FieldTypeCode::Long),
-            )),
-        ],
-    ).unwrap().into_scalar_function().unwrap()
+    new_function_with_mock_ctx(name, vec![
+        Expression::Column(column(col)),
+        Expression::Constant(tidb_expr::constant::Constant::new(
+            tidb_datatype::Datum::new_int(value),
+            FieldType::new(FieldTypeCode::Long),
+        )),
+    ]).into_scalar_function().unwrap()
 }
 
 #[test]
@@ -702,22 +685,12 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
         ..tidb_model::IndexInfo::default()
     })]);
     let branch = |value| {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "and",
-            FieldType::new(FieldTypeCode::Long),
-            vec![
-                Expression::ScalarFunction(eq_condition_to_constant(1, value).into()),
-                Expression::ScalarFunction(eq_condition(2, 1).into()),
-            ],
-        ).unwrap()
+        new_function_with_mock_ctx("and", vec![
+            Expression::ScalarFunction(eq_condition_to_constant(1, value).into()),
+            Expression::ScalarFunction(eq_condition(2, 1).into()),
+        ])
     };
-    op.pushed_down_conds = vec![tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "or",
-        FieldType::new(FieldTypeCode::Long),
-        vec![branch(1), branch(3)],
-    ).unwrap()].into();
+    op.pushed_down_conds = vec![new_function_with_mock_ctx("or", vec![branch(1), branch(3)])].into();
     attach_pseudo_collection(op);
     for (factor, expected) in [(0.8, 16.0), (0.25, 5.0)] {
         let mut plan = source.clone();
@@ -892,19 +865,13 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
     }));
     source.table_stats = Some(table_stats(100.0, &[]).into());
     let bound = |name: &str, tso: u64| {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(commit_ts.clone()),
-                Expression::Constant(tidb_expr::constant::Constant::new(
-                    tidb_datatype::Datum::UInt(tso),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        )
-        .unwrap()
+        new_function_with_mock_ctx(name, vec![
+            Expression::Column(commit_ts.clone()),
+            Expression::Constant(tidb_expr::constant::Constant::new(
+                tidb_datatype::Datum::UInt(tso),
+                FieldType::new(FieldTypeCode::LongLong),
+            )),
+        ])
     };
     source.pushed_down_conds = vec![bound("gt", compose_ts(20)), bound("le", compose_ts(50))].into();
     let mut plan = LogicalPlan::DataSource(Box::new(source));

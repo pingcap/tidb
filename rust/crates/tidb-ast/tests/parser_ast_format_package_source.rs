@@ -14,6 +14,7 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
+use crate::parser_ast_functions_package_source::interval;
 use tidb_ast::{
     Op, BitLiteralValue, CastExpr, CastStyle, CastType, Expr, TrimDirection, WeightStringType,
 };
@@ -469,9 +470,3 @@ fn plain_func(name: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
-fn interval(value: Expr, unit: &str) -> Expr {
-    Expr::Interval {
-        value: Box::new(value),
-        unit: tidb_ast::TimeUnitType::from_name(unit).expect("a time unit"),
-    }
-}

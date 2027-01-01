@@ -847,10 +847,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
                 .map(|response| *response)
                 .map_err(|_| tikv_client::Error::from(tikv_client::error::ERR_BODY_MISSING))
         };
-        self.block_on(ctx.under(send)).map_err(|ended| match ended {
-            tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
-            tidb_gocontext::CtxError::DeadlineExceeded => tikv_client::Error::ContextDeadlineExceeded,
-        })?
+        self.block_on(ctx.under(send)).map_err(tikv_client::Error::from)?
     }
 
     /// Go `domain.setLowResolutionTSOUpdateInterval`:

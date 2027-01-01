@@ -339,13 +339,12 @@ impl BasePlan {
     pub fn ret_types(&self) -> Option<&Arc<[tidb_datatype::FieldType]>> {
         self.ret_types
             .get_or_init(|| {
-                let schema = self.schema.as_deref()?;
-                schema
-                    .columns
-                    .iter()
-                    .map(|column| column.ret_type.as_deref().cloned())
-                    .collect::<Option<Vec<_>>>()
-                    .map(Arc::from)
+                let columns = &self.schema.as_deref()?.columns;
+                // Asked first: a collect that can stop at a column without a
+                // type does not know its length and grows step by step.
+                columns.iter().all(|column| column.ret_type.is_some()).then(|| {
+                    columns.iter().map(|column| column.ret_type.as_deref().cloned().expect("checked above")).collect()
+                })
             })
             .as_ref()
     }
@@ -857,10 +856,10 @@ pub trait MemTablePredicateExtractor: std::fmt::Debug + Send + Sync {
 
     /// Go `MemTableRowLimitHintSetter.SetRowLimitHint`, for an extractor that
     /// implements it.
-    fn set_row_limit_hint(&mut self, _limit: u64) {}
+    fn set_row_limit_hint(&mut self, limit: u64);
 
     /// Go `MemTableDescHintSetter.SetDesc`, for an extractor that implements it.
-    fn set_desc(&mut self, _desc: bool) {}
+    fn set_desc(&mut self, desc: bool);
 
     /// A boxed copy, for the plan's clone.
     fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor>;

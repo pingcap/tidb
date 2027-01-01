@@ -482,6 +482,9 @@ fn start_ts(ctx: &Context, se: &dyn SessionContext) -> tidb_dxf_storage::Result<
 }
 
 impl Scheduler for ImportScheduler {
+    fn base(&self) -> &BaseScheduler {
+        &self.base
+    }
     /// Go `Init`.
     fn init(&self) -> Result<(), Error> {
         let task = self.base.get_task();
@@ -498,18 +501,12 @@ impl Scheduler for ImportScheduler {
         }
         result
     }
-    fn schedule_task(&self) {
-        self.base.schedule_task();
-    }
     /// Go `Close`: a new owner may have adopted the registration lease, so
     /// only the local state is released; the terminal job paths revoke it.
     fn close(&self) {
         lock(&self.task_infos).clear();
         METRICS_MANAGER.unregister(self.base.get_task().base.id);
         self.base.close();
-    }
-    fn get_task(&self) -> Arc<Task> {
-        self.base.get_task()
     }
 }
 

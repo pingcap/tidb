@@ -18,32 +18,14 @@
 
 use std::net::SocketAddr;
 
-use sha1::{Digest, Sha1};
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
+pub(crate) use tidb_session::testkit::scramble;
 use tidb_session::domain::session_api::{
     ConnectionCancellation, ConnectionClose, SessionContext,
 };
 
 pub(crate) const ABC_HASH: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
 pub(crate) const SALT: [u8; 20] = [7; 20];
-
-pub(crate) fn scramble(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut hasher = Sha1::new();
-    hasher.update(salt);
-    hasher.update(stage_two);
-    let challenge = hasher.finalize();
-    let mut response = [0; 20];
-    for ((destination, stage_one), challenge) in response
-        .iter_mut()
-        .zip(stage_one.iter())
-        .zip(challenge.iter())
-    {
-        *destination = stage_one ^ challenge;
-    }
-    response
-}
 
 pub(crate) fn session_context(connection_id: u64) -> SessionContext {
     let users =
@@ -73,3 +55,19 @@ pub(crate) fn session_context_with_identity(
     }
 }
 
+/// The session of a test that issues no statement.
+pub(crate) struct NoSession;
+
+impl crate::driver::QuerySession for NoSession {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, tidb_terror::MysqlError> {
+        panic!("this test issues no statement: {sql}")
+    }
+
+    fn execute_stmt<'a>(
+        &'a mut self,
+        sql: &str,
+        _stmt: &tidb_ast::Stmt,
+    ) -> Result<Option<crate::sql_node::QueryResult<'a>>, tidb_terror::MysqlError> {
+        panic!("this test issues no statement: {sql}")
+    }
+}

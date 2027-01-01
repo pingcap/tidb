@@ -1860,19 +1860,11 @@ fn index_covers_column(
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::testutil::new_function_with_mock_ctx;
     use super::*;
     use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_stats::histogram::{Bucket, Histogram};
-
-    fn call(name: &str, arguments: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            arguments,
-        ).unwrap()
-    }
 
     fn profile(row_count: f64, null_count: i64) -> StatsInfo {
         // One bucket covering values [1, 1000] with 900 rows; the not-null
@@ -1913,9 +1905,9 @@ mod tests {
         // null count.
         let stats = profile(1_000.0, 100);
         let column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
-        let condition = call(
+        let condition = new_function_with_mock_ctx(
             "not",
-            vec![call("isnull", vec![Expression::Column(column.clone())])],
+            vec![new_function_with_mock_ctx("isnull", vec![Expression::Column(column.clone())])],
         );
         let selectivity = is_null_condition_selectivity(&condition, &stats)
             .expect("not(isnull(col)) is an isnull-class condition");
@@ -1950,7 +1942,7 @@ mod tests {
         );
         assert!(selectivity > 0.0 && selectivity <= 1.0);
 
-        let condition = call("isnull", vec![Expression::Column(column)]);
+        let condition = new_function_with_mock_ctx("isnull", vec![Expression::Column(column)]);
         let selectivity = is_null_condition_selectivity(&condition, &stats)
             .expect("isnull(col) is an isnull-class condition");
         assert!((selectivity - 0.1).abs() < 1e-9);
@@ -1963,9 +1955,9 @@ mod tests {
         // selectivity still estimates against HistColl.RealtimeCount.
         let scaled_stats = table_stats.scale_by_expect_cnt(100.0, 1.0);
         let column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
-        let condition = call(
+        let condition = new_function_with_mock_ctx(
             "not",
-            vec![call("isnull", vec![Expression::Column(column.clone())])],
+            vec![new_function_with_mock_ctx("isnull", vec![Expression::Column(column.clone())])],
         );
         let actual = is_null_condition_selectivity(&condition, &scaled_stats)
             .expect("not(isnull(col)) is an isnull-class condition");
@@ -2016,9 +2008,9 @@ mod tests {
         // Only the isnull family is covered: every other shape answers None so
         // the caller keeps the unscaled table profile it used before.
         let stats = profile(1_000.0, 100);
-        let unknown_column = call(
+        let unknown_column = new_function_with_mock_ctx(
             "not",
-            vec![call(
+            vec![new_function_with_mock_ctx(
                 "isnull",
                 vec![Expression::Column(Column::new(
                     99,
@@ -2028,7 +2020,7 @@ mod tests {
         );
         assert_eq!(is_null_condition_selectivity(&unknown_column, &stats), None);
 
-        let plain_column = call(
+        let plain_column = new_function_with_mock_ctx(
             "isnull",
             vec![Expression::Constant(tidb_expr::constant::Constant::new(
                 tidb_datatype::Datum::Int(1),

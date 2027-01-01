@@ -282,14 +282,48 @@ impl Notifer {
     }
 }
 
-/// Hashes a string (Go `HashStr`; iterates Unicode code points).
-pub fn hash_str(key: &str) -> u64 {
-    let mut hash_key = INIT_HASH_KEY;
-    for c in key.chars() {
-        hash_key = hash_key.wrapping_mul(PRIME64);
-        hash_key ^= c as u64;
+/// Go `InvalidDigestID`: no digest profile.
+pub const INVALID_DIGEST_ID: u64 = 0;
+
+/// Go `DigestIDBuilder`: builds a digest profile's ID from its parts, with
+/// no composite key string.
+pub struct DigestIdBuilder {
+    hash: u64,
+}
+
+impl Default for DigestIdBuilder {
+    fn default() -> Self {
+        Self { hash: INIT_HASH_KEY }
     }
-    hash_key
+}
+
+impl DigestIdBuilder {
+    /// Go `AddString`.
+    pub fn add_string(&mut self, s: &str) {
+        let mut add = |word: u64| self.hash = self.hash.wrapping_mul(PRIME64) ^ word;
+        add(s.len() as u64);
+        let (words, tail) = s.as_bytes().as_chunks::<8>();
+        for word in words {
+            add(u64::from_le_bytes(*word));
+        }
+        if !tail.is_empty() {
+            let mut word = [0; 8];
+            word[..tail.len()].copy_from_slice(tail);
+            add(u64::from_le_bytes(word));
+        }
+    }
+
+    /// Go `Sum64`: the digest profile's ID.
+    #[must_use]
+    pub fn sum64(&self) -> u64 {
+        let mut h = self.hash;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^= h >> 33;
+        if h == INVALID_DIGEST_ID { 1 } else { h }
+    }
 }
 
 /// Hashes a uint64 even number (Go `HashEvenNum`).
@@ -360,6 +394,26 @@ pub(crate) fn into_ratio(x: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The IDs Go's `DigestIDBuilder` answers for the same parts.
+    #[test]
+    fn digest_ids_are_gos() {
+        let sql = "select * from `t` where `a` = ?";
+        let cases: [(&[&str], u64); 7] = [
+            (&[], 17280346270528514342),
+            (&[""], 13331581593930102267),
+            (&["test"], 8754457460293143686),
+            (&["db", "db1", sql], 9949964059156276293),
+            (&["db", "db2", sql], 16032697743410981322),
+            (&["12345678"], 14051356810313379278),
+            (&["é"], 5459375661584574997),
+        ];
+        for (parts, id) in cases {
+            let mut builder = DigestIdBuilder::default();
+            parts.iter().for_each(|part| builder.add_string(part));
+            assert_eq!(builder.sum64(), id, "{parts:?}");
+        }
+    }
 
     // Ported from the utils portions of Go `TestBasicUtils`.
     #[test]

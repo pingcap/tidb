@@ -34,10 +34,9 @@ use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_execdetails::runtime_stats::{ExecutorRuntimeStatsSource, HashStateRuntimeStats};
 use tidb_execdetails::RuntimeStats;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::evaluator::vectorized_filter_in_place;
 use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::goroutine::GiveBack;
@@ -127,7 +126,7 @@ impl HashJoinKeys {
 /// What [`HashJoinV1Exec::new`] takes from the physical join.
 pub struct HashJoinV1Build<C> {
     /// The join's executor metadata.
-    pub meta: ExecutorMeta,
+    pub meta: BaseExecutorV2,
     /// The left child, then the right one.
     pub children: [Box<dyn Executor>; 2],
     /// Which child the hash table is on.
@@ -157,7 +156,7 @@ type SharedBuildSide = Arc<OnceLock<BuildSide>>;
 
 /// Go `HashJoinV1Exec`.
 pub struct HashJoinV1Exec<C> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `Children`, left then right; lent to the goroutines that read them.
     children: [Option<Box<dyn Executor>>; 2],
     build_child_idx: usize,
@@ -468,7 +467,7 @@ struct BuildWorkerV1<C> {
     hash_join_ctx: Arc<HashJoinCtxV1<C>>,
     base: HashJoinCtxBase,
     build_side_exec: GiveBack<Box<dyn Executor>>,
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     mem_tracker: Arc<Tracker>,
     stats: Option<Arc<Mutex<HashJoinRuntimeStats>>>,
     hash_state_stats: Option<Arc<HashStateRuntimeStats>>,
@@ -481,7 +480,7 @@ struct BuildWorkerV1<C> {
 /// rows a full chunk returned.
 struct BuildSideResults {
     base: HashJoinCtxBase,
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     next_chunk_cap: usize,
     /// Go `chkCh`.
     chk_ch: Sender<Chunk>,
@@ -1102,24 +1101,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV1Exec<C> 
         closed
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 

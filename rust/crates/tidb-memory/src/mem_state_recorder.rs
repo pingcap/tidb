@@ -164,6 +164,23 @@ pub fn parse_work_mode_text(text: &str) -> ArbitratorWorkMode {
     }
 }
 
+/// A recorder with no saved state.
+#[cfg(any(test, feature = "intest"))]
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct NoRecorder;
+
+#[cfg(any(test, feature = "intest"))]
+impl RecordMemState for NoRecorder {
+    fn load(&self) -> Result<Option<RuntimeMemStateV1>, String> {
+        Ok(None)
+    }
+
+    fn store(&self, _: &RuntimeMemStateV1) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

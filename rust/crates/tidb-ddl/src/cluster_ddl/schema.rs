@@ -18,7 +18,7 @@
 
 use tidb_gocontext::GoContext as _;
 use super::add_index::action_step;
-use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorError, ExecutorResult};
 use super::table::job_args;
 use super::*;
 use crate::executor::ExecutorStore;
@@ -123,7 +123,7 @@ pub fn resolve_schema_options(
     })
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateSchema`.
     pub(crate) fn create_schema(
         &mut self,
@@ -751,7 +751,7 @@ pub(super) fn rollback_modify_schema_read_only(
     active.job.schema_state = SchemaState::NONE;
     if active.job.error.is_none() {
         active.job.error = Some(GoShared::new(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone(),
         ));
     }
     Ok(action_step(write))
@@ -1079,7 +1079,7 @@ mod keyspace_member_tests {
 
     use tidb_domain_infosync::info_syncer::{enter, InfoSyncer};
     use tidb_domain_serverinfo::serverinfo::ServerInfo;
-    use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, StaticMembers, Syncer};
+    use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, Syncer};
 
     use super::check_schema_read_only_compatibility;
 
@@ -1093,10 +1093,7 @@ mod keyspace_member_tests {
     /// One keyspace's info syncer, over a server-info syncer whose members
     /// are `members` (this node first).
     fn keyspace(members: Vec<ServerInfo>) -> Arc<InfoSyncer> {
-        let syncer = Syncer::new(
-            members[0].clone(),
-            Some(Arc::new(StaticMembers::new(members))),
-        );
+        let syncer = Syncer::with_static_members(members[0].clone(), members);
         let info_syncer = Arc::new(InfoSyncer::default());
         info_syncer.init_server_info_syncer(Some(Arc::new(syncer)));
         info_syncer

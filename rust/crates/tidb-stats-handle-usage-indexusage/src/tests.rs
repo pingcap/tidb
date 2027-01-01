@@ -17,7 +17,7 @@
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
 
@@ -197,17 +197,6 @@ fn flush_concurrent_index_collector() {
     );
 }
 
-fn eventually(mut predicate: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < deadline {
-        if predicate() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    predicate()
-}
-
 #[test]
 fn stmt_index_usage_collector() {
     let collector = Collector::new();
@@ -217,29 +206,21 @@ fn stmt_index_usage_collector() {
 
     statement.update(1, 1, new_sample(10, 0, 0, 0));
     session.lock().expect("session lock poisoned").flush();
-    assert!(eventually(
-        || collector.get_index_usage(1, 1) != Sample::default()
-    ));
+    tidb_goruntime::testify::eventually(|| collector.get_index_usage(1, 1) != Sample::default(), Duration::from_secs(1), Duration::from_millis(1));
     assert_eq!(collector.get_index_usage(1, 1).query_total, 1);
 
     statement.update(1, 1, new_sample(10, 0, 0, 0));
     session.lock().expect("session lock poisoned").flush();
-    assert!(eventually(
-        || collector.get_index_usage(1, 1).query_total == 1
-    ));
+    tidb_goruntime::testify::eventually(|| collector.get_index_usage(1, 1).query_total == 1, Duration::from_secs(1), Duration::from_millis(1));
 
     statement.update(1, 2, new_sample(10, 0, 0, 0));
     session.lock().expect("session lock poisoned").flush();
-    assert!(eventually(
-        || collector.get_index_usage(1, 2) != Sample::default()
-    ));
+    tidb_goruntime::testify::eventually(|| collector.get_index_usage(1, 2) != Sample::default(), Duration::from_secs(1), Duration::from_millis(1));
     assert_eq!(collector.get_index_usage(1, 2).query_total, 1);
 
     statement.update(1, 3, new_sample(0, 0, 0, 0));
     session.lock().expect("session lock poisoned").flush();
-    assert!(eventually(
-        || collector.get_index_usage(1, 3) != Sample::default()
-    ));
+    tidb_goruntime::testify::eventually(|| collector.get_index_usage(1, 3) != Sample::default(), Duration::from_secs(1), Duration::from_millis(1));
     assert_eq!(collector.get_index_usage(1, 3).query_total, 1);
 
     collector.close();

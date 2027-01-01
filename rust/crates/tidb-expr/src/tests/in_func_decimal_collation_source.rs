@@ -19,6 +19,7 @@
 //! / `TestVectorizedBuiltinOtherFuncGenerated`). Expectations are re-derived
 //! from the Go sources on `origin/master`.
 
+use crate::testutil::new_function_with_mock_ctx;
 use super::*;
 use crate::column::Column;
 use crate::expression::Expression;
@@ -76,12 +77,7 @@ fn in_decimal_across_scales_compares_numerically() {
         input.append_datum(1, high);
     }
 
-    let in_func = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "in",
-        FieldType::new(C::LongLong),
-        vec![lhs.clone(), rhs.clone()],
-    ).unwrap().into_scalar_function().unwrap();
+    let in_func = new_function_with_mock_ctx("in", vec![lhs.clone(), rhs.clone()]).into_scalar_function().unwrap();
 
     for (index, (_low, high)) in left.iter().zip(right.iter()).enumerate() {
         let row = input.get_row(index);

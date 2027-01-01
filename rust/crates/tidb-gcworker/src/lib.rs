@@ -18,9 +18,6 @@
 //! lock, destroys the key ranges dropped objects left in
 //! `mysql.gc_delete_range` on every TiKV store, removes their placement and
 //! label rules, and advances PD's GC safe point.
-//!
-//! The worker reaches the store, PD, TiKV, internal sessions and the rule
-//! services through [`seams`]; the server implements them over the cluster.
 
 #![recursion_limit = "256"]
 
@@ -29,17 +26,17 @@
 use tidb_jemalloc as _;
 
 mod gc_worker;
-pub mod node;
-pub mod seams;
-pub mod tikv_store;
+mod keyspace_rules;
 
+#[cfg(test)]
+tidb_planner_init::link!();
 #[cfg(test)]
 mod gc_worker_test;
 
 pub use gc_worker::{
     calc_delete_range_concurrency, get_gc_rules, needs_gc_operation_for_store,
     run_distributed_gc_job, run_gc_job, run_resolve_locks, set_txn_safe_point_sync_wait_time,
-    GcConcurrency, GcWorker, GcWorkerDeps, GcWorkerHandle, MockGcWorker, CONCURRENCY_DIVISOR,
+    GcConcurrency, GcError, GcResult, GcWorker, GcWorkerHandle, MockGcWorker, CONCURRENCY_DIVISOR,
     REQUESTS_PER_THREAD, TIDB_GC_LAST_RUN_TIME, TIDB_GC_LEADER_DESC,
     TIDB_GC_LEADER_LEASE, TIDB_GC_LEADER_UUID, TIDB_GC_SAFE_POINT, TXN_SAFE_POINT_SYNC_WAIT_TIME,
 };

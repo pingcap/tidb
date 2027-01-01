@@ -26,6 +26,9 @@ use tidb_jemalloc as _;
 mod converter;
 mod history;
 mod keyspace_managers;
+
+#[cfg(feature = "mock")]
+pub mod mock;
 mod nodes;
 mod subtask_state;
 mod subtask_table;
@@ -43,6 +46,8 @@ pub use subtask_table::SubtaskError;
 pub use task_state::{is_cancelled_err, TASK_CANCEL_MESSAGE};
 pub use task_table::{ActiveTaskSummary, TaskExecInfo, TEST_CHANNEL, TEST_LAST_TASK_ID};
 
+use tidb_syssession::GetSessionVars as _;
+use tidb_vardef::tidb_vars::TIDB_TXN_ENTRY_SIZE_LIMIT;
 use std::sync::Arc;
 
 use tidb_datatype::Datum;
@@ -193,22 +198,6 @@ pub trait SessionContext: tidb_syssession::SessionContext + std::any::Any {
     /// # Errors
     /// The commit failed.
     fn commit_txn(&self, context: &dyn ExecutionContext) -> Result<()>;
-    /// Go `GetSessionVars().TxnEntrySizeLimit`.
-    fn txn_entry_size_limit(&self) -> u64;
-    /// Sets Go `GetSessionVars().TxnEntrySizeLimit`.
-    fn set_txn_entry_size_limit(&self, limit: u64);
-    /// Go `vardef.TxnEntrySizeLimit.Load()`, the global value.
-    fn global_txn_entry_size_limit(&self) -> u64;
-    /// Go `GetSessionVars().StmtCtx.AffectedRows()`: the rows the last
-    /// statement changed.
-    fn affected_rows(&self) -> u64;
-    /// Go `GetSessionVars().MemQuotaQuery`.
-    fn mem_quota_query(&self) -> i64;
-    /// Go `GetSessionVars().SetSystemVar(name, value)`.
-    ///
-    /// # Errors
-    /// The variable rejects the value.
-    fn set_system_var(&self, name: &str, value: &str) -> Result<()>;
     /// Go `GetSessionVars().SQLKiller`, reachable while a statement runs.
     fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller>;
     /// Go `GetStore().GetKeyspace()`: the keyspace of the session's store.
@@ -383,13 +372,11 @@ impl TaskManager {
         let pooled = self.se_pool.with_session(&mut |session| {
             session
                 .with_session_context(|se| {
-                    let limit_bak = se.txn_entry_size_limit();
-                    se.set_txn_entry_size_limit(se.global_txn_entry_size_limit());
+                    let limit_bak = se.get_system_var(TIDB_TXN_ENTRY_SIZE_LIMIT)?;
+                    se.set_system_var(TIDB_TXN_ENTRY_SIZE_LIMIT, se.get_global_system_var(TIDB_TXN_ENTRY_SIZE_LIMIT)?)?;
                     outcome = f(se);
-                    se.set_txn_entry_size_limit(limit_bak);
-                    Ok::<(), tidb_syssession::SysSessionError>(())
+                    se.set_system_var(TIDB_TXN_ENTRY_SIZE_LIMIT, limit_bak)
                 })
-                .map_err(|error| Box::new(error) as tidb_sqlexec::SqlExecError)
         });
         outcome?;
         pooled.map_err(StorageError::from)

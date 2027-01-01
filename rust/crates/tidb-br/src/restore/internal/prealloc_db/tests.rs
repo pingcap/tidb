@@ -14,61 +14,27 @@
 
 //! Go `prealloc_db/db_test.go`, over the in-memory cluster.
 
+use crate::restore::snap_client::client::tests::{db_info, table};
 use std::cell::Cell;
 use std::collections::HashSet;
 
 use tidb_ast::CiString;
 use tidb_model::{
-    ActionType, DBInfo, GoShared, HistoryInfo, Job, PartitionDefinition, PartitionInfo, PolicyInfo,
+    ActionType, GoShared, HistoryInfo, Job, PartitionDefinition, PartitionInfo, PolicyInfo,
     PolicyRefInfo, TTLInfo, TableInfo,
 };
 
 use tidb_model::table::SequenceInfo;
 
 use super::*;
-use crate::glue::GlobalIdAllocator;
-use crate::restore::internal::prealloc_table_id;
+use crate::restore::internal::prealloc_table_id::{self, tests::TestAllocator};
 use crate::test_util::cluster::MockCluster;
-
-struct TestAllocator(Cell<i64>);
-
-impl GlobalIdAllocator for TestAllocator {
-    fn get_global_id(&self) -> Result<i64> {
-        Ok(self.0.get())
-    }
-    fn advance_global_ids(&self, n: i32) -> Result<i64> {
-        let old = self.0.get();
-        self.0.set(old + i64::from(n));
-        Ok(old)
-    }
-}
-
-fn db_info(name: &str, id: i64) -> DBInfo {
-    DBInfo {
-        id,
-        name: CiString::new(name),
-        charset: "utf8mb4".into(),
-        collate: "utf8mb4_bin".into(),
-        ..Default::default()
-    }
-}
 
 fn policy_ref(name: &str) -> Option<GoShared<PolicyRefInfo>> {
     Some(GoShared::new(PolicyRefInfo {
         name: CiString::new(name),
         ..Default::default()
     }))
-}
-
-fn table(db: &DBInfo, id: i64, name: &str) -> metautil::Table {
-    metautil::Table::with_schema(
-        db.clone(),
-        TableInfo {
-            id,
-            name: CiString::new(name),
-            ..Default::default()
-        },
-    )
 }
 
 fn register(db: &DB, tables: &[metautil::Table], allocated_to: i64) {

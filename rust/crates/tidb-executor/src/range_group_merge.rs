@@ -29,10 +29,9 @@ use tidb_expression_aggregation::ByItems;
 use tidb_goruntime::go_heap;
 use crate::ExecError;
 use crate::Executor;
-use crate::ExecutorMeta;
+use crate::BaseExecutorV2;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType};
-use tidb_expr::schema::Schema;
+use tidb_datatype::Datum;
 use tidb_exprctx::Columns;
 
 /// Go `sortedSelectResults.heap` element: `chunk.RowPtr` plus the evaluated
@@ -93,7 +92,7 @@ impl SelectResult for tidb_distsql::select_response::SelectResponseIter {
 
 /// Go `distsql.sortedSelectResults` over already-built group readers.
 pub struct SortedSelectResults<C: Columns, R: SelectResult = Box<dyn Executor>> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     by_items: Vec<ByItems>,
     children: Vec<R>,
     ctx: C,
@@ -112,7 +111,7 @@ where
     /// Builds the merge. `by_items` must be direct columns of the children's
     /// (shared) output schema, as Go's `buildKeyColumns` requires.
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         by_items: Vec<ByItems>,
         children: Vec<R>,
         ctx: C,
@@ -269,24 +268,8 @@ where
         first_error.map_or(Ok(()), Err)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 

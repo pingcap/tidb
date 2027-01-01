@@ -102,12 +102,12 @@ fn a_panic_in_the_delivery_of_a_job_does_not_lose_it() {
     assert_eq!(handled.get_sample_count(), 1);
     assert_eq!(JOBS_GAUGE.with_label_values(&["add column"]).get(), 0.0);
     // The last worker answers the statement before it returns to its pool.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let running = DDL_RUNNING_JOB_COUNT.with_label_values(&["general"]);
-    while deliveries.get_sample_count() < before + 3 || running.get() != 0.0 {
-        assert!(std::time::Instant::now() < deadline, "{} deliveries, {} running", deliveries.get_sample_count(), running.get());
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    tidb_goruntime::testify::eventually(
+        || deliveries.get_sample_count() >= before + 3 && running.get() == 0.0,
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(5),
+    );
 }
 
 /// Go `TestDropTableOnTiKVDiskFull`: dropping a table frees space, so an

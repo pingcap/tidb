@@ -12,40 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_mysql::consts::{EOFHeader, OKHeader};
+use tidb_mysql::consts::EOFHeader;
 use tidb_server_internal_dump::{append_length_encoded_bytes, append_length_encoded_int};
 
 
-
-/// The source-owned fields emitted by TiDB's `writeOK` helper.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OkPacket {
-    /// Number of rows affected by the statement.
-    pub affected_rows: u64,
-    /// Statement-generated auto-increment identifier.
-    pub last_insert_id: u64,
-    /// MySQL server status flags.
-    pub status_flags: u16,
-    /// Number of warnings attached to the statement.
-    pub warnings: u16,
-    /// Optional informational text, encoded as a length-encoded string.
-    pub info: Vec<u8>,
-    /// Whether the peer negotiated `CLIENT_PROTOCOL_41`.
-    pub protocol_41: bool,
-}
-
-impl Default for OkPacket {
-    fn default() -> Self {
-        Self {
-            affected_rows: 0,
-            last_insert_id: 0,
-            status_flags: 0,
-            warnings: 0,
-            info: Vec::new(),
-            protocol_41: true,
-        }
-    }
-}
 
 /// Controls the metadata and terminal packets around a text result set.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,20 +58,6 @@ impl Default for ResultSetOptions {
     }
 }
 
-/// Encodes the payload of an OK packet in the order of Go `writeOkWith`, which
-/// sizes its buffer with `LengthEncodedIntSize` first; this one grows.
-pub fn encode_ok_packet(packet: &OkPacket) -> Vec<u8> {
-    let mut payload = Vec::new();
-    append_ok_like(
-        &mut payload,
-        OKHeader,
-        [packet.affected_rows, packet.last_insert_id],
-        packet.protocol_41.then_some([packet.status_flags, packet.warnings]),
-        &packet.info,
-    );
-    payload
-}
-
 /// Go `writeEOF`: appends the payload of an EOF packet, which is an OK packet
 /// under the EOF header for a peer that negotiated `CLIENT_DEPRECATE_EOF`.
 pub fn append_eof_packet(payload: &mut Vec<u8>, options: &ResultSetOptions) {
@@ -127,7 +83,7 @@ pub(crate) fn append_eof(payload: &mut Vec<u8>, warnings_and_status: Option<[u16
 }
 
 /// Go `writeOkWith`'s payload.
-pub(crate) fn append_ok_like(
+pub fn append_ok_like(
     payload: &mut Vec<u8>,
     header: u8,
     counts: [u64; 2],

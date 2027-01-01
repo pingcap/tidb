@@ -572,6 +572,7 @@ fn unistore_node_exits_when_the_status_port_cannot_bind() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let status_port = occupied.local_addr().unwrap().port().to_string();
     let base = std::env::temp_dir().join(format!("tidb-server-status-bind-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
     let file = ConfigFile::write("status_bind", &format!("tmp-storage-path = {base:?}\n"));
     let stderr_path = base.with_extension("stderr");
     let stderr = std::fs::File::create(&stderr_path).unwrap();
@@ -579,6 +580,9 @@ fn unistore_node_exits_when_the_status_port_cannot_bind() {
     let stdout_path = base.with_extension("stdout");
     let stdout = std::fs::File::create(&stdout_path).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tidb-server"))
+        // Its `tidb-slow.log`: a server that starts beside it removes one it
+        // finds missing (Go `initFileLog`).
+        .current_dir(&base)
         .args(["--store", "unistore", "--host", "127.0.0.1", "-P", "0", "--socket", ""])
         .args(["--status-host", "127.0.0.1", "--status", &status_port])
         .args(["--config", file.0.to_str().unwrap()])
@@ -630,9 +634,13 @@ fn the_sql_port_opens_after_the_startup_statistics() {
     let base = std::env::temp_dir().join(format!("tidb-server-init-stats-{}", std::process::id()));
     let log_path = base.with_extension("log");
     let log = std::fs::File::create(&log_path).unwrap();
+    std::fs::create_dir_all(&base).unwrap();
     let file = ConfigFile::write("init_stats", &format!("tmp-storage-path = {base:?}\n"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_tidb-server"))
         .env("GO_FAILPOINTS", format!("{LOAD}=pause;github.com/pingcap/tidb/pkg/server/enableTestAPI=return"))
+        // Its `tidb-slow.log`: a server that starts beside it removes one it
+        // finds missing (Go `initFileLog`).
+        .current_dir(&base)
         .args(["--store", "unistore", "--host", "127.0.0.1", "-P", &sql_port.to_string(), "--socket", ""])
         .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
         .args(["--config", file.0.to_str().unwrap()])

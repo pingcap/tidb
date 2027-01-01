@@ -1,26 +1,8 @@
 //! Go CreateNewColumn discards inline CHECK constraints. The default still
 //! backfills existing rows; an explicit ADD CONSTRAINT validates those rows.
 
+use crate::support::text_rows as strings;
 use tidb_session::Session;
-
-fn strings(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(i) => format!("{i}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows, got {other:?}"),
-    }
-}
 
 #[test]
 fn inline_check_is_discarded_but_explicit_check_validates_backfilled_rows() {

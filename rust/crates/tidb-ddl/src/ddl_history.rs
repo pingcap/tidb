@@ -24,23 +24,24 @@ use tidb_model::Job;
 /// `DDLJobHistory`, where a front end keeps them in a shared store rather
 /// than in its own catalog.
 pub trait DdlJobHistoryStore: Send + Sync {
-    /// Go `IterAllDDLJobs`' order: the running jobs (`GetAllDDLJobs`, by job
-    /// ID), then the meta history newest first
-    /// (`GetLastHistoryDDLJobsIterator`).
-    fn all_ddl_jobs(&self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String>;
-
     /// Go `DDLJobRetriever.initial`'s reads (5f929142dfb): the running jobs
-    /// unless `filter.skip_running_jobs`, then -- unless
+    /// (`GetAllDDLJobs`, by job ID) unless `filter.skip_running_jobs`, then -- unless
     /// `filter.skip_history_jobs` -- the history newest first through
     /// `GetLastHistoryDDLJobsIteratorWithFilter`. The reader's Selection
-    /// still filters every row, so a store may answer with every job.
+    /// still filters every row, so a store may answer with every job. Of the
+    /// history the newest `max_num_jobs` are read, or all.
     fn ddl_jobs_with_filter(
         &self,
         filter: &DdlJobsFilter,
-    ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
-        let _ = filter;
-        self.all_ddl_jobs()
-    }
+        max_num_jobs: Option<usize>,
+    ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String>;
+
+    /// Go `IterAllDDLJobs`: hands `finish_fn` the running jobs, then the
+    /// history newest first in batches, until it answers true or an error.
+    fn iter_all_ddl_jobs(
+        &self,
+        finish_fn: &mut dyn FnMut(&[tidb_model::Job]) -> Result<bool, String>,
+    ) -> Result<(), String>;
 
     /// Go `ScanHistoryDDLJobs` over a fresh transaction's meta: the history
     /// newest first -- from `start_job_id` down when it is set -- up to
@@ -123,6 +124,22 @@ pub const DEF_NUM_GET_DDL_HISTORY_JOBS: i32 = 2048;
 
 /// Go `DefNumHistoryJobs`: the default number of history jobs.
 pub const DEF_NUM_HISTORY_JOBS: usize = 10;
+
+/// Go `IterHistoryDDLJobs`: hands `finish_fn` the history newest first,
+/// [`DEF_NUM_HISTORY_JOBS`] jobs at a time, until it answers true.
+pub fn iter_history_ddl_jobs<T: tidb_meta::transaction::MetaTransaction>(
+    m: &tidb_meta::transaction::Mutator<T>,
+    finish_fn: &mut dyn FnMut(&[tidb_model::Job]) -> bool,
+) -> tidb_meta::Result<()> {
+    let mut iterator = m.get_last_history_ddl_jobs_iterator::<tidb_model::Job>()?;
+    loop {
+        let mut jobs = Vec::with_capacity(DEF_NUM_HISTORY_JOBS);
+        iterator.get_last_jobs(DEF_NUM_HISTORY_JOBS as i32, &mut jobs)?;
+        if jobs.is_empty() || finish_fn(&jobs) {
+            return Ok(());
+        }
+    }
+}
 
 /// Go `ScanHistoryDDLJobs`: without a start, the last `limit` (default
 /// [`DEF_NUM_GET_DDL_HISTORY_JOBS`]) history jobs; with one, a limit is

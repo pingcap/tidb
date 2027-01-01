@@ -497,14 +497,19 @@ impl Cancellation {
     /// Go `ctx.Err()`: `ContextCanceled` once cancelled, else
     /// `ContextDeadlineExceeded` once past the deadline.
     pub fn err(&self) -> Option<crate::Error> {
+        self.ctx_err().map(Into::into)
+    }
+
+    /// [`Self::err`] as Go's sentinel, which a value can keep and copy.
+    pub(crate) fn ctx_err(&self) -> Option<gostd::context::CtxError> {
         self.inner.as_ref()?;
         if self.is_cancel_requested() {
-            Some(crate::Error::ContextCanceled)
+            Some(gostd::context::CtxError::Canceled)
         } else if self
             .deadline()
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
-            Some(crate::Error::ContextDeadlineExceeded)
+            Some(gostd::context::CtxError::DeadlineExceeded)
         } else {
             None
         }

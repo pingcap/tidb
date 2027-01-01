@@ -31,7 +31,7 @@ use tidb_timer::store::{
     Context, TimerWatchEventNotifier, WatchTimerChan, WatchTimerEvent, WatchTimerEventType, WatchTimerResponse,
 };
 use tidb_timer::uuid::new_uuid_hex;
-use tidb_util::etcd::{LeaseClient, Session};
+use tidb_util::etcd::Session;
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(20);
 const MIN_NOTIFY_INTERVAL: Duration = Duration::from_secs(1);
@@ -56,18 +56,6 @@ struct NotifyEvent {
 struct NotifyMessage {
     #[serde(deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     events: Vec<NotifyEvent>,
-}
-
-/// The etcd write of [`Notifier::send_events`].
-trait NotifyEtcd: LeaseClient {
-    fn put_with_lease(&self, key: &str, value: &str, lease: i64) -> Result<(), String>;
-}
-
-impl NotifyEtcd for EtcdClient {
-    fn put_with_lease(&self, key: &str, value: &str, lease: i64) -> Result<(), String> {
-        self.put_with_lease_with_timeout(key.as_bytes(), value.as_bytes(), lease, NOTIFY_TIMEOUT)
-            .map_err(|error| error.to_string())
-    }
 }
 
 /// What Go's `etcdNotifier` guards by `mu`.
@@ -99,7 +87,7 @@ pub struct EtcdNotifier {
 pub fn new_etcd_notifier(cluster_id: u64, etcd: Arc<EtcdClient>) -> Arc<EtcdNotifier> {
     let key_prefix = format!("/tidb/timer/cluster/{cluster_id}/notify/");
     let key = format!("{key_prefix}{}", new_uuid_hex());
-    let inner = Notifier::start(key, Arc::clone(&etcd) as Arc<dyn NotifyEtcd>);
+    let inner = Notifier::start(key, Arc::clone(&etcd));
     Arc::new(EtcdNotifier { etcd, key_prefix, inner })
 }
 
@@ -184,7 +172,7 @@ fn watch_events(
 }
 
 impl Notifier {
-    fn start(key: String, etcd: Arc<dyn NotifyEtcd>) -> Arc<Self> {
+    fn start(key: String, etcd: Arc<EtcdClient>) -> Arc<Self> {
         let (ctx, cancel) = GoContext::with_cancel(&GoContext::background());
         let (notify_bg_chan, notified) = bounded(1);
         let notifier = Arc::new(Self {
@@ -225,7 +213,7 @@ impl Notifier {
     }
 
     /// Go `notifyLoop`, whose lease and its keepalive are one [`Session`].
-    fn notify_loop(&self, etcd: &Arc<dyn NotifyEtcd>, notified: &Receiver<()>) {
+    fn notify_loop(&self, etcd: &Arc<EtcdClient>, notified: &Receiver<()>) {
         let done = self.ctx.done();
         let mut session: Option<Session> = None;
         let mut last_notify: Option<Instant> = None;
@@ -256,31 +244,30 @@ impl Notifier {
                     let lease = match &session {
                         Some(session) => session.lease(),
                         // Go `newLease`.
-                        None => {
-                            let client = Arc::clone(etcd) as Arc<dyn LeaseClient>;
-                            match Session::new(&self.ctx, client, ETCD_NOTIFY_KEY_TTL_SECONDS) {
-                                Ok(new_session) => session.insert(new_session).lease(),
-                                Err(error) => {
-                                    self.logger.error("create lease failed", &[zap_error(error)]);
-                                    continue;
-                                }
+                        None => match Session::new(&self.ctx, Arc::clone(etcd), ETCD_NOTIFY_KEY_TTL_SECONDS) {
+                            Ok(new_session) => session.insert(new_session).lease(),
+                            Err(error) => {
+                                self.logger.error("create lease failed", &[zap_error(error)]);
+                                continue;
                             }
-                        }
+                        },
                     };
-                    self.send_events(etcd.as_ref(), lease);
+                    self.send_events(etcd, lease);
                 },
             }
         }
     }
 
     /// Go `sendEvents`.
-    fn send_events(&self, etcd: &dyn NotifyEtcd, lease: i64) {
+    fn send_events(&self, etcd: &EtcdClient, lease: i64) {
         // Go `takeEvents`.
         let events = std::mem::take(&mut self.state.lock().unwrap().events);
         if events.is_empty() {
             return;
         }
-        if let Err(error) = etcd.put_with_lease(&self.key, &encode_notify_message(&events), lease) {
+        let message = encode_notify_message(&events);
+        let put = etcd.put_with_lease_with_timeout(self.key.as_bytes(), message.as_bytes(), lease, NOTIFY_TIMEOUT);
+        if let Err(error) = put {
             self.logger.error("failed to put key", &[zap_error(error)]);
         }
     }
@@ -369,63 +356,68 @@ fn decode_notify_message(payload: &[u8], logger: &Logger) -> Result<WatchTimerRe
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use tidb_etcd_integration::{Call, ClusterV3, Status};
 
-    /// Counts the notifier's calls and fails as many as its fields say.
+    /// What the member was asked, and how much of it fails.
     #[derive(Default)]
-    struct CountingEtcd {
+    struct Seen {
         grant_failures: AtomicI64,
-        ended_leases: AtomicI64,
-        grants: AtomicUsize,
+        grants: AtomicI64,
         renewals: AtomicUsize,
         puts: Mutex<Vec<i64>>,
     }
 
-    impl LeaseClient for CountingEtcd {
-        fn lease_grant(&self, ttl: i64) -> Result<i64, String> {
-            assert_eq!(ttl, 60);
-            if self.grant_failures.fetch_sub(1, Ordering::SeqCst) > 0 {
-                return Err("etcd is down".to_owned());
+    /// An etcd member whose first `grant_failures` grants fail; `renewal`
+    /// runs before it answers a keepalive.
+    fn etcd(
+        grant_failures: i64,
+        renewal: impl Fn(&EtcdClient, i64) -> Result<(), Status> + Send + Sync + 'static,
+    ) -> (ClusterV3, Arc<Seen>) {
+        let (cluster, seen) = (ClusterV3::new(), Arc::new(Seen::default()));
+        seen.grant_failures.store(grant_failures, Ordering::SeqCst);
+        let (member, own) = (Arc::clone(&seen), cluster.client());
+        cluster.intercept(move |call, _| {
+            match call {
+                Call::LeaseGrant(request) => {
+                    assert_eq!(request.ttl, 60);
+                    if member.grant_failures.fetch_sub(1, Ordering::SeqCst) > 0 {
+                        return Err(Status::unavailable("etcd is down"));
+                    }
+                    member.grants.fetch_add(1, Ordering::SeqCst);
+                }
+                Call::LeaseKeepAlive(request) => {
+                    member.renewals.fetch_add(1, Ordering::SeqCst);
+                    return renewal(&own, request.id);
+                }
+                Call::LeaseRevoke(request) => member.puts.lock().unwrap().push(-request.id),
+                Call::Put(request) => member.puts.lock().unwrap().push(request.lease),
+                _ => {}
             }
-            Ok(self.grants.fetch_add(1, Ordering::SeqCst) as i64 + 1)
-        }
-        fn lease_keep_alive_ttl(&self, _lease: i64) -> Result<i64, String> {
-            self.renewals.fetch_add(1, Ordering::SeqCst);
-            Ok(if self.ended_leases.fetch_sub(1, Ordering::SeqCst) > 0 { 0 } else { 1 })
-        }
-        fn lease_revoke(&self, _lease: i64) -> Result<(), String> {
-            unreachable!("Go leaves the lease to end by itself")
-        }
-    }
-
-    impl NotifyEtcd for CountingEtcd {
-        fn put_with_lease(&self, _key: &str, _value: &str, lease: i64) -> Result<(), String> {
-            self.puts.lock().unwrap().push(lease);
             Ok(())
-        }
+        });
+        (cluster, seen)
     }
 
-    fn wait_until(condition: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !condition() {
-            assert!(Instant::now() < deadline);
-            tidb_goruntime::proc::sleep(Duration::from_millis(5));
-        }
+    fn eventually(condition: impl FnMut() -> bool) {
+        tidb_goruntime::testify::eventually(condition, Duration::from_secs(60), Duration::from_millis(5));
     }
 
     /// Go `notifyLoop`: `KeepAlive` renews the lease however often events
-    /// come, so steady activity does not let the key's lease expire.
+    /// come, so steady activity does not let the key's lease expire. The
+    /// member refuses each renewal, so the next one follows soon.
     #[test]
     fn steady_events_do_not_stop_the_lease_renewals() {
-        let etcd = Arc::new(CountingEtcd::default());
-        let notifier = Notifier::start("key".to_owned(), etcd.clone());
-        wait_until(|| {
+        let (cluster, seen) = etcd(0, |_, _| Err(Status::unavailable("etcd is busy")));
+        let notifier = Notifier::start("key".to_owned(), cluster.client());
+        eventually(|| {
             notifier.notify(WatchTimerEventType::Update, "1");
-            etcd.renewals.load(Ordering::SeqCst) >= 3
+            seen.renewals.load(Ordering::SeqCst) >= 3
         });
         notifier.close();
-        assert_eq!(etcd.grants.load(Ordering::SeqCst), 1);
-        assert!(etcd.puts.lock().unwrap().iter().all(|lease| *lease == 1));
-        assert!(!etcd.puts.lock().unwrap().is_empty());
+        assert_eq!(seen.grants.load(Ordering::SeqCst), 1);
+        // Go leaves the lease to end by itself.
+        let lease = cluster.client().get_key_value(b"key").unwrap().unwrap().lease;
+        assert!(seen.puts.lock().unwrap().iter().all(|put| *put == lease));
         // A closed notifier takes no more events.
         let left = notifier.state.lock().unwrap().events.len();
         notifier.notify(WatchTimerEventType::Update, "2");
@@ -436,24 +428,31 @@ mod tests {
     /// next notification, and a lease that ended is replaced with it.
     #[test]
     fn the_next_notification_makes_a_new_lease() {
-        let etcd = Arc::new(CountingEtcd::default());
-        etcd.grant_failures.store(1, Ordering::SeqCst);
-        etcd.ended_leases.store(1, Ordering::SeqCst);
-        let notifier = Notifier::start("key".to_owned(), etcd.clone());
+        // The first lease ends at its first renewal, once a key is under it.
+        let first = AtomicI64::new(0);
+        let (cluster, seen) = etcd(1, move |client, lease| {
+            if first.compare_exchange(0, lease, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                eventually(|| client.get(b"key").unwrap().is_some());
+                client.lease_revoke(lease).unwrap();
+            }
+            Ok(())
+        });
+        let notifier = Notifier::start("key".to_owned(), cluster.client());
         notifier.notify(WatchTimerEventType::Create, "1");
-        wait_until(|| etcd.grant_failures.load(Ordering::SeqCst) == 0);
-        assert!(etcd.puts.lock().unwrap().is_empty());
+        eventually(|| seen.grant_failures.load(Ordering::SeqCst) == 0);
+        assert!(seen.puts.lock().unwrap().is_empty());
         notifier.notify(WatchTimerEventType::Update, "1");
-        wait_until(|| etcd.puts.lock().unwrap().len() == 1);
-        wait_until(|| etcd.ended_leases.load(Ordering::SeqCst) == 0);
-        assert_eq!(etcd.puts.lock().unwrap()[0], 1);
+        // The first lease's put and its end.
+        eventually(|| seen.puts.lock().unwrap().len() == 2);
+        let first = seen.puts.lock().unwrap()[0];
+        assert_eq!(seen.puts.lock().unwrap()[1], -first);
         // The loop learns of the ended lease a moment after the keepalive.
-        wait_until(|| {
+        eventually(|| {
             notifier.notify(WatchTimerEventType::Update, "1");
-            etcd.puts.lock().unwrap().contains(&2)
+            seen.puts.lock().unwrap().iter().any(|put| *put > 0 && *put != first)
         });
         notifier.close();
-        assert_eq!(etcd.grants.load(Ordering::SeqCst), 2);
+        assert_eq!(seen.grants.load(Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //! Go `ddl/constraint.go`: adding, dropping and altering CHECK constraints.
 
 use super::add_index::action_step;
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::rollingback::{rolling_back_add_constraint, rolling_back_alter_constraint};
 use super::table::{
     finish_table_job, finish_without_version, job_args, update_table_and_finish_job,
@@ -33,7 +33,7 @@ use tidb_model::table::ConstraintInfo;
 
 type Constraint = GoShared<ConstraintInfo>;
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.CreateCheckConstraint`.
     pub(super) fn create_check_constraint(
         &mut self,

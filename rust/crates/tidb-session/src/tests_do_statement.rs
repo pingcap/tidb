@@ -15,11 +15,7 @@
 //! `DO` under Go `ResetContextOfStmt`'s `default` branch.
 
 use super::Session;
-use crate::tests_support::row_text;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
+use crate::tests_support::rows;
 
 /// Go `ResetContextOfStmt` gives a `DoStmt` the `default` branch's
 /// `WithIgnoreTruncateErr(true)`, so a truncation neither errors nor warns

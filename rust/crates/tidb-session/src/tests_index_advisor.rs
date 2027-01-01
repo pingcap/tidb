@@ -15,21 +15,8 @@
 
 //! The index advisor's statement tests, over a session.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, rows};
 use crate::Session;
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
-
-fn error(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
 
 /// Go `checkResult` of `indexadvisor_sql_test.go`: `db.table.columns` of
 /// each recommendation, sorted.
@@ -194,19 +181,19 @@ fn advisor_options_follow_go() {
     let shown = rows(&mut session, "recommend index show option");
     assert_eq!((shown[0][1].as_str(), shown[3][1].as_str()), ("3", "10s"));
     assert_eq!(
-        error(&mut session, "recommend index set max_num_index=0"),
+        error_of(&mut session, "recommend index set max_num_index=0"),
         (1105, "invalid value 0 for max_num_index".to_owned())
     );
     assert_eq!(
-        error(&mut session, "recommend index set timeout='abc'"),
+        error_of(&mut session, "recommend index set timeout='abc'"),
         (1105, "time: invalid duration \"abc\"".to_owned())
     );
     assert_eq!(
-        error(&mut session, "recommend index set max_num_index='x'"),
+        error_of(&mut session, "recommend index set max_num_index='x'"),
         (1105, "invalid value type string".to_owned())
     );
     assert_eq!(
-        error(&mut session, "recommend index set timeout=10"),
+        error_of(&mut session, "recommend index set timeout=10"),
         (
             1105,
             "invalid value type int64 for timeout, expected a duration string".to_owned()
@@ -214,10 +201,10 @@ fn advisor_options_follow_go() {
     );
     // The grammar takes only a literal value and Go's own actions.
     for sql in ["recommend index set max_num_index=-1", "recommend index frobnicate"] {
-        assert_eq!(error(&mut session, sql).0, 1064, "{sql}");
+        assert_eq!(error_of(&mut session, sql).0, 1064, "{sql}");
     }
     assert_eq!(
-        error(&mut session, "recommend index apply 1"),
+        error_of(&mut session, "recommend index apply 1"),
         (1105, "unsupported action apply".to_owned())
     );
 }
@@ -230,7 +217,7 @@ fn advisor_refuses_what_go_refuses() {
     session.run("use test").unwrap();
     session.run("create table t (a int, b int, c int)").unwrap();
     assert_eq!(
-        error(
+        error_of(
             &mut session,
             "recommend index run for 'select * from t where a=(select max(b) from t)'"
         ),
@@ -241,25 +228,25 @@ fn advisor_refuses_what_go_refuses() {
         )
     );
     assert_eq!(
-        error(
+        error_of(
             &mut session,
             "recommend index run for 'select * from nosuch where a=1'"
         ),
         (1146, "Table 'test.nosuch' doesn't exist".to_owned())
     );
     assert_eq!(
-        error(&mut session, "recommend index run for 'show tables'"),
+        error_of(&mut session, "recommend index run for 'show tables'"),
         (
             1105,
             "empty query set after filtering invalid queries".to_owned()
         )
     );
     assert_eq!(
-        error(&mut session, "recommend index run for ';;'"),
+        error_of(&mut session, "recommend index run for ';;'"),
         (1105, "empty SQLs".to_owned())
     );
     assert_eq!(
-        error(
+        error_of(
             &mut session,
             "recommend index run for 'select * from t where a=1' with timeout='1ns'"
         ),
@@ -305,7 +292,7 @@ fn window_columns_in_an_aggregated_query_need_justifying() {
     session.run("use test").unwrap();
     session.run("create table t (a int, b int, c int)").unwrap();
     assert_eq!(
-        error(
+        error_of(
             &mut session,
             "select max(a), row_number() over (order by c) from t"
         )
@@ -313,7 +300,7 @@ fn window_columns_in_an_aggregated_query_need_justifying() {
         8123
     );
     assert_eq!(
-        error(
+        error_of(
             &mut session,
             "select a, max(b), row_number() over (order by c) from t group by a"
         )
@@ -350,9 +337,9 @@ fn return_result_answers_like_run() {
         1
     );
     for sql in [";", "xxx", ";;;", ";;xx;"] {
-        let _ = error(&mut session, &format!("recommend index return result for '{sql}'"));
+        let _ = error_of(&mut session, &format!("recommend index return result for '{sql}'"));
     }
-    let _ = error(&mut session, "recommend index return result for 'select a from t1' with timeout='xxx'");
+    let _ = error_of(&mut session, "recommend index return result for 'select a from t1' with timeout='xxx'");
 }
 
 /// Go `TestIndexAdvisorStorage` (Go ebf1b032a5e): RETURN RESULT persists

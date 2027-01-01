@@ -262,15 +262,6 @@ pub fn kv_exec_details(snapshot: &tikv_client::util::ExecDetailsSnapshot) -> KvE
     }
 }
 
-/// Go `ppcpuusage.CPUUsages`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CpuUsages {
-    /// Go `TidbCPUTime`.
-    pub tidb_cpu_time: Duration,
-    /// Go `TikvCPUTime`.
-    pub tikv_cpu_time: Duration,
-}
-
 /// Go `SlowQueryLogItems`: what one statement contributes to its slow-log
 /// entry, beyond the session facts [`SlowLogSessionVars`] carries.
 #[derive(Clone, Debug, Default)]
@@ -342,7 +333,7 @@ pub struct SlowQueryLogItems {
     /// Go `DiskMax`.
     pub disk_max: i64,
     /// Go `CPUUsages`.
-    pub cpu_usages: CpuUsages,
+    pub cpu_usages: tidb_ppcpuusage::CpuUsages,
     /// Go `StorageKV`.
     pub storage_kv: bool,
     /// Go `StorageMPP`.
@@ -836,18 +827,18 @@ pub fn slow_log_format(vars: &SlowLogSessionVars, items: &SlowQueryLogItems) -> 
             &format_seconds(wait_ru),
         );
     }
-    if items.cpu_usages.tidb_cpu_time > Duration::ZERO {
+    if items.cpu_usages.tidb_cpu_time > 0 {
         write_slow_log_item(
             &mut buf,
             SLOW_LOG_TIDB_CPU_USAGE_DURATION,
-            &format_seconds(items.cpu_usages.tidb_cpu_time),
+            &format_seconds(Duration::from_nanos(items.cpu_usages.tidb_cpu_time.unsigned_abs())),
         );
     }
-    if items.cpu_usages.tikv_cpu_time > Duration::ZERO {
+    if items.cpu_usages.tikv_cpu_time > 0 {
         write_slow_log_item(
             &mut buf,
             SLOW_LOG_TIKV_CPU_USAGE_DURATION,
-            &format_seconds(items.cpu_usages.tikv_cpu_time),
+            &format_seconds(Duration::from_nanos(items.cpu_usages.tikv_cpu_time.unsigned_abs())),
         );
     }
     write_slow_log_item(

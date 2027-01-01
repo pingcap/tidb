@@ -4,13 +4,8 @@
 
 #![cfg(test)]
 
-use crate::tests_support::{cell_text, row_text};
+use crate::tests_support::{cell_text, rows};
 use crate::*;
-
-/// One statement's rows as text, panicking on error.
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
 
 /// The one value a single-row single-column query returns.
 fn one(session: &mut Session, sql: &str) -> String {

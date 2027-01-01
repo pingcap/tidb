@@ -33,15 +33,13 @@
 
 #![allow(missing_docs)]
 
-use crate::result_rows::{bigint, fill};
-use tidb_chunk::chunk::Chunk;
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
+use crate::support::alice;
+use tidb_session::testkit::scramble;
+use crate::result_rows::Rows;
 use std::collections::HashSet;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
-use sha1::{Digest, Sha1};
-use tidb_datatype::Datum;
 use tidb_mysql::consts::{
     ClientConnectAtts, ClientConnectWithDB, ClientDeprecateEOF, ClientPluginAuth, ClientProtocol41,
     ClientSecureConnection,
@@ -52,60 +50,13 @@ use tidb_mysql::consts::ComInitDB;
 use tidb_mysql::consts::ComQuery;
 use tidb_mysql::consts::ComQuit;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{serve_mysql_connection, ConnectionCancellation, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
 use tidb_terror::MysqlError;
 
 
 /// The one table the session serves, reachable unqualified only while its own
 /// schema is selected.
 const SCHEMA: &str = "campaign31";
-
-#[derive(Default)]
-struct Rows {
-    sent: bool,
-}
-
-impl ResultSetSource for Rows {
-    fn new_chunk(&self) -> Chunk {
-        Chunk::new(self.field_types(), 8, 8)
-    }
-
-    fn field_types(&self) -> &[tidb_datatype::FieldType] {
-        bigint()
-    }
-
-    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
-        let row = (!std::mem::replace(&mut self.sent, true)).then(|| vec![Datum::Int(7)]);
-        fill(chunk, row);
-        Ok(())
-    }
-
-    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        Ok(vec![ResultFieldMetadata {
-            schema: SCHEMA.into(),
-            table: "rows".into(),
-            org_table: "rows".into(),
-            name: "id".into(),
-            org_name: "id".into(),
-            empty_org_name: false,
-            field_type: ResultFieldTypeMetadata {
-                code: tidb_datatype::FieldTypeCode::LongLong,
-                flags: 0x0001,
-                flen: Some(20),
-                decimal: Some(0),
-                collation: tidb_charset::Collation::Binary,
-            },
-        }])
-    }
-
-    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        Ok(())
-    }
-}
 
 /// A session that resolves an unqualified table name against its current
 /// schema, so a connection that "succeeded" without actually selecting the
@@ -136,7 +87,7 @@ impl QuerySession for Session {
         }
         let qualified = format!("SELECT id FROM {SCHEMA}.rows");
         if sql == qualified || (sql == "SELECT id FROM rows" && self.current == SCHEMA) {
-            return Ok(Some(QueryResult::new(Box::new(Rows::default()))));
+            return Ok(Some(QueryResult::new(Box::new(Rows { schema: SCHEMA, ids: vec![7] }))));
         }
         Err(MysqlError::new(
             1146,
@@ -159,27 +110,6 @@ impl QuerySessionFactory for Factory {
             current: String::new(),
         })
     }
-}
-
-fn users() -> ConfiguredUserStore {
-    ConfiguredUserStore::parse(
-        "alice\t%\tmysql_native_password\t*14E65567ABDB5135D0CFD9A70B3032C179A49EE7\n",
-    )
-    .unwrap()
-}
-
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
-    let stage_one = Sha1::digest(password);
-    let stage_two = Sha1::digest(stage_one);
-    let mut challenge = Sha1::new();
-    challenge.update(salt);
-    challenge.update(stage_two);
-    let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
 }
 
 struct InitialHandshakeFields {
@@ -249,7 +179,7 @@ fn write_client_response(
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(user.as_bytes());
     response.push(0);
-    let auth = native_response(password, salt);
+    let auth = scramble(password, salt);
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
     if server_capability & ClientConnectWithDB != 0 {
@@ -292,7 +222,7 @@ fn serve_one() -> (
             peer,
             ConnectionCancellation::default(),
             &Factory,
-            &users(),
+            &alice(),
             &Arc::new(ConnectionTracker::default()),
             DEFAULT_MAX_ALLOWED_PACKET,
         )

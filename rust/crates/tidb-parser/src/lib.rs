@@ -87,16 +87,6 @@ pub struct ParseOutput {
     pub warnings: Vec<HintDiagnostic>,
 }
 
-/// One Go `parser.ParseParam` value.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ParseParam {
-    /// Go `parser.CharsetConnection`.
-    CharsetConnection(String),
-    /// Go `parser.CollationConnection`.
-    CollationConnection(String),
-    /// Go `parser.CharsetClient`.
-    CharsetClient(String),
-}
 use tidb_charset::{Encoding, TransformOp};
 use tidb_hack::raw_bytes;
 use tidb_mysql::SqlMode;

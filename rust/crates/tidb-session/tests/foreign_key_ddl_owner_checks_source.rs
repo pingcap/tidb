@@ -19,57 +19,9 @@
 //! settings are its `set` statements, its errors are the statements' wire
 //! errors, and its metadata reads are `external.GetTableByName`.
 
+use crate::db_integration_ddl_types_source::kv_table;
 use crate::support::testkit::TestKit;
-use tidb_infoschema::TableEntry;
-use tidb_table::tables::TableCommon;
-
-/// Go `tbl.Meta().ForeignKeys` (the public ones), in the shapes the
-/// assertions read.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-struct ForeignKeyView {
-    version: i64,
-    name: String,
-    cols: Vec<String>,
-    ref_schema: String,
-    ref_table: String,
-    ref_cols: Vec<String>,
-    on_delete: tidb_ast::ReferOptionType,
-    on_update: tidb_ast::ReferOptionType,
-}
-
-fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
-    let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
-    };
-    table
-        .meta()
-        .read()
-        .foreign_keys
-        .iter_deref()
-        .map(|fk| fk.read().clone())
-        .filter(|fk| fk.state == tidb_model::SchemaState::PUBLIC)
-        .map(|fk| ForeignKeyView {
-            version: fk.version,
-            name: fk.name.original().to_owned(),
-            cols: names(fk.cols.snapshot()),
-            ref_schema: fk.ref_schema.original().to_owned(),
-            ref_table: fk.ref_table.original().to_owned(),
-            ref_cols: names(fk.ref_cols.snapshot()),
-            on_delete: fk.on_delete.into(),
-            on_update: fk.on_update.into(),
-        })
-        .collect()
-}
-
-/// Go `external.GetTableByName(t, tk, db, name).Meta()`: the storage-backed
-/// table as the domain's current schema holds it.
-fn kv_table(tk: &TestKit, database: &str, name: &str) -> TableCommon {
-    match tk.get_table_by_name(database, name) {
-        TableEntry::Kv(table) => (*table).clone(),
-        _ => panic!("expected a storage-backed table {database}.{name}"),
-    }
-}
+use crate::support::foreign_keys;
 
 // --- TestForeignKey (pkg/ddl/foreign_key_test.go:110) ---
 //

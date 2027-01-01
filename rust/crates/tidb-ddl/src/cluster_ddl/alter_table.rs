@@ -17,7 +17,7 @@
 //! [`super::column`], [`super::engine_attribute`] and [`super::ttl`].
 
 use tidb_autoid::AllocatorType;
-use super::executor_alter::{Executor, ExecutorResult};
+use super::executor_alter::{StatementRun, ExecutorResult};
 use super::table::{is_column_affected_by_charset_conversion, verify_no_overflow_shard_bits};
 use super::*;
 use crate::executor::ExecutorStore;
@@ -41,7 +41,7 @@ fn involve_placement_policy(job: &mut Job, policy: Option<&GoShared<tidb_model::
     ]);
 }
 
-impl<E: ExecutorStore> Executor<'_, E> {
+impl<E: ExecutorStore> StatementRun<'_, E> {
     /// Go `executor.AlterTableEngineAttribute`.
     pub(super) fn alter_table_engine_attribute(
         &mut self,

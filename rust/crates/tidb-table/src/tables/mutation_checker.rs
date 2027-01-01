@@ -36,7 +36,8 @@ impl<'a> IndexById<'a> {
 
 use tidb_charset::Collation;
 use tidb_datatype::{Datum, SessionTimeZone};
-use tidb_kv::storage::{StagingHandle, TableStorage};
+use tidb_kv::storage::{TableStorage};
+use tidb_kv::StagingHandle;
 use tidb_kv::Key;
 use tidb_tablecodec::table_key::{decode_index_id, decode_row_key, decode_table_id};
 use tidb_tablecodec::{
@@ -80,7 +81,7 @@ impl TableCommon {
         if store.is_pipelined() {
             return Ok(());
         }
-        if sh.0 == 0 {
+        if sh == StagingHandle::INVALID {
             // A backend that stages nothing.
             return Ok(());
         }

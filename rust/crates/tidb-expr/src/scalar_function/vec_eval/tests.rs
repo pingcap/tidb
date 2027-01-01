@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
+use crate::testutil::new_function_with_mock_ctx;
 use super::*;
 use crate::{column::Column as ExprColumn, NoColumns};
 use tidb_datatype::FieldTypeFlags;
@@ -393,17 +394,11 @@ fn sample(field: &FieldType, i: usize) -> Datum {
 }
 
 fn agreement(name: &str, fields: &[FieldType]) {
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        name,
-        FieldType::new(FieldTypeCode::LongLong),
-        fields
-            .iter()
-            .enumerate()
-            .map(|(i, ft)| column(i as i64, ft))
-            .collect(),
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx(name, fields
+        .iter()
+        .enumerate()
+        .map(|(i, ft)| column(i as i64, ft))
+        .collect());
     let Expression::ScalarFunction(function) = &expression else {
         panic!("unfolded signature");
     };
@@ -557,27 +552,7 @@ fn test_vectorized_builtin_control_func_generated() {
 #[test]
 fn vectorized_control_fallback_preserves_go_warnings_and_partial_rows() {
     use crate::{EvalErrorSql, builtin::ColumnsBuildContext};
-    use std::cell::RefCell;
 
-    #[derive(Default)]
-    struct Warnings(RefCell<Vec<(u16, String)>>);
-    impl Columns for Warnings {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-
-        fn warning_count(&self) -> usize {
-            self.0.borrow().len()
-        }
-
-        fn truncate_warnings(&self, bookmark: usize) {
-            self.0.borrow_mut().truncate(bookmark);
-        }
-    }
 
     let integer = FieldType::new(FieldTypeCode::LongLong);
     let text = text_field();
@@ -593,7 +568,7 @@ fn vectorized_control_fallback_preserves_go_warnings_and_partial_rows() {
             ("hidden-error", false),
             ("selected-error", true),
         ] {
-            let ctx = Warnings::default();
+            let ctx = tidb_expropt::mock::Context::default();
             let mut input = Chunk::new_chunk_with_capacity(&fields, 4);
             for (first, value, text, negated) in [
                 (Some(1), 10, "ignored", i64::MIN),
@@ -646,7 +621,7 @@ fn vectorized_control_fallback_preserves_go_warnings_and_partial_rows() {
                 "warning" => {
                     status.unwrap();
                     assert_eq!(
-                        *ctx.0.borrow(),
+                        *ctx.warnings.borrow(),
                         [
                             (
                                 1292,
@@ -680,7 +655,7 @@ fn vectorized_control_fallback_preserves_go_warnings_and_partial_rows() {
                 }
             };
             if mode != "warning" {
-                assert!(ctx.0.borrow().is_empty(), "{name} {mode}");
+                assert!(ctx.warnings.borrow().is_empty(), "{name} {mode}");
             }
             for (row, (bits, is_null)) in expected.into_iter().enumerate() {
                 assert_eq!(result.get_int64(row), bits, "{name} {mode} row {row}");
@@ -722,26 +697,8 @@ fn test_vectorized_builtin_op_func() {
 
 #[test]
 fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
+    use tidb_expropt::mock::Context;
     use crate::{Level, EvalErrorSql, builtin::ColumnsBuildContext};
-    use std::cell::RefCell;
-
-    struct CastContext {
-        level: Level,
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-    impl Columns for CastContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn truncate_level(&self) -> Level {
-            self.level
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-    }
 
     let integer = FieldType::new(FieldTypeCode::LongLong);
     let real = FieldType::new(FieldTypeCode::Double);
@@ -769,10 +726,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
             "constant +Inf overflows bigint"
         };
         for level in [Level::Error, Level::Warn] {
-            let ctx = CastContext {
-                level,
-                warnings: RefCell::default(),
-            };
+            let ctx = Context::new(level);
             let expression = crate::builtin_cast::build_cast_function(
                 &ColumnsBuildContext(&ctx),
                 column(0, &source),
@@ -1012,18 +966,7 @@ fn test_vectorized_builtin_string_func() {
 
 #[test]
 fn vectorized_format_matches_go_signs_rounding_and_locale_warnings() {
-    #[derive(Default)]
-    struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
-    impl Columns for Warnings {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-
+    use tidb_expropt::mock::Context;
     let real = FieldType::new(FieldTypeCode::Double);
     let integer = FieldType::new(FieldTypeCode::LongLong);
     let text = FieldType::new(FieldTypeCode::VarString)
@@ -1056,7 +999,7 @@ fn vectorized_format_matches_go_signs_rounding_and_locale_warnings() {
         }
     }
     input.set_sel(Some(vec![4, 0, 2, 1, 3, 0]));
-    let context = Warnings::default();
+    let context = Context::default();
     let mut result = Column::default();
     eval_into(&expression, EvalType::String, &context, &input, &mut result).unwrap();
     assert!(result.is_null(0));
@@ -1066,7 +1009,7 @@ fn vectorized_format_matches_go_signs_rounding_and_locale_warnings() {
     {
         assert_eq!(result.get_raw(row + 1).as_ref(), expected.as_bytes());
     }
-    assert_eq!(*context.0.borrow(), [(1649, "Unknown locale: 'NULL'".to_owned())]);
+    assert_eq!(*context.warnings.borrow(), [(1649, "Unknown locale: 'NULL'".to_owned())]);
 }
 
 #[test]
@@ -1075,17 +1018,11 @@ fn vectorized_json_contains_path_short_circuits_in_source_order() {
     let text = FieldType::new(FieldTypeCode::VarString)
         .with_collation(tidb_charset::Collation::Utf8Mb4Bin);
     let fields = [json, text.clone(), text.clone(), text];
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        "json_contains_path",
-        FieldType::new(FieldTypeCode::LongLong),
-        fields
-            .iter()
-            .enumerate()
-            .map(|(i, field)| column(i as i64, field))
-            .collect(),
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx("json_contains_path", fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| column(i as i64, field))
+        .collect());
     let mut input = Chunk::new_chunk_with_capacity(&fields, 5);
     let json = tidb_datatype::BinaryJSON::parse(r#"{"a":[1,2],"z":"unrelated"}"#).unwrap();
     let mut payload = json.value().to_vec();
@@ -1150,12 +1087,7 @@ fn literal_json_contains_path_reports_only_reached_path_errors() {
         ("ALL", "$.missing", Some(0)),
         ("ALL", "$.n", None),
     ] {
-        let expr = crate::new_function::new_function_base(
-            &NoColumns,
-            "json_contains_path",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![column(0, &json), literal(mode), literal(first), literal("$[")],
-        ).unwrap();
+        let expr = new_function_with_mock_ctx("json_contains_path", vec![column(0, &json), literal(mode), literal(first), literal("$[")]);
         assert_eq!(expr.eval(&NoColumns, input.get_row(0)).unwrap(), Datum::Null);
         let scalar = expr.eval(&NoColumns, input.get_row(1));
         let mut result = Column::default();
@@ -1214,13 +1146,7 @@ fn vectorized_json_length_merges_nulls_before_a_path_error() {
     let doc = FieldType::new(FieldTypeCode::Json);
     let text = FieldType::new(FieldTypeCode::VarString)
         .with_collation(tidb_charset::Collation::Utf8Mb4Bin);
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        "json_length",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![column(0, &doc), column(1, &text)],
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx("json_length", vec![column(0, &doc), column(1, &text)]);
     let mut input = Chunk::new_chunk_with_capacity(&[doc, text], 5);
     let value = tidb_datatype::BinaryJSON::parse(r#"{"a":[1,2],"z":"unrelated"}"#).unwrap();
     let mut payload = value.value().to_vec();
@@ -1465,12 +1391,7 @@ fn vectorized_json_depth_reads_structure_without_validating_text() {
     use tidb_datatype::{BinaryJSON, JSON_TYPE_CODE_STRING};
 
     let field = FieldType::new(FieldTypeCode::Json);
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        "json_depth",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![column(0, &field)],
-    ).unwrap();
+    let expression = new_function_with_mock_ctx("json_depth", vec![column(0, &field)]);
     let string = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, [1, 0xff]);
     let array = BinaryJSON::parse(r#"[["a"]]"#).unwrap();
     let mut bytes = array.value().to_vec();
@@ -1673,38 +1594,9 @@ fn test_vectorized_builtin_encryption_func() {
 
 #[test]
 fn vectorized_calendar_parts_match_go_zero_date_rules() {
-    use crate::{Level, EvalErrorSql};
-    use std::cell::RefCell;
-    use tidb_datatype::{CoreTime, DateModes, Time, TimeType};
+    use crate::EvalErrorSql;
+    use tidb_datatype::{CoreTime, Time, TimeType};
 
-    #[derive(Default)]
-    struct CalendarContext {
-        no_zero_dates: bool,
-        strict: bool,
-        warnings: RefCell<Vec<(u16, String)>>,
-    }
-    impl Columns for CalendarContext {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn date_modes(&self) -> DateModes {
-            DateModes {
-                no_zero_date: self.no_zero_dates,
-                no_zero_in_date: self.no_zero_dates,
-                ..DateModes::default()
-            }
-        }
-        fn truncate_level(&self) -> Level {
-            if self.strict {
-                Level::Error
-            } else {
-                Level::Warn
-            }
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.warnings.borrow_mut().push((code, message.to_owned()));
-        }
-    }
 
     let mut field = FieldType::new(FieldTypeCode::Datetime);
     field.set_decimal(6);
@@ -1762,7 +1654,7 @@ fn vectorized_calendar_parts_match_go_zero_date_rules() {
         (1292, format!("Incorrect datetime value: '{time}'"))
     };
     for (name, expected, warned) in cases {
-        let ctx = CalendarContext::default();
+        let ctx = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes::default());
         let expression = crate::new_function::new_function_base(
             &ctx,
             name,
@@ -1795,10 +1687,11 @@ fn vectorized_calendar_parts_match_go_zero_date_rules() {
             ["2024-02-29", "", "0000-01-31", "", "", "", "2019-02-28"],
         ),
     ] {
-        let ctx = CalendarContext {
-            no_zero_dates: true,
-            ..CalendarContext::default()
-        };
+        let ctx = tidb_expropt::mock::Context::default().with_date_modes(tidb_datatype::DateModes {
+        no_zero_date: true,
+        no_zero_in_date: true,
+        ..tidb_datatype::DateModes::default()
+    });
         let expression = crate::new_function::new_function_base(
             &ctx,
             name,
@@ -1821,11 +1714,11 @@ fn vectorized_calendar_parts_match_go_zero_date_rules() {
         );
     }
 
-    let ctx = CalendarContext {
-        no_zero_dates: true,
-        strict: true,
-        ..CalendarContext::default()
-    };
+    let ctx = tidb_expropt::mock::Context::new(crate::Level::Error).with_date_modes(tidb_datatype::DateModes {
+        no_zero_date: true,
+        no_zero_in_date: true,
+        ..tidb_datatype::DateModes::default()
+    });
     let expression = crate::new_function::new_function_base(
         &ctx,
         "dayofweek",
@@ -1864,13 +1757,7 @@ fn vectorized_duration_parts_keep_go_microseconds_at_time_boundary() {
         ("microsecond", [999_999, 234_567, 999_999]),
         ("time_to_sec", [-3_020_399, -1, 3_020_399]),
     ] {
-        let expression = crate::new_function::new_function_base(
-            &NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![column(0, &field)],
-        )
-        .unwrap();
+        let expression = new_function_with_mock_ctx(name, vec![column(0, &field)]);
         let mut result = Column::default();
         eval_into(&expression, EvalType::Int, &NoColumns, &input, &mut result).unwrap();
         for (row, want) in values.into_iter().enumerate() {
@@ -1955,17 +1842,6 @@ fn test_vectorized_builtin_other_func() {
 #[test]
 fn test_vectorized_builtin_date_arithmetic() {
     use crate::constant::Constant;
-    // Go's test context has a statement timestamp: a DURATION date with a
-    // non-clock unit converts through it (`Duration.ConvertToTime`).
-    struct StmtClock;
-    impl Columns for StmtClock {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn now(&self) -> Option<(i64, u32, i32)> {
-            Some((1_700_000_000, 123_456_000, 0))
-        }
-    }
     let dates = [
         FieldTypeCode::Date,
         FieldTypeCode::Datetime,
@@ -2016,7 +1892,7 @@ fn test_vectorized_builtin_date_arithmetic() {
                     eval_into(
                         &expression,
                         result_field.eval_type(),
-                        &StmtClock,
+                        &tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 123_456_000, 0),
                         &input,
                         &mut result,
                     )
@@ -2024,7 +1900,7 @@ fn test_vectorized_builtin_date_arithmetic() {
                     for row in 0..input.num_rows() {
                         assert_eq!(
                             go_vec(value(&result, row, result_field.eval_type(), Some(result_field))),
-                            go_vec(expression.eval(&StmtClock, input.get_row(row)).unwrap()),
+                            go_vec(expression.eval(&tidb_expropt::mock::Context::default().with_current_time(1_700_000_000, 123_456_000, 0), input.get_row(row)).unwrap()),
                             "{name} {date_code:?} {amount_code:?} {unit} row {row}"
                         );
                     }
@@ -2164,20 +2040,14 @@ fn test_vectorized_builtin_info_benchmark() {
 fn test_vectorized_builtin_ilike_func() {
     use crate::constant::Constant;
     let string = types().remove(3);
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        "ilike",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![
-            column(0, &string),
-            column(1, &string),
-            Expression::Constant(Constant::new(
-                Datum::Int(i64::from(b'\\')),
-                FieldType::new(FieldTypeCode::LongLong),
-            )),
-        ],
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx("ilike", vec![
+        column(0, &string),
+        column(1, &string),
+        Expression::Constant(Constant::new(
+            Datum::Int(i64::from(b'\\')),
+            FieldType::new(FieldTypeCode::LongLong),
+        )),
+    ]);
     let mut input = Chunk::new_chunk_with_capacity(&[string.clone(), string], 4);
     for (text, pattern) in [
         ("ABC", "a%"),
@@ -2219,13 +2089,7 @@ fn vectorized_string_integer_reads_mutably_shared_cells() {
         ("ascii", 0xf0),
         ("ord", 0xf09f8cbf),
     ] {
-        let expression = crate::new_function::new_function_base(
-            &NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![column(0, &string)],
-        )
-        .unwrap();
+        let expression = new_function_with_mock_ctx(name, vec![column(0, &string)]);
         eval_into(&expression, EvalType::Int, &NoColumns, &input, &mut result).unwrap();
         assert_eq!(result.get_int64(0), expected, "{name}");
         assert!(result.is_null(1), "{name}");
@@ -2424,45 +2288,10 @@ fn vectorized_translate_maps_literal_and_row_runes_in_selection_order() {
     }
 }
 
-struct PacketLimitContext {
-    limit: u64,
-    warnings: std::cell::RefCell<Vec<(u16, String)>>,
-}
-
-impl PacketLimitContext {
-    fn new(limit: u64) -> Self {
-        Self {
-            limit,
-            warnings: Default::default(),
-        }
-    }
-
-    fn warning_codes(self) -> Vec<u16> {
-        self.warnings
-            .into_inner()
-            .into_iter()
-            .map(|(code, _)| code)
-            .collect()
-    }
-}
-
-impl Columns for PacketLimitContext {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn max_allowed_packet(&self) -> u64 {
-        self.limit
-    }
-
-    fn append_warning(&self, code: u16, message: &str) {
-        self.warnings.borrow_mut().push((code, message.to_owned()));
-    }
-}
 
 #[test]
 fn vectorized_insert_preserves_noops_and_checks_only_edited_bytes() {
-    let ctx = PacketLimitContext::new(8);
+    let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(8);
     let text = types().remove(3);
     let integer = FieldType::new(FieldTypeCode::LongLong);
     let fields = [text.clone(), integer.clone(), integer, text.clone()];
@@ -2496,7 +2325,7 @@ fn vectorized_insert_preserves_noops_and_checks_only_edited_bytes() {
     .unwrap();
     let mut result = Column::default();
     eval_into(&expression, EvalType::String, &ctx, &input, &mut result).unwrap();
-    assert_eq!(ctx.warning_codes(), [1301]);
+    assert_eq!(ctx.codes(), [1301]);
     assert!(result.is_null(0));
     assert_eq!(result.get_raw(1), b"\xc3\xa9\xe2\x82");
     assert_eq!(result.get_raw(2), b"a\xef\xbf\xbd\xef\xbf\xbd\xff");
@@ -2538,7 +2367,7 @@ fn vectorized_pad_matches_go_packet_order_and_malformed_utf8() {
         }
         input.set_sel(Some(vec![4, 2, 1, 0, 5, 3, 0, 6]));
         for op in ["lpad", "rpad"] {
-            let ctx = PacketLimitContext::new(1 << 26);
+            let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(1 << 26);
             let expression = crate::new_function::new_function_base(
                 &ctx,
                 op,
@@ -2554,7 +2383,7 @@ fn vectorized_pad_matches_go_packet_order_and_malformed_utf8() {
             eval_into(&expression, EvalType::String, &ctx, &input, &mut result).unwrap();
             let binary = pad.is_binary_string();
             assert_eq!(
-                ctx.warning_codes(),
+                ctx.codes(),
                 if binary { vec![1301, 1301] } else { vec![1301] }
             );
             assert_eq!(result.is_null(0), !binary);
@@ -2585,7 +2414,7 @@ fn vectorized_pad_matches_go_packet_order_and_malformed_utf8() {
 
 #[test]
 fn vectorized_space_checks_packet_limit_for_each_selected_row() {
-    let ctx = PacketLimitContext::new(6);
+    let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(6);
     let integer = FieldType::new(FieldTypeCode::LongLong);
     let mut input = Chunk::new_chunk_with_capacity(std::slice::from_ref(&integer), 4);
     input.append_int64(0, -1);
@@ -2609,12 +2438,12 @@ fn vectorized_space_checks_packet_limit_for_each_selected_row() {
         assert!(!result.is_null(row));
         assert_eq!(result.get_bytes(row).as_ref(), expected.as_bytes());
     }
-    assert_eq!(ctx.warning_codes(), [1301, 1301]);
+    assert_eq!(ctx.codes(), [1301, 1301]);
 }
 
 #[test]
 fn vectorized_concat_checks_packets_in_argument_order() {
-    let ctx = PacketLimitContext::new(3);
+    let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(3);
     let mut string = types().remove(3);
     string.set_flen(32);
     let repeat = crate::new_function::new_function_base(
@@ -2675,16 +2504,7 @@ fn vectorized_concat_checks_packets_in_argument_order() {
 /// retain the source's row-index condition when accounting for separators.
 #[test]
 fn test_vectorized_concat_ws_packet_accounting() {
-    struct PacketLimit;
-    impl Columns for PacketLimit {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn max_allowed_packet(&self) -> u64 {
-            3
-        }
-    }
-    let ctx = PacketLimit;
+    let ctx = tidb_expropt::mock::Context::default().with_max_allowed_packet(3);
     let string = types().remove(3);
     let fields = vec![string.clone(); 3];
     let expression = crate::new_function::new_function_base(
@@ -2893,26 +2713,20 @@ fn vectorized_clock_nulls_and_snapshot_follow_go() {
 /// Go `testVectorizedBuiltinFunc`: deterministic source-case generators,
 /// complete columns, duplicate/reordered selection, and empty input.
 fn agreement_rows(name: &str, fields: &[FieldType], rows: &[Vec<Datum>]) {
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        name,
-        FieldType::new(FieldTypeCode::LongLong),
-        fields
-            .iter()
-            .enumerate()
-            .map(|(i, field)| {
-                if matches!(name, "extract" | "timestampadd") && i == 0 {
-                    Expression::Constant(crate::constant::Constant::new(
-                        rows[0][i].clone(),
-                        field.clone(),
-                    ))
-                } else {
-                    column(i as i64, field)
-                }
-            })
-            .collect(),
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx(name, fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            if matches!(name, "extract" | "timestampadd") && i == 0 {
+                Expression::Constant(crate::constant::Constant::new(
+                    rows[0][i].clone(),
+                    field.clone(),
+                ))
+            } else {
+                column(i as i64, field)
+            }
+        })
+        .collect());
     assert!(crate::chunk_executor::vectorized(&expression), "{name}");
     let field = expression.static_type().unwrap();
     let mut input = Chunk::new_chunk_with_capacity(fields, 128);
@@ -3036,13 +2850,7 @@ fn test_vectorized_builtin_json_func_paths() {
 #[test]
 fn test_in_decimal() {
     let decimal = FieldType::new(FieldTypeCode::NewDecimal);
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        "in",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![column(0, &decimal), column(1, &decimal)],
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx("in", vec![column(0, &decimal), column(1, &decimal)]);
     let mut input = Chunk::new_chunk_with_capacity(&[decimal.clone(), decimal], 1024);
     for i in 0..1024 {
         let text = format!("{}.{}", i % 1000, i * 1973 + 1);
@@ -3063,21 +2871,9 @@ fn test_in_decimal() {
 /// Go `TestGetParamVec`: typed indices, string conversion and out-of-range error.
 #[test]
 fn test_get_param_vec() {
-    struct Params;
-    impl Columns for Params {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn get_param_value(&self, index: usize) -> Result<Datum, EvalError> {
-            [Datum::Int(123), Datum::new_string_datum("abc")]
-                .get(index)
-                .cloned()
-                .ok_or(EvalError::ParamIndexExceedParamCounts)
-        }
-    }
     let int = FieldType::new(FieldTypeCode::LongLong);
     let expression = crate::new_function::new_function_base(
-        &Params,
+        &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(123), Datum::new_string_datum("abc")]),
         "getparam",
         int.clone(),
         vec![column(0, &int)],
@@ -3087,11 +2883,11 @@ fn test_get_param_vec() {
     input.append_datum(0, &Datum::Int(0));
     input.append_datum(0, &Datum::Int(1));
     let mut result = Column::default();
-    eval_into(&expression, EvalType::String, &Params, &input, &mut result).unwrap();
+    eval_into(&expression, EvalType::String, &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(123), Datum::new_string_datum("abc")]), &input, &mut result).unwrap();
     assert_eq!(result.get_bytes(0).as_ref(), b"123");
     assert_eq!(result.get_bytes(1).as_ref(), b"abc");
     input.append_datum(0, &Datum::Int(2));
-    assert!(eval_into(&expression, EvalType::String, &Params, &input, &mut result).is_err());
+    assert!(eval_into(&expression, EvalType::String, &tidb_expropt::mock::Context::default().with_param_list(vec![Datum::Int(123), Datum::new_string_datum("abc")]), &input, &mut result).is_err());
 }
 
 /// Go `TestVectorizedBuiltinStringFunc2`: multibyte/binary signatures,
@@ -3347,36 +3143,24 @@ fn test_vectorized_builtin_time_func_formats_and_arithmetic() {
 #[test]
 fn extract_from_string_keeps_go_non_vectorized_signature() {
     let string = types().remove(3);
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        "extract",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![
-            Expression::Constant(crate::constant::Constant::new(
-                Datum::new_string_datum("DAY_SECOND"),
-                string.clone(),
-            )),
-            column(1, &string),
-        ],
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx("extract", vec![
+        Expression::Constant(crate::constant::Constant::new(
+            Datum::new_string_datum("DAY_SECOND"),
+            string.clone(),
+        )),
+        column(1, &string),
+    ]);
     assert!(!crate::chunk_executor::vectorized(&expression));
 }
 
 /// Runs `name` over `rows` (one column per field) through its Go vector
 /// kernel, answering the result column's cells.
 fn vec_cells(name: &str, fields: &[FieldType], rows: &[Vec<Datum>]) -> (Expression, Vec<Datum>) {
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        name,
-        FieldType::new(FieldTypeCode::LongLong),
-        fields
-            .iter()
-            .enumerate()
-            .map(|(i, ft)| column(i as i64, ft))
-            .collect(),
-    )
-    .unwrap();
+    let expression = new_function_with_mock_ctx(name, fields
+        .iter()
+        .enumerate()
+        .map(|(i, ft)| column(i as i64, ft))
+        .collect());
     let Expression::ScalarFunction(function) = &expression else {
         panic!("unfolded signature");
     };
@@ -3558,25 +3342,11 @@ fn week_vector_kernels_compute_on_an_invalid_zero_date() {
 /// naming the parsed TIME (1292, `ErrWrongValue`) in `vecEvalTime`.
 #[test]
 fn str_to_date_vector_kernel_names_the_parsed_time() {
-    struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
-    impl crate::Columns for Warnings {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
-    let expression = crate::new_function::new_function_base(
-        &NoColumns,
-        "str_to_date",
-        FieldType::new(FieldTypeCode::LongLong),
-        vec![
-            column(0, &text_field()),
-            Expression::Constant(crate::constant::Constant::new(Datum::new_string_datum("%Y"), text_field())),
-        ],
-    )
-    .unwrap();
+    use tidb_expropt::mock::Context;
+    let expression = new_function_with_mock_ctx("str_to_date", vec![
+        column(0, &text_field()),
+        Expression::Constant(crate::constant::Constant::new(Datum::new_string_datum("%Y"), text_field())),
+    ]);
     let Expression::ScalarFunction(function) = &expression else {
         panic!("unfolded signature");
     };
@@ -3585,19 +3355,19 @@ fn str_to_date_vector_kernel_names_the_parsed_time() {
     let mut input = Chunk::new_chunk_with_capacity(&[text_field()], 1);
     input.append_datum(0, &Datum::new_string_datum("2020"));
 
-    let vector = Warnings(Default::default());
+    let vector = Context::default();
     let mut result = Column::default();
     eval_into(&expression, field.eval_type(), &vector, &input, &mut result).unwrap();
     assert!(result.is_null(0));
     assert_eq!(
-        *vector.0.borrow(),
+        *vector.warnings.borrow(),
         [(1292, "Incorrect datetime value: '2020-00-00 00:00:00'".to_owned())]
     );
 
-    let row = Warnings(Default::default());
+    let row = Context::default();
     assert_eq!(expression.eval(&row, input.get_row(0)).unwrap(), Datum::Null);
     assert_eq!(
-        *row.0.borrow(),
+        *row.warnings.borrow(),
         [(1411, "Incorrect datetime value: '2020' for function str_to_date".to_owned())]
     );
 }
@@ -3608,15 +3378,7 @@ fn str_to_date_vector_kernel_names_the_parsed_time() {
 /// probe with `tidb_enable_vectorized_expression` on and off).
 #[test]
 fn cast_string_as_time_vector_kernel_warns_where_the_row_form_fails() {
-    struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
-    impl crate::Columns for Warnings {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
+    use tidb_expropt::mock::Context;
     let target = datetime_field();
     let expression = crate::builtin_cast::build_cast_function_with_check(
         &crate::builtin::ColumnsBuildContext(&NoColumns),
@@ -3629,21 +3391,21 @@ fn cast_string_as_time_vector_kernel_warns_where_the_row_form_fails() {
     let mut input = Chunk::new_chunk_with_capacity(&[text_field()], 1);
     input.append_datum(0, &Datum::new_string_datum("2020-01-0a"));
 
-    let vector = Warnings(Default::default());
+    let vector = Context::default();
     let mut result = Column::default();
     eval_into(&expression, EvalType::Datetime, &vector, &input, &mut result).unwrap();
     assert!(result.is_null(0));
     assert_eq!(
-        *vector.0.borrow(),
+        *vector.warnings.borrow(),
         [(8034, "Incorrect datetime value: '2020-01-0a'".to_owned())]
     );
 
-    let row = Warnings(Default::default());
+    let row = Context::default();
     assert_eq!(
         expression.eval(&row, input.get_row(0)),
         Err(EvalError::Raw("strconv.Atoi: parsing \"0a\": invalid syntax".to_owned()))
     );
-    assert!(row.0.borrow().is_empty());
+    assert!(row.warnings.borrow().is_empty());
 }
 
 /// Go `builtinCastJSONAsDurationSig`: a JSON value of no temporal or string
@@ -3651,15 +3413,7 @@ fn cast_string_as_time_vector_kernel_warns_where_the_row_form_fails() {
 /// `vecEvalDuration` and `Truncated incorrect TIME value` in `evalDuration`.
 #[test]
 fn cast_json_as_duration_vector_kernel_names_the_type_in_lowercase() {
-    struct Warnings(std::cell::RefCell<Vec<(u16, String)>>);
-    impl crate::Columns for Warnings {
-        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-            None
-        }
-        fn append_warning(&self, code: u16, message: &str) {
-            self.0.borrow_mut().push((code, message.to_owned()));
-        }
-    }
+    use tidb_expropt::mock::Context;
     let json = FieldType::new(FieldTypeCode::Json);
     let mut target = FieldType::new(FieldTypeCode::Duration);
     target.set_decimal(0);
@@ -3674,14 +3428,14 @@ fn cast_json_as_duration_vector_kernel_names_the_type_in_lowercase() {
     let mut input = Chunk::new_chunk_with_capacity(&[json], 1);
     input.append_datum(0, &Datum::Json(tidb_datatype::BinaryJSON::parse("[1]").unwrap()));
 
-    let vector = Warnings(Default::default());
+    let vector = Context::default();
     let mut result = Column::default();
     eval_into(&expression, EvalType::Duration, &vector, &input, &mut result).unwrap();
     assert!(result.is_null(0));
-    let messages = |w: &Warnings| w.0.borrow().iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+    let messages = |w: &Context| w.warnings.borrow().iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
     assert_eq!(messages(&vector), ["Truncated incorrect time value: '[1]'"]);
 
-    let row = Warnings(Default::default());
+    let row = Context::default();
     assert_eq!(expression.eval(&row, input.get_row(0)).unwrap(), Datum::Null);
     assert_eq!(messages(&row), ["Truncated incorrect TIME value: '[1]'"]);
 }

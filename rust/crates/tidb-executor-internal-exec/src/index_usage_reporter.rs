@@ -14,12 +14,11 @@
 
 //! Go `pkg/executor/internal/exec/indexusage.go`.
 
+use crate::BaseExecutorV2;
 use std::sync::Arc;
 
 use tikv_client::CmdType;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
-use tidb_expr::schema::Schema;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_stats_handle_usage_indexusage::{new_sample, StmtIndexUsageCollector};
 
@@ -85,32 +84,6 @@ impl<'a> IndexUsageReporter<'a> {
             index_id,
             new_sample(0, kv_requests, accessed_rows, table_rows),
         );
-    }
-
-    /// Go `ReportPointGetIndexUsageForHandle`.
-    pub fn report_point_get_index_usage_for_handle(
-        &self,
-        table: &TableCommon,
-        stats: Option<&SharedUsedStatsInfo>,
-        kv_requests: u64,
-        rows: u64,
-    ) {
-        let Some(index_id) = get_cluster_index_id(table) else {
-            return;
-        };
-        self.report_point_for_table(table, stats, index_id, kv_requests, rows);
-    }
-
-    /// Resolves Go's logical table identity without retaining the table.
-    pub fn report_point_for_table(
-        &self,
-        table: &TableCommon,
-        stats: Option<&SharedUsedStatsInfo>,
-        index_id: i64,
-        kv_requests: u64,
-        rows: u64,
-    ) {
-        self.report_point_get_index_usage(table.table_id(), stats, index_id, kv_requests, rows);
     }
 
     /// Go `ReportPointGetIndexUsage`: reporting owns IDs and counters, not
@@ -186,12 +159,14 @@ pub struct PointIndexUsageRecreate {
 /// Go point readers report from `Close` after reading SnapshotRuntimeStats.
 pub struct PointIndexUsageExec {
     child: Box<dyn Executor>,
-    table: std::sync::Arc<TableCommon>,
+    logical_table_id: i64,
     /// The statement's store the point read went through (Go's snapshot);
     /// `None` while the executor is kept between executions.
     store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     stats: Option<SharedUsedStatsInfo>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
+    /// The index read, a handle read's being `getClusterIndexID` as in Go
+    /// `ReportPointGetIndexUsageForHandle`; `None` reports nothing.
     index_id: Option<i64>,
     command: CmdType,
     snapshot_stats: Option<PointSnapshotStats>,
@@ -207,7 +182,7 @@ impl PointIndexUsageExec {
     /// Wraps a point executor so it reports its index usage when it closes.
     pub fn new(
         child: Box<dyn Executor>,
-        table: std::sync::Arc<TableCommon>,
+        table: &TableCommon,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         stats: Option<SharedUsedStatsInfo>,
         collector: Option<Arc<StmtIndexUsageCollector>>,
@@ -217,11 +192,11 @@ impl PointIndexUsageExec {
     ) -> Self {
         Self {
             child,
-            table,
+            logical_table_id: table.table_id(),
             store: Some(store),
             stats,
             collector,
-            index_id,
+            index_id: index_id.or_else(|| get_cluster_index_id(table)),
             command,
             snapshot_stats,
             snapshot_stats_released: false,
@@ -249,21 +224,14 @@ impl PointIndexUsageExec {
                 }
             }
         };
-        let reporter = IndexUsageReporter::new(self.collector.as_ref(), None);
-        match self.index_id {
-            Some(index_id) => reporter.report_point_for_table(
-                &self.table,
+        if let Some(index_id) = self.index_id {
+            IndexUsageReporter::new(self.collector.as_ref(), None).report_point_get_index_usage(
+                self.logical_table_id,
                 self.stats.as_ref(),
                 index_id,
                 kv_requests,
                 self.rows,
-            ),
-            None => reporter.report_point_get_index_usage_for_handle(
-                &self.table,
-                self.stats.as_ref(),
-                kv_requests,
-                self.rows,
-            ),
+            );
         }
     }
 }
@@ -337,24 +305,8 @@ impl Executor for PointIndexUsageExec {
         result
     }
 
-    fn schema(&self) -> &Schema {
-        self.child.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.child.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.child.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.child.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.child.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.child.base()
     }
 }
 
@@ -431,30 +383,15 @@ impl Executor for CopIndexUsageExec {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.child.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.child.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.child.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.child.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.child.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.child.base()
     }
 
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_expr::schema::Schema;
     use std::sync::Arc;
     use tidb_goruntime::sync::Mutex;
 
@@ -463,7 +400,7 @@ mod tests {
     use super::*;
 
     struct CountedScanExecutor {
-        meta: crate::ExecutorMeta,
+        meta: crate::BaseExecutorV2,
     }
 
     impl Executor for CountedScanExecutor {
@@ -479,24 +416,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
 
         fn index_usage_plan_id(&self) -> Option<i64> {
@@ -550,7 +471,7 @@ mod tests {
         let real = stats_with_count(100, false);
         let pseudo = stats_with_count(100, true);
 
-        reporter.report_point_for_table(&TableCommon::new(1, vec![]), Some(&real), 2, 1, 2024);
+        reporter.report_point_get_index_usage(1, Some(&real), 2, 1, 2024);
         reporter.report_cop_index_usage(1, 2, Some(&real), 10);
         reporter.report_cop_index_usage(1, 2, Some(&pseudo), 10);
         // A plan the statement recorded no cop task for reports nothing.
@@ -568,7 +489,7 @@ mod tests {
     fn cop_executor_reports_its_scan_plans_statement_counts_on_close() {
         let (global, session, statement) = collectors();
         let scan = CountedScanExecutor {
-            meta: crate::ExecutorMeta::new(Schema::default(), 0, 1, 1),
+            meta: crate::BaseExecutorV2::new(Schema::default(), 0, 1, 1),
         };
         let mut reporter = CopIndexUsageExec::new(
             Box::new(scan),
@@ -610,7 +531,7 @@ mod tests {
     fn point_get_without_real_stats_uses_smallest_nonzero_bucket() {
         let (global, session, statement) = collectors();
         let reporter = IndexUsageReporter::new(Some(&statement), None);
-        reporter.report_point_for_table(&TableCommon::new(1, vec![]), None, 2, 1, 1);
+        reporter.report_point_get_index_usage(1, None, 2, 1, 1);
         session.lock().expect("session collector").flush();
         global.close();
 
@@ -636,9 +557,10 @@ mod tests {
         let mut table = TableCommon::new(1, vec![handle_column()]);
         table.set_common_handle_offsets(vec![0]);
 
-        reporter.report_point_get_index_usage_for_handle(
-            &table,
+        reporter.report_point_get_index_usage(
+            table.table_id(),
             Some(&stats_with_count(100, false)),
+            get_cluster_index_id(&table).expect("a common handle is a clustered index"),
             1,
             1,
         );

@@ -1073,11 +1073,7 @@ fn paused_purge(table: &str, heartbeat: bool) -> PausedPurge {
     });
     let running =
         format!("select count(*) from mysql.tidb_mlog_purge_hist where MLOG_ID = {mlog_id} and PURGE_STATUS = 'running'");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while answer(&mut root, &running) != r#"RS:[["1"]]"# {
-        assert!(std::time::Instant::now() < deadline, "the purge never reached its running history row");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| answer(&mut root, &running) == r#"RS:[["1"]]"#, std::time::Duration::from_secs(10), std::time::Duration::from_millis(100), "the purge never reached its running history row");
     let job = answer(
         &mut root,
         &format!(
@@ -1191,11 +1187,7 @@ fn test_purge_materialized_view_log_running_hist_heartbeat() {
     );
     let first = answer(&mut root, &heartbeat);
     assert!(first.starts_with(r#"RS:[[""#), "{first}");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while answer(&mut root, &heartbeat) == first {
-        assert!(std::time::Instant::now() < deadline, "the heartbeat never moved");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-    }
+    tidb_goruntime::testify::eventuallyf(|| answer(&mut root, &heartbeat) != first, std::time::Duration::from_secs(10), std::time::Duration::from_millis(100), "the heartbeat never moved");
     tidb_failpoint::disable(PAUSE_PURGE);
     assert_eq!(purge.join().unwrap(), "OK");
     assert_eq!(
@@ -1248,11 +1240,7 @@ fn cancel_materialized_view_refresh_job_as_go_master() {
         let running = format!(
             "select count(*) from mysql.tidb_mview_refresh_hist where MVIEW_ID = {mview_id} and REFRESH_STATUS = 'running'"
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while answer(&mut root, &running) != r#"RS:[["1"]]"# {
-            assert!(std::time::Instant::now() < deadline, "{mode}: the refresh never reached its running history row");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
-        }
+        tidb_goruntime::testify::eventuallyf(|| answer(&mut root, &running) == r#"RS:[["1"]]"#, std::time::Duration::from_secs(10), std::time::Duration::from_millis(100), format_args!("{mode}: the refresh never reached its running history row"));
         let job = answer(
             &mut root,
             &format!(
@@ -2618,7 +2606,7 @@ fn test_materialized_view_refresh_requires_mdl() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled());
     let (_stack, mut tk) = mview_output_log_session();
     must_exec_all(&mut tk, &[
         "create table t_mdl (a int not null, b int not null)",
@@ -2681,7 +2669,7 @@ fn test_materialized_view_log_purge_requires_mdl() {
     if tidb_config_kerneltype::is_next_gen() {
         return;
     }
-    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled());
     let (_stack, mut tk) = mview_output_log_session();
     must_exec_all(&mut tk, &[
         "create table t_purge_mdl (a int not null, b int not null)",
@@ -4968,12 +4956,8 @@ fn test_materialized_view_refresh_complete_out_of_place_concurrent_child_fast() 
     let mut parent = stack.factory.open_session(session_context(2163)).unwrap();
     must_exec_all(&mut parent, &["set tidb_mview_enable = on", "use test"]);
     let parent_done = std::thread::spawn(move || answer(&mut parent, "refresh materialized view mv_source_init complete out of place"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let id_sql = "select TIDB_TABLE_ID from information_schema.tables where TABLE_SCHEMA='test' and TABLE_NAME='mv_source_init'";
-    while single_value(&mut tk, id_sql) == old_mv.to_string() {
-        assert!(std::time::Instant::now() < deadline, "the parent's cutover did not land");
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| single_value(&mut tk, id_sql) != old_mv.to_string(), std::time::Duration::from_secs(30), std::time::Duration::from_millis(10), "the parent's cutover did not land");
     release_tx.send(()).unwrap();
     let child_answer = child_done.join().unwrap();
     assert!(child_answer.starts_with("ERR"), "child FAST: {child_answer}");
@@ -5176,11 +5160,7 @@ fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refre
         let pause = pause_result_rx.recv_timeout(std::time::Duration::from_secs(15)).expect("timeout requesting ADD COLUMN pause");
         assert!(pause.contains("successful"), "{name}: {pause}");
         paused_rx.recv_timeout(std::time::Duration::from_secs(15)).expect("timeout waiting for ADD COLUMN to release its worker");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while answer(&mut tk_ctl, &format!("select is_used_lock('{lock_name}') is null")) != r#"RS:[["1"]]"# {
-            assert!(std::time::Instant::now() < deadline, "{name}: the paused job still holds {lock_name}");
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventuallyf(|| answer(&mut tk_ctl, &format!("select is_used_lock('{lock_name}') is null")) == r#"RS:[["1"]]"#, std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), format_args!("{name}: the paused job still holds {lock_name}"));
 
         // "An OOP refresh must reject intermediate output-log metadata before
         // submitting any shadow/cutover DDL that could block a resumed ADD
@@ -5409,11 +5389,7 @@ fn test_materialized_view_refresh_complete_out_of_place_purge_concurrency() {
         if stage == "resolved" {
             // "Cutover commits, then waits for this statement's old MDL. Purge
             // must fail instead of waiting for the advisory lock."
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while single_value(&mut tk, id_sql) == old_mv.to_string() {
-                assert!(std::time::Instant::now() < deadline, "the cutover did not land");
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-            }
+            tidb_goruntime::testify::eventuallyf(|| single_value(&mut tk, id_sql) != old_mv.to_string(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), "the cutover did not land");
             release.open();
             let purged = purge.join().unwrap();
             assert!(purged.starts_with("ERR 8182 "), "{stage}: {purged}");
@@ -5459,11 +5435,7 @@ fn test_materialized_view_refresh_complete_out_of_place_purge_concurrency() {
             let mut other = stack.factory.open_session(session_context(2177)).unwrap();
             assert_eq!(answer(&mut other, "use test"), "OK");
             let other = std::thread::spawn(move || answer(&mut other, "create table t_unrelated_to_purge (a int)"));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !other.is_finished() {
-                assert!(std::time::Instant::now() < deadline, "{stage}: unrelated DDL while cutover waits");
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
-            }
+            tidb_goruntime::testify::eventuallyf(|| other.is_finished(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(10), format_args!("{stage}: unrelated DDL while cutover waits"));
             assert_eq!(other.join().unwrap(), "OK");
             assert_eq!(single_value(&mut tk, id_sql), old_mv.to_string(), "{stage}");
             release.open();
@@ -6197,9 +6169,9 @@ fn test_create_materialized_view_retry_uses_build_result() {
         drop(guards);
         let job = job_id.load(Ordering::SeqCst);
         // The job is in history before its reorg row is deleted.
-        crate::testkit::eventually(&format!("{}: the build result is cleaned up", tc.name), || {
+        tidb_goruntime::testify::eventuallyf(|| {
             answer(&mut session, &format!("select count(*) from mysql.tidb_ddl_reorg where job_id = {job}")) == r#"RS:[["0"]]"#
-        });
+        }, std::time::Duration::from_secs(5), std::time::Duration::from_millis(10), format_args!("{}: the build result is cleaned up", tc.name));
         assert_eq!(builds.load(Ordering::SeqCst), 1, "{}", tc.name);
         assert!(!changed_ts.load(Ordering::SeqCst), "{}: read TSO changed between result-write attempts", tc.name);
         if tc.cancel_retry || !tc.want_err.is_empty() {
@@ -6270,4 +6242,24 @@ fn a_refresh_writes_the_min_max_of_a_text_column() {
             "{mode}"
         );
     }
+}
+
+pub(crate) fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
+    let (stack, users, mut tk) = go_master_mview_stack();
+    must_exec_all(&mut tk, &["set tidb_mview_enable = on", "use test"]);
+    (stack, users, tk)
+}
+
+pub(crate) fn user_session(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, connection_id: u64, user: &str) -> Session {
+    let mut session = stack
+        .factory
+        .open_session(super::super::node_fixture::session_context_with_identity(connection_id, log_in(users, user)))
+        .unwrap();
+    must_exec_all(&mut session, &["set tidb_mview_enable = on"]);
+    session
+}
+
+pub(crate) fn rows_of(tk: &mut Session, sql: &str) -> Vec<Vec<Option<String>>> {
+    let rows = answer(tk, sql);
+    serde_json::from_str(rows.strip_prefix("RS:").unwrap_or_else(|| panic!("{sql}: {rows}"))).unwrap()
 }

@@ -19,7 +19,7 @@ use tikv_client::RegionWithLeader;
 use crate::cop_paging::log_fields::{boolean, format_ranges, int, key_field, range_issues_field, stack, uint};
 use crate::key_ranges::KeyRanges;
 use crate::range_diagnostics::range_issues_for_key_ranges;
-use crate::region_task::RegionTaskEnvelope;
+use crate::region_task::CopTask;
 
 /// Region-cache location boundaries needed before constructing child tasks.
 ///
@@ -38,7 +38,7 @@ pub struct RegionTaskLocation {
     pub end_key: Vec<u8>,
 }
 
-impl RegionTaskEnvelope {
+impl CopTask {
     /// Validates region-location coverage for a future task builder.
     ///
     /// This is a direct translation of

@@ -56,6 +56,8 @@ use tidb_tablecodec::table_key::{
     encode_row_key, encode_row_key_with_handle, gen_table_prefix, gen_table_record_prefix,
     TableHandle,
 };
+use tidb_goruntime::sync::Mutex;
+use tidb_syssession::SessionVars;
 use tidb_ttl::cache::base::BaseCache;
 use tidb_ttl::cache::table::{
     eval_expire_time, set_mock_expire_time};
@@ -1680,92 +1682,44 @@ fn test_eval_ttl_expire_time() {
 
 /// A `sessionctx.Context` whose only scripted answer is the global
 /// `time_zone`, which is all `(*PhysicalTable).EvalExpireTime` reads.
-struct GlobalTimeZoneContext {
-    global_time_zone: &'static str,
-    killer: tidb_sqlkiller::SqlKiller,
-}
+struct GlobalTimeZoneContext(Mutex<SessionVars>);
 
 impl GlobalTimeZoneContext {
-    fn new(global_time_zone: &'static str) -> Self {
-        Self {
-            global_time_zone,
-            killer: tidb_sqlkiller::SqlKiller::default(),
-        }
+    fn new(global_time_zone: &str) -> Self {
+        let globals = tidb_variable::MockGlobalAccessor::new();
+        globals.set_global_sys_var_only("time_zone", global_time_zone.to_owned()).unwrap();
+        let mut vars = SessionVars::new();
+        vars.set_global_vars_accessor(std::sync::Arc::new(globals));
+        Self(Mutex::new(vars))
+    }
+}
+
+impl tidb_syssession::SessionVarsProvider for GlobalTimeZoneContext {
+    fn affected_rows(&self) -> u64 {
+        0
+    }
+
+    fn with_session_vars(&self, f: &mut dyn FnMut(&mut SessionVars)) -> tidb_sqlexec::Result<()> {
+        f(&mut self.0.lock().unwrap());
+        Ok(())
     }
 }
 
 impl tidb_ttl::session::SessionContext for GlobalTimeZoneContext {
-    type Store = ();
-    type InfoSchema = ();
-    type SessionVars = ();
-
-    fn get_store(&self) {}
-    fn get_latest_info_schema(&self) {}
-    fn get_txn_info_schema(&self) {}
-    fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
-        self
-    }
-    fn get_session_vars(&self) -> &Self::SessionVars {
-        &()
-    }
-
-    fn get_global_system_var(
-        &self,
-        _name: &str,
-    ) -> Result<String, tidb_ttl::session::SessionError> {
-        Ok(self.global_time_zone.to_owned())
-    }
-
-    fn swap_ttl_job_id(&self, _job_id: String) -> String {
-        String::new()
-    }
-
-    fn get_session_or_global_system_var(
-        &self,
-        _name: &str,
-    ) -> Result<String, tidb_ttl::session::SessionError> {
-        Ok(self.global_time_zone.to_owned())
-    }
-
-    fn time_zone(&self) -> Option<tidb_timeutil::SessionTimeZone> {
+    fn get_store(&self) -> tidb_ttl::session::Store {
         None
     }
-
-    fn location(&self) -> tidb_timeutil::SessionTimeZone {
-        tidb_timeutil::parse_time_zone(self.global_time_zone).unwrap()
+    fn get_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        unimplemented!()
     }
-
-    fn sql_killer(&self) -> &tidb_sqlkiller::SqlKiller {
-        &self.killer
+    fn get_txn_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        unimplemented!()
     }
-}
-
-/// The fixture's `GetSQLExecutor()`: every statement answers Go's `nil`
-/// record set.
-impl tidb_sqlexec::SqlExecutor for GlobalTimeZoneContext {
-    fn execute(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _sql: &str,
-    ) -> tidb_sqlexec::Result<Vec<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(Vec::new())
+    fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
+        &tidb_sqlexec::mock::NoRows
     }
-
-    fn execute_internal(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _sql: &str,
-        _arguments: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(None)
-    }
-
-    fn execute_stmt(
-        &self,
-        _context: &dyn tidb_sqlexec::ExecutionContext,
-        _statement: &tidb_ast::Stmt,
-    ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        Ok(None)
+    fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
+        std::sync::Arc::default()
     }
 }
 
@@ -1807,7 +1761,8 @@ fn ttl_interval_table(id: i64, interval: &str, unit: TimeUnitType) -> PhysicalTa
 fn test_table_eval_ttl_expire_time() {
     // the global timezone set to +02:00
     let tz1 = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
-    let se = TtlSession::new(GlobalTimeZoneContext::new("+02:00"), Box::new(|| {}));
+    let sctx = GlobalTimeZoneContext::new("+02:00");
+    let se = TtlSession::new(&sctx, Box::new(|| {}));
 
     // `create table test.t(a int, t datetime) ttl = `t` + interval 1 month`
     let ttl_tbl = ttl_interval_table(101, "1", TimeUnitType::Month);

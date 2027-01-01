@@ -26,6 +26,7 @@
 //! (`test.t.a/b/c`) — the plan-building steps the Go harness performs are what
 //! this evaluator cannot see, not the transforms under test.
 
+use crate::testutil::new_function_with_mock_ctx;
 use crate::column::Column;
 use crate::constant::Constant;
 use crate::expr_util::builder::RealFunctionBuilder;
@@ -50,39 +51,29 @@ fn int_const(v: i64) -> Expression {
     ))
 }
 
-/// `newFunctionWithMockCtx` shape: no inference, direct name + args.
-fn f(name: &str, args: Vec<Expression>) -> Expression {
-    crate::new_function::new_function_base(
-        &crate::NoColumns,
-        name,
-        FieldType::new(FieldTypeCode::LongLong),
-        args,
-    ).unwrap()
-}
-
 fn eq(column: &Expression, v: i64) -> Expression {
-    f("eq", vec![column.clone(), int_const(v)])
+    new_function_with_mock_ctx("eq", vec![column.clone(), int_const(v)])
 }
 
 fn gt(column: &Expression, v: i64) -> Expression {
-    f("gt", vec![column.clone(), int_const(v)])
+    new_function_with_mock_ctx("gt", vec![column.clone(), int_const(v)])
 }
 
 fn lt(column: &Expression, v: i64) -> Expression {
-    f("lt", vec![column.clone(), int_const(v)])
+    new_function_with_mock_ctx("lt", vec![column.clone(), int_const(v)])
 }
 
 /// The parser's left-associative binary chain.
 fn and(args: Vec<Expression>) -> Expression {
     args.into_iter()
-        .reduce(|left, right| f("and", vec![left, right]))
+        .reduce(|left, right| new_function_with_mock_ctx("and", vec![left, right]))
         .unwrap()
 }
 
 /// The parser's left-associative binary chain.
 fn or(args: Vec<Expression>) -> Expression {
     args.into_iter()
-        .reduce(|left, right| f("or", vec![left, right]))
+        .reduce(|left, right| new_function_with_mock_ctx("or", vec![left, right]))
         .unwrap()
 }
 

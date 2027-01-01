@@ -29,7 +29,7 @@ fn depends_on(column: &ColumnInfo, mut matches: impl FnMut(&str) -> bool) -> boo
         .any(|dependency| matches(&dependency.to_utf8_lossy_go()))
 }
 
-/// Go `buildUpdateLists`: the generated columns of `columns` (the table's
+/// The generated columns Go `buildUpdateLists` appends: those of `columns` (the table's
 /// `Cols()`, in order) whose value may change when `assigned` columns are
 /// SET. A generated column may change when a column it depends on was
 /// assigned, was itself appended earlier (`dependentColumnsModified`), or

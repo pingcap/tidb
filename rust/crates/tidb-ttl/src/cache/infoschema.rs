@@ -18,8 +18,7 @@
 //! `InfoSchemaCache`, `NewInfoSchemaCache`, `Update` and `newTable` all come
 //! across, including the version short-circuit, the enable/state filter, the
 //! per-partition fan-out, the identity reuse of an unchanged entry, and the
-//! skip-and-log behaviour on a table that fails to build. The one narrowing is
-//! [`TtlInfoSchema`], which stands in for the info schema itself.
+//! skip-and-log behaviour on a table that fails to build.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -31,23 +30,6 @@ use super::base::BaseCache;
 use super::table::{new_physical_table, PhysicalTable};
 use super::Result;
 use crate::session::Session;
-
-/// `// boundary:` `pkg/infoschema.InfoSchema` reached through
-/// `pkg/infoschema/context.MetaOnlyInfoSchema`, plus the
-/// `infoschemacontext.TTLAttribute` listing it is asked for.
-///
-/// `infoschema.go` calls exactly two things on the info schema —
-/// `SchemaMetaVersion()` and `ListTablesWithSpecialAttribute(TTLAttribute)` —
-/// so exactly those are declared. The listing's Go shape is a slice of
-/// `(DBName, TableInfos)` groups, which is what
-/// [`list_ttl_tables`](TtlInfoSchema::list_ttl_tables) returns.
-pub trait TtlInfoSchema {
-    /// Go `InfoSchema.SchemaMetaVersion`.
-    fn schema_meta_version(&self) -> i64;
-
-    /// Go `InfoSchema.ListTablesWithSpecialAttribute(infoschemacontext.TTLAttribute)`.
-    fn list_ttl_tables(&self) -> Vec<(CiString, Vec<GoShared<TableInfo>>)>;
-}
 
 /// Go `InfoSchemaCache`.
 pub struct InfoSchemaCache {
@@ -83,14 +65,9 @@ impl InfoSchemaCache {
     }
 
     /// Go `(*InfoSchemaCache).Update`.
-    ///
-    /// Go logs a warning and skips the table when `newTable` fails; the log
-    /// sink is not part of this crate's dependency set, so the skip stays and
-    /// the warning does not.
     pub fn update<S>(&mut self, se: &S) -> Result<()>
     where
         S: Session + ?Sized,
-        S::InfoSchema: TtlInfoSchema,
     {
         let is = se.get_latest_info_schema();
 
@@ -100,7 +77,7 @@ impl InfoSchemaCache {
 
         let mut new_tables = HashMap::with_capacity(self.tables.len());
 
-        for (db_name, table_infos) in is.list_ttl_tables() {
+        for (db_name, table_infos) in is.list_tables_with_special_attribute(|table| table.ttl_info.is_some()) {
             for tbl_info in table_infos {
                 {
                     let info = tbl_info.read();
@@ -113,6 +90,14 @@ impl InfoSchemaCache {
                     }
                 }
 
+                let logger = {
+                    let info = tbl_info.read();
+                    tidb_logutil::bg_logger().with_fields(&[
+                        tidb_log::Field::string("schema", db_name.lowercase()),
+                        tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
+                        tidb_log::Field::string("tableName", info.name.lowercase()),
+                    ])
+                };
                 let partitions: Vec<PartitionDefinition> = {
                     let info = tbl_info.read();
                     match info.partition.as_ref() {
@@ -123,16 +108,29 @@ impl InfoSchemaCache {
 
                 if partitions.is_empty() && tbl_info.read().partition.is_none() {
                     let id = tbl_info.read().id;
-                    if let Ok(ttl_table) = self.new_table(&db_name, &tbl_info, None) {
-                        new_tables.insert(id, ttl_table);
+                    match self.new_table(&db_name, &tbl_info, None) {
+                        Ok(ttl_table) => {
+                            new_tables.insert(id, ttl_table);
+                        }
+                        Err(err) => logger.warn("fail to build info schema cache", &[tidb_logutil::zap_error(&err.to_string())]),
                     }
                     continue;
                 }
 
                 for par in partitions {
                     let id = par.id;
-                    if let Ok(ttl_table) = self.new_table(&db_name, &tbl_info, Some(&par)) {
-                        new_tables.insert(id, ttl_table);
+                    match self.new_table(&db_name, &tbl_info, Some(&par)) {
+                        Ok(ttl_table) => {
+                            new_tables.insert(id, ttl_table);
+                        }
+                        Err(err) => logger.warn(
+                            "fail to build info schema cache",
+                            &[
+                                tidb_log::Field::new("partitionID", tidb_log::Value::I64(id)),
+                                tidb_log::Field::string("partition", par.name.lowercase()),
+                                tidb_logutil::zap_error(&err.to_string()),
+                            ],
+                        ),
                     }
                 }
             }

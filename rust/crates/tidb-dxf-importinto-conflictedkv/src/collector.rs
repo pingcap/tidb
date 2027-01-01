@@ -298,18 +298,12 @@ mod tests {
         }
     }
 
-    fn local() -> (tempfile::TempDir, Arc<dyn ObjStore>) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap();
-        (dir, Arc::new(store))
-    }
-
     #[test]
     fn handle_encoded_row_rotates_files() {
         let ctx = Context::background();
         for (max_size, out_file_cnt) in [(90, 8), (300, 3), (800, 1)] {
             MAX_CONFLICT_ROW_FILE_SIZE.store(max_size, Ordering::SeqCst);
-            let (dir, store) = local();
+            let (dir, store) = crate::tests::local_store();
             let mut s = sink(store, Arc::new(AtomicI64::new(0)));
             let mut sum = KvChecksum::with_keyspace(&[]);
             handle_rows(&mut s, &ctx, 48, &mut sum);
@@ -335,7 +329,7 @@ mod tests {
         let ctx = Context::background();
         MAX_CONFLICT_ROW_FILE_SIZE.store(1 << 20, Ordering::SeqCst);
         MAX_TOTAL_CONFLICT_ROW_FILE_SIZE.store(32, Ordering::SeqCst);
-        let (dir, store) = local();
+        let (dir, store) = crate::tests::local_store();
         let shared = Arc::new(AtomicI64::new(0));
         let mut s = sink(store, Arc::clone(&shared));
         let mut sum = KvChecksum::with_keyspace(&[]);

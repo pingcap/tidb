@@ -31,7 +31,7 @@ fn new_checker(settings: Option<rmpb::RunawaySettings>, start: DateTime<Local>) 
     let groups = Arc::new(FakeGroups::default());
     groups.put("source", settings.clone());
     groups.put("default", None);
-    let (manager, _) = manager(Arc::clone(&groups));
+    let manager = manager(Arc::clone(&groups));
     (Checker::new(manager, "source", settings, "insert into t values (1)", "digest", "plan", start), groups)
 }
 

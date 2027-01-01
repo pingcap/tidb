@@ -43,7 +43,7 @@ use tidb_memory::Tracker;
 use tidb_txninfo::txn_info::{txn_duration_histogram, txn_status_entering_counter, TxnRunningState};
 pub mod processinfo;
 
-use processinfo::{OOMAlarmVariablesInfo, ProcessInfo, SessionManager};
+use processinfo::{OOMAlarmVariablesInfo, ProcessInfo, Manager};
 
 const MAX_TRANSACTION_STMT_HISTORY: usize = 50;
 
@@ -88,31 +88,16 @@ pub trait ProcessKillTarget: Send + Sync {
 /// What `ProcessInfo.Plan` holds for a connection (`EXPLAIN FOR CONNECTION`).
 pub enum ProcessPlan {
     /// A statement plan, with what its execution left for rendering it.
-    Plan(PublishedPlan),
+    Plan {
+        /// The plan and what Go renders it with.
+        published: tidb_stmtctx::process_plan::PublishedPlan,
+        /// The statement memory whose trackers the plan's operators charged.
+        statement_memory: Option<tidb_stmtctx::StoredPlan>,
+    },
     /// An `Explain` plan, which renders as no rows.
     Explain,
     /// No plan: the statement had none to publish.
     None,
-}
-
-/// A connection's published plan (`ProcessInfo.Plan`) and what Go renders it
-/// with.
-pub struct PublishedPlan {
-    /// The plan.
-    pub plan: tidb_stmtctx::StoredPlan,
-    /// Go `ProcessInfo.RuntimeStatsColl`: the collector its execution
-    /// recorded into.
-    pub runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>,
-    /// The statement memory whose trackers the plan's operators charged.
-    pub statement_memory: Option<tidb_stmtctx::StoredPlan>,
-    /// Go `ProcessInfo.BriefBinaryPlan`.
-    pub brief_binary_plan: tidb_stmtctx::process_plan::BriefPlan,
-    /// The plan is Go's `Execute` plan (a text `EXECUTE`).
-    pub in_execute: bool,
-    /// Go `ProcessInfo.RedactPlanValues`.
-    pub redact_plan_values: bool,
-    /// Go `ProcessInfo.PlanExplainRows`.
-    pub plan_explain_rows: Option<Arc<Vec<Vec<String>>>>,
 }
 
 /// One snapshot shared by SHOW and information_schema.PROCESSLIST.
@@ -623,7 +608,7 @@ impl ProcessEntry {
     }
 }
 
-/// Go SessionManager's TLS configuration operation. The server retains the
+/// Go `sessmgr.Manager`'s TLS configuration operation. The server retains the
 /// material/transport owner; SQL supplies only the reload policy.
 pub trait TlsManager: Send + Sync {
     /// Reload certificates and publish the new configuration on success.
@@ -1171,7 +1156,7 @@ impl ProcessRegistry {
         )
     }
 
-    /// Go `Server.KillWithNormalCloseMsg`: [`SessionManager::kill`] that
+    /// Go `Server.KillWithNormalCloseMsg`: [`Manager::kill`] that
     /// also hands a killed connection the reason it counts as normally
     /// closed.
     pub fn kill_with_normal_close_msg(
@@ -1272,36 +1257,18 @@ impl ProcessRegistry {
                     let cell = plan
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let current = cell.plan.clone().map(|plan| PublishedPlan {
-                        plan,
-                        runtime_stats_coll: cell.runtime_stats_coll.clone(),
-                        statement_memory: cell.statement_memory.clone(),
-                        brief_binary_plan: cell.brief_binary_plan.clone(),
-                        in_execute: cell.in_execute,
-                        redact_plan_values: cell.redact_plan_values,
-                        plan_explain_rows: cell.plan_explain_rows.clone(),
-                    });
-                    let previous = || {
-                        cell.previous_plan.clone().map(|plan| PublishedPlan {
-                            plan,
-                            runtime_stats_coll: cell.previous_runtime_stats_coll.clone(),
-                            // Go reads the plan's memory through its
-                            // session's current `StmtCtx`, whichever plan the
-                            // process info kept.
-                            statement_memory: cell.statement_memory.clone(),
-                            brief_binary_plan: cell.previous_brief_binary_plan.clone(),
-                            in_execute: cell.previous_in_execute,
-                            redact_plan_values: cell.previous_redact_plan_values,
-                            plan_explain_rows: cell.previous_plan_explain_rows.clone(),
-                        })
-                    };
-                    if current.is_none() && cell.explain_marker {
-                        return ProcessPlan::Explain;
-                    }
-                    match current.or_else(previous) {
-                        Some(published) => ProcessPlan::Plan(published),
-                        None if cell.previous_explain => ProcessPlan::Explain,
-                        None => ProcessPlan::None,
+                    // The statement's own plan, else the one before it.
+                    let own = &cell.published;
+                    let shown = if own.plan.is_some() || own.explain_marker { own } else { &cell.previous };
+                    if shown.plan.is_some() {
+                        // Go reads the plan's memory through its session's
+                        // current `StmtCtx`, whichever plan the process info
+                        // kept.
+                        ProcessPlan::Plan { published: shown.clone(), statement_memory: cell.statement_memory.clone() }
+                    } else if shown.explain_marker {
+                        ProcessPlan::Explain
+                    } else {
+                        ProcessPlan::None
                     }
                 })
         })
@@ -1381,9 +1348,9 @@ impl ProcessRegistry {
                 oom_alarm_variables_info: entry.oom_alarm_variables_info,
                 table_ids: plan_info.facts().table_ids.to_vec(),
                 index_names: plan_info.facts().index_names.to_vec(),
-                brief_binary_plan: plan_info.brief_binary_plan,
+                brief_binary_plan: plan_info.published.brief_binary_plan,
                 is_ddl_job_in_queue: plan_info.is_ddl_job_in_queue,
-                stats_info: plan_info.stats_info,
+                stats_info: plan_info.published.stats_info,
                 max_execution_time: if running {
                     plan_info.max_execution_time
                 } else {
@@ -1403,7 +1370,7 @@ impl ProcessRegistry {
     }
 }
 
-impl SessionManager for ProcessRegistry {
+impl Manager for ProcessRegistry {
     fn show_process_list(&self) -> Vec<Arc<ProcessInfo>> {
         let ids = self
             .entry_snapshot()
@@ -1440,7 +1407,7 @@ impl SessionManager for ProcessRegistry {
                     .is_flashback_cluster
             });
             if !flashback_cluster {
-                SessionManager::kill(self, id, false, false, false);
+                Manager::kill(self, id, false, false, false);
             }
         }
     }
@@ -2143,7 +2110,7 @@ mod tests {
                 "plan".to_owned()
             });
             let plan = Arc::new(Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
-            plan.lock().unwrap().brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::pending(source);
+            plan.lock().unwrap().published.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::pending(source);
             let weak = Arc::downgrade(&plan);
             guard.set_process_plan_info(plan);
             let snapshot = guard.registry.process_info(guard.id()).unwrap();
@@ -2162,7 +2129,7 @@ mod tests {
         let plan = Arc::new(Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
         guard.set_process_plan_info(Arc::clone(&plan));
         let queued = || {
-            SessionManager::show_process_list(&registry)
+            Manager::show_process_list(&registry)
                 .iter()
                 .find(|info| info.id == 7)
                 .expect("registered")

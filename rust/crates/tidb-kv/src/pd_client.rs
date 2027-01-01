@@ -22,6 +22,7 @@ use tidb_gocontext::Context;
 use tidb_proto::{metapb, pdpb};
 use tikv_client::GetRegionOp;
 
+use crate::driver::gc::{AdvanceGcSafePointResult, AdvanceTxnSafePointResult};
 use crate::driver::tikv_store::TikvStore;
 
 /// Go `error` of a PD call: a gRPC status is a [`GrpcStatus`], an ended
@@ -127,6 +128,42 @@ pub trait PdClient: Send + Sync {
     /// PD's error.
     fn delete_gc_barrier(&self, _ctx: &Context, _keyspace_id: u32, _barrier_id: &str) -> Result<()> {
         Err(not_implemented("DeleteGCBarrier"))
+    }
+    /// Go `GetGCInternalController(keyspaceID).AdvanceTxnSafePoint`.
+    ///
+    /// # Errors
+    /// PD's error.
+    fn advance_txn_safe_point(
+        &self,
+        _ctx: &Context,
+        _keyspace_id: u32,
+        _target: u64,
+    ) -> Result<AdvanceTxnSafePointResult> {
+        Err(not_implemented("AdvanceTxnSafePoint"))
+    }
+    /// Go `GetGCInternalController(keyspaceID).AdvanceGCSafePoint`.
+    ///
+    /// # Errors
+    /// PD's error.
+    fn advance_gc_safe_point(
+        &self,
+        _ctx: &Context,
+        _keyspace_id: u32,
+        _target: u64,
+    ) -> Result<AdvanceGcSafePointResult> {
+        Err(not_implemented("AdvanceGCSafePoint"))
+    }
+    /// Go `GetAllKeyspaces(ctx, startID, limit)`.
+    ///
+    /// # Errors
+    /// PD's error.
+    fn get_all_keyspaces(
+        &self,
+        _ctx: &Context,
+        _start_id: u32,
+        _limit: u32,
+    ) -> Result<Vec<tikv_client::proto::keyspacepb::KeyspaceMeta>> {
+        Err(not_implemented("GetAllKeyspaces"))
     }
     /// Go `LoadKeyspace`.
     ///
@@ -293,6 +330,44 @@ impl<S: tikv_client::PdClient> PdClient for TikvStore<S> {
         self.pd_call(ctx, self.store().pd_client().delete_keyspace_gc_barrier(keyspace_id, barrier_id))
     }
 
+    fn advance_txn_safe_point(
+        &self,
+        ctx: &Context,
+        _keyspace_id: u32,
+        target: u64,
+    ) -> Result<AdvanceTxnSafePointResult> {
+        let advanced = self.pd_call(ctx, self.store().pd_client().advance_transaction_safe_point(target))?;
+        Ok(AdvanceTxnSafePointResult {
+            old_txn_safe_point: advanced.old_txn_safe_point,
+            target,
+            new_txn_safe_point: advanced.new_txn_safe_point,
+            blocker_description: advanced.blocker_description,
+        })
+    }
+
+    fn advance_gc_safe_point(
+        &self,
+        ctx: &Context,
+        _keyspace_id: u32,
+        target: u64,
+    ) -> Result<AdvanceGcSafePointResult> {
+        let advanced = self.pd_call(ctx, self.store().pd_client().advance_gc_safe_point(target))?;
+        Ok(AdvanceGcSafePointResult {
+            old_gc_safe_point: advanced.old_gc_safe_point,
+            target,
+            new_gc_safe_point: advanced.new_gc_safe_point,
+        })
+    }
+
+    fn get_all_keyspaces(
+        &self,
+        ctx: &Context,
+        start_id: u32,
+        limit: u32,
+    ) -> Result<Vec<tikv_client::proto::keyspacepb::KeyspaceMeta>> {
+        self.pd_call(ctx, self.store().pd_client().get_all_keyspaces(start_id, limit))
+    }
+
     fn load_keyspace(&self, ctx: &Context, name: &str) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta> {
         let pd = self.store().pd_client();
         self.pd_call(ctx, tikv_client::PdClient::load_keyspace(pd.as_ref(), name))
@@ -446,6 +521,28 @@ impl PdClient for CodecPdClient {
 
     fn delete_gc_barrier(&self, ctx: &Context, keyspace_id: u32, barrier_id: &str) -> Result<()> {
         self.client.delete_gc_barrier(ctx, keyspace_id, barrier_id)
+    }
+
+    fn advance_txn_safe_point(
+        &self,
+        ctx: &Context,
+        keyspace_id: u32,
+        target: u64,
+    ) -> Result<AdvanceTxnSafePointResult> {
+        self.client.advance_txn_safe_point(ctx, keyspace_id, target)
+    }
+
+    fn advance_gc_safe_point(&self, ctx: &Context, keyspace_id: u32, target: u64) -> Result<AdvanceGcSafePointResult> {
+        self.client.advance_gc_safe_point(ctx, keyspace_id, target)
+    }
+
+    fn get_all_keyspaces(
+        &self,
+        ctx: &Context,
+        start_id: u32,
+        limit: u32,
+    ) -> Result<Vec<tikv_client::proto::keyspacepb::KeyspaceMeta>> {
+        self.client.get_all_keyspaces(ctx, start_id, limit)
     }
 
     fn load_keyspace(&self, ctx: &Context, name: &str) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta> {

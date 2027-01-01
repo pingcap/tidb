@@ -2089,6 +2089,7 @@ pub fn merge_dnf_items_4_col(
 
 #[cfg(test)]
 mod tests {
+    use crate::points::tests::func_expr;
     use super::*;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
@@ -2110,7 +2111,7 @@ mod tests {
                 if reversed {
                     args.reverse();
                 }
-                let info = extract_value_info(&func("eq", args)).unwrap();
+                let info = extract_value_info(&func_expr("eq", args)).unwrap();
                 assert_eq!(info.mutable, mutable);
                 assert_eq!(info.value, (!mutable).then_some(Datum::Int(7)));
             }
@@ -2126,15 +2127,6 @@ mod tests {
             Datum::Int(v),
             FieldType::new(FieldTypeCode::LongLong),
         ))
-    }
-
-    fn func(name: &str, args: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::PlanCacheParams(&[tidb_datatype::Datum::Int(0), tidb_datatype::Datum::Int(0)]),
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            args,
-        ).unwrap()
     }
 
     #[test]
@@ -2218,7 +2210,7 @@ mod tests {
                 if flipped {
                     args.reverse();
                 }
-                func(op, args)
+                func_expr(op, args)
             };
             let detach = |conditions: &[Expression], limit| {
                 detach_cond_and_build_range_for_index(conditions, &cols, &lengths, limit, None, &crate::points::evaluate_static, RangerOptions::default()).map_err(|error| format!("{error:?}"))
@@ -2252,8 +2244,8 @@ mod tests {
     fn a_rebuild_counts_the_conditions_of_the_full_detach() {
         let cols = [int_column(1), int_column(2)];
         let lengths = [UNSPECIFIED_LENGTH; 2];
-        let a = |op: &str, v| func(op, vec![Expression::Column(int_column(1)), int_const(v)]);
-        let b = |op: &str, v| func(op, vec![Expression::Column(int_column(2)), int_const(v)]);
+        let a = |op: &str, v| func_expr(op, vec![Expression::Column(int_column(1)), int_const(v)]);
+        let b = |op: &str, v| func_expr(op, vec![Expression::Column(int_column(2)), int_const(v)]);
         let and = |conditions: Vec<Expression>| compose_cnf_condition(conditions).unwrap();
         let or = |conditions: Vec<Expression>| compose_dnf_condition(conditions).unwrap();
         for conditions in [
@@ -2286,9 +2278,9 @@ mod tests {
         let a = int_column(1);
         let b = int_column(2);
         let conds = vec![
-            func("gt", vec![Expression::Column(a.clone()), int_const(1)]),
-            func("lt", vec![Expression::Column(b.clone()), int_const(5)]),
-            func("eq", vec![Expression::Column(a.clone()), int_const(3)]),
+            func_expr("gt", vec![Expression::Column(a.clone()), int_const(1)]),
+            func_expr("lt", vec![Expression::Column(b.clone()), int_const(5)]),
+            func_expr("eq", vec![Expression::Column(a.clone()), int_const(3)]),
         ];
         let (access, filters) = detach_conds_for_column(&conds, &a, true);
         assert_eq!(access.len(), 2);
@@ -2305,22 +2297,22 @@ mod tests {
     fn a_foreign_arm_poisons_its_disjunction() {
         let a = int_column(1);
         let b = int_column(2);
-        let mixed_or = func(
+        let mixed_or = func_expr(
             "or",
             vec![
-                func("gt", vec![Expression::Column(a.clone()), int_const(1)]),
-                func("gt", vec![Expression::Column(b.clone()), int_const(2)]),
+                func_expr("gt", vec![Expression::Column(a.clone()), int_const(1)]),
+                func_expr("gt", vec![Expression::Column(b.clone()), int_const(2)]),
             ],
         );
         let (access, filters) = detach_conds_for_column(&[mixed_or], &a, true);
         assert!(access.is_empty());
         assert_eq!(filters.len(), 1);
 
-        let same_or = func(
+        let same_or = func_expr(
             "or",
             vec![
-                func("gt", vec![Expression::Column(a.clone()), int_const(5)]),
-                func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
+                func_expr("gt", vec![Expression::Column(a.clone()), int_const(5)]),
+                func_expr("eq", vec![Expression::Column(a.clone()), int_const(1)]),
             ],
         );
         let (access, filters) = detach_conds_for_column(&[same_or], &a, true);
@@ -2338,17 +2330,17 @@ mod tests {
     fn a_partial_and_arm_keeps_access_and_reserves() {
         let a = int_column(1);
         let b = int_column(2);
-        let or = func(
+        let or = func_expr(
             "or",
             vec![
-                func(
+                func_expr(
                     "and",
                     vec![
-                        func("gt", vec![Expression::Column(a.clone()), int_const(1)]),
-                        func("gt", vec![Expression::Column(b.clone()), int_const(2)]),
+                        func_expr("gt", vec![Expression::Column(a.clone()), int_const(1)]),
+                        func_expr("gt", vec![Expression::Column(b.clone()), int_const(2)]),
                     ],
                 ),
-                func("eq", vec![Expression::Column(a.clone()), int_const(5)]),
+                func_expr("eq", vec![Expression::Column(a.clone()), int_const(5)]),
             ],
         );
         let (access, filters) = detach_conds_for_column(&[or], &a, true);
@@ -2360,8 +2352,8 @@ mod tests {
     #[test]
     fn condition_set_helpers_use_semantic_equality() {
         let a = int_column(1);
-        let gt = func("gt", vec![Expression::Column(a.clone()), int_const(1)]);
-        let lt = func("lt", vec![Expression::Column(a.clone()), int_const(9)]);
+        let gt = func_expr("gt", vec![Expression::Column(a.clone()), int_const(1)]);
+        let lt = func_expr("lt", vec![Expression::Column(a.clone()), int_const(9)]);
         let removed = remove_conditions(&[gt.clone(), lt.clone()], &[gt.clone()]);
         assert_eq!(removed.len(), 1);
         let duplicates = append_conditions_if_not_exist(
@@ -2382,8 +2374,8 @@ mod tests {
         let a = int_column(1);
         let b = int_column(2);
         let conds = vec![
-            func("ge", vec![Expression::Column(a.clone()), int_const(0)]),
-            func("eq", vec![Expression::Column(b), int_const(1)]),
+            func_expr("ge", vec![Expression::Column(a.clone()), int_const(0)]),
+            func_expr("eq", vec![Expression::Column(b), int_const(1)]),
         ];
         let access = extract_access_conditions_for_column(&conds, &a, true);
         assert_eq!(access.len(), 1);
@@ -2401,8 +2393,8 @@ mod tests {
 
         // a = 1 AND b = 2: both pin, chain of two.
         let conds = vec![
-            func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
-            func("eq", vec![Expression::Column(b.clone()), int_const(2)]),
+            func_expr("eq", vec![Expression::Column(a.clone()), int_const(1)]),
+            func_expr("eq", vec![Expression::Column(b.clone()), int_const(2)]),
         ];
         let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
@@ -2416,7 +2408,7 @@ mod tests {
 
         // b = 2 alone: the chain needs its PREFIX, so it is empty and the
         // condition stays.
-        let conds = vec![func(
+        let conds = vec![func_expr(
             "eq",
             vec![Expression::Column(b.clone()), int_const(2)],
         )];
@@ -2428,8 +2420,8 @@ mod tests {
 
         // a = 1 AND a = 2: provably empty.
         let conds = vec![
-            func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
-            func("eq", vec![Expression::Column(a.clone()), int_const(2)]),
+            func_expr("eq", vec![Expression::Column(a.clone()), int_const(1)]),
+            func_expr("eq", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
         let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &lengths, true, &crate::points::evaluate_static);
         assert!(result.empty_range);
@@ -2446,7 +2438,7 @@ mod tests {
         let a = int_column(1);
         let cols = [a.clone()];
         let conds = vec![
-            func(
+            func_expr(
                 "in",
                 vec![
                     Expression::Column(a.clone()),
@@ -2455,7 +2447,7 @@ mod tests {
                     int_const(3),
                 ],
             ),
-            func(
+            func_expr(
                 "in",
                 vec![
                     Expression::Column(a.clone()),
@@ -2486,8 +2478,8 @@ mod tests {
         let a = int_column(1);
         let cols = [a.clone()];
         let conds = vec![
-            func("ge", vec![Expression::Column(a.clone()), int_const(2)]),
-            func("le", vec![Expression::Column(a.clone()), int_const(2)]),
+            func_expr("ge", vec![Expression::Column(a.clone()), int_const(2)]),
+            func_expr("le", vec![Expression::Column(a.clone()), int_const(2)]),
         ];
         let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert!(!result.empty_range);
@@ -2500,8 +2492,8 @@ mod tests {
         // `x > 1 AND x < 3` (an interval of one) also folds via the
         // exclude-to-include stepping.
         let conds = vec![
-            func("gt", vec![Expression::Column(a.clone()), int_const(1)]),
-            func("lt", vec![Expression::Column(a.clone()), int_const(3)]),
+            func_expr("gt", vec![Expression::Column(a.clone()), int_const(1)]),
+            func_expr("lt", vec![Expression::Column(a.clone()), int_const(3)]),
         ];
         let result = extract_eq_and_in_condition(&borrowed(&conds), &cols, &[UNSPECIFIED_LENGTH], true, &crate::points::evaluate_static);
         assert_eq!(result.accesses.len(), 1);
@@ -2517,8 +2509,8 @@ mod tests {
         let cols = [a.clone(), b.clone()];
         let lengths = [UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH];
         let conds = vec![
-            func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
-            func("gt", vec![Expression::Column(b.clone()), int_const(2)]),
+            func_expr("eq", vec![Expression::Column(a.clone()), int_const(1)]),
+            func_expr("gt", vec![Expression::Column(b.clone()), int_const(2)]),
         ];
         let (ranges, access, remained) =
             detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, RangerOptions::default())
@@ -2531,8 +2523,8 @@ mod tests {
         // A condition on a column OUTSIDE the index stays remained.
         let c = int_column(9);
         let conds = vec![
-            func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
-            func("gt", vec![Expression::Column(c), int_const(0)]),
+            func_expr("eq", vec![Expression::Column(a.clone()), int_const(1)]),
+            func_expr("gt", vec![Expression::Column(c), int_const(0)]),
         ];
         let (ranges, access, remained) =
             detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, RangerOptions::default())
@@ -2544,11 +2536,11 @@ mod tests {
 
         // An IN chain fans out: `a IN (1, 3) AND b = 5`.
         let conds = vec![
-            func(
+            func_expr(
                 "in",
                 vec![Expression::Column(a.clone()), int_const(1), int_const(3)],
             ),
-            func("eq", vec![Expression::Column(b.clone()), int_const(5)]),
+            func_expr("eq", vec![Expression::Column(b.clone()), int_const(5)]),
         ];
         let (ranges, _, _) =
             detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, RangerOptions::default())
@@ -2570,15 +2562,15 @@ mod tests {
         let cols = [a.clone(), b.clone()];
         let lengths = [UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH];
         let arm = |av: i64, bv: i64| {
-            func(
+            func_expr(
                 "and",
                 vec![
-                    func("eq", vec![Expression::Column(a.clone()), int_const(av)]),
-                    func("eq", vec![Expression::Column(b.clone()), int_const(bv)]),
+                    func_expr("eq", vec![Expression::Column(a.clone()), int_const(av)]),
+                    func_expr("eq", vec![Expression::Column(b.clone()), int_const(bv)]),
                 ],
             )
         };
-        let dnf = func("or", vec![arm(1, 2), arm(3, 4)]);
+        let dnf = func_expr("or", vec![arm(1, 2), arm(3, 4)]);
         let res =
             detach_cond_and_build_range_for_index(&[dnf], &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).expect("detaches");
         assert!(res.is_dnf_cond);
@@ -2594,11 +2586,11 @@ mod tests {
         // An arm outside the index poisons the DNF whole: full range plus
         // the whole condition remained.
         let c = int_column(9);
-        let poisoned = func(
+        let poisoned = func_expr(
             "or",
             vec![
                 arm(1, 2),
-                func("eq", vec![Expression::Column(c), int_const(0)]),
+                func_expr("eq", vec![Expression::Column(c), int_const(0)]),
             ],
         );
         let res = detach_cond_and_build_range_for_index(&[poisoned.clone()], &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default())
@@ -2619,14 +2611,14 @@ mod tests {
         let cols = [a.clone(), b.clone()];
         let lengths = [UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH];
         let conds = vec![
-            func(
+            func_expr(
                 "or",
                 vec![
-                    func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
-                    func("eq", vec![Expression::Column(a.clone()), int_const(3)]),
+                    func_expr("eq", vec![Expression::Column(a.clone()), int_const(1)]),
+                    func_expr("eq", vec![Expression::Column(a.clone()), int_const(3)]),
                 ],
             ),
-            func("eq", vec![Expression::Column(b.clone()), int_const(5)]),
+            func_expr("eq", vec![Expression::Column(b.clone()), int_const(5)]),
         ];
         let res =
             detach_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, None, &crate::points::evaluate_static, RangerOptions::default()).expect("detaches");
@@ -2647,16 +2639,16 @@ mod tests {
         let a = int_column(1);
         let b = int_column(2);
         let c = int_column(3);
-        let multi = func(
+        let multi = func_expr(
             "gt",
             vec![Expression::Column(c.clone()), Expression::Column(a.clone())],
         );
         let items = vec![
-            func("gt", vec![Expression::Column(a.clone()), int_const(5)]),
-            func("gt", vec![Expression::Column(b.clone()), int_const(6)]),
+            func_expr("gt", vec![Expression::Column(a.clone()), int_const(5)]),
+            func_expr("gt", vec![Expression::Column(b.clone()), int_const(6)]),
             multi.clone(),
-            func("eq", vec![Expression::Column(a.clone()), int_const(1)]),
-            func("gt", vec![Expression::Column(b.clone()), int_const(3)]),
+            func_expr("eq", vec![Expression::Column(a.clone()), int_const(1)]),
+            func_expr("gt", vec![Expression::Column(b.clone()), int_const(3)]),
         ];
         let merged = merge_dnf_items_4_col(&items, true);
         assert_eq!(merged.len(), 3, "{merged:?}");

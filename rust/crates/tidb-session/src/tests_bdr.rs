@@ -16,21 +16,13 @@
 //! `ADMIN SET BDR ROLE` stores the role, and a DDL its role denies fails
 //! with 8263 (Go `jobsubmit.SubmitBatch` and the ADD/MODIFY COLUMN checks).
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_text, row_text};
 use crate::Session;
 
 const PRIMARY_DENIED: &str =
     "The operation is not allowed while the bdr role of this cluster is set to primary.";
 const SECONDARY_DENIED: &str =
     "The operation is not allowed while the bdr role of this cluster is set to secondary.";
-
-fn denied(session: &mut Session, sql: &str) -> String {
-    session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_string()
-}
 
 #[test]
 fn the_primary_role_allows_safe_ddl_and_denies_the_rest() {
@@ -43,7 +35,7 @@ fn the_primary_role_allows_safe_ddl_and_denies_the_rest() {
     session.run("create table t(a int)").unwrap();
     session.run("alter table t add column b int").unwrap();
     assert_eq!(
-        denied(&mut session, "alter table t drop column b"),
+        error_text(&mut session, "alter table t drop column b"),
         PRIMARY_DENIED
     );
     session.run("alter table t add index idx_a(a)").unwrap();
@@ -53,23 +45,23 @@ fn the_primary_role_allows_safe_ddl_and_denies_the_rest() {
     session.run("alter table t drop index idx_b").unwrap();
     // A unique index is refused on the primary role, whatever its spelling.
     assert_eq!(
-        denied(&mut session, "alter table t add unique index (a)"),
+        error_text(&mut session, "alter table t add unique index (a)"),
         PRIMARY_DENIED
     );
     assert_eq!(
-        denied(&mut session, "create unique index u on t(a)"),
+        error_text(&mut session, "create unique index u on t(a)"),
         PRIMARY_DENIED
     );
     session.run("create index i on t(a)").unwrap();
     session.run("create table t2(a int primary key)").unwrap();
     assert_eq!(
-        denied(&mut session, "rename table t to t3, t2 to t4"),
+        error_text(&mut session, "rename table t to t3, t2 to t4"),
         PRIMARY_DENIED
     );
-    assert_eq!(denied(&mut session, "truncate table t2"), PRIMARY_DENIED);
-    assert_eq!(denied(&mut session, "drop table t2"), PRIMARY_DENIED);
+    assert_eq!(error_text(&mut session, "truncate table t2"), PRIMARY_DENIED);
+    assert_eq!(error_text(&mut session, "drop table t2"), PRIMARY_DENIED);
     assert_eq!(
-        denied(&mut session, "alter table t auto_increment = 6000"),
+        error_text(&mut session, "alter table t auto_increment = 6000"),
         PRIMARY_DENIED
     );
     session
@@ -78,7 +70,7 @@ fn the_primary_role_allows_safe_ddl_and_denies_the_rest() {
     session.run("alter table t comment = 'test'").unwrap();
     // ADD COLUMN: NOT NULL needs a default.
     assert_eq!(
-        denied(&mut session, "alter table t add column d int not null"),
+        error_text(&mut session, "alter table t add column d int not null"),
         PRIMARY_DENIED
     );
     session
@@ -87,25 +79,25 @@ fn the_primary_role_allows_safe_ddl_and_denies_the_rest() {
     // MODIFY COLUMN: the type may not change, and only the default (with an
     // optional comment) may.
     assert_eq!(
-        denied(&mut session, "alter table t modify column a bigint"),
+        error_text(&mut session, "alter table t modify column a bigint"),
         PRIMARY_DENIED
     );
     session
         .run("alter table t modify column a int default 10")
         .unwrap();
     assert_eq!(
-        denied(
+        error_text(
             &mut session,
             "alter table t modify column a int comment 'c'"
         ),
         PRIMARY_DENIED
     );
-    assert_eq!(denied(&mut session, "create sequence seq"), PRIMARY_DENIED);
+    assert_eq!(error_text(&mut session, "create sequence seq"), PRIMARY_DENIED);
     session.run("create view v as select 1 as b").unwrap();
     session.run("drop view v").unwrap();
     // A missing table is the builder's error, not the role's.
     assert_eq!(
-        denied(&mut session, "truncate table nosuch"),
+        error_text(&mut session, "truncate table nosuch"),
         "Table 'test.nosuch' doesn't exist"
     );
 
@@ -121,19 +113,19 @@ fn the_secondary_role_allows_only_unmanaged_ddl() {
     session.run("create table t(a int, b int)").unwrap();
     session.run("admin set bdr role secondary").unwrap();
     assert_eq!(
-        denied(&mut session, "alter table t add column c int"),
+        error_text(&mut session, "alter table t add column c int"),
         SECONDARY_DENIED
     );
     assert_eq!(
-        denied(&mut session, "alter table t add index i(a)"),
+        error_text(&mut session, "alter table t add index i(a)"),
         SECONDARY_DENIED
     );
     assert_eq!(
-        denied(&mut session, "create table t2(a int)"),
+        error_text(&mut session, "create table t2(a int)"),
         SECONDARY_DENIED
     );
-    assert_eq!(denied(&mut session, "create database d2"), SECONDARY_DENIED);
-    assert_eq!(denied(&mut session, "drop database test"), SECONDARY_DENIED);
+    assert_eq!(error_text(&mut session, "create database d2"), SECONDARY_DENIED);
+    assert_eq!(error_text(&mut session, "drop database test"), SECONDARY_DENIED);
     // Placement policies are unmanaged DDL.
     session
         .run("create placement policy pp followers=4")
@@ -152,7 +144,7 @@ fn a_ddl_from_ticdc_skips_the_submit_admission() {
     session.run("set @@tidb_cdc_write_source = 1").unwrap();
     session.run("alter table t drop column b").unwrap();
     assert_eq!(
-        denied(&mut session, "alter table t add column d int not null"),
+        error_text(&mut session, "alter table t add column d int not null"),
         PRIMARY_DENIED
     );
     session.run("admin unset bdr role").unwrap();
@@ -207,18 +199,18 @@ fn a_partition_takes_its_own_placement_policy() {
         [["p0", "NULL"], ["p1", "pp4"], ["p3", "NULL"]]
     );
     assert_eq!(
-        denied(&mut session, "drop placement policy pp4"),
+        error_text(&mut session, "drop placement policy pp4"),
         "Placement policy 'pp4' is still in use"
     );
     assert_eq!(
-        denied(
+        error_text(
             &mut session,
             "alter table t partition p9 placement policy=pp4"
         ),
         "Unknown partition 'p9' in table 't'"
     );
     assert_eq!(
-        denied(
+        error_text(
             &mut session,
             "alter table t partition p3 placement policy=nosuch"
         ),
@@ -226,7 +218,7 @@ fn a_partition_takes_its_own_placement_policy() {
     );
     session.run("create table t2 (a int)").unwrap();
     assert_eq!(
-        denied(
+        error_text(
             &mut session,
             "alter table t2 partition p3 placement policy=pp4"
         ),
@@ -234,7 +226,7 @@ fn a_partition_takes_its_own_placement_policy() {
     );
     session.run("admin set bdr role primary").unwrap();
     assert_eq!(
-        denied(
+        error_text(
             &mut session,
             "alter table t partition p3 placement policy=pp4"
         ),

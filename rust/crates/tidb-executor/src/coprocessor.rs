@@ -33,7 +33,7 @@ fn pb_field_type(expr: &tipb::Expr) -> FieldType {
 }
 
 /// The executor schema of a row of `fields`, columns numbered by offset.
-fn pb_meta(fields: &[FieldType]) -> tidb_executor_internal_exec::ExecutorMeta {
+fn pb_meta(fields: &[FieldType]) -> tidb_executor_internal_exec::BaseExecutorV2 {
     let schema = Schema::new(
         fields
             .iter()
@@ -41,7 +41,7 @@ fn pb_meta(fields: &[FieldType]) -> tidb_executor_internal_exec::ExecutorMeta {
             .map(|(index, field)| tidb_expr::column::Column::new(index as i64, field.clone()))
             .collect(),
     );
-    tidb_executor_internal_exec::ExecutorMeta::new(schema, 0, 32, 1024)
+    tidb_executor_internal_exec::BaseExecutorV2::new(schema, 0, 32, 1024)
 }
 
 /// Opens, drains and closes `executor`, whose rows have `fields`. Go
@@ -454,13 +454,13 @@ mod close_on_every_exit_tests {
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_driver_error::ExecError;
-    use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+    use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 
     /// Go `TestCoprocessorDAGHandlerClosesExecutor`'s mock executor
     /// (`mockCoprocessorDAGExecutor`): fails where told and counts its
     /// `Close` calls.
     struct FailingExec {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         fail_open: bool,
         fail_next: bool,
         fail_close: bool,
@@ -479,20 +479,8 @@ mod close_on_every_exit_tests {
             self.closes.fetch_add(1, Ordering::SeqCst);
             if self.fail_close { Err(ExecError::internal("close failed")) } else { Ok(()) }
         }
-        fn schema(&self) -> &tidb_expr::schema::Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 

@@ -4,21 +4,12 @@
 //! Source-derived transaction diagnostic and driver-error regressions.
 
 use tidb_store_driver_txn::txn_error::{extract_key_err_with_redaction, pretty_lock_not_found_key};
-use tidb_kv::driver::transaction_error::{WriteConflict};
+use tikv_client::proto::kvrpcpb::{write_conflict::Reason, WriteConflict};
 use tidb_mysql::errors::RedactionMode;
 
 /// client-go's `ErrWriteConflict` carrying `conflict`.
 fn write_conflict(conflict: WriteConflict) -> Box<dyn std::error::Error + Send + Sync> {
-    use tikv_client::proto::kvrpcpb::write_conflict::Reason;
-    Box::new(tikv_client::error::new_write_conflict(tikv_client::proto::kvrpcpb::WriteConflict {
-        start_ts: conflict.start_ts,
-        conflict_ts: conflict.conflict_ts,
-        conflict_commit_ts: conflict.conflict_commit_ts,
-        key: conflict.key,
-        primary: conflict.primary,
-        reason: Reason::from_str_name(&conflict.reason).expect("a TiKV conflict reason") as i32,
-        ..Default::default()
-    }))
+    Box::new(tikv_client::error::new_write_conflict(conflict))
 }
 
 #[test]
@@ -43,7 +34,8 @@ fn test_write_conflict_pretty_format() {
         conflict_commit_ts: 399402937719455773,
         key: index_key.clone(),
         primary: index_key,
-        reason: "Unknown".into(),
+        reason: Reason::Unknown.into(),
+        ..Default::default()
     };
     let error = extract_key_err_with_redaction(write_conflict(conflict), RedactionMode::Disabled);
     assert_eq!(error.to_string(), "[kv:9007]Write conflict, txnStartTS=399402937522847774, conflictStartTS=399402937719455772, conflictCommitTS=399402937719455773, key={tableID=411, indexID=1, indexValues={RW01, 768221109, , }}, originalKey=74800000000000019b5f698000000000000001015257303100000000fb013736383232313130ff3900000000000000f8010000000000000000f7, primary={tableID=411, indexID=1, indexValues={RW01, 768221109, , }}, originalPrimaryKey=74800000000000019b5f698000000000000001015257303100000000fb013736383232313130ff3900000000000000f8010000000000000000f7, reason=Unknown [try again later]");
@@ -58,7 +50,8 @@ fn test_write_conflict_pretty_format() {
         conflict_commit_ts: 399402937719455773,
         key: meta.clone(),
         primary: meta,
-        reason: "Optimistic".into(),
+        reason: Reason::Optimistic.into(),
+        ..Default::default()
     };
     let visible = extract_key_err_with_redaction(write_conflict(conflict.clone()), RedactionMode::Disabled);
     assert_eq!(visible.to_string(), "[kv:9007]Write conflict, txnStartTS=399402937522847774, conflictStartTS=399402937719455772, conflictCommitTS=399402937719455773, key={metaKey=true, key=DB:56, field=TID:108}, originalKey=6d44423a3536000000fc00000000000000685449443a31303800fe, primary={metaKey=true, key=DB:56, field=TID:108}, originalPrimaryKey=6d44423a3536000000fc00000000000000685449443a31303800fe, reason=Optimistic [try again later]");
@@ -78,7 +71,8 @@ fn extract_key_err_write_conflict_is_txn_retryable() {
         conflict_commit_ts: 3,
         key: b"k".to_vec(),
         primary: b"k".to_vec(),
-        reason: "Optimistic".into(),
+        reason: Reason::Optimistic.into(),
+        ..Default::default()
     };
     let error = extract_key_err_with_redaction(write_conflict(conflict), RedactionMode::Disabled);
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*error)));
@@ -120,7 +114,8 @@ fn early_prewrite_conflict_prints_the_nil_primary() {
             0x74, 0x80, 0, 0, 0, 0, 0, 0, 0x1c, 0x5f, 0x72, 0x80, 0, 0, 0, 0, 0, 0, 0x14,
         ],
         primary: Vec::new(),
-        reason: "Optimistic".into(),
+        reason: Reason::Optimistic.into(),
+        ..Default::default()
     };
     let error = extract_key_err_with_redaction(write_conflict(conflict), RedactionMode::Disabled);
     assert_eq!(error.to_string(), "[kv:9007]Write conflict, txnStartTS=469895874272821254, conflictStartTS=469895874404155395, conflictCommitTS=0, key={tableID=28, handle=20}, originalKey=74800000000000001c5f728000000000000014, primary=[]byte(nil), originalPrimaryKey=, reason=Optimistic [try again later]");

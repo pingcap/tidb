@@ -75,11 +75,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
-use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker};
 
@@ -109,7 +108,7 @@ const TOP_N_COMPACTION_FACTOR: usize = 4;
 /// Go `sortexec.TopNExec`: bounded in memory until spill, then using the
 /// statement's executor concurrency for its spill workers.
 pub struct TopNExec<C: Columns> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     /// Go `ByItems`.
     by_items: Vec<ByItems>,
     child: Box<dyn Executor>,
@@ -341,7 +340,7 @@ where
     /// row store by omitting it.
     #[must_use]
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         by_items: Vec<ByItems>,
         child: Box<dyn Executor>,
         ctx: C,
@@ -999,36 +998,22 @@ where
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_executor_internal_exec::testutil;
+    use crate::tests::{scalar_plus_col_expr, schema_of};
+    use tidb_expr::schema::Schema;
     use super::*;
     use tidb_executor::limit::LimitExec;
     use tidb_vardef::OomAction;
     use crate::SortExec;
     use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
-    use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
     use tidb_exprctx::NoColumns;
 
@@ -1040,14 +1025,14 @@ mod tests {
     /// operator's phase-2 loop (Go `processChk`) actually runs -- a one-chunk
     /// source would let phase 1 swallow everything and leave the heap untested.
     struct ChunkedSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Vec<Vec<Option<i64>>>,
         cursor: usize,
         batch: usize,
     }
 
     struct CountingSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Vec<Vec<i64>>,
         cursor: usize,
         batch: usize,
@@ -1078,24 +1063,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -1121,32 +1090,9 @@ mod tests {
         fn close(&mut self) -> Result<(), ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
-        }
-    }
-
-    pub fn schema_of(n_cols: usize) -> Schema {
-        let cols = (0..n_cols)
-            .map(|i| {
-                let mut c = Column::new(i as i64 + 1, long());
-                c.index = i as i64;
-                c
-            })
-            .collect();
-        Schema::new(cols)
     }
 
     fn col_expr(idx: usize) -> Expression {
@@ -1155,25 +1101,13 @@ mod tests {
         Expression::Column(c)
     }
 
-    fn scalar_plus_col_expr(idx: usize) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "plus",
-            long(),
-            vec![
-                col_expr(idx),
-                Expression::Constant(Constant::new(Datum::Int(1), long())),
-            ],
-        ).unwrap()
-    }
-
     pub fn source(
         rows: &[Vec<Option<i64>>],
         n_cols: usize,
         batch: usize,
     ) -> Box<dyn Executor> {
         Box::new(ChunkedSource {
-            meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, 32),
+            meta: BaseExecutorV2::new(schema_of(n_cols), 0, 4, 32),
             rows: rows.to_vec(),
             cursor: 0,
             batch,
@@ -1201,7 +1135,7 @@ mod tests {
         memory: StatementMemory,
     ) -> TopNExec<NoColumns> {
         TopNExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 32),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 32),
             by(items),
             source(rows, n_cols, batch),
             NoColumns,
@@ -1225,14 +1159,14 @@ mod tests {
         ];
         let emitted = Arc::new(AtomicUsize::new(0));
         let child = Box::new(CountingSource {
-            meta: ExecutorMeta::new(schema_of(1), 0, 2, 4),
+            meta: BaseExecutorV2::new(schema_of(1), 0, 2, 4),
             rows,
             cursor: 0,
             batch: 2,
             emitted: Arc::clone(&emitted),
         });
         let mut exec = TopNExec::new(
-            ExecutorMeta::new(schema_of(1), 1, 2, 4),
+            BaseExecutorV2::new(schema_of(1), 1, 2, 4),
             by(&[(0, false)]),
             child,
             NoColumns,
@@ -1256,7 +1190,7 @@ mod tests {
     /// A child of two string key columns and an integer payload, emitted
     /// `batch` rows at a time so the RankTopN boundary scan crosses chunk edges.
     struct RankPrefixSource {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: Vec<(String, String, i64)>,
         cursor: usize,
         batch: usize,
@@ -1287,24 +1221,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -1342,20 +1260,7 @@ mod tests {
     /// Reads only the payload column, which the string key columns make
     /// `drain` (all-int64) unusable for.
     fn drain_payload(exec: &mut dyn Executor) -> Vec<i64> {
-        exec.open().unwrap();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                out.push(req.get_row(r).get_int64(2));
-            }
-        }
-        exec.close().unwrap();
-        out
+        testutil::drain(exec, |row| row.get_int64(2))
     }
 
     /// Go `TestRankTopN`'s second case: two `RankInfo.TruncateKeyExprs`
@@ -1392,14 +1297,14 @@ mod tests {
             let emitted = Arc::new(AtomicUsize::new(0));
             let schema = rank_prefix_schema(&field_type);
             let child = Box::new(RankPrefixSource {
-                meta: ExecutorMeta::new(schema.clone(), 0, 4, 1),
+                meta: BaseExecutorV2::new(schema.clone(), 0, 4, 1),
                 rows,
                 cursor: 0,
                 batch: 1,
                 emitted: Arc::clone(&emitted),
             });
             let mut exec = TopNExec::new(
-                ExecutorMeta::new(schema, 1, 2, 1),
+                BaseExecutorV2::new(schema, 1, 2, 1),
                 by_typed(&[
                     (0, false, field_type.clone()),
                     (1, false, field_type.clone()),
@@ -1430,7 +1335,7 @@ mod tests {
         let field_type = FieldType::new(FieldTypeCode::Varchar)
             .with_collation(tidb_charset::Collation::Utf8Mb4GeneralCi);
         let exec = TopNExec::new(
-            ExecutorMeta::new(schema_of(1), 1, 2, 4),
+            BaseExecutorV2::new(schema_of(1), 1, 2, 4),
             by(&[(0, false)]),
             source(&[vec![Some(1)]], 1, 1),
             NoColumns,
@@ -1456,7 +1361,7 @@ mod tests {
         let field_type = FieldType::new(FieldTypeCode::Varchar)
             .with_collation(tidb_charset::Collation::Utf8Mb4GeneralCi);
         let exec = TopNExec::new(
-            ExecutorMeta::new(schema_of(1), 1, 2, 4),
+            BaseExecutorV2::new(schema_of(1), 1, 2, 4),
             by(&[(0, false)]),
             source(&[vec![Some(1)]], 1, 1),
             NoColumns,
@@ -1488,14 +1393,14 @@ mod tests {
         count: u64,
     ) -> LimitExec {
         let sort = SortExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 1, 4, 32),
+            BaseExecutorV2::new(schema_of(n_cols), 1, 4, 32),
             by(items),
             source(rows, n_cols, batch),
             NoColumns,
             StatementMemory::default(),
         );
         LimitExec::new(
-            ExecutorMeta::new(schema_of(n_cols), 2, 4, 32),
+            BaseExecutorV2::new(schema_of(n_cols), 2, 4, 32),
             offset,
             count,
             Box::new(sort),
@@ -1503,32 +1408,7 @@ mod tests {
     }
 
     pub fn drain(exec: &mut dyn Executor) -> Vec<Vec<Option<i64>>> {
-        exec.open().unwrap();
-        let n_cols = exec.ret_field_types().len();
-        let mut out = Vec::new();
-        let mut req = exec.new_chunk();
-        loop {
-            exec.next(&mut req).unwrap();
-            if req.num_rows() == 0 {
-                break;
-            }
-            for r in 0..req.num_rows() {
-                let row = req.get_row(r);
-                out.push(
-                    (0..n_cols)
-                        .map(|c| {
-                            if row.is_null(c) {
-                                None
-                            } else {
-                                Some(row.get_int64(c))
-                            }
-                        })
-                        .collect(),
-                );
-            }
-        }
-        exec.close().unwrap();
-        out
+        testutil::drain(exec, testutil::int_row)
     }
 
     /// A deterministic pseudo-random generator, so a failure is reproducible
@@ -1630,7 +1510,7 @@ mod tests {
             child_schema.columns[0].clone(),
         ]);
         let mut exec = TopNExec::new(
-            ExecutorMeta::new(output_schema, 1, 4, 32),
+            BaseExecutorV2::new(output_schema, 1, 4, 32),
             by(&[(1, false)]),
             source(&rows, 3, 2),
             NoColumns,
@@ -1695,14 +1575,14 @@ mod tests {
         let rows: Vec<Vec<i64>> = (0..5).map(|v| vec![v, 0]).collect();
         let emitted = Arc::new(AtomicUsize::new(0));
         let child = Box::new(CountingSource {
-            meta: ExecutorMeta::new(schema_of(2), 0, 2, 4),
+            meta: BaseExecutorV2::new(schema_of(2), 0, 2, 4),
             rows,
             cursor: 0,
             batch: 2,
             emitted: Arc::clone(&emitted),
         });
         let mut exec = TopNExec::new(
-            ExecutorMeta::new(schema_of(2), 1, 2, 4),
+            BaseExecutorV2::new(schema_of(2), 1, 2, 4),
             by(&[(0, false)]),
             child,
             NoColumns,
@@ -1748,7 +1628,7 @@ mod tests {
     #[test]
     fn topn_rejects_non_column_by_item_like_go() {
         let mut exec = TopNExec::new(
-            ExecutorMeta::new(schema_of(1), 1, 4, 32),
+            BaseExecutorV2::new(schema_of(1), 1, 4, 32),
             vec![ByItems {
                 expr: scalar_plus_col_expr(0),
                 desc: false,
@@ -1795,7 +1675,7 @@ mod tests {
         let sort_memory =
             StatementMemory::new(quota, OomAction::Cancel, 42).with_tmp_storage_on_oom(false);
         let mut sort = SortExec::new(
-            ExecutorMeta::new(schema_of(2), 1, 4, 32),
+            BaseExecutorV2::new(schema_of(2), 1, 4, 32),
             by(&[(0, false)]),
             source(&rows, 2, 32),
             NoColumns,
@@ -2046,7 +1926,8 @@ mod tests {
 /// implementation, not only to itself.
 #[cfg(test)]
 mod spill_tests {
-    use super::tests::{by, drain, schema_of, source};
+    use crate::tests::{schema_of, spill_files_in};
+    use super::tests::{by, drain, source};
     use super::*;
     use tidb_vardef::OomAction;
     use crate::test_temp_storage::{scratch_dir as scratch_temp_dir, storage as test_storage};
@@ -2061,7 +1942,7 @@ mod spill_tests {
         memory: StatementMemory,
     ) -> TopNExec<NoColumns> {
         TopNExec::new(
-            ExecutorMeta::new(schema_of(2), 1, 4, 32),
+            BaseExecutorV2::new(schema_of(2), 1, 4, 32),
             by(items),
             source(rows, 2, 32),
             NoColumns,
@@ -2069,22 +1950,6 @@ mod spill_tests {
             count,
             memory,
         )
-    }
-
-    fn spill_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.contains("ChunkDataInDiskByChunks"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// Keys drawn from a domain SMALLER than the input, so ties straddle the

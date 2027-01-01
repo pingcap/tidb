@@ -14,13 +14,9 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 
 mod deadlock;
 mod mock;
-mod mvcc;
 
-pub use deadlock::{DeadlockDetector, DeadlockError, WaitForEntry};
+pub use deadlock::{DeadlockDetector, DeadlockError};
 pub use mock::{
-    Action, Assertion, AssertionLevel, ForUpdateTsConstraint, IsolationLevel, LockInfo, LockRecord,
-    MockEngine, MockError, MvccInfo, MvccValue, MvccWrite, Op, Pair, PessimisticAction,
-    PessimisticLockKeyResult, PessimisticLockKeyResultType, PessimisticLockRequest,
-    PessimisticWakeUpMode, PrewriteRequest, TxnMutation, WriteRecord, WriteType,
+    delete_mutation, put_mutation, LockRecord, MockEngine, MockError, MvccInfo, Pair, WriteRecord,
+    WriteType,
 };
-pub use mvcc::{Mutation, MvccError, MvccStore, Timestamp, VersionedValue};

@@ -117,7 +117,7 @@ impl Balancer {
     /// Go `balanceSubtasks`.
     pub(crate) fn balance_subtasks(&self, ctx: &Context, sch: &dyn Scheduler, managed_nodes: Vec<String>) -> Result<(), Error> {
         let task = sch.get_task();
-        let eligible_nodes = get_eligible_nodes(ctx, sch, &task, managed_nodes)?;
+        let eligible_nodes = get_eligible_nodes(ctx, sch.extension().as_ref(), &task, managed_nodes)?;
         if eligible_nodes.is_empty() {
             return Err(plain("no eligible nodes to balance subtasks"));
         }

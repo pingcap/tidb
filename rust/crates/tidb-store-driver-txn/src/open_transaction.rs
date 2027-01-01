@@ -116,15 +116,11 @@ pub trait OpenClusterTransaction: Send {
     }
 
     /// Go `kv.FairLockingController.RetryFairLocking`.
-    fn retry_fair_locking(&self) -> Result<(), StorageError> {
-        Ok(())
-    }
+    fn retry_fair_locking(&self) -> Result<(), StorageError>;
 
     /// Go `kv.FairLockingController.CancelFairLocking`: the locks the
     /// statement took fairly go.
-    fn cancel_fair_locking(&self) -> Result<(), StorageError> {
-        Ok(())
-    }
+    fn cancel_fair_locking(&self) -> Result<(), StorageError>;
 
     /// Go `kv.FairLockingController.DoneFairLocking`: the locks the statement
     /// took fairly are the transaction's.
@@ -133,18 +129,14 @@ pub trait OpenClusterTransaction: Send {
     }
 
     /// Go `kv.FairLockingController.IsInFairLockingMode`.
-    fn is_in_fair_locking_mode(&self) -> bool {
-        false
-    }
+    fn is_in_fair_locking_mode(&self) -> bool;
 
     /// A pessimistic statement handle whose for-update timestamp its first
     /// read or lock asks `source` for (the provider's `getForUpdateTs`).
     fn deferred_statement_snapshot(
         &self,
-        _source: ForUpdateTsSource,
-    ) -> Result<Arc<dyn ClusterSnapshot>, StorageError> {
-        Err(reads_at_start_ts())
-    }
+        source: ForUpdateTsSource,
+    ) -> Result<Arc<dyn ClusterSnapshot>, StorageError>;
 
     /// A read handle at an explicit statement timestamp -- the pessimistic
     /// retry's advanced `for_update_ts`. Only a pessimistic transaction can
@@ -216,8 +208,5 @@ pub trait TxnFuturePreparer: Send + Sync {
     fn prepare_txn_pipelined(
         &self,
         pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
-    ) -> Result<(), StorageError> {
-        let _ = pipelined;
-        self.prepare_txn()
-    }
+    ) -> Result<(), StorageError>;
 }

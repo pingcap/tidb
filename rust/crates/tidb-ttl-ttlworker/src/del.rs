@@ -231,7 +231,9 @@ impl TtlDeleteTask {
         let se = new_table_session(raw_se, &self.tbl, &self.expire);
         let sql_ctx = tidb_ttl::session::with_job_context(ctx, &self.job_id);
         while !left_rows.is_empty() && ctx.err().is_none() {
-            let max_batch = raw_se.get_session_vars().vardef().ttl_delete_batch_size().load(Ordering::SeqCst);
+            // The loop's tail returns every unprocessed row for retry.
+            let Ok(vardef) = crate::session::session_vardef(raw_se) else { break };
+            let max_batch = vardef.ttl_delete_batch_size().load(Ordering::SeqCst);
             let del_batch;
             if (left_rows.len() as i64) < max_batch {
                 del_batch = left_rows;
@@ -435,9 +437,7 @@ impl TtlDelRetryBuffer {
 }
 
 /// Go `ttlDeleteWorker`.
-pub struct TtlDeleteWorker {
-    base: Arc<BaseWorker<(), ()>>,
-}
+pub type TtlDeleteWorker = BaseWorker<(), ()>;
 
 /// Go `newDeleteWorker`.
 pub fn new_delete_worker(del_ch: Receiver<TtlDeleteTask>, sess_pool: Arc<dyn SessionPool>) -> Arc<TtlDeleteWorker> {
@@ -449,7 +449,7 @@ pub fn new_delete_worker(del_ch: Receiver<TtlDeleteTask>, sess_pool: Arc<dyn Ses
         };
         delete_worker_loop(&base, &del_ch, sess_pool.as_ref())
     }));
-    Arc::new(TtlDeleteWorker { base })
+    base
 }
 
 /// Go `(*ttlDeleteWorker).loop`.
@@ -536,26 +536,4 @@ where
         retry_buffer.drain();
     }
     Ok(())
-}
-
-impl Worker for TtlDeleteWorker {
-    fn start(&self) {
-        self.base.start();
-    }
-
-    fn stop(&self) {
-        self.base.stop();
-    }
-
-    fn status(&self) -> WorkerStatus {
-        self.base.status()
-    }
-
-    fn error(&self) -> Option<String> {
-        self.base.error()
-    }
-
-    fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), tidb_ttl_client::CtxError> {
-        self.base.wait_stopped(ctx, timeout)
-    }
 }

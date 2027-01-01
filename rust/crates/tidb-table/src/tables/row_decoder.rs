@@ -420,7 +420,7 @@ impl RowDecoder {
                     .as_ref()
                     .expect("generated offset has generation metadata");
                 let dependencies =
-                    crate::generated_column::dependency_offsets(&columns, &generated.dependencies)
+                    crate::generated_column::dependency_offsets(&columns, &generated.expression.dependencies)
                         .map_err(|name| {
                             KvTableError::Decode(format!(
                                 "generated column `{}` reads missing column `{name}`",

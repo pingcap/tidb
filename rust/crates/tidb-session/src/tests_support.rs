@@ -23,9 +23,6 @@ pub(crate) fn cell_text(value: &Datum) -> String {
     value.text().unwrap_or_else(|| panic!("cannot render {value:?} as a result cell"))
 }
 
-/// The MySQL error code a refused statement answers with, which is what Go's
-/// tests check (`MustGetErrCode`): the typed Rust error behind it differs
-/// between the in-process tier and a session on the store.
 /// Go `require.True(t, ErrX.Equal(err))` with `require.EqualError`: the
 /// statement failed with Go's `proto`, raised with `args`.
 #[track_caller]
@@ -42,6 +39,9 @@ pub(crate) fn assert_go_error<T: std::fmt::Debug>(
     );
 }
 
+/// The MySQL error code a refused statement answers with, which is what Go's
+/// tests check (`MustGetErrCode`): the typed Rust error behind it differs
+/// between the in-process tier and a session on the store.
 pub(crate) fn err_code<T: std::fmt::Debug>(result: Result<T, DriverError>) -> u16 {
     result.unwrap_err().to_mysql_error().code
 }
@@ -497,5 +497,201 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         let prepared = self.prepare_stmt(sql)?;
         self.execute_prepared_stmt(&prepared, values)
+    }
+}
+
+/// A fixed latest schema for the MDL check of a session without a domain.
+pub(crate) struct FixedLatestInfoSchema(pub(crate) Arc<tidb_infoschema::SessionExtendedInfoSchema>);
+
+impl crate::LatestInfoSchema for FixedLatestInfoSchema {
+    fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        Arc::clone(&self.0)
+    }
+    fn schema_meta_version(&self) -> i64 {
+        self.0.schema_meta_version()
+    }
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+        self.0.version_of_image(image)
+    }
+    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
+        read(self.0.latest_index_schema());
+    }
+    fn table_from_meta(&self, _: &tidb_model::TableInfo, _: i64) -> Result<tidb_table::tables::TableCommon, String> {
+        unreachable!("no index changed")
+    }
+}
+
+/// Go `tk.MustQuery(sql).Rows()`.
+pub(crate) fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    row_text(session.run(sql))
+}
+
+/// Go `testdata.ConvertRowsToStrings` with `|` between the columns.
+pub(crate) fn joined_rows(session: &mut Session, sql: &str) -> Vec<String> {
+    rows(session, sql).into_iter().map(|row| row.join("|")).collect()
+}
+
+/// Go `tk.MustQuery(sql).Sort()`, a line for each row.
+pub(crate) fn sorted_rows(session: &mut Session, sql: &str) -> Vec<String> {
+    let mut rows = joined_rows(session, sql);
+    rows.sort();
+    rows
+}
+
+/// The operator, task and access object of every line of a `plan_tree` plan.
+pub(crate) fn plan_tree(session: &mut Session, sql: &str) -> Vec<String> {
+    rows(session, &format!("explain format='plan_tree' {sql}"))
+        .into_iter()
+        .map(|row| format!("{} {} {}", row[0].trim(), row[2], row[3]))
+        .collect()
+}
+
+/// Go `tk.MustQuery("show warnings").Rows()`.
+pub(crate) fn show_warnings(session: &mut Session) -> Vec<Vec<String>> {
+    rows(session, "show warnings")
+}
+
+/// Go `tk.MustExec(sql)`.
+#[track_caller]
+pub(crate) fn exec(session: &mut Session, sql: &str) {
+    if let Err(error) = session.run(sql) {
+        panic!("{sql}: {:?}", error.to_mysql_error());
+    }
+}
+
+/// Go `tk.ExecToErr(sql)`: the code and message a client reads.
+#[track_caller]
+pub(crate) fn error_of(session: &mut Session, sql: &str) -> (u16, String) {
+    let error = session.run(sql).err().unwrap_or_else(|| panic!("{sql} was accepted")).to_mysql_error();
+    (error.code, error.message)
+}
+
+/// Go `tk.ExecToErr(sql).Error()`.
+#[track_caller]
+pub(crate) fn error_text(session: &mut Session, sql: &str) -> String {
+    session.run(sql).err().unwrap_or_else(|| panic!("{sql} was accepted")).to_string()
+}
+
+/// The code the statement fails with, if it fails.
+pub(crate) fn error_code(session: &mut Session, sql: &str) -> Option<u16> {
+    session.run(sql).err().map(|error| error.to_mysql_error().code)
+}
+
+pub(crate) fn rows_of(tk: &mut crate::testkit::TestKit, sql: &str) -> Vec<String> {
+    tk.must_query(sql).rows().iter().map(|row| row.join(" ")).collect()
+}
+
+/// The stored entry count of one index of `test.<table>`.
+pub(crate) fn index_entry_count(session: &mut Session, table: &str, index: &str) -> usize {
+    let store = session.transaction_store().expect("a node session has a store");
+    session
+        .with_committed_catalog_mut(|catalog| {
+            let Some(tidb_infoschema::TableEntry::Kv(stored)) = catalog.table_mut_in("test", table)
+            else {
+                panic!("{table} is not stored as bytes");
+            };
+            let stored = std::sync::Arc::make_mut(stored);
+            let index = stored
+                .index_list_for_check()
+                .into_iter()
+                .find(|candidate| candidate.read().name.original().eq_ignore_ascii_case(index))
+                .expect("the index exists");
+            let id = index.read().id;
+            Ok(stored.index_entries_for_check(&*store, id).expect("entries readable").len())
+        })
+        .unwrap()
+}
+
+/// The partitions an `EXPLAIN` names, in plan order.
+///
+/// Read per CELL rather than per line: the access object is one column
+/// (`table:t2, partition:p1`), so splitting a tab-joined line on `", "`
+/// would carry the next column into the name.
+pub(crate) fn partitions(session: &mut Session, sql: &str) -> Vec<String> {
+    row_text(session.run(sql))
+        .into_iter()
+        .filter_map(|row| {
+            row.iter()
+                .find_map(|cell| {
+                    cell.split(", ")
+                        .find_map(|part| part.strip_prefix("partition:"))
+                })
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// `SessionVars` over a fresh domain's GLOBAL tier (Go's
+/// `GlobalVarsAccessor`, with its scope checks and SetGlobal hooks), as a
+/// session installs it.
+pub(crate) fn mock_session_vars() -> tidb_variable::vars::SessionVars {
+    let mut vars = tidb_variable::vars::SessionVars::new();
+    vars.seed_from_globals(std::sync::Arc::new(
+        tidb_domain::global_sysvars::GlobalSysvars::new(),
+    ))
+    .expect("the domain's GLOBAL tier seeds a session");
+    vars
+}
+
+/// `text` with every duration (`583ns`, `6.42µs`, `1.2ms`, `0s`) as `D`, so
+/// execution info can be compared by shape. The store's own times come in
+/// whole milliseconds and Go shows them only above zero
+/// (`selectResultRuntimeStats.String`), so they are left out.
+pub(crate) fn mask_durations(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        out.push_str(&rest[..start]);
+        let number = rest[start..]
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map_or(rest.len(), |end| start + end);
+        let unit = ["ns", "µs", "ms", "s"]
+            .into_iter()
+            .find(|unit| rest[number..].starts_with(unit));
+        match unit {
+            Some(unit) => {
+                out.push('D');
+                rest = &rest[number + unit.len()..];
+            }
+            None => {
+                out.push_str(&rest[start..number]);
+                rest = &rest[number..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace(", tot_proc: D", "").replace(", tot_wait: D", "")
+}
+
+pub(crate) fn one(session: &mut Session, sql: &str) -> String {
+    row_text(session.run(sql))
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next())
+        .unwrap_or_default()
+}
+
+/// The source column of an `EXPLAIN` row set: the `access object` of every
+/// row, which is where an index name shows up if one was chosen.
+pub(crate) fn access_objects(session: &mut Session, sql: &str) -> Vec<String> {
+    row_text(session.run(sql))
+        .into_iter()
+        .map(|row| row[3].clone())
+        .collect()
+}
+
+pub(crate) fn warning_texts(session: &Session) -> Vec<String> {
+    session
+        .warnings()
+        .iter()
+        .map(|w| format!("{} {}", w.code(), w.message()))
+        .collect()
+}
+
+/// Runs `sql` and returns its affected-row count.
+pub(crate) fn affected(session: &mut Session, sql: &str) -> u64 {
+    match session.run(sql).unwrap() {
+        StmtResult::Affected(count) => count,
+        other => panic!("expected an affected count from `{sql}`, got {other:?}"),
     }
 }

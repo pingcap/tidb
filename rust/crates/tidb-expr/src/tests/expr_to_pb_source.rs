@@ -35,25 +35,10 @@ use crate::expr_to_pb::{
     PbConverter,
 };
 use crate::expression::Expression;
+use super::MockContext;
+use super::gen_column;
 
 const JSONS: &str = include_str!("../../testdata/expr_to_pb_test_jsons.txt");
-
-/// Go `mock.NewContext()`: a statement context with a clock.
-struct MockContext;
-
-impl tidb_exprctx::Columns for MockContext {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-    fn now(&self) -> Option<(i64, u32, i32)> {
-        Some((1_700_000_000, 0, 0))
-    }
-    /// Go `types.DefaultStmtFlags`, a fresh `StmtCtx`'s flags: a truncation
-    /// is an error.
-    fn truncate_level(&self) -> tidb_exprctx::Level {
-        tidb_exprctx::Level::Error
-    }
-}
 
 /// The JSON Go's test `name` expects, in the test's order.
 fn jsons(name: &str) -> Vec<Value> {
@@ -125,15 +110,6 @@ fn by_item_json(item: &tipb::ByItem) -> Value {
         "expr": expr_json(item.expr.as_ref().expect("a by-item has its expression")),
         "desc": item.desc.unwrap_or_default(),
     })
-}
-
-/// Go `genColumn`.
-fn gen_column(tp: FieldTypeCode, id: i64) -> Column {
-    let mut column = Column::default();
-    column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(tp)));
-    column.id = id;
-    column.index = id;
-    column
 }
 
 fn col(tp: FieldTypeCode, id: i64) -> Expression {

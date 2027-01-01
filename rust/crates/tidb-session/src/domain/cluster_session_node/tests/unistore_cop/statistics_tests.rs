@@ -416,20 +416,15 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
     rows(&mut session, "CREATE TABLE test.refreshed (a INT)");
     rows(&mut session, "INSERT INTO test.refreshed VALUES (1), (2)");
     rows(&mut session, "ANALYZE TABLE test.refreshed");
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while stack.loops.stats_reloader.stats().passes == 0 {
-        assert!(std::time::Instant::now() < deadline, "the initial stats load did not run");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    let (wait, tick) = (Duration::from_secs(15), Duration::from_millis(10));
+    let passes = || stack.loops.stats_reloader.stats().passes;
+    tidb_goruntime::testify::eventuallyf(|| passes() != 0, wait, tick, "the initial stats load did not run");
     let reloads = stack.loops.stats_reloader.stats().reloads;
-    let passes = stack.loops.stats_reloader.stats().passes;
+    let before = passes();
     rows(&mut session, "INSERT INTO test.refreshed VALUES (3)");
     rows(&mut session, "FLUSH STATS_DELTA *.*");
     // Without the failpoint the next tick reads the new stats_meta version.
-    while stack.loops.stats_reloader.stats().passes < passes + 2 {
-        assert!(std::time::Instant::now() < deadline, "the periodic tick did not run");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| passes() >= before + 2, wait, tick, "the periodic tick did not run");
     assert_eq!(stack.loops.stats_reloader.stats().reloads, reloads);
 }
 
@@ -442,19 +437,11 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)
         .expect("stats owner campaigns");
-    let owner_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !factory
+    tidb_goruntime::testify::eventuallyf(|| factory
         .stats_owner
         .as_ref()
         .expect("stats owner")
-        .is_owner()
-    {
-        assert!(
-            std::time::Instant::now() < owner_deadline,
-            "statistics ownership was not acquired"
-        );
-        std::thread::yield_now();
-    }
+        .is_owner(), Duration::from_secs(2), std::time::Duration::from_millis(1), "statistics ownership was not acquired");
     let mut session = factory
         .open_session(session_context(140))
         .expect("session opens");
@@ -530,14 +517,7 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
     let pending_queue_sql = format!(
         "SELECT count(*) FROM mysql.tidb_ddl_notifier WHERE processed_by_flag & {queue_bit} = 0"
     );
-    let queue_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while displayed(rows(&mut session, &pending_queue_sql)) != [["0"]] {
-        assert!(
-            std::time::Instant::now() < queue_deadline,
-            "priority queue subscriber did not commit the DROP event"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut session, &pending_queue_sql)) == [["0"]], Duration::from_secs(5), Duration::from_millis(10), "priority queue subscriber did not commit the DROP event");
     let snapshot = queue.snapshot().unwrap();
     assert_eq!(snapshot.current_jobs.len(), 1);
     assert_eq!(snapshot.current_jobs[0].table_id, analyze_id);
@@ -644,16 +624,11 @@ fn auto_analyze_skips_configured_column_types_like_go() {
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)
         .expect("stats owner campaigns");
-    let owner_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !factory
+    tidb_goruntime::testify::eventually(|| factory
         .stats_owner
         .as_ref()
         .expect("stats owner")
-        .is_owner()
-    {
-        assert!(std::time::Instant::now() < owner_deadline);
-        std::thread::yield_now();
-    }
+        .is_owner(), Duration::from_secs(2), std::time::Duration::from_millis(1));
     let mut session = factory
         .open_session(session_context(142))
         .expect("session opens");
@@ -1293,11 +1268,7 @@ fn auto_analyze_worker_observes_the_live_process_switch() {
     let factory = &stack.factory;
     let owner = factory.stats_owner.as_ref().unwrap();
     owner.campaign_owner(&[]).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !owner.is_owner() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+    tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(2), std::time::Duration::from_millis(1));
     let queue = factory.auto_analyze_priority_queue(Duration::ZERO);
     factory.handle_auto_analyze_tick(true, Duration::ZERO);
     assert!(queue.is_initialized());
@@ -1305,14 +1276,7 @@ fn auto_analyze_worker_observes_the_live_process_switch() {
         Duration::from_millis(10),
     ));
     tidb_vardef::RUN_AUTO_ANALYZE.store(false, Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while queue.is_initialized() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "worker must observe Go's current process switch"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| !queue.is_initialized(), Duration::from_secs(2), Duration::from_millis(10), "worker must observe Go's current process switch");
     owner.campaign_cancel();
 }
 
@@ -1405,17 +1369,7 @@ fn stats_gc_runs_periodically_only_after_ownership_is_acquired() {
         [["1"]]
     );
     owner.campaign_owner(&[]).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if displayed(rows(&mut session, gc_marker)) == [["1"]] {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "positive statistics lease must run GC through the elected owner without a manual call"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut session, gc_marker)) == [["1"]], Duration::from_secs(3), Duration::from_millis(10), "positive statistics lease must run GC through the elected owner without a manual call");
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1441,21 +1395,10 @@ fn stats_gc_runs_periodically_only_after_ownership_is_acquired() {
         &mut session,
         "UPDATE mysql.tidb SET variable_value = '0' WHERE variable_name = 'tidb_stats_gc_last_ts'",
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if displayed(rows(
+    tidb_goruntime::testify::eventuallyf(|| displayed(rows(
             &mut session,
             "SELECT variable_value FROM mysql.tidb WHERE variable_name = 'tidb_stats_gc_last_ts'",
-        )) != [["0"]]
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a failed GC pass must not retire the owner worker"
-        );
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+        )) != [["0"]], Duration::from_secs(3), Duration::from_millis(10), "a failed GC pass must not retire the owner worker");
     owner.campaign_cancel();
 }
 
@@ -2351,7 +2294,7 @@ fn scalar_subquery_null_reference_and_derived_topn_follow_go() {
 /// column task's job lists only its own indexes. Values from the oracle.
 #[test]
 fn analyze_runs_multi_valued_indexes_as_independent_tasks() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
@@ -2494,6 +2437,7 @@ fn a_reanalyze_keeps_a_dropped_index_histogram_as_go() {
 #[test]
 fn analyze_results_save_stats_meta_as_go() {
     use tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats;
+    use tidb_stats::analyze::{AnalyzeTableID, NON_PARTITION_TABLE_ID};
     use tidb_stats_handle_storage::save::{save_analyze_result_to_storage, AnalyzeResults, STATS_VERSION_2};
 
     let (stack, _users) = cop_backed_stack();
@@ -2514,8 +2458,8 @@ fn analyze_results_save_stats_meta_as_go() {
                 stats_ver = save_analyze_result_to_storage(
                     sctx,
                     &AnalyzeResults {
-                        stats: &stats,
-                        is_partition: false,
+                        table_id: AnalyzeTableID { table_id, partition_id: NON_PARTITION_TABLE_ID },
+                        stats: stats.clone(),
                         base_count,
                         base_modify_count: 0,
                         stats_ver: STATS_VERSION_2,
@@ -3580,11 +3524,7 @@ fn the_owner_variables_rule_the_running_campaigns() {
     let owner = factory.stats_owner.as_ref().unwrap();
     let mut session = factory.open_session(session_context(91)).unwrap();
     let wait = |owns: bool| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while owner.is_owner() != owns {
-            assert!(std::time::Instant::now() < deadline, "the ownership did not become {owns}");
-            tidb_goruntime::proc::sleep(Duration::from_millis(10));
-        }
+        tidb_goruntime::testify::eventuallyf(|| owner.is_owner() == owns, Duration::from_secs(10), Duration::from_millis(10), format_args!("the ownership did not become {owns}"));
     };
     wait(true);
     rows(&mut session, "SET GLOBAL tidb_enable_stats_owner = OFF");
@@ -3594,11 +3534,7 @@ fn the_owner_variables_rule_the_running_campaigns() {
     wait(true);
 
     let ddl_owner = factory.ddl.owner_manager().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !ddl_owner.is_owner() {
-        assert!(std::time::Instant::now() < deadline, "the only node owns DDL");
-        tidb_goruntime::proc::sleep(Duration::from_millis(10));
-    }
+    tidb_goruntime::testify::eventuallyf(|| ddl_owner.is_owner(), Duration::from_secs(10), Duration::from_millis(10), "the only node owns DDL");
     let error = session.node_conn().execute_internal("SET GLOBAL tidb_enable_ddl = OFF").unwrap_err();
     assert_eq!(
         (error.code, error.message.as_str()),

@@ -2,28 +2,8 @@
 //! (DECIMAL division, extended scale), and sum(v)*1.0 forces the float
 //! path — pinned with the rendered values.
 
+use crate::support::tagged_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        tidb_datatype::Datum::Decimal(value) => format!("d:{}", value.to_string()),
-                        tidb_datatype::Datum::Real(f) => format!("f:{f}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows, got {other:?}"),
-    }
-}
 
 #[test]
 fn aggregate_arithmetic() {

@@ -40,6 +40,15 @@ pub struct GeneratedColumnDefinition {
     /// Go `ColumnInfo.GeneratedStored`: false for `VIRTUAL`, which is also
     /// what an omitted keyword means.
     pub stored: bool,
+    /// The expression, built.
+    pub expression: StoredExpression,
+}
+
+/// An expression of the table's metadata -- of a generated column, a CHECK
+/// constraint or a partial index -- built over the table's columns, with what a
+/// session under other settings needs to build it again.
+#[derive(Clone, Debug)]
+pub struct StoredExpression {
     /// The evaluable form, whose `Column` nodes index [`Self::dependencies`]
     /// -- NOT the table's columns.
     ///
@@ -56,7 +65,7 @@ pub struct GeneratedColumnDefinition {
     /// these even when the query never named them, or the expression would
     /// evaluate over holes.
     pub dependencies: Vec<String>,
-    /// Go `ColumnInfo.GeneratedExpr`, the AST Go keeps beside the text.
+    /// The AST Go keeps beside the text (`ColumnInfo.GeneratedExpr`, `ConstraintInfo.ExprString`).
     ///
     /// Go does NOT keep a compiled expression on the table: every statement
     /// that touches the column REWRITES this AST in its OWN context
@@ -83,6 +92,40 @@ pub struct GeneratedColumnDefinition {
     pub zone_sensitive: bool,
     /// Whether the cached rewrite consulted the omitted-escape policy.
     pub like_default_escape_sensitive: bool,
+}
+
+impl StoredExpression {
+    /// `expr`, which `resolver` built from `source` in `zone`.
+    pub fn new(
+        expr: Expression,
+        source: &tidb_ast::Expr,
+        resolver: &TableColumnResolver<'_>,
+        zone: &tidb_datatype::SessionTimeZone,
+        like_default_escape: u8,
+    ) -> Self {
+        Self {
+            expr,
+            dependencies: resolver.dependency_names(),
+            source: source.clone(),
+            build_zone: zone.clone(),
+            build_like_default_escape: like_default_escape,
+            zone_sensitive: resolver.zone_was_read(),
+            like_default_escape_sensitive: resolver.like_default_escape_was_read(),
+        }
+    }
+
+    /// Whether a session with these settings builds the same expression.
+    pub fn is_built_for(&self, zone: &tidb_datatype::SessionTimeZone, like_default_escape: u8) -> bool {
+        (!self.zone_sensitive || *zone == self.build_zone)
+            && (!self.like_default_escape_sensitive || like_default_escape == self.build_like_default_escape)
+    }
+
+    /// The memory it holds outside itself.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.dependencies.capacity() * std::mem::size_of::<String>()
+            + self.dependencies.iter().map(String::capacity).sum::<usize>()
+            + (self.expr.memory_usage() as usize).saturating_sub(std::mem::size_of_val(&self.expr))
+    }
 }
 
 impl From<GeneratedColumnDefinition> for GeneratedColumn {
@@ -122,11 +165,8 @@ impl GeneratedColumn {
         zone: &tidb_datatype::SessionTimeZone,
         like_default_escape: u8,
     ) -> Result<std::borrow::Cow<'_, Expression>, ()> {
-        if (!self.zone_sensitive || *zone == self.build_zone)
-            && (!self.like_default_escape_sensitive
-                || like_default_escape == self.build_like_default_escape)
-        {
-            return Ok(std::borrow::Cow::Borrowed(&self.expr));
+        if self.expression.is_built_for(zone, like_default_escape) {
+            return Ok(std::borrow::Cow::Borrowed(&self.expression.expr));
         }
         self.resolve_in(columns, zone, like_default_escape, None)
             .map(std::borrow::Cow::Owned)
@@ -165,7 +205,7 @@ impl GeneratedColumn {
         // The dependency namespace is derived from the EXPRESSION's first-seen
         // order, so re-resolving the same AST reproduces the same one and the
         // rebuilt `Column` indexes stay the ones `dependencies` names.
-        tidb_expr::column_resolver::rewrite_expr_resolved(&self.source, &resolver)
+        tidb_expr::column_resolver::rewrite_expr_resolved(&self.expression.source, &resolver)
             .map_err(|_| ())
     }
 }
@@ -260,7 +300,7 @@ pub fn qualify_error<S: GeneratedColumnSlot>(
             let expr = generated
                 .resolve_in(columns, &ctx.time_zone(), ctx.like_default_escape(), Some(qualifier))
                 .ok()?;
-            eval_over_dependencies(&expr, &generated.dependencies, columns, row, ctx).err()
+            eval_over_dependencies(&expr, &generated.expression.dependencies, columns, row, ctx).err()
         });
     ctx.truncate_warnings(warnings);
     match named {
@@ -425,7 +465,7 @@ pub fn materialize_selected<S: GeneratedColumnSlot, E: From<GenerationError>>(
                 detail: "the generated expression does not build in this session".to_owned(),
                 eval: None,
             })?;
-        let value = eval_over_dependencies(&expr, &generated.dependencies, columns, row, ctx)
+        let value = eval_over_dependencies(&expr, &generated.expression.dependencies, columns, row, ctx)
             .map_err(|error| GenerationError {
                 column: columns[offset].column_name(),
                 detail: format!("{error:?}"),
@@ -550,21 +590,6 @@ pub enum GeneratedDdlError {
     /// not define. Reported as `Unknown column '<name>' in 'generated column
     /// function'`.
     UnknownDependency(String),
-    /// Go `ErrGeneratedColumnNonPrior` (3107): the expression names a
-    /// generated column defined at or after this one.
-    NonPrior,
-    /// Go `ErrGeneratedColumnRefAutoInc` (3109): the generated column reads
-    /// the table's AUTO_INCREMENT column, which
-    /// `tidb_enable_auto_increment_in_generated` did not allow.
-    RefAutoInc(String),
-    /// Go `checkIllegalFn4Generated` for `typeColumn`: a disallowed or
-    /// unknown function (3102), an aggregate (1111), a row value (3764), a
-    /// window function (3593), a wrong argument count (1582), or
-    /// `CAST(... AS ... ARRAY)`, which belongs to functional indexes (1235).
-    IllegalFunction(tidb_terror::MysqlError),
-    /// Go `ErrUnsupportedOnGeneratedColumn` (3106) with the reason as its
-    /// argument, e.g. `Defining a virtual generated column as primary key`.
-    Unsupported(&'static str),
     /// An expression form this tier cannot build (Go accepts some of these
     /// and refuses others as 3102). Refused rather than mis-evaluated.
     Unbuildable(&'static str),
@@ -637,13 +662,7 @@ pub fn resolve_generated_expr(
     Ok(GeneratedColumnDefinition {
         expr_text: expression.restore_with_flags(generated_restore_flags()),
         stored,
-        expr,
-        dependencies: resolver.dependency_names(),
-        source: expression.clone(),
-        build_zone: zone.clone(),
-        build_like_default_escape: like_default_escape,
-        zone_sensitive: resolver.zone_was_read(),
-        like_default_escape_sensitive: resolver.like_default_escape_was_read(),
+        expression: StoredExpression::new(expr, expression, &resolver, zone, like_default_escape),
     }.into())
 }
 

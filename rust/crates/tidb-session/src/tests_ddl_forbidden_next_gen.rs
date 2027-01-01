@@ -16,30 +16,13 @@
 //! NextGen protects `mysql`, `sys` and the built-in `mysql` tables by name.
 //! The NextGen half runs under `--features tidb-config-kerneltype/nextgen`.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, exec, rows};
 use crate::Session;
 
 const FORBIDDEN_DDL: u16 = tidb_errno::errcode::ErrForbiddenDDL;
 
-fn run(session: &mut Session, sql: &str) {
-    session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-}
-
-fn error(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
-
-fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    row_text(session.run(sql))
-}
-
 fn create_analyze_options_shaped_partitioned_table(session: &mut Session) {
-    run(
+    exec(
         session,
         "CREATE TABLE pt (
             table_id BIGINT(64) NOT NULL,
@@ -61,8 +44,8 @@ fn forbidden_ddl_in_next_gen() {
         return;
     }
     let mut session = Session::new();
-    run(&mut session, "use test");
-    run(&mut session, "create table t(id int)");
+    exec(&mut session, "use test");
+    exec(&mut session, "create table t(id int)");
     create_analyze_options_shaped_partitioned_table(&mut session);
     for (sql, message) in [
         ("drop database mysql", "Drop 'mysql' database"),
@@ -83,54 +66,54 @@ fn forbidden_ddl_in_next_gen() {
             "Exchange partition on system table 'mysql.analyze_options'",
         ),
     ] {
-        let (code, text) = error(&mut session, sql);
+        let (code, text) = error_of(&mut session, sql);
         assert_eq!(code, FORBIDDEN_DDL, "{sql}: {text}");
         assert!(text.contains(message), "{sql}: {text}");
     }
 
-    run(&mut session, "drop view sys.schema_unused_indexes");
-    assert_eq!(error(&mut session, "drop database sys").0, FORBIDDEN_DDL);
-    run(&mut session, "drop view mysql.tidb_mdl_view");
+    exec(&mut session, "drop view sys.schema_unused_indexes");
+    assert_eq!(error_of(&mut session, "drop database sys").0, FORBIDDEN_DDL);
+    exec(&mut session, "drop view mysql.tidb_mdl_view");
 
     // Custom mysql tables are ordinary user objects despite their schema name.
-    run(&mut session, "create table mysql.custom_table(id int)");
-    run(&mut session, "insert into mysql.custom_table values (1)");
-    run(&mut session, "truncate table mysql.custom_table");
+    exec(&mut session, "create table mysql.custom_table(id int)");
+    exec(&mut session, "insert into mysql.custom_table values (1)");
+    exec(&mut session, "truncate table mysql.custom_table");
     assert!(rows(&mut session, "select * from mysql.custom_table").is_empty());
-    run(&mut session, "insert into mysql.custom_table values (2)");
-    run(&mut session, "alter table mysql.custom_table partition by hash(id) partitions 2");
-    run(&mut session, "rename table mysql.custom_table to mysql.custom_renamed");
-    run(&mut session, "rename table test.t to test.t1, mysql.custom_renamed to test.custom_moved");
-    run(&mut session, "rename table test.custom_moved to mysql.custom_table");
+    exec(&mut session, "insert into mysql.custom_table values (2)");
+    exec(&mut session, "alter table mysql.custom_table partition by hash(id) partitions 2");
+    exec(&mut session, "rename table mysql.custom_table to mysql.custom_renamed");
+    exec(&mut session, "rename table test.t to test.t1, mysql.custom_renamed to test.custom_moved");
+    exec(&mut session, "rename table test.custom_moved to mysql.custom_table");
     assert_eq!(rows(&mut session, "select * from mysql.custom_table"), [["2"]]);
-    run(&mut session, "drop table mysql.custom_table");
+    exec(&mut session, "drop table mysql.custom_table");
 
-    run(&mut session, "create table mysql.custom_exchange(id int)");
-    run(
+    exec(&mut session, "create table mysql.custom_exchange(id int)");
+    exec(
         &mut session,
         "create table test.custom_partition(id int) partition by range(id) (partition p0 values less than (10))",
     );
-    run(&mut session, "insert into mysql.custom_exchange values (1)");
-    run(&mut session, "insert into test.custom_partition values (2)");
-    run(
+    exec(&mut session, "insert into mysql.custom_exchange values (1)");
+    exec(&mut session, "insert into test.custom_partition values (2)");
+    exec(
         &mut session,
         "alter table test.custom_partition exchange partition p0 with table mysql.custom_exchange",
     );
     assert_eq!(rows(&mut session, "select * from mysql.custom_exchange"), [["2"]]);
     assert_eq!(rows(&mut session, "select * from test.custom_partition"), [["1"]]);
-    run(&mut session, "drop table mysql.custom_exchange, test.custom_partition");
+    exec(&mut session, "drop table mysql.custom_exchange, test.custom_partition");
 
     // A user table named user can pass through a custom mysql name in one
     // statement: the second pair's source is mysql.custom_tmp, not the
     // snapshot name mysql.user.
-    run(&mut session, "create table test.user(id int)");
-    run(&mut session, "insert into test.user values (1)");
-    run(
+    exec(&mut session, "create table test.user(id int)");
+    exec(&mut session, "insert into test.user values (1)");
+    exec(
         &mut session,
         "rename table test.user to mysql.custom_tmp, mysql.custom_tmp to test.user_final",
     );
     assert_eq!(rows(&mut session, "select * from test.user_final"), [["1"]]);
-    run(&mut session, "drop table test.user_final");
+    exec(&mut session, "drop table test.user_final");
 }
 
 // Go `ExchangeTablePartition`: "Classic also uses reserved IDs for DDL
@@ -138,12 +121,12 @@ fn forbidden_ddl_in_next_gen() {
 #[test]
 fn exchange_partition_with_reserved_id_table_is_forbidden() {
     let mut session = Session::new();
-    run(&mut session, "use test");
-    run(
+    exec(&mut session, "use test");
+    exec(
         &mut session,
         "create table pt (a int) partition by range(a) (partition p0 values less than (10))",
     );
-    let (code, text) = error(
+    let (code, text) = error_of(
         &mut session,
         "alter table pt exchange partition p0 with table mysql.tidb_ddl_job",
     );
@@ -160,10 +143,10 @@ fn exchange_partition_with_reserved_id_table_is_forbidden() {
 #[test]
 fn rename_tables_through_another_database_and_back() {
     let mut session = Session::new();
-    run(&mut session, "use test");
-    run(&mut session, "create table test.user(id int)");
-    run(&mut session, "insert into test.user values (1)");
-    run(
+    exec(&mut session, "use test");
+    exec(&mut session, "create table test.user(id int)");
+    exec(&mut session, "insert into test.user values (1)");
+    exec(
         &mut session,
         "rename table test.user to mysql.custom_tmp, mysql.custom_tmp to test.user_final",
     );
@@ -175,7 +158,7 @@ fn rename_tables_through_another_database_and_back() {
         ),
         [["synced"]]
     );
-    run(&mut session, "create table test.a(id int)");
-    run(&mut session, "rename table test.a to test.b, test.b to test.c");
+    exec(&mut session, "create table test.a(id int)");
+    exec(&mut session, "rename table test.a to test.b, test.b to test.c");
     assert!(rows(&mut session, "select * from test.c").is_empty());
 }

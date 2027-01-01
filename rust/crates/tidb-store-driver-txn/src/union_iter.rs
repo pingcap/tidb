@@ -204,48 +204,6 @@ where
         }
         Ok(())
     }
-
-    /// Returns whether the current position contains a visible entry.
-    pub fn valid(&self) -> bool {
-        self.valid
-    }
-
-    /// Returns the current key.
-    pub fn key(&self) -> &Key {
-        if self.current_is_dirty {
-            self.dirty().key()
-        } else {
-            self.snapshot().key()
-        }
-    }
-
-    /// Returns the current value.
-    pub fn value(&self) -> &[u8] {
-        if self.current_is_dirty {
-            self.dirty().value()
-        } else {
-            self.snapshot().value()
-        }
-    }
-
-    fn advance_union(&mut self) -> Result<(), D::Error> {
-        if self.current_is_dirty {
-            self.advance_dirty()?;
-        } else {
-            self.advance_snapshot()?;
-        }
-        self.update_current()
-    }
-
-    /// Closes both inputs. Repeated calls are safe.
-    pub fn close(&mut self) {
-        if let Some(mut snapshot) = self.snapshot.take() {
-            snapshot.close();
-        }
-        if let Some(mut dirty) = self.dirty.take() {
-            dirty.close();
-        }
-    }
 }
 
 impl<D, S> KvIterator for UnionIter<D, S>
@@ -256,22 +214,40 @@ where
     type Error = D::Error;
 
     fn valid(&self) -> bool {
-        UnionIter::valid(self)
+        self.valid
     }
 
     fn key(&self) -> &Key {
-        UnionIter::key(self)
+        if self.current_is_dirty {
+            self.dirty().key()
+        } else {
+            self.snapshot().key()
+        }
     }
 
     fn value(&self) -> &[u8] {
-        UnionIter::value(self)
+        if self.current_is_dirty {
+            self.dirty().value()
+        } else {
+            self.snapshot().value()
+        }
     }
 
     fn next(&mut self) -> Result<(), Self::Error> {
-        self.advance_union()
+        if self.current_is_dirty {
+            self.advance_dirty()?;
+        } else {
+            self.advance_snapshot()?;
+        }
+        self.update_current()
     }
 
     fn close(&mut self) {
-        UnionIter::close(self);
+        if let Some(mut snapshot) = self.snapshot.take() {
+            snapshot.close();
+        }
+        if let Some(mut dirty) = self.dirty.take() {
+            dirty.close();
+        }
     }
 }

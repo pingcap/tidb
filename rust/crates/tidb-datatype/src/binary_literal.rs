@@ -16,9 +16,8 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use tidb_goruntime::go_hex;
-use tidb_mysql::errors::{errcode, FormatArg, SqlError};
-use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
-use tidb_errno::errname;
+use tidb_mysql::errors::{FormatArg, SqlError};
+use tidb_terror::TerrorError;
 
 use crate::{ConversionContext, TruncationPolicy};
 
@@ -170,18 +169,8 @@ impl BinaryLiteral {
     }
 
     fn truncated_wrong_value_error(&self) -> TerrorError {
-        TerrorError::registered_standard(
-            TerrorClass::Types,
-            TerrorCode::new(
-                isize::try_from(errcode::ErrTruncatedWrongValue)
-                    .expect("MySQL error code must fit the source int domain"),
-            ),
-            errname::ErrTruncatedWrongValue,
-        )
-        .fast_gen(
-            errname::ErrTruncatedWrongValue.raw,
-            &[FormatArg::from("BINARY"), FormatArg::from(self.to_string())],
-        )
+        tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
+            .fast_gen_by_args(&[FormatArg::from("BINARY"), FormatArg::from(self.to_string())])
     }
 
     /// Compares two literals as unsigned big-endian integers after removing

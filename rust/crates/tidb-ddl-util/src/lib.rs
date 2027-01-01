@@ -26,7 +26,44 @@ use tidb_terror::TerrorError;
 mod etcd;
 pub mod watcher;
 
-pub use etcd::{log_put_kv_failed, put_kv_to_etcd, EtcdPut};
+pub use etcd::{log_put_kv_failed, put_kv_to_etcd};
+
+/// Go `OnExist`: what creating an object does on a name collision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnExist {
+    /// Go `OnExistError`: throws an error on name collision.
+    #[default]
+    Error,
+    /// Go `OnExistIgnore`: skips creating the new object.
+    Ignore,
+    /// Go `OnExistReplace`: replaces the old object by the new object. This
+    /// is only supported by VIEWs at the moment; for other object types it
+    /// is equivalent to `Error`.
+    Replace,
+}
+
+impl OnExist {
+    /// What a statement's IF NOT EXISTS asks for.
+    #[must_use]
+    pub fn if_not_exists(if_not_exists: bool) -> Self {
+        if if_not_exists {
+            Self::Ignore
+        } else {
+            Self::Error
+        }
+    }
+}
+
+/// Go `CreateTableConfig`: the configuration of `CreateTableWithInfo`
+/// (Go's `WithOnExist` / `WithIDAllocated` options set its fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CreateTableConfig {
+    /// Go `OnExist`.
+    pub on_exist: OnExist,
+    /// Go `IDAllocated`: the job has allocated all IDs for the tables it
+    /// affects, so DDL does not allocate them again. Only BR uses it.
+    pub id_allocated: bool,
+}
 
 /// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
 pub const DDL_OWNER_KEY: &str = "/tidb/ddl/fg/owner";

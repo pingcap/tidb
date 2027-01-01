@@ -26,6 +26,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use tidb_sqlexec::SqlExecutor;
+use tidb_syssession::SessionContext;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use tidb_timer::store::{and, not, or, Cond, OptionalVal, TimerCond, TimerUpdate};
 use tidb_datatype::Datum;
@@ -35,7 +36,7 @@ use tidb_timer_tablestore::sql::{
     build_update_criteria, build_update_timer_sql, TimerExt,
 };
 use tidb_timer_tablestore::store::{
-    execute_sql, run_in_txn, SessionContext, SysSession,
+    execute_sql, run_in_txn, SysSession,
     TableTimerStoreCore,
 };
 use tidb_timer::timer::{
@@ -43,7 +44,6 @@ use tidb_timer::timer::{
 };
 use tidb_timer::Result;
 use tidb_timer::TimerError;
-use tidb_timeutil::SessionTimeZone;
 
 /// Go `strings.Count(sql, "%?")`.
 fn count_placeholders(sql: &str) -> usize {
@@ -708,7 +708,6 @@ struct MockSessionState {
 #[derive(Default)]
 struct MockSession {
     state: Mutex<MockSessionState>,
-    index_merge: Mutex<bool>,
 }
 
 impl MockSession {
@@ -803,116 +802,6 @@ impl SqlExecutor for MockSession {
     }
 }
 
-impl tidb_syssession::SessionContext for MockSession {
-    fn close(&self) {}
-
-    fn rollback_txn(&self, _context: &dyn tidb_sqlexec::ExecutionContext) {}
-
-    fn has_prepared_txn_future(&self) -> bool {
-        false
-    }
-
-    fn txn_valid(&self) -> tidb_sqlexec::Result<bool> {
-        Ok(false)
-    }
-
-    fn sql_executor(&self) -> Arc<dyn SqlExecutor> {
-        unreachable!("the session-level tests never route through GetSQLExecutor")
-    }
-
-    fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-        unreachable!("timer table store does not use restricted SQL")
-    }
-
-    fn register_internal_session(&self) {}
-
-    fn unregister_internal_session(&self) {}
-
-    fn contains_internal_session(&self) -> bool {
-        true
-    }
-
-    fn store_internal_session(&self) -> bool {
-        true
-    }
-}
-
-impl SessionContext for MockSession {
-    fn get_enable_index_merge(&self) -> bool {
-        *self.index_merge.lock().unwrap()
-    }
-
-    fn set_enable_index_merge(&self, enable: bool) {
-        *self.index_merge.lock().unwrap() = enable;
-    }
-
-    fn location(&self) -> SessionTimeZone {
-        SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
-    }
-
-    fn get_global_system_var(&self, _name: &str) -> Result<String> {
-        Ok("UTC".to_string())
-    }
-}
-
-/// A `SessionContext` that hands out a separate executor, as Go's
-/// `mockSession.GetSQLExecutor` returns the session itself.
-struct RoutedSessionContext {
-    exec: Arc<MockSession>,
-}
-
-impl tidb_syssession::SessionContext for RoutedSessionContext {
-    fn close(&self) {}
-
-    fn rollback_txn(&self, _context: &dyn tidb_sqlexec::ExecutionContext) {}
-
-    fn has_prepared_txn_future(&self) -> bool {
-        false
-    }
-
-    fn txn_valid(&self) -> tidb_sqlexec::Result<bool> {
-        Ok(false)
-    }
-
-    fn sql_executor(&self) -> Arc<dyn SqlExecutor> {
-        self.exec.clone()
-    }
-
-    fn restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-        unreachable!("timer table store does not use restricted SQL")
-    }
-
-    fn register_internal_session(&self) {}
-
-    fn unregister_internal_session(&self) {}
-
-    fn contains_internal_session(&self) -> bool {
-        true
-    }
-
-    fn store_internal_session(&self) -> bool {
-        true
-    }
-}
-
-impl SessionContext for RoutedSessionContext {
-    fn get_enable_index_merge(&self) -> bool {
-        self.exec.get_enable_index_merge()
-    }
-
-    fn set_enable_index_merge(&self, enable: bool) {
-        self.exec.set_enable_index_merge(enable);
-    }
-
-    fn location(&self) -> SessionTimeZone {
-        self.exec.location()
-    }
-
-    fn get_global_system_var(&self, name: &str) -> Result<String> {
-        self.exec.get_global_system_var(name)
-    }
-}
-
 /// Go's `mockSessionPool`.
 #[derive(Default)]
 struct MockSessionPool {
@@ -999,9 +888,7 @@ fn test_with_session() {
     let core = TableTimerStoreCore::new(pool.clone(), "db1", "t1");
 
     let reset_se = || {
-        let context: Arc<dyn SessionContext> = Arc::new(RoutedSessionContext {
-            exec: sctx.clone(),
-        });
+        let context: Arc<dyn SessionContext> = Arc::new(tidb_syssession::mock::MockContext::new(sctx.clone(), Arc::new(tidb_sqlexec::mock::NoRows)));
         *pool.session.lock().unwrap() = Some(SysSession::new_for_test(context).unwrap());
     };
     reset_se();

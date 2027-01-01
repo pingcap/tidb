@@ -26,9 +26,7 @@ pub trait DdlSessionContext: Send + Sync {
     /// Go `SessionVars.InRestrictedSQL`: the statement is internal SQL.
     fn in_restricted_sql(&self) -> bool;
     /// Go `SessionVars.EnableRowLevelChecksum` (the default is false).
-    fn enable_row_level_checksum(&self) -> bool {
-        false
-    }
+    fn enable_row_level_checksum(&self) -> bool;
     /// `tidb_enable_check_constraint`.
     fn enable_check_constraint(&self) -> bool;
     /// Go master `SessionVars.EnableMView` (`tidb_mview_enable`).
@@ -42,17 +40,13 @@ pub trait DdlSessionContext: Send + Sync {
     /// Go `sessionctx.QueryString`: the statement text the job records.
     fn ddl_query(&self) -> &str;
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`.
-    fn set_ddl_job_in_queue(&self, _in_queue: bool) {}
+    fn set_ddl_job_in_queue(&self, in_queue: bool);
     /// Go `SessionVars.SQLKiller`; `None` outside a session.
-    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
-        None
-    }
+    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>>;
     /// Go `SessionVars.SQLMode`, which the job records.
     fn sql_mode(&self) -> tidb_mysql::SqlMode;
     /// Go `SessionVars.BuildParserConfig()`: the session's parser switches.
-    fn build_parser_config(&self) -> tidb_parser::ParserConfig {
-        tidb_parser::ParserConfig::default()
-    }
+    fn build_parser_config(&self) -> tidb_parser::ParserConfig;
     /// The `QueryString` rewrite a partition statement's sugar recorded.
     fn ddl_query_rewrite(&self) -> Option<(String, String)>;
     /// Go `ctx.SetValue(sessionctx.QueryString, ...)`.
@@ -62,9 +56,7 @@ pub trait DdlSessionContext: Send + Sync {
     /// The variables a reorganizing job's `ReorgMeta` records.
     fn ddl_reorg_vars(&self) -> &DdlReorgVars;
     /// Go `ctx.GetDomain().GetGlobalVar(name)`; `None` outside a node.
-    fn get_global_var(&self, _name: &str) -> Option<String> {
-        None
-    }
+    fn get_global_var(&self, name: &str) -> Option<String>;
     /// The statement's trace id.
     fn ddl_trace_id(&self) -> Vec<u8>;
     /// `tidb_session_alias`.
@@ -76,42 +68,30 @@ pub trait DdlSessionContext: Send + Sync {
     /// Go `sessionctx.Context`'s `TableLockContext`: the session's held
     /// table locks, which `LockTables` / `UnlockTables` / `CleanupTableLock`
     /// change. `None` outside a session.
-    fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks> {
-        None
-    }
+    fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks>;
     /// Go `SessionVars.User`.
-    fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
-        None
-    }
+    fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity>;
     /// Go `privilege.HasExplicitReplicaWriterAdmin` (bf712cf67f6): an
     /// authenticated session explicitly granted
     /// `RESTRICTED_REPLICA_WRITER_ADMIN`; SUPER and internal sessions do not
     /// imply it.
-    fn has_explicit_replica_writer_admin(&self) -> bool {
-        false
-    }
+    fn has_explicit_replica_writer_admin(&self) -> bool;
     /// Go `privilege.CanWriteReadOnlySchema` (bf712cf67f6): the explicit
     /// grant, or a trusted internal operation's bypass scoped to `database`.
-    fn can_write_read_only_schema(&self, _database: &str) -> bool {
-        self.has_explicit_replica_writer_admin()
-    }
+    fn can_write_read_only_schema(&self, database: &str) -> bool;
     /// Go `privilege.GetPrivilegeManager(ctx).RequestDynamicVerification(
     /// activeRoles, privilege, false)`; `None` where the session has no
     /// privilege manager (internal and bootstrap sessions).
-    fn request_dynamic_verification(&self, _privilege: &str) -> Option<bool> {
-        None
-    }
+    fn request_dynamic_verification(&self, privilege: &str) -> Option<bool>;
     /// Go `privilege.GetPrivilegeManager(ctx).RequestVerification(
     /// activeRoles, database, table, "", privilege)`; `None` where the
     /// session has no privilege manager.
     fn request_verification(
         &self,
-        _database: &str,
-        _table: &str,
-        _privilege: tidb_mysql::PrivilegeType,
-    ) -> Option<bool> {
-        None
-    }
+        database: &str,
+        table: &str,
+        privilege: tidb_mysql::PrivilegeType,
+    ) -> Option<bool>;
     /// The connection's `(charset, collation)`.
     fn connection_charset_info(&self) -> (&str, &str);
     /// The session time zone.
@@ -119,9 +99,7 @@ pub trait DdlSessionContext: Send + Sync {
     /// The `LIKE` escape a pattern without `ESCAPE` uses.
     fn like_default_escape(&self) -> u8;
     /// Go `EvalContext.GetDefaultWeekFormatMode`: `default_week_format`.
-    fn default_week_format(&self) -> i64 {
-        0
-    }
+    fn default_week_format(&self) -> i64;
     /// `default_collation_for_utf8mb4`.
     fn default_collation_for_utf8mb4(&self) -> &str;
     /// Go `StatementContext.AppendWarning`.

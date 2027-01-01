@@ -21,7 +21,7 @@ use std::time::Duration;
 use tidb_goruntime::chan::Receiver;
 use tidb_timer::go_time::{GoTime, SECOND};
 
-use crate::test_helpers_test::{eventually, serial, TEST_EVENTUALLY_TICK, TEST_EVENTUALLY_WAIT};
+use crate::test_helpers_test::{serial, TEST_EVENTUALLY_TICK, TEST_EVENTUALLY_WAIT};
 use crate::time_proxy::{
     install_mock_time_module_for_test, mvs_after, mvs_now, mvs_since, mvs_sleep, mvs_unix, mvs_unix_milli, mvs_until,
     uninstall_mock_time_module_for_test, MockTimeModule, MvsTimer,
@@ -88,7 +88,7 @@ fn test_time_proxy_mock_module_after_and_sleep() {
         let _ = done_tx.send(());
     });
     // "Sleep must register its waiter before virtual time advances."
-    eventually(|| module.after_waiters_len() == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| module.after_waiters_len() == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
 
     module.advance(3 * SECOND);
     not_ready(&done, "sleep should still be blocked before due");

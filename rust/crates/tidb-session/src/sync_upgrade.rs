@@ -35,7 +35,7 @@ fn upgrading_logger() -> tidb_logutil::Logger {
 /// DDL owner has not acknowledged the state within `timeout`.
 pub fn sync_upgrade_state(
     state_syncer: &dyn Syncer,
-    etcd_cli: Option<&dyn tidb_owner::OwnerStore>,
+    etcd_cli: Option<&tidb_pd_client::EtcdClient>,
     timeout: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;

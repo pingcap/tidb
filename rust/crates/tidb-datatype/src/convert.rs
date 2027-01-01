@@ -628,7 +628,12 @@ pub fn get_valid_int_prefix(input: &[u8], is_function_cast: bool, truncate_as_wa
 
 /// `StrToInt`, preserving the best-effort value and truncation/overflow event.
 pub fn str_to_int(input: impl AsRef<[u8]>, is_function_cast: bool) -> Converted<i64> {
-    str_to_int_with_truncate_policy(input, is_function_cast, true)
+    str_to_int_reported(
+        input.as_ref(),
+        is_function_cast,
+        true,
+        &mut crate::datum_convert::diagnostics::Diagnostics::new(None),
+    )
 }
 
 /// `StrToInt` with the source context's `HandleTruncate` decision.
@@ -637,19 +642,6 @@ pub fn str_to_int(input: impl AsRef<[u8]>, is_function_cast: bool) -> Converted<
 /// `getValidIntPrefix`; `strconv.ParseInt` then turns a prefix containing a
 /// decimal point or exponent into the BIGINT overflow result. When truncation
 /// is ignored or becomes a warning, Go continues through `floatStrToIntStr`.
-pub(crate) fn str_to_int_with_truncate_policy(
-    input: impl AsRef<[u8]>,
-    is_function_cast: bool,
-    truncate_as_warning: bool,
-) -> Converted<i64> {
-    str_to_int_reported(
-        input.as_ref(),
-        is_function_cast,
-        truncate_as_warning,
-        &mut crate::datum_convert::diagnostics::Diagnostics::new(None),
-    )
-}
-
 pub(crate) fn str_to_int_reported(
     input: &[u8],
     is_function_cast: bool,
@@ -695,25 +687,17 @@ pub(crate) fn str_to_int_reported(
 
 /// `StrToUint`, including the source rule that only negative zero is valid.
 pub fn str_to_uint(input: impl AsRef<[u8]>, is_function_cast: bool) -> Converted<u64> {
-    str_to_uint_with_truncate_policy(input, is_function_cast, true)
-}
-
-/// `StrToUint` with the source context's `HandleTruncate` decision. See
-/// [`str_to_int_with_truncate_policy`] for why strict truncation keeps the
-/// unrounded float prefix.
-pub(crate) fn str_to_uint_with_truncate_policy(
-    input: impl AsRef<[u8]>,
-    is_function_cast: bool,
-    truncate_as_warning: bool,
-) -> Converted<u64> {
     str_to_uint_reported(
         input.as_ref(),
         is_function_cast,
-        truncate_as_warning,
+        true,
         &mut crate::datum_convert::diagnostics::Diagnostics::new(None),
     )
 }
 
+/// `StrToUint` with the source context's `HandleTruncate` decision. See
+/// [`str_to_int_reported`] for why strict truncation keeps the unrounded float
+/// prefix.
 pub(crate) fn str_to_uint_reported(
     input: &[u8],
     is_function_cast: bool,
@@ -1544,14 +1528,14 @@ mod tests {
     #[test]
     fn test_get_valid_int_strict_and_warning_source_rows() {
         for (input, strict_value, warning_value) in [("123..34", 0, 123), ("1.1e1.3", 0, 11)] {
-            let strict = str_to_int_with_truncate_policy(input, false, false);
+            let strict = str_to_int_reported(input.as_bytes(), false, false, &mut Diagnostics::new(None));
             assert_eq!(strict.value, strict_value, "strict {input:?}");
             assert!(matches!(
                 strict.event,
                 Some(ScalarConversionEvent::Overflow(_))
             ));
 
-            let warning = str_to_int_with_truncate_policy(input, false, true);
+            let warning = str_to_int_reported(input.as_bytes(), false, true, &mut Diagnostics::new(None));
             assert_eq!(warning.value, warning_value, "warning {input:?}");
             assert_eq!(warning.event, Some(ScalarConversionEvent::Truncated));
         }
@@ -1562,7 +1546,7 @@ mod tests {
             ("  12  ", 12, false),
             ("", 0, true),
         ] {
-            let strict = str_to_int_with_truncate_policy(input, false, false);
+            let strict = str_to_int_reported(input.as_bytes(), false, false, &mut Diagnostics::new(None));
             assert_eq!(strict.value, expected, "{input:?}");
             assert_eq!(
                 strict.event == Some(ScalarConversionEvent::Truncated),
@@ -1571,13 +1555,13 @@ mod tests {
             );
         }
 
-        let strict = str_to_uint_with_truncate_policy("123..34", false, false);
+        let strict = str_to_uint_reported("123..34".as_bytes(), false, false, &mut Diagnostics::new(None));
         assert_eq!(strict.value, 0);
         assert!(matches!(
             strict.event,
             Some(ScalarConversionEvent::Overflow(_))
         ));
-        let warning = str_to_uint_with_truncate_policy("123..34", false, true);
+        let warning = str_to_uint_reported("123..34".as_bytes(), false, true, &mut Diagnostics::new(None));
         assert_eq!(warning.value, 123);
         assert_eq!(warning.event, Some(ScalarConversionEvent::Truncated));
     }

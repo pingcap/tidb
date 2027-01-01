@@ -12,12 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The node's `getServerInfo`, and the tests of the production etcd binding
-//! ([`EtcdClientOps`], which lives in `tidb-ddl` beside the schema-version
-//! syncer that shares it).
+//! The node's `getServerInfo`.
 
 use std::sync::Arc;
-
 
 /// Go `getServerInfo` over the node's own configuration.
 ///
@@ -47,8 +44,7 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tidb_domain::server_id::{ServerIdAuthority, ServerIdIntervals, ServerIdKeeper};
-    use tidb_ddl::etcd_ops::EtcdClientOps;
-    use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
+    use tidb_domain_serverinfo::serverinfo_syncer::Syncer;
 
     // Go domain/serverinfo tests embed etcd. The Rust integration uses the
     // official executable, explicitly selected so ordinary unit runs need no service.
@@ -104,7 +100,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "etcd startup failed");
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
         }
-        let etcd = Arc::new(EtcdClientOps::new(Arc::new(client.clone())));
+        let etcd = Arc::new(client.clone());
         let create = |name: &str| {
             let identity = ServerIdAuthority::new(Some(etcd.clone()), true);
             let get = identity.clone();
@@ -140,7 +136,7 @@ mod tests {
             .find(|kv| kv.key == key.as_bytes())
             .unwrap();
         assert!(!etcd
-            .create_if_absent_with_lease(&key, b"0", info.session_lease().unwrap())
+            .create_with_lease(key.as_bytes(), b"0", info.session_lease().unwrap())
             .unwrap());
         let kills = Arc::new(AtomicUsize::new(0));
         let observed = kills.clone();

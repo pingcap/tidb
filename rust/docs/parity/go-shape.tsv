@@ -16,11 +16,10 @@ long	tidb-planner-core-operator-logicalop::descend	159
 long	tidb-planner-core-operator-logicalop::descend_with_schema	186
 long	tidb-planner-core-operator-logicalop::hash64	164
 long	tidb-session::create_session_with_opt	241
-long	tidb-session::open_storage_session_over	257
+long	tidb-session::open_storage_session_over	248
 long	tidb-variable::default	219
 twice	adaptivelimitsinglereadeligible	2
 twice	advancegcsafepoint	2
-twice	altertablesettiflashreplica	2
 twice	buildandoptimizelogicalplanround	2
 twice	buildapply	2
 twice	buildbatchcoptasks	2
@@ -31,7 +30,6 @@ twice	constructmpptasks	2
 twice	createmaskingpolicywithinfo	2
 twice	createsessionmanager	2
 twice	dial	2
-twice	dumpplanreplayerinfo	2
 twice	establishmppconns	2
 twice	execbinaryparam	2
 twice	fetchchunksparallel	2

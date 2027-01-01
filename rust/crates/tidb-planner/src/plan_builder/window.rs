@@ -103,7 +103,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ast::{
     Expr, FrameBound as AstFrameBound, FrameKind, OrderItem, SelectStmt, WindowDef,
-    WindowFrame as AstWindowFrame, WindowOver, WindowSpec,
+    FrameClause, WindowOver, WindowSpec,
 };
 use tidb_datatype::{EvalType, FieldName, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{need_frame, use_default_frame, WindowFuncDesc};
@@ -573,7 +573,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let needs_frame = need_frame(func_name);
         if needs_frame && spec.spec.frame.is_none() && !spec.spec.order_by.is_empty() {
             let mut new_spec = spec.clone();
-            new_spec.spec.frame = Some(AstWindowFrame {
+            new_spec.spec.frame = Some(FrameClause {
                 kind: FrameKind::Range,
                 start: AstFrameBound::UnboundedPreceding,
                 end: AstFrameBound::CurrentRow,
@@ -607,7 +607,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
         if self.ctx.enable_pipelined_window_exec() {
             if let Some(default) = use_default_frame(func_name) {
-                new_spec.spec.frame = Some(AstWindowFrame {
+                new_spec.spec.frame = Some(FrameClause {
                     kind: if default.rows {
                         FrameKind::Rows
                     } else {

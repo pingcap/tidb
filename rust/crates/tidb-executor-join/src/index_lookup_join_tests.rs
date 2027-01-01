@@ -19,8 +19,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::adaptive_limit_controller::{AdaptiveLimitConfig, AdaptiveLimitController};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_expr::schema::Schema;
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_memory::Tracker;
 use tidb_variable::mem_quota::StatementMemory;
 
@@ -77,7 +76,7 @@ fn outer_worker(shared: IndexTaskShared<NoColumns>, adaptive: Option<AdaptiveOut
 /// An executor whose `Next` is the test's, and whose closes are counted: Go
 /// `innerResultExecutor` and `oversizedOuterReader`.
 struct FuncExecutor<F> {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     next: F,
     close_count: usize,
 }
@@ -85,7 +84,7 @@ struct FuncExecutor<F> {
 impl<F: FnMut(&mut Chunk) -> Result<(), ExecError> + Send> FuncExecutor<F> {
     fn new(next: F) -> Self {
         let schema = schema_with_types(&[FieldType::new(FieldTypeCode::LongLong)]);
-        Self { meta: ExecutorMeta::new(schema, 0, 32, 32), next, close_count: 0 }
+        Self { meta: BaseExecutorV2::new(schema, 0, 32, 32), next, close_count: 0 }
     }
 }
 
@@ -101,20 +100,8 @@ impl<F: FnMut(&mut Chunk) -> Result<(), ExecError> + Send> Executor for FuncExec
         self.close_count += 1;
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 

@@ -16,9 +16,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{
-    config::parse_sem_config_from_file, disable, enable, get_sys_var, load_global_sem, set_sys_var,
-};
+use tidb_variable::sysvar::{effective_default, get_sys_var, set_sys_var};
+
+use super::{config::parse_sem_config_from_file, disable, enable, load_global_sem};
 
 /// Go `EnableFromPathForTest`: enables SEM v2 from a configuration file and
 /// returns the cleanup that disables it and restores the variables the config
@@ -36,7 +36,7 @@ pub fn enable_from_path_for_test(config_path: &str) -> Result<impl FnOnce(), Str
             let Some(sys_var) = get_sys_var(&var.name) else {
                 continue;
             };
-            variable_def_value.insert(var.name.clone(), sys_var.value);
+            variable_def_value.insert(var.name.clone(), effective_default(sys_var));
         }
     }
 

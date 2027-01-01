@@ -817,7 +817,7 @@ mod tiflash_cluster_http_tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use tidb_goruntime::chan as mpsc;
-    use tidb_ddl::tiflash_replica_manager::{TiFlashReplicaControl, TiFlashReplicaManager};
+    use tidb_ddl::tiflash_replica_manager::{TiFlashReplicaControl, TiFlashPoller};
 
     struct Owner;
     impl TiFlashReplicaControl for Owner {
@@ -926,7 +926,7 @@ mod tiflash_cluster_http_tests {
         tidb_domain_infosync::info_syncer::init_tiflash_replica_manager(Some(Arc::new(
             tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
         )));
-        let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));
+        let manager = TiFlashPoller::new(catalog, Arc::new(Owner));
         let mut poller = manager.spawn();
         let request = received
             .recv_timeout(Duration::from_secs(10))
@@ -949,7 +949,7 @@ mod tiflash_cluster_http_tests {
 
     #[test]
     fn tiflash_batch_cluster_http_uses_configured_ca_and_https() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         exercise_tls_discovery(true);
@@ -957,7 +957,7 @@ mod tiflash_cluster_http_tests {
 
     #[test]
     fn tiflash_batch_cluster_http_rejects_an_untrusted_peer() {
-        if crate::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         exercise_tls_discovery(false);
@@ -1104,14 +1104,7 @@ mod account_tls_batch_tests {
         );
         let old = leaf(&initial);
         let runner = TlsRotation::with_interval(manager.clone(), Duration::from_millis(10));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while leaf(&manager.current().unwrap()) == old {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "automatic renewal did not publish"
-            );
-            tidb_goruntime::proc::sleep(Duration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventuallyf(|| leaf(&manager.current().unwrap()) != old, Duration::from_secs(10), Duration::from_millis(2), "automatic renewal did not publish");
         drop(runner);
         let retired = leaf(&manager.current().unwrap());
         tidb_goruntime::proc::sleep(Duration::from_millis(25));

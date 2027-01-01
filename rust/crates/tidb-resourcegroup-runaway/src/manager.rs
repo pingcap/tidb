@@ -31,7 +31,8 @@ use crate::record::{
 };
 use crate::syncer::{Syncer, WATCH_SYNC_INTERVAL, WATCH_SYNC_OVERLAP};
 use tidb_ttlcache::{Cache, EvictionReason};
-use crate::{DdlOwner, InfoCache, ResourceGroupsController, SessionPool};
+use crate::{ResourceGroupsController, SessionPool};
+use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 
 /// Go `ManualSource`: the item added manually.
 pub const MANUAL_SOURCE: &str = "manual";
@@ -147,12 +148,13 @@ pub struct Manager {
     channels: Arc<RecordChannels>,
 
     // domain related fields
-    pub(crate) info_cache: Arc<dyn InfoCache>,
-    pub(crate) ddl: Arc<dyn DdlOwner>,
+    pub(crate) info_cache: Arc<InfoCache>,
+    /// Go `ddl.OwnerManager()`, absent before the DDL starts.
+    pub(crate) owner_manager: Option<Arc<dyn tidb_owner::Manager>>,
 
     /// Go `runawaySyncer`: syncs runaway watch records.
     pub(crate) runaway_syncer: Syncer,
-    pub(crate) sys_session_pool: Arc<dyn SessionPool>,
+    pub(crate) sys_session_pool: Arc<SessionPool>,
 }
 
 /// Go's `exit chan struct{}`, closed once.
@@ -192,10 +194,10 @@ impl Manager {
     pub fn new(
         resource_group_ctl: Arc<dyn ResourceGroupsController>,
         server_addr: &str,
-        pool: Arc<dyn SessionPool>,
+        pool: Arc<SessionPool>,
         exit: Arc<ExitSignal>,
-        info_cache: Arc<dyn InfoCache>,
-        ddl: Arc<dyn DdlOwner>,
+        info_cache: Arc<InfoCache>,
+        owner_manager: Option<Arc<dyn tidb_owner::Manager>>,
     ) -> Arc<Self> {
         let watch_list = Arc::new(Cache::new(Duration::ZERO, MAX_WATCH_LIST_CAP).disable_touch_on_hit());
         let active_group = Arc::new(ActiveGroups::default());
@@ -228,7 +230,7 @@ impl Manager {
             server_id: server_addr.to_owned(),
             channels,
             info_cache,
-            ddl,
+            owner_manager,
             runaway_syncer,
             sys_session_pool: pool,
         })

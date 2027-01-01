@@ -70,8 +70,11 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Session::with_catalog_scope(self, include_local, body)
     }
 
-    fn load_global_bindings(&mut self) -> Result<binding::SessionBindings, DriverError> {
-        Session::load_global_bindings(self)
+    fn binding_handle(&self) -> Result<std::sync::Arc<tidb_bindinfo::binding_handle::BindingHandle>, DriverError> {
+        self.global_binding_slot
+            .get()
+            .cloned()
+            .ok_or_else(|| DriverError::unsupported("the domain has not started its binding handle"))
     }
 
     fn session_bindings_mut(&mut self) -> &mut binding::SessionBindings {
@@ -167,18 +170,6 @@ impl tidb_executor::show::exec::ShowExec for Session {
 }
 
 impl tidb_executor::bind_exec::SqlBindExec for Session {
-    /// Go `bindingOperator`'s `callWithSCtx(sPool, true, ...)`: the
-    /// operation runs on a session of the node's binding pool.
-    fn with_global_binding_storage(
-        &mut self,
-        operation: &mut dyn FnMut(
-            &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
-        ) -> Result<u64, DriverError>,
-    ) -> Result<u64, DriverError> {
-        let writer = self.binding_writer()?;
-        writer.execute(operation)
-    }
-
     fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError> {
         Session::check_binding_validation(self, bind_sql)
     }
@@ -248,25 +239,23 @@ impl tidb_executor::admin::AdminExec for Session {
         self.sql_killer()
     }
 
-    fn reload_bindings(&mut self) -> Result<(), DriverError> {
-        self.reload_global_bindings()
-    }
-
     fn command_ddl_jobs(
         &mut self,
         kind: tidb_ast::AdminDdlJobControlKind,
         job_ids: &[i64],
     ) -> Result<Vec<Option<String>>, DriverError> {
-        match self.domain_services() {
-            Some(services) => services.ddl.command_ddl_jobs(kind, job_ids),
-            None => Ok(tidb_executor::admin::ddl_jobs_not_found(job_ids)),
-        }
-    }
-
-    fn all_ddl_jobs(
-        &mut self,
-    ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError> {
-        Session::all_ddl_jobs(self)
+        use tidb_ddl::job_control;
+        let Some(sess) = self.ddl_job_session()? else {
+            return Ok(tidb_executor::admin::ddl_jobs_not_found(job_ids));
+        };
+        let process: job_control::JobCommand = match kind {
+            tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,
+            tidb_ast::AdminDdlJobControlKind::Pause => tidb_ddl_util::pause_running_job,
+            tidb_ast::AdminDdlJobControlKind::Resume => job_control::resume_paused_job,
+        };
+        let errs = job_control::process_jobs(process, &sess, job_ids, tidb_model::AdminCommandOperator::BY_END_USER)
+            .map_err(DriverError::Mysql)?;
+        Ok(errs.into_iter().map(|err| err.map(|err| err.to_string())).collect())
     }
 
     fn set_compile_failed(&mut self) {
@@ -296,7 +285,7 @@ impl tidb_executor::admin::AdminExec for Session {
     }
 
     fn take_snapshot(&self) -> Option<tidb_executor::admin::TakeSnapshot> {
-        self.take_snapshot.clone()
+        self.domain_handle()?.take_snapshot.get().cloned()
     }
 
     /// Go `BaseExecutor.GetSysSession` for `ADMIN CHECK`'s
@@ -339,8 +328,8 @@ impl tidb_executor::admin::AdminExec for Session {
     /// reloads this node and announces the change so every peer reloads
     /// too; a session without a domain reloads its own registry.
     fn flush_privileges(&mut self) -> Result<(), DriverError> {
-        match &self.privilege_change_notifier {
-            Some(notify) => notify(),
+        match self.domain_handle() {
+            Some(domain) => Ok(domain.notify_update_all_users_privilege()?),
             None => self.reload_privileges_from_tables(),
         }
     }

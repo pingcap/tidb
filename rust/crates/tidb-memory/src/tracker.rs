@@ -510,7 +510,7 @@ impl TrackerArbitration {
             TrackerArbitrationBudget::Big(big) => {
                 // Go `reset`: a clean finish records the statement's peak in
                 // its digest profile, which seeds the next run's reservation.
-                if !exception && self.digest_id != 0 {
+                if !exception && self.digest_id != super::INVALID_DIGEST_ID {
                     self.arbitrator.update_digest_profile_cache(
                         self.digest_id,
                         max_consumed,
@@ -719,7 +719,7 @@ impl Tracker {
         priority: ArbitrationPriority,
         wait_averse: bool,
         reserve_size: i64,
-        digest_key: &str,
+        digest_id: u64,
     ) -> bool {
         let uid = self.session_id();
         if uid == 0 {
@@ -727,12 +727,7 @@ impl Tracker {
         }
         // Go `InitMemArbitrator`: the digest profile's recorded peak seeds
         // the reservation unless an explicit reservation was requested.
-        let digest_id = if digest_key.is_empty() {
-            0
-        } else {
-            super::arbitrator_utils::hash_str(digest_key)
-        };
-        let prev_max_mem = if reserve_size == 0 && digest_id != 0 {
+        let prev_max_mem = if reserve_size == 0 && digest_id != super::INVALID_DIGEST_ID {
             arbitrator
                 .get_digest_profile_cache(digest_id, TrackerArbitration::now_unix_sec())
                 .unwrap_or(0)
@@ -1766,16 +1761,8 @@ mod tests {
     // Go `TestReplaceBytesUsedForCleanupWithMemArbitrator`.
     #[test]
     fn replace_bytes_used_for_cleanup_with_mem_arbitrator() {
-        struct Recorder;
-        impl crate::RecordMemState for Recorder {
-            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let g = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(Recorder));
+        use crate::NoRecorder;
+        let g = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(NoRecorder));
         assert!(g.auto_run(
             crate::MemArbitratorActions::default(),
             crate::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -1795,7 +1782,7 @@ mod tests {
             crate::ArbitrationPriority::Medium,
             false,
             0,
-            "",
+            crate::INVALID_DIGEST_ID,
         ));
         let m = lock_unpoison(&root.arbitration).clone().unwrap();
         let small_capacity = || {
@@ -2385,16 +2372,8 @@ mod tests {
         assert!(slot.get_children_for_test().is_empty());
 
         // 4. Active arbitrator registration blocks init_in_place until detached.
-        struct NoopRecorder;
-        impl crate::RecordMemState for NoopRecorder {
-            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
-                Ok(None)
-            }
-            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let arb = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(NoopRecorder));
+        use crate::NoRecorder;
+        let arb = MemArbitrator::new(10 << 30, 4, 3, 0, Box::new(NoRecorder));
         assert!(arb.auto_run(
             crate::MemArbitratorActions::default(),
             crate::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -2409,7 +2388,7 @@ mod tests {
             crate::ArbitrationPriority::Medium,
             false,
             0,
-            "",
+            crate::INVALID_DIGEST_ID,
         ));
         assert!(!Tracker::init_in_place(&mut slot, 12, -1));
         assert!(slot.has_arbitration.load(SeqCst));

@@ -217,13 +217,6 @@ impl FieldName {
             &self.names.column.lower,
         )
     }
-
-    /// Go's `NameSlice.FindAstColName` predicate for one field.
-    pub fn matches_column(&self, column: &QualifiedColumnName) -> bool {
-        (column.database.lower.is_empty() || column.database.lower == self.names.database.lower)
-            && (column.table.lower.is_empty() || column.table.lower == self.names.table.lower)
-            && column.column.lower == self.names.column.lower
-    }
 }
 
 /// AST-column-name spellings accepted by the dependency-free datatype leaf.
@@ -283,9 +276,4 @@ pub fn join_dotted(database: &str, table: &str, column: &str) -> SmolStr {
     buffer[len..total].copy_from_slice(column.as_bytes());
     // Whole UTF-8 strings joined by ASCII dots are UTF-8.
     std::str::from_utf8(&buffer[..total]).map_or_else(|_| SmolStr::default(), SmolStr::new)
-}
-
-/// Go's `NameSlice.FindAstColName` over the shared field-name authority.
-pub fn contains_column(names: &[FieldName], column: &QualifiedColumnName) -> bool {
-    names.iter().any(|name| name.matches_column(column))
 }

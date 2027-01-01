@@ -192,14 +192,6 @@ impl Storage for TrackOpenMemStorage {
     }
 }
 
-fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(Instant::now() < deadline, "{what}");
-        tidb_goruntime::proc::sleep(Duration::from_millis(5));
-    }
-}
-
 /// Runs Go's `go func() { err <- e.LoadIngestData(ctx, ch) }()`.
 fn load_in_background(mut engine: Engine, capacity: usize) -> (Receiver<DataAndRanges>, Receiver<Result<()>>) {
     let (data_tx, data_rx) = bounded(capacity);
@@ -247,8 +239,8 @@ fn loading_releases_readers_while_waiting_for_downstream() {
     let (data_rx, err_rx) = load_in_background(engine, 0);
     let first = data_rx.recv().unwrap();
     // The stats file, the first range's data file, and the failed read's.
-    eventually("the second range is read", || store.total_opened.load(Ordering::SeqCst) >= opened_before + 3);
-    eventually("the failed read closes its readers", || store.opened.load(Ordering::SeqCst) == 0);
+    tidb_goruntime::testify::eventuallyf(|| store.total_opened.load(Ordering::SeqCst) >= opened_before + 3, Duration::from_secs(30), Duration::from_millis(5), "the second range is read");
+    tidb_goruntime::testify::eventuallyf(|| store.opened.load(Ordering::SeqCst) == 0, Duration::from_secs(30), Duration::from_millis(5), "the failed read closes its readers");
     assert!(matches!(data_rx.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout)));
     drop(first);
     let second = data_rx.recv().unwrap();
@@ -344,14 +336,14 @@ fn test_change_engine_concurrency() {
         assert_eq!(resource.mem_limit.load(Ordering::SeqCst), get_engine_memory_limit(MIB));
 
         let (data_rx, err_rx) = load_in_background(engine, 4);
-        eventually("4 batches wait and a fifth is built", || resource.in_flight_data_count.load(Ordering::SeqCst) == 5);
+        tidb_goruntime::testify::eventuallyf(|| resource.in_flight_data_count.load(Ordering::SeqCst) == 5, Duration::from_secs(30), Duration::from_millis(5), "4 batches wait and a fifth is built");
         let (updated_tx, updated_rx) = bounded(1);
         let updating = Arc::clone(&resource);
         tidb_goruntime::go::spawn_os_thread(move || {
             let result = updating.update_resource(&Context::background(), concurrency, 1024);
             let _ = updated_tx.send(result);
         });
-        eventually("the change is seen", || resource.worker_concurrency() == concurrency);
+        tidb_goruntime::testify::eventuallyf(|| resource.worker_concurrency() == concurrency, Duration::from_secs(30), Duration::from_millis(5), "the change is seen");
         // It takes effect once everything loaded before it is consumed.
         assert!(matches!(updated_rx.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout)));
         assert_eq!(worker.0.load(Ordering::SeqCst), 0);

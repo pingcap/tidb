@@ -47,7 +47,7 @@ impl From<TerrorError> for ExecutorError {
 }
 
 /// Go `executor` while it runs one statement.
-pub(crate) struct Executor<'a, E: ExecutorStore> {
+pub(crate) struct StatementRun<'a, E: ExecutorStore> {
     pub(super) store: &'a E,
     pub(super) context: &'a dyn DdlSessionContext,
     pub(super) current_db: &'a str,
@@ -61,7 +61,7 @@ pub(crate) struct Executor<'a, E: ExecutorStore> {
     report: Option<ClusterDdlReport>,
 }
 
-impl<'a, E: ExecutorStore> Executor<'a, E> {
+impl<'a, E: ExecutorStore> StatementRun<'a, E> {
     /// Runs the methods `statement` calls and answers the last job's report.
     pub(crate) fn run(
         store: &'a E,

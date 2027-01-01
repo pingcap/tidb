@@ -21,7 +21,7 @@ use tidb_ast::{
     GrantStmt, Hint, HintKind, HintTable, JoinNode, KillStmt, KillTarget,
     LeadingElement, NodeBox, PlanReplayerStmt, PlanReplayerTarget,
     QueryWatchOption, QueryWatchTextOption, ResourceGroupRunawayActionOption, RunawayWatchType,
-    SelectStatementKind, SelectStmt, ServerControlStmt, SessionStmt, SetPasswordStmt, SetStmt,
+    SelectStmt, ServerControlStmt, SessionStmt, SetPasswordStmt, SetStmt,
     Stmt, TableRef, VariableAssignment,
     TrafficCaptureOption, TrafficReplayOption, TrafficStmt, TransactionMode, UserSpec,
     Visitable, Visitor,
@@ -100,40 +100,6 @@ fn cover(stmt: &mut Stmt) -> usize {
     assert_eq!(skip.entered, skip.left);
     let _ = 1;
     full.nodes
-}
-
-/// A tiny single-table select for wrapper statements.
-fn star_select() -> SelectStmt {
-    SelectStmt {
-        kind: SelectStatementKind::Select,
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: Default::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: tidb_ast::QueryBlockOffset::default(),
-        as_view_schema: false,
-    }
 }
 
 /// `pkg/parser/ast/misc_test.go::TestMiscVisitorCover`.
@@ -1114,7 +1080,7 @@ fn compact_table_stmt_restore() {
 #[test]
 fn plan_replayer_stmt_restore() {
     let explain_target_select = || {
-        let mut select = star_select();
+        let mut select = SelectStmt::default();
         select.fields.push(tidb_ast::SelectField::Wildcard(Vec::new()));
         select.from = Some(tidb_ast::Join {
             left: JoinNode::Table(TableRef {

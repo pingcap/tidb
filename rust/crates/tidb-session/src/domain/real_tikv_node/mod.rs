@@ -154,7 +154,7 @@ fn load_cluster_sysvars_with_read(
 /// in bootstrap mode; an upgrade runs `InitMDLVariableForUpgrade` itself),
 /// then `initGlobalVarFromSystemDB` the bootstrap-persisted system time zone.
 /// The sysvar cache itself is the domain's (`LoadSysVarCacheLoop`, started by
-/// [`tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_loop`]).
+/// [`tidb_domain_core::sysvar_cache::load_sys_var_cache_loop`]).
 pub fn init_startup_variables_from_cluster<S>(
     opener: &TikvStorage<S>,
     start_mode: tidb_ddl::StartMode,
@@ -245,7 +245,7 @@ fn spawn_cluster_sysvar_reloader_with_read(
     mut read: Box<dyn FnMut() -> Result<Vec<(String, String)>, String> + Send>,
 ) -> Result<Option<ReloadLoop>, RunConfiguredNodeError> {
     let live = users.global_vars();
-    tidb_domain_core::cluster_sysvar_seam::load_sys_var_cache_in_loop(
+    tidb_domain_core::sysvar_cache::load_sys_var_cache_in_loop(
         sysvar_reload_interval(config.schema_lease),
         Box::new(move || {
             live.replace_from(&crate::GlobalSysvars::from_cluster_rows(read()?));
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn configured_account_policy_makes_skip_grant_table_a_real_login_authority() {
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let mut config = NodeConfig::with_defaults(
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn cluster_startup_installs_the_bootstrap_system_timezone() {
         // SetSystemTZ runs once per process, including in earlier server tests.
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         initialize_cluster_system_tz_with_read(|| Ok("Asia/Shanghai".to_owned()))
@@ -403,7 +403,8 @@ mod tests {
     /// sysvar row -- and stores `true` when the key is missing.
     #[test]
     fn startup_mdl_state_is_the_metadata_lock_meta_key_as_go() {
-        if crate::domain::isolate_process_globals() {
+        // "MDL is always enabled and read only in nextgen"
+        if tidb_config_kerneltype::is_next_gen() || tidb_intest::isolate_process_globals() {
             return;
         }
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
@@ -420,15 +421,15 @@ mod tests {
         };
         set(Some(false));
         init_mdl_variable(&opener, MdlInitPolicy::EnableOnNull).unwrap();
-        assert!(!tidb_vardef::is_mdl_enabled(false));
+        assert!(!tidb_vardef::is_mdl_enabled());
         set(Some(true));
         init_mdl_variable(&opener, MdlInitPolicy::EnableOnNull).unwrap();
-        assert!(tidb_vardef::is_mdl_enabled(false));
+        assert!(tidb_vardef::is_mdl_enabled());
     }
 
     #[test]
     fn skip_grant_sysvar_runtime_is_fail_closed_at_first_login_and_reloads_without_accounts() {
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let mut config = NodeConfig::with_defaults(
@@ -490,10 +491,7 @@ mod tests {
         .expect("the production runtime wiring starts")
         .expect("skip-grant mode owns a sysvar reloader");
         reloader.waker().nudge();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while reloader.stats().reloads == 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventually(|| reloader.stats().reloads != 0, Duration::from_secs(2), Duration::from_millis(2));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         users
             .authenticate(
@@ -510,7 +508,7 @@ mod tests {
 
     #[test]
     fn ordinary_cluster_sysvars_are_also_installed_before_login_and_reloaded() {
-        if crate::domain::isolate_process_globals() {
+        if tidb_intest::isolate_process_globals() {
             return;
         }
         let mut config = NodeConfig::with_defaults(
@@ -550,10 +548,7 @@ mod tests {
             "a complete empty startup image removes a previously loaded ON row"
         );
         reloader.waker().nudge();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while reloader.stats().reloads == 0 && std::time::Instant::now() < deadline {
-            tidb_goruntime::proc::sleep(Duration::from_millis(2));
-        }
+        tidb_goruntime::testify::eventually(|| reloader.stats().reloads != 0, Duration::from_secs(2), Duration::from_millis(2));
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(
             users

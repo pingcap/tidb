@@ -2,29 +2,8 @@
 //! return the empty string for zero or negative lengths and the whole
 //! string when the length exceeds the input.
 
+use crate::support::tagged_rows as rows;
 use tidb_session::Session;
-
-fn rows(session: &mut Session, sql: &str) -> String {
-    match session.run(sql).unwrap() {
-        tidb_session::StmtResult::Rows(rows) => rows
-            .into_iter()
-            .map(|row| {
-                row.iter()
-                    .map(|d| match d {
-                        tidb_datatype::Datum::String(value) => {
-                            format!("s:{}", String::from_utf8_lossy(value.bytes()))
-                        }
-                        tidb_datatype::Datum::Int(v) => format!("i:{v}"),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|")
-            })
-            .collect::<Vec<_>>()
-            .join(";"),
-        other => panic!("expected rows for {sql}, got {other:?}"),
-    }
-}
 
 #[test]
 fn control_and_length_edges() {

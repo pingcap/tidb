@@ -15,13 +15,14 @@
 //! Fixtures the join tests share: integer sources, conditions, a drain and a
 //! nested loop to compare the joins with.
 
+use tidb_expr::testutil::new_function_with_mock_ctx;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_internal_exec::{Executor, BaseExecutorV2};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -52,7 +53,7 @@ fn column(index: usize, field_type: FieldType) -> Column {
 /// A source that hands out prebuilt rows in `max_chunk_size` batches, so
 /// the probe side really is pulled incrementally rather than in one go.
 pub(crate) struct RowSource {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     rows: Vec<Vec<Datum>>,
     cursor: usize,
     read_rows: Arc<AtomicUsize>,
@@ -69,7 +70,7 @@ impl RowSource {
     }
 
     pub(crate) fn with_types(rows: Vec<Vec<Datum>>, types: &[FieldType], read_rows: Arc<AtomicUsize>) -> Self {
-        Self { meta: ExecutorMeta::new(schema_with_types(types), 0, CHUNK, CHUNK), rows, cursor: 0, read_rows }
+        Self { meta: BaseExecutorV2::new(schema_with_types(types), 0, CHUNK, CHUNK), rows, cursor: 0, read_rows }
     }
 }
 
@@ -93,20 +94,8 @@ impl Executor for RowSource {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -131,7 +120,7 @@ pub(crate) fn in_eq_residual(lhs: usize, rhs: usize, left_width: usize) -> Expre
 
 fn compare(op: &str, left: Column, right: Column) -> Expression {
     let args = vec![Expression::Column(left), Expression::Column(right)];
-    tidb_expr::new_function_base(&NoColumns, op, long(), args).unwrap()
+    new_function_with_mock_ctx(op, args)
 }
 
 /// `n` rows `(i % modulus, i)`, every 11th key NULL when `nulls`.
@@ -157,19 +146,8 @@ fn int_row(row: &[Datum]) -> Vec<i64> {
 
 /// Opens the join, drains it and closes it.
 pub(crate) fn run(join: &mut dyn Executor) -> Vec<Vec<i64>> {
-    join.open().unwrap();
     let types = join.ret_field_types().to_vec();
-    let mut out = Vec::new();
-    let mut req = join.new_chunk();
-    loop {
-        join.next(&mut req).unwrap();
-        if req.num_rows() == 0 {
-            break;
-        }
-        out.extend((0..req.num_rows()).map(|row| int_row(&req.get_row(row).get_datum_row(&types))));
-    }
-    join.close().unwrap();
-    out
+    tidb_executor_internal_exec::testutil::drain(join, |row| int_row(&row.get_datum_row(&types)))
 }
 
 /// The rows in no order: joins agree on rows without agreeing on their order.

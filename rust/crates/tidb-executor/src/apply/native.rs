@@ -18,7 +18,7 @@ use tidb_executor_internal_applycache::ApplyCache;
 use tidb_executor_join::joiner::{Joiner, NAAJType};
 use crate::ExecError;
 use crate::Executor;
-use crate::ExecutorMeta;
+use crate::BaseExecutorV2;
 use crate::StatementMemory;
 use crate::StmtContext;
 use std::sync::Arc;
@@ -28,8 +28,7 @@ use tidb_chunk::{
     iterator::{Iterator4List, LendingIterator, ListIteratorPosition},
     list::List,
 };
-use tidb_datatype::FieldType;
-use tidb_expr::{column::CorrelatedColumn, expression::Expression, schema::Schema};
+use tidb_expr::{column::CorrelatedColumn, expression::Expression};
 use tidb_memory::Tracker;
 
 /// Go joinRuntimeStats cache counters, published by NestedLoopApplyExec.Close.
@@ -95,7 +94,7 @@ pub(super) fn bind_outer_row(
 
 /// The serial source executor. It owns only execution-local bindings and rows.
 pub struct NestedLoopApplyExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     outer: Box<dyn Executor>,
     inner: Box<dyn Executor>,
     outer_filter: Vec<Expression>,
@@ -131,7 +130,7 @@ pub struct NestedLoopApplyExec {
 impl NestedLoopApplyExec {
     /// Go `executorBuilder.buildApply`'s `NestedLoopApplyExec`.
     pub fn new(
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         outer: Box<dyn Executor>,
         inner: Box<dyn Executor>,
         outer_filter: Vec<Expression>,
@@ -405,19 +404,7 @@ impl Executor for NestedLoopApplyExec {
         self.tracker.replace_bytes_used(0)?;
         self.outer.close()
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

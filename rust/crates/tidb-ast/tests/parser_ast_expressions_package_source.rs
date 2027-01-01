@@ -20,7 +20,7 @@
 //! so each case constructs the typed AST state Go's parser would produce and
 //! asserts the same restored text through [`Expr::restore`].
 
-use tidb_ast::{Op, Expr, IsTarget, MatchModifier, NodeBox, QueryStmt, SelectField, SelectStatementKind, SelectStmt, Stmt, SysVarScope, };
+use tidb_ast::{Op, Expr, IsTarget, MatchModifier, NodeBox, QueryStmt, SelectField, SelectStmt, Stmt, SysVarScope};
 use tidb_parser_format::RestoreFlags;
 
 fn column(path: &[&str]) -> Expr {
@@ -37,44 +37,11 @@ fn string(value: &str) -> Expr {
 
 /// Builds `QueryStmt::Select(...)` with a single field list.
 fn select_query(fields: Vec<SelectField>) -> NodeBox<QueryStmt> {
-    let mut select = empty_select();
+    let mut select = SelectStmt::default();
     for field in fields {
         select.fields.push(field);
     }
     NodeBox::new(QueryStmt::Select(Box::new(select)))
-}
-
-fn empty_select() -> SelectStmt {
-    SelectStmt {
-        kind: SelectStatementKind::Select,
-        is_in_braces: false,
-        with_before_braces: false,
-        with: None,
-        hints: Default::default(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields: Default::default(),
-        values: Vec::new(),
-        from: None,
-        where_clause: None,
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: Vec::new(),
-        limit: None,
-        lock: None,
-        into_outfile: None,
-        query_block_offset: tidb_ast::QueryBlockOffset::default(),
-        as_view_schema: false,
-    }
 }
 
 fn scalar_select(expr: Expr) -> NodeBox<QueryStmt> {

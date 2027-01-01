@@ -325,7 +325,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         let (plan, runtime_stats_coll, statement_memory) = {
             let info = self.process_plan_info();
             let cell = info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (cell.plan.clone()?, cell.runtime_stats_coll.clone(), cell.statement_memory.clone())
+            (cell.published.plan.clone()?, cell.published.runtime_stats_coll.clone(), cell.statement_memory.clone())
         };
         let ctx = self
             .statement_context(false)

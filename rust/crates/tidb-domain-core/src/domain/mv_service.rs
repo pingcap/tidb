@@ -31,7 +31,7 @@ use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_mvservice::{
-    MVService, MVServiceSessionContext, MvsError, ServerInfo, SessionPool,
+    MVService, ServerInfo,
 };
 
 use super::Domain;
@@ -67,28 +67,6 @@ impl Drop for MvServiceGuard {
     }
 }
 
-/// The domain's system sessions as the helper borrows them.
-struct DomainMvSessionPool(Weak<Domain>);
-
-impl SessionPool for DomainMvSessionPool {
-    fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
-        let domain = self.0.upgrade().ok_or_else(|| MvsError::Other("mv service: the domain is closed".to_owned()))?;
-        let pool = domain.advanced_sys_session_pool();
-        let mut outcome = Ok(());
-        let pooled = pool.with_session(|session| {
-            session.with_session_context(|context| {
-                outcome = f(context.mv_service_session());
-                Ok(())
-            })
-        });
-        match (outcome, pooled) {
-            (Err(err), _) => Err(err),
-            (Ok(()), Err(err)) => Err(MvsError::Other(err.to_string())),
-            (Ok(()), Ok(())) => Ok(()),
-        }
-    }
-}
-
 fn server_info_of(info: &tidb_domain_serverinfo::serverinfo::ServerInfo) -> ServerInfo {
     ServerInfo {
         id: info.static_info.id.clone(),
@@ -111,7 +89,10 @@ impl Domain {
             let service = tidb_mvservice::register_mv_service(
                 ctx,
                 |id, handler| ddl_handler = Some((id, handler)),
-                Arc::new(DomainMvSessionPool(Arc::downgrade(self))),
+                Arc::new(tidb_syssession::SessionPoolView::new(
+                    self.advanced_sys_session_pool(),
+                    |context, run| run(context.mv_service_session()),
+                )),
                 tidb_mvservice::ServerViews {
                     local_server: Box::new(move || {
                         let domain = local.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;

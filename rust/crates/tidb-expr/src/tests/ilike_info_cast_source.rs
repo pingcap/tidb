@@ -14,7 +14,7 @@
 //! Cases from Go builtin_ilike_test.go, builtin_info_test.go and
 //! builtin_cast_vec_test.go. Missing branches remain in the parity audit.
 
-use super::{chunk_e, Columns, Datum};
+use super::{chunk_e, Datum};
 use crate::constant::Constant;
 use crate::expression::Expression;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
@@ -210,45 +210,7 @@ fn like_pattern_cache_reuses_only_within_context() {
 // builtin_info_test.go family
 // ---------------------------------------------------------------------------
 
-/// A minimal session resolver answering exactly the pieces these builtins
-/// read, mirroring `mock.NewContext()` + direct `SessionVars` mutation in
-/// Go's tests. Defaults model a context without any state set.
-#[derive(Default)]
-struct InfoSession {
-    current_db: Option<String>,
-    current_user: Option<String>,
-    login_user: Option<String>,
-    current_resource_group: Option<String>,
-    found_rows: Option<u64>,
-}
-
-impl Columns for InfoSession {
-    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
-        None
-    }
-
-    fn current_database(&self) -> Option<String> {
-        self.current_db.clone()
-    }
-
-    fn get_optional_prop_provider(
-        &self,
-        key: tidb_exprctx::OptionalEvalPropKey,
-    ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-        crate::test_identity::TestSession {
-            current_user: self.current_user.clone(),
-            login_user: self.login_user.clone(),
-            last_found_rows: self.found_rows.unwrap_or(0),
-            resource_group_name: self.current_resource_group.clone().unwrap_or_default(),
-            ..crate::test_identity::TestSession::default()
-        }
-        .props()
-        .get(key)
-    }
-
-}
-
-fn eval_zero_arg(name: &str, ctx: &InfoSession) -> Datum {
+fn eval_zero_arg(name: &str, ctx: &crate::test_identity::TestSession) -> Datum {
     // FOUND_ROWS carries an unsigned longlong result type like Go's
     // TypeLong with UnsignedFlag; the remaining names render as text.
     let mut ret = FieldType::new(tidb_datatype::FieldTypeCode::VarString);
@@ -257,7 +219,7 @@ fn eval_zero_arg(name: &str, ctx: &InfoSession) -> Datum {
         ret.add_flags(FieldTypeFlags::UNSIGNED);
     }
     crate::new_function::new_function_base(&crate::NoColumns, name, ret, vec![]).unwrap().into_scalar_function().unwrap()
-        .eval(ctx, tidb_chunk::row::Row::empty())
+        .eval(&ctx.context(), tidb_chunk::row::Row::empty())
         .expect("zero-argument information builtin must evaluate")
 }
 
@@ -269,11 +231,11 @@ fn eval_zero_arg(name: &str, ctx: &InfoSession) -> Datum {
 fn test_database() {
     // No database selected -> NULL.
     assert_eq!(
-        eval_zero_arg("database", &InfoSession::default()),
+        eval_zero_arg("database", &crate::test_identity::TestSession::default()),
         Datum::Null
     );
 
-    let mut ctx = InfoSession::default();
+    let mut ctx = crate::test_identity::TestSession::default();
     ctx.current_db = Some("test".to_owned());
     assert_eq!(
         eval_zero_arg("database", &ctx),
@@ -289,8 +251,8 @@ fn test_database() {
 /// `LastFoundRows = 2` flows out as uint64(2).
 #[test]
 fn test_found_rows() {
-    let mut ctx = InfoSession::default();
-    ctx.found_rows = Some(2);
+    let mut ctx = crate::test_identity::TestSession::default();
+    ctx.last_found_rows = 2;
     assert_eq!(eval_zero_arg("found_rows", &ctx), Datum::UInt(2));
 }
 
@@ -298,7 +260,7 @@ fn test_found_rows() {
 /// reports the LOGIN identity (root@localhost).
 #[test]
 fn test_user() {
-    let mut ctx = InfoSession::default();
+    let mut ctx = crate::test_identity::TestSession::default();
     ctx.login_user = Some("root@localhost".to_owned());
     assert_eq!(
         eval_zero_arg("user", &ctx),
@@ -311,7 +273,7 @@ fn test_user() {
 /// Login fields is the same spelling.
 #[test]
 fn test_current_user() {
-    let mut ctx = InfoSession::default();
+    let mut ctx = crate::test_identity::TestSession::default();
     ctx.current_user = Some("root@localhost".to_owned());
     ctx.login_user = Some("root@localhost".to_owned());
     assert_eq!(
@@ -324,8 +286,8 @@ fn test_current_user() {
 /// `CURRENT_RESOURCE_GROUP()` reports the effective statement resource group.
 #[test]
 fn test_current_resource_group() {
-    let mut ctx = InfoSession::default();
-    ctx.current_resource_group = Some("rg1".to_owned());
+    let mut ctx = crate::test_identity::TestSession::default();
+    ctx.resource_group_name = "rg1".to_owned();
     assert_eq!(
         eval_zero_arg("current_resource_group", &ctx),
         Datum::new_string_datum(b"rg1".to_vec())
@@ -359,10 +321,10 @@ fn test_current_resource_group_ast_path() {
         origin_position: 0,
     };
 
-    let mut ctx = InfoSession::default();
-    ctx.current_resource_group = Some("rg_ast".to_owned());
+    let mut ctx = crate::test_identity::TestSession::default();
+    ctx.resource_group_name = "rg_ast".to_owned();
     assert_eq!(
-        crate::eval_in(&expression, &ctx),
+        crate::eval_in(&expression, &ctx.context()),
         Ok(Datum::new_string_datum(b"rg_ast".to_vec()))
     );
     assert!(crate::eval_in(&expression, &crate::NoColumns).is_err());

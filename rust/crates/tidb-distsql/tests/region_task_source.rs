@@ -15,9 +15,9 @@
 //! Source-contract checks for the pre-RPC region child-task envelope.
 
 use prost::Message;
-use tidb_copr::region_task::RegionTaskEnvelope;
-use tidb_copr::region_task::RegionTaskEpoch;
-use tidb_copr::region_task::RegionTaskPeer;
+use tidb_copr::region_task::CopTask;
+use tidb_proto::CoprocessorRegionEpoch;
+use tidb_proto::CoprocessorPeer;
 use tidb_kv::KeyRange;
 use tidb_copr::region_task::VersionedRegionKeyRange;
 use tidb_proto::StoreBatchTask;
@@ -27,13 +27,13 @@ fn store_batch_task_preserves_region_epoch_peer_ranges_and_bucket_version() {
     // `pkg/store/copr/coprocessor.go:317-335` maps `copTask.batchTaskList`
     // children to `StoreBatchTask`; `coprocessor_test.go:1055-1092`
     // specifically asserts that each child bucket version survives.
-    let envelope = RegionTaskEnvelope {
+    let child = CopTask {
         region_id: 9,
-        region_epoch: Some(RegionTaskEpoch {
+        region_epoch: Some(CoprocessorRegionEpoch {
             conf_ver: 3,
             version: 4,
         }),
-        peer: Some(RegionTaskPeer {
+        peer: Some(CoprocessorPeer {
             id: 5,
             store_id: 7,
             role: 1,
@@ -55,7 +55,7 @@ fn store_batch_task_preserves_region_epoch_peer_ranges_and_bucket_version() {
         ..Default::default()
     };
 
-    let encoded = envelope.encode_to_vec();
+    let encoded = CopTask { batch_task_list: vec![child], ..Default::default() }.to_pb_batch_tasks()[0].encode_to_vec();
     let decoded = StoreBatchTask::decode(encoded.as_slice()).expect("store task wire");
     assert_eq!(decoded.region_id, 9);
     assert_eq!(
@@ -96,7 +96,7 @@ fn store_batch_task_preserves_region_epoch_peer_ranges_and_bucket_version() {
 
 #[test]
 fn absent_region_metadata_stays_absent_and_ranges_keep_order() {
-    let envelope = RegionTaskEnvelope {
+    let child = CopTask {
         region_id: 17,
         ranges: vec![
             KeyRange {
@@ -110,7 +110,7 @@ fn absent_region_metadata_stays_absent_and_ranges_keep_order() {
         ].into(),
         ..Default::default()
     };
-    let decoded = StoreBatchTask::decode(envelope.encode_to_vec().as_slice()).unwrap();
+    let decoded = CopTask { batch_task_list: vec![child], ..Default::default() }.to_pb_batch_tasks().remove(0);
     assert!(decoded.region_epoch.is_none());
     assert!(decoded.peer.is_none());
     assert_eq!(decoded.ranges.len(), 2);

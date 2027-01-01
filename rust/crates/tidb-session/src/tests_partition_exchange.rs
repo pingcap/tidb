@@ -17,17 +17,8 @@
 //! `ddl/exchange_partition_global_index.test` and
 //! `ddl/primary_key_handle.test` record.
 
-use crate::tests_support::row_text;
+use crate::tests_support::{error_of, row_text};
 use crate::Session;
-
-fn code(session: &mut Session, sql: &str) -> (u16, String) {
-    let error = session
-        .run(sql)
-        .err()
-        .unwrap_or_else(|| panic!("{sql} was accepted"))
-        .to_mysql_error();
-    (error.code, error.message)
-}
 
 fn sorted(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
     let mut rows = row_text(session.run(sql));
@@ -93,7 +84,7 @@ fn exchange_partition_validates_the_rows_exchanged_in() {
     session.run("create table nt (a int)").unwrap();
     session.run("insert into nt values (15)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pt exchange partition p0 with table nt"
         ),
@@ -113,7 +104,7 @@ fn exchange_partition_validates_the_rows_exchanged_in() {
     session.run("create table nh (a int)").unwrap();
     session.run("insert into nh values (-1)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table ph exchange partition p3 with table nh"
         ),
@@ -127,7 +118,7 @@ fn exchange_partition_validates_the_rows_exchanged_in() {
         .unwrap();
     session.run("create table nk (a int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pk exchange partition p0 with table nk"
         ),
@@ -152,7 +143,7 @@ fn exchange_partition_refuses_incompatible_tables() {
         .run("create table wide (a int, b int, c int)")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pt exchange partition p0 with table wide"
         ),
@@ -160,7 +151,7 @@ fn exchange_partition_refuses_incompatible_tables() {
     );
     session.run("create table typed (a int, b bigint)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pt exchange partition p0 with table typed"
         )
@@ -171,7 +162,7 @@ fn exchange_partition_refuses_incompatible_tables() {
         .run("create table gc (a int, b int as (a + 1) virtual)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "alter table pt exchange partition p0 with table gc"),
+        error_of(&mut session, "alter table pt exchange partition p0 with table gc"),
         (
             3106,
             "'Exchanging partitions for non-generated columns' is not supported for generated columns.".to_owned()
@@ -181,7 +172,7 @@ fn exchange_partition_refuses_incompatible_tables() {
         .run("create table other (a int, b int) partition by hash (a) partitions 2")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pt exchange partition p0 with table other"
         ),
@@ -192,7 +183,7 @@ fn exchange_partition_refuses_incompatible_tables() {
     );
     session.run("create view v as select 1 a, 2 b").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pt exchange partition p0 with table v"
         ),
@@ -202,7 +193,7 @@ fn exchange_partition_refuses_incompatible_tables() {
         .run("create temporary table tmp (a int, b int)")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pt exchange partition p0 with table tmp"
         ),
@@ -213,7 +204,7 @@ fn exchange_partition_refuses_incompatible_tables() {
     );
     session.run("create table nt (a int, b int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table pt exchange partition p9 with table nt"
         ),
@@ -221,7 +212,7 @@ fn exchange_partition_refuses_incompatible_tables() {
     );
     session.run("create table plain (a int, b int)").unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table plain exchange partition p0 with table nt"
         )
@@ -298,24 +289,24 @@ fn a_primary_key_index_cannot_be_invisible() {
         "create table t (a int not null, unique (a) invisible)",
         "create table t (a int not null, b int not null, unique (b) invisible, unique (a))",
     ] {
-        assert_eq!(code(&mut session, sql), refused, "{sql}");
+        assert_eq!(error_of(&mut session, sql), refused, "{sql}");
     }
     session.run("create table t2 (a int not null)").unwrap();
     assert_eq!(
-        code(&mut session, "alter table t2 add unique (a) invisible"),
+        error_of(&mut session, "alter table t2 add unique (a) invisible"),
         refused
     );
     session
         .run("create table t3 (a int, unique (a) invisible)")
         .unwrap();
     assert_eq!(
-        code(&mut session, "alter table t3 modify column a int not null"),
+        error_of(&mut session, "alter table t3 modify column a int not null"),
         refused
     );
     session
         .run("create table t5 (a int not null, b int not null, unique (a), unique (b) invisible)")
         .unwrap();
-    assert_eq!(code(&mut session, "alter table t5 drop index a"), refused);
+    assert_eq!(error_of(&mut session, "alter table t5 drop index a"), refused);
 }
 
 /// Go `allocAutoRandomID` passes the session's increment and offset as they
@@ -351,7 +342,7 @@ fn auto_random_follows_increment_offset_and_conversion_rules() {
         )
         .unwrap();
     assert_eq!(
-        code(&mut session, "alter table c modify column a bigint auto_random"),
+        error_of(&mut session, "alter table c modify column a bigint auto_random"),
         (
             8216,
             "Invalid auto random: auto_random can only be converted from auto_increment clustered primary key".to_owned()
@@ -361,7 +352,7 @@ fn auto_random_follows_increment_offset_and_conversion_rules() {
         .run("create table i (a int auto_increment primary key)")
         .unwrap();
     assert_eq!(
-        code(
+        error_of(
             &mut session,
             "alter table i modify column a bigint auto_random"
         ),
@@ -422,11 +413,11 @@ fn a_marked_standalone_table_takes_only_rows_of_the_partition() {
         "Found a row not matching the given partition set".to_owned(),
     );
     assert_eq!(
-        code(&mut session, "insert into nt values (15, 15)"),
+        error_of(&mut session, "insert into nt values (15, 15)"),
         mismatch
     );
     assert_eq!(
-        code(&mut session, "update nt set a = 12 where a = 1"),
+        error_of(&mut session, "update nt set a = 12 where a = 1"),
         mismatch
     );
     session.run("insert into nt values (5, 5)").unwrap();

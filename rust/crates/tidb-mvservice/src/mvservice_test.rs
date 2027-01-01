@@ -38,9 +38,9 @@ const MS: i64 = SECOND / 1000;
 /// Go `mockSessionPool`.
 pub(crate) struct MockSessionPool;
 
-impl SessionPool for MockSessionPool {
-    fn with_session(&self, _: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
-        Err(MvsError::Other("mockSessionPool has no session".to_owned()))
+impl tidb_syssession::SessionPool<dyn MVServiceSessionContext> for MockSessionPool {
+    fn with_session(&self, _: &mut dyn FnMut(&(dyn MVServiceSessionContext + 'static)) -> bool) -> tidb_syssession::Result<()> {
+        Err(tidb_syssession::SysSessionError::new("mockSessionPool has no session"))
     }
 }
 
@@ -179,7 +179,7 @@ fn emit(signal: &Option<(Sender<i64>, Receiver<i64>)>, id: i64) {
 }
 
 impl MVTaskHandler for MockMVServiceHelper {
-    fn refresh_mv(&self, _: &Context, _: &dyn SessionPool, mview_id: i64) -> Result<GoTime, MvsError> {
+    fn refresh_mv(&self, _: &Context, _: &SessionPool, mview_id: i64) -> Result<GoTime, MvsError> {
         emit(&self.refresh_signal, mview_id);
         let mut knobs = self.knobs.lock().unwrap();
         knobs.last_refresh_id = mview_id;
@@ -193,7 +193,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         }
     }
 
-    fn purge_mv_log(&self, _: &Context, _: &dyn SessionPool, mlog_id: i64) -> Result<GoTime, MvsError> {
+    fn purge_mv_log(&self, _: &Context, _: &SessionPool, mlog_id: i64) -> Result<GoTime, MvsError> {
         emit(&self.purge_signal, mlog_id);
         let mut knobs = self.knobs.lock().unwrap();
         knobs.last_purge_id = mlog_id;
@@ -208,13 +208,13 @@ impl MVTaskHandler for MockMVServiceHelper {
     }
 
     /// Go mock: the configured outcome, the cooldown time when none is set.
-    fn try_backoff_refresh_manual_cancel(&self, _: &Context, _: &dyn SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
+    fn try_backoff_refresh_manual_cancel(&self, _: &Context, _: &SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
         self.refresh_manual_cancel_backoff_calls.fetch_add(1, SeqCst);
         let (applied, applied_next) = self.knobs.lock().unwrap().refresh_manual_cancel_backoff.clone();
         (applied, applied_next.unwrap_or_else(|| next.clone()), None)
     }
 
-    fn try_backoff_purge_manual_cancel(&self, _: &Context, _: &dyn SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
+    fn try_backoff_purge_manual_cancel(&self, _: &Context, _: &SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
         self.purge_manual_cancel_backoff_calls.fetch_add(1, SeqCst);
         let (applied, applied_next) = self.knobs.lock().unwrap().purge_manual_cancel_backoff.clone();
         (applied, applied_next.unwrap_or_else(|| next.clone()), None)
@@ -223,7 +223,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn sync_mv_refresh_alert_states(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
         updated_at: &GoTime,
         states: &[RefreshAlertTask],
     ) -> Result<(), MvsError> {
@@ -234,12 +234,12 @@ impl MVTaskHandler for MockMVServiceHelper {
         knobs.sync_refresh_alert_err.clone().map_or(Ok(()), Err)
     }
 
-    fn cleanup_stale_mv_refresh_alerts(&self, _: &Context, _: &dyn SessionPool) -> Result<(), MvsError> {
+    fn cleanup_stale_mv_refresh_alerts(&self, _: &Context, _: &SessionPool) -> Result<(), MvsError> {
         self.cleanup_stale_refresh_alert_calls.fetch_add(1, SeqCst);
         self.knobs.lock().unwrap().cleanup_stale_refresh_alert_err.clone().map_or(Ok(()), Err)
     }
 
-    fn load_all_tidb_mv_log_purge(&self, _: &Context, _: &dyn SessionPool) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
+    fn load_all_tidb_mv_log_purge(&self, _: &Context, _: &SessionPool) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
         self.fetch_logs_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.fetch_logs_err {
@@ -257,7 +257,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn load_all_tidb_mv_log_accumulation_tasks(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
     ) -> Result<HashMap<i64, MlogAccumulationTask>, MvsError> {
         self.fetch_accumulation_task_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
@@ -270,7 +270,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn load_tidb_mv_log_accumulation_row_counts(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
         tasks: &HashMap<i64, MlogAccumulationTask>,
     ) -> Result<HashMap<i64, u64>, MvsError> {
         self.fetch_accumulation_row_count_calls.fetch_add(1, SeqCst);
@@ -304,7 +304,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         Ok(ret)
     }
 
-    fn load_all_tidb_mv_log_analyze_tasks(&self, _: &Context, _: &dyn SessionPool) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError> {
+    fn load_all_tidb_mv_log_analyze_tasks(&self, _: &Context, _: &SessionPool) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError> {
         self.fetch_analyze_task_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.fetch_analyze_tasks_err {
@@ -313,7 +313,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         Ok(knobs.fetch_analyze_tasks.clone())
     }
 
-    fn analyze_mv_log(&self, _: &Context, _: &dyn SessionPool, mlog_id: i64) -> Result<(), MvsError> {
+    fn analyze_mv_log(&self, _: &Context, _: &SessionPool, mlog_id: i64) -> Result<(), MvsError> {
         self.last_analyze_id.store(mlog_id, SeqCst);
         self.analyze_mlog_calls.fetch_add(1, SeqCst);
         let (entered, block, err) = {
@@ -329,7 +329,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         err.map_or(Ok(()), Err)
     }
 
-    fn load_all_tidb_mv_refresh(&self, _: &Context, _: &dyn SessionPool) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
+    fn load_all_tidb_mv_refresh(&self, _: &Context, _: &SessionPool) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
         self.fetch_view_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.fetch_views_err {
@@ -347,7 +347,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         Ok(knobs.fetch_views.clone())
     }
 
-    fn get_current_tso(&self, _: &Context, _: &dyn SessionPool) -> Result<u64, MvsError> {
+    fn get_current_tso(&self, _: &Context, _: &SessionPool) -> Result<u64, MvsError> {
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.current_tso_err {
             return Err(err.clone());
@@ -358,7 +358,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn purge_mv_history_before_tso(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
         current_tso: u64,
         mview_refresh_retention: i64,
         mlog_purge_retention: i64,
@@ -556,7 +556,7 @@ fn test_mv_service_full_chain_simulation() {
     let svc = new_mv_service(ctx, Arc::new(MockSessionPool), helper.clone(), default_mv_service_config());
     let calls = |h: &MockMVServiceHelper| (h.fetch_logs_calls.load(SeqCst), h.fetch_view_calls.load(SeqCst));
     let wait_fetch_cycle_since = |(logs, views): (i32, i32)| {
-        eventually(
+        tidb_goruntime::testify::eventually(
             || helper.fetch_logs_calls.load(SeqCst) > logs && helper.fetch_view_calls.load(SeqCst) > views,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -599,7 +599,7 @@ fn test_mv_service_full_chain_simulation() {
     wait_fetch_cycle_since(base);
     wait_signal(&helper.purge_signal, 2001);
     wait_signal(&helper.refresh_signal, 1001);
-    eventually(|| svc.combined_task_executor_metrics().finished_count == 2, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    tidb_goruntime::testify::eventually(|| svc.combined_task_executor_metrics().finished_count == 2, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
     let metrics = svc.combined_task_executor_metrics();
     assert_eq!(
         [metrics.submitted_count, metrics.finished_count, metrics.failed_count, metrics.timeout_count, metrics.rejected_count],
@@ -623,7 +623,7 @@ fn test_mv_service_full_chain_simulation() {
     wait_fetch_cycle_since(base);
     wait_signal(&helper.purge_signal, 2002);
     wait_signal(&helper.refresh_signal, 1002);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             let m = svc.combined_task_executor_metrics();
             m.finished_count >= base_metrics.finished_count + 2
@@ -641,7 +641,7 @@ fn test_mv_service_full_chain_simulation() {
     module.advance(DEFAULT_MV_TASK_RETRY_BASE + MS);
     wait_signal(&helper.purge_signal, 2002);
     wait_signal(&helper.refresh_signal, 1002);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             let m = svc.combined_task_executor_metrics();
             m.finished_count >= base_metrics.finished_count + 4
@@ -662,7 +662,7 @@ fn test_mv_service_full_chain_simulation() {
     set_meta(&[], &[]);
     svc.notify_ddl_change();
     wait_fetch_cycle_since(base);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || svc.mlog_purge_mu.lock().unwrap().pending.is_empty() && svc.mview_refresh_mu.lock().unwrap().pending.is_empty(),
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,
@@ -1272,7 +1272,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_filters_unowned_tasks()
     let now = mvs_now();
     svc.next_mv_log_accumulation_scan_millis.store(0, SeqCst);
     svc.maybe_scan_mv_log_accumulation_alerts(&now);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             accumulation_scan_idle(&svc)
                 && helper.fetch_accumulation_task_calls.load(SeqCst) == 1
@@ -1295,7 +1295,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_filters_unowned_tasks()
         knobs.fetch_accumulation_row_counts = HashMap::from([(101, 1800), (102, 2800)]);
     }
     svc.maybe_scan_mv_log_accumulation_alerts(&now.add(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL));
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             accumulation_scan_idle(&svc)
                 && helper.fetch_accumulation_task_calls.load(SeqCst) == 2
@@ -1330,7 +1330,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_preserves_last_value_on
         set_task_owners_for_test(&svc, &[(101, 10)]);
 
         svc.maybe_scan_mv_log_accumulation_alerts(&clock.now());
-        eventually(
+        tidb_goruntime::testify::eventually(
             || accumulation_scan_idle(&svc) && svc.metrics.mv_log_accumulation_count.load(SeqCst) == 1,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -1345,7 +1345,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_preserves_last_value_on
         }
         clock.advance(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL);
         svc.maybe_scan_mv_log_accumulation_alerts(&clock.now());
-        eventually(
+        tidb_goruntime::testify::eventually(
             || accumulation_scan_idle(&svc) && helper.fetch_accumulation_task_calls.load(SeqCst) == 2,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -1370,7 +1370,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_preserves_last_value_on
         }
         clock.advance(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL - svc.basic_interval);
         svc.maybe_scan_mv_log_accumulation_alerts(&clock.now());
-        eventually(
+        tidb_goruntime::testify::eventually(
             || accumulation_scan_idle(&svc) && helper.fetch_accumulation_task_calls.load(SeqCst) == 3,
             TEST_EVENTUALLY_WAIT,
             TEST_EVENTUALLY_TICK,
@@ -1395,7 +1395,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_uses_strict_greater_tha
     let now = mvs_now();
     svc.next_mv_log_accumulation_scan_millis.store(0, SeqCst);
     svc.maybe_scan_mv_log_accumulation_alerts(&now);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || accumulation_scan_idle(&svc) && helper.fetch_accumulation_row_count_calls.load(SeqCst) == 1,
         TEST_EVENTUALLY_WAIT,
         TEST_EVENTUALLY_TICK,
@@ -1443,7 +1443,7 @@ fn test_mv_service_maybe_scan_mv_log_accumulation_alerts_async_and_non_overlappi
 
     // Go `close(helper.blockAccumulationRowCount)`.
     drop(block_tx);
-    eventually(
+    tidb_goruntime::testify::eventually(
         || {
             accumulation_scan_idle(&svc)
                 && svc.metrics.mv_log_accumulation_count.load(SeqCst) == 1
