@@ -102,6 +102,11 @@ func (r *recordSet) Close() error {
 	return nil
 }
 
+// rowEst returns the estimate of a RowEstimate result.
+func rowEst(result RowEstimate, err error) (float64, error) {
+	return result.Est, err
+}
+
 func buildPK(sctx sessionctx.Context, numBuckets, id int64, records sqlexec.RecordSet) (int64, *Histogram, error) {
 	b := NewSortedBuilder(sctx.GetSessionVars().StmtCtx, numBuckets, id, types.NewFieldType(mysql.TypeLonglong), Version1)
 	ctx := context.Background()
@@ -233,50 +238,50 @@ func SubTestColumnRange() func(*testing.T) {
 			HighVal:   []types.Datum{types.MaxValueDatum()},
 			Collators: collate.GetBinaryCollatorSlice(1),
 		}}
-		count, err := GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err := rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 100000, int(count))
 		ran[0].LowVal[0] = types.MinNotNullDatum()
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 99900, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1000)
 		ran[0].LowExclude = true
 		ran[0].HighVal[0] = types.NewIntDatum(2000)
 		ran[0].HighExclude = true
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 2500, int(count))
 		ran[0].LowExclude = false
 		ran[0].HighExclude = false
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 2500, int(count))
 		ran[0].LowVal[0] = ran[0].HighVal[0]
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 100, int(count))
 
 		tbl.SetCol(0, col)
 		ran[0].LowVal[0] = types.Datum{}
 		ran[0].HighVal[0] = types.MaxValueDatum()
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 100000, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1000)
 		ran[0].LowExclude = true
 		ran[0].HighVal[0] = types.NewIntDatum(2000)
 		ran[0].HighExclude = true
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 9998, int(count))
 		ran[0].LowExclude = false
 		ran[0].HighExclude = false
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 10000, int(count))
 		ran[0].LowVal[0] = ran[0].HighVal[0]
-		count, err = GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1, int(count))
 	}
@@ -302,22 +307,22 @@ func SubTestIntColumnRanges() func(*testing.T) {
 			HighVal:   []types.Datum{types.NewIntDatum(math.MaxInt64)},
 			Collators: collate.GetBinaryCollatorSlice(1),
 		}}
-		count, err := GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err := rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 100000, int(count))
 		ran[0].LowVal[0].SetInt64(1000)
 		ran[0].HighVal[0].SetInt64(2000)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1000, int(count))
 		ran[0].LowVal[0].SetInt64(1001)
 		ran[0].HighVal[0].SetInt64(1999)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 998, int(count))
 		ran[0].LowVal[0].SetInt64(1000)
 		ran[0].HighVal[0].SetInt64(1000)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1, int(count))
 
@@ -326,49 +331,49 @@ func SubTestIntColumnRanges() func(*testing.T) {
 			HighVal:   []types.Datum{types.NewUintDatum(math.MaxUint64)},
 			Collators: collate.GetBinaryCollatorSlice(1),
 		}}
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 100000, int(count))
 		ran[0].LowVal[0].SetUint64(1000)
 		ran[0].HighVal[0].SetUint64(2000)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1000, int(count))
 		ran[0].LowVal[0].SetUint64(1001)
 		ran[0].HighVal[0].SetUint64(1999)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 998, int(count))
 		ran[0].LowVal[0].SetUint64(1000)
 		ran[0].HighVal[0].SetUint64(1000)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1, int(count))
 
 		tbl.SetCol(0, col)
 		ran[0].LowVal[0].SetInt64(math.MinInt64)
 		ran[0].HighVal[0].SetInt64(math.MaxInt64)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 100000, int(count))
 		ran[0].LowVal[0].SetInt64(1000)
 		ran[0].HighVal[0].SetInt64(2000)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1001, int(count))
 		ran[0].LowVal[0].SetInt64(1001)
 		ran[0].HighVal[0].SetInt64(1999)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 999, int(count))
 		ran[0].LowVal[0].SetInt64(1000)
 		ran[0].HighVal[0].SetInt64(1000)
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1, int(count))
 
 		tbl.RealtimeCount *= 10
-		count, err = GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran)
+		count, err = rowEst(GetRowCountByIntColumnRanges(ctx, &tbl.HistColl, 0, ran))
 		require.NoError(t, err)
 		require.Equal(t, 1, int(count))
 	}
@@ -395,51 +400,51 @@ func SubTestIndexRanges() func(*testing.T) {
 			HighVal:   []types.Datum{types.MaxValueDatum()},
 			Collators: collate.GetBinaryCollatorSlice(1),
 		}}
-		count, err := GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err := rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 99900, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1000)
 		ran[0].HighVal[0] = types.NewIntDatum(2000)
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 2500, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1001)
 		ran[0].HighVal[0] = types.NewIntDatum(1999)
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 2500, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1000)
 		ran[0].HighVal[0] = types.NewIntDatum(1000)
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 100, int(count))
 
 		tbl.SetIdx(0, &Index{Info: &model.IndexInfo{Columns: []*model.IndexColumn{{Offset: 0}}, Unique: true}})
 		ran[0].LowVal[0] = types.NewIntDatum(1000)
 		ran[0].HighVal[0] = types.NewIntDatum(1000)
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 1, int(count))
 
 		tbl.SetIdx(0, idx)
 		ran[0].LowVal[0] = types.MinNotNullDatum()
 		ran[0].HighVal[0] = types.MaxValueDatum()
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 100000, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1000)
 		ran[0].HighVal[0] = types.NewIntDatum(2000)
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 1000, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1001)
 		ran[0].HighVal[0] = types.NewIntDatum(1990)
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 989, int(count))
 		ran[0].LowVal[0] = types.NewIntDatum(1000)
 		ran[0].HighVal[0] = types.NewIntDatum(1000)
-		count, err = GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil)
+		count, err = rowEst(GetRowCountByIndexRanges(ctx, &tbl.HistColl, 0, ran, nil))
 		require.NoError(t, err)
 		require.Equal(t, 1, int(count))
 	}
@@ -702,4 +707,76 @@ func TestPruneTopN(t *testing.T) {
 	totalRows = 1500
 	topnOut = pruneTopNItem(topnIn, totalNDV, nullCnt, sampleRows, totalRows)
 	require.Equal(t, topnPruned, topnOut)
+}
+
+func TestScaledRealtimeCountOfPartialIndex(t *testing.T) {
+	newHist := func(id, rows int64) *Histogram {
+		hist := NewHistogram(id, rows, 0, 0, types.NewFieldType(mysql.TypeLonglong), 1, 0)
+		lower, upper := types.NewIntDatum(1), types.NewIntDatum(rows)
+		hist.AppendBucket(&lower, &upper, rows, 1)
+		return hist
+	}
+	// The table had 2000 rows when it was analyzed and has 3000 now. Its partial index had 1000.
+	coll := NewHistColl(1, true, 3000, 600, 1, 1)
+	idx := &Index{
+		Histogram:         *newHist(1, 1000),
+		Info:              &model.IndexInfo{ID: 1, ConditionExprString: "`b` is not null"},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	}
+	coll.SetIdx(1, idx)
+
+	// Only the partial index is loaded: there is no row count of the table at analyze
+	// time, and the table's own counts must not be used for the index as they are.
+	realtimeCnt, modifyCnt := coll.GetScaledRealtimeAndModifyCnt(idx)
+	require.Equal(t, int64(1000), realtimeCnt)
+	require.Equal(t, int64(200), modifyCnt)
+
+	// With a column loaded, the growth of the table since it was analyzed is known.
+	coll.SetCol(1, &Column{
+		Histogram:         *newHist(1, 2000),
+		Info:              &model.ColumnInfo{ID: 1},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	})
+	realtimeCnt, modifyCnt = coll.GetScaledRealtimeAndModifyCnt(idx)
+	require.Equal(t, int64(1500), realtimeCnt)
+	require.Equal(t, int64(300), modifyCnt)
+
+	// The table has shrunk to 100 rows and only the partial index is loaded: the index can't
+	// have more rows than the table. An MV index can, it has an entry for each array element.
+	shrunk := NewHistColl(1, true, 100, 40, 1, 1)
+	shrunk.SetIdx(1, idx)
+	realtimeCnt, modifyCnt = shrunk.GetScaledRealtimeAndModifyCnt(idx)
+	require.Equal(t, int64(100), realtimeCnt)
+	require.Equal(t, int64(40), modifyCnt)
+	mvIdx := &Index{
+		Histogram:         *newHist(2, 1000),
+		Info:              &model.IndexInfo{ID: 2, MVIndex: true},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	}
+	shrunk.SetIdx(2, mvIdx)
+	realtimeCnt, modifyCnt = shrunk.GetScaledRealtimeAndModifyCnt(mvIdx)
+	require.Equal(t, int64(1000), realtimeCnt)
+	require.Equal(t, int64(400), modifyCnt)
+
+	// A partial index of one row in a table that had 2000 rows and has lost one: the index
+	// still has a row.
+	small := NewHistColl(1, true, 1999, 1, 1, 1)
+	oneRowIdx := &Index{
+		Histogram:         *newHist(3, 1),
+		Info:              &model.IndexInfo{ID: 3, ConditionExprString: "`b` is not null"},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	}
+	small.SetIdx(3, oneRowIdx)
+	small.SetCol(1, &Column{
+		Histogram:         *newHist(1, 2000),
+		Info:              &model.ColumnInfo{ID: 1},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	})
+	realtimeCnt, _ = small.GetScaledRealtimeAndModifyCnt(oneRowIdx)
+	require.Equal(t, int64(1), realtimeCnt)
 }

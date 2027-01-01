@@ -169,9 +169,9 @@ func crossEstimateRowCount(sctx planctx.PlanContext,
 	}
 	var rangeCount float64
 	if idxExists {
-		rangeCount, err = GetRowCountByIndexRanges(sctx, dsTableStats.HistColl, idxID, convertedRanges, nil)
+		rangeCount, err = estOf(GetRowCountByIndexRanges(sctx, dsTableStats.HistColl, idxID, convertedRanges, nil))
 	} else {
-		rangeCount, err = GetRowCountByColumnRanges(sctx, dsTableStats.HistColl, colUniqueID, convertedRanges)
+		rangeCount, err = estOf(GetRowCountByColumnRanges(sctx, dsTableStats.HistColl, colUniqueID, convertedRanges))
 	}
 	if err != nil {
 		return 0, false, corr
@@ -195,13 +195,13 @@ func getColumnRangeCounts(sctx planctx.PlanContext, colID int64, ranges []*range
 			if statistics.IndexStatsIsInvalid(sctx, idxHist, histColl, idxID) {
 				return nil, false
 			}
-			count, err = GetRowCountByIndexRanges(sctx, histColl, idxID, []*ranger.Range{ran}, nil)
+			count, err = estOf(GetRowCountByIndexRanges(sctx, histColl, idxID, []*ranger.Range{ran}, nil))
 		} else {
 			colHist := histColl.GetCol(colID)
 			if statistics.ColumnStatsIsInvalid(colHist, sctx, histColl, colID) {
 				return nil, false
 			}
-			count, err = GetRowCountByColumnRanges(sctx, histColl, colID, []*ranger.Range{ran})
+			count, err = estOf(GetRowCountByColumnRanges(sctx, histColl, colID, []*ranger.Range{ran}))
 		}
 		if err != nil {
 			return nil, false

@@ -161,6 +161,10 @@ func (w *worker) onDropColumn(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	case model.StatePublic:
 		// public -> write only
 		colInfo.State = model.StateWriteOnly
+		// Remove the configuration in the same schema version that hides the column.
+		tblInfo.TiFlashNgramBloom = slices.DeleteFunc(tblInfo.TiFlashNgramBloom, func(c model.TiFlashNgramBloomColumn) bool {
+			return c.ColumnID == colInfo.ID
+		})
 		setIndicesState(idxInfos, model.StateWriteOnly)
 		tblInfo.MoveColumnInfo(colInfo.Offset, len(tblInfo.Columns)-1)
 		err = checkDropColumnForStatePublic(colInfo)
@@ -1193,12 +1197,14 @@ func isColumnWithIndex(colName string, indices []*model.IndexInfo) bool {
 
 func isColumnCanDropWithIndex(colName string, indices []*model.IndexInfo) error {
 	for _, indexInfo := range indices {
-		if indexInfo.Primary || len(indexInfo.Columns) > 1 || indexInfo.VectorInfo != nil {
+		if indexInfo.Primary || len(indexInfo.Columns) > 1 || indexInfo.IsNonKVIndex() {
 			for _, col := range indexInfo.Columns {
 				if col.Name.L == colName {
 					errMsg := "with composite index covered or Primary Key covered now"
 					if indexInfo.VectorInfo != nil {
 						errMsg = "with Vector Key covered now"
+					} else if indexInfo.FullTextInfo != nil {
+						errMsg = "with FULLTEXT index covered now"
 					}
 					return dbterror.ErrCantDropColWithIndex.GenWithStack("can't drop column %s "+errMsg, colName)
 				}

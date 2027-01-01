@@ -148,6 +148,11 @@ func (e estimator) equal(v int64) float64 { return e.rangeCount(v, v) }
 // between is the estimate for `col between lo and hi`.
 func (e estimator) between(lo, hi int64) float64 { return e.rangeCount(lo, hi) }
 
+// rowEst returns the estimate of a RowEstimate result.
+func rowEst(result statistics.RowEstimate, err error) (float64, error) {
+	return result.Est, err
+}
+
 func (e estimator) rangeCount(lo, hi int64) float64 {
 	ran := &ranger.Range{
 		LowVal:    []types.Datum{types.NewIntDatum(lo)},
@@ -155,11 +160,11 @@ func (e estimator) rangeCount(lo, hi int64) float64 {
 		Collators: collate.GetBinaryCollatorSlice(1),
 	}
 	if e.isIndex {
-		est, err := cardinality.GetRowCountByIndexRanges(e.sctx, e.coll, e.id, []*ranger.Range{ran}, nil)
+		est, err := rowEst(cardinality.GetRowCountByIndexRanges(e.sctx, e.coll, e.id, []*ranger.Range{ran}, nil))
 		require.NoError(e.t, err)
 		return est
 	}
-	est, err := cardinality.GetRowCountByColumnRanges(e.sctx, e.coll, e.id, []*ranger.Range{ran})
+	est, err := rowEst(cardinality.GetRowCountByColumnRanges(e.sctx, e.coll, e.id, []*ranger.Range{ran}))
 	require.NoError(e.t, err)
 	return est
 }

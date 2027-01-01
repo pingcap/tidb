@@ -761,6 +761,7 @@ mask_full
 mask_null
 mask_partial
 master_pos_wait
+match_against
 md5
 microsecond
 mid

@@ -70,14 +70,15 @@ func (e *AnalyzeColumnsExecV2) analyzeColumnsPushDownV2(ctx context.Context, gp 
 	}
 
 	collExtStats := e.ctx.GetSessionVars().EnableExtendedStats
-	// specialIndexes holds indexes that include virtual or prefix columns. For these indexes,
-	// only the number of distinct values (NDV) is computed using TiKV. Other statistics
-	// are derived from sample data processed within TiDB.
+	// specialIndexes holds indexes that include virtual or prefix columns, and partial indexes.
+	// For these indexes, only the number of distinct values (NDV) is computed using TiKV, by
+	// reading the index itself: the rows of the table do not give it (a partial index has only
+	// some of them). Other statistics are derived from sample data processed within TiDB.
 	// The reason is that we want to keep the same row sampling for all columns.
 	specialIndexes := make([]*model.IndexInfo, 0, len(e.indexes))
 	specialIndexesOffsets := make([]int, 0, len(e.indexes))
 	for i, idx := range e.indexes {
-		isSpecial := false
+		isSpecial := idx.HasCondition()
 		for _, col := range idx.Columns {
 			colInfo := e.colsInfo[col.Offset]
 			isPrefixCol := col.Length != types.UnspecifiedLength
@@ -130,6 +131,83 @@ func (e *AnalyzeColumnsExecV2) analyzeColumnsPushDownV2(ctx context.Context, gp 
 		BaseCount:     e.baseCount,
 		BaseModifyCnt: e.baseModifyCnt,
 	}
+}
+
+// markPartialIndexSamples reports, for each index being analyzed that is a partial index,
+// which of the samples its condition accepts. The entry of any other index is nil, and so
+// is that of a partial index whose condition can't be evaluated on the samples (it reads a
+// column that is not analyzed): such an index keeps statistics built from every row.
+func (e *AnalyzeColumnsExecV2) markPartialIndexSamples(samples statistics.WeightedRowSampleHeap) [][]bool {
+	marks := make([][]bool, len(e.indexes))
+	failpoint.Inject("mockPartialIndexConditionNotEvaluated", func() {
+		failpoint.Return(marks)
+	})
+	if e.schemaForVirtualColEval == nil || e.schemaForVirtualColEval.Len() < len(e.colsInfo) {
+		return marks
+	}
+	var (
+		schema *expression.Schema
+		names  types.NameSlice
+	)
+	exprCtx := e.ctx.GetExprCtx()
+	for i, idx := range e.indexes {
+		if !idx.HasCondition() {
+			continue
+		}
+		if schema == nil {
+			// A sample row holds the analyzed columns only, in the order of e.colsInfo, while the
+			// columns of the schema keep the index they have among all the columns of the table.
+			// Evaluate on copies that point at the sample positions.
+			evalCols := make([]*expression.Column, 0, len(e.colsInfo))
+			for pos, col := range e.schemaForVirtualColEval.Columns[:len(e.colsInfo)] {
+				evalCol := *col
+				evalCol.Index = pos
+				evalCols = append(evalCols, &evalCol)
+			}
+			schema = expression.NewSchema(evalCols...)
+			names = make(types.NameSlice, 0, len(e.colsInfo))
+			for _, col := range e.colsInfo {
+				names = append(names, &types.FieldName{ColName: col.Name})
+			}
+		}
+		// No table is given on purpose: with one, a column that is not among the analyzed ones
+		// would still be resolved, to a column that has no position in the samples, and
+		// evaluating it would read another column's value. Without one it is an error.
+		cond, err := expression.ParseSimpleExpr(exprCtx, idx.ConditionExprString, expression.WithInputSchemaAndNames(schema, names, nil))
+		if err != nil {
+			continue
+		}
+		mark := make([]bool, len(samples))
+		for j, sample := range samples {
+			v, isNull, err := cond.EvalInt(exprCtx.GetEvalCtx(), chunk.MutRowFromDatums(sample.Columns).ToRow())
+			if err != nil {
+				mark = nil
+				break
+			}
+			mark[j] = !isNull && v > 0
+		}
+		marks[i] = mark
+	}
+	return marks
+}
+
+// keepsSampledIndexNDV reports whether the index at the given offset of e.indexes keeps the
+// distinct value count and the NULL count that the samples of the table give, although the
+// index itself was read for them. It is so for a partial index whose condition can't be
+// evaluated on the samples: its histogram is built from every sampled row, and counts taken
+// from the index describe fewer rows than that histogram does. An index with a virtual or
+// prefix column has no such counts from the table, so it always takes those of the index.
+func (e *AnalyzeColumnsExecV2) keepsSampledIndexNDV(offset int) bool {
+	idx := e.indexes[offset]
+	if !idx.HasCondition() || e.partialIndexSamples[offset] != nil {
+		return false
+	}
+	for _, col := range idx.Columns {
+		if e.colsInfo[col.Offset].IsVirtualGenerated() || col.Length != types.UnspecifiedLength {
+			return false
+		}
+	}
+	return true
 }
 
 // decodeSampleDataWithVirtualColumn constructs the virtual column by evaluating from the decoded normal columns.
@@ -349,6 +427,9 @@ func (e *AnalyzeColumnsExecV2) buildSamplingStats(
 	})
 
 	totalLen := len(e.colsInfo) + len(e.indexes)
+	// The samples are final from here on: mark the ones each partial index holds.
+	e.partialIndexSamples = e.markPartialIndexSamples(rootRowCollector.Base().Samples)
+
 	hists = make([]*statistics.Histogram, totalLen)
 	topns = make([]*statistics.TopN, totalLen)
 	fmSketches = make([]*statistics.FMSketch, 0, totalLen)
@@ -389,8 +470,13 @@ func (e *AnalyzeColumnsExecV2) buildSamplingStats(
 		channel.Clear(buildResultChan)
 		return 0, nil, nil, nil, nil, indexPushedDownResult.err
 	}
+	e.indexScanHists = make([]*statistics.Histogram, len(e.indexes))
 	for _, offset := range indexesWithVirtualColOffsets {
+		if e.keepsSampledIndexNDV(offset) {
+			continue
+		}
 		ret := indexPushedDownResult.results[e.indexes[offset].ID]
+		e.indexScanHists[offset] = ret.Ars[0].Hist[0]
 		rootRowCollector.Base().NullCount[colLen+offset] = ret.Count
 		rootRowCollector.Base().FMSketches[colLen+offset] = ret.Ars[0].Fms[0]
 	}
@@ -775,6 +861,8 @@ workLoop:
 				totalBuffered = 0
 			}
 			var collector *statistics.SampleCollector
+			// scanHist is set for a partial index whose samples are the ones its condition accepts.
+			var scanHist *statistics.Histogram
 			if task.isColumn {
 				if e.colsInfo[task.slicePos].IsGenerated() && !e.colsInfo[task.slicePos].GeneratedStored {
 					hists[task.slicePos] = nil
@@ -837,8 +925,15 @@ workLoop:
 				collectorMemSize := int64(sampleNum) * (8 + statistics.EmptySampleItemSize + 8)
 				e.memTracker.Consume(collectorMemSize)
 				errCtx := e.ctx.GetSessionVars().StmtCtx.ErrCtx()
+				// A partial index holds only the rows its condition accepts. The others
+				// must not take part in its statistics: they would fill the histogram
+				// with keys the index does not have.
+				inIndex := e.partialIndexSamples[task.slicePos-colLen]
 			indexSampleCollectLoop:
-				for _, row := range task.rootRowCollector.Base().Samples {
+				for i, row := range task.rootRowCollector.Base().Samples {
+					if inIndex != nil && !inIndex[i] {
+						continue
+					}
 					if len(idx.Columns) == 1 && row.Columns[idx.Columns[0].Offset].IsNull() {
 						continue
 					}
@@ -882,6 +977,19 @@ workLoop:
 					TotalSize: task.rootRowCollector.Base().TotalSizes[task.slicePos],
 					MemSize:   collectorMemSize,
 				}
+				if inIndex != nil {
+					// The scan of the index that gave its distinct value count and its NULL
+					// count also counted its entries, so the rows of the histogram are not
+					// derived from the share of the samples that the condition accepts:
+					// that share moves from one ANALYZE to the next, and a small index
+					// can miss every sample. A sample taken after the scan can be a row the
+					// scan did not see.
+					scanHist = e.indexScanHists[task.slicePos-colLen]
+					intest.Assert(scanHist != nil, "a partial index whose condition is evaluated takes the counts of its scan")
+					if scanHist != nil {
+						collector.Count = max(int64(scanHist.TotalRowCount()), int64(len(sampleItems)))
+					}
+				}
 			}
 			if task.isColumn && collectors != nil {
 				collectors[task.slicePos] = collector
@@ -900,6 +1008,13 @@ workLoop:
 				resultCh <- err
 				releaseCollectorMemory()
 				continue
+			}
+			if scanHist != nil && scanHist.Len() > 0 && hist.Len() == 0 && topn.Num() == 0 {
+				// No sample is in the index although it has entries, so there is no key to
+				// build buckets from. Keep what the scan found: one bucket that spans the
+				// keys of the index and holds its entries.
+				last := scanHist.Len() - 1
+				hist.AppendBucket(scanHist.GetLower(0), scanHist.GetUpper(last), scanHist.Buckets[last].Count, scanHist.Buckets[last].Repeat)
 			}
 			finalMemSize := hist.MemoryUsage() + topn.MemoryUsage()
 			e.memTracker.Consume(finalMemSize)

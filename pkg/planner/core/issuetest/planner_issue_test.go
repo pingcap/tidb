@@ -65,6 +65,29 @@ func TestIssue43461(t *testing.T) {
 	require.NotEqual(t, is.Columns, ts.Columns)
 }
 
+func TestIssue70706(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table articles (
+		id int primary key,
+		title varchar(200),
+		fulltext index idx_title(title)
+	)`)
+	tk.MustExec(`insert into articles values
+		(1, 'MySQL Tutorial'),
+		(2, 'MySQL vs. PostgreSQL')`)
+	tk.MustExec("set @@tidb_enable_local_match_against = on")
+
+	tk.MustQuery("select id, title from articles where match(title) against('+PostgreSQL' in boolean mode)").
+		Check(testkit.Rows("2 MySQL vs. PostgreSQL"))
+	tk.MustQuery("explain format = 'brief' select id, title from articles group by id, title having match(title) against('+PostgreSQL' in boolean mode)")
+	tk.MustQuery("select id, title from articles group by id, title having match(title) against('+PostgreSQL' in boolean mode)").
+		Check(testkit.Rows("2 MySQL vs. PostgreSQL"))
+	tk.MustQuery("select id, title from articles having match(title) against('+PostgreSQL' in boolean mode)").
+		Check(testkit.Rows("2 MySQL vs. PostgreSQL"))
+}
+
 func Test53726(t *testing.T) {
 	// test for RemoveUnnecessaryFirstRow
 	store := testkit.CreateMockStore(t)
@@ -494,6 +517,17 @@ func TestDuplicateExpressionIndexOrdering(t *testing.T) {
 }
 
 func TestExpressionIndexMergeSort(t *testing.T) {
+	t.Run("nullableExpression", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec(`create table t_nullable (id int primary key, s varchar(10),
+			gn varchar(10) as (lower(s)) not null, g varchar(10) as (lower(s)),
+			key ign(gn,id), key ig(g))`)
+		tk.MustExec("insert ignore into t_nullable(id,s) values (1,''),(2,null),(3,'A')")
+		tk.MustQuery("select id from t_nullable order by lower(s),id limit 1").Check(testkit.Rows("2"))
+		tk.MustQuery("select id from t_nullable force index(ign) order by lower(s),id limit 1").Check(testkit.Rows("2"))
+	})
+
 	t.Run("nullability", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		tk := testkit.NewTestKit(t, store)

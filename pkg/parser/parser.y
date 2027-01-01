@@ -750,6 +750,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	fullBackupStorage     "FULL_BACKUP_STORAGE"
 	gcTTL                 "GC_TTL"
 	getFormat             "GET_FORMAT"
+	gramSize              "GRAM_SIZE"
 	groupConcat           "GROUP_CONCAT"
 	high                  "HIGH"
 	inplace               "INPLACE"
@@ -771,6 +772,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	metadata              "METADATA"
 	min                   "MIN"
 	hnsw                  "HNSW"
+	ngramBloom            "NGRAM_BLOOM"
 	next_row_id           "NEXT_ROW_ID"
 	now                   "NOW"
 	optRuleBlacklist      "OPT_RULE_BLACKLIST"
@@ -1278,6 +1280,7 @@ func getMaskingPolicyRestrictOp(name string) (ast.MaskingPolicyRestrictOps, bool
 	OptTemporary                           "TEMPORARY or empty"
 	OptOrder                               "Optional ordering keyword: ASC/DESC. Default to ASC"
 	Order                                  "Ordering keyword: ASC or DESC"
+	NullsOrder                             "NULLS FIRST or NULLS LAST"
 	OptionLevel                            "3 levels used by lightning config"
 	OrderBy                                "ORDER BY clause"
 	OrReplace                              "or replace"
@@ -2217,6 +2220,26 @@ AlterTableSpec:
 		$$ = &ast.AlterTableSpec{
 			Tp:      ast.AlterTableOption,
 			Options: $1.([]*ast.TableOption),
+		}
+	}
+|	"SET" "TIFLASH" "NGRAM_BLOOM" "ON" "COLUMN" Identifier "GRAM_SIZE" LengthNum
+	{
+		size := $8.(uint64)
+		if size != 2 && size != 3 {
+			yylex.AppendError(yylex.Errorf("GRAM_SIZE must be 2 or 3"))
+			return 1
+		}
+		$$ = &ast.AlterTableSpec{
+			Tp:   ast.AlterTableSetTiFlashNgramBloom,
+			Name: $6,
+			Num:  size,
+		}
+	}
+|	"UNSET" "TIFLASH" "NGRAM_BLOOM" "ON" "COLUMN" Identifier
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:   ast.AlterTableUnsetTiFlashNgramBloom,
+			Name: $6,
 		}
 	}
 |	"SET" "TIFLASH" "REPLICA" LengthNum LocationLabelList
@@ -4056,6 +4079,7 @@ ConstraintElem:
 		}
 		if $7 != nil {
 			c.Option = $7.(*ast.IndexOption)
+			parser.warnIgnoredIndexParser(c.Option)
 		}
 		if indexType := $3.([]interface{})[1]; indexType != nil {
 			if c.Option == nil {
@@ -4089,6 +4113,7 @@ ConstraintElem:
 		}
 		if $7 != nil {
 			c.Option = $7.(*ast.IndexOption)
+			parser.warnIgnoredIndexParser(c.Option)
 		}
 		if indexType := $3.([]interface{})[1]; indexType != nil {
 			if c.Option == nil {
@@ -4108,6 +4133,7 @@ ConstraintElem:
 		}
 		if $7 != nil {
 			c.Option = $7.(*ast.IndexOption)
+			parser.warnIgnoredIndexParser(c.Option)
 		}
 		if indexType := $3.([]interface{})[1]; indexType != nil {
 			if c.Option == nil {
@@ -4470,6 +4496,9 @@ CreateIndexStmt:
 		}
 
 		keyType := $2.(ast.IndexKeyType)
+		if keyType != ast.IndexKeyTypeFullText {
+			parser.warnIgnoredIndexParser(indexOption)
+		}
 		isVectorIndex := keyType == ast.IndexKeyTypeVector
 		if isVectorIndex && indexOption.Tp == model.IndexTypeInvalid {
 			indexOption.Tp = model.IndexTypeHNSW
@@ -6895,8 +6924,6 @@ IndexOption:
 		$$ = &ast.IndexOption{
 			ParserName: model.NewCIStr($3),
 		}
-		yylex.AppendError(yylex.Errorf("The WITH PARASER clause is parsed but ignored by all storage engines."))
-		parser.lastErrorAsWarn()
 	}
 |	"COMMENT" stringLit
 	{
@@ -7500,8 +7527,10 @@ NotKeywordToken:
 |	"EXTRACT"
 |	"END_TIME"
 |	"GET_FORMAT"
+|	"GRAM_SIZE"
 |	"GROUP_CONCAT"
 |	"HNSW"
+|	"NGRAM_BLOOM"
 |	"INPLACE"
 |	"INSTANT"
 |	"INTERNAL"
@@ -8003,6 +8032,40 @@ ByItem:
 			}
 		}
 		$$ = &ast.ByItem{Expr: expr, Desc: $2.(bool)}
+	}
+|	Expression NullsOrder
+	{
+		expr := $1
+		valueExpr, ok := expr.(ast.ValueExpr)
+		if ok {
+			position, isPosition := valueExpr.GetValue().(int64)
+			if isPosition {
+				expr = &ast.PositionExpr{N: int(position)}
+			}
+		}
+		$$ = &ast.ByItem{Expr: expr, NullOrder: true, NullsOrder: $2.(ast.NullsOrderType)}
+	}
+|	Expression Order NullsOrder
+	{
+		expr := $1
+		valueExpr, ok := expr.(ast.ValueExpr)
+		if ok {
+			position, isPosition := valueExpr.GetValue().(int64)
+			if isPosition {
+				expr = &ast.PositionExpr{N: int(position)}
+			}
+		}
+		$$ = &ast.ByItem{Expr: expr, Desc: $2.(bool), NullsOrder: $3.(ast.NullsOrderType)}
+	}
+
+NullsOrder:
+	"NULLS" "FIRST"
+	{
+		$$ = ast.NullsOrderFirst
+	}
+|	"NULLS" "LAST"
+	{
+		$$ = ast.NullsOrderLast
 	}
 
 Order:
@@ -12795,6 +12858,7 @@ ConstraintVectorIndex:
 
 		if $8 != nil {
 			c.Option = $8.(*ast.IndexOption)
+			parser.warnIgnoredIndexParser(c.Option)
 		}
 		if indexType := $4.([]interface{})[1]; indexType != nil {
 			if c.Option == nil {

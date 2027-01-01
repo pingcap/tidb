@@ -124,10 +124,24 @@ func Selectivity(
 	extractedCols = slices.CompactFunc(extractedCols, func(a, b *expression.Column) bool {
 		return a.ID == b.ID
 	})
+	// The base columns that virtualColumnStatsNodes has handled: true when its
+	// nodes cover the conditions on the virtual columns over them.
+	coveredBases := make(map[int64]bool)
 	for _, col := range extractedCols {
 		if col.IsHidden && col.VirtualExpr != nil {
 			// For expression index, only the index stats should be used,
 			// column stats can be ignored.
+			continue
+		}
+		if col.RetType != nil && col.RetType.EvalType() == types.ETJson {
+			// JSON columns have no column statistics (ANALYZE builds none; only
+			// multi-valued indexes over them are analyzed), so they contribute no
+			// selectivity. Skip them to avoid recording a meaningless, stats-load-
+			// timing-dependent status that surfaces as stats:partial[<json col>:...].
+			continue
+		}
+		if vcolNodes, handled := virtualColumnStatsNodes(ctx, coll, col, remainedExprs, coveredBases); handled {
+			nodes = append(nodes, vcolNodes...)
 			continue
 		}
 		id := col.UniqueID
@@ -142,14 +156,14 @@ func Selectivity(
 			if colStats.IsHandle {
 				nodes[len(nodes)-1].Tp = PkType
 				var cnt float64
-				cnt, err = GetRowCountByIntColumnRanges(ctx, coll, id, ranges)
+				cnt, err = estOf(GetRowCountByIntColumnRanges(ctx, coll, id, ranges))
 				if err != nil {
 					return 0, nil, errors.Trace(err)
 				}
 				nodes[len(nodes)-1].Selectivity = cnt / float64(coll.RealtimeCount)
 				continue
 			}
-			cnt, err := GetRowCountByColumnRanges(ctx, coll, id, ranges)
+			cnt, err := estOf(GetRowCountByColumnRanges(ctx, coll, id, ranges))
 			if err != nil {
 				return 0, nil, errors.Trace(err)
 			}
@@ -192,6 +206,12 @@ func Selectivity(
 			})
 			continue
 		}
+		if idxInfo.HasCondition() && id2Paths[idxStats.ID] == nil {
+			// A partial index has only the rows its condition accepts. Unless the conditions
+			// imply that condition, which is the case exactly when the index kept its path,
+			// its statistics say nothing about the rows the conditions select.
+			continue
+		}
 		idxCols := findPrefixOfIndexByCol(ctx, extractedCols, coll.Idx2ColUniqueIDs[id], id2Paths[idxStats.ID])
 		if len(idxCols) > 0 {
 			lengths := make([]int, 0, len(idxCols))
@@ -220,11 +240,20 @@ func Selectivity(
 			if err != nil {
 				return 0, nil, errors.Trace(err)
 			}
-			cnt, err := GetRowCountByIndexRanges(ctx, coll, id, ranges, idxCols)
+			cnt, err := estOf(GetRowCountByIndexRanges(ctx, coll, id, ranges, idxCols))
 			if err != nil {
 				return 0, nil, errors.Trace(err)
 			}
 			selectivity := cnt / float64(coll.RealtimeCount)
+			if idxInfo.HasCondition() && !coverPartialIndexCond(ctx, id2Paths[idxStats.ID], remainedExprs, &maskCovered) {
+				// The count is that of rows of the index, and the conditions that imply the
+				// condition of the index are not covered by this node: they bring in the
+				// share of the rows that condition accepts themselves. So this node gives
+				// the selectivity among those rows, which is the count over the rows of
+				// the index.
+				realtimeCnt, _ := coll.GetScaledRealtimeAndModifyCnt(idxStats)
+				selectivity = cnt / float64(max(realtimeCnt, 1))
+			}
 			nodes = append(nodes, &StatsNode{
 				Tp:                       IndexType,
 				ID:                       id,
@@ -838,6 +867,25 @@ func findPrefixOfIndexByCol(ctx planctx.PlanContext, cols []*expression.Column, 
 	return findPrefixOfIndex(cols, idxColIDs)
 }
 
+// coverPartialIndexCond adds to mask the condition among exprs that is the condition of the
+// partial index of path, and reports whether there is one. The rows the index counts all
+// satisfy it, so a count of rows of the index over the rows of the table is the selectivity
+// of that condition together with the ranges, and no separate estimate of it is needed.
+// Only a single IS NOT NULL condition is recognized, see AccessPath.NotNullPredicate.
+func coverPartialIndexCond(ctx planctx.PlanContext, path *planutil.AccessPath, exprs []expression.Expression, mask *int64) bool {
+	if path == nil || path.NotNullPredicate == nil {
+		return false
+	}
+	evalCtx := ctx.GetExprCtx().GetEvalCtx()
+	for i, expr := range exprs {
+		if expr == path.NotNullPredicate || expr.Equal(evalCtx, path.NotNullPredicate) {
+			*mask |= 1 << uint64(i)
+			return true
+		}
+	}
+	return false
+}
+
 func getMaskAndRanges(ctx planctx.PlanContext, exprs []expression.Expression, rangeType ranger.RangeType,
 	lengths []int, cachedPath *planutil.AccessPath, cols ...*expression.Column) (
 	mask int64, ranges []*ranger.Range, partCover bool, minAccessCondsForDNFCond int, err error) {
@@ -922,6 +970,13 @@ func getMaskAndSelectivityForMVIndex(
 // GetSelectivityByFilter try to estimate selectivity of expressions by evaluate the expressions using TopN, Histogram buckets boundaries and NULL.
 // Currently, this method can only handle expressions involving a single column.
 func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl, filters []expression.Expression) (ok bool, selectivity float64, err error) {
+	return selectivityByFilter(sctx, coll, filters, false)
+}
+
+// selectivityByFilter implements GetSelectivityByFilter. With repeatedColumn,
+// the single column may occur in filters more than once, as it does after
+// several virtual generated columns are replaced by their expressions over it.
+func selectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl, filters []expression.Expression, repeatedColumn bool) (ok bool, selectivity float64, err error) {
 	// 1. Make sure the expressions
 	//   (1) are safe to be evaluated here,
 	//   (2) involve only one column,
@@ -935,10 +990,15 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		return false, 0, nil
 	}
 	cols := expression.ExtractColumnsFromExpressions(nil, filters, nil)
-	if len(cols) != 1 {
+	if len(cols) == 0 || (len(cols) != 1 && !repeatedColumn) {
 		return false, 0, nil
 	}
 	col := cols[0]
+	for _, c := range cols[1:] {
+		if c.UniqueID != col.UniqueID {
+			return false, 0, nil
+		}
+	}
 	tp := col.RetType
 	// For a "new collation" string column the stats hold sort keys, so the expression
 	// cannot be evaluated on them. A LIKE can still be matched against the keys directly.
@@ -953,7 +1013,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	}
 
 	// 2. Get the available stats, make sure it's a ver2 stats and get the needed data structure from it.
-	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID)
+	isIndex, i := findAvailableStatsForCol(sctx, coll, col.UniqueID, col.ID)
 	if i < 0 {
 		return false, 0, nil
 	}
@@ -989,11 +1049,18 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 
 	// For execution, we use Column.Index instead of Column.UniqueID to locate a column.
 	// We have only one column here, so we set it to 0.
-	originalIndex := col.Index
-	col.Index = 0
+	originalIndexes := make([]int, len(cols))
+	for i, c := range cols {
+		originalIndexes[i] = c.Index
+	}
+	for _, c := range cols {
+		c.Index = 0
+	}
 	defer func() {
 		// Restore the original Index to avoid unexpected situation.
-		col.Index = originalIndex
+		for i, c := range cols {
+			c.Index = originalIndexes[i]
+		}
 	}()
 	topNLen := 0
 	histBucketsLen := hist.Len()
@@ -1255,9 +1322,12 @@ func strMatchDefaultSelectivity(sctx planctx.PlanContext, cond *expression.Scala
 	return vars.GetStrMatchDefaultSelectivity()
 }
 
-func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID int64) (isIndex bool, idx int64) {
+// findAvailableStatsForCol finds the column or single-column index statistics
+// of the column with the given UniqueID. colID is the column's ID in the
+// table, whose statistics are requested for loading when they are missing.
+func findAvailableStatsForCol(sctx planctx.PlanContext, coll *statistics.HistColl, uniqueID, colID int64) (isIndex bool, idx int64) {
 	// try to find available stats in column stats
-	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, uniqueID) && colStats.IsFullLoad() {
+	if colStats := coll.GetCol(uniqueID); !statistics.ColumnStatsIsInvalid(colStats, sctx, coll, colID) && colStats.IsFullLoad() {
 		return false, uniqueID
 	}
 	// try to find available stats in single column index stats (except for prefix index)
@@ -1443,7 +1513,7 @@ func crossValidationSelectivity(
 			Collators:   []collate.Collator{idxPointRange.Collators[i]},
 		}
 
-		rowCount, err := GetColumnRowCount(sctx, col, []*ranger.Range{&rang}, coll.RealtimeCount, coll.ModifyCount, col.IsHandle)
+		rowCount, err := estOf(GetColumnRowCount(sctx, col, []*ranger.Range{&rang}, coll.RealtimeCount, coll.ModifyCount, col.IsHandle))
 		if err != nil {
 			return 0, 0, err
 		}

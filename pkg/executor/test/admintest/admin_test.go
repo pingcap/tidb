@@ -864,6 +864,40 @@ func TestClusteredAdminCleanupIndex(t *testing.T) {
 	tk.MustExec("admin check table admin_test")
 }
 
+func TestAdminCheckTableCountMismatchAfterFulltextIndex(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id bigint primary key clustered, a varchar(30), fulltext index f(a), index b(a))")
+	tk.MustExec("insert into t values (1, 'one'), (2, 'two')")
+	tk.MustExec("admin check table t")
+
+	ctx := context.Background()
+	tbl, err := dom.InfoSchema().TableByName(ctx, pmodel.NewCIStr("test"), pmodel.NewCIStr("t"))
+	require.NoError(t, err)
+	idx, err := tables.NewIndex(tbl.Meta().ID, tbl.Meta(), tbl.Meta().FindIndexByName("b"))
+	require.NoError(t, err)
+	tableCtx := tk.Session().GetTableCtx()
+
+	// Add an index entry for a missing row.
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	_, err = idx.Create(tableCtx, txn, types.MakeDatums("three"), kv.IntHandle(3), nil)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(ctx))
+	err = tk.ExecToErr("admin check table t")
+	require.ErrorContains(t, err, "index: b, handle: 3")
+
+	// Remove the orphan and instead leave row 2 without an index entry.
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, idx.Delete(tableCtx, txn, types.MakeDatums("three"), kv.IntHandle(3)))
+	require.NoError(t, idx.Delete(tableCtx, txn, types.MakeDatums("two"), kv.IntHandle(2)))
+	require.NoError(t, txn.Commit(ctx))
+	err = tk.ExecToErr("admin check table t")
+	require.ErrorContains(t, err, "index: b, handle: 2")
+}
+
 func TestAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 	store, domain := testkit.CreateMockStoreAndDomain(t)
 

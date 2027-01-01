@@ -1150,6 +1150,12 @@ type SessionVars struct {
 	// logical alternative when decorrelation does not produce an equivalent
 	// same-order index join candidate.
 	EnableAlternativeLogicalPlans bool
+	// AlternativePlanRiskMode enables experimental risk selection among alternative plans.
+	AlternativePlanRiskMode bool
+
+	// EnableLocalMatchAgainst enables row-wise no-score MATCH ... AGAINST
+	// evaluation in TiDB and permits the equivalent scalar expression to run in TiFlash.
+	EnableLocalMatchAgainst bool
 
 	// EnableSemiJoinRewrite enables the SEMI_JOIN_REWRITE hint for subqueries in the where clause.
 	EnableSemiJoinRewrite bool
@@ -1552,6 +1558,8 @@ type SessionVars struct {
 
 	// TiFlashFastScan indicates whether use fast scan in TiFlash
 	TiFlashFastScan bool
+
+	EnableTiFlashNGramBloom bool
 
 	// PrimaryKeyRequired indicates if sql_require_primary_key sysvar is set
 	PrimaryKeyRequired bool
@@ -1969,10 +1977,10 @@ func (s *SessionVars) IsMPPEnforced() bool {
 	return s.allowMPPExecution && s.enforceMPPExecution
 }
 
-// ChooseMppVersion indicates the mpp-version used to build mpp plan, if mpp-version is unspecified, use the latest version.
+// ChooseMppVersion returns the explicitly selected MPP protocol version or the default.
 func (s *SessionVars) ChooseMppVersion() kv.MppVersion {
 	if s.mppVersion == kv.MppVersionUnspecified {
-		return kv.GetNewestMppVersion()
+		return kv.MppVersionV2 // V3 requires opting in on a cluster with upgraded TiFlash nodes.
 	}
 	return s.mppVersion
 }
@@ -2257,6 +2265,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		EnableOuterJoinReorder:        DefTiDBEnableOuterJoinReorder,
 		EnableNoDecorrelateInSelect:   DefOptEnableNoDecorrelateInSelect,
 		EnableAlternativeLogicalPlans: DefOptEnableAlternativeLogicalPlans,
+		EnableLocalMatchAgainst:       DefTiDBEnableLocalMatchAgainst,
 		RetryLimit:                    DefTiDBRetryLimit,
 		DisableTxnAutoRetry:           DefTiDBDisableTxnAutoRetry,
 		DDLReorgPriority:              kv.PriorityLow,
@@ -2345,6 +2354,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		Enable3StageDistinctAgg:       DefTiDB3StageDistinctAgg,
 		MaxAllowedPacket:              DefMaxAllowedPacket,
 		TiFlashFastScan:               DefTiFlashFastScan,
+		EnableTiFlashNGramBloom:       DefTiDBEnableTiFlashNGramBloom,
 		EnableTiFlashReadForWriteStmt: true,
 		ForeignKeyChecks:              DefTiDBForeignKeyChecks,
 		HookContext:                   hctx,

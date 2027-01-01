@@ -176,83 +176,27 @@ func fillIndexPath(ds *logicalop.DataSource, path *util.AccessPath, conds []expr
 		defer debugtrace.LeaveContextCommon(ds.SCtx())
 	}
 	path.Ranges = ranger.FullRange()
-	path.CountAfterAccess = float64(ds.StatisticTable.RealtimeCount)
+	setCountAfterAccess(path, statistics.DefaultRowEst(float64(ds.StatisticTable.RealtimeCount)))
 	path.IdxCols, path.IdxColLens, path.FullIdxCols, path.FullIdxColLens =
 		util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, path.Index)
-	if !path.Index.Unique && !path.Index.Primary && len(path.Index.Columns) == len(path.IdxCols) {
-		handleCol := ds.GetPKIsHandleCol()
-		if handleCol != nil && !mysql.HasUnsignedFlag(handleCol.RetType.GetFlag()) {
-			alreadyHandle := false
-			for _, col := range path.IdxCols {
-				if col.ID == model.ExtraHandleID || col.EqualColumn(handleCol) {
-					alreadyHandle = true
-				}
-			}
-			// Don't add one column twice to the index. May cause unexpected errors.
-			if !alreadyHandle {
-				path.FullIdxCols = append(path.FullIdxCols, handleCol)
-				path.FullIdxColLens = append(path.FullIdxColLens, types.UnspecifiedLength)
-				path.IdxCols = append(path.IdxCols, handleCol)
-				path.IdxColLens = append(path.IdxColLens, types.UnspecifiedLength)
-				// Also updates the map that maps the index id to its prefix column ids.
-				if len(ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID]) == len(path.Index.Columns) {
-					ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID] = append(ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID], handleCol.UniqueID)
-				}
+	// Append the clustered-handle columns TiKV stores in a non-unique secondary index's
+	// key so ranger can turn predicates on them into scan ranges. The same layout is used
+	// by index pruning via ds.HandleColsToAppend (see rule_prune_indexes.go).
+	if appendCols, appendLens := ds.HandleColsToAppend(path, path.IdxCols); len(appendCols) > 0 {
+		path.FullIdxCols = append(path.FullIdxCols, appendCols...)
+		path.FullIdxColLens = append(path.FullIdxColLens, appendLens...)
+		path.IdxCols = append(path.IdxCols, appendCols...)
+		path.IdxColLens = append(path.IdxColLens, appendLens...)
+		// Also updates the map that maps the index id to its prefix column ids.
+		if len(ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID]) == len(path.Index.Columns) {
+			for _, col := range appendCols {
+				ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID] =
+					append(ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID], col.UniqueID)
 			}
 		}
-		tryAppendCommonHandleColsToIndexPath(ds, path)
 	}
 	err := detachCondAndBuildRangeForPath(ds.SCtx(), path, conds, ds.TableStats.HistColl)
 	return err
-}
-
-// tryAppendCommonHandleColsToIndexPath is the common-handle counterpart of the int-handle
-// append in fillIndexPath. The key of a non-unique secondary index on a clustered table
-// physically ends with the full common handle, so appending the primary key columns to the
-// path lets ranger turn predicates on them into tighter scan ranges instead of filters.
-// The caller must have checked that the index is non-unique, non-primary, and that all
-// declared index columns are resolved (len(path.Index.Columns) == len(path.IdxCols)).
-func tryAppendCommonHandleColsToIndexPath(ds *logicalop.DataSource, path *util.AccessPath) {
-	if !ds.TableInfo.IsCommonHandle || len(ds.CommonHandleCols) == 0 ||
-		len(ds.CommonHandleLens) != len(ds.CommonHandleCols) {
-		return
-	}
-	// Global indexes (V1+) encode the partition ID between the index columns and the handle,
-	// and MV/vector indexes build their ranges specially, so appended columns would not
-	// align with the physical key layout.
-	if path.Index.Global || path.Index.MVIndex || path.Index.VectorInfo != nil {
-		return
-	}
-	// In CommonHandleVersion 0 with new collation, string handle columns are stored as
-	// collation sortKey bytes without restored data. Skip them to stay consistent with the
-	// coverage check (indexCoveringColumn) and the ordering check (matchProperty).
-	if hasV0NewCollationStringHandle(ds) {
-		return
-	}
-	for _, handleCol := range ds.CommonHandleCols {
-		if handleCol == nil {
-			return
-		}
-		// If a primary key column is already among the declared index columns, the physical
-		// key contains it twice: once in the index columns and once in the handle suffix.
-		// Appending only the missing columns would misalign the ranges with the key layout,
-		// and repeating a column breaks range building, so skip the append entirely.
-		for _, col := range path.IdxCols {
-			if col.EqualColumn(handleCol) {
-				return
-			}
-		}
-	}
-	path.FullIdxCols = append(path.FullIdxCols, ds.CommonHandleCols...)
-	path.FullIdxColLens = append(path.FullIdxColLens, ds.CommonHandleLens...)
-	path.IdxCols = append(path.IdxCols, ds.CommonHandleCols...)
-	path.IdxColLens = append(path.IdxColLens, ds.CommonHandleLens...)
-	// Also updates the map that maps the index id to its prefix column ids.
-	if len(ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID]) == len(path.Index.Columns) {
-		for _, handleCol := range ds.CommonHandleCols {
-			ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID] = append(ds.TableStats.HistColl.Idx2ColUniqueIDs[path.Index.ID], handleCol.UniqueID)
-		}
-	}
 }
 
 // deriveIndexPathStats will fulfill the information that the AccessPath need.
@@ -268,7 +212,7 @@ func deriveIndexPathStats(ds *logicalop.DataSource, path *util.AccessPath, _ []e
 		path.AccessConds = append(path.AccessConds, accesses...)
 		path.TableFilters = remained
 		if len(accesses) > 0 && ds.StatisticTable.Pseudo {
-			path.CountAfterAccess = cardinality.PseudoAvgCountPerValue(ds.StatisticTable)
+			setCountAfterAccess(path, statistics.DefaultRowEst(cardinality.PseudoAvgCountPerValue(ds.StatisticTable)))
 		} else {
 			selectivity := path.CountAfterAccess / float64(ds.StatisticTable.RealtimeCount)
 			for i := range accesses {
@@ -278,7 +222,7 @@ func deriveIndexPathStats(ds *logicalop.DataSource, path *util.AccessPath, _ []e
 				if ndv < 1 {
 					ndv = 1.0
 				}
-				path.CountAfterAccess = path.CountAfterAccess / ndv
+				divideCountAfterAccess(path, ndv)
 			}
 		}
 	}
@@ -318,7 +262,7 @@ func deriveTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds
 		return deriveCommonHandleTablePathStats(ds, path, conds, isIm)
 	}
 	var err error
-	path.CountAfterAccess = float64(ds.StatisticTable.RealtimeCount)
+	setCountAfterAccess(path, statistics.DefaultRowEst(float64(ds.StatisticTable.RealtimeCount)))
 	path.TableFilters = conds
 	var pkCol *expression.Column
 	isUnsigned := false
@@ -375,7 +319,7 @@ func deriveTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds
 		}
 	}
 	if corColInAccessConds {
-		path.CountAfterAccess = 1
+		setCountAfterAccess(path, statistics.DefaultRowEst(1))
 		return nil
 	}
 	var remainedConds []expression.Expression
@@ -384,7 +328,9 @@ func deriveTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds
 	if err != nil {
 		return err
 	}
-	path.CountAfterAccess, err = cardinality.GetRowCountByIntColumnRanges(ds.SCtx(), &ds.StatisticTable.HistColl, pkCol.ID, path.Ranges)
+	var countEst statistics.RowEstimate
+	countEst, err = cardinality.GetRowCountByIntColumnRanges(ds.SCtx(), &ds.StatisticTable.HistColl, pkCol.ID, path.Ranges)
+	setCountAfterAccess(path, countEst)
 	// If the `CountAfterAccess` is less than `stats.RowCount`, there must be some inconsistent stats info.
 	// We prefer the `stats.RowCount` because it could use more stats info to calculate the selectivity.
 	// Add an arbitrary tolerance factor to account for comparison with floating point
@@ -395,7 +341,7 @@ func deriveTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds
 }
 
 func deriveCommonHandleTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds []expression.Expression, isIm bool) error {
-	path.CountAfterAccess = float64(ds.StatisticTable.RealtimeCount)
+	setCountAfterAccess(path, statistics.DefaultRowEst(float64(ds.StatisticTable.RealtimeCount)))
 	path.Ranges = ranger.FullNotNullRange()
 	path.IdxCols, path.IdxColLens, path.FullIdxCols, path.FullIdxColLens =
 		util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, path.Index)
@@ -410,7 +356,7 @@ func deriveCommonHandleTablePathStats(ds *logicalop.DataSource, path *util.Acces
 		path.AccessConds = append(path.AccessConds, accesses...)
 		path.TableFilters = remained
 		if len(accesses) > 0 && ds.StatisticTable.Pseudo {
-			path.CountAfterAccess = cardinality.PseudoAvgCountPerValue(ds.StatisticTable)
+			setCountAfterAccess(path, statistics.DefaultRowEst(cardinality.PseudoAvgCountPerValue(ds.StatisticTable)))
 		} else {
 			selectivity := path.CountAfterAccess / float64(ds.StatisticTable.RealtimeCount)
 			for i := range accesses {
@@ -420,7 +366,7 @@ func deriveCommonHandleTablePathStats(ds *logicalop.DataSource, path *util.Acces
 				if ndv < 1 {
 					ndv = 1.0
 				}
-				path.CountAfterAccess = path.CountAfterAccess / ndv
+				divideCountAfterAccess(path, ndv)
 			}
 		}
 	}
@@ -460,8 +406,24 @@ func detachCondAndBuildRangeForPath(
 			path.ConstCols[i] = res.ColumnValues[i] != nil
 		}
 	}
-	path.CountAfterAccess, err = cardinality.GetRowCountByIndexRanges(sctx, histColl, path.Index.ID, path.Ranges, path.IdxCols)
+	var countEst statistics.RowEstimate
+	countEst, err = cardinality.GetRowCountByIndexRanges(sctx, histColl, path.Index.ID, path.Ranges, path.IdxCols)
+	setCountAfterAccess(path, countEst)
 	return err
+}
+
+// setCountAfterAccess sets CountAfterAccess of the path together with its bounds.
+func setCountAfterAccess(path *util.AccessPath, est statistics.RowEstimate) {
+	path.CountAfterAccess = est.Est
+	path.MinCountAfterAccess = est.MinEst
+	path.MaxCountAfterAccess = est.MaxEst
+}
+
+// divideCountAfterAccess divides CountAfterAccess of the path and its bounds by divisor.
+func divideCountAfterAccess(path *util.AccessPath, divisor float64) {
+	path.CountAfterAccess = path.CountAfterAccess / divisor
+	path.MinCountAfterAccess = path.MinCountAfterAccess / divisor
+	path.MaxCountAfterAccess = path.MaxCountAfterAccess / divisor
 }
 
 func getGeneralAttributesFromPaths(paths []*util.AccessPath, totalRowCount float64) (float64, bool) {
@@ -491,6 +453,11 @@ func getGroupNDVs(ds *logicalop.DataSource, colGroups [][]*expression.Column) []
 	tbl := ds.TableStats.HistColl
 	ndvs := make([]property.GroupNDV, 0, len(colGroups))
 	tbl.ForEachIndexImmutable(func(idxID int64, idx *statistics.Index) bool {
+		if idx.Info.HasCondition() {
+			// The distinct values of a partial index are those of the rows its condition
+			// accepts, not those of the column group over the table.
+			return false
+		}
 		colsLen := len(tbl.Idx2ColUniqueIDs[idxID])
 		// tbl.Idx2ColUniqueIDs may only contain the prefix of index columns.
 		// But it may exceeds the total index since the index would contain the handle column if it's not a unique index.

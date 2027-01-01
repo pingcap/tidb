@@ -300,7 +300,7 @@ func TestIndexJoinSkylinePruningWithoutStableNDV(t *testing.T) {
 			Ranges:           ranges,
 		}
 		result := indexJoinPathConstructResult(ctx, &indexJoinPathInfo{},
-			&indexJoinPathTmp{curIdxOff2KeyOff: []int{0}}, ranges, path, nil, nil, nil, 1)
+			&indexJoinPathTmp{curIdxOff2KeyOff: []int{0}}, ranges, path, nil, nil, nil, false, 1)
 		return result.candidate
 	}
 	// Without stable join-key NDV, full-table counts cannot prove which runtime
@@ -336,6 +336,88 @@ func TestRangeCountComparison(t *testing.T) {
 			lhs.path.PartialIndexPaths = []*util.AccessPath{{}}
 			require.Zero(t, compareEqOrIn(lhs, rhs, tc.threshold))
 			require.Zero(t, compareEqOrIn(rhs, lhs, tc.threshold))
+		})
+	}
+}
+
+// TestRiskSkylinePruning checks how the worst case of CountAfterAccess changes skyline pruning.
+// Every case is also run without a worst case, where the result must be what it was before risk
+// was considered.
+func TestRiskSkylinePruning(t *testing.T) {
+	ctx := mock.NewContext().GetPlanCtx()
+	prop := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64}
+	type side struct {
+		cols            []int64
+		eqOrInCount     int
+		count, min, max float64
+		countAfterIndex float64
+	}
+	newCandidate := func(id int64, s side, withRisk bool) *candidatePath {
+		colMap := make(map[int64]int, len(s.cols))
+		for _, col := range s.cols {
+			colMap[col] = -1
+		}
+		path := &util.AccessPath{
+			Index:            &model.IndexInfo{ID: id},
+			Ranges:           make(ranger.Ranges, 1),
+			IsSingleScan:     true,
+			CountAfterAccess: s.count,
+			CountAfterIndex:  s.countAfterIndex,
+		}
+		if withRisk {
+			path.MinCountAfterAccess, path.MaxCountAfterAccess = s.min, s.max
+		}
+		return &candidatePath{path: path, accessCondsColMap: colMap, eqOrInCount: s.eqOrInCount}
+	}
+	for _, tc := range []struct {
+		name                 string
+		lhs, rhs             side
+		wantNoRisk, wantRisk int
+	}{
+		{
+			// The same columns, lhs has one more equal/IN predicate. lhs is estimated out of range,
+			// so it must not prune rhs on predicate counts.
+			name:       "riskier candidate does not prune on predicates",
+			lhs:        side{cols: []int64{1}, eqOrInCount: 2, count: 10, min: 1, max: 5000},
+			rhs:        side{cols: []int64{1}, eqOrInCount: 1, count: 10, min: 10, max: 10},
+			wantNoRisk: 1, wantRisk: 0,
+		},
+		{
+			// rhs reads over 1000 times fewer rows by its estimate, but its worst case is larger
+			// than what lhs reads. The row count rule must not prune lhs.
+			name:       "row count rule does not prefer the riskier candidate",
+			lhs:        side{cols: []int64{1}, count: 200000, min: 200000, max: 200000},
+			rhs:        side{cols: []int64{1}, count: 150, min: 1, max: 500000},
+			wantNoRisk: -1, wantRisk: 0,
+		},
+		{
+			// Different columns are not comparable. lhs has lower risk and more equal/IN
+			// predicates, which is enough to win.
+			name:       "lower risk wins between incomparable candidates",
+			lhs:        side{cols: []int64{1}, eqOrInCount: 2, count: 10, min: 10, max: 10},
+			rhs:        side{cols: []int64{2}, eqOrInCount: 1, count: 10, min: 1, max: 5000},
+			wantNoRisk: 0, wantRisk: 1,
+		},
+		{
+			// Lower risk alone does not win between incomparable candidates.
+			name:       "lower risk alone does not win",
+			lhs:        side{cols: []int64{1}, eqOrInCount: 1, count: 10, min: 10, max: 10},
+			rhs:        side{cols: []int64{2}, eqOrInCount: 1, count: 10, min: 1, max: 5000},
+			wantNoRisk: 0, wantRisk: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, withRisk := range []bool{false, true} {
+				want := tc.wantNoRisk
+				if withRisk {
+					want = tc.wantRisk
+				}
+				lhs, rhs := newCandidate(1, tc.lhs, withRisk), newCandidate(2, tc.rhs, withRisk)
+				result, _ := compareCandidates(ctx, nil, prop, lhs, rhs)
+				require.Equal(t, want, result, "withRisk=%v", withRisk)
+				result, _ = compareCandidates(ctx, nil, prop, rhs, lhs)
+				require.Equal(t, -want, result, "reversed: withRisk=%v", withRisk)
+			}
 		})
 	}
 }
@@ -418,4 +500,47 @@ func TestMissingStatsIndexVsFullScan(t *testing.T) {
 		result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, tbl, idx)
 		require.Equal(t, -1, result, "reversed: preferRange=%v", preferRange)
 	}
+
+	// A non-covering missing-statistics index estimated to read most of the table must not prune
+	// the full table scan, see https://github.com/pingcap/tidb/issues/72561.
+	broad := &candidatePath{
+		path:              &util.AccessPath{Index: &model.IndexInfo{ID: 1}, Ranges: make(ranger.Ranges, 900), CountAfterAccess: 900},
+		accessCondsColMap: map[int64]int{1: -1, 2: -1},
+		eqOrInCount:       2,
+	}
+	result, missingStats := compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
+	require.Equal(t, 0, result)
+	require.False(t, missingStats)
+	result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, tbl, broad)
+	require.Equal(t, 0, result)
+	// The threshold is the default selectivity (0.8) of the table.
+	broad.path.CountAfterAccess = 800
+	result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
+	require.Equal(t, 0, result)
+	broad.path.CountAfterAccess = 799
+	result, missingStats = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
+	require.Equal(t, 1, result)
+	require.True(t, missingStats)
+	// A covering index has no table lookups, so it may still prune the full table scan.
+	broad.path.CountAfterAccess = 900
+	broad.path.IsSingleScan = true
+	result, missingStats = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
+	require.Equal(t, 1, result)
+	require.True(t, missingStats)
+
+	// A non-covering index with more ranges than tidb_opt_range_max_count is a broad lookup, even
+	// if its estimate is small. Zero disables the range count check.
+	broad.path.IsSingleScan = false
+	broad.path.CountAfterAccess = 10
+	require.False(t, isBroadIndexLookup(broad, 1000, 1000))
+	require.True(t, isBroadIndexLookup(broad, 1000, 899))
+	require.False(t, isBroadIndexLookup(broad, 1000, 0))
+	require.True(t, canPseudoWinnerPrune(broad, tbl, 1000))
+	require.False(t, canPseudoWinnerPrune(broad, tbl, 899))
+	// Against another index, the winner may always prune.
+	require.True(t, canPseudoWinnerPrune(broad, idx, 899))
+	ctx.GetSessionVars().RangeMaxCount = 899
+	result, missingStats = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
+	require.Equal(t, 0, result)
+	require.False(t, missingStats)
 }

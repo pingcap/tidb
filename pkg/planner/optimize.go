@@ -477,6 +477,7 @@ var planBuilderPool = sync.Pool{
 }
 
 type logicalPlanBuildCtx struct {
+	optimizeTracer           *tracing.OptimizeTracer
 	stmtCtxState             stmtctx.LogicalPlanBuildState
 	plannerSelectBlockAsName *[]ast.HintTable
 	mapScalarSubQ            []any
@@ -486,6 +487,7 @@ type logicalPlanBuildCtx struct {
 
 func saveLogicalPlanBuildCtx(sessVars *variable.SessionVars) logicalPlanBuildCtx {
 	return logicalPlanBuildCtx{
+		optimizeTracer:           sessVars.StmtCtx.OptimizeTracer,
 		stmtCtxState:             sessVars.StmtCtx.SaveLogicalPlanBuildState(),
 		plannerSelectBlockAsName: sessVars.PlannerSelectBlockAsName.Load(),
 		mapScalarSubQ:            sessVars.MapScalarSubQ,
@@ -496,6 +498,7 @@ func saveLogicalPlanBuildCtx(sessVars *variable.SessionVars) logicalPlanBuildCtx
 
 func restoreLogicalPlanBuildCtx(sessVars *variable.SessionVars, logicalPlanCtx logicalPlanBuildCtx) {
 	sessVars.StmtCtx.RestoreLogicalPlanBuildState(logicalPlanCtx.stmtCtxState)
+	sessVars.StmtCtx.OptimizeTracer = logicalPlanCtx.optimizeTracer
 	sessVars.PlannerSelectBlockAsName.Store(logicalPlanCtx.plannerSelectBlockAsName)
 	sessVars.MapScalarSubQ = logicalPlanCtx.mapScalarSubQ
 	sessVars.MapHashCode2UniqueID4ExtendedCol = logicalPlanCtx.mapHashCode2UniqueID
@@ -516,6 +519,7 @@ func buildAndOptimizeLogicalPlanRound(
 	bestNames *types.NameSlice,
 	bestCost *float64,
 	bestLogicalPlanCtx *logicalPlanBuildCtx,
+	riskSelection *alternativeRiskSelection,
 	optFlagAdjust func(uint64) uint64,
 ) (base.Plan, types.NameSlice, bool, error) {
 	builder := planBuilderPool.Get().(*core.PlanBuilder)
@@ -571,6 +575,11 @@ func buildAndOptimizeLogicalPlanRound(
 		optErr    error
 	)
 	optFlag := builder.GetOptFlag()
+	if sctx.GetSessionVars().EnableAlternativeLogicalPlans &&
+		optFlag&rule.FlagPushDownTopN > 0 &&
+		optFlag&rule.FlagJoinReOrder > 0 {
+		sctx.GetSessionVars().StmtCtx.MarkAlternativeLogicalPlanOrderAwareJoinReorder()
+	}
 	if optFlagAdjust != nil {
 		optFlag = optFlagAdjust(optFlag)
 	}
@@ -580,7 +589,16 @@ func buildAndOptimizeLogicalPlanRound(
 	if optErr != nil {
 		return nil, nil, false, optErr
 	}
-
+	var risk core.PhysicalPlanRisk
+	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace || riskSelection.enabled {
+		risk = core.AssessPhysicalPlanRisk(finalPlan)
+	}
+	riskSelection.consider(finalPlan, names, cost, risk, sctx.GetSessionVars())
+	if sctx.GetSessionVars().StmtCtx.EnableOptimizerDebugTrace {
+		debugtrace.RecordAnyValuesWithNames(sctx,
+			"Candidate cost", cost, "Selected", *bestPlan == nil || cost < *bestCost,
+			"Physical plan risk", risk)
+	}
 	if *bestPlan == nil || cost < *bestCost {
 		*bestCost = cost
 		*bestPlan = finalPlan
@@ -606,22 +624,44 @@ func shouldTryCorrelateRound(sessVars *variable.SessionVars) bool {
 		sessVars.StmtCtx.AlternativeLogicalPlanPreferCorrelate
 }
 
+func shouldTryOrderAwareReorderRound(sessVars *variable.SessionVars) bool {
+	return sessVars.EnableAlternativeLogicalPlans && sessVars.StmtCtx.AlternativeLogicalPlanOrderAwareJoinReorder
+}
+
+// shouldTryTiKVOnlyRound gates the tikv-only round. It fires only when round
+// 1's plan actually mixes TiKV and TiFlash reads (a TiKV-only plan was never
+// costed as a whole), never when a READ_FROM_STORAGE hint pins an engine (the
+// cost comparison must not override an explicit user choice), and never under
+// enforced MPP (its cost discount would make the cross-round comparison
+// meaningless).
+func shouldTryTiKVOnlyRound(sessVars *variable.SessionVars) bool {
+	return sessVars.EnableAlternativeLogicalPlans &&
+		sessVars.StmtCtx.AlternativeLogicalPlanMixedStorageEngines &&
+		!sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint &&
+		!sessVars.IsMPPEnforced()
+}
+
 // alternativeRound describes one alternative logical-plan round.
 // adjustFlag adjusts the optimization flags for the round.
 // enabled returns true when the round should be attempted.
-// setup/cleanup optionally modify session state before/after plan building.
+// checkWinner optionally gates the round on the current ordinary cost winner.
+// setup optionally modifies session state and returns a per-invocation cleanup.
+// The cleanup captures only this round's state.
 type alternativeRound struct {
-	name       string
-	adjustFlag func(uint64) uint64
-	enabled    func(*variable.SessionVars) bool
-	setup      func(*variable.SessionVars)
-	cleanup    func(*variable.SessionVars)
+	name        string
+	adjustFlag  func(uint64) uint64
+	enabled     func(*variable.SessionVars) bool
+	checkWinner func(base.PhysicalPlan) bool
+	setup       func(*variable.SessionVars) func()
 }
 
-// savedEnableCorrelateSubquery holds the pre-round value of
-// EnableCorrelateSubquery so setup/cleanup can share it without a closure
-// wrapper. Safe because optimize is single-threaded per session.
-var savedEnableCorrelateSubquery bool
+func canSearchTiFlashOnly(sv *variable.SessionVars) bool {
+	_, allowed := sv.IsolationReadEngines[kv.TiFlash]
+	return sv.EnableAlternativeLogicalPlans && allowed && sv.IsMPPAllowed() &&
+		!sv.IsMPPEnforced() &&
+		!sv.StmtCtx.AlternativeLogicalPlanMissingTiFlashPath &&
+		!sv.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint
+}
 
 var alternativeRounds = [...]alternativeRound{
 	{
@@ -633,12 +673,43 @@ var alternativeRounds = [...]alternativeRound{
 		name:       "correlate",
 		adjustFlag: func(flag uint64) uint64 { return flag | rule.FlagCorrelate },
 		enabled:    shouldTryCorrelateRound,
-		setup: func(sv *variable.SessionVars) {
-			savedEnableCorrelateSubquery = sv.EnableCorrelateSubquery
+		setup: func(sv *variable.SessionVars) func() {
+			previous := sv.EnableCorrelateSubquery
 			sv.EnableCorrelateSubquery = true
+			return func() { sv.EnableCorrelateSubquery = previous }
 		},
-		cleanup: func(sv *variable.SessionVars) {
-			sv.EnableCorrelateSubquery = savedEnableCorrelateSubquery
+	},
+	{
+		name:       "order-aware-join-reorder",
+		adjustFlag: func(flag uint64) uint64 { return flag | rule.FlagOrderAwareJoinReorder },
+		enabled:    shouldTryOrderAwareReorderRound,
+	},
+	{
+		// tikv-only: rebuild the plan with TiFlash removed from the isolation
+		// read engines so every table is read from TiKV. Round 1's bottom-up
+		// search picks a storage engine per DataSource through local cost
+		// comparisons, so when it produces a plan mixing TiKV and TiFlash
+		// reads, the TiKV-only plan was never costed as a whole. This round
+		// builds that missing alternative and lets the strict-`<` cost
+		// comparison decide.
+		name:    "tikv-only",
+		enabled: shouldTryTiKVOnlyRound,
+		setup: func(sv *variable.SessionVars) func() {
+			saved := sv.IsolationReadEngines
+			sv.IsolationReadEngines = map[kv.StoreType]struct{}{kv.TiKV: {}, kv.TiDB: {}}
+			return func() { sv.IsolationReadEngines = saved }
+		},
+	},
+	{
+		// Run after the other ordinary rounds so the current cost winner
+		// determines whether a whole-query TiFlash search is useful.
+		name:        "tiflash-only",
+		enabled:     canSearchTiFlashOnly,
+		checkWinner: core.NeedsTiFlashAlternative,
+		setup: func(sv *variable.SessionVars) func() {
+			saved := sv.IsolationReadEngines
+			sv.IsolationReadEngines = map[kv.StoreType]struct{}{kv.TiFlash: {}, kv.TiDB: {}}
+			return func() { sv.IsolationReadEngines = saved }
 		},
 	},
 }
@@ -676,6 +747,7 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	// AST-derived metadata; per-build state is allocated inside PlanBuilder.
 	hintProcessor := hint.NewQBHintHandler(sctx.GetSessionVars().StmtCtx)
 	node.Node.Accept(hintProcessor)
+	riskSelection := newAlternativeRiskSelection(sessVars, node.Node)
 
 	// build multi logical plan from raw AST.
 	var (
@@ -706,32 +778,64 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		&bestNames,
 		&bestCost,
 		&bestLogicalPlanCtx,
+		riskSelection,
 		nil,
 	)
 	if err != nil {
 		return nil, nil, 0, err
 	}
+
 	if nonLogical {
 		// keep compatible with the old.
 		return p, names, 0, nil
+	}
+
+	// The tikv-only round arms on the shape of round 1's chosen plan rather
+	// than on a build-time signal: only a plan that actually mixes TiKV and
+	// TiFlash reads leaves the TiKV-only alternative uncosted. (The tiflash-only
+	// round has its own gate on the current cost winner.)
+	//
+	// A single-scan index join is the exception. Its inner side probes the
+	// handle or a covering index, so it reads only the rows the outer side asks
+	// for, and a TiKV-only rebuild is not guaranteed to keep that: pinning the
+	// outer side to TiKV can re-cost the join into a full-scan hash join. Trading a bounded probe for a full
+	// scan is the way this feature can turn a good mixed plan into a slow one,
+	// so leave those plans exactly as round 1 built them instead of putting
+	// them up for a cost comparison.
+	if needRestoreLogicalPlanCtx && bestPlan != nil {
+		hasTiKV, hasTiFlash := core.StorageEngineUsage(bestPlan)
+		if hasTiKV && hasTiFlash && !core.HasSingleScanIndexJoin(bestPlan) {
+			sessVars.StmtCtx.MarkAlternativeLogicalPlanMixedStorageEngines()
+		}
 	}
 
 	// Pre-compute which rounds are enabled based on the signals from the first
 	// (default) build. This prevents signal leakage: alternative rounds rebuild
 	// the plan and may set AlternativeLogicalPlan* signals as a side effect,
 	// which are not reset by restoreLogicalPlanBuildCtx. Evaluating enabled()
-	// upfront ensures each round's eligibility is determined solely by the
-	// original build's signals.
+	// upfront keeps build-time gates tied to the original build. A round may
+	// additionally check the current cost winner when it is reached.
 	enabledRounds := make([]alternativeRound, 0, len(alternativeRounds))
 	for _, round := range alternativeRounds {
 		if round.enabled(sessVars) {
 			enabledRounds = append(enabledRounds, round)
 		}
 	}
+	var lastAltErr error
 	for _, round := range enabledRounds {
+		if round.checkWinner != nil && !round.checkWinner(bestPlan) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
+		if err := sessVars.SQLKiller.HandleSignal(); err != nil {
+			return nil, nil, 0, err
+		}
 		restoreLogicalPlanBuildCtx(sessVars, initialLogicalPlanCtx)
 		failpoint.Inject("failIfAlternativeLogicalPlanRoundTriggered", func(val failpoint.Value) {
-			if testSQL, ok := val.(string); ok && testSQL == node.Node.OriginalText() {
+			if testRoundAndSQL, ok := val.(string); ok &&
+				testRoundAndSQL == round.name+":"+node.Node.OriginalText() {
 				failpoint.Return(nil, nil, 0, errors.New("unexpected alternative logical plan round"))
 			}
 		})
@@ -740,9 +844,13 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		// iteration, not at function exit. This ensures session state (e.g.
 		// EnableCorrelateSubquery) is restored even if the round panics.
 		func() {
+			if sessVars.StmtCtx.EnableOptimizerDebugTrace {
+				debugtrace.RecordAnyValuesWithNames(sctx, "Alternative round", round.name)
+			}
 			if round.setup != nil {
-				round.setup(sessVars)
-				defer round.cleanup(sessVars)
+				if cleanup := round.setup(sessVars); cleanup != nil {
+					defer cleanup()
+				}
 			}
 			p, names, nonLogical, err = buildAndOptimizeLogicalPlanRound(
 				ctx,
@@ -758,10 +866,18 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 				&bestNames,
 				&bestCost,
 				&bestLogicalPlanCtx,
+				riskSelection,
 				round.adjustFlag,
 			)
 		}()
+		if ctx.Err() != nil {
+			return nil, nil, 0, ctx.Err()
+		}
+		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
+			return nil, nil, 0, killErr
+		}
 		if err != nil {
+			lastAltErr = err
 			// Alternative rounds are optional optimizations. If one fails,
 			// log and continue — the first round's plan is still valid.
 			logutil.BgLogger().Warn("alternative logical plan round failed",
@@ -774,7 +890,32 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		}
 	}
 	if bestPlan == nil {
+		if lastAltErr != nil {
+			return nil, nil, 0, lastAltErr
+		}
 		return nil, nil, 0, errors.New("failed to build logical plan")
+	}
+	if riskSelection.enabled || sessVars.StmtCtx.EnableOptimizerDebugTrace {
+		cboRisk := core.AssessPhysicalPlanRisk(bestPlan)
+		candidate, reason := riskSelection.choose(cboRisk)
+		if riskSelection.enabled && sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint {
+			candidate, reason = nil, "storage_hint"
+		}
+		if sessVars.StmtCtx.EnableOptimizerDebugTrace {
+			decision := map[string]any{
+				"policy": "experimental_v3", "enabled": riskSelection.enabled, "reason": reason,
+				"cbo_cost": bestCost, "cbo_risk": cboRisk.Risk,
+				"cbo_read_rows": core.EstimatePhysicalPlanReadRows(bestPlan),
+			}
+			if riskSelection.mpp != nil {
+				decision["mpp_cost"] = riskSelection.mpp.cost
+				decision["mpp_read_rows"] = core.EstimatePhysicalPlanReadRows(riskSelection.mpp.plan)
+			}
+			debugtrace.RecordAnyValuesWithNames(sctx, "Risk selection", decision)
+		}
+		if candidate != nil {
+			bestPlan, bestNames, bestCost, bestLogicalPlanCtx = candidate.plan, candidate.names, candidate.cost, candidate.logicalCtx
+		}
 	}
 	if needRestoreLogicalPlanCtx {
 		restoreLogicalPlanBuildCtx(sessVars, bestLogicalPlanCtx)
