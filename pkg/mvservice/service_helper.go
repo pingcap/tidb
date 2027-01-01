@@ -61,6 +61,7 @@ const (
 	mvHistoryOrphanedStatus         = "orphaned"
 	mvRefreshHistoryOrphanedReason  = "task heartbeat expired before refresh history finalize"
 	mvLogPurgeHistoryOrphanedReason = "task heartbeat expired before purge history finalize"
+	mvLogAccumulationCountTimeout   = time.Minute
 )
 
 // StatsHandle is the part of the stats handle that the MV service uses. It reads the stats of
@@ -1542,33 +1543,57 @@ func (*serviceHelper) LoadTiDBMVLogAccumulationRowCounts(
 	defer sctx.GetSessionVars().SetDistSQLScanConcurrency(origDistSQLScanConcurrency)
 
 	rowCounts := make(map[int64]uint64, len(tasks))
+	var countErrs []error
 	for mlogID, task := range tasks {
 		if task == nil {
 			continue
 		}
-		countRows, err := execRCRestrictedSQLWithSession(ctx, sctx, countSQL, []any{
+		if err := ctx.Err(); err != nil {
+			countErrs = append(countErrs, err)
+			break
+		}
+		// Bound each COUNT(*) so one hung MLog cannot pin the scan goroutine
+		// and its system session indefinitely.
+		queryCtx, cancel := context.WithTimeout(ctx, mvLogAccumulationCountTimeout)
+		countRows, err := execRCRestrictedSQLWithSession(queryCtx, sctx, countSQL, []any{
 			task.schemaName,
 			task.mlogName,
 			task.schemaName,
 			task.mlogName,
 		})
+		cancel()
+		if err == nil {
+			switch {
+			case len(countRows) != 1:
+				err = fmt.Errorf("unexpected COUNT(*) result length for mvlog accumulation: %d", len(countRows))
+			case countRows[0].IsNull(0):
+				err = errors.New("unexpected NULL COUNT(*) result for mvlog accumulation")
+			case countRows[0].GetInt64(0) < 0:
+				err = fmt.Errorf("unexpected negative COUNT(*) result for mvlog accumulation: %d", countRows[0].GetInt64(0))
+			default:
+				rowCounts[mlogID] = uint64(countRows[0].GetInt64(0))
+			}
+		}
 		if err != nil {
-			if infoschema.ErrTableNotExists.Equal(err) {
+			if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
 				continue
 			}
-			return nil, err
+			// One failing MLog must not abort counting for the remaining
+			// healthy MLogs; report the partial result with the error.
+			logutil.BgLogger().Warn(
+				"mv service: failed to count mvlog accumulation rows, skipping this mvlog",
+				zap.Int64("mvlog_id", mlogID),
+				zap.String("schema", task.schemaName),
+				zap.String("mvlog", task.mlogName),
+				zap.Error(err),
+			)
+			countErrs = append(countErrs, err)
 		}
-		if len(countRows) != 1 {
-			return nil, fmt.Errorf("unexpected COUNT(*) result length for mvlog accumulation: %d", len(countRows))
-		}
-		if countRows[0].IsNull(0) {
-			return nil, errors.New("unexpected NULL COUNT(*) result for mvlog accumulation")
-		}
-		rowCount := countRows[0].GetInt64(0)
-		if rowCount < 0 {
-			return nil, fmt.Errorf("unexpected negative COUNT(*) result for mvlog accumulation: %d", rowCount)
-		}
-		rowCounts[mlogID] = uint64(rowCount)
+	}
+	if len(countErrs) > 0 {
+		return rowCounts, fmt.Errorf(
+			"failed to count %d of %d mvlogs for accumulation alerting: %w",
+			len(countErrs), len(tasks), errors.Join(countErrs...))
 	}
 	return rowCounts, nil
 }
