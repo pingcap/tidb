@@ -25,6 +25,8 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/planner/util/coreusage"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
@@ -150,6 +152,168 @@ func (p *PhysicalHashJoin) Attach2Task(tasks ...base.Task) base.Task {
 // CanUseHashJoinV2 returns true if current join is supported by hash join v2
 func (p *PhysicalHashJoin) CanUseHashJoinV2() bool {
 	return CanUseHashJoinV2(p.JoinType, p.LeftJoinKeys, p.IsNullEQ, p.LeftNAJoinKeys)
+}
+
+// BuildAndProbeChildren returns the children that the executor builds the hash table from and probes
+// it with.
+func (p *PhysicalHashJoin) BuildAndProbeChildren() (build, probe base.PhysicalPlan) {
+	build, probe = p.Children()[0], p.Children()[1]
+	if (p.InnerChildIdx == 1 && !p.UseOuterToBuild) || (p.InnerChildIdx == 0 && p.UseOuterToBuild) {
+		build, probe = probe, build
+	}
+	return build, probe
+}
+
+// CanReuseHashTableInRecursiveCTE returns true if this join is in the recursive part of a CTE, probes
+// with the working table of the CTE and builds from a side that is the same in every iteration. The
+// executor then builds the hash table in the first iteration only and keeps it for the later ones.
+func (p *PhysicalHashJoin) CanReuseHashTableInRecursiveCTE() bool {
+	build, probe := p.BuildAndProbeChildren()
+	return p.CanReuseHashTableWith(ContainsCTETable(build), ContainsCTETable(probe))
+}
+
+// CanReuseHashTableWith is CanReuseHashTableInRecursiveCTE for a caller that already knows which
+// sides read the working table of the CTE.
+func (p *PhysicalHashJoin) CanReuseHashTableWith(buildHasCTETable, probeHasCTETable bool) bool {
+	if buildHasCTETable || !probeHasCTETable {
+		return false
+	}
+	// Other join types mark the rows of the hash table that were matched.
+	if p.JoinType != base.InnerJoin {
+		return false
+	}
+	if !p.SCtx().GetSessionVars().UseHashJoinV2 || !joinversion.IsHashJoinV2Supported() || !p.CanUseHashJoinV2() {
+		return false
+	}
+	build, _ := p.BuildAndProbeChildren()
+	if len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) > 0 {
+		return false
+	}
+	// The join conditions on the build side are evaluated while the hash table is built.
+	return isRepeatable(p.LeftConditions) && isRepeatable(p.RightConditions) && returnsSameRowsEveryTime(build)
+}
+
+// isRepeatable returns true if evaluating the expressions again gives the same values and does
+// nothing else: no RAND(), NEXTVAL(), SLEEP(), user variable or the like.
+func isRepeatable[T expression.Expression](exprs []T) bool {
+	for _, expr := range exprs {
+		if !isRepeatableExpr(expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func isRepeatableExpr(expr expression.Expression) bool {
+	switch x := expr.(type) {
+	case *expression.Column, *expression.CorrelatedColumn:
+		return true
+	case *expression.Constant:
+		return x.DeferredExpr == nil || isRepeatableExpr(x.DeferredExpr)
+	case *expression.ScalarFunction:
+		if !expression.IsFunctionSafeToReuse(x.FuncName.L) {
+			return false
+		}
+		return isRepeatable(x.GetArgs())
+	}
+	return false
+}
+
+func isRepeatableByItems(items []*util.ByItems) bool {
+	for _, item := range items {
+		if !isRepeatableExpr(item.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func isRepeatableAgg(agg *BasePhysicalAgg) bool {
+	for _, f := range agg.AggFuncs {
+		if !isRepeatable(f.Args) || !isRepeatableByItems(f.OrderByItems) {
+			return false
+		}
+	}
+	return isRepeatable(agg.GroupByItems)
+}
+
+// returnsSameRowsEveryTime returns true if executing the plan again in the same statement returns
+// the same rows and has no other effect, so that a hash table built from its rows can stand for a
+// second execution. Only operators known here qualify: a plan with any other operator does not.
+func returnsSameRowsEveryTime(p base.PhysicalPlan) bool {
+	children := p.Children()
+	switch x := p.(type) {
+	case *PhysicalTableReader:
+		children = []base.PhysicalPlan{x.TablePlan}
+	case *PhysicalIndexReader:
+		children = []base.PhysicalPlan{x.IndexPlan}
+	case *PhysicalIndexLookUpReader:
+		children = []base.PhysicalPlan{x.IndexPlan, x.TablePlan}
+	case *PhysicalIndexMergeReader:
+		children = append([]base.PhysicalPlan{x.TablePlan}, x.PartialPlansRaw...)
+	case *PhysicalTableScan:
+		if !isRepeatable(x.AccessCondition) || !isRepeatable(x.FilterCondition) || !isRepeatable(x.LateMaterializationFilterCondition) {
+			return false
+		}
+	case *PhysicalIndexScan:
+		if !isRepeatable(x.AccessCondition) {
+			return false
+		}
+	case *PhysicalSelection:
+		if !isRepeatable(x.Conditions) {
+			return false
+		}
+	case *PhysicalProjection:
+		if !isRepeatable(x.Exprs) {
+			return false
+		}
+	case *PhysicalHashJoin:
+		if !isRepeatable(x.LeftConditions) || !isRepeatable(x.RightConditions) || !isRepeatable(x.OtherConditions) {
+			return false
+		}
+	case *PhysicalMergeJoin:
+		if !isRepeatable(x.LeftConditions) || !isRepeatable(x.RightConditions) || !isRepeatable(x.OtherConditions) {
+			return false
+		}
+	case *PhysicalHashAgg:
+		if !isRepeatableAgg(&x.BasePhysicalAgg) {
+			return false
+		}
+	case *PhysicalStreamAgg:
+		if !isRepeatableAgg(&x.BasePhysicalAgg) {
+			return false
+		}
+	case *PhysicalSort:
+		if !isRepeatableByItems(x.ByItems) {
+			return false
+		}
+	case *PhysicalTopN:
+		if !isRepeatableByItems(x.ByItems) {
+			return false
+		}
+	case *PhysicalLimit, *PhysicalUnionAll, *PhysicalTableDual, *PhysicalUnionScan, *PhysicalExchangeSender, *PhysicalExchangeReceiver:
+	default:
+		return false
+	}
+	for _, child := range children {
+		if child == nil || !returnsSameRowsEveryTime(child) {
+			return false
+		}
+	}
+	return true
+}
+
+// ContainsCTETable returns true if the plan reads the working table of a recursive CTE.
+func ContainsCTETable(p base.PhysicalPlan) bool {
+	if _, ok := p.(*PhysicalCTETable); ok {
+		return true
+	}
+	for _, child := range p.Children() {
+		if ContainsCTETable(child) {
+			return true
+		}
+	}
+	return false
 }
 
 // CanTiFlashUseHashJoinV2 returns if current join is supported by hash join v2 in TiFlash

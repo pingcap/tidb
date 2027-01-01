@@ -722,9 +722,9 @@ CTE_4	root		Recursive CTE
 └─Projection(Recursive Part)	root		cast(plus(Column, 1), bigint BINARY)->Column
   └─HashJoin	root		CARTESIAN inner join, other cond:lt(Column, Column)
     ├─Selection(Build)	root		not(isnull(Column))
-    │ └─CTEFullScan	root	CTE:maxa	data:CTE_1
+    │ └─CTETable	root		Scan on CTE_4
     └─Selection(Probe)	root		not(isnull(Column))
-      └─CTETable	root		Scan on CTE_4
+      └─CTEFullScan	root	CTE:maxa	data:CTE_1
 CTE_1	root		Non-Recursive CTE
 └─StreamAgg(Seed Part)	root		funcs:max(Column)->Column
   └─Projection	root		8->Column
@@ -766,9 +766,9 @@ CTE_1	root		Recursive CTE
 ├─CTEFullScan(Seed Part)	root	CTE:cte	data:CTE_0
 └─HashJoin(Recursive Part)	root		inner join, equal:[eq(Column, Column)]
   ├─Selection(Build)	root		not(isnull(Column))
-  │ └─CTETable	root		Scan on CTE_1
+  │ └─CTEFullScan	root	CTE:cte	data:CTE_0
   └─Selection(Probe)	root		not(isnull(Column))
-    └─CTEFullScan	root	CTE:cte	data:CTE_0
+    └─CTETable	root		Scan on CTE_1
 CTE_0	root		Non-Recursive CTE
 └─Union(Seed Part)	root		
   ├─Projection	root		1->Column
@@ -786,9 +786,9 @@ CTE_1	root		Recursive CTE
 ├─CTEFullScan(Seed Part)	root	CTE:cte	data:CTE_0
 └─HashJoin(Recursive Part)	root		inner join, equal:[eq(Column, Column)]
   ├─Selection(Build)	root		not(isnull(Column))
-  │ └─CTETable	root		Scan on CTE_1
+  │ └─CTEFullScan	root	CTE:cte	data:CTE_0
   └─Selection(Probe)	root		not(isnull(Column))
-    └─CTEFullScan	root	CTE:cte	data:CTE_0
+    └─CTETable	root		Scan on CTE_1
 CTE_0	root		Non-Recursive CTE
 └─Union(Seed Part)	root		
   ├─Projection	root		1->Column

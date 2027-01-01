@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/failpoint"
@@ -279,4 +281,154 @@ WHERE
 		"    ├─IndexRangeScan(Build) 10000.00 cop[tikv] table:g, index:k1(parentid) range: decided by [eq(test.g.parentid, test.p.groupid)], keep order:false, stats:pseudo",
 		"    └─TableRowIDScan(Probe) 10000.00 cop[tikv] table:g keep order:false, stats:pseudo"))
 	tk.MustQuery(`show warnings`).Check(testkit.Rows())
+}
+
+func TestCTEReuseHashTableAcrossIterations(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table seed (id int)")
+	tk.MustExec("create table g (id int, parent int, key(parent))")
+	// 3 chains of 50 rows: the recursive part runs 50 times with 3 rows in the working table.
+	tk.MustExec("insert into seed values (1), (2), (3)")
+	tk.MustExec("insert into g with recursive c(n) as (select 4 union all select n + 1 from c where n < 153) select n, n - 3 from c")
+	tk.MustExec("analyze table seed, g all columns")
+
+	query := func(hint, union, join string) string {
+		return fmt.Sprintf("with recursive w(id, d) as (select id, 0 from seed %s select /*+ %s */ g.id, w.d + 1 from g %s w on g.parent = w.id where w.d < 100) "+
+			"select count(*), sum(id), sum(d), max(d) from w", union, hint, join)
+	}
+	// buildRows returns the rows that the build side of the hash join in the recursive part returned.
+	buildRows := func(sql string) string {
+		rows := tk.MustQuery("explain analyze " + sql).Rows()
+		inRecursivePart := false
+		for i, row := range rows {
+			inRecursivePart = inRecursivePart || strings.Contains(row[0].(string), "Recursive Part")
+			if inRecursivePart && strings.Contains(row[0].(string), "HashJoin") {
+				require.Contains(t, rows[i+1][0], "(Build)")
+				return rows[i+1][2].(string)
+			}
+		}
+		require.Fail(t, "no hash join in the recursive part", "%v", rows)
+		return ""
+	}
+
+	for _, union := range []string{"union", "union all"} {
+		expected := tk.MustQuery(query("inl_join(g)", union, "join")).Rows()
+		require.Equal(t, "153", expected[0][0])
+		require.Equal(t, "50", expected[0][3])
+		// g is the build side and is the same in every iteration: it is read and built once.
+		reuse := query("hash_join_build(g)", union, "join")
+		tk.MustQuery(reuse).Check(expected)
+		require.Equal(t, "150", buildRows(reuse))
+		// The working table is the build side: nothing can be kept.
+		rebuild := query("hash_join_probe(g)", union, "join")
+		tk.MustQuery(rebuild).Check(expected)
+		require.Equal(t, "153", buildRows(rebuild))
+		// The hash table of an outer join is not kept.
+		outer := query("hash_join_build(g)", union, "right join")
+		tk.MustQuery(outer).Check(tk.MustQuery(query("merge_join(g)", union, "right join")).Rows())
+	}
+
+	// A build side that can differ from one iteration to the next is built by every iteration.
+	tk.MustExec("create sequence seq")
+	for _, volatile := range []string{
+		"(select id, parent from g where rand() < 2)",
+		"(select id, parent from g where nextval(seq) > 0)",
+		"(select id, parent from g where sleep(0) = 0)",
+	} {
+		sql := fmt.Sprintf("with recursive w(id, d) as (select id, 0 from seed union all select /*+ hash_join_build(g) */ g.id, w.d + 1 from %s g join w on g.parent = w.id where w.d < 100) "+
+			"select count(*), sum(id), sum(d), max(d) from w", volatile)
+		rows := tk.MustQuery("explain analyze " + sql).Rows()
+		for i, row := range rows {
+			if strings.Contains(row[0].(string), "HashJoin") {
+				require.Contains(t, rows[i+1][0], "(Build)", volatile)
+				// 51 iterations read the 150 rows of g.
+				require.Equal(t, "7650", rows[i+1][2], "%s\n%v", volatile, rows)
+			}
+		}
+		tk.MustQuery(sql).Check(testkit.Rows("153 11781 3825 50"))
+	}
+	// Each of the 51 iterations of each of the two executions took 150 values of the sequence.
+	tk.MustQuery("select nextval(seq)").Check(testkit.Rows(strconv.Itoa(2*51*150 + 1)))
+
+	// A parallel merge join runs its children as data sources of a shuffle.
+	tk.MustExec("set @@tidb_merge_join_concurrency = 4")
+	shuffled := "with recursive w(id, d) as (select id, 0 from seed union all " +
+		"select /*+ merge_join(h), hash_join_build(g) */ g.id, w.d + 1 from g join w on g.parent = w.id join g h on h.id = g.id where w.d < 100) " +
+		"select count(*), sum(id), sum(d), max(d) from w"
+	rows := tk.MustQuery("explain analyze " + shuffled).Rows()
+	hasShuffle := false
+	for i, row := range rows {
+		hasShuffle = hasShuffle || strings.Contains(row[0].(string), "Shuffle")
+		if strings.Contains(row[0].(string), "HashJoin") {
+			require.True(t, hasShuffle, "%v", rows)
+			require.Contains(t, rows[i+1][0], "(Build)")
+			require.Equal(t, "150", rows[i+1][2], "%v", rows)
+		}
+	}
+	require.True(t, hasShuffle, "%v", rows)
+	tk.MustQuery(shuffled).Check(testkit.Rows("153 11781 3825 50"))
+	tk.MustExec("set @@tidb_merge_join_concurrency = default")
+
+	// The execution is the same when the statement runs again.
+	reuse := query("hash_join_build(g)", "union", "join")
+	tk.MustExec("prepare st from '" + strings.ReplaceAll(reuse, "'", "''") + "'")
+	for range 3 {
+		tk.MustQuery("execute st").Check(testkit.Rows("153 11781 3825 50"))
+	}
+
+	// A build side that is read once is cheaper than a probe side that every iteration reads.
+	cost := func(hint string) float64 {
+		rows := tk.MustQuery("explain format = 'verbose' " + query(hint, "union", "join")).Rows()
+		for _, row := range rows {
+			if strings.Contains(row[0].(string), "Recursive Part") {
+				c, err := strconv.ParseFloat(row[2].(string), 64)
+				require.NoError(t, err)
+				return c
+			}
+		}
+		require.Fail(t, "no recursive part", "%v", rows)
+		return 0
+	}
+	require.Less(t, cost("hash_join_build(g)"), cost("hash_join_probe(g)"))
+}
+
+func TestCTEReuseHashTableSpill(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table seed (id int)")
+	tk.MustExec("create table g (id int, parent int, pad varchar(200))")
+	tk.MustExec("insert into seed values (1), (2), (3)")
+	// 3 chains of 5 rows, and rows that match nothing to make the build side large.
+	tk.MustExec("insert into g with recursive c(n) as (select 4 union all select n + 1 from c where n < 18) select n, n - 3, repeat('x', 200) from c")
+	tk.MustExec("set @@cte_max_recursion_depth = 100000")
+	tk.MustExec("insert into g with recursive c(n) as (select 1000 union all select n + 1 from c where n < 21000) select n, -n, repeat('x', 200) from c")
+	tk.MustExec("analyze table seed, g all columns")
+
+	sql := "with recursive w(id, d) as (select id, 0 from seed union all select /*+ hash_join_build(g) */ g.id, w.d + length(g.pad) - 199 from g join w on g.parent = w.id where w.d < 100) " +
+		"select count(*), sum(id), sum(d), max(d) from w"
+	expected := tk.MustQuery(sql).Rows()
+	require.Equal(t, "18", expected[0][0])
+
+	buildRows := func() (rows string, spilled bool) {
+		for i, row := range tk.MustQuery("explain analyze " + sql).Rows() {
+			if strings.Contains(row[0].(string), "HashJoin") {
+				return tk.MustQuery("explain analyze " + sql).Rows()[i+1][2].(string), strings.Contains(row[5].(string), "spill:{round")
+			}
+		}
+		require.Fail(t, "no hash join")
+		return "", false
+	}
+	rows, spilled := buildRows()
+	require.False(t, spilled)
+	require.Equal(t, "20016", rows)
+
+	// A join that spilled has released its hash table: the next iteration reads the build side again.
+	tk.MustExec("set @@tidb_mem_quota_query = 3000000")
+	tk.MustQuery(sql).Check(expected)
+	rows, spilled = buildRows()
+	require.True(t, spilled, "%v", tk.MustQuery("explain analyze "+sql).Rows())
+	require.Equal(t, strconv.Itoa(6*20016), rows)
 }
