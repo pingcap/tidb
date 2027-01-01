@@ -796,7 +796,8 @@ func deleteTruncatePartitionReplacementAffinityGroups(jobCtx *jobContext, job *m
 
 func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	// Older submitters may leave the cause unset. Set it before cleanup can fail.
-	if job.Error == nil && isPartitionRollbackAction(job.Type) {
+	// A panic can also put an irreversible job into Cancelling, but it will resume.
+	if job.Error == nil && isPartitionRollbackAction(job.Type) && job.IsRollbackable() {
 		job.Error = dbterror.ErrCancelledDDLJob
 	}
 	ver, err = runCancelStep(w, jobCtx, job)

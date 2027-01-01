@@ -780,6 +780,25 @@ func TestStepSavepointPanicAndErrEntryTooLarge(t *testing.T) {
 		tk.MustExec("CREATE TABLE t_after (id INT)")
 	})
 
+	t.Run("panic after partition reorganization becomes public resumes without a cancellation error", func(t *testing.T) {
+		tk.MustExec("CREATE TABLE t_reorg (a INT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10))")
+		var jobID atomic.Int64
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionReorganizePartition && job.SchemaState == model.StatePublic && job.IsCancelling() {
+				jobID.Store(job.ID)
+			}
+		})
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail4", `1*panic("injected panic in StatePublic")`)
+
+		tk.MustExec("ALTER TABLE t_reorg REORGANIZE PARTITION p0 INTO (PARTITION p1 VALUES LESS THAN (5), PARTITION p2 VALUES LESS THAN (10))")
+		require.Positive(t, jobID.Load())
+		historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, err)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateSynced, historyJob.State)
+		require.Nil(t, historyJob.Error)
+	})
+
 	t.Run("panic exceeding error count limit finalizes directly", func(t *testing.T) {
 		tk.MustExec("CREATE TABLE t2 (a INT)")
 		withDDLErrorCountLimit(t, tk, 0)
