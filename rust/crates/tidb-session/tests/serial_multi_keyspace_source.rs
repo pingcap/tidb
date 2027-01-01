@@ -366,7 +366,11 @@ fn two_keyspaces_keep_their_own_plan_replayer_files() {
         let digest = digest.as_str();
         session.run(&format!("plan replayer capture '{digest}' '*'")).unwrap();
         session.run("set @@tidb_enable_plan_replayer_capture = on").unwrap();
-        session.run(&sql).unwrap();
+        let tasks = domain.get_plan_replayer_handle().unwrap().get_tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].sql_digest, digest);
+        assert_eq!(tasks[0].plan_digest, "*");
+        assert!(row_text(session.run(&sql)).is_empty());
         let status = format!("select token from mysql.plan_replayer_status where sql_digest = '{digest}'");
         let mut rows = Vec::new();
         eventually("background capture missing", || {
@@ -380,6 +384,7 @@ fn two_keyspaces_keep_their_own_plan_replayer_files() {
         let archive = storage[i].read_file(&context, &path).unwrap();
         let files = tidb_replayer::zip::read_zip(&archive).unwrap();
         assert!(files.iter().any(|(name, _)| name == &format!("schema/test.of_{keyspace}.schema.txt")));
+        assert!(files.iter().any(|(name, data)| name == "config.toml" && data.starts_with(b"# Withheld")));
         assert!(!storage[1 - i].file_exists(&context, &path).unwrap());
         storage[i].delete_file(&context, &path).unwrap();
     }
