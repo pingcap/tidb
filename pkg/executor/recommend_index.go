@@ -92,8 +92,13 @@ func (e *RecommendIndexExec) Next(ctx context.Context, req *chunk.Chunk) error {
 			return err
 		}
 		req.AppendString(6, string(jData))
+		tableName := r.Table
+		if !strings.EqualFold(r.Database, e.Ctx().GetSessionVars().CurrentDB) {
+			// The table is not in the current database, so the statement must name its database.
+			tableName = r.Database + "." + r.Table
+		}
 		req.AppendString(7, fmt.Sprintf("CREATE INDEX %s ON %s(%s);",
-			r.IndexName, r.Table, strings.Join(r.IndexColumns, ",")))
+			r.IndexName, tableName, strings.Join(r.IndexColumns, ",")))
 	}
 	return err
 }
