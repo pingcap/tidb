@@ -559,6 +559,29 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 	return nil
 }
 
+// isIndexUntouched returns whether an update does not change the entry of the index.
+func isIndexUntouched(idxInfo *model.IndexInfo, touched []bool) bool {
+	for _, ic := range idxInfo.Columns {
+		if touched[ic.Offset] {
+			return false
+		}
+	}
+	for _, ic := range idxInfo.IncludeColumns {
+		// The update writes the origin default value of an added column into the row. The entry must
+		// get it at the same time: if only one of them had it, they would differ after EXCHANGE
+		// PARTITION with a table that has another origin default value.
+		if touched[ic.Offset] || ic.AddedLater {
+			return false
+		}
+	}
+	for _, ic := range idxInfo.AffectColumn {
+		if touched[ic.Offset] {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *TableCommon) rebuildUpdateRecordIndices(
 	ctx table.MutateContext, txn kv.Transaction,
 	h kv.Handle, touched []bool, oldData []types.Datum, newData []types.Datum,
@@ -581,21 +604,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 			// it has never been written.
 			continue
 		}
-		untouched := true
-		for _, ic := range idx.Meta().EntryColumns() {
-			if !touched[ic.Offset] {
-				continue
-			}
-			untouched = false
-			break
-		}
-		for _, ic := range idx.Meta().AffectColumn {
-			if !touched[ic.Offset] {
-				continue
-			}
-			untouched = false
-			break
-		}
+		untouched := isIndexUntouched(idx.Meta(), touched)
 
 		if !untouched {
 			oldVs, err := idx.FetchValues(oldData, nil)
@@ -618,21 +627,7 @@ func (t *TableCommon) rebuildUpdateRecordIndices(
 		if t.meta.IsCommonHandle && idx.Meta().Primary {
 			continue
 		}
-		untouched := true
-		for _, ic := range idx.Meta().EntryColumns() {
-			if !touched[ic.Offset] {
-				continue
-			}
-			untouched = false
-			break
-		}
-		for _, ic := range idx.Meta().AffectColumn {
-			if !touched[ic.Offset] {
-				continue
-			}
-			untouched = false
-			break
-		}
+		untouched := isIndexUntouched(idx.Meta(), touched)
 		if untouched && opt.SkipWriteUntouchedIndices() {
 			continue
 		}

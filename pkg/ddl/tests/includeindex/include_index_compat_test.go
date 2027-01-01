@@ -27,10 +27,12 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
 	lightningkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/stretchr/testify/require"
@@ -419,4 +421,44 @@ func TestIncludeAllWithoutOtherColumns(t *testing.T) {
 		check()
 		tk.MustQuery("select distinct c from t use index(i) where a > 0").Check(testkit.Rows("new"))
 	}
+}
+
+func TestExchangePartitionWithOtherOriginDefault(t *testing.T) {
+	tk, _ := newKit(t)
+	cols := "id int primary key, a int, v vector(1), index i(a) include (*)"
+	tk.MustExec("create table pt (" + cols + ") partition by range (id) (partition p0 values less than (100))")
+	tk.MustExec("create table nt (" + cols + ")")
+	tk.MustExec("insert into nt values (1, 1, '[1]'), (2, 1, '[1]')")
+	tk.MustExec("alter table pt add column c int default 9")
+	tk.MustExec("alter table nt add column c int default 7")
+	// INCLUDE (*) does not store v. The update writes c into the row, so it must write it into the entry.
+	tk.MustExec("update nt set v = '[2]' where id = 1")
+	tk.MustExec("alter table pt exchange partition p0 with table nt")
+	requireIndexOnly(tk, t, "pt", "i", "id, a, c", "a = 1")
+	tk.MustExec("admin check table pt")
+}
+
+func TestAddUniqueIndexWithLargeIncludedValue(t *testing.T) {
+	tk, store := newKit(t)
+	tkw := testkit.NewTestKit(t, store)
+	tkw.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, a int, b mediumblob)")
+	tk.MustExec("insert into t values (1, 1, 'x')")
+	next, writes := 10, 0
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type != model.ActionAddIndex {
+			return
+		}
+		for _, size := range []int{1, 65535, 65536, 70000} {
+			next++
+			writes++
+			tkw.MustExec(fmt.Sprintf("insert into t values (%d, %d, repeat('b', %d))", next, next, size))
+		}
+		tkw.MustExec("update t set b = repeat('c', 70000) where id = 1")
+		tkw.MustExec("update t set b = repeat('d', 70001) where id = 1")
+	})
+	tk.MustExec("alter table t add unique index u(a) include (b)")
+	require.NotZero(t, writes)
+	tk.MustExec("admin check table t")
+	requireIndexOnly(tk, t, "t", "u", "a, length(b), md5(b)", "a > 0")
 }

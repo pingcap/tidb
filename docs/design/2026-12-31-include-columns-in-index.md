@@ -129,7 +129,7 @@ For a table scan, TiDB sends this value in the field `ColumnInfo.default_val` of
 
 ### DDL
 
-**Adding an index.** Both backfill methods (transactional and ingest) read the included columns together with the key columns and build complete entries. The temporary index that is used by the ingest method has the same layout, so the merge step does not change. For a unique index, the duplicate check compares the handles, because the values of two duplicates can differ.
+**Adding an index.** Both backfill methods (transactional and ingest) read the included columns together with the key columns and build complete entries. The temporary index that is used by the ingest method has the same layout, so the merge step does not change. In the temporary entries of a unique index, the value is stored after its length in 2 bytes. Included columns can make the value longer than 65535 bytes, so such values use a new flag and a length of 4 bytes. All other temporary entries have the same bytes as before. For a unique index, the duplicate check compares the handles, because the values of two duplicates can differ.
 
 **ADD COLUMN** only changes metadata. The column is appended to every `INCLUDE (*)` index with `AddedLater`, without rewriting entries. The state in which this happens matters:
 
@@ -161,7 +161,7 @@ Virtual generated columns are not appended, because their value is not a constan
 
 ### DML
 
-An entry has to be rewritten if a key column or an included column changes. An update that changes neither leaves the index untouched, as before. If only an included column changes, the key stays the same, and the entry is overwritten in place.
+An entry has to be rewritten if a key column or an included column changes. An update that changes neither leaves the index untouched, as before. The exception is an index with an `AddedLater` column: every update of the row rewrites the entry. The update writes the origin default value of the added column into the row, and the entry must get it at the same time. Otherwise the two would differ after `EXCHANGE PARTITION` with a table that has another origin default value. If only an included column changes, the key stays the same, and the entry is overwritten in place.
 
 To delete an entry, TiDB only needs the key columns and the handle. `DELETE` therefore does not read more columns than before.
 

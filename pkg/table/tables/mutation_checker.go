@@ -15,6 +15,7 @@
 package tables
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strings"
@@ -307,6 +308,65 @@ func checkIndexKeys(
 		if err != nil {
 			return errors.Trace(err)
 		}
+		if indexInfo.HasIncludeColumns() && len(value) > 0 {
+			if err = checkKeyOfIncludeIndex(
+				tc, t, m.key, input, indexInfo, extraIndexesLayout.GetIndexLayout(idxID),
+			); err != nil {
+				return errors.Trace(err)
+			}
+		}
+	}
+	return nil
+}
+
+// checkKeyOfIncludeIndex checks the key columns in the key of an index with included columns. The value
+// of such an index has the key columns too, and the other checks only see those.
+func checkKeyOfIncludeIndex(
+	tc types.Context, t *TableCommon, key kv.Key, input []types.Datum, indexInfo *model.IndexInfo,
+	extraIndexLayout table.IndexRowLayoutOption,
+) error {
+	keyValues, _, err := tablecodec.CutIndexKeyNew(key, len(indexInfo.Columns))
+	if err != nil {
+		return errors.Trace(err)
+	}
+	loc := tc.Location()
+	for i, idxCol := range indexInfo.Columns {
+		col := t.Columns[idxCol.Offset]
+		offsetInRow := idxCol.Offset
+		if len(extraIndexLayout) > 0 {
+			offsetInRow = extraIndexLayout[i]
+		}
+		expected := input[offsetInRow]
+		tablecodec.TruncateIndexValue(&expected, idxCol, col.ColumnInfo)
+
+		// The key can have a collation key instead of the original string, so compare the encoded values.
+		expectedKey, err := t.encoder.EncodeKey(loc, nil, expected)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if bytes.Equal(expectedKey, keyValues[i]) {
+			continue
+		}
+		decoded := types.NewBytesDatum(keyValues[i])
+		if !types.NeedRestoredDataWithCollate(&col.FieldType, t.encoder.UseNewCollate()) {
+			// Equal values can have different encodings, for example decimals.
+			if decoded, err = tablecodec.DecodeColumnValue(keyValues[i], &col.FieldType, loc); err != nil {
+				return errors.Trace(err)
+			}
+			cmp, err := CompareIndexAndVal(tc, expected, decoded,
+				collate.GetCollatorWithCollate(t.encoder.UseNewCollate(), decoded.Collation()), false)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if cmp == 0 {
+				continue
+			}
+		}
+		err = ErrInconsistentIndexedValue.GenWithStackByArgs(
+			t.Meta().Name.O, indexInfo.Name.O, col.Name.O, decoded.String(), expected.String(),
+		)
+		logutil.BgLogger().Error("inconsistent indexed value in index key", zap.Error(err))
+		return err
 	}
 	return nil
 }

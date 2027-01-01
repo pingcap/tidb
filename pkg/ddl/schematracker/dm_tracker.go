@@ -890,6 +890,12 @@ func (d *SchemaTracker) dropColumn(_ sessionctx.Context, ti ast.Ident, spec *ast
 		return dbterror.ErrCantRemoveAllFields.GenWithStack("can't drop only column %s in table %s",
 			colName, tblInfo.Name)
 	}
+	for _, idx := range tblInfo.Indices {
+		// The same rule as in TiDB. Only `INCLUDE (*)` follows the columns of the table.
+		if i, _ := model.FindIndexColumnByName(idx.IncludeColumns, colName.L); i != -1 && !idx.IncludeAll {
+			return dbterror.ErrCantDropColWithIndex.GenWithStack("can't drop column %s included in index %s", colName, idx.Name)
+		}
+	}
 
 	// do drop column
 	tblInfo.MoveColumnInfo(colInfo.Offset, len(tblInfo.Columns)-1)

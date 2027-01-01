@@ -9111,6 +9111,11 @@ func TestIncludeIndex(t *testing.T) {
 		// INCLUDE is not a reserved word.
 		{"create table include (include int, index include (include) include (include))", true, "CREATE TABLE `include` (`include` INT,INDEX `include`(`include`) INCLUDE (`include`))"},
 		{"select include from t as include", true, "SELECT `include` FROM `t` AS `include`"},
+		{"create role include", true, "CREATE ROLE `include`@`%`"},
+		{"call include()", true, "CALL `include`()"},
+		{"select include(1)", true, "SELECT INCLUDE(1)"},
+		{"create table t (a int default include())", true, "CREATE TABLE `t` (`a` INT DEFAULT (INCLUDE()))"},
+		{"create table t (a int default include(1))", true, "CREATE TABLE `t` (`a` INT DEFAULT (INCLUDE(1)))"},
 
 		{"create index i on t (a) include", false, ""},
 		{"create index i on t (a) include ()", false, ""},

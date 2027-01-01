@@ -1364,12 +1364,16 @@ const (
 	TempIndexValueFlagDeleted
 	// TempIndexValueFlagNonDistinctDeleted means the following value is the non-distinct deleted index value.
 	TempIndexValueFlagNonDistinctDeleted
+	// TempIndexValueFlagLargeNormal is the same as TempIndexValueFlagNormal, but the length of the value has 4 bytes.
+	// It is only used if the length does not fit in 2 bytes, which needs an index with included columns.
+	TempIndexValueFlagLargeNormal
 )
 
 // TempIndexValue is the value of temporary index.
 // It contains one or more element, each element represents a history index operations on the original index.
 // A temp index value element is encoded as one of:
 //   - [flag 1 byte][value_length 2 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal}
+//   - [flag 1 byte][value_length 4 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal, value_len > 65535}
 //   - [flag 1 byte][value value_len bytes]                           [key_version 1 byte] {non-distinct normal}
 //   - [flag 1 byte][handle_length 2 bytes] [handle handle_len bytes] [key_version 1 byte] {distinct deleted}
 //   - [flag 1 byte]                                                  [key_version 1 byte] {non-distinct deleted}
@@ -1416,6 +1420,7 @@ func (v TempIndexValue) FilterOverwritten() TempIndexValue {
 // TempIndexValueElem represents a history index operations on the original index.
 // A temp index value element is encoded as one of:
 //   - [flag 1 byte][value_length 2 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal}
+//   - [flag 1 byte][value_length 4 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal, value_len > 65535}
 //   - [flag 1 byte][value value_len bytes]                           [key_version 1 byte] {non-distinct normal}
 //   - [flag 1 byte][handle_length 2 bytes] [handle handle_len bytes] [partitionIdFlag 1 byte] [partitionID 8 bytes] [key_version 1 byte] {distinct deleted}
 //   - [flag 1 byte]                                                  [key_version 1 byte] {non-distinct deleted}
@@ -1489,11 +1494,15 @@ func (v *TempIndexValueElem) Encode(buf []byte) []byte {
 	if v.Distinct {
 		// flag + value length + value + temp key version
 		if buf == nil {
-			buf = make([]byte, 0, len(v.Value)+4)
+			buf = make([]byte, 0, len(v.Value)+6)
 		}
-		buf = append(buf, byte(TempIndexValueFlagNormal))
-		vLen := uint16(len(v.Value))
-		buf = append(buf, byte(vLen>>8), byte(vLen))
+		if vLen := len(v.Value); vLen <= math.MaxUint16 {
+			buf = append(buf, byte(TempIndexValueFlagNormal))
+			buf = binary.BigEndian.AppendUint16(buf, uint16(vLen))
+		} else {
+			buf = append(buf, byte(TempIndexValueFlagLargeNormal))
+			buf = binary.BigEndian.AppendUint32(buf, uint32(vLen))
+		}
 		buf = append(buf, v.Value...)
 		buf = append(buf, v.KeyVer)
 		return buf
@@ -1530,9 +1539,15 @@ func (v *TempIndexValueElem) DecodeOne(b []byte) (remain []byte, err error) {
 	flag := TempIndexValueFlag(b[0])
 	b = b[1:]
 	switch flag {
-	case TempIndexValueFlagNormal:
-		vLen := (uint16(b[0]) << 8) + uint16(b[1])
-		b = b[2:]
+	case TempIndexValueFlagNormal, TempIndexValueFlagLargeNormal:
+		var vLen int
+		if flag == TempIndexValueFlagNormal {
+			vLen = int(binary.BigEndian.Uint16(b))
+			b = b[2:]
+		} else {
+			vLen = int(binary.BigEndian.Uint32(b))
+			b = b[4:]
+		}
 		v.Value = b[:vLen]
 		b = b[vLen:]
 		v.KeyVer = b[0]

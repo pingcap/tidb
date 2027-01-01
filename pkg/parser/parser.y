@@ -4717,6 +4717,7 @@ BuiltinFunctionNameKeyword:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"INCLUDE"
 
 NowSymOptionFractionParentheses:
 	'(' NowSymOptionFractionParentheses ')'
@@ -8889,6 +8890,7 @@ ProcedureIdentifier:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"INCLUDE"
 
 /************************************************************************************
  *
@@ -9738,6 +9740,7 @@ FunctionNameConflict:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"INCLUDE"
 
 OptionalBraces:
 	{}
@@ -12882,6 +12885,7 @@ RoleNameString:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"INCLUDE"
 
 RolenameComposed:
 	StringName '@' StringName
@@ -16755,6 +16759,7 @@ ExtendedPrivName:
 |	"LOWER_CASE"
 |	"GRANULARITY"
 |	"DELIMITER"
+|	"INCLUDE"
 
 RoleOrPrivElem:
 	"CREATE" "MASKING" "POLICY"

@@ -1219,6 +1219,14 @@ func TestIncludeIndex(t *testing.T) {
 	require.Equal(t, []string{"bb"}, includes("ib"))
 	require.Equal(t, []string{"c", "d"}, includes("ic"))
 
+	// The same as in TiDB, the column of an explicit list cannot be dropped.
+	stmt, err := parser.New().ParseOneStmt("alter table test.t drop column c", "", "")
+	require.NoError(t, err)
+	err = tracker.AlterTable(context.Background(), mock.NewContext(), stmt.(*ast.AlterTableStmt))
+	require.ErrorContains(t, err, "can't drop column c included in index ic")
+	tblInfo = mustTableByName(t, tracker, "test", "t")
+	require.Equal(t, []string{"c", "d"}, includes("ic"))
+
 	execDDL(t, tracker, "drop index ic on test.t")
 	execDDL(t, tracker, "alter table test.t drop column c")
 	tblInfo = mustTableByName(t, tracker, "test", "t")
