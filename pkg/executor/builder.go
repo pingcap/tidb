@@ -2153,43 +2153,7 @@ func (b *executorBuilder) buildHashJoinV2(v *physicalop.PhysicalHashJoin) exec.E
 	if b.err != nil {
 		return nil
 	}
-	e := b.buildHashJoinV2FromChildExecs(leftExec, rightExec, v)
-	if e != nil && e.ProbeSideTupleFetcher != nil {
-		e.ProbeSideTupleFetcher.CancelProbeOnBuildSkip = canInterruptProbeSide(v, e.ProbeSideTupleFetcher.ProbeSideExec == leftExec)
-	}
-	return e
-}
-
-// canInterruptProbeSide reports whether the first read of a hash join's probe side may be
-// interrupted through its context once the build side makes probing pointless. That is
-// allowed only when the probe side consists of operators that just read and combine rows
-// of their own: interrupting one that others depend on, such as the producer of a shared
-// CTE, would affect the rest of the statement.
-func canInterruptProbeSide(v *physicalop.PhysicalHashJoin, probeIsLeft bool) bool {
-	probe := v.Children()[1]
-	if probeIsLeft {
-		probe = v.Children()[0]
-	}
-	return isInterruptiblePlan(probe)
-}
-
-func isInterruptiblePlan(p base.PhysicalPlan) bool {
-	switch x := p.(type) {
-	case *physicalop.PhysicalTableReader:
-		return x.StoreType == kv.TiKV
-	case *physicalop.PhysicalIndexReader, *physicalop.PhysicalIndexLookUpReader, *physicalop.PhysicalIndexMergeReader:
-		return true
-	case *physicalop.PhysicalSelection, *physicalop.PhysicalProjection, *physicalop.PhysicalUnionScan,
-		*physicalop.PhysicalHashJoin, *physicalop.PhysicalMergeJoin,
-		*physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin, *physicalop.PhysicalIndexMergeJoin:
-		for _, child := range p.Children() {
-			if !isInterruptiblePlan(child) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+	return b.buildHashJoinV2FromChildExecs(leftExec, rightExec, v)
 }
 
 func (b *executorBuilder) buildHashJoinV2FromChildExecs(leftExec, rightExec exec.Executor, v *physicalop.PhysicalHashJoin) *join.HashJoinV2Exec {
@@ -2367,11 +2331,7 @@ func (b *executorBuilder) buildHashJoin(v *physicalop.PhysicalHashJoin) exec.Exe
 	if b.err != nil {
 		return nil
 	}
-	e := b.buildHashJoinFromChildExecs(leftExec, rightExec, v)
-	if e != nil && e.ProbeSideTupleFetcher != nil {
-		e.ProbeSideTupleFetcher.CancelProbeOnBuildSkip = canInterruptProbeSide(v, e.ProbeSideTupleFetcher.ProbeSideExec == leftExec)
-	}
-	return e
+	return b.buildHashJoinFromChildExecs(leftExec, rightExec, v)
 }
 
 func (b *executorBuilder) buildHashJoinFromChildExecs(leftExec, rightExec exec.Executor, v *physicalop.PhysicalHashJoin) *join.HashJoinV1Exec {

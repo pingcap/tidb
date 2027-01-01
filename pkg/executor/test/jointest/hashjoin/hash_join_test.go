@@ -190,6 +190,14 @@ func TestHashJoin(t *testing.T) {
 	tk.MustQuery("select count(*) from t1").Check(testkit.Rows("5"))
 	tk.MustQuery("select count(*) from t2").Check(testkit.Rows("0"))
 	tk.MustExec("set @@tidb_init_chunk_size=1;")
+	// The build side is empty, so the probe side is not read as long as the build ends
+	// within the grace period of the probe fetcher. Make that period long enough for a
+	// loaded machine.
+	const fpName = "github.com/pingcap/tidb/pkg/executor/join/probeFetchBuildGracePeriodMs"
+	require.NoError(t, failpoint.Enable(fpName, "return(600000)"))
+	defer func() {
+		require.NoError(t, failpoint.Disable(fpName))
+	}()
 	result := tk.MustQuery("explain analyze select /*+ TIDB_HJ(t1, t2) */ * from t1 where exists (select a from t2 where t1.a = t2.a);")
 	//   0                       1        2 3         4        5                                                                    6                                           7         8
 	// 0 HashJoin_9              7992.00  0 root               time:959.436µs, loops:1, Concurrency:5, probe collision:0, build:0s  semi join, equal:[eq(test.t1.a, test.t2.a)] 0 Bytes   0 Bytes
@@ -204,8 +212,7 @@ func TestHashJoin(t *testing.T) {
 	innerActRows := row[1][2].(string)
 	require.Equal(t, "0", innerActRows)
 	outerActRows := row[4][2].(string)
-	// FIXME: revert this result to 1 after TableReaderExecutor can handle initChunkSize.
-	require.Equal(t, "5", outerActRows)
+	require.Equal(t, "0", outerActRows)
 }
 
 func TestFullOuterJoinHashJoinV1(t *testing.T) {
@@ -1172,7 +1179,7 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 // side is empty does not wait for the first chunk of its probe side. The probe side here
 // spends a millisecond on every row and rejects all of them, so that first chunk only
 // arrives once the whole table has been read.
-func TestHashJoinEmptyBuildInterruptsProbe(t *testing.T) {
+func TestHashJoinEmptyBuildSkipsProbeRead(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -1182,14 +1189,20 @@ func TestHashJoinEmptyBuildInterruptsProbe(t *testing.T) {
 	tk.MustExec("set @@cte_max_recursion_depth = 100000")
 	tk.MustExec("insert into slow_probe with recursive c(n) as (select 1 union all select n + 1 from c where n < 3000) select n, n from c")
 	tk.MustExec("analyze table slow_probe, small_build")
-	// The interrupted read ends when the reader asks for its next page, and a page that
-	// is already there may still be taken. Small pages keep that overrun to a few dozen
-	// rows each time.
-	tk.MustExec("set @@tidb_min_paging_size = 32, @@tidb_max_paging_size = 32")
 
+	const fpName = "github.com/pingcap/tidb/pkg/executor/join/probeFetchBuildGracePeriodMs"
+	defer func() {
+		require.NoError(t, failpoint.Disable(fpName))
+	}()
+	// Every probe row costs a millisecond and none passes the filter, so the first probe
+	// chunk takes as long as the whole probe side, over three seconds.
 	const probe = "(select /*+ no_merge() */ a from slow_probe where sleep(0.001) = 1) x"
 	for _, version := range []string{"legacy", "optimized"} {
 		tk.MustExec("set @@tidb_hash_join_version = '" + version + "'")
+
+		// The build ends within the grace period, which is made long enough here that a
+		// loaded machine cannot miss it: the probe side is never read.
+		require.NoError(t, failpoint.Enable(fpName, "return(600000)"))
 		for _, q := range []string{
 			"select /*+ hash_join_build(small_build) */ 1 from " + probe + " join small_build on x.a = small_build.a where small_build.c = 99 limit 1",
 			"select /*+ hash_join_build(small_build) */ count(*) from " + probe + " join small_build on x.a = small_build.a where small_build.c = 99",
@@ -1199,7 +1212,6 @@ func TestHashJoinEmptyBuildInterruptsProbe(t *testing.T) {
 			require.Containsf(t, plan, "HashJoin", "%s", plan)
 			start := time.Now()
 			rows := tk.MustQuery(q).Rows()
-			// Reading the whole probe side takes over three seconds.
 			require.Lessf(t, time.Since(start), 1500*time.Millisecond, "version %s, %s", version, q)
 			if strings.Contains(q, "count(*)") {
 				require.Equal(t, "0", rows[0][0])
@@ -1208,6 +1220,14 @@ func TestHashJoinEmptyBuildInterruptsProbe(t *testing.T) {
 			}
 		}
 		// A build side with rows still gets every probe row.
-		tk.MustQuery("select /*+ hash_join_build(small_build) */ count(*) from (select /*+ no_merge() */ a from slow_probe where a <= 40 and sleep(0.001) = 0) x join small_build on x.a = small_build.a").Check(testkit.Rows("2"))
+		const fastProbe = "(select /*+ no_merge() */ a from slow_probe where a <= 40 and sleep(0.001) = 0) x"
+		tk.MustQuery("select /*+ hash_join_build(small_build) */ count(*) from " + fastProbe + " join small_build on x.a = small_build.a").Check(testkit.Rows("2"))
+
+		// The build outlasts the grace period: the probe side is read while the build
+		// runs, and the build result is taken after the first probe chunk, as before.
+		require.NoError(t, failpoint.Enable(fpName, "return(1)"))
+		const slowBuild = "(select /*+ no_merge() */ a, c from small_build where sleep(0.05) = 0) y"
+		tk.MustQuery("select /*+ hash_join_build(y) */ count(*) from " + fastProbe + " join " + slowBuild + " on x.a = y.a").Check(testkit.Rows("2"))
+		tk.MustQuery("select /*+ hash_join_build(y) */ count(*) from " + fastProbe + " join " + slowBuild + " on x.a = y.a where y.c = 99").Check(testkit.Rows("0"))
 	}
 }
