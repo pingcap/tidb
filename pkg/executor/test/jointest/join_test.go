@@ -1054,6 +1054,9 @@ func TestHashJoinUnderApplyAndIndexJoin(t *testing.T) {
 				spilled = strings.Contains(row[5].(string), "spill:{round")
 				require.Contains(t, rows[i+1][0], "(Build)")
 				buildRows = rows[i+1][2].(string)
+				// The estimate of the build side is for the 3 executions of the index join as well, not
+				// for every outer row of the index join.
+				require.Equal(t, "60000.00", rows[i+1][1])
 			}
 		}
 		// Each of the 3 executions of the index join reads the 20000 rows of t2 once for the batches to
@@ -1086,6 +1089,8 @@ func TestHashJoinUnderApplyAndIndexJoin(t *testing.T) {
 				apply, outer = cost(i), cost(i+1)
 			case strings.Contains(id, "HashJoin"):
 				require.Contains(t, rows[i+1][0], "(Build)")
+				// The Apply builds the hash table once, so the build side shows the rows of t2 once.
+				require.Equal(t, "20000.00", rows[i+1][1])
 				hashJoin, build = cost(i), cost(i+1)
 			}
 		}

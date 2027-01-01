@@ -1012,6 +1012,10 @@ func propagateProbeParents(plan base.PhysicalPlan, probeParents []base.PhysicalP
 			newParents = append(newParents, plan)
 			propagateProbeParents(plan.Children()[join.GetInnerChildIdx()], newParents)
 		}
+	case *physicalop.PhysicalHashJoin:
+		build, probe := x.BuildAndProbeChildren()
+		propagateProbeParents(probe, probeParents)
+		propagateProbeParents(build, probeParentsOfBuildSide(x, probeParents))
 	case *physicalop.PhysicalTableReader:
 		propagateProbeParents(x.TablePlan, probeParents)
 	case *physicalop.PhysicalIndexReader:
@@ -1031,6 +1035,32 @@ func propagateProbeParents(plan base.PhysicalPlan, probeParents []base.PhysicalP
 			propagateProbeParents(child, probeParents)
 		}
 	}
+}
+
+// probeParentsOfBuildSide returns the probe parents that execute the build side of a hash join again.
+// A join that builds its hash table once for an index join or for the Applys above it reads its
+// build side once for them, so they are left out and the build side is shown with its own row count.
+func probeParentsOfBuildSide(join *physicalop.PhysicalHashJoin, probeParents []base.PhysicalPlan) []base.PhysicalPlan {
+	n := len(probeParents)
+	if n == 0 {
+		return probeParents
+	}
+	if join.BuildsOnceInIndexJoin() {
+		// The hash table is shared by the batches of the closest index join only.
+		if _, isApply := probeParents[n-1].(*physicalop.PhysicalApply); !isApply {
+			n--
+		}
+	} else if join.CanReuseHashTableUnderApply() {
+		// The executor keeps the hash table as long as the Applys above execute it again. An index join
+		// above them builds a new executor for every batch.
+		for n > 0 {
+			if _, isApply := probeParents[n-1].(*physicalop.PhysicalApply); !isApply {
+				break
+			}
+			n--
+		}
+	}
+	return probeParents[:n:n]
 }
 
 func enableParallelApply(sctx base.PlanContext, plan base.PhysicalPlan) base.PhysicalPlan {
