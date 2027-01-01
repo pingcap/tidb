@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/dxf/importinto"
+	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
@@ -106,7 +107,15 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 	s.tk.MustQuery(sql)
 	s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
 	if kerneltype.IsClassic() {
-		// works even SEM enabled
+		// The suite allows the emulator endpoint; clear that exception to check
+		// the rejection path under SEM.
+		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+		originalAllowedEndpoints := s.tk.MustQuery("select @@global.tidb_cloud_storage_allowed_endpoints").Rows()[0][0]
+		s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = ''")
+		s.T().Cleanup(func() {
+			s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+			s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = ?", originalAllowedEndpoints)
+		})
 		sem.Enable()
 		s.T().Cleanup(func() {
 			sem.Disable()
@@ -114,7 +123,10 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 		s.tk.MustExec("truncate table t")
 		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "test_import_into", Hostname: "localhost"}, nil, nil, nil))
-		s.tk.MustQuery(sql)
+		s.ErrorContains(s.tk.ExecToErr(sql), "storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints")
+		// Route the default GCS client to this test's emulator.
+		s.T().Setenv("STORAGE_EMULATOR_HOST", s.server.URL())
+		s.tk.MustQuery("import into t FROM 'gs://privilege-test/db.tbl.*.csv'")
 		s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
 
 		sem.Disable()
@@ -766,6 +778,48 @@ func (s *mockGCSSuite) TestOtherCharset() {
 	))
 }
 
+func (s *mockGCSSuite) TestBinaryCharset() {
+	s.prepareAndUseDB("load_binary_charset")
+	s.tk.MustExec(`CREATE TABLE t (
+		id INT PRIMARY KEY, img BLOB, sig VARBINARY(8), fixed BINARY(8),
+		bits BIT(16), txt VARCHAR(32)
+		) CHARACTER SET utf8mb4;`)
+
+	for _, tc := range []struct {
+		charset, raw, text, expected string
+	}{
+		{
+			charset: "latin1", raw: "\xa9J\x8f\xe5\xcc\xb1", text: "\xe9",
+			expected: "A94A8FE5CCB1 A94A8FE5CCB1 A94A8FE5CCB10000 FFFE C3A9",
+		},
+		{
+			charset: "gbk", raw: "\x89PNG\x1a", text: "\xd6\xd0\xce\xc4",
+			expected: "89504E471A 89504E471A 89504E471A000000 FFFE E4B8ADE69687",
+		},
+		{
+			charset: "gb18030", raw: "\x81\x30\x81\x30", text: "\x81\x30\x81\x30",
+			expected: "81308130 81308130 8130813000000000 FFFE C280",
+		},
+	} {
+		s.Run(tc.charset, func() {
+			s.tk.MustExec("TRUNCATE TABLE t")
+			s.server.CreateObject(fakestorage.Object{
+				ObjectAttrs: fakestorage.ObjectAttrs{
+					BucketName: "test-load-binary-charset",
+					Name:       tc.charset + ".csv",
+				},
+				Content: []byte(fmt.Sprintf("%s,%s,\xff\xfe,%s,%s,1\n", tc.raw, tc.text, tc.raw, tc.raw)),
+			})
+			sql := fmt.Sprintf(`IMPORT INTO t (img,@text,bits,fixed,sig,id) SET txt=@text
+				FROM 'gs://test-load-binary-charset/%s.csv?endpoint=%s' WITH character_set='%s'`,
+				tc.charset, gcsEndpoint, tc.charset)
+			s.tk.MustQuery(sql)
+			s.tk.MustQuery("SELECT HEX(img), HEX(sig), HEX(fixed), HEX(bits), HEX(txt) FROM t").
+				Check(testkit.Rows(tc.expected))
+		})
+	}
+}
+
 func (s *mockGCSSuite) TestMaxWriteSpeed() {
 	if kerneltype.IsNextGen() {
 		s.T().Skip("we don't need to limit write speed with next-gen")
@@ -919,7 +973,7 @@ func (s *mockGCSSuite) TestColumnsAndUserVars() {
 func (s *mockGCSSuite) checkTaskMetaRedacted(jobID int64) {
 	taskManager, err := storage.GetTaskManager()
 	s.NoError(err)
-	taskKey := importinto.TaskKey(jobID)
+	taskKey := taskkey.ForJob(jobID)
 	ctx := context.Background()
 	ctx = util.WithInternalSourceType(ctx, "taskManager")
 	task, err2 := taskManager.GetTaskByKeyWithHistory(ctx, taskKey)
@@ -1281,6 +1335,57 @@ func (s *mockGCSSuite) TestDiskQuota() {
 	))
 }
 
+func (s *mockGCSSuite) TestDiskQuotaFromSelect() {
+	if kerneltype.IsNextGen() {
+		s.T().Skip("disk quota will cause range overlap, tikv-worker cannot handle it right now")
+	}
+	s.tk.MustExec("DROP DATABASE IF EXISTS load_test_disk_quota_select;")
+	s.tk.MustExec("CREATE DATABASE load_test_disk_quota_select;")
+	s.tk.MustExec("USE load_test_disk_quota_select;")
+	s.tk.MustExec(`CREATE TABLE src(a int, b int)`)
+	s.tk.MustExec(`CREATE TABLE dst(a int, b int)`)
+
+	lineCount := 10000
+	var buf strings.Builder
+	for i := 0; i < lineCount; i += 100 {
+		buf.Reset()
+		for j := range 100 {
+			if j > 0 {
+				buf.WriteByte(',')
+			}
+			fmt.Fprintf(&buf, "(%d,%d)", i+j, i+j)
+		}
+		s.tk.MustExec("INSERT INTO src VALUES " + buf.String())
+	}
+
+	backup := importer.CheckDiskQuotaInterval
+	importer.CheckDiskQuotaInterval = time.Millisecond
+	defer func() {
+		importer.CheckDiskQuotaInterval = backup
+	}()
+
+	for _, failImport := range []bool{true, false} {
+		s.Run(fmt.Sprintf("failImport=%t", failImport), func() {
+			s.tk.MustExec("TRUNCATE TABLE dst")
+			if failImport {
+				testfailpoint.Enable(s.T(),
+					"github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockUnsafeImportAndResetError", "return")
+			}
+
+			// Only successful quota imports should trigger the hook. A final engine
+			// import can still populate dst even if every quota import failed.
+			diskQuotaImported := atomic.NewBool(false)
+			testfailpoint.EnableCall(s.T(), "github.com/pingcap/tidb/pkg/executor/importer/afterDiskQuotaImport", func() {
+				diskQuotaImported.Store(true)
+			})
+
+			s.tk.MustExec("IMPORT INTO dst FROM SELECT * FROM src WITH disk_quota='819B'")
+			s.tk.MustQuery("SELECT count(1) FROM dst").Check(testkit.Rows(strconv.Itoa(lineCount)))
+			s.Equal(!failImport, diskQuotaImported.Load(), "only successful quota imports should trigger the hook")
+		})
+	}
+}
+
 func (s *mockGCSSuite) TestAnalyze() {
 	s.tk.MustExec("DROP DATABASE IF EXISTS load_data;")
 	s.tk.MustExec("CREATE DATABASE load_data;")
@@ -1401,17 +1506,28 @@ func (s *mockGCSSuite) TestImportIntoWithMockDataSize() {
 	setAmplifyFactorFn(2)
 	defer setAmplifyFactorFn(1)
 	s.tk.MustExec("create table t (a int, b int);")
-	checkResourceParamFn := func(thread, maxNode int) {
+	checkResourceParamFn := func(jobID int64, thread, maxNode int) {
+		taskKey := taskkey.ForJob(jobID)
+		taskRows := s.tk.MustQuery(`
+			with global_tasks as (
+				select id, max_node_count from mysql.tidb_global_task where task_key = ?
+				union all
+				select id, max_node_count from mysql.tidb_global_task_history where task_key = ?
+			)
+			select id, max_node_count from global_tasks
+			`, taskKey, taskKey).Rows()
+		require.Len(s.T(), taskRows, 1)
+		taskID := taskRows[0][0].(string)
+		require.Equal(s.T(), fmt.Sprintf("%d", maxNode), taskRows[0][1].(string))
+
 		s.tk.MustQuery(`
-		with
-		all_subtasks as (table mysql.tidb_background_subtask union table mysql.tidb_background_subtask_history order by end_time desc limit 1)
-		select concurrency from all_subtasks
-		`).Check(testkit.Rows(fmt.Sprintf("%d", thread)))
-		s.tk.MustQuery(`
-		with
-		global_tasks as (table mysql.tidb_global_task union table mysql.tidb_global_task_history order by end_time desc limit 1)
-		select max_node_count from global_tasks
-		`).Check(testkit.Rows(fmt.Sprintf("%d", maxNode)))
+			with all_subtasks as (
+				select id, concurrency, end_time from mysql.tidb_background_subtask where task_key = ?
+				union all
+				select id, concurrency, end_time from mysql.tidb_background_subtask_history where task_key = ?
+			)
+			select concurrency from all_subtasks order by end_time desc, id desc limit 1
+			`, taskID, taskID).Check(testkit.Rows(fmt.Sprintf("%d", thread)))
 	}
 	testCases := []struct {
 		tblName    string
@@ -1430,9 +1546,12 @@ func (s *mockGCSSuite) TestImportIntoWithMockDataSize() {
 			s.tk.MustExec("create table import_into." + tc.tblName + " (a int, b int);")
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/importer/amplifyRealSize", fmt.Sprintf("return(%d)", tc.factor))
 			sql := fmt.Sprintf(`IMPORT INTO import_into.%s FROM 'gs://mock-datasize-test/t.csv?endpoint=%s'`, tc.tblName, gcsEndpoint)
-			s.tk.MustQuery(sql)
+			rows := s.tk.MustQuery(sql).Rows()
+			require.Len(t, rows, 1)
+			jobID, err := strconv.ParseInt(rows[0][fmap["JobID"]].(string), 10, 64)
+			require.NoError(t, err)
 			s.tk.MustQuery("SELECT * FROM import_into." + tc.tblName + ";").Check(testkit.Rows("1 1", "2 2"))
-			checkResourceParamFn(tc.threadCnt, tc.maxNodeCnt)
+			checkResourceParamFn(jobID, tc.threadCnt, tc.maxNodeCnt)
 		})
 	}
 
@@ -1441,10 +1560,13 @@ func (s *mockGCSSuite) TestImportIntoWithMockDataSize() {
 		s.tk.MustExec("create table import_into.t_files(a int, b int);")
 		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/importer/amplifyRealSize", fmt.Sprintf("return(%d)", 10*units.GiB))
 		sql := fmt.Sprintf(`IMPORT INTO import_into.t_files FROM 'gs://mock-datasize-test/*.csv?endpoint=%s'`, gcsEndpoint)
-		s.tk.MustQuery(sql)
+		rows := s.tk.MustQuery(sql).Rows()
+		require.Len(t, rows, 1)
+		jobID, err := strconv.ParseInt(rows[0][fmap["JobID"]].(string), 10, 64)
+		require.NoError(t, err)
 		s.tk.MustQuery("SELECT * FROM import_into.t_files;").Sort().Check(testkit.Rows(
 			"1 1", "2 2", "3 3", "4 4", "5 5"))
-		checkResourceParamFn(7, 1)
+		checkResourceParamFn(jobID, 7, 1)
 	})
 }
 

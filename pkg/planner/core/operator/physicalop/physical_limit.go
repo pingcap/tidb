@@ -114,15 +114,18 @@ func (p *PhysicalLimit) MemoryUsage() (sum int64) {
 
 	sum = p.PhysicalSchemaProducer.MemoryUsage() +
 		size.SizeOfUint64*2 + // Offset, Count
-		size.SizeOfInt64 + // PrefixColID
+		size.SizeOfPointer + // PrefixCol
 		size.SizeOfInt // PrefixLen
+	if p.PrefixCol != nil {
+		sum += p.PrefixCol.MemoryUsage()
+	}
 	return
 }
 
 // ExplainInfo implements Plan interface.
 func (p *PhysicalLimit) ExplainInfo() string {
 	ectx := p.SCtx().GetExprCtx().GetEvalCtx()
-	redact := p.SCtx().GetSessionVars().EnableRedactLog
+	redact := p.SCtx().GetSessionVars().PlanRedactLog()
 	buffer := bytes.NewBufferString("")
 	if len(p.GetPartitionBy()) > 0 {
 		buffer = property.ExplainPartitionBy(ectx, buffer, p.GetPartitionBy(), false)

@@ -15,6 +15,7 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	pderr "github.com/tikv/pd/client/errs"
 	"go.uber.org/zap"
 )
 
@@ -73,10 +75,10 @@ func Register(tp config.StoreType, driver kv.Driver) error {
 //
 // The engine should be registered before creating storage.
 func New(path string) (kv.Storage, error) {
-	return newStoreWithRetry(path, util.DefaultMaxRetries)
+	return newStoreWithRetry(context.Background(), path, util.DefaultMaxRetries)
 }
 
-func newStoreWithRetry(path string, maxRetries int) (kv.Storage, error) {
+func newStoreWithRetry(ctx context.Context, path string, maxRetries int) (kv.Storage, error) {
 	storeURL, err := url.Parse(path)
 	if err != nil {
 		return nil, err
@@ -90,7 +92,7 @@ func newStoreWithRetry(path string, maxRetries int) (kv.Storage, error) {
 
 	var s kv.Storage
 	samLogger := logutil.SampleLoggerFactory(30*time.Second, 1, zap.String("path", path))()
-	err = util.RunWithRetry(maxRetries, util.RetryInterval, func() (bool, error) {
+	err = util.RunWithRetryContext(ctx, maxRetries, util.RetryInterval, func() (bool, error) {
 		logutil.BgLogger().Info("new store", zap.String("path", path))
 		s, err = d.Open(path)
 		if err != nil {
@@ -120,11 +122,12 @@ func loadDriver(tp config.StoreType) (kv.Driver, bool) {
 //	Transaction conflict and is retryable (kv.IsTxnRetryableError)
 //	PD is not bootstrapped at the time of request
 //	Keyspace requested does not exist (request prior to PD keyspace pre-split)
+//	Generate timestamp failed because requested TSO server is not leader
 func isNewStoreRetryableError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return kv.IsTxnRetryableError(err) || IsNotBootstrappedError(err) || IsKeyspaceNotExistError(err)
+	return kv.IsTxnRetryableError(err) || IsNotBootstrappedError(err) || IsKeyspaceNotExistError(err) || IsNotTSOLeaderError(err)
 }
 
 // IsNotBootstrappedError returns true if the error is pd not bootstrapped error.
@@ -141,6 +144,24 @@ func IsKeyspaceNotExistError(err error) bool {
 		return false
 	}
 	return strings.Contains(err.Error(), pdpb.ErrorType_ENTRY_NOT_FOUND.String())
+}
+
+// IsNotTSOLeaderError returns true if the error is caused by not a TSO leader.
+func IsNotTSOLeaderError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if !strings.Contains(err.Error(), pderr.NotLeaderErr) {
+		return false
+	}
+	return errors.Find(err, func(inner error) bool {
+		pdErr, ok := inner.(*errors.Error)
+		if !ok {
+			return false
+		}
+		return pdErr.RFCCode() == pderr.ErrClientGetTSO.RFCCode() ||
+			pdErr.RFCCode() == pderr.ErrClientGetLeader.RFCCode()
+	}) != nil
 }
 
 // MustInitStorage initializes the kv.Storage for this instance.
@@ -178,6 +199,12 @@ func mustInitStorage(keyspaceName string) kv.Storage {
 
 // InitStorage initializes the kv.Storage for the given keyspace name.
 func InitStorage(keyspaceName string) (kv.Storage, error) {
+	return InitStorageWithContext(context.Background(), keyspaceName)
+}
+
+// InitStorageWithContext observes cancellation before each attempt to open the
+// keyspace store and during retry backoff. An in-progress driver open runs to completion.
+func InitStorageWithContext(ctx context.Context, keyspaceName string) (kv.Storage, error) {
 	cfg := config.GetGlobalConfig()
 	var fullPath string
 	if keyspaceName == "" {
@@ -185,5 +212,5 @@ func InitStorage(keyspaceName string) (kv.Storage, error) {
 	} else {
 		fullPath = fmt.Sprintf("%s://%s?keyspaceName=%s", cfg.Store, cfg.Path, keyspaceName)
 	}
-	return New(fullPath)
+	return newStoreWithRetry(ctx, fullPath, util.DefaultMaxRetries)
 }

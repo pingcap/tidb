@@ -5,7 +5,9 @@ package stream
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/google/uuid"
@@ -22,6 +26,7 @@ import (
 	"github.com/pingcap/failpoint"
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/log"
+	"github.com/pingcap/tidb/br/pkg/operation"
 	. "github.com/pingcap/tidb/br/pkg/utils/consts"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
@@ -29,13 +34,95 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
-	"golang.org/x/exp/maps"
 )
 
 func requireMigrationsEqual(t *testing.T, miga, migb *backuppb.Migration) {
 	require.NotNil(t, miga)
 	require.NotNil(t, migb)
 	require.Equal(t, hashMigration(miga), hashMigration(migb), "\n%s\n%s", miga, migb)
+}
+
+func testOperationContext(t *testing.T) operation.Context {
+	t.Helper()
+	ctx, err := operation.NewContext("test")
+	require.NoError(t, err)
+	ctx.SetHintField("restore_id", "123")
+	return ctx
+}
+
+type capturedLockWrite struct {
+	path string
+	meta objstore.LockMeta
+}
+
+type lockCaptureStorage struct {
+	storeapi.Storage
+	mu     sync.Mutex
+	writes []capturedLockWrite
+}
+
+func (s *lockCaptureStorage) WriteFile(ctx context.Context, name string, data []byte) error {
+	s.captureLockWrite(name, data)
+	return s.Storage.WriteFile(ctx, name, data)
+}
+
+func (s *lockCaptureStorage) captureLockWrite(name string, data []byte) {
+	if !strings.HasPrefix(name, lockPrefix) && !strings.HasPrefix(name, appendLockPrefix) {
+		return
+	}
+
+	var meta objstore.LockMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return
+	}
+	if meta.OwnerID == "" || meta.LockType == "" || len(meta.TxnID) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writes = append(s.writes, capturedLockWrite{path: name, meta: meta})
+}
+
+func (s *lockCaptureStorage) capturedLockWrites() []capturedLockWrite {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.writes)
+}
+
+func requireCapturedLockMeta(
+	t *testing.T,
+	writes []capturedLockWrite,
+	opCtx operation.Context,
+	resource operation.LockResourceType,
+) capturedLockWrite {
+	t.Helper()
+
+	var matches []capturedLockWrite
+	for _, write := range writes {
+		if write.meta.LockType == string(resource) {
+			matches = append(matches, write)
+		}
+	}
+	require.Len(t, matches, 1)
+
+	meta := matches[0].meta
+	require.Equal(t, opCtx.OperationID, meta.OwnerID)
+	require.Contains(t, meta.Hint, "operation_started_at="+opCtx.StartedAt.Format(time.RFC3339))
+	require.Contains(t, meta.Hint, "restore_id=123")
+	return matches[0]
+}
+
+func requireReadLockPath(t *testing.T, p string) {
+	t.Helper()
+	require.True(t, strings.HasPrefix(p, lockPrefix), p)
+	require.Contains(t, p, ".READ.")
+}
+
+func requireWriteLockPath(t *testing.T, p string, prefix string) {
+	t.Helper()
+	require.True(t, strings.HasPrefix(p, prefix), p)
+	require.True(t, strings.HasSuffix(p, ".WRIT"), p)
 }
 
 type effects struct {
@@ -2523,7 +2610,7 @@ func TestBasicMigration(t *testing.T) {
 	requireMigrationsEqual(t, newBaseE, mg.NewBase)
 
 	efs := effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(efs.Deletions), []string{"foo.log", "bar.log", "00002.log", "00001.meta", "00003.meta", "3.log"})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(efs.Deletions)), []string{"foo.log", "bar.log", "00002.log", "00001.meta", "00003.meta", "3.log"})
 	var meta backuppb.Metadata
 	require.NoError(t, meta.Unmarshal(efs.Edits["00002.meta"]))
 	require.Equal(t, &meta, mt(mtGroup("00001.log", dsp(60, 1024-60))))
@@ -2537,7 +2624,99 @@ func TestBasicMigration(t *testing.T) {
 	requireMigrationsEqual(t, mg.NewBase, mig())
 }
 
+func testMigrationLockOperationMetadata(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name     string
+		run      func(context.Context, MigrationExt) error
+		validate func(*testing.T, []capturedLockWrite, operation.Context)
+	}{
+		{
+			name: "read lock",
+			run: func(ctx context.Context, est MigrationExt) error {
+				lock, err := est.GetReadLock(ctx, "read lock test")
+				if err != nil {
+					return err
+				}
+				lock.UnlockOnCleanUp(ctx)
+				return nil
+			},
+			validate: func(t *testing.T, writes []capturedLockWrite, opCtx operation.Context) {
+				require.Len(t, writes, 1)
+				write := requireCapturedLockMeta(t, writes, opCtx, operation.LockResourceMigrationRead)
+				requireReadLockPath(t, write.path)
+			},
+		},
+		{
+			name: "append migration",
+			run: func(ctx context.Context, est MigrationExt) error {
+				_, err := est.AppendMigration(ctx, mig())
+				return err
+			},
+			validate: func(t *testing.T, writes []capturedLockWrite, opCtx operation.Context) {
+				require.Len(t, writes, 2)
+
+				readWrite := requireCapturedLockMeta(t, writes, opCtx, operation.LockResourceMigrationRead)
+				requireReadLockPath(t, readWrite.path)
+				appendWrite := requireCapturedLockMeta(t, writes, opCtx, operation.LockResourceMigrationAppend)
+				requireWriteLockPath(t, appendWrite.path, appendLockPrefix)
+				require.Equal(t, readWrite.meta.OwnerID, appendWrite.meta.OwnerID)
+			},
+		},
+		{
+			name: "merge and migrate write lock",
+			run: func(ctx context.Context, est MigrationExt) error {
+				result, err := est.MergeAndMigrateTo(ctx, 0)
+				if err != nil {
+					return err
+				}
+				return multierr.Combine(result.Warnings...)
+			},
+			validate: func(t *testing.T, writes []capturedLockWrite, opCtx operation.Context) {
+				require.Len(t, writes, 1)
+				write := requireCapturedLockMeta(t, writes, opCtx, operation.LockResourceMigrationWrite)
+				requireWriteLockPath(t, write.path, lockPrefix)
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			opCtx := testOperationContext(t)
+			capturingStorage := &lockCaptureStorage{Storage: tmp(t)}
+			est := MigrationExtension(capturingStorage).WithOperationContext(opCtx)
+
+			require.NoError(t, c.run(ctx, est))
+
+			writes := capturingStorage.capturedLockWrites()
+			c.validate(t, writes, opCtx)
+		})
+	}
+
+	t.Run("dry run keeps operation context", func(t *testing.T) {
+		opCtx := testOperationContext(t)
+		est := MigrationExtension(tmp(t)).WithOperationContext(opCtx)
+
+		est.DryRun(func(me MigrationExt) {
+			require.Equal(t, opCtx.OperationID, me.operationContext.OperationID)
+			require.Equal(t, opCtx.HintFields(), me.operationContext.HintFields())
+			require.True(t, me.operationContext.StartedAt.Equal(opCtx.StartedAt))
+		})
+	})
+
+	t.Run("missing operation context returns error", func(t *testing.T) {
+		result, err := MigrationExtension(tmp(t)).MergeAndMigrateTo(context.Background(), 0)
+
+		require.Error(t, err)
+		require.ErrorContains(t, err, "operation ID")
+		require.Empty(t, result.Warnings)
+	})
+}
+
 func TestMergeAndMigrateTo(t *testing.T) {
+	t.Run("operation metadata", testMigrationLockOperationMetadata)
+
 	s := tmp(t)
 	dfi := func(o, l uint64) *backuppb.DataFileInfo { return dFile(sp(o, l)) }
 	lN := func(n uint64) string { return fmt.Sprintf("%05d.log", n) }
@@ -2576,14 +2755,15 @@ func TestMergeAndMigrateTo(t *testing.T) {
 			spans(lN(3), 100, sp(0, 42), sp(42, 18), sp(60, 40))),
 	))
 
-	mg := est.MergeAndMigrateTo(ctx, 2, MMOptSkipLockingInTest())
+	mg, err := est.MergeAndMigrateTo(ctx, 2, MMOptSkipLockingInTest())
+	require.NoError(t, err)
 
 	require.Len(t, mg.Source, 2)
 	require.Empty(t, mg.Warnings)
 	requireMigrationsEqual(t, mg.NewBase, mig(mLogDel(mN(1), spans(lN(4), 100, sp(42, 58)))))
 
 	effs := effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(effs.Deletions), []string{lN(2), lN(3), mig1p, mig2p})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(effs.Deletions)), []string{lN(2), lN(3), mig1p, mig2p})
 	require.NoError(t, bs.Commit(ctx))
 
 	migs, err = est.Load(ctx)
@@ -2594,11 +2774,12 @@ func TestMergeAndMigrateTo(t *testing.T) {
 	requireMigrationsEqual(t, &migs.Layers[0].Content, mig3)
 	require.EqualValues(t, migs.Layers[0].SeqNum, 3)
 
-	mg = est.MergeAndMigrateTo(ctx, 3, MMOptSkipLockingInTest())
+	mg, err = est.MergeAndMigrateTo(ctx, 3, MMOptSkipLockingInTest())
+	require.NoError(t, err)
 	require.Empty(t, mg.Warnings)
 	requireMigrationsEqual(t, mg.NewBase, mig())
 	effs = effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(effs.Deletions), []string{mN(1), lN(1), lN(4), mig3p})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(effs.Deletions)), []string{mN(1), lN(1), lN(4), mig3p})
 }
 
 func TestRemoveCompaction(t *testing.T) {
@@ -2651,7 +2832,7 @@ func TestRemoveCompaction(t *testing.T) {
 	))
 
 	ops := effectsOf(bs.ReadOnlyEffects())
-	require.ElementsMatch(t, maps.Keys(ops.Deletions), []string{ap[2], cp[2], ap[3]})
+	require.ElementsMatch(t, slices.Collect(maps.Keys(ops.Deletions)), []string{ap[2], cp[2], ap[3]})
 }
 
 func TestRetry(t *testing.T) {
@@ -2672,12 +2853,14 @@ func TestRetry(t *testing.T) {
 		failpoint.Enable("github.com/pingcap/tidb/pkg/objstore/local_write_file_err", `1*return("this disk remembers nothing")`))
 	ctx := context.Background()
 	est := MigrationExtension(s)
-	mg := est.MergeAndMigrateTo(ctx, 2, MMOptSkipLockingInTest())
+	mg, err := est.MergeAndMigrateTo(ctx, 2, MMOptSkipLockingInTest())
+	require.NoError(t, err)
 	require.Len(t, mg.Warnings, 1)
 	require.ErrorContains(t, mg.Warnings[0], "this disk remembers nothing")
 	requireMigrationsEqual(t, mg.NewBase, mig(mDel(mN(1), lN(1), lN(2))))
 
-	mg = est.MergeAndMigrateTo(ctx, 2, MMOptSkipLockingInTest())
+	mg, err = est.MergeAndMigrateTo(ctx, 2, MMOptSkipLockingInTest())
+	require.NoError(t, err)
 	require.Empty(t, slices.DeleteFunc(mg.Warnings, func(err error) bool {
 		return strings.Contains(err.Error(), "failed to delete file")
 	}))
@@ -2804,8 +2987,6 @@ func TestAppendingMigs(t *testing.T) {
 			asp(fi(80, 85, WriteCF, 72), sp(34, 5)),
 		},
 	}), lN(2))
-	est := MigrationExtension(s)
-
 	cDir := func(n uint64) string { return fmt.Sprintf("%05d/output", n) }
 	aDir := func(n uint64) string { return fmt.Sprintf("%05d/metas", n) }
 	compaction := mCompaction(placeholder(cDir(1)), placeholder(aDir(1)), 15, 66)
@@ -2816,14 +2997,18 @@ func TestAppendingMigs(t *testing.T) {
 	pmig(s, 1, m)
 	pmig(s, 2, mig(del12))
 
-	res := est.MergeAndMigrateTo(ctx, math.MaxInt, MMOptAlwaysRunTruncate(), MMOptAppendPhantomMigration(*mig(mTruncatedTo(65))))
+	est := MigrationExtension(s).WithOperationContext(testOperationContext(t))
+
+	res, err := est.MergeAndMigrateTo(ctx, math.MaxInt, MMOptAlwaysRunTruncate(), MMOptAppendPhantomMigration(*mig(mTruncatedTo(65))))
+	require.NoError(t, err)
 	require.NoError(t, multierr.Combine(res.Warnings...))
 	requireMigrationsEqual(t, res.NewBase, mig(mTruncatedTo(65), compaction, del2))
 	require.FileExists(t, filepath.Join(s.Base(), cDir(1), "monolith"))
 
-	res = est.MergeAndMigrateTo(ctx, math.MaxInt, MMOptInteractiveCheck(func(ctx context.Context, m *backuppb.Migration) bool {
+	res, err = est.MergeAndMigrateTo(ctx, math.MaxInt, MMOptInteractiveCheck(func(ctx context.Context, m *backuppb.Migration) bool {
 		return true
 	}), MMOptAlwaysRunTruncate(), MMOptAppendPhantomMigration(*mig(mTruncatedTo(100))))
+	require.NoError(t, err)
 	require.NoError(t, multierr.Combine(res.Warnings...))
 	requireMigrationsEqual(t, res.NewBase, mig(mTruncatedTo(100)))
 	require.NoFileExists(t, filepath.Join(s.Base(), cDir(1), "monolith"))
@@ -2840,9 +3025,11 @@ func TestUserAbort(t *testing.T) {
 	est := MigrationExtension(s)
 	var res MergeAndMigratedTo
 	effs := est.DryRun(func(me MigrationExt) {
-		res = me.MergeAndMigrateTo(ctx, 1, MMOptSkipLockingInTest(), MMOptInteractiveCheck(func(ctx context.Context, m *backuppb.Migration) bool {
+		var err error
+		res, err = me.MergeAndMigrateTo(ctx, 1, MMOptSkipLockingInTest(), MMOptInteractiveCheck(func(ctx context.Context, m *backuppb.Migration) bool {
 			return false
 		}))
+		require.NoError(t, err)
 	})
 	require.Len(t, res.Warnings, 1)
 	require.ErrorContains(t, res.Warnings[0], "aborted")
@@ -2865,6 +3052,110 @@ func TestCreator(t *testing.T) {
 	mig := NewMigration()
 	require.Contains(t, mig.Creator, "br")
 	require.Equal(t, mig.Version, SupportedMigVersion)
+}
+
+type ingestedSSTReadHook struct {
+	storeapi.Storage
+	beforeRead func(context.Context, string) error
+}
+
+func (s ingestedSSTReadHook) ReadFile(ctx context.Context, name string) ([]byte, error) {
+	if err := s.beforeRead(ctx, name); err != nil {
+		return nil, err
+	}
+	return s.Storage.ReadFile(ctx, name)
+}
+
+func TestIngestedSSTReadOrder(t *testing.T) {
+	s := tmp(t)
+	id := makeID()
+	paths := []string{
+		pef(t, extFullBkup(id, prefix("first")), 1, s),
+		pef(t, extFullBkup(id, prefix("middle")), 2, s),
+		pef(t, extFullBkup(id, prefix("last"), finished(), asIfTS(10)), 3, s),
+	}
+	synctest.Test(t, func(t *testing.T) {
+		// Hold both slots, then let the later segments overtake the first.
+		started := make(chan string, len(paths))
+		first, rest := make(chan struct{}), make(chan struct{})
+		est := MigrationExtension(ingestedSSTReadHook{s, func(_ context.Context, name string) error {
+			started <- name
+			if name == paths[0] {
+				<-first
+			} else {
+				<-rest
+			}
+			return nil
+		}})
+		est.IngestedSSTConcurrency = 2
+		result := MigratedTo{NewBase: NewMigration()}
+		go est.processExtFullBackup(t.Context(), mig(mExtFullBackup(paths...), mTruncatedTo(10)), &result)
+		synctest.Wait()
+		require.Len(t, started, 2)
+		close(rest)
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		require.Empty(t, result.Warnings)
+		require.Equal(t, paths, result.NewBase.IngestedSstPaths)
+	})
+}
+
+func TestCancelIngestedSSTReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := ingestedSSTReadHook{beforeRead: func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		done := make(chan error, 1)
+		go func() {
+			groups := LoadIngestedSSTs(ctx, s, []string{"a", "b", "c"}, 2)
+			done <- groups.TryNext(ctx).Err
+		}()
+		synctest.Wait()
+		cancel()
+		require.ErrorContains(t, <-done, context.Canceled.Error())
+	})
+}
+
+func TestTruncateRetriesIngestedSSTRead(t *testing.T) {
+	ctx := t.Context()
+	s := tmp(t)
+	old := pef(t, extFullBkup(prefix("old"), makeID(), asIfTS(9), finished()), 1, s)
+	keep := pef(t, extFullBkup(prefix("keep"), makeID(), asIfTS(10), finished()), 2, s)
+	require.NoError(t, s.WriteFile(ctx, "old/data.sst", []byte("data")))
+	require.NoError(t, s.WriteFile(ctx, "keep/data.sst", []byte("data")))
+	pmig(s, 1, mig(mExtFullBackup(old, keep), mTruncatedTo(10)))
+
+	// Both objects are valid. Only the first truncate sees a storage outage.
+	unavailable := ingestedSSTReadHook{s, func(_ context.Context, name string) error {
+		if name == keep {
+			return errors.New("temporary storage failure")
+		}
+		return nil
+	}}
+	result, err := MigrationExtension(unavailable).MergeAndMigrateTo(ctx, math.MaxInt, MMOptSkipLockingInTest())
+	require.NoError(t, err)
+	require.Len(t, result.Warnings, 1)
+	require.ErrorContains(t, result.Warnings[0], "temporary storage failure")
+	require.FileExists(t, path.Join(s.Base(), "old/data.sst"))
+
+	// Retry from the persisted BASE after the original migration was removed.
+	est := MigrationExtension(s)
+	loaded, err := est.Load(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{old, keep}, loaded.Base.IngestedSstPaths)
+	result, err = est.MergeAndMigrateTo(ctx, math.MaxInt, MMOptSkipLockingInTest())
+	require.NoError(t, err)
+	require.Empty(t, result.Warnings)
+	loaded, err = est.Load(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), loaded.Base.TruncatedTo)
+	require.Equal(t, []string{keep}, loaded.Base.IngestedSstPaths)
+	require.NoFileExists(t, path.Join(s.Base(), "old/data.sst"))
+	require.FileExists(t, path.Join(s.Base(), "keep/data.sst"))
 }
 
 func TestGroupedExtFullBackup(t *testing.T) {
@@ -2990,5 +3281,61 @@ func TestGroupedExtFullBackup(t *testing.T) {
 				require.NoFileExists(t, path.Join(s.Base(), p.FilesPrefixHint, "monolith"))
 			}
 		})
+	}
+}
+
+func TestMergeMigrationsPreservesIngestedSstPaths(t *testing.T) {
+	m1 := mig(mExtFullBackup("base/a", "base/b"))
+	m2 := mig(mExtFullBackup("layer/c", "layer/d"))
+
+	merged := MergeMigrations(m1, m2)
+
+	require.ElementsMatch(t,
+		[]string{"base/a", "base/b", "layer/c", "layer/d"},
+		merged.IngestedSstPaths,
+	)
+}
+
+func TestMergeAndMigrateToBoundsIngestedSstPathsOverTruncates(t *testing.T) {
+	ctx := context.Background()
+	s := tmp(t)
+	est := MigrationExtension(s)
+
+	placeholder := func(pfx string) {
+		require.NoError(t, s.WriteFile(ctx, path.Join(pfx, "monolith"), []byte("sst")))
+	}
+
+	// Simulate N rounds of: AppendMigration (one finished ingested-SST group at
+	// ascending AsIfTs) followed by truncate advancing TruncatedTo to that same
+	// ts. Each round the previous round's group becomes eligible for cleanup
+	// (Finished=true, GroupTS < TruncatedTo), while the current round's group
+	// stays (GroupTS == TruncatedTo >= TruncatedTo).
+	const rounds = 10
+	prefixOf := func(i int) string { return fmt.Sprintf("ext_backups/%06d", i) }
+
+	for i := 1; i <= rounds; i++ {
+		ts := uint64(i * 10)
+		pfx := prefixOf(i)
+		placeholder(pfx)
+		ingMeta := extFullBkup(prefix(pfx), asIfTS(ts), makeID(), finished())
+		ingMetaPath := pef(t, ingMeta, i, s)
+		pmig(s, uint64(i), mig(mExtFullBackup(ingMetaPath), mTruncatedTo(ts)))
+
+		res, err := est.MergeAndMigrateTo(ctx, math.MaxInt,
+			MMOptSkipLockingInTest(), MMOptAlwaysRunTruncate())
+		require.NoError(t, err)
+		require.NoError(t, multierr.Combine(res.Warnings...),
+			"round %d warnings: %v", i, res.Warnings)
+
+		require.LessOrEqualf(t, len(res.NewBase.IngestedSstPaths), 1,
+			"round %d: expected at most 1 surviving IngestedSstPath, got %d (%v)",
+			i, len(res.NewBase.IngestedSstPaths), res.NewBase.IngestedSstPaths)
+
+		if i > 1 {
+			require.NoFileExistsf(t,
+				path.Join(s.Base(), prefixOf(i-1), "monolith"),
+				"round %d: previous round's ext_backups directory should have been cleaned",
+				i)
+		}
 	}
 }

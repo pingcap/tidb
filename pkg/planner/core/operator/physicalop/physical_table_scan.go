@@ -44,9 +44,11 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/telemetry"
 	"github.com/pingcap/tidb/pkg/types"
+	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/ranger"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/size"
 	sliceutil "github.com/pingcap/tidb/pkg/util/slice"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
@@ -80,6 +82,45 @@ func buildInvertedIndexExtra(indexInfo *model.IndexInfo) *ColumnarIndexExtra {
 	}
 }
 
+func buildFullTextIndexExtra(ctx expression.EvalContext, path *util.AccessPath, handleConds []expression.Expression) *ColumnarIndexExtra {
+	// Logical TopN resolution records only a candidate bound. A handle range
+	// can consume the last TableFilter during stats derivation, but is not
+	// necessarily evaluated inside the inverted engine before its TopK.
+	canPushTopK := len(path.TableFilters) == 0
+	for _, cond := range handleConds {
+		if !slices.ContainsFunc(path.AccessConds, func(access expression.Expression) bool {
+			return access.Equal(ctx, cond)
+		}) {
+			canPushTopK = false
+			break
+		}
+	}
+	queryInfo := tidbutil.ProtoV1Clone(path.FTSQueryInfo)
+	if !canPushTopK {
+		unlimited := ^uint32(0)
+		queryInfo.TopK = &unlimited
+	}
+	return &ColumnarIndexExtra{
+		IndexInfo: path.Index,
+		QueryInfo: &tipb.ColumnarIndexInfo{
+			IndexType: tipb.ColumnarIndexType_TypeFulltext,
+			Index: &tipb.ColumnarIndexInfo_FtsQueryInfo{
+				FtsQueryInfo: queryInfo,
+			},
+		},
+	}
+}
+
+// HasFullTextIndexPushDown reports whether the scan executes a full-text index query.
+func (p *PhysicalTableScan) HasFullTextIndexPushDown() bool {
+	for _, idx := range p.UsedColumnarIndexes {
+		if idx.QueryInfo != nil && idx.QueryInfo.IndexType == tipb.ColumnarIndexType_TypeFulltext {
+			return true
+		}
+	}
+	return false
+}
+
 // PhysicalTableScan represents a table scan plan.
 type PhysicalTableScan struct {
 	PhysicalSchemaProducer
@@ -91,6 +132,8 @@ type PhysicalTableScan struct {
 	// that are pushed down to table scan from selection by late materialization.
 	LateMaterializationFilterCondition []expression.Expression
 	LateMaterializationSelectivity     float64
+	// ForcedLateMaterializationFilterColumnIDs records the columns specified by TIFLASH_LM_FILTER hints.
+	ForcedLateMaterializationFilterColumnIDs []int64
 
 	Table   *model.TableInfo    `plan-cache-clone:"shallow"`
 	Columns []*model.ColumnInfo `plan-cache-clone:"shallow"`
@@ -118,6 +161,11 @@ type PhysicalTableScan struct {
 	// KeepOrder is true, if sort data by scanning pkcol,
 	KeepOrder bool
 	Desc      bool
+	// SkipScan asks TiKV to skip repeated leading common-handle prefixes.
+	SkipScan                  bool
+	SkipScanPrefixColumnCount int
+	// SkipScanHinted marks the selected index of an explicit Skip Scan request.
+	SkipScanHinted bool
 	// ByItems only for partition table with orderBy + pushedLimit
 	ByItems []*util.ByItems
 
@@ -159,42 +207,55 @@ const emptyPhysicalTableScanSize = int64(unsafe.Sizeof(PhysicalTableScan{}))
 func GetPhysicalScan4LogicalTableScan(s *logicalop.LogicalTableScan, schema *expression.Schema, stats *property.StatsInfo) *PhysicalTableScan {
 	ds := s.Source
 	ts := PhysicalTableScan{
-		Table:           ds.TableInfo,
-		Columns:         ds.Columns,
-		TableAsName:     ds.TableAsName,
-		DBName:          ds.DBName,
-		isPartition:     ds.PartitionDefIdx != nil,
-		PhysicalTableID: ds.PhysicalTableID,
-		Ranges:          s.Ranges,
-		AccessCondition: s.AccessConds,
-		TblCols:         ds.TblCols,
-		TblColHists:     ds.TblColHists,
+		Table:                                    ds.TableInfo,
+		Columns:                                  ds.Columns,
+		TableAsName:                              ds.TableAsName,
+		DBName:                                   ds.DBName,
+		isPartition:                              ds.PartitionDefIdx != nil,
+		PhysicalTableID:                          ds.PhysicalTableID,
+		Ranges:                                   s.Ranges,
+		AccessCondition:                          s.AccessConds,
+		TblCols:                                  ds.TblCols,
+		TblColHists:                              ds.TblColHists,
+		ForcedLateMaterializationFilterColumnIDs: slices.Clone(ds.TiFlashLMFilterColumnIDs),
 	}.Init(s.SCtx(), s.QueryBlockOffset())
 	ts.SetStats(stats)
 	ts.SetSchema(schema.Clone())
+	if ds.FTSQueryInfo() != nil {
+		ts.UsedColumnarIndexes = append(ts.UsedColumnarIndexes, buildFullTextIndexExtra(ds.SCtx().GetExprCtx().GetEvalCtx(), ds.PossibleAccessPaths[0], s.AccessConds))
+	}
 	return ts
 }
 
 // GetOriginalPhysicalTableScan is to get PhysicalTableScan
-func GetOriginalPhysicalTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, isMatchProp bool) (*PhysicalTableScan, float64) {
+func GetOriginalPhysicalTableScan(ds *logicalop.DataSource, prop *property.PhysicalProperty, path *util.AccessPath, isMatchProp bool) (*PhysicalTableScan, float64, error) {
 	ts := PhysicalTableScan{
-		Table:           ds.TableInfo,
-		Columns:         slices.Clone(ds.Columns),
-		TableAsName:     ds.TableAsName,
-		DBName:          ds.DBName,
-		isPartition:     ds.PartitionDefIdx != nil,
-		PhysicalTableID: ds.PhysicalTableID,
-		Ranges:          path.Ranges,
-		AccessCondition: path.AccessConds,
-		StoreType:       path.StoreType,
-		HandleCols:      ds.HandleCols,
-		TblCols:         ds.TblCols,
-		TblColHists:     ds.TblColHists,
-		constColsByCond: path.ConstCols,
-		Prop:            prop,
-		FilterCondition: slices.Clone(path.TableFilters),
+		Table:                                    ds.TableInfo,
+		Columns:                                  slices.Clone(ds.Columns),
+		TableAsName:                              ds.TableAsName,
+		DBName:                                   ds.DBName,
+		isPartition:                              ds.PartitionDefIdx != nil,
+		PhysicalTableID:                          ds.PhysicalTableID,
+		Ranges:                                   path.Ranges,
+		AccessCondition:                          path.AccessConds,
+		StoreType:                                path.StoreType,
+		HandleCols:                               ds.HandleCols,
+		TblCols:                                  ds.TblCols,
+		TblColHists:                              ds.TblColHists,
+		constColsByCond:                          path.ConstCols,
+		Prop:                                     prop,
+		FilterCondition:                          slices.Clone(path.TableFilters),
+		ForcedLateMaterializationFilterColumnIDs: slices.Clone(ds.TiFlashLMFilterColumnIDs),
 	}.Init(ds.SCtx(), ds.QueryBlockOffset())
 	ts.SetSchema(ds.Schema().Clone())
+	if path.FTSQueryInfo != nil {
+		handle, err := ds.BuildHandleRanges()
+		if err != nil {
+			return nil, 0, err
+		}
+		ts.Ranges = handle.Ranges
+		ts.AccessCondition = handle.AccessConds
+	}
 	rowCount := path.CountAfterAccess
 	origRowCount := ds.StatsInfo().RowCount
 	// Add an arbitrary tolerance factor to account for comparison with floating point
@@ -218,7 +279,10 @@ func GetOriginalPhysicalTableScan(ds *logicalop.DataSource, prop *property.Physi
 		ts.Desc = prop.SortItems[0].Desc
 		ts.KeepOrder = true
 	}
-	return ts, rowCount
+	if path.FTSQueryInfo != nil {
+		ts.UsedColumnarIndexes = append(ts.UsedColumnarIndexes, buildFullTextIndexExtra(ds.SCtx().GetExprCtx().GetEvalCtx(), path, ts.AccessCondition))
+	}
+	return ts, rowCount, nil
 }
 
 // Init initializes PhysicalTableScan.
@@ -279,6 +343,8 @@ func (p *PhysicalTableScan) Clone(newCtx base.PlanContext) (base.PhysicalPlan, e
 	clonedScan.AccessCondition = util.CloneExprs(p.AccessCondition)
 	clonedScan.FilterCondition = util.CloneExprs(p.FilterCondition)
 	clonedScan.LateMaterializationFilterCondition = util.CloneExprs(p.LateMaterializationFilterCondition)
+	clonedScan.ForcedLateMaterializationFilterColumnIDs = slices.Clone(p.ForcedLateMaterializationFilterColumnIDs)
+	clonedScan.PlanPartInfo = p.PlanPartInfo.Clone()
 	if p.Table != nil {
 		clonedScan.Table = p.Table.Clone()
 	}
@@ -352,6 +418,7 @@ func (p *PhysicalTableScan) MemoryUsage() (sum int64) {
 	for _, cond := range p.LateMaterializationFilterCondition {
 		sum += cond.MemoryUsage()
 	}
+	sum += int64(cap(p.ForcedLateMaterializationFilterColumnIDs)) * size.SizeOfInt64
 	for _, rang := range p.Ranges {
 		sum += rang.MemUsage()
 	}
@@ -385,7 +452,14 @@ func (p *PhysicalTableScan) ResolveCorrelatedColumns() ([]*ranger.Range, error) 
 		p.Ranges = res.Ranges
 	} else {
 		var err error
-		pkTP := p.Table.GetPkColInfo().FieldType
+		handleColInfo := model.NewExtraHandleColInfo()
+		if p.Table.PKIsHandle {
+			handleColInfo = p.Table.GetPkColInfo()
+			if handleColInfo == nil {
+				return nil, errors.New("primary-key handle column is missing")
+			}
+		}
+		pkTP := handleColInfo.FieldType
 		// All of access conditions must be used to build ranges, so we don't limit range memory usage.
 		p.Ranges, _, _, err = ranger.BuildTableRange(access, ctx.GetRangerCtx(), &pkTP, 0)
 		if err != nil {
@@ -434,7 +508,7 @@ func (p *PhysicalTableScan) OperatorInfo(normalized bool) string {
 	}
 
 	ectx := p.SCtx().GetExprCtx().GetEvalCtx()
-	redact := p.SCtx().GetSessionVars().EnableRedactLog
+	redactMode := p.SCtx().GetSessionVars().PlanRedactLog()
 	var buffer strings.Builder
 	if len(p.RangeInfo) > 0 {
 		if !normalized {
@@ -453,7 +527,7 @@ func (p *PhysicalTableScan) OperatorInfo(normalized bool) string {
 				if i != 0 {
 					buffer.WriteString(" ")
 				}
-				buffer.WriteString(AccessCondition.StringWithCtx(ectx, redact))
+				buffer.WriteString(AccessCondition.StringWithCtx(ectx, redactMode))
 			}
 			buffer.WriteString("], ")
 		}
@@ -463,7 +537,7 @@ func (p *PhysicalTableScan) OperatorInfo(normalized bool) string {
 		} else if !p.IsFullScan() {
 			buffer.WriteString("range:")
 			for _, idxRange := range p.Ranges {
-				buffer.WriteString(idxRange.Redact(redact))
+				buffer.WriteString(idxRange.Redact(redactMode))
 				buffer.WriteString(", ")
 			}
 		}
@@ -483,6 +557,10 @@ func (p *PhysicalTableScan) OperatorInfo(normalized bool) string {
 	buffer.WriteString(strconv.FormatBool(p.KeepOrder))
 	if p.Desc {
 		buffer.WriteString(", desc")
+	}
+	if p.SkipScan {
+		buffer.WriteString(", skip scan:true, prefix column count:")
+		buffer.WriteString(strconv.Itoa(p.SkipScanPrefixColumnCount))
 	}
 	if !normalized {
 		if p.UsedStatsInfo != nil {
@@ -508,58 +586,222 @@ func (p *PhysicalTableScan) OperatorInfo(normalized bool) string {
 			buffer.WriteString(runtimeFilter.ExplainInfo(false, ectx))
 		}
 	}
-	if len(p.UsedColumnarIndexes) > 0 {
-		annIndexes := make([]string, 0, len(p.UsedColumnarIndexes))
-		invertedIndexes := make([]string, 0, len(p.UsedColumnarIndexes))
-		for _, idx := range p.UsedColumnarIndexes {
-			if idx == nil {
-				continue
-			}
-			if idx.QueryInfo != nil && idx.QueryInfo.IndexType == tipb.ColumnarIndexType_TypeVector {
-				annIndexBuffer := bytes.NewBuffer(make([]byte, 0, 256))
-				annIndexBuffer.WriteString(idx.QueryInfo.GetAnnQueryInfo().GetDistanceMetric().String())
-				annIndexBuffer.WriteString("(")
-				annIndexBuffer.WriteString(idx.QueryInfo.GetAnnQueryInfo().GetColumnName())
-				annIndexBuffer.WriteString("..")
-				if normalized {
-					annIndexBuffer.WriteString("[?]")
-				} else {
-					v, _, err := types.ZeroCopyDeserializeVectorFloat32(idx.QueryInfo.GetAnnQueryInfo().RefVecF32)
-					if err != nil {
-						annIndexBuffer.WriteString("[?]")
-					} else {
-						annIndexBuffer.WriteString(v.TruncatedString())
-					}
-				}
-				annIndexBuffer.WriteString(", limit:")
-				if normalized {
-					annIndexBuffer.WriteString("?")
-				} else {
-					fmt.Fprint(annIndexBuffer, idx.QueryInfo.GetAnnQueryInfo().TopK)
-				}
-				annIndexBuffer.WriteString(")")
-
-				if idx.QueryInfo.GetAnnQueryInfo().GetEnableDistanceProj() {
-					annIndexBuffer.WriteString("->")
-					cols := p.Schema().Columns
-					annIndexBuffer.WriteString(cols[len(cols)-1].ExplainInfo(ectx))
-				}
-				annIndexes = append(annIndexes, annIndexBuffer.String())
-			} else if idx.QueryInfo.IndexType == tipb.ColumnarIndexType_TypeInverted && idx.QueryInfo != nil {
-				invertedIndexes = append(invertedIndexes, idx.IndexInfo.Name.L)
-			}
-		}
-		if len(annIndexes) > 0 {
-			buffer.WriteString(", annIndex:")
-			buffer.WriteString(strings.Join(annIndexes, ", "))
-		}
-		if len(invertedIndexes) > 0 {
-			buffer.WriteString(", invertedindex:")
-			buffer.WriteString(strings.Join(invertedIndexes, ", "))
-		}
+	if columnarIndexes := p.explainColumnarIndexes(normalized, redactMode, ectx); columnarIndexes != "" {
+		buffer.WriteString(columnarIndexes)
 	}
 
 	return buffer.String()
+}
+
+func (p *PhysicalTableScan) explainColumnarIndexes(normalized bool, redactMode string, ectx expression.EvalContext) string {
+	if len(p.UsedColumnarIndexes) == 0 {
+		return ""
+	}
+
+	annIndexes := make([]string, 0, len(p.UsedColumnarIndexes))
+	invertedIndexes := make([]string, 0, len(p.UsedColumnarIndexes))
+	ftsIndexes := make([]string, 0, len(p.UsedColumnarIndexes))
+	for _, idx := range p.UsedColumnarIndexes {
+		if idx == nil || idx.QueryInfo == nil {
+			continue
+		}
+
+		switch idx.QueryInfo.IndexType {
+		case tipb.ColumnarIndexType_TypeVector:
+			annIndexes = append(annIndexes, p.explainANNIndex(idx, normalized, ectx))
+		case tipb.ColumnarIndexType_TypeInverted:
+			invertedIndexes = append(invertedIndexes, idx.IndexInfo.Name.L)
+		case tipb.ColumnarIndexType_TypeFulltext:
+			if ftsIndex := p.explainFullTextIndex(idx, normalized, redactMode, ectx); ftsIndex != "" {
+				ftsIndexes = append(ftsIndexes, ftsIndex)
+			}
+		}
+	}
+
+	buffer := &strings.Builder{}
+	if len(annIndexes) > 0 {
+		buffer.WriteString(", annIndex:")
+		buffer.WriteString(strings.Join(annIndexes, ", "))
+	}
+	if len(invertedIndexes) > 0 {
+		buffer.WriteString(", invertedindex:")
+		buffer.WriteString(strings.Join(invertedIndexes, ", "))
+	}
+	if len(ftsIndexes) > 0 {
+		buffer.WriteString(", ftsIndex:")
+		buffer.WriteString(strings.Join(ftsIndexes, ", "))
+	}
+	return buffer.String()
+}
+
+func (p *PhysicalTableScan) explainANNIndex(idx *ColumnarIndexExtra, normalized bool, ectx expression.EvalContext) string {
+	annQueryInfo := idx.QueryInfo.GetAnnQueryInfo()
+	annIndexBuffer := bytes.NewBuffer(make([]byte, 0, 256))
+	annIndexBuffer.WriteString(annQueryInfo.GetDistanceMetric().String())
+	annIndexBuffer.WriteString("(")
+	annIndexBuffer.WriteString(annQueryInfo.GetColumnName())
+	annIndexBuffer.WriteString("..")
+	if normalized {
+		annIndexBuffer.WriteString("[?]")
+	} else {
+		v, _, err := types.ZeroCopyDeserializeVectorFloat32(annQueryInfo.RefVecF32)
+		if err != nil {
+			annIndexBuffer.WriteString("[?]")
+		} else {
+			annIndexBuffer.WriteString(v.TruncatedString())
+		}
+	}
+	annIndexBuffer.WriteString(", limit:")
+	if normalized {
+		annIndexBuffer.WriteString("?")
+	} else {
+		fmt.Fprint(annIndexBuffer, annQueryInfo.TopK)
+	}
+	annIndexBuffer.WriteString(")")
+
+	if annQueryInfo.GetEnableDistanceProj() {
+		annIndexBuffer.WriteString("->")
+		cols := p.Schema().Columns
+		annIndexBuffer.WriteString(cols[len(cols)-1].ExplainInfo(ectx))
+	}
+	return annIndexBuffer.String()
+}
+
+func (p *PhysicalTableScan) explainFullTextIndex(idx *ColumnarIndexExtra, normalized bool, redactMode string, ectx expression.EvalContext) string {
+	ftsQueryInfo := idx.QueryInfo.GetFtsQueryInfo()
+	if ftsQueryInfo == nil {
+		return ""
+	}
+
+	queryText := ftsQueryInfo.QueryText
+	columnNames := ftsQueryInfo.ColumnNames
+	compoundMatchExpr := false
+	if len(ftsQueryInfo.MatchExpr) > 0 {
+		if clause, err := expression.DecodeFTSQueryClause(ftsQueryInfo.MatchExpr[0]); err == nil && clause.Query != nil && len(clause.Fields) > 0 {
+			queryText = fmt.Sprint(clause.Query)
+			columnNames = make([]string, 0, len(clause.Fields))
+			for _, field := range clause.Fields {
+				columnNames = append(columnNames, ftsExplainColumnName(p, field.ColID))
+			}
+		} else {
+			queryText = formatFTSMatchExprForExplain(p, ftsQueryInfo.MatchExpr[0], normalized, redactMode)
+			columnNames = nil
+			compoundMatchExpr = true
+		}
+	}
+
+	ftsIndexBuffer := &strings.Builder{}
+	ftsIndexBuffer.Grow(128)
+	if ftsQueryInfo.TopK != nil && *ftsQueryInfo.TopK < ^uint32(0) {
+		ftsIndexBuffer.WriteString("top")
+		if normalized {
+			ftsIndexBuffer.WriteString("K")
+		} else {
+			fmt.Fprint(ftsIndexBuffer, *ftsQueryInfo.TopK)
+		}
+		ftsIndexBuffer.WriteString(" ")
+	}
+	if normalized && !compoundMatchExpr {
+		ftsIndexBuffer.WriteString("?")
+	} else {
+		if compoundMatchExpr {
+			ftsIndexBuffer.WriteString(queryText)
+		} else {
+			redact.WriteRedact(ftsIndexBuffer, queryText, redactMode)
+		}
+	}
+	if len(columnNames) > 0 {
+		ftsIndexBuffer.WriteString(" IN ")
+		ftsIndexBuffer.WriteString(strings.Join(columnNames, ", "))
+	}
+	cols := p.Schema().Columns
+	if len(cols) > 0 && ftsQueryInfo.QueryType == tipb.FTSQueryType_FTSQueryTypeWithScore &&
+		cols[len(cols)-1].ID == model.VirtualColFTSScoreID {
+		ftsIndexBuffer.WriteString("->")
+		ftsIndexBuffer.WriteString(cols[len(cols)-1].ExplainInfo(ectx))
+	}
+	return ftsIndexBuffer.String()
+}
+
+func formatFTSMatchExprForExplain(p *PhysicalTableScan, expr tipb.Expr, normalized bool, redactMode string) string {
+	var result string
+	switch expr.Sig {
+	case tipb.ScalarFuncSig_FTSMatchWord, tipb.ScalarFuncSig_FTSMatchPrefix:
+		clause, err := expression.DecodeFTSQueryClause(expr)
+		if err != nil {
+			return "<invalid>"
+		}
+		query := fmt.Sprint(clause.Query)
+		if normalized {
+			query = "?"
+		} else {
+			var buffer strings.Builder
+			redact.WriteRedact(&buffer, query, redactMode)
+			query = buffer.String()
+		}
+		fields := make([]string, 0, len(clause.Fields))
+		for _, field := range clause.Fields {
+			fields = append(fields, ftsExplainColumnName(p, field.ColID))
+		}
+		result = query
+		if len(fields) > 0 {
+			result += " IN " + strings.Join(fields, ", ")
+		}
+	case tipb.ScalarFuncSig_LogicalAnd, tipb.ScalarFuncSig_LogicalOr:
+		operator := " AND "
+		if expr.Sig == tipb.ScalarFuncSig_LogicalOr {
+			operator = " OR "
+		}
+		children := make([]string, 0, len(expr.Children))
+		for _, child := range expr.Children {
+			children = append(children, formatFTSMatchExprForExplain(p, *child, normalized, redactMode))
+		}
+		result = "(" + strings.Join(children, operator) + ")"
+	case tipb.ScalarFuncSig_UnaryNotInt, tipb.ScalarFuncSig_UnaryNotReal:
+		if len(expr.Children) != 1 {
+			return "NOT(<invalid>)"
+		}
+		result = "NOT(" + formatFTSMatchExprForExplain(p, *expr.Children[0], normalized, redactMode) + ")"
+	default:
+		return "<unsupported>"
+	}
+	if metadata, err := expression.DecodeFTSQueryClause(expr); err == nil &&
+		metadata.ScoreMode == expression.FtsScoreModeFilter {
+		result = "filter(" + result + ")"
+	}
+	return result
+}
+
+func ftsExplainColumnName(p *PhysicalTableScan, columnID int64) string {
+	columnName := fmt.Sprintf("Column#%d", columnID)
+	for i, columnInfo := range p.Columns {
+		if columnInfo.ID != columnID {
+			continue
+		}
+		if i < len(p.Schema().Columns) && p.Schema().Columns[i].OrigName != "" {
+			return p.Schema().Columns[i].OrigName
+		}
+		return columnInfo.Name.O
+	}
+	if p.Table == nil {
+		return columnName
+	}
+	for _, columnInfo := range p.Table.Columns {
+		if columnInfo.ID != columnID {
+			continue
+		}
+		tableName := p.Table.Name.O
+		nameParts := make([]string, 0, 3)
+		if p.DBName.O != "" {
+			nameParts = append(nameParts, p.DBName.O)
+		}
+		if tableName != "" {
+			nameParts = append(nameParts, tableName)
+		}
+		nameParts = append(nameParts, columnInfo.Name.O)
+		return strings.Join(nameParts, ".")
+	}
+	return columnName
 }
 
 func (p *PhysicalTableScan) haveCorCol() bool {
@@ -688,6 +930,9 @@ func (p *PhysicalTableScan) ToPB(ctx *base.BuildPBContext, storeType kv.StoreTyp
 	}
 	tsExec := tables.BuildTableScanFromInfos(p.Table, p.Columns, p.StoreType == kv.TiFlash)
 	tsExec.Desc = p.Desc
+	if storeType == kv.TiKV && p.SkipScan {
+		tsExec.SkipScan = &tipb.SkipScan{PrefixColumnCount: uint32(p.SkipScanPrefixColumnCount)}
+	}
 	keepOrder := p.KeepOrder
 	tsExec.KeepOrder = &keepOrder
 	tsExec.IsFastScan = &(ctx.TiFlashFastScan)
@@ -774,14 +1019,15 @@ func (p *PhysicalTableScan) partitionTableScanToPBForFlash(ctx *base.BuildPBCont
 func BuildIndexMergeTableScan(ds *logicalop.DataSource, tableFilters []expression.Expression,
 	totalRowCount float64, matchProp bool) (base.PhysicalPlan, []expression.Expression, bool, error) {
 	ts := PhysicalTableScan{
-		Table:           ds.TableInfo,
-		Columns:         slices.Clone(ds.Columns),
-		TableAsName:     ds.TableAsName,
-		DBName:          ds.DBName,
-		PhysicalTableID: ds.PhysicalTableID,
-		HandleCols:      ds.HandleCols,
-		TblCols:         ds.TblCols,
-		TblColHists:     ds.TblColHists,
+		Table:                                    ds.TableInfo,
+		Columns:                                  slices.Clone(ds.Columns),
+		TableAsName:                              ds.TableAsName,
+		DBName:                                   ds.DBName,
+		PhysicalTableID:                          ds.PhysicalTableID,
+		HandleCols:                               ds.HandleCols,
+		TblCols:                                  ds.TblCols,
+		TblColHists:                              ds.TblColHists,
+		ForcedLateMaterializationFilterColumnIDs: slices.Clone(ds.TiFlashLMFilterColumnIDs),
 	}.Init(ds.SCtx(), ds.QueryBlockOffset())
 	ts.SetIsPartition(ds.PartitionDefIdx != nil)
 	ts.SetSchema(ds.Schema().Clone())
@@ -798,10 +1044,12 @@ func BuildIndexMergeTableScan(ds *logicalop.DataSource, tableFilters []expressio
 		ts.StatsInfo().StatsVersion = statistics.PseudoVersion
 	}
 	var currentTopPlan base.PhysicalPlan = ts
+	// remainingFilters can't be pushed to TiKV. The caller evaluates them above the IndexMergeReader.
+	var remainingFilters []expression.Expression
 	if len(tableFilters) > 0 {
-		pushedFilters, remainingFilters := extractFiltersForIndexMerge(util.GetPushDownCtx(ds.SCtx()), tableFilters)
-		pushedFilters1, remainingFilters1 := SplitSelCondsWithVirtualColumn(pushedFilters)
-		pushedFilters = pushedFilters1
+		var pushedFilters, remainingFilters1 []expression.Expression
+		pushedFilters, remainingFilters = extractFiltersForIndexMerge(util.GetPushDownCtx(ds.SCtx()), tableFilters)
+		pushedFilters, remainingFilters1 = SplitSelCondsWithVirtualColumn(pushedFilters)
 		remainingFilters = append(remainingFilters, remainingFilters1...)
 		if len(pushedFilters) != 0 {
 			selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, pushedFilters, nil)
@@ -813,13 +1061,10 @@ func BuildIndexMergeTableScan(ds *logicalop.DataSource, tableFilters []expressio
 			sel.SetChildren(ts)
 			currentTopPlan = sel
 		}
-		if len(remainingFilters) > 0 {
-			return currentTopPlan, remainingFilters, false, nil
-		}
 	}
 	// If we don't need to use ordered scan, we don't need do the following codes for adding new columns.
 	if !matchProp {
-		return currentTopPlan, nil, false, nil
+		return currentTopPlan, remainingFilters, false, nil
 	}
 
 	// Add the row handle into the schema.
@@ -886,7 +1131,7 @@ func BuildIndexMergeTableScan(ds *logicalop.DataSource, tableFilters []expressio
 		ts.SetSchema(tmpSchema)
 		columnAdded = columnAdded || newColAdded
 	}
-	return currentTopPlan, nil, columnAdded, nil
+	return currentTopPlan, remainingFilters, columnAdded, nil
 }
 
 // extractFiltersForIndexMerge returns:

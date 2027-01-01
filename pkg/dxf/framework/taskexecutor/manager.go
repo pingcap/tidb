@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/dxf/framework/dxfmetric"
+	"github.com/pingcap/tidb/pkg/dxf/framework/dxfutil"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
@@ -218,9 +219,15 @@ func (m *Manager) handleExecutableTasks(taskInfos []*storage.TaskExecInfo) {
 	for _, task := range taskInfos {
 		canAlloc, tasksNeedFree := m.slotManager.canAlloc(task.TaskBase)
 		if len(tasksNeedFree) > 0 {
-			m.cancelTaskExecutors(tasksNeedFree)
-			m.logger.Info("need to preempt tasks of low ranking", zap.Stringer("task", task.TaskBase),
-				zap.Stringers("preemptedTasks", tasksNeedFree))
+			if m.drainNonPreemptible(tasksNeedFree) {
+				m.sampleLogger.Info("wait for non-preemptible tasks of low ranking to finish current subtask",
+					zap.Stringer("task", task.TaskBase),
+					zap.Stringers("tasksNeedFree", tasksNeedFree))
+			} else {
+				m.cancelTaskExecutors(tasksNeedFree)
+				m.logger.Info("need to preempt tasks of low ranking", zap.Stringer("task", task.TaskBase),
+					zap.Stringers("preemptedTasks", tasksNeedFree))
+			}
 			// do not handle the tasks with low ranking if current task is waiting
 			// other tasks to free slots to make sure the order of running.
 			break
@@ -305,6 +312,26 @@ func (m *Manager) cancelTaskExecutors(tasks []*proto.TaskBase) {
 	}
 }
 
+// drainNonPreemptible asks any non-preemptible task executors in tasks to exit
+// after finishing their current subtask and reports whether tasks contains any
+// non-preemptible task. Preemptible tasks in tasks are left running while
+// waiting and will be preempted once only preemptible tasks remain.
+func (m *Manager) drainNonPreemptible(tasks []*proto.TaskBase) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	hasNonPreemptible := false
+	for _, task := range tasks {
+		if !task.ExtraParams.NonPreemptible {
+			continue
+		}
+		hasNonPreemptible = true
+		if executor, ok := m.mu.taskExecutors[task.ID]; ok {
+			executor.Drain()
+		}
+	}
+	return hasNonPreemptible
+}
+
 // startTaskExecutor handles a runnable task.
 func (m *Manager) startTaskExecutor(taskBase *proto.TaskBase) (executorStarted bool) {
 	// TODO: remove it when we can create task executor with task base.
@@ -314,6 +341,7 @@ func (m *Manager) startTaskExecutor(taskBase *proto.TaskBase) (executorStarted b
 			zap.String("task-key", taskBase.Key), zap.Error(err))
 		return false
 	}
+
 	if !m.slotManager.alloc(&task.TaskBase) {
 		m.logger.Info("alloc slots failed, maybe other task executor alloc more slots at runtime",
 			zap.Int64("task-id", taskBase.ID), zap.String("task-key", taskBase.Key),
@@ -328,22 +356,32 @@ func (m *Manager) startTaskExecutor(taskBase *proto.TaskBase) (executorStarted b
 		}
 	}()
 
+	holderID := dxfutil.GenHolderID("executor", task.ID)
+	taskRuntime, releaseFn, err := dxfutil.AcquireTaskRuntime(m.taskTable, task.Keyspace, holderID)
+	if err != nil {
+		m.logger.Warn("acquire task runtime failed", zap.Int64("task-id", taskBase.ID),
+			zap.String("task-key", taskBase.Key), zap.Error(err))
+		return false
+	}
+
 	factory := GetTaskExecutorFactory(task.Type)
 	if factory == nil {
 		err := errors.Errorf("task type %s not found", task.Type)
 		m.failSubtask(err, task.ID, nil)
+		releaseFn()
 		return false
 	}
 	executor := factory(m.ctx, task, Param{
-		taskTable: m.taskTable,
-		slotMgr:   m.slotManager,
-		nodeRc:    m.getNodeResource(),
-		execID:    m.id,
-		Store:     m.store,
+		taskTable:   m.taskTable,
+		slotMgr:     m.slotManager,
+		nodeRc:      m.getNodeResource(),
+		execID:      m.id,
+		TaskRuntime: taskRuntime,
 	})
 	err = executor.Init(m.ctx)
 	if err != nil {
 		m.failSubtask(err, task.ID, executor)
+		releaseFn()
 		return false
 	}
 	m.addTaskExecutor(executor)
@@ -354,11 +392,12 @@ func (m *Manager) startTaskExecutor(taskBase *proto.TaskBase) (executorStarted b
 	)
 	m.executorWG.RunWithLog(func() {
 		defer func() {
+			executor.Close()
+			releaseFn()
+			m.delTaskExecutor(executor)
+			m.slotManager.free(task.ID)
 			m.logger.Info("task executor exit", zap.Int64("task-id", task.ID), zap.String("task-key", task.Key),
 				zap.Stringer("type", task.Type))
-			m.slotManager.free(task.ID)
-			m.delTaskExecutor(executor)
-			executor.Close()
 		}()
 		executor.Run()
 	})

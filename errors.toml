@@ -66,6 +66,11 @@ error = '''
 the migration version isn't supported
 '''
 
+["BR:Common:ErrOperationAborted"]
+error = '''
+operation aborted by user
+'''
+
 ["BR:Common:ErrUndefinedDbOrTable"]
 error = '''
 undefined restore databases or tables
@@ -339,6 +344,11 @@ stream task already exists
 ["BR:Stream:ErrStreamLogTaskHasNoStorage"]
 error = '''
 stream task has no storage
+'''
+
+["GlobalSort:TooManyDataFiles"]
+error = '''
+cannot merge %d data files with concurrency %d into at most %d target files
 '''
 
 ["Import:ErrCastValue"]
@@ -638,7 +648,7 @@ found data conflict records in table %s, primary key is '%s', row data is '%s'
 
 ["Lightning:Restore:ErrFoundDuplicateKey"]
 error = '''
-found duplicate key '%s', value '%s'
+found duplicate key '%x', value '%x'
 '''
 
 ["Lightning:Restore:ErrFoundIndexConflictRecords"]
@@ -739,6 +749,11 @@ Invalid allocator type
 ["autoid:8059"]
 error = '''
 Failed to read auto-random value from storage engine
+'''
+
+["autoid:8060"]
+error = '''
+Invalid auto_increment settings: auto_increment_increment: %d, auto_increment_offset: %d, both of them must be in range [1..65535]
 '''
 
 ["ddl:0"]
@@ -1251,6 +1266,11 @@ error = '''
 A primary key index cannot be invisible
 '''
 
+["ddl:3552"]
+error = '''
+Access to system schema '%s' is rejected.
+'''
+
 ["ddl:3593"]
 error = '''
 You cannot use the window function '%s' in this context.'
@@ -1286,6 +1306,11 @@ error = '''
 Expression of expression index '%s' contains a disallowed function
 '''
 
+["ddl:3760"]
+error = '''
+Spatial expression index is not supported
+'''
+
 ["ddl:3761"]
 error = '''
 The used storage engine cannot index the expression '%s'
@@ -1294,6 +1319,11 @@ The used storage engine cannot index the expression '%s'
 ["ddl:3762"]
 error = '''
 Expression index on a column is not supported. Consider using a regular index instead
+'''
+
+["ddl:3763"]
+error = '''
+Expression of generated column '%s' contains a disallowed function: %s.
 '''
 
 ["ddl:3764"]
@@ -1646,6 +1676,16 @@ error = '''
 %s is forbidden
 '''
 
+["ddl:8268"]
+error = '''
+Masking policy '%-.192s' already exists
+'''
+
+["ddl:8269"]
+error = '''
+Unknown masking policy '%-.192s'
+'''
+
 ["ddl:8270"]
 error = '''
 Invalid engine attribute format: %s
@@ -1659,6 +1699,46 @@ Invalid storage class: %s
 ["ddl:8272"]
 error = '''
 Cannot drop, change or modify column '%s': it is referenced in partial index '%s'
+'''
+
+["ddl:8276"]
+error = '''
+Job [%v] has been paused by TiDB because a storage node does not have enough disk space: %s
+'''
+
+["ddl:8281"]
+error = '''
+Affinity table groups are unavailable: %s
+'''
+
+["ddl:8282"]
+error = '''
+Invalid affinity table group: %s
+'''
+
+["ddl:8283"]
+error = '''
+Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and it cannot exceed %s = %d after the reservation
+'''
+
+["ddl:8284"]
+error = '''
+Affinity table group conflicts with PD: %s
+'''
+
+["ddl:8285"]
+error = '''
+Affinity table group '%-.192s' still has member tables
+'''
+
+["ddl:8286"]
+error = '''
+All %d member slots of affinity table group '%-.192s' are used up; create a new group for more tables
+'''
+
+["ddl:8287"]
+error = '''
+Invalid operation or definition for a member table of an affinity table group: %s
 '''
 
 ["ddl:9014"]
@@ -1849,6 +1929,21 @@ Recursive query aborted after %d iterations. Try increasing @@cte_max_recursion_
 ["executor:3638"]
 error = '''
 Cannot use these credentials for '%s@%s' because they contradict the password history policy.
+'''
+
+["executor:3878"]
+error = '''
+Empty password can not be retained as second password for user '%-.64s'@'%-.64s'.
+'''
+
+["executor:3894"]
+error = '''
+Current password can not be retained for user '%-.64s'@'%-.64s' because authentication plugin is being changed.
+'''
+
+["executor:3895"]
+error = '''
+Current password can not be retained for user '%-.64s'@'%-.64s' because new password is empty.
 '''
 
 ["executor:3929"]
@@ -2061,6 +2156,16 @@ error = '''
 Query execution was stopped by the global memory arbitrator [reason=%s] [conn=%d]
 '''
 
+["executor:8182"]
+error = '''
+materialized view advisory lock conflict: %s
+'''
+
+["executor:8183"]
+error = '''
+refresh materialized view %s.%s fast: input log baseline has changed; run COMPLETE refresh to rebuild it
+'''
+
 ["executor:8212"]
 error = '''
 Failed to split region ranges: %s
@@ -2084,6 +2189,11 @@ Unknown background task name '%-.192s'
 ["executor:8274"]
 error = '''
 tidb_max_keys_read limit exceeded
+'''
+
+["executor:8277"]
+error = '''
+During the maintenance window, %s is currently unavailable. It will be available after maintenance finishes
 '''
 
 ["expression:1139"]
@@ -2343,12 +2453,17 @@ Unknown resource group '%-.192s'
 
 ["meta:8268"]
 error = '''
-masking policy already exists
+Masking policy '%-.192s' already exists
 '''
 
 ["meta:8269"]
 error = '''
-masking policy doesn't exist
+Unknown masking policy '%-.192s'
+'''
+
+["meta:8275"]
+error = '''
+Masking policy expression must only reference column '%s'
 '''
 
 ["planner:1044"]
@@ -2464,6 +2579,11 @@ The used SELECT statements have a different number of columns
 ["planner:1227"]
 error = '''
 Access denied; you need (at least one of) the %-.128s privilege(s) for this operation
+'''
+
+["planner:1234"]
+error = '''
+Incorrect usage/placement of '%s'
 '''
 
 ["planner:1235"]
@@ -2816,6 +2936,11 @@ error = '''
 '%s' is unsupported on cache tables.
 '''
 
+["planner:8278"]
+error = '''
+Access to masked column '%-.192s' is blocked by the masking policy RESTRICT ON setting. Contact the policy administrator to check the expression and current user or role.
+'''
+
 ["privilege:1045"]
 error = '''
 Access denied for user '%-.48s'@'%-.255s' (using password: %s)
@@ -3001,6 +3126,11 @@ error = '''
 Duplicate check constraint name '%s'.
 '''
 
+["schema:3989"]
+error = '''
+Schema '%s' is in read only mode.
+'''
+
 ["schema:4139"]
 error = '''
 Unknown SEQUENCE: '%-.300s'
@@ -3054,6 +3184,16 @@ Table %s is in mode %s
 ["schema:8259"]
 error = '''
 Invalid mode set from (or by default) %s to %s for table %s
+'''
+
+["schema:8279"]
+error = '''
+Affinity table group '%-.192s' already exists
+'''
+
+["schema:8280"]
+error = '''
+Unknown affinity table group '%-.192s'
 '''
 
 ["server:1040"]
@@ -3386,6 +3526,11 @@ error = '''
 TiFlash server is busy
 '''
 
+["tikv:9015"]
+error = '''
+Shared lock was lost during lock upgrade; transaction cannot continue, txnStartTS=%d, key=%s
+'''
+
 ["types:1063"]
 error = '''
 Incorrect column specifier for column '%-.192s'
@@ -3494,6 +3639,11 @@ The path expression '$' is not allowed in this context.
 ["types:3154"]
 error = '''
 The oneOrAll argument to %s may take these values: 'one' or 'all'.
+'''
+
+["types:3548"]
+error = '''
+There's no spatial reference system with SRID %d.
 '''
 
 ["types:8029"]

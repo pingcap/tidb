@@ -56,13 +56,14 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/worker"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/metaservice"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/collate"
-	"github.com/pingcap/tidb/pkg/util/etcd"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	regexprrouter "github.com/pingcap/tidb/pkg/util/regexpr-router"
 	"github.com/pingcap/tidb/pkg/util/set"
@@ -71,6 +72,7 @@ import (
 	kvutil "github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
+	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
 	"github.com/tikv/pd/client/pkg/retry"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -243,6 +245,7 @@ type Controller struct {
 	tikvModeSwitcher    ingestctrl.TiKVModeSwitcher
 
 	keyspaceName      string
+	apiContext        pd.APIContext
 	resourceGroupName string
 	taskType          string
 }
@@ -350,6 +353,7 @@ func NewImportControllerWithPauser(
 	var backendObj backend.Backend
 	var pdCli pd.Client
 	var pdHTTPCli pdhttp.Client
+	apiContext := keyspace.BuildAPIContext(p.KeyspaceName)
 	defer func() {
 		if err == nil {
 			return
@@ -381,7 +385,9 @@ func NewImportControllerWithPauser(
 		}
 
 		addrs := strings.Split(cfg.TiDB.PdAddr, ",")
-		pdCli, err = pd.NewClientWithContext(ctx, componentName, addrs, tls.ToPDSecurityOption(), ingestctrl.PDClientOptions()...)
+		// Disable router QueryRegion streams so newer Lightning can import into older PD clusters.
+		pdClientOptions := append(ingestctrl.PDClientOptions(), opt.WithEnableRouterClient(false))
+		pdCli, err = pd.NewClientWithAPIContext(ctx, apiContext, componentName, addrs, tls.ToPDSecurityOption(), pdClientOptions...)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -446,10 +452,14 @@ func NewImportControllerWithPauser(
 			raftKV2SwitchModeDuration = cfg.Cron.SwitchMode.Duration
 		}
 		backendConfig := ingestctrl.NewBackendConfig(cfg, maxOpenFiles, p.KeyspaceName, p.ResourceGroupName, p.TaskType, raftKV2SwitchModeDuration)
-		backendObj, err = ingestctrl.NewBackend(ctx, tls, backendConfig, pdCliForTiKV)
+		// Use legacy PD region RPCs so newer Lightning can import into older clusters.
+		backendConfig.DisablePDClientRouterClient = true
+		var localBackend *ingestctrl.Backend
+		localBackend, err = ingestctrl.NewBackend(ctx, tls, backendConfig, pdCliForTiKV)
 		if err != nil {
 			return nil, common.NormalizeOrWrapErr(common.ErrUnknown, err)
 		}
+		backendObj = localBackend
 		err = verifyLocalFile(ctx, cpdb, cfg.TikvImporter.SortedKVDir)
 		if err != nil {
 			return nil, err
@@ -502,8 +512,8 @@ func NewImportControllerWithPauser(
 		return nil, errors.Trace(err)
 	}
 
-	preCheckBuilder := NewPrecheckItemBuilder(
-		cfg, p.DBMetas, preInfoGetter, cpdb, pdHTTPCli, db,
+	preCheckBuilder := newPrecheckItemBuilderWithKeyspaceName(
+		cfg, p.DBMetas, preInfoGetter, cpdb, pdHTTPCli, db, p.KeyspaceName,
 	)
 
 	rc := &Controller{
@@ -547,6 +557,7 @@ func NewImportControllerWithPauser(
 		tikvModeSwitcher:    ingestctrl.NewTiKVModeSwitcher(tls.TLSConfig(), pdHTTPCli, logutil.Logger(ctx)),
 
 		keyspaceName:      p.KeyspaceName,
+		apiContext:        apiContext,
 		resourceGroupName: p.ResourceGroupName,
 		taskType:          p.TaskType,
 	}
@@ -740,7 +751,11 @@ func verifyCheckpoint(cfg *config.Config, taskCp *checkpoints.TaskCheckpoint) er
 
 		errorFmt := "config '%s' value '%s' different from checkpoint value '%s'. You may set 'check-requirements = false' to skip this check or " + retryUsage
 		if cfg.Mydumper.SourceDir != taskCp.SourceDir {
-			return common.ErrInvalidCheckpoint.GenWithStack(errorFmt, "mydumper.data-source-dir", cfg.Mydumper.SourceDir, taskCp.SourceDir)
+			cfgDir, cpDir := objstore.RedactURL(cfg.Mydumper.SourceDir), objstore.RedactURL(taskCp.SourceDir)
+			if cfgDir == cpDir {
+				cpDir += " (only the redacted parameters differ)"
+			}
+			return common.ErrInvalidCheckpoint.GenWithStack(errorFmt, "mydumper.data-source-dir", cfgDir, cpDir)
 		}
 
 		if cfg.TikvImporter.Backend == config.BackendLocal && cfg.TikvImporter.SortedKVDir != taskCp.SortedKVDir {
@@ -888,6 +903,46 @@ func (rc *Controller) saveStatusCheckpoint(ctx context.Context, tableName string
 	}
 }
 
+const finalCheckpointUpdateTimeout = 15 * time.Second
+
+// newCheckpointUpdateContext derives a context that preserves parent's values
+// and remains live for up to graceTimeout after parent is canceled, allowing
+// final drained checkpoint updates to commit on context-aware backends (such as
+// MySQL and cloud object storage) without blocking shutdown indefinitely.
+func newCheckpointUpdateContext(parent context.Context, graceTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	base := context.WithoutCancel(parent)
+	if parent.Err() != nil {
+		return context.WithTimeout(base, graceTimeout)
+	}
+	ctx, cancel := context.WithCancel(base)
+	var (
+		mu    sync.Mutex
+		timer *time.Timer
+		done  bool
+	)
+	stop := context.AfterFunc(parent, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return
+		}
+		timer = time.AfterFunc(graceTimeout, cancel)
+	})
+	return ctx, func() {
+		stop()
+		mu.Lock()
+		done = true
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
+}
+
 // listenCheckpointUpdates will combine several checkpoints together to reduce database load.
 func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 	var lock sync.Mutex
@@ -897,7 +952,10 @@ func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 	hasCheckpoint := make(chan struct{}, 1)
 	defer close(hasCheckpoint)
 
+	updateCtx, cancelUpdate := newCheckpointUpdateContext(rc.taskCtx, finalCheckpointUpdateTimeout)
+
 	go func() {
+		defer cancelUpdate()
 		for range hasCheckpoint {
 			lock.Lock()
 			cpd := coalesed
@@ -910,7 +968,7 @@ func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 			failpoint.Inject("SlowDownCheckpointUpdate", func() {})
 
 			if len(cpd) > 0 {
-				err := rc.checkpointsDB.Update(rc.taskCtx, cpd)
+				err := rc.checkpointsDB.Update(updateCtx, cpd)
 				for _, w := range ws {
 					w <- common.NormalizeOrWrapErr(common.ErrUpdateCheckpoint, err)
 				}
@@ -1205,7 +1263,10 @@ const (
 func (rc *Controller) keepPauseGCForDupeRes(ctx context.Context) (<-chan struct{}, error) {
 	tlsOpt := rc.tls.ToPDSecurityOption()
 	addrs := strings.Split(rc.cfg.TiDB.PdAddr, ",")
-	pdCli, err := pd.NewClientWithContext(ctx, componentName, addrs, tlsOpt)
+	// Disable router QueryRegion streams for older PD clusters during duplicate resolution.
+	pdCli, err := pd.NewClientWithAPIContext(
+		ctx, rc.apiContext, componentName, addrs, tlsOpt, opt.WithEnableRouterClient(false),
+	)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1283,6 +1344,24 @@ func (rc *Controller) keepPauseGCForDupeRes(ctx context.Context) (<-chan struct{
 		}
 	}(safePoint)
 	return exitCh, nil
+}
+
+func (rc *Controller) newEtcdClientForLocalBackend(ctx context.Context, kvStore tidbkv.Storage) (*clientv3.Client, error) {
+	kvStoreWithPD, ok := kvStore.(tidbkv.StorageWithPD)
+	if !ok {
+		return nil, errors.Errorf("TiKV store does not expose PD client")
+	}
+	callerPDAddrs := strings.Split(rc.cfg.TiDB.PdAddr, ",")
+	return metaservice.NewEtcdClientFromPDClient(
+		ctx,
+		kvStoreWithPD.GetPDClient(),
+		kvStore.GetCodec().GetKeyspaceMeta(),
+		callerPDAddrs,
+		clientv3.Config{
+			AutoSyncInterval: 30 * time.Second,
+			TLS:              rc.tls.TLSConfig(),
+		},
+	)
 }
 
 func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
@@ -1385,15 +1464,19 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 		if err != nil {
 			return errors.Trace(err)
 		}
-		etcdCli, err = clientv3.New(clientv3.Config{
-			Endpoints:        urlsWithScheme,
-			AutoSyncInterval: 30 * time.Second,
-			TLS:              rc.tls.TLSConfig(),
-		})
+		// Older PD servers do not support the router client's QueryRegion RPC.
+		// Disable it for the post-process store used by auto-increment rebase.
+		kvStoreWithPD, ok := kvStore.(tidbkv.StorageWithPD)
+		if !ok {
+			return errors.Errorf("TiKV store does not expose PD client")
+		}
+		if err = kvStoreWithPD.GetPDClient().UpdateOption(opt.EnableRouterClient, false); err != nil {
+			return errors.Trace(err)
+		}
+		etcdCli, err = rc.newEtcdClientForLocalBackend(ctx, kvStore)
 		if err != nil {
 			return errors.Trace(err)
 		}
-		etcd.SetEtcdCliByNamespace(etcdCli, keyspace.MakeKeyspaceEtcdNamespace(kvStore.GetCodec()))
 
 		manager, err := NewChecksumManager(ctx, rc, kvStore)
 		if err != nil {
@@ -1547,12 +1630,14 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 		m.BytesCounter.WithLabelValues(metric.StateTotalRestore).Add(float64(totalDataSizeToRestore))
 	}
 
+submitLoop:
 	for i := range allTasks {
 		wg.Add(1)
 		select {
 		case taskCh <- allTasks[i]:
 		case <-ctx.Done():
-			return ctx.Err()
+			wg.Done()
+			break submitLoop
 		}
 	}
 
@@ -1592,7 +1677,7 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 }
 
 func (rc *Controller) registerTaskToPD(ctx context.Context) (undo func(), _ error) {
-	etcdCli, err := dialEtcdWithCfg(ctx, rc.cfg, rc.pdCli.GetServiceDiscovery().GetServiceURLs())
+	etcdCli, err := dialEtcdWithCfg(ctx, rc.cfg, rc.pdCli.GetServiceDiscovery().GetServiceURLs(), rc.keyspaceName)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1895,7 +1980,7 @@ func (rc *Controller) preCheckRequirements(ctx context.Context) error {
 	if isLocalBackend(rc.cfg) {
 		pdAddrs := rc.pdCli.GetServiceDiscovery().GetServiceURLs()
 		pdController, err := pdutil.NewPdController(
-			ctx, pdAddrs, rc.tls.TLSConfig(), rc.tls.ToPDSecurityOption(),
+			ctx, rc.keyspaceName, pdAddrs, rc.tls.TLSConfig(), rc.tls.ToPDSecurityOption(),
 		)
 		if err != nil {
 			return common.NormalizeOrWrapErr(common.ErrCreatePDClient, err)
@@ -2079,13 +2164,15 @@ func filterColumns(columnNames []string, extendData mydump.ExtendColumnData, ign
 		} else {
 			filteredColumns = columnNames
 		}
-	} else if len(ignoreColsMap) > 0 || len(extendCols) > 0 {
+	} else if len(ignoreColsMap) > 0 || len(extendCols) > 0 || hasGeneratedColumns(tableInfo) {
 		// init column names by table schema
-		// after filtered out some columns, we must explicitly set the columns for TiDB backend
+		// after filtered out some columns, we must explicitly set the columns for TiDB backend.
+		// Generated columns are skipped by the encoder too, so without an explicit column list
+		// the TiDB backend would send fewer values than the table has columns.
 		for _, col := range tableInfo.Columns {
 			_, ok := ignoreColsMap[col.Name.L]
 			// ignore all extend row values specified by users
-			if !col.Hidden && !ok && !extendColsSet.Exist(col.Name.O) {
+			if !col.Hidden && !col.IsGenerated() && !ok && !extendColsSet.Exist(col.Name.O) {
 				filteredColumns = append(filteredColumns, col.Name.O)
 			}
 		}
@@ -2096,6 +2183,16 @@ func filterColumns(columnNames []string, extendData mydump.ExtendColumnData, ign
 		extendValueDatums = append(extendValueDatums, types.NewStringDatum(extendVal))
 	}
 	return filteredColumns, extendValueDatums
+}
+
+// hasGeneratedColumns reports whether the table has any generated column.
+func hasGeneratedColumns(tableInfo *model.TableInfo) bool {
+	for _, col := range tableInfo.Columns {
+		if col.IsGenerated() {
+			return true
+		}
+	}
+	return false
 }
 
 // check store liveness of tikv client-go requires GlobalConfig to work correctly, so we need to init it,

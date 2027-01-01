@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -28,6 +29,36 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAddCheckConstraintWithQuotedNames(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	origCheckConstraint := tk.MustQuery("select @@global.tidb_enable_check_constraint").Rows()[0][0].(string)
+	tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+	t.Cleanup(func() {
+		tk.MustExec("drop database if exists `d``1`")
+		tk.MustExec("set @@global.tidb_enable_check_constraint = " + origCheckConstraint)
+	})
+	tk.MustExec("drop database if exists `d``1`")
+	tk.MustExec("create database `d``1`")
+	tk.MustExec("use `d``1`")
+	tk.MustExec("create table `t``1` (a int)")
+	tk.MustExec("insert into `t``1` values (2)")
+
+	// An enforced constraint scans the existing rows with an internally built
+	// statement, so the schema and table names have to survive quoting.
+	tk.MustExec("alter table `t``1` add constraint c1 check (a > 1)")
+	tk.MustQuery("select a from `t``1`").Check(testkit.Rows("2"))
+
+	tk.MustGetErrCode("alter table `t``1` add constraint c2 check (a > 100)", errno.ErrCheckConstraintViolated)
+	// Compound expressions must be parenthesized under NOT during validation.
+	tk.MustGetErrCode("alter table `t``1` add constraint c_compound check (a > 0 and a < 2)", errno.ErrCheckConstraintViolated)
+
+	// A restored constraint expression can contain %, which must not be
+	// read as a format specifier while quoting the table name.
+	tk.MustExec("alter table `t``1` add constraint c3 check (a % 2 = 0)")
+	tk.MustGetErrCode("insert into `t``1` values (3)", errno.ErrCheckConstraintViolated)
+}
 
 func TestAlterConstraintAddDrop(t *testing.T) {
 	store := testkit.CreateMockStore(t)
@@ -97,7 +128,7 @@ func TestAlterAddConstraintStateChange(t *testing.T) {
 		}
 	})
 
-	//StatNone  StateWriteReorganization
+	// StateNone -> StateWriteOnly -> StateWriteReorganization
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockVerifyRemainDataSuccess", "return(true)"))
 	tk.MustExec("alter table t add constraint c0 check ( a > 10)")
 	tk.MustQuery("select * from t").Check(testkit.Rows("12", "1"))
@@ -118,7 +149,7 @@ func TestAlterAddConstraintStateChange1(t *testing.T) {
 	tk1.MustExec("use test")
 	tk1.MustExec("insert into t values(12)")
 
-	// StatNone -> StateWriteOnly
+	// StateNone -> StateWriteOnly
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
 		if job.SchemaState == model.StateWriteOnly {
 			// set constraint state
@@ -157,6 +188,10 @@ func TestAlterAddConstraintStateChange2(t *testing.T) {
 		if job.SchemaState == model.StateWriteReorganization {
 			// set constraint state
 			constraintTable := external.GetTableByName(t, tk1, "test", "t")
+			// The constraint is not public yet, so the catalog tables do not report it.
+			tk1.MustQuery("select constraint_name from information_schema.table_constraints where table_schema = 'test' and table_name = 't'").Check(testkit.Rows())
+			tk1.MustQuery("select constraint_name from information_schema.check_constraints where constraint_schema = 'test'").Check(testkit.Rows())
+			tk1.MustQuery("select constraint_name from information_schema.tidb_check_constraints where constraint_schema = 'test'").Check(testkit.Rows())
 			tableCommon, ok := constraintTable.(*tables.TableCommon)
 			require.True(t, ok)
 			tableCommon.Constraints[0].State = model.StateWriteOnly
@@ -168,6 +203,7 @@ func TestAlterAddConstraintStateChange2(t *testing.T) {
 		}
 	})
 	tk.MustExec("alter table t add constraint c2 check ( a > 10)")
+	tk.MustQuery("select constraint_name, constraint_type from information_schema.table_constraints where table_schema = 'test' and table_name = 't'").Check(testkit.Rows("c2 CHECK"))
 	tk.MustQuery("select * from t").Check(testkit.Rows("12"))
 	tk.MustQuery("show create table t").Check(testkit.Rows("t CREATE TABLE `t` (\n  `a` int(11) DEFAULT NULL,\n  CONSTRAINT `c2` CHECK ((`a` > 10))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
 	tk.MustExec("alter table t drop constraint c2")
@@ -227,7 +263,7 @@ func TestAlterEnforcedConstraintStateChange(t *testing.T) {
 	tk1.MustExec("use test")
 	tk1.MustExec("insert into t values(12)")
 
-	// StateWriteReorganization -> StatePublic
+	// StatePublic -> StateWriteReorganization
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
 		if job.SchemaState == model.StateWriteReorganization {
 			// set constraint state

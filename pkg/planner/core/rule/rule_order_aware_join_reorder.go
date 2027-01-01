@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/joinorder"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 )
 
 // OrderAwareJoinReorder annotates a join group with an internal leading
@@ -88,6 +89,7 @@ func (r *OrderAwareJoinReorder) optimizeRecursive(
 		childChanged, childOrdered, err := r.optimizeChildren(node.Children(), orderCols, midFilters, 0)
 		return changed || childChanged, childOrdered, err
 	case *logicalop.LogicalSelection:
+		node.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThroughSel)
 		canPushThroughSelection := node.SCtx().GetSessionVars().TiDBOptJoinReorderThroughSel &&
 			!slices.ContainsFunc(node.Conditions, expression.IsMutableEffectsExpr)
 		if canPushThroughSelection {

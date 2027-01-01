@@ -165,6 +165,10 @@ func (c *castAsIntFunctionClass) getFunction(ctx BuildContext, args []Expression
 	case types.ETDuration:
 		sig = &builtinCastDurationAsIntSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastDurationAsInt)
+		if c.tp.GetType() == mysql.TypeYear {
+			// Converting TIME to YEAR adds the duration to the current date.
+			markTimeDependent(ctx)
+		}
 	case types.ETJson:
 		sig = &builtinCastJSONAsIntSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastJsonAsInt)
@@ -540,9 +544,13 @@ func (c *castAsTimeFunctionClass) getFunction(ctx BuildContext, args []Expressio
 	case types.ETDuration:
 		sig = &builtinCastDurationAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastDurationAsTime)
+		markTimeDependent(ctx)
 	case types.ETJson:
 		sig = &builtinCastJSONAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastJsonAsTime)
+		// Binary JSON can carry a TIME value, even through nested JSON functions.
+		// Conservatively treat every JSON-to-date conversion as time-dependent.
+		markTimeDependent(ctx)
 	case types.ETString:
 		sig = &builtinCastStringAsTimeSig{bf}
 		sig.setPbCode(tipb.ScalarFuncSig_CastStringAsTime)
@@ -553,6 +561,14 @@ func (c *castAsTimeFunctionClass) getFunction(ctx BuildContext, args []Expressio
 		return nil, errors.Errorf("cannot cast from %s to %s", argTp, "Datetime")
 	}
 	return sig, nil
+}
+
+// markTimeDependent reports a possible dependency on the current date before
+// constant folding can hide it from materialized view validation.
+func markTimeDependent(ctx BuildContext) {
+	if tracker, ok := ctx.(interface{ MarkTimeDependent() }); ok {
+		tracker.MarkTimeDependent()
+	}
 }
 
 type castAsDurationFunctionClass struct {
@@ -2671,6 +2687,8 @@ func WrapWithCastAsInt(ctx BuildContext, expr Expression, targetType *types.Fiel
 			col = col.Clone().(*Column)
 			col.RetType = col.RetType.Clone()
 			expr = col
+		} else {
+			expr = cloneIfShared(ctx.GetEvalCtx(), expr)
 		}
 		if col, ok := expr.(*CorrelatedColumn); ok {
 			col = col.Clone().(*CorrelatedColumn)
@@ -2922,6 +2940,8 @@ func TryPushCastIntoControlFunctionForHybridType(ctx BuildContext, expr Expressi
 	switch sf.FuncName.L {
 	case ast.If:
 		if isHybrid(args[1].GetType(ctx.GetEvalCtx())) || isHybrid(args[2].GetType(ctx.GetEvalCtx())) {
+			sf = cloneIfShared(ctx.GetEvalCtx(), sf).(*ScalarFunction)
+			args = sf.GetArgs()
 			args[1] = wrapCastFunc(ctx, args[1])
 			args[2] = wrapCastFunc(ctx, args[2])
 			f, err := funcs[ast.If].getFunction(ctx, args)
@@ -2943,6 +2963,8 @@ func TryPushCastIntoControlFunctionForHybridType(ctx BuildContext, expr Expressi
 			return expr
 		}
 
+		sf = cloneIfShared(ctx.GetEvalCtx(), sf).(*ScalarFunction)
+		args = sf.GetArgs()
 		for i := 0; i < len(args)-1; i += 2 {
 			args[i+1] = wrapCastFunc(ctx, args[i+1])
 		}
@@ -2964,6 +2986,8 @@ func TryPushCastIntoControlFunctionForHybridType(ctx BuildContext, expr Expressi
 			return expr
 		}
 
+		sf = cloneIfShared(ctx.GetEvalCtx(), sf).(*ScalarFunction)
+		args = sf.GetArgs()
 		for i := 1; i < len(args); i++ {
 			args[i] = wrapCastFunc(ctx, args[i])
 		}

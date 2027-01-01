@@ -219,74 +219,62 @@ func (e *mppTaskGenerator) generateMPPTasks(s *PhysicalExchangeSender) ([]*Fragm
 		frag.Sink.SetTargetTasks([]*kv.MPPTask{tidbTask})
 		frag.IsRoot = true
 	}
-	// CteSinkNum/CteSourceNum are required fields in tipb.CTESink/CTESource. After we "untwist" UNION ALL
-	// and split the plan into fragments, the same CTE sink/source can appear multiple times in the final
-	// MPP DAG. Count them here and fill the numbers into each node.
-	e.fixDuplicatedTimesForCTE(e.frags)
 	return e.frags, nil
 }
 
-type cteInMPPTasks struct {
-	sinks   []*PhysicalCTESink
-	sources []*PhysicalCTESource
+// CTELocalCount is the number of executors sharing one CTE on a TiFlash worker.
+type CTELocalCount struct {
+	SinkNum, SourceNum uint32
 }
 
-func (e *mppTaskGenerator) traverseFragForCTE(p base.PhysicalPlan, cteMap map[int]*cteInMPPTasks) {
+// CTECountsByAddress indexes local counts by TiFlash address and TiPB CTE storage ID.
+type CTECountsByAddress map[string]map[uint32]CTELocalCount
+
+// CollectCTECounts counts executor instances after UNION ALL has been split and
+// tasks placed. A fragment may span workers with different local counts, so
+// these counts must be applied to each task when its request is serialized.
+func CollectCTECounts(frags []*Fragment) CTECountsByAddress {
+	counts := make(CTECountsByAddress)
+	for _, f := range frags {
+		counts.collect(f.Sink, f.Sink.GetSelfTasks())
+	}
+	return counts
+}
+
+func (counts CTECountsByAddress) collect(p base.PhysicalPlan, tasks []*kv.MPPTask) {
 	switch x := p.(type) {
 	case *PhysicalCTESink:
-		group := cteMap[x.IDForStorage]
-		if group == nil {
-			group = &cteInMPPTasks{
-				sinks:   make([]*PhysicalCTESink, 0, 1),
-				sources: make([]*PhysicalCTESource, 0, 1),
-			}
-			cteMap[x.IDForStorage] = group
-		}
-		group.sinks = append(group.sinks, x)
+		counts.add(tasks, uint32(x.IDForStorage), true)
 	case *PhysicalCTESource:
-		group := cteMap[x.IDForStorage]
-		if group == nil {
-			group = &cteInMPPTasks{
-				sinks:   make([]*PhysicalCTESink, 0, 1),
-				sources: make([]*PhysicalCTESource, 0, 1),
-			}
-			cteMap[x.IDForStorage] = group
-		}
-		group.sources = append(group.sources, x)
+		counts.add(tasks, uint32(x.IDForStorage), false)
 		return
 	case *PhysicalExchangeReceiver, *PhysicalTableScan:
-		// Don't recurse into lower fragments (ExchangeReceiver) or physical storage leaves (TableScan).
+		// The children of an exchange receiver belong to separate fragments.
 		return
 	}
 	for _, child := range p.Children() {
-		e.traverseFragForCTE(child, cteMap)
+		counts.collect(child, tasks)
 	}
 }
 
-func (e *mppTaskGenerator) fixDuplicatedTimesForCTE(frags []*Fragment) {
-	// Count sinks/sources by cte_id in the split MPP DAG forest and assign the numbers to each node.
-	//
-	// Why this is needed:
-	// - A shared CTE can be referenced from multiple fragments.
-	// - UNION ALL is handled by "untwist" which copies plans above UNION ALL. That can duplicate
-	//   CTESink/CTESource nodes in the final fragment forest.
-	// - TiFlash needs the total sink/source numbers to coordinate the shared CTE pipeline.
-	cteMap := make(map[int]*cteInMPPTasks)
-	for _, f := range frags {
-		e.traverseFragForCTE(f.Sink, cteMap)
-	}
-
-	for _, group := range cteMap {
-		sinkNum := uint32(len(group.sinks))
-		sourceNum := uint32(len(group.sources))
-		for _, sink := range group.sinks {
-			sink.CteSinkNum = sinkNum
-			sink.CteSourceNum = sourceNum
+func (counts CTECountsByAddress) add(tasks []*kv.MPPTask, cteID uint32, sink bool) {
+	for _, task := range tasks {
+		if task == nil || task.Meta == nil {
+			continue
 		}
-		for _, source := range group.sources {
-			source.CteSinkNum = sinkNum
-			source.CteSourceNum = sourceNum
+		addr := task.Meta.GetAddress()
+		local := counts[addr]
+		if local == nil {
+			local = make(map[uint32]CTELocalCount)
+			counts[addr] = local
 		}
+		count := local[cteID]
+		if sink {
+			count.SinkNum++
+		} else {
+			count.SourceNum++
+		}
+		local[cteID] = count
 	}
 }
 
@@ -636,6 +624,7 @@ func (e *mppTaskGenerator) constructMPPTasksImpl(ctx context.Context, ts *Physic
 	}
 	tiflashReplicaRead := e.ctx.GetSessionVars().TiFlashReplicaRead
 
+	req.RequiresFTS = ts.HasFullTextIndexPushDown()
 	var metas []kv.MPPTaskMeta
 	if val := req.ToString(); e.tableReaderCache[val] != nil {
 		metas = e.tableReaderCache[val]

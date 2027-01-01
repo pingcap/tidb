@@ -86,6 +86,56 @@ func TestCheckDBPrivilege(t *testing.T) {
 
 func TestCheckTablePrivilege(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
+	t.Run("delete join privileges", func(t *testing.T) {
+		root := testkit.NewTestKit(t, store)
+		root.MustExec("create database delete_priv_a")
+		root.MustExec("create database delete_priv_b")
+		root.MustExec("create table delete_priv_a.t(id int)")
+		root.MustExec("create table delete_priv_b.t(id int)")
+		root.MustExec("insert into delete_priv_a.t values (1)")
+		root.MustExec("insert into delete_priv_b.t values (1)")
+		root.MustExec("create user 'delete_join'@'localhost'")
+		root.MustExec("grant select,delete on delete_priv_a.* to 'delete_join'@'localhost'")
+		for _, query := range []string{
+			"delete a from delete_priv_a.t a join delete_priv_b.t b where a.id=b.id",
+			"delete a from delete_priv_a.t a join delete_priv_b.t b on a.id=b.id",
+			"delete a from delete_priv_a.t a join delete_priv_b.t b using(id)",
+			"delete a from (delete_priv_a.t a join delete_priv_b.t b on a.id=b.id)",
+			"delete a from delete_priv_b.t b join delete_priv_a.t a on a.id=b.id",
+		} {
+			t.Run(query, func(t *testing.T) {
+				user := testkit.NewTestKit(t, store)
+				require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "delete_join", Hostname: "localhost"}, nil, nil, nil))
+				user.MustExec("begin")
+				defer user.MustExec("rollback")
+				user.MustGetErrCode(query, mysql.ErrTableaccessDenied)
+			})
+		}
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "delete_join", Hostname: "localhost"}, nil, nil, nil))
+		root.MustExec("grant select on delete_priv_b.* to 'delete_join'@'localhost'")
+		user.MustExec("begin")
+		user.MustExec("delete a from delete_priv_a.t a join delete_priv_b.t b on a.id=b.id")
+		require.Equal(t, uint64(1), user.Session().GetSessionVars().StmtCtx.AffectedRows())
+		user.MustExec("rollback")
+		root.MustExec("revoke select on delete_priv_a.* from 'delete_join'@'localhost'")
+		// Keep DELETE-only access for unqualified single-table forms, without the fast path.
+		user.MustExec("set tidb_opt_fix_control='52592:ON'")
+		for _, query := range []string{
+			"delete from delete_priv_a.t",
+			"delete a from delete_priv_a.t a",
+			"delete from a using delete_priv_a.t a",
+			"delete a from (delete_priv_a.t a)",
+			"delete from a using (delete_priv_a.t a)",
+		} {
+			user.MustExec("begin")
+			user.MustExec(query)
+			require.Equal(t, uint64(1), user.Session().GetSessionVars().StmtCtx.AffectedRows())
+			user.MustExec("rollback")
+		}
+		user.MustGetErrCode("delete a from delete_priv_a.t a join delete_priv_a.t b on a.id=b.id", mysql.ErrTableaccessDenied)
+		root.MustQuery("select * from delete_priv_a.t").Check(testkit.Rows("1"))
+	})
 
 	rootTk := testkit.NewTestKit(t, store)
 	rootTk.MustExec(`CREATE USER 'test1'@'localhost';`)
@@ -172,6 +222,131 @@ func TestCheckPrivilegeWithRoles(t *testing.T) {
 	require.Equal(t, 3, len(tk.Session().GetSessionVars().ActiveRoles))
 	tk.MustExec(`SET ROLE ALL EXCEPT r_1, r_2;`)
 	require.Equal(t, 1, len(tk.Session().GetSessionVars().ActiveRoles))
+
+	t.Run("role account lookup", func(t *testing.T) {
+		rootTk.MustExec(`CREATE ROLE 'r_acct'@'%'`)
+		rootTk.MustExec(`GRANT SELECT ON test.* TO 'r_acct'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_acct'@'%', 'role_acct'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT ROLE_ADMIN, BACKUP_ADMIN ON *.* TO 'role_acct'@'%'`)
+		rootTk.MustExec(`GRANT 'r_acct'@'%' TO 'role_acct'@'%'`)
+		rootTk.MustExec(`SET DEFAULT ROLE 'r_acct'@'%' TO 'role_acct'@'%'`)
+
+		tkExact := testkit.NewTestKit(t, store)
+		require.NoError(t, tkExact.Session().Auth(&auth.UserIdentity{Username: "role_acct", Hostname: "127.0.0.1"}, nil, nil, nil))
+		pcExact := privilege.GetPrivilegeManager(tkExact.Session())
+		require.Empty(t, tkExact.Session().GetSessionVars().ActiveRoles)
+		require.Empty(t, pcExact.GetDefaultRoles(context.Background(), "role_acct", "127.0.0.1"))
+		require.False(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+		require.False(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcExact.RequestDynamicVerification(nil, "ROLE_ADMIN", false))
+		require.False(t, pcExact.RequestDynamicVerification(nil, "BACKUP_ADMIN", false))
+		require.Error(t, tkExact.ExecToErr("GRANT 'r_acct'@'%' TO 'role_acct'@'127.0.0.1'"))
+		tkExact.MustQuery("SELECT GRANTEE, PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.USER_PRIVILEGES ORDER BY GRANTEE, PRIVILEGE_TYPE").Check(testkit.Rows(
+			"'role_acct'@'127.0.0.1' USAGE",
+		))
+		require.False(t, pcExact.RequestDynamicVerificationWithUser(context.Background(), "ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_acct", Hostname: "127.0.0.1"}))
+		require.True(t, pcExact.RequestDynamicVerificationWithUser(context.Background(), "ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_acct", Hostname: "%"}))
+		require.True(t, pcExact.RequestDynamicVerificationWithUser(context.Background(), "ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_acct", Hostname: "10.0.0.1"}))
+
+		tkWild := testkit.NewTestKit(t, store)
+		require.NoError(t, tkWild.Session().Auth(&auth.UserIdentity{Username: "role_acct", Hostname: "10.0.0.1"}, nil, nil, nil))
+		pcWild := privilege.GetPrivilegeManager(tkWild.Session())
+		require.Len(t, tkWild.Session().GetSessionVars().ActiveRoles, 1)
+		require.True(t, pcWild.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+		require.True(t, pcWild.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		tkWild.MustQuery("SELECT GRANTEE, PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.USER_PRIVILEGES ORDER BY GRANTEE, PRIVILEGE_TYPE").Check(testkit.Rows(
+			"'role_acct'@'%' BACKUP_ADMIN",
+			"'role_acct'@'%' ROLE_ADMIN",
+			"'role_acct'@'%' USAGE",
+		))
+
+		rootTk.MustExec(`GRANT BACKUP_ADMIN ON *.* TO 'role_acct'@'127.0.0.1'`)
+		require.True(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+
+		rootTk.MustExec(`CREATE USER 'role_case'@'example.com', 'role_case'@'%'`)
+		rootTk.MustExec(`GRANT ROLE_ADMIN ON *.* TO 'role_case'@'%'`)
+		rootTk.MustExec(`INSERT INTO mysql.global_grants (USER, HOST, PRIV, WITH_GRANT_OPTION) VALUES ('role_case', 'Example.COM', 'BACKUP_ADMIN', 'N')`)
+		rootTk.MustExec(`FLUSH PRIVILEGES`)
+		tkCase := testkit.NewTestKit(t, store)
+		require.NoError(t, tkCase.Session().Auth(&auth.UserIdentity{Username: "role_case", Hostname: "example.com"}, nil, nil, nil))
+		pcCase := privilege.GetPrivilegeManager(tkCase.Session())
+		require.True(t, pcCase.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcCase.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+		require.True(t, pcCase.RequestDynamicVerificationWithUser(context.Background(), "BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_case", Hostname: "EXAMPLE.COM"}))
+		require.False(t, pcCase.RequestDynamicVerificationWithUser(context.Background(), "ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_case", Hostname: "EXAMPLE.COM"}))
+
+		rootTk.MustExec("CREATE USER 'role_unicode'@'localhost', 'role_unicode'@'localho\u017ft'")
+		rootTk.MustExec("GRANT BACKUP_ADMIN ON *.* TO 'role_unicode'@'localho\u017ft'")
+		tkUnicode := testkit.NewTestKit(t, store)
+		require.NoError(t, tkUnicode.Session().Auth(&auth.UserIdentity{Username: "role_unicode", Hostname: "localhost"}, nil, nil, nil))
+		pcUnicode := privilege.GetPrivilegeManager(tkUnicode.Session())
+		require.False(t, pcUnicode.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcUnicode.RequestDynamicVerificationWithUser(context.Background(), "BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_unicode", Hostname: "localhost"}))
+		require.True(t, pcUnicode.RequestDynamicVerificationWithUser(context.Background(), "BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_unicode", Hostname: "localho\u017ft"}))
+
+		rootTk.MustExec(`CREATE DATABASE role_view_db`)
+		rootTk.MustExec(`CREATE TABLE role_view_db.t (a INT)`)
+		rootTk.MustExec(`INSERT INTO role_view_db.t VALUES (1)`)
+		rootTk.MustExec(`CREATE ROLE 'r_view'@'%'`)
+		rootTk.MustExec(`GRANT SELECT ON role_view_db.t TO 'r_view'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_view'@'%', 'role_view'@'127.0.0.1', 'role_invoker'@'%'`)
+		rootTk.MustExec(`GRANT 'r_view'@'%' TO 'role_view'@'%'`)
+		rootTk.MustExec(`SET DEFAULT ROLE 'r_view'@'%' TO 'role_view'@'%'`)
+		rootTk.MustExec(`GRANT CREATE VIEW ON role_view_db.* TO 'role_view'@'%', 'role_view'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT SELECT ON role_view_db.t TO 'role_view'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT SELECT ON role_view_db.* TO 'role_invoker'@'%'`)
+
+		tkViewWild := testkit.NewTestKit(t, store)
+		require.NoError(t, tkViewWild.Session().Auth(&auth.UserIdentity{Username: "role_view", Hostname: "10.0.0.2"}, nil, nil, nil))
+		tkViewWild.MustExec(`CREATE VIEW role_view_db.v_wild AS SELECT a FROM role_view_db.t`)
+
+		tkViewExact := testkit.NewTestKit(t, store)
+		require.NoError(t, tkViewExact.Session().Auth(&auth.UserIdentity{Username: "role_view", Hostname: "127.0.0.1"}, nil, nil, nil))
+		tkViewExact.MustExec(`CREATE VIEW role_view_db.v_exact AS SELECT a FROM role_view_db.t`)
+		rootTk.MustExec(`REVOKE SELECT ON role_view_db.t FROM 'role_view'@'127.0.0.1'`)
+
+		tkInvoker := testkit.NewTestKit(t, store)
+		require.NoError(t, tkInvoker.Session().Auth(&auth.UserIdentity{Username: "role_invoker", Hostname: "127.0.0.1"}, nil, nil, nil))
+		tkInvoker.MustQuery(`SELECT a FROM role_view_db.v_wild`).Check(testkit.Rows("1"))
+		require.Error(t, tkInvoker.ExecToErr(`SELECT a FROM role_view_db.v_exact`))
+
+		rootTk.MustExec(`CREATE USER 'role_empty'@'', 'role_empty'@'10.0.%'`)
+		rootTk.MustExec(`GRANT ROLE_ADMIN ON *.* TO 'role_empty'@'10.0.%'`)
+		require.False(t, pcExact.RequestDynamicVerificationWithUser(context.Background(), "ROLE_ADMIN", false, &auth.UserIdentity{
+			Username:     "role_empty",
+			Hostname:     "10.0.1.2",
+			AuthUsername: "role_empty",
+			AuthHostname: "",
+		}))
+
+		rootTk.MustExec(`CREATE ROLE 'r_drop'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_drop'@'%', 'role_drop'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT SUPER, SELECT ON *.* TO 'role_drop'@'%'`)
+		rootTk.MustExec(`GRANT 'r_drop'@'%' TO 'role_drop'@'%'`)
+		tkDrop := testkit.NewTestKit(t, store)
+		require.NoError(t, tkDrop.Session().Auth(&auth.UserIdentity{Username: "role_drop", Hostname: "127.0.0.1"}, nil, nil, nil))
+		pcDrop := privilege.GetPrivilegeManager(tkDrop.Session())
+		rootTk.MustExec(`DROP USER 'role_drop'@'127.0.0.1'`)
+		require.False(t, pcDrop.RequestVerification(nil, "", "", "", mysql.SuperPriv))
+		require.False(t, pcDrop.RequestVerification(nil, "role_view_db", "t", "", mysql.SelectPriv))
+		require.False(t, pcDrop.RequestDynamicVerification(nil, "ROLE_ADMIN", false))
+		require.False(t, pcDrop.DBIsVisible(nil, "role_view_db"))
+		require.Error(t, tkDrop.ExecToErr(`SET ROLE 'r_drop'@'%'`))
+
+		rootTk.MustExec(`CREATE ROLE 'r_pat'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_pat'@'10.0._', 'role_pat'@'10.0.%'`)
+		rootTk.MustExec(`GRANT SUPER, SELECT ON *.* TO 'role_pat'@'10.0._'`)
+		rootTk.MustExec(`GRANT 'r_pat'@'%' TO 'role_pat'@'10.0._'`)
+		tkPat := testkit.NewTestKit(t, store)
+		require.NoError(t, tkPat.Session().Auth(&auth.UserIdentity{Username: "role_pat", Hostname: "10.0.123"}, nil, nil, nil))
+		pcPat := privilege.GetPrivilegeManager(tkPat.Session())
+		require.False(t, pcPat.RequestVerification(nil, "", "", "", mysql.SuperPriv))
+		require.False(t, pcPat.RequestVerification(nil, "role_view_db", "t", "", mysql.SelectPriv))
+		require.False(t, pcPat.RequestDynamicVerification(nil, "ROLE_ADMIN", false))
+		require.False(t, pcPat.DBIsVisible(nil, "role_view_db"))
+		require.Error(t, tkPat.ExecToErr(`SET ROLE 'r_pat'@'%'`))
+	})
 }
 
 // TestErrorMessage checks that the identity in error messages matches the mysql.user table one.
@@ -385,6 +560,20 @@ func TestShowViewPriv(t *testing.T) {
 
 func TestCheckCertBasedAuth(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
+
+	t.Run("uses the matched host pattern for TLS", func(t *testing.T) {
+		admin := testkit.NewTestKit(t, store)
+		admin.MustExec(`CREATE USER 'tls_host_pattern'@'%' REQUIRE X509`)
+		admin.MustExec(`CREATE USER 'tls_host_pattern'@'192.0.2.%' REQUIRE SSL`)
+
+		se := testkit.NewTestKit(t, store).Session()
+		user := &auth.UserIdentity{Username: "tls_host_pattern", Hostname: "192.0.2.10"}
+		require.Error(t, se.Auth(user, nil, nil, nil))
+
+		se.GetSessionVars().TLSConnectionState = &tls.ConnectionState{}
+		require.NoError(t, se.Auth(user, nil, nil, nil))
+		require.Equal(t, "192.0.2.%", user.AuthHostname)
+	})
 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec(`CREATE USER 'r1'@'localhost';`)
@@ -606,6 +795,55 @@ func TestCheckCertBasedAuth(t *testing.T) {
 	require.Error(t, tk.Session().Auth(&auth.UserIdentity{Username: "r13_broken_user", Hostname: "localhost"}, nil, nil, nil))
 }
 
+func TestCheckCertBasedAuthWithURIWildcard(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+
+	adminTK := testkit.NewTestKit(t, store)
+	adminTK.MustExec(`CREATE USER 'uri_san_wildcard'@'localhost' REQUIRE SAN 'URI:spiffe://domain.com/bar'`)
+	tk := testkit.NewTestKit(t, store)
+	authWithSANs := func(uriSANs, dnsSANs []string, ipSANs [][]byte) error {
+		tk.Session().GetSessionVars().TLSConnectionState = connectionState(
+			pkix.Name{}, pkix.Name{}, tls.TLS_AES_128_GCM_SHA256, func(cert *x509.Certificate) {
+				for _, uriSAN := range uriSANs {
+					uri, err := url.Parse(uriSAN)
+					require.NoError(t, err)
+					cert.URIs = append(cert.URIs, uri)
+				}
+				cert.DNSNames = dnsSANs
+				for _, ipSAN := range ipSANs {
+					cert.IPAddresses = append(cert.IPAddresses, ipSAN)
+				}
+			})
+		return tk.Session().Auth(&auth.UserIdentity{Username: "uri_san_wildcard", Hostname: "localhost"}, nil, nil, nil)
+	}
+
+	// A URI wildcard matches exactly one non-empty segment. Multiple URI
+	// requirements remain alternatives.
+	adminTK.MustExec(`ALTER USER 'uri_san_wildcard'@'localhost' REQUIRE SAN
+		'URI:spiffe://domain.com/no-match, URI:spiffe://domain.com/*/something/foo/*'`)
+	require.NoError(t, authWithSANs([]string{"spiffe://domain.com/bar/something/foo/baz"}, nil, nil))
+	require.NoError(t, authWithSANs([]string{"spiffe://domain.com/youpi/something/foo/yada"}, nil, nil))
+	require.Error(t, authWithSANs([]string{"spiffe://domain.com/bar/extra/something/foo/baz"}, nil, nil))
+	require.Error(t, authWithSANs([]string{"spiffe://domain.com//something/foo/baz"}, nil, nil))
+	require.Error(t, authWithSANs([]string{"spiffe://domain.com/bar/something/foo/"}, nil, nil))
+	adminTK.MustExec(`ALTER USER 'uri_san_wildcard'@'localhost' REQUIRE SAN 'URI:spiffe://*/bar/*'`)
+	require.Error(t, authWithSANs([]string{"spiffe://domain.com/bar/baz"}, nil, nil))
+
+	// An asterisk has no special meaning unless it is the entire URI segment.
+	adminTK.MustExec(`ALTER USER 'uri_san_wildcard'@'localhost' REQUIRE SAN 'URI:spiffe://domain.com/foo*/bar'`)
+	require.NoError(t, authWithSANs([]string{"spiffe://domain.com/foo*/bar"}, nil, nil))
+	require.Error(t, authWithSANs([]string{"spiffe://domain.com/foobar/bar"}, nil, nil))
+
+	// DNS and IP SAN requirements continue to use exact matching.
+	adminTK.MustExec(`ALTER USER 'uri_san_wildcard'@'localhost' REQUIRE SAN 'DNS:*.domain.com'`)
+	require.NoError(t, authWithSANs(nil, []string{"*.domain.com"}, nil))
+	require.Error(t, authWithSANs(nil, []string{"service.domain.com"}, nil))
+	adminTK.MustExec(`ALTER USER 'uri_san_wildcard'@'localhost' REQUIRE SAN 'IP:127.*'`)
+	require.Error(t, authWithSANs(nil, nil, [][]byte{{127, 0, 0, 1}}))
+	adminTK.MustExec(`ALTER USER 'uri_san_wildcard'@'localhost' REQUIRE SAN 'IP:127.0.0.1'`)
+	require.NoError(t, authWithSANs(nil, nil, [][]byte{{127, 0, 0, 1}}))
+}
+
 func connectionState(issuer, subject pkix.Name, cipher uint16, opt ...func(c *x509.Certificate)) *tls.ConnectionState {
 	cert := &x509.Certificate{Issuer: issuer, Subject: subject}
 	for _, o := range opt {
@@ -749,6 +987,128 @@ func TestShowCreateTable(t *testing.T) {
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
 }
 
+func TestExchangePartitionChecksTargetTablePrivileges(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE exchange_src`)
+	rootTk.MustExec(`CREATE DATABASE exchange_dst`)
+	rootTk.MustExec(`CREATE TABLE exchange_src.pt (a int primary key) PARTITION BY RANGE (a) (
+		PARTITION p0 VALUES LESS THAN (100),
+		PARTITION p1 VALUES LESS THAN (200)
+	)`)
+	rootTk.MustExec(`CREATE TABLE exchange_dst.nt (a int primary key)`)
+	rootTk.MustExec(`CREATE USER 'exchange_low'@'%'`)
+	rootTk.MustExec(`GRANT ALTER, DROP ON exchange_src.* TO 'exchange_low'@'%'`)
+
+	tk := testkit.NewTestKit(t, store)
+	authLow := func() {
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+			Username: "exchange_low", Hostname: "%", AuthUsername: "exchange_low", AuthHostname: "%",
+		}, nil, nil, nil))
+	}
+	exchange := func() error {
+		authLow()
+		return tk.ExecToErr(`ALTER TABLE exchange_src.pt EXCHANGE PARTITION p0 WITH TABLE exchange_dst.nt`)
+	}
+
+	// EXCHANGE PARTITION swaps the data of both tables, so to match MySQL it requires
+	// ALTER, INSERT, CREATE and DROP on BOTH the partitioned table (pt) and the
+	// non-partitioned table (nt). Grant them one missing privilege at a time and assert
+	// each is enforced; in particular DROP on nt guards against destroying/replacing nt's
+	// existing data without the DROP privilege.
+
+	// Missing CREATE on the target table nt.
+	err := exchange()
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
+	require.Contains(t, err.Error(), "CREATE command denied")
+	require.Contains(t, err.Error(), "'nt'")
+
+	// nt now has CREATE+INSERT, but the partitioned table pt still lacks INSERT.
+	rootTk.MustExec(`GRANT CREATE, INSERT ON exchange_dst.* TO 'exchange_low'@'%'`)
+	err = exchange()
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
+	require.Contains(t, err.Error(), "INSERT command denied")
+	require.Contains(t, err.Error(), "'pt'")
+
+	// pt now has INSERT+CREATE, but the target table nt still lacks ALTER.
+	rootTk.MustExec(`GRANT INSERT, CREATE ON exchange_src.* TO 'exchange_low'@'%'`)
+	err = exchange()
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
+	require.Contains(t, err.Error(), "ALTER command denied")
+	require.Contains(t, err.Error(), "'nt'")
+
+	// nt now has ALTER, but still lacks DROP: exchanging replaces nt's existing data, which
+	// MySQL gates behind DROP on nt. Without DROP the statement must still be denied.
+	rootTk.MustExec(`GRANT ALTER ON exchange_dst.* TO 'exchange_low'@'%'`)
+	err = exchange()
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
+	require.Contains(t, err.Error(), "DROP command denied")
+	require.Contains(t, err.Error(), "'nt'")
+
+	// Full MySQL-aligned privilege set on both tables -> allowed.
+	rootTk.MustExec(`GRANT DROP ON exchange_dst.* TO 'exchange_low'@'%'`)
+	authLow()
+	tk.MustExec(`ALTER TABLE exchange_src.pt EXCHANGE PARTITION p0 WITH TABLE exchange_dst.nt`)
+}
+
+func TestExchangePartitionRejectsReservedSystemTableTarget(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE DATABASE exchange_reserved`)
+	tk.MustExec(`CREATE TABLE exchange_reserved.pt (a int primary key) PARTITION BY RANGE (a) (
+		PARTITION p0 VALUES LESS THAN (100),
+		PARTITION p1 VALUES LESS THAN (200)
+	)`)
+
+	for _, table := range []string{"mysql.tidb_ddl_job", "mysql.tidb_ddl_reorg", "mysql.tidb_ddl_history"} {
+		t.Run(table, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("ALTER TABLE exchange_reserved.pt EXCHANGE PARTITION p0 WITH TABLE %s", table))
+			require.Error(t, err)
+			require.Contains(t, err.Error(), fmt.Sprintf("Exchange partition on system table '%s'", table))
+		})
+	}
+}
+
+func TestRenameTablesChecksAllPairsPrivileges(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE rename_priv_atk`)
+	rootTk.MustExec(`CREATE DATABASE rename_priv_vic`)
+	rootTk.MustExec(`CREATE USER 'rename_low'@'%'`)
+	rootTk.MustExec(`GRANT ALL PRIVILEGES ON rename_priv_atk.* TO 'rename_low'@'%'`)
+	rootTk.MustExec(`CREATE TABLE rename_priv_atk.pair0a (id INT)`)
+	rootTk.MustExec(`CREATE TABLE rename_priv_atk.pair0b (id INT)`)
+	rootTk.MustExec(`CREATE TABLE rename_priv_vic.secret (id INT)`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username:     "rename_low",
+		Hostname:     "localhost",
+		AuthUsername: "rename_low",
+		AuthHostname: "%",
+	}, nil, nil, nil))
+
+	tk.MustGetErrCode(`RENAME TABLE rename_priv_atk.pair0a TO rename_priv_atk.pair0a_tmp,
+		rename_priv_vic.secret TO rename_priv_atk.secret_stolen`, errno.ErrTableaccessDenied)
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'pair0a'`).Check(testkit.Rows("pair0a"))
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'pair0a_tmp'`).Check(testkit.Rows())
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_vic LIKE 'secret'`).Check(testkit.Rows("secret"))
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'secret_stolen'`).Check(testkit.Rows())
+
+	tk.MustGetErrCode(`RENAME TABLE rename_priv_atk.pair0a TO rename_priv_atk.pair0a_tmp,
+		rename_priv_atk.pair0b TO rename_priv_vic.pair0b_tmp`, errno.ErrTableaccessDenied)
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'pair0a'`).Check(testkit.Rows("pair0a"))
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'pair0a_tmp'`).Check(testkit.Rows())
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'pair0b'`).Check(testkit.Rows("pair0b"))
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_vic LIKE 'pair0b_tmp'`).Check(testkit.Rows())
+
+	tk.MustExec(`RENAME TABLE rename_priv_atk.pair0a TO rename_priv_atk.pair0a_tmp,
+		rename_priv_atk.pair0b TO rename_priv_atk.pair0b_tmp`)
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'pair0a_tmp'`).Check(testkit.Rows("pair0a_tmp"))
+	rootTk.MustQuery(`SHOW TABLES FROM rename_priv_atk LIKE 'pair0b_tmp'`).Check(testkit.Rows("pair0b_tmp"))
+}
+
 func TestAnalyzeTable(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
 
@@ -768,6 +1128,8 @@ func TestAnalyzeTable(t *testing.T) {
 	err := tk.ExecToErr("analyze table t1")
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
 	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
+	err = tk.ExecToErr("drop stats t1")
+	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
 
 	err = tk.ExecToErr("select * from t1")
 	require.EqualError(t, err, "[planner:1142]SELECT command denied to user 'anobody'@'%' for table 't1'")
@@ -779,11 +1141,17 @@ func TestAnalyzeTable(t *testing.T) {
 	err = tk.ExecToErr("analyze table t1")
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
 	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
+	err = tk.ExecToErr("drop stats t1")
+	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
 	// Add INSERT privilege and it should work.
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "asuper", Hostname: "localhost", AuthUsername: "asuper", AuthHostname: "%"}, nil, nil, nil))
 	tk.MustExec("GRANT INSERT ON atest.* TO 'anobody'")
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "anobody", Hostname: "localhost", AuthUsername: "anobody", AuthHostname: "%"}, nil, nil, nil))
 	tk.MustExec("analyze table t1")
+	tk.MustExec("drop stats t1")
+	// The user has no privileges on the second table.
+	err = tk.ExecToErr("drop stats t1, mysql.user")
+	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 'user'")
 }
 
 func TestSystemSchema(t *testing.T) {
@@ -985,8 +1353,44 @@ func TestAdminCommand(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
 
-	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-	tk.MustExec("ADMIN SHOW DDL JOBS")
+	reloadStmts := []string{
+		"ADMIN FLUSH BINDINGS",
+		"ADMIN RELOAD BINDINGS",
+		"ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
+		"ADMIN RELOAD OPT_RULE_BLACKLIST",
+		"ADMIN FLUSH INSTANCE PLAN_CACHE",
+	}
+	for _, sql := range reloadStmts {
+		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrSpecificAccessDenied, sql)
+	}
+	// Do not run it with the privilege, because it waits 40 seconds for TiDB nodes that do not exist.
+	require.ErrorIs(t, tk.ExecToErr("ADMIN RELOAD CLUSTER BINDINGS"), plannererrors.ErrSpecificAccessDenied)
+
+	pluginStmts := []string{
+		"ADMIN PLUGINS ENABLE audit",
+		"ADMIN PLUGINS DISABLE audit",
+	}
+	for _, sql := range pluginStmts {
+		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail, sql)
+	}
+
+	// It clears only the plan cache of the own session.
+	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
+
+	root := testkit.NewTestKit(t, store)
+	require.NoError(t, root.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	root.MustExec("ADMIN SHOW DDL JOBS")
+	for _, sql := range pluginStmts {
+		// The test loads no plugin, so this error shows that the privilege check passed.
+		require.ErrorContains(t, root.ExecToErr(sql), "plugin 'audit' not found", sql)
+	}
+	for _, priv := range []string{"RELOAD", "SUPER"} {
+		root.MustExec("GRANT " + priv + " ON *.* TO 'test_admin'@'localhost'")
+		for _, sql := range reloadStmts {
+			tk.MustExec(sql)
+		}
+		root.MustExec("REVOKE " + priv + " ON *.* FROM 'test_admin'@'localhost'")
+	}
 }
 
 func TestLoadDataPrivilege(t *testing.T) {
@@ -1209,16 +1613,26 @@ func TestSecurityEnhancedModeInfoschema(t *testing.T) {
 	tk.MustExec("CREATE USER uroot1, uroot2, uroot3")
 	tk.MustExec("GRANT SUPER ON *.* to uroot1 WITH GRANT OPTION") // super not process
 	tk.MustExec("GRANT SUPER, PROCESS, RESTRICTED_TABLES_ADMIN ON *.* to uroot2 WITH GRANT OPTION")
+	tk.MustExec(`INSERT INTO mysql.analyze_jobs (table_schema, table_name, job_info, state, instance)
+		VALUES ('test', 't', 'analyze table', 'finished', '10.0.0.1:4000')`)
 	tk.Session().Auth(&auth.UserIdentity{
 		Username: "uroot1",
 		Hostname: "localhost",
 	}, nil, nil, nil)
+	checkAnalyzeInstance := func(expected string) {
+		tk.MustQuery(`SELECT instance FROM information_schema.analyze_status WHERE table_name = 't'`).Check(testkit.Rows(expected))
+		rows := tk.MustQuery(`SHOW ANALYZE STATUS WHERE table_name = 't'`).Rows()
+		require.Len(t, rows, 1)
+		require.Equal(t, expected, rows[0][9])
+	}
+	checkAnalyzeInstance("10.0.0.1:4000")
 
 	semv1.Enable()
 	defer semv1.Disable()
 
 	// Even though we have super, we still can't read protected information from tidb_servers_info, cluster_* tables
 	tk.MustQuery(`SELECT COUNT(*) FROM information_schema.tidb_servers_info WHERE ip IS NOT NULL`).Check(testkit.Rows("0"))
+	checkAnalyzeInstance("<nil>")
 	err := tk.QueryToErr(`SELECT COUNT(*) FROM information_schema.cluster_info WHERE status_address IS NOT NULL`)
 	require.Error(t, err)
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the PROCESS privilege(s) for this operation")
@@ -1232,6 +1646,7 @@ func TestSecurityEnhancedModeInfoschema(t *testing.T) {
 	// flip from is NOT NULL etc
 	tk.MustQuery(`SELECT COUNT(*) FROM information_schema.tidb_servers_info WHERE ip IS NULL`).Check(testkit.Rows("0"))
 	tk.MustQuery(`SELECT COUNT(*) FROM information_schema.cluster_info WHERE status_address IS NULL`).Check(testkit.Rows("0"))
+	checkAnalyzeInstance("10.0.0.1:4000")
 }
 
 func TestSecurityEnhancedLocalBackupRestore(t *testing.T) {
@@ -1321,6 +1736,11 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 	_, err = tk.Exec("SET GLOBAL tidb_top_sql_max_time_series_count = 100")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	_, err = tk.Exec("SET GLOBAL tidb_cloud_storage_allowed_endpoints = '*'")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	tk.MustQuery(`SHOW GLOBAL VARIABLES LIKE 'tidb_cloud_storage_allowed_endpoints'`).Check(testkit.Rows())
+	_, err = tk.Exec("SELECT @@global.tidb_cloud_storage_allowed_endpoints")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 
 	_, err = tk.Exec("SELECT @@global.tidb_force_priority")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
@@ -1346,6 +1766,8 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 	// should not actually make any change.
 	tk.MustExec("SET @@global.tidb_force_priority = 'NO_PRIORITY'")
 	tk.MustExec("SET GLOBAL tidb_enable_telemetry = ON")
+	tk.MustExec("SET GLOBAL tidb_cloud_storage_allowed_endpoints = '*.example.com'")
+	tk.MustQuery("SELECT @@global.tidb_cloud_storage_allowed_endpoints").Check(testkit.Rows("*.example.com"))
 
 	tk.MustQuery(`SELECT @@global.tidb_force_priority`).Check(testkit.Rows("NO_PRIORITY"))
 	tk.MustQuery(`SELECT @@global.tidb_enable_telemetry`).Check(testkit.Rows("1"))
@@ -1355,6 +1777,52 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 	if hostname, err := os.Hostname(); err == nil {
 		tk.MustQuery(`SELECT @@hostname`).Check(testkit.Rows(hostname))
 	}
+}
+
+func TestColumnarStorageEnabledSEMV2(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER tenant, cloudadmin")
+	tk.MustExec("GRANT SUPER ON *.* TO tenant")
+	tk.MustExec("GRANT SUPER, RESTRICTED_VARIABLES_ADMIN ON *.* TO cloudadmin")
+
+	origVer := mysql.TiDBReleaseVersion
+	mysql.TiDBReleaseVersion = "v9.0.0"
+	t.Cleanup(func() {
+		mysql.TiDBReleaseVersion = origVer
+		semv2.Disable()
+	})
+
+	require.NoError(t, semv2.EnableBy(&semv2.Config{
+		Version:     "1.0",
+		TiDBVersion: "v8.4.0",
+		RestrictedVariables: []semv2.VariableRestriction{
+			{Name: vardef.TiDBColumnarStorageEnabled, Readonly: true, Hidden: true},
+		},
+	}))
+
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username:     "tenant",
+		Hostname:     "localhost",
+		AuthUsername: "tenant",
+		AuthHostname: "%",
+	}, nil, nil, nil))
+	tk.MustQuery(`SHOW GLOBAL VARIABLES LIKE 'tidb_columnar_storage_enabled'`).Check(testkit.Rows())
+	_, err := tk.Exec("SET GLOBAL tidb_columnar_storage_enabled = 'OFF'")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	_, err = tk.Exec("SELECT @@GLOBAL.tidb_columnar_storage_enabled")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username:     "cloudadmin",
+		Hostname:     "localhost",
+		AuthUsername: "cloudadmin",
+		AuthHostname: "%",
+	}, nil, nil, nil))
+	tk.MustExec("SET GLOBAL tidb_columnar_storage_enabled = 'OFF'")
+	tk.MustQuery("SELECT @@GLOBAL.tidb_columnar_storage_enabled").Check(testkit.Rows("0"))
+	tk.MustExec("SET GLOBAL tidb_columnar_storage_enabled = 'ON'")
+	tk.MustQuery("SELECT @@GLOBAL.tidb_columnar_storage_enabled").Check(testkit.Rows("1"))
 }
 
 // TestViewDefiner tests that default roles are correctly applied in the algorithm definer
@@ -1535,6 +2003,69 @@ func TestInfoSchemaUserPrivileges(t *testing.T) {
 	tk.MustQuery(`SELECT * FROM information_schema.user_privileges WHERE grantee = "'isselectonmysqluser'@'%'"`).Check(testkit.Rows("'isselectonmysqluser'@'%' def USAGE NO"))
 }
 
+func TestInfoSchemaUserAttributes(t *testing.T) {
+	// USER_ATTRIBUTES visibility follows MySQL 8.0.22+ rules and requires SELECT or UPDATE
+	// on mysql.user to see all rows. SUPER alone is not sufficient.
+	store := createStoreAndPrepareDB(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER uanobody, uaroot, uaselectonmysqluser, uaselectonmysql, uacreateonly, uasystemholder")
+	tk.MustExec(`CREATE USER uavictim@'%' ATTRIBUTE '{"secret": "victim-data"}'`)
+	tk.MustExec(`ALTER USER root@'%' ATTRIBUTE '{"secret": "root-data"}'`)
+	tk.MustExec("GRANT SUPER ON *.* TO uaroot")
+	tk.MustExec("GRANT SELECT ON mysql.user TO uaselectonmysqluser")
+	tk.MustExec("GRANT SELECT ON mysql.* TO uaselectonmysql")
+	tk.MustExec("GRANT CREATE USER ON *.* TO uacreateonly")
+	tk.MustExec("GRANT SYSTEM_USER ON *.* TO uasystemholder")
+
+	authLocalhost := func(user string) {
+		tk.Session().Auth(&auth.UserIdentity{
+			Username: user,
+			Hostname: "localhost",
+		}, nil, nil, nil)
+	}
+
+	authLocalhost("uanobody")
+	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows("uanobody"))
+
+	authLocalhost("uaroot")
+	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows("uaroot"))
+
+	authLocalhost("uaselectonmysqluser")
+	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
+		"root", "uacreateonly", "uanobody", "uaroot", "uaselectonmysql", "uaselectonmysqluser", "uasystemholder", "uavictim",
+	))
+
+	authLocalhost("uaselectonmysql")
+	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
+		"root", "uacreateonly", "uanobody", "uaroot", "uaselectonmysql", "uaselectonmysqluser", "uasystemholder", "uavictim",
+	))
+
+	// CREATE USER without SYSTEM_USER: visible for self and all non-SYSTEM_USER accounts.
+	authLocalhost("uacreateonly")
+	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
+		"uacreateonly", "uanobody", "uaselectonmysql", "uaselectonmysqluser", "uavictim",
+	))
+
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("GRANT CREATE USER ON *.* TO uasystemholder")
+	authLocalhost("uasystemholder")
+	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
+		"root", "uacreateonly", "uanobody", "uaroot", "uaselectonmysql", "uaselectonmysqluser", "uasystemholder", "uavictim",
+	))
+
+	rootTk.MustExec(`CREATE USER 'ua_acct'@'%' ATTRIBUTE '{"k":"wild"}'`)
+	rootTk.MustExec(`CREATE USER 'ua_acct'@'127.0.0.1' ATTRIBUTE '{"k":"exact"}'`)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "ua_acct", Hostname: "127.0.0.1"}, nil, nil, nil))
+	tk.MustQuery(`SELECT user, host FROM information_schema.user_attributes ORDER BY user, host`).Check(testkit.Rows(
+		"ua_acct 127.0.0.1",
+	))
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "ua_acct", Hostname: "10.0.0.1"}, nil, nil, nil))
+	tk.MustQuery(`SELECT user, host FROM information_schema.user_attributes ORDER BY user, host`).Check(testkit.Rows(
+		"ua_acct %",
+	))
+}
+
 // Issues https://github.com/pingcap/tidb/issues/25972 and https://github.com/pingcap/tidb/issues/26451
 func TestGrantOptionAndRevoke(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
@@ -1551,7 +2082,7 @@ func TestGrantOptionAndRevoke(t *testing.T) {
 		Hostname: "localhost",
 	}, nil, nil, nil)
 
-	tk.MustQuery(`SHOW GRANTS FOR u1`).Check(testkit.Rows("GRANT SELECT ON *.* TO 'u1'@'%' WITH GRANT OPTION", "GRANT UPDATE,DELETE ON `db`.* TO 'u1'@'%'"))
+	tk.MustQuery(`SHOW GRANTS FOR u1`).Check(testkit.Rows("GRANT SELECT ON *.* TO `u1`@`%` WITH GRANT OPTION", "GRANT UPDATE,DELETE ON `db`.* TO `u1`@`%`"))
 
 	tk.MustExec("GRANT SELECT ON d1.* to u2")
 	tk.MustExec("GRANT SELECT ON d2.* to u2 WITH GRANT OPTION")
@@ -1559,18 +2090,18 @@ func TestGrantOptionAndRevoke(t *testing.T) {
 	tk.MustExec("GRANT SELECT ON d4.* to u2")
 	tk.MustExec("GRANT SELECT ON d5.* to u2")
 	tk.MustQuery(`SHOW GRANTS FOR u2;`).Sort().Check(testkit.Rows(
-		"GRANT SELECT ON `d1`.* TO 'u2'@'%'",
-		"GRANT SELECT ON `d2`.* TO 'u2'@'%' WITH GRANT OPTION",
-		"GRANT SELECT ON `d3`.* TO 'u2'@'%'",
-		"GRANT SELECT ON `d4`.* TO 'u2'@'%'",
-		"GRANT SELECT ON `d5`.* TO 'u2'@'%'",
-		"GRANT USAGE ON *.* TO 'u2'@'%'",
+		"GRANT SELECT ON `d1`.* TO `u2`@`%`",
+		"GRANT SELECT ON `d2`.* TO `u2`@`%` WITH GRANT OPTION",
+		"GRANT SELECT ON `d3`.* TO `u2`@`%`",
+		"GRANT SELECT ON `d4`.* TO `u2`@`%`",
+		"GRANT SELECT ON `d5`.* TO `u2`@`%`",
+		"GRANT USAGE ON *.* TO `u2`@`%`",
 	))
 
 	tk.MustExec("grant all on hchwang.* to u3 with grant option")
-	tk.MustQuery(`SHOW GRANTS FOR u3;`).Check(testkit.Rows("GRANT USAGE ON *.* TO 'u3'@'%'", "GRANT ALL PRIVILEGES ON `hchwang`.* TO 'u3'@'%' WITH GRANT OPTION"))
+	tk.MustQuery(`SHOW GRANTS FOR u3;`).Check(testkit.Rows("GRANT USAGE ON *.* TO `u3`@`%`", "GRANT ALL PRIVILEGES ON `hchwang`.* TO `u3`@`%` WITH GRANT OPTION"))
 	tk.MustExec("revoke all on hchwang.* from u3")
-	tk.MustQuery(`SHOW GRANTS FOR u3;`).Check(testkit.Rows("GRANT USAGE ON *.* TO 'u3'@'%'", "GRANT USAGE ON `hchwang`.* TO 'u3'@'%' WITH GRANT OPTION"))
+	tk.MustQuery(`SHOW GRANTS FOR u3;`).Check(testkit.Rows("GRANT USAGE ON *.* TO `u3`@`%`", "GRANT USAGE ON `hchwang`.* TO `u3`@`%` WITH GRANT OPTION"))
 
 	// Same again but with column privileges.
 
@@ -1579,9 +2110,9 @@ func TestGrantOptionAndRevoke(t *testing.T) {
 	tk.MustExec("grant all on test.testgrant to u3 with grant option")
 	tk.MustExec("revoke all on test.testgrant from u3")
 	tk.MustQuery(`SHOW GRANTS FOR u3`).Sort().Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'u3'@'%'",
-		"GRANT USAGE ON `hchwang`.* TO 'u3'@'%' WITH GRANT OPTION",
-		"GRANT USAGE ON `test`.`testgrant` TO 'u3'@'%' WITH GRANT OPTION",
+		"GRANT USAGE ON *.* TO `u3`@`%`",
+		"GRANT USAGE ON `hchwang`.* TO `u3`@`%` WITH GRANT OPTION",
+		"GRANT USAGE ON `test`.`testgrant` TO `u3`@`%` WITH GRANT OPTION",
 	))
 }
 
@@ -1615,30 +2146,30 @@ func TestDashboardClientDynamicPriv(t *testing.T) {
 		Hostname: "localhost",
 	}, nil, nil, nil)
 	tk1.MustQuery("SHOW GRANTS FOR CURRENT_USER()").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'dc_u1'@'%'",
-		"GRANT 'dc_r1'@'%' TO 'dc_u1'@'%'",
+		"GRANT USAGE ON *.* TO `dc_u1`@`%`",
+		"GRANT `dc_r1`@`%` TO `dc_u1`@`%`",
 	))
 	tk.MustExec("GRANT DASHBOARD_CLIENT ON *.* TO dc_r1")
 	tk1.MustQuery("SHOW GRANTS FOR CURRENT_USER()").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'dc_u1'@'%'",
-		"GRANT 'dc_r1'@'%' TO 'dc_u1'@'%'",
-		"GRANT DASHBOARD_CLIENT ON *.* TO 'dc_u1'@'%'",
+		"GRANT USAGE ON *.* TO `dc_u1`@`%`",
+		"GRANT `dc_r1`@`%` TO `dc_u1`@`%`",
+		"GRANT DASHBOARD_CLIENT ON *.* TO `dc_u1`@`%`",
 	))
 	tk.MustExec("REVOKE DASHBOARD_CLIENT ON *.* FROM dc_r1")
 	tk1.MustQuery("SHOW GRANTS FOR CURRENT_USER()").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'dc_u1'@'%'",
-		"GRANT 'dc_r1'@'%' TO 'dc_u1'@'%'",
+		"GRANT USAGE ON *.* TO `dc_u1`@`%`",
+		"GRANT `dc_r1`@`%` TO `dc_u1`@`%`",
 	))
 	tk.MustExec("GRANT DASHBOARD_CLIENT ON *.* TO dc_u1")
 	tk1.MustQuery("SHOW GRANTS FOR CURRENT_USER()").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'dc_u1'@'%'",
-		"GRANT 'dc_r1'@'%' TO 'dc_u1'@'%'",
-		"GRANT DASHBOARD_CLIENT ON *.* TO 'dc_u1'@'%'",
+		"GRANT USAGE ON *.* TO `dc_u1`@`%`",
+		"GRANT `dc_r1`@`%` TO `dc_u1`@`%`",
+		"GRANT DASHBOARD_CLIENT ON *.* TO `dc_u1`@`%`",
 	))
 	tk.MustExec("REVOKE DASHBOARD_CLIENT ON *.* FROM dc_u1")
 	tk1.MustQuery("SHOW GRANTS FOR CURRENT_USER()").Check(testkit.Rows(
-		"GRANT USAGE ON *.* TO 'dc_u1'@'%'",
-		"GRANT 'dc_r1'@'%' TO 'dc_u1'@'%'",
+		"GRANT USAGE ON *.* TO `dc_u1`@`%`",
+		"GRANT `dc_r1`@`%` TO `dc_u1`@`%`",
 	))
 }
 
@@ -1659,8 +2190,8 @@ func TestGrantCreateTmpTables(t *testing.T) {
 		Hostname: "localhost",
 	}, nil, nil, nil)
 	tk.MustQuery("SHOW GRANTS FOR u1").Check(testkit.Rows(
-		`GRANT CREATE TEMPORARY TABLES ON *.* TO 'u1'@'%'`,
-		"GRANT CREATE TEMPORARY TABLES ON `create_tmp_table_db`.* TO 'u1'@'%'"))
+		"GRANT CREATE TEMPORARY TABLES ON *.* TO `u1`@`%`",
+		"GRANT CREATE TEMPORARY TABLES ON `create_tmp_table_db`.* TO `u1`@`%`"))
 	tk.MustExec("DROP USER u1")
 	tk.MustExec("DROP DATABASE create_tmp_table_db")
 }
@@ -1760,6 +2291,22 @@ func TestCreateTmpTablesPriv(t *testing.T) {
 			errcode: mysql.ErrTableaccessDenied,
 		},
 		{
+			sql:     "lock stats tmp",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "unlock stats tmp",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "flush stats_delta tmp cluster",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "refresh stats tmp cluster",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
 			sql: "show create table tmp",
 		},
 		{
@@ -1819,6 +2366,19 @@ func TestCreateTmpTablesPriv(t *testing.T) {
 			}
 		}
 	}
+
+	// A local temporary table with the name of a statistics table does not give access to the statistics.
+	tk.Session().Auth(&auth.UserIdentity{Username: "vcreate_tmp_all", Hostname: "localhost"}, nil, nil, nil)
+	for table, sql := range map[string]string{
+		"stats_meta":         "SHOW STATS_META",
+		"stats_histograms":   "SHOW STATS_HISTOGRAMS",
+		"stats_buckets":      "SHOW STATS_BUCKETS",
+		"stats_table_locked": "SHOW STATS_LOCKED",
+	} {
+		tk.MustExec("CREATE TEMPORARY TABLE mysql." + table + "(id int)")
+		tk.MustGetErrCode(sql, mysql.ErrTableaccessDenied)
+		tk.MustQuery("SELECT * FROM mysql." + table).Check(testkit.Rows())
+	}
 }
 
 func TestGrantEvent(t *testing.T) {
@@ -1837,8 +2397,8 @@ func TestGrantEvent(t *testing.T) {
 		Hostname: "localhost",
 	}, nil, nil, nil)
 	tk.MustQuery("SHOW GRANTS FOR u1").Check(testkit.Rows(
-		`GRANT EVENT ON *.* TO 'u1'@'%'`,
-		"GRANT EVENT ON `event_db`.* TO 'u1'@'%'"))
+		"GRANT EVENT ON *.* TO `u1`@`%`",
+		"GRANT EVENT ON `event_db`.* TO `u1`@`%`"))
 	tk.MustExec("DROP USER u1")
 	tk.MustExec("DROP DATABASE event_db")
 }
@@ -2067,7 +2627,7 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 	rootTk := testkit.NewTestKit(t, store)
 	rootTk.MustExec(`CREATE USER 'testuser'@'localhost' PASSWORD EXPIRE`)
 	// prepare session token
-	token, err := sessionstates.CreateSessionToken("testuser")
+	token, err := sessionstates.CreateSessionToken("testuser", "localhost")
 	require.NoError(t, err)
 	tokenBytes, err := json.Marshal(token)
 	require.NoError(t, err)
@@ -2098,9 +2658,29 @@ func TestVerificationInfoWithSessionTokenPlugin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "rg1", tk.Session().GetSessionVars().ResourceGroupName)
 
+	// Loopback aliases still resolve to the same localhost privilege record.
+	loopbackUser := &auth.UserIdentity{Username: "testuser", Hostname: "127.0.0.1", AuthPlugin: mysql.AuthTiDBSessionToken}
+	require.NoError(t, tk.Session().Auth(loopbackUser, tokenBytes, nil, nil))
+
 	// Wrong token
 	err = tk.Session().Auth(user, nil, nil, nil)
 	require.ErrorContains(t, err, "Access denied")
+
+	// A valid token must not authenticate a different account, even when only
+	// the username case or the matched host differs.
+	rootTk.MustExec(`CREATE USER 'TESTUSER'@'localhost' IDENTIFIED BY 'other-password'`)
+	rootTk.MustExec(`CREATE USER 'testuser'@'%' IDENTIFIED BY 'other-password'`)
+	rootTk.MustExec(`GRANT ALL ON *.* TO 'TESTUSER'@'localhost', 'testuser'@'%'`)
+	for _, target := range []*auth.UserIdentity{
+		{Username: "TESTUSER", Hostname: "localhost", AuthPlugin: mysql.AuthTiDBSessionToken},
+		{Username: "testuser", Hostname: "192.0.2.1", AuthPlugin: mysql.AuthTiDBSessionToken},
+	} {
+		t.Run(target.String(), func(t *testing.T) {
+			targetTk := testkit.NewTestKit(t, store)
+			err := targetTk.Session().Auth(target, tokenBytes, nil, nil)
+			require.ErrorContains(t, err, "Access denied")
+		})
+	}
 }
 
 func TestNilHandleInSkipWithGrant(t *testing.T) {
@@ -2139,14 +2719,14 @@ func TestShowGrantsSQLMode(t *testing.T) {
 	tk.MustExec(`GRANT Select ON test.* TO 'show_sql_mode'@'localhost';`)
 
 	testShowGrantsSQLMode(t, tk, []string{
-		"GRANT USAGE ON *.* TO 'show_sql_mode'@'localhost'",
-		"GRANT SELECT ON `test`.* TO 'show_sql_mode'@'localhost'",
+		"GRANT USAGE ON *.* TO `show_sql_mode`@`localhost`",
+		"GRANT SELECT ON `test`.* TO `show_sql_mode`@`localhost`",
 	})
 
 	ctx.GetSessionVars().SQLMode = mysql.SetSQLMode(ctx.GetSessionVars().SQLMode, mysql.ModeANSIQuotes)
 	testShowGrantsSQLMode(t, tk, []string{
-		"GRANT USAGE ON *.* TO 'show_sql_mode'@'localhost'",
-		"GRANT SELECT ON \"test\".* TO 'show_sql_mode'@'localhost'",
+		"GRANT USAGE ON *.* TO \"show_sql_mode\"@\"localhost\"",
+		"GRANT SELECT ON \"test\".* TO \"show_sql_mode\"@\"localhost\"",
 	})
 }
 
@@ -2195,7 +2775,7 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	handle := dom.PrivilegeHandle()
 	handle.CheckFullData(t, true)
 	priv := handle.Get()
-	require.False(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.False(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 
 	// 2. change the variable and check
 	tk.MustExec("set @@global.tidb_accelerate_user_creation_update = on")
@@ -2208,12 +2788,12 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	priv = handle.Get()
 	// data for bbb is not loaded, because that user is not active
 	// So this is **counterintuitive**, but it's still the expected behavior.
-	require.False(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.False(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 	tk1 := testkit.NewTestKit(t, store)
 	// if user bbb login, everything works as expected
 	require.NoError(t, tk1.Session().Auth(&auth.UserIdentity{Username: "bbb", Hostname: "localhost"}, nil, nil, nil))
 	priv = handle.Get()
-	require.True(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.True(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 
 	// 3. change the variable and check again
 	tk.MustExec("set @@global.tidb_accelerate_user_creation_update = off")
@@ -2221,7 +2801,7 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	tk.MustExec("drop user aaa")
 	handle.CheckFullData(t, true)
 	priv = handle.Get()
-	require.True(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.True(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 }
 
 func TestGrantOptionWithSEMv2(t *testing.T) {
@@ -2356,4 +2936,885 @@ func testProtectUserAndRoleWithRestrictedPrivileges(t *testing.T, semVer string)
 func TestProtectUserAndRoleWithRestrictedPrivileges(t *testing.T) {
 	testProtectUserAndRoleWithRestrictedPrivileges(t, sem.V1)
 	testProtectUserAndRoleWithRestrictedPrivileges(t, sem.V2)
+}
+
+func TestInsertValuesSubqueryChecksSelectPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE insert_subq_secret`)
+	rootTk.MustExec(`CREATE TABLE insert_subq_secret.victim (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO insert_subq_secret.victim VALUES (1, 'topsecret')`)
+	rootTk.MustExec(`CREATE DATABASE insert_subq_atk`)
+	rootTk.MustExec(`CREATE TABLE insert_subq_atk.exfil (id INT, v VARCHAR(64))`)
+	rootTk.MustExec(`CREATE USER 'insert_subq_low'@'%'`)
+	// Only the attacker's own schema is granted; the victim schema is off limits.
+	rootTk.MustExec(`GRANT SELECT, INSERT ON insert_subq_atk.* TO 'insert_subq_low'@'%'`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "insert_subq_low", Hostname: "%", AuthUsername: "insert_subq_low", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// A scalar subquery in the VALUES list must require SELECT on the source table,
+	// exactly like `INSERT ... SELECT` does.
+	err := tk.ExecToErr(`INSERT INTO insert_subq_atk.exfil VALUES (1, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), "SELECT command denied")
+	require.Contains(t, err.Error(), "'victim'")
+
+	// The same read through INSERT ... SELECT is already checked.
+	err = tk.ExecToErr(`INSERT INTO insert_subq_atk.exfil SELECT id, secret FROM insert_subq_secret.victim`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
+
+	// Once SELECT is granted the statement is allowed and the value is written.
+	rootTk.MustExec(`GRANT SELECT ON insert_subq_secret.* TO 'insert_subq_low'@'%'`)
+	tk.MustExec(`INSERT INTO insert_subq_atk.exfil VALUES (2, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
+	rootTk.MustQuery(`SELECT v FROM insert_subq_atk.exfil WHERE id = 2`).Check(testkit.Rows("topsecret"))
+}
+
+func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE pre_eval_secret`)
+	rootTk.MustExec(`CREATE TABLE pre_eval_secret.victim (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO pre_eval_secret.victim VALUES (1, 'topsecret')`)
+	rootTk.MustExec(`CREATE DATABASE pre_eval_atk`)
+	rootTk.MustExec(`CREATE USER 'pre_eval_low'@'%'`)
+	rootTk.MustExec(`GRANT USAGE ON *.* TO 'pre_eval_low'@'%'`)
+	rootTk.MustExec(`GRANT CREATE TEMPORARY TABLES ON pre_eval_atk.* TO 'pre_eval_low'@'%'`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "pre_eval_low", Hostname: "%", AuthUsername: "pre_eval_low", AuthHostname: "%",
+	}, nil, nil, nil))
+	tk.MustExec(`USE pre_eval_atk`)
+
+	err := tk.ExecToErr(`SELECT * FROM pre_eval_secret.victim`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// Non-correlated subqueries are pre-evaluated while the plan is built,
+	// before the statement-level privilege check. They must be denied without
+	// running: UUID_TO_BIN echoes its argument in the error text, so executing
+	// them used to leak the value through error 1411 (WH-0747 / WH-0678).
+	for _, sql := range []string{
+		`SELECT (SELECT UUID_TO_BIN(secret) FROM pre_eval_secret.victim WHERE id = 1)`,
+		`SELECT (SELECT IF(SUBSTRING(secret, 1, 1) = 't', UUID_TO_BIN(secret), 0) FROM pre_eval_secret.victim WHERE id = 1)`,
+		`SELECT (SELECT (SELECT UUID_TO_BIN(secret) FROM pre_eval_secret.victim WHERE id = 1))`,
+		`SELECT (SELECT (SELECT UUID_TO_BIN('bad')) FROM pre_eval_secret.victim)`,
+		`SELECT (SELECT (SELECT 1) FROM pre_eval_secret.victim)`,
+		`SELECT EXISTS(SELECT 1 FROM pre_eval_secret.victim WHERE id = 1 AND UUID_TO_BIN(secret) IS NULL)`,
+		`SET @v = (SELECT UUID_TO_BIN(secret) FROM pre_eval_secret.victim WHERE id = 1)`,
+		`SELECT (SELECT UUID_TO_BIN('bad')) FROM pre_eval_secret.victim`,
+		`SELECT 1 FROM pre_eval_secret.victim WHERE 1 = (SELECT UUID_TO_BIN('bad'))`,
+		`SELECT (SELECT UUID_TO_BIN(SUBSTRING(GROUP_CONCAT(user, host, authentication_string), 1, 100)) FROM mysql.user)`,
+	} {
+		err := tk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql: %s, unexpected error: %v", sql, err)
+		require.Contains(t, err.Error(), "SELECT command denied")
+		require.NotContains(t, err.Error(), "topsecret")
+	}
+
+	// Outer FROM/DML target privileges must be checked before a top-level
+	// subquery is pre-evaluated, so an existing denied table cannot be told
+	// apart from a missing table through timing.
+	start := time.Now()
+	err = tk.ExecToErr(`SELECT (SELECT SLEEP(3)) FROM pre_eval_secret.victim`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before outer FROM privilege check")
+
+	err = tk.ExecToErr(`INSERT INTO pre_eval_secret.victim VALUES (2, (SELECT UUID_TO_BIN('bad')))`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), "INSERT command denied")
+
+	start = time.Now()
+	err = tk.ExecToErr(`UPDATE pre_eval_secret.victim SET secret = (SELECT SLEEP(3))`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before UPDATE target privilege check")
+
+	err = tk.ExecToErr(`DELETE FROM pre_eval_secret.victim WHERE id = (SELECT UUID_TO_BIN('bad'))`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// Local temporary tables are exempt from privilege checks; the early
+	// subquery check must keep that exemption.
+	tk.MustExec(`CREATE TEMPORARY TABLE tmp_local (v INT)`)
+	tk.MustExec(`INSERT INTO tmp_local VALUES (1)`)
+	tk.MustQuery(`SELECT (SELECT v FROM tmp_local)`).Check(testkit.Rows("1"))
+
+	// Correlated subqueries are not pre-evaluated; they keep relying on the
+	// statement-level check, so the denial is unchanged.
+	err = tk.ExecToErr(`SELECT (SELECT secret FROM pre_eval_secret.victim WHERE victim.id = tmp_local.v) FROM tmp_local`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// With SELECT granted the same statements behave as before.
+	rootTk.MustExec(`GRANT SELECT ON pre_eval_secret.* TO 'pre_eval_low'@'%'`)
+	tk.MustQuery(`SELECT (SELECT secret FROM pre_eval_secret.victim WHERE id = 1)`).Check(testkit.Rows("topsecret"))
+	tk.MustQuery(`SELECT EXISTS(SELECT 1 FROM pre_eval_secret.victim WHERE id = 1)`).Check(testkit.Rows("1"))
+	tk.MustExec(`SET @v = (SELECT secret FROM pre_eval_secret.victim WHERE id = 1)`)
+	tk.MustQuery(`SELECT @v`).Check(testkit.Rows("topsecret"))
+	tk.MustQuery(`SELECT (SELECT secret FROM pre_eval_secret.victim WHERE victim.id = tmp_local.v) FROM tmp_local`).Check(testkit.Rows("topsecret"))
+}
+
+func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE definer_secret`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.base (id INT PRIMARY KEY, c INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.base VALUES (1, 42)`)
+	// Default views are SQL SECURITY DEFINER. The bodies hold non-correlated
+	// subqueries over a base table the caller is not allowed to read.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_exists AS SELECT EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AS x`)
+	// JOIN ON subqueries in a DEFINER view body must also pre-evaluate cleanly
+	// for a caller who only has SELECT on the view.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_join AS SELECT l.id FROM definer_secret.base l JOIN definer_secret.base r ON r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_left_join AS SELECT l.id FROM definer_secret.base l LEFT JOIN definer_secret.base r ON r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_on_exists AS SELECT l.id FROM definer_secret.base l JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_left_on_exists AS SELECT l.id FROM definer_secret.base l LEFT JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	// The internal subquery column must not show up in a wildcard expansion.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_join_star AS SELECT * FROM definer_secret.base l JOIN (SELECT id AS rid, c AS rc FROM definer_secret.base) r ON r.rc = (SELECT MAX(c) FROM definer_secret.base)`)
+	// Outer joins with ON subqueries must keep inner-side columns nullable so
+	// null-rejected predicates and outer join elimination work correctly.
+	rootTk.MustExec(`CREATE TABLE definer_secret.left_tbl (id INT PRIMARY KEY, k INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.left_tbl VALUES (1, 42), (2, 100)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.right_tbl (id INT PRIMARY KEY, k INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.right_tbl VALUES (1, 42), (3, 200)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_left_join_nullable AS SELECT l.id AS lid, r.c AS rc FROM definer_secret.left_tbl l LEFT JOIN definer_secret.base r ON l.k = r.c AND r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_join_nullable AS SELECT l.c AS lc, r.id AS rid FROM definer_secret.base l RIGHT JOIN definer_secret.right_tbl r ON l.c = r.k AND r.k = (SELECT MAX(c) FROM definer_secret.base)`)
+	// Column references after an ON subquery in a RIGHT JOIN must still resolve.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON (SELECT 1) = l.id`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_exists_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AND l.id = 1`)
+	// LATERAL JOIN ON subqueries inside DEFINER views pre-evaluate to constants
+	// and must keep the LATERAL ON condition valid.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON t2.c = (SELECT MAX(c) + 1 FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on_exists AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.leak_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO definer_secret.leak_base VALUES (1, 'topsecret')`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.allowed_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO definer_secret.allowed_base VALUES (1, 'oracle')`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.denied_base (id INT PRIMARY KEY)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.denied_base VALUES (1)`)
+	rootTk.MustExec(`CREATE USER 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE USER 'definer_noview'@'%'`)
+	// The definer has no SELECT on the base table, so the body is invalid.
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_bad AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_bad_noview AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	// The definer can read the subquery table but not the FROM table; the body is
+	// invalid as a whole, so the subquery must not run before that is known.
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.allowed_base TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_partial_bad AS SELECT (SELECT SLEEP(3) FROM definer_secret.allowed_base WHERE id = 1) AS x FROM definer_secret.denied_base`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_join TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_left_join TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_on_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_left_on_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_join_star TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_left_join_nullable TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_join_nullable TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_on_col TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_on_exists_col TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lateral_on TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lateral_on_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_bad TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_partial_bad TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv TO 'definer_low'@'%'`)
+	// An INVOKER view expanded inside a pre-evaluated subquery must still verify
+	// the view body's own table privileges before running a nested subquery.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_nested AS SELECT (SELECT SLEEP(3)) AS x FROM definer_secret.base`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv_nested TO 'definer_low'@'%'`)
+	// Top-level INVOKER views whose caller lacks SELECT on the view itself must
+	// not pre-evaluate body subqueries before the view privilege is checked.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_sleep AS SELECT (SELECT SLEEP(3)) AS x`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_ok AS SELECT (SELECT MAX(id) FROM definer_secret.allowed_base) AS x FROM definer_secret.allowed_base`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv_ok TO 'definer_low'@'%'`)
+	// Nested DEFINER views: the inner view is verified against the outer definer,
+	// so the caller needs SELECT on the outer view only.
+	rootTk.MustExec(`CREATE VIEW definer_secret.inner_v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.outer_v AS SELECT x FROM definer_secret.inner_v`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_outer_sub AS SELECT (SELECT x FROM definer_secret.inner_v) AS y`)
+	// Issue #75540: valid DEFINER views must keep normal subquery pre-evaluation
+	// and constant folding so their plans match the view body executed directly.
+	rootTk.MustExec(`CREATE TABLE definer_secret.corr_t (id INT PRIMARY KEY, a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.corr_t VALUES (1,10),(2,20)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.cfg (k INT PRIMARY KEY, offset_val INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.cfg VALUES (1,5)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_corr_agg AS SELECT (SELECT SUM(t.a + (SELECT offset_val FROM definer_secret.cfg WHERE k = 1))) AS total FROM definer_secret.corr_t t`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.dist_t (id INT PRIMARY KEY, a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.dist_t VALUES (1,10),(2,10),(3,20)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.dist_cfg (k INT PRIMARY KEY, c INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.dist_cfg VALUES (1,1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_dist AS SELECT DISTINCT a FROM definer_secret.dist_t ORDER BY a, (SELECT c FROM definer_secret.dist_cfg WHERE k = 1) LIMIT 10`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.win_t (a INT PRIMARY KEY)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.win_t VALUES (10),(20)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.win_cfg (k INT PRIMARY KEY, bkt INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.win_cfg VALUES (1,2)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_win_ntile AS SELECT a, NTILE((SELECT bkt FROM definer_secret.win_cfg WHERE k = 1)) OVER (ORDER BY a) AS bucket FROM definer_secret.win_t`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_win_lag AS SELECT a, LAG(a, 1, (SELECT bkt FROM definer_secret.win_cfg WHERE k = 1)) OVER (ORDER BY a) AS val FROM definer_secret.win_t`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_win_lead AS SELECT a, LEAD(a, 1, (SELECT bkt FROM definer_secret.win_cfg WHERE k = 1)) OVER (ORDER BY a) AS val FROM definer_secret.win_t`)
+	for _, v := range []string{"v_corr_agg", "v_dist", "v_win_ntile", "v_win_lag", "v_win_lead"} {
+		rootTk.MustExec(`GRANT SELECT ON definer_secret.` + v + ` TO 'definer_low'@'%'`)
+	}
+	// DEFINER views must also avoid pre-evaluating body subqueries before both
+	// the definer body verification and the caller's view SELECT check pass.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_def_sleep AS SELECT (SELECT SLEEP(3)) AS x`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_def_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_def_leak TO 'definer_low'@'%'`)
+	// An INVOKER view nested in a DEFINER view is verified with the enclosing
+	// view's definer privileges.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.inv_inner AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.outer_of_inv AS SELECT x FROM definer_secret.inv_inner`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.outer_of_inv TO 'definer_low'@'%'`)
+	// The inner DEFINER view's definer lacks the inner FROM table privilege while
+	// having the subquery table privilege; the outer view definer has both.
+	// The inner body must be checked against the inner definer before its
+	// subquery is pre-evaluated, not against the outer definer.
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.denied_base TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.inner_partial_bad AS SELECT (SELECT SLEEP(3) FROM definer_secret.allowed_base WHERE id = 1) AS x FROM definer_secret.denied_base`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.outer_of_partial_bad AS SELECT x FROM definer_secret.inner_partial_bad`)
+	rootTk.MustExec(`REVOKE SELECT ON definer_secret.denied_base FROM 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.outer_of_partial_bad TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE USER 'definer_outeronly'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.outer_v TO 'definer_outeronly'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_outer_sub TO 'definer_outeronly'@'%'`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "definer_low", Hostname: "%", AuthUsername: "definer_low", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// The caller only needs SELECT on the view; the definer's privileges cover
+	// the base table. Body subqueries are checked against the definer's privileges
+	// and pre-evaluated as usual.
+	tk.MustQuery(`SELECT * FROM definer_secret.v`).Check(testkit.Rows("42"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_exists`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT (SELECT x FROM definer_secret.v) AS y`).Check(testkit.Rows("42"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_join`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_left_join`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_on_exists`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_left_on_exists`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_join_star`).Check(testkit.Rows("1 42 1 42"))
+	tk.MustQuery(`SELECT lid, rc FROM definer_secret.v_left_join_nullable WHERE rc IS NULL`).Check(testkit.Rows("2 <nil>"))
+	tk.MustQuery(`SELECT lc, rid FROM definer_secret.v_right_join_nullable WHERE lc IS NULL`).Check(testkit.Rows("<nil> 3"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_right_on_col`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_right_on_exists_col`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_lateral_on`).Check(testkit.Rows("1 43"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_lateral_on_exists`).Check(testkit.Rows("1 43"))
+
+	// A definer without the required privileges still invalidates the view, and
+	// the subquery must not run before that is known.
+	err := tk.ExecToErr(`SELECT * FROM definer_secret.v_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+
+	// The definer has the subquery table privilege but lacks the FROM table
+	// privilege. The subquery must not be pre-evaluated before the whole-body
+	// verification fails, otherwise its timing (or error) leaks data.
+	start := time.Now()
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_partial_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not be pre-evaluated before definer verification")
+
+	// Without SELECT on the view the statement is denied before any subquery
+	// runs, so its value cannot leak through error 1411 or timing.
+	noviewTk := testkit.NewTestKit(t, store)
+	require.NoError(t, noviewTk.Session().Auth(&auth.UserIdentity{
+		Username: "definer_noview", Hostname: "%", AuthUsername: "definer_noview", AuthHostname: "%",
+	}, nil, nil, nil))
+	// An invalid DEFINER view keeps reporting ErrViewInvalid even when the caller
+	// lacks SELECT on the view itself (existing MySQL-compatible semantics).
+	err = noviewTk.ExecToErr(`SELECT * FROM definer_secret.v_bad_noview`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+	err = noviewTk.ExecToErr(`SELECT UUID_TO_BIN(x) FROM definer_secret.v_leak`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.NotContains(t, err.Error(), "topsecret")
+
+	// The caller lacks SELECT on the INVOKER view itself: body subqueries must
+	// not run before that privilege is checked, and a body build error must not
+	// replace the access-denied error.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv_sleep`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "INVOKER view body subquery should not run before view privilege check")
+
+	outerTk := testkit.NewTestKit(t, store)
+	require.NoError(t, outerTk.Session().Auth(&auth.UserIdentity{
+		Username: "definer_outeronly", Hostname: "%", AuthUsername: "definer_outeronly", AuthHostname: "%",
+	}, nil, nil, nil))
+	outerTk.MustQuery(`SELECT * FROM definer_secret.outer_v`).Check(testkit.Rows("42"))
+	outerTk.MustQuery(`SELECT * FROM definer_secret.v_outer_sub`).Check(testkit.Rows("42"))
+
+	// Regression tests for #75540: folding pre-evaluated subqueries in DEFINER
+	// views preserves aggregate, DISTINCT ORDER BY, and window function plans.
+	tk.MustQuery(`SELECT total FROM definer_secret.v_corr_agg ORDER BY total`).Check(testkit.Rows("40"))
+	tk.MustQuery(`SELECT a FROM definer_secret.v_dist`).Check(testkit.Rows("10", "20"))
+	tk.MustQuery(`SELECT a, bucket FROM definer_secret.v_win_ntile ORDER BY a`).Check(testkit.Rows("10 1", "20 2"))
+	tk.MustQuery(`SELECT a, val FROM definer_secret.v_win_lag ORDER BY a`).Check(testkit.Rows("10 2", "20 10"))
+	tk.MustQuery(`SELECT a, val FROM definer_secret.v_win_lead ORDER BY a`).Check(testkit.Rows("10 20", "20 2"))
+	tk.MustQuery(`SELECT * FROM definer_secret.outer_of_inv`).Check(testkit.Rows("42"))
+
+	// The caller has SELECT on the view and can query it normally, but cannot
+	// leak definer-inaccessible data by forcing pre-evaluation.
+	err = tk.ExecToErr(`SELECT UUID_TO_BIN(x) FROM definer_secret.v_def_leak`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+	require.NotContains(t, err.Error(), "topsecret")
+
+	// Without SELECT on the view, a valid DEFINER view body subquery must not
+	// run before the caller's view privilege is checked.
+	start = time.Now()
+	err = noviewTk.ExecToErr(`SELECT * FROM definer_secret.v_def_sleep`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "DEFINER view body subquery should not run before caller view privilege check")
+
+	// The inner DEFINER view must be verified with its own definer (not the
+	// outer view's definer) before its SLEEP subquery is pre-evaluated.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.outer_of_partial_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "inner DEFINER view subquery should not run before inner definer body verification")
+
+	// An INVOKER view runs with the caller's privileges, so the missing base
+	// privilege is reported as access denied, not as an invalid view.
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// The view body owns no privilege on base, so the nested SLEEP subquery must
+	// not be pre-evaluated before SELECT command denied is returned.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT (SELECT x FROM definer_secret.v_inv_nested) FROM definer_secret.allowed_base`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "nested subquery in INVOKER view should not run before privilege check")
+
+	// When the caller has the base table privilege, a top-level INVOKER view
+	// with an uncorrelated subquery in its body still resolves normally.
+	tk.MustQuery(`SELECT * FROM definer_secret.v_inv_ok`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT (SELECT x FROM definer_secret.v_inv_ok)`).Check(testkit.Rows("1"))
+
+	// An uncorrelated EXISTS in a DEFINER view body must keep the outer
+	// aggregation's functional dependencies so ONLY_FULL_GROUP_BY validation
+	// still runs on the view definition.
+	groupTk := testkit.NewTestKit(t, store)
+	groupTk.MustExec(`SET SESSION tidb_enable_new_only_full_group_by_check = ON`)
+	groupTk.MustExec(`SET SESSION sql_mode = ''`)
+	groupTk.MustExec(`CREATE TABLE definer_secret.group_t (a INT, b INT)`)
+	groupTk.MustExec(`INSERT INTO definer_secret.group_t VALUES (1, 10), (2, 10)`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_bad AS SELECT a, COUNT(*) AS cnt, EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_ok AS SELECT b, COUNT(*) AS cnt, EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_not_exists_bad AS SELECT a, COUNT(*) AS cnt, NOT EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_not_exists_ok AS SELECT b, COUNT(*) AS cnt, NOT EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_scalar_ok AS SELECT b, COUNT(*) AS cnt, (SELECT 1) AS s FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'`)
+	err = groupTk.ExecToErr(`SELECT * FROM definer_secret.v_group_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrFieldNotInGroupBy), "unexpected error: %v", err)
+	err = groupTk.ExecToErr(`SELECT * FROM definer_secret.v_group_not_exists_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrFieldNotInGroupBy), "unexpected error: %v", err)
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_ok`).Check(testkit.Rows("10 2 1"))
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_not_exists_ok`).Check(testkit.Rows("10 2 0"))
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_scalar_ok`).Check(testkit.Rows("10 2 1"))
+
+	// A 1242 produced during view body expansion is reported as ErrViewInvalid
+	// immediately, as in pre-#75263 master, rather than deferred into lazy
+	// ON DUPLICATE KEY UPDATE handling that leaves names unresolved.
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy1242_src (a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_src VALUES (1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_def_lazy1242 AS SELECT (SELECT a FROM definer_secret.lazy1242_src) AS x`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_lazy1242 AS SELECT (SELECT a FROM definer_secret.lazy1242_src) AS x`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_src VALUES (2)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy1242_dst (id INT PRIMARY KEY, a INT)`)
+	for _, view := range []string{"v_def_lazy1242", "v_inv_lazy1242"} {
+		err = rootTk.ExecToErr(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT missing_col FROM definer_secret.` + view + `)`)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "view %s: unexpected error: %v", view, err)
+	}
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows())
+
+	// Lazy 1242 outside views keeps its pre-existing ResolveOnDuplicate behavior.
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.lazy1242_src)`)
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows("1 0"))
+	rootTk.MustGetErrCode(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.lazy1242_src)`, mysql.ErrSubqueryNo1Row)
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows("1 0"))
+}
+
+func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE USER 'sem_low'@'%'`)
+	rootTk.MustExec(`CREATE USER 'sem_admin'@'%'`)
+	rootTk.MustExec(`GRANT SUPER, RESTRICTED_VARIABLES_ADMIN ON *.* TO 'sem_admin'@'%'`)
+
+	origVer := mysql.TiDBReleaseVersion
+	mysql.TiDBReleaseVersion = "v9.0.0"
+	t.Cleanup(func() {
+		mysql.TiDBReleaseVersion = origVer
+		semv2.Disable()
+	})
+	require.NoError(t, semv2.EnableBy(&semv2.Config{
+		Version:     "1.0",
+		TiDBVersion: "v8.4.0",
+		RestrictedVariables: []semv2.VariableRestriction{
+			{Name: vardef.TiDBColumnarStorageEnabled, Readonly: true, Hidden: true},
+		},
+	}))
+
+	adminTk := testkit.NewTestKit(t, store)
+	require.NoError(t, adminTk.Session().Auth(&auth.UserIdentity{
+		Username: "sem_admin", Hostname: "%", AuthUsername: "sem_admin", AuthHostname: "%",
+	}, nil, nil, nil))
+	adminTk.MustExec(`SET GLOBAL tidb_columnar_storage_enabled = 'ON'`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "sem_low", Hostname: "%", AuthUsername: "sem_low", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// Direct read of the hidden variable is denied with 1227.
+	err := tk.ExecToErr(`SELECT @@GLOBAL.tidb_columnar_storage_enabled`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+
+	// Pre-evaluating the subquery used to read the hidden variable first and
+	// surface 1411 (UUID_TO_BIN('x')) when it is ON, leaking its value through
+	// the error channel. The privilege check must come first.
+	err = tk.ExecToErr(`SELECT (SELECT IF(@@GLOBAL.tidb_columnar_storage_enabled = 1, UUID_TO_BIN('x'), 0))`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+
+	// A privilege error raised while building/evaluating an INVOKER view body
+	// must keep its original error (1227) instead of being wrapped as 1356.
+	rootTk.MustExec(`CREATE DATABASE sem_view_db`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW sem_view_db.v_inv_cluster AS SELECT (SELECT COUNT(*) FROM information_schema.cluster_info) AS x`)
+	rootTk.MustExec(`GRANT SELECT ON sem_view_db.v_inv_cluster TO 'sem_low'@'%'`)
+	err = tk.ExecToErr(`SELECT * FROM sem_view_db.v_inv_cluster`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrSpecificAccessDenied), "unexpected error: %v", err)
+}
+
+func TestAlterRangePrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE PLACEMENT POLICY p_range_priv FOLLOWERS=2`)
+	t.Cleanup(func() {
+		rootTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+		rootTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+		rootTk.MustExec(`DROP PLACEMENT POLICY IF EXISTS p_range_priv`)
+	})
+
+	rootTk.MustExec(`CREATE USER 'range_no_priv'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`GRANT PLACEMENT_ADMIN ON *.* TO 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_super'@'%'`)
+	rootTk.MustExec(`GRANT SUPER ON *.* TO 'range_super'@'%'`)
+
+	noPrivTk := testkit.NewTestKit(t, store)
+	require.NoError(t, noPrivTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_no_priv", Hostname: "%", AuthUsername: "range_no_priv", AuthHostname: "%",
+	}, nil, nil, nil))
+	for _, sql := range []string{
+		`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE global PLACEMENT POLICY = default`,
+		`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE meta PLACEMENT POLICY = default`,
+	} {
+		err := noPrivTk.ExecToErr(sql)
+		require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+	}
+
+	adminTk := testkit.NewTestKit(t, store)
+	require.NoError(t, adminTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_placement_admin", Hostname: "%", AuthUsername: "range_placement_admin", AuthHostname: "%",
+	}, nil, nil, nil))
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+
+	rootTk.MustExec(`REVOKE PLACEMENT_ADMIN ON *.* FROM 'range_placement_admin'@'%'`)
+	err := adminTk.ExecToErr(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+
+	superTk := testkit.NewTestKit(t, store)
+	require.NoError(t, superTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_super", Hostname: "%", AuthUsername: "range_super", AuthHostname: "%",
+	}, nil, nil, nil))
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+}
+
+func TestNormalObjectNameUsedByTemporaryTable(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("create database tmp_name")
+	rootTk.MustExec("create database tmp_name_src")
+	rootTk.MustExec("use tmp_name")
+	rootTk.MustExec("create table t (id int, v int)")
+	rootTk.MustExec("insert into t values (1, 1)")
+	rootTk.MustExec("create view v as select 1 as a")
+	rootTk.MustExec("create sql security invoker view v_invoker as select * from t")
+	rootTk.MustExec("create definer = 'root'@'%' view v_definer as select * from t")
+	rootTk.MustExec("create sequence s")
+	rootTk.MustExec("set tidb_mview_enable = on")
+	rootTk.MustExec("create table base (id int, v int)")
+	rootTk.MustExec("create materialized view log on base (id)")
+	rootTk.MustExec("create table tmp_name_src.src (id int)")
+	rootTk.MustExec("create user u_tmp_name, u_tmp_name_other")
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name_other")
+	rootTk.MustExec("grant create temporary tables on tmp_name.* to u_tmp_name")
+	rootTk.MustExec("grant select, show view on tmp_name.v_invoker to u_tmp_name")
+	rootTk.MustExec("grant select on tmp_name.v_definer to u_tmp_name")
+	rootTk.MustExec("grant alter, create, drop, insert on tmp_name_src.* to u_tmp_name")
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "u_tmp_name", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("use tmp_name")
+
+	// The privileges are checked again when the prepared statement is executed.
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name")
+	tk.MustExec("prepare stmt_invoker from 'select * from v_invoker'")
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	rootTk.MustExec("revoke select on tmp_name.t from u_tmp_name")
+
+	// These statements work on normal tables, views and sequences. The results don't depend on whether there are
+	// temporary tables with the same names.
+	checkNormalObjects := func() {
+		for _, sql := range []string{
+			"revoke select on t from u_tmp_name_other",
+			"grant select on t to u_tmp_name_other",
+			"create view new_obj as select 1 as a",
+			"create or replace view v as select 2 as a",
+			"drop view v",
+			"show create view v",
+			"create sequence new_obj",
+			"alter sequence s restart with 100",
+			"drop sequence s",
+			"show create sequence s",
+			"create table new_obj (id int)",
+			"recover table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj to new_obj1",
+			"rename table tmp_name_src.src to new_obj",
+			"rename table tmp_name_src.src to t, t to tmp_name_src.dst",
+			"alter table tmp_name_src.src rename to new_obj",
+			"alter table tmp_name_src.src add column c int, rename to new_obj",
+			"show table t next_row_id",
+			"show create materialized view log on base",
+			"show materialized view log on base wait_purge",
+			"execute stmt_invoker",
+			"select * from v_invoker",
+			"select (select count(*) from v_invoker)",
+			"insert into t_tmp select * from v_invoker",
+			"explain select * from v_invoker",
+		} {
+			err := tk.ExecToErr(sql)
+			require.Error(t, err, sql)
+			require.True(t, plannererrors.ErrTableaccessDenied.Equal(err) || plannererrors.ErrPrivilegeCheckFail.Equal(err), "%s: %v", sql, err)
+		}
+		tk.MustQuery("select * from v_definer").Check(testkit.Rows("1 1"))
+	}
+	checkRenameTarget := func() {
+		// Only the last new name is not in tmp_name_src.
+		err := tk.ExecToErr("rename table tmp_name_src.src to tmp_name_src.src1, tmp_name_src.src1 to new_obj")
+		require.ErrorContains(t, err, "CREATE command denied to user 'u_tmp_name'@'%' for table 'new_obj'")
+	}
+	tk.MustExec("create temporary table t_tmp (id int, v int)")
+	checkNormalObjects()
+	checkRenameTarget()
+	for _, name := range []string{"t", "v", "s", "new_obj", "`$mlog$base`"} {
+		tk.MustExec("create temporary table " + name + " (id int, v int)")
+	}
+	checkNormalObjects()
+	checkRenameTarget()
+	rootTk.MustQuery("select table_name, table_priv from mysql.tables_priv where user = 'u_tmp_name_other'").Check(testkit.Rows("t Select"))
+	rootTk.MustQuery("select * from v").Check(testkit.Rows("1"))
+	rootTk.MustQuery("select nextval(s)").Check(testkit.Rows("1"))
+
+	// These statements work on the temporary tables.
+	for _, sql := range []string{
+		"insert into t values (2, 2)",
+		"replace into t values (3, 3)",
+		"update t set v = 20 where id = 2",
+		"delete from t where id = 3",
+		"with cte as (select * from t) select * from cte",
+		"(select * from t) union all (select * from v)",
+		"select * from t for update",
+		"select (select v from t)",
+		"set @a = (select v from t)",
+		"do (select v from t)",
+		"explain select * from t",
+		"explain analyze select * from t",
+		"trace select * from t",
+		"show create table t",
+		"show placement for table t",
+		"show tables where 1 in (select id from t)",
+		"show index from t where 1 in (select id from t)",
+		"analyze table t",
+		"prepare stmt from 'select * from t where id = ?'",
+		"set @id = 2",
+		"execute stmt using @id",
+		"truncate table t",
+		"drop table t",
+	} {
+		rs, err := tk.Exec(sql)
+		require.NoError(t, err, sql)
+		if rs != nil {
+			tk.ResultSetToResult(rs, sql)
+		}
+	}
+	// DDL statements don't support temporary tables.
+	for _, sql := range []string{
+		"alter table v add column c int",
+		"create index idx on v(id)",
+		"drop index idx on v",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+	}
+
+	// The temporary table can't be exchanged, but the statement still commits the transaction as other DDL statements.
+	rootTk.MustExec("create table tmp_name_src.p (id int, v int) partition by range (id) (partition p0 values less than (10))")
+	rootTk.MustExec("create table tmp_name_src.log (id int)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tmp_name_src.log values (1)")
+	tk.MustGetErrCode("alter table tmp_name_src.p exchange partition p0 with table v", errno.ErrPartitionExchangeTempTable)
+	tk.MustExec("rollback")
+	rootTk.MustQuery("select * from tmp_name_src.log").Check(testkit.Rows("1"))
+
+	// The expressions in the administration statements can read the temporary tables.
+	rootTk.MustExec("grant super, config on *.* to u_tmp_name")
+	tk.MustExec("admin show ddl jobs where job_id = (select max(id) from v)")
+	err := tk.ExecToErr("admin show ddl jobs where job_id = (select max(id) from tmp_name_src.p)")
+	require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "%v", err)
+	// The privileges are checked before the type of the component.
+	require.ErrorContains(t, tk.ExecToErr("set config tidb `log.level` = (select max(id) from v)"), "TiDB doesn't support to change configs online")
+	err = tk.ExecToErr("set config tidb `log.level` = (select max(id) from tmp_name_src.p)")
+	require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "%v", err)
+
+	// The sequence is shown even if there is a temporary table with the same name.
+	rootTk.MustExec("create temporary table s (id int)")
+	rs, err := rootTk.Exec("show create sequence s")
+	require.NoError(t, err)
+	require.Equal(t, "Sequence", rs.Fields()[0].ColumnAsName.O)
+	require.Equal(t, "Create Sequence", rs.Fields()[1].ColumnAsName.O)
+	require.NoError(t, rs.Close())
+}
+
+func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE lock_priv_db`)
+	rootTk.MustExec(`CREATE TABLE lock_priv_db.t (id INT PRIMARY KEY, u INT UNIQUE, v INT)`)
+	rootTk.MustExec(`INSERT INTO lock_priv_db.t VALUES (1, 10, 100), (2, 20, 200)`)
+
+	rootTk.MustExec(`CREATE USER 'lock_ro'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON lock_priv_db.t TO 'lock_ro'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_upd'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, UPDATE ON lock_priv_db.t TO 'lock_upd'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_del'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, DELETE ON lock_priv_db.t TO 'lock_del'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_tbl'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, LOCK TABLES ON lock_priv_db.* TO 'lock_tbl'@'%'`)
+
+	roTk := testkit.NewTestKit(t, store)
+	require.NoError(t, roTk.Session().Auth(&auth.UserIdentity{
+		Username: "lock_ro", Hostname: "%", AuthUsername: "lock_ro", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// Plain PointGet and BatchPointGet SELECT remain allowed with SELECT privilege only.
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1`).Check(testkit.Rows("1 10 100"))
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id IN (1, 2)`).Sort().Check(testkit.Rows("1 10 100", "2 20 200"))
+
+	// Locking reads on PointGet, BatchPointGet, and TableDual fast paths require UPDATE, DELETE, or LOCK TABLES.
+	lockingQueries := []string{
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE NOWAIT`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE WAIT 1`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE OF t`,
+		`SELECT * FROM lock_priv_db.t WHERE u = 10 FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE u IN (10, 20) FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 9999999999 FOR UPDATE`,
+	}
+	for _, sql := range lockingQueries {
+		err := roTk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql=%s err=%v", sql, err)
+		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
+	}
+
+	// Non-promoted FOR SHARE requires SELECT only; promoted FOR SHARE requires locking privileges.
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 1`)
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1 FOR SHARE`).Check(testkit.Rows("1 10 100"))
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 1`)
+	for _, sql := range []string{
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR SHARE`,
+		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR SHARE`,
+	} {
+		err := roTk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql=%s err=%v", sql, err)
+		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
+	}
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 0`)
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 0`)
+
+	roTk.MustExec(`BEGIN`)
+	err := roTk.ExecToErr(`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "err=%v", err)
+	roTk.MustExec(`ROLLBACK`)
+
+	// Users with UPDATE, DELETE, or LOCK TABLES succeed and keep using PointGet / BatchPointGet.
+	for _, user := range []string{"lock_upd", "lock_del", "lock_tbl"} {
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+			Username: user, Hostname: "%", AuthUsername: user, AuthHostname: "%",
+		}, nil, nil, nil))
+		tk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`).Check(testkit.Rows("1 10 100"))
+		tk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`).Sort().Check(testkit.Rows("1 10 100", "2 20 200"))
+		tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`).CheckContain("Point_Get")
+		tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`).CheckContain("Batch_Point_Get")
+	}
+}
+
+func TestMalformedHashingPasswordAuth(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+
+	validSalt := "01234567890123456789"
+	validDigest := strings.Repeat("a", 43)
+	validPayload := validSalt + validDigest
+
+	malformedHashes := []struct {
+		name string
+		hash string
+	}{
+		{"non_dollar_70", strings.Repeat("x", 58) + "$A$005$12345"},
+		{"rounds_zero_70", "$A$000$" + validPayload},
+		{"rounds_neg_70", "$A$-01$" + validPayload},
+		{"rounds_plus_70", "$A$+05$" + validPayload},
+		{"digest_type_B_70", "$B$005$" + validPayload},
+		{"salt_short", "$A$005$short"},
+		{"rounds_overflow", "$A$7FFFFFFFFFFFFFFF$" + validPayload},
+	}
+
+	insertUser := func(user, plugin, hash string) {
+		rootTk.MustExec(
+			"INSERT INTO mysql.user (Host, User, authentication_string, plugin) VALUES ('%', ?, ?, ?)",
+			user, hash, plugin,
+		)
+	}
+	insertUserHex := func(user, plugin, hashHex string) {
+		rootTk.MustExec(
+			"INSERT INTO mysql.user (Host, User, authentication_string, plugin) VALUES ('%', ?, UNHEX(?), ?)",
+			user, hashHex, plugin,
+		)
+	}
+
+	for _, p := range []struct {
+		tag    string
+		plugin string
+	}{
+		{"sha2", mysql.AuthCachingSha2Password},
+		{"sm3", mysql.AuthTiDBSM3Password},
+	} {
+		for _, tc := range malformedHashes {
+			insertUser(fmt.Sprintf("bad_%s_%s", p.tag, tc.name), p.plugin, tc.hash)
+		}
+		insertUser(fmt.Sprintf("empty_%s", p.tag), p.plugin, "")
+		insertUser(fmt.Sprintf("fff_%s", p.tag), p.plugin, "$A$FFF$"+validPayload)
+		rootTk.MustExec(
+			"INSERT INTO mysql.user (Host, User, authentication_string, plugin, user_attributes) VALUES ('%', ?, '', ?, ?)",
+			fmt.Sprintf("badsec_%s", p.tag),
+			p.plugin,
+			fmt.Sprintf(`{"additional_password": "$A$000$%s"}`, validPayload),
+		)
+	}
+	insertUserHex("ok_sha2_005", mysql.AuthCachingSha2Password, "24412430303524031A69251C34295C4B35167C7F1E5A7B63091349503974624D34504B5A424679354856336868686F52485A736E4A733368786E427575516C73446469496537")
+	insertUserHex("ok_sha2_00a", mysql.AuthCachingSha2Password, "24412430304124486E7F14660B5C7E5F0F5F4173051401605F4F1A73486F7A515950515A756B4730346F3875347154467470763061733772574C414235573473436531594C43")
+	insertUser("ok_sha2_001", mysql.AuthCachingSha2Password, "$A$001$01234567890123456789DNqfbUS3KF2i3eAp7mzNRoCNpPERpdYQN3rQulIHZjA")
+	insertUserHex("ok_sm3_005", mysql.AuthTiDBSM3Password, "24412430303524031a69251c34295c4b35167c7f1e5a7b63091349536c72627066426a635061762e556e6c63533159414d7762317261324a5a3047756b4244664177434e3043")
+	insertUser("ok_sm3_001", mysql.AuthTiDBSM3Password, "$A$001$01234567890123456789QIhtDy6HqozOF2YkdnqZmKm/FimFA/YwhDlrZIhTh8/")
+	insertUser("ok_native", mysql.AuthNativePassword, auth.EncodePassword("nativepwd"))
+
+	rootTk.MustExec("FLUSH PRIVILEGES")
+
+	tk := testkit.NewTestKit(t, store)
+	pm := privilege.GetPrivilegeManager(tk.Session()).(*privileges.UserPrivileges)
+	sctx := tk.Session().(sessionctx.Context)
+	ctx := context.Background()
+
+	for _, p := range []struct {
+		tag    string
+		plugin string
+	}{
+		{"sha2", mysql.AuthCachingSha2Password},
+		{"sm3", mysql.AuthTiDBSM3Password},
+	} {
+		for _, tc := range malformedHashes {
+			user := fmt.Sprintf("bad_%s_%s", p.tag, tc.name)
+			_, err := pm.GetAuthPluginForConnection(ctx, user, "%")
+			require.Error(t, err, "user=%s", user)
+			_, err = pm.GetUserResources(user, "%")
+			require.Error(t, err, "user=%s", user)
+			require.NotPanics(t, func() {
+				_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: user, Hostname: "%"}, user, "%", []byte("foobar"), nil, sctx.GetSessionVars(), nil)
+			})
+			require.True(t, terror.ErrorEqual(err, privileges.ErrAccessDenied), "user=%s err=%v", user, err)
+		}
+
+		// Empty primary password remains valid.
+		emptyUser := fmt.Sprintf("empty_%s", p.tag)
+		gotPlugin, err := pm.GetAuthPluginForConnection(ctx, emptyUser, "%")
+		require.NoError(t, err)
+		require.Equal(t, "", gotPlugin)
+		_, err = pm.GetUserResources(emptyUser, "%")
+		require.NoError(t, err)
+		_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: emptyUser, Hostname: "%"}, emptyUser, "%", nil, nil, sctx.GetSessionVars(), nil)
+		require.NoError(t, err)
+
+		// $A$FFF$ passes metadata validation; skip ConnectionVerification to avoid 4,095,000 rounds in unit tests.
+		fffUser := fmt.Sprintf("fff_%s", p.tag)
+		gotPlugin, err = pm.GetAuthPluginForConnection(ctx, fffUser, "%")
+		require.NoError(t, err)
+		require.Equal(t, p.plugin, gotPlugin)
+		_, err = pm.GetUserResources(fffUser, "%")
+		require.NoError(t, err)
+
+		// Empty primary with malformed secondary additional_password must fail without panicking.
+		badSecUser := fmt.Sprintf("badsec_%s", p.tag)
+		require.NotPanics(t, func() {
+			_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: badSecUser, Hostname: "%"}, badSecUser, "%", []byte("foobar"), nil, sctx.GetSessionVars(), nil)
+		})
+		require.True(t, terror.ErrorEqual(err, privileges.ErrAccessDenied), "user=%s err=%v", badSecUser, err)
+	}
+
+	// Valid hashing-plugin accounts authenticate normally.
+	for _, tc := range []struct {
+		user     string
+		plugin   string
+		password string
+	}{
+		{"ok_sha2_005", mysql.AuthCachingSha2Password, "foobar"},
+		{"ok_sha2_00a", mysql.AuthCachingSha2Password, "test123"},
+		{"ok_sha2_001", mysql.AuthCachingSha2Password, ""},
+		{"ok_sm3_005", mysql.AuthTiDBSM3Password, "foobar"},
+		{"ok_sm3_001", mysql.AuthTiDBSM3Password, ""},
+	} {
+		gotPlugin, err := pm.GetAuthPluginForConnection(ctx, tc.user, "%")
+		require.NoError(t, err, "user=%s", tc.user)
+		require.Equal(t, tc.plugin, gotPlugin, "user=%s", tc.user)
+		_, err = pm.GetUserResources(tc.user, "%")
+		require.NoError(t, err, "user=%s", tc.user)
+		_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: tc.user, Hostname: "%"}, tc.user, "%", []byte(tc.password), nil, sctx.GetSessionVars(), nil)
+		require.NoError(t, err, "user=%s", tc.user)
+	}
+
+	// Valid mysql_native_password keeps existing behavior.
+	gotPlugin, err := pm.GetAuthPluginForConnection(ctx, "ok_native", "%")
+	require.NoError(t, err)
+	require.Equal(t, mysql.AuthNativePassword, gotPlugin)
+	_, err = pm.GetUserResources("ok_native", "%")
+	require.NoError(t, err)
+	nativeSalt := []byte("01234567890123456789")
+	stage1 := auth.Sha1Hash([]byte("nativepwd"))
+	stage2 := auth.Sha1Hash(stage1)
+	scramble := auth.Sha1Hash(append(append([]byte(nil), nativeSalt...), stage2...))
+	for i := range scramble {
+		scramble[i] ^= stage1[i]
+	}
+	_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: "ok_native", Hostname: "%"}, "ok_native", "%", scramble, nativeSalt, sctx.GetSessionVars(), nil)
+	require.NoError(t, err)
 }

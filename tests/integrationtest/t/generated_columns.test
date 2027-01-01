@@ -65,8 +65,7 @@ VALUES ('{"a": 1}', '{"1": "1"}'),
 INSERT INTO sgc2(j1, j2)
 VALUES ('{"a": 1}', '{"1": "1"}');
 
-# FIXME: With all options on, it got runtime error: index out of range [-1]
-ANALYZE TABLE sgc1, sgc2 predicate columns;
+ANALYZE TABLE sgc1, sgc2;
 
 EXPLAIN format = 'plan_tree' SELECT /*+ TIDB_INLJ(sgc1, sgc2) */ * from sgc1 join sgc2 on sgc1.a=sgc2.a;
 EXPLAIN format = 'plan_tree' SELECT * from sgc1 join sgc2 on sgc1.a=sgc2.a;
@@ -163,6 +162,16 @@ EXPLAIN format = 'plan_tree' SELECT a, c FROM tu WHERE c = 1;
 EXPLAIN format = 'plan_tree' SELECT * FROM tu WHERE c in(1, 2, 3);
 EXPLAIN format = 'plan_tree' SELECT c, a FROM tu WHERE c in(1, 2, 3);
 
+# Issue #75589: ATAN2 distinguishes the sign of zero. The index must use the
+# same +0 as the stored row when evaluating the virtual column.
+DROP TABLE IF EXISTS tzero;
+CREATE TABLE tzero (id INT PRIMARY KEY, a DOUBLE, g DOUBLE AS (ATAN2(a, -1)) VIRTUAL, KEY idx(g));
+INSERT INTO tzero (id, a) VALUES (1, -0.0e0);
+SELECT id FROM tzero FORCE INDEX(idx) WHERE g = PI();
+SELECT id FROM tzero IGNORE INDEX(idx) WHERE g = PI();
+ADMIN CHECK TABLE tzero;
+DROP TABLE tzero;
+
 # should handle divide zero error for default sql mode
 set @@sql_mode=default;
 drop table if exists t1;
@@ -178,4 +187,68 @@ create table t1(a int);
 insert into t1 values(0);
 alter table t1 add index i((100/a));
 drop table t1;
+
+# Test backslash escaping in generated columns with default sql_mode
 set @@sql_mode=default;
+drop table if exists t1;
+create table t1(s varchar(10), g varchar(20) as (concat(s, '\\\\c')));
+insert into t1 (s) values ('a\\\\b');
+select * from t1 order by s;
+drop table t1;
+
+# NO_BACKSLASH_ESCAPES mode with generated columns (regression for issue #59788)
+set SQL_MODE='NO_BACKSLASH_ESCAPES';
+create table t1(s varchar(10), g varchar(20) as (concat(s, '\\\\c')));
+insert into t1 (s) values ('a\\\\b');
+set SQL_MODE=default;
+insert into t1 (s) values ('b\\\\c');
+select * from t1 order by s;
+set SQL_MODE=default;
+select * from t1 order by s;
+show create table t1;
+drop table t1;
+set SQL_MODE=default;
+
+# FIXME: this is different from mysql
+# since TiDB will not reparse generated expressions during insertion
+# it is cached in the infoschema
+set SQL_MODE='NO_BACKSLASH_ESCAPES';
+create table t1(s varchar(10), g varchar(20) as (concat(s, '\\\\c')));
+set SQL_MODE=default;
+insert into t1 (s) values ('a\\\\b');
+set SQL_MODE='NO_BACKSLASH_ESCAPES';
+insert into t1 (s) values ('b\\\\c');
+select * from t1 order by s;
+set SQL_MODE=default;
+select * from t1 order by s;
+show create table t1;
+drop table t1;
+set SQL_MODE=default;
+
+# FIXME: this is different from mysql
+# since TiDB will not reparse generated expressions during insertion
+# it is cached in the infoschema
+set SQL_MODE=default;
+create table t1(s varchar(10), g varchar(20) as (concat(s, '\\\\c')));
+set SQL_MODE='NO_BACKSLASH_ESCAPES';
+insert into t1 (s) values ('a\\\\b');
+set SQL_MODE=default;
+insert into t1 (s) values ('b\\\\c');
+select * from t1 order by s;
+set SQL_MODE=default;
+select * from t1 order by s;
+show create table t1;
+drop table t1;
+set SQL_MODE=default;
+
+set SQL_MODE=default;
+create table t1(s varchar(10), g varchar(20) as (concat(s, '\\\\c')));
+insert into t1 (s) values ('a\\\\b');
+set SQL_MODE='NO_BACKSLASH_ESCAPES';
+insert into t1 (s) values ('b\\\\c');
+select * from t1 order by s;
+set SQL_MODE=default;
+select * from t1 order by s;
+show create table t1;
+drop table t1;
+set SQL_MODE=default;

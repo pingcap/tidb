@@ -15,15 +15,17 @@
 package executor
 
 import (
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
 var (
@@ -64,6 +66,29 @@ func deleteFromSet(set []string, value string) []string {
 		}
 	}
 	return set
+}
+
+const dmlChildChunkTargetBytes = 256 * 1024
+
+// Use child InitCap as the upper bound, but reduce it for wide rows to avoid large upfront allocation.
+func newDMLChildChunk(dmlExec exec.Executor, fields []*types.FieldType, maxInitCap int) *chunk.Chunk {
+	maxChunkSize := dmlExec.MaxChunkSize()
+	initCap := estimateDMLChildChunkInitCap(fields, maxChunkSize, maxInitCap)
+	return dmlExec.NewChunkWithCapacity(fields, initCap, maxChunkSize)
+}
+
+func estimateDMLChildChunkInitCap(fields []*types.FieldType, maxChunkSize, maxInitCap int) int {
+	if maxChunkSize <= 0 || maxInitCap <= 0 {
+		return chunk.ZeroCapacity
+	}
+	rowWidth := 0
+	for _, field := range fields {
+		rowWidth += chunk.EstimateTypeWidth(field)
+	}
+	if rowWidth <= 0 {
+		return min(maxChunkSize, maxInitCap)
+	}
+	return max(1, min(maxChunkSize, maxInitCap, dmlChildChunkTargetBytes/rowWidth))
 }
 
 // batchRetrieverHelper is a helper for batch returning data with known total rows. This helps implementing memtable
@@ -160,12 +185,8 @@ func encodedPassword(n *ast.UserSpec, defaultPlugin string) (string, bool) {
 
 	// Not a legal password string.
 	switch authPlugin {
-	case mysql.AuthCachingSha2Password:
-		if len(opt.HashString) != mysql.SHAPWDHashLen {
-			return "", false
-		}
-	case mysql.AuthTiDBSM3Password:
-		if len(opt.HashString) != mysql.SM3PWDHashLen {
+	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+		if !auth.IsValidHashingPasswordHash(opt.HashString) {
 			return "", false
 		}
 	case "", mysql.AuthNativePassword:
@@ -239,10 +260,4 @@ func (p *workerPool) run() {
 		task.f()
 		globalTaskPool.Put(task)
 	}
-}
-
-//go:noinline
-func growWorkerStack16K() {
-	var data [8192]byte
-	runtime.KeepAlive(&data)
 }

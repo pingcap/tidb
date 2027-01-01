@@ -57,14 +57,16 @@ max-backups = 14
 
 [security]
 # specifies certificates and keys for TLS connections within the cluster.
-# public certificate of the CA. Leave empty to disable TLS.
+# Server certificates must cover the DNS name or IP address used to connect.
+# For HTTPS requests, a client certificate and key without ca-path use system roots.
+# The local backend requires ca-path to enable TLS for TiKV gRPC connections.
 # ca-path = "/path/to/ca.pem"
 # public certificate of this service.
 # cert-path = "/path/to/lightning.pem"
 # private key of this service.
 # key-path = "/path/to/lightning.key"
-# If set to true, lightning will redact sensitive infomation in log.
-# redact-info-log = false
+# Whether Lightning redacts sensitive information in logs. Enabled by default.
+# redact-info-log = true
 
 [checkpoint]
 # Whether to enable checkpoints.
@@ -318,7 +320,8 @@ checksum-table-concurrency = 2
 # specifies certificates and keys for TLS-enabled MySQL connections.
 # defaults to a copy of the [security] section.
 #[tidb.security]
-# public certificate of the CA. Set to empty string to disable TLS.
+# For verified TLS, the server certificate must cover the configured TiDB host.
+# For verified SQL TLS, a client certificate and key without ca-path use system roots.
 # ca-path = "/path/to/ca.pem"
 # public certificate of this service. Default to copy of `security.cert-path`
 # cert-path = "/path/to/lightning.pem"

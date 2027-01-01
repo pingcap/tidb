@@ -500,7 +500,10 @@ func doSleep(secs float64, sessVars *variable.SessionVars) (isKilled bool) {
 			// MySQL 8.0 sleep: https://dev.mysql.com/doc/refman/8.0/en/miscellaneous-functions.html#function_sleep
 			// Regular kill or Killed because of max execution time
 			if err := sessVars.SQLKiller.HandleSignal(); err != nil {
-				if len(sessVars.StmtCtx.TableIDs) == 0 {
+				if len(sessVars.StmtCtx.TableIDs) == 0 &&
+					!sessVars.StmtCtx.InInsertStmt &&
+					!sessVars.StmtCtx.InUpdateStmt &&
+					!sessVars.StmtCtx.InDeleteStmt {
 					sessVars.SQLKiller.Reset()
 				}
 				timer.Stop()
@@ -594,12 +597,12 @@ func (b *builtinInet6AtonSig) vecEvalString(ctx EvalContext, input *chunk.Chunk,
 			continue
 		}
 		val := buf.GetString(i)
-		if len(val) == 0 {
-			result.AppendNull()
-			continue
-		}
 		ip := net.ParseIP(val)
 		if ip == nil {
+			ec := errCtx(ctx)
+			if err := ec.HandleError(errWrongValueForType.FastGenByArgs("string", types.HackedStr(val), "inet6_aton")); err != nil {
+				return err
+			}
 			result.AppendNull()
 			continue
 		}
@@ -623,6 +626,7 @@ func (b *builtinInet6AtonSig) vecEvalString(ctx EvalContext, input *chunk.Chunk,
 		}
 
 		if isMappedIpv6 {
+			clear(res[:10])
 			copy(res[12:], ipTo4)
 			res[11] = 0xff
 			res[10] = 0xff

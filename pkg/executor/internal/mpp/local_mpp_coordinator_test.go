@@ -17,10 +17,53 @@ package mpp
 import (
 	"testing"
 
+	mpppb "github.com/pingcap/kvproto/pkg/mpp"
+	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDispatchCancelRace(t *testing.T) {
+	t.Run("cancel wins", func(t *testing.T) {
+		coordinator := &localMppCoordinator{}
+		task := &kv.MPPDispatchRequest{State: kv.MppTaskReady}
+
+		// Hold the coordinator lock so the dispatch goroutine cannot inspect the
+		// task until cancellation has changed its state.
+		coordinator.mu.Lock()
+		dispatchStarted := make(chan struct{})
+		dispatchResult := make(chan bool, 1)
+		go func() {
+			close(dispatchStarted)
+			dispatchResult <- coordinator.tryStartDispatch(task)
+		}()
+		<-dispatchStarted
+		task.State = kv.MppTaskCancelled
+		coordinator.mu.Unlock()
+
+		require.False(t, <-dispatchResult)
+		require.Equal(t, kv.MppTaskCancelled, task.State)
+	})
+
+	t.Run("dispatch wins", func(t *testing.T) {
+		coordinator := &localMppCoordinator{}
+		task := &kv.MPPDispatchRequest{State: kv.MppTaskReady}
+
+		require.True(t, coordinator.tryStartDispatch(task))
+
+		// cancelMppTasks takes the same lock and includes stores for tasks in the
+		// running state before marking all tasks as cancelled.
+		coordinator.mu.Lock()
+		stateWhenCancelStarted := task.State
+		task.State = kv.MppTaskCancelled
+		coordinator.mu.Unlock()
+		require.Equal(t, kv.MppTaskRunning, stateWhenCancelStarted)
+	})
+}
 
 func TestNeedReportExecutionSummary(t *testing.T) {
 	tableScan := &physicalop.PhysicalTableScan{}
@@ -137,4 +180,63 @@ func TestZoneHelperTryQuickFill(t *testing.T) {
 	quickFill, sameZoneFlags = helper.tryQuickFillWithUncertainZones(receiver, slots, sameZoneFlags)
 	require.False(t, quickFill)
 	require.Equal(t, 0, len(sameZoneFlags))
+}
+
+func TestSetMPPEncodeTypeRespectsChunkRPCSetting(t *testing.T) {
+	sctx := mock.NewContext()
+	for _, enabled := range []bool{false, true} {
+		sctx.GetSessionVars().EnableChunkRPC = enabled
+		root := &tipb.DAGRequest{}
+		setMPPEncodeType(sctx, root, true)
+		if enabled {
+			require.Equal(t, tipb.EncodeType_TypeChunk, root.EncodeType)
+		} else {
+			require.Equal(t, tipb.EncodeType_TypeDefault, root.EncodeType)
+		}
+
+		intermediate := &tipb.DAGRequest{}
+		setMPPEncodeType(sctx, intermediate, false)
+		require.Equal(t, tipb.EncodeType_TypeCHBlock, intermediate.EncodeType)
+	}
+}
+
+func TestDispatchLocalCTECounts(t *testing.T) {
+	sctx := mock.NewContext()
+	coord := &localMppCoordinator{
+		sessionCtx: sctx,
+		is:         infoschema.MockInfoSchema(nil),
+		reqMap:     make(map[int64]*mppRequestReport),
+	}
+	// A fragment can read one CTE while producing another. Both counts must
+	// be refreshed when the same DAG is serialized for the next address.
+	source := physicalop.PhysicalCTESource{IDForStorage: 1}.Init(sctx, nil, expression.NewSchema())
+	sink := physicalop.PhysicalCTESink{IDForStorage: 2}.Init(sctx, nil)
+	sink.SetChildren(source)
+	sink.SetSelfTasks([]*kv.MPPTask{
+		{ID: 1, Meta: &mpppb.TaskMeta{Address: "a"}},
+		{ID: 2, Meta: &mpppb.TaskMeta{Address: "b"}},
+	})
+	counts := physicalop.CTECountsByAddress{
+		"a": {1: {SinkNum: 1, SourceNum: 2}, 2: {SinkNum: 2, SourceNum: 1}},
+		"b": {1: {SinkNum: 2, SourceNum: 1}, 2: {SinkNum: 1, SourceNum: 2}},
+	}
+	frag := &physicalop.Fragment{Sink: sink}
+	require.NoError(t, coord.appendMPPDispatchReq(frag, nil, counts))
+	require.Len(t, coord.mppReqs, 2)
+	for _, req := range coord.mppReqs {
+		var dag tipb.DAGRequest
+		require.NoError(t, dag.Unmarshal(req.Data))
+		local := counts[req.Meta.GetAddress()]
+		out := dag.RootExecutor.CteSink
+		require.Equal(t, local[2].SinkNum, out.CteSinkNum)
+		require.Equal(t, local[2].SourceNum, out.CteSourceNum)
+		in := out.Child.CteSource
+		require.Equal(t, local[1].SinkNum, in.CteSinkNum)
+		require.Equal(t, local[1].SourceNum, in.CteSourceNum)
+	}
+
+	// Missing counts must not silently turn into zeroes in a dispatch request.
+	delete(counts["a"], 1)
+	require.ErrorContains(t, coord.appendMPPDispatchReq(frag, nil, counts), "missing local counts for MPP shared CTE 1")
+	require.Len(t, coord.mppReqs, 2)
 }

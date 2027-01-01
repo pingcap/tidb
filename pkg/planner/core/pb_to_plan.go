@@ -75,16 +75,14 @@ func (b *PBPlanBuilder) pbToPhysicalPlan(e *tipb.Executor, subPlan base.Physical
 	case tipb.ExecType_TypeLimit:
 		p, err = b.pbToLimit(e)
 	case tipb.ExecType_TypeAggregation:
-		p, err = b.pbToAgg(e, false)
+		p, err = b.pbToAgg(e, subPlan.Schema(), false)
 	case tipb.ExecType_TypeStreamAgg:
-		p, err = b.pbToAgg(e, true)
-	case tipb.ExecType_TypeKill:
-		p, err = b.pbToKill(e)
+		p, err = b.pbToAgg(e, subPlan.Schema(), true)
 	case tipb.ExecType_TypeBroadcastQuery:
 		p, err = b.pbToBroadcastQuery(e)
 	default:
 		// TODO: Support other types.
-		err = errors.Errorf("this exec type %v doesn't support yet", e.GetTp())
+		return nil, errors.Errorf("this exec type %v doesn't support yet", e.GetTp())
 	}
 	if subPlan != nil {
 		// p may nil if the executor is not supported, for example, Projection.
@@ -219,10 +217,20 @@ func (b *PBPlanBuilder) pbToLimit(e *tipb.Executor) (base.PhysicalPlan, error) {
 	return p, nil
 }
 
-func (b *PBPlanBuilder) pbToAgg(e *tipb.Executor, isStreamAgg bool) (base.PhysicalPlan, error) {
+func (b *PBPlanBuilder) pbToAgg(e *tipb.Executor, inputSchema *expression.Schema, isStreamAgg bool) (base.PhysicalPlan, error) {
 	aggFuncs, groupBys, err := b.getAggInfo(e)
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	// PB column references carry offsets but no UniqueIDs. Restore their input
+	// identities before InjectProjBelowAgg compares expressions for reuse, or a
+	// grouping column can be mistaken for a different aggregate argument.
+	cols := expression.ExtractAllColumnsFromExpressions(groupBys, nil)
+	for _, agg := range aggFuncs {
+		cols = append(cols, expression.ExtractAllColumnsFromExpressions(agg.Args, nil)...)
+	}
+	for _, col := range cols {
+		col.UniqueID = inputSchema.Columns[col.Index].UniqueID
 	}
 	schema := b.buildAggSchema(aggFuncs, groupBys)
 	baseAgg := physicalop.BasePhysicalAgg{
@@ -287,15 +295,6 @@ func (b *PBPlanBuilder) convertColumnInfo(tblInfo *model.TableInfo, pbColumns []
 	}
 	b.tps = tps
 	return columns, nil
-}
-
-func (*PBPlanBuilder) pbToKill(e *tipb.Executor) (base.PhysicalPlan, error) {
-	node := &ast.KillStmt{
-		ConnectionID: e.Kill.ConnID,
-		Query:        e.Kill.Query,
-	}
-	simple := &Simple{Statement: node, IsFromRemote: true, ResolveCtx: resolve.NewContext()}
-	return &PhysicalPlanWrapper{Inner: simple}, nil
 }
 
 func (b *PBPlanBuilder) pbToBroadcastQuery(e *tipb.Executor) (base.PhysicalPlan, error) {

@@ -318,15 +318,15 @@ func TestFailedLoginTrackingBasic(t *testing.T) {
 
 	tk.MustExec("CREATE USER 'u6'@'localhost' IDENTIFIED BY 'password' FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 3;")
 	tk.MustQuery(" SHOW CREATE USER 'u6'@'localhost';").Check(
-		testkit.Rows("CREATE USER 'u6'@'localhost' IDENTIFIED WITH 'mysql_native_password' AS '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 3"))
+		testkit.Rows("CREATE USER `u6`@`localhost` IDENTIFIED WITH 'mysql_native_password' AS '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 3"))
 
 	tk.MustExec("CREATE USER 'u7'@'localhost' IDENTIFIED BY 'password';")
 	tk.MustQuery(" SHOW CREATE USER 'u7'@'localhost';").Check(
-		testkit.Rows("CREATE USER 'u7'@'localhost' IDENTIFIED WITH 'mysql_native_password' AS '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT"))
+		testkit.Rows("CREATE USER `u7`@`localhost` IDENTIFIED WITH 'mysql_native_password' AS '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT"))
 
 	tk.MustExec("CREATE USER 'u8'@'localhost' IDENTIFIED BY 'password' FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME UNBOUNDED;")
 	tk.MustQuery(" SHOW CREATE USER 'u8'@'localhost';").Check(
-		testkit.Rows("CREATE USER 'u8'@'localhost' IDENTIFIED WITH 'mysql_native_password' AS '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME UNBOUNDED"))
+		testkit.Rows("CREATE USER `u8`@`localhost` IDENTIFIED WITH 'mysql_native_password' AS '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME UNBOUNDED"))
 
 	tk.MustExec("ALTER USER 'u4'@'localhost' PASSWORD_LOCK_TIME 0 FAILED_LOGIN_ATTEMPTS 0")
 	tk.MustQuery("select user_attributes from mysql.user where user = 'u4' and host = 'localhost'").Check(testkit.Rows(`<nil>`))
@@ -779,7 +779,7 @@ func TestFailedLoginTrackingCheckPrivilges(t *testing.T) {
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "testu1", Hostname: "localhost"}, nil, nil, nil))
 	// Specify FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME attributes when creating user ,
 	// Check user privileges  after successful login.
-	tk.MustQuery(`show grants`).Check(testkit.Rows("GRANT USAGE ON *.* TO 'testu1'@'localhost'"))
+	tk.MustQuery(`show grants`).Check(testkit.Rows("GRANT USAGE ON *.* TO `testu1`@`localhost`"))
 	tk.MustQuery(`select user()`).Check(testkit.Rows("testu1@localhost"))
 }
 
@@ -896,6 +896,57 @@ func TestPasswordMySQLCompatibility(t *testing.T) {
 			"PASSWORD REUSE INTERVAL DEFAULT " +
 			"PASSWORD REQUIRE CURRENT DEFAULT",
 	)
+}
+
+func TestLegacyMalformedPasswordHistoryUpgrade(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+
+	// Exact 70-byte rounds_2_digits_70 fixture accepted prior to strict hash validation.
+	legacyHash := "$A$05$01234567890123456789" + strings.Repeat("a", 44)
+
+	for _, p := range []struct {
+		tag    string
+		plugin string
+	}{
+		{"sha2", mysql.AuthCachingSha2Password},
+		{"sm3", mysql.AuthTiDBSM3Password},
+	} {
+		t.Run(p.tag, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			// Case A: ALTER USER recovers and prunes the legacy malformed row.
+			u1 := "legacy_hist_alt_" + p.tag
+			tk.MustExec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' BY 'valid1' PASSWORD HISTORY 2", u1, p.plugin))
+			tk.MustExec(
+				"INSERT INTO mysql.password_history (Host, User, Password_timestamp, Password) VALUES ('%', ?, '2020-01-01 00:00:00', ?)",
+				u1, legacyHash,
+			)
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ?", u1).Check(testkit.Rows("2"))
+
+			// Valid history entries must still reject password reuse.
+			tk.MustGetErrCode(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'valid1'", u1), errno.ErrExistsInHistoryPassword)
+			tk.MustGetErrCode(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'valid1'", u1), errno.ErrExistsInHistoryPassword)
+
+			// Rotating to a fresh password must succeed and prune the oldest (malformed) row.
+			tk.MustExec(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'fresh1'", u1))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ? AND password = ?", u1, legacyHash).Check(testkit.Rows("0"))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ?", u1).Check(testkit.Rows("2"))
+			tk.MustGetErrCode(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'valid1'", u1), errno.ErrExistsInHistoryPassword)
+			tk.MustGetErrCode(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY 'fresh1'", u1), errno.ErrExistsInHistoryPassword)
+
+			// Case B: SET PASSWORD recovers and prunes the legacy malformed row.
+			u2 := "legacy_hist_set_" + p.tag
+			tk.MustExec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' BY 'valid1' PASSWORD HISTORY 2", u2, p.plugin))
+			tk.MustExec(
+				"INSERT INTO mysql.password_history (Host, User, Password_timestamp, Password) VALUES ('%', ?, '2020-01-01 00:00:00', ?)",
+				u2, legacyHash,
+			)
+			tk.MustExec(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'fresh1'", u2))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ? AND password = ?", u2, legacyHash).Check(testkit.Rows("0"))
+			tk.MustQuery("SELECT count(*) FROM mysql.password_history WHERE user = ?", u2).Check(testkit.Rows("2"))
+			tk.MustGetErrCode(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'valid1'", u2), errno.ErrExistsInHistoryPassword)
+			tk.MustGetErrCode(fmt.Sprintf("SET PASSWORD FOR '%s'@'%%' = 'fresh1'", u2), errno.ErrExistsInHistoryPassword)
+		})
+	}
 }
 
 func loginFailedAncCheck(t *testing.T, store kv.Storage, user, host, password string, failedLoginCount int64, autoAccountLocked string) {

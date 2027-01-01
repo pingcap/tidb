@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tipb/go-tipb"
@@ -116,13 +117,16 @@ func (p *PhysicalTopN) MemoryUsage() (sum int64) {
 	sum = p.BasePhysicalPlan.MemoryUsage() + size.SizeOfSlice +
 		int64(cap(p.ByItems))*size.SizeOfPointer +
 		size.SizeOfUint64*2 + // Offset, Count
-		size.SizeOfInt64 + // PrefixColID
+		size.SizeOfPointer + // PrefixCol
 		size.SizeOfInt // PrefixLen
 	for _, byItem := range p.ByItems {
 		sum += byItem.MemoryUsage()
 	}
 	for _, item := range p.PartitionBy {
 		sum += item.MemoryUsage()
+	}
+	if p.PrefixCol != nil {
+		sum += p.PrefixCol.MemoryUsage()
 	}
 	return
 }
@@ -143,7 +147,7 @@ func (p *PhysicalTopN) ExplainInfo() string {
 		}
 		buffer = util.ExplainByItems(p.SCtx().GetExprCtx().GetEvalCtx(), buffer, p.ByItems)
 	}
-	switch p.SCtx().GetSessionVars().EnableRedactLog {
+	switch p.SCtx().GetSessionVars().PlanRedactLog() {
 	case perrors.RedactLogDisable:
 		fmt.Fprintf(buffer, ", offset:%v, count:%v", p.Offset, p.Count)
 		if p.PrefixCol != nil {
@@ -279,6 +283,25 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 	}
 	ret := make([]base.PhysicalPlan, 0, len(allTaskTypes)+1)
 
+	// When TopN is directly above a DataSource, set AdvisorySortItems so that
+	// IndexMerge can prefer partial paths that satisfy the ORDER BY.
+	// This enables pushing Limit to ordered partial paths.
+	var advisorySortItems []property.SortItem
+	if _, ok := lt.Children()[0].(*logicalop.DataSource); ok && len(lt.ByItems) > 0 {
+		advisorySortItems = make([]property.SortItem, 0, len(lt.ByItems))
+		for _, byItem := range lt.ByItems {
+			col, ok := byItem.Expr.(*expression.Column)
+			if !ok {
+				advisorySortItems = nil
+				break
+			}
+			advisorySortItems = append(advisorySortItems, property.SortItem{
+				Col:  col,
+				Desc: byItem.Desc,
+			})
+		}
+	}
+
 	// Generate candidate plans for partial order optimization using prefix index FIRST.
 	// This is important because when use_index hint is used with a prefix index,
 	// we need to set ForcePartialOrder flag before other candidates are evaluated.
@@ -299,6 +322,22 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 		}.Init(lt.SCtx(), lt.StatsInfo(), lt.QueryBlockOffset(), resultProp)
 		topN.SetSchema(lt.Schema())
 		ret = append(ret, topN)
+
+		// The AdvisorySortItems optimization may not fully succeed (e.g. the global filter blocks the LIMIT pushdown),
+		// in this case, it may generate a plan with unnecessary `keep order: true`. So we add this plan as an extra
+		// candidate instead of replacing the original plan.
+		if tp == property.CopMultiReadTaskType && len(advisorySortItems) > 0 {
+			resultProp = resultProp.CloneEssentialFields()
+			resultProp.AdvisorySortItems = advisorySortItems
+			topN := PhysicalTopN{
+				ByItems:     lt.ByItems,
+				PartitionBy: lt.PartitionBy,
+				Count:       lt.Count,
+				Offset:      lt.Offset,
+			}.Init(lt.SCtx(), lt.StatsInfo(), lt.QueryBlockOffset(), resultProp)
+			topN.SetSchema(lt.Schema())
+			ret = append(ret, topN)
+		}
 	}
 
 	// If we can generate MPP task and there's vector distance function in the order by column.
@@ -356,6 +395,7 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 // The actual check of whether PartialOrderInfo can pass through Projection
 // is done in LogicalProjection.TryToGetChildProp during physical optimization.
 func canUsePartialOrder4TopN(lt *logicalop.LogicalTopN) bool {
+	lt.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPartialOrderedIndexForTopN)
 	if !lt.SCtx().GetSessionVars().IsPartialOrderedIndexForTopNEnabled() {
 		return false
 	}

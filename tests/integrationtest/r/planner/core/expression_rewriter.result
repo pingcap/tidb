@@ -471,7 +471,7 @@ HashJoin	root		inner join, equal:[eq(planner__core__expression_rewriter.t1.a, pl
     └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select t1.a in (select a from t) from t1;
 id	task	access object	operator info
-HashJoin	root		CARTESIAN left outer semi join, left side:TableReader, other cond:eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)
+HashJoin	root		Null-aware left outer semi join, left side:TableReader, equal:[eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)]
 ├─TableReader(Build)	root		data:TableFullScan
 │ └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
 └─TableReader(Probe)	root		data:TableFullScan
@@ -480,7 +480,7 @@ explain format='plan_tree' select * from t1 where (t1.a in (select a from t)) = 
 id	task	access object	operator info
 Projection	root		planner__core__expression_rewriter.t1.a
 └─Selection	root		eq(Column, 1)
-  └─HashJoin	root		CARTESIAN left outer semi join, left side:TableReader, other cond:eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)
+  └─HashJoin	root		Null-aware left outer semi join, left side:TableReader, equal:[eq(planner__core__expression_rewriter.t1.a, planner__core__expression_rewriter.t.a)]
     ├─TableReader(Build)	root		data:TableFullScan
     │ └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
     └─TableReader(Probe)	root		data:TableFullScan
@@ -496,3 +496,32 @@ Projection	root		planner__core__expression_rewriter.t1.a
       └─TableReader	root		data:HashAgg
         └─HashAgg	cop[tikv]		group by:planner__core__expression_rewriter.t1.a, 
           └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+drop view if exists v_or_case_collation_ppd;
+drop table if exists t_or_case_collation_a;
+drop table if exists t_or_case_collation_b;
+set names utf8mb4 collate utf8mb4_general_ci;
+create table t_or_case_collation_a (
+is_reimburse varchar(10) character set utf8mb4 collate utf8mb4_general_ci
+);
+create table t_or_case_collation_b (
+travel_type varchar(10) character set utf8mb4 collate utf8mb4_general_ci
+);
+insert into t_or_case_collation_a values ('Y'), ('N'), (null);
+insert into t_or_case_collation_b values ('P'), ('B');
+create view v_or_case_collation_ppd as
+select is_reimburse from t_or_case_collation_a
+union all
+select case when travel_type = _utf8mb4'P' then _utf8mb4'N' else _utf8mb4'Y' end as is_reimburse
+from t_or_case_collation_b;
+set names utf8mb4 collate utf8mb4_0900_ai_ci;
+select count(*), sum(is_reimburse is null), sum(is_reimburse = 'Y')
+from v_or_case_collation_ppd
+where is_reimburse = 'Y' or is_reimburse is null;
+count(*)	sum(is_reimburse is null)	sum(is_reimburse = 'Y')
+3	1	2
+select count(*)
+from v_or_case_collation_ppd
+where is_reimburse is not null or is_reimburse = 'Y';
+count(*)
+4
+set names default;

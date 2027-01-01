@@ -16,12 +16,26 @@ package driver
 
 import (
 	"testing"
+	"time"
 
+	metricscommon "github.com/pingcap/tidb/pkg/metrics/common"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/config"
+	"github.com/tikv/pd/client/opt"
 )
 
 func TestSetDefaultAndOptions(t *testing.T) {
+	for mode, expected := range map[string]int{
+		vardef.TSOClientRPCModeDefault:      1,
+		vardef.TSOClientRPCModeParallel:     2,
+		vardef.TSOClientRPCModeParallelFast: 4,
+		"invalid":                           0,
+	} {
+		concurrency := vardef.TSOClientRPCModeToConcurrency(mode)
+		require.Equal(t, expected, concurrency)
+	}
+
 	globalConfig := config.GetGlobalConfig()
 	origSecurity := globalConfig.Security
 
@@ -34,4 +48,21 @@ func TestSetDefaultAndOptions(t *testing.T) {
 	require.Equal(t, globalConfig.TxnLocalLatches, d.txnLocalLatches)
 	require.Equal(t, globalConfig.PDClient, d.pdConfig)
 	require.Equal(t, origSecurity, config.GetGlobalConfig().Security)
+
+	metricscommon.SetConstLabels("keyspace_id", "42", "keyspace_name", "ks")
+	t.Cleanup(func() {
+		metricscommon.SetConstLabels()
+	})
+	pdOpt := opt.NewOption()
+	for _, apply := range d.pdClientOptions() {
+		apply(pdOpt)
+	}
+	require.Equal(t, metricscommon.GetConstLabels(), pdOpt.MetricsLabels)
+	require.Equal(t, time.Duration(float64(time.Millisecond)*vardef.DefTiDBTSOClientBatchMaxWaitTime), pdOpt.GetMaxTSOBatchWaitInterval())
+	require.Equal(t, vardef.DefTiDBEnableTSOFollowerProxy, pdOpt.GetEnableTSOFollowerProxy())
+	require.Equal(t, vardef.DefPDEnableFollowerHandleRegion, pdOpt.GetEnableFollowerHandle())
+	expectedConcurrency := vardef.TSOClientRPCModeToConcurrency(vardef.DefTiDBTSOClientRPCMode)
+	require.NotZero(t, expectedConcurrency)
+	require.Equal(t, expectedConcurrency, pdOpt.GetTSOClientRPCConcurrency())
+	require.Equal(t, vardef.DefTiDBEnableBatchQueryRegion, pdOpt.GetEnableRouterClient())
 }

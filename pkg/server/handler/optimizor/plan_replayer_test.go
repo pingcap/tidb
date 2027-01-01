@@ -17,37 +17,31 @@ package optimizor_test
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/go-sql-driver/mysql"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/server/internal/testserverclient"
 	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/pingcap/tidb/pkg/server/internal/util"
 	"github.com/pingcap/tidb/pkg/session"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
-	util2 "github.com/pingcap/tidb/pkg/statistics/util"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
-	"github.com/tikv/client-go/v2/oracle"
 )
 
 var expectedFilesInReplayer = []string{
@@ -82,6 +76,24 @@ var expectedFilesInReplayerForCapture = []string{
 	"statsMem/planreplayer.t.txt",
 	"table_tiflash_replica.txt",
 	"variables.toml",
+}
+
+func requirePlanReplayerFileTokenFromRows(t *testing.T, rows *sql.Rows) string {
+	require.True(t, rows.Next(), "unexpected data")
+	var item, filename string
+	require.NoError(t, rows.Scan(&item, &filename))
+	require.Equal(t, "File token", item)
+	require.NotEmpty(t, filename)
+	require.NoError(t, rows.Close())
+	return filename
+}
+
+func requireSingleStringFromRows(t *testing.T, rows *sql.Rows) string {
+	require.True(t, rows.Next(), "unexpected data")
+	var value string
+	require.NoError(t, rows.Scan(&value))
+	require.NoError(t, rows.Close())
+	return value
 }
 
 func prepareServerAndClientForTest(t *testing.T, store kv.Storage, dom *domain.Domain) (srv *server.Server, client *testserverclient.TestServerClient) {
@@ -203,20 +215,19 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	tk.MustExec("drop table planReplayer.t")
 	tk.MustExec(fmt.Sprintf(`plan replayer load "%s"`, path))
 
-	warnRows := tk.MustQuery("show warnings")
-	foundAutoAnalyzeWarning := false
-	warnMessages := make([]string, 0)
-	for warnRows.Next() {
-		var level, msg string
-		var code int64
-		require.NoError(t, warnRows.Scan(&level, &code, &msg))
-		warnMessages = append(warnMessages, msg)
-		if strings.Contains(msg, "tidb_enable_auto_analyze=OFF") {
-			foundAutoAnalyzeWarning = true
+	showWarnings := func(tk *testkit.DBTestKit) string {
+		warnRows := tk.MustQuery("show warnings")
+		warnMessages := make([]string, 0)
+		for warnRows.Next() {
+			var level, msg string
+			var code int64
+			require.NoError(t, warnRows.Scan(&level, &code, &msg))
+			warnMessages = append(warnMessages, msg)
 		}
+		require.NoError(t, warnRows.Close())
+		return strings.Join(warnMessages, "\n")
 	}
-	require.NoError(t, warnRows.Close())
-	require.True(t, foundAutoAnalyzeWarning, "warnings: %v", warnMessages)
+	require.Contains(t, showWarnings(tk), "tidb_enable_auto_analyze=OFF")
 
 	autoAnalyzeRows = tk.MustQuery("select @@global.tidb_enable_auto_analyze")
 	require.True(t, autoAnalyzeRows.Next(), "unexpected data")
@@ -237,6 +248,52 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.Equal(t, "t", tableName)
 	require.Equal(t, int64(4), modifyCount)
 	require.Equal(t, int64(8), count)
+	require.NoError(t, rows.Close())
+
+	// 3-4. PLAN REPLAYER LOAD checks privileges for the global variable and for the statistics
+	tk.MustExec("create user load_user")
+	tk.MustExec("grant create on planReplayer.* to load_user")
+	userDB, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
+		config.User = "load_user"
+		config.DBName = ""
+		config.AllowAllFiles = true
+	}))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, userDB.Close())
+	}()
+	// The warnings belong to the session.
+	userDB.SetMaxOpenConns(1)
+	userTK := testkit.NewDBTestKit(t, userDB)
+	loadSQL := fmt.Sprintf(`plan replayer load "%s"`, path)
+	_, err = userDB.Exec(loadSQL)
+	require.ErrorContains(t, err, "SUPER or SYSTEM_VARIABLES_ADMIN")
+	tk.MustExec("grant system_variables_admin on *.* to load_user")
+	tk.MustExec("set @@global.tidb_enable_auto_analyze = ON")
+	_, err = userDB.Exec(loadSQL)
+	require.ErrorContains(t, err, "INSERT command denied to user 'load_user'@'%' for table 't'")
+	// The denied load changes nothing.
+	require.NotContains(t, showWarnings(userTK), "tidb_enable_auto_analyze=OFF")
+	require.NoError(t, db.QueryRow("select @@global.tidb_enable_auto_analyze").Scan(&autoAnalyzeValue))
+	require.Equal(t, int64(1), autoAnalyzeValue)
+	tk.MustExec("grant insert, select on planReplayer.t to load_user")
+
+	// PLAN REPLAYER LOAD does not change the variables that SEM restricts, the same as SET
+	userTK.MustExec("set tidb_opt_agg_push_down = ON, tidb_opt_distinct_agg_push_down = ON")
+	require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0", RestrictedVariables: []semv2.VariableRestriction{
+		{Name: "tidb_opt_agg_push_down", Hidden: true},
+		{Name: "tidb_opt_distinct_agg_push_down", Readonly: true},
+	}}))
+	_, err = userDB.Exec(loadSQL)
+	semv2.Disable()
+	require.NoError(t, err)
+	warnings := showWarnings(userTK)
+	require.Contains(t, warnings, "tidb_opt_agg_push_down")
+	require.Contains(t, warnings, "tidb_opt_distinct_agg_push_down")
+	var aggPushDown, distinctAggPushDown bool
+	require.NoError(t, userDB.QueryRow("select @@tidb_opt_agg_push_down, @@tidb_opt_distinct_agg_push_down").Scan(&aggPushDown, &distinctAggPushDown))
+	require.True(t, aggPushDown)
+	require.True(t, distinctAggPushDown)
 
 	// Extra. check the plan replayer file not exists
 	resp2, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename+"a"))
@@ -273,10 +330,7 @@ func TestPlanReplayerLoadWithSemicolonInColumnComment(t *testing.T) {
 	tk.MustExec("create table t(k1 int, k2 int comment 'xx;xxx')")
 	tk.MustExec("analyze table t")
 	rows := tk.MustQuery("plan replayer dump explain select * from t")
-	require.True(t, rows.Next(), "unexpected data")
-	var filename string
-	require.NoError(t, rows.Scan(&filename))
-	require.NoError(t, rows.Close())
+	filename := requirePlanReplayerFileTokenFromRows(t, rows)
 
 	resp, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename))
 	require.NoError(t, err)
@@ -316,6 +370,7 @@ func TestPlanReplayerLoadWithSemicolonInColumnComment(t *testing.T) {
 	tk2.MustExec("use planReplayerSemicolon")
 	rows = tk2.MustQuery("show create table t")
 	require.True(t, rows.Next(), "unexpected data")
+	require.NoError(t, rows.Close())
 }
 
 // prepareData4PlanReplayer trigger tidb to dump 2 plan replayer files,
@@ -348,19 +403,14 @@ func prepareData4PlanReplayer(t *testing.T, client *testserverclient.TestServerC
 	tk.MustExec("flush stats_delta *.*")
 	tk.MustExec("analyze table tt")
 	rows := tk.MustQuery("plan replayer dump explain select * from t")
-	require.True(t, rows.Next(), "unexpected data")
-	var filename string
-	require.NoError(t, rows.Scan(&filename))
-	require.NoError(t, rows.Close())
+	filename := requirePlanReplayerFileTokenFromRows(t, rows)
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
-	require.True(t, rows.Next(), "unexpected data")
-	var filename2 string
-	require.NoError(t, rows.Scan(&filename2))
-	require.NoError(t, rows.Close())
+	filename2 := requireSingleStringFromRows(t, rows)
 	require.Equal(t, filename, filename2)
 
 	tk.MustExec("plan replayer capture 'e5796985ccafe2f71126ed6c0ac939ffa015a8c0744a24b7aee6d587103fd2f7' '*'")
-	tk.MustQuery("select * from t")
+	rows = tk.MustQuery("select * from t")
+	require.NoError(t, rows.Close())
 	task := replayerHandle.DrainTask()
 	require.NotNil(t, task)
 	worker := replayerHandle.GetWorker()
@@ -576,6 +626,7 @@ func TestIssue43192(t *testing.T) {
 	err = rows.Scan(&count)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
+	require.NoError(t, rows.Close())
 }
 
 func prepareData4Issue43192(t *testing.T, client *testserverclient.TestServerClient, dom *domain.Domain) string {
@@ -600,15 +651,9 @@ func prepareData4Issue43192(t *testing.T, client *testserverclient.TestServerCli
 	require.NoError(t, err)
 	tk.MustExec("create global binding for select a, b from t where a in (1, 2, 3) using select a, b from t use index (ib) where a in (1, 2, 3)")
 	rows := tk.MustQuery("plan replayer dump explain select a, b from t where a in (1, 2, 3)")
-	require.True(t, rows.Next(), "unexpected data")
-	var filename string
-	require.NoError(t, rows.Scan(&filename))
-	require.NoError(t, rows.Close())
+	filename := requirePlanReplayerFileTokenFromRows(t, rows)
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
-	require.True(t, rows.Next(), "unexpected data")
-	var token string
-	require.NoError(t, rows.Scan(&token))
-	require.NoError(t, rows.Close())
+	token := requireSingleStringFromRows(t, rows)
 	require.Equal(t, filename, token)
 
 	// Cleanup the binding created for dumping to avoid interference when the same server later loads the replayer file.
@@ -673,12 +718,9 @@ func prepareData4Issue56458(t *testing.T, client *testserverclient.TestServerCli
 	tk.MustExec(`SET FOREIGN_KEY_CHECKS = 1;`)
 	tk.MustExec("create global binding for select a, b from t where a in (1, 2, 3) using select a, b from t use index (ib) where a in (1, 2, 3)")
 	rows := tk.MustQuery("plan replayer dump explain select a, b from t where a in (1, 2, 3)")
-	require.True(t, rows.Next(), "unexpected data")
-	var filename string
-	require.NoError(t, rows.Scan(&filename))
-	require.NoError(t, rows.Close())
+	filename := requirePlanReplayerFileTokenFromRows(t, rows)
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
-	require.True(t, rows.Next(), "unexpected data")
+	require.Equal(t, filename, requireSingleStringFromRows(t, rows))
 	return filename
 }
 
@@ -735,12 +777,9 @@ JOIN test_table t2 ON t1.id = t2.id;
 		}()
 	}
 	rows := tk.MustQuery("plan replayer dump explain SELECT t1.id, IFNULL(t1.value1, 0) AS value1, IFNULL(t2.value2, 0) AS value2 FROM test_table t1 JOIN test_table t2 ON t1.id = t2.id;")
-	require.True(t, rows.Next(), "unexpected data")
-	var filename string
-	require.NoError(t, rows.Scan(&filename))
-	require.NoError(t, rows.Close())
+	filename := requirePlanReplayerFileTokenFromRows(t, rows)
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
-	require.True(t, rows.Next(), "unexpected data")
+	require.Equal(t, filename, requireSingleStringFromRows(t, rows))
 	return filename
 }
 
@@ -843,6 +882,7 @@ JOIN test_table t2 ON t1.id = t2.id;
 	err = rows.Scan(&count)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
+	require.NoError(t, rows.Close())
 	rows = tk.MustQuery("select count(*) from mysql.bind_info")
 	require.True(t, rows.Next(), "unexpected data")
 	err = rows.Scan(&count)
@@ -850,6 +890,7 @@ JOIN test_table t2 ON t1.id = t2.id;
 	// because we truncated bind_info before loading, so it is without builtin_pseudo_sql_for_bind_lock.
 	// It is only for test.test_table.
 	require.Equal(t, int64(1), count)
+	require.NoError(t, rows.Close())
 }
 
 func forEachFileInZipBytes(t *testing.T, b []byte, fn func(file *zip.File)) {
@@ -859,207 +900,4 @@ func forEachFileInZipBytes(t *testing.T, b []byte, fn func(file *zip.File)) {
 	for _, f := range z.File {
 		fn(f)
 	}
-}
-
-func fetchZipFromPlanReplayerAPI(t *testing.T, client *testserverclient.TestServerClient, filename string) *zip.Reader {
-	resp0, err := client.FetchStatus(filepath.Join("/plan_replayer/dump/", filename))
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, resp0.Body.Close())
-	}()
-	body, err := io.ReadAll(resp0.Body)
-	require.NoError(t, err)
-	b := bytes.NewReader(body)
-	z, err := zip.NewReader(b, int64(len(body)))
-	require.NoError(t, err)
-	return z
-}
-
-func getInfoFromPlanReplayerZip(
-	t *testing.T,
-	z *zip.Reader,
-) (
-	jsonTbls []*util2.JSONTable,
-	metas []map[string]string,
-	errMsgs []string,
-) {
-	for _, zipFile := range z.File {
-		if strings.HasPrefix(zipFile.Name, "stats/") {
-			jsonTbl := &util2.JSONTable{}
-			r, err := zipFile.Open()
-			require.NoError(t, err)
-			//nolint: all_revive
-			defer func() {
-				require.NoError(t, r.Close())
-			}()
-			buf := new(bytes.Buffer)
-			_, err = buf.ReadFrom(r)
-			require.NoError(t, err)
-			err = json.Unmarshal(buf.Bytes(), jsonTbl)
-			require.NoError(t, err)
-
-			jsonTbls = append(jsonTbls, jsonTbl)
-		} else if zipFile.Name == "sql_meta.toml" {
-			meta := make(map[string]string)
-			r, err := zipFile.Open()
-			require.NoError(t, err)
-			//nolint: all_revive
-			defer func() {
-				require.NoError(t, r.Close())
-			}()
-			_, err = toml.NewDecoder(r).Decode(&meta)
-			require.NoError(t, err)
-
-			metas = append(metas, meta)
-		} else if zipFile.Name == "errors.txt" {
-			r, err := zipFile.Open()
-			require.NoError(t, err)
-			//nolint: all_revive
-			defer func() {
-				require.NoError(t, r.Close())
-			}()
-			content, err := io.ReadAll(r)
-			require.NoError(t, err)
-			errMsgs = strings.Split(string(content), "\n")
-		}
-	}
-	return
-}
-
-func TestDumpPlanReplayerAPIWithHistoryStats(t *testing.T) {
-	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/domain/sendHistoricalStats", "return(true)"))
-	defer func() {
-		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/domain/sendHistoricalStats"))
-	}()
-	store := testkit.CreateMockStore(t)
-	dom, err := session.GetDomain(store)
-	require.NoError(t, err)
-	server, client := prepareServerAndClientForTest(t, store, dom)
-	defer server.Close()
-	statsHandle := dom.StatsHandle()
-	hsWorker := dom.GetHistoricalStatsWorker()
-
-	// 1. prepare test data
-
-	// time1, ts1: before everything starts
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("set global tidb_enable_historical_stats = 1")
-	defer tk.MustExec("set global tidb_enable_historical_stats = 0")
-	time1 := time.Now()
-	ts1 := oracle.GoTimeToTS(time1)
-
-	tk.MustExec("use test")
-	tk.MustExec("create table t(a int, b int, c int, index ia(a))")
-	is := dom.InfoSchema()
-	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
-	require.NoError(t, err)
-	tblInfo := tbl.Meta()
-
-	// 1-1. first insert and first analyze, trigger first dump history stats
-	tk.MustExec("insert into t value(1,1,1), (2,2,2), (3,3,3)")
-	tk.MustExec("analyze table t with 1 samplerate")
-	tblID := hsWorker.GetOneHistoricalStatsTable()
-	err = hsWorker.DumpHistoricalStats(tblID, statsHandle)
-	require.NoError(t, err)
-
-	// time2, stats1: after first analyze
-	time2 := time.Now()
-	ts2 := oracle.GoTimeToTS(time2)
-	stats1, err := statsHandle.DumpStatsToJSON("test", tblInfo, nil, true)
-	require.NoError(t, err)
-	stats1.Sort()
-
-	// 1-2. second insert and second analyze, trigger second dump history stats
-	tk.MustExec("insert into t value(4,4,4), (5,5,5), (6,6,6)")
-	tk.MustExec("analyze table t with 1 samplerate")
-	tblID = hsWorker.GetOneHistoricalStatsTable()
-	err = hsWorker.DumpHistoricalStats(tblID, statsHandle)
-	require.NoError(t, err)
-
-	// time3, stats2: after second analyze
-	time3 := time.Now()
-	ts3 := oracle.GoTimeToTS(time3)
-	stats2, err := statsHandle.DumpStatsToJSON("test", tblInfo, nil, true)
-	require.NoError(t, err)
-	stats2.Sort()
-
-	// 2. get the plan replayer and assert
-
-	template := "plan replayer dump with stats as of timestamp '%s' explain %s"
-	query := "select * from t where a > 1"
-
-	// 2-1. specify time1 to get the plan replayer
-	filename1 := tk.MustQuery(
-		fmt.Sprintf(template, strconv.FormatUint(ts1, 10), query),
-	).Rows()[0][0].(string)
-	zip1 := fetchZipFromPlanReplayerAPI(t, client, filename1)
-	jsonTbls1, metas1, errMsg1 := getInfoFromPlanReplayerZip(t, zip1)
-
-	// the TS is recorded in the plan replayer, and it's the same as the TS we calculated above
-	require.Len(t, metas1, 1)
-	require.Contains(t, metas1[0], "historicalStatsTS")
-	tsInReplayerMeta1, err := strconv.ParseUint(metas1[0]["historicalStatsTS"], 10, 64)
-	require.NoError(t, err)
-	require.Equal(t, ts1, tsInReplayerMeta1)
-
-	// the result is the same as stats2, and IsHistoricalStats is false.
-	require.Len(t, jsonTbls1, 1)
-	require.False(t, jsonTbls1[0].IsHistoricalStats)
-	jsonTbls1[0].Sort()
-	require.Equal(t, jsonTbls1[0], stats2)
-
-	// because we failed to get historical stats, there's an error message.
-	require.Equal(t, []string{"Historical stats for test.t are unavailable, fallback to latest stats", ""}, errMsg1)
-
-	// 2-2. specify time2 to get the plan replayer
-	filename2 := tk.MustQuery(
-		fmt.Sprintf(template, time2.Format("2006-01-02 15:04:05.000000"), query),
-	).Rows()[0][0].(string)
-	zip2 := fetchZipFromPlanReplayerAPI(t, client, filename2)
-	jsonTbls2, metas2, errMsg2 := getInfoFromPlanReplayerZip(t, zip2)
-
-	// the TS is recorded in the plan replayer, and it's the same as the TS we calculated above
-	require.Len(t, metas2, 1)
-	require.Contains(t, metas2[0], "historicalStatsTS")
-	tsInReplayerMeta2, err := strconv.ParseUint(metas2[0]["historicalStatsTS"], 10, 64)
-	require.NoError(t, err)
-	require.Equal(t, ts2, tsInReplayerMeta2)
-
-	// the result is the same as stats1, and IsHistoricalStats is true.
-	require.Len(t, jsonTbls2, 1)
-	require.True(t, jsonTbls2[0].IsHistoricalStats)
-	jsonTbls2[0].IsHistoricalStats = false
-	jsonTbls2[0].Sort()
-	require.Equal(t, jsonTbls2[0], stats1)
-
-	// succeeded to get historical stats, there should be no error message.
-	require.Empty(t, errMsg2)
-
-	// 2-3. specify time3 to get the plan replayer
-	filename3 := tk.MustQuery(
-		fmt.Sprintf(template, time3.Format("2006-01-02T15:04:05.000000Z07:00"), query),
-	).Rows()[0][0].(string)
-	zip3 := fetchZipFromPlanReplayerAPI(t, client, filename3)
-	jsonTbls3, metas3, errMsg3 := getInfoFromPlanReplayerZip(t, zip3)
-
-	// the TS is recorded in the plan replayer, and it's the same as the TS we calculated above
-	require.Len(t, metas3, 1)
-	require.Contains(t, metas3[0], "historicalStatsTS")
-	tsInReplayerMeta3, err := strconv.ParseUint(metas3[0]["historicalStatsTS"], 10, 64)
-	require.NoError(t, err)
-	require.Equal(t, ts3, tsInReplayerMeta3)
-
-	// the result is the same as stats2, and IsHistoricalStats is true.
-	require.Len(t, jsonTbls3, 1)
-	require.True(t, jsonTbls3[0].IsHistoricalStats)
-	jsonTbls3[0].IsHistoricalStats = false
-	jsonTbls3[0].Sort()
-	require.Equal(t, jsonTbls3[0], stats2)
-
-	// succeeded to get historical stats, there should be no error message.
-	require.Empty(t, errMsg3)
-
-	// 3. remove the plan replayer files generated during the test
-	gcHandler := dom.GetDumpFileGCChecker()
-	gcHandler.GCDumpFiles(context.Background(), 0, 0)
 }

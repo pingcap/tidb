@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,6 +66,9 @@ var dynamicPrivs = []string{
 	"ROLE_ADMIN",
 	"CONNECTION_ADMIN",
 	"PLACEMENT_ADMIN",                 // Can Create/Drop/Alter PLACEMENT POLICY
+	"CREATE MASKING POLICY",           // Can Create MASKING POLICY
+	"ALTER MASKING POLICY",            // Can Alter MASKING POLICY
+	"DROP MASKING POLICY",             // Can Drop MASKING POLICY
 	"DASHBOARD_CLIENT",                // Can login to the TiDB-Dashboard.
 	"RESTRICTED_TABLES_ADMIN",         // Can see system tables when SEM is enabled
 	"RESTRICTED_STATUS_ADMIN",         // Can see all status vars when SEM is enabled.
@@ -75,12 +79,23 @@ var dynamicPrivs = []string{
 	"RESTRICTED_PRIV_ADMIN",           // Can grant the restricted priv to others
 	"RESTRICTED_SQL_ADMIN",            // Can execute restricted SQL statements
 	"RESOURCE_GROUP_ADMIN",            // Create/Drop/Alter RESOURCE GROUP
+	"AFFINITY_TABLE_GROUP_ADMIN",      // Create/Drop AFFINITY TABLE GROUP
 	"RESOURCE_GROUP_USER",             // Can change the resource group of current session.
 	"TRAFFIC_CAPTURE_ADMIN",           // Can capture traffic
 	"TRAFFIC_REPLAY_ADMIN",            // Can replay traffic
+	"APPLICATION_PASSWORD_ADMIN",      // Self-service RETAIN CURRENT PASSWORD / DISCARD OLD PASSWORD; cross-user retain/discard requires CREATE USER.
 }
 var dynamicPrivLock sync.Mutex
 var defaultTokenLife = 15 * time.Minute
+
+// dualPasswordFallbackLogger rate-limits the "authenticated using retained
+// (secondary) password" info log so a partially-rotated high-churn service
+// doesn't flood logs. One entry per minute per process is enough for an
+// operator to confirm a rotation is in progress; auth events themselves are
+// recorded separately.
+var dualPasswordFallbackLogger = logutil.SampleLoggerFactory(
+	time.Minute, 1, zap.String(logutil.LogFieldCategory, "auth"),
+)
 
 // UserPrivileges implements privilege.Manager interface.
 // This is used to check privilege for the current user.
@@ -104,6 +119,47 @@ func NewUserPrivileges(handle *Handle, extension *extension.Extensions) *UserPri
 	}
 }
 
+// resolveUserForVerification resolves the account used by *WithUser checks.
+//
+// MySQL behavior and drawbacks:
+//   - Authenticated UserIdentity values carry AuthUsername/AuthHostname (either
+//     of which may be empty for `”@'host'` or `'user'@”`, so we check `!= "" || != ""`).
+//   - Unauthenticated UserIdentity values may represent either an explicit SQL
+//     account (DEFINER, ALTER/DROP USER, SEM DDL) or a client address (e.g. KILL
+//     via ProcessInfo.Host). Falling back to host-pattern matching preserves
+//     MySQL 8.x wildcard DEFINER fallback when no exact account exists and keeps
+//     client-host callers working, but has the drawback that checks targeting a
+//     non-existent exact account (e.g. DROP USER IF EXISTS 'u'@'127.0.0.1') can
+//     still match a wildcard sibling ('u'@'%').
+//
+// Our choice:
+//   - Conservatively use AuthUsername/AuthHostname when set; otherwise prefer an
+//     exact account lookup (matchExactUser) so existing exact accounts never fall
+//     through to wildcard siblings, and only fall back to matchUser when no exact
+//     account exists.
+//
+// TODO: After propagating resolved AuthUsername/AuthHostname into client-host
+// callers (such as ProcessInfo for KILL) and finalizing non-existent account
+// and explicit DEFINER semantics, consider moving *WithUser verification to a
+// stricter exact-account mode without wildcard fallback.
+func (p *UserPrivileges) resolveUserForVerification(ctx context.Context, user *auth.UserIdentity) (*MySQLPrivilege, string, string, []*auth.RoleIdentity) {
+	u, h := user.Username, user.Hostname
+	hasAuth := user.AuthUsername != "" || user.AuthHostname != ""
+	if hasAuth {
+		u, h = user.AuthUsername, user.AuthHostname
+	}
+	terror.Log(p.Handle.ensureActiveUser(ctx, u))
+	mysqlPriv := p.Handle.Get()
+	if !hasAuth {
+		if rec := mysqlPriv.matchExactUser(u, h); rec != nil {
+			u, h = rec.User, rec.Host
+		} else if rec := mysqlPriv.matchUser(u, h); rec != nil {
+			u, h = rec.User, rec.Host
+		}
+	}
+	return mysqlPriv, u, h, mysqlPriv.getDefaultRoles(u, h)
+}
+
 // RequestDynamicVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context, privName string, grantable bool, user *auth.UserIdentity) bool {
 	if SkipWithGrant {
@@ -114,10 +170,8 @@ func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context,
 		return false
 	}
 
-	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))
-	mysqlPriv := p.Handle.Get()
-	roles := mysqlPriv.getDefaultRoles(user.Username, user.Hostname)
-	return mysqlPriv.RequestDynamicVerification(roles, user.Username, user.Hostname, privName, grantable)
+	mysqlPriv, u, h, roles := p.resolveUserForVerification(ctx, user)
+	return mysqlPriv.RequestDynamicVerification(roles, u, h, privName, grantable)
 }
 
 // HasExplicitlyGrantedDynamicPrivilege checks if a user has a DYNAMIC privilege
@@ -207,7 +261,7 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	}
 
 	mysqlPriv := p.Handle.Get()
-	if !mysqlPriv.RequestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
+	if !mysqlPriv.requestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
 		return false
 	}
 	return p.authPluginRequestVerification == nil || p.authPluginRequestVerification(p.user, p.host, activeRoles, db, table, column, priv)
@@ -231,10 +285,8 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 		return true
 	}
 
-	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))
-	mysqlPriv := p.Handle.Get()
-	roles := mysqlPriv.getDefaultRoles(user.Username, user.Hostname)
-	return mysqlPriv.RequestVerification(roles, user.Username, user.Hostname, db, table, column, priv)
+	mysqlPriv, u, h, roles := p.resolveUserForVerification(ctx, user)
+	return mysqlPriv.requestVerification(roles, u, h, db, table, column, priv)
 }
 
 func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authentication, salt []byte, sessionVars *variable.SessionVars, authConn conn.AuthConn, authPlugin *extension.AuthPlugin, pwd string) error {
@@ -256,7 +308,9 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 		return ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 	}
 
-	// If the user is authenticated using extension auth plugin, populate the plugin request verification funcs
+	// The callbacks survive COM_RESET_CONNECTION. Capture only the connection's
+	// TLS state so they don't keep the original session variables alive.
+	tlsState := sessionVars.TLSConnectionState
 	if authPlugin.VerifyPrivilege != nil {
 		p.authPluginRequestVerification = func(user, host string, activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
 			return authPlugin.VerifyPrivilege(extension.VerifyStaticPrivRequest{
@@ -266,7 +320,7 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 				Table:       table,
 				Column:      column,
 				StaticPriv:  priv,
-				ConnState:   sessionVars.TLSConnectionState,
+				ConnState:   tlsState,
 				ActiveRoles: activeRoles,
 			})
 		}
@@ -277,7 +331,7 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 				User:        user,
 				Host:        host,
 				DynamicPriv: privName,
-				ConnState:   sessionVars.TLSConnectionState,
+				ConnState:   tlsState,
 				ActiveRoles: activeRoles,
 				WithGrant:   grantable,
 			})
@@ -302,13 +356,13 @@ func (p *UserPrivileges) isValidHash(record *UserRecord) bool {
 		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a mysql_native_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))
 		return false
 	case mysql.AuthCachingSha2Password:
-		if len(pwd) == mysql.SHAPWDHashLen {
+		if auth.IsValidHashingPasswordHash(pwd) {
 			return true
 		}
 		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a caching_sha2_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))
 		return false
 	case mysql.AuthTiDBSM3Password:
-		if len(pwd) == mysql.SM3PWDHashLen {
+		if auth.IsValidHashingPasswordHash(pwd) {
 			return true
 		}
 		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a tidb_sm3_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))
@@ -408,6 +462,19 @@ func (p *UserPrivileges) MatchUserResourceGroupName(exec sqlexec.RestrictedSQLEx
 	return "", false
 }
 
+// GetUserResourceGroup implements the Manager interface.
+func (p *UserPrivileges) GetUserResourceGroup(user, host string) string {
+	if SkipWithGrant {
+		return ""
+	}
+	terror.Log(p.Handle.ensureActiveUser(context.Background(), user))
+	record := p.Handle.Get().connectionVerification(user, host)
+	if record == nil {
+		return ""
+	}
+	return record.ResourceGroup
+}
+
 // GetAuthWithoutVerification implements the Manager interface.
 func (p *UserPrivileges) GetAuthWithoutVerification(user, host string) (success bool) {
 	if SkipWithGrant {
@@ -429,6 +496,43 @@ func (p *UserPrivileges) GetAuthWithoutVerification(user, host string) (success 
 	p.host = record.Host
 	success = true
 	return
+}
+
+// VerifyResetConnectionAccount implements the Manager interface.
+func (p *UserPrivileges) VerifyResetConnectionAccount(ctx context.Context, sctx sessionctx.Context, user *auth.UserIdentity) (info privilege.VerificationInfo, err error) {
+	if SkipWithGrant {
+		return
+	}
+	if err := p.Handle.ensureActiveUser(ctx, user.AuthUsername); err != nil {
+		return info, err
+	}
+	record := p.Handle.Get().connectionVerification(user.AuthUsername, user.AuthHostname)
+	if record == nil {
+		return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, "YES")
+	}
+	info, err = p.checkAccount(user, record, sctx.GetSessionVars(), true)
+	if err != nil || !record.autoLockEnabled() {
+		return info, err
+	}
+
+	// The cache can lag behind failed logins. Read the committed state without
+	// locking the row (the old session may hold it) or changing login counters.
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
+	rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil,
+		"SELECT user_attributes FROM mysql.user WHERE User = %? AND Host = %?", record.User, record.Host)
+	if err != nil {
+		return info, err
+	}
+	if len(rows) == 0 || rows[0].IsNull(0) {
+		return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, "YES")
+	}
+	var pl PasswordLocking
+	if err := pl.ParseJSON(rows[0].GetJSON(0)); err != nil {
+		return info, err
+	}
+	// An expired lock permits reset. Leave the lock and failure count for login to clear.
+	_, err = pl.CheckAutoLock(record.User, record.Host)
+	return info, err
 }
 
 func checkAuthTokenClaims(claims map[string]any, record *UserRecord, tokenLife time.Duration) error {
@@ -525,23 +629,7 @@ func (p *UserPrivileges) VerifyAccountAutoLockInMemory(user string, host string)
 			zap.String("authUser", user), zap.String("authHost", host))
 		return false, ErrAccessDenied.FastGenByArgs(user, host)
 	}
-
-	if record.AutoAccountLocked {
-		// If it is locked, need to check whether it can be automatically unlocked.
-		lockTime := record.PasswordLockTimeDays
-		if lockTime == -1 {
-			return record.AutoAccountLocked, GenerateAccountAutoLockErr(record.FailedLoginAttempts, user, host, "unlimited", "unlimited")
-		}
-		lastChanged := record.AutoLockedLastChanged
-		d := time.Now().Unix() - lastChanged
-		if d > lockTime*24*60*60 {
-			return record.AutoAccountLocked, nil
-		}
-		lds := strconv.FormatInt(lockTime, 10)
-		rds := strconv.FormatInt(int64(math.Ceil(float64(lockTime)-float64(d)/(24*60*60))), 10)
-		return record.AutoAccountLocked, GenerateAccountAutoLockErr(record.FailedLoginAttempts, user, host, lds, rds)
-	}
-	return record.AutoAccountLocked, nil
+	return record.CheckAutoLock(user, host)
 }
 
 // IsAccountAutoLockEnabled implements the Manager interface.
@@ -555,16 +643,7 @@ func (p *UserPrivileges) IsAccountAutoLockEnabled(user string, host string) bool
 	}
 	mysqlPriv := p.Handle.Get()
 	record := mysqlPriv.matchUser(user, host)
-	if record == nil {
-		return false
-	}
-	// For failed-login tracking and temporary locking to occur, an account's FAILED_LOGIN_ATTEMPTS
-	// and PASSWORD_LOCK_TIME options both must be nonzero.
-	// https://dev.mysql.com/doc/refman/8.0/en/create-user.html
-	if record.FailedLoginAttempts == 0 || record.PasswordLockTimeDays == 0 {
-		return false
-	}
-	return true
+	return record != nil && record.autoLockEnabled()
 }
 
 // BuildSuccessPasswordLockingJSON builds success PasswordLocking JSON string.
@@ -588,6 +667,33 @@ func BuildPasswordLockingJSON(failedLoginAttempts int64,
 
 	newAttributesStr := fmt.Sprintf("{\"Password_locking\": {%s}}", strings.Join(passwordLockingArray, ","))
 	return newAttributesStr
+}
+
+// checkPasswordForPlugin verifies the client-supplied `authentication` scramble
+// against a single stored hash `storedHash` for a password-based auth plugin
+// (mysql_native_password / caching_sha2_password / tidb_sm3_password). It is the
+// single source of truth used for BOTH the primary authentication_string and the
+// retained secondary (additional_password) in ConnectionVerification, so the two
+// can never drift as plugins or hash handling evolve.
+//
+// It returns (false, nil) when storedHash is empty or the password simply does
+// not match; a non-nil error indicates a malformed stored hash (the caller
+// decides how to log/treat it). An unrecognized plugin returns (false, nil).
+func checkPasswordForPlugin(plugin, storedHash string, salt, authentication []byte) (bool, error) {
+	if len(storedHash) == 0 {
+		return false, nil
+	}
+	switch plugin {
+	case mysql.AuthNativePassword:
+		hpwd, err := auth.DecodePassword(storedHash)
+		if err != nil {
+			return false, err
+		}
+		return auth.CheckScrambledPassword(salt, hpwd, authentication), nil
+	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+		return auth.CheckHashingPassword([]byte(storedHash), string(authentication), plugin)
+	}
+	return false, nil
 }
 
 // ConnectionVerification implements the Manager interface.
@@ -628,7 +734,7 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 
 	// If the user uses session token to log in, skip checking record.AuthPlugin.
 	if user.AuthPlugin == mysql.AuthTiDBSessionToken {
-		if err = sessionstates.ValidateSessionToken(authentication, user.Username); err != nil {
+		if err = sessionstates.ValidateSessionToken(authentication, authUser, authHost); err != nil {
 			logutil.BgLogger().Warn("verify session token failed", zap.String("username", user.Username), zap.Error(err))
 			return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 		}
@@ -672,54 +778,69 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 		if err = p.authenticateWithPlugin(user, authentication, salt, sessionVars, authConn, authPlugin, pwd); err != nil {
 			return info, err
 		}
-	} else if len(pwd) > 0 && len(authentication) > 0 {
+	} else if len(pwd) > 0 || len(authentication) > 0 {
+		// Password-based plugins (native / caching_sha2 / sm3); non-password
+		// plugins (LDAP, socket, token, extension) were handled above.
+		// Deliberately reachable with an EMPTY stored primary when the client
+		// supplied a password, so a secondary retained before the primary was
+		// blanked can still authenticate. A passwordless login (empty primary
+		// AND empty client auth) never enters here and keeps authenticating
+		// via the no-password success path below.
+		secondaryAccepted := false
 		switch record.AuthPlugin {
 		// NOTE: If the checking of the clear-text password fails, please set `info.FailedDueToWrongPassword = true`.
-		case mysql.AuthNativePassword:
-			hpwd, err := auth.DecodePassword(pwd)
-			if err != nil {
-				logutil.BgLogger().Warn("decode password string failed", zap.Error(err))
-				info.FailedDueToWrongPassword = true
-				return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
+		case mysql.AuthNativePassword, mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+			primaryOK, perr := checkPasswordForPlugin(record.AuthPlugin, pwd, salt, authentication)
+			if perr != nil {
+				// A malformed stored primary hash: keep the historical,
+				// error-log-review-stable log lines (native warns; the hashing
+				// plugins log Error and continue treating the check as failed).
+				if record.AuthPlugin == mysql.AuthNativePassword {
+					logutil.BgLogger().Warn("decode password string failed", zap.Error(perr))
+					info.FailedDueToWrongPassword = true
+					return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
+				}
+				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(perr))
 			}
-
-			if !auth.CheckScrambledPassword(salt, hpwd, authentication) {
-				info.FailedDueToWrongPassword = true
-				return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
-			}
-		case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
-			authok, err := auth.CheckHashingPassword([]byte(pwd), string(authentication), record.AuthPlugin)
-			if err != nil {
-				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(err))
-			}
-
-			if !authok {
-				info.FailedDueToWrongPassword = true
-				return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
+			if !primaryOK {
+				// MySQL-compatible dual-password fallback: try the retained
+				// secondary hash with the same per-plugin routine.
+				secondaryOK, _ := checkPasswordForPlugin(record.AuthPlugin, record.AdditionalAuthString, salt, authentication)
+				if !secondaryOK {
+					info.FailedDueToWrongPassword = true
+					return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
+				}
+				secondaryAccepted = true
 			}
 		default:
 			logutil.BgLogger().Warn("unknown authentication plugin", zap.String("authUser", authUser), zap.String("plugin", record.AuthPlugin))
 			return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 		}
-	} else if len(pwd) > 0 || len(authentication) > 0 {
-		info.FailedDueToWrongPassword = true
-		return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
+		if secondaryAccepted {
+			// Surface fallback logins so operators can tell which accounts
+			// have finished rotating and can safely DISCARD OLD PASSWORD.
+			// Sampled to avoid log flooding on high-churn services that
+			// are mid-rotation.
+			dualPasswordFallbackLogger().Info("authenticated using retained (secondary) password",
+				zap.String("auth_user", authUser),
+				zap.String("auth_host", authHost),
+				zap.String("auth_plugin", record.AuthPlugin))
+		}
 	}
 
-	// Login a locked account is not allowed.
-	locked := record.AccountLocked
-	if locked {
-		logutil.BgLogger().Info(fmt.Sprintf("Access denied for authUser '%s'@'%s'. Account is locked.", authUser, authHost))
+	// A migrated session must remain usable even if the password expired after login.
+	return p.checkAccount(user, record, sessionVars, user.AuthPlugin != mysql.AuthTiDBSessionToken)
+}
+
+func (p *UserPrivileges) checkAccount(user *auth.UserIdentity, record *UserRecord, sessionVars *variable.SessionVars, checkExpiration bool) (info privilege.VerificationInfo, err error) {
+	if record.AccountLocked {
+		logutil.BgLogger().Info(fmt.Sprintf("Access denied for authUser '%s'@'%s'. Account is locked.", record.User, record.Host))
 		return info, errAccountHasBeenLocked.FastGenByArgs(user.Username, user.Hostname)
 	}
-
-	// special handling to existing users or root user initialized with insecure
-	if record.ResourceGroup != "" {
-		info.ResourceGroupName = record.ResourceGroup
-	}
-	// Skip checking password expiration if the session is migrated from another session.
-	// Otherwise, the user cannot log in or execute statements after migration.
-	if user.AuthPlugin != mysql.AuthTiDBSessionToken {
+	// Older accounts and the bootstrap root account may have no group binding.
+	// An empty name keeps the session's default resource group.
+	info.ResourceGroupName = record.ResourceGroup
+	if checkExpiration {
 		info.InSandBoxMode, err = p.CheckPasswordExpired(sessionVars, record)
 	}
 	return
@@ -864,8 +985,15 @@ func checkCertSAN(priv *globalPrivRecord, cert *x509.Certificate, sans map[util.
 		}
 		var givenMatchOne bool
 		for _, req := range requireOr {
-			if slices.Contains(given, req) {
+			if typ == util.URI && slices.ContainsFunc(given, func(san string) bool {
+				return matchURIWithWildcard(req, san)
+			}) {
 				givenMatchOne = true
+				break
+			}
+			if typ != util.URI && slices.Contains(given, req) {
+				givenMatchOne = true
+				break
 			}
 		}
 		if !givenMatchOne {
@@ -876,6 +1004,50 @@ func checkCertSAN(priv *globalPrivRecord, cert *x509.Certificate, sans map[util.
 		}
 	}
 	return
+}
+
+// matchURIWithWildcard matches URI SANs while allowing a required path segment
+// that is exactly "*" to match one non-empty path segment.
+func matchURIWithWildcard(required, given string) bool {
+	if !strings.Contains(required, "*") {
+		return required == given
+	}
+	requiredURI, err := url.Parse(required)
+	if err != nil {
+		return false
+	}
+	givenURI, err := url.Parse(given)
+	if err != nil {
+		return false
+	}
+	if requiredURI.Scheme != givenURI.Scheme ||
+		requiredURI.Opaque != givenURI.Opaque ||
+		(requiredURI.User == nil) != (givenURI.User == nil) ||
+		requiredURI.User.String() != givenURI.User.String() ||
+		requiredURI.Host != givenURI.Host ||
+		requiredURI.OmitHost != givenURI.OmitHost ||
+		requiredURI.ForceQuery != givenURI.ForceQuery ||
+		requiredURI.RawQuery != givenURI.RawQuery ||
+		requiredURI.EscapedFragment() != givenURI.EscapedFragment() {
+		return false
+	}
+	requiredSegments := strings.Split(requiredURI.EscapedPath(), "/")
+	givenSegments := strings.Split(givenURI.EscapedPath(), "/")
+	if len(requiredSegments) != len(givenSegments) {
+		return false
+	}
+	for i := range requiredSegments {
+		if requiredSegments[i] == "*" {
+			if givenSegments[i] == "" {
+				return false
+			}
+			continue
+		}
+		if requiredSegments[i] != givenSegments[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // DBIsVisible implements the Manager interface.
@@ -891,12 +1063,12 @@ func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string
 		}
 	}
 	mysqlPriv := p.Handle.Get()
-	if mysqlPriv.DBIsVisible(p.user, p.host, db) {
+	if mysqlPriv.dbIsVisible(p.user, p.host, db, true) {
 		return true
 	}
 	allRoles := mysqlPriv.FindAllUserEffectiveRoles(p.user, p.host, activeRoles)
 	for _, role := range allRoles {
-		if mysqlPriv.DBIsVisible(role.Username, role.Hostname, db) {
+		if mysqlPriv.dbIsVisible(role.Username, role.Hostname, db, true) {
 			return true
 		}
 	}
@@ -1049,39 +1221,64 @@ type PasswordLocking struct {
 	FailedLoginAttempts   int64
 }
 
+// MySQL requires both FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME to be
+// nonzero for failed-login tracking and temporary account locking.
+// https://dev.mysql.com/doc/refman/8.0/en/create-user.html
+func (pl *PasswordLocking) autoLockEnabled() bool {
+	return pl.FailedLoginAttempts != 0 && pl.PasswordLockTimeDays != 0
+}
+
+// CheckAutoLock reports whether the account is marked as locked and returns
+// an error if the lock is still in effect. Both cached and stored records use it.
+func (pl *PasswordLocking) CheckAutoLock(user, host string) (bool, error) {
+	if !pl.AutoAccountLocked {
+		return false, nil
+	}
+	days := pl.PasswordLockTimeDays
+	if days == -1 {
+		return true, GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, "unlimited", "unlimited")
+	}
+	elapsed := time.Now().Unix() - pl.AutoLockedLastChanged
+	if elapsed > days*24*60*60 {
+		return true, nil
+	}
+	remaining := int64(math.Ceil(float64(days) - float64(elapsed)/(24*60*60)))
+	return true, GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, strconv.FormatInt(days, 10), strconv.FormatInt(remaining, 10))
+}
+
 // ParseJSON parses information about PasswordLocking.
-func (passwordLocking *PasswordLocking) ParseJSON(passwordLockingJSON types.BinaryJSON) error {
+func (pl *PasswordLocking) ParseJSON(passwordLockingJSON types.BinaryJSON) error {
 	var err error
 
-	passwordLocking.FailedLoginAttempts, err =
+	pl.FailedLoginAttempts, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.failed_login_attempts")
 	if err != nil {
 		return err
 	}
-	passwordLocking.FailedLoginAttempts = min(passwordLocking.FailedLoginAttempts, math.MaxInt16)
-	passwordLocking.FailedLoginAttempts = max(passwordLocking.FailedLoginAttempts, 0)
+	pl.FailedLoginAttempts = min(pl.FailedLoginAttempts, math.MaxInt16)
+	pl.FailedLoginAttempts = max(pl.FailedLoginAttempts, 0)
 
-	passwordLocking.PasswordLockTimeDays, err =
+	pl.PasswordLockTimeDays, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.password_lock_time_days")
 	if err != nil {
 		return err
 	}
-	passwordLocking.PasswordLockTimeDays = min(passwordLocking.PasswordLockTimeDays, math.MaxInt16)
-	passwordLocking.PasswordLockTimeDays = max(passwordLocking.PasswordLockTimeDays, -1)
+	pl.PasswordLockTimeDays = min(pl.PasswordLockTimeDays, math.MaxInt16)
+	pl.PasswordLockTimeDays = max(pl.PasswordLockTimeDays, -1)
 
-	passwordLocking.FailedLoginCount, err =
+	pl.FailedLoginCount, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.failed_login_count")
 	if err != nil {
 		return err
 	}
 
-	passwordLocking.AutoLockedLastChanged, err =
+	pl.AutoLockedLastChanged, err =
 		extractTimeUnixFromJSON(passwordLockingJSON, "$.Password_locking.auto_locked_last_changed")
 	if err != nil {
 		return err
 	}
 
-	passwordLocking.AutoAccountLocked, err =
+	pl.AutoAccountLocked, err =
 		extractBoolFromJSON(passwordLockingJSON, "$.Password_locking.auto_account_locked")
 	if err != nil {
 		return err

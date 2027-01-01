@@ -20,21 +20,69 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
+	sqlsvrapimock "github.com/pingcap/tidb/pkg/domain/sqlsvrapi/mock"
+	"github.com/pingcap/tidb/pkg/dxf/framework/dxfutil"
 	"github.com/pingcap/tidb/pkg/dxf/framework/mock"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
+
+type storeWithKS struct {
+	kv.Storage
+	ks string
+}
+
+func (s *storeWithKS) GetKeyspace() string {
+	return s.ks
+}
+
+type sessionWithSQLServer struct {
+	*utilmock.Context
+	server sqlsvrapi.Server
+}
+
+func (s *sessionWithSQLServer) GetSQLServer() sqlsvrapi.Server {
+	return s.server
+}
+
+func newRuntimeWithStore(ctrl *gomock.Controller, store kv.Storage) *sqlsvrapimock.MockRuntime {
+	return newMockRuntime(ctrl, store, nil)
+}
+
+func newRuntimeHandle(ctrl *gomock.Controller, store kv.Storage) *sqlsvrapimock.MockKSRuntimeHandle {
+	runtimeHandle := sqlsvrapimock.NewMockKSRuntimeHandle(ctrl)
+	runtimeHandle.EXPECT().Store().Return(store).AnyTimes()
+	runtimeHandle.EXPECT().SysSessionPool().Return(nil).AnyTimes()
+	return runtimeHandle
+}
+
+func expectRuntimeFromNewSession(ctrl *gomock.Controller, taskTable *mock.MockTaskTable, runtime sqlsvrapi.Runtime) {
+	server := sqlsvrapimock.NewMockServer(ctrl)
+	server.EXPECT().GetRuntime().Return(runtime).AnyTimes()
+	taskTable.EXPECT().WithNewSession(gomock.Any()).DoAndReturn(func(fn func(sessionctx.Context) error) error {
+		se := utilmock.NewContext()
+		se.Store = runtime.Store()
+		return fn(&sessionWithSQLServer{
+			Context: se,
+			server:  server,
+		})
+	}).AnyTimes()
+}
 
 func TestManageTaskExecutor(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	mockTaskTable := mock.NewMockTaskTable(ctrl)
-	m, err := NewManager(context.Background(), nil, "test", mockTaskTable, proto.NodeResourceForTest)
+	m, err := NewManager(context.Background(), &storeWithKS{}, "test", mockTaskTable, proto.NodeResourceForTest)
 	require.NoError(t, err)
 
 	// add executor 1
@@ -86,6 +134,8 @@ func TestManageTaskExecutor(t *testing.T) {
 func TestHandleExecutableTasks(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
+	ClearTaskExecutors()
+	t.Cleanup(ClearTaskExecutors)
 	mockTaskTable := mock.NewMockTaskTable(ctrl)
 	mockInternalExecutor := mock.NewMockTaskExecutor(ctrl)
 	ctx := context.Background()
@@ -95,9 +145,10 @@ func TestHandleExecutableTasks(t *testing.T) {
 	task := &proto.TaskBase{ID: taskID, State: proto.TaskStateRunning, Step: proto.StepOne, Type: "type", RequiredSlots: 6}
 	mockInternalExecutor.EXPECT().GetTaskBase().Return(task).AnyTimes()
 
-	m, err := NewManager(ctx, nil, id, mockTaskTable, proto.NodeResourceForTest)
+	m, err := NewManager(ctx, &storeWithKS{}, id, mockTaskTable, proto.NodeResourceForTest)
 	require.NoError(t, err)
 	m.slotManager.available.Store(16)
+	expectRuntimeFromNewSession(ctrl, mockTaskTable, newRuntimeWithStore(ctrl, m.store))
 
 	// no task
 	m.handleExecutableTasks(nil)
@@ -141,12 +192,146 @@ func TestHandleExecutableTasks(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond)
 	require.Equal(t, 10, m.slotManager.availableSlots())
 	require.True(t, m.isExecutorStarted(taskID))
-	close(ch)
 	mockInternalExecutor.EXPECT().Close()
+	close(ch)
 	m.executorWG.Wait()
 	require.True(t, ctrl.Satisfied())
 	require.Equal(t, 16, m.slotManager.availableSlots())
 	require.False(t, m.isExecutorStarted(taskID))
+}
+
+type crossKeyspaceStartCase struct {
+	ctrl      *gomock.Controller
+	taskTable *mock.MockTaskTable
+	manager   *Manager
+	task      *proto.Task
+	taskStore *storeWithKS
+	server    *sqlsvrapimock.MockServer
+}
+
+func newCrossKeyspaceStartCase(t *testing.T, taskID int64, taskKey string) *crossKeyspaceStartCase {
+	t.Helper()
+	ClearTaskExecutors()
+	t.Cleanup(ClearTaskExecutors)
+
+	ctrl := gomock.NewController(t)
+	taskTable := mock.NewMockTaskTable(ctrl)
+	m, err := NewManager(context.Background(), &storeWithKS{ks: "SYSTEM"}, "exec-1", taskTable, proto.NodeResourceForTest)
+	require.NoError(t, err)
+	task := &proto.Task{TaskBase: proto.TaskBase{
+		ID:            taskID,
+		Key:           taskKey,
+		Type:          proto.TaskTypeExample,
+		RequiredSlots: 1,
+		Keyspace:      "user_ks",
+	}}
+	server := sqlsvrapimock.NewMockServer(ctrl)
+	taskTable.EXPECT().GetTaskByID(gomock.Any(), task.ID).Return(task, nil)
+	taskTable.EXPECT().WithNewSession(gomock.Any()).DoAndReturn(func(fn func(sessionctx.Context) error) error {
+		se := utilmock.NewContext()
+		se.Store = m.store
+		return fn(&sessionWithSQLServer{Context: se, server: server})
+	})
+
+	return &crossKeyspaceStartCase{
+		ctrl:      ctrl,
+		taskTable: taskTable,
+		manager:   m,
+		task:      task,
+		taskStore: &storeWithKS{ks: task.Keyspace},
+		server:    server,
+	}
+}
+
+func (tc *crossKeyspaceStartCase) expectRuntimeAcquiredAndReleased() *sqlsvrapimock.MockKSRuntimeHandle {
+	runtimeHandle := newRuntimeHandle(tc.ctrl, tc.taskStore)
+	runtimeHandle.EXPECT().Release(false)
+	tc.server.EXPECT().AcquireKSRuntime(tc.task.Keyspace, tc.holderID()).Return(runtimeHandle, nil)
+	return runtimeHandle
+}
+
+func (tc *crossKeyspaceStartCase) holderID() string {
+	return dxfutil.GenHolderID("executor", tc.task.ID)
+}
+
+func TestStartTaskExecutorCrossKeyspaceRuntime(t *testing.T) {
+	t.Run("acquires runtime and releases it when executor exits", func(t *testing.T) {
+		tc := newCrossKeyspaceStartCase(t, 201, "cross-ks-executor")
+		runtimeHandle := tc.expectRuntimeAcquiredAndReleased()
+
+		executor := mock.NewMockTaskExecutor(tc.ctrl)
+		runCh := make(chan struct{})
+		RegisterTaskType(proto.TaskTypeExample, func(_ context.Context, gotTask *proto.Task, param Param) TaskExecutor {
+			require.Same(t, tc.task, gotTask)
+			require.Same(t, runtimeHandle, param.TaskRuntime)
+			require.Same(t, tc.taskStore, param.TaskRuntime.Store())
+			return executor
+		})
+		executor.EXPECT().Init(gomock.Any()).Return(nil)
+		executor.EXPECT().Run().Do(func() {
+			close(runCh)
+		})
+		executor.EXPECT().GetTaskBase().Return(&tc.task.TaskBase).AnyTimes()
+		executor.EXPECT().Close()
+
+		require.True(t, tc.manager.startTaskExecutor(&tc.task.TaskBase))
+		require.Eventually(t, func() bool {
+			select {
+			case <-runCh:
+				return true
+			default:
+				return false
+			}
+		}, 5*time.Second, 100*time.Millisecond)
+		tc.manager.executorWG.Wait()
+	})
+
+	t.Run("releases runtime when executor initialization fails", func(t *testing.T) {
+		tc := newCrossKeyspaceStartCase(t, 202, "cross-ks-executor-init-fail")
+		runtimeHandle := tc.expectRuntimeAcquiredAndReleased()
+
+		executor := mock.NewMockTaskExecutor(tc.ctrl)
+		initErr := errors.New("init failed")
+		RegisterTaskType(proto.TaskTypeExample, func(_ context.Context, gotTask *proto.Task, param Param) TaskExecutor {
+			require.Same(t, tc.task, gotTask)
+			require.Same(t, runtimeHandle, param.TaskRuntime)
+			require.Same(t, tc.taskStore, param.TaskRuntime.Store())
+			return executor
+		})
+		executor.EXPECT().Init(gomock.Any()).Return(initErr)
+		executor.EXPECT().IsRetryableError(initErr).Return(false)
+		tc.taskTable.EXPECT().FailSubtask(tc.manager.ctx, tc.manager.id, tc.task.ID, initErr).Return(nil)
+
+		require.False(t, tc.manager.startTaskExecutor(&tc.task.TaskBase))
+	})
+
+	t.Run("stops when runtime acquisition fails", func(t *testing.T) {
+		tc := newCrossKeyspaceStartCase(t, 203, "cross-ks-executor-acquire-fail")
+		acquireErr := errors.New("acquire failed")
+		tc.server.EXPECT().AcquireKSRuntime(tc.task.Keyspace, tc.holderID()).Return(nil, acquireErr)
+		factoryCalled := false
+		RegisterTaskType(proto.TaskTypeExample, func(context.Context, *proto.Task, Param) TaskExecutor {
+			factoryCalled = true
+			require.FailNow(t, "task executor factory should not be called when runtime acquisition fails")
+			return nil
+		})
+
+		require.False(t, tc.manager.startTaskExecutor(&tc.task.TaskBase))
+		require.False(t, factoryCalled)
+		require.False(t, tc.manager.isExecutorStarted(tc.task.ID))
+		require.Equal(t, proto.NodeResourceForTest.TotalCPU, tc.manager.slotManager.availableSlots())
+	})
+
+	t.Run("releases runtime when task factory is missing", func(t *testing.T) {
+		tc := newCrossKeyspaceStartCase(t, 204, "cross-ks-executor-missing-factory")
+		tc.expectRuntimeAcquiredAndReleased()
+
+		tc.taskTable.EXPECT().FailSubtask(tc.manager.ctx, tc.manager.id, tc.task.ID, gomock.Any()).Return(nil)
+
+		require.False(t, tc.manager.startTaskExecutor(&tc.task.TaskBase))
+		require.False(t, tc.manager.isExecutorStarted(tc.task.ID))
+		require.Equal(t, proto.NodeResourceForTest.TotalCPU, tc.manager.slotManager.availableSlots())
+	})
 }
 
 func TestManager(t *testing.T) {
@@ -164,8 +349,9 @@ func TestManager(t *testing.T) {
 		})
 	id := "test"
 
-	m, err := NewManager(context.Background(), nil, id, mockTaskTable, proto.NodeResourceForTest)
+	m, err := NewManager(context.Background(), &storeWithKS{}, id, mockTaskTable, proto.NodeResourceForTest)
 	require.NoError(t, err)
+	expectRuntimeFromNewSession(ctrl, mockTaskTable, newRuntimeWithStore(ctrl, m.store))
 
 	task1 := &proto.TaskBase{ID: 1, State: proto.TaskStateRunning, Step: proto.StepOne, Type: "type"}
 	task2 := &proto.TaskBase{ID: 2, State: proto.TaskStateReverting, Step: proto.StepOne, Type: "type"}
@@ -205,9 +391,10 @@ func TestManagerHandleTasks(t *testing.T) {
 		})
 	id := "test"
 
-	m, err := NewManager(context.Background(), nil, id, mockTaskTable, proto.NodeResourceForTest)
+	m, err := NewManager(context.Background(), &storeWithKS{}, id, mockTaskTable, proto.NodeResourceForTest)
 	require.NoError(t, err)
 	m.slotManager.available.Store(16)
+	expectRuntimeFromNewSession(ctrl, mockTaskTable, newRuntimeWithStore(ctrl, m.store))
 
 	// failed to get tasks
 	mockTaskTable.EXPECT().GetTaskExecInfoByExecID(m.ctx, m.id).
@@ -286,9 +473,10 @@ func TestSlotManagerInManager(t *testing.T) {
 		})
 	id := "test"
 
-	m, err := NewManager(context.Background(), nil, id, mockTaskTable, proto.NodeResourceForTest)
+	m, err := NewManager(context.Background(), &storeWithKS{}, id, mockTaskTable, proto.NodeResourceForTest)
 	require.NoError(t, err)
 	m.slotManager.available.Store(10)
+	expectRuntimeFromNewSession(ctrl, mockTaskTable, newRuntimeWithStore(ctrl, m.store))
 
 	var (
 		task1 = &proto.TaskBase{
@@ -428,6 +616,57 @@ func TestSlotManagerInManager(t *testing.T) {
 	require.Equal(t, 0, len(m.slotManager.executorTasks))
 	require.True(t, ctrl.Satisfied())
 
+	// ******** Test non-preemptible task drain and mixed preemption ********
+	// task1(5, preemptible) and task2(5, non-preemptible) are running. When task3 needs
+	// 10 slots, task2 is drained first while preemptible task1 keeps running; once task2
+	// exits, task1 is preempted, and task2 cannot steal back the freed slots.
+	task1.RequiredSlots = 5
+	task1.ExtraParams.NonPreemptible = false
+	task2.RequiredSlots = 5
+	task2.ExtraParams.NonPreemptible = true
+	task3.RequiredSlots = 10
+	ch1, ch2 := make(chan error), make(chan error)
+	defer close(ch1)
+	defer close(ch2)
+	mockTaskTable.EXPECT().GetTaskByID(gomock.Any(), task1.ID).Return(&proto.Task{TaskBase: *task1}, nil)
+	mockInternalExecutors[task1.ID].EXPECT().Init(gomock.Any()).Return(nil)
+	mockInternalExecutors[task1.ID].EXPECT().Run().DoAndReturn(func() error { return <-ch1 })
+	mockTaskTable.EXPECT().GetTaskByID(gomock.Any(), task2.ID).Return(&proto.Task{TaskBase: *task2}, nil)
+	mockInternalExecutors[task2.ID].EXPECT().Init(gomock.Any()).Return(nil)
+	mockInternalExecutors[task2.ID].EXPECT().Run().DoAndReturn(func() error { return <-ch2 })
+	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task1}, {TaskBase: task2}})
+	require.Eventually(t, func() bool {
+		return ctrl.Satisfied()
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, 0, m.slotManager.availableSlots())
+
+	// First pass drains only non-preemptible task2; preemptible task1 is not canceled yet.
+	mockInternalExecutors[task2.ID].EXPECT().Drain()
+	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task3}})
+	require.True(t, ctrl.Satisfied())
+
+	// Once task2 finishes its subtask and exits, task1 is canceled on the next check,
+	// while task2 (even if it still has pending subtasks) cannot steal back the freed slots.
+	mockInternalExecutors[task2.ID].EXPECT().Close()
+	ch2 <- nil
+	require.Eventually(t, func() bool {
+		m.slotManager.RLock()
+		defer m.slotManager.RUnlock()
+		return m.slotManager.availableSlots() == 5 && len(m.slotManager.executorTasks) == 1 && !m.isExecutorStarted(task2.ID)
+	}, 2*time.Second, 10*time.Millisecond)
+	mockInternalExecutors[task1.ID].EXPECT().Cancel()
+	m.handleExecutableTasks([]*storage.TaskExecInfo{{TaskBase: task3}, {TaskBase: task2}})
+	require.True(t, ctrl.Satisfied())
+	require.False(t, m.isExecutorStarted(task2.ID))
+	mockInternalExecutors[task1.ID].EXPECT().Close()
+	ch1 <- context.Canceled
+	m.executorWG.Wait()
+	require.Equal(t, 10, m.slotManager.availableSlots())
+
+	task2.RequiredSlots = 1
+	task2.ExtraParams.NonPreemptible = false
+	task3.RequiredSlots = 1
+
 	// task rank: task3(1), task1(4), task2(1)
 	task1.RequiredSlots = 4
 	// task3 exchange to 8 slots, task1 cannot start, and we will skip task2 too.
@@ -462,6 +701,109 @@ func TestSlotManagerInManager(t *testing.T) {
 	require.Equal(t, 10, m.slotManager.availableSlots())
 	require.Equal(t, 0, len(m.slotManager.executorTasks))
 	require.True(t, ctrl.Satisfied())
+}
+
+func TestStartTaskExecutorResolveTaskRuntimeFromTaskKeyspace(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	t.Cleanup(func() {
+		ClearTaskExecutors()
+	})
+
+	const (
+		instanceKS = "instance_ks"
+		taskKS     = "task_ks"
+	)
+	task := &proto.Task{
+		TaskBase: proto.TaskBase{
+			ID:            1,
+			Keyspace:      taskKS,
+			Type:          "resolve-store",
+			Step:          proto.StepOne,
+			State:         proto.TaskStateRunning,
+			RequiredSlots: 1,
+		},
+	}
+	mockTaskTable := mock.NewMockTaskTable(ctrl)
+	m, err := NewManager(context.Background(), &storeWithKS{ks: instanceKS}, "test", mockTaskTable, proto.NodeResourceForTest)
+	require.NoError(t, err)
+
+	taskStore := &storeWithKS{ks: taskKS}
+	runtimeHandle := newRuntimeHandle(ctrl, taskStore)
+	runtimeHandle.EXPECT().Release(false)
+	server := sqlsvrapimock.NewMockServer(ctrl)
+	server.EXPECT().AcquireKSRuntime(taskKS, dxfutil.GenHolderID("executor", task.ID)).Return(runtimeHandle, nil)
+
+	mockExecutor := mock.NewMockTaskExecutor(ctrl)
+	var gotStore kv.Storage
+	RegisterTaskType(task.Type, func(_ context.Context, _ *proto.Task, param Param) TaskExecutor {
+		gotStore = param.TaskRuntime.Store()
+		return mockExecutor
+	})
+	mockTaskTable.EXPECT().GetTaskByID(gomock.Any(), task.ID).Return(task, nil)
+	mockTaskTable.EXPECT().WithNewSession(gomock.Any()).DoAndReturn(func(fn func(sessionctx.Context) error) error {
+		se := utilmock.NewContext()
+		se.Store = m.store
+		return fn(&sessionWithSQLServer{Context: se, server: server})
+	})
+	mockExecutor.EXPECT().Init(gomock.Any()).Return(nil)
+	runCh := make(chan struct{})
+	mockExecutor.EXPECT().GetTaskBase().Return(&task.TaskBase).AnyTimes()
+	mockExecutor.EXPECT().Run().DoAndReturn(func() {
+		<-runCh
+	})
+	mockExecutor.EXPECT().Close()
+	defer func() {
+		close(runCh)
+		m.executorWG.Wait()
+	}()
+
+	require.True(t, m.startTaskExecutor(&task.TaskBase))
+	require.Same(t, taskStore, gotStore)
+}
+
+func TestStartTaskExecutorResolveTaskRuntimeError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	const (
+		instanceKS = "instance_ks"
+		taskKS     = "task_ks"
+	)
+	task := &proto.Task{
+		TaskBase: proto.TaskBase{
+			ID:            2,
+			Keyspace:      taskKS,
+			Type:          "resolve-store-error",
+			Step:          proto.StepOne,
+			State:         proto.TaskStateRunning,
+			RequiredSlots: 1,
+		},
+	}
+	mockTaskTable := mock.NewMockTaskTable(ctrl)
+	m, err := NewManager(context.Background(), &storeWithKS{ks: instanceKS}, "test", mockTaskTable, proto.NodeResourceForTest)
+	require.NoError(t, err)
+
+	runtimeErr := errors.New("ks runtime not found")
+	server := sqlsvrapimock.NewMockServer(ctrl)
+	server.EXPECT().AcquireKSRuntime(taskKS, dxfutil.GenHolderID("executor", task.ID)).Return(nil, runtimeErr)
+	factoryCalled := false
+	RegisterTaskType(task.Type, func(context.Context, *proto.Task, Param) TaskExecutor {
+		factoryCalled = true
+		return nil
+	})
+
+	mockTaskTable.EXPECT().GetTaskByID(gomock.Any(), task.ID).Return(task, nil)
+	mockTaskTable.EXPECT().WithNewSession(gomock.Any()).DoAndReturn(func(fn func(sessionctx.Context) error) error {
+		se := utilmock.NewContext()
+		se.Store = m.store
+		return fn(&sessionWithSQLServer{Context: se, server: server})
+	})
+
+	require.False(t, m.startTaskExecutor(&task.TaskBase))
+	require.False(t, factoryCalled)
+	require.False(t, m.isExecutorStarted(task.ID))
+	require.Equal(t, proto.NodeResourceForTest.TotalCPU, m.slotManager.availableSlots())
 }
 
 func TestManagerInitMeta(t *testing.T) {

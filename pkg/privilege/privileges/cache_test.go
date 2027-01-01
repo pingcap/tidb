@@ -46,7 +46,7 @@ func TestLoadUserTable(t *testing.T) {
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, authentication_string, Select_priv) VALUES ("%", "root", "", "Y")`)
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, authentication_string, Insert_priv) VALUES ("%", "root1", "admin", "Y")`)
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, authentication_string, Update_priv, Show_db_priv, References_priv) VALUES ("%", "root11", "", "Y", "Y", "Y")`)
-	tk.MustExec(`INSERT INTO mysql.user (Host, User, authentication_string, Create_user_priv, Index_priv, Execute_priv, Create_view_priv, Show_view_priv, Show_db_priv, Super_priv, Trigger_priv) VALUES ("%", "root111", "", "Y",  "Y", "Y", "Y", "Y", "Y", "Y", "Y")`)
+	tk.MustExec(`INSERT INTO mysql.user (Host, User, authentication_string, Create_user_priv, Index_priv, Execute_priv, Create_view_priv, Show_view_priv, Operate_view_priv, Show_db_priv, Super_priv, Trigger_priv) VALUES ("%", "root111", "", "Y",  "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y")`)
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, user_attributes, token_issuer) VALUES ("%", "root1111", "{\"metadata\": {\"email\": \"user@pingcap.com\"}}", "<token-issuer>")`)
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, password_expired, password_last_changed, password_lifetime) VALUES ("%", "root2", "Y", "2022-10-10 12:00:00", 3)`)
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, password_expired, password_last_changed) VALUES ("%", "root3", "N", "2022-10-10 12:00:00")`)
@@ -60,7 +60,7 @@ func TestLoadUserTable(t *testing.T) {
 	require.Equal(t, mysql.SelectPriv, user[0].Privileges)
 	require.Equal(t, mysql.InsertPriv, user[1].Privileges)
 	require.Equal(t, mysql.UpdatePriv|mysql.ShowDBPriv|mysql.ReferencesPriv, user[2].Privileges)
-	require.Equal(t, mysql.CreateUserPriv|mysql.IndexPriv|mysql.ExecutePriv|mysql.CreateViewPriv|mysql.ShowViewPriv|mysql.ShowDBPriv|mysql.SuperPriv|mysql.TriggerPriv, user[3].Privileges)
+	require.Equal(t, mysql.CreateUserPriv|mysql.IndexPriv|mysql.ExecutePriv|mysql.CreateViewPriv|mysql.ShowViewPriv|mysql.OperateViewPriv|mysql.ShowDBPriv|mysql.SuperPriv|mysql.TriggerPriv, user[3].Privileges)
 	require.Equal(t, "user@pingcap.com", user[4].Email)
 	require.Equal(t, "<token-issuer>", user[4].AuthTokenIssuer)
 	require.Equal(t, true, user[5].PasswordExpired)
@@ -113,7 +113,7 @@ func TestLoadDBTable(t *testing.T) {
 	tk.MustExec("delete from db;")
 
 	tk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Select_priv, Insert_priv, Update_priv, Delete_priv, Create_priv) VALUES ("%", "information_schema", "root", "Y", "Y", "Y", "Y", "Y")`)
-	tk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Drop_priv, Grant_priv, Index_priv, Alter_priv, Create_view_priv, Show_view_priv, Execute_priv) VALUES ("%", "mysql", "root1", "Y", "Y", "Y", "Y", "Y", "Y", "Y")`)
+	tk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Drop_priv, Grant_priv, Index_priv, Alter_priv, Create_view_priv, Show_view_priv, Operate_view_priv, Execute_priv) VALUES ("%", "mysql", "root1", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y")`)
 
 	p := privileges.NewMySQLPrivilege()
 	se := tk.Session()
@@ -121,7 +121,7 @@ func TestLoadDBTable(t *testing.T) {
 	// require.Len(t, p.DB(), len(p.DBMap))
 
 	require.Equal(t, mysql.SelectPriv|mysql.InsertPriv|mysql.UpdatePriv|mysql.DeletePriv|mysql.CreatePriv, p.DB()[0].Privileges)
-	require.Equal(t, mysql.DropPriv|mysql.GrantPriv|mysql.IndexPriv|mysql.AlterPriv|mysql.CreateViewPriv|mysql.ShowViewPriv|mysql.ExecutePriv, p.DB()[1].Privileges)
+	require.Equal(t, mysql.DropPriv|mysql.GrantPriv|mysql.IndexPriv|mysql.AlterPriv|mysql.CreateViewPriv|mysql.ShowViewPriv|mysql.OperateViewPriv|mysql.ExecutePriv, p.DB()[1].Privileges)
 }
 
 func TestLoadTablesPrivTable(t *testing.T) {
@@ -131,7 +131,7 @@ func TestLoadTablesPrivTable(t *testing.T) {
 	tk.MustExec("use mysql;")
 	tk.MustExec("delete from tables_priv")
 
-	tk.MustExec(`INSERT INTO mysql.tables_priv VALUES ("%", "db", "user", "table", "grantor", "2017-01-04 16:33:42.235831", "Grant,Index,Alter", "Insert,Update")`)
+	tk.MustExec(`INSERT INTO mysql.tables_priv VALUES ("%", "db", "user", "table", "grantor", "2017-01-04 16:33:42.235831", "Grant,Index,Alter,Operate View", "Insert,Update")`)
 
 	p := privileges.NewMySQLPrivilege()
 	se := tk.Session()
@@ -143,7 +143,7 @@ func TestLoadTablesPrivTable(t *testing.T) {
 	require.Equal(t, "db", tablesPriv[0].DB)
 	require.Equal(t, "user", tablesPriv[0].User)
 	require.Equal(t, "table", tablesPriv[0].TableName)
-	require.Equal(t, mysql.GrantPriv|mysql.IndexPriv|mysql.AlterPriv, tablesPriv[0].TablePriv)
+	require.Equal(t, mysql.GrantPriv|mysql.IndexPriv|mysql.AlterPriv|mysql.OperateViewPriv, tablesPriv[0].TablePriv)
 	require.Equal(t, mysql.InsertPriv|mysql.UpdatePriv, tablesPriv[0].ColumnPriv)
 }
 
@@ -220,6 +220,14 @@ func TestLoadDefaultRoleTable(t *testing.T) {
 	require.Equal(t, "localhost", p.DefaultRoles()[1].DefaultRoleHost)
 }
 
+func verifyAfterMatchIdentity(p *privileges.MySQLPrivilege, activeRoles []*auth.RoleIdentity, user, clientHost, db string, priv mysql.PrivilegeType) bool {
+	rec := p.MatchIdentityForTest(user, clientHost)
+	if rec == nil {
+		return priv == 0
+	}
+	return p.RequestVerificationForTest(activeRoles, rec.User, rec.Host, db, "", "", priv)
+}
+
 func TestPatternMatch(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
 
@@ -232,28 +240,28 @@ func TestPatternMatch(t *testing.T) {
 	p := privileges.NewMySQLPrivilege()
 	se := tk.Session()
 	require.NoError(t, p.LoadUserTable(se.GetSQLExecutor()))
-	require.True(t, p.RequestVerification(activeRoles, "root", "10.0.1", "test", "", "", mysql.SelectPriv))
-	require.True(t, p.RequestVerification(activeRoles, "root", "10.0.1.118", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "localhost", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "127.0.0.1", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "114.114.114.114", "test", "", "", mysql.SelectPriv))
-	require.True(t, p.RequestVerification(activeRoles, "root", "114.114.114.114", "test", "", "", mysql.PrivilegeType(0)))
-	require.True(t, p.RequestVerification(activeRoles, "root", "10.0.1.118", "test", "", "", mysql.ShutdownPriv))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "10.0.1", "test", mysql.SelectPriv))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "10.0.1.118", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "localhost", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "127.0.0.1", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "114.114.114.114", "test", mysql.SelectPriv))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "114.114.114.114", "test", mysql.PrivilegeType(0)))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "10.0.1.118", "test", mysql.ShutdownPriv))
 
 	tk.MustExec("delete from mysql.user")
 	tk.MustExec(`INSERT INTO mysql.user (HOST, USER, Select_priv, Shutdown_priv) VALUES ("", "root", "Y", "N")`)
 	p = privileges.NewMySQLPrivilege()
 	require.NoError(t, p.LoadUserTable(se.GetSQLExecutor()))
-	require.True(t, p.RequestVerification(activeRoles, "root", "", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "notnull", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "", "test", "", "", mysql.ShutdownPriv))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "notnull", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "", "test", mysql.ShutdownPriv))
 
 	// Pattern match for DB.
 	tk.MustExec("delete from mysql.user")
 	tk.MustExec("delete from mysql.db")
 	tk.MustExec(`INSERT INTO mysql.db (user,host,db,select_priv) values ('genius', '%', 'te%', 'Y')`)
 	require.NoError(t, p.LoadDBTable(se.GetSQLExecutor()))
-	require.True(t, p.RequestVerification(activeRoles, "genius", "127.0.0.1", "test", "", "", mysql.SelectPriv))
+	require.True(t, p.RequestVerificationForTest(activeRoles, "genius", "127.0.0.1", "test", "", "", mysql.SelectPriv))
 }
 
 func TestHostMatch(t *testing.T) {
@@ -269,13 +277,13 @@ func TestHostMatch(t *testing.T) {
 	p := privileges.NewMySQLPrivilege()
 	se := tk.Session()
 	require.NoError(t, p.LoadUserTable(se.GetSQLExecutor()))
-	require.True(t, p.RequestVerification(activeRoles, "root", "172.0.0.1", "test", "", "", mysql.SelectPriv))
-	require.True(t, p.RequestVerification(activeRoles, "root", "172.1.1.1", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "localhost", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "127.0.0.1", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "198.0.0.1", "test", "", "", mysql.SelectPriv))
-	require.True(t, p.RequestVerification(activeRoles, "root", "198.0.0.1", "test", "", "", mysql.PrivilegeType(0)))
-	require.True(t, p.RequestVerification(activeRoles, "root", "172.0.0.1", "test", "", "", mysql.ShutdownPriv))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "172.0.0.1", "test", mysql.SelectPriv))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "172.1.1.1", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "localhost", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "127.0.0.1", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "198.0.0.1", "test", mysql.SelectPriv))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "198.0.0.1", "test", mysql.PrivilegeType(0)))
+	require.True(t, verifyAfterMatchIdentity(p, activeRoles, "root", "172.0.0.1", "test", mysql.ShutdownPriv))
 	tk.MustExec(`delete from mysql.user`)
 
 	// Invalid host name, the user can be created, but cannot login.
@@ -295,18 +303,18 @@ func TestHostMatch(t *testing.T) {
 		p := privileges.NewMySQLPrivilege()
 		se := tk.Session()
 		require.NoError(t, p.LoadUserTable(se.GetSQLExecutor()))
-		require.False(t, p.RequestVerification(activeRoles, "root", "127.0.0.1", "test", "", "", mysql.SelectPriv), fmt.Sprintf("test case: %s", IPMask))
-		require.False(t, p.RequestVerification(activeRoles, "root", "127.0.0.0", "test", "", "", mysql.SelectPriv), fmt.Sprintf("test case: %s", IPMask))
-		require.False(t, p.RequestVerification(activeRoles, "root", "localhost", "test", "", "", mysql.ShutdownPriv), fmt.Sprintf("test case: %s", IPMask))
+		require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "127.0.0.1", "test", mysql.SelectPriv), fmt.Sprintf("test case: %s", IPMask))
+		require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "127.0.0.0", "test", mysql.SelectPriv), fmt.Sprintf("test case: %s", IPMask))
+		require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "localhost", "test", mysql.ShutdownPriv), fmt.Sprintf("test case: %s", IPMask))
 	}
 
 	// Netmask notation cannot be used for IPv6 addresses.
 	tk.MustExec(`INSERT INTO mysql.user (HOST, USER, Select_priv, Shutdown_priv) VALUES ("2001:db8::/ffff:ffff::", "root", "Y", "Y")`)
 	p = privileges.NewMySQLPrivilege()
 	require.NoError(t, p.LoadUserTable(se.GetSQLExecutor()))
-	require.False(t, p.RequestVerification(activeRoles, "root", "2001:db8::1234", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "2001:db8::", "test", "", "", mysql.SelectPriv))
-	require.False(t, p.RequestVerification(activeRoles, "root", "localhost", "test", "", "", mysql.ShutdownPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "2001:db8::1234", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "2001:db8::", "test", mysql.SelectPriv))
+	require.False(t, verifyAfterMatchIdentity(p, activeRoles, "root", "localhost", "test", mysql.ShutdownPriv))
 }
 
 func TestCaseInsensitive(t *testing.T) {
@@ -317,14 +325,14 @@ func TestCaseInsensitive(t *testing.T) {
 	tk.MustExec("CREATE DATABASE TCTrain;")
 	tk.MustExec("CREATE TABLE TCTrain.TCTrainOrder (id int);")
 	tk.MustExec("delete from mysql.user")
-	tk.MustExec(`INSERT INTO mysql.db VALUES ("127.0.0.1", "TCTrain", "genius", "Y", "Y", "Y", "Y", "Y", "N", "N", "N", "N", "N", "N", "N", "N", "N", "N", "N", "N", "N", "N")`)
+	tk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Select_priv) VALUES ("127.0.0.1", "TCTrain", "genius", "Y")`)
 	p := privileges.NewMySQLPrivilege()
 	se := tk.Session()
 	require.NoError(t, p.LoadDBTable(se.GetSQLExecutor()))
 	// DB and Table names are case-insensitive in MySQL.
-	require.True(t, p.RequestVerification(activeRoles, "genius", "127.0.0.1", "TCTrain", "TCTrainOrder", "", mysql.SelectPriv))
-	require.True(t, p.RequestVerification(activeRoles, "genius", "127.0.0.1", "TCTRAIN", "TCTRAINORDER", "", mysql.SelectPriv))
-	require.True(t, p.RequestVerification(activeRoles, "genius", "127.0.0.1", "tctrain", "tctrainorder", "", mysql.SelectPriv))
+	require.True(t, p.RequestVerificationForTest(activeRoles, "genius", "127.0.0.1", "TCTrain", "TCTrainOrder", "", mysql.SelectPriv))
+	require.True(t, p.RequestVerificationForTest(activeRoles, "genius", "127.0.0.1", "TCTRAIN", "TCTRAINORDER", "", mysql.SelectPriv))
+	require.True(t, p.RequestVerificationForTest(activeRoles, "genius", "127.0.0.1", "tctrain", "tctrainorder", "", mysql.SelectPriv))
 }
 
 func TestLoadRoleGraph(t *testing.T) {
@@ -423,6 +431,34 @@ func TestFindAllUserEffectiveRoles(t *testing.T) {
 	require.Equal(t, 2, len(ret))
 	require.Equal(t, "r_1", ret[0].Username)
 	require.Equal(t, "r_3", ret[1].Username)
+
+	t.Run("account host match", func(t *testing.T) {
+		tk.MustExec(`CREATE USER 'u_host'@'%', 'u_host'@'127.0.0.1'`)
+		tk.MustExec(`GRANT BACKUP_ADMIN ON *.* TO 'u_host'@'%'`)
+
+		p2 := privileges.NewMySQLPrivilege()
+		require.NoError(t, p2.LoadAll(se.GetSQLExecutor()))
+		require.False(t, p2.HasExplicitlyGrantedDynamicPrivilege(nil, "u_host", "127.0.0.1", "BACKUP_ADMIN", false))
+		require.True(t, p2.HasExplicitlyGrantedDynamicPrivilege(nil, "u_host", "%", "BACKUP_ADMIN", false))
+
+		tk.MustExec(`DROP USER 'u_host'@'127.0.0.1'`)
+		p3 := privileges.NewMySQLPrivilege()
+		require.NoError(t, p3.LoadAll(se.GetSQLExecutor()))
+		require.False(t, p3.HasExplicitlyGrantedDynamicPrivilege(nil, "u_host", "127.0.0.1", "BACKUP_ADMIN", false))
+
+		tk.MustExec(`DROP USER 'u_host'@'%'`)
+
+		tk.MustExec("CREATE USER 'u_fold'@'localhost', 'u_fold'@'localho\u017ft'")
+		tk.MustExec("GRANT ROLE_ADMIN ON *.* TO 'u_fold'@'localhost'")
+		tk.MustExec("GRANT BACKUP_ADMIN ON *.* TO 'u_fold'@'localho\u017ft'")
+		p4 := privileges.NewMySQLPrivilege()
+		require.NoError(t, p4.LoadAll(se.GetSQLExecutor()))
+		require.False(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "localhost", "BACKUP_ADMIN", false))
+		require.True(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "LOCALHOST", "ROLE_ADMIN", false))
+		require.True(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "localho\u017ft", "BACKUP_ADMIN", false))
+		require.False(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "localho\u017ft", "ROLE_ADMIN", false))
+		tk.MustExec("DROP USER 'u_fold'@'localhost', 'u_fold'@'localho\u017ft'")
+	})
 }
 
 func TestSortUserTable(t *testing.T) {
@@ -566,6 +602,12 @@ func TestDBIsVisible(t *testing.T) {
 	tk.MustExec(`INSERT INTO mysql.user (Host, User, Create_view_priv) VALUES ("%", "testvisdb6", "Y")`)
 	require.NoError(t, p.LoadUserTable(se.GetSQLExecutor()))
 	isVisible = p.DBIsVisible("testvisdb6", "%", "visdb")
+	require.True(t, isVisible)
+	tk.MustExec("delete from mysql.user")
+
+	tk.MustExec(`INSERT INTO mysql.user (Host, User, Operate_view_priv) VALUES ("%", "testvisdb_operate", "Y")`)
+	require.NoError(t, p.LoadUserTable(se.GetSQLExecutor()))
+	isVisible = p.DBIsVisible("testvisdb_operate", "%", "visdb")
 	require.True(t, isVisible)
 	tk.MustExec("delete from mysql.user")
 

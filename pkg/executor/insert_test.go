@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
@@ -498,6 +499,67 @@ func TestDuplicateEntryMessage(t *testing.T) {
 		tk.MustExec("insert into t values(18446744073709551615);")
 		tk.MustGetErrMsg("insert into t values(18446744073709551615);", "[kv:1062]Duplicate entry '18446744073709551615' for key 't.PRIMARY'")
 	}
+
+	tk.MustExec("rollback")
+	// Local duplicate checks must escape binary values just like commit and locking errors.
+	for _, tc := range []struct {
+		columnType string
+		value      string
+		key        string
+	}{
+		{"binary(16)", "x'a1b2c3d400f6a7b8c9d0e1f2a3b4c5d6'", `1-\xA1\xB2\xC3\xD4\x00\xF6\xA7\xB8\xC9\xD0\xE1\xF2\xA3\xB4\xC5\x`},
+		{"varbinary(16)", "x'a1b2c3d400f6a7b8c9d0e1f2a3b4c5d6'", `1-\xA1\xB2\xC3\xD4\x00\xF6\xA7\xB8\xC9\xD0\xE1\xF2\xA3\xB4\xC5\x`},
+		{"bit(16)", "b'1000000100000000'", `1-\x81\x00-p`},
+		{"varbinary(4)", "x'41004200'", `1-A\x00B\x00-p`},
+		{"varchar(16)", "'中文'", "1-中文-p"},
+	} {
+		for _, index := range []struct {
+			definition string
+			name       string
+		}{
+			{"unique key k (firm, cu, product)", "k"},
+			{"primary key (firm, cu, product) clustered", "PRIMARY"},
+		} {
+			for _, mode := range []string{"optimistic", "pessimistic"} {
+				t.Run(tc.columnType+"/"+index.name+"/"+mode, func(t *testing.T) {
+					tk := testkit.NewTestKit(t, store)
+					defer tk.Session().Close()
+					tk.MustExec("use test")
+					tk.MustExec("drop table if exists t")
+					tk.MustExec(fmt.Sprintf("create table t (firm bigint not null, cu %s not null, product varchar(255) not null, %s)", tc.columnType, index.definition))
+					insert := fmt.Sprintf("insert into t values (1, %s, 'p')", tc.value)
+					expected := fmt.Sprintf("[kv:1062]Duplicate entry '%s' for key 't.%s'", tc.key, index.name)
+
+					tk.MustExec("begin " + mode)
+					tk.MustExec(insert)
+					tk.MustGetErrMsg(insert, expected)
+					tk.MustExec("commit")
+
+					// Check the same conflict against the committed row.
+					tk.MustExec("begin " + mode)
+					if mode == "optimistic" {
+						tk.MustExec(insert)
+						require.ErrorContains(t, tk.ExecToErr("commit"), expected)
+					} else {
+						tk.MustGetErrMsg(insert, expected)
+					}
+					tk.MustExec("rollback")
+
+					tk.MustExec(fmt.Sprintf("insert into t values (2, %s, 'p')", tc.value))
+					tk.MustExec("begin " + mode)
+					tk.MustGetErrMsg("update t set firm=1 where firm=2", expected)
+					tk.MustExec("rollback")
+					tk.MustQuery("select firm from t order by firm").Check(testkit.Rows("1", "2"))
+
+					tk.MustExec("delete from t")
+					tk.MustExec("begin " + mode)
+					tk.MustGetErrMsg(fmt.Sprintf("insert into t values (1, %s, 'p'), (1, %s, 'p')", tc.value, tc.value), expected)
+					tk.MustExec("rollback")
+					tk.MustQuery("select count(*) from t").Check(testkit.Rows("0"))
+				})
+			}
+		}
+	}
 }
 
 func TestGlobalTempTableParallel(t *testing.T) {
@@ -739,6 +801,21 @@ func TestInsertDuplicateToGeneratedColumns(t *testing.T) {
 		tk.MustExec("admin check table tmv;")
 	}
 
+	// A virtual column can produce -0 even when its input is stored as +0.
+	// Both update paths must preserve its sign for dependent generated columns.
+	tk.MustExec(`create table tzero (
+		id int primary key, a double,
+		v double as (-a) virtual,
+		s varchar(10) as (concat(v)) stored,
+		g double as (atan2(v, -1)) virtual,
+		key idx(g))`)
+	tk.MustExec("insert into tzero (id, a) values (1, 0), (2, 1), (3, 1)")
+	tk.MustExec("update tzero set a = 0 where id = 2")
+	tk.MustExec("insert into tzero (id, a) values (3, 0) on duplicate key update a = 0")
+	tk.MustQuery("select id, s from tzero order by id").Check(testkit.Rows("1 -0", "2 -0", "3 -0"))
+	tk.MustQuery("select id from tzero force index(idx) where g < 0 order by id").Check(testkit.Rows("1", "2", "3"))
+	tk.MustExec("admin check table tzero")
+
 	tk.MustExec(`
 		CREATE TABLE ttime (
 			id int primary key,
@@ -756,6 +833,46 @@ func TestInsertDuplicateToGeneratedColumns(t *testing.T) {
 		tk.MustExec(fmt.Sprintf("set @@tidb_enable_fast_table_check = %v", enabled))
 		tk.MustExec("admin check table ttime;")
 	}
+
+	t.Run("OnDuplicateGeneratedDefaultAndPlainInsert", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("SET time_zone = '+00:00'")
+
+		// Case 1: generated column declared after the ON UPDATE CURRENT_TIMESTAMP column.
+		tk.MustExec("SET timestamp = 1577836800")
+		tk.MustExec(`CREATE TABLE t_gen_default_after (
+			id INT PRIMARY KEY,
+			ts DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			g INT AS (YEAR(ts)) STORED
+		)`)
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1)")
+		tk.MustExec("SET timestamp = 1704067200")
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, ts, g FROM t_gen_default_after").Check(testkit.Rows("1 2020-01-01 00:00:00 2020"))
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT(g)")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, ts, g FROM t_gen_default_after").Check(testkit.Rows("1 2020-01-01 00:00:00 2020"))
+		tk.MustGetDBError("INSERT INTO t_gen_default_after(id) VALUES (1)", kv.ErrKeyExists)
+
+		// Case 2: generated column declared before the ON UPDATE CURRENT_TIMESTAMP column.
+		tk.MustExec("SET timestamp = 1577836800")
+		tk.MustExec(`CREATE TABLE t_gen_default_before (
+			id INT PRIMARY KEY,
+			g INT AS (YEAR(ts)) STORED,
+			ts DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+		)`)
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1)")
+		tk.MustExec("SET timestamp = 1704067200")
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, g, ts FROM t_gen_default_before").Check(testkit.Rows("1 2020 2020-01-01 00:00:00"))
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT(g)")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, g, ts FROM t_gen_default_before").Check(testkit.Rows("1 2020 2020-01-01 00:00:00"))
+		tk.MustGetDBError("INSERT INTO t_gen_default_before(id) VALUES (1)", kv.ErrKeyExists)
+	})
 }
 
 func TestInsertNullIntoNotNullGenerated(t *testing.T) {

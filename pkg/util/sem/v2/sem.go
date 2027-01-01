@@ -150,6 +150,8 @@ type semImpl struct {
 	restrictedPrivileges      map[string]struct{}
 	restrictedStatusVariables map[string]struct{}
 	restrictedSQL             func(ast.StmtNode) bool
+	// restrictedHints is the set of lower-case hint names to strip.
+	restrictedHints map[string]struct{}
 }
 
 type restrictedVariableAttr struct {
@@ -279,10 +281,13 @@ func buildSEMFromConfig(cfg *Config) *semImpl {
 	sem := &semImpl{
 		restrictedDatabases:       make(map[string]struct{}, len(cfg.RestrictedDatabases)),
 		restrictedTables:          make(map[string]map[string]restrictedTableAttr),
-		restrictedVariables:       make(map[string]restrictedVariableAttr, len(cfg.RestrictedVariables)),
+		restrictedVariables:       make(map[string]restrictedVariableAttr, len(cfg.RestrictedVariables)+1),
 		restrictedStatusVariables: make(map[string]struct{}, len(cfg.RestrictedStatusVar)),
 		restrictedPrivileges:      make(map[string]struct{}, len(cfg.RestrictedPrivileges)),
+		restrictedHints:           make(map[string]struct{}, len(cfg.RestrictedHints)),
 	}
+	// Protect the endpoint allowlist when the SEM config omits it.
+	sem.restrictedVariables[vardef.TiDBCloudStorageAllowedEndpoints] = restrictedVariableAttr{hidden: true}
 
 	for _, db := range cfg.RestrictedDatabases {
 		sem.restrictedDatabases[db] = struct{}{}
@@ -310,6 +315,10 @@ func buildSEMFromConfig(cfg *Config) *semImpl {
 	for _, priv := range cfg.RestrictedPrivileges {
 		priv = strings.ToUpper(priv)
 		sem.restrictedPrivileges[priv] = struct{}{}
+	}
+
+	for _, h := range cfg.RestrictedHints {
+		sem.restrictedHints[strings.ToLower(h)] = struct{}{}
 	}
 
 	sem.restrictedSQL = buildSEMSqlValidateFunction(&cfg.RestrictedSQL)

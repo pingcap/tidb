@@ -18,7 +18,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -430,4 +432,31 @@ func TestSessionPoolClose(t *testing.T) {
 	// close a closed pool should take no effect
 	p.Close()
 	require.True(t, p.IsClosed())
+
+	// a pool made from another pool destroys the sessions it borrows instead of returning them
+	var destroyed []pools.Resource
+	source := util.NewSessionPool(1, func() (pools.Resource, error) {
+		return &mockSessionContext{}, nil
+	}, nil, nil, func(res pools.Resource) { destroyed = append(destroyed, res) })
+	defer source.Close()
+	pool := NewAdvancedSessionPoolFromPool(1, source)
+	idle, err := pool.Get()
+	require.NoError(t, err)
+	discard, err := pool.Get()
+	require.NoError(t, err)
+	first := idle.internal.sctx.(*mockSessionContext)
+	second := discard.internal.sctx.(*mockSessionContext)
+	first.MockNoPendingTxn()
+	first.MockResetState(pool.ctx, "")
+	pool.Put(idle)
+	second.On("Close").Once()
+	discard.Close()
+	require.Len(t, destroyed, 1)
+	require.Same(t, second, destroyed[0])
+	first.On("Close").Once()
+	pool.Close()
+	require.Len(t, destroyed, 2)
+	require.Same(t, first, destroyed[1])
+	first.AssertExpectations(t)
+	second.AssertExpectations(t)
 }

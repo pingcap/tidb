@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
+	"github.com/pingcap/tidb/pkg/ddl/util"
 	dxfhandle "github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -48,11 +49,13 @@ func initJobReorgMetaFromVariables(ctx context.Context, job *model.Job, tbl tabl
 
 	var setReorgParam bool
 	var setDistTaskParam bool
+	var validateDistTaskAtSubmit bool
 
 	switch job.Type {
 	case model.ActionAddIndex, model.ActionAddPrimaryKey:
 		setReorgParam = true
 		setDistTaskParam = true
+		validateDistTaskAtSubmit = true
 	case model.ActionModifyColumn:
 		setReorgParam = true
 		setDistTaskParam = job.NeedReorg
@@ -66,6 +69,7 @@ func initJobReorgMetaFromVariables(ctx context.Context, job *model.Job, tbl tabl
 			case model.ActionAddIndex, model.ActionAddPrimaryKey:
 				setReorgParam = true
 				setDistTaskParam = true
+				validateDistTaskAtSubmit = true
 			case model.ActionReorganizePartition,
 				model.ActionRemovePartitioning,
 				model.ActionAlterTablePartitioning:
@@ -145,7 +149,7 @@ func initJobReorgMetaFromVariables(ctx context.Context, job *model.Job, tbl tabl
 			}
 		}
 
-		if hasSysDB(job) {
+		if util.HasSysDB(job) {
 			if m.IsDistReorg {
 				logutil.DDLLogger().Info("cannot use distributed task execution on system DB",
 					zap.Stringer("job", job))
@@ -156,7 +160,9 @@ func initJobReorgMetaFromVariables(ctx context.Context, job *model.Job, tbl tabl
 				LastReorgMetaFastReorgDisabled = true
 			})
 		}
-		if m.IsDistReorg && !m.IsFastReorg {
+		// MODIFY/CHANGE COLUMN reserves NeedReorg=true before execution classifies
+		// the conversion; defer its dist-reorg check until index reorg starts.
+		if validateDistTaskAtSubmit && m.IsDistReorg && !m.IsFastReorg {
 			return dbterror.ErrUnsupportedDistTask
 		}
 	}

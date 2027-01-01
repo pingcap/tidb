@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
@@ -75,9 +76,11 @@ const initialMaxCores uint64 = 10000
 
 var (
 	// the old ref of optRuleList for downgrading to old optimizing routine.
-	logicalRuleList = optRuleList
+	logicalRuleList  = optRuleList
+	logicalRuleFlags = optRuleFlags
 	// the new normalizeRuleList is special for prev-phase of memo, which is for always-good rules.
-	normalizeRuleList = optRuleList
+	normalizeRuleList  = optRuleList
+	normalizeRuleFlags = optRuleFlags
 	// note this two list will differ when some trade-off rules is moved out of norm phase for cascades.
 )
 
@@ -93,7 +96,6 @@ var optRuleList = []base.LogicalOptRule{
 	&ProjectionEliminator{},
 	&rule.MaxMinEliminator{},
 	&rule.ConstantPropagationSolver{},
-	&ConvertOuterToInnerJoin{},
 	&PPDSolver{},
 	&rule.JoinKeyTypeCastRewriter{},
 	&OuterJoinEliminator{},
@@ -103,6 +105,8 @@ var optRuleList = []base.LogicalOptRule{
 	&DeriveTopNFromWindow{},
 	&rule.PredicateSimplification{},
 	&PushDownTopNOptimizer{},
+	&FullTextIndexResolverTopN{},
+	&FullTextIndexResolverProjection{},
 	&rule.OrderAwareJoinReorder{},
 	&rule.SyncWaitStatsLoadPoint{},
 	&JoinReOrderSolver{},
@@ -112,7 +116,44 @@ var optRuleList = []base.LogicalOptRule{
 	&PushDownSequenceSolver{},
 	&EliminateUnionAllDualItem{},
 	&EmptySelectionEliminator{},
+	&FullTextIndexResolverRejectRemaining{},
 	&ResolveExpand{},
+}
+
+var optRuleFlags = []uint64{
+	rule.FlagGcSubstitute,
+	rule.FlagPruneColumns,
+	rule.FlagStabilizeResults,
+	rule.FlagBuildKeyInfo,
+	rule.FlagDecorrelate,
+	rule.FlagSemiJoinRewrite,
+	rule.FlagEliminateAgg,
+	rule.FlagSkewDistinctAgg,
+	rule.FlagEliminateProjection,
+	rule.FlagMaxMinEliminate,
+	rule.FlagConstantPropagation,
+	rule.FlagPredicatePushDown,
+	rule.FlagJoinKeyTypeCast,
+	rule.FlagEliminateOuterJoin,
+	rule.FlagPartitionProcessor,
+	rule.FlagCollectPredicateColumnsPoint,
+	rule.FlagPushDownAgg,
+	rule.FlagDeriveTopNFromWindow,
+	rule.FlagPredicateSimplification,
+	rule.FlagPushDownTopN,
+	rule.FlagFullTextIndexResolveTopN,
+	rule.FlagFullTextIndexResolveProjection,
+	rule.FlagOrderAwareJoinReorder,
+	rule.FlagSyncWaitStatsLoadPoint,
+	rule.FlagJoinReOrder,
+	rule.FlagOuterJoinToSemiJoin,
+	rule.FlagCorrelate,
+	rule.FlagPruneColumnsAgain,
+	rule.FlagPushDownSequence,
+	rule.FlagEliminateUnionAllDualItem,
+	rule.FlagEmptySelectionEliminator,
+	rule.FlagFullTextIndexResolveReject,
+	rule.FlagResolveExpand,
 }
 
 // Interaction Rule List
@@ -208,21 +249,34 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 				}
 			}
 		}
-	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt:
-		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
-		privVisitInfo = vs
-	default:
+	case *ast.ExplainStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.TraceStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.SelectStmt, *ast.SetOprStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.LoadDataStmt,
+		*ast.ImportIntoStmt, *ast.DoStmt, *ast.SetStmt, *ast.SetConfigStmt, *ast.TruncateTableStmt, *ast.AnalyzeTableStmt,
+		*ast.DropStatsStmt, *ast.CompactTableStmt, *ast.CreateIndexStmt, *ast.DropIndexStmt, *ast.LockTablesStmt,
+		*ast.AlterTableStmt, *ast.RenameTableStmt, *ast.ShowStmt, *ast.AdminStmt:
+		// The table names in these statements can refer to local temporary tables. Some of the statements don't support
+		// local temporary tables, and the executors report it. The names that always refer to normal tables, such as the
+		// new name of a renamed table, are marked with ignoreLocalTempTable.
 		privVisitInfo = make([]visitInfo, 0, len(vs))
 		for _, v := range vs {
 			if needCheckTmpTablePriv(ctx, is, v) {
 				privVisitInfo = append(privVisitInfo, v)
 			}
 		}
+	default:
+		// The other statements ignore local temporary tables, so they should check the privileges on normal tables.
+		privVisitInfo = vs
 	}
 	return
 }
 
 func needCheckTmpTablePriv(ctx context.Context, is infoschema.InfoSchema, v visitInfo) bool {
+	if v.ignoreLocalTempTable {
+		return true
+	}
 	if v.db != "" && v.table != "" {
 		// Other statements on local temporary tables except `CREATE` do not check any privileges.
 		tb, err := is.TableByName(ctx, ast.NewCIStr(v.db), ast.NewCIStr(v.table))
@@ -255,7 +309,7 @@ func CheckTableLock(ctx tablelock.TableLockReadContext, is infoschema.InfoSchema
 }
 
 // CheckTableMode checks if the table is accessible by table mode, only TableModeNormal can be accessed.
-func CheckTableMode(node *resolve.NodeW) error {
+func CheckTableMode(node *resolve.NodeW, extraTables ...*model.TableInfo) error {
 	// First make exceptions for stmt that only visit table meta;
 	// For example, `describe <table_name>` and `show create table <table_name>`;
 	switch node.Node.(type) {
@@ -270,6 +324,14 @@ func CheckTableMode(node *resolve.NodeW) error {
 		}
 		for _, tblNameW := range node.GetResolveContext().GetTableNames() {
 			if err := dbutil.CheckTableModeIsNormal(tblNameW.Name, tblNameW.TableInfo.Mode); err != nil {
+				return err
+			}
+		}
+		for _, tblInfo := range extraTables {
+			if tblInfo == nil {
+				continue
+			}
+			if err := dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode); err != nil {
 				return err
 			}
 		}
@@ -299,6 +361,9 @@ func CascadesOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, l
 	flag = adjustOptimizationFlags(flag, logic)
 	logic, err := normalizeOptimize(ctx, flag, logic)
 	if err != nil {
+		return nil, nil, 0, err
+	}
+	if err := recordMaskingPolicyReads(ctx, sctx, logic); err != nil {
 		return nil, nil, 0, err
 	}
 	if !AllowCartesianProduct.Load() && existsCartesianProduct(logic) {
@@ -334,6 +399,9 @@ func VolcanoOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, lo
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	if err := recordMaskingPolicyReads(ctx, sctx, logic); err != nil {
+		return nil, nil, 0, err
+	}
 	if !AllowCartesianProduct.Load() && existsCartesianProduct(logic) {
 		return nil, nil, 0, errors.Trace(plannererrors.ErrCartesianProductUnsupported)
 	}
@@ -354,7 +422,12 @@ func adjustOptimizationFlags(flag uint64, logic base.LogicalPlan) uint64 {
 		// When we use the straight Join Order hint, we should disable the join reorder optimization.
 		flag &= ^rule.FlagJoinReOrder
 	}
-	// InternalSQLScanUserTable is for ttl scan.
+	if logic.SCtx().GetSessionVars().StmtCtx.FTSFunctionIsUsed {
+		flag |= rule.FlagFullTextIndexResolveTopN
+		flag |= rule.FlagFullTextIndexResolveProjection
+		flag |= rule.FlagFullTextIndexResolveReject
+	}
+	// InternalSQLScanUserTable is for internal SQL that scans user tables, for example TTL scan and MV MLOG scans.
 	if !logic.SCtx().GetSessionVars().InRestrictedSQL || logic.SCtx().GetSessionVars().InternalSQLScanUserTable {
 		flag |= rule.FlagCollectPredicateColumnsPoint
 		flag |= rule.FlagSyncWaitStatsLoadPoint
@@ -634,6 +707,21 @@ func (h *fineGrainedShuffleHelper) updateTarget(t shuffleTarget, p *physicalop.B
 	h.plans = append(h.plans, p)
 }
 
+func splitTiFlashLogicalCoreCache(serversInfo []infoschema.ServerInfo) (serversNeedingRefresh []infoschema.ServerInfo, minLogicalCores uint64) {
+	minLogicalCores = initialMaxCores
+	for _, info := range serversInfo {
+		mppServerInfo := copr.GlobalMPPServerInfoManager.Get(info.Address)
+		// TiFlash may restart with a different CPU configuration while keeping the same
+		// address, so refresh the cached logical core count when StartTimestamp changes.
+		if mppServerInfo == nil || mppServerInfo.StartTimestamp != info.StartTimestamp {
+			serversNeedingRefresh = append(serversNeedingRefresh, info)
+			continue
+		}
+		minLogicalCores = min(minLogicalCores, mppServerInfo.LogicalCPUCount)
+	}
+	return
+}
+
 func getTiFlashServerMinLogicalCores(ctx context.Context, sctx base.PlanContext, serversInfo []infoschema.ServerInfo) (bool, uint64) {
 	failpoint.Inject("mockTiFlashStreamCountUsingMinLogicalCores", func(val failpoint.Value) {
 		intVal, err := strconv.Atoi(val.(string))
@@ -647,19 +735,28 @@ func getTiFlashServerMinLogicalCores(ctx context.Context, sctx base.PlanContext,
 		// if there are any network jitters, this could take a long time.
 		sctx.GetSessionVars().DurationOptimizer.TiFlashInfoFetch = time.Since(begin)
 	}(time.Now())
-	rows, err := infoschema.FetchClusterServerInfoWithoutPrivilegeCheck(ctx, sctx.GetSessionVars(), serversInfo, diagnosticspb.ServerInfoType_HardwareInfo, false)
-	if err != nil {
-		return false, 0
-	}
-	var minLogicalCores = initialMaxCores // set to a large enough value here
-	for _, row := range rows {
-		if row[4].GetString() == "cpu-logical-cores" {
-			logicalCpus, err := strconv.Atoi(row[5].GetString())
-			if err == nil && logicalCpus > 0 {
-				minLogicalCores = min(minLogicalCores, uint64(logicalCpus))
+
+	serversNeedingRefresh, minLogicalCores := splitTiFlashLogicalCoreCache(serversInfo)
+
+	if len(serversNeedingRefresh) > 0 {
+		infos := infoschema.FetchClusterServerInfoWithoutPrivilegeCheck(ctx, sctx.GetSessionVars(), serversNeedingRefresh, diagnosticspb.ServerInfoType_HardwareInfo, false)
+		for _, info := range infos {
+			for _, row := range info.Rows {
+				if row[4].GetString() == "cpu-logical-cores" {
+					logicalCpus, err := strconv.Atoi(row[5].GetString())
+					if err == nil && logicalCpus > 0 {
+						copr.GlobalMPPServerInfoManager.Add(&copr.MPPServerInfo{
+							Address:         serversNeedingRefresh[info.Idx].Address,
+							LogicalCPUCount: uint64(logicalCpus),
+							StartTimestamp:  serversNeedingRefresh[info.Idx].StartTimestamp,
+						})
+						minLogicalCores = min(minLogicalCores, uint64(logicalCpus))
+					}
+				}
 			}
 		}
 	}
+
 	// No need to check len(serersInfo) == serverCount here, since missing some servers' info won't affect the correctness
 	return true, minLogicalCores
 }
@@ -983,10 +1080,9 @@ func normalizeOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan)
 	var err error
 	// todo: the normalization rule driven way will be changed as stack-driven.
 	for i, rule := range normalizeRuleList {
-		// The order of flags is same as the order of optRule in the list.
-		// We use a bitmask to record which opt rules should be used. If the i-th bit is 1, it means we should
-		// apply i-th optimizing rule.
-		if flag&(1<<uint(i)) == 0 || isLogicalRuleDisabled(rule) {
+		// The rule list defines the execution order. The parallel flag list
+		// maps each rule to its stable bitmask value.
+		if flag&normalizeRuleFlags[i] == 0 || isLogicalRuleDisabled(rule) {
 			continue
 		}
 		logic, _, err = rule.Optimize(ctx, logic)
@@ -998,17 +1094,19 @@ func normalizeOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan)
 }
 
 func logicalOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan) (base.LogicalPlan, error) {
+	// A rule that fails returns a nil plan, which replaces logic, so the session
+	// variables must be taken before the rules run.
+	sessVars := logic.SCtx().GetSessionVars()
 	defer func(begin time.Time) {
-		logic.SCtx().GetSessionVars().DurationOptimizer.LogicalOpt = time.Since(begin)
+		sessVars.DurationOptimizer.LogicalOpt = time.Since(begin)
 	}(time.Now())
 
 	var err error
 	var againRuleList []base.LogicalOptRule
 	for i, rule := range logicalRuleList {
-		// The order of flags is same as the order of optRule in the list.
-		// We use a bitmask to record which opt rules should be used. If the i-th bit is 1, it means we should
-		// apply i-th optimizing rule.
-		if flag&(1<<uint(i)) == 0 || isLogicalRuleDisabled(rule) {
+		// The rule list defines the execution order. The parallel flag list
+		// maps each rule to its stable bitmask value.
+		if flag&logicalRuleFlags[i] == 0 || isLogicalRuleDisabled(rule) {
 			continue
 		}
 		var planChanged bool
@@ -1125,14 +1223,12 @@ func eliminateUnionScanAndLock(sctx base.PlanContext, p base.PhysicalPlan) base.
 		return p
 	}
 	if physLock != nil {
-		lock, waitTime := getLockWaitTime(sctx, physLock.Lock)
+		lock, waitTime, inShareMode := getPointGetLockInfo(sctx, physLock.Lock)
 		if lock {
 			if pointGet != nil {
-				pointGet.Lock = lock
-				pointGet.LockWaitTime = waitTime
+				pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = lock, waitTime, inShareMode
 			} else {
-				batchPointGet.Lock = lock
-				batchPointGet.LockWaitTime = waitTime
+				batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = lock, waitTime, inShareMode
 			}
 		}
 	}

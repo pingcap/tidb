@@ -16,10 +16,8 @@ package sem
 
 import (
 	"net/url"
-	"strings"
 
 	"github.com/pingcap/tidb/pkg/objstore"
-	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
 
@@ -84,27 +82,9 @@ var AlterTableAttributesRule SQLRule = func(stmt ast.StmtNode) bool {
 	return false
 }
 
-// ImportWithExternalIDRule SQLRule returns true if the SQL statement is related to importing data with an external ID.
-var ImportWithExternalIDRule SQLRule = func(stmt ast.StmtNode) bool {
-	switch importStmt := stmt.(type) {
-	case *ast.ImportIntoStmt:
-		u, err := url.Parse(importStmt.Path)
-		if err != nil {
-			return false
-		}
-		if objstore.IsS3Like(u) {
-			values := u.Query()
-			for k := range values {
-				lowerK := strings.ToLower(k)
-				if lowerK == s3like.S3ExternalID {
-					return true
-				}
-			}
-		}
-	default:
-		return false
-	}
-
+// ImportWithExternalIDRule SQLRule is kept for compatibility with existing SEM configs.
+// Import external ID checks are handled outside the restricted SQL rule list.
+var ImportWithExternalIDRule SQLRule = func(_ ast.StmtNode) bool {
 	return false
 }
 
@@ -116,9 +96,11 @@ var SelectIntoFileRule SQLRule = func(stmt ast.StmtNode) bool {
 	return false
 }
 
-// ImportFromLocalRule SQLRule returns true if the SQL statement used `IMPORT INTO` or `LOAD DATA ... INFILE ...` with a local file.
+// ImportFromLocalRule matches statements that import data or a plan replayer archive from the server's local filesystem.
 var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 	switch stmt := stmt.(type) {
+	case *ast.ExplainStmt:
+		return stmt.ReplayerFile != ""
 	case *ast.ImportIntoStmt:
 		// Allow `IMPORT INTO ... FROM SELECT ...`, whose path is empty.
 		if stmt.Select != nil {

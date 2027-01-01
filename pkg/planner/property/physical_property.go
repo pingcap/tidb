@@ -38,6 +38,11 @@ var wholeTaskTypes = []TaskType{CopSingleReadTaskType, CopMultiReadTaskType, Roo
 type SortItem struct {
 	Col  *expression.Column
 	Desc bool
+	// NullsHigh means NULLs sort as if they were greater than any other value
+	// (ASC NULLS LAST, DESC NULLS FIRST), instead of the default smallest.
+	// Only DataSource can satisfy such an item without a sort, see
+	// PhysicalProperty.HasNullsHigh.
+	NullsHigh bool
 }
 
 // Hash64 implements the HashEquals interface.
@@ -49,6 +54,7 @@ func (s *SortItem) Hash64(h base.Hasher) {
 		s.Col.Hash64(h)
 	}
 	h.HashBool(s.Desc)
+	h.HashBool(s.NullsHigh)
 }
 
 // Equals implements the HashEquals interface.
@@ -63,19 +69,23 @@ func (s *SortItem) Equals(other any) bool {
 	if s2 == nil {
 		return false
 	}
-	return s.Col.Equals(s2.Col) && s.Desc == s2.Desc
+	return s.Col.Equals(s2.Col) && s.Desc == s2.Desc && s.NullsHigh == s2.NullsHigh
 }
 
 func (s *SortItem) String() string {
-	if s.Desc {
-		return fmt.Sprintf("{%s desc}", s.Col)
+	nullsHigh := ""
+	if s.NullsHigh {
+		nullsHigh = " nulls high"
 	}
-	return fmt.Sprintf("{%s asc}", s.Col)
+	if s.Desc {
+		return fmt.Sprintf("{%s desc%s}", s.Col, nullsHigh)
+	}
+	return fmt.Sprintf("{%s asc%s}", s.Col, nullsHigh)
 }
 
 // Clone makes a copy of SortItem.
 func (s SortItem) Clone() SortItem {
-	return SortItem{Col: s.Col.Clone().(*expression.Column), Desc: s.Desc}
+	return SortItem{Col: s.Col.Clone().(*expression.Column), Desc: s.Desc, NullsHigh: s.NullsHigh}
 }
 
 // MemoryUsage return the memory usage of SortItem
@@ -135,6 +145,15 @@ func (t MPPPartitionType) ToExchangeType() tipb.ExchangeType {
 type MPPPartitionColumn struct {
 	Col       *expression.Column
 	CollateID int32
+}
+
+// IsProjectedUnchanged reports whether the projection outputs this key under
+// the same column ID and reads its value directly from the input.
+func (partitionCol *MPPPartitionColumn) IsProjectedUnchanged(
+	schema *expression.Schema, exprs []expression.Expression,
+) bool {
+	idx := schema.ColumnIndex(partitionCol.Col)
+	return idx >= 0 && partitionCol.Col.EqualColumn(exprs[idx])
 }
 
 // ResolveIndices resolve index for MPPPartitionColumn
@@ -323,6 +342,18 @@ type PhysicalProperty struct {
 	// The partialOrderInfo property will pass through to the datasource and try to matchPartialOrderProperty such as:
 	// index: (a, b(10) )
 	PartialOrderInfo *PartialOrderInfo
+
+	// SkipScanInfo requires an ordered, predicate-free TiKV skip scan.
+	// SortItems contains the full grouping key in scan order. The consumer
+	// creates a separate property without this requirement for fallback.
+	SkipScanInfo *SkipScanInfo
+
+	// AdvisorySortItems contains sort items that are preferred but not required.
+	// When SortItems is empty and AdvisorySortItems is not, DataSource can try to
+	// generate paths that satisfy these sort items, enabling Limit pushdown to
+	// partial paths of IndexMerge.
+	// Currently only set when TopN is directly above a DataSource.
+	AdvisorySortItems []SortItem
 }
 
 // PartialOrderInfo records information needed for partial order optimization.
@@ -331,6 +362,14 @@ type PhysicalProperty struct {
 type PartialOrderInfo struct {
 	// SortItems are the ORDER BY columns from TopN
 	SortItems []*SortItem
+}
+
+// SkipScanInfo is immutable after the property is constructed.
+// With an index on (a, b, c), SELECT a, b, MIN(c) FROM t GROUP BY a, b
+// uses (a, b) as SortItems and c as TargetCol.
+type SkipScanInfo struct {
+	// TargetCol, when present, must immediately follow the grouping key.
+	TargetCol *expression.Column
 }
 
 // AllSameOrder checks if all the items have same order.
@@ -344,6 +383,23 @@ func (p *PartialOrderInfo) AllSameOrder() (isSame bool, desc bool) {
 		}
 	}
 	return true, p.SortItems[0].Desc
+}
+
+const emptyPartialOrderInfoSize = int64(unsafe.Sizeof(PartialOrderInfo{}))
+
+// MemoryUsage returns the memory usage of PartialOrderInfo.
+func (p *PartialOrderInfo) MemoryUsage() (sum int64) {
+	if p == nil {
+		return
+	}
+
+	sum = emptyPartialOrderInfoSize + int64(cap(p.SortItems))*size.SizeOfPointer
+	for _, item := range p.SortItems {
+		if item != nil {
+			sum += item.MemoryUsage()
+		}
+	}
+	return
 }
 
 // PartialOrderMatchResult records the result of matching partial order property with an access path.
@@ -361,6 +417,21 @@ type PartialOrderMatchResult struct {
 
 	// PrefixLen is the prefix length in bytes for prefix index, only used for executor part
 	PrefixLen int
+}
+
+const emptyPartialOrderMatchResultSize = int64(unsafe.Sizeof(PartialOrderMatchResult{}))
+
+// MemoryUsage returns the memory usage of PartialOrderMatchResult.
+func (p *PartialOrderMatchResult) MemoryUsage() (sum int64) {
+	if p == nil {
+		return
+	}
+
+	sum = emptyPartialOrderMatchResultSize
+	if p.PrefixCol != nil {
+		sum += p.PrefixCol.MemoryUsage()
+	}
+	return
 }
 
 // IndexJoinRuntimeProp is the inner runtime property for index join.
@@ -516,7 +587,8 @@ func (p *PhysicalProperty) IsPrefix(prop *PhysicalProperty) bool {
 		return false
 	}
 	for i := range p.SortItems {
-		if !p.SortItems[i].Col.EqualColumn(prop.SortItems[i].Col) || p.SortItems[i].Desc != prop.SortItems[i].Desc {
+		if !p.SortItems[i].Col.EqualColumn(prop.SortItems[i].Col) || p.SortItems[i].Desc != prop.SortItems[i].Desc ||
+			p.SortItems[i].NullsHigh != prop.SortItems[i].NullsHigh {
 			return false
 		}
 	}
@@ -530,11 +602,22 @@ func (p *PhysicalProperty) IsSortItemAllForPartition() bool {
 	}
 	for i := range p.SortItemsForPartition {
 		if !p.SortItemsForPartition[i].Col.EqualColumn(p.SortItems[i].Col) ||
-			p.SortItemsForPartition[i].Desc != p.SortItems[i].Desc {
+			p.SortItemsForPartition[i].Desc != p.SortItems[i].Desc ||
+			p.SortItemsForPartition[i].NullsHigh != p.SortItems[i].NullsHigh {
 			return false
 		}
 	}
 	return true
+}
+
+// HasNullsHigh reports whether any sort item requires NULLs to sort high.
+func (p *PhysicalProperty) HasNullsHigh() bool {
+	for _, item := range p.SortItems {
+		if item.NullsHigh {
+			return true
+		}
+	}
+	return false
 }
 
 // IsSortItemEmpty checks whether the order property is empty.
@@ -579,7 +662,7 @@ func (p *PhysicalProperty) HashCode() []byte {
 	if p.hashcode != nil {
 		return p.hashcode
 	}
-	hashcodeSize := 8 + 8 + 8 + (16+8)*len(p.SortItems) + 8
+	hashcodeSize := 8 + 8 + 8 + (16+8)*len(p.SortItems) + 8 + (16+8)*len(p.AdvisorySortItems) + 8
 	if p.PartialOrderInfo != nil {
 		hashcodeSize += (16 + 8) * len(p.PartialOrderInfo.SortItems)
 	} else {
@@ -595,11 +678,14 @@ func (p *PhysicalProperty) HashCode() []byte {
 	p.hashcode = codec.EncodeFloat(p.hashcode, p.ExpectedCnt)
 	for _, item := range p.SortItems {
 		p.hashcode = append(p.hashcode, item.Col.HashCode()...)
+		order := int64(0)
 		if item.Desc {
-			p.hashcode = codec.EncodeInt(p.hashcode, 1)
-		} else {
-			p.hashcode = codec.EncodeInt(p.hashcode, 0)
+			order = 1
 		}
+		if item.NullsHigh {
+			order |= 2
+		}
+		p.hashcode = codec.EncodeInt(p.hashcode, order)
 	}
 	if p.TaskTp == MppTaskType {
 		p.hashcode = codec.EncodeInt(p.hashcode, int64(p.MPPPartitionTp))
@@ -652,6 +738,27 @@ func (p *PhysicalProperty) HashCode() []byte {
 	} else {
 		p.hashcode = codec.EncodeInt(p.hashcode, 0)
 	}
+	// encode SortItemsHints into physical prop's hashcode.
+	for _, item := range p.AdvisorySortItems {
+		p.hashcode = append(p.hashcode, item.Col.HashCode()...)
+		if item.Desc {
+			p.hashcode = codec.EncodeInt(p.hashcode, 1)
+		} else {
+			p.hashcode = codec.EncodeInt(p.hashcode, 0)
+		}
+	}
+	if skip := p.SkipScanInfo; skip != nil {
+		p.hashcode = codec.EncodeInt(p.hashcode, 1)
+		p.hashcode = codec.EncodeInt(p.hashcode, int64(len(p.SortItems)))
+		if skip.TargetCol == nil {
+			p.hashcode = codec.EncodeInt(p.hashcode, 0)
+		} else {
+			p.hashcode = codec.EncodeInt(p.hashcode, 1)
+			p.hashcode = append(p.hashcode, skip.TargetCol.HashCode()...)
+		}
+	} else {
+		p.hashcode = codec.EncodeInt(p.hashcode, 0)
+	}
 	return p.hashcode
 }
 
@@ -660,8 +767,8 @@ func (p *PhysicalProperty) String() string {
 	return fmt.Sprintf("Prop{cols: %v, TaskTp: %s, expectedCount: %v}", p.SortItems, p.TaskTp, p.ExpectedCnt)
 }
 
-// CloneEssentialFields returns a copy of PhysicalProperty. We only copy the essential fields that really indicate the
-// property, specifically, `CanAddEnforcer` should not be included.
+// CloneEssentialFields returns a copy of the common physical property fields.
+// Callers must opt in to copying CanAddEnforcer, IndexJoinProp, and SkipScanInfo.
 func (p *PhysicalProperty) CloneEssentialFields() *PhysicalProperty {
 	prop := &PhysicalProperty{
 		SortItems:             p.SortItems,
@@ -673,6 +780,7 @@ func (p *PhysicalProperty) CloneEssentialFields() *PhysicalProperty {
 		CTEProducerStatus:     p.CTEProducerStatus,
 		NoCopPushDown:         p.NoCopPushDown,
 		PartialOrderInfo:      p.PartialOrderInfo, // Copy PartialOrderInfo for TopN partial order optimization
+		AdvisorySortItems:     p.AdvisorySortItems,
 		// we default not to clone basic indexJoinProp by default.
 		// and only call admitIndexJoinProp to inherit the indexJoinProp for special pattern operators.
 	}
@@ -709,6 +817,18 @@ func (p *PhysicalProperty) MemoryUsage() (sum int64) {
 	}
 	for _, mppCol := range p.MPPPartitionCols {
 		sum += mppCol.MemoryUsage()
+	}
+	for _, sortItem := range p.AdvisorySortItems {
+		sum += sortItem.MemoryUsage()
+	}
+	if p.PartialOrderInfo != nil {
+		sum += p.PartialOrderInfo.MemoryUsage()
+	}
+	if skip := p.SkipScanInfo; skip != nil {
+		sum += int64(unsafe.Sizeof(*skip))
+		if skip.TargetCol != nil {
+			sum += skip.TargetCol.MemoryUsage()
+		}
 	}
 	return
 }

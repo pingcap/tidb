@@ -20,15 +20,22 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
-	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/util/replayer"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +63,52 @@ func checkFileName(s string) bool {
 		}
 	}
 	return false
+}
+
+type planReplayerPresignStorage struct {
+	storeapi.Storage
+	url string
+}
+
+func (s planReplayerPresignStorage) PresignFile(context.Context, string, time.Duration) (string, error) {
+	return s.url, nil
+}
+
+func requirePlanReplayerFileToken(t *testing.T, rows [][]any) string {
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0], 2)
+	require.Equal(t, "File token", rows[0][0])
+	token, ok := rows[0][1].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, token)
+	return token
+}
+
+func hasTiFlashTask(rows [][]any) bool {
+	for _, row := range rows {
+		if len(row) > 2 && strings.Contains(fmt.Sprint(row[2]), "tiflash") {
+			return true
+		}
+	}
+	return false
+}
+
+func requireZipFileContains(t *testing.T, content []byte, fileName, expected string) {
+	reader, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
+	require.NoError(t, err)
+	for _, file := range reader.File {
+		if file.Name != fileName {
+			continue
+		}
+		r, err := file.Open()
+		require.NoError(t, err)
+		data, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		require.Contains(t, string(data), expected)
+		return
+	}
+	require.FailNowf(t, "missing file in zip", "file %s not found", fileName)
 }
 
 func TestPlanReplayer(t *testing.T) {
@@ -92,12 +145,67 @@ func TestPlanReplayer(t *testing.T) {
 	tk.MustQuery("plan replayer dump explain select * from v2")
 	require.True(t, len(tk.Session().GetSessionVars().LastPlanReplayerToken) > 0)
 
+	// Keep accepting the legacy syntax, but reject its execution because the
+	// historical statistics feature has been removed.
+	tk.MustGetErrMsg("plan replayer dump with stats as of timestamp '2023-06-28 12:34:00' explain select * from t where a=10",
+		"WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
+
 	// clear the status table and assert
 	tk.MustExec("delete from mysql.plan_replayer_status")
 	tk.MustQuery("plan replayer dump explain select * from v2")
 	token := tk.Session().GetSessionVars().LastPlanReplayerToken
 	rows := tk.MustQuery(fmt.Sprintf("select * from mysql.plan_replayer_status where token = '%v'", token)).Rows()
 	require.Len(t, rows, 1)
+}
+
+func TestPlanReplayerLoadTiFlashPlanWithHypoReplica(t *testing.T) {
+	tempDir := t.TempDir()
+	ctx := context.Background()
+	storage, err := extstore.NewExtStorage(ctx, "file://"+tempDir, "")
+	require.NoError(t, err)
+	extstore.SetGlobalExtStorageForTest(storage)
+	defer func() {
+		extstore.SetGlobalExtStorageForTest(nil)
+		storage.Close()
+	}()
+
+	const mockTiFlashStoreCount = "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount"
+	require.NoError(t, failpoint.Enable(mockTiFlashStoreCount, `return(true)`))
+	defer func() {
+		_ = failpoint.Disable(mockTiFlashStoreCount)
+	}()
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_load_tiflash(a int, b int, index idx_a(a))")
+	tk.MustExec("alter table t_load_tiflash set tiflash replica 1")
+	testkit.SetTiFlashReplica(t, dom, "test", "t_load_tiflash")
+	res := tk.MustQuery("plan replayer dump explain select /*+ read_from_storage(tiflash[t_load_tiflash]) */ * from t_load_tiflash")
+	tiflashFileName := requirePlanReplayerFileToken(t, res.Rows())
+	filePath := filepath.Join(replayer.GetPlanReplayerDirName(), tiflashFileName)
+
+	fileReader, err := storage.Open(ctx, filePath, nil)
+	require.NoError(t, err)
+	content, err := io.ReadAll(fileReader)
+	require.NoError(t, err)
+	require.NoError(t, fileReader.Close())
+	requireZipFileContains(t, content, "explain.txt", "tiflash")
+
+	require.NoError(t, failpoint.Disable(mockTiFlashStoreCount))
+	loadStore := testkit.CreateMockStore(t)
+	loadTK := testkit.NewTestKit(t, loadStore)
+	loadTK.MustExec(fmt.Sprintf("plan replayer load '%s'", strings.ReplaceAll(filepath.Join(tempDir, filePath), "'", "''")))
+	// TestKit executes the SQL marker; clientConn normally completes the local-file
+	// transfer and calls Update, so feed the dumped bytes directly here.
+	loadInfo, ok := loadTK.Session().Value(executor.PlanReplayerLoadVarKey).(*executor.PlanReplayerLoadInfo)
+	require.True(t, ok)
+	defer loadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
+	require.NoError(t, loadInfo.Update(content))
+
+	loadTK.MustExec("use test")
+	rows := loadTK.MustQuery("explain select /*+ read_from_storage(tiflash[t_load_tiflash]) */ * from t_load_tiflash").Rows()
+	require.True(t, hasTiFlashTask(rows), rows)
 }
 
 func TestPlanReplayerCaptureSEM(t *testing.T) {
@@ -131,7 +239,19 @@ func TestPlanReplayerCapture(t *testing.T) {
 	tk.MustExec("plan replayer capture '123' '123';")
 	tk.MustQuery("select sql_digest, plan_digest from mysql.plan_replayer_task;").Check(testkit.Rows("123 123"))
 	tk.MustGetErrMsg("plan replayer capture '123' '123';", "plan replayer capture task already exists")
-	tk.MustExec("plan replayer capture remove '123' '123'")
+	tk.MustExec("create user capture_user")
+	tkUser := testkit.NewTestKit(t, store)
+	require.NoError(t, tkUser.Session().Auth(&auth.UserIdentity{Username: "capture_user", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("grant select on mysql.plan_replayer_task to capture_user")
+	// A local temporary table with the same name must not skip the check.
+	tk.MustExec("grant create temporary tables on mysql.* to capture_user")
+	tkUser.MustExec("create temporary table mysql.plan_replayer_task(sql_digest varchar(128), plan_digest varchar(128))")
+	require.ErrorContains(t, tkUser.ExecToErr("plan replayer capture '124' '124'"), "INSERT command denied")
+	require.ErrorContains(t, tkUser.ExecToErr("plan replayer capture remove '123' '123'"), "DELETE command denied")
+	tk.MustExec("grant insert, delete on mysql.plan_replayer_task to capture_user")
+	tkUser.MustExec("plan replayer capture '124' '124'")
+	tkUser.MustExec("plan replayer capture remove '123' '123'")
+	tkUser.MustExec("plan replayer capture remove '124' '124'")
 	tk.MustQuery("select count(*) from mysql.plan_replayer_task;").Check(testkit.Rows("0"))
 	tk.MustExec("create table t(id int)")
 	tk.MustExec("prepare stmt from 'update t set id = ?  where id = ? + 1';")
@@ -140,15 +260,38 @@ func TestPlanReplayerCapture(t *testing.T) {
 	_, sqlDigest := tk.Session().GetSessionVars().StmtCtx.SQLDigest()
 	_, planDigest := tk.Session().GetSessionVars().StmtCtx.GetPlanDigest()
 	tk.MustExec("SET @@tidb_enable_plan_replayer_capture = ON;")
-	tk.MustExec("SET @@global.tidb_enable_historical_stats_for_capture='ON'")
 	tk.MustExec(fmt.Sprintf("plan replayer capture '%v' '%v'", sqlDigest.String(), planDigest.String()))
 	err := dom.GetPlanReplayerHandle().CollectPlanReplayerTask()
 	require.NoError(t, err)
-	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/domain/shouldDumpStats", "return(true)"))
-	defer require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/domain/shouldDumpStats"))
 	tk.MustExec("execute stmt using @number,@number")
 	task := dom.GetPlanReplayerHandle().DrainTask()
 	require.NotNil(t, task)
+
+	statsSQL := "select * from t where id = 1"
+	normalSQL := "select count(*) from t where id = 2"
+	tk.MustQuery(statsSQL)
+	_, statsSQLDigest := tk.Session().GetSessionVars().StmtCtx.SQLDigest()
+	_, statsPlanDigest := tk.Session().GetSessionVars().StmtCtx.GetPlanDigest()
+
+	tk.MustQuery(normalSQL)
+	_, normalSQLDigest := tk.Session().GetSessionVars().StmtCtx.SQLDigest()
+	_, normalPlanDigest := tk.Session().GetSessionVars().StmtCtx.GetPlanDigest()
+
+	tk.MustExec(fmt.Sprintf("plan replayer capture '%v' '%v'", statsSQLDigest.String(), statsPlanDigest.String()))
+	tk.MustExec(fmt.Sprintf("plan replayer capture '%v' '%v'", normalSQLDigest.String(), normalPlanDigest.String()))
+	err = dom.GetPlanReplayerHandle().CollectPlanReplayerTask()
+	require.NoError(t, err)
+
+	statsStmt, err := tk.Session().Parse(context.Background(), statsSQL)
+	require.NoError(t, err)
+	statsCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnStatsForegroundPriority)
+	rs, err := tk.Session().ExecuteStmt(statsCtx, statsStmt[0])
+	require.NoError(t, err)
+	tk.ResultSetToResultWithCtx(statsCtx, rs, statsSQL).Check(testkit.Rows())
+
+	tk.MustQuery(normalSQL)
+	task = dom.GetPlanReplayerHandle().DrainTask()
+	require.Equal(t, normalSQLDigest.String(), task.SQLDigest)
 }
 
 func TestPlanReplayerContinuesCapture(t *testing.T) {
@@ -165,12 +308,6 @@ func TestPlanReplayerContinuesCapture(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 
-	tk.MustExec("set @@global.tidb_enable_historical_stats='OFF'")
-	_, err = tk.Exec("set @@global.tidb_enable_plan_replayer_continuous_capture='ON'")
-	require.Error(t, err)
-	require.Equal(t, err.Error(), "tidb_enable_historical_stats should be enabled before enabling tidb_enable_plan_replayer_continuous_capture")
-
-	tk.MustExec("set @@global.tidb_enable_historical_stats='ON'")
 	tk.MustExec("set @@global.tidb_enable_plan_replayer_continuous_capture='ON'")
 
 	prHandle := dom.GetPlanReplayerHandle()
@@ -209,9 +346,9 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	tk.MustExec("drop table if exists t_dump_single")
 	tk.MustExec("create table t_dump_single(a int)")
 	res := tk.MustQuery("plan replayer dump explain select * from t_dump_single")
-	path := testdata.ConvertRowsToStrings(res.Rows())
+	fileName := requirePlanReplayerFileToken(t, res.Rows())
 
-	filePath := filepath.Join(replayer.GetPlanReplayerDirName(), path[0])
+	filePath := filepath.Join(replayer.GetPlanReplayerDirName(), fileName)
 	fileReader, err := storage.Open(ctx, filePath, nil)
 	require.NoError(t, err)
 	defer fileReader.Close()
@@ -225,6 +362,95 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	for _, file := range reader.File {
 		require.True(t, checkFileName(file.Name), file.Name)
 	}
+
+	// The dump skips the data that the user has no privilege to read.
+	tk.MustExec("create user dump_user")
+	tk.MustExec("grant insert on test.t_dump_single to dump_user")
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "dump_user", Hostname: "%"}, nil, nil, nil))
+	res = tk.MustQuery("plan replayer dump explain insert into t_dump_single values (1)")
+	tk.MustQuery("show warnings").Check(testkit.Rows(
+		"Warning 1105 plan replayer: skipped the configuration, which requires the CONFIG privilege",
+		"Warning 1105 plan replayer: skipped the statistics of `test`.`t_dump_single`, which require the SELECT privilege"))
+	content, err = os.ReadFile(filepath.Join(tempDir, replayer.GetPlanReplayerDirName(), requirePlanReplayerFileToken(t, res.Rows())))
+	require.NoError(t, err)
+	reader, err = zip.NewReader(bytes.NewReader(content), int64(len(content)))
+	require.NoError(t, err)
+	_, err = reader.Open("stats/test.t_dump_single.json")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	_, err = reader.Open("config.toml")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	variables, err := fs.ReadFile(reader, "variables.toml")
+	require.NoError(t, err)
+	require.NotContains(t, string(variables), vardef.TiDBConfig)
+
+	// The archive has no statistics to protect, so the load does not disable auto analyze.
+	loadTK := testkit.NewTestKit(t, store)
+	loadTK.MustExec("set @@global.tidb_enable_auto_analyze = ON")
+	require.NoError(t, (&executor.PlanReplayerLoadInfo{Ctx: loadTK.Session()}).Update(content))
+	loadTK.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
+}
+
+func TestExplainExploreReplayer(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+	storage, err := extstore.NewExtStorage(ctx, "file://"+tempDir, "")
+	require.NoError(t, err)
+	extstore.SetGlobalExtStorageForTest(storage)
+	defer func() {
+		extstore.SetGlobalExtStorageForTest(nil)
+		storage.Close()
+	}()
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_explain_explore_replayer(a int, b int, key(a))")
+	tk.MustExec("insert into t_explain_explore_replayer values (1, 1), (2, 2), (3, 1)")
+	tk.MustExec("analyze table t_explain_explore_replayer")
+	tk.MustExec("create global binding using select * from test.t_explain_explore_replayer where b=1")
+	res := tk.MustQuery("plan replayer dump explain select * from test.t_explain_explore_replayer where b=1")
+	fileName := requirePlanReplayerFileToken(t, res.Rows())
+
+	loadStore := testkit.CreateMockStore(t)
+	loadTK := testkit.NewTestKit(t, loadStore)
+	replayerPath := filepath.Join(tempDir, replayer.GetPlanReplayerDirName(), fileName)
+	replayerPath = strings.ReplaceAll(replayerPath, "'", "''")
+	for range 2 {
+		rows := loadTK.MustQuery(fmt.Sprintf("explain explore replayer '%s'", replayerPath)).Rows()
+		require.NotEmpty(t, rows)
+		for _, row := range rows {
+			require.NotEmpty(t, row[3])
+		}
+	}
+}
+
+func TestPlanReplayerDumpPresignedURLOutput(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+	storage, err := extstore.NewExtStorage(ctx, "file://"+tempDir, "")
+	require.NoError(t, err)
+	const presignedURL = "https://example.com/replayer.zip?X-Amz-Expires=3600&X-Amz-Signature=test"
+	extstore.SetGlobalExtStorageForTest(planReplayerPresignStorage{
+		Storage: storage,
+		url:     presignedURL,
+	})
+	defer func() {
+		extstore.SetGlobalExtStorageForTest(nil)
+		storage.Close()
+	}()
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_presign(a int)")
+	tk.MustQuery("plan replayer dump explain select * from t_presign").Check(testkit.RowsWithSep("|",
+		"Download URL|"+presignedURL,
+		"Expires in|1h0m0s",
+		"Browser|Open the Download URL directly before it expires",
+		"curl|curl -L '"+presignedURL+"' -o plan_replayer.zip",
+		"Note|If the URL expires, rerun PLAN REPLAYER DUMP to get a new one",
+	))
+	require.Equal(t, presignedURL, tk.Session().GetSessionVars().LastPlanReplayerToken)
 }
 
 func TestPlanReplayerDumpMultipleError(t *testing.T) {
@@ -306,10 +532,9 @@ func TestPlanReplayerDumpMultiple(t *testing.T) {
 	}
 	sqlCmd := "plan replayer dump explain (" + strings.Join(stmts, ", ") + ")"
 	res := tk.MustQuery(sqlCmd)
-	path := testdata.ConvertRowsToStrings(res.Rows())
-	require.Len(t, path, 1)
+	fileName := requirePlanReplayerFileToken(t, res.Rows())
 
-	filePath := filepath.Join(replayer.GetPlanReplayerDirName(), path[0])
+	filePath := filepath.Join(replayer.GetPlanReplayerDirName(), fileName)
 	fileReader, err := storage.Open(ctx, filePath, nil)
 	require.NoError(t, err)
 	defer fileReader.Close()
@@ -341,4 +566,77 @@ func TestPlanReplayerDumpMultiple(t *testing.T) {
 			require.Contains(t, names, schemaName, "missing schema file for db=%s table=%s (expected %s)", db, tableName, schemaName)
 		}
 	}
+}
+
+func TestPlanReplayerLoadIgnoresLowResolutionTSO(t *testing.T) {
+	tempDir := t.TempDir()
+	ctx := context.Background()
+	storage, err := extstore.NewExtStorage(ctx, "file://"+tempDir, "")
+	require.NoError(t, err)
+	extstore.SetGlobalExtStorageForTest(storage)
+	defer func() {
+		extstore.SetGlobalExtStorageForTest(nil)
+		storage.Close()
+	}()
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_load_low_res_tso(a int, b int, index idx_a(a))")
+	// The dumping session reads with a low resolution TSO, so the dumped
+	// variables.toml carries tidb_low_resolution_tso = "ON".
+	tk.MustExec("set @@tidb_low_resolution_tso = 1")
+	res := tk.MustQuery("plan replayer dump explain select * from t_load_low_res_tso where a = 1")
+	fileName := requirePlanReplayerFileToken(t, res.Rows())
+	filePath := filepath.Join(replayer.GetPlanReplayerDirName(), fileName)
+
+	fileReader, err := storage.Open(ctx, filePath, nil)
+	require.NoError(t, err)
+	content, err := io.ReadAll(fileReader)
+	require.NoError(t, err)
+	require.NoError(t, fileReader.Close())
+	requireZipFileContains(t, content, "variables.toml", `tidb_low_resolution_tso = "ON"`)
+
+	// Loading applies the dumped variables before creating the schema. DDL is
+	// rejected under tidb_low_resolution_tso, so the variable must be ignored or
+	// the load fails on `use` with "Unknown database".
+	loadStore := testkit.CreateMockStore(t)
+	loadTK := testkit.NewTestKit(t, loadStore)
+	loadTK.MustExec(fmt.Sprintf("plan replayer load '%s'", strings.ReplaceAll(filepath.Join(tempDir, filePath), "'", "''")))
+	loadInfo, ok := loadTK.Session().Value(executor.PlanReplayerLoadVarKey).(*executor.PlanReplayerLoadInfo)
+	require.True(t, ok)
+	defer loadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
+	require.NoError(t, loadInfo.Update(content))
+
+	loadTK.MustQuery("select @@tidb_low_resolution_tso").Check(testkit.Rows("0"))
+	loadTK.MustExec("use test")
+	loadTK.MustQuery("select count(*) from information_schema.tables where table_schema = 'test' and table_name = 't_load_low_res_tso'").Check(testkit.Rows("1"))
+	loadTK.MustQuery("explain format='brief' select * from t_load_low_res_tso where a = 1").CheckContain("idx_a")
+}
+
+func TestPlanReplayerLoadReportsCreateDatabaseError(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("schema/bad_db.t.schema.txt")
+	require.NoError(t, err)
+	_, err = w.Write([]byte("create database if not exists bad_db; use bad_db; create table t(a int);"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("plan replayer load 'bad_db.zip'")
+	loadInfo, ok := tk.Session().Value(executor.PlanReplayerLoadVarKey).(*executor.PlanReplayerLoadInfo)
+	require.True(t, ok)
+	defer tk.Session().ClearValue(executor.PlanReplayerLoadVarKey)
+	// The zip has no variables.toml, so the loading session keeps its own
+	// settings. DDL is rejected under tidb_low_resolution_tso.
+	tk.MustExec("set @@tidb_low_resolution_tso = 1")
+	err = loadInfo.Update(buf.Bytes())
+	require.Error(t, err)
+	// The create-database failure itself is reported, not the follow-on
+	// "Unknown database" from the `use` statement.
+	require.ErrorContains(t, err, "plan replayer: failed to create database")
+	require.ErrorContains(t, err, "tidb_low_resolution_tso")
+	require.NotContains(t, err.Error(), "Unknown database")
 }

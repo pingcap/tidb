@@ -25,12 +25,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pingcap/tidb/br/pkg/mock/mocklocal"
-	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -77,30 +77,60 @@ func TestEngineManager(t *testing.T) {
 	}
 
 	backendConfig := getBackendConfig(t)
-	em, err := newEngineManager(backendConfig, storeHelper, log.L())
+	pool := newBufferPool()
+	t.Cleanup(pool.Destroy)
+	em, err := newEngineManager(backendConfig, storeHelper, log.L(), pool)
 	require.NoError(t, err)
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(1), int64(0), nil)
 	engine1ID := uuid.New()
 	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{}, engine1ID))
 	require.Equal(t, 1, syncMapLen(&em.engines))
-	_, ok := em.engines.Load(engine1ID)
+	engineVal, ok := em.engines.Load(engine1ID)
 	require.True(t, ok)
+	engine := engineVal.(*Engine)
+	oldTS := engine.TS
+	require.NotZero(t, oldTS)
+	engine.TotalSize.Store(1)
 	require.True(t, ctrl.Satisfied())
 	require.Len(t, em.engineFileSizes(), 1)
 
-	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, engine1ID))
+	dbBeforeReset := engine.getDB()
 	require.Equal(t, 0, int(em.getImportedKVCount(engine1ID)))
 	// close non-existent engine
 	require.ErrorContains(t, em.closeEngine(ctx, &backend.EngineConfig{}, uuid.New()), "does not exist")
 
-	// reset non-existent engine should work
-	require.NoError(t, em.resetEngine(ctx, uuid.New(), false))
-	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
-	require.NoError(t, em.resetEngine(ctx, engine1ID, false))
+	// Reset uses the supplied TS without another allocation, including for a missing engine.
+	nextTS := oldTS + 1
+	require.NoError(t, em.resetEngine(ctx, uuid.New(), nextTS))
+	require.NoError(t, em.resetEngine(ctx, engine1ID, nextTS))
+	require.Equal(t, nextTS, engine.TS)
+	require.Zero(t, engine.TotalSize.Load())
+	require.NotSame(t, dbBeforeReset, engine.getDB())
+	value, closer, err := engine.getDB().Get(engineMetaKey)
+	require.NoError(t, err)
+	require.NotEmpty(t, value)
+	require.NoError(t, closer.Close())
+
+	// The normal flush persists the reset TS despite the engine having no WAL.
+	require.NoError(t, em.flushEngine(ctx, engine1ID))
+	require.NoError(t, em.closeEngine(ctx, &backend.EngineConfig{}, engine1ID))
+	require.NoError(t, engine.Close())
+	reopenedDB, err := em.openEngineDB(engine1ID, true)
+	require.NoError(t, err)
+	engine.db.Store(reopenedDB)
+	engine.engineMeta = engineMeta{}
+	require.NoError(t, engine.loadEngineMeta())
+	require.Equal(t, nextTS, engine.TS)
+	require.Zero(t, engine.TotalSize.Load())
 	require.Equal(t, 1, syncMapLen(&em.engines))
-	_, ok = em.engines.Load(engine1ID)
-	require.True(t, ok)
+
+	// DDL explicitly leaves TS allocation to SetTSBeforeImportEngine.
+	local := &Backend{engineMgr: em}
+	require.NoError(t, local.ResetEngineSkipAllocTS(ctx, engine1ID))
+	require.Zero(t, engine.TS)
 	require.True(t, ctrl.Satisfied())
+	require.NoError(t, local.SetTSBeforeImportEngine(ctx, engine1ID, nextTS+1))
+	require.Equal(t, nextTS+1, engine.TS)
 
 	require.NoError(t, em.cleanupEngine(ctx, uuid.New()))
 	require.NoError(t, em.cleanupEngine(ctx, engine1ID))
@@ -110,25 +140,30 @@ func TestEngineManager(t *testing.T) {
 	em.close()
 }
 
-func TestGetExternalEngineKVStatistics(t *testing.T) {
-	em := &engineManager{
-		externalEngine: map[uuid.UUID]engineapi.Engine{},
-	}
-	// non existent uuid
-	size, count := em.getExternalEngineKVStatistics(uuid.New())
-	require.Zero(t, size)
-	require.Zero(t, count)
-}
+func TestOpenDuplicateDBCleansUpAfterFailure(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
+	storeDir := path.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(storeDir, []byte("x"), 0o600))
+
+	db, err := openDuplicateDB(storeDir)
+	require.Error(t, err)
+	require.Nil(t, db)
+}
 func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	storeHelper := mocklocal.NewMockStoreHelper(ctrl)
 
 	observedCore, observedLogs := observer.New(zapcore.DebugLevel)
 	backendConfig := getBackendConfig(t)
-	em, err := newEngineManager(backendConfig, storeHelper, log.Wrap(zap.New(observedCore)))
+	pool := newBufferPool()
+	t.Cleanup(pool.Destroy)
+	em, err := newEngineManager(backendConfig, storeHelper, log.Wrap(zap.New(observedCore)), pool)
 	require.NoError(t, err)
+	defer em.close()
 
 	ctx := context.Background()
 	engineID := uuid.New()
@@ -146,5 +181,56 @@ func TestCleanupAllLocalEnginesLogsErrorOnly(t *testing.T) {
 	require.Len(t, logEntries, 1)
 	require.Contains(t, logEntries[0].ContextMap()["error"], "injected finishWrite error")
 
-	em.close()
+	// Partial open failure (e.g. PD GetTS error) closes Pebble without publishing a
+	// half-initialized engine, preserves KeepSortDir files, and lets retries reopen cleanly.
+	partialID := uuid.New()
+	sstDir := engineSSTDir(backendConfig.LocalStoreDir, partialID)
+	require.NoError(t, os.MkdirAll(sstDir, 0o750))
+	sentinelSST := path.Join(sstDir, "existing.sst")
+	require.NoError(t, os.WriteFile(sentinelSST, []byte("sst"), 0o600))
+
+	healthyID := uuid.New()
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, healthyID))
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
+	require.ErrorContains(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, partialID), "pd get ts failed")
+	_, ok = em.engines.Load(partialID)
+	require.False(t, ok)
+	require.FileExists(t, sentinelSST)
+
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, partialID))
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	// If an engine entry already exists in em.engines (loaded == true) and reopen fails,
+	// openEngine clears engine.db before unlocking so db is closed once, flush/cleanup
+	// return errorEngineClosed instead of dereferencing nil db, and retry succeeds.
+	loadedID := uuid.New()
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID))
+	existingVal, ok := em.engines.Load(loadedID)
+	require.True(t, ok)
+	existing := existingVal.(*Engine)
+	require.NoError(t, existing.Close())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(0), int64(0), errors.New("pd get ts failed"))
+	require.ErrorContains(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID), "pd get ts failed")
+	require.Nil(t, existing.getDB())
+	require.ErrorIs(t, em.flushAllEngines(ctx), errorEngineClosed)
+
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	storeHelper.EXPECT().GetTS(gomock.Any()).Return(int64(2), int64(0), nil)
+	require.NoError(t, em.openEngine(ctx, &backend.EngineConfig{KeepSortDir: true}, loadedID))
+	em.cleanupAllLocalEngines(ctx)
+	require.Empty(t, em.engineFileSizes())
+
+	var nilBackend *Backend
+	nilBackend.CleanupAllLocalEngines(ctx)
+	(&Backend{}).CleanupAllLocalEngines(ctx)
 }

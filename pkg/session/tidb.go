@@ -29,8 +29,11 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
+	dxfautoanalyze "github.com/pingcap/tidb/pkg/dxf/autoanalyze"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer"
 	"github.com/pingcap/tidb/pkg/infoschema/validatorapi"
@@ -40,15 +43,20 @@ import (
 	session_metrics "github.com/pingcap/tidb/pkg/session/metrics"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	autoanalyzeexec "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/exec"
+	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
@@ -62,11 +70,16 @@ type domainMap struct {
 	domains map[string]*domain.Domain
 }
 
+type domainCreateOptions struct {
+	extWorkloadMgr          extworkload.Manager
+	serverInfoSyncerOptions []serverinfo.SyncerOption
+}
+
 // Get or create the domain for store.
 // TODO decouple domain create from it, it's more clear to create domain explicitly
 // before any usage of it.
 func (dm *domainMap) Get(store kv.Storage) (d *domain.Domain, err error) {
-	return dm.getWithEtcdClient(store, nil, nil)
+	return dm.getWithEtcdClient(store, nil, nil, domainCreateOptions{})
 }
 
 // GetOrCreateWithEtcdClient gets or creates the domain for store with etcd client.
@@ -74,10 +87,21 @@ func (dm *domainMap) Get(store kv.Storage) (d *domain.Domain, err error) {
 // Caveat: If there is already a domain opened with your `store`, the filter passed in will be ignored and
 // the actual schema filter of the returned `Domain` is the one when the domain were created.
 func (dm *domainMap) GetOrCreateWithFilter(store kv.Storage, filter issyncer.Filter) (d *domain.Domain, err error) {
-	return dm.getWithEtcdClient(store, nil, filter)
+	return dm.getWithEtcdClient(store, nil, filter, domainCreateOptions{})
 }
 
-func (dm *domainMap) getWithEtcdClient(store kv.Storage, etcdClient *clientv3.Client, schemaFilter issyncer.Filter) (d *domain.Domain, err error) {
+func (dm *domainMap) getDomainForGlobalVarInit(store kv.Storage) (d *domain.Domain, err error) {
+	return dm.getWithEtcdClient(store, nil, systemDBFilter{}, domainCreateOptions{
+		serverInfoSyncerOptions: []serverinfo.SyncerOption{serverinfo.WithoutStatusEndpointClaim()},
+	})
+}
+
+func (dm *domainMap) getWithEtcdClient(
+	store kv.Storage,
+	etcdClient *clientv3.Client,
+	schemaFilter issyncer.Filter,
+	opts domainCreateOptions,
+) (d *domain.Domain, err error) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
@@ -112,7 +136,10 @@ func (dm *domainMap) getWithEtcdClient(store kv.Storage, etcdClient *clientv3.Cl
 			},
 			etcdClient,
 			schemaFilter,
+			opts.serverInfoSyncerOptions...,
 		)
+		d.SetExternalWorkloadManager(opts.extWorkloadMgr)
+		d.SetAutoAnalyzeDispatcher(newAutoAnalyzeDispatcher(d.AutoAnalyzeStopped))
 
 		var ddlInjector func(ddl.DDL, ddl.Executor, *infoschema.InfoCache) *schematracker.Checker
 		if injector, ok := store.(schematracker.StorageDDLInjector); ok {
@@ -197,9 +224,6 @@ func recordAbortTxnDuration(sessVars *variable.SessionVars, isInternal bool) {
 			session_metrics.TransactionDurationOptimisticAbortGeneral.Observe(duration)
 		}
 	}
-	if sessVars.RUV2Metrics != nil {
-		sessVars.RUV2Metrics.AddTxnCnt(1)
-	}
 }
 
 func finishStmt(ctx context.Context, se *session, meetsErr error, sql sqlexec.Statement) error {
@@ -221,9 +245,16 @@ func finishStmt(ctx context.Context, se *session, meetsErr error, sql sqlexec.St
 		}
 	})
 	readOnly := sql.IsReadOnly(sessVars)
-	if !readOnly && meetsErr == nil && shouldCheckConnectionAliveBeforeCommit(sessVars, sql) {
-		sessVars.SQLKiller.CheckConnectionAlive()
-		meetsErr = sessVars.SQLKiller.HandleSignal()
+	if !readOnly && meetsErr == nil {
+		checkConnectionAlive := shouldCheckConnectionAliveBeforeCommit(sessVars, sql)
+		if checkConnectionAlive {
+			sessVars.SQLKiller.CheckConnectionAlive()
+		}
+		// Honor timeout signals before commit, even if the context is not yet canceled.
+		// Leave other signals to executors unless a connection check is needed.
+		if checkConnectionAlive || sessVars.SQLKiller.GetKillSignal() == sqlkiller.MaxExecTimeExceeded {
+			meetsErr = handlePendingSQLKillerSignal(sessVars)
+		}
 	}
 	if !readOnly {
 		if meetsErr == nil && sessVars.TxnCtx.CouldRetry {
@@ -248,7 +279,7 @@ func finishStmt(ctx context.Context, se *session, meetsErr error, sql sqlexec.St
 			}
 		}
 	}
-	err := autoCommitAfterStmt(ctx, se, meetsErr, sql)
+	err := executor.NormalizeStmtCancellationError(sessVars, autoCommitAfterStmt(ctx, se, meetsErr, sql))
 	if se.txn.pending() {
 		// After run statement finish, txn state is still pending means the
 		// statement never need a Txn(), such as:
@@ -266,6 +297,14 @@ func finishStmt(ctx context.Context, se *session, meetsErr error, sql sqlexec.St
 	return checkStmtLimit(ctx, se, true)
 }
 
+// handlePendingSQLKillerSignal avoids checking connection liveness when no signal is pending.
+func handlePendingSQLKillerSignal(sessVars *variable.SessionVars) error {
+	if sessVars.SQLKiller.GetKillSignal() == sqlkiller.UnspecifiedKillSignal {
+		return nil
+	}
+	return sessVars.SQLKiller.HandleSignal()
+}
+
 // isLoadDataLocal returns true if the statement is LOAD DATA LOCAL INFILE.
 func isLoadDataLocal(sql sqlexec.Statement) bool {
 	if s, ok := sql.GetStmtNode().(*ast.LoadDataStmt); ok {
@@ -274,8 +313,16 @@ func isLoadDataLocal(sql sqlexec.Statement) bool {
 	return false
 }
 
+// Avoid probing the socket on fast OLTP DML. This matches SQLKiller's normal
+// connection-alive throttle, while still covering long statements that reach
+// the disconnect-before-commit race without hitting another checkpoint.
+const minConnectionAliveCheckBeforeCommitDuration = time.Second
+
 func shouldCheckConnectionAliveBeforeCommit(sessVars *variable.SessionVars, sql sqlexec.Statement) bool {
 	if !sessVars.IsAutocommit() || sessVars.InTxn() {
+		return false
+	}
+	if !sessVars.StartTime.IsZero() && time.Since(sessVars.StartTime) < minConnectionAliveCheckBeforeCommitDuration {
 		return false
 	}
 	stmt, err := resolvePreparedStmt(sql.GetStmtNode(), sessVars)
@@ -290,7 +337,24 @@ func shouldCheckConnectionAliveBeforeCommit(sessVars *variable.SessionVars, sql 
 	}
 }
 
+func shouldRollbackTxnOnError(txn kv.Transaction, err error) bool {
+	if !txn.Valid() {
+		return false
+	}
+	if kv.ErrSharedLockLost.Equal(err) {
+		return true
+	}
+	return txn.IsPessimistic() && exeerrors.ErrDeadlock.Equal(err)
+}
+
 func autoCommitAfterStmt(ctx context.Context, se *session, meetsErr error, sql sqlexec.Statement) error {
+	if se.sessionVars.StmtCtx.StmtType == "RefreshMaterializedView" {
+		// Refresh rejects existing user transactions and writes through internal
+		// sessions. End its outer read-only draining transaction after the executor
+		// and pessimistic statement hooks finish, even with autocommit disabled.
+		se.RollbackTxn(context.WithoutCancel(ctx))
+		return meetsErr
+	}
 	isInternal := false
 	if internal := se.txn.GetOption(kv.RequestSourceInternal); internal != nil && internal.(bool) {
 		isInternal = true
@@ -301,8 +365,16 @@ func autoCommitAfterStmt(ctx context.Context, se *session, meetsErr error, sql s
 			logutil.BgLogger().Info("rollbackTxn called due to ddl/autocommit failure")
 			se.RollbackTxn(ctx)
 			recordAbortTxnDuration(sessVars, isInternal)
-		} else if se.txn.Valid() && se.txn.IsPessimistic() && exeerrors.ErrDeadlock.Equal(meetsErr) {
-			logutil.BgLogger().Info("rollbackTxn for deadlock", zap.Uint64("txn", se.txn.StartTS()))
+		} else if shouldRollbackTxnOnError(&se.txn, meetsErr) {
+			if kv.ErrSharedLockLost.Equal(meetsErr) {
+				logutil.BgLogger().Info(
+					"rollbackTxn for shared lock loss",
+					zap.Uint64("txn", se.txn.StartTS()),
+					zap.Error(meetsErr),
+				)
+			} else {
+				logutil.BgLogger().Info("rollbackTxn for deadlock", zap.Uint64("txn", se.txn.StartTS()))
+			}
 			se.RollbackTxn(ctx)
 			recordAbortTxnDuration(sessVars, isInternal)
 		}
@@ -425,3 +497,15 @@ func ResultSetToStringSlice(ctx context.Context, s sessionapi.Session, rs sqlexe
 var (
 	ErrForUpdateCantRetry = dbterror.ClassSession.NewStd(errno.ErrForUpdateCantRetry)
 )
+
+// newAutoAnalyzeDispatcher returns the function that creates the DXF dispatcher for a stats
+// handle. After a kill for which killedByShutdown reports true, the dispatcher only stops waiting.
+func newAutoAnalyzeDispatcher(killedByShutdown func() bool) autoanalyzeexec.NewDispatcherFunc {
+	return func(
+		statsCache statstypes.StatsCacheLoader,
+		procIDs statsutil.AutoAnalyzeProcIDGenerator,
+		sysProcTracker sysproctrack.Tracker,
+	) autoanalyzeexec.Dispatcher {
+		return dxfautoanalyze.NewDispatcher(statsCache, procIDs, sysProcTracker, killedByShutdown)
+	}
+}

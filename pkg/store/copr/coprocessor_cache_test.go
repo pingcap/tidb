@@ -25,6 +25,11 @@ import (
 )
 
 func TestBuildCacheKey(t *testing.T) {
+	const (
+		bytePagingSize = 0x0102030405060708
+		rowPagingSize  = 0x1112131415161718
+	)
+
 	req := coprocessor.Request{
 		Tp:      0xAB,
 		StartTs: 0xAABBCC,
@@ -56,6 +61,27 @@ func TestBuildCacheKey(t *testing.T) {
 	expectKey += "\x03\x00"                         // 2 bytes EndKey len
 	expectKey += "\x01\x01\x03"                     // EndKey
 	require.EqualValues(t, []byte(expectKey), key)
+
+	// A paging request (row-count or byte-budget) only appends a single marker
+	// byte; the exact sizes are not part of the key, so every paging variant
+	// shares the same key space and they never collide with the non-paging key
+	// asserted above.
+	req.PagingSizeBytes = bytePagingSize
+	key, err = coprCacheBuildKey(&req)
+	require.NoError(t, err)
+	require.EqualValues(t, []byte(expectKey+"\x01"), key)
+
+	req.PagingSize = rowPagingSize
+	req.PagingSizeBytes = 0
+	key, err = coprCacheBuildKey(&req)
+	require.NoError(t, err)
+	require.EqualValues(t, []byte(expectKey+"\x01"), key)
+
+	req.PagingSize = rowPagingSize
+	req.PagingSizeBytes = bytePagingSize
+	key, err = coprCacheBuildKey(&req)
+	require.NoError(t, err)
+	require.EqualValues(t, []byte(expectKey+"\x01"), key)
 
 	req = coprocessor.Request{
 		Tp:      0xABCC, // Tp too big
@@ -161,8 +187,8 @@ func TestCacheValueLen(t *testing.T) {
 		RegionID:          0x1,
 		RegionDataVersion: 0x3,
 	}
-	// 120 = (8 byte pointer + 8 byte for length + 8 byte for cap) * 4 + 8 byte * 3
-	require.Equal(t, 120, v.Len())
+	// 128 = (8 byte pointer + 8 byte for length + 8 byte for cap) * 4 + 8 byte * 4
+	require.Equal(t, 128, v.Len())
 
 	v = coprCacheValue{
 		Key:               []byte("foobar"),
@@ -171,7 +197,7 @@ func TestCacheValueLen(t *testing.T) {
 		RegionID:          0x1,
 		RegionDataVersion: 0x3,
 	}
-	require.Equal(t, 120+len(v.Key)+len(v.Data), v.Len())
+	require.Equal(t, 128+len(v.Key)+len(v.Data), v.Len())
 
 	v = coprCacheValue{
 		Key:               []byte("foobar"),
@@ -181,7 +207,7 @@ func TestCacheValueLen(t *testing.T) {
 		RegionDataVersion: 0x3,
 		PageEnd:           []byte("3235"),
 	}
-	require.Equal(t, 120+len(v.Key)+len(v.Data)+len(v.PageEnd), v.Len())
+	require.Equal(t, 128+len(v.Key)+len(v.Data)+len(v.PageEnd), v.Len())
 }
 
 func TestGetSet(t *testing.T) {
@@ -208,6 +234,23 @@ func TestGetSet(t *testing.T) {
 	v = cache.Get([]byte("foo"))
 	require.NotNil(t, v)
 	require.EqualValues(t, []byte("bar"), v.Data)
+
+	t.Run("paging size bytes cache hit keeps range", func(t *testing.T) {
+		req := &kv.Request{}
+		req.Paging.PagingSizeBytes = 1024
+		worker := &copIteratorWorker{req: req}
+		task := &copTask{}
+		resp := &copResponse{pbResp: &coprocessor.Response{IsCacheHit: true}}
+		cacheValue := &coprCacheValue{
+			Data:      []byte("cached"),
+			PageStart: []byte("m"),
+			PageEnd:   []byte("z"),
+		}
+		require.NoError(t, worker.handleCopCache(task, resp, nil, cacheValue))
+		require.EqualValues(t, []byte("cached"), resp.pbResp.Data)
+		require.Equal(t, []byte("m"), resp.pbResp.GetRange().GetStart())
+		require.Equal(t, []byte("z"), resp.pbResp.GetRange().GetEnd())
+	})
 }
 
 func TestIssue24118(t *testing.T) {

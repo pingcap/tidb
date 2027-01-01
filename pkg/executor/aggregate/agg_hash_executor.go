@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/channel"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/disk"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/set"
@@ -125,7 +126,8 @@ type HashAggExec struct {
 	memTracker  *memory.Tracker // track memory usage.
 	diskTracker *disk.Tracker
 
-	stats *HashAggRuntimeStats
+	stats          *HashAggRuntimeStats
+	hashStateStats *execdetails.HashStateRuntimeStats
 
 	// dataInDisk is the chunks to store row values for spilled data.
 	// The HashAggExec may be set to `spill mode` multiple times, and all spilled data will be appended to DataInDiskByRows.
@@ -155,6 +157,8 @@ type HashAggExec struct {
 	// isChildDrained indicates whether the all data from child has been taken out.
 	isChildDrained bool
 
+	HasDistinct bool
+
 	invalidMemoryUsageForTrackingTest bool
 
 	FileNamePrefixForTest string
@@ -164,6 +168,9 @@ type HashAggExec struct {
 func (e *HashAggExec) Close() error {
 	if e.stats != nil {
 		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.stats)
+	}
+	if e.hashStateStats != nil {
+		defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.hashStateStats)
 	}
 
 	if e.IsUnparallelExec {
@@ -199,13 +206,13 @@ func (e *HashAggExec) Close() error {
 			close(e.finalOutputCh)
 		}
 		close(e.finishCh)
+		channel.Clear(e.finalOutputCh)
 		for _, ch := range e.partialOutputChs {
 			channel.Clear(ch)
 		}
 		for _, ch := range e.partialInputChs {
 			channel.Clear(ch)
 		}
-		channel.Clear(e.finalOutputCh)
 		e.executed.Store(false)
 		if e.memTracker != nil {
 			if e.memTracker.BytesConsumed() < 0 {
@@ -235,6 +242,7 @@ func (e *HashAggExec) Close() error {
 
 // Open implements the Executor Open interface.
 func (e *HashAggExec) Open(ctx context.Context) error {
+	e.hashStateStats = nil
 	failpoint.Inject("mockHashAggExecBaseExecutorOpenReturnedError", func(val failpoint.Value) {
 		if val, _ := val.(bool); val {
 			failpoint.Return(errors.New("mock HashAggExec.baseExecutor.Open returned error"))
@@ -250,6 +258,9 @@ func (e *HashAggExec) Open(ctx context.Context) error {
 // OpenSelf just opens the hash aggregation executor.
 func (e *HashAggExec) OpenSelf() error {
 	e.prepared.Store(false)
+	if e.RuntimeStats() != nil {
+		e.hashStateStats = execdetails.NewHashStateRuntimeStats()
+	}
 
 	if e.memTracker != nil {
 		e.memTracker.Reset()
@@ -359,6 +370,9 @@ func (e *HashAggExec) initFinalWorkers(finalConcurrency int) {
 			spillHelper:                e.spillHelper,
 			restoredAggResultMapperMem: 0,
 		}
+		if e.hashStateStats != nil {
+			e.finalWorkers[i].hashStateStats = e.hashStateStats
+		}
 		// There is a bucket in the empty partialResultsMap.
 		e.memTracker.Consume(int64(e.finalWorkers[i].partialResultMap.Bytes))
 		if e.stats != nil {
@@ -446,6 +460,23 @@ func (e *HashAggExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	return e.parallelExec(ctx, req)
 }
 
+func (e *HashAggExec) shouldStop() bool {
+	if e.spillHelper.checkError() {
+		return true
+	}
+	select {
+	case <-e.finishCh:
+		return true
+	default:
+	}
+	if err := e.HandleSQLKillerSignal(); err != nil {
+		e.spillHelper.setError()
+		sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
+		return true
+	}
+	return false
+}
+
 func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGroup) {
 	var (
 		input *HashAggInput
@@ -456,19 +487,20 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 
 	defer func() {
 		if r := recover(); r != nil {
-			recoveryHashAgg(e.finalOutputCh, r)
+			e.spillHelper.setError()
+			recoveryHashAgg(e.finalOutputCh, e.finishCh, r)
 		}
 
 		// Wait for the finish of all partial workers
 		e.inflightChunkSync.Wait()
 
-		if !e.spillHelper.isNoSpill() && !e.spillHelper.checkError() {
+		if !e.spillHelper.isNoSpill() && !e.shouldStop() {
 			// Spill the remaining data
-			e.spill()
-
-			for i := range e.partialWorkers {
-				e.spillHelper.addListInDisks(e.partialWorkers[i].spilledChunksIO)
-				e.partialWorkers[i].spilledChunksIO = e.partialWorkers[i].spilledChunksIO[:0]
+			if err := e.spill(); err == nil && !e.shouldStop() {
+				for i := range e.partialWorkers {
+					e.spillHelper.addListInDisks(e.partialWorkers[i].spilledChunksIO)
+					e.partialWorkers[i].spilledChunksIO = e.partialWorkers[i].spilledChunksIO[:0]
+				}
 			}
 		}
 
@@ -477,8 +509,11 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		for i := range e.partialWorkers {
 			if len(e.partialWorkers[i].spilledChunksIO) > 0 {
 				for _, disk := range e.partialWorkers[i].spilledChunksIO {
-					disk.Close()
+					if disk != nil {
+						disk.Close()
+					}
 				}
+				e.partialWorkers[i].spilledChunksIO = e.partialWorkers[i].spilledChunksIO[:0]
 			}
 		}
 
@@ -500,14 +535,19 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		}
 
 		mSize := chk.MemoryUsage()
+		if e.shouldStop() {
+			e.memTracker.Consume(-mSize)
+			return
+		}
 		err = exec.Next(ctx, e.Children(0), chk)
 		if err != nil {
-			e.finalOutputCh <- &AfFinalResult{err: err}
+			e.spillHelper.setError()
+			sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
 			e.memTracker.Consume(-mSize)
 			return
 		}
 
-		if chk.NumRows() == 0 {
+		if chk.NumRows() == 0 || e.shouldStop() {
 			e.memTracker.Consume(-mSize)
 			return
 		}
@@ -517,15 +557,14 @@ func (e *HashAggExec) fetchChildData(ctx context.Context, waitGroup *sync.WaitGr
 		e.inflightChunkSync.Add(1)
 		input.giveBackCh <- chk
 
-		if hasError := e.spillIfNeed(); hasError {
-			e.memTracker.Consume(-mSize)
+		if e.spillIfNeed() {
 			return
 		}
 	}
 }
 
 func (e *HashAggExec) spillIfNeed() bool {
-	if e.spillHelper.checkError() {
+	if e.shouldStop() {
 		return true
 	}
 
@@ -535,28 +574,38 @@ func (e *HashAggExec) spillIfNeed() bool {
 
 	// Wait for the finish of all partial workers
 	e.inflightChunkSync.Wait()
-	e.spill()
-	return false
+	if e.shouldStop() {
+		return true
+	}
+	return e.spill() != nil || e.shouldStop()
 }
 
-func (e *HashAggExec) spill() {
+func (e *HashAggExec) spill() error {
 	e.spillHelper.setInSpilling()
 	defer e.spillHelper.setSpillTriggered()
 
 	spillWaiter := &sync.WaitGroup{}
 	spillWaiter.Add(len(e.partialWorkers))
+	var (
+		firstErrOnce sync.Once
+		firstErr     error
+	)
 
 	for i := range e.partialWorkers {
 		go func(worker *HashAggPartialWorker) {
 			defer spillWaiter.Done()
-			err := worker.spillDataToDisk()
-			if err != nil {
-				worker.processError(err)
+			if err := worker.spillDataToDisk(); err != nil {
+				firstErrOnce.Do(func() {
+					firstErr = err
+					e.spillHelper.setError()
+					sendResultToFinalOutputCh(e.finalOutputCh, e.finishCh, &AfFinalResult{err: err})
+				})
 			}
 		}(&e.partialWorkers[i])
 	}
 
 	spillWaiter.Wait()
+	return firstErr
 }
 
 func (e *HashAggExec) waitPartialWorkerAndCloseOutputChs(waitGroup *sync.WaitGroup) {
@@ -708,6 +757,9 @@ func (e *HashAggExec) unparallelExec(ctx context.Context, chk *chunk.Chunk) erro
 			// "select count(c) from t;" should return one row [0]
 			// "select count(c) from t group by c1;" should return empty result set.
 			e.memTracker.Consume(e.groupSet.Insert(""))
+			if e.hashStateStats != nil {
+				e.hashStateStats.AddRows(1)
+			}
 			e.groupKeys = append(e.groupKeys, "")
 		}
 		e.prepared.Store(true)
@@ -728,6 +780,11 @@ func (e *HashAggExec) resetSpillMode() {
 
 // execute fetches Chunks from src and update each aggregate function for each row in Chunk.
 func (e *HashAggExec) execute(ctx context.Context) (err error) {
+	if e.hashStateStats != nil {
+		before := len(e.groupSet.M)
+		// Account construction even when a parent stops consuming our output.
+		defer func() { e.hashStateStats.AddRows(uint64(len(e.groupSet.M) - before)) }()
+	}
 	defer func() {
 		if e.tmpChkForSpill.NumRows() > 0 && err == nil {
 			err = e.dataInDisk.Add(e.tmpChkForSpill)

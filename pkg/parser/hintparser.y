@@ -51,6 +51,7 @@ import (
 
 	/*yy:token "'%c'" */
 	hintStringLit
+
 	/* SET_VAR-only decimal/float literal. Integer values still use hintIntLit. */
 	hintNumericLit
 
@@ -130,6 +131,7 @@ import (
 	hintLeading               "LEADING"
 	hintSemiJoinRewrite       "SEMI_JOIN_REWRITE"
 	hintNoDecorrelate         "NO_DECORRELATE"
+	hintTiFlashLMFilter       "TIFLASH_LM_FILTER"
 
 	/* Other keywords */
 	hintOLAP            "OLAP"
@@ -286,6 +288,16 @@ TableOptimizerHintOpt:
 		h := $3
 		h.HintName = ast.NewCIStr($1)
 		$$ = h
+	}
+|	"NO_SKIP_SCAN" '(' HintIndexList ')'
+	{
+		h := $3
+		h.HintName = ast.NewCIStr($1)
+		$$ = h
+	}
+|	"NO_SKIP_SCAN" '(' ')'
+	{
+		$$ = &ast.TableOptimizerHint{HintName: ast.NewCIStr($1)}
 	}
 |	SubqueryOptimizerHintName '(' QueryBlockOpt SubqueryStrategiesOpt ')'
 	{
@@ -725,8 +737,6 @@ UnsupportedIndexLevelOptimizerHintName:
 |	"NO_MRR"
 |	"NO_ICP"
 |	"NO_RANGE_OPTIMIZATION"
-|	"SKIP_SCAN"
-|	"NO_SKIP_SCAN"
 
 SupportedIndexLevelOptimizerHintName:
 	"USE_INDEX"
@@ -737,6 +747,8 @@ SupportedIndexLevelOptimizerHintName:
 |	"NO_ORDER_INDEX"
 |	"INDEX_LOOKUP_PUSHDOWN"
 |	"NO_INDEX_LOOKUP_PUSHDOWN"
+|	"TIFLASH_LM_FILTER"
+|	"SKIP_SCAN"
 
 SubqueryOptimizerHintName:
 	"SEMIJOIN"
@@ -852,6 +864,7 @@ Identifier:
 |	"LEADING"
 |	"SEMI_JOIN_REWRITE"
 |	"NO_DECORRELATE"
+|	"TIFLASH_LM_FILTER"
 /* other keywords */
 |	"OLAP"
 |	"OLTP"

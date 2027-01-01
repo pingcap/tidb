@@ -184,7 +184,15 @@ func TestAddExpressionIndexRollback(t *testing.T) {
 	ctx := mock.NewContext()
 	ctx.Store = store
 	times := 0
+	rollbackDeleteOnlySynced := false
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.IsRollingback() {
+			if job.SchemaState == model.StateDeleteOnly && !rollbackDeleteOnlySynced && checkErr == nil {
+				rollbackDeleteOnlySynced = true
+				_, checkErr = tk1.Exec("insert into t1 values (8, 8, 8)")
+			}
+			return
+		}
 		if checkErr != nil {
 			return
 		}
@@ -220,7 +228,8 @@ func TestAddExpressionIndexRollback(t *testing.T) {
 
 	tk.MustGetErrMsg("alter table t1 add index expr_idx ((pow(c1, c2)));", "[types:1690]DOUBLE value is out of range in 'pow(160, 160)'")
 	require.NoError(t, checkErr)
-	tk.MustQuery("select * from t1 order by c1;").Check(testkit.Rows("2 2 2", "4 4 4", "5 80 80", "10 3 3", "20 20 20", "160 160 160"))
+	require.True(t, rollbackDeleteOnlySynced)
+	tk.MustQuery("select * from t1 order by c1;").Check(testkit.Rows("2 2 2", "4 4 4", "5 80 80", "6 3 3", "8 8 8", "20 20 20", "160 160 160"))
 
 	// Check whether the reorg information is cleaned up.
 	err := sessiontxn.NewTxn(context.Background(), ctx)
@@ -407,6 +416,7 @@ func TestDDLJobErrorCount(t *testing.T) {
 	require.NotNil(t, historyJob)
 	require.Equal(t, int64(1), historyJob.ErrorCount)
 	require.True(t, kv.ErrEntryTooLarge.Equal(historyJob.Error))
+	require.Zero(t, historyJob.RU)
 	tk.MustQuery("select * from ddl_error_table;").Check(testkit.Rows())
 }
 
@@ -1239,6 +1249,75 @@ func deleteJobMetaByID(tk *testkit.TestKit, jobID int64) {
 	sql := fmt.Sprintf("delete from mysql.tidb_ddl_job where job_id = %s",
 		strconv.FormatInt(jobID, 10))
 	tk.MustExec(sql)
+}
+
+func TestResumeSystemPausedDDLJobWithKVDiskFullReason(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	job := model.Job{
+		ID:            1,
+		Type:          model.ActionAddIndex,
+		State:         model.JobStatePaused,
+		AdminOperator: model.AdminCommandBySystem,
+	}
+	job.SetPauseReason(model.JobPauseReasonKVDiskFull, "TiKV disk full")
+	job.Error = dbterror.ErrDDLAutoPausedByKVDiskFull
+	insertMockJob2Table(tk, &job)
+
+	tk.MustExec("admin resume ddl jobs 1;")
+	resumedJob := getJobMetaByID(t, tk, job.ID)
+	require.Equal(t, model.JobStateQueueing, resumedJob.State)
+	require.Nil(t, resumedJob.PauseReason)
+	require.True(t, resumedJob.HasResumeReason(model.JobResumeReasonKVDiskFull))
+	require.Nil(t, resumedJob.Error)
+	deleteJobMetaByID(tk, job.ID)
+
+	systemPausedJob := model.Job{
+		ID:            2,
+		Type:          model.ActionAddIndex,
+		State:         model.JobStatePaused,
+		AdminOperator: model.AdminCommandBySystem,
+	}
+	insertMockJob2Table(tk, &systemPausedJob)
+	tk.MustQuery("admin resume ddl jobs 2;").Check(testkit.Rows(
+		"2 error: [ddl:8261]Job [2] can't be resumed: job has been paused by [System], should not resumed by [EndUser]"))
+	deleteJobMetaByID(tk, systemPausedJob.ID)
+
+	upgradePausedJob := model.Job{
+		ID:            3,
+		Type:          model.ActionAddIndex,
+		State:         model.JobStatePaused,
+		AdminOperator: model.AdminCommandBySystem,
+	}
+	insertMockJob2Table(tk, &upgradePausedJob)
+
+	kvDiskFullPausedJob := model.Job{
+		ID:            4,
+		Type:          model.ActionAddIndex,
+		State:         model.JobStatePaused,
+		AdminOperator: model.AdminCommandBySystem,
+	}
+	kvDiskFullPausedJob.SetPauseReason(model.JobPauseReasonKVDiskFull, "TiKV disk full")
+	kvDiskFullPausedJob.Error = dbterror.ErrDDLAutoPausedByKVDiskFull
+	insertMockJob2Table(tk, &kvDiskFullPausedJob)
+
+	jobErrs, err := ddl.ResumeAllJobsBySystem(tk.Session())
+	require.NoError(t, err)
+	require.Empty(t, jobErrs)
+
+	resumedUpgradeJob := getJobMetaByID(t, tk, upgradePausedJob.ID)
+	require.Equal(t, model.JobStateQueueing, resumedUpgradeJob.State)
+	require.Nil(t, resumedUpgradeJob.PauseReason)
+	require.Nil(t, resumedUpgradeJob.ResumeReason)
+	require.Nil(t, resumedUpgradeJob.Error)
+
+	stillPausedJob := getJobMetaByID(t, tk, kvDiskFullPausedJob.ID)
+	require.True(t, stillPausedJob.IsPausedBySystemForKVDiskFull())
+	require.NotNil(t, stillPausedJob.PauseReason)
+	require.NotNil(t, stillPausedJob.Error)
+	deleteJobMetaByID(tk, upgradePausedJob.ID)
+	deleteJobMetaByID(tk, kvDiskFullPausedJob.ID)
 }
 
 func TestAdminAlterDDLJobUpdateSysTable(t *testing.T) {

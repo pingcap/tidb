@@ -20,6 +20,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	berrors "github.com/pingcap/tidb/br/pkg/errors"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	pd "github.com/tikv/pd/client"
@@ -150,6 +151,7 @@ type PdController struct {
 // NewPdController creates a new PdController.
 func NewPdController(
 	ctx context.Context,
+	keyspaceName string,
 	pdAddrs []string,
 	tlsConf *tls.Config,
 	securityOption pd.SecurityOption,
@@ -158,8 +160,8 @@ func NewPdController(
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMsgSize)),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxMsgSize)),
 	}
-	pdClient, err := pd.NewClientWithContext(
-		ctx, caller.GetComponent(1), pdAddrs, securityOption,
+	pdClient, err := pd.NewClientWithAPIContext(
+		ctx, keyspace.BuildAPIContext(keyspaceName), caller.GetComponent(1), pdAddrs, securityOption,
 		opt.WithGRPCDialOptions(maxCallMsgSize...),
 		// If the time too short, we may scatter a region many times, because
 		// the interface `ScatterRegions` may time out.
@@ -570,6 +572,9 @@ func (p *PdController) RemoveSchedulersWithConfigGenerator(
 	ctx context.Context,
 	pdConfigGenerators map[string]pauseConfigGenerator,
 ) (origin ClusterConfig, modified ClusterConfig, err error) {
+	failpoint.Inject("removeSchedulersError", func() {
+		failpoint.Return(ClusterConfig{}, ClusterConfig{}, errors.New("injected scheduler removal failure"))
+	})
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span1 := span.Tracer().StartSpan("PdController.RemoveSchedulers",
 			opentracing.ChildOf(span.Context()))

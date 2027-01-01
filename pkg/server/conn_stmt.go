@@ -44,7 +44,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/param"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -52,13 +51,10 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/plugin"
-	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/server/internal/dump"
 	"github.com/pingcap/tidb/pkg/server/internal/parse"
 	"github.com/pingcap/tidb/pkg/server/internal/resultset"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
-	"github.com/pingcap/tidb/pkg/sessiontxn"
-	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -95,7 +91,7 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	}
 
 	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
+	defer cc.releaseResultEncoder()
 	if len(params) > 0 {
 		for i := range params {
 			data = data[0:4]
@@ -135,6 +131,23 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	return cc.flush(ctx)
 }
 
+// queryMetricSQLType returns statement's SQL type for metrics purposes.
+func queryMetricSQLType(stmt ast.StmtNode, stmtLabel string) string {
+	if _, ok := stmt.(*ast.SetOprStmt); ok {
+		return "Select"
+	}
+	return stmtLabel
+}
+
+// preparedQuerySQLType returns the SQL type of the prepared statement.
+func preparedQuerySQLType(stmt any) string {
+	prepared, ok := stmt.(*plannercore.PlanCacheStmt)
+	if !ok || prepared.PreparedAst == nil {
+		return ""
+	}
+	return queryMetricSQLType(prepared.PreparedAst.Stmt, prepared.PreparedAst.StmtType)
+}
+
 func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err error) {
 	defer trace.StartRegion(ctx, "HandleStmtExecute").End()
 	if len(data) < 9 {
@@ -144,11 +157,13 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 	stmtID := binary.LittleEndian.Uint32(data[0:4])
 	pos += 4
 
-	stmt := cc.ctx.GetStatement(int(stmtID))
+	stmt := cc.ctx.stmts[int(stmtID)]
 	if stmt == nil {
 		return mysql.NewErr(mysql.ErrUnknownStmtHandler,
 			strconv.FormatUint(uint64(stmtID), 10), "stmt_execute")
 	}
+	prepared, _ := cc.ctx.GetSessionVars().GetPreparedStmtByID(stmtID)
+	cc.querySQLType = preparedQuerySQLType(prepared)
 
 	flag := data[pos]
 	pos++
@@ -181,7 +196,6 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 		paramTypes  []byte
 		paramValues []byte
 	)
-	cc.initInputEncoder(ctx)
 	numParams := stmt.NumParams()
 	args := make([]param.BinaryParam, numParams)
 	if numParams > 0 {
@@ -209,7 +223,11 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 			paramValues = data[pos+1:]
 		}
 
-		err = parseBinaryParams(args, stmt.BoundParams(), nullBitmaps, stmt.GetParamsType(), paramValues, cc.inputDecoder)
+		err = stmt.CheckLongDataSize()
+		if err == nil {
+			cc.initInputEncoder(ctx)
+			err = parseBinaryParams(args, stmt.BoundParams(), nullBitmaps, stmt.GetParamsType(), paramValues, cc.inputDecoder)
+		}
 		// This `.Reset` resets the arguments, so it's fine to just ignore the error (and the it'll be reset again in the following routine)
 		errReset := stmt.Reset()
 		if errReset != nil {
@@ -231,48 +249,28 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 }
 
 func (cc *clientConn) executePlanCacheStmt(ctx context.Context, stmt any, args []param.BinaryParam, useCursor bool) (err error) {
+	// Binary execution bypasses Parse and ExecutePreparedStmt, including their timing resets.
+	cc.ctx.GetSessionVars().DurationParse = 0
 	ctx = execdetails.ContextWithInitializedExecDetails(ctx)
 
-	//nolint:forcetypeassert
-	retryable, err := cc.executePreparedStmtAndWriteResult(ctx, stmt.(PreparedStatement), args, useCursor)
-	if err != nil {
-		action, txnErr := sessiontxn.GetTxnManager(&cc.ctx).OnStmtErrorForNextAction(ctx, sessiontxn.StmtErrAfterQuery, err)
-		if txnErr != nil {
-			return txnErr
-		}
-
-		if retryable && action == sessiontxn.StmtActionRetryReady {
-			cc.ctx.GetSessionVars().RetryInfo.Retrying = true
-			//nolint:forcetypeassert
-			_, err = cc.executePreparedStmtAndWriteResult(ctx, stmt.(PreparedStatement), args, useCursor)
-			cc.ctx.GetSessionVars().RetryInfo.Retrying = false
-			return err
-		}
-	}
-	_, allowTiFlashFallback := cc.ctx.GetSessionVars().AllowFallbackToTiKV[kv.TiFlash]
-	if allowTiFlashFallback && err != nil && errors.ErrorEqual(err, storeerr.ErrTiFlashServerTimeout) && retryable {
-		// When the TiFlash server seems down, we append a warning to remind the user to check the status of the TiFlash
-		// server and fallback to TiKV.
-		prevErr := err
-		delete(cc.ctx.GetSessionVars().IsolationReadEngines, kv.TiFlash)
-		defer func() {
-			cc.ctx.GetSessionVars().IsolationReadEngines[kv.TiFlash] = struct{}{}
-		}()
+	return cc.runStmtWithRetry(ctx, func(ctx context.Context, tiFlashErr error) (stmtRetrySafety, error) {
 		//nolint:forcetypeassert
-		_, err = cc.executePreparedStmtAndWriteResult(ctx, stmt.(PreparedStatement), args, useCursor)
-		// We append warning after the retry because `ResetContextOfStmt` may be called during the retry, which clears warnings.
-		cc.ctx.GetSessionVars().StmtCtx.AppendError(prevErr)
-	}
-	return err
+		safety, err := cc.executePreparedStmtAndWriteResult(ctx, stmt.(PreparedStatement), args, useCursor)
+		if tiFlashErr != nil {
+			// ResetContextOfStmt may clear warnings, so append only after the fallback attempt.
+			cc.ctx.GetSessionVars().StmtCtx.AppendError(tiFlashErr)
+		}
+		return safety, err
+	})
 }
 
-// The first return value indicates whether the call of executePreparedStmtAndWriteResult has no side effect and can be retried.
-// Currently the first return value is used to fallback to TiKV when TiFlash is down.
-func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stmt PreparedStatement, args []param.BinaryParam, useCursor bool) (bool, error) {
+// The first return value indicates whether execution can be repeated without
+// replaying client-visible output or cursor setup.
+func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stmt PreparedStatement, args []param.BinaryParam, useCursor bool) (stmtRetrySafety, error) {
 	vars := (&cc.ctx).GetSessionVars()
 	prepStmt, err := vars.GetPreparedStmtByID(uint32(stmt.ID()))
 	if err != nil {
-		return true, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
+		return stmtRetrySafe, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
 	}
 	execStmt := &ast.ExecuteStmt{
 		BinaryArgs: args,
@@ -281,24 +279,10 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 	}
 
 	// first, try to clear the left cursor if there is one
-	if useCursor && stmt.GetCursorActive() {
-		resultset.ReportCursorRUV2Delta(stmt.GetResultSet(), 0)
-		if stmt.GetResultSet() != nil && stmt.GetResultSet().GetRowIterator() != nil {
-			stmt.GetResultSet().GetRowIterator().Close()
+	if stmt.GetCursorActive() {
+		if err := stmt.CloseCursor(); err != nil {
+			logutil.Logger(ctx).Error("Fail to close cursor before executing statement", zap.Error(err))
 		}
-		if stmt.GetRowContainer() != nil {
-			stmt.GetRowContainer().GetMemTracker().Detach()
-			stmt.GetRowContainer().GetDiskTracker().Detach()
-			err := stmt.GetRowContainer().Close()
-			if err != nil {
-				logutil.Logger(ctx).Error(
-					"Fail to close rowContainer before executing statement. May cause resource leak",
-					zap.Error(err))
-			}
-			stmt.StoreRowContainer(nil)
-		}
-		stmt.StoreResultSet(nil)
-		stmt.SetCursorActive(false)
 	}
 
 	// For the combination of `ComPrepare` and `ComExecute`, the statement name is stored in the client side, and the
@@ -311,26 +295,18 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 	}
 	execStmt.SetText(charset.EncodingUTF8Impl, sql)
 	clearConnectionAlive := func() {}
-	monitoringConnectionAlive := false
-	if planCacheStmt != nil && planCacheStmt.PreparedAst != nil {
-		monitoringConnectionAlive = shouldMonitorConnectionAliveDuringExecute(planCacheStmt.PreparedAst.Stmt, vars)
-		if monitoringConnectionAlive {
-			clearConnectionAlive = cc.setSQLKillerConnectionAlive()
-			defer clearConnectionAlive()
-		}
+	if shouldInstallConnectionAlive(execStmt, vars) {
+		clearConnectionAlive = cc.setSQLKillerConnectionAlive()
+		defer clearConnectionAlive()
 	}
 	rs, err := (&cc.ctx).ExecuteStmt(ctx, execStmt)
 	if rs == nil || err != nil {
 		clearConnectionAlive()
 	}
-	var lazy bool
+	var detached bool
 	if rs != nil {
-		if !monitoringConnectionAlive {
-			clearConnectionAlive = cc.setSQLKillerConnectionAlive()
-			defer clearConnectionAlive()
-		}
 		defer func() {
-			if !lazy {
+			if !detached {
 				rs.Close()
 			}
 		}()
@@ -342,14 +318,14 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 		if sv := cc.ctx.GetSessionVars(); sv != nil && sv.StmtCtx != nil {
 			sv.StmtCtx.DetachMemDiskTracker()
 		}
-		return true, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
+		return stmtRetrySafe, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
 	}
 
 	if rs == nil {
 		if useCursor {
 			vars.SetStatusFlag(mysql.ServerStatusCursorExists, false)
 		}
-		return false, cc.writeOK(ctx)
+		return stmtRetryUnsafe, cc.writeOK(ctx)
 	}
 	if planCacheStmt, ok := prepStmt.(*plannercore.PlanCacheStmt); ok {
 		rs.SetPreparedStmt(planCacheStmt)
@@ -359,33 +335,41 @@ func (cc *clientConn) executePreparedStmtAndWriteResult(ctx context.Context, stm
 	// we should hold the ResultSet in PreparedStatement for next stmt_fetch, and only send back ColumnInfo.
 	// Tell the client cursor exists in server by setting proper serverStatus.
 	if useCursor {
-		lazy, err = cc.executeWithCursor(ctx, stmt, rs)
-		return false, err
+		detached, err = cc.executeWithCursor(ctx, stmt, rs)
+		return stmtRetryUnsafe, err
 	}
 	retryable, err := cc.writeResultSet(ctx, rs, true, cc.ctx.Status(), 0)
 	if err != nil {
-		return retryable, errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
+		return stmtRetrySafety(retryable), errors.Annotate(err, cc.preparedStmt2String(uint32(stmt.ID())))
 	}
-	return false, nil
+	return stmtRetryUnsafe, nil
 }
 
-func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatement, rs resultset.ResultSet) (lazy bool, err error) {
+// The detached result indicates that the caller no longer owns the original result set,
+// even when detaching or sending the cursor metadata fails.
+func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatement, rs resultset.ResultSet) (detached bool, err error) {
+	defer func() {
+		if err != nil {
+			if closeErr := stmt.CloseCursor(); closeErr != nil {
+				logutil.Logger(ctx).Error("Fail to close cursor after execution error",
+					zap.NamedError("original-error", err), zap.NamedError("close-error", closeErr))
+			}
+		}
+	}()
 	vars := (&cc.ctx).GetSessionVars()
 	if vars.EnableLazyCursorFetch {
 		// try to execute with lazy cursor fetch
 		ok, err := cc.executeWithLazyCursor(ctx, stmt, rs)
 
-		// if `ok` is false, should try to execute without lazy cursor fetch
-		if ok {
-			return true, err
+		// Fall back to eager execution only when detaching is unsupported.
+		if ok || err != nil {
+			return ok, err
 		}
 	}
 
 	failpoint.Inject("avoidEagerCursorFetch", func() {
 		failpoint.Return(false, errors.New("failpoint avoids eager cursor fetch"))
 	})
-	cc.initResultEncoder(ctx)
-	defer cc.rsEncoder.Clean()
 	// fetch all results of the resultSet, and stored them locally, so that the future `FETCH` command can read
 	// the rows directly to avoid running executor and accessing shared params/variables in the session
 	// NOTE: chunk should not be allocated from the connection allocator, which will reset after executing this command
@@ -411,20 +395,6 @@ func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatem
 	// store the rowContainer in the statement right after it's created, so that even if the logic in defer is not triggered,
 	// the rowContainer will be released when the statement is closed.
 	stmt.StoreRowContainer(rowContainer)
-	defer func() {
-		if err != nil {
-			// if the execution panic, it'll not reach this branch. The `rowContainer` will be released in the `stmt.Close`.
-			stmt.StoreRowContainer(nil)
-
-			rowContainer.GetMemTracker().Detach()
-			rowContainer.GetDiskTracker().Detach()
-			errCloseRowContainer := rowContainer.Close()
-			if errCloseRowContainer != nil {
-				logutil.Logger(ctx).Error("Fail to close rowContainer in error handler. May cause resource leak",
-					zap.NamedError("original-error", err), zap.NamedError("close-error", errCloseRowContainer))
-			}
-		}
-	}()
 
 	for {
 		chk := rs.NewChunk(nil)
@@ -444,11 +414,6 @@ func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatem
 	}
 
 	reader := chunk.NewRowContainerReader(rowContainer)
-	defer func() {
-		if err != nil {
-			reader.Close()
-		}
-	}()
 	crs := resultset.WrapWithRowContainerCursor(rs, reader)
 	resultset.AttachCursorRUV2Tracker(crs, cc.buildCursorRUV2Tracker(ctx))
 	if cl, ok := crs.(resultset.FetchNotifier); ok {
@@ -460,38 +425,25 @@ func (cc *clientConn) executeWithCursor(ctx context.Context, stmt PreparedStatem
 }
 
 // executeWithLazyCursor tries to detach the `ResultSet` and make it suitable to execute lazily.
-// Be careful that the return value `(bool, error)` has different meaning with other similar functions. The first `bool` represent whether
-// the `ResultSet` is suitable for lazy execution. If the return value is `(false, _)`, the `rs` in argument can still be used. If the
-// first return value is `true` and `err` is not nil, the `rs` cannot be used anymore and should return the error to the upper layer.
+// The first return value reports whether ownership has been detached from rs,
+// including on error. Only (false, nil) allows falling back to eager execution.
 func (cc *clientConn) executeWithLazyCursor(ctx context.Context, stmt PreparedStatement, rs resultset.ResultSet) (ok bool, err error) {
 	drs, ok, err := rs.TryDetach()
 	if !ok || err != nil {
-		return false, err
+		return ok, err
 	}
 
 	vars := (&cc.ctx).GetSessionVars()
 	crs := resultset.WrapWithLazyCursor(drs, vars.InitChunkSize, vars.MaxChunkSize)
-	// The execute phase may already have accumulated RU before the first cursor fetch arrives.
-	// Seed the tracker from the current totals so FETCH/CLOSE only reports post-execute deltas.
 	resultset.AttachCursorRUV2Tracker(crs, cc.buildCursorRUV2Tracker(ctx))
 	err = cc.writeExecuteResultWithCursor(ctx, stmt, crs)
 	return true, err
 }
 
-func (cc *clientConn) buildCursorRUV2Tracker(ctx context.Context) *resultset.CursorRUV2Tracker {
+func (*clientConn) buildCursorRUV2Tracker(ctx context.Context) *resultset.CursorRUV2Tracker {
 	ruv2Metrics := execdetails.RUV2MetricsFromContext(ctx)
 	ruDetails, _ := ctx.Value(clientutil.RUDetailsCtxKey).(*clientutil.RUDetails)
-	if ruv2Metrics == nil && ruDetails == nil {
-		return nil
-	}
-
-	var reporter resourcegroup.ConsumptionReporter
-	var resourceGroupName string
-	if dctx := cc.ctx.GetDistSQLCtx(); dctx != nil {
-		reporter = dctx.RUConsumptionReporter
-		resourceGroupName = dctx.ResourceGroupName
-	}
-	return resultset.NewCursorRUV2Tracker(reporter, resourceGroupName, ruv2Metrics, ruDetails, cc.ctx.GetSessionVars().RUV2Weights())
+	return resultset.NewCursorRUV2Tracker(ruv2Metrics, ruDetails)
 }
 
 // writeExecuteResultWithCursor will store the `ResultSet` in `stmt` and send the column info to the client. The logic is shared between
@@ -499,14 +451,10 @@ func (cc *clientConn) buildCursorRUV2Tracker(ctx context.Context) *resultset.Cur
 func (cc *clientConn) writeExecuteResultWithCursor(ctx context.Context, stmt PreparedStatement, rs resultset.CursorResultSet) (err error) {
 	stmt.StoreResultSet(rs)
 	stmt.SetCursorActive(true)
-	defer func() {
-		if err != nil {
-			// the resultSet and rowContainer have been closed in former "defer" statement.
-			stmt.StoreResultSet(nil)
-			stmt.SetCursorActive(false)
-		}
-	}()
 
+	// Both lazy and eager cursors need the current result charset.
+	cc.initResultEncoder(ctx)
+	defer cc.releaseResultEncoder()
 	if err = cc.writeColumnInfo(rs.Columns()); err != nil {
 		return err
 	}

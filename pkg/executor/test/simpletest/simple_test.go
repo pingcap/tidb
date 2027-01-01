@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -107,7 +108,7 @@ func TestStarterUsernamePolicyInSimpleExec(t *testing.T) {
 }
 
 func TestUserWithSetNames(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, _ := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test;")
 	tk.MustExec("set names gbk;")
@@ -412,10 +413,19 @@ func TestUser(t *testing.T) {
 	require.NoError(t, err)
 	tk.SetSession(sess)
 	ctx := tk.Session().(sessionctx.Context)
-	ctx.GetSessionVars().User = &auth.UserIdentity{Username: "test1", Hostname: "localhost", AuthHostname: "localhost"}
+	ctx.GetSessionVars().User = &auth.UserIdentity{Username: "test1", Hostname: "localhost", AuthUsername: "test1", AuthHostname: "localhost"}
 	tk.MustExec(alterUserSQL)
 	result = tk.MustQuery(`SELECT authentication_string FROM mysql.User WHERE User="test1" and Host="localhost"`)
 	result.Check(testkit.Rows(auth.EncodePassword("1")))
+
+	tk.MustExec(`CREATE USER 'dpauth'@'localhost' IDENTIFIED BY 'authpw', 'dplogin'@'localhost' IDENTIFIED BY 'loginpw';`)
+	ctx.GetSessionVars().User = &auth.UserIdentity{Username: "dplogin", Hostname: "localhost", AuthUsername: "dpauth", AuthHostname: "localhost"}
+	tk.MustExec(`ALTER USER USER() IDENTIFIED BY 'newauthpw';`)
+	tk.MustQuery(`SELECT authentication_string FROM mysql.User WHERE User="dpauth" and Host="localhost"`).
+		Check(testkit.Rows(auth.EncodePassword("newauthpw")))
+	tk.MustQuery(`SELECT authentication_string FROM mysql.User WHERE User="dplogin" and Host="localhost"`).
+		Check(testkit.Rows(auth.EncodePassword("loginpw")))
+
 	dropUserSQL = `DROP USER 'test1'@'localhost', 'test2'@'localhost', 'test3'@'localhost';`
 	tk.MustExec(dropUserSQL)
 
@@ -518,6 +528,46 @@ func TestUser(t *testing.T) {
 
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'india'").Check(testkit.Rows())
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'us'").Check(testkit.Rows())
+}
+
+func TestAlterUserPreservesRequire(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec(`CREATE USER 'require_user'@'%' REQUIRE SUBJECT '/C=US/O=Example/CN=TiDB' SAN 'DNS:foo'`)
+	priv := `{"ssl_type":3,"x509_subject":"/C=US/O=Example/CN=TiDB","san":"DNS:foo"}`
+	tk.MustQuery(`SELECT Priv FROM mysql.global_priv WHERE User='require_user' AND Host='%'`).Check(testkit.Rows(priv))
+
+	// ALTER USER without a REQUIRE clause must not wipe the TLS requirements.
+	tk.MustExec(`ALTER USER 'require_user'@'%' ACCOUNT LOCK`)
+	tk.MustQuery(`SELECT Priv FROM mysql.global_priv WHERE User='require_user' AND Host='%'`).Check(testkit.Rows(priv))
+	tk.MustQuery(`SELECT Account_locked FROM mysql.user WHERE User='require_user' AND Host='%'`).Check(testkit.Rows("Y"))
+	tk.MustQuery(`SHOW CREATE USER 'require_user'@'%'`).Check(testkit.Rows(
+		"CREATE USER `require_user`@`%` IDENTIFIED WITH 'mysql_native_password' AS '' REQUIRE SUBJECT '/C=US/O=Example/CN=TiDB' SAN 'DNS:foo' PASSWORD EXPIRE DEFAULT ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT"))
+
+	// A few more attribute-only ALTERs must also preserve the requirements.
+	tk.MustExec(`ALTER USER 'require_user'@'%' ACCOUNT UNLOCK`)
+	tk.MustQuery(`SELECT Priv FROM mysql.global_priv WHERE User='require_user' AND Host='%'`).Check(testkit.Rows(priv))
+	tk.MustExec(`ALTER USER 'require_user'@'%' PASSWORD EXPIRE`)
+	tk.MustQuery(`SELECT Priv FROM mysql.global_priv WHERE User='require_user' AND Host='%'`).Check(testkit.Rows(priv))
+	tk.MustExec(`ALTER USER 'require_user'@'%' COMMENT ''`)
+	tk.MustQuery(`SELECT Priv FROM mysql.global_priv WHERE User='require_user' AND Host='%'`).Check(testkit.Rows(priv))
+
+	// An explicit REQUIRE clause is still honored.
+	tk.MustExec(`ALTER USER 'require_user'@'%' REQUIRE SSL`)
+	tk.MustQuery(`SELECT Priv FROM mysql.global_priv WHERE User='require_user' AND Host='%'`).Check(testkit.Rows(`{"ssl_type":1}`))
+	// REQUIRE NONE explicitly clears the requirements.
+	tk.MustExec(`ALTER USER 'require_user'@'%' REQUIRE NONE`)
+	tk.MustQuery(`SELECT Priv FROM mysql.global_priv WHERE User='require_user' AND Host='%'`).Check(testkit.Rows(`{}`))
+
+	// A token-issuer-only REQUIRE is stored in mysql.user, not global_priv, so it
+	// must not write an (empty) global_priv row.
+	tk.MustExec(`CREATE USER 'token_only'@'%' IDENTIFIED WITH 'tidb_auth_token' REQUIRE token_issuer 'issuer-abc'`)
+	tk.MustQuery(`SELECT count(*) FROM mysql.global_priv WHERE User='token_only' AND Host='%'`).Check(testkit.Rows("0"))
+	tk.MustExec(`ALTER USER 'token_only'@'%' ACCOUNT LOCK`)
+	tk.MustQuery(`SELECT count(*) FROM mysql.global_priv WHERE User='token_only' AND Host='%'`).Check(testkit.Rows("0"))
+	tk.MustQuery(`SHOW CREATE USER 'token_only'@'%'`).Check(testkit.Rows(
+		"CREATE USER `token_only`@`%` IDENTIFIED WITH 'tidb_auth_token' AS '' REQUIRE NONE token_issuer issuer-abc PASSWORD EXPIRE DEFAULT ACCOUNT LOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT"))
 }
 
 func TestSetPwd(t *testing.T) {
@@ -673,14 +723,14 @@ func TestDropStats(t *testing.T) {
 	require.NoError(t, err)
 	tableInfo := tbl.Meta()
 	h := dom.StatsHandle()
-	h.Clear()
+	h.ClearForTest()
 	testKit.MustExec("analyze table t")
 	statsTbl := h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 	require.Equal(t, statsTbl.StatsVer, statistics.Version2)
 
 	testKit.MustExec("drop stats t")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 	require.Equal(t, statsTbl.StatsVer, statistics.Version0)
@@ -699,9 +749,9 @@ func TestDropStats(t *testing.T) {
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 
-	h.SetLease(1)
+	h.SetLeaseForTest(1)
 	testKit.MustExec("drop stats t")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl = h.GetPhysicalTableStats(tableInfo.ID, tableInfo)
 	require.False(t, statsTbl.Pseudo)
 	require.Equal(t, statsTbl.StatsVer, statistics.Version0)
@@ -715,7 +765,7 @@ func TestDropStats(t *testing.T) {
 		require.False(t, idx.IsStatsInitialized())
 		return false
 	})
-	h.SetLease(0)
+	h.SetLeaseForTest(0)
 }
 
 func TestDropStatsForMultipleTable(t *testing.T) {
@@ -735,7 +785,7 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 	tableInfo2 := tbl2.Meta()
 
 	h := dom.StatsHandle()
-	h.Clear()
+	h.ClearForTest()
 	testKit.MustExec("analyze table t1, t2")
 	statsTbl1 := h.GetPhysicalTableStats(tableInfo1.ID, tableInfo1)
 	require.False(t, statsTbl1.Pseudo)
@@ -745,7 +795,7 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 	require.Equal(t, statsTbl2.StatsVer, statistics.Version2)
 
 	testKit.MustExec("drop stats t1, t2")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl1 = h.GetPhysicalTableStats(tableInfo1.ID, tableInfo1)
 	require.False(t, statsTbl1.Pseudo)
 	require.Equal(t, statsTbl1.StatsVer, statistics.Version0)
@@ -771,9 +821,9 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 	require.False(t, statsTbl2.Pseudo)
 	require.Equal(t, statsTbl2.StatsVer, statistics.Version2)
 
-	h.SetLease(1)
+	h.SetLeaseForTest(1)
 	testKit.MustExec("drop stats t1, t2")
-	require.Nil(t, h.Update(context.Background(), is))
+	require.Nil(t, h.Cache().Update(context.Background(), is))
 	statsTbl1 = h.GetPhysicalTableStats(tableInfo1.ID, tableInfo1)
 	require.False(t, statsTbl1.Pseudo)
 	require.Equal(t, statsTbl1.StatsVer, statistics.Version0)
@@ -790,7 +840,7 @@ func TestDropStatsForMultipleTable(t *testing.T) {
 		require.False(t, col.StatsLoadedStatus.IsStatsInitialized())
 		return false
 	})
-	h.SetLease(0)
+	h.SetLeaseForTest(0)
 }
 
 func TestKillStmt(t *testing.T) {
@@ -844,6 +894,7 @@ func TestKillStmt(t *testing.T) {
 	result.Check(testkit.Rows())
 
 	tk.MustExecToErr("kill rand()", "Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
+	tk.MustGetErrCode("kill connection_id()", mysql.ErrQueryInterrupted)
 	// remote kill is tested in `tests/globalkilltest`
 }
 
@@ -886,4 +937,59 @@ func TestSelectWhereInvalidDSTTime(t *testing.T) {
 	tk.MustQuery(`show warnings`).Check(testkit.Rows("Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'",
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'",
 		"Warning 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2025 3 30 2 30 0 0}' for time zone 'Europe/Amsterdam'"))
+}
+
+func TestHashingPasswordFormatValidation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	validSalt := "01234567890123456789"
+	validDigest := strings.Repeat("a", 43)
+	validPayload := validSalt + validDigest
+	validHashes := []string{
+		"",
+		"$A$001$" + validPayload,
+		"$A$005$" + validPayload,
+		"$A$00A$" + validPayload,
+		"$A$FFF$" + validPayload,
+	}
+	invalidHashes := []string{
+		strings.Repeat("0", 70),
+		strings.Repeat("x", 58) + "$A$005$12345",
+		"$B$005$" + validPayload,
+		"$A$000$" + validPayload,
+		"$A$-01$" + validPayload,
+		"$A$+05$" + validPayload,
+		"$A$05$" + validSalt + strings.Repeat("a", 44),
+		"$A$0005$" + validSalt + strings.Repeat("a", 42),
+		"$A$005$" + strings.Repeat("s", 10) + "$" + strings.Repeat("d", 52),
+		"$A$005$short",
+		"$A$005$" + validPayload + "x",
+	}
+
+	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
+		user := fmt.Sprintf("hash_val_%s", plugin)
+		for i, h := range validHashes {
+			if i == 0 {
+				tk.MustExec(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, h))
+			} else {
+				tk.MustExec(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, h))
+			}
+			tk.MustQuery(fmt.Sprintf("SELECT authentication_string FROM mysql.user WHERE user = '%s'", user)).Check(testkit.Rows(h))
+		}
+
+		// Reset to a known valid hash and ensure malformed hashes do not overwrite it.
+		keepHash := "$A$005$" + validPayload
+		tk.MustExec(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, keepHash))
+		for i, h := range invalidHashes {
+			badUser := fmt.Sprintf("bad_%s_%d", plugin, i)
+			err := tk.ExecToErr(fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", badUser, plugin, h))
+			require.Truef(t, terror.ErrorEqual(err, exeerrors.ErrPasswordFormat), "CREATE USER plugin=%s hash=%q err=%v", plugin, h, err)
+			tk.MustQuery(fmt.Sprintf("SELECT user FROM mysql.user WHERE user = '%s'", badUser)).Check(testkit.Rows())
+
+			err = tk.ExecToErr(fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED WITH '%s' AS '%s'", user, plugin, h))
+			require.Truef(t, terror.ErrorEqual(err, exeerrors.ErrPasswordFormat), "ALTER USER plugin=%s hash=%q err=%v", plugin, h, err)
+			tk.MustQuery(fmt.Sprintf("SELECT authentication_string FROM mysql.user WHERE user = '%s'", user)).Check(testkit.Rows(keepHash))
+		}
+	}
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/types"
@@ -45,6 +46,7 @@ type HashContext struct {
 	HasNull         []bool
 	naHasNull       []bool
 	naColNullBitMap []*bitmap.ConcurrentBitmap
+	useOneIntKey    bool // Set once on the build side before starting probe workers.
 }
 
 // InitHash init HashContext
@@ -265,7 +267,8 @@ func (c *hashRowContainer) GetMatchedRowsAndPtrs(probeKey uint64, probeRow chunk
 	for ; entry != nil; entry = entry.Next {
 		innerPtrs = append(innerPtrs, entry.Ptr)
 	}
-	if len(innerPtrs) == 0 {
+	numCandidates := len(innerPtrs)
+	if numCandidates == 0 {
 		return nil, nil, err
 	}
 	matched = matched[:0]
@@ -287,7 +290,9 @@ func (c *hashRowContainer) GetMatchedRowsAndPtrs(probeKey uint64, probeRow chunk
 	}
 	c.chkBufSizeForOneProbe = 0
 
-	for i, ptr := range innerPtrs {
+	// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+	for i := range numCandidates {
+		ptr := innerPtrs[i]
 		matchedRow, c.chkBuf, err = c.rowContainer.GetRowAndAppendToChunkIfInDisk(ptr, c.chkBuf)
 		if err != nil {
 			return nil, nil, err
@@ -406,12 +411,27 @@ func (c *hashRowContainer) GetNullBucketRows(probeHCtx *HashContext, probeSideRo
 	return matched, err
 }
 
+// Same-signed integer keys have identical encodings exactly when their values match.
+func canCompareOneIntKey(build, probe []*types.FieldType) bool {
+	if len(build) != 1 || len(probe) != 1 {
+		return false
+	}
+	b, p := build[0], probe[0]
+	return mysql.IsIntegerType(b.GetType()) && mysql.IsIntegerType(p.GetType()) &&
+		mysql.HasUnsignedFlag(b.GetFlag()) == mysql.HasUnsignedFlag(p.GetFlag())
+}
+
 // matchJoinKey checks if join keys of buildRow and probeRow are logically equal.
 func (c *hashRowContainer) matchJoinKey(buildRow, probeRow chunk.Row, probeHCtx *HashContext) (ok bool, err error) {
 	if len(c.hCtx.NaKeyColIdx) > 0 {
 		return codec.EqualChunkRow(c.sc.TypeCtx(),
 			buildRow, c.hCtx.AllTypes, c.hCtx.NaKeyColIdx,
 			probeRow, probeHCtx.AllTypes, probeHCtx.NaKeyColIdx)
+	}
+	if c.hCtx.useOneIntKey {
+		bi, pi := c.hCtx.KeyColIdx[0], probeHCtx.KeyColIdx[0]
+		bn, pn := buildRow.IsNull(bi), probeRow.IsNull(pi)
+		return bn == pn && (bn || buildRow.GetInt64(bi) == probeRow.GetInt64(pi)), nil
 	}
 	return codec.EqualChunkRow(c.sc.TypeCtx(),
 		buildRow, c.hCtx.AllTypes, c.hCtx.KeyColIdx,
@@ -530,6 +550,17 @@ func (c *hashRowContainer) GetRow(ptr chunk.RowPtr) (chunk.Row, error) {
 // Len returns number of records in the hash table.
 func (c *hashRowContainer) Len() uint64 {
 	return c.hashTable.Len()
+}
+
+// hashStateRows returns rows admitted to completed lookup structures. Rows
+// sharing a key count separately; ordinary null-key rows rejected from the
+// hash table do not count, while NAAJ rows retained in its null bucket do.
+func (c *hashRowContainer) hashStateRows() uint64 {
+	rows := c.Len()
+	if c.hashNANullBucket == nil {
+		return rows
+	}
+	return rows + uint64(len(c.hashNANullBucket.entries))
 }
 
 func (c *hashRowContainer) Close() error {

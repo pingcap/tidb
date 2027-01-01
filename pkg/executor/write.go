@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/memory"
@@ -222,7 +223,7 @@ func updateRecord(
 		idxInCols := assign.Col.Index - offset
 		rawVal, err := assign.Expr.Eval(evalCtx, evalBuffer.ToRow())
 		if err == nil {
-			newData[idxInCols], err = table.CastValue(sctx, rawVal, assign.Col.ToInfo(), false, false)
+			newData[idxInCols], err = table.CastValue(sctx, rawVal, cols[idxInCols].ToInfo(), false, false)
 		}
 		evalBuffer.SetDatum(assign.Col.Index, newData[idxInCols])
 
@@ -377,6 +378,9 @@ func addUnchangedKeysForLockByRow(
 			return 0, err
 		}
 		physicalID = p.GetPhysicalID()
+	} else if pt, ok := t.(table.PhysicalTable); ok {
+		// REPLACE may have already resolved the row to a physical partition.
+		physicalID = pt.GetPhysicalID()
 	}
 	if keySet&lockRowKey > 0 {
 		unchangedRowKey := tablecodec.EncodeRowKeyWithHandle(physicalID, h)
@@ -410,6 +414,7 @@ func addUnchangedKeysForLockByRow(
 				}
 			}
 			unchangedUniqueKey, _, err := tablecodec.GenIndexKey(
+				codec.NewEncoder(t.UseNewCollate()),
 				stmtCtx.TimeZone(),
 				idx.TableMeta(),
 				meta,
@@ -449,12 +454,9 @@ func rebaseAutoRandomValue(
 	return t.Allocators(sctx.GetTableCtx()).Get(autoid.AutoRandomType).Rebase(ctx, recordID, true)
 }
 
-// resetErrDataTooLong reset ErrDataTooLong error msg.
-// types.ErrDataTooLong is produced in types.ProduceStrWithSpecifiedTp, there is no column info in there,
-// so we reset the error msg here, and wrap old err with errors.Wrap.
+// resetErrDataTooLong reports the column and row instead of the conversion lengths.
 func resetErrDataTooLong(colName string, rowIdx int, _ error) error {
-	newErr := types.ErrDataTooLong.FastGen("Data too long for column '%v' at row %v", colName, rowIdx)
-	return newErr
+	return types.ErrDataTooLong.FastGenByArgs(colName, rowIdx)
 }
 
 // checkRowForExchangePartition is only used for ExchangePartition by non-partitionTable during write only state.

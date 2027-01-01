@@ -21,13 +21,12 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics/handle"
-	"github.com/pingcap/tidb/pkg/statistics/handle/types"
+	"github.com/pingcap/tidb/pkg/statistics/handle/cache"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/stretchr/testify/require"
@@ -41,7 +40,7 @@ func withStatsLease(t *testing.T, lease time.Duration, body func()) {
 	body()
 }
 
-func withIsFullCacheFunc(t *testing.T, isFullCache func(types.StatsCache, uint64) bool, body func()) {
+func withIsFullCacheFunc(t *testing.T, isFullCache func(*cache.Cache, uint64) bool, body func()) {
 	t.Helper()
 	originalIsFullCacheFunc := handle.IsFullCacheFunc
 	handle.IsFullCacheFunc = isFullCache
@@ -53,8 +52,8 @@ func withIsFullCacheFunc(t *testing.T, isFullCache func(types.StatsCache, uint64
 
 func maxPhysicalTableID(h *handle.Handle, is infoschema.InfoSchema) int64 {
 	var maxID int64
-	for _, statsTbl := range h.StatsCache.Values() {
-		table, ok := h.TableInfoByID(is, statsTbl.PhysicalID)
+	for _, statsTbl := range h.Cache().Values() {
+		table, ok := h.Tables().TableInfoByID(is, statsTbl.PhysicalID)
 		if !ok {
 			continue
 		}
@@ -78,10 +77,17 @@ func TestLiteInitStatsWithTableIDs(t *testing.T) {
 	session.MustExec(t, se, "create table t1( id int, a int, b int, index idx(id, a));")
 	session.MustExec(t, se, "create table t2( id int, a int, b int, index idx(id, a));")
 	session.MustExec(t, se, "create table t3( id int, a int, b int, index idx(id, a));")
+	session.MustExec(t, se, "create table dropped_t( id int, a int, b int, index idx(id, a));")
+	session.MustExec(t, se, `create table partitioned_t(id int, a int, b int, index idx(id, a))
+		partition by range (id) (
+			partition p0 values less than (10),
+			partition p1 values less than (20))`)
 	session.MustExec(t, se, "insert into t1 values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5);")
 	session.MustExec(t, se, "insert into t2 values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5);")
 	session.MustExec(t, se, "insert into t3 values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5);")
-	session.MustExec(t, se, "analyze table t1, t2, t3 all columns;")
+	session.MustExec(t, se, "insert into dropped_t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5);")
+	session.MustExec(t, se, "insert into partitioned_t values (1, 1, 1), (11, 11, 11);")
+	session.MustExec(t, se, "analyze table t1, t2, t3, dropped_t, partitioned_t all columns;")
 	is := dom.InfoSchema()
 	tbl1, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t1"))
 	require.NoError(t, err)
@@ -89,6 +95,18 @@ func TestLiteInitStatsWithTableIDs(t *testing.T) {
 	require.NoError(t, err)
 	tbl3, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t3"))
 	require.NoError(t, err)
+	droppedTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("dropped_t"))
+	require.NoError(t, err)
+	partitionedTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("partitioned_t"))
+	require.NoError(t, err)
+	partitionInfo := partitionedTbl.Meta().GetPartitionInfo()
+	require.NotNil(t, partitionInfo)
+	partitionIDs := make([]int64, 0, len(partitionInfo.Definitions))
+	for _, def := range partitionInfo.Definitions {
+		partitionIDs = append(partitionIDs, def.ID)
+	}
+	session.MustExec(t, se, "drop table dropped_t")
+	droppedTableID := droppedTbl.Meta().ID
 
 	dom.Close()
 
@@ -96,32 +114,38 @@ func TestLiteInitStatsWithTableIDs(t *testing.T) {
 		dom, err = session.BootstrapSession(store)
 		require.NoError(t, err)
 		h := dom.StatsHandle()
-		_, ok := h.Get(tbl1.Meta().ID)
+		_, ok := h.Cache().Get(tbl1.Meta().ID)
 		require.False(t, ok)
-		require.NoError(t, h.InitStatsLite(context.Background(), tbl1.Meta().ID))
-		_, ok = h.Get(tbl1.Meta().ID)
+		require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema(), tbl1.Meta().ID))
+		_, ok = h.Cache().Get(tbl1.Meta().ID)
 		require.True(t, ok)
-		_, ok = h.Get(tbl2.Meta().ID)
+		_, ok = h.Cache().Get(tbl2.Meta().ID)
 		require.False(t, ok)
-		_, ok = h.Get(tbl3.Meta().ID)
+		_, ok = h.Cache().Get(tbl3.Meta().ID)
 		require.False(t, ok)
 
 		// Make sure it can be loaded multiple times.
-		require.NoError(t, h.InitStatsLite(context.Background(), tbl1.Meta().ID, tbl2.Meta().ID))
-		_, ok = h.Get(tbl1.Meta().ID)
+		require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema(), tbl1.Meta().ID, tbl2.Meta().ID))
+		_, ok = h.Cache().Get(tbl1.Meta().ID)
 		require.True(t, ok)
-		_, ok = h.Get(tbl2.Meta().ID)
+		_, ok = h.Cache().Get(tbl2.Meta().ID)
 		require.True(t, ok)
-		_, ok = h.Get(tbl3.Meta().ID)
+		_, ok = h.Cache().Get(tbl3.Meta().ID)
 		require.False(t, ok)
 
-		require.NoError(t, h.InitStatsLite(context.Background()))
-		_, ok = h.Get(tbl1.Meta().ID)
+		require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
+		_, ok = h.Cache().Get(tbl1.Meta().ID)
 		require.True(t, ok)
-		_, ok = h.Get(tbl2.Meta().ID)
+		_, ok = h.Cache().Get(tbl2.Meta().ID)
 		require.True(t, ok)
-		_, ok = h.Get(tbl3.Meta().ID)
+		_, ok = h.Cache().Get(tbl3.Meta().ID)
 		require.True(t, ok)
+		_, ok = h.Cache().Get(droppedTableID)
+		require.False(t, ok)
+		for _, partitionID := range partitionIDs {
+			_, ok = h.Cache().Get(partitionID)
+			require.True(t, ok)
+		}
 
 		dom.Close()
 	})
@@ -154,36 +178,36 @@ func TestNonLiteInitStatsWithTableIDs(t *testing.T) {
 		require.NoError(t, err)
 		is = dom.InfoSchema()
 		h := dom.StatsHandle()
-		_, ok := h.Get(tbl1.Meta().ID)
+		_, ok := h.Cache().Get(tbl1.Meta().ID)
 		require.False(t, ok)
 		require.NoError(t, h.InitStats(context.Background(), is, tbl1.Meta().ID))
-		stats1, ok := h.Get(tbl1.Meta().ID)
+		stats1, ok := h.Cache().Get(tbl1.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats1.GetIdx(1).IsFullLoad())
-		_, ok = h.Get(tbl2.Meta().ID)
+		_, ok = h.Cache().Get(tbl2.Meta().ID)
 		require.False(t, ok)
-		_, ok = h.Get(tbl3.Meta().ID)
+		_, ok = h.Cache().Get(tbl3.Meta().ID)
 		require.False(t, ok)
 
 		// Make sure it can be loaded multiple times.
 		require.NoError(t, h.InitStats(context.Background(), is, tbl1.Meta().ID, tbl2.Meta().ID))
-		stats1, ok = h.Get(tbl1.Meta().ID)
+		stats1, ok = h.Cache().Get(tbl1.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats1.GetIdx(1).IsFullLoad())
-		stats2, ok := h.Get(tbl2.Meta().ID)
+		stats2, ok := h.Cache().Get(tbl2.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats2.GetIdx(1).IsFullLoad())
-		_, ok = h.Get(tbl3.Meta().ID)
+		_, ok = h.Cache().Get(tbl3.Meta().ID)
 		require.False(t, ok)
 
 		require.NoError(t, h.InitStats(context.Background(), is))
-		stats1, ok = h.Get(tbl1.Meta().ID)
+		stats1, ok = h.Cache().Get(tbl1.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats1.GetIdx(1).IsFullLoad())
-		stats2, ok = h.Get(tbl2.Meta().ID)
+		stats2, ok = h.Cache().Get(tbl2.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats2.GetIdx(1).IsFullLoad())
-		stats3, ok := h.Get(tbl3.Meta().ID)
+		stats3, ok := h.Cache().Get(tbl3.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats3.GetIdx(1).IsFullLoad())
 
@@ -197,7 +221,7 @@ func TestConcurrentlyInitStatsWithMemoryLimit(t *testing.T) {
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.Performance.LiteInitStats = false
 	})
-	withIsFullCacheFunc(t, func(cache types.StatsCache, total uint64) bool {
+	withIsFullCacheFunc(t, func(cache *cache.Cache, total uint64) bool {
 		return true
 	}, func() {
 		testConcurrentlyInitStats(t)
@@ -210,7 +234,7 @@ func TestConcurrentlyInitStatsWithoutMemoryLimit(t *testing.T) {
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.Performance.LiteInitStats = false
 	})
-	withIsFullCacheFunc(t, func(cache types.StatsCache, total uint64) bool {
+	withIsFullCacheFunc(t, func(cache *cache.Cache, total uint64) bool {
 		return false
 	}, func() {
 		testConcurrentlyInitStats(t)
@@ -232,13 +256,13 @@ func testConcurrentlyInitStats(t *testing.T) {
 	}
 	h := dom.StatsHandle()
 	is := dom.InfoSchema()
-	h.Clear()
-	require.Equal(t, h.MemConsumed(), int64(0))
+	h.ClearForTest()
+	require.Equal(t, h.Cache().MemConsumed(), int64(0))
 	require.NoError(t, h.InitStats(context.Background(), is))
 	for i := 1; i < 10; i++ {
 		tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(fmt.Sprintf("t%v", i)))
 		require.NoError(t, err)
-		stats, ok := h.StatsCache.Get(tbl.Meta().ID)
+		stats, ok := h.Cache().Get(tbl.Meta().ID)
 		require.True(t, ok)
 		for _, col := range stats.GetColSlice() {
 			require.True(t, col.IsAllEvicted())
@@ -257,21 +281,17 @@ func testConcurrentlyInitStats(t *testing.T) {
 	for i := 1; i < 10; i++ {
 		tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(fmt.Sprintf("t%v", i)))
 		require.NoError(t, err)
-		stats, ok := h.StatsCache.Get(tbl.Meta().ID)
+		stats, ok := h.Cache().Get(tbl.Meta().ID)
 		require.True(t, ok)
 		for _, col := range stats.GetColSlice() {
 			require.True(t, col.IsFullLoad())
 			require.False(t, col.IsAllEvicted())
 		}
 	}
+	lastTable, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t9"))
+	require.NoError(t, err)
 	maxID := maxPhysicalTableID(h, is)
-	if kerneltype.IsClassic() {
-		require.Equal(t, int64(132), maxID)
-	} else {
-		// In next-gen, the table ID is different from classic because the system table IDs and the regular table IDs are different,
-		// so the next-gen table ID will be ahead of the classic table ID.
-		require.Equal(t, int64(23), maxID)
-	}
+	require.Equal(t, lastTable.Meta().ID, maxID)
 }
 
 func TestDropTableBeforeConcurrentlyInitStats(t *testing.T) {
@@ -296,17 +316,49 @@ func testDropTableBeforeInitStats(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test;")
-	tk.MustExec("create table t( id int, a int, b int, index idx(id, a));")
-	tk.MustExec("insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5);")
-	tk.MustExec("insert into t select * from t where id<>2;")
-	tk.MustExec("insert into t select * from t where id<>2;")
-	tk.MustExec("insert into t select * from t where id<>2;")
-	tk.MustExec("insert into t select * from t where id<>2;")
-	tk.MustExec("analyze table t all columns;")
-	tk.MustExec("drop table t")
-	h := dom.StatsHandle()
+	tk.MustExec("create table dropped_t( id int, a int, b int, index idx(id, a));")
+	tk.MustExec("create table kept_t( id int, a int, b int, index idx(id, a));")
+	tk.MustExec(`create table partitioned_t(id int, a int, b int, index idx(id, a))
+		partition by range (id) (
+			partition p0 values less than (10),
+			partition p1 values less than (20))`)
+	tk.MustExec("insert into dropped_t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5);")
+	tk.MustExec("insert into dropped_t select * from dropped_t where id<>2;")
+	tk.MustExec("insert into dropped_t select * from dropped_t where id<>2;")
+	tk.MustExec("insert into dropped_t select * from dropped_t where id<>2;")
+	tk.MustExec("insert into dropped_t select * from dropped_t where id<>2;")
+	tk.MustExec("insert into kept_t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5);")
+	tk.MustExec("insert into partitioned_t values (1, 1, 1), (11, 11, 11);")
+	tk.MustExec("analyze table dropped_t, kept_t, partitioned_t all columns;")
 	is := dom.InfoSchema()
+	droppedTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("dropped_t"))
+	require.NoError(t, err)
+	keptTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("kept_t"))
+	require.NoError(t, err)
+	partitionedTbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("partitioned_t"))
+	require.NoError(t, err)
+	partitionInfo := partitionedTbl.Meta().GetPartitionInfo()
+	require.NotNil(t, partitionInfo)
+	partitionIDs := make([]int64, 0, len(partitionInfo.Definitions))
+	for _, def := range partitionInfo.Definitions {
+		partitionIDs = append(partitionIDs, def.ID)
+	}
+	droppedTableID := droppedTbl.Meta().ID
+	keptTableID := keptTbl.Meta().ID
+	tk.MustExec("drop table dropped_t")
+	tk.MustQuery(fmt.Sprintf("select count(*) from mysql.stats_meta where table_id = %d", droppedTableID)).Check(testkit.Rows("1"))
+	h := dom.StatsHandle()
+	h.ClearForTest()
+	is = dom.InfoSchema()
 	require.NoError(t, h.InitStats(context.Background(), is))
+	_, ok := h.Cache().Get(droppedTableID)
+	require.False(t, ok)
+	_, ok = h.Cache().Get(keptTableID)
+	require.True(t, ok)
+	for _, partitionID := range partitionIDs {
+		_, ok = h.Cache().Get(partitionID)
+		require.True(t, ok)
+	}
 }
 
 func TestSkipStatsInitWithSkipInitStats(t *testing.T) {
@@ -334,7 +386,7 @@ func TestSkipStatsInitWithSkipInitStats(t *testing.T) {
 		is := dom.InfoSchema()
 		tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 		require.NoError(t, err)
-		_, ok := h.StatsCache.Get(tbl.Meta().ID)
+		_, ok := h.Cache().Get(tbl.Meta().ID)
 		require.False(t, ok)
 		dom.Close()
 	})
@@ -367,16 +419,16 @@ func TestNonLiteInitStatsAndCheckTheLastTableStats(t *testing.T) {
 		require.NoError(t, err)
 		is = dom.InfoSchema()
 		h := dom.StatsHandle()
-		_, ok := h.Get(tbl1.Meta().ID)
+		_, ok := h.Cache().Get(tbl1.Meta().ID)
 		require.False(t, ok)
 		require.NoError(t, h.InitStats(context.Background(), is))
-		stats1, ok := h.Get(tbl1.Meta().ID)
+		stats1, ok := h.Cache().Get(tbl1.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats1.GetIdx(1).IsFullLoad())
-		stats2, ok := h.Get(tbl2.Meta().ID)
+		stats2, ok := h.Cache().Get(tbl2.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats2.GetIdx(1).IsFullLoad())
-		stats3, ok := h.Get(tbl3.Meta().ID)
+		stats3, ok := h.Cache().Get(tbl3.Meta().ID)
 		require.True(t, ok)
 		require.True(t, stats3.GetIdx(1).IsFullLoad())
 

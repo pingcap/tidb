@@ -73,8 +73,11 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 	case model.ActionCreateSchema:
 		return nil, applyCreateSchema(b, m, diff)
 	case model.ActionDropSchema:
-		return applyDropSchema(b, diff), nil
+		return applyDropSchema(b, diff)
 	case model.ActionRecoverSchema:
+		if err := refreshMaskingPoliciesForTableIDs(b); err != nil {
+			return nil, err
+		}
 		return applyRecoverSchema(b, m, diff)
 	case model.ActionModifySchemaCharsetAndCollate:
 		return nil, applyModifySchemaCharsetAndCollate(b, m, diff)
@@ -92,12 +95,18 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 		return nil, applyCreateOrAlterResourceGroup(b, m, diff)
 	case model.ActionDropResourceGroup:
 		return applyDropResourceGroup(b, m, diff), nil
+	case model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup:
+		return nil, applyAffinityTableGroup(b, m, diff)
 	case model.ActionCreateMaskingPolicy, model.ActionAlterMaskingPolicy, model.ActionDropMaskingPolicy:
 		return applyMaskingPolicyChange(b, m, diff)
 	case model.ActionTruncateTablePartition, model.ActionTruncateTable:
 		return applyTruncateTableOrPartition(b, m, diff)
-	case model.ActionDropTable, model.ActionDropTablePartition:
+	case model.ActionDropTable, model.ActionDropTablePartition,
+		model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
+		model.ActionDropMaterializedViewShadow:
 		return applyDropTableOrPartition(b, m, diff)
+	case model.ActionMViewRefreshOutOfPlaceCutover:
+		return applyMViewRefreshOutOfPlaceCutover(b, m, diff)
 	case model.ActionRecoverTable:
 		return applyRecoverTable(b, m, diff)
 	case model.ActionCreateTables:
@@ -111,6 +120,8 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 		return []int64{-1}, nil
 	case model.ActionRefreshMeta:
 		return applyRefreshMeta(b, m, diff)
+	case model.ActionModifySchemaReadOnly:
+		return nil, applyModifySchemaReadOnly(b, m, diff)
 	default:
 		return applyDefaultAction(b, m, diff)
 	}
@@ -118,6 +129,65 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 
 func (b *Builder) applyCreateTables(m meta.Reader, diff *model.SchemaDiff) ([]int64, error) {
 	return b.applyAffectedOpts(m, make([]int64, 0, len(diff.AffectedOpts)), diff, model.ActionCreateTable)
+}
+
+func applyMViewRefreshOutOfPlaceCutover(b *Builder, m meta.Reader, diff *model.SchemaDiff) ([]int64, error) {
+	if b.enableV2 {
+		dbInfo, ok := b.infoschemaV2.SchemaByID(diff.SchemaID)
+		if !ok {
+			return nil, ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("(Schema ID %d)", diff.SchemaID))
+		}
+		oldTableID, newTableID := diff.OldTableID, diff.TableID
+		b.updateBundleForTableUpdate(diff, newTableID, oldTableID)
+
+		tblIDs := make([]int64, 0, 2)
+		if tableIDIsValid(oldTableID) {
+			tblIDs = applyDropTable(b, diff, dbInfo, oldTableID, tblIDs)
+		}
+		// The shadow table already exists when the cutover diff is applied. Drop
+		// its old name/index before recreating it with the MV metadata written by
+		// the cutover worker; otherwise InfoSchema v2 retains the shadow name.
+		if tableIDIsValid(newTableID) && newTableID != oldTableID {
+			tblIDs = applyDropTable(b, diff, dbInfo, newTableID, tblIDs)
+		}
+		if tableIDIsValid(newTableID) {
+			allocs, _ := allocByID(b, newTableID)
+			var err error
+			tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, allocs, diff.Type, tblIDs, diff.Version)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+		}
+		return b.applyAffectedOpts(m, tblIDs, diff, diff.Type)
+	}
+
+	roDBInfo, ok := b.infoSchema.SchemaByID(diff.SchemaID)
+	if !ok {
+		return nil, ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("(Schema ID %d)", diff.SchemaID))
+	}
+	dbInfo := b.getSchemaAndCopyIfNecessary(roDBInfo.Name.L)
+	oldTableID, newTableID := diff.OldTableID, diff.TableID
+	b.updateBundleForTableUpdate(diff, newTableID, oldTableID)
+	b.copySortedTables(oldTableID, newTableID)
+	tblIDs := make([]int64, 0, 2)
+	if tableIDIsValid(oldTableID) {
+		tblIDs = applyDropTable(b, diff, dbInfo, oldTableID, tblIDs)
+	}
+	if tableIDIsValid(newTableID) && newTableID != oldTableID {
+		tblIDs = applyDropTable(b, diff, dbInfo, newTableID, tblIDs)
+	}
+	var allocs autoid.Allocators
+	if tableIDIsValid(newTableID) {
+		if oldAllocs, ok := allocByID(b, newTableID); ok {
+			allocs = oldAllocs
+		}
+		var err error
+		tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, allocs, diff.Type, tblIDs, diff.Version)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
+	return b.applyAffectedOpts(m, tblIDs, diff, diff.Type)
 }
 
 // equalPlacementPolicy compares two placement policy references for equality
@@ -166,7 +236,7 @@ func applyRefreshMeta(b *Builder, m meta.Reader, diff *model.SchemaDiff) ([]int6
 				OldTableID:    oldTableID,
 				IsRefreshMeta: true,
 			}
-			return applyDropSchema(b, schemaDiff), nil
+			return applyDropSchema(b, schemaDiff)
 		}
 
 		// Schema exists in kv but not in infoschema, create it to infoschema
@@ -187,7 +257,13 @@ func applyRefreshMeta(b *Builder, m meta.Reader, diff *model.SchemaDiff) ([]int6
 
 			needsCharsetUpdate := currentSchema.Charset != dbInfo.Charset || currentSchema.Collate != dbInfo.Collate
 			needsPlacementUpdate := !equalPlacementPolicy(currentSchema.PlacementPolicyRef, dbInfo.PlacementPolicyRef)
+			needsReadOnlyUpdate := currentSchema.ReadOnly != dbInfo.ReadOnly
 
+			if needsReadOnlyUpdate {
+				if err := applyModifySchemaReadOnly(b, m, diff); err != nil {
+					return nil, errors.Trace(err)
+				}
+			}
 			if needsCharsetUpdate {
 				charsetDiff := &model.SchemaDiff{
 					Version:       diff.Version,
@@ -290,8 +366,39 @@ func applyDropTableOrPartition(b *Builder, m meta.Reader, diff *model.SchemaDiff
 
 	// bundle ops
 	b.markTableBundleShouldUpdate(diff.TableID)
+	if diff.Type == model.ActionDropTable || diff.Type == model.ActionDropTablePartition {
+		for _, opt := range diff.AffectedOpts {
+			b.deleteBundle(b.infoSchema, opt.OldTableID)
+		}
+		return tblIDs, nil
+	}
+
+	// Materialized view drops update related table metadata in the same DDL
+	// transaction. These entries must be reloaded rather than treated as bundle
+	// IDs like the legacy DROP TABLE path does.
 	for _, opt := range diff.AffectedOpts {
-		b.deleteBundle(b.infoSchema, opt.OldTableID)
+		if opt.SchemaID == 0 && opt.OldSchemaID == 0 {
+			b.deleteBundle(b.infoSchema, opt.OldTableID)
+			continue
+		}
+		// Use a non-drop action type so that applyTableUpdate reloads the related
+		// table metadata from the same transaction instead of removing the table.
+		// ActionModifyTableComment is intentionally used here because this is a
+		// metadata reload.
+		reloadDiff := &model.SchemaDiff{
+			Type:        model.ActionModifyTableComment,
+			Version:     diff.Version,
+			SchemaID:    opt.SchemaID,
+			TableID:     opt.TableID,
+			OldSchemaID: opt.OldSchemaID,
+			OldTableID:  opt.OldTableID,
+		}
+		affectedIDs, err := applyTableUpdate(b, m, reloadDiff)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		tblIDs = append(tblIDs, affectedIDs...)
+		b.markTableBundleShouldUpdate(opt.TableID)
 	}
 	return tblIDs, nil
 }
@@ -408,8 +515,15 @@ func applyRecoverTable(b *Builder, m meta.Reader, diff *model.SchemaDiff) ([]int
 	return tblIDs, nil
 }
 
-func applyMaskingPolicyChange(b *Builder, _ meta.Reader, _ *model.SchemaDiff) ([]int64, error) {
-	b.infoSchema.resetMaskingPolicyCache()
+func applyMaskingPolicyChange(b *Builder, m meta.Reader, diff *model.SchemaDiff) ([]int64, error) {
+	// Reset the loaded flag to trigger a full reload on next access.
+	// This is the simplest and most reliable approach since masking policies are typically small in number.
+	// We need to hold the lock to ensure consistency when resetting these fields.
+	b.infoSchema.maskingPolicyMutex.Lock()
+	b.infoSchema.maskingPoliciesLoaded = false
+	b.infoSchema.maskingPolicyTableColumnMap = make(map[int64]map[int64]*model.MaskingPolicyInfo)
+	b.infoSchema.maskingPoliciesLoad = nil
+	b.infoSchema.maskingPolicyMutex.Unlock()
 	return nil, nil
 }
 
@@ -481,7 +595,7 @@ func (b *Builder) getTableIDs(m meta.Reader, diff *model.SchemaDiff) (oldTableID
 	switch diff.Type {
 	case model.ActionCreateSequence, model.ActionRecoverTable:
 		newTableID = diff.TableID
-	case model.ActionCreateTable:
+	case model.ActionCreateTable, model.ActionCreateMaterializedView, model.ActionCreateMaterializedViewLog, model.ActionCreateMaterializedViewShadow:
 		// WARN: when support create table with foreign key in https://github.com/pingcap/tidb/pull/37148,
 		// create table with foreign key requires a multi-step state change(none -> write-only -> public),
 		// when the table's state changes from write-only to public, infoSchema need to drop the old table
@@ -493,7 +607,9 @@ func (b *Builder) getTableIDs(m meta.Reader, diff *model.SchemaDiff) (oldTableID
 		// Since the cluster-index feature also has similar problem, we chose to prevent DDL execution during the upgrade process to avoid this issue.
 		oldTableID = diff.OldTableID
 		newTableID = diff.TableID
-	case model.ActionDropTable, model.ActionDropView, model.ActionDropSequence:
+	case model.ActionDropTable, model.ActionDropView, model.ActionDropSequence,
+		model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
+		model.ActionDropMaterializedViewShadow:
 		oldTableID = diff.TableID
 		// directly return if this action is initiated by refreshMeta DDL (only used by BR). In the BR case, we don't
 		// care about ON DELETE/UPDATE CASCADE so doesn't need to go through the below logic. The most important
@@ -515,7 +631,7 @@ func (b *Builder) getTableIDs(m meta.Reader, diff *model.SchemaDiff) (oldTableID
 		}
 	case model.ActionTruncateTable, model.ActionCreateView,
 		model.ActionExchangeTablePartition, model.ActionAlterTablePartitioning,
-		model.ActionRemovePartitioning:
+		model.ActionRemovePartitioning, model.ActionMViewRefreshOutOfPlaceCutover:
 		oldTableID = diff.OldTableID
 		newTableID = diff.TableID
 	default:
@@ -528,9 +644,21 @@ func (b *Builder) getTableIDs(m meta.Reader, diff *model.SchemaDiff) (oldTableID
 func (b *Builder) updateBundleForTableUpdate(diff *model.SchemaDiff, newTableID, oldTableID int64) {
 	// handle placement rule cache
 	switch diff.Type {
-	case model.ActionCreateTable, model.ActionAddTablePartition:
+	case model.ActionCreateTable, model.ActionCreateMaterializedViewLog, model.ActionCreateMaterializedViewShadow, model.ActionAddTablePartition:
 		b.markTableBundleShouldUpdate(newTableID)
-	case model.ActionDropTable:
+	case model.ActionCreateMaterializedView:
+		if tableIDIsValid(newTableID) {
+			b.markTableBundleShouldUpdate(newTableID)
+		} else if tableIDIsValid(oldTableID) {
+			b.deleteBundle(b.infoSchema, oldTableID)
+		}
+	case model.ActionMViewRefreshOutOfPlaceCutover:
+		if tableIDIsValid(oldTableID) && oldTableID != newTableID {
+			b.deleteBundle(b.infoSchema, oldTableID)
+		}
+		b.markTableBundleShouldUpdate(newTableID)
+	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
+		model.ActionDropMaterializedViewShadow:
 		b.deleteBundle(b.infoSchema, oldTableID)
 	case model.ActionTruncateTable:
 		b.deleteBundle(b.infoSchema, oldTableID)
@@ -615,7 +743,7 @@ func (b *Builder) applyTableUpdate(m meta.Reader, diff *model.SchemaDiff) ([]int
 			return nil, errors.Trace(err)
 		}
 	}
-	if needRefreshMaskingPoliciesForTableDiff(diff.Type) {
+	if needRefreshMaskingPoliciesForTableDiff(diff) {
 		if err := refreshMaskingPoliciesForTableIDs(b, oldTableID, newTableID); err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -623,64 +751,61 @@ func (b *Builder) applyTableUpdate(m meta.Reader, diff *model.SchemaDiff) ([]int
 	return tblIDs, nil
 }
 
-func needRefreshMaskingPoliciesForTableDiff(tp model.ActionType) bool {
-	switch tp {
-	case model.ActionCreateMaskingPolicy,
-		model.ActionAlterMaskingPolicy,
-		model.ActionDropMaskingPolicy,
-		model.ActionDropTable,
-		model.ActionDropColumn,
-		model.ActionModifyColumn,
-		model.ActionRenameTable,
-		model.ActionRenameTables:
+func needRefreshMaskingPoliciesForTableDiff(diff *model.SchemaDiff) bool {
+	if maskingPolicyTableAction(diff.Type) {
 		return true
-	default:
-		return false
 	}
+	for _, tp := range diff.SubActionTypes {
+		if maskingPolicyTableAction(tp) {
+			return true
+		}
+	}
+	return false
 }
 
-func refreshMaskingPoliciesForTableIDs(b *Builder, _ ...int64) error {
-	b.infoSchema.resetMaskingPolicyCache()
+func refreshMaskingPoliciesForTableIDs(b *Builder, tableIDs ...int64) error {
+	// Reset the loaded flag and clear the map to trigger a full reload on next access.
+	// This is the simplest and most reliable approach since masking policies are typically small in number.
+	b.infoSchema.maskingPoliciesLoaded = false
+	b.infoSchema.maskingPolicyTableColumnMap = make(map[int64]map[int64]*model.MaskingPolicyInfo)
 	return nil
 }
 
-// getKeptAllocators get allocators that is not changed by the DDL.
+// getKeptAllocators returns cached allocators that are not invalidated by diff's DDL action(s).
 func getKeptAllocators(diff *model.SchemaDiff, oldAllocs autoid.Allocators) autoid.Allocators {
 	var autoIDChanged, autoRandomChanged bool
-	switch diff.Type {
-	case model.ActionRebaseAutoID, model.ActionModifyTableAutoIDCache:
-		autoIDChanged = true
-	case model.ActionRebaseAutoRandomBase:
-		autoRandomChanged = true
-	case model.ActionMultiSchemaChange:
-		for _, t := range diff.SubActionTypes {
-			switch t {
-			case model.ActionRebaseAutoID, model.ActionModifyTableAutoIDCache:
-				autoIDChanged = true
-			case model.ActionRebaseAutoRandomBase:
-				autoRandomChanged = true
-			}
+	markChanged := func(tp model.ActionType) {
+		switch tp {
+		case model.ActionRebaseAutoID:
+			autoIDChanged = true
+		case model.ActionRebaseAutoRandomBase:
+			autoRandomChanged = true
+		case model.ActionModifyTableAutoIDCache:
+			// AutoIDCache applies to rowid/auto_increment as well as auto_random allocators.
+			autoIDChanged = true
+			autoRandomChanged = true
 		}
 	}
-	var newAllocs autoid.Allocators
-	switch {
-	case autoIDChanged:
-		// Only drop auto-increment allocator.
-		newAllocs = oldAllocs.Filter(func(a autoid.Allocator) bool {
-			tp := a.GetType()
-			return tp != autoid.RowIDAllocType && tp != autoid.AutoIncrementType
-		})
-	case autoRandomChanged:
-		// Only drop auto-random allocator.
-		newAllocs = oldAllocs.Filter(func(a autoid.Allocator) bool {
-			tp := a.GetType()
-			return tp != autoid.AutoRandomType
-		})
-	default:
-		// Keep all allocators.
-		newAllocs = oldAllocs
+	if diff.Type == model.ActionMultiSchemaChange {
+		for _, t := range diff.SubActionTypes {
+			markChanged(t)
+		}
+	} else {
+		markChanged(diff.Type)
 	}
-	return newAllocs
+	if !autoIDChanged && !autoRandomChanged {
+		return oldAllocs
+	}
+	return oldAllocs.Filter(func(a autoid.Allocator) bool {
+		switch a.GetType() {
+		case autoid.RowIDAllocType, autoid.AutoIncrementType:
+			return !autoIDChanged
+		case autoid.AutoRandomType:
+			return !autoRandomChanged
+		default:
+			return true
+		}
+	})
 }
 
 func appendAffectedIDs(affected []int64, tblInfo *model.TableInfo) []int64 {
@@ -786,6 +911,25 @@ func (b *Builder) applyRecoverSchema(m meta.Reader, diff *model.SchemaDiff) ([]i
 	return applyCreateTables(b, m, diff)
 }
 
+func (b *Builder) applyModifySchemaReadOnly(m meta.Reader, diff *model.SchemaDiff) error {
+	di, err := m.GetDatabase(diff.SchemaID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if di == nil {
+		// This should never happen.
+		return ErrDatabaseNotExists.GenWithStackByArgs(
+			fmt.Sprintf("(Schema ID %d)", diff.SchemaID),
+		)
+	}
+	if _, ok := b.infoSchema.SchemaByID(diff.SchemaID); !ok {
+		return ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("(Schema ID %d)", diff.SchemaID))
+	}
+	newDbInfo := b.getSchemaAndCopyIfNecessary(di.Name.L)
+	newDbInfo.ReadOnly = di.ReadOnly
+	return nil
+}
+
 // copySortedTables copies sortedTables for old table and new table for later modification.
 func (b *Builder) copySortedTables(oldTableID, newTableID int64) {
 	if tableIDIsValid(oldTableID) {
@@ -801,38 +945,6 @@ func (b *Builder) copySortedTablesBucket(bucketIdx int) {
 	newSortedTables := make(sortedTables, len(oldSortedTables))
 	copy(newSortedTables, oldSortedTables)
 	b.infoSchema.sortedTablesBuckets[bucketIdx] = newSortedTables
-}
-
-func (b *Builder) buildAllocsForCreateTable(tp model.ActionType, dbInfo *model.DBInfo, tblInfo *model.TableInfo, allocs autoid.Allocators) autoid.Allocators {
-	if len(allocs.Allocs) != 0 {
-		tblVer := autoid.AllocOptionTableInfoVersion(tblInfo.Version)
-		switch tp {
-		case model.ActionRebaseAutoID, model.ActionModifyTableAutoIDCache:
-			idCacheOpt := autoid.CustomAutoIncCacheOption(tblInfo.AutoIDCache)
-			// If the allocator type might be AutoIncrementType, create both AutoIncrementType
-			// and RowIDAllocType allocator for it. Because auto id and row id could share the same allocator.
-			// Allocate auto id may route to allocate row id, if row id allocator is nil, the program panic!
-			for _, tp := range [2]autoid.AllocatorType{autoid.AutoIncrementType, autoid.RowIDAllocType} {
-				newAlloc := autoid.NewAllocator(b.Requirement, dbInfo.ID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), tp, tblVer, idCacheOpt)
-				allocs = allocs.Append(newAlloc)
-			}
-		case model.ActionRebaseAutoRandomBase:
-			newAlloc := autoid.NewAllocator(b.Requirement, dbInfo.ID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), autoid.AutoRandomType, tblVer)
-			allocs = allocs.Append(newAlloc)
-		case model.ActionModifyColumn:
-			// Change column attribute from auto_increment to auto_random.
-			if tblInfo.ContainsAutoRandomBits() && allocs.Get(autoid.AutoRandomType) == nil {
-				// Remove auto_increment allocator.
-				allocs = allocs.Filter(func(a autoid.Allocator) bool {
-					return a.GetType() != autoid.AutoIncrementType && a.GetType() != autoid.RowIDAllocType
-				})
-				newAlloc := autoid.NewAllocator(b.Requirement, dbInfo.ID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), autoid.AutoRandomType, tblVer)
-				allocs = allocs.Append(newAlloc)
-			}
-		}
-		return allocs
-	}
-	return autoid.NewAllocatorsFromTblInfo(b.Requirement, dbInfo.ID, tblInfo)
 }
 
 func applyCreateTable(b *Builder, m meta.Reader, dbInfo *model.DBInfo, tableID int64, allocs autoid.Allocators, tp model.ActionType, affected []int64, schemaVersion int64) ([]int64, error) {
@@ -872,7 +984,7 @@ func applyCreateTable(b *Builder, m meta.Reader, dbInfo *model.DBInfo, tableID i
 			return nil, errors.Trace(err)
 		}
 	}
-	allocs = b.buildAllocsForCreateTable(tp, dbInfo, tblInfo, allocs)
+	allocs = autoid.ReconcileAllocators(b.Requirement, dbInfo.ID, tblInfo, allocs)
 
 	tbl, err := tableFromMeta(allocs, b.factory, tblInfo)
 	if err != nil {
@@ -1002,11 +1114,14 @@ func (b *Builder) deleteReferredForeignKeys(dbInfo *model.DBInfo, tableID int64)
 
 // Build builds and returns the built infoschema.
 func (b *Builder) Build(schemaTS uint64) InfoSchema {
+	b.infoSchema.maskingPolicySnapshotTS = schemaTS
 	if b.enableV2 {
 		b.infoschemaV2.ts = schemaTS
+		b.infoschemaV2.infoSchema.ts = schemaTS
 		updateInfoSchemaBundles(b)
 		return &b.infoschemaV2
 	}
+	b.infoSchema.ts = schemaTS
 	updateInfoSchemaBundles(b)
 	return b.infoSchema
 }
@@ -1022,25 +1137,33 @@ func (b *Builder) InitWithOldInfoSchema(oldSchema InfoSchema) error {
 
 	if schemaV2, ok := oldSchema.(*infoschemaV2); ok {
 		b.infoschemaV2.ts = schemaV2.ts
+		// Ensure the embedded infoSchema.ts is set even if the old v2 schema
+		// was built before the ts field was added to infoSchema.
+		if schemaV2.ts > 0 && schemaV2.infoSchema.ts == 0 {
+			schemaV2.infoSchema.ts = schemaV2.ts
+		}
 	}
 	oldIS := oldSchema.base()
 	b.initBundleInfoBuilder()
+	b.infoSchema.ts = oldIS.ts
 	b.infoSchema.schemaMetaVersion = oldIS.schemaMetaVersion
 	b.infoSchema.schemaMap = maps.Clone(oldIS.schemaMap)
 	b.infoSchema.schemaID2Name = maps.Clone(oldIS.schemaID2Name)
 	b.infoSchema.ruleBundleMap = maps.Clone(oldIS.ruleBundleMap)
 	b.infoSchema.policyMap = oldIS.ClonePlacementPolicies()
 	b.infoSchema.resourceGroupMap = oldIS.CloneResourceGroups()
+	b.infoSchema.affinityTableGroupMap = maps.Clone(oldIS.affinityTableGroupMap)
 	oldIS.maskingPolicyMutex.RLock()
 	b.infoSchema.maskingPolicyTableColumnMap = make(map[int64]map[int64]*model.MaskingPolicyInfo, len(oldIS.maskingPolicyTableColumnMap))
 	for tableID, colMap := range oldIS.maskingPolicyTableColumnMap {
 		b.infoSchema.maskingPolicyTableColumnMap[tableID] = maps.Clone(colMap)
 	}
 	b.infoSchema.maskingPoliciesLoaded = oldIS.maskingPoliciesLoaded
-	if oldIS.maskingPoliciesLoadCh != nil {
+	b.infoSchema.maskingPolicySnapshotTS = oldIS.maskingPolicySnapshotTS
+	if oldIS.maskingPoliciesLoad != nil {
 		b.infoSchema.maskingPoliciesLoaded = false
 	}
-	b.infoSchema.maskingPoliciesLoadCh = nil
+	b.infoSchema.maskingPoliciesLoad = nil
 	oldIS.maskingPolicyMutex.RUnlock()
 	b.infoSchema.temporaryTableIDs = maps.Clone(oldIS.temporaryTableIDs)
 	b.infoSchema.referredForeignKeyMap = maps.Clone(oldIS.referredForeignKeyMap)
@@ -1074,7 +1197,15 @@ func (b *Builder) initVirtualTables(schemaVersion int64) error {
 	}
 	// Initialize virtual tables.
 	for _, driver := range drivers {
-		err := b.createSchemaTablesForDB(driver.DBInfo, driver.TableFromMeta, schemaVersion)
+		dbInfo := driver.DBInfo
+		if dbInfo.ID == autoid.InformationSchemaDBID && !config.GetGlobalConfig().EnableStorageClass {
+			// Filter after startup configuration is loaded, without changing the shared driver.
+			dbInfo = dbInfo.Copy()
+			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, func(tbl *model.TableInfo) bool {
+				return tbl.Name.O == TableStorageClassTransitions
+			})
+		}
+		err := b.createSchemaTablesForDB(dbInfo, driver.TableFromMeta, schemaVersion)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -1184,6 +1315,7 @@ func (b *Builder) createSchemaTablesForDB(di *model.DBInfo, tableFromMeta tableF
 	}
 	// Add the rest name to ID mappings.
 	if b.enableV2 {
+		b.infoData.writeMu.Lock()
 		for name, id := range di.TableName2ID {
 			item := tableItem{
 				dbName:        di.Name,
@@ -1195,6 +1327,7 @@ func (b *Builder) createSchemaTablesForDB(di *model.DBInfo, tableFromMeta tableF
 			btreeSet(&b.infoData.byID, &item)
 			btreeSet(&b.infoData.byName, &item)
 		}
+		b.infoData.writeMu.Unlock()
 	}
 	b.addDB(schemaVersion, di, schTbls)
 
@@ -1263,10 +1396,53 @@ func (b *Builder) WithStore(s kv.Storage) *Builder {
 	return b
 }
 
+// WithAffinityTableGroups sets the affinity table groups of a full load. Call it
+// before InitWithDBInfos.
+func (b *Builder) WithAffinityTableGroups(groups []*model.AffinityTableGroupInfo) *Builder {
+	for _, group := range groups {
+		b.infoSchema.affinityTableGroupMap[group.Name.L] = group
+	}
+	return b
+}
+
 // WithCrossKS marks whether this builder is used to build I_S for cross keyspace.
 func (b *Builder) WithCrossKS(crossKS bool) *Builder {
 	b.crossKS = crossKS
 	return b
+}
+
+// TableWithDB is a table and its database, as the meta stores them.
+type TableWithDB struct {
+	DB    *model.DBInfo
+	Table *model.TableInfo
+}
+
+// BuildForTables builds an info schema of only the given tables, read from the meta at schemaVersion
+// and ts. It has no virtual tables, because a session of another keyspace cannot read them. It edits
+// the infos and adds each table to its DB info, so give infos read for this call only. A cached table
+// becomes a normal table, because this builder has no session factory to load the cache.
+func BuildForTables(parent InfoSchema, schemaVersion int64, ts uint64, tables ...TableWithDB) (InfoSchema, error) {
+	dbByID := make(map[int64]*model.DBInfo, 1)
+	dbs := make([]*model.DBInfo, 0, 1)
+	for _, t := range tables {
+		db, ok := dbByID[t.DB.ID]
+		if !ok {
+			db = t.DB
+			dbByID[db.ID] = db
+			dbs = append(dbs, db)
+		}
+		tbl := t.Table
+		ConvertOldVersionUTF8ToUTF8MB4IfNeed(tbl)
+		ConvertCharsetCollateToLowerCaseIfNeed(tbl)
+		tbl.DBID = db.ID
+		tbl.TableCacheStatusType = model.TableCacheStatusDisable
+		db.Deprecated.Tables = append(db.Deprecated.Tables, tbl)
+	}
+	b := NewBuilder(parent.GetAutoIDRequirement(), 0, nil, NewData(), false).WithCrossKS(true)
+	if err := b.InitWithDBInfos(dbs, parent.AllPlacementPolicies(), nil, nil, schemaVersion); err != nil {
+		return nil, err
+	}
+	return b.Build(ts), nil
 }
 
 func tableBucketIdx(tableID int64) int {
@@ -1289,4 +1465,27 @@ func (b *Builder) schemaByID(id int64) (*model.DBInfo, bool) {
 		dbInfo, ok = b.infoSchema.SchemaByID(id)
 	}
 	return dbInfo, ok
+}
+
+func maskingPolicyTableAction(tp model.ActionType) bool {
+	switch tp {
+	case model.ActionCreateMaskingPolicy,
+		model.ActionAlterMaskingPolicy,
+		model.ActionDropMaskingPolicy,
+		model.ActionDropTable,
+		model.ActionDropMaterializedView,
+		model.ActionDropMaterializedViewLog,
+		model.ActionRecoverTable,
+		model.ActionTruncateTable,
+		model.ActionExchangeTablePartition,
+		model.ActionDropColumn,
+		model.ActionModifyColumn,
+		model.ActionRenameTable,
+		model.ActionRenameTables,
+		model.ActionAlterTablePartitioning,
+		model.ActionRemovePartitioning:
+		return true
+	default:
+		return false
+	}
 }

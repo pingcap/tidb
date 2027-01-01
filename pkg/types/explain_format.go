@@ -41,6 +41,10 @@ var (
 	ExplainFormatPlanCache = "plan_cache"
 	// ExplainFormatPlanTree displays the plan in a tree structure format
 	ExplainFormatPlanTree = "plan_tree"
+	// ExplainFormatRU is reserved for RU cost output in explain analyze.
+	ExplainFormatRU = "ru"
+	// ExplainFormatVars lists the optimizer variables and fix controls that are relevant to the statement.
+	ExplainFormatVars = "vars"
 
 	// ExplainFormats stores the valid formats for explain statement, used by validator.
 	ExplainFormats = []string{
@@ -57,5 +61,7 @@ var (
 		ExplainFormatCostTrace,
 		ExplainFormatPlanCache,
 		ExplainFormatPlanTree,
+		ExplainFormatRU,
+		ExplainFormatVars,
 	}
 )

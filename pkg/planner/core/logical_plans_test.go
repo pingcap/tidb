@@ -23,10 +23,10 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
@@ -41,12 +41,25 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/hint"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGetHashOrKeyPartitionColumnNameUsesProvidedTable(t *testing.T) {
+	tblInfo := coretestsdk.MockHashPartitionTable()
+	snapshotTbl, err := table.TableFromMeta(autoid.NewAllocators(false), tblInfo)
+	require.NoError(t, err)
+
+	hashPartColName := getHashOrKeyPartitionColumnName(snapshotTbl)
+	require.NotNil(t, hashPartColName)
+	require.Equal(t, "ptn", hashPartColName.L)
+}
 
 func TestPredicatePushDown(t *testing.T) {
 	var input, output []string
@@ -61,7 +74,7 @@ func TestPredicatePushDown(t *testing.T) {
 		nodeW := resolve.NewNodeW(stmt)
 		p, err := BuildLogicalPlanForTest(ctx, s.GetSCtx(), nodeW, s.GetIS())
 		require.NoError(t, err)
-		p, err = logicalOptimize(context.TODO(), rule.FlagConvertOuterToInnerJoin|rule.FlagPredicatePushDown|rule.FlagDecorrelate|rule.FlagPruneColumns|rule.FlagPruneColumnsAgain|rule.FlagPredicateSimplification, p.(base.LogicalPlan))
+		p, err = logicalOptimize(context.TODO(), rule.FlagPredicatePushDown|rule.FlagDecorrelate|rule.FlagPruneColumns|rule.FlagPruneColumnsAgain|rule.FlagPredicateSimplification, p.(base.LogicalPlan))
 		require.NoError(t, err)
 		testdata.OnRecord(func() {
 			output[ith] = ToString(p)
@@ -219,7 +232,7 @@ func TestSimplifyOuterJoin(t *testing.T) {
 		nodeW := resolve.NewNodeW(stmt)
 		p, err := BuildLogicalPlanForTest(ctx, s.GetSCtx(), nodeW, s.GetIS())
 		require.NoError(t, err, comment)
-		p, err = logicalOptimize(context.TODO(), rule.FlagPredicatePushDown|rule.FlagPruneColumns|rule.FlagPruneColumnsAgain|rule.FlagConvertOuterToInnerJoin, p.(base.LogicalPlan))
+		p, err = logicalOptimize(context.TODO(), rule.FlagPredicatePushDown|rule.FlagPruneColumns|rule.FlagPruneColumnsAgain, p.(base.LogicalPlan))
 		require.NoError(t, err, comment)
 		planString := ToString(p)
 		testdata.OnRecord(func() {
@@ -1098,27 +1111,27 @@ func TestVisitInfo(t *testing.T) {
 		{
 			sql: "insert into t (a) values (1)",
 			ans: []visitInfo{
-				{mysql.InsertPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.InsertPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "delete from t where a = 1",
 			ans: []visitInfo{
-				{mysql.DeletePriv, "test", "t", "", nil, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.DeletePriv, "test", "t", "", nil, false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "delete from t order by a",
 			ans: []visitInfo{
-				{mysql.DeletePriv, "test", "t", "", nil, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.DeletePriv, "test", "t", "", nil, false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "delete from t",
 			ans: []visitInfo{
-				{mysql.DeletePriv, "test", "t", "", nil, false, nil, false},
+				{mysql.DeletePriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		/* Not currently supported. See https://github.com/pingcap/tidb/issues/23644
@@ -1132,234 +1145,238 @@ func TestVisitInfo(t *testing.T) {
 		{
 			sql: "delete from a1 using t as a1 inner join t as a2 where a1.a = a2.a",
 			ans: []visitInfo{
-				{mysql.DeletePriv, "test", "t", "", nil, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.DeletePriv, "test", "t", "", nil, false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "update t set a = 7 where a = 1",
 			ans: []visitInfo{
-				{mysql.UpdatePriv, "test", "t", "", nil, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.UpdatePriv, "test", "t", "", nil, false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "update t, (select * from t) a1 set t.a = a1.a;",
 			ans: []visitInfo{
-				{mysql.UpdatePriv, "test", "t", "", nil, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.UpdatePriv, "test", "t", "", nil, false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "update t a1 set a1.a = a1.a + 1",
 			ans: []visitInfo{
-				{mysql.UpdatePriv, "test", "t", "", nil, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.UpdatePriv, "test", "t", "", nil, false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "select a, sum(e) from t group by a",
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "truncate table t",
 			ans: []visitInfo{
-				{mysql.DropPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.DropPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "drop table t",
 			ans: []visitInfo{
-				{mysql.DropPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.DropPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "create table t (a int)",
 			ans: []visitInfo{
-				{mysql.CreatePriv, "test", "t", "", nil, false, nil, false},
+				{mysql.CreatePriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "create table t1 like t",
 			ans: []visitInfo{
-				{mysql.CreatePriv, "test", "t1", "", nil, false, nil, false},
-				{mysql.SelectPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.CreatePriv, "test", "t1", "", nil, false, false, nil, false},
+				{mysql.SelectPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "create database test",
 			ans: []visitInfo{
-				{mysql.CreatePriv, "test", "", "", nil, false, nil, false},
+				{mysql.CreatePriv, "test", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "drop database test",
 			ans: []visitInfo{
-				{mysql.DropPriv, "test", "", "", nil, false, nil, false},
+				{mysql.DropPriv, "test", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "create index t_1 on t (a)",
 			ans: []visitInfo{
-				{mysql.IndexPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.IndexPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "drop index e on t",
 			ans: []visitInfo{
-				{mysql.IndexPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.IndexPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: `grant all privileges on test.* to 'test'@'%'`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "test", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "test", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "test", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "test", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "test", "", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.InsertPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.UpdatePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.DeletePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.GrantPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.ReferencesPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.LockTablesPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreateTMPTablePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.EventPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreateRoutinePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.AlterRoutinePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.AlterPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.ExecutePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.IndexPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreateViewPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.ShowViewPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.OperateViewPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.TriggerPriv, "test", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: `grant all privileges on *.* to 'test'@'%'`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "", "", "", nil, false, nil, false},
-				{mysql.ProcessPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowDBPriv, "", "", "", nil, false, nil, false},
-				{mysql.SuperPriv, "", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateUserPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTablespacePriv, "", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShutdownPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReloadPriv, "", "", "", nil, false, nil, false},
-				{mysql.FilePriv, "", "", "", nil, false, nil, false},
-				{mysql.ConfigPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationClientPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationSlavePriv, "", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "", "", "", nil, false, nil, false},
+				{mysql.SelectPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.InsertPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.UpdatePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.DeletePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ProcessPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReferencesPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.AlterPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ShowDBPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.SuperPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ExecutePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.IndexPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateUserPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateTablespacePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.TriggerPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateViewPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ShowViewPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.OperateViewPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateRolePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.DropRolePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateTMPTablePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.LockTablesPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateRoutinePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.AlterRoutinePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.EventPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ShutdownPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReloadPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.FilePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ConfigPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReplicationClientPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReplicationSlavePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.GrantPriv, "", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: `grant select on test.ttt to 'test'@'%'`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "ttt", "", nil, false, nil, false},
-				{mysql.GrantPriv, "test", "ttt", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "ttt", "", nil, false, false, nil, false},
+				{mysql.GrantPriv, "test", "ttt", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: `grant select on ttt to 'test'@'%'`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "ttt", "", nil, false, nil, false},
-				{mysql.GrantPriv, "test", "ttt", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "ttt", "", nil, false, false, nil, false},
+				{mysql.GrantPriv, "test", "ttt", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: `revoke all privileges on test.* from 'test'@'%'`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "test", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "test", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "test", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "test", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "test", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "test", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "test", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "test", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "test", "", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.InsertPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.UpdatePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.DeletePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.GrantPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.ReferencesPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.LockTablesPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreateTMPTablePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.EventPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreateRoutinePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.AlterRoutinePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.AlterPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.ExecutePriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.IndexPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.CreateViewPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.ShowViewPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.OperateViewPriv, "test", "", "", nil, false, false, nil, false},
+				{mysql.TriggerPriv, "test", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: `revoke connection_admin on *.* from u1`,
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", nil, false, []string{"CONNECTION_ADMIN"}, true},
+				{mysql.ExtendedPriv, "", "", "", nil, false, false, []string{"CONNECTION_ADMIN"}, true},
 			},
 		},
 		{
 			sql: `revoke connection_admin, select on *.* from u1`,
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", nil, false, []string{"CONNECTION_ADMIN"}, true},
-				{mysql.SelectPriv, "", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "", "", "", nil, false, nil, false},
+				{mysql.ExtendedPriv, "", "", "", nil, false, false, []string{"CONNECTION_ADMIN"}, true},
+				{mysql.SelectPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.GrantPriv, "", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: `revoke all privileges on *.* FROM u1`,
 			ans: []visitInfo{
-				{mysql.SelectPriv, "", "", "", nil, false, nil, false},
-				{mysql.InsertPriv, "", "", "", nil, false, nil, false},
-				{mysql.UpdatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DeletePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreatePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropPriv, "", "", "", nil, false, nil, false},
-				{mysql.ProcessPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReferencesPriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowDBPriv, "", "", "", nil, false, nil, false},
-				{mysql.SuperPriv, "", "", "", nil, false, nil, false},
-				{mysql.ExecutePriv, "", "", "", nil, false, nil, false},
-				{mysql.IndexPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateUserPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTablespacePriv, "", "", "", nil, false, nil, false},
-				{mysql.TriggerPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShowViewPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.DropRolePriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateTMPTablePriv, "", "", "", nil, false, nil, false},
-				{mysql.LockTablesPriv, "", "", "", nil, false, nil, false},
-				{mysql.CreateRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.AlterRoutinePriv, "", "", "", nil, false, nil, false},
-				{mysql.EventPriv, "", "", "", nil, false, nil, false},
-				{mysql.ShutdownPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReloadPriv, "", "", "", nil, false, nil, false},
-				{mysql.FilePriv, "", "", "", nil, false, nil, false},
-				{mysql.ConfigPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationClientPriv, "", "", "", nil, false, nil, false},
-				{mysql.ReplicationSlavePriv, "", "", "", nil, false, nil, false},
-				{mysql.GrantPriv, "", "", "", nil, false, nil, false},
+				{mysql.SelectPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.InsertPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.UpdatePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.DeletePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ProcessPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReferencesPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.AlterPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ShowDBPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.SuperPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ExecutePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.IndexPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateUserPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateTablespacePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.TriggerPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateViewPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ShowViewPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.OperateViewPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateRolePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.DropRolePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateTMPTablePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.LockTablesPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.CreateRoutinePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.AlterRoutinePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.EventPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ShutdownPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReloadPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.FilePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ConfigPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReplicationClientPriv, "", "", "", nil, false, false, nil, false},
+				{mysql.ReplicationSlavePriv, "", "", "", nil, false, false, nil, false},
+				{mysql.GrantPriv, "", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
@@ -1369,155 +1386,149 @@ func TestVisitInfo(t *testing.T) {
 		{
 			sql: `show create table test.ttt`,
 			ans: []visitInfo{
-				{mysql.AllPrivMask & (^mysql.CreateTMPTablePriv), "test", "ttt", "", nil, false, nil, false},
+				{mysql.AllPrivMask & (^mysql.CreateTMPTablePriv), "test", "ttt", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "alter table t add column a int(4)",
 			ans: []visitInfo{
-				{mysql.AlterPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.AlterPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "rename table t_old to t_new",
 			ans: []visitInfo{
-				{mysql.AlterPriv, "test", "t_old", "", nil, false, nil, false},
-				{mysql.DropPriv, "test", "t_old", "", nil, false, nil, false},
-				{mysql.CreatePriv, "test", "t_new", "", nil, false, nil, false},
-				{mysql.InsertPriv, "test", "t_new", "", nil, false, nil, false},
+				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
 			},
 		},
 		{
 			sql: "alter table t_old rename to t_new",
 			ans: []visitInfo{
-				{mysql.AlterPriv, "test", "t_old", "", nil, false, nil, false},
-				{mysql.DropPriv, "test", "t_old", "", nil, false, nil, false},
-				{mysql.CreatePriv, "test", "t_new", "", nil, false, nil, false},
-				{mysql.InsertPriv, "test", "t_new", "", nil, false, nil, false},
+				{mysql.AlterPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "test", "t_old", "", nil, false, false, nil, false},
+				{mysql.CreatePriv, "test", "t_new", "", nil, false, true, nil, false},
+				{mysql.InsertPriv, "test", "t_new", "", nil, false, true, nil, false},
 			},
 		},
 		{
 			sql: "alter table t drop partition p0;",
 			ans: []visitInfo{
-				{mysql.AlterPriv, "test", "t", "", nil, false, nil, false},
-				{mysql.DropPriv, "test", "t", "", nil, false, nil, false},
+				{mysql.AlterPriv, "test", "t", "", nil, false, false, nil, false},
+				{mysql.DropPriv, "test", "t", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "flush privileges",
 			ans: []visitInfo{
-				{mysql.ReloadPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, nil, false},
+				{mysql.ReloadPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, nil, false},
 			},
 		},
 		{
 			sql: "flush stats_delta ttt",
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "ttt", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "ttt", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "flush stats_delta test.ttt, test.*",
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "flush stats_delta test.*",
 			ans: []visitInfo{
-				{mysql.SelectPriv, "test", "", "", nil, false, nil, false},
+				{mysql.SelectPriv, "test", "", "", nil, false, false, nil, false},
 			},
 		},
 		{
 			sql: "flush stats_delta *.*",
 			ans: []visitInfo{
-				{mysql.SelectPriv, "", "", "", plannererrors.ErrPrivilegeCheckFail, false, nil, false},
+				{mysql.SelectPriv, "", "", "", plannererrors.ErrPrivilegeCheckFail, false, false, nil, false},
 			},
 		},
 		{
 			sql: "SET GLOBAL wait_timeout=12345",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"SYSTEM_VARIABLES_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"SYSTEM_VARIABLES_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "create placement policy x LEARNERS=1",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"PLACEMENT_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"PLACEMENT_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "drop placement policy if exists x",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"PLACEMENT_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"PLACEMENT_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "BACKUP DATABASE test TO 'local:///tmp/a'",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"BACKUP_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"BACKUP_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "RESTORE DATABASE test FROM 'local:///tmp/a'",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"RESTORE_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"RESTORE_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "SHOW BACKUPS",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"BACKUP_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"BACKUP_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "SHOW RESTORES",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"RESTORE_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"RESTORE_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "GRANT rolename TO user1",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"ROLE_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"ROLE_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "REVOKE rolename FROM user1",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"ROLE_ADMIN"}, false},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"ROLE_ADMIN"}, false},
 			},
 		},
 		{
 			sql: "GRANT BACKUP_ADMIN ON *.* TO user1",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"BACKUP_ADMIN"}, true},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"BACKUP_ADMIN"}, true},
 			},
 		},
 		{
 			sql: "GRANT BACKUP_ADMIN ON *.* TO user1 WITH GRANT OPTION",
 			ans: []visitInfo{
-				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, []string{"BACKUP_ADMIN"}, true},
+				{mysql.ExtendedPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, []string{"BACKUP_ADMIN"}, true},
 			},
 		},
 		{
 			sql: "RENAME USER user1 to user1_tmp",
 			ans: []visitInfo{
-				{mysql.CreateUserPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, nil, false},
+				{mysql.CreateUserPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, nil, false},
 			},
 		},
 		{
 			sql: "SHOW CONFIG",
 			ans: []visitInfo{
-				{mysql.ConfigPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, nil, false},
+				{mysql.ConfigPriv, "", "", "", plannererrors.ErrSpecificAccessDenied, false, false, nil, false},
 			},
 		},
 	}
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	s := coretestsdk.CreatePlannerSuiteElems()
 	defer s.Close()
 	for _, tt := range tests {
@@ -1638,12 +1649,6 @@ func TestUnion(t *testing.T) {
 }
 
 func TestTopNPushDown(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	var input, output []string
 	planSuiteUnexportedData.LoadTestCases(t, &input, &output)
 	s := coretestsdk.CreatePlannerSuiteElems()
@@ -1723,15 +1728,98 @@ func TestNameResolver(t *testing.T) {
 			require.EqualError(t, err, test.err)
 		}
 	}
+
+	// Wide select lists (at least projNameIndexThreshold fields and input names;
+	// t has 12 columns) resolve their fields through the projection name index.
+	// Check when the index is used, that lookups fall back to scanning once a
+	// subquery in the select list grows the input plan (and so its names), that
+	// a nested wide projection inside such a subquery uses its own index, that
+	// the index is restored afterwards, and that every field still resolves to
+	// the right input column.
+	type lookup struct {
+		tbl     string
+		indexed bool
+	}
+	var lookups []lookup
+	fieldNameLookupHookForTest = func(v *ast.ColumnName, indexed bool) {
+		lookups = append(lookups, lookup{v.Table.L, indexed})
+	}
+	defer func() { fieldNameLookupHookForTest = nil }()
+	for _, tc := range []struct {
+		sql string
+		// indexed gives, per table alias, how many lookups the index served
+		// (exactly; no other lookup may use it). scanned gives, for the listed
+		// aliases, how many lookups fell back to scanning.
+		indexed, scanned map[string]int
+		err              string
+	}{
+		{
+			sql:     "select t1.*, t2.*, t3.* from t t1, t t2, t t3",
+			indexed: map[string]int{"t1": 12, "t2": 12, "t3": 12},
+		},
+		{
+			// The correlated scalar subquery adds an Apply, so the fields after it
+			// resolve against a different names slice and must scan.
+			sql:     "select t1.*, t2.*, (select max(s.a) from t s where s.b = t1.c), t3.* from t t1, t t2, t t3",
+			indexed: map[string]int{"t1": 12, "t2": 12},
+			scanned: map[string]int{"t3": 12},
+		},
+		{
+			// The EXISTS subquery builds its own wide projection, which indexes its
+			// own input names; the outer index is restored after it.
+			sql:     "select t1.*, t2.*, exists (select s1.*, s2.*, s3.* from t s1, t s2, t s3 where s1.a = t1.a), t3.* from t t1, t t2, t t3",
+			indexed: map[string]int{"t1": 12, "t2": 12, "s1": 12, "s2": 12, "s3": 12},
+			scanned: map[string]int{"t3": 12},
+		},
+		{
+			sql:     "select t1.*, t2.*, t3.*, a from t t1, t t2, t t3",
+			indexed: map[string]int{"t1": 12, "t2": 12, "t3": 12, "": 1},
+			err:     "[planner:1052]Column 'a' in field list is ambiguous",
+		},
+	} {
+		comment := fmt.Sprintf("for %s", tc.sql)
+		lookups = lookups[:0]
+		stmt, err := s.GetParser().ParseOneStmt(tc.sql, "", "")
+		require.NoError(t, err, comment)
+		builder, _ := NewPlanBuilder().Init(s.GetSCtx().GetPlanCtx(), s.GetIS(), hint.NewQBHintHandler(nil))
+		p, err := builder.Build(ctx, resolve.NewNodeW(stmt))
+		require.Nil(t, builder.projNameIndex, comment)
+		gotIndexed, gotScanned := map[string]int{}, map[string]int{}
+		for _, l := range lookups {
+			if l.indexed {
+				gotIndexed[l.tbl]++
+			} else {
+				gotScanned[l.tbl]++
+			}
+		}
+		require.Equal(t, tc.indexed, gotIndexed, comment)
+		for tbl, n := range tc.scanned {
+			require.Equal(t, n, gotScanned[tbl], "%s table %s", comment, tbl)
+		}
+		if tc.err != "" {
+			require.EqualError(t, err, tc.err, comment)
+			continue
+		}
+		require.NoError(t, err, comment)
+		// Every output column of the top projection is the input column with the
+		// same table and column name.
+		proj, ok := p.(*logicalop.LogicalProjection)
+		require.True(t, ok, comment)
+		child := proj.Children()[0]
+		for i, expr := range proj.Exprs {
+			col, ok := expr.(*expression.Column)
+			if !ok || proj.OutputNames()[i].TblName.L == "" {
+				continue
+			}
+			j := child.Schema().ColumnIndex(col)
+			require.GreaterOrEqual(t, j, 0, "%s field %d", comment, i)
+			require.Equal(t, proj.OutputNames()[i].TblName.L, child.OutputNames()[j].TblName.L, "%s field %d", comment, i)
+			require.Equal(t, proj.OutputNames()[i].ColName.L, child.OutputNames()[j].ColName.L, "%s field %d", comment, i)
+		}
+	}
 }
 
 func TestOuterJoinEliminator(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	var input, output []string
 	planSuiteUnexportedData.LoadTestCases(t, &input, &output)
 
@@ -1803,12 +1891,6 @@ type plannerSuiteWithOptimizeVars struct {
 }
 
 func TestWindowFunction(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	s := new(plannerSuiteWithOptimizeVars)
 	s.PlannerSuite = coretestsdk.CreatePlannerSuiteElems()
 	defer s.PlannerSuite.Close()
@@ -1826,12 +1908,6 @@ func TestWindowFunction(t *testing.T) {
 }
 
 func TestWindowParallelFunction(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	s := new(plannerSuiteWithOptimizeVars)
 	s.PlannerSuite = coretestsdk.CreatePlannerSuiteElems()
 	defer s.PlannerSuite.Close()
@@ -1889,6 +1965,8 @@ func (s *plannerSuiteWithOptimizeVars) optimize(ctx context.Context, sql string)
 	}
 
 	sctx := coretestsdk.MockContext()
+	// Plan assertions inspect literal frame bounds.
+	sctx.GetSessionVars().EnableRedactLog = vardef.Off
 	defer func() {
 		domain.GetDomain(sctx).StatsHandle().Close()
 	}()
@@ -2647,5 +2725,107 @@ func TestPruneColumnsForDelete(t *testing.T) {
 		require.Equal(t, outputs[i].PrunedOutput, outputNames, comment)
 		require.Equal(t, outputs[i].FullLayoutInfo, fullLayout, comment)
 		require.Equal(t, outputs[i].InsidePlan, ToString(deletePlan.SelectPlan), comment)
+	}
+}
+
+func TestMaskingPolicyScalarSemiJoinInputs(t *testing.T) {
+	for _, tp := range []base.JoinType{base.LeftOuterSemiJoin, base.AntiLeftOuterSemiJoin} {
+		for _, apply := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/apply=%t", tp, apply), func(t *testing.T) {
+				ctx := mock.NewContext().GetPlanCtx()
+				column := func(id int64) *expression.Column {
+					return &expression.Column{UniqueID: id, RetType: expression.NewOne().RetType.Clone()}
+				}
+				left := logicalop.LogicalTableDual{RowCount: 1}.Init(ctx, 0)
+				left.SetSchema(expression.NewSchema(column(1), column(2)))
+				left.SetOutputNames(types.NameSlice{types.EmptyName, types.EmptyName})
+				right := logicalop.LogicalTableDual{RowCount: 1}.Init(ctx, 0)
+				right.SetSchema(expression.NewSchema())
+				var p base.LogicalPlan
+				if apply {
+					p = logicalop.LogicalApply{LogicalJoin: logicalop.LogicalJoin{JoinType: tp}}.Init(ctx, 0)
+				} else {
+					p = logicalop.LogicalJoin{JoinType: tp}.Init(ctx, 0)
+				}
+				p.SetChildren(left, right)
+				join := maskingScalarJoin(p)
+				require.NotNil(t, join)
+				generated := column(3)
+				join.SetSchema(left.Schema().Clone())
+				p.Schema().Append(generated)
+				p.SetOutputNames(append(left.OutputNames().Shallow(), types.EmptyName))
+				for _, id := range []int64{4, 5} {
+					input := column(id)
+					left.Schema().Append(input)
+					left.SetOutputNames(append(left.OutputNames(), types.EmptyName))
+					idx := appendMaskingInput(p, input)
+					require.Equal(t, left.Schema().Len()-1, idx)
+					require.Equal(t, id, p.Schema().Columns[idx].UniqueID)
+					require.Equal(t, generated.UniqueID, p.Schema().Columns[p.Schema().Len()-1].UniqueID)
+					_, ok := maskingScalarJoinInputs(p, p.Schema().Len()-1)
+					require.True(t, ok)
+					_, ok = maskingScalarJoinInputs(p, idx)
+					require.False(t, ok)
+					join.MergeSchema()
+					require.Equal(t, generated.UniqueID, p.Schema().Columns[p.Schema().Len()-1].UniqueID)
+					require.Len(t, p.OutputNames(), p.Schema().Len())
+					seen := make(map[int64]struct{})
+					for _, col := range p.Schema().Columns {
+						seen[col.UniqueID] = struct{}{}
+					}
+					require.Len(t, seen, p.Schema().Len())
+				}
+			})
+		}
+	}
+}
+
+func TestCloneSharedPointGet(t *testing.T) {
+	s := coretestsdk.CreatePlannerSuiteElems()
+	defer s.Close()
+	src := &physicalop.PointGetPlan{Lock: true, InShareMode: true}
+	dst := FastClonePointGetForPlanCache(s.GetCtx(), src, nil)
+	require.True(t, dst.Lock && dst.InShareMode)
+	src.InShareMode = false
+	require.False(t, FastClonePointGetForPlanCache(s.GetCtx(), src, dst).InShareMode)
+}
+
+func TestOuterSemiApplyExtractFD(t *testing.T) {
+	s := coretestsdk.CreatePlannerSuiteElems()
+	defer s.Close()
+	var findApply func(base.LogicalPlan) *logicalop.LogicalApply
+	findApply = func(p base.LogicalPlan) *logicalop.LogicalApply {
+		if ap, ok := p.(*logicalop.LogicalApply); ok {
+			return ap
+		}
+		for _, ch := range p.Children() {
+			if ap := findApply(ch); ap != nil {
+				return ap
+			}
+		}
+		return nil
+	}
+	buildApply := func(sql string) *logicalop.LogicalApply {
+		stmt, err := s.GetParser().ParseOneStmt(sql, "", "")
+		require.NoError(t, err, sql)
+		p, err := BuildLogicalPlanForTest(context.Background(), s.GetSCtx(), resolve.NewNodeW(stmt), s.GetIS())
+		require.NoError(t, err, sql)
+		ap := findApply(p.(base.LogicalPlan))
+		require.NotNil(t, ap, sql)
+		return ap
+	}
+
+	// Scalarized IN/NOT IN produce conditional outer semi applies: the appended
+	// boolean column depends on the outer row and must not be marked constant.
+	for _, sql := range []string{
+		"select a in (select c from t) from t",
+		"select a not in (select c from t) from t",
+	} {
+		ap := buildApply(sql)
+		require.Contains(t, []base.JoinType{base.LeftOuterSemiJoin, base.AntiLeftOuterSemiJoin}, ap.JoinType, sql)
+		require.NotEmpty(t, ap.EqualConditions, sql)
+		cols := ap.Schema().Columns
+		fds := ap.ExtractFD()
+		require.False(t, fds.ConstantCols().Has(int(cols[len(cols)-1].UniqueID)), sql)
 	}
 }

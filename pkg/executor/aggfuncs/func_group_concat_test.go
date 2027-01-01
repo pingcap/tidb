@@ -35,19 +35,61 @@ import (
 )
 
 func TestMergePartialResult4GroupConcat(t *testing.T) {
-	test := buildAggTester(ast.AggFuncGroupConcat, mysql.TypeString, 5, "0 1 2 3 4", "2 3 4", "0 1 2 3 4 2 3 4")
+	test := buildAggTester(ast.AggFuncGroupConcat, mysql.TypeString, 0, 5, "0 1 2 3 4", "2 3 4", "0 1 2 3 4 2 3 4")
 	testMergePartialResult(t, test)
 }
 
 func TestGroupConcat(t *testing.T) {
 	ctx := mock.NewContext()
 
-	test := buildAggTester(ast.AggFuncGroupConcat, mysql.TypeString, 5, nil, "0 1 2 3 4")
-	testAggFunc(t, test)
+	test := buildAggTester(ast.AggFuncGroupConcat, mysql.TypeString, 0, 5, nil, "0 1 2 3 4")
+	testAggFuncWithoutDistinct(t, test)
 
 	test2 := buildMultiArgsAggTester(ast.AggFuncGroupConcat, []byte{mysql.TypeString, mysql.TypeString}, mysql.TypeString, 5, nil, "44 33 22 11 00")
 	test2.orderBy = true
 	testMultiArgsAggFunc(t, ctx, test2)
+
+	// GROUP_CONCAT ... ORDER BY on an ENUM column should sort by the enum index,
+	// consistent with a plain ORDER BY, instead of by the element name.
+	elems := []string{"b", "a", "C"}
+	enumTp := types.NewFieldType(mysql.TypeEnum)
+	enumTp.SetElems(elems)
+	enumTp.SetCollate("utf8mb4_general_ci")
+	testMultiArgsAggFunc(t, ctx, multiArgsAggTest{
+		dataTypes: []*types.FieldType{enumTp},
+		retType:   types.NewFieldType(mysql.TypeString),
+		numRows:   len(elems),
+		dataGens: []func(i int) types.Datum{
+			func(i int) types.Datum {
+				e, err := types.ParseEnumValue(elems, uint64(i+1))
+				require.NoError(t, err)
+				return types.NewCollateMysqlEnumDatum(e, enumTp.GetCollate())
+			},
+		},
+		funcName: ast.AggFuncGroupConcat,
+		results:  []types.Datum{types.NewDatum(nil), types.NewDatum("C a b")},
+		orderBy:  true,
+	})
+
+	// SET is also ordered by its numeric value, so cover it as well.
+	setTp := types.NewFieldType(mysql.TypeSet)
+	setTp.SetElems(elems)
+	setTp.SetCollate("utf8mb4_general_ci")
+	testMultiArgsAggFunc(t, ctx, multiArgsAggTest{
+		dataTypes: []*types.FieldType{setTp},
+		retType:   types.NewFieldType(mysql.TypeString),
+		numRows:   len(elems),
+		dataGens: []func(i int) types.Datum{
+			func(i int) types.Datum {
+				e, err := types.ParseSetValue(elems, uint64(1)<<i)
+				require.NoError(t, err)
+				return types.NewMysqlSetDatum(e, setTp.GetCollate())
+			},
+		},
+		funcName: ast.AggFuncGroupConcat,
+		results:  []types.Datum{types.NewDatum(nil), types.NewDatum("C a b")},
+		orderBy:  true,
+	})
 
 	defer func() {
 		err := ctx.GetSessionVars().SetSystemVar(vardef.GroupConcatMaxLen, "1024")
@@ -67,7 +109,7 @@ func TestMemGroupConcat(t *testing.T) {
 	multiArgsTest1 := buildMultiArgsAggMemTester(ast.AggFuncGroupConcat, []byte{mysql.TypeString, mysql.TypeString}, mysql.TypeString, 5,
 		aggfuncs.DefPartialResult4GroupConcatSize+aggfuncs.DefBytesBufferSize, groupConcatMultiArgsUpdateMemDeltaGens, false)
 	multiArgsTest2 := buildMultiArgsAggMemTester(ast.AggFuncGroupConcat, []byte{mysql.TypeString, mysql.TypeString}, mysql.TypeString, 5,
-		aggfuncs.DefPartialResult4GroupConcatDistinctSize+aggfuncs.DefBytesBufferSize+hack.DefBucketMemoryUsageForSetString, groupConcatDistinctMultiArgsUpdateMemDeltaGens, true)
+		aggfuncs.DefPartialResult4GroupConcatDistinctSize+aggfuncs.DefBytesBufferSize+hack.DefBucketMemoryUsageForMapStringToString, groupConcatDistinctMultiArgsUpdateMemDeltaGens, true)
 
 	multiArgsTest3 := buildMultiArgsAggMemTester(ast.AggFuncGroupConcat, []byte{mysql.TypeString, mysql.TypeString}, mysql.TypeString, 5,
 		aggfuncs.DefPartialResult4GroupConcatOrderSize+aggfuncs.DefTopNRowsSize, groupConcatOrderMultiArgsUpdateMemDeltaGens, false)
@@ -150,7 +192,7 @@ func groupConcatDistinctMultiArgsUpdateMemDeltaGens(ctx sessionctx.Context, srcC
 			continue
 		}
 		valsBuf.Reset()
-		oldMemSize := buffer.Cap() + valsBuf.Cap() + cap(encodeBytesBuffer)
+		oldMemSize := valsBuf.Cap() + cap(encodeBytesBuffer)
 		encodeBytesBuffer = encodeBytesBuffer[:0]
 		for j := range dataType {
 			curVal := row.GetString(j)
@@ -166,11 +208,9 @@ func groupConcatDistinctMultiArgsUpdateMemDeltaGens(ctx sessionctx.Context, srcC
 		if i != 0 {
 			buffer.WriteString(separator)
 		}
-		buffer.WriteString(valsBuf.String())
-		memDelta := int64(len(joinedVal) + (buffer.Cap() + valsBuf.Cap() + cap(encodeBytesBuffer) - oldMemSize))
-		if i == 0 {
-			memDelta += aggfuncs.DefBytesBufferSize
-		}
+		valStr := valsBuf.String()
+		buffer.WriteString(valStr)
+		memDelta := int64(len(joinedVal) + len(valStr) + (valsBuf.Cap() + cap(encodeBytesBuffer) - oldMemSize))
 		memDeltas = append(memDeltas, memDelta)
 	}
 	return memDeltas, nil

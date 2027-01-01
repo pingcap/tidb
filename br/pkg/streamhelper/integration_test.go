@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -24,9 +25,9 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/kv"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
-	"go.etcd.io/etcd/server/v3/mvcc"
 )
 
 func getRandomLocalAddr() url.URL {
@@ -95,44 +96,47 @@ func simpleTask(name string, tableCount int) streamhelper.TaskInfo {
 	return *task
 }
 
-func keyIs(t *testing.T, key, value []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), key, nil, mvcc.RangeOptions{})
+func readLocalRange(t *testing.T, etcd *embed.Etcd, key, end []byte) *etcdserverpb.RangeResponse {
+	t.Helper()
+	// Read from the same embedded member that applied the write, without a Raft read barrier.
+	resp, err := etcd.Server.Range(t.Context(), &etcdserverpb.RangeRequest{
+		Key:          key,
+		RangeEnd:     end,
+		Serializable: true,
+	})
 	require.NoError(t, err)
-	require.Len(t, r.KVs, 1)
-	require.Equal(t, key, r.KVs[0].Key)
-	require.Equal(t, value, r.KVs[0].Value)
+	return resp
+}
+
+func keyIs(t *testing.T, key, value []byte, etcd *embed.Etcd) {
+	r := readLocalRange(t, etcd, key, nil)
+	require.Len(t, r.Kvs, 1)
+	require.Equal(t, key, r.Kvs[0].Key)
+	require.Equal(t, value, r.Kvs[0].Value)
 }
 
 func keyExists(t *testing.T, key []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), key, nil, mvcc.RangeOptions{})
-	require.NoError(t, err)
-	require.Len(t, r.KVs, 1)
+	r := readLocalRange(t, etcd, key, nil)
+	require.Len(t, r.Kvs, 1)
 }
 
 func keyNotExists(t *testing.T, key []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), key, nil, mvcc.RangeOptions{})
-	require.NoError(t, err)
-	require.Len(t, r.KVs, 0)
+	r := readLocalRange(t, etcd, key, nil)
+	require.Len(t, r.Kvs, 0)
 }
 
 func rangeMatches(t *testing.T, ranges streamhelper.Ranges, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), ranges[0].StartKey, ranges[len(ranges)-1].EndKey, mvcc.RangeOptions{})
-	require.NoError(t, err)
-	if len(r.KVs) != len(ranges) {
-		t.Logf("len(ranges) not match len(response.KVs) [%d vs %d]", len(ranges), len(r.KVs))
-		t.Fail()
-		return
-	}
+	r := readLocalRange(t, etcd, ranges[0].StartKey, ranges[len(ranges)-1].EndKey)
+	require.Len(t, r.Kvs, len(ranges))
 	for i, rng := range ranges {
-		require.Equalf(t, r.KVs[i].Key, []byte(rng.StartKey), "the %dth of ranges not matched.(key)", i)
-		require.Equalf(t, r.KVs[i].Value, []byte(rng.EndKey), "the %dth of ranges not matched.(value)", i)
+		require.Equalf(t, []byte(rng.StartKey), r.Kvs[i].Key, "range %d start key", i)
+		require.Equalf(t, []byte(rng.EndKey), r.Kvs[i].Value, "range %d end key", i)
 	}
 }
 
 func rangeIsEmpty(t *testing.T, prefix []byte, etcd *embed.Etcd) {
-	r, err := etcd.Server.KV().Range(context.TODO(), prefix, kv.PrefixNextKey(prefix), mvcc.RangeOptions{})
-	require.NoError(t, err)
-	require.Len(t, r.KVs, 0)
+	r := readLocalRange(t, etcd, prefix, kv.PrefixNextKey(prefix))
+	require.Len(t, r.Kvs, 0)
 }
 
 func TestIntegration(t *testing.T) {
@@ -140,13 +144,63 @@ func TestIntegration(t *testing.T) {
 	defer etcd.Server.Stop()
 	metaCli := streamhelper.MetaDataClient{Client: cli}
 	t.Run("TestBasic", func(t *testing.T) { testBasic(t, metaCli, etcd) })
+	t.Run("TestS3EncryptionContext", func(t *testing.T) {
+		ctx := context.Background()
+		for _, input := range []struct {
+			name    string
+			query   string
+			encoded string
+		}{
+			{name: "omitted"},
+			{
+				name:    "configured",
+				query:   "?sse=aws:kms&sse-kms-context=%7B%22tenant%22%3A%22tenant-a%22%7D",
+				encoded: "eyJ0ZW5hbnQiOiJ0ZW5hbnQtYSJ9",
+			},
+		} {
+			t.Run(input.name, func(t *testing.T) {
+				backend, err := objstore.ParseBackend("s3://backup-bucket/prefix"+input.query, nil)
+				require.NoError(t, err)
+				task := simpleTask("s3_context_"+input.name, 1)
+				task.PBInfo.Storage = backend
+				require.NoError(t, metaCli.PutTask(ctx, task))
+				t.Cleanup(func() { require.NoError(t, metaCli.DeleteTask(ctx, task.PBInfo.Name)) })
+
+				// A new metadata client must recover the context from the persisted task.
+				reloaded := streamhelper.NewMetaDataClient(cli)
+				remoteTask, err := reloaded.GetTask(ctx, task.PBInfo.Name)
+				require.NoError(t, err)
+				require.Equal(t, input.encoded, remoteTask.Info.Storage.GetS3().GetSseKmsEncryptionContext())
+				require.NoError(t, reloaded.PauseTask(ctx, task.PBInfo.Name))
+				require.NoError(t, reloaded.ResumeTask(ctx, task.PBInfo.Name))
+				remoteTask, err = reloaded.GetTask(ctx, task.PBInfo.Name)
+				require.NoError(t, err)
+				require.Equal(t, input.encoded, remoteTask.Info.Storage.GetS3().GetSseKmsEncryptionContext())
+			})
+		}
+	})
 	t.Run("testGetStorageCheckpoint", func(t *testing.T) { testGetStorageCheckpoint(t, metaCli) })
 	t.Run("testGetGlobalCheckPointTS", func(t *testing.T) { testGetGlobalCheckPointTS(t, metaCli) })
 	t.Run("TestStreamListening", func(t *testing.T) { testStreamListening(t, streamhelper.AdvancerExt{MetaDataClient: metaCli}) })
 	t.Run("TestStreamCheckpoint", func(t *testing.T) { testStreamCheckpoint(t, streamhelper.AdvancerExt{MetaDataClient: metaCli}) })
 	t.Run("testStoptask", func(t *testing.T) { testStoptask(t, streamhelper.AdvancerExt{MetaDataClient: metaCli}) })
 	t.Run("TestStreamClose", func(t *testing.T) { testStreamClose(t, streamhelper.AdvancerExt{MetaDataClient: metaCli}) })
+	t.Run("TestCheckpointWatchProgressTimeout", func(t *testing.T) {
+		testCheckpointWatchProgressTimeout(t, streamhelper.AdvancerExt{MetaDataClient: metaCli})
+	})
 	t.Run("TestPauseTaskWithErr", func(t *testing.T) { testPauseTaskWithErr(t, streamhelper.AdvancerExt{MetaDataClient: metaCli}) })
+	t.Run("TestGlobalCheckpointRevisionSurvivesCompaction", func(t *testing.T) {
+		testGlobalCheckpointRevisionSurvivesCompaction(t, streamhelper.AdvancerExt{MetaDataClient: metaCli})
+	})
+	t.Run("TestGetGlobalCheckpointRetriesTimeout", func(t *testing.T) {
+		testGetGlobalCheckpointRetriesTimeout(t, streamhelper.AdvancerExt{MetaDataClient: metaCli})
+	})
+	t.Run("TestUploadGlobalCheckpointRetriesTimeout", func(t *testing.T) {
+		testUploadGlobalCheckpointRetriesTimeout(t, streamhelper.AdvancerExt{MetaDataClient: metaCli})
+	})
+	t.Run("TestUploadGlobalCheckpointRetriesCommitTimeout", func(t *testing.T) {
+		testUploadGlobalCheckpointRetriesCommitTimeout(t, streamhelper.AdvancerExt{MetaDataClient: metaCli})
+	})
 }
 
 func TestChecking(t *testing.T) {
@@ -285,8 +339,21 @@ func testGetGlobalCheckPointTS(t *testing.T, metaCli streamhelper.MetaDataClient
 	require.Equal(t, globalTS, uint64(1003))
 }
 
+// receiveTaskEvent waits up to 10 seconds for the next stream task event.
+func receiveTaskEvent(t *testing.T, ch <-chan streamhelper.TaskEvent) (streamhelper.TaskEvent, bool) {
+	t.Helper()
+	select {
+	case event, ok := <-ch:
+		return event, ok
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for stream task event")
+	}
+	return streamhelper.TaskEvent{}, false
+}
+
 func testStreamListening(t *testing.T, metaCli streamhelper.AdvancerExt) {
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	taskName := "simple"
 	taskInfo := simpleTask(taskName, 4)
 
@@ -298,28 +365,32 @@ func testStreamListening(t *testing.T, metaCli streamhelper.AdvancerExt) {
 	taskName2 := "simple2"
 	taskInfo2 := simpleTask(taskName2, 4)
 	require.NoError(t, metaCli.PutTask(ctx, taskInfo2))
-	require.NoError(t, metaCli.DeleteTask(ctx, taskName2))
 
-	first := <-ch
+	first, ok := receiveTaskEvent(t, ch)
+	require.True(t, ok)
 	require.Equal(t, first.Type, streamhelper.EventAdd)
 	require.Equal(t, first.Name, taskName)
 	require.ElementsMatch(t, first.Ranges, simpleRanges(4))
-	second := <-ch
+	second, ok := receiveTaskEvent(t, ch)
+	require.True(t, ok)
 	require.Equal(t, second.Type, streamhelper.EventDel)
 	require.Equal(t, second.Name, taskName)
-	third := <-ch
+	third, ok := receiveTaskEvent(t, ch)
+	require.True(t, ok)
 	require.Equal(t, third.Type, streamhelper.EventAdd)
 	require.Equal(t, third.Name, taskName2)
-	require.ElementsMatch(t, first.Ranges, simpleRanges(4))
-	forth := <-ch
+	require.ElementsMatch(t, third.Ranges, simpleRanges(4))
+	require.NoError(t, metaCli.DeleteTask(ctx, taskName2))
+	forth, ok := receiveTaskEvent(t, ch)
+	require.True(t, ok)
 	require.Equal(t, forth.Type, streamhelper.EventDel)
 	require.Equal(t, forth.Name, taskName2)
 	cancel()
-	fifth, ok := <-ch
+	fifth, ok := receiveTaskEvent(t, ch)
 	require.True(t, ok)
 	require.Equal(t, fifth.Type, streamhelper.EventErr)
 	require.ErrorIs(t, fifth.Err, context.Canceled)
-	item, ok := <-ch
+	item, ok := receiveTaskEvent(t, ch)
 	require.False(t, ok, "%v", item)
 }
 
@@ -355,6 +426,23 @@ func testStreamClose(t *testing.T, metaCli streamhelper.AdvancerExt) {
 	require.False(t, ok, "%#v", item)
 }
 
+func testCheckpointWatchProgressTimeout(t *testing.T, metaCli streamhelper.AdvancerExt) {
+	restore := streamhelper.SetMetadataWatchProgressForTest(10*time.Millisecond, 50*time.Millisecond)
+	defer restore()
+	require.NoError(t, failpoint.Enable(
+		"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_skip_watch_progress_request",
+		"return"))
+	defer func() {
+		require.NoError(t, failpoint.Disable(
+			"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_skip_watch_progress_request"))
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := metaCli.WaitGlobalCheckpointAdvance(ctx, "checkpoint_watch_timeout", 100)
+	require.ErrorContains(t, err, "watching global checkpoint timed out")
+}
+
 func testStreamCheckpoint(t *testing.T, metaCli streamhelper.AdvancerExt) {
 	ctx := context.Background()
 	task := "simple"
@@ -376,6 +464,94 @@ func testStreamCheckpoint(t *testing.T, metaCli streamhelper.AdvancerExt) {
 	ts, err = metaCli.GetGlobalCheckpointForTask(ctx, task)
 	req.NoError(err)
 	req.EqualValues(0, ts)
+}
+
+func testGlobalCheckpointRevisionSurvivesCompaction(t *testing.T, metaCli streamhelper.AdvancerExt) {
+	ctx := context.Background()
+	task := "checkpoint_revision_compaction"
+	req := require.New(t)
+
+	req.NoError(metaCli.UploadV3GlobalCheckpointForTask(ctx, task, 100))
+	_, checkpointRev, err := streamhelper.GetGlobalCheckpointWithRevisionForTest(ctx, metaCli.MetaDataClient, task)
+	req.NoError(err)
+
+	advanceRevisionPrefix := "/test/advance-revision/" + task + "/"
+	for i := range 5 {
+		_, err := metaCli.KV.Put(ctx, fmt.Sprintf("%s%d", advanceRevisionPrefix, i), "value")
+		req.NoError(err)
+	}
+	resp, err := metaCli.KV.Get(ctx, advanceRevisionPrefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
+	req.NoError(err)
+	compactedRev := resp.Header.Revision
+	req.Greater(compactedRev, checkpointRev)
+	_, err = metaCli.KV.Compact(ctx, compactedRev)
+	req.NoError(err)
+
+	checkpoint, rev, err := streamhelper.GetGlobalCheckpointWithRevisionForTest(ctx, metaCli.MetaDataClient, task)
+	req.NoError(err)
+	req.EqualValues(100, checkpoint)
+	req.GreaterOrEqual(rev, compactedRev)
+}
+
+func testGetGlobalCheckpointRetriesTimeout(t *testing.T, metaCli streamhelper.AdvancerExt) {
+	ctx := context.Background()
+	task := "checkpoint_get_retry"
+	req := require.New(t)
+
+	req.NoError(metaCli.UploadV3GlobalCheckpointForTask(ctx, task, 200))
+	req.NoError(failpoint.Enable(
+		"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_get_global_checkpoint_request_timeout",
+		"2*return(true)"))
+	defer func() {
+		req.NoError(failpoint.Disable(
+			"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_get_global_checkpoint_request_timeout"))
+	}()
+
+	checkpoint, err := metaCli.GetGlobalCheckpointForTask(ctx, task)
+	req.NoError(err)
+	req.EqualValues(200, checkpoint)
+}
+
+func testUploadGlobalCheckpointRetriesTimeout(t *testing.T, metaCli streamhelper.AdvancerExt) {
+	ctx := context.Background()
+	task := "checkpoint_upload_retry"
+	req := require.New(t)
+
+	req.NoError(failpoint.Enable(
+		"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_upload_global_checkpoint_request_timeout",
+		"2*return(true)"))
+	defer func() {
+		req.NoError(failpoint.Disable(
+			"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_upload_global_checkpoint_request_timeout"))
+	}()
+
+	req.NoError(metaCli.UploadV3GlobalCheckpointForTask(ctx, task, 300))
+	checkpoint, err := metaCli.GetGlobalCheckpointForTask(ctx, task)
+	req.NoError(err)
+	req.EqualValues(300, checkpoint)
+}
+
+func testUploadGlobalCheckpointRetriesCommitTimeout(t *testing.T, metaCli streamhelper.AdvancerExt) {
+	ctx := context.Background()
+	task := "checkpoint_upload_commit_retry"
+	req := require.New(t)
+
+	req.NoError(failpoint.Enable(
+		"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_upload_global_checkpoint_commit_timeout",
+		"1*return(true)"))
+	defer func() {
+		req.NoError(failpoint.Disable(
+			"github.com/pingcap/tidb/br/pkg/streamhelper/advancer_upload_global_checkpoint_commit_timeout"))
+	}()
+	req.NoError(metaCli.UploadV3GlobalCheckpointForTask(ctx, task, 400))
+
+	checkpoint, err := metaCli.GetGlobalCheckpointForTask(ctx, task)
+	req.NoError(err)
+	req.EqualValues(400, checkpoint)
+	req.NoError(metaCli.UploadV3GlobalCheckpointForTask(ctx, task, 350))
+	checkpoint, err = metaCli.GetGlobalCheckpointForTask(ctx, task)
+	req.NoError(err)
+	req.EqualValues(400, checkpoint)
 }
 
 func testStoptask(t *testing.T, metaCli streamhelper.AdvancerExt) {

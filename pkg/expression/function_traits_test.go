@@ -186,6 +186,10 @@ func TestIllegalFunctions4GeneratedColumns(t *testing.T) {
 		"make_set",
 		"makedate",
 		"maketime",
+		"mask_date",
+		"mask_full",
+		"mask_null",
+		"mask_partial",
 		"match_against",
 		"md5",
 		"microsecond",
@@ -237,6 +241,7 @@ func TestIllegalFunctions4GeneratedColumns(t *testing.T) {
 		"sign",
 		"sin",
 		"sm3", // TiDB specific?
+		"soundex",
 		"space",
 		"sqrt",
 		"str_to_date",

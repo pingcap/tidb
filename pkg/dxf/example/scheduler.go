@@ -59,7 +59,7 @@ func (s *schedulerImpl) OnTick(context.Context, *proto.Task) {
 }
 
 func (s *schedulerImpl) OnNextSubtasksBatch(_ context.Context, _ storage.TaskHandle,
-	task *proto.Task, _ []string, nextStep proto.Step) (subtaskMetas [][]byte, err error) {
+	task *proto.Task, _ int, nextStep proto.Step) (subtaskMetas [][]byte, err error) {
 	switch nextStep {
 	case proto.StepOne, proto.StepTwo:
 		metas := make([][]byte, s.subtaskCount)
@@ -103,9 +103,13 @@ func (*schedulerImpl) GetNextStep(task *proto.TaskBase) proto.Step {
 	}
 }
 
-type postCleanupImpl struct{}
+func (*schedulerImpl) OnPrepare(context.Context, storage.TaskHandle, *proto.Task) error {
+	return nil
+}
 
-func (*postCleanupImpl) CleanUp(_ context.Context, task *proto.Task) error {
+type postCleanImpl struct{}
+
+func (*postCleanImpl) Clean(_ context.Context, task *proto.Task) error {
 	logutil.BgLogger().Info("clean up task", zap.Int64("taskID", task.ID))
 	return nil
 }

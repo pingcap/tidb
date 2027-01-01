@@ -49,7 +49,7 @@ func (ts *LogicalTableScan) ExplainInfo() string {
 	ectx := ts.SCtx().GetExprCtx().GetEvalCtx()
 	buffer := bytes.NewBufferString(ts.Source.ExplainInfo())
 	if ts.Source.HandleCols != nil {
-		fmt.Fprintf(buffer, ", pk col:%s", ts.Source.HandleCols.StringWithCtx(ectx, ts.SCtx().GetSessionVars().EnableRedactLog))
+		fmt.Fprintf(buffer, ", pk col:%s", ts.Source.HandleCols.StringWithCtx(ectx, ts.SCtx().GetSessionVars().PlanRedactLog()))
 	}
 	if len(ts.AccessConds) > 0 {
 		fmt.Fprintf(buffer, ", cond:%v", ts.AccessConds)
@@ -135,7 +135,5 @@ func (ts *LogicalTableScan) PreparePossibleProperties(_ *expression.Schema, _ ..
 // ExtractFD inherits BaseLogicalPlan.LogicalPlan.<22nd> implementation.
 
 // GetBaseLogicalPlan inherits BaseLogicalPlan.LogicalPlan.<23rd> implementation.
-
-// ConvertOuterToInnerJoin inherits BaseLogicalPlan.LogicalPlan.<24th> implementation.
 
 // *************************** end implementation of logicalPlan interface ***************************

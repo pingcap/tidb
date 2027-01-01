@@ -49,11 +49,12 @@ type PreparedStmtInfo struct {
 
 // QueryInfo represents the information of last executed query. It's used to expose information for test purpose.
 type QueryInfo struct {
-	TxnScope      string  `json:"txn_scope"`
-	StartTS       uint64  `json:"start_ts"`
-	ForUpdateTS   uint64  `json:"for_update_ts"`
-	RUConsumption float64 `json:"ru_consumption"`
-	ErrMsg        string  `json:"error,omitempty"`
+	TxnScope        string  `json:"txn_scope"`
+	StartTS         uint64  `json:"start_ts"`
+	ForUpdateTS     uint64  `json:"for_update_ts"`
+	RUConsumption   float64 `json:"ru_consumption"`
+	RUV2Consumption float64 `json:"ru_v2_consumption"`
+	ErrMsg          string  `json:"error,omitempty"`
 }
 
 // LastDDLInfo represents the information of last DDL. It's used to expose information for test purpose.
@@ -83,8 +84,13 @@ type SessionStates struct {
 	LastInsertID         uint64                       `json:"last-insert-id,omitempty"`
 	Warnings             []contextutil.SQLWarn        `json:"warnings,omitempty"`
 	// Define it as string to avoid cycle import.
-	Bindings            string                                            `json:"bindings,omitempty"`
-	ResourceGroupName   string                                            `json:"rs-group,omitempty"`
-	HypoIndexes         map[string]map[string]map[string]*model.IndexInfo `json:"hypo-indexes,omitempty"`
-	HypoTiFlashReplicas map[string]map[string]struct{}                    `json:"hypo-tiflash-replicas,omitempty"`
+	Bindings            string                                                `json:"bindings,omitempty"`
+	ResourceGroupName   string                                                `json:"rs-group,omitempty"`
+	HypoIndexes         map[string]map[string]map[string]*model.HypoIndexInfo `json:"hypo-indexes,omitempty"`
+	HypoTiFlashReplicas map[string]map[string]struct{}                        `json:"hypo-tiflash-replicas,omitempty"`
+
+	// LastQueryInfoErrorChecked marks diagnostic text processed under the current masking rules.
+	LastQueryInfoErrorChecked bool `json:"query-info-error-checked,omitempty"`
+	// WarningsChecked marks warnings written by a server that redacts conversion lengths for masked reads.
+	WarningsChecked bool `json:"warnings-checked,omitempty"`
 }

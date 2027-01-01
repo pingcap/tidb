@@ -16,13 +16,16 @@ package runaway
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/pingcap/failpoint"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/metrics"
@@ -42,6 +45,8 @@ const (
 	MaxWaitDuration           = time.Second * 30
 	maxWatchListCap           = 10000
 	maxWatchRecordChannelSize = 1024
+	// sample_sql and watch_text are MySQL TEXT columns.
+	maxRunawayTextBytes = 1<<16 - 1
 
 	runawayRecordFlushInterval   = 30 * time.Second
 	runawayRecordGCInterval      = time.Hour * 24
@@ -63,6 +68,10 @@ type Manager struct {
 	// action "judging whether there is this record in the current watch list and adding records" have atomicity.
 	queryLock sync.Mutex
 	watchList *ttlcache.Cache[string, *QuarantineRecord]
+	// inNormalMode is false when diagnostic mode is enabled. It records whether
+	// the cache was started during initialization, so Stop never waits on a
+	// cache that was not started.
+	inNormalMode bool
 	// activeGroup is used to manage the active runaway watches of resource group.
 	// It uses sync.Map + atomic.Int64 for lock-free reads on the per-query hot path.
 	activeGroup sync.Map // map[string]*atomic.Int64
@@ -105,10 +114,14 @@ func NewRunawayManager(
 		ttlcache.WithCapacity[string, *QuarantineRecord](maxWatchListCap),
 		ttlcache.WithDisableTouchOnHit[string, *QuarantineRecord](),
 	)
-	go watchList.Start()
+	inNormalMode := !diagnosticmode.Enabled()
+	if inNormalMode {
+		go watchList.Start()
+	}
 	m := &Manager{
 		ResourceGroupCtl:      resourceGroupCtl,
 		watchList:             watchList,
+		inNormalMode:          inNormalMode,
 		serverID:              serverAddr,
 		runawayQueriesChan:    make(chan *Record, maxWatchRecordChannelSize),
 		quarantineChan:        make(chan *QuarantineRecord, maxWatchRecordChannelSize),
@@ -317,6 +330,7 @@ func (rm *Manager) addWatchList(record *QuarantineRecord, ttl time.Duration, for
 
 // GetWatchList is used to get all watch items.
 func (rm *Manager) GetWatchList() []*QuarantineRecord {
+	failpoint.InjectCall("mockRunawayWatchList", rm.watchList)
 	items := rm.watchList.Items()
 	ret := make([]*QuarantineRecord, 0, len(items))
 	for _, item := range items {
@@ -335,13 +349,21 @@ func (rm *Manager) getWatchFromWatchList(key string) *QuarantineRecord {
 
 func (rm *Manager) markRunaway(checker *Checker, action, matchType string, now *time.Time, exceedCause string) {
 	source := rm.serverID
+	sample := checker.sampleSQL
+	if len(sample) > maxRunawayTextBytes {
+		end := maxRunawayTextBytes
+		for end > 0 && !utf8.RuneStart(sample[end]) {
+			end--
+		}
+		sample = sample[:end]
+	}
 	select {
 	case rm.runawayQueriesChan <- &Record{
 		ResourceGroupName: checker.resourceGroupName,
 		StartTime:         *now,
 		Match:             matchType,
 		Action:            action,
-		SampleText:        checker.originalSQL,
+		SampleText:        strings.Clone(sample),
 		SQLDigest:         checker.sqlDigest,
 		PlanDigest:        checker.planDigest,
 		Source:            source,
@@ -402,7 +424,7 @@ func (rm *Manager) Stop() {
 	if rm == nil {
 		return
 	}
-	if rm.watchList != nil {
+	if rm.watchList != nil && rm.inNormalMode {
 		rm.watchList.Stop()
 	}
 }

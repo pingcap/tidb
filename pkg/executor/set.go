@@ -17,12 +17,15 @@ package executor
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/extworkload"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -39,9 +42,11 @@ import (
 	disttaskutil "github.com/pingcap/tidb/pkg/util/disttask"
 	"github.com/pingcap/tidb/pkg/util/gcutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/tikv/client-go/v2/oracle/oracles"
+	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
 )
 
@@ -121,27 +126,8 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		return variable.ErrUnknownSystemVar.GenWithStackByArgs(name)
 	}
 
-	if sysVar.RequireDynamicPrivileges != nil {
-		semEnabled := sem.IsEnabled()
-		pm := privilege.GetPrivilegeManager(e.Ctx())
-		privs := sysVar.RequireDynamicPrivileges(v.IsGlobal, semEnabled)
-		for _, priv := range privs {
-			if !pm.RequestDynamicVerification(sessionVars.ActiveRoles, priv, false) {
-				msg := priv
-				if !semEnabled {
-					msg = "SUPER or " + msg
-				}
-				return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(msg)
-			}
-		}
-	}
-
-	// Check read-only system variables in SEM mode.
-	if semv2.IsEnabled() && semv2.IsReadOnlyVariable(v.Name) {
-		pm := privilege.GetPrivilegeManager(e.Ctx())
-		if !pm.RequestDynamicVerification(sessionVars.ActiveRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
-			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
-		}
+	if err := checkSetSysVarPrivilege(e.Ctx(), v.Name, sysVar, v.IsGlobal); err != nil {
+		return err
 	}
 
 	if sysVar.IsNoop && !vardef.EnableNoopVariables.Load() {
@@ -151,6 +137,11 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		sessionVars.StmtCtx.AppendWarning(exeerrors.ErrSettingNoopVariable.FastGenByArgs(sysVar.Name))
 	}
 	if sysVar.HasInstanceScope() && !v.IsGlobal && sessionVars.EnableLegacyInstanceScope {
+		// The planner checks explicit SET INSTANCE, but the implicit instance write is only known here.
+		pm := privilege.GetPrivilegeManager(e.Ctx())
+		if !v.IsInstance && pm != nil && !pm.RequestDynamicVerification(sessionVars.ActiveRoles, "SYSTEM_VARIABLES_ADMIN", false) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+		}
 		// For backward compatibility we will change the v.IsInstance to true,
 		// and append a warning saying this will not be supported in future.
 		v.IsInstance = true
@@ -163,6 +154,12 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 			return err
 		}
 		if v.IsGlobal {
+			// Check the evaluated URI before storage validation can open a server file.
+			if name == vardef.TiDBCloudStorageURI {
+				if err := e.checkCloudStorageURIPrivilege(valStr); err != nil {
+					return err
+				}
+			}
 			err = sessionVars.GlobalVarsAccessor.SetGlobalSysVar(ctx, name, valStr)
 			if err != nil {
 				return err
@@ -176,19 +173,24 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		err = plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {
 			auditPlugin := plugin.DeclareAuditManifest(p.Manifest)
 			if auditPlugin.OnGlobalVariableEvent != nil {
-				auditPlugin.OnGlobalVariableEvent(context.Background(), e.Ctx().GetSessionVars(), name, valStr)
+				auditPlugin.OnGlobalVariableEvent(
+					context.Background(),
+					e.Ctx().GetSessionVars(),
+					name,
+					redactSysVarValue(name, valStr),
+				)
 			}
 			return nil
 		})
-		showValStr := valStr
-		if name == vardef.TiDBCloudStorageURI {
-			showValStr = ast.RedactURL(showValStr)
-		}
+		showValStr := redactSysVarValue(name, valStr)
 		logstr := "set global var"
 		if v.IsInstance {
 			logstr = "set instance var"
 		}
 		logutil.BgLogger().Info(logstr, zap.Uint64("conn", sessionVars.ConnectionID), zap.String("name", name), zap.String("val", showValStr))
+		if v.IsGlobal && name == vardef.TiDBGCLifetime {
+			notifyExternalWorkloadGCLifeTime(ctx, e.Ctx(), showValStr)
+		}
 		if name == vardef.TiDBServiceScope {
 			dom := domain.GetDomain(e.Ctx())
 			// SetInstanceSysVar has already updated vardef.ServiceScope in the sysvar hook.
@@ -275,6 +277,108 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	return nil
 }
 
+func (e *SetExecutor) checkCloudStorageURIPrivilege(uri string) error {
+	u, err := objstore.ParseRawURL(uri)
+	if err != nil || !objstore.UsesCredentialsFile(u) {
+		// Leave malformed URIs to the normal storage validator.
+		return nil
+	}
+	if semv1.IsEnabled() {
+		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("SET GLOBAL tidb_cloud_storage_uri with credentials-file")
+	}
+	pm := privilege.GetPrivilegeManager(e.Ctx())
+	if pm != nil && !pm.RequestVerification(e.Ctx().GetSessionVars().ActiveRoles, "", "", "", mysql.FilePriv) {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE")
+	}
+	return nil
+}
+
+// checkSetSysVarPrivilege checks the privileges that the system variable itself requires.
+func checkSetSysVarPrivilege(sctx sessionctx.Context, name string, sysVar *variable.SysVar, isGlobal bool) error {
+	activeRoles := sctx.GetSessionVars().ActiveRoles
+	if sysVar.RequireDynamicPrivileges != nil {
+		semEnabled := sem.IsEnabled()
+		pm := privilege.GetPrivilegeManager(sctx)
+		privs := sysVar.RequireDynamicPrivileges(isGlobal, semEnabled)
+		if pm != nil {
+			for _, priv := range privs {
+				if !pm.RequestDynamicVerification(activeRoles, priv, false) {
+					msg := priv
+					if !semEnabled {
+						msg = "SUPER or " + msg
+					}
+					return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(msg)
+				}
+			}
+		}
+	}
+
+	// Check read-only system variables and the cloud storage endpoint allowlist in SEM mode.
+	if semv2.IsEnabled() && (semv2.IsReadOnlyVariable(name) || sysVar.Name == vardef.TiDBCloudStorageAllowedEndpoints) {
+		// Internal sessions (for example the sessions of the TTL job manager)
+		// have no privilege manager bound. They must not be blocked here, and
+		// the missing manager must not be dereferenced.
+		pm := privilege.GetPrivilegeManager(sctx)
+		if pm != nil && !pm.RequestDynamicVerification(activeRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+		}
+	}
+	return nil
+}
+
+func redactSysVarValue(name, value string) string {
+	switch strings.ToLower(name) {
+	case vardef.TiDBCloudStorageURI:
+		return ast.RedactURL(value)
+	case vardef.TiDBExpEmbedJinaAIAPIKey,
+		vardef.TiDBExpEmbedOpenAIAPIKey,
+		vardef.TiDBExpEmbedCohereAPIKey,
+		vardef.TiDBExpEmbedHuggingFaceAPIKey,
+		vardef.TiDBExpEmbedNvidiaNIMAPIKey,
+		vardef.TiDBExpEmbedGeminiAPIKey:
+		return redactAPIKey(value)
+	default:
+		return value
+	}
+}
+
+func redactAPIKey(value string) string {
+	if value == "" {
+		return ""
+	}
+	return "******"
+}
+
+func notifyExternalWorkloadGCLifeTime(ctx context.Context, sctx sessionctx.Context, setValue string) {
+	mgr := extworkload.GetManagerFromStore(sctx.GetStore())
+	if !extworkload.IsEnabled(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
+		return
+	}
+
+	gcLifeTimeVal, err := variable.GetSysVar(vardef.TiDBGCLifetime).GetGlobalFromHook(ctx, sctx.GetSessionVars())
+	if err != nil {
+		logutil.BgLogger().Warn("failed to load effective external workload GC life time",
+			zap.String("name", vardef.TiDBGCLifetime),
+			zap.String("val", setValue),
+			zap.Error(err))
+		return
+	}
+	gcLifeTime, err := time.ParseDuration(gcLifeTimeVal)
+	if err != nil {
+		logutil.BgLogger().Warn("failed to parse effective external workload GC life time",
+			zap.String("name", vardef.TiDBGCLifetime),
+			zap.String("val", gcLifeTimeVal),
+			zap.Error(err))
+		return
+	}
+	if err := mgr.UpdateGCLifeTime(ctx, gcLifeTime); err != nil {
+		logutil.BgLogger().Warn("failed to update external workload GC life time",
+			zap.String("name", vardef.TiDBGCLifetime),
+			zap.String("val", gcLifeTimeVal),
+			zap.Error(err))
+	}
+}
+
 func (e *SetExecutor) setCharset(cs, co string, isSetName bool) error {
 	var err error
 	sessionVars := e.Ctx().GetSessionVars()
@@ -353,10 +457,12 @@ func (e *SetExecutor) loadSnapshotInfoSchemaIfNeeded(name string, snapshotTS uin
 	if name != vardef.TiDBSnapshot && name != vardef.TiDBTxnReadTS {
 		return nil
 	}
-	return loadSnapshotInfoSchemaIfNeeded(e.Ctx(), snapshotTS)
+	return LoadSnapshotInfoSchemaIfNeeded(e.Ctx(), snapshotTS)
 }
 
-func loadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) error {
+// LoadSnapshotInfoSchemaIfNeeded loads the historical schema for snapshotTS.
+// A zero timestamp clears the session's snapshot schema.
+func LoadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) error {
 	vars := sctx.GetSessionVars()
 	if snapshotTS == 0 {
 		vars.SnapshotInfoschema = nil
@@ -366,7 +472,7 @@ func loadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) 
 		zap.Uint64("conn", vars.ConnectionID),
 		zap.Uint64("SnapshotTS", snapshotTS))
 	dom := domain.GetDomain(sctx)
-	snapInfo, err := dom.GetSnapshotInfoSchema(snapshotTS)
+	snapInfo, err := dom.GetHistoricalInfoSchema(snapshotTS)
 	if err != nil {
 		return err
 	}

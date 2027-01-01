@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -110,7 +111,9 @@ func TestNewCopContextSingleIndex(t *testing.T) {
 		copCtx, err := NewCopContextSingleIndex(
 			sctx.GetExprCtx(),
 			sctx.GetSessionVars().StmtCtx.PushDownFlags(),
-			mockTableInfo, mockIdxInfo, "",
+			mockTableInfo,
+			mockIdxInfo,
+			"",
 		)
 		require.NoError(t, err)
 		base := copCtx.GetBase()
@@ -125,6 +128,104 @@ func TestNewCopContextSingleIndex(t *testing.T) {
 		for i, col := range base.ColumnInfos {
 			require.Equal(t, tt.expectedCols[i], col.Name.L)
 		}
+	}
+
+	t.Run("SET pass-through blocks JSON projection", func(t *testing.T) {
+		original := expression.BuildSimpleExpr
+		defer func() { expression.BuildSimpleExpr = original }()
+		expression.BuildSimpleExpr = func(ctx expression.BuildContext, _ ast.ExprNode, opts ...expression.BuildOption) (expression.Expression, error) {
+			var options expression.BuildOptions
+			for _, opt := range opts {
+				opt(&options)
+			}
+			return expression.NewFunction(ctx, ast.JSONLength, types.NewFieldType(mysql.TypeLonglong), options.InputSchema.Columns[1])
+		}
+
+		idx := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("idx"), State: model.StatePublic,
+			Columns: []*model.IndexColumn{{Name: ast.NewCIStr("s"), Offset: 0}, {Name: ast.NewCIStr("g"), Offset: 2}},
+		}
+		sctx := mock.NewContext()
+		build := func(tp byte) *CopContextSingleIndex {
+			t.Helper()
+			tbl := &model.TableInfo{Name: ast.NewCIStr("t"), Indices: []*model.IndexInfo{idx},
+				Columns: []*model.ColumnInfo{
+					{ID: 1, Offset: 0, Name: ast.NewCIStr("s"), State: model.StatePublic, FieldType: *types.NewFieldType(tp)},
+					{ID: 2, Offset: 1, Name: ast.NewCIStr("j"), State: model.StatePublic, FieldType: *types.NewFieldType(mysql.TypeJSON)},
+					{ID: 3, Offset: 2, Name: ast.NewCIStr("g"), State: model.StatePublic, FieldType: *types.NewFieldType(mysql.TypeLonglong),
+						GeneratedExprString: "json_length(j)", Dependences: map[string]struct{}{"j": {}}},
+				},
+			}
+			copCtx, err := NewCopContextSingleIndex(sctx.GetExprCtx(), sctx.GetSessionVars().StmtCtx.PushDownFlags(), tbl, idx, "")
+			require.NoError(t, err)
+			return copCtx
+		}
+		require.NotEmpty(t, build(mysql.TypeLong).GetBase().ProjectionPBExprs)
+		require.Empty(t, build(mysql.TypeSet).GetBase().ProjectionPBExprs)
+	})
+}
+
+func TestCopContextConditionUsesFixedCollation(t *testing.T) {
+	origin := collate.NewCollationEnabled()
+	collate.SetNewCollationEnabledForTest(true)
+	defer collate.SetNewCollationEnabledForTest(origin)
+
+	colTp := types.NewFieldTypeWithCollation(mysql.TypeVarchar, "utf8mb4_general_ci", 16)
+	colInfo := &model.ColumnInfo{
+		ID:        1,
+		Offset:    0,
+		Name:      ast.NewCIStr("c0"),
+		FieldType: *colTp,
+		State:     model.StatePublic,
+	}
+	generatedColInfo := &model.ColumnInfo{
+		ID:                  2,
+		Offset:              1,
+		Name:                ast.NewCIStr("g0"),
+		FieldType:           *colTp,
+		State:               model.StatePublic,
+		GeneratedExprString: "lower(c0)",
+		GeneratedStored:     false,
+		Dependences:         map[string]struct{}{"c0": {}},
+	}
+
+	originBuildSimpleExpr := expression.BuildSimpleExpr
+	defer func() {
+		expression.BuildSimpleExpr = originBuildSimpleExpr
+	}()
+	var seenUseNewCollates []bool
+	expression.BuildSimpleExpr = func(ctx expression.BuildContext, expr ast.ExprNode, _ ...expression.BuildOption) (expression.Expression, error) {
+		seenUseNewCollates = append(seenUseNewCollates, ctx.NewCollationEnabled())
+		return expression.NewOne(), nil
+	}
+	idxInfo := &model.IndexInfo{
+		ID:                  1,
+		Name:                ast.NewCIStr("idx"),
+		Columns:             []*model.IndexColumn{{Name: generatedColInfo.Name, Offset: generatedColInfo.Offset}},
+		State:               model.StatePublic,
+		ConditionExprString: "1",
+	}
+	tblInfo := &model.TableInfo{
+		Name:    ast.NewCIStr("t"),
+		Columns: []*model.ColumnInfo{colInfo, generatedColInfo},
+		Indices: []*model.IndexInfo{idxInfo},
+	}
+
+	sctx := mock.NewContext()
+	exprCtx := sctx.ExprContext.IntoStatic().Apply(exprstatic.WithNewCollationEnabled(false))
+	copCtx, err := NewCopContextSingleIndex(
+		exprCtx,
+		sctx.GetSessionVars().StmtCtx.PushDownFlags(),
+		tblInfo,
+		idxInfo,
+		"",
+	)
+	require.NoError(t, err)
+	condition, err := copCtx.GetCondition()
+	require.NoError(t, err)
+	require.NotNil(t, condition)
+	require.NotEmpty(t, seenUseNewCollates)
+	for _, useNewCollate := range seenUseNewCollates {
+		require.False(t, useNewCollate)
 	}
 }
 
