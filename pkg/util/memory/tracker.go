@@ -36,6 +36,18 @@ const TrackMemWhenExceeds = 104857600 // 100MB
 // DefMemQuotaQuery is default memory quota for query.
 const DefMemQuotaQuery = 1073741824 // 1GB
 
+// AutoQueryMemoryQuota returns the query memory quota for automatic mode.
+func AutoQueryMemoryQuota() int64 {
+	if !UsingGlobalMemArbitration() {
+		return DefMemQuotaQuery
+	}
+	limit := ServerMemoryLimit.Load()
+	if limit == 0 {
+		return 0
+	}
+	return max(int64(limit/2), int64(DefMemQuotaQuery))
+}
+
 // Process global variables for memory limit.
 var (
 	ServerMemoryLimitOriginText  = atomicutil.NewString("0")
@@ -1211,10 +1223,10 @@ func (m *memArbitrator) intoBigBudget() bool {
 		metrics.GlobalMemArbitratorSubEvents.PoolInitReserve.Inc()
 	} else if m.preMaxMem > 0 {
 		metrics.GlobalMemArbitratorSubEvents.PoolInitHitDigest.Inc()
-		m.reserveBigBudget(m.preMaxMem)
+		m.reserveBigBudget(min(m.preMaxMem, m.poolAllocStats.MaxInitCap))
 	} else if m.bigBudgetUsed() > m.poolAllocStats.SmallPoolLimit {
 		if initCap := m.SuggestPoolInitCap(); initCap > 0 {
-			m.reserveBigBudget(initCap)
+			m.reserveBigBudget(min(initCap, m.poolAllocStats.MaxInitCap))
 			metrics.GlobalMemArbitratorSubEvents.PoolInitMediumQuota.Inc()
 		}
 	}
@@ -1308,7 +1320,7 @@ func (m *memArbitrator) reset(exception bool, maxConsumed int64) bool {
 		globalArbitrator.metrics.pools.internal.Add(-1)
 	}
 
-	if !exception && maxConsumed > m.poolAllocStats.SmallPoolLimit {
+	if !exception && (maxConsumed > m.poolAllocStats.SmallPoolLimit || m.preMaxMem > m.poolAllocStats.SmallPoolLimit) {
 		m.UpdateDigestProfileCache(m.digestID, maxConsumed, m.approxUnixTimeSec())
 	}
 

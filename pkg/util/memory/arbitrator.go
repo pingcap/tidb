@@ -69,9 +69,10 @@ const (
 	defStorePoolMediumCapDurMilli             = defTickDurMilli * 10 // 10s
 	defTrackMemStatsDurMilli                  = kilo * 1
 	defMax                             int64  = 9e15
-	defServerlimitSmallLimitNum               = 1000
+	defServerlimitSmallLimitNum               = 500
 	defServerlimitMinUnitNum                  = 500
 	defServerlimitMaxUnitNum                  = 100
+	defServerlimitInitCapNum                  = 10
 	defUpdateMemConsumedTimeAlignSec          = 30
 	defUpdateMemMagnifUtimeAlign              = 30
 	defUpdateProfileTimeAlignSec              = 30
@@ -518,9 +519,10 @@ type blockedState struct {
 
 // PoolAllocProfile represents the profile of root pool allocation in the mem-arbitrator
 type PoolAllocProfile struct {
-	SmallPoolLimit   int64 // limit / 1000
+	SmallPoolLimit   int64 // limit / 500
 	PoolAllocUnit    int64 // limit / 500
 	MaxPoolAllocUnit int64 // limit / 100
+	MaxInitCap       int64 // limit / 10
 }
 
 // MemArbitrator represents the main structure aka `mem-arbitrator`
@@ -731,6 +733,7 @@ func (m *MemArbitrator) PoolAllocProfile() (res PoolAllocProfile) {
 		SmallPoolLimit:   max(1, limit/defServerlimitSmallLimitNum),
 		PoolAllocUnit:    max(1, limit/defServerlimitMinUnitNum),
 		MaxPoolAllocUnit: max(1, limit/defServerlimitMaxUnitNum),
+		MaxInitCap:       max(1, limit/defServerlimitInitCapNum),
 	}
 }
 
@@ -756,7 +759,7 @@ func (m *MemArbitrator) GetDigestProfileCache(digestID uint64, utimeSec int64) (
 		pf.lastFetchUtimeSec.Store(utimeSec)
 	}
 
-	return pf.maxVal.Load(), true
+	return pf.val.Load(), true
 }
 
 func (m *MemArbitrator) shrinkDigestProfile(utimeSec int64, limit, shrinkTo int64) (shrinkedNum int64) {
@@ -776,7 +779,7 @@ func (m *MemArbitrator) shrinkDigestProfile(utimeSec int64, limit, shrinkTo int6
 		dn := int64(0)
 		d.Range(func(k, v any) bool {
 			pf := v.(*digestProfile)
-			maxVal := pf.maxVal.Load()
+			maxVal := pf.val.Load()
 			{ // try to delete timeout cache
 				needDelete := false
 
@@ -829,7 +832,7 @@ func (m *MemArbitrator) shrinkDigestProfile(utimeSec int64, limit, shrinkTo int6
 		}
 		dn := int64(0)
 		d.Range(func(k, v any) bool {
-			if pf := v.(*digestProfile); pf.maxVal.Load() < shrinkMaxSize {
+			if pf := v.(*digestProfile); pf.val.Load() < shrinkMaxSize {
 				if _, loaded := d.LoadAndDelete(k); loaded {
 					d.num.Add(-1)
 					toShinkNum--
@@ -913,7 +916,7 @@ func (m *MemArbitrator) UpdateDigestProfileCache(digestID uint64, memConsumed in
 				maxv = max(maxv, d.maxVal.Load())
 			}
 		}
-		pf.maxVal.CompareAndSwap(pf.maxVal.Load(), maxv) // force update
+		pf.val.CompareAndSwap(pf.val.Load(), maxv) // force update
 	}
 
 	tar.RUnlock()
@@ -935,7 +938,7 @@ func (m *MemArbitrator) UpdateDigestProfileCache(digestID uint64, memConsumed in
 }
 
 type digestProfile struct {
-	maxVal   atomic.Int64
+	val      atomic.Int64
 	timedMap [1 + defRedundancy]struct {
 		sync.RWMutex
 		wrapTimeMaxval

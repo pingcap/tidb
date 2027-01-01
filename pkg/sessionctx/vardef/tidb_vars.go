@@ -1831,7 +1831,7 @@ const (
 	DefTiDBGCMaxWaitTime                              = 24 * 60 * 60
 	DefMaxAllowedPacket                        uint64 = config.DefMaxAllowedPacket
 	DefTiDBEnableBatchDML                             = false
-	DefTiDBMemQuotaQuery                              = memory.DefMemQuotaQuery // 1GB
+	TiDBMemQuotaQueryAuto                             = -2 // Use half of the nonzero server limit, at least 1 GiB, when arbitration is enabled.
 	DefTiDBMViewTaskMax                               = 0
 	DefTiDBMViewTaskRefreshRatio                      = 0.6
 	DefTiDBMViewTaskThresholdCPU                      = 0.8
@@ -2037,6 +2037,8 @@ const (
 	DefTiDBTxnFileMinMutationSize = 0
 	// MinTiDBTxnFileMinMutationSize is the minimum valid nonzero value for `tidb_txn_file_min_mutation_size`.
 	MinTiDBTxnFileMinMutationSize = 1 << 20 // 1 MiB
+	// Deprecated: Avoid using DefTiDBMemQuotaQuery in new code.
+	DefTiDBMemQuotaQuery = memory.DefMemQuotaQuery // 1GB
 )
 
 const (
@@ -2140,7 +2142,7 @@ var (
 	EnableRowLevelChecksum         = atomic.NewBool(DefTiDBEnableRowLevelChecksum)
 	LowResolutionTSOUpdateInterval = atomic.NewUint32(DefTiDBLowResolutionTSOUpdateInterval)
 
-	// DefTiDBServerMemoryLimit indicates the default value of TiDBServerMemoryLimit(TotalMem * 80%).
+	// DefTiDBServerMemoryLimit indicates the default value of TiDBServerMemoryLimit(TotalMem * 95%).
 	// It should be a const and shouldn't be modified after tidb is started.
 	DefTiDBServerMemoryLimit           = serverMemoryLimitDefaultValue()
 	GOGCTunerThreshold                 = atomic.NewFloat64(DefTiDBGOGCTunerThreshold)
@@ -2232,7 +2234,7 @@ var SysVarCacheLoaded = atomic.NewBool(false)
 func serverMemoryLimitDefaultValue() string {
 	total, err := memory.MemTotal()
 	if err == nil && total != 0 {
-		return "80%"
+		return "95%"
 	}
 	return "0"
 }
