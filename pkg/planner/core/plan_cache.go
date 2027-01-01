@@ -439,6 +439,11 @@ func lookupPlanCache(ctx context.Context, sctx sessionctx.Context, cacheKey stri
 		return nil, nil, nil, nil, false
 	}
 	pcv := v.(*PlanCacheValue)
+	if !orderedHashJoinFitsMemQuota(sctx.GetSessionVars().MemQuotaQuery, pcv.StmtHints, pcv.orderedHashJoinBuildBytes) {
+		// The memory quota was lowered after this plan was cached. Its order-preserving
+		// hash join cannot spill, so plan again as a fresh optimization would.
+		return nil, nil, nil, nil, false
+	}
 	sctx.GetSessionVars().PlanCacheValue = pcv
 	return pcv.Plan, pcv.OutputColumns, pcv.StmtHints, pcv.lockTableIDs, true
 }

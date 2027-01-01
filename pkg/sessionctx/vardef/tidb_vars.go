@@ -429,6 +429,11 @@ const (
 	// join keys might lead to suboptimal plans in some cases.
 	TiDBOptAlwaysKeepJoinKey = "tidb_opt_always_keep_join_key"
 
+	// TiDBOptHashJoinKeepOrder controls whether the optimizer may use a hash join that keeps
+	// the order of its probe side, so that ORDER BY ... LIMIT above the join needs no sort
+	// and can stop the join early. Such a join cannot spill to disk.
+	TiDBOptHashJoinKeepOrder = "tidb_opt_hash_join_keep_order"
+
 	// TiDBOptCartesianJoinOrderThreshold controls whether to allow do Cartesian Join first in Join Reorder.
 	// This variable is used as a penalty to trade off the risk and join order quality.
 	// When 0: never do Cartesian Join first.
@@ -1618,6 +1623,7 @@ const (
 	DefOptRiskScaleNDVSkewRatio         = 1.0
 	DefOptRiskGroupNDVSkewRatio         = 0.0
 	DefOptAlwaysKeepJoinKey             = true
+	DefOptHashJoinKeepOrder             = true
 	DefOptCartesianJoinOrderThreshold   = 0.0
 	DefOptCPUFactor                     = 3.0
 	DefOptCopCPUFactor                  = 3.0

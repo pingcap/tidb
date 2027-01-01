@@ -625,6 +625,11 @@ type PlanCacheValue struct {
 	// Only COALESCE arguments are included; immutable once the plan is cached.
 	exactDecimalParamOffsets []int
 
+	// The estimated hash table size of the largest order-preserving hash join in Plan, 0
+	// without one. Such a join cannot spill, so the plan is reused only under a memory
+	// quota this fits in; see orderedHashJoinFitsMemQuota.
+	orderedHashJoinBuildBytes float64
+
 	// Runtime Info, all are READ-WRITE, use UpdateRuntimeInfo() and RuntimeInfo() to access them.
 	executions         int64 // the execution times.
 	processedKeys      int64 // the total number of processed keys in TiKV.
@@ -774,6 +779,9 @@ func NewPlanCacheValue(
 	}
 	if lockTableIDs := sctx.GetSessionVars().StmtCtx.LockTableIDs; len(lockTableIDs) > 0 {
 		pcv.lockTableIDs = maps.Clone(lockTableIDs)
+	}
+	if physicalPlan, ok := plan.(base.PhysicalPlan); ok {
+		pcv.orderedHashJoinBuildBytes = maxOrderedHashJoinBuildBytes(physicalPlan)
 	}
 	pcv.MemoryUsage() // initialize the memory usage field
 	return pcv

@@ -1292,8 +1292,8 @@ CTE_0	root		Non-Recursive CTE
   │ │ │ │ └─Selection	cop[tikv]		eq(cte1.table_d.col_1, 20240628)
   │ │ │ │   └─TableFullScan	cop[tikv]	table:d	keep order:false, stats:pseudo
   │ │ │ └─StreamAgg(Probe)	root		funcs:max(cte1.table_c.col_1)->Column
-  │ │ │   └─TopN	root		cte1.table_c.col_1:desc, offset:0, count:1
-  │ │ │     └─HashJoin	root		semi join, left side:Projection, equal:[eq(Column, Column)]
+  │ │ │   └─Limit	root		offset:0, count:1
+  │ │ │     └─HashJoin	root		semi join, left side:Projection, equal:[eq(Column, Column)], keep probe order:true
   │ │ │       ├─Projection(Build)	root		cast(cte1.table_d.col_1, double BINARY)->Column
   │ │ │       │ └─TableReader	root		data:Selection
   │ │ │       │   └─Selection	cop[tikv]		eq(cast(cte1.table_d.col_2, double BINARY), 1)
@@ -1301,10 +1301,10 @@ CTE_0	root		Non-Recursive CTE
   │ │ │       └─Projection(Probe)	root		cte1.table_c.col_1, cast(cte1.table_c.col_1, double BINARY)->Column
   │ │ │         └─IndexReader	root		index:Selection
   │ │ │           └─Selection	cop[tikv]		le(cte1.table_c.col_1, concat(cast(year(cast(date_sub(cte1.table_d.col_1, 1, "YEAR"), datetime(6) BINARY)), var_string(20)), "1231"))
-  │ │ │             └─IndexFullScan	cop[tikv]	table:a, index:index_col_1_3(col_1, col_3)	keep order:false, stats:pseudo
+  │ │ │             └─IndexFullScan	cop[tikv]	table:a, index:index_col_1_3(col_1, col_3)	keep order:true, desc, stats:pseudo
   │ │ └─StreamAgg(Probe)	root		funcs:max(cte1.table_a.col_1)->Column
-  │ │   └─TopN	root		cte1.table_a.col_1:desc, offset:0, count:1
-  │ │     └─HashJoin	root		semi join, left side:Projection, equal:[eq(Column, Column)]
+  │ │   └─Limit	root		offset:0, count:1
+  │ │     └─HashJoin	root		semi join, left side:Projection, equal:[eq(Column, Column)], keep probe order:true
   │ │       ├─Projection(Build)	root		cast(cte1.table_d.col_1, double BINARY)->Column
   │ │       │ └─TableReader	root		data:Selection
   │ │       │   └─Selection	cop[tikv]		eq(cast(cte1.table_d.col_2, double BINARY), 1)
@@ -1312,7 +1312,7 @@ CTE_0	root		Non-Recursive CTE
   │ │       └─Projection(Probe)	root		cte1.table_a.col_1, cast(cte1.table_a.col_1, double BINARY)->Column
   │ │         └─IndexReader	root		index:Selection
   │ │           └─Selection	cop[tikv]		le(cte1.table_a.col_1, concat(cast(year(cast(date_sub(cte1.table_d.col_1, 1, "YEAR"), datetime(6) BINARY)), var_string(20)), "1231"))
-  │ │             └─IndexFullScan	cop[tikv]	table:a, index:index_col_1(col_1)	keep order:false, stats:pseudo
+  │ │             └─IndexFullScan	cop[tikv]	table:a, index:index_col_1(col_1)	keep order:true, desc, stats:pseudo
   │ └─StreamAgg(Probe)	root		funcs:max(cte1.table_c.col_1)->Column
   │   └─Limit	root		offset:0, count:1
   │     └─IndexReader	root		index:Limit
