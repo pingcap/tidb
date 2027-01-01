@@ -583,3 +583,46 @@ func TestHintTableNameWithoutDBName(t *testing.T) {
 	tk.MustQuery("show warnings").Check(testkit.Rows())
 	tk.MustExec("drop global binding for " + bindingQuery)
 }
+
+func TestInvalidSetVarHintKeepsSessionValue(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("set @@sql_mode='STRICT_TRANS_TABLES'")
+	tk.MustExec("set @@time_zone='+08:00'")
+
+	checkUnchanged := func() {
+		tk.MustQuery("select @@sql_mode, @@time_zone").Check(testkit.Rows("STRICT_TRANS_TABLES +08:00"))
+	}
+
+	for _, hint := range []string{"sql_mode='NOT_A_MODE'", "time_zone='NOT_A_ZONE'"} {
+		tk.MustQuery("select /*+ set_var(" + hint + ") */ * from t")
+		checkUnchanged()
+
+		tk.MustExec(`prepare stmt from "select /*+ set_var(` + hint + `) */ * from t"`)
+		for range 2 {
+			tk.MustQuery("execute stmt")
+			checkUnchanged()
+		}
+
+		tk.MustExec("create binding for select * from t using select /*+ set_var(" + hint + ") */ * from t")
+		tk.MustQuery("select * from t")
+		checkUnchanged()
+		tk.MustExec("drop binding for select * from t")
+	}
+
+	tk.MustQuery("select /*+ set_var(sql_mode='') */ @@sql_mode").Check(testkit.Rows(""))
+	checkUnchanged()
+
+	tk.MustExec(`insert into mysql.tidb values ('tikv_gc_safe_point', '20060102-15:04:05 -0700', '') on duplicate key update variable_value = '20060102-15:04:05 -0700'`)
+	tk.MustExec("begin")
+	ts := tk.MustQuery("select @@tidb_current_ts").Rows()[0][0].(string)
+	tk.MustExec("commit")
+	tk.MustExec("set @@tidb_snapshot='" + ts + "'")
+	snapshotTS := tk.Session().GetSessionVars().SnapshotTS
+	require.NotZero(t, snapshotTS)
+	tk.MustQuery("select /*+ set_var(tidb_snapshot='garbage') */ 1")
+	tk.MustQuery("select 1")
+	require.Equal(t, snapshotTS, tk.Session().GetSessionVars().SnapshotTS)
+}

@@ -200,6 +200,7 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
 				if err != nil {
 					sessVars.StmtCtx.AppendWarning(err)
+					continue
 				}
 				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 			}
@@ -263,6 +264,7 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 		oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
 		if err != nil {
 			sessVars.StmtCtx.AppendWarning(err)
+			continue
 		}
 		sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 	}
@@ -331,6 +333,7 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
 				if err != nil {
 					sessVars.StmtCtx.AppendWarning(err)
+					continue
 				}
 				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 			}

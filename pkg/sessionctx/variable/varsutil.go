@@ -357,10 +357,13 @@ func setSnapshotTS(s *SessionVars, sVal string) error {
 	}
 
 	tso, err := parseTSFromNumberOrTime(s, sVal)
+	if err != nil {
+		return err
+	}
 	s.SnapshotTS = tso
 	// tx_read_ts should be mutual exclusive with tidb_snapshot
 	s.TxnReadTS = NewTxnReadTS(0)
-	return err
+	return nil
 }
 
 func parseTSFromNumberOrTime(s *SessionVars, sVal string) (uint64, error) {
