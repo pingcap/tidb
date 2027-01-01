@@ -40,6 +40,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMaxMinJSONArray(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, c json)")
+
+	// MAX/MIN keep the first value they see until another one beats it, so try both orders.
+	for _, values := range []string{
+		`(1, '[]'), (11, '[1, "1", null]')`,
+		`(1, '[1, "1", null]'), (11, '[]')`,
+	} {
+		tk.MustExec("delete from t")
+		tk.MustExec("insert into t values " + values)
+
+		// Both functions in one query without an index: HashAgg in the coprocessor.
+		sql := "select max(c), min(c) from t"
+		tk.MustQuery("explain format='brief' " + sql).CheckContain("funcs:max(test.t.c)")
+		tk.MustQuery(sql).Check(testkit.Rows(`[1, "1", null] []`))
+
+		// A single function is rewritten to TopN.
+		sql = "select max(c) from t"
+		tk.MustQuery("explain format='brief' " + sql).CheckContain("TopN")
+		tk.MustQuery(sql).Check(testkit.Rows(`[1, "1", null]`))
+		sql = "select min(c) from t"
+		tk.MustQuery("explain format='brief' " + sql).CheckContain("TopN")
+		tk.MustQuery(sql).Check(testkit.Rows("[]"))
+
+		tk.MustQuery("select c from t order by c desc limit 1").Check(testkit.Rows(`[1, "1", null]`))
+		tk.MustQuery(`select cast('[]' as json) < cast('[1, "1", null]' as json)`).Check(testkit.Rows("1"))
+	}
+}
+
 func TestStreamAggJSONInputBufferReuse(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

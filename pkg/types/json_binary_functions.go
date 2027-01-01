@@ -843,7 +843,7 @@ func CompareBinaryJSON(left, right BinaryJSON) int {
 					return cmp
 				}
 			}
-			cmp = leftCount - rightCount
+			cmp = compareInt64(int64(leftCount), int64(rightCount))
 		case JSONTypeCodeObject:
 			// reference:
 			// https://github.com/mysql/mysql-server/blob/ee4455a33b10f1b1886044322e4893f587b319ed/sql/json_dom.cc#L2561

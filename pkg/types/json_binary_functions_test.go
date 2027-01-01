@@ -147,6 +147,17 @@ func TestBinaryCompare(t *testing.T) {
 			}),
 			-1,
 		},
+		// Arrays whose lengths differ by more than one.
+		{
+			CreateBinaryJSON([]any{}),
+			CreateBinaryJSON([]any{int64(1), "1", nil}),
+			-1,
+		},
+		{
+			CreateBinaryJSON([]any{int64(1), "1", nil}),
+			CreateBinaryJSON([]any{}),
+			1,
+		},
 	}
 
 	compareMsg := map[int]string{
