@@ -551,6 +551,12 @@ func (e *IndexNestedLoopHashJoin) newInnerWorker(taskCh chan *indexHashJoinTask,
 func (iw *indexHashJoinInnerWorker) run(ctx context.Context, cancelFunc context.CancelFunc) {
 	defer trace.StartRegion(ctx, "IndexHashJoinInnerWorker").End()
 	var task *indexHashJoinTask
+	// Release the last task's memory on every exit path (error, cancel, panic).
+	defer func() {
+		if task != nil && task.lookUpJoinTask != nil && task.memTracker != nil {
+			task.memTracker.Detach()
+		}
+	}()
 	joinResult, ok := iw.getNewJoinResult(ctx)
 	if !ok {
 		cancelFunc()
@@ -912,9 +918,20 @@ func (iw *indexHashJoinInnerWorker) collectMatchedInnerPtrs4OuterRows(innerRow c
 	}
 	for _, outerRowPtr := range matchedOuterRowIdx {
 		chkIdx, rowIdx := outerRowPtr.ChkIdx, outerRowPtr.RowIdx
-		task.matchedInnerRowPtrs[chkIdx][rowIdx] = append(task.matchedInnerRowPtrs[chkIdx][rowIdx], innerRowPtr)
+		task.appendMatchedInnerRowPtr(chkIdx, rowIdx, innerRowPtr)
 	}
 	return nil
+}
+
+// appendMatchedInnerRowPtr records a matched inner row ptr for an outer row and
+// charges the growth of the backing array to the task's memory tracker. The
+// memory is released when the task tracker is detached after the task is done.
+func (t *indexHashJoinTask) appendMatchedInnerRowPtr(chkIdx, rowIdx uint32, ptr chunk.RowPtr) {
+	oldCap := cap(t.matchedInnerRowPtrs[chkIdx][rowIdx])
+	t.matchedInnerRowPtrs[chkIdx][rowIdx] = append(t.matchedInnerRowPtrs[chkIdx][rowIdx], ptr)
+	if delta := cap(t.matchedInnerRowPtrs[chkIdx][rowIdx]) - oldCap; delta > 0 {
+		t.memTracker.Consume(int64(delta * chunk.RowPtrSize))
+	}
 }
 
 // doJoinInOrder follows the following steps:
