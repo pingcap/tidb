@@ -15,11 +15,16 @@
 package executor_test
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -308,4 +313,157 @@ func TestGrantColumnScope(t *testing.T) {
 				"test issue68406_grant_col name Update",
 			))
 	})
+}
+
+func TestGrantDuplicateUserWithoutNoAutoCreateUser(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec(`SET SESSION sql_mode = ''`)
+	tk.MustExec(`GRANT SELECT ON test.* TO 'dup_grant_u'@'%', 'dup_grant_u'@'%'`)
+
+	tk.MustQuery(`SELECT User, Host FROM mysql.user WHERE User='dup_grant_u' AND Host='%'`).
+		Check(testkit.Rows("dup_grant_u %"))
+	tk.MustQuery(`SELECT DB, Select_priv FROM mysql.db WHERE User='dup_grant_u' AND Host='%'`).
+		Check(testkit.Rows("test Y"))
+}
+
+func TestGrantRevokeStableResultMode(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE USER 'stable_u'@'%' IDENTIFIED BY '123'`)
+
+	// Verify userExistsInternal drains SelectLockExec and acquires the FOR UPDATE
+	// row lock both when Fix52592 forces SelectLock (disabling PointGet) and when
+	// tidb_enable_ordered_result_mode (EnableStableResultMode) bypasses TryFastPlan.
+	for _, tc := range []struct {
+		name             string
+		setupSQL         string
+		expectSelectLock bool
+	}{
+		{
+			name:             "fix52592-select-lock",
+			setupSQL:         `SET SESSION tidb_opt_fix_control = '52592:ON'`,
+			expectSelectLock: true,
+		},
+		{
+			name:             "ordered-result-mode",
+			setupSQL:         `SET SESSION tidb_enable_ordered_result_mode = ON`,
+			expectSelectLock: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk1 := testkit.NewTestKit(t, store)
+			tk2 := testkit.NewTestKit(t, store)
+
+			tk1.MustExec(tc.setupSQL)
+			tk1.MustExec(`BEGIN PESSIMISTIC`)
+
+			if tc.expectSelectLock {
+				explainRows := tk1.MustQuery(`EXPLAIN SELECT * FROM mysql.user WHERE User='stable_u' AND Host='%' FOR UPDATE`).Rows()
+				require.NotEmpty(t, explainRows)
+				var plan strings.Builder
+				for _, row := range explainRows {
+					plan.WriteString(fmt.Sprintf("%v\n", row[0]))
+				}
+				require.Contains(t, plan.String(), "SelectLock")
+				require.NotContains(t, plan.String(), "Point_Get")
+			}
+
+			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
+			exists, _, _, err := executor.UserExistsInternalForTest(ctx, tk1.Session().GetSQLExecutor(), "stable_missing", "%")
+			require.NoError(t, err)
+			require.False(t, exists)
+
+			exists, _, _, err = executor.UserExistsInternalForTest(ctx, tk1.Session().GetSQLExecutor(), "stable_u", "%")
+			require.NoError(t, err)
+			require.True(t, exists)
+
+			tk2.MustExec(`BEGIN PESSIMISTIC`)
+			tk2.MustGetErrCode(`SELECT * FROM mysql.user WHERE User='stable_u' AND Host='%' FOR UPDATE NOWAIT`, errno.ErrLockAcquireFailAndNoWaitSet)
+			tk2.MustExec(`ROLLBACK`)
+			tk1.MustExec(`ROLLBACK`)
+
+			// Once tk1 releases the lock, tk2 can acquire it.
+			tk2.MustExec(`BEGIN PESSIMISTIC`)
+			tk2.MustQuery(`SELECT User FROM mysql.user WHERE User='stable_u' AND Host='%' FOR UPDATE NOWAIT`).
+				Check(testkit.Rows("stable_u"))
+			tk2.MustExec(`ROLLBACK`)
+		})
+	}
+
+	// Also verify end-to-end GRANT and REVOKE under global ordered/stable result mode.
+	tk.MustExec(`SET GLOBAL tidb_enable_ordered_result_mode = ON`)
+	t.Cleanup(func() {
+		tk.MustExec(`SET GLOBAL tidb_enable_ordered_result_mode = OFF`)
+	})
+
+	tk.MustExec(`GRANT SELECT ON test.* TO 'stable_u'@'%'`)
+	tk.MustQuery(`SELECT Select_priv FROM mysql.db WHERE User='stable_u' AND Host='%' AND DB='test'`).
+		Check(testkit.Rows("Y"))
+
+	err := tk.ExecToErr(`GRANT SELECT ON test.* TO 'stable_nonexist'@'%'`)
+	require.True(t, terror.ErrorEqual(err, exeerrors.ErrCantCreateUserWithGrant))
+
+	tk.MustExec(`REVOKE SELECT ON test.* FROM 'stable_u'@'%'`)
+	tk.MustQuery(`SELECT DB FROM mysql.db WHERE User='stable_u' AND Host='%'`).
+		Check(testkit.Rows())
+
+	err = tk.ExecToErr(`REVOKE SELECT ON test.* FROM 'stable_nonexist'@'%'`)
+	require.ErrorContains(t, err, "Unknown user")
+}
+
+func TestGrantRevokeCanceledContext(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE USER 'cancel_u'@'%' IDENTIFIED BY '123'`)
+	tk.MustExec(`GRANT SELECT ON test.* TO 'cancel_u'@'%'`)
+
+	// A canceled request context must abort GRANT and REVOKE during the account lookup
+	// and cleanly roll back without applying privilege changes.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := tk.Session().Execute(canceledCtx, `GRANT INSERT ON test.* TO 'cancel_u'@'%'`)
+	require.ErrorIs(t, err, context.Canceled)
+	tk.MustQuery(`SELECT Select_priv, Insert_priv FROM mysql.db WHERE User='cancel_u' AND Host='%' AND DB='test'`).
+		Check(testkit.Rows("Y N"))
+
+	_, err = tk.Session().Execute(canceledCtx, `REVOKE SELECT ON test.* FROM 'cancel_u'@'%'`)
+	require.ErrorIs(t, err, context.Canceled)
+	tk.MustQuery(`SELECT Select_priv, Insert_priv FROM mysql.db WHERE User='cancel_u' AND Host='%' AND DB='test'`).
+		Check(testkit.Rows("Y N"))
+
+	// Request context cancellation must also interrupt a FOR UPDATE lock wait inside
+	// userExistsInternal in both PointGet and SelectLock (ordered result mode) paths.
+	tkLock := testkit.NewTestKit(t, store)
+	tkLock.MustExec(`BEGIN PESSIMISTIC`)
+	tkLock.MustQuery(`SELECT User FROM mysql.user WHERE User='cancel_u' AND Host='%' FOR UPDATE`).
+		Check(testkit.Rows("cancel_u"))
+
+	for _, orderedMode := range []string{"OFF", "ON"} {
+		tkWait := testkit.NewTestKit(t, store)
+		tkWait.MustExec(`SET SESSION tidb_enable_ordered_result_mode = ` + orderedMode)
+		tkWait.MustExec(`BEGIN PESSIMISTIC`)
+
+		waitCtx, waitCancel := context.WithCancel(context.Background())
+		timer := time.AfterFunc(200*time.Millisecond, waitCancel)
+		lookupCtx := kv.WithInternalSourceType(waitCtx, kv.InternalTxnPrivilege)
+		start := time.Now()
+		exists, _, _, err := executor.UserExistsInternalForTest(lookupCtx, tkWait.Session().GetSQLExecutor(), "cancel_u", "%")
+		timer.Stop()
+		waitCancel()
+		require.ErrorIs(t, err, context.Canceled, "orderedMode=%s", orderedMode)
+		require.False(t, exists, "orderedMode=%s", orderedMode)
+		require.Less(t, time.Since(start), 5*time.Second, "orderedMode=%s", orderedMode)
+
+		tkWait.MustExec(`ROLLBACK`)
+	}
+
+	// Releasing the lock allows both GRANT and REVOKE to succeed cleanly.
+	tkLock.MustExec(`ROLLBACK`)
+	tk.MustExec(`GRANT INSERT ON test.* TO 'cancel_u'@'%'`)
+	tk.MustExec(`REVOKE SELECT ON test.* FROM 'cancel_u'@'%'`)
+	tk.MustQuery(`SELECT Select_priv, Insert_priv FROM mysql.db WHERE User='cancel_u' AND Host='%' AND DB='test'`).
+		Check(testkit.Rows("N Y"))
 }

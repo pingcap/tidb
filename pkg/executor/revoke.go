@@ -94,6 +94,7 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		return err
 	}
 
+	lookupCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
 	sessVars := e.Ctx().GetSessionVars()
 	// Revoke for each user.
 	for _, user := range e.Users {
@@ -103,7 +104,7 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 
 		// Check if user exists.
-		exists, err := userExistsWithRetryVariants(ctx, e.Ctx(), &user.User.Username, user.User.Hostname)
+		exists, _, _, err := userExistsInternalWithRetryVariants(lookupCtx, internalSession.GetSQLExecutor(), &user.User.Username, user.User.Hostname)
 		if err != nil {
 			return err
 		}
