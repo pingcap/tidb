@@ -958,15 +958,23 @@ func (ds *DataSource) handleCoveringColumn(column *expression.Column, ignoreLen 
 }
 
 func isIndexColsCoveringCol(sctx expression.EvalContext, col *expression.Column, indexCols []*expression.Column, idxColLens []int, ignoreLen bool) bool {
+	coveredByExpr, hasPrefix := false, false
 	for i, indexCol := range indexCols {
 		if indexCol == nil || !col.EqualByExprAndID(sctx, indexCol) {
 			continue
 		}
 		if ignoreLen || idxColLens[i] == types.UnspecifiedLength || idxColLens[i] == col.RetType.GetFlen() {
-			return true
+			if col.ID == indexCol.ID {
+				return true
+			}
+			coveredByExpr = true
+		} else if col.ID == indexCol.ID {
+			hasPrefix = true
 		}
 	}
-	return false
+	// The executor reads the column itself if the index has it, even if it is only a prefix. So a
+	// complete column with the same virtual expression does not help in that case.
+	return coveredByExpr && !hasPrefix
 }
 
 // AppendTableCol appends a column to the original columns of the table before pruning,
