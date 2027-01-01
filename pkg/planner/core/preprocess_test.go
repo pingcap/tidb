@@ -673,6 +673,8 @@ func testSelectLockModes(t *testing.T) {
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t (id int primary key)")
 	defer tk.MustExec("drop table t")
+	// Promotion is on by default and would lock the rows as FOR UPDATE does.
+	tk.MustExec("set tidb_enable_shared_lock_promotion = OFF")
 	for _, noop := range []string{"OFF", "ON", "WARN"} {
 		tk.MustExec("set session tidb_enable_noop_functions = " + noop)
 		for _, suffix := range []string{"for update skip locked", "for share skip locked"} {

@@ -2010,7 +2010,7 @@ const (
 	DefTiDBEnableLazyCursorFetch                      = false
 	DefOptEnableProjectionPushDown                    = true
 	DefTiDBEnableSelectForShare                       = false
-	DefTiDBEnableSharedLockPromotion                  = false
+	DefTiDBEnableSharedLockPromotion                  = true
 	DefTiDBEnableSharedLockUpgrade                    = false
 	DefTiDBTSOClientRPCMode                           = TSOClientRPCModeDefault
 	DefTiDBCircuitBreakerPDMetaErrorRateRatio         = 0.0

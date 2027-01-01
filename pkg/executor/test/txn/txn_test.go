@@ -1045,7 +1045,7 @@ func TestNativeSharedLockExecution(t *testing.T) {
 	t.Run("disabled share errors", func(t *testing.T) {
 		tk := newSession(t)
 		tk.MustExec("prepare s from 'select id from t for share'")
-		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_noop_functions=off")
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=off, tidb_enable_noop_functions=off")
 		tk.MustGetErrCode("select * from vw", mysql.ErrNotSupportedYet)
 		tk.MustExec("alter table dst add index(v)")
 		tk.MustGetErrCode("execute s", mysql.ErrNotSupportedYet)
@@ -1079,7 +1079,7 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		}
 		tk.MustExec("prepare s from 'select (select id from t where id=1 for share)'")
 		tk.MustGetErrCode("execute s", mysql.ErrNotSupportedYet)
-		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_noop_functions=on")
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=off, tidb_enable_noop_functions=on")
 		tk.MustQuery("select * from vw").Check(testkit.Rows("100"))
 		require.True(t, tk.Session().GetSessionVars().StmtCtx.ForShareLockEnabledByNoop)
 	})

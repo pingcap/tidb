@@ -563,6 +563,9 @@ const (
 
 	// version325 creates mysql.tidb_mvservice_schedule_sync_state.
 	version325 = 325
+
+	// version326 sets tidb_enable_shared_lock_promotion to OFF for upgraded clusters.
+	version326 = 326
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -576,7 +579,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version325
+var currentBootstrapVersion int64 = version326
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -776,6 +779,7 @@ var (
 		{version: version323, fn: upgradeToVer323},
 		{version: version324, fn: upgradeToVer324},
 		{version: version325, fn: upgradeToVer325},
+		{version: version326, fn: upgradeToVer326},
 	}
 )
 
@@ -2447,4 +2451,10 @@ func upgradeToVer324(s sessionapi.Session, _ int64) {
 
 func upgradeToVer325(s sessionapi.Session, _ int64) {
 	doReentrantDDL(s, metadef.CreateTiDBMVServiceScheduleSyncStateTable)
+}
+
+func upgradeToVer326(s sessionapi.Session, _ int64) {
+	// Shared locking reads take no exclusive lock in upgraded clusters unless the
+	// user asks for it: only new clusters get the ON default.
+	initGlobalVariableIfNotExists(s, vardef.TiDBEnableSharedLockPromotion, vardef.Off)
 }

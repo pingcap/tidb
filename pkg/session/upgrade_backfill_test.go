@@ -735,3 +735,65 @@ func requireLastPlanFromBinding(t *testing.T, se sessionapi.Session) {
 	require.Equal(t, int64(1), req.GetRow(0).GetInt64(0))
 	require.NoError(t, rs.Close())
 }
+
+func TestUpgradeToVer326KeepsSharedLockPromotion(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("Skip this case because there is no upgrade in the first release of next-gen kernel")
+	}
+
+	const name = vardef.TiDBEnableSharedLockPromotion
+	for _, tc := range []struct {
+		stored string // the row before the upgrade, empty if there is none
+		want   string
+	}{
+		{stored: "", want: vardef.Off},
+		{stored: vardef.Off, want: vardef.Off},
+		{stored: vardef.On, want: vardef.On},
+	} {
+		t.Run("stored="+tc.stored, func(t *testing.T) {
+			ctx := context.Background()
+			store, dom := CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+
+			// A new cluster gets the new default.
+			require.Equal(t, vardef.On, globalVariableRow(t, CreateSessionAndSetID(t, store), name))
+
+			seV325 := CreateSessionAndSetID(t, store)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			require.NoError(t, meta.NewMutator(txn).FinishBootstrap(int64(version325)))
+			RevertVersionAndVariables(t, seV325, version325)
+			MustExec(t, seV325, fmt.Sprintf("delete from mysql.GLOBAL_VARIABLES where variable_name='%s'", name))
+			if tc.stored != "" {
+				MustExec(t, seV325, fmt.Sprintf("insert into mysql.GLOBAL_VARIABLES values ('%s', '%s')", name, tc.stored))
+			}
+			require.NoError(t, txn.Commit(ctx))
+			store.SetOption(StoreBootstrappedKey, nil)
+			require.Equal(t, tc.stored, globalVariableRow(t, seV325, name))
+
+			dom.Close()
+			domCurVer, err := BootstrapSession(store)
+			require.NoError(t, err)
+			defer domCurVer.Close()
+
+			seCurVer := CreateSessionAndSetID(t, store)
+			ver, err := GetBootstrapVersion(seCurVer)
+			require.NoError(t, err)
+			require.Equal(t, currentBootstrapVersion, ver)
+			require.Equal(t, tc.want, globalVariableRow(t, seCurVer, name))
+			require.Equal(t, tc.want == vardef.On, seCurVer.GetSessionVars().SharedLockPromotion)
+		})
+	}
+}
+
+// globalVariableRow returns the stored value of a global variable, empty if it has no row.
+func globalVariableRow(t *testing.T, se sessionapi.Session, name string) string {
+	res := MustExecToRecodeSet(t, se, fmt.Sprintf("select variable_value from mysql.GLOBAL_VARIABLES where variable_name='%s'", name))
+	defer func() { require.NoError(t, res.Close()) }()
+	chk := res.NewChunk(nil)
+	require.NoError(t, res.Next(context.Background(), chk))
+	if chk.NumRows() == 0 {
+		return ""
+	}
+	return chk.GetRow(0).GetString(0)
+}
