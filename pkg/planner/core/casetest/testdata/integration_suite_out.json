@@ -151,8 +151,8 @@
       {
         "SQL": "explain format = 'verbose' select /*+ merge_join(t1), read_from_storage(tiflash[t1, t2]) */ count(*) from t1 join t2 on t1.a = t2.a",
         "Plan": [
-          "StreamAgg_16 1.00 62546.70 root  funcs:count(1)->Column#9",
-          "└─MergeJoin_34 3.00 62397.00 root  inner join, left key:test.t1.a, right key:test.t2.a",
+          "StreamAgg_16 1.00 62693.40 root  funcs:count(1)->Column#9",
+          "└─MergeJoin_34 3.00 62543.70 root  inner join, left key:test.t1.a, right key:test.t2.a",
           "  ├─Sort_30(Build) 3.00 31197.00 root  test.t2.a",
           "  │ └─TableReader_29 3.00 30950.13 root  MppVersion: 3, data:ExchangeSender_28",
           "  │   └─ExchangeSender_28 3.00 464146.40 mpp[tiflash]  ExchangeType: PassThrough",

@@ -726,7 +726,7 @@ func TestPartialStatsInExplain(t *testing.T) {
 			},
 			{
 				sql:      "explain format = brief select * from t join tp partition (p0) join t2 where t.a < 10 and t.b = tp.c and t2.a > 10 and t2.a = tp.c",
-				contains: []string{"IndexHashJoin", "stats:partial[", "allEvicted"},
+				contains: []string{"HashJoin", "stats:partial[", "allEvicted"},
 			},
 		}
 		for _, c := range cases {

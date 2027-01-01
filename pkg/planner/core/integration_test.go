@@ -3352,6 +3352,63 @@ func TestIndexScanSeekCost(t *testing.T) {
 	tsRows := tk.MustQuery("explain format='cost_trace' select * from t4 where c in (1,2,3) and d > 5").Rows()
 	require.Contains(t, tsRows[len(tsRows)-1][0].(string), "TableRangeScan")
 	require.Contains(t, tsRows[len(tsRows)-1][3].(string), "rangeSeek")
+
+	t.Run("IndexJoinLookup", testIndexJoinSeekCostPerLookup)
+}
+
+// testIndexJoinSeekCostPerLookup is part of TestIndexScanSeekCost: an index join
+// is charged one seek per lookup when the inner side has a single range.
+func testIndexJoinSeekCostPerLookup(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set cte_max_recursion_depth = 20000")
+	tk.MustExec("create table outer_t (id int primary key, flag int, flag2 int, key(flag), key(flag2))")
+	tk.MustExec("create table inner_t (k int, id int, v int, primary key(k, id) clustered)")
+	tk.MustExec(`insert into outer_t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
+		select n, n % 50, n % 100 from cte`)
+	tk.MustExec(`insert into inner_t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
+		select n % 2, n, n from cte`)
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
+	tk.MustExec("create table few_t (id int primary key)")
+	tk.MustExec("insert into few_t values (11), (3003), (7007), (11011), (19019)")
+	tk.MustExec("analyze table outer_t, inner_t, few_t all columns")
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+	tk.MustExec("set tidb_isolation_read_engines='tikv,tidb'")
+
+	joinOf := func(sql string) (name, cost string) {
+		for _, row := range tk.MustQuery("explain format='cost_trace' " + sql).Rows() {
+			if strings.Contains(row[0].(string), "Join") {
+				return row[0].(string), row[3].(string)
+			}
+		}
+		require.Fail(t, "no join", sql)
+		return "", ""
+	}
+	const query = "count(*) from outer_t o join inner_t i on i.k = 1 and i.id = o.id where o.flag = %d"
+	// A lookup with a single range per outer row is charged its seek.
+	name, cost := joinOf(fmt.Sprintf("select /*+ inl_join(i) */ "+query, 1))
+	require.Contains(t, name, "IndexJoin")
+	require.Contains(t, cost, "seeking(")
+	// 400 lookups against the 10000 rows of the inner range: one scan is cheaper.
+	name, _ = joinOf(fmt.Sprintf("select "+query, 1))
+	require.NotContains(t, name, "Index")
+	// 200 lookups, with both inputs in the order of the join key: a merge join needs no sort, but it
+	// reads and compares all 10000 rows of the inner range, which takes longer than the lookups.
+	name, _ = joinOf("select count(*) from outer_t o join inner_t i on i.k = 1 and i.id = o.id where o.flag2 = 1")
+	require.Contains(t, name, "Index")
+	// A few lookups stay an index join.
+	name, _ = joinOf("select count(*) from few_t o join inner_t i on i.k = 1 and i.id = o.id")
+	require.Contains(t, name, "Index")
+
+	// The seek is charged with the factor of the table that is looked up, whichever side of the join it is.
+	tk.MustExec("create global temporary table temp_t (id int primary key) on commit delete rows")
+	for _, hint := range []string{"leading(o, i)", "leading(i, o)"} {
+		_, cost = joinOf("select /*+ inl_join(i) " + hint + " */ count(*) from temp_t o join inner_t i on i.k = 1 and i.id = o.id")
+		require.Regexp(t, `seeking\([^ ]*tikv_scan_factor`, cost, hint)
+		_, cost = joinOf("select /*+ inl_join(o) " + hint + " */ count(*) from temp_t o join inner_t i on i.k = 1 and i.id = o.id")
+		require.Regexp(t, `seeking\([^ ]*tidb_temp_table_factor`, cost, hint)
+	}
 }
 
 func TestIssue72090(t *testing.T) {
