@@ -430,34 +430,29 @@ func (e *InsertExec) Open(ctx context.Context) error {
 }
 
 func (e *InsertExec) initEvalBuffer4Dup() {
-	// Use public columns for new row.
-	numCols := len(e.Table.Cols())
-	// Use writable columns for old row for update.
-	numWritableCols := len(e.Table.WritableCols())
-
+	cols := e.Table.Cols()
+	numCols := len(cols)
 	extraLen := 0
 	if e.SelectExec != nil {
 		extraLen = e.SelectExec.Schema().Len() - e.rowLen
 	}
 
-	evalBufferTypes := make([]*types.FieldType, 0, numCols+numWritableCols+extraLen)
+	evalBufferTypes := make([]*types.FieldType, 0, 2*numCols+extraLen)
 
-	// Append the old row before the new row, to be consistent with "Schema4OnDuplicate" in the "Insert" PhysicalPlan.
-	for _, col := range e.Table.WritableCols() {
-		evalBufferTypes = append(evalBufferTypes, &(col.FieldType))
+	// Schema4OnDuplicate uses only public columns on both sides of the extra SELECT columns.
+	for _, col := range cols {
+		evalBufferTypes = append(evalBufferTypes, &col.FieldType)
 	}
 	if extraLen > 0 {
 		evalBufferTypes = append(evalBufferTypes, e.SelectExec.RetFieldTypes()[e.rowLen:]...)
 	}
-	for _, col := range e.Table.Cols() {
-		evalBufferTypes = append(evalBufferTypes, &(col.FieldType))
-	}
+	evalBufferTypes = append(evalBufferTypes, evalBufferTypes[:numCols]...)
 	if e.hasExtraHandle {
 		evalBufferTypes = append(evalBufferTypes, types.NewFieldType(mysql.TypeLonglong))
 	}
 	e.evalBuffer4Dup = chunk.MutRowFromTypes(evalBufferTypes)
-	e.curInsertVals = chunk.MutRowFromTypes(evalBufferTypes[numWritableCols+extraLen:])
-	e.row4Update = make([]types.Datum, 0, len(evalBufferTypes))
+	e.curInsertVals = chunk.MutRowFromTypes(evalBufferTypes[numCols+extraLen:])
+	e.row4Update = make([]types.Datum, len(e.Table.WritableCols()))
 }
 
 // doDupRowUpdate updates the duplicate row.
@@ -474,19 +469,21 @@ func (e *InsertExec) doDupRowUpdate(
 	// See http://dev.mysql.com/doc/refman/5.7/en/miscellaneous-functions.html#function_values
 	e.curInsertVals.SetDatums(newRow...)
 	e.Ctx().GetSessionVars().CurrInsertValues = e.curInsertVals.ToRow()
-	// NOTE: In order to execute the expression inside the column assignment,
-	// we have to put the value of "oldRow" and "extraCols" before "newRow" in
-	// "row4Update" to be consistent with "Schema4OnDuplicate" in the "Insert"
-	// PhysicalPlan.
-	e.row4Update = e.row4Update[:0]
-	e.row4Update = append(e.row4Update, oldRow...)
-	e.row4Update = append(e.row4Update, extraCols...)
-	e.row4Update = append(e.row4Update, newRow...)
+	// Preserve non-public writable columns for updateRecord without shifting expression indices.
+	newData := e.row4Update
+	copy(newData, oldRow)
+	cols := e.Table.Cols()
+	e.evalBuffer4Dup.SetDatums(oldRow[:len(cols)]...)
+	for i, val := range extraCols {
+		e.evalBuffer4Dup.SetDatum(len(cols)+i, val)
+	}
+	for i, val := range newRow {
+		e.evalBuffer4Dup.SetDatum(len(cols)+len(extraCols)+i, val)
+	}
 
 	// Only evaluate non-generated columns here,
 	// other fields will be evaluated in updateRecord.
 	var generated, nonGenerated []*expression.Assignment
-	cols := e.Table.Cols()
 	for _, assign := range assigns {
 		if cols[assign.Col.Index].IsGenerated() {
 			generated = append(generated, assign)
@@ -513,7 +510,6 @@ func (e *InsertExec) doDupRowUpdate(
 	}
 
 	// Update old row when the key is duplicated.
-	e.evalBuffer4Dup.SetDatums(e.row4Update...)
 	sctx := e.Ctx()
 	evalCtx := sctx.GetExprCtx().GetEvalCtx()
 	numNonGenerated := len(nonGenerated)
@@ -539,11 +535,10 @@ func (e *InsertExec) doDupRowUpdate(
 
 		_ = errorHandler(sctx, assign, &val, nil)
 		e.evalBuffer4Dup.SetDatum(idx, val)
-		e.row4Update[assign.Col.Index] = val
-		assignFlag[assign.Col.Index] = true
+		newData[idx] = val
+		assignFlag[idx] = true
 	}
 
-	newData := e.row4Update[:len(oldRow)]
 	_, ignored, err := updateRecord(
 		ctx, e.Ctx(),
 		handle, oldRow, newData,
