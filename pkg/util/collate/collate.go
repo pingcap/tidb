@@ -219,11 +219,16 @@ func CollationName2ID(name string) int {
 
 // SubstituteMissingCollationToDefault will switch to the default collation if
 // new collations are enabled and the specified collation is not supported.
+// Collation aliases (see charset.ResolveCollationAlias) are resolved to the
+// collation which is actually used.
 func SubstituteMissingCollationToDefault(co string) string {
-	var err error
-	if _, err = GetCollationByName(co); err == nil {
+	if coll, err := GetCollationByName(co); err == nil {
+		if _, ok := charset.ResolveCollationAlias(co); ok {
+			return coll.Name
+		}
 		return co
 	}
+	var err error
 	logutil.BgLogger().Warn(fmt.Sprintf("The collation %s specified on connection is not supported when new collation is enabled, switch to the default collation: %s", co, mysql.DefaultCollationName))
 	var coll *charset.Collation
 	if coll, err = GetCollationByName(charset.CollationUTF8MB4); err != nil {

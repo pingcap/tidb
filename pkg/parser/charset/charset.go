@@ -29,6 +29,9 @@ var (
 	ErrUnknownCollation = terror.ClassDDL.NewStd(mysql.ErrUnknownCollation)
 	// ErrCollationCharsetMismatch is collation charset mismatch.
 	ErrCollationCharsetMismatch = terror.ClassDDL.NewStd(mysql.ErrCollationCharsetMismatch)
+	// WarnCollationAlias is the warning reported when a collation alias is
+	// resolved to the collation which is actually used. See collationAliases.
+	WarnCollationAlias = terror.ClassDDL.NewStdErr(mysql.ErrUnknownCollation, mysql.Message("Collation '%-.64s' is treated as '%-.64s'", nil))
 )
 
 var (
@@ -128,7 +131,7 @@ func ValidCharsetAndCollation(cs string, co string) bool {
 	if co == "" {
 		return true
 	}
-	co = utf8Alias(strings.ToLower(co))
+	co = resolveCollationName(co)
 	_, ok := chs.Collations[co]
 	return ok
 }
@@ -205,9 +208,49 @@ func utf8Alias(csname string) string {
 	return csname
 }
 
+// collationAliases maps collations which TiDB does not implement to an
+// implemented collation of the same charset with close semantics. They are
+// accepted for compatibility with applications which hardcode them, e.g.
+// WordPress uses utf8mb4_unicode_520_ci whenever the server claims to be
+// MySQL >= 5.6 (see https://github.com/pingcap/tidb/issues/49309).
+//
+// Unlike utf8Alias, which only maps the utf8mb3 spellings to the canonical
+// names, these are different collations in MySQL: the alias is resolved
+// when the statement is parsed or the variable is set, and only the target
+// collation is ever stored in the schema or in session variables, so storage,
+// coprocessor pushdown and SHOW COLLATION are not affected.
+//
+// utf8mb4_unicode_520_ci (UCA 5.2.0) maps to utf8mb4_0900_ai_ci (UCA 9.0.0)
+// rather than utf8mb4_unicode_ci (UCA 4.0.0), since the latter treats all
+// supplementary characters (e.g. most emojis) as equal. utf8mb3 has no 0900
+// collation, so utf8_unicode_520_ci maps to utf8_unicode_ci.
+var collationAliases = map[string]string{
+	"utf8mb4_unicode_520_ci": "utf8mb4_0900_ai_ci",
+	"utf8_unicode_520_ci":    "utf8_unicode_ci",
+	"utf8mb3_unicode_520_ci": "utf8_unicode_ci",
+}
+
+// ResolveCollationAlias returns the name of the collation that is actually
+// used for the given collation name and true if the name is an alias in
+// collationAliases. Otherwise it returns ("", false).
+func ResolveCollationAlias(name string) (string, bool) {
+	target, ok := collationAliases[strings.ToLower(name)]
+	return target, ok
+}
+
+// resolveCollationName lower-cases the name and resolves all the aliases.
+func resolveCollationName(name string) string {
+	name = strings.ToLower(name)
+	if target, ok := collationAliases[name]; ok {
+		return target
+	}
+	return utf8Alias(name)
+}
+
 // GetCollationByName returns the collation by name.
+// Collation aliases (see collationAliases) are resolved to the target collation.
 func GetCollationByName(name string) (*Collation, error) {
-	csname := utf8Alias(strings.ToLower(name))
+	csname := resolveCollationName(name)
 	collation, ok := collationsNameMap[csname]
 	if !ok {
 		return nil, ErrUnknownCollation.GenWithStackByArgs(name)

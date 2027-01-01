@@ -24180,6 +24180,9 @@ yynewstate:
 				yylex.AppendError(err)
 				return 1
 			}
+			if _, ok := charset.ResolveCollationAlias(yyS[yypt-0].ident); ok {
+				yylex.AppendWarn(charset.WarnCollationAlias.FastGenByArgs(yyS[yypt-0].ident, info.Name))
+			}
 			parser.yyVAL.ident = info.Name
 		}
 	case 2250:
