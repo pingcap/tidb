@@ -102,6 +102,17 @@ func TestIndexAdvisorBasic1(t *testing.T) {
 	check(nil, t, tk, "test.t.a", "select * from t where a=1")
 	check(nil, t, tk, "test.t.a,test.t.b", "select * from t where a=1; select * from t where b=1")
 	check(nil, t, tk, "test.t.a,test.t.b", "select a from t where a=1; select b from t where b=1")
+
+	// A leading space is a real part of a back-quoted column name, so ` a` and `a` are two
+	// different columns and the recommendation must not report the trimmed name.
+	t.Run("column name with leading space", func(t *testing.T) {
+		tk.MustExec("create table t_space (` a` int, a int, b int)")
+		r, err := indexadvisor.AdviseIndexes(context.Background(), tk.Session(),
+			[]string{"select * from t_space where ` a`=1"}, nil)
+		require.NoError(t, err)
+		require.Len(t, r, 1)
+		require.Equal(t, []string{" a"}, r[0].IndexColumns)
+	})
 }
 
 func TestIndexAdvisorBasic2(t *testing.T) {

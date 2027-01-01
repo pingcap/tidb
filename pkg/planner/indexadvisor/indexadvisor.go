@@ -242,7 +242,9 @@ func prepareRecommendation(indexes s.Set[Index], queries s.Set[Query], optimizer
 		workloadImpact := new(WorkloadImpact)
 		var cols []string
 		for _, col := range idx.Columns {
-			cols = append(cols, strings.Trim(col.ColumnName, `'" `))
+			// Column names are already decoded from the query and the infoschema here, so keep them
+			// as-is: a leading/trailing space or a quote character can be part of the real name.
+			cols = append(cols, col.ColumnName)
 		}
 		advisorLogger().Info("index columns", zap.Strings("columns", cols), zap.Any("index-cols", idx.Columns))
 		indexResult := &Recommendation{
