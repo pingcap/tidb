@@ -668,11 +668,11 @@ func (e *HashJoinV2Exec) Close() error {
 	}
 	e.finished.Store(true)
 	if e.prepared {
-		if e.buildFinished != nil {
-			channel.Clear(e.buildFinished)
-		}
 		if e.joinResultCh != nil {
 			channel.Clear(e.joinResultCh)
+		}
+		if e.buildFinished != nil {
+			channel.Clear(e.buildFinished)
 		}
 		if e.ProbeSideTupleFetcher.probeChkResourceCh != nil {
 			close(e.ProbeSideTupleFetcher.probeChkResourceCh)
@@ -762,6 +762,7 @@ func (e *HashJoinV2Exec) OpenSelf() error {
 	e.workerWg = util.WaitGroupWrapper{}
 	e.waiterWg = util.WaitGroupWrapper{}
 	e.closeCh = make(chan struct{})
+	e.buildFinished = nil
 	e.finished.Store(false)
 
 	for _, w := range e.ProbeWorkers {
@@ -845,9 +846,22 @@ func (e *HashJoinV2Exec) startProbeJoinWorkers(ctx context.Context) {
 
 	if e.inRestore {
 		// Wait for the restore build
-		err := <-e.buildFinished
-		if err != nil {
+		select {
+		case <-e.closeCh:
 			return
+		case err := <-e.buildFinished:
+			if err != nil {
+				select {
+				case <-e.closeCh:
+				case e.joinResultCh <- &hashjoinWorkerResult{err: err}:
+				}
+				return
+			}
+		}
+		select {
+		case <-e.closeCh:
+			return
+		default:
 		}
 		// in restore, there is no standalone probe fetcher goroutine, so set buildSuccess here
 		e.ProbeSideTupleFetcher.buildSuccess = true
@@ -1195,7 +1209,6 @@ func (e *HashJoinV2Exec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 		e.initHashTableContext()
 		e.initializeForProbe()
 		e.spillHelper.setCanSpillFlag(true)
-		e.buildFinished = make(chan error, 1)
 		e.hashTableContext.memoryTracker.AttachTo(e.memTracker)
 		go e.startBuildAndProbe(ctx)
 		e.prepared = true
@@ -1220,7 +1233,10 @@ func (e *HashJoinV2Exec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 
 func (e *HashJoinV2Exec) handleFetchAndBuildHashTablePanic(r any) {
 	if r != nil {
-		e.buildFinished <- util.GetRecoverError(r)
+		select {
+		case e.buildFinished <- util.GetRecoverError(r):
+		default:
+		}
 	}
 	close(e.buildFinished)
 }
