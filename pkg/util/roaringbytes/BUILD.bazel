@@ -1,0 +1,25 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "roaringbytes",
+    srcs = ["roaringbytes.go"],
+    importpath = "github.com/pingcap/tidb/pkg/util/roaringbytes",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_github_roaringbitmap_roaring_v2//:roaring",
+        "@com_github_roaringbitmap_roaring_v2//roaring64",
+    ],
+)
+
+go_test(
+    name = "roaringbytes_test",
+    timeout = "short",
+    srcs = ["roaringbytes_test.go"],
+    flaky = True,
+    deps = [
+        ":roaringbytes",
+        "@com_github_roaringbitmap_roaring_v2//:roaring",
+        "@com_github_roaringbitmap_roaring_v2//roaring64",
+        "@com_github_stretchr_testify//require",
+    ],
+)

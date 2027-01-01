@@ -314,6 +314,12 @@ const (
 	ReleaseLock     = "release_lock"
 	Grouping        = "grouping"
 
+	// roaring bitmap functions
+	Roaring64Contains    = "roaring64_contains"
+	Roaring64Cardinality = "roaring64_cardinality"
+	RoaringContains      = "roaring_contains"
+	RoaringCardinality   = "roaring_cardinality"
+
 	// encryption and compression functions
 	AesDecrypt               = "aes_decrypt"
 	AesEncrypt               = "aes_encrypt"
