@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -174,6 +175,8 @@ func BenchmarkGetMatchedRowsAndPtrs(b *testing.B) {
 				chk.AppendInt64(0, 1)
 			}
 			h := &HashContext{AllTypes: fields, KeyColIdx: []int{0}}
+			h.useOneIntKey = canCompareOneIntKey(fields, fields)
+			require.True(b, h.useOneIntKey)
 			rc := newHashRowContainer(mock.NewContext(), h, fields)
 			b.Cleanup(func() { require.NoError(b, rc.Close()) })
 			require.NoError(b, rc.PutChunk(chk, nil))
@@ -238,4 +241,42 @@ func TestConcurrentMapHashTableMemoryUsage(t *testing.T) {
 	require.Equal(t, concurrentMapHashTableTrackedMemoryUsage(m), m.GetAndCleanMemoryDelta())
 	require.Greater(t, concurrentMapHashTableRealMemoryUsage(m), int64(0))
 	require.Equal(t, int64(0), m.GetAndCleanMemoryDelta())
+}
+
+func TestMatchSingleIntegerJoinKey(t *testing.T) {
+	sc := mock.NewContext().GetSessionVars().StmtCtx
+	signed := types.NewFieldType(mysql.TypeLonglong)
+	unsigned := types.NewFieldType(mysql.TypeLonglong)
+	unsigned.SetFlag(mysql.UnsignedFlag)
+	fields := []*types.FieldType{types.NewFieldType(mysql.TypeLong), signed, unsigned}
+	chk := chunk.NewChunkWithCapacity(fields, 4)
+	for i := range fields {
+		chk.AppendNull(i)
+		chk.AppendInt64(i, 0)
+		chk.AppendInt64(i, 42)
+		if i == 2 {
+			chk.AppendUint64(i, ^uint64(0))
+		} else {
+			chk.AppendInt64(i, -1)
+		}
+	}
+	for bi, b := range fields {
+		build := &HashContext{AllTypes: fields[bi : bi+1], KeyColIdx: []int{bi}}
+		rc := &hashRowContainer{sc: sc, hCtx: build}
+		for pi, p := range fields {
+			probe := &HashContext{AllTypes: fields[pi : pi+1], KeyColIdx: []int{pi}}
+			build.useOneIntKey = canCompareOneIntKey(build.AllTypes, probe.AllTypes)
+			require.Equal(t, (bi == 2) == (pi == 2), build.useOneIntKey)
+			for i := range chk.NumRows() {
+				for j := range chk.NumRows() {
+					br, pr := chk.GetRow(i), chk.GetRow(j)
+					want, err := codec.EqualChunkRow(sc.TypeCtx(), br, build.AllTypes, build.KeyColIdx, pr, probe.AllTypes, probe.KeyColIdx)
+					require.NoError(t, err)
+					got, err := rc.matchJoinKey(br, pr, probe)
+					require.NoError(t, err)
+					require.Equalf(t, want, got, "build=%s row %d, probe=%s row %d", b, i, p, j)
+				}
+			}
+		}
+	}
 }

@@ -1007,9 +1007,10 @@ func (e *HashJoinV1Exec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 	if !e.Prepared {
 		e.buildFinished = make(chan error, 1)
 		hCtx := &HashContext{
-			AllTypes:    e.BuildTypes,
-			KeyColIdx:   e.BuildWorker.BuildKeyColIdx,
-			NaKeyColIdx: e.BuildWorker.BuildNAKeyColIdx,
+			AllTypes:     e.BuildTypes,
+			KeyColIdx:    e.BuildWorker.BuildKeyColIdx,
+			NaKeyColIdx:  e.BuildWorker.BuildNAKeyColIdx,
+			useOneIntKey: canCompareOneIntKey(e.BuildTypes, e.ProbeTypes),
 		}
 		e.RowContainer = newHashRowContainer(e.Ctx(), hCtx, exec.RetTypes(e.BuildWorker.BuildSideExec))
 		// we shallow copies RowContainer for each probe worker to avoid lock contention
