@@ -2931,6 +2931,15 @@ func testProtectUserAndRoleWithRestrictedPrivileges(t *testing.T, semVer string)
 	require.NoError(t, err)
 	err = tk8.ExecToErr("REVOKE restricted_user FROM normal_user_1")
 	require.NoError(t, err)
+
+	// Accounts with RESTRICTED_USER_ADMIN are not allowed to be renamed unless we also have the
+	// RESTRICTED_USER_ADMIN privilege
+	err = tk7.ExecToErr("RENAME USER restricted_user_3 TO restricted_user_4")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_USER_ADMIN privilege(s) for this operation")
+	tk7.MustExec("RENAME USER normal_user_1 TO normal_user_2")
+	tk7.MustExec("RENAME USER normal_user_2 TO normal_user_1")
+	tk6.MustExec("RENAME USER restricted_user_3 TO restricted_user_4")
+	tk6.MustExec("RENAME USER restricted_user_4 TO restricted_user_3")
 }
 
 func TestProtectUserAndRoleWithRestrictedPrivileges(t *testing.T) {

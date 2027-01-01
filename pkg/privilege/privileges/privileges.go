@@ -147,6 +147,10 @@ func (p *UserPrivileges) resolveUserForVerification(ctx context.Context, user *a
 	hasAuth := user.AuthUsername != "" || user.AuthHostname != ""
 	if hasAuth {
 		u, h = user.AuthUsername, user.AuthHostname
+	} else {
+		// Normalize the name in the same way as the lookup in mysql.user, which uses a lower-cased host and
+		// a PAD SPACE collation.
+		u, h = strings.TrimRight(u, " "), strings.ToLower(strings.TrimRight(h, " "))
 	}
 	terror.Log(p.Handle.ensureActiveUser(ctx, u))
 	mysqlPriv := p.Handle.Get()
