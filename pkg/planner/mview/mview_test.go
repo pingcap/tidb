@@ -821,6 +821,15 @@ func TestFullUpdateLookupIndexHintUsesAllSupportingIndexes(t *testing.T) {
 					{Name: ast.NewCIStr("b"), Offset: 1},
 				},
 			},
+			{
+				ID:    5,
+				Name:  ast.NewCIStr("idx_a_partial"),
+				State: model.StatePublic,
+				Columns: []*model.IndexColumn{
+					{Name: ast.NewCIStr("a"), Offset: 0},
+				},
+				ConditionExprString: "`b` > 0",
+			},
 		},
 		MaterializedViewBase: &model.MaterializedViewBaseInfo{MLogID: mlogID},
 	}
