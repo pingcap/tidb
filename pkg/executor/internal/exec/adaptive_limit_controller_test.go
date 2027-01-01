@@ -183,6 +183,68 @@ func TestAdaptiveLimitControllerNestedJoin(t *testing.T) {
 	parent.Stop()
 	require.True(t, nested.Snapshot().Stopped)
 
+	t.Run("release", func(t *testing.T) {
+		config := AdaptiveLimitConfig{DemandRows: 10, InitialOuterWindow: 10, MaxOuterWindow: 1000}
+		nestedConfig := config
+		nestedConfig.NestedReleaseWindow = 40
+		top := NewAdaptiveLimitOuterJoinController(config)
+		middle := NewAdaptiveLimitNestedJoinController(nestedConfig, top)
+		bottom := NewAdaptiveLimitNestedJoinController(nestedConfig, middle)
+		admit := func(controller *AdaptiveLimitController, rows int) {
+			t.Helper()
+			reserved, ok := reserveOuterForTest(t, controller, rows)
+			require.True(t, ok)
+			require.Equal(t, rows, reserved)
+			controller.CommitOuter(reserved, reserved)
+		}
+		admit(bottom, 10)
+		bottom.ObserveJoinProgress(10, 10)
+		admit(middle, 10)
+		middle.ObserveJoinProgress(10, 10)
+
+		// The top join finds no match. Its first empty window is retried, then
+		// its window doubles. Below the release point the nested joins follow.
+		admit(top, 10)
+		top.ObserveJoinProgress(10, 0)
+		admit(top, 10)
+		top.ObserveJoinProgress(10, 0)
+		require.Equal(t, uint64(20), top.Snapshot().OuterWindow)
+		require.Equal(t, uint64(20), middle.Snapshot().OuterWindow)
+		require.Equal(t, uint64(20), bottom.Snapshot().OuterWindow)
+
+		// At the release point every join below opens to its maximum.
+		admit(top, 20)
+		top.ObserveJoinProgress(20, 0)
+		require.Equal(t, uint64(40), top.Snapshot().OuterWindow)
+		require.Equal(t, uint64(1000), middle.Snapshot().OuterWindow)
+		require.Equal(t, uint64(1000), bottom.Snapshot().OuterWindow)
+
+		// Matches near LIMIT completion shrink the top window below the release
+		// point, and the nested joins follow it again.
+		admit(top, 40)
+		top.ObserveJoinProgress(40, 9)
+		topWindow := top.Snapshot().OuterWindow
+		require.Less(t, topWindow, uint64(40))
+		require.Equal(t, topWindow, middle.Snapshot().OuterWindow)
+		require.Equal(t, topWindow, bottom.Snapshot().OuterWindow)
+
+		// A reset restores the initial windows.
+		top.Reset()
+		require.Equal(t, uint64(10), middle.Snapshot().OuterWindow)
+		require.Equal(t, uint64(10), bottom.Snapshot().OuterWindow)
+	})
+
+	t.Run("released from the start", func(t *testing.T) {
+		config := AdaptiveLimitConfig{DemandRows: 100, InitialOuterWindow: 100, MaxOuterWindow: 1000}
+		nestedConfig := config
+		nestedConfig.NestedReleaseWindow = 100
+		top := NewAdaptiveLimitOuterJoinController(config)
+		nested := NewAdaptiveLimitNestedJoinController(nestedConfig, top)
+		require.Equal(t, uint64(1000), nested.Snapshot().OuterWindow)
+		top.Reset()
+		require.Equal(t, uint64(1000), nested.Snapshot().OuterWindow)
+	})
+
 	t.Run("three joins", func(t *testing.T) {
 		config := AdaptiveLimitConfig{DemandRows: 10, InitialOuterWindow: 10, MaxOuterWindow: 1000}
 		top := NewAdaptiveLimitOuterJoinController(config)
