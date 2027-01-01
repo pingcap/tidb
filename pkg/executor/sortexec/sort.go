@@ -47,6 +47,9 @@ type SortExec struct {
 	fetched    *atomic.Bool
 	ExecSchema *expression.Schema
 
+	// keyByItems is ByItems without constants. keyColumns, keyCmpFuncs and the
+	// Desc flags are all indexed by it, so they must stay aligned.
+	keyByItems []*plannerutil.ByItems
 	// keyColumns is the column index of the by items.
 	keyColumns []int
 	// keyCmpFuncs is used to compare each ByItem.
@@ -600,8 +603,8 @@ func (e *SortExec) handleCurrentPartitionBeforeExit() error {
 
 func (e *SortExec) fetchChunksUnparallel(ctx context.Context) error {
 	fields := exec.RetTypes(e)
-	byItemsDesc := make([]bool, len(e.ByItems))
-	for i, byItem := range e.ByItems {
+	byItemsDesc := make([]bool, len(e.keyByItems))
+	for i, byItem := range e.keyByItems {
 		byItemsDesc[i] = byItem.Desc
 	}
 
@@ -775,9 +778,17 @@ func (e *SortExec) initCompareFuncs(ctx expression.EvalContext) error {
 		return err
 	}
 
-	e.keyCmpFuncs = make([]chunk.CompareFunc, len(e.ByItems))
-	for i := range e.ByItems {
-		keyType := e.ByItems[i].Expr.GetType(ctx)
+	// Constants can't affect the sorted result, drop them once here.
+	e.keyByItems = make([]*plannerutil.ByItems, 0, len(e.ByItems))
+	for _, by := range e.ByItems {
+		if _, ok := by.Expr.(*expression.Constant); !ok {
+			e.keyByItems = append(e.keyByItems, by)
+		}
+	}
+
+	e.keyCmpFuncs = make([]chunk.CompareFunc, len(e.keyByItems))
+	for i := range e.keyByItems {
+		keyType := e.keyByItems[i].Expr.GetType(ctx)
 		e.keyCmpFuncs[i] = chunk.GetCompareFunc(keyType)
 		if e.keyCmpFuncs[i] == nil {
 			return errors.Errorf("Sort executor not supports type %s", types.TypeStr(keyType.GetType()))
@@ -787,13 +798,12 @@ func (e *SortExec) initCompareFuncs(ctx expression.EvalContext) error {
 }
 
 func (e *SortExec) buildKeyColumns() error {
-	e.keyColumns = make([]int, 0, len(e.ByItems))
-	for _, by := range e.ByItems {
+	// It must run after initCompareFuncs, which builds keyByItems.
+	e.keyColumns = make([]int, 0, len(e.keyByItems))
+	for _, by := range e.keyByItems {
 		switch col := by.Expr.(type) {
 		case *expression.Column:
 			e.keyColumns = append(e.keyColumns, col.Index)
-		case *expression.Constant:
-			// Ignore constant as constant can not affect the sorted result
 		default:
 			return errors.NewNoStackError("Get unexpected expression")
 		}
@@ -805,7 +815,7 @@ func (e *SortExec) lessRow(rowI, rowJ chunk.Row) int {
 	for i, colIdx := range e.keyColumns {
 		cmpFunc := e.keyCmpFuncs[i]
 		cmp := cmpFunc(rowI, colIdx, rowJ, colIdx)
-		if e.ByItems[i].Desc {
+		if e.keyByItems[i].Desc {
 			cmp = -cmp
 		}
 		if cmp != 0 {
@@ -819,7 +829,7 @@ func (e *SortExec) compareRow(rowI, rowJ chunk.Row) int {
 	for i, colIdx := range e.keyColumns {
 		cmpFunc := e.keyCmpFuncs[i]
 		cmp := cmpFunc(rowI, colIdx, rowJ, colIdx)
-		if e.ByItems[i].Desc {
+		if e.keyByItems[i].Desc {
 			cmp = -cmp
 		}
 		if cmp != 0 {
@@ -867,8 +877,8 @@ func (e *SortExec) GetSortPartitionListLenForTest() int {
 func (e *SortExec) GetSortMetaForTest() (keyColumns []int, keyCmpFuncs []chunk.CompareFunc, byItemsDesc []bool) {
 	keyColumns = e.keyColumns
 	keyCmpFuncs = e.keyCmpFuncs
-	byItemsDesc = make([]bool, len(e.ByItems))
-	for i, byItem := range e.ByItems {
+	byItemsDesc = make([]bool, len(e.keyByItems))
+	for i, byItem := range e.keyByItems {
 		byItemsDesc[i] = byItem.Desc
 	}
 	return
