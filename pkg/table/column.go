@@ -795,6 +795,41 @@ func OptionalFsp(fieldType *types.FieldType) string {
 	return "(" + strconv.Itoa(fsp) + ")"
 }
 
+// CastVirtualColumnValue converts the result of the expression of a virtual column to the value of the column.
+func CastVirtualColumnValue(ectx exprctx.BuildContext, datum types.Datum, col *model.ColumnInfo) (types.Datum, error) {
+	// Because the expression might return different type from
+	// the generated column, we should wrap a CAST on the result.
+	castDatum, err := CastColumnValue(ectx, datum, col, false, true)
+	if err != nil {
+		return castDatum, err
+	}
+
+	// Clip to zero if get negative value after cast to unsigned.
+	tc := ectx.GetEvalCtx().TypeCtx()
+	if mysql.HasUnsignedFlag(col.FieldType.GetFlag()) && !castDatum.IsNull() && tc.Flags().AllowNegativeToUnsigned() {
+		switch datum.Kind() {
+		case types.KindInt64:
+			if datum.GetInt64() < 0 {
+				castDatum = GetZeroValue(col)
+			}
+		case types.KindFloat32, types.KindFloat64:
+			if types.RoundFloat(datum.GetFloat64()) < 0 {
+				castDatum = GetZeroValue(col)
+			}
+		case types.KindMysqlDecimal:
+			if datum.GetMysqlDecimal().IsNegative() {
+				castDatum = GetZeroValue(col)
+			}
+		}
+	}
+
+	// Handle the bad null error.
+	if (mysql.HasNotNullFlag(col.GetFlag()) || mysql.HasPreventNullInsertFlag(col.GetFlag())) && castDatum.IsNull() {
+		castDatum = GetZeroValue(col)
+	}
+	return castDatum, nil
+}
+
 // FillVirtualColumnValue will calculate the virtual column value by evaluating generated
 // expression using rows from a chunk, and then fill this value into the chunk.
 func FillVirtualColumnValue(virtualRetTypes []*types.FieldType, virtualColumnIndex []int,
@@ -806,41 +841,15 @@ func FillVirtualColumnValue(virtualRetTypes []*types.FieldType, virtualColumnInd
 	virCols := chunk.NewChunkWithCapacity(virtualRetTypes, req.Capacity())
 	iter := chunk.NewIterator4Chunk(req)
 	evalCtx := ectx.GetEvalCtx()
-	tc := evalCtx.TypeCtx()
 	for i, idx := range virtualColumnIndex {
 		for row := iter.Begin(); row != iter.End(); row = iter.Next() {
 			datum, err := expCols[idx].EvalVirtualColumn(evalCtx, row)
 			if err != nil {
 				return err
 			}
-			// Because the expression might return different type from
-			// the generated column, we should wrap a CAST on the result.
-			castDatum, err := CastColumnValue(ectx, datum, colInfos[idx], false, true)
+			castDatum, err := CastVirtualColumnValue(ectx, datum, colInfos[idx])
 			if err != nil {
 				return err
-			}
-
-			// Clip to zero if get negative value after cast to unsigned.
-			if mysql.HasUnsignedFlag(colInfos[idx].FieldType.GetFlag()) && !castDatum.IsNull() && tc.Flags().AllowNegativeToUnsigned() {
-				switch datum.Kind() {
-				case types.KindInt64:
-					if datum.GetInt64() < 0 {
-						castDatum = GetZeroValue(colInfos[idx])
-					}
-				case types.KindFloat32, types.KindFloat64:
-					if types.RoundFloat(datum.GetFloat64()) < 0 {
-						castDatum = GetZeroValue(colInfos[idx])
-					}
-				case types.KindMysqlDecimal:
-					if datum.GetMysqlDecimal().IsNegative() {
-						castDatum = GetZeroValue(colInfos[idx])
-					}
-				}
-			}
-
-			// Handle the bad null error.
-			if (mysql.HasNotNullFlag(colInfos[idx].GetFlag()) || mysql.HasPreventNullInsertFlag(colInfos[idx].GetFlag())) && castDatum.IsNull() {
-				castDatum = GetZeroValue(colInfos[idx])
 			}
 			virCols.AppendDatum(i, &castDatum)
 		}

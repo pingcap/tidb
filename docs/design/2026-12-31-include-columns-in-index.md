@@ -72,6 +72,8 @@ Rules:
 KEY `idx` (`customer_id`) /*T![include_index] INCLUDE (`status`,`amount`) */
 ```
 
+Limitation: if the name of an included column contains `*/`, a version without the feature ends the comment too early and reports a syntax error. TiDB versions with the feature parse the statement correctly.
+
 ### Metadata
 
 ```go

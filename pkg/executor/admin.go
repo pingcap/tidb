@@ -454,15 +454,14 @@ func virtualDependencies(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) []i
 	return deps
 }
 
-// evalVirtualColumn returns the value of a virtual column as INSERT would write it to the index. The type
-// of the expression can differ from the type of the column.
+// evalVirtualColumn returns the value of a virtual column as a table read returns it.
 func (e *RecoverIndexExec) evalVirtualColumn(offset int, row chunk.Row) (types.Datum, error) {
 	val, err := e.cols[offset].EvalVirtualColumn(e.Ctx().GetExprCtx().GetEvalCtx(), row)
 	col := e.table.Meta().Columns[offset]
 	if err != nil || col.FieldType.IsArray() {
 		return val, err
 	}
-	return table.CastValue(e.Ctx(), val, col, false, true)
+	return table.CastVirtualColumnValue(e.Ctx().GetExprCtx(), val, col)
 }
 
 func (e *RecoverIndexExec) buildIndexedValues(row chunk.Row, idxVals []types.Datum, fieldTypes []*types.FieldType, idxValLen int) ([]types.Datum, error) {

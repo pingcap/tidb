@@ -761,13 +761,13 @@ func (col *Column) resolveIndicesByVirtualExpr(ctx EvalContext, schema *Schema) 
 		if !c.EqualByExprIgnoreNullability(ctx, col) {
 			continue
 		}
-		// A prefix column of an index only has a part of the value, so prefer a complete one. Then
-		// prefer the same nullability, see EqualByExprAndID.
+		// The planner only accepts a column with the same nullability, see EqualByExprAndID. It accepts a
+		// prefix for IS NULL. Otherwise a prefix only has a part of the value, so prefer a complete one.
 		rank := 0
-		if !c.IsPrefix {
+		if c.sameNullability(col) {
 			rank += 2
 		}
-		if c.sameNullability(col) {
+		if !c.IsPrefix {
 			rank++
 		}
 		if rank > fallbackRank {

@@ -919,3 +919,72 @@ func TestEqualExpressionWithDifferentNullability(t *testing.T) {
 		require.NotContains(t, plan, "IndexLookUp", sql)
 	}
 }
+
+func TestNullFilterOnPrefixWithNotNullColumn(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("set sql_mode = ''")
+	for i, idx := range []string{"index i(c, b, g1(1), n1)", "index i(c, b, g1(1)) include (n1)", "index i(c, b, n1) include (g1)"} {
+		tbl := fmt.Sprintf("t%d", i)
+		tk.MustExec("create table " + tbl + ` (id int primary key, c int, b int, a varchar(20),
+			g1 varchar(20) as (lower(a)) virtual, g2 varchar(20) as (lower(a)) virtual, n1 varchar(20) as (lower(a)) virtual not null, ` + idx + ")")
+		tk.MustExec("insert ignore into " + tbl + " (id, c, b, a) values (1, 1, 0, null), (2, 1, 0, 'Xy'), (3, 1, 0, '')")
+		for _, cond := range []string{"g2 is null", "g2 is not null", "g2 = 'xy'", "g2 = ''", "n1 = ''", "n1 = 'xy'"} {
+			for _, cols := range []string{"id", "id, a", "id, g2"} {
+				sql := "select " + cols + " from " + tbl + " use index(%s) where c = 1 and " + cond
+				expected := tk.MustQuery(fmt.Sprintf(sql, "")).Sort().Rows()
+				require.Equal(t, expected, tk.MustQuery(fmt.Sprintf(sql, "i")).Sort().Rows(), sql, tbl)
+			}
+		}
+	}
+}
+
+func TestRecoverIndexOnNotNullVirtualColumn(t *testing.T) {
+	for _, idx := range []string{"index i(a) include (v)", "index i(v)", "index i(a) include (w)", "index i(w)", "index i(a) include (*)"} {
+		tk, store := newKit(t)
+		tk.MustExec("set sql_mode = ''")
+		tk.MustExec("create table t (id int primary key, a int, v int as (a + 1) virtual not null, w int as (v + 1) virtual, " + idx + ")")
+		tk.MustExec("insert ignore into t (id, a) values (1, null)")
+		tk.MustExec("admin check table t")
+		// Nothing to add to a healthy index.
+		tk.MustQuery("admin recover index t i").Check(testkit.Rows("0 1"))
+		tk.MustExec("admin check table t")
+
+		info := getTable(t, tk, "t").Meta()
+		prefix := tablecodec.EncodeTableIndexPrefix(info.ID, info.Indices[0].ID)
+		first := func() (kv.Transaction, kv.Key, []byte) {
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			it, err := txn.Iter(prefix, prefix.PrefixNext())
+			require.NoError(t, err)
+			require.True(t, it.Valid(), idx)
+			return txn, it.Key().Clone(), bytes.Clone(it.Value())
+		}
+		txn, key, value := first()
+		require.NoError(t, txn.Delete(key))
+		require.NoError(t, txn.Commit(context.Background()))
+		tk.MustQuery("admin recover index t i").Check(testkit.Rows("1 1"))
+		tk.MustExec("admin check table t")
+		txn, newKey, newValue := first()
+		require.NoError(t, txn.Rollback())
+		require.Equal(t, key, newKey, idx)
+		require.Equal(t, value, newValue, idx)
+	}
+}
+
+func TestLookUpPushDownWithIncludeColumns(t *testing.T) {
+	tk, _ := newKit(t)
+	for i, keys := range []string{
+		"primary key (k) clustered, unique index i(a) include (b)",
+		"primary key (k) clustered, unique index i(a) include (b, c)",
+		"primary key (k) clustered, index i(a) include (b, c)",
+		"primary key (k, a) clustered, index i(a) include (b)",
+		"primary key (k) clustered, unique index i(a)",
+	} {
+		tbl := fmt.Sprintf("t%d", i)
+		tk.MustExec("create table " + tbl + " (k varchar(20), a int, b int, c int, d int, " + keys + ")")
+		tk.MustExec("insert into " + tbl + " values ('A', 1, 1, 1, 10), ('b', 2, 2, 2, 20), ('c ', 3, 1, 3, 30)")
+		sql := "select /*+ index_lookup_pushdown(" + tbl + ", i) */ k, d from " + tbl + " where a > 0 and b = 1"
+		require.Contains(t, fmt.Sprint(tk.MustQuery("explain format = 'brief' "+sql).Rows()), "LocalIndexLookUp", keys)
+		tk.MustQuery(sql).Sort().Check(testkit.Rows("A 10", "c  30"))
+	}
+}
