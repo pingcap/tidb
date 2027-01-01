@@ -80,6 +80,47 @@ func TestAffinityCreateRetry(t *testing.T) {
 	}
 }
 
+func TestAffinityDeleteRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		errs  []error
+		calls int
+	}{
+		{"503_then_success", []error{pdStatusErr(http.StatusServiceUnavailable)}, 2},
+		{"network_then_success", []error{errors.New("connection reset")}, 2},
+		{"client_error", []error{pdStatusErr(http.StatusBadRequest)}, 1},
+		{"retry_limit", []error{pdStatusErr(503), pdStatusErr(503), pdStatusErr(503), pdStatusErr(503)}, maxRetryTimes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			manager = &retryAffinityManager{operation: func(context.Context) error {
+				calls++
+				if calls <= len(tc.errs) {
+					return tc.errs[calls-1]
+				}
+				return nil
+			}}
+			t.Cleanup(func() { InitManager(nil) })
+			err := DeleteGroupsWithRetry(context.Background(), []string{"g1"})
+			if tc.calls > len(tc.errs) {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.errs[tc.calls-1])
+			}
+			require.Equal(t, tc.calls, calls)
+		})
+	}
+
+	t.Run("uninitialized_manager", func(t *testing.T) {
+		prevManager, prevClient := manager, pdClient
+		t.Cleanup(func() {
+			manager, pdClient = prevManager, prevClient
+		})
+		manager = nil
+		require.NoError(t, DeleteGroupsWithRetry(context.Background(), []string{"g1"}))
+	})
+}
+
 func TestAffinityRetryCancelledContext(t *testing.T) {
 	for _, deletion := range []bool{false, true} {
 		for _, cancelBeforeCall := range []bool{false, true} {
