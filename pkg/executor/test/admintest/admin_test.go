@@ -3153,3 +3153,63 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 		checkLocalHashing(t, "admin check table mv_set")
 	})
 }
+
+// See https://github.com/pingcap/tidb/issues/76164.
+func TestRecoverIndexOnVirtualColumn(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set sql_mode = ''")
+	for _, c := range []struct{ col, index string }{
+		// The type of the expression differs from the type of the column.
+		{"w decimal(10, 2) as (a / 3) virtual", "w"},
+		// The column refers to another virtual column.
+		{"v int as (a + 1) virtual, w int as (v + 1) virtual", "w"},
+		{"v decimal(10, 2) as (a / 3) virtual, x varchar(20) as (concat(v, 'x')) virtual, w varchar(20) as (concat(x, 'y')) virtual", "b, w, v"},
+		// INSERT IGNORE stores 0 instead of NULL.
+		{"w int as (a + 1) virtual not null", "w"},
+		{"v int as (a + 1) virtual not null, w int as (v + 1) virtual", "w"},
+		{"w varchar(10) as (concat(a, 'x')) virtual", "w(1)"},
+		// INSERT IGNORE stores 0 instead of a negative number.
+		{"w bigint unsigned as (a) virtual", "w"},
+		{"w bigint unsigned as (cast(a as json)) virtual", "w"},
+	} {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, a int, b int, " + c.col + ", index i(" + c.index + "))")
+		tk.MustExec("insert ignore into t (id, a, b) values (1, 1, 1), (2, null, 2), (3, -5, 3)")
+		tk.MustExec("admin check table t")
+		// A healthy index needs no new entries.
+		tk.MustQuery("admin recover index t i").Check(testkit.Rows("0 3"))
+		tk.MustExec("admin check table t")
+
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		prefix := tablecodec.EncodeTableIndexPrefix(tbl.Meta().ID, tbl.Meta().FindIndexByName("i").ID)
+		entries := func(txn kv.Transaction) (res []string) {
+			it, err := txn.Iter(prefix, prefix.PrefixNext())
+			require.NoError(t, err)
+			defer it.Close()
+			for ; it.Valid(); require.NoError(t, it.Next()) {
+				res = append(res, string(it.Key())+"="+string(it.Value()))
+			}
+			return res
+		}
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		before := entries(txn)
+		require.Len(t, before, 3)
+		it, err := txn.Iter(prefix, prefix.PrefixNext())
+		require.NoError(t, err)
+		for ; it.Valid(); require.NoError(t, it.Next()) {
+			require.NoError(t, txn.Delete(it.Key().Clone()))
+		}
+		it.Close()
+		require.NoError(t, txn.Commit(context.Background()))
+		tk.MustQuery("admin recover index t i").Check(testkit.Rows("3 3"))
+		tk.MustExec("admin check table t")
+		txn, err = store.Begin()
+		require.NoError(t, err)
+		require.Equal(t, before, entries(txn), c.col)
+		require.NoError(t, txn.Rollback())
+	}
+}
