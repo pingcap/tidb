@@ -1072,9 +1072,13 @@ func TestTiFlashProgressForPartitionTable(t *testing.T) {
 }
 
 func TestTiFlashGroupIndexWhenStartup(t *testing.T) {
+	// Skip polls until the mock is registered. Group setup returns success with a nil mock and never retries.
+	const skipPoll = "github.com/pingcap/tidb/pkg/ddl/BeforeRefreshTiFlashTickeLoop"
+	testfailpoint.Enable(t, skipPoll, "return")
 	s, teardown := createTiFlashContext(t)
 	tiflash := s.tiflash
 	defer teardown()
+	testfailpoint.Disable(t, skipPoll)
 	_ = testkit.NewTestKit(t, s.store)
 	timeout := time.Now().Add(10 * time.Second)
 	errMsg := "time out"
