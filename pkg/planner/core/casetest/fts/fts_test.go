@@ -97,6 +97,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"select count(*) from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select * from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id, " + match + " as score from t1 where " + match + " limit 3", tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
 		} {
 			tk.MustQuery("explain " + tc.sql)
