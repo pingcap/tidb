@@ -529,7 +529,9 @@ func TestWriteSlowLog(t *testing.T) {
 		killer.Reset()
 		require.True(t, exeerrors.ErrMemoryExceedForQuery.Equal(err), err)
 		require.NoError(t, rs.Close())
-		entries := recorded.All()
+		// The global slow logger also captures background queries.
+		connID := tk.Session().GetSessionVars().ConnectionID
+		entries := recorded.FilterMessageSnippet(fmt.Sprintf("# Conn_ID: %d\n", connID)).All()
 		require.Len(t, entries, 1)
 		require.Contains(t, entries[0].Message, "Succ: false")
 	})
