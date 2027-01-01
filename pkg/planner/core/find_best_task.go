@@ -2270,7 +2270,10 @@ func getIndexCandidateForIndexJoin(sctx planctx.PlanContext, path *util.AccessPa
 	// predicate. We need to set columns used as join keys to accessCondsColMap/indexCondsColMap manually.
 	for i := range indexJoinCols {
 		candidate.accessCondsColMap[path.IdxCols[i].UniqueID] = path.IdxColLens[i]
-		candidate.indexCondsColMap[path.IdxCols[i].UniqueID] = path.IdxColLens[i]
+		// A filter can use the complete value of a prefix key column if that column is also included.
+		if l, ok := candidate.indexCondsColMap[path.IdxCols[i].UniqueID]; !ok || l != types.UnspecifiedLength {
+			candidate.indexCondsColMap[path.IdxCols[i].UniqueID] = path.IdxColLens[i]
+		}
 		if candidate.keyCondsColMap != nil {
 			candidate.keyCondsColMap[path.IdxCols[i].UniqueID] = path.IdxColLens[i]
 		}

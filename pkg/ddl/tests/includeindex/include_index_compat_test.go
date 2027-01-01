@@ -198,6 +198,8 @@ func TestIncludeIndexMisc(t *testing.T) {
 	tk.MustExec("create table u (id int primary key, a int, b int, unique index i(a) include (b))")
 	tk.MustExec("insert into u values (1, 1, 1), (2, 2, 2), (3, null, 3), (4, null, 4)")
 	tk.MustGetErrMsg("insert into u values (5, 1, 9)", "[kv:1062]Duplicate entry '1' for key 'u.i'")
+	tk.MustExec("insert ignore into u values (5, 1, 9)")
+	tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1062 Duplicate entry '1' for key 'u.i'"))
 	tk.MustExec("insert into u values (5, 1, 9) on duplicate key update b = 9")
 	tk.MustExec("insert ignore into u values (6, 2, 9)")
 	tk.MustExec("replace into u values (7, 2, 7)")
@@ -969,6 +971,19 @@ func TestRecoverIndexOnNotNullVirtualColumn(t *testing.T) {
 		require.Equal(t, key, newKey, idx)
 		require.Equal(t, value, newValue, idx)
 	}
+}
+
+func TestUnsignedVirtualColumnOfNegativeJSON(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("set sql_mode = ''")
+	tk.MustExec("create table t (id int primary key, a json, v bigint unsigned as (a) virtual, index i(id) include (v))")
+	tk.MustExec("insert ignore into t (id, a) values (1, '-1'), (2, '-1.5'), (3, '7')")
+	for _, idx := range []string{"", "i"} {
+		tk.MustQuery("select id, v from t use index(" + idx + ") where id > 0 order by id").Check(testkit.Rows("1 0", "2 0", "3 7"))
+	}
+	tk.MustExec("admin check table t")
+	tk.MustQuery("admin recover index t i").Check(testkit.Rows("0 3"))
+	tk.MustExec("admin check table t")
 }
 
 func TestLookUpPushDownWithIncludeColumns(t *testing.T) {

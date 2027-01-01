@@ -223,7 +223,7 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 			if v.Meta().State != model.StatePublic && v.Meta().BackfillState != model.BackfillStateInapplicable {
 				_, key, tempKeyVer = tables.GenTempIdxKeyByState(v.Meta(), key)
 			}
-			colStrVals, err1 := dataToStrings(colVals)
+			colStrVals, err1 := dataToStrings(colVals[:len(v.Meta().Columns)])
 			if err1 != nil {
 				return nil, err1
 			}

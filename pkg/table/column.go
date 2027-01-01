@@ -820,6 +820,12 @@ func CastVirtualColumnValue(ectx exprctx.BuildContext, datum types.Datum, col *m
 			if datum.GetMysqlDecimal().IsNegative() {
 				castDatum = GetZeroValue(col)
 			}
+		case types.KindMysqlJSON:
+			j := datum.GetMysqlJSON()
+			if (j.TypeCode == types.JSONTypeCodeInt64 && j.GetInt64() < 0) ||
+				(j.TypeCode == types.JSONTypeCodeFloat64 && types.RoundFloat(j.GetFloat64()) < 0) {
+				castDatum = GetZeroValue(col)
+			}
 		}
 	}
 
