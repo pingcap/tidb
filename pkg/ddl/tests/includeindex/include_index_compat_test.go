@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
@@ -446,7 +447,8 @@ func TestAddUniqueIndexWithLargeIncludedValue(t *testing.T) {
 	tk.MustExec("insert into t values (1, 1, 'x')")
 	next, writes := 10, 0
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
-		if job.Type != model.ActionAddIndex {
+		// The last callback of a job can still run after ALTER TABLE returns, so it writes nothing.
+		if job.Type != model.ActionAddIndex || job.IsDone() || job.IsSynced() {
 			return
 		}
 		for _, size := range []int{1, 65535, 65536, 70000} {
@@ -461,4 +463,104 @@ func TestAddUniqueIndexWithLargeIncludedValue(t *testing.T) {
 	require.NotZero(t, writes)
 	tk.MustExec("admin check table t")
 	requireIndexOnly(tk, t, "t", "u", "a, length(b), md5(b)", "a > 0")
+}
+
+func TestCreateTableLikeWhileChangingColumns(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("create table t (id int primary key, a int, b int, index i(a) include (*))")
+	// CREATE TABLE waits for the running job, so build the table in the callback and check it later.
+	var infos []*model.TableInfo
+	nonPublic := 0
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if (job.Type != model.ActionAddColumn && job.Type != model.ActionDropColumn) || job.IsDone() || job.IsSynced() {
+			return
+		}
+		source := getTable(t, tk, "t").Meta()
+		for _, col := range source.Indices[0].IncludeColumns {
+			if source.Columns[col.Offset].State != model.StatePublic {
+				nonPublic++
+			}
+		}
+		before := source.Indices[0].Clone()
+		info, err := ddl.BuildTableInfoWithLike(ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("l")}, source, &ast.CreateTableStmt{})
+		require.NoError(t, err)
+		require.Equal(t, before, source.Indices[0])
+		infos = append(infos, info)
+	})
+	tk.MustExec("alter table t add column c int default 7 first")
+	tk.MustExec("alter table t drop column b")
+	require.Greater(t, nonPublic, 1)
+	for _, info := range infos {
+		require.Len(t, info.Indices[0].IncludeColumns, len(info.Columns)-1)
+		for _, col := range info.Indices[0].IncludeColumns {
+			require.Equal(t, info.Columns[col.Offset].Name, col.Name)
+			require.False(t, col.AddedLater)
+		}
+	}
+}
+
+func TestRecoverIndexWithStoredGeneratedColumn(t *testing.T) {
+	tk, store := newKit(t)
+	for _, idx := range []string{"index i(a) include (s)", "index i(a) include (*)", "index i(a) include (v, s)", "index i(v) include (s)"} {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, a int, s int as (a + 1) stored, v int as (a + 2) virtual, " + idx + ")")
+		tk.MustExec("insert into t (id, a) values (1, 10), (2, null)")
+		info := getTable(t, tk, "t").Meta()
+		prefix := tablecodec.EncodeTableIndexPrefix(info.ID, info.Indices[0].ID)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		it, err := txn.Iter(prefix, prefix.PrefixNext())
+		require.NoError(t, err)
+		require.True(t, it.Valid())
+		require.NoError(t, txn.Delete(it.Key().Clone()))
+		require.NoError(t, txn.Commit(context.Background()))
+		tk.MustQuery("admin recover index t i").Check(testkit.Rows("1 2"))
+		tk.MustExec("admin check table t")
+	}
+}
+
+func TestCheckTableFindsSwappedNull(t *testing.T) {
+	tk, store := newKit(t)
+	tk.MustExec("create table t (id int primary key, a int, b varchar(10), c varchar(10), index i(a) include (b, c))")
+	tk.MustExec("insert into t values (1, 1, null, 'x')")
+	prefixOf := func() kv.Key {
+		info := getTable(t, tk, "t").Meta()
+		return tablecodec.EncodeTableIndexPrefix(info.ID, info.Indices[0].ID)
+	}
+	first := func(txn kv.Transaction) (kv.Key, []byte) {
+		it, err := txn.Iter(prefixOf(), prefixOf().PrefixNext())
+		require.NoError(t, err)
+		require.True(t, it.Valid())
+		return it.Key().Clone(), bytes.Clone(it.Value())
+	}
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	key, old := first(txn)
+	tk.MustExec("update t set b = 'x', c = null")
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	tk.MustExec("admin check table t")
+	require.NoError(t, txn.Set(key, old))
+	require.NoError(t, txn.Commit(context.Background()))
+	for _, fast := range []string{"on", "off"} {
+		tk.MustExec("set tidb_enable_fast_table_check = " + fast)
+		require.Error(t, tk.ExecToErr("admin check table t"), fast)
+	}
+}
+
+func TestPruneIndexesKeepsNarrowInclude(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("set tidb_opt_index_prune_threshold = 1")
+	tk.MustExec("create table t (id int primary key, a int, b int, c varchar(100), d int, index wide(a) include (b, c), index narrow(a) include (b))")
+	tk.MustExec("insert into t values (1, 1, 1, 'x', 1)")
+	tk.MustExec("analyze table t all columns")
+	plan := fmt.Sprint(tk.MustQuery("explain select b from t where a = 1").Rows())
+	require.Contains(t, plan, "index:narrow")
+	// Only wide can filter by c before it reads the table, so narrow must not remove it.
+	tk.MustExec("alter table t add index other(a, d), add index other2(d, a)")
+	tk.MustExec("insert into t with recursive s as (select 2 n union all select n + 1 from s where n < 500) select n, 1, n, n, n from s")
+	tk.MustExec("analyze table t all columns")
+	tk.MustExec("set tidb_opt_index_prune_threshold = 3")
+	plan = fmt.Sprint(tk.MustQuery("explain select * from t where a = 1 and c = '77'").Rows())
+	require.Contains(t, plan, "index:wide")
 }

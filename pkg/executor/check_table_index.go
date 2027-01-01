@@ -551,10 +551,20 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 			indexColNames[i] = ColumnName(col.Name.O)
 		}
 	}
+	checksumCols := indexColNames
+	if idxInfo.HasIncludeColumns() {
+		// concat_ws skips NULL, so (NULL, 'x') and ('x', NULL) need something else to differ in.
+		checksumCols = slices.Clone(indexColNames)
+		for i, col := range checkCols {
+			if !mysql.HasNotNullFlag(tblMeta.Columns[col.Offset].GetFlag()) {
+				checksumCols = append(checksumCols, fmt.Sprintf("isnull(%s)", indexColNames[i]))
+			}
+		}
+	}
 	indexColumns := strings.Join(indexColNames, ",")
 
 	// CheckSum of (handle + index columns).
-	md5HandleAndIndexCol := fmt.Sprintf("crc32(md5(concat_ws(0x2, %s, %s)))", handleColumns, indexColumns)
+	md5HandleAndIndexCol := fmt.Sprintf("crc32(md5(concat_ws(0x2, %s, %s)))", handleColumns, strings.Join(checksumCols, ","))
 
 	// Used to group by and order.
 	md5Handle := fmt.Sprintf("crc32(md5(concat_ws(0x2, %s)))", handleColumns)

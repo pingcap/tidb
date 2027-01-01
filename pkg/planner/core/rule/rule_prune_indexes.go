@@ -413,6 +413,26 @@ func buildCoveredSetKey(info indexWithScore) string {
 	return buildOrderingKey(sorted)
 }
 
+// interestingIncludedColumnIDs returns the sorted IDs of the interesting columns that are included
+// columns of the index, but not covered by its key.
+func interestingIncludedColumnIDs(info indexWithScore, req columnRequirements) []int64 {
+	if info.path.Index == nil {
+		return nil
+	}
+	var ids []int64
+	cols, _ := info.path.CoveringCols()
+	for _, col := range cols[min(len(cols), len(info.path.FullIdxCols)):] {
+		if col == nil || slices.Contains(info.coveredColumnIDs, col.ID) {
+			continue
+		}
+		if _, ok := req.interestingColIDs[col.ID]; ok {
+			ids = append(ids, col.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 // isPrefixOf reports whether short is a leading subsequence of long.
 func isPrefixOf(short, long []int64) bool {
 	if len(short) > len(long) {
@@ -558,6 +578,7 @@ type scoredIndex struct {
 	info             indexWithScore
 	score            int
 	columns          int
+	includeColumns   int
 	isSingleScan     bool
 	totalConsecutive int
 	// droppable marks an index whose only covered access is the equality-bound leading
@@ -587,14 +608,23 @@ func scoreAndSort(indexes []indexWithScore, req columnRequirements) []scoredInde
 			continue
 		}
 		cols := len(candidate.path.FullIdxCols)
+		includeCols := 0
+		if candidate.path.Index != nil {
+			includeCols = len(candidate.path.Index.IncludeColumns)
+		}
 		coveredKey := ""
 		if len(candidate.consecutiveColumnIDs) > 0 {
 			coveredKey = buildCoveredSetKey(candidate)
+			if included := interestingIncludedColumnIDs(candidate, req); len(included) > 0 {
+				// Its included columns can filter the entries, which an index without them cannot do.
+				coveredKey += "/" + buildOrderingKey(included)
+			}
 		}
 		scored = append(scored, scoredIndex{
 			info:             candidate,
 			score:            score,
 			columns:          cols,
+			includeColumns:   includeCols,
 			isSingleScan:     candidate.path.IsSingleScan,
 			totalConsecutive: len(candidate.consecutiveColumnIDs),
 			droppable:        !candidate.coversNonDiscounted && !candidate.path.IsSingleScan,
@@ -630,6 +660,10 @@ func scoreAndSort(indexes []indexWithScore, req columnRequirements) []scoredInde
 		// ordering) starts earlier in the effective index.
 		if a.columns != b.columns {
 			return a.columns - b.columns
+		}
+		// Tie-breaker: prefer indexes with fewer included columns, for the same reason
+		if a.includeColumns != b.includeColumns {
+			return a.includeColumns - b.includeColumns
 		}
 		// Tie-breaker: use index ID for deterministic ordering when all other criteria are equal
 		// This ensures stable sorting for functionally identical indexes (e.g., k1 and k2 with same expressions)

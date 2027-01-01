@@ -35,7 +35,7 @@ func requireIndexOnly(tk *testkit.TestKit, t *testing.T, tbl, idx, cols, where s
 	plan := fmt.Sprint(tk.MustQuery("explain format='brief' " + covered).Rows())
 	require.NotContains(t, plan, "TableRowIDScan", covered)
 	require.Contains(t, plan, "index:"+idx, covered)
-	want := tk.MustQuery(q("ignore index(" + idx + ")")).Sort().Rows()
+	want := tk.MustQuery(q("use index()")).Sort().Rows()
 	tk.MustQuery(covered).Sort().Check(want)
 }
 

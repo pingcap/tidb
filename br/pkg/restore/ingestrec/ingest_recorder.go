@@ -231,6 +231,7 @@ func (i *IngestRecorder) UpdateIndexInfo(ctx context.Context, infoSchema infosch
 				}
 			}
 			index.ColumnList = columnListBuilder.String()
+			index.IncludeArgs = nil
 			index.IncludeClause = indexInfo.IncludeClause(func(name string) string {
 				index.IncludeArgs = append(index.IncludeArgs, name)
 				return "%n"

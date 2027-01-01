@@ -30,7 +30,7 @@ go_test(
     ],
     embed = [":ingestrec"],
     flaky = True,
-    shard_count = 7,
+    shard_count = 8,
     deps = [
         "//br/pkg/utiltest",
         "//pkg/kv",

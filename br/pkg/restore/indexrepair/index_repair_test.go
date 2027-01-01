@@ -130,7 +130,9 @@ func TestRepairGlobalIndexes(t *testing.T) {
 			}
 			after, err := s.Mock.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t"))
 			require.NoError(t, err)
+			require.Len(t, after.Meta().Indices, len(before.Indices))
 			for _, oldIdx := range before.Indices {
+				require.NotNil(t, after.Meta().FindIndexByName(oldIdx.Name.L), oldIdx.Name.O)
 				for _, newIdx := range after.Meta().Indices {
 					if oldIdx.Name != newIdx.Name {
 						continue
