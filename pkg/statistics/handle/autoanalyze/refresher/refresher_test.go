@@ -67,17 +67,21 @@ func TestTurnOffAndOnAutoAnalyze(t *testing.T) {
 
 	// Disable auto analyze.
 	tk.MustExec("set @@global.tidb_enable_auto_analyze = 0;")
-	// Add a new index to generate DDL event.
+
+	waitForNotifierToDrain := func() {
+		require.Eventually(t, func() bool {
+			return len(tk.MustQuery("select * from mysql.tidb_ddl_notifier").Rows()) == 0
+		}, 5*time.Second, 100*time.Millisecond)
+	}
+	// Drain CREATE TABLE, then pause delivery so we can observe the ADD INDEX event before it is consumed.
+	waitForNotifierToDrain()
+	dom.DDLNotifier().OnRetireOwner()
 	tk.MustExec("alter table t add index idx_b(b);")
-	// Make sure the mysql.tidb_ddl_notifier is not empty.
 	rows := tk.MustQuery("select * from mysql.tidb_ddl_notifier").Rows()
 	require.Greater(t, len(rows), 0)
 
-	// Make sure the mysql.tidb_ddl_notifier table is empty.
-	require.Eventually(t, func() bool {
-		rows := tk.MustQuery("select * from mysql.tidb_ddl_notifier").Rows()
-		return len(rows) == 0
-	}, time.Second*5, time.Millisecond*100)
+	dom.DDLNotifier().OnBecomeOwner()
+	waitForNotifierToDrain()
 
 	// Make sure the table is added to the auto analyze queue.
 	snapshot, err := handle.AutoAnalyze().GetPriorityQueueSnapshot()
