@@ -266,6 +266,56 @@ func TestIndexMergeRowCountBoundedByPartialPaths(t *testing.T) {
 	})
 }
 
+// TestIndexMergeORBranchWithoutOwnCondition checks that no union IndexMerge is built when one of its
+// partial paths could only use the conditions outside the OR list.
+//
+// For `tenant = 0 AND tp IN (1, 2) AND (a = 1 OR c LIKE '%x%' AND tp IN (1, 2))`, the second branch has
+// no condition of its own that an index can use for a range: its partial path on (tenant, lbl, tp) would
+// read every row of the tenant, exactly what a single scan of that index with `tenant = 0` reads. The
+// union cannot be better than that scan, but its row estimate may still make it look cheaper.
+func TestIndexMergeORBranchWithoutOwnCondition(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("create table t (id int primary key, tenant int, a int, lbl int, tp int, c varchar(20), pad varchar(255)," +
+			" key ta(tenant, a), key tlt(tenant, lbl, tp))")
+		values := make([]string, 0, 2000)
+		for i := range 2000 {
+			values = append(values, fmt.Sprintf("(%d,%d,%d,%d,%d,'c%d','%s')", i, i%4, i, i, i%5, i, strings.Repeat("x", 200)))
+		}
+		tk.MustExec("insert into t values " + strings.Join(values, ","))
+		tk.MustExec("analyze table t")
+
+		// The access paths left after pruning are reported as warnings of EXPLAIN FORMAT = 'verbose'.
+		hasIndexMergePath := func(hint, where string) bool {
+			tk.MustQuery("explain format = 'verbose' select " + hint + " * from t where " + where)
+			for _, row := range tk.MustQuery("show warnings").Rows() {
+				if strings.Contains(row[2].(string), "IndexMerge{") {
+					return true
+				}
+			}
+			return false
+		}
+		const noHint = ""
+		useless := "tenant = 0 and tp in (1, 2) and (a = 1 or c like '%x%' and tp in (1, 2))"
+		require.False(t, hasIndexMergePath(noHint, useless))
+		// The same list written in another order is the same condition.
+		require.False(t, hasIndexMergePath(noHint, "tenant = 0 and tp in (1, 2) and (a = 1 or c like '%x%' and tp in (2, 1))"))
+		// An IndexMerge hint still gets the path.
+		tk.MustHavePlan("select /*+ use_index_merge(t, ta, tlt) */ * from t where "+useless, "IndexMerge")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+
+		// The branch narrows the index filter, so its partial path fetches fewer rows than the single scan.
+		require.True(t, hasIndexMergePath(noHint, "tenant = 0 and tp in (1, 2) and (a = 1 or c like '%x%' and tp = 1)"))
+		// The branch has its own range.
+		require.True(t, hasIndexMergePath(noHint, "tenant = 0 and tp in (1, 2) and (a = 1 or lbl = 7)"))
+		// The results are the same with and without the IndexMerge.
+		for _, where := range []string{useless, "tenant = 0 and tp in (1, 2) and (a = 1 or c like '%1%' and tp in (1, 2))"} {
+			tk.MustQuery("select /*+ use_index_merge(t, ta, tlt) */ id from t where " + where + " order by id").
+				Check(tk.MustQuery("select /*+ no_index_merge() */ id from t where " + where + " order by id").Rows())
+		}
+	})
+}
+
 // TestIndexMergeRowCountWithLargeTableStats is the case of #75052 at its original scale: 200000
 // rows, 90% of them with is_deleted = 0, and each partial path of the query is a point lookup.
 //
