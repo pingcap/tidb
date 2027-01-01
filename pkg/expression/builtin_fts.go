@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tipb/go-tipb"
@@ -120,6 +121,9 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	if err != nil {
 		return nil, err
 	}
+	// Projections and sort keys can copy this type before the planner
+	// replaces the match with the scan's FLOAT score column.
+	bf.tp.SetType(mysql.TypeFloat)
 
 	sessionVars, err := c.GetSessionVars(ctx.GetEvalCtx())
 	if err != nil {
