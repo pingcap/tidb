@@ -1322,28 +1322,22 @@ func (e *slowQueryRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Co
 		}
 		return nil
 	}
+	// Open the current file before listing the directory. If it's rotated after that, the opened file still has the
+	// rows logged so far, while the listing may miss its new name.
+	currentPath := filepath.Join(logDir, filepath.Base(logFilePath))
+	currentFile, currentInfo := openCurrentSlowLog(currentPath)
+	failpoint.InjectCall("beforeReadSlowLogDir")
 	files, err := os.ReadDir(logDir)
 	if err != nil {
+		if currentFile != nil {
+			terror.Log(currentFile.Close())
+		}
 		return nil, err
 	}
+	failpoint.InjectCall("afterReadSlowLogDir")
 	tz := sctx.GetSessionVars().Location()
-	walkFn := func(path string, info os.DirEntry) error {
-		if info.IsDir() {
-			return nil
-		}
-		// All rotated log files have the same prefix with the original file.
-		if !strings.HasPrefix(path, prefix) {
-			return nil
-		}
-		compressed := strings.HasSuffix(path, ".gz")
-		if err2 := ctx.Err(); err2 != nil {
-			return err2
-		}
+	addFile := func(file *os.File, compressed bool) error {
 		totalFileNum++
-		file, err := os.OpenFile(path, os.O_RDONLY, os.ModePerm)
-		if err != nil {
-			return handleErr(err)
-		}
 		skip := false
 		defer func() {
 			if !skip {
@@ -1403,9 +1397,46 @@ func (e *slowQueryRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Co
 		skip = true
 		return nil
 	}
+	walkFn := func(path string, info os.DirEntry) error {
+		if info.IsDir() {
+			return nil
+		}
+		// All rotated log files have the same prefix with the original file.
+		if !strings.HasPrefix(path, prefix) {
+			return nil
+		}
+		if err2 := ctx.Err(); err2 != nil {
+			return err2
+		}
+		if currentFile != nil && path == currentPath {
+			return nil
+		}
+		file, err := os.OpenFile(path, os.O_RDONLY, os.ModePerm)
+		if err != nil {
+			totalFileNum++
+			return handleErr(err)
+		}
+		if currentFile != nil {
+			// The current file may be listed with its rotated name.
+			if fileInfo, err := file.Stat(); err == nil && os.SameFile(currentInfo, fileInfo) {
+				terror.Log(file.Close())
+				return nil
+			}
+		}
+		return addFile(file, strings.HasSuffix(path, ".gz"))
+	}
+	if currentFile != nil {
+		if err := addFile(currentFile, strings.HasSuffix(currentPath, ".gz")); err != nil {
+			return nil, err
+		}
+	}
 	for _, file := range files {
 		err := walkFn(filepath.Join(logDir, file.Name()), file)
 		if err != nil {
+			// The caller doesn't get the opened files, so close them here.
+			for _, f := range logFiles {
+				terror.Log(f.file.Close())
+			}
 			return nil, err
 		}
 	}
@@ -1435,6 +1466,20 @@ func (e *slowQueryRetriever) getAllFiles(ctx context.Context, sctx sessionctx.Co
 		}
 	}
 	return ret, err
+}
+
+// openCurrentSlowLog returns nil if the file can't be opened or is not a regular log file.
+func openCurrentSlowLog(path string) (*os.File, os.FileInfo) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil
+	}
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		terror.Log(file.Close())
+		return nil, nil
+	}
+	return file, info
 }
 
 func slowLogMayOverlapTimeRangeWithTolerance(start, end types.Time, tr *timeRange, tz *time.Location) bool {
