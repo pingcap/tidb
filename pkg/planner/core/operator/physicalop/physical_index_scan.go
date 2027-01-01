@@ -201,6 +201,9 @@ func (p *PhysicalIndexScan) MemoryUsage() (sum int64) {
 	for _, col := range p.IncludeCols {
 		sum += col.MemoryUsage()
 	}
+	for _, col := range p.UnreadIncludeCols {
+		sum += col.MemoryUsage()
+	}
 	for _, rang := range p.Ranges {
 		sum += rang.MemUsage()
 	}

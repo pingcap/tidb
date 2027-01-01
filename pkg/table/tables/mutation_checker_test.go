@@ -526,10 +526,10 @@ func TestCheckKeyOfIncludeIndex(t *testing.T) {
 	stringType := func(collation string) types.FieldType {
 		return *types.NewFieldTypeWithCollation(mysql.TypeVarchar, collation, 20)
 	}
-	included := types.NewStringDatum("included")
 	str := func(s, collation string) types.Datum {
 		return types.NewCollationStringDatum(s, collation)
 	}
+	included, otherIncluded := str("included", "utf8mb4_general_ci"), str("Included", "utf8mb4_general_ci")
 	for _, c := range []struct {
 		name         string
 		ft           types.FieldType
@@ -554,7 +554,7 @@ func TestCheckKeyOfIncludeIndex(t *testing.T) {
 					ID: 1, Name: ast.NewCIStr("t"), State: model.StatePublic, Indices: []*model.IndexInfo{indexInfo},
 					Columns: []*model.ColumnInfo{
 						{ID: 1, Name: ast.NewCIStr("a"), Offset: 0, State: model.StatePublic, FieldType: c.ft},
-						{ID: 2, Name: ast.NewCIStr("b"), Offset: 1, State: model.StatePublic, FieldType: stringType("utf8mb4_bin")},
+						{ID: 2, Name: ast.NewCIStr("b"), Offset: 1, State: model.StatePublic, FieldType: stringType("utf8mb4_general_ci")},
 					},
 				}
 				tbl, err := TableFromMeta(autoid.NewAllocators(false), tableInfo)
@@ -566,12 +566,15 @@ func TestCheckKeyOfIncludeIndex(t *testing.T) {
 				require.NoError(t, err)
 				otherKey, _, err := buildIndexKeyValue(table.indices[0], []types.Datum{c.other, included}, tc, indexInfo, table, kv.IntHandle(1))
 				require.NoError(t, err)
-				check := func(key []byte) error {
+				_, otherValue, err := buildIndexKeyValue(table.indices[0], []types.Datum{c.value, otherIncluded}, tc, indexInfo, table, kv.IntHandle(1))
+				require.NoError(t, err)
+				check := func(key, value []byte) error {
 					return checkIndexKeys(tc, table, row, nil, []mutation{{key: key, value: value, indexID: indexInfo.ID}},
 						maps.IndexIDToInfo, maps.IndexIDToRowColInfos, nil)
 				}
-				require.NoError(t, check(key))
-				require.ErrorIs(t, check(otherKey), ErrInconsistentIndexedValue)
+				require.NoError(t, check(key, value))
+				require.ErrorIs(t, check(otherKey, value), ErrInconsistentIndexedValue)
+				require.ErrorIs(t, check(key, otherValue), ErrInconsistentIndexedValue)
 			})
 		}
 	}

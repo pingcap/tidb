@@ -763,6 +763,28 @@ func TestExchangePartitionOriginDefaultOfIncludeColumn(t *testing.T) {
 	tk.MustExec("admin check table pt")
 }
 
+func TestAddUniqueIncludeIndexWithNullKey(t *testing.T) {
+	tk, store := newKit(t)
+	tkw := testkit.NewTestKit(t, store)
+	tkw.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, a int, b int)")
+	tk.MustExec("insert into t values (1, null, 7), (2, 2, 7), (3, null, 7), (4, null, 7)")
+	writes := 0
+	// The index already has the old values, and these changes only go to the temporary index.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone", func(*model.Job) {
+		idx := getTable(t, tkw, "t").Meta().FindIndexByName("u")
+		require.Equal(t, model.BackfillStateRunning, idx.BackfillState)
+		writes++
+		tkw.MustExec("update t set b = 9 where id < 3")
+		tkw.MustExec("delete from t where id = 4")
+	})
+	tk.MustExec("alter table t add unique index u(a) include (b)")
+	require.NotZero(t, writes)
+	requireIndexOnly(tk, t, "t", "u", "id, a, b", "a is null or a > 0")
+	tk.MustQuery("select id, b from t use index(u) where a is null or a > 0 order by id").Check(testkit.Rows("1 9", "2 9", "3 7"))
+	tk.MustExec("admin check table t")
+}
+
 func TestAddIncludeIndexWithNewColumn(t *testing.T) {
 	tk, store := newKit(t)
 	tkw := testkit.NewTestKit(t, store)

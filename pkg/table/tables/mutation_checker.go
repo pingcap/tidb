@@ -517,10 +517,12 @@ func compareIndexDataWithMVCache(
 			comparison, err = compareMVIndexVal(
 				tc, &expectedDatum, &decodedMutationDatum, offsetInRow, mvElems)
 		} else {
-			comparison, err = CompareIndexAndVal(
-				tc, expectedDatum, decodedMutationDatum,
-				collate.GetCollatorWithCollate(useNewCollate, decodedMutationDatum.Collation()),
-				cmpMVIndex)
+			collator := collate.GetCollatorWithCollate(useNewCollate, decodedMutationDatum.Collation())
+			if i >= len(indexInfo.Columns) {
+				// An index-only read returns the included value, so it must be the same text.
+				collator = collate.GetBinaryCollator()
+			}
+			comparison, err = CompareIndexAndVal(tc, expectedDatum, decodedMutationDatum, collator, cmpMVIndex)
 		}
 		if err != nil {
 			return errors.Trace(err)
