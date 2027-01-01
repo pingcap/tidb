@@ -157,7 +157,7 @@ Virtual generated columns are not appended, because their value is not a constan
 | Index reorganization (the row stays, the index key changes, such as a new collation) | rebuild the index | metadata only: the entry has the same bytes as the row |
 | Full reorganization (the row is rewritten) | rebuild the index | rebuild the index |
 
-**Partitioned tables.** Local and global indexes are supported. `REORGANIZE PARTITION` and similar statements rebuild the indexes as before. `EXCHANGE PARTITION` requires that both tables include the same columns, and that `ADD COLUMN` gave these columns the same default value for existing rows. Otherwise a row that lacks the column would change its value with the table, while an index entry that was built later has the old value. `CREATE TABLE ... LIKE` creates a table that meets this condition. `AddedLater` is set in both tables if it was set in one of them, because entries can now come from either table.
+**Partitioned tables.** Local and global indexes are supported. `REORGANIZE PARTITION` and similar statements rebuild the indexes as before. `EXCHANGE PARTITION` requires that both tables include the same columns, and that the columns of both tables have the same default value for existing rows, which `ADD COLUMN` sets. This is checked for all columns, because an included virtual column can depend on any of them. Otherwise a row that lacks the column would change its value with the table, while an index entry that was built later has the old value. `CREATE TABLE ... LIKE` creates a table that meets this condition. `AddedLater` is set in both tables if it was set in one of them, because entries can now come from either table.
 
 ### DML
 

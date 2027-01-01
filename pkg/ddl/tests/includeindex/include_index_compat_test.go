@@ -104,9 +104,13 @@ func TestIncludeIndexExchangePartition(t *testing.T) {
 	}
 	tk.MustQuery("select id, c from pt use index(i) where a = 1").Sort().Check(testkit.Rows("101 7", "2 7"))
 
-	tk.MustExec("create table n2 (id int primary key, a int, c int default 7, index i(a) include (c))")
+	tk.MustExec("create table n2 like nt")
+	tk.MustExec("alter table n2 drop index i")
+	tk.MustExec("alter table n2 add index i(a) include (c)")
 	tk.MustGetErrCode("alter table pt exchange partition p0 with table n2", 1736)
-	tk.MustExec("create table n3 (id int primary key, a int, c int default 7, index i(a))")
+	tk.MustExec("create table n3 like nt")
+	tk.MustExec("alter table n3 drop index i")
+	tk.MustExec("alter table n3 add index i(a)")
 	tk.MustGetErrCode("alter table pt exchange partition p0 with table n3", 1736)
 
 	// The rows of pt without c would become NULL.
@@ -631,13 +635,17 @@ func TestIncludeColumnWithExpressionOfPrefixKey(t *testing.T) {
 
 func TestExchangePartitionOriginDefaultOfIncludeColumn(t *testing.T) {
 	tk, _ := newKit(t)
-	prepare := func(ptCol, ntCol, include string) {
+	prepare := func(ptCol, ntCol, include string, virtualCols ...string) {
 		tk.MustExec("drop table if exists pt, nt")
 		tk.MustExec("create table pt (id int primary key, a int) partition by range (id) (partition p0 values less than (100))")
 		tk.MustExec("create table nt (id int primary key, a int)")
 		tk.MustExec("insert into nt values (1, 1)")
 		tk.MustExec("alter table pt add column c " + ptCol)
 		tk.MustExec("alter table nt add column c " + ntCol)
+		for _, col := range virtualCols {
+			tk.MustExec("alter table pt add column " + col)
+			tk.MustExec("alter table nt add column " + col)
+		}
 		tk.MustExec("alter table pt add index i(a) include (" + include + ")")
 		tk.MustExec("alter table nt add index i(a) include (" + include + ")")
 	}
@@ -656,7 +664,17 @@ func TestExchangePartitionOriginDefaultOfIncludeColumn(t *testing.T) {
 		tk.MustQuery("select a, c from pt use index(i) where a = 1").Check(testkit.Rows("1 7"))
 		tk.MustQuery("select a, c from pt use index() where a = 1").Check(testkit.Rows("1 7"))
 	}
-	// A virtual column is never read from the default value.
+	// The value of a virtual column can come from the default value of another column.
+	virtualCols := []string{"h int as (c + 1) virtual", "g int as (h + 1) virtual"}
+	for _, include := range []string{"h", "g"} {
+		prepare("int default 9", "int default 7", include, virtualCols...)
+		tk.MustGetErrCode(exchange, 1731)
+		prepare("int default 7", "int default 7", include, virtualCols...)
+		tk.MustExec(exchange)
+		tk.MustExec("admin check table pt")
+		tk.MustQuery("select a, h, g from pt use index(i) where a = 1").Check(testkit.Rows("1 8 9"))
+	}
+	// A virtual column has no default value of its own.
 	prepare("int as (a + 1) virtual not null", "int as (a + 1) virtual not null", "c")
 	tk.MustExec(exchange)
 	tk.MustExec("admin check table pt")
