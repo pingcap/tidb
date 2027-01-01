@@ -498,6 +498,8 @@ type blockingListTablesStore struct {
 	kv.StorageWithPD
 	pdCli         pd.Client
 	targetSnapTS  uint64
+	listErr       error
+	autoIDErr     error
 	enteredListCh chan struct{}
 	releaseListCh chan struct{}
 	enteredOnce   sync.Once
@@ -528,7 +530,22 @@ func (s *blockingSnapshot) Iter(k kv.Key, upperBound kv.Key) (kv.Iterator, error
 		close(s.store.enteredListCh)
 	})
 	<-s.store.releaseListCh
+	if s.store.listErr != nil {
+		return nil, s.store.listErr
+	}
 	return s.Snapshot.Iter(k, upperBound)
+}
+
+func (s *blockingSnapshot) Get(ctx context.Context, k kv.Key, opts ...kv.GetOption) (kv.ValueEntry, error) {
+	// ListTables checks the database before iterating. Only fail subsequent auto-ID reads.
+	select {
+	case <-s.store.enteredListCh:
+		if s.store.autoIDErr != nil {
+			return kv.ValueEntry{}, s.store.autoIDErr
+		}
+	default:
+	}
+	return s.Snapshot.Get(ctx, k, opts...)
 }
 
 func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
@@ -634,6 +651,32 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 		return job
 	}
 
+	infoCache := infoschema.NewCache(nil, 1)
+	infoCache.Insert(infoschema.MockInfoSchema(nil), 0)
+
+	for _, stage := range []string{"ListTables", "auto-ID lookup"} {
+		t.Run("cancels job on snapshot error during "+stage, func(t *testing.T) {
+			w, wrappedStore, _, delMgr, snapTS := setupRecoverSchemaEnv(t, nil)
+			snapshotErr := errors.New("snapshot expired")
+			if stage == "ListTables" {
+				wrappedStore.listErr = snapshotErr
+			} else {
+				wrappedStore.autoIDErr = snapshotErr
+			}
+			close(wrappedStore.releaseListCh)
+			job := buildJob(snapTS)
+			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+			err := kv.RunInNewTxn(ctx, wrappedStore, false, func(txnCtx context.Context, txn kv.Transaction) error {
+				jobCtx := &jobContext{metaMut: meta.NewMutator(txn), store: wrappedStore, stepCtx: txnCtx, infoCache: infoCache}
+				_, err := w.onRecoverSchema(jobCtx, job)
+				return err
+			})
+			require.ErrorIs(t, err, snapshotErr)
+			require.Equal(t, model.JobStateCancelled, job.State)
+			require.Empty(t, delMgr.jobIDs)
+		})
+	}
+
 	t.Run("renews while ListTables is blocked", func(t *testing.T) {
 		w, wrappedStore, recPD, delMgr, snapTS := setupRecoverSchemaEnv(t, nil)
 		job := buildJob(snapTS)
@@ -649,6 +692,7 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 					metaMut:              meta.NewMutator(txn),
 					store:                wrappedStore,
 					stepCtx:              txnCtx,
+					infoCache:            infoCache,
 					schemaVersionManager: newSchemaVersionManager(wrappedStore),
 				}
 				defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)
@@ -712,6 +756,7 @@ func TestRecoverSchemaRenewsGCBarrierWhilePreparationBlocked(t *testing.T) {
 					metaMut:              meta.NewMutator(txn),
 					store:                wrappedStore,
 					stepCtx:              txnCtx,
+					infoCache:            infoCache,
 					schemaVersionManager: newSchemaVersionManager(wrappedStore),
 				}
 				defer jobCtx.unlockSchemaVersion(jobCtx, job.ID)
@@ -772,4 +817,45 @@ func TestCreateExistingReadOnlySchemaWithMixedVersions(t *testing.T) {
 	_, err = onCreateSchema(&jobContext{ctx: context.Background(), infoCache: cache}, job)
 	require.True(t, infoschema.ErrDatabaseExists.Equal(err), "%v", err)
 	require.Equal(t, model.JobStateCancelled, job.State)
+}
+
+func TestOwnerFKSchemaStaleBackoff(t *testing.T) {
+	defer vardef.SetDDLErrorCountLimit(vardef.GetDDLErrorCountLimit())
+	vardef.SetDDLErrorCountLimit(1)
+
+	for _, action := range []model.ActionType{
+		model.ActionCreateTable, model.ActionCreateTables,
+		model.ActionDropTable, model.ActionTruncateTable, model.ActionAddForeignKey,
+	} {
+		t.Run(action.String(), func(t *testing.T) {
+			job := &model.Job{Type: action, State: model.JobStateRunning}
+			if action == model.ActionDropTable {
+				job.SchemaState = model.StatePublic
+			}
+			staleErr := errors.Trace(errOwnerFKSchemaStale)
+			retryable := isRetryableJobError(staleErr, job.ErrorCount)
+			require.False(t, retryable)
+			require.True(t, shouldWaitBeforeRetry(job, staleErr, retryable, false))
+
+			w := &worker{ddlCtx: &ddlCtx{}}
+			require.ErrorIs(t, w.countForError(&jobContext{}, job, staleErr), errOwnerFKSchemaStale)
+			require.Zero(t, job.ErrorCount)
+			require.Equal(t, model.JobStateRunning, job.State)
+
+			retryable = isRetryableJobError(kv.ErrTxnRetryable, job.ErrorCount)
+			require.False(t, retryable)
+			require.False(t, shouldWaitBeforeRetry(job, kv.ErrTxnRetryable, retryable, false))
+		})
+	}
+}
+
+// OnCreateTablesForTest runs the batch create step with a controlled owner schema cache.
+func OnCreateTablesForTest(cache *infoschema.InfoCache, m *meta.Mutator, job *model.Job) error {
+	w := &worker{ddlCtx: &ddlCtx{}}
+	jobCtx := &jobContext{infoCache: cache, metaMut: m}
+	_, err := w.onCreateTables(jobCtx, job)
+	if err != nil && job.IsRunning() {
+		return w.countForError(jobCtx, job, err)
+	}
+	return err
 }

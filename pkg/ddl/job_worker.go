@@ -111,6 +111,8 @@ type jobContext struct {
 	// multiSchemaDiff accumulates related-table updates while sub-jobs cross
 	// the non-revertible boundary in the same transaction.
 	multiSchemaDiff *model.SchemaDiff
+	// Related tables, including unwritten FK parents, share schema synchronization and MDL.
+	relatedTables []schemaIDAndTableInfo
 	// DXF propagates add-index reorganization RU v2 through recordDistTaskRU ->
 	// reorgCtx.ru -> reorgFnResult.ru -> stageReorgResultRU -> pendingReorgRU ->
 	// accountPendingReorgRU -> Job.RU, reading the workload from the task meta.
@@ -380,7 +382,7 @@ func (w *worker) updateDDLJob(jobCtx *jobContext, job *model.Job, updateRawArgs 
 }
 
 // registerMDLInfo registers metadata lock info.
-func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
+func (w *worker) registerMDLInfo(job *model.Job, ver int64, extraTables []schemaIDAndTableInfo) error {
 	if !vardef.IsMDLEnabled() {
 		return nil
 	}
@@ -396,6 +398,19 @@ func (w *worker) registerMDLInfo(job *model.Job, ver int64) error {
 	}
 	ownerID := w.ownerManager.ID()
 	ids := rows[0].GetString(0)
+	if len(extraTables) > 0 {
+		seen := make(map[string]struct{})
+		for _, id := range strings.Split(ids, ",") {
+			seen[id] = struct{}{}
+		}
+		for _, tbl := range extraTables {
+			id := fmt.Sprint(tbl.tblInfo.ID)
+			if _, ok := seen[id]; !ok {
+				ids += "," + id
+				seen[id] = struct{}{}
+			}
+		}
+	}
 	var sql string
 	if metadef.IsSystemRelatedDB(strings.ToLower(job.SchemaName)) {
 		// DDLs that modify system tables could only happen in upgrade process,
@@ -717,6 +732,7 @@ func (w *worker) transitOneJobStep(
 		})
 		return 0, w.handleJobDone(jobCtx, job, true)
 	}
+	jobCtx.relatedTables = nil
 	failpoint.InjectCall("beforeRunOneJobStep", job)
 
 	start := time.Now()
@@ -765,7 +781,7 @@ func (w *worker) commitActiveJobStep(
 	panicked bool,
 ) (int64, error) {
 	job := jobW.Job
-	err := w.registerMDLInfo(job, schemaVer)
+	err := w.registerMDLInfo(job, schemaVer, jobCtx.relatedTables)
 	if err != nil {
 		w.sess.Rollback()
 		return 0, err
@@ -798,17 +814,25 @@ func (w *worker) commitActiveJobStep(
 	}
 	jobCtx.addUnSynced(job.ID)
 
-	// If error is non-retryable, we can ignore the sleep unless the job panicked
-	// and must retry, or is rolling back / in a non-rollbackable state.
 	retryableErr := runJobErr != nil && isRetryableJobError(runJobErr, job.ErrorCount)
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	if retryableErr || panicked || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
+	if shouldWaitBeforeRetry(job, runJobErr, retryableErr, panicked) {
 		w.waitBeforeRetry(jobCtx, job.ID, runJobErr, panicked)
 	}
 
 	return schemaVer, nil
+}
+
+func shouldWaitBeforeRetry(job *model.Job, runJobErr error, retryableErr, panicked bool) bool {
+	// Waiting for the owner schema cache does not consume the retry budget,
+	// so back off even when the error count limit rules out ordinary retries.
+	if retryableErr || panicked {
+		return true
+	}
+	return runJobErr != nil && (isOwnerFKSchemaStaleWait(job, runJobErr) ||
+		job.IsRollingback() || (job.IsRunning() && !job.IsRollbackable()))
 }
 
 func (w *worker) checkJobMetaUnchanged(jobCtx *jobContext, jobW *model.JobW) error {
@@ -888,9 +912,18 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job, entryState mo
 	}
 }
 
+func isOwnerFKSchemaStaleWait(job *model.Job, err error) bool {
+	return job.IsRunning() && errors.Cause(err) == errOwnerFKSchemaStale
+}
+
 // countForError records the error count for DDL job.
 func (w *worker) countForError(jobCtx *jobContext, job *model.Job, err error) error {
 	job.Error = toTError(err)
+	// Concurrent DDL can repeatedly outrun schema reload. Waiting for the
+	// owner cache to catch up should not exhaust the job's error limit.
+	if isOwnerFKSchemaStaleWait(job, err) {
+		return err
+	}
 	// Refresh lock contention is an expected wait for an already-started
 	// MLog ADD COLUMN, including its multi-schema parent.
 	if isMLogAddColumnRefreshLockWait(job, err) {
@@ -959,6 +992,7 @@ func (w *worker) runOneJobStep(
 	job *model.Job,
 ) (res runStepResult) {
 	entryState := job.State
+	entrySchemaState := job.SchemaState
 	prevStepOutcome := jobCtx.stepOutcome
 	jobCtx.stepOutcome = nil
 	defer func() {
@@ -1037,7 +1071,8 @@ func (w *worker) runOneJobStep(
 				}
 				return runStepResult{ver: ver, err: w.countForError(jobCtx, job, err)}
 			}
-			job.CheckSchemaReadOnly = false
+			// Rewrites can discover children created after submission.
+			job.CheckSchemaReadOnly = mayUpdateForeignKeyChildren(job)
 		}
 		if jobCtx.shouldPollDDLJob() {
 			failpoint.InjectCall("beforePollDDLJob")
@@ -1130,6 +1165,7 @@ func (w *worker) runOneJobStep(
 
 	// Save errors in job if any, so that others can know errors happened.
 	if err != nil {
+		err = handleFKError(job, entrySchemaState, err)
 		err = w.countForError(jobCtx, job, err)
 	}
 	return runStepResult{ver: ver, updateRawArgs: updateRawArgs, err: err}

@@ -32,7 +32,6 @@ import (
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
@@ -91,12 +90,19 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 		}
 	}
 
-	retryable, err := checkTableForeignKeyValidInOwner(jobCtx, job, tbInfo, fkCheck)
+	is, err := ownerFKInfoSchema(jobCtx)
 	if err != nil {
-		if !retryable {
-			job.State = model.JobStateCancelled
-		}
-		return tbInfo, errors.Trace(err)
+		return tbInfo, err
+	}
+	if err := validateFK(is, job, fkOpAdd{
+		schema:  job.SchemaName,
+		tbl:     tbInfo,
+		fkCheck: fkCheck,
+	}); err != nil {
+		return tbInfo, err
+	}
+	if err := recordFKParents(jobCtx, is, tbInfo.ID, tbInfo.ForeignKeys...); err != nil {
+		return tbInfo, err
 	}
 	// Allocate foreign key ID.
 	for _, fkInfo := range tbInfo.ForeignKeys {
@@ -354,6 +360,13 @@ func (w *worker) createTableWithForeignKeys(jobCtx *jobContext, job *model.Job, 
 	// there may be a DDL job in the `StateWriteOnly` state. Now, we handle it in the same way as the `StateDeleteOnly` state. When we believe it's
 	// impossible to upgrade from a too old version to the current version, we can remove the `StateWriteOnly` branch.
 	case model.StateDeleteOnly, model.StateWriteOnly:
+		is, err := ownerFKInfoSchema(jobCtx)
+		if err != nil {
+			return ver, err
+		}
+		if err := recordFKParents(jobCtx, is, tbInfo.ID, tbInfo.ForeignKeys...); err != nil {
+			return ver, err
+		}
 		tbInfo.State = model.StatePublic
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tbInfo, true)
 		if err != nil {
@@ -397,6 +410,9 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 		tableInfo := tblArgs.TableInfo
 		stubJob.TableID = tableInfo.ID
 		if tableInfo.Sequence != nil {
+			if err := validateOwnerFK(jobCtx, job, fkOpAdd{schema: job.SchemaName, tbl: tableInfo}); err != nil {
+				return ver, err
+			}
 			err := createSequenceWithCheck(jobCtx.metaMut, stubJob, tableInfo)
 			if err != nil {
 				job.State = model.JobStateCancelled
@@ -409,7 +425,9 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 				autoidCli: w.autoidCli,
 			}, tblArgs)
 			if err != nil {
-				job.State = model.JobStateCancelled
+				if stubJob.IsCancelled() {
+					job.State = model.JobStateCancelled
+				}
 				return ver, errors.Trace(err)
 			}
 			tableInfos = append(tableInfos, tbInfo)
@@ -503,6 +521,9 @@ func onCreateView(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		}
 	}
 
+	if err := validateOwnerFK(jobCtx, job, fkOpAdd{schema: job.SchemaName, tbl: tbInfo}); err != nil {
+		return ver, err
+	}
 	ver, err = updateSchemaVersion(jobCtx, job)
 	if err != nil {
 		return ver, errors.Trace(err)
@@ -638,11 +659,7 @@ func checkTableInfoValidWithStmt(ctx *metabuild.Context, tbInfo *model.TableInfo
 		}
 	}
 	if tbInfo.TTLInfo != nil {
-		var foreignKeyCheckIs infoschemactx.MetaOnlyInfoSchema
-		if is, ok := ctx.GetInfoSchema(); ok {
-			foreignKeyCheckIs = is
-		}
-		if err = checkTTLInfoValid(s.Table.Schema, tbInfo, foreignKeyCheckIs); err != nil {
+		if err = checkTTLInfoValid(tbInfo); err != nil {
 			return err
 		}
 	}
@@ -1927,47 +1944,6 @@ func BuildHiddenColumnInfo(ctx *metabuild.Context, indexPartSpecifications []*as
 		hiddenCols = append(hiddenCols, colInfo)
 	}
 	return hiddenCols, nil
-}
-
-// addIndexForForeignKey uses to auto create an index for the foreign key if the table doesn't have any index cover the
-// foreign key columns.
-func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) error {
-	if len(tbInfo.ForeignKeys) == 0 {
-		return nil
-	}
-	var handleCol *model.ColumnInfo
-	if tbInfo.PKIsHandle {
-		handleCol = tbInfo.GetPkColInfo()
-	}
-	for _, fk := range tbInfo.ForeignKeys {
-		if fk.Version < model.FKVersion1 {
-			continue
-		}
-		if handleCol != nil && len(fk.Cols) == 1 && handleCol.Name.L == fk.Cols[0].L {
-			continue
-		}
-		if model.FindIndexByColumnsForForeignKey(tbInfo, tbInfo.Indices, fk.Cols...) != nil {
-			continue
-		}
-		idxName := fk.Name
-		if tbInfo.FindIndexByName(idxName.L) != nil {
-			return dbterror.ErrDupKeyName.GenWithStack("duplicate key name %s", fk.Name.O)
-		}
-		keys := make([]*ast.IndexPartSpecification, 0, len(fk.Cols))
-		for _, col := range fk.Cols {
-			keys = append(keys, &ast.IndexPartSpecification{
-				Column: &ast.ColumnName{Name: col},
-				Length: types.UnspecifiedLength,
-			})
-		}
-		idxInfo, err := BuildIndexInfo(ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, nil, model.StatePublic)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		idxInfo.ID = AllocateIndexID(tbInfo)
-		tbInfo.Indices = append(tbInfo.Indices, idxInfo)
-	}
-	return nil
 }
 
 func isIntCol(col *model.ColumnInfo) bool {

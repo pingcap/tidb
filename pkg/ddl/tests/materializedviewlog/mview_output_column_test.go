@@ -217,7 +217,7 @@ func TestMaterializedViewOutputLogModifyColumnBatchRollback(t *testing.T) {
 		if parent.TableID == tableIDs[0] && proxy.Type == model.ActionModifyColumn && injected.CompareAndSwap(false, true) {
 			// The first sub-job has staged parent/MV/MLog metadata. Fail the second.
 			failedJobID.Store(parent.ID)
-			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "1*return(1)")
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "1*return(2)")
 		}
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {

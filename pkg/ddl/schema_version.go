@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -340,6 +341,21 @@ func SetSchemaDiffForMultiInfos(diff *model.SchemaDiff, multiInfos ...schemaIDAn
 	}
 }
 
+// Sub-jobs that share a version can discover additional tables after its allocation.
+func (jobCtx *jobContext) addRelatedTables(infos ...schemaIDAndTableInfo) {
+	for _, info := range infos {
+		if slices.ContainsFunc(jobCtx.relatedTables, func(other schemaIDAndTableInfo) bool {
+			return other.tblInfo.ID == info.tblInfo.ID
+		}) {
+			continue
+		}
+		jobCtx.relatedTables = append(jobCtx.relatedTables, info)
+		if jobCtx.multiSchemaDiff != nil {
+			SetSchemaDiffForMultiInfos(jobCtx.multiSchemaDiff, info)
+		}
+	}
+}
+
 // updateSchemaVersion increments the schema version by 1 and sets SchemaDiff.
 func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schemaIDAndTableInfo) (int64, error) {
 	var err error
@@ -395,7 +411,8 @@ func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schem
 	if err != nil {
 		return 0, err
 	}
-	SetSchemaDiffForMultiInfos(diff, multiInfos...)
+	jobCtx.addRelatedTables(multiInfos...)
+	SetSchemaDiffForMultiInfos(diff, jobCtx.relatedTables...)
 	err = jobCtx.metaMut.SetSchemaDiff(diff)
 	return schemaVersion, errors.Trace(err)
 }

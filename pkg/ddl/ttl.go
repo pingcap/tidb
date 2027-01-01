@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/extworkload"
-	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
@@ -147,9 +146,7 @@ func (dc *ddlCtx) deleteTTLTableFromExternalWorkload(ctx context.Context, tableI
 }
 
 // checkTTLInfoValid checks the TTL settings for a table.
-// The argument `isForForeignKeyCheck` is used to check the table should not be referenced by foreign key.
-// If `isForForeignKeyCheck` is `nil`, it will skip the foreign key check.
-func checkTTLInfoValid(schema ast.CIStr, tblInfo *model.TableInfo, foreignKeyCheckIs infoschemactx.MetaOnlyInfoSchema) error {
+func checkTTLInfoValid(tblInfo *model.TableInfo) error {
 	if tblInfo.TempTableType != model.TempTableNone {
 		return dbterror.ErrTempTableNotAllowedWithTTL
 	}
@@ -164,13 +161,6 @@ func checkTTLInfoValid(schema ast.CIStr, tblInfo *model.TableInfo, foreignKeyChe
 
 	if err := checkPrimaryKeyForTTLTable(tblInfo); err != nil {
 		return err
-	}
-
-	if foreignKeyCheckIs != nil {
-		// checks even when the foreign key check is not enabled, to keep safe
-		if referredFK := checkTableHasForeignKeyReferred(foreignKeyCheckIs, schema.L, tblInfo.Name.L, nil, true); referredFK != nil {
-			return dbterror.ErrUnsupportedTTLReferencedByFK
-		}
 	}
 
 	return checkTTLInfoColumnType(tblInfo)

@@ -46,6 +46,9 @@ func onCreateSequence(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		return ver, errors.Trace(err)
 	}
 
+	if err := validateOwnerFK(jobCtx, job, fkOpAdd{schema: job.SchemaName, tbl: tbInfo}); err != nil {
+		return ver, err
+	}
 	err = createSequenceWithCheck(jobCtx.metaMut, job, tbInfo)
 	if err != nil {
 		return ver, errors.Trace(err)
