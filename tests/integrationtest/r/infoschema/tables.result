@@ -244,16 +244,23 @@ SELECT * FROM variables_info WHERE variable_name = 'tidb_metric_query_step';
 VARIABLE_NAME	VARIABLE_SCOPE	DEFAULT_VALUE	CURRENT_VALUE	MIN_VALUE	MAX_VALUE	POSSIBLE_VALUES	IS_NOOP
 tidb_metric_query_step	SESSION	60	60	10	216000	NULL	NO
 use infoschema__tables;
-drop table if exists t1, t2;
+drop table if exists t1, t2, t3;
 CREATE TABLE `t1` (`id` int(11) NOT NULL AUTO_INCREMENT, `name` varchar(25) DEFAULT NULL, PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 CREATE TABLE `t2` (`id` int(11) NOT NULL AUTO_INCREMENT, `t1_id` int(11) DEFAULT NULL,	PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,	CONSTRAINT `fk_t2_t1` FOREIGN KEY (`t1_id`) REFERENCES `t1` (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 SELECT *  FROM INFORMATION_SCHEMA.table_constraints WHERE constraint_schema = 'infoschema__tables' AND table_name = 't2';
-CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_SCHEMA	TABLE_NAME	CONSTRAINT_TYPE
-def	infoschema__tables	PRIMARY	infoschema__tables	t2	PRIMARY KEY
-def	infoschema__tables	fk_t2_t1	infoschema__tables	t2	FOREIGN KEY
+CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_SCHEMA	TABLE_NAME	CONSTRAINT_TYPE	ENFORCED
+def	infoschema__tables	PRIMARY	infoschema__tables	t2	PRIMARY KEY	YES
+def	infoschema__tables	fk_t2_t1	infoschema__tables	t2	FOREIGN KEY	YES
 SELECT *  FROM INFORMATION_SCHEMA.table_constraints WHERE constraint_schema = 'infoschema__tables' AND table_name = 't1';
-CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_SCHEMA	TABLE_NAME	CONSTRAINT_TYPE
-def	infoschema__tables	PRIMARY	infoschema__tables	t1	PRIMARY KEY
+CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_SCHEMA	TABLE_NAME	CONSTRAINT_TYPE	ENFORCED
+def	infoschema__tables	PRIMARY	infoschema__tables	t1	PRIMARY KEY	YES
+SET GLOBAL tidb_enable_foreign_key = OFF;
+CREATE TABLE t3 (id INT PRIMARY KEY, t1_id INT, CONSTRAINT fk_t3_t1 FOREIGN KEY (t1_id) REFERENCES t1 (id));
+SET GLOBAL tidb_enable_foreign_key = default;
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3' AND CONSTRAINT_TYPE = 'FOREIGN KEY';
+CONSTRAINT_NAME	ENFORCED
+fk_t3_t1	NO
+DROP TABLE t3;
 drop table if exists t1, t2;
 SET GLOBAL tidb_enable_check_constraint = ON;
 CREATE TABLE t1 (id INT PRIMARY KEY, CHECK (id<10));
@@ -331,6 +338,23 @@ CONSTRAINT_NAME	TABLE_NAME
 c1	t3
 t3_chk_1	t3
 DROP USER 'chk_priv'@'localhost';
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3';
+CONSTRAINT_NAME	ENFORCED
+c1	NO
+t3_chk_1	YES
+ALTER TABLE t3 ALTER CONSTRAINT c1 ENFORCED;
+ALTER TABLE t3 ALTER CONSTRAINT t3_chk_1 NOT ENFORCED;
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3';
+CONSTRAINT_NAME	ENFORCED
+c1	YES
+t3_chk_1	NO
+INSERT INTO t3 VALUES (1, 2, 1);
+ALTER TABLE t3 ALTER CONSTRAINT t3_chk_1 ENFORCED;
+Error 3819 (HY000): Check constraint 't3_chk_1' is violated.
+SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'infoschema__tables' AND TABLE_NAME = 't3';
+CONSTRAINT_NAME	ENFORCED
+c1	YES
+t3_chk_1	NO
 DROP TABLE t3, t4;
 SET GLOBAL tidb_enable_check_constraint = default;
 drop table if exists t1, t2;

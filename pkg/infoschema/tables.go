@@ -681,6 +681,7 @@ var tableConstraintsCols = []columnInfo{
 	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64},
 	{name: "TABLE_NAME", tp: mysql.TypeVarchar, size: 64},
 	{name: "CONSTRAINT_TYPE", tp: mysql.TypeVarchar, size: 64},
+	{name: "ENFORCED", tp: mysql.TypeVarchar, size: 3, flag: mysql.NotNullFlag},
 }
 
 var tableTriggersCols = []columnInfo{

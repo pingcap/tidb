@@ -2365,7 +2365,8 @@ func (e *memtableRetriever) setDataForHotRegionByMetrics(metrics []helper.HotTab
 	e.rows = append(e.rows, rows...)
 }
 
-// setDataFromTableConstraints constructs data for table information_schema.constraints.See https://dev.mysql.com/doc/refman/5.7/en/table-constraints-table.html
+// setDataFromTableConstraints constructs data for table information_schema.table_constraints.
+// See https://dev.mysql.com/doc/refman/9.7/en/information-schema-table-constraints-table.html
 func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sctx sessionctx.Context) error {
 	checker := privilege.GetPrivilegeManager(sctx)
 	ex, ok := e.extractor.(*plannercore.InfoSchemaTableConstraintsExtractor)
@@ -2389,6 +2390,7 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 			continue
 		}
 
+		// Primary Keys.
 		if tbl.PKIsHandle {
 			if ex.HasPrimaryKey() {
 				record := types.MakeDatums(
@@ -2398,12 +2400,14 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 					schema.O,                  // TABLE_SCHEMA
 					tbl.Name.O,                // TABLE_NAME
 					infoschema.PrimaryKeyType, // CONSTRAINT_TYPE
+					"YES",                     // ENFORCED
 				)
 				rows = append(rows, record)
 				e.recordMemoryConsume(record)
 			}
 		}
 
+		// Unique Keys and primary keys that are not simple handles (nonclustered, multi-column, non-integer)
 		for _, idx := range tbl.Indices {
 			var cname, ctype string
 			var filterName string
@@ -2429,14 +2433,21 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 				schema.O,              // TABLE_SCHEMA
 				tbl.Name.O,            // TABLE_NAME
 				ctype,                 // CONSTRAINT_TYPE
+				"YES",                 // ENFORCED
 			)
 			rows = append(rows, record)
 			e.recordMemoryConsume(record)
 		}
-		//  TiDB includes foreign key information for compatibility but foreign keys are not yet enforced.
+
+		// Foreign Keys
 		for _, fk := range tbl.ForeignKeys {
 			if !ex.HasConstraint(fk.Name.L) {
 				continue
+			}
+			isEnforced := "YES"
+			if fk.Version < model.FKVersion1 {
+				// Created before FK support landed or with tidb_enable_foreign_key=OFF
+				isEnforced = "NO"
 			}
 			record := types.MakeDatums(
 				infoschema.CatalogVal,     // CONSTRAINT_CATALOG
@@ -2445,10 +2456,13 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 				schema.O,                  // TABLE_SCHEMA
 				tbl.Name.O,                // TABLE_NAME
 				infoschema.ForeignKeyType, // CONSTRAINT_TYPE
+				isEnforced,                // ENFORCED
 			)
 			rows = append(rows, record)
 			e.recordMemoryConsume(record)
 		}
+
+		// CHECK constraints
 		for _, constraint := range tbl.Constraints {
 			// information_schema.CHECK_CONSTRAINTS reports only public constraints.
 			if constraint.State != model.StatePublic {
@@ -2457,6 +2471,10 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 			if !ex.HasConstraint(constraint.Name.L) {
 				continue
 			}
+			isEnforced := "NO"
+			if constraint.Enforced {
+				isEnforced = "YES"
+			}
 			record := types.MakeDatums(
 				infoschema.CatalogVal, // CONSTRAINT_CATALOG
 				schema.O,              // CONSTRAINT_SCHEMA
@@ -2464,6 +2482,7 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 				schema.O,              // TABLE_SCHEMA
 				tbl.Name.O,            // TABLE_NAME
 				infoschema.CheckType,  // CONSTRAINT_TYPE
+				isEnforced,            // ENFORCED
 			)
 			rows = append(rows, record)
 			e.recordMemoryConsume(record)
