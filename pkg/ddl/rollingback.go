@@ -319,11 +319,21 @@ func rollingbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (int6
 		job.State = model.JobStateCancelled
 		return 0, dbterror.ErrCancelledDDLJob
 	}
-	// Commit only the transition. No arguments were decoded, so keep the
-	// original RawArgs for the cleanup step, including across owner changes.
-	job.State = model.JobStateRollingback
-	jobCtx.stepOutcome = keepStepOutcome(0, false, nil)
-	return 0, dbterror.ErrCancelledDDLJob
+	// Older submitters may leave the cancellation cause unset.
+	if job.Error == nil {
+		job.Error = dbterror.ErrCancelledDDLJob
+	}
+	// Older owners can cancel a Rollingback job on a database read error
+	// before lifting the write restrictions. Clean up in Cancelling so the
+	// step savepoint restores Cancelling/WriteOnly on failure.
+	ver, err := rollbackExchangeTablePartition(jobCtx, job)
+	if err != nil {
+		return 0, err
+	}
+	// The cancellation path returns before runOneJobStep records the version.
+	job.LastSchemaVersion = ver
+	job.ErrorCount++ // Count the cancellation once, separately from failed attempts.
+	return ver, nil
 }
 
 func rollbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (int64, error) {
@@ -814,9 +824,7 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				logger.Error("load DDL global variable failed", zap.Error(err1))
 			}
 			errorCount := vardef.GetDDLErrorCountLimit()
-			// Once the read-only flag was published, recovery must finish before
-			// the job can enter a terminal state, even after repeated failures.
-			if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
+			if job.ErrorCount > errorCount && !mustRetryRollback(job) {
 				logger.Warn("rollback DDL job error count exceed the limit, cancelled it now", zap.Int64("errorCountLimit", errorCount))
 				job.Error = toTError(errors.Errorf("rollback DDL job error count exceed the limit %d, cancelled it now", errorCount))
 				job.State = model.JobStateCancelled
@@ -896,8 +904,11 @@ func rollingBackAlterConstraint(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, errors.Trace(err)
 }
 
-func needsSchemaReadOnlyRollback(job *model.Job) bool {
-	return job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly
+// Published write restrictions must be removed even after the error limit.
+// EXCHANGE can already be Public in memory when the cleanup write fails.
+func mustRetryRollback(job *model.Job) bool {
+	return (job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly) ||
+		(job.Type == model.ActionExchangeTablePartition && job.SchemaState != model.StateNone)
 }
 
 func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {

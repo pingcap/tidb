@@ -17,7 +17,6 @@ package ddl_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -322,6 +321,7 @@ func TestExchangePartitionRecovery(t *testing.T) {
 		failDB        string
 		readFailures  int64
 		cancelVersion model.JobVersion
+		withChecks    bool
 		wantErr       int
 	}{
 		{name: "retry nonpartitioned database", failDB: "nt", readFailures: 1},
@@ -329,8 +329,9 @@ func TestExchangePartitionRecovery(t *testing.T) {
 		{name: "retry missing nonpartitioned database", failDB: "missing", readFailures: 1},
 		{name: "exceed read error limit", failDB: "pt", readFailures: 2, wantErr: errno.ErrTxnRetryable},
 		{name: "validation without checks", wantErr: errno.ErrRowDoesNotMatchPartition},
-		{name: "cancel with checks V1", cancelVersion: model.JobVersion1, wantErr: errno.ErrCancelledDDLJob},
-		{name: "cancel with checks V2 after read failure", failDB: "pt", readFailures: 1, cancelVersion: model.JobVersion2, wantErr: errno.ErrCancelledDDLJob},
+		{name: "cancel without checks", cancelVersion: model.JobVersion2, wantErr: errno.ErrCancelledDDLJob},
+		{name: "cancel with checks V1", cancelVersion: model.JobVersion1, withChecks: true, wantErr: errno.ErrCancelledDDLJob},
+		{name: "cancel with checks V2 after read failure", failDB: "pt", readFailures: 1, cancelVersion: model.JobVersion2, withChecks: true, wantErr: errno.ErrCancelledDDLJob},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, dom := testkit.CreateMockStoreAndDomain(t)
@@ -339,7 +340,7 @@ func TestExchangePartitionRecovery(t *testing.T) {
 			tk.MustExec("create database other")
 			withDDLErrorCountLimit(t, tk, 1)
 			check := ""
-			if tc.cancelVersion != 0 {
+			if tc.withChecks {
 				tk.MustExec("set global tidb_enable_check_constraint = 1")
 				t.Cleanup(func() { tk.MustExec("set global tidb_enable_check_constraint = default") })
 				check = ", check (id > 0)"
@@ -358,14 +359,18 @@ func TestExchangePartitionRecovery(t *testing.T) {
 			require.True(t, ok)
 			ntDB, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("other"))
 			require.True(t, ok)
+			var cancelHook *cancelOnceHook
 			if tc.cancelVersion != 0 {
 				defer model.SetJobVerInUse(model.GetJobVerInUse())
 				model.SetJobVerInUse(tc.cancelVersion)
+				cancelHook = newCancelJobHook(t, store, func(job *model.Job) bool {
+					return job.ErrorCount == tc.readFailures
+				})
 			}
 
 			var readFailures int64
 			testfailpoint.EnableCall(t, prefix+"afterExchangeGetDatabase", func(job *model.Job, dbID int64, db **model.DBInfo, err *error) {
-				assert.False(t, job.IsRollingback(), "cleanup must bypass forward database reads")
+				assert.False(t, job.IsCancelling() || job.IsRollingback(), "cleanup must bypass forward database reads")
 				// A missing nonpartitioned database must stop this attempt before validation.
 				if tc.failDB == "missing" && dbID == ptDB.ID && readFailures == 1 && job.ErrorCount == 0 {
 					assert.Fail(t, "continued after missing database")
@@ -398,8 +403,7 @@ func TestExchangePartitionRecovery(t *testing.T) {
 					assert.Equal(t, jobID, job.ID)
 					assert.Equal(t, rawArgs, string(job.RawArgs))
 				}
-				// Every retry, including the first step after conversion and after
-				// owner handoff, must see the same persisted write restrictions.
+				// Every retry, including after owner handoff, must see the same write restrictions.
 				reader := meta.NewReader(store.GetSnapshot(kv.MaxVersion))
 				version, err := reader.GetSchemaVersionWithNonEmptyDiff()
 				assert.NoError(t, err)
@@ -408,7 +412,7 @@ func TestExchangePartitionRecovery(t *testing.T) {
 				if assert.NoError(t, err) && assert.NotNil(t, current) {
 					assert.NotNil(t, current.ExchangePartitionInfo)
 				}
-				if tc.cancelVersion != 0 {
+				if tc.withChecks {
 					current, err = reader.GetTable(ptDB.ID, pt.ID)
 					if assert.NoError(t, err) && assert.NotNil(t, current) {
 						assert.NotNil(t, current.ExchangePartitionInfo)
@@ -419,32 +423,42 @@ func TestExchangePartitionRecovery(t *testing.T) {
 				switch {
 				case job.IsCancelling():
 					cancelling = true
-					assert.Equal(t, tc.readFailures, job.ErrorCount)
 					if assert.NotNil(t, job.Error) {
 						assert.Equal(t, tc.wantErr, int(job.Error.Code()))
 					}
-				case job.IsRollingback():
-					if assert.NotNil(t, job.Error) {
-						assert.Equal(t, tc.wantErr, int(job.Error.Code()))
+					if !cleanupFailed {
+						assert.Equal(t, tc.readFailures, job.ErrorCount)
+						return
 					}
-					if tc.cancelVersion != 0 && !resigned {
+					assert.Equal(t, tc.readFailures+1, job.ErrorCount)
+					if !resigned {
 						resigned = true
 						owner := dom.DDL().OwnerManager()
 						assert.NoError(t, owner.ResignOwner(context.Background()))
 						assert.Eventually(t, func() bool { return !owner.IsOwner() }, 5*time.Second, time.Millisecond)
+					} else {
+						cleanupRetried = true
+					}
+				case job.IsRollingback():
+					// Older owners may leave write restrictions in place if cancellation persists Rollingback.
+					assert.Equal(t, errno.ErrRowDoesNotMatchPartition, tc.wantErr)
+					if assert.NotNil(t, job.Error) {
+						assert.Equal(t, tc.wantErr, int(job.Error.Code()))
 					}
 					if cleanupFailed {
 						cleanupRetried = true
 						assert.Equal(t, tc.readFailures+2, job.ErrorCount)
+					} else {
+						assert.Equal(t, tc.readFailures+1, job.ErrorCount)
 					}
 				default:
 					assert.Equal(t, readFailures, job.ErrorCount)
-					if tc.cancelVersion != 0 && job.ErrorCount == tc.readFailures {
+					if cancelHook != nil {
 						assert.Equal(t, tc.cancelVersion, job.Version)
-						if tc.readFailures > 0 && assert.NotNil(t, job.Error) {
+						if job.ErrorCount > 0 && assert.NotNil(t, job.Error) {
 							assert.Equal(t, errno.ErrTxnRetryable, int(job.Error.Code()))
 						}
-						testkit.NewTestKit(t, store).MustExec(fmt.Sprintf("admin cancel ddl jobs %d", job.ID))
+						cancelHook.OnJobUpdated(job)
 					}
 				}
 			})
@@ -460,6 +474,9 @@ func TestExchangePartitionRecovery(t *testing.T) {
 				tk.MustExec(exchange)
 			} else {
 				tk.MustGetErrCode(exchange, tc.wantErr)
+			}
+			if cancelHook != nil {
+				cancelHook.MustCancelDone(t)
 			}
 			require.NotEmpty(t, rawArgs)
 			require.Equal(t, tc.readFailures, readFailures)
@@ -485,10 +502,11 @@ func TestExchangePartitionRecovery(t *testing.T) {
 			}
 
 			require.Equal(t, tc.wantErr != errno.ErrRowDoesNotMatchPartition, cancelling)
-			require.Equal(t, tc.cancelVersion != 0, resigned)
+			require.Equal(t, cancelling, resigned)
 			require.True(t, cleanupRetried)
 			require.Equal(t, model.JobStateRollbackDone, history.State)
 			require.Equal(t, model.StatePublic, history.SchemaState)
+			require.Greater(t, history.LastSchemaVersion, writeVersion)
 			require.Equal(t, tc.readFailures+2, history.ErrorCount)
 			require.NotNil(t, history.Error)
 			require.Equal(t, tc.wantErr, int(history.Error.Code()))
@@ -504,7 +522,7 @@ func TestExchangePartitionRecovery(t *testing.T) {
 			require.Equal(t, ntDB.ID, diff.SchemaID)
 			require.Equal(t, nt.ID, diff.TableID)
 			require.Equal(t, nt.ID, diff.OldTableID)
-			if tc.cancelVersion != 0 {
+			if tc.withChecks {
 				require.NotEmpty(t, diff.AffectedOpts)
 				require.Equal(t, pt.ID, diff.AffectedOpts[0].TableID)
 				require.Equal(t, ptDB.ID, diff.AffectedOpts[0].OldSchemaID)

@@ -2169,8 +2169,21 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, originalRules, 2)
 
-			observer := testkit.NewTestKit(t, store)
 			var jobID int64
+			cancel := newCancelJobHook(t, store, func(job *model.Job) bool {
+				if job.Type != tc.action || job.SchemaState != tc.cancelAt {
+					return false
+				}
+				jobID = job.ID
+				return true
+			})
+			// Fail the first conversion before Rollingback is persisted. The
+			// transient failure must not replace the user's cancellation error.
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
+				if job.Type == tc.action && job.IsCancelling() && job.ErrorCount == 0 {
+					*err = fmt.Errorf("injected partition rollback conversion failure")
+				}
+			})
 			var staged *model.TableInfo
 			type retry struct {
 				jobID, errorCount int64
@@ -2184,11 +2197,7 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 				if job.Type != tc.action || hookErr != nil {
 					return
 				}
-				if jobID == 0 && job.SchemaState == tc.cancelAt {
-					jobID = job.ID
-					observer.MustExec(fmt.Sprintf("admin cancel ddl jobs %d", jobID))
-					return
-				}
+				cancel.OnJobUpdated(job)
 				if !job.IsRollingback() {
 					return
 				}
@@ -2203,7 +2212,15 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 					assert.Eventually(t, func() bool { return !owner.IsOwner() }, 5*time.Second, time.Millisecond)
 					return
 				}
-				current := external.GetTableByName(t, observer, "test", "tp").Meta()
+				current, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetTable(job.SchemaID, job.TableID)
+				if err != nil {
+					hookErr = err
+					return
+				}
+				if current == nil || len(current.Indices) == 0 || current.Partition == nil || len(current.Partition.AddingDefinitions) == 0 {
+					hookErr = fmt.Errorf("missing staged partition or index for job %d", job.ID)
+					return
+				}
 				if current.Indices[len(current.Indices)-1].State == model.StateWriteOnly {
 					return
 				}
@@ -2214,9 +2231,13 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 					def := staged.Partition.AddingDefinitions[0]
 					rule := &label.Rule{Labels: []pd.RegionLabel{{Key: "key", Value: "staged"}}}
 					rule.Reset(codec, "test", "tp", def.Name.L, def.ID)
-					hookErr = infosync.PutLabelRule(t.Context(), rule)
+					if hookErr = infosync.PutLabelRule(t.Context(), rule); hookErr != nil {
+						return
+					}
 					ruleIDs = append(ruleIDs, rule.ID)
-					testfailpoint.Enable(t, tc.fault, fmt.Sprintf("%d*return(true)", tc.failures))
+					if hookErr = failpoint.Enable(tc.fault, fmt.Sprintf("%d*return(true)", tc.failures)); hookErr == nil {
+						t.Cleanup(func() { assert.NoError(t, failpoint.Disable(tc.fault)) })
+					}
 					return
 				}
 				r := retry{jobID: job.ID, errorCount: job.ErrorCount, table: current}
@@ -2226,6 +2247,7 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 				retries = append(retries, r)
 			})
 			tk.MustGetErrCode(tc.sql, mysql.ErrCancelledDDLJob)
+			cancel.MustCancelDone(t)
 			require.NoError(t, hookErr)
 			if tc.action == model.ActionReorganizePartition {
 				require.True(t, resigned)
@@ -2236,12 +2258,12 @@ func TestPartitionRollbackRetriesPDErrors(t *testing.T) {
 			require.Equal(t, model.JobStateRollbackDone, job.State)
 			require.NotNil(t, job.Error)
 			require.EqualValues(t, mysql.ErrCancelledDDLJob, job.Error.Code())
-			// The conversion to Rollingback records the original cancellation once.
-			require.Equal(t, 1+tc.failures, job.ErrorCount)
+			// Count the failed conversion and the cancellation before PD retries.
+			require.Equal(t, 2+tc.failures, job.ErrorCount)
 			require.Len(t, retries, int(tc.failures))
 			for i, r := range retries {
 				require.Equal(t, jobID, r.jobID)
-				require.Equal(t, int64(i+2), r.errorCount)
+				require.Equal(t, int64(i+3), r.errorCount)
 				require.Equal(t, staged.Partition, r.table.Partition)
 				require.Equal(t, staged.Indices, r.table.Indices)
 				if tc.fault == bundleError {

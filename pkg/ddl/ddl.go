@@ -1464,10 +1464,8 @@ func cancelRunningJob(job *model.Job,
 	// Partition rollback preserves job.Error as its cause. A new cancellation
 	// supersedes a transient forward error, but a repeated request must keep
 	// the cause of a cancellation already triggered by the error limit.
-	if !job.IsCancelling() && (job.Type == model.ActionAddTablePartition || isPartitionReorgDDL(job.Type)) {
-		job.Error = nil
-	} else if !job.IsCancelling() && job.Type == model.ActionExchangeTablePartition {
-		// Older owners can finish EXCHANGE rollback without setting job.Error.
+	if !job.IsCancelling() && (job.Type == model.ActionAddTablePartition ||
+		isPartitionReorgDDL(job.Type) || job.Type == model.ActionExchangeTablePartition) {
 		job.Error = dbterror.ErrCancelledDDLJob
 	}
 	job.State = model.JobStateCancelling
