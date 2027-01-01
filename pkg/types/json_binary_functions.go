@@ -329,7 +329,7 @@ func (bj BinaryJSON) extractTo(buf []BinaryJSON, pathExpr JSONPathExpression, du
 		}
 	} else if currentLeg.typ == jsonPathLegKey && bj.TypeCode == JSONTypeCodeObject {
 		elemCount := bj.GetElemCount()
-		if currentLeg.dotKey == "*" {
+		if currentLeg.keyWildcard {
 			for i := 0; i < elemCount && !jsonFinished(buf, one); i++ {
 				buf = bj.objectGetVal(i).extractTo(buf, subPathExpr, dup, one)
 			}
@@ -1304,7 +1304,7 @@ func (bj BinaryJSON) extractToCallback(pathExpr JSONPathExpression, callbackFn e
 		}
 	} else if currentLeg.typ == jsonPathLegKey && bj.TypeCode == JSONTypeCodeObject {
 		elemCount := bj.GetElemCount()
-		if currentLeg.dotKey == "*" {
+		if currentLeg.keyWildcard {
 			for i := range elemCount {
 				// buf = bj.objectGetVal(i).extractTo(buf, subPathExpr)
 				path := fullpath.pushBackOneKeyLeg(string(bj.objectGetKey(i)))

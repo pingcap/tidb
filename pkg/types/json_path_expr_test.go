@@ -141,6 +141,7 @@ func TestPathExprToString(t *testing.T) {
 		{"$.a[1]"},
 		{"$.a[*]"},
 		{"$.*[2]"},
+		{`$."*"`},
 		{"$**.a[3]"},
 		{`$."\"hello\""`},
 		{`$."a b"`},
@@ -193,7 +194,7 @@ func TestPushBackOneKeyLeg(t *testing.T) {
 	}{
 		{"$", "aa", "$.aa", false},
 		{"$.a[1]", "aa", "$.a[1].aa", false},
-		{"$.a[1]", "*", "$.a[1].*", true},
+		{"$.a[1]", "*", `$.a[1]."*"`, false},
 		{"$.a[*]", "k", "$.a[*].k", true},
 		{"$.*[2]", "bb", "$.*[2].bb", true},
 		{"$**.a[3]", "cc", "$**.a[3].cc", true},
