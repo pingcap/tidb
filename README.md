@@ -81,7 +81,7 @@ TiDB is built on a commitment to open source, and we welcome contributions from 
 
 - If you're looking for issues to work on, try looking at the [good first issues](https://github.com/pingcap/tidb/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22) or [help wanted issues](https://github.com/pingcap/tidb/issues?q=is%3Aopen+is%3Aissue+label%3A%22help+wanted%22).
 
-- The [contribution map](https://github.com/pingcap/tidb-map/blob/master/maps/contribution-map.md#a-map-that-guides-what-and-how-contributors-can-contribute) lists everything you can contribute.
+- The contribution map lists everything you can contribute.
 
 - The [community repository](https://github.com/pingcap/community) contains everything else you need.
 
