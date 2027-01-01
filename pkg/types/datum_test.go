@@ -703,6 +703,7 @@ func TestProduceDecWithSpecifiedTp(t *testing.T) {
 	tp := NewFieldTypeBuilder().SetType(mysql.TypeNewDecimal).SetFlen(24).SetDecimal(2).BuildP()
 	for _, tt := range castTests {
 		datum := NewStringDatum(tt.in)
+		in := strings.Clone(tt.in)
 		converted, err := datum.ConvertTo(ctx, tp)
 		if tt.isOverflow {
 			require.Truef(t, ErrOverflow.Equal(err), "input: %q, err: %v", tt.in, err)
@@ -710,7 +711,7 @@ func TestProduceDecWithSpecifiedTp(t *testing.T) {
 			require.NoErrorf(t, err, "input: %q", tt.in)
 		}
 		require.Equalf(t, tt.out, converted.GetMysqlDecimal().String(), "input: %q", tt.in)
-		require.Equalf(t, tt.in, datum.GetString(), "input must not be modified")
+		require.Equalf(t, in, datum.GetString(), "input must not be modified")
 	}
 	// Trailing characters are reported as truncation, which replaces the overflow error.
 	datum := NewStringDatum("-" + long + "abc")
