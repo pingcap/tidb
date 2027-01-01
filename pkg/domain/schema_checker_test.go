@@ -97,6 +97,35 @@ func TestSchemaCheckerSimple(t *testing.T) {
 			vardef.SetEnableMDL(false)
 			_, checkErr = sc.Check(vts)
 			require.True(t, terror.ErrorEqual(checkErr, ErrInfoSchemaChanged))
+
+			// If MDL is toggled OFF -> ON, the epoch mismatch keeps checking relatedTableIDs with delta validation.
+			vardef.SetEnableMDL(true)
+			_, checkErr = sc.Check(vts)
+			require.True(t, terror.ErrorEqual(checkErr, ErrInfoSchemaChanged))
 		}
+	})
+
+	t.Run("reject if MDL enabled", func(t *testing.T) {
+		if kerneltype.IsNextGen() {
+			t.Skip("MDL is always enabled in next-gen")
+		}
+		origMDL := vardef.IsMDLEnabled()
+		t.Cleanup(func() {
+			vardef.InitEnableMDL(origMDL)
+		})
+
+		v := isvalidator.New(time.Second)
+		vts := uint64(time.Now().UnixNano())
+		v.Update(vts, 0, 10, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{99}, ActionTypes: []uint64{1}})
+
+		vardef.InitEnableMDL(false)
+		sc := NewSchemaChecker(v, 10, []int64{10}, true)
+		sc.SetRejectIfMDLEnabled(true)
+		_, checkErr := sc.Check(vts)
+		require.NoError(t, checkErr)
+
+		vardef.SetEnableMDL(true)
+		_, checkErr = sc.Check(vts)
+		require.True(t, terror.ErrorEqual(checkErr, ErrInfoSchemaChanged))
 	})
 }

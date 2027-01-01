@@ -1944,7 +1944,7 @@ func checkIfTableReorgWorkCanSkip(
 	if !probeEmpty() {
 		return false
 	}
-	if vardef.IsMDLEnabled() {
+	if vardef.IsMDLEnabled() && vardef.MDLWaitSafeWindowRemaining() == 0 {
 		return true
 	}
 	// Without MDL, an in-flight async-commit/1PC write-only transaction may commit
