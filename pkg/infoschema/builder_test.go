@@ -99,6 +99,12 @@ func TestGetKeptAllocators(t *testing.T) {
 				SubActionTypes: []model.ActionType{model.ActionAddColumn}},
 			expected: []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoIncrementType, autoid.AutoRandomType},
 		},
+		{
+			diff: &model.SchemaDiff{
+				Type:           model.ActionMultiSchemaChange,
+				SubActionTypes: []model.ActionType{model.ActionRebaseAutoRandomBase, model.ActionRebaseAutoID},
+			},
+		},
 	}
 	for i, c := range cases {
 		t.Run(fmt.Sprintf("case %d", i), func(t *testing.T) {
@@ -628,4 +634,116 @@ func TestApplyDiffWarmAllocatorReconcileV1V2(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestApplyExchangeTablePartitionAutoID(t *testing.T) {
+	t.Run("shared", func(t *testing.T) {
+		testApplyExchangeTablePartitionAutoID(t, 0, 100)
+	})
+	t.Run("separate on partitioned table only", func(t *testing.T) {
+		testApplyExchangeTablePartitionAutoID(t, 1, 0)
+	})
+}
+
+func testApplyExchangeTablePartitionAutoID(t *testing.T, ptCache, ptRowID int64) {
+	re := internal.CreateAutoIDRequirement(t)
+	store := re.Store()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	ptDB := internal.MockDBInfo(t, store, "pt_db")
+	ntDB := internal.MockDBInfo(t, store, "nt_db")
+	pt := internal.MockTableInfo(t, store, "pt")
+	nt := internal.MockTableInfo(t, store, "nt")
+	for _, tbl := range []*model.TableInfo{pt, nt} {
+		tbl.Version = model.TableInfoVersion5
+		tbl.Columns[0].FieldType.AddFlag(mysql.AutoIncrementFlag | mysql.UnsignedFlag)
+	}
+	pt.AutoIDCache = ptCache
+	require.Equal(t, ptCache == 1, pt.SepAutoInc())
+	require.False(t, nt.SepAutoInc())
+	partID, err := internal.GenGlobalID(store)
+	require.NoError(t, err)
+	pt.Partition = &model.PartitionInfo{
+		Type:        ast.PartitionTypeHash,
+		Expr:        "a",
+		Enable:      true,
+		Num:         1,
+		Definitions: []model.PartitionDefinition{{ID: partID, Name: ast.NewCIStr("p0")}},
+	}
+	ptDB.Deprecated.Tables = []*model.TableInfo{pt}
+	ntDB.Deprecated.Tables = []*model.TableInfo{nt}
+	internal.AddDB(t, store, ptDB)
+	internal.AddDB(t, store, ntDB)
+	internal.AddTable(t, store, ptDB.ID, pt)
+	internal.AddTable(t, store, ntDB.ID, nt)
+
+	builder := NewBuilder(re, 0, nil, NewData(), false)
+	require.NoError(t, builder.InitWithDBInfos([]*model.DBInfo{ptDB, ntDB}, nil, nil, nil, 1))
+	oldIS := builder.Build(0)
+	oldNTID := nt.ID
+	pt, nt = pt.Clone(), nt.Clone()
+	pt.Partition.Definitions[0].ID, nt.ID = oldNTID, partID
+	internal.DropTable(t, store, ntDB, oldNTID, nt.Name.L)
+	internal.AddTable(t, store, ntDB.ID, nt)
+	internal.UpdateTable(t, store, ptDB, pt)
+
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.GetAutoIDAccessors(ptDB.ID, pt.ID).Put(model.AutoIDGroup{
+		RowID:       ptRowID,
+		IncrementID: 20,
+		RandomID:    300,
+	}))
+	require.NoError(t, m.GetAutoIDAccessors(ntDB.ID, partID).Put(model.AutoIDGroup{
+		RowID:       math.MinInt64,
+		IncrementID: 30,
+	}))
+	// A concurrent allocation can still reserve IDs under the pre-swap table ID.
+	oldIDs := model.AutoIDGroup{IncrementID: 200}
+	require.NoError(t, m.GetAutoIDAccessors(ntDB.ID, oldNTID).Put(oldIDs))
+	require.NoError(t, txn.Commit(ctx))
+
+	// The old IncrementID already equals the merged value. A reservation
+	// against that snapshot must still conflict with the exchange.
+	reservation, err := store.Begin()
+	require.NoError(t, err)
+	_, err = meta.NewMutator(reservation).GetAutoIDAccessors(ntDB.ID, oldNTID).IncrementID(nt.Version).Inc(1)
+	require.NoError(t, err)
+
+	builder = NewBuilder(re, 0, nil, NewData(), false)
+	require.NoError(t, builder.InitWithOldInfoSchema(oldIS))
+	readTxn, err := store.Begin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, readTxn.Rollback()) }()
+	_, err = builder.ApplyDiff(meta.NewMutator(readTxn), &model.SchemaDiff{
+		Type:         model.ActionExchangeTablePartition,
+		Version:      2,
+		OldSchemaID:  ntDB.ID,
+		OldTableID:   oldNTID,
+		SchemaID:     ntDB.ID,
+		TableID:      partID,
+		AffectedOpts: []*model.AffectedOption{{SchemaID: ptDB.ID, TableID: pt.ID}},
+	})
+	require.NoError(t, err)
+
+	checkTxn, err := store.Begin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, checkTxn.Rollback()) }()
+	checkIDs := func(dbID, tableID int64, want model.AutoIDGroup) {
+		t.Helper()
+		got, err := meta.NewMutator(checkTxn).GetAutoIDAccessors(dbID, tableID).Get()
+		require.NoError(t, err)
+		require.Equal(t, want, got, "db %d table %d", dbID, tableID)
+	}
+	want := model.AutoIDGroup{
+		RowID:       math.MinInt64,
+		IncrementID: 200,
+		RandomID:    300,
+	}
+	checkIDs(ntDB.ID, partID, want)
+	checkIDs(ptDB.ID, pt.ID, want)
+	checkIDs(ntDB.ID, oldNTID, want)
+	err = reservation.Commit(ctx)
+	require.True(t, kv.IsTxnRetryableError(err), "expected write conflict, got %v", err)
 }

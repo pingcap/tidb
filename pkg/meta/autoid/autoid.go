@@ -682,27 +682,6 @@ func NewSequenceAllocator(store kv.Storage, dbID, tbID int64, info *model.Sequen
 
 // NewAllocatorsFromTblInfo creates an array of allocators of different types with the information of model.TableInfo.
 func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo) Allocators {
-	return ReconcileAllocators(r, dbID, tblInfo, Allocators{})
-}
-
-// ReconcileAllocators reconciles kept cached allocators against tblInfo using
-// the same construction rules as NewAllocatorsFromTblInfo. Callers must first
-// drop any allocators invalidated by the DDL action (such as rebase,
-// AUTO_ID_CACHE, or sequence changes); remaining kept allocators are matched by
-// physical AllocatorType and reused lazily, obsolete allocators are dropped,
-// and missing required allocators are constructed from tblInfo.
-func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
-	reuseOrNew := func(tp AllocatorType, makeNew func() Allocator) Allocator {
-		// Match physical AllocatorType directly because Allocators.Get aliases
-		// AutoIncrementType to RowIDAllocType when SepAutoInc is false.
-		for _, a := range kept.Allocs {
-			if a.GetType() == tp {
-				return a
-			}
-		}
-		return makeNew()
-	}
-
 	var allocs []Allocator
 	idCacheOpt := CustomAutoIncCacheOption(tblInfo.AutoIDCache)
 	tblVer := AllocOptionTableInfoVersion(tblInfo.Version)
@@ -710,26 +689,122 @@ func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, ke
 	hasRowID := !tblInfo.PKIsHandle && !tblInfo.IsCommonHandle
 	hasAutoIncID := tblInfo.GetAutoIncrementColInfo() != nil
 	if hasRowID || (hasAutoIncID && !tblInfo.SepAutoInc()) {
-		allocs = append(allocs, reuseOrNew(RowIDAllocType, func() Allocator {
-			return NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), RowIDAllocType, idCacheOpt, tblVer)
-		}))
+		allocs = append(allocs, NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), RowIDAllocType, idCacheOpt, tblVer))
 	}
 	if hasAutoIncID && tblInfo.SepAutoInc() {
-		allocs = append(allocs, reuseOrNew(AutoIncrementType, func() Allocator {
-			return NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), AutoIncrementType, idCacheOpt, tblVer)
-		}))
+		allocs = append(allocs, NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoIncColUnsigned(), AutoIncrementType, idCacheOpt, tblVer))
 	}
 	if tblInfo.ContainsAutoRandomBits() {
-		allocs = append(allocs, reuseOrNew(AutoRandomType, func() Allocator {
-			return NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), AutoRandomType, idCacheOpt, tblVer)
-		}))
+		allocs = append(allocs, NewAllocator(r, dbID, tblInfo.ID, tblInfo.IsAutoRandomBitColUnsigned(), AutoRandomType, idCacheOpt, tblVer))
 	}
 	if tblInfo.IsSequence() {
-		allocs = append(allocs, reuseOrNew(SequenceType, func() Allocator {
-			return NewSequenceAllocator(r.Store(), dbID, tblInfo.ID, tblInfo.Sequence)
-		}))
+		allocs = append(allocs, NewSequenceAllocator(r.Store(), dbID, tblInfo.ID, tblInfo.Sequence))
 	}
 	return NewAllocators(tblInfo.SepAutoInc(), allocs...)
+}
+
+// MaxAutoIDGroup compares each counter using its allocator's signedness.
+// Unsigned IDs above MaxInt64 are stored as negative int64 values.
+func MaxAutoIDGroup(tbl *model.TableInfo, groups ...model.AutoIDGroup) model.AutoIDGroup {
+	if len(groups) == 0 {
+		return model.AutoIDGroup{}
+	}
+	merged := groups[0]
+	maxID := func(x, y int64, unsigned bool) int64 {
+		if unsigned {
+			return int64(max(uint64(x), uint64(y)))
+		}
+		return max(x, y)
+	}
+	unsignedInc := tbl.IsAutoIncColUnsigned()
+	unsignedRandom := tbl.IsAutoRandomBitColUnsigned()
+	for _, group := range groups[1:] {
+		merged.RowID = maxID(merged.RowID, group.RowID, unsignedInc)
+		merged.IncrementID = maxID(merged.IncrementID, group.IncrementID, unsignedInc)
+		merged.RandomID = maxID(merged.RandomID, group.RandomID, unsignedRandom)
+	}
+	return merged
+}
+
+// ReconcileAllocators reconciles kept cached allocators against tblInfo using
+// the same construction rules as NewAllocatorsFromTblInfo. Callers must first
+// drop any allocators invalidated by the DDL action (such as rebase,
+// AUTO_ID_CACHE, or sequence changes); reuse requires matching
+// physical types and configuration so cached batches remain valid.
+func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
+	desired := NewAllocatorsFromTblInfo(r, dbID, tblInfo)
+	if len(kept.Allocs) == 0 {
+		return desired
+	}
+	for i, want := range desired.Allocs {
+		tp := want.GetType()
+		if (tp == RowIDAllocType || tp == AutoIncrementType) && kept.SepAutoInc != desired.SepAutoInc {
+			continue
+		}
+		desired.Allocs[i] = reconcileAllocator(kept.Get(tp), want, tblInfo)
+	}
+	return desired
+}
+
+func isNarrowIntCol(col *model.ColumnInfo) bool {
+	switch col.GetType() {
+	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong:
+		return true
+	}
+	return false
+}
+
+func reconcileAllocator(old, want Allocator, tblInfo *model.TableInfo) Allocator {
+	switch a := old.(type) {
+	case *allocator:
+		b, ok := want.(*allocator)
+		if !ok {
+			return want
+		}
+		// Only custom steps are immutable. Transfer must finish before reconciliation.
+		if a.dbID != b.dbID || a.tbID != b.tbID ||
+			a.tbVersion != b.tbVersion || a.customStep != b.customStep || (a.customStep && a.step != b.step) {
+			return want
+		}
+		if a.isUnsigned != b.isUnsigned {
+			if a.allocType != RowIDAllocType {
+				return want
+			}
+			col := tblInfo.GetAutoIncrementColInfo()
+			if col == nil && a.isUnsigned {
+				// Even a cold cache may have a persisted counter above MaxInt64
+				// after AUTO_INCREMENT is removed.
+				return old
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.isUnsigned && a.end < 0 {
+				// Hidden row IDs already need unsigned arithmetic.
+				return old
+			}
+			if col != nil && isNarrowIntCol(col) && a.base >= 0 && a.base < a.end {
+				// Hand off the remaining batch so narrow columns do not waste it on reload
+				// and old-schema writers cannot push b's cursor past MaxInt64.
+				b.base, b.end = a.base, a.end
+				a.base = a.end
+			}
+			return want
+		}
+		if a.sequence == b.sequence || (a.sequence != nil && b.sequence != nil && *a.sequence == *b.sequence) {
+			return old
+		}
+	case *singlePointAlloc:
+		b, ok := want.(*singlePointAlloc)
+		if !ok {
+			return want
+		}
+		a.stateMu.RLock()
+		defer a.stateMu.RUnlock()
+		if a.dbID == b.dbID && a.tblID == b.tblID && a.isUnsigned == b.isUnsigned && a.keyspaceID == b.keyspaceID {
+			return old
+		}
+	}
+	return want
 }
 
 // Alloc implements autoid.Allocator Alloc interface.

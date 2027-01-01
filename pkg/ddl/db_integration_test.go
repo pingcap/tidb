@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/errors"
 	_ "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -3103,6 +3104,70 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 		require.NoError(t, txn.Rollback())
 		return ids
 	}
+	scenarios := []string{"rollback", "cancel", "publish", "stale-random-id"}
+	if kerneltype.IsClassic() {
+		scenarios = append(scenarios, "publish-v1")
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario, func(t *testing.T) {
+			if scenario == "publish-v1" {
+				size := vardef.SchemaCacheSize.Swap(0)
+				t.Cleanup(func() { vardef.SchemaCacheSize.Store(size) })
+			}
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+			tk.MustExec("create table t (id bigint primary key clustered auto_increment, v int) auto_id_cache=2")
+			t.Cleanup(func() { tk.MustExec("drop table t") })
+			tk.MustExec("insert into t(v) values (1),(1)")
+			if scenario == "stale-random-id" || scenario == "publish" {
+				randomID := int64(1 << 60)
+				if scenario == "publish" {
+					// A negative signed RandomID is replaced before the first allocation.
+					randomID = -2
+				}
+				tbl := external.GetTableByName(t, tk, "test", "t")
+				db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr("test"))
+				require.True(t, ok)
+				require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+					ids := meta.NewMutator(txn).GetAutoIDAccessors(db.ID, tbl.Meta().ID)
+					return ids.RandomID().Put(randomID)
+				}))
+			}
+			before := readIDs(t, tk)
+			const alter = "alter table t modify column id bigint auto_random(5)"
+			switch scenario {
+			case "publish", "publish-v1":
+				v2, _ := infoschema.IsV2(domain.GetDomain(tk.Session()).InfoSchema())
+				require.Equal(t, scenario == "publish", v2)
+				tk.MustExec(alter + ", add column c int")
+				require.Equal(t, before.RowID+1, readIDs(t, tk).RandomID)
+				tk.MustExec("insert into t(v,c) values (2,3)")
+				tk.MustQuery("select c from t where v=2").Check(testkit.Rows("3"))
+				return
+			case "stale-random-id":
+				tk.MustGetErrCode(alter, errno.ErrInvalidAutoRandom)
+			case "rollback":
+				tk.MustGetErrCode(alter+", add unique index uv(v)", errno.ErrDupEntry)
+			case "cancel":
+				var fired atomic.Bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+					if job.Type == model.ActionModifyColumn && job.IsDone() {
+						fired.Store(true)
+						job.State = model.JobStateCancelled
+					}
+				})
+				tk.MustGetErrCode("alter table t change column id id bigint auto_random(5)", errno.ErrCancelledDDLJob)
+				require.True(t, fired.Load())
+			}
+			info := external.GetTableByName(t, tk, "test", "t").Meta()
+			require.Zero(t, info.AutoRandomBits)
+			require.True(t, mysql.HasAutoIncrementFlag(info.Columns[0].GetFlag()))
+			require.Equal(t, before, readIDs(t, tk))
+			tk.MustExec("insert into t(v) values (2),(3),(4)")
+			tk.MustQuery("select count(*), min(id)>2 from t where v>1").Check(testkit.Rows("3 1"))
+		})
+	}
 	const highID = 1 << 20
 	for _, cache := range []int{1, 10} {
 		for _, unsigned := range []bool{false, true} {
@@ -3206,6 +3271,32 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 		}
 	}
 
+	t.Run("max-uint64", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+		tk.MustExec("create table t (id bigint unsigned primary key clustered auto_increment) auto_id_cache=1")
+		t.Cleanup(func() { tk.MustExec("drop table t") })
+		tk.MustExec("insert into t values (18446744073709551615)")
+		before := readIDs(t, tk)
+		require.Equal(t, int64(-1), before.IncrementID)
+		tk.MustGetErrCode("alter table t modify column id bigint unsigned auto_random(5)", errno.ErrInvalidAutoRandom)
+		require.Equal(t, before, readIDs(t, tk))
+	})
+
+	t.Run("negative-signed-source", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+		tk.MustExec("create table t (id bigint primary key clustered auto_increment) auto_id_cache=2")
+		t.Cleanup(func() { tk.MustExec("drop table t") })
+		tk.MustExec("alter table t force auto_increment = 18446744073709551615")
+		require.Equal(t, int64(-2), readIDs(t, tk).RowID)
+		tk.MustExec("alter table t modify column id bigint auto_random(5)")
+		tk.MustExec("insert into t values ()")
+		tk.MustQuery("select id & ((1 << 58) - 1) from t").Check(testkit.Rows("1"))
+	})
+
 	for _, colType := range []string{"bigint", "bigint unsigned"} {
 		t.Run("overflow/"+colType, func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
@@ -3251,6 +3342,27 @@ func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
 			tk.MustExec("drop table t_init_is_ver")
 			isV2, _ := infoschema.IsV2(dom.InfoSchema())
 			require.Equal(t, useV2, isV2)
+
+			t.Run("narrow_auto_inc_signedness", func(t *testing.T) {
+				subTK := testkit.NewTestKit(t, store)
+				subTK.MustExec("use test")
+				subTK.MustExec("set tidb_opt_write_row_id = 1")
+				subTK.MustExec("create table t (b tinyint unsigned auto_increment unique) auto_id_cache=300")
+				t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+				subTK.MustExec("insert into t (_tidb_rowid, b) values (4, 1), (9223372036854775800, 2)")
+
+				alloc := external.GetTableByName(t, subTK, "test", "t").
+					Allocators(subTK.Session().GetTableCtx()).Get(autoid.RowIDAllocType)
+				before, err := alloc.NextGlobalAutoID()
+				require.NoError(t, err)
+				require.Negative(t, before, "the reserved batch must cross MaxInt64")
+
+				subTK.MustExec("alter table t modify column b tinyint auto_increment")
+				subTK.MustExec("insert into t (b) values (3)")
+				after, err := alloc.NextGlobalAutoID()
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, uint64(after), uint64(before))
+			})
 
 			t.Run("auto_inc_to_auto_random", func(t *testing.T) {
 				for _, cache := range []int{0, 1} {
@@ -3372,24 +3484,34 @@ func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
 				subTK.MustExec("alter table t modify column b tinyint unsigned auto_increment")
 				afterAlloc := external.GetTableByName(t, subTK, "test", "t").
 					Allocators(subTK.Session().GetTableCtx()).Get(autoid.AutoIncrementType)
-				require.Same(t, beforeAlloc, afterAlloc)
+				require.NotSame(t, beforeAlloc, afterAlloc)
 				subTK.MustExec("insert into t(id) values (2)")
 				subTK.MustQuery("select id, b from t order by id").Check(testkit.Rows("1 1", "2 2"))
+				require.Equal(t, beforeAlloc.End(), beforeAlloc.Base(), "old schema must exhaust the transferred batch")
+				require.Equal(t, int64(2), afterAlloc.Base())
 				subTK.MustExec("admin check table t")
 			})
 
 			t.Run("remove_large_unsigned_auto_inc_keeps_rowid_working", func(t *testing.T) {
-				subTK := testkit.NewTestKit(t, store)
-				subTK.MustExec("use test")
-				subTK.MustExec("set @@tidb_allow_remove_auto_inc = true")
-				subTK.MustExec("create table t (a bigint unsigned auto_increment unique)")
-				t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
-				subTK.MustExec("alter table t auto_increment = 12345678901234567890")
-				subTK.MustExec("insert into t values ()")
-				subTK.MustExec("alter table t modify column a bigint unsigned not null")
-				subTK.MustExec("insert into t values (7)")
-				subTK.MustQuery("select a from t order by a").Check(testkit.Rows("7", "12345678901234567890"))
-				subTK.MustExec("admin check table t")
+				for _, warm := range []bool{false, true} {
+					t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+						subTK := testkit.NewTestKit(t, store)
+						subTK.MustExec("use test")
+						subTK.MustExec("set @@tidb_allow_remove_auto_inc = true")
+						subTK.MustExec("create table t (a bigint unsigned auto_increment unique)")
+						t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+						subTK.MustExec("alter table t auto_increment = 12345678901234567890")
+						want := testkit.Rows("7")
+						if warm {
+							subTK.MustExec("insert into t values ()")
+							want = testkit.Rows("7", "12345678901234567890")
+						}
+						subTK.MustExec("alter table t modify column a bigint unsigned not null")
+						subTK.MustExec("insert into t values (7)")
+						subTK.MustQuery("select a from t order by a").Check(want)
+						subTK.MustExec("admin check table t")
+					})
+				}
 			})
 		})
 	}

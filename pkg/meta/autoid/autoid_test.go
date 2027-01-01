@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
@@ -682,4 +683,176 @@ func TestGetAutoIDServiceLeaderEtcdPath(t *testing.T) {
 	keyspaceID = 1
 	path = autoid.GetAutoIDServiceLeaderEtcdPath(uint32(keyspaceID))
 	require.Equal(t, "/"+autoid.AutoIDLeaderPath, path)
+}
+
+type clientRequirement struct {
+	mockRequirement
+	client autoid.ClientDiscover
+}
+
+func (r *clientRequirement) AutoIDClient() *autoid.ClientDiscover {
+	return &r.client
+}
+
+func TestReconcileAllocators(t *testing.T) {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	r := &clientRequirement{mockRequirement: mockRequirement{store}}
+	col := &model.ColumnInfo{ID: 1}
+	col.SetType(mysql.TypeLonglong)
+	col.SetFlag(mysql.PriKeyFlag | mysql.AutoIncrementFlag)
+	info := &model.TableInfo{
+		ID:          1,
+		Version:     model.TableInfoVersion5,
+		PKIsHandle:  true,
+		Columns:     []*model.ColumnInfo{col},
+		AutoIDCache: 10,
+	}
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnMeta)
+	err = kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+		m := meta.NewMutator(txn)
+		if err := m.CreateDatabase(&model.DBInfo{ID: 1}); err != nil {
+			return err
+		}
+		return m.CreateTableOrView(1, info)
+	})
+	require.NoError(t, err)
+	kept := autoid.NewAllocatorsFromTblInfo(r, 1, info)
+	reconcile := func() autoid.Allocators {
+		kept = autoid.ReconcileAllocators(r, 1, info, kept)
+		return kept
+	}
+	old := kept.Get(autoid.RowIDAllocType)
+	_, _, err = old.Alloc(ctx, 1, 1, 1)
+	require.NoError(t, err)
+	reused := reconcile().Get(autoid.RowIDAllocType)
+	require.Same(t, old, reused)
+	require.Equal(t, int64(1), reused.Base())
+	require.Equal(t, int64(10), reused.End())
+
+	col.AddFlag(mysql.UnsignedFlag)
+	unsigned := reconcile().Get(autoid.RowIDAllocType)
+	require.NotSame(t, old, unsigned)
+	col.DelFlag(mysql.UnsignedFlag)
+	signed := reconcile().Get(autoid.RowIDAllocType)
+	require.NotSame(t, unsigned, signed)
+	info.AutoIDCache = 20
+	resized := reconcile().Get(autoid.RowIDAllocType)
+	require.NotSame(t, signed, resized)
+	_, _, err = resized.Alloc(ctx, 1, 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(30), resized.End())
+
+	t.Run("old unsigned writer crosses MaxInt64 after batch handoff", func(t *testing.T) {
+		tbl := info.Clone()
+		tbl.ID = 2
+		tbl.PKIsHandle = false
+		tbl.AutoIDCache = 10
+		tbl.Columns[0].SetType(mysql.TypeTiny)
+		tbl.Columns[0].SetFlag(mysql.UniqueKeyFlag | mysql.AutoIncrementFlag | mysql.UnsignedFlag)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).CreateTableOrView(1, tbl)
+		}))
+		allocs := autoid.NewAllocatorsFromTblInfo(r, 1, tbl)
+		a := allocs.Get(autoid.RowIDAllocType)
+		_, last, err := a.Alloc(ctx, 4, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(4), last)
+
+		tbl.Columns[0].DelFlag(mysql.UnsignedFlag)
+		b := autoid.ReconcileAllocators(r, 1, tbl, allocs).Get(autoid.RowIDAllocType)
+		require.Equal(t, a.End(), a.Base())
+		require.NoError(t, a.Rebase(ctx, math.MaxInt64-7, false))
+		_, _, err = a.Alloc(ctx, 8, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(math.MinInt64), a.Base())
+		next, err := b.NextGlobalAutoID()
+		require.NoError(t, err)
+		require.Negative(t, next)
+
+		_, last, err = b.Alloc(ctx, 1, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(5), last)
+		_, last, err = b.Alloc(ctx, 5, 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(10), last)
+		_, _, err = b.Alloc(ctx, 1, 1, 1)
+		require.ErrorIs(t, err, autoid.ErrAutoincReadFailed)
+	})
+
+	t.Run("dynamic and configured steps", func(t *testing.T) {
+		tbl := info.Clone()
+		tbl.AutoIDCache = 0
+		allocs := autoid.NewAllocatorsFromTblInfo(r, 1, tbl)
+		dynamic := allocs.Get(autoid.RowIDAllocType)
+		// A large first batch grows the dynamic step without relying on timing.
+		_, _, err := dynamic.Alloc(ctx, uint64(autoid.GetStep()*2), 1, 1)
+		require.NoError(t, err)
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
+		require.Same(t, dynamic, allocs.Get(autoid.RowIDAllocType))
+
+		tbl.AutoIDCache = 10
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
+		custom := allocs.Get(autoid.RowIDAllocType)
+		require.NotSame(t, dynamic, custom)
+		tbl.AutoIDCache = 20
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
+		require.NotSame(t, custom, allocs.Get(autoid.RowIDAllocType))
+	})
+
+	info.AutoIDCache = 1
+	separate := reconcile()
+	require.True(t, separate.SepAutoInc)
+	require.Nil(t, separate.Get(autoid.RowIDAllocType))
+	inc := separate.Get(autoid.AutoIncrementType)
+	require.Equal(t, autoid.AutoIncrementType, inc.GetType())
+	require.Same(t, inc, reconcile().Get(autoid.AutoIncrementType))
+	col.AddFlag(mysql.UnsignedFlag)
+	require.NotSame(t, inc, reconcile().Get(autoid.AutoIncrementType))
+	col.DelFlag(mysql.AutoIncrementFlag)
+	info.AutoRandomBits = 5
+	random := reconcile()
+	require.Len(t, random.Allocs, 1)
+	require.NotNil(t, random.Get(autoid.AutoRandomType))
+	require.Nil(t, random.Get(autoid.AutoIncrementType))
+	require.Nil(t, random.Get(autoid.RowIDAllocType))
+
+	// The sign bit is usable only by an unsigned allocator.
+	randAlloc := random.Get(autoid.AutoRandomType)
+	require.NoError(t, randAlloc.Rebase(ctx, math.MinInt64, false))
+	require.Equal(t, int64(math.MinInt64), randAlloc.Base())
+	col.DelFlag(mysql.UnsignedFlag)
+	signedRandom := reconcile().Get(autoid.AutoRandomType)
+	require.NotSame(t, randAlloc, signedRandom)
+	require.NoError(t, signedRandom.Rebase(ctx, math.MinInt64, false))
+	require.Zero(t, signedRandom.Base())
+
+	seq := &model.TableInfo{
+		ID:       2,
+		Sequence: &model.SequenceInfo{Increment: 1},
+	}
+	allocs := autoid.NewAllocatorsFromTblInfo(r, 1, seq)
+	seq.Sequence = &model.SequenceInfo{Increment: 1}
+	same := autoid.ReconcileAllocators(r, 1, seq, allocs)
+	require.Same(t, allocs.Get(autoid.SequenceType), same.Get(autoid.SequenceType))
+	seq.Sequence.Increment = 2
+	changed := autoid.ReconcileAllocators(r, 1, seq, same)
+	require.NotSame(t, same.Get(autoid.SequenceType), changed.Get(autoid.SequenceType))
+
+	t.Run("unsigned BIGINT hidden handle above MaxInt64", func(t *testing.T) {
+		tbl := info.Clone()
+		tbl.PKIsHandle = false
+		tbl.AutoRandomBits = 0
+		tbl.AutoIDCache = 10
+		tbl.Columns[0].SetFlag(mysql.UniqueKeyFlag | mysql.AutoIncrementFlag | mysql.UnsignedFlag)
+		allocs := autoid.NewAllocatorsFromTblInfo(r, 1, tbl)
+		rowID := allocs.Get(autoid.RowIDAllocType)
+		require.NoError(t, rowID.Rebase(ctx, math.MinInt64, false))
+		require.Negative(t, rowID.End())
+
+		tbl.Columns[0].DelFlag(mysql.UnsignedFlag)
+		allocs = autoid.ReconcileAllocators(r, 1, tbl, allocs)
+		require.Same(t, rowID, allocs.Get(autoid.RowIDAllocType))
+	})
 }
