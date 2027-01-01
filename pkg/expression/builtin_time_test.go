@@ -3018,6 +3018,14 @@ func TestTimestampAdd(t *testing.T) {
 		{"MONTH", -10000*365 - 1, "2024-10-29", ""},
 		{"MONTH", 3, "9999-10-29", ""},
 		{"MONTH", -3, "0001-01-29", ""},
+
+		// QUARTER and YEAR clamp to the last day of the month like MONTH
+		{"QUARTER", 1, "2024-11-30", "2025-02-28 00:00:00"},
+		{"QUARTER", -1, "2024-05-31", "2024-02-29 00:00:00"},
+		{"QUARTER", 1, "2024-01-15", "2024-04-15 00:00:00"},
+		{"YEAR", 1, "2024-02-29", "2025-02-28 00:00:00"},
+		{"YEAR", -4, "2024-02-29", "2020-02-29 00:00:00"},
+		{"YEAR", 1, "2024-02-28", "2025-02-28 00:00:00"},
 	}
 
 	fc := funcs[ast.TimestampAdd]
@@ -3029,6 +3037,27 @@ func TestTimestampAdd(t *testing.T) {
 		require.NoError(t, err)
 		result, _ := d.ToString()
 		require.Equal(t, test.expect, result)
+	}
+}
+
+func TestAddUnitToTimeDSTGap(t *testing.T) {
+	loc, err := time.LoadLocation("America/Sao_Paulo")
+	require.NoError(t, err)
+	tests := []struct {
+		unit     string
+		interval float64
+		date     time.Time
+		expect   string
+	}{
+		{"MONTH", 3, time.Date(2018, 8, 4, 0, 0, 0, 0, loc), "2018-11-04 00:00:00"},
+		{"QUARTER", 1, time.Date(2018, 8, 4, 0, 0, 0, 0, loc), "2018-11-04 00:00:00"},
+		{"YEAR", 1, time.Date(2017, 11, 4, 0, 0, 0, 0, loc), "2018-11-04 00:00:00"},
+	}
+	for _, test := range tests {
+		tb, overflow, err := addUnitToTime(test.unit, test.date, test.interval)
+		require.NoError(t, err)
+		require.False(t, overflow)
+		require.Equal(t, test.expect, tb.Format(time.DateTime))
 	}
 }
 
