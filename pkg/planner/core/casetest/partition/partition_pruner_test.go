@@ -696,6 +696,56 @@ func TestPartitionPrunerRegression(t *testing.T) {
 		tk.MustQuery("explain format = 'plan_tree' select /* issue:61134 */ * from t where a in ('')").CheckContain("Point_Get")
 		tk.MustQuery("select /* issue:61134 */ * from t where a in ('')").Check(testkit.Rows(" 1"))
 
+		// A range that starts at NULL must still cover all values up to its upper bound.
+		testCaseNullRange := []struct {
+			column     string
+			partitions string
+			values     string
+			where      string
+			accessed   string
+			rows       []string
+		}{
+			{
+				"a int",
+				"(PARTITION pNULL VALUES IN (NULL), PARTITION pNeg VALUES IN (-10,-1), PARTITION p0 VALUES IN (0), PARTITION p1 VALUES IN (1,10))",
+				"(NULL),(-10),(-1),(0),(1)",
+				"a is not false",
+				"partition:pNULL,pNeg,p1",
+				[]string{"-1", "-10", "1", "<nil>"},
+			}, {
+				"a int unsigned not null",
+				"(PARTITION p0 VALUES IN (0), PARTITION p1 VALUES IN (1,2), PARTITION p2 VALUES IN (3))",
+				"(0),(1),(2),(3)",
+				"a not in (1,2)",
+				"partition:p0,p2",
+				[]string{"0", "3"},
+			}, {
+				"a tinyint not null",
+				"(PARTITION pMin VALUES IN (-128), PARTITION p1 VALUES IN (1,2), PARTITION p2 VALUES IN (3))",
+				"(-128),(1),(2),(3)",
+				"a not in (1,2)",
+				"partition:pMin,p2",
+				[]string{"-128", "3"},
+			}, {
+				"a tinyint",
+				"(PARTITION pNULL VALUES IN (NULL), PARTITION pMin VALUES IN (-128), PARTITION p1 VALUES IN (1,2), PARTITION p2 VALUES IN (3))",
+				"(NULL),(-128),(1),(2),(3)",
+				"a not in (1,2)",
+				"partition:pMin,p2",
+				[]string{"-128", "3"},
+			},
+		}
+		for _, tc := range testCaseNullRange {
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("CREATE TABLE t (" + tc.column + ") PARTITION BY LIST (a) " + tc.partitions)
+			tk.MustExec("insert into t values " + tc.values)
+			tk.MustExec("set @@session.tidb_partition_prune_mode = 'static'")
+			tk.MustQuery("select /* issue:75637 */ a from t where " + tc.where).Sort().Check(testkit.Rows(tc.rows...))
+			tk.MustExec("set @@session.tidb_partition_prune_mode = 'dynamic'")
+			tk.MustQuery("select /* issue:75637 */ a from t where " + tc.where).Sort().Check(testkit.Rows(tc.rows...))
+			tk.MustQuery("explain format='plan_tree' select /* issue:75637 */ a from t where " + tc.where).CheckContain(tc.accessed)
+		}
+
 		testCaseChar := []struct {
 			partitionBy string
 			partD       string

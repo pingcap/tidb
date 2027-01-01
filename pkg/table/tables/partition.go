@@ -1096,14 +1096,17 @@ func (lp *ForListPruning) LocatePartitionByRange(ctx exprctx.EvalContext, r *ran
 	if err != nil {
 		return nil, err
 	}
+	lowExclude := r.LowExclude
 	if isNull {
 		// If low value is null, add `lp.nullPartitionIdx` into idxs map.
 		if !r.LowExclude && lp.nullPartitionIdx != -1 {
 			idxs[lp.nullPartitionIdx] = struct{}{}
-		} else {
-			dt := types.GetMinValue(lp.PruneExpr.GetType(ctx))
-			lowInt64 = dt.GetInt64()
 		}
+		// NULL sorts before every value, so the rest of the range starts at the minimum value.
+		// `r.LowExclude` only excludes NULL, not the minimum value.
+		dt := types.GetMinValue(lp.PruneExpr.GetType(ctx))
+		lowInt64 = dt.GetInt64()
+		lowExclude = false
 	}
 
 	var lowKey, highKey uint64
@@ -1115,7 +1118,7 @@ func (lp *ForListPruning) LocatePartitionByRange(ctx exprctx.EvalContext, r *ran
 	}
 
 	lp.valueToPartitionIdxBTree.AscendRange(&btreeListItem{key: lowKey}, &btreeListItem{key: highKey}, func(item *btreeListItem) bool {
-		if item.key == lowKey && r.LowExclude {
+		if item.key == lowKey && lowExclude {
 			return true
 		}
 		idxs[item.partitionIdx] = struct{}{}
