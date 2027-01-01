@@ -277,7 +277,7 @@ fn format_value(
     }
 }
 
-fn map_key_text(key: &MapKey) -> String {
+pub(crate) fn map_key_text(key: &MapKey) -> String {
     match key {
         MapKey::Bool(value) => value.to_string(),
         MapKey::I32(value) => value.to_string(),

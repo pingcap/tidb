@@ -755,15 +755,11 @@ fn append_protobuf_value(output: &mut String, value: &Value, kind: &Kind) {
 
 fn append_map_key(output: &mut String, key: &MapKey, kind: &Kind) {
     match key {
-        MapKey::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        MapKey::I32(value) => output.push_str(&value.to_string()),
-        MapKey::I64(value) => output.push_str(&value.to_string()),
-        MapKey::U32(value) => output.push_str(&value.to_string()),
-        MapKey::U64(value) => output.push_str(&value.to_string()),
         MapKey::String(value) => {
             debug_assert!(matches!(kind, Kind::String));
             output.push_str(&protobuf_bytes(value.as_bytes()));
         }
+        key => output.push_str(&crate::logutil::map_key_text(key)),
     }
 }
 
