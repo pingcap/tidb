@@ -82,6 +82,12 @@ go_library(
         "//pkg/util/plancodec",
         "//pkg/util/ranger",
         "//pkg/util/size",
+<<<<<<< HEAD
+=======
+        "//pkg/util/slice",
+        "//pkg/util/stringutil",
+        "@com_github_gogo_protobuf//proto",
+>>>>>>> 94809c2662e (planner: preserve outer row multiplicity when rewriting semi joins (#74928))
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_pingcap_tipb//go-tipb",
