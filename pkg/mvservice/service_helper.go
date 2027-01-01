@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
@@ -188,10 +189,17 @@ MVIEW_NAME,
 ALERT_LEVEL,
 LAST_SUCCESS_SNAPSHOT_TIME,
 UPDATE_TIME
-) VALUES `)
+) SELECT
+src.MVIEW_ID,
+src.MVIEW_SCHEMA,
+src.MVIEW_NAME,
+src.ALERT_LEVEL,
+src.LAST_SUCCESS_SNAPSHOT_TIME,
+src.UPDATE_TIME
+FROM (`)
 	for i, state := range states {
 		if i > 0 {
-			sql.WriteString(",")
+			sql.WriteString(" UNION ALL ")
 		}
 		var lastSuccessTime any
 		if !state.lastSuccessTime.IsZero() {
@@ -199,16 +207,20 @@ UPDATE_TIME
 		}
 		sqlescape.MustFormatSQL(
 			&sql,
-			"(%?, %?, %?, %?, %?, %?)",
+			"SELECT %? AS MVIEW_ID, %? AS MVIEW_SCHEMA, %? AS MVIEW_NAME, %? AS ALERT_LEVEL, CAST(%? AS DATETIME(6)) AS LAST_SUCCESS_SNAPSHOT_TIME, CAST(%? AS DATETIME(6)) AS UPDATE_TIME, %? AS LAST_SUCCESS_READ_TSO",
 			state.mviewID,
 			state.schemaName,
 			state.mviewName,
 			state.alertLevel,
 			lastSuccessTime,
 			updatedAt.Round(0),
+			state.lastSuccessReadTSO,
 		)
 	}
-	sql.WriteString(` ON DUPLICATE KEY UPDATE
+	sql.WriteString(`) AS src
+JOIN mysql.tidb_mview_refresh_info AS i ON i.MVIEW_ID = src.MVIEW_ID
+WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL AND COALESCE(i.LAST_SUCCESS_READ_TSO, 0) = src.LAST_SUCCESS_READ_TSO
+ON DUPLICATE KEY UPDATE
 MVIEW_SCHEMA = VALUES(MVIEW_SCHEMA),
 MVIEW_NAME = VALUES(MVIEW_NAME),
 ALERT_LEVEL = VALUES(ALERT_LEVEL),
@@ -274,6 +286,9 @@ func (*serviceHelper) SyncMVRefreshAlertStates(
 		if _, err := execRCRestrictedSQLWithSession(ctx, sctx, buildClearResolvedMVRefreshAlertLevelSQL(updatedAt, ids), nil); err != nil {
 			return err
 		}
+	}
+	if len(upsertStates) > 0 {
+		failpoint.InjectCall("beforeSyncMVRefreshAlertStates")
 	}
 	for start := 0; start < len(upsertStates); start += refreshAlertWriteBatchSize {
 		end := min(start+refreshAlertWriteBatchSize, len(upsertStates))

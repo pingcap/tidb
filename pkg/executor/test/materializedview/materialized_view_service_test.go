@@ -17,6 +17,7 @@ package materializedview
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -286,6 +288,130 @@ func TestMaterializedViewServiceMiscMaintenance(t *testing.T) {
 			assert.Equal(c, float64(1), testutil.ToFloat64(metrics.MVServiceMVRefreshOverdueGauge))
 			assert.Equal(c, float64(1), testutil.ToFloat64(metrics.MVServiceMVLogAccumulationGauge))
 		}, 20*time.Second, 100*time.Millisecond)
+	})
+	t.Run("stale_refresh_alert_sync_does_not_resurrect", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_stale_alert (id bigint primary key, g int not null, v int not null)")
+		tk.MustExec("insert into t_stale_alert values (1, 10, 100)")
+		tk.MustExec("create materialized view log on t_stale_alert (g, v)")
+		tk.MustExec("create materialized view mv_refreshed (g, s, cnt) refresh fast next date_add(now(), interval 1 hour) attributes='mview_alert_warning=1,mview_alert_overdue=35,mview_alert_refresh_failed=yes' as select g, sum(v), count(*) from t_stale_alert group by g")
+		tk.MustExec("create materialized view mv_still_overdue (g, s, cnt) refresh fast next date_add(now(), interval 1 hour) attributes='mview_alert_warning=1,mview_alert_overdue=35,mview_alert_refresh_failed=yes' as select g, sum(v), count(*) from t_stale_alert group by g")
+
+		refreshedTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_refreshed"))
+		require.NoError(t, err)
+		overdueTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_still_overdue"))
+		require.NoError(t, err)
+
+		staleTSO := oracle.GoTimeToTS(time.Now().Add(-2 * time.Minute))
+		tk.MustExec("update mysql.tidb_mview_refresh_info set LAST_SUCCESS_READ_TSO = ? where MVIEW_ID in (?, ?)", staleTSO, refreshedTbl.Meta().ID, overdueTbl.Meta().ID)
+		// Seed a prior warning alert row for mv_refreshed, as observed before the second scan.
+		tk.MustExec("insert into mysql.tidb_mview_refresh_alert (MVIEW_ID, MVIEW_SCHEMA, MVIEW_NAME, ALERT_LEVEL, LAST_SUCCESS_SNAPSHOT_TIME, UPDATE_TIME) values (?, 'test', 'mv_refreshed', 'warning', ?, NOW(6))",
+			refreshedTbl.Meta().ID, oracle.GetTimeFromTS(staleTSO).UTC().Format("2006-01-02 15:04:05.000000"))
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/mvservice/beforeSyncMVRefreshAlertStates", func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		require.NoError(t, dom.StartMVService())
+		select {
+		case <-entered:
+		case <-time.After(20 * time.Second):
+			t.Fatal("timed out waiting for SyncMVRefreshAlertStates to reach failpoint")
+		}
+
+		// While the stale alert scan is paused right before upserting, refresh mv_refreshed.
+		tk.MustExec("insert into t_stale_alert values (2, 10, 250)")
+		tk.MustExec("refresh materialized view mv_refreshed fast")
+		tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_alert where MVIEW_ID = ?", refreshedTbl.Meta().ID).Check(testkit.Rows("0"))
+
+		// Let the paused stale alert upsert run.
+		close(release)
+
+		// Wait for the same batched upsert to persist mv_still_overdue, proving the statement finished.
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			rows := tk.MustQuery("select MVIEW_NAME, ALERT_LEVEL from mysql.tidb_mview_refresh_alert where MVIEW_ID = ?", overdueTbl.Meta().ID).Rows()
+			assert.Equal(c, [][]any{{"mv_still_overdue", "overdue"}}, rows)
+		}, 20*time.Second, 50*time.Millisecond)
+
+		// mv_refreshed must NOT have its stale overdue alert resurrected.
+		tk.MustQuery("select MVIEW_NAME, ALERT_LEVEL, LAST_SUCCESS_SNAPSHOT_TIME from mysql.tidb_mview_refresh_alert where MVIEW_ID = ?", refreshedTbl.Meta().ID).Check(testkit.Rows())
+	})
+	t.Run("stale_refresh_alert_sync_same_millisecond_tso_tie", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_tso_tie (id bigint primary key, g int not null, v int not null)")
+		tk.MustExec("insert into t_tso_tie values (1, 10, 100)")
+		tk.MustExec("create materialized view log on t_tso_tie (g, v)")
+		tk.MustExec("create materialized view mv_tso_tie (g, s, cnt) refresh fast next date_add(now(), interval 1 hour) attributes='mview_alert_warning=1,mview_alert_overdue=35,mview_alert_refresh_failed=yes' as select g, sum(v), count(*) from t_tso_tie group by g")
+		tk.MustExec("create materialized view mv_tso_control (g, s, cnt) refresh fast next date_add(now(), interval 1 hour) attributes='mview_alert_warning=1,mview_alert_overdue=35,mview_alert_refresh_failed=yes' as select g, sum(v), count(*) from t_tso_tie group by g")
+
+		tieTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_tso_tie"))
+		require.NoError(t, err)
+		ctrlTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_tso_control"))
+		require.NoError(t, err)
+
+		staleTSO := oracle.GoTimeToTS(time.Now().Add(-2 * time.Minute))
+		// Advance only the logical part of TSO by 1: identical physical millisecond (LAST_SUCCESS_SNAPSHOT_TIME tie),
+		// but strictly newer monotonic 64-bit LAST_SUCCESS_READ_TSO.
+		newerSameMsTSO := staleTSO + 1
+		require.Equal(t, oracle.ExtractPhysical(staleTSO), oracle.ExtractPhysical(newerSameMsTSO))
+
+		tk.MustExec("update mysql.tidb_mview_refresh_info set LAST_SUCCESS_READ_TSO = ? where MVIEW_ID in (?, ?)", staleTSO, tieTbl.Meta().ID, ctrlTbl.Meta().ID)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/mvservice/beforeSyncMVRefreshAlertStates", func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		require.NoError(t, dom.StartMVService())
+		select {
+		case <-entered:
+		case <-time.After(20 * time.Second):
+			t.Fatal("timed out waiting for SyncMVRefreshAlertStates to reach failpoint")
+		}
+
+		// Simulate a rapid sequential refresh in the exact same physical millisecond clearing the alert.
+		tk.MustExec("update mysql.tidb_mview_refresh_info set LAST_SUCCESS_READ_TSO = ? where MVIEW_ID = ?", newerSameMsTSO, tieTbl.Meta().ID)
+		tk.MustExec("delete from mysql.tidb_mview_refresh_alert where MVIEW_ID = ?", tieTbl.Meta().ID)
+
+		close(release)
+
+		// Wait for the same batched upsert to persist mv_tso_control.
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			rows := tk.MustQuery("select MVIEW_NAME, ALERT_LEVEL from mysql.tidb_mview_refresh_alert where MVIEW_ID = ?", ctrlTbl.Meta().ID).Rows()
+			assert.Equal(c, [][]any{{"mv_tso_control", "overdue"}}, rows)
+		}, 20*time.Second, 50*time.Millisecond)
+
+		// Even though LAST_SUCCESS_SNAPSHOT_TIME tied at ms precision, the stale TSO must NOT resurrect the alert.
+		tk.MustQuery("select MVIEW_NAME, ALERT_LEVEL from mysql.tidb_mview_refresh_alert where MVIEW_ID = ?", tieTbl.Meta().ID).Check(testkit.Rows())
 	})
 }
 

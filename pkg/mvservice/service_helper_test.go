@@ -1501,18 +1501,20 @@ func TestServerHelperSyncMVRefreshAlertStates(t *testing.T) {
 	pool := recordingSessionPool{se: se}
 	states := []refreshAlertTask{
 		{
-			mviewID:         101,
-			schemaName:      "test",
-			mviewName:       "mv_warn",
-			lastSuccessTime: now.Add(-time.Minute),
-			alertLevel:      mvRefreshAlertLevelWarning,
+			mviewID:            101,
+			schemaName:         "test",
+			mviewName:          "mv_warn",
+			lastSuccessTime:    now.Add(-time.Minute),
+			lastSuccessReadTSO: 1001,
+			alertLevel:         mvRefreshAlertLevelWarning,
 		},
 		{
-			mviewID:         102,
-			schemaName:      "test",
-			mviewName:       "mv_overdue",
-			lastSuccessTime: now.Add(-2 * time.Minute),
-			alertLevel:      mvRefreshAlertLevelOverdue,
+			mviewID:            102,
+			schemaName:         "test",
+			mviewName:          "mv_overdue",
+			lastSuccessTime:    now.Add(-2 * time.Minute),
+			lastSuccessReadTSO: 1002,
+			alertLevel:         mvRefreshAlertLevelOverdue,
 		},
 		{
 			mviewID: 103,
@@ -1541,7 +1543,11 @@ func TestServerHelperSyncMVRefreshAlertStates(t *testing.T) {
 		upsertSQL,
 	}, se.executedRestrictedSQL)
 	require.Len(t, se.executedRestrictedArg, 3)
-	require.Contains(t, upsertSQL, "'mv_no_success', 'warning', NULL,")
+	require.Contains(t, upsertSQL, "'mv_no_success' AS MVIEW_NAME, 'warning' AS ALERT_LEVEL, CAST(NULL AS DATETIME(6)) AS LAST_SUCCESS_SNAPSHOT_TIME,")
+	require.Contains(t, upsertSQL, "JOIN mysql.tidb_mview_refresh_info AS i ON i.MVIEW_ID = src.MVIEW_ID")
+	require.Contains(t, upsertSQL, "WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL AND COALESCE(i.LAST_SUCCESS_READ_TSO, 0) = src.LAST_SUCCESS_READ_TSO")
+	require.Contains(t, upsertSQL, "1001 AS LAST_SUCCESS_READ_TSO")
+	require.Contains(t, upsertSQL, "0 AS LAST_SUCCESS_READ_TSO")
 	require.Empty(t, se.executedRestrictedArg[0])
 	require.Empty(t, se.executedRestrictedArg[1])
 	require.Empty(t, se.executedRestrictedArg[2])
