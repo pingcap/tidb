@@ -186,6 +186,27 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 			}
 			return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())
 		}
+		// The privileges required by the statement depend on the schema, e.g.
+		// `SELECT *` reads the columns added after PREPARE, and cached plans
+		// are checked against stmt.VisitInfos, so collect them again.
+		// A build error, e.g. a column dropped after PREPARE, is returned as is,
+		// the same as when the statement is planned.
+		// NOTE: Building the plan here duplicates the build in generateNewPlan
+		// when the plan cache misses; see collectVisitInfos.
+		visitCtx := ctx
+		stmtNode := stmtAst.Stmt
+		if explainStmt, ok := stmtNode.(*ast.ExplainStmt); ok {
+			stmtNode = explainStmt.Stmt
+		}
+		if deleteStmt, ok := stmtNode.(*ast.DeleteStmt); ok && deleteStmt.Tables != nil {
+			visitCtx = context.WithValue(ctx, preparedMultiDeleteDBKey{}, stmt.StmtDB)
+		}
+		visitInfos, promotedVisitInfos, err := collectVisitInfos(visitCtx, sctx, is, nodeW)
+		if err != nil {
+			return err
+		}
+		stmt.VisitInfos = visitInfos
+		stmt.PromotedVisitInfos = promotedVisitInfos
 		stmt.ResolveCtx = nodeW.GetResolveContext()
 		stmt.SchemaVersion = is.SchemaMetaVersion()
 	} else {
@@ -548,6 +569,34 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	}
 	sessVars.FoundInPlanCache = false
 	return p, names, err
+}
+
+// collectVisitInfos builds the logical plan of a statement only to collect
+// the privileges it requires. Warnings raised while building are discarded,
+// and no executor runs (e.g. uncorrelated subqueries are not evaluated),
+// since the statement is built again to generate its plan.
+//
+// TODO: This implementation is suboptimal because every schema change (even on
+// an unrelated table) triggers an extra logical plan build here, and a subsequent
+// plan cache miss in generateNewPlan will immediately build the plan a second time.
+// Ideally, visitInfos should be collected once during normal planning and attached
+// to the cached plan entry instead of doing a separate throwaway build here.
+func collectVisitInfos(ctx context.Context, sctx sessionctx.Context, is infoschema.InfoSchema, nodeW *resolve.NodeW) (visitInfos, promotedVisitInfos []visitInfo, err error) {
+	stmtCtx := sctx.GetSessionVars().StmtCtx
+	warnings := stmtCtx.GetWarnings()
+	defer stmtCtx.SetWarnings(warnings)
+	if stmtNode, ok := nodeW.Node.(ast.StmtNode); ok {
+		originHints := hint.CollectHint(stmtNode)
+		defer hint.BindHint(stmtNode, originHints)
+	}
+	hintProcessor := hint.NewQBHintHandler(stmtCtx)
+	ast.Walk(nodeW.Node, hintProcessor)
+	builder, savedBlockNames := NewPlanBuilder(PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), is, hintProcessor)
+	defer sctx.GetSessionVars().PlannerSelectBlockAsName.Store(&savedBlockNames)
+	if _, err := builder.Build(ctx, nodeW); err != nil {
+		return nil, nil, err
+	}
+	return withAnyColumnSelect(builder.visitInfo, builder.anyColumnSelectVisitInfo), builder.forShareLockVisitInfo, nil
 }
 
 // CheckPreparedPriv checks the privilege of the prepared statement.
