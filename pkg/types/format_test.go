@@ -148,6 +148,8 @@ func TestStrToDate(t *testing.T) {
 		// More patterns than input string
 		{" 2/Jun", "%d/%b/%Y", types.FromDate(0, 6, 2, 0, 0, 0, 0)},
 		{" liter", "lit era l", types.ZeroCoreTime},
+		// An unsupported specifier is ignored once the input has ended
+		{"2024-03-01", "%Y-%m-%d%%", types.FromDate(2024, 3, 1, 0, 0, 0, 0)},
 		// Feb 29 in leap-year
 		{"29/Feb/2020 12:34:56.", "%d/%b/%Y %H:%i:%s.%f", types.FromDate(2020, 2, 29, 12, 34, 56, 0)},
 		// When `AllowInvalidDate` is true, check only that the month is in the range from 1 to 12 and the day is in the range from 1 to 31
@@ -189,6 +191,11 @@ func TestStrToDate(t *testing.T) {
 		{"00:13:56 AM13/05/2019", "%r"}, // hh = 0 with am is invalid
 		{"00:13:56 pM13/05/2019", "%r"}, // hh = 0 with pm is invalid
 		{"11:13:56a", "%r"},             // EOF while parsing "AM"/"PM"
+		// Unsupported specifiers must not match the same characters in the input
+		{"%%2024-03-01", "%%%Y-%m-%d"},
+		{"%2024-03-01", "%%%Y-%m-%d"},
+		{"2024-%%-02-29", "%Y-%%-%m-%d"},
+		{"%z 2024-03-01", "%z %Y-%m-%d"},
 	}
 	for i, tt := range errTests {
 		typeCtx = typeCtx.WithFlags(typeCtx.Flags().WithIgnoreInvalidDateErr(false))
