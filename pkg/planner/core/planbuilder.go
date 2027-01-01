@@ -6624,6 +6624,153 @@ func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (st
 	return
 }
 
+// checkCrossDBBindingPrivileges checks the privileges on a cross-db binding like `select * from *.t`.
+// The wildcard stands for any database, so it requires the privileges at the global level.
+func checkCrossDBBindingPrivileges(vars *variable.SessionVars, pm privilege.Manager, stmt ast.StmtNode) error {
+	// Only CTE names have no database after this, and they don't need any privileges.
+	stmt, err := parser.New().ParseOneStmt(utilparser.RestoreWithDefaultDB(stmt, "*", ""), "", "")
+	if err != nil {
+		return err
+	}
+	var writePrivs []mysql.PrivilegeType
+	var writeTables []*ast.TableName
+	switch x := stmt.(type) {
+	case *ast.InsertStmt:
+		writePrivs = append(writePrivs, mysql.InsertPriv)
+		if x.IsReplace {
+			writePrivs = append(writePrivs, mysql.DeletePriv)
+		} else if len(x.OnDuplicate) > 0 {
+			writePrivs = append(writePrivs, mysql.UpdatePriv)
+		}
+		writeTables = findTargetTables(x.Table, nil)
+	case *ast.UpdateStmt:
+		writePrivs = append(writePrivs, mysql.UpdatePriv)
+		targets := make([]*ast.TableName, 0, len(x.List))
+		for _, assign := range x.List {
+			// Ignore the database name, because UPDATE checks the last table with this name or alias.
+			targets = append(targets, &ast.TableName{Name: assign.Column.Table})
+		}
+		writeTables = findTargetTables(x.TableRefs, targets)
+	case *ast.DeleteStmt:
+		writePrivs = append(writePrivs, mysql.DeletePriv)
+		var targets []*ast.TableName
+		if x.Tables != nil {
+			targets = x.Tables.Tables
+		}
+		writeTables = findTargetTables(x.TableRefs, targets)
+	}
+	addTable := func(visitInfos []visitInfo, priv mysql.PrivilegeType, privName string, tbl *ast.TableName) []visitInfo {
+		db := tbl.Schema.L
+		if db == "" {
+			return visitInfos // CTE
+		}
+		if db == "*" {
+			db = ""
+		}
+		var err error
+		if vars.User != nil {
+			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(privName, vars.User.AuthUsername, vars.User.AuthHostname, tbl.Name.L)
+		}
+		return appendVisitInfo(visitInfos, priv, db, tbl.Name.L, "", err)
+	}
+	var visitInfos, forShareLockVisitInfo []visitInfo
+	for _, tbl := range bindinfo.CollectTableNames(stmt) {
+		visitInfos = addTable(visitInfos, mysql.SelectPriv, "SELECT", tbl)
+	}
+	for _, tbl := range writeTables {
+		for _, priv := range writePrivs {
+			visitInfos = addTable(visitInfos, priv, strings.ToUpper(priv.String()), tbl)
+		}
+	}
+	collector := &selectStmtCollector{}
+	ast.Walk(stmt, collector)
+	for _, sel := range collector.stmts {
+		if sel.SelectIntoOpt != nil {
+			visitInfos = appendVisitInfo(visitInfos, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
+		}
+		if sel.LockInfo == nil || sel.LockInfo.LockType == ast.SelectLockNone {
+			continue
+		}
+		for _, tbl := range findTargetTables(sel.From, sel.LockInfo.Tables) {
+			const lockPrivs = mysql.DeletePriv | mysql.UpdatePriv | mysql.LockTablesPriv
+			if sel.LockInfo.IsForShare() {
+				forShareLockVisitInfo = addTable(forShareLockVisitInfo, lockPrivs, "SELECT with locking clause", tbl)
+			} else {
+				visitInfos = addTable(visitInfos, lockPrivs, "SELECT with locking clause", tbl)
+			}
+		}
+	}
+	return CheckPrivilege(vars.ActiveRoles, pm, effectiveVisitInfos(vars, visitInfos, forShareLockVisitInfo))
+}
+
+// selectStmtCollector collects all SELECT statements, including the nested ones.
+type selectStmtCollector struct {
+	stmts []*ast.SelectStmt
+}
+
+// Enter implements InPlaceVisitor interface.
+func (c *selectStmtCollector) Enter(in ast.Node) (skipChildren bool) {
+	if sel, ok := in.(*ast.SelectStmt); ok {
+		c.stmts = append(c.stmts, sel)
+	}
+	return false
+}
+
+// Leave implements InPlaceVisitor interface.
+func (*selectStmtCollector) Leave(ast.Node) bool {
+	return true
+}
+
+// findTargetTables returns the tables in from that are locked or written. It returns all tables if there are
+// no explicit targets. It only uses the names in the statement, because the tables of a cross-db binding
+// can't be resolved. If several tables match a target, it returns all of them.
+func findTargetTables(from *ast.TableRefsClause, targets []*ast.TableName) []*ast.TableName {
+	if from == nil {
+		return nil
+	}
+	if len(targets) == 0 {
+		return ExtractTableList(resolve.NewNodeW(from), false)
+	}
+	sources := collectTableSources(from.TableRefs, nil)
+	tables := make([]*ast.TableName, 0, len(targets))
+	for _, target := range targets {
+		known := false
+		for _, source := range sources {
+			tbl, isTable := source.Source.(*ast.TableName)
+			alias := source.AsName.L
+			// The stored statement can have a database name before an alias, and DELETE also finds the alias `db.t` for db.t.
+			matched := alias != "" && (alias == target.Name.L || alias == target.Schema.L+"."+target.Name.L)
+			// A locking read can use the name of a table that has an alias.
+			matched = matched || isTable && tbl.Name.L == target.Name.L && (target.Schema.L == "" || target.Schema.L == tbl.Schema.L)
+			if !matched {
+				continue
+			}
+			known = isTable
+			if !isTable {
+				break
+			}
+			tables = append(tables, tbl)
+		}
+		if !known {
+			// Don't skip the check if the target is unknown or a derived table.
+			return bindinfo.CollectTableNames(from)
+		}
+	}
+	return tables
+}
+
+// collectTableSources collects the tables and derived tables that are joined in node.
+func collectTableSources(node ast.ResultSetNode, sources []*ast.TableSource) []*ast.TableSource {
+	switch x := node.(type) {
+	case *ast.Join:
+		sources = collectTableSources(x.Left, sources)
+		sources = collectTableSources(x.Right, sources)
+	case *ast.TableSource:
+		sources = append(sources, x)
+	}
+	return sources
+}
+
 // checkExplorePrivileges builds only the logical plan in the caller's session.
 // Leaving TargetPlan unset keeps EXPLAIN ANALYZE from executing an extra plan.
 func (e *Explain) checkExplorePrivileges(stmt ast.StmtNode, db string) error {
@@ -6636,6 +6783,9 @@ func (e *Explain) checkExplorePrivileges(stmt ast.StmtNode, db string) error {
 		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("EXPLAIN EXPLORE")
 	}
 	vars := sctx.GetSessionVars()
+	if db == "*" {
+		return checkCrossDBBindingPrivileges(vars, pm, stmt)
+	}
 	savedDB := vars.CurrentDB
 	defer func() { vars.CurrentDB = savedDB }()
 	vars.CurrentDB = db

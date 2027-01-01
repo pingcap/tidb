@@ -185,6 +185,161 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	root.MustExec("grant select (a) on test.t to explorer")
 	denied(query)
 
+	// A cross-db binding can match any database, so it requires the global privilege.
+	root.MustExec("create global binding using select /*+ use_index(t, a) */ a from *.t where b=1")
+	root.MustExec("create global binding using update /*+ use_index(t, a) */ *.t set b=2 where a=1")
+	var selectDigest, updateDigest string
+	for _, row := range root.MustQuery("show global bindings").Rows() {
+		if sql := row[0].(string); strings.HasPrefix(sql, "select") && strings.Contains(sql, "`*`") {
+			selectDigest = row[9].(string)
+		} else if strings.HasPrefix(sql, "update") {
+			updateDigest = row[9].(string)
+		}
+	}
+	root.MustExec("grant all on test.* to explorer")
+	denied("'" + selectDigest + "'")
+	root.MustExec("revoke all on test.* from explorer")
+	root.MustExec("grant select on *.* to reader")
+	tk.MustExec("set role reader")
+	denied("'" + updateDigest + "'")
+	for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+		for _, digest := range []string{selectDigest, updateDigest} {
+			rows := root.MustQuery(prefix + "'" + digest + "'").Rows()
+			require.Len(t, rows, 1)
+			require.Contains(t, rows[0][1], "`*`.`t` `a`")
+		}
+		require.Len(t, tk.MustQuery(prefix+"'"+selectDigest+"'").Rows(), 1)
+	}
+
+	// INTO OUTFILE and locking reads require more than SELECT, like for the other bindings.
+	digests := make(map[string]struct{})
+	for _, row := range root.MustQuery("show global bindings").Rows() {
+		digests[row[9].(string)] = struct{}{}
+	}
+	createBinding := func(stmt string) string {
+		root.MustExec("create global binding using " + stmt)
+		for _, row := range root.MustQuery("show global bindings").Rows() {
+			digest := row[9].(string)
+			if _, ok := digests[digest]; !ok {
+				digests[digest] = struct{}{}
+				return "'" + digest + "'"
+			}
+		}
+		require.FailNow(t, "no new binding", stmt)
+		return ""
+	}
+	allowed := func(target string) {
+		t.Helper()
+		for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+			require.Len(t, tk.MustQuery(prefix+target).Rows(), 1)
+		}
+	}
+	intoDigest := createBinding("select /*+ use_index(t, a) */ a from *.t where b=1" + into)
+	for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+		err := tk.QueryToErr(prefix + intoDigest)
+		require.Truef(t, plannererrors.ErrSpecificAccessDenied.Equal(err), "%s: %v", prefix, err)
+	}
+	root.MustExec("grant file on *.* to reader")
+	allowed(intoDigest)
+	require.NoFileExists(t, outfile)
+	root.MustExec("revoke file on *.* from reader")
+
+	root.MustExec("use test")
+	lockDigests := []string{
+		createBinding("select /*+ use_index(t, a) */ a from *.t where b=1 for update"),
+		createBinding("select /*+ use_index(x, a) */ x.a from *.t x, test.t2 where x.b=1 for update of x"),
+		createBinding("select /*+ use_index(t, a) */ a from *.t where b in (select a from *.t2 for update)"),
+	}
+	lockT2Digest := createBinding("select /*+ use_index(t, a) */ t.a from *.t, test.t2 where t.b=1 for update of t2")
+	shareDigest := createBinding("select /*+ use_index(t, a) */ a from *.t where b=1 for share")
+	// The privilege on one database is not enough for the wildcard.
+	root.MustExec("grant update on test.* to reader")
+	for _, digest := range lockDigests {
+		denied(digest)
+	}
+	allowed(lockT2Digest)
+	root.MustExec("revoke update on test.* from reader")
+	denied(lockT2Digest)
+	// FOR SHARE only requires the privilege if it is promoted to FOR UPDATE.
+	allowed(shareDigest)
+	tk.MustExec("set tidb_enable_shared_lock_promotion = on")
+	denied(shareDigest)
+	for _, priv := range []string{"update", "delete", "lock tables"} {
+		root.MustExec("grant " + priv + " on *.* to reader")
+		for _, digest := range append(lockDigests, lockT2Digest, shareDigest) {
+			allowed(digest)
+		}
+		root.MustExec("revoke " + priv + " on *.* from reader")
+	}
+	tk.MustExec("set tidb_enable_shared_lock_promotion = off")
+
+	// A CTE can't be locked, but the tables in its query and the tables with the same name outside its scope can.
+	allowed(createBinding("with c as (select a from *.t) select a from c for update"))
+	allowed(createBinding("with c as (select a from *.t) select x.a from c x, test.t2 for update of x"))
+	denied(createBinding("with c as (select a from *.t for update) select a from c"))
+	denied(createBinding("with c as (select a from *.t) select c.a from c, test.t2 for update"))
+	denied(createBinding("select x.a from (with t2 as (select a from *.t) select a from t2) x, t2 for update"))
+
+	// The write privileges are only required on the written tables.
+	insertDigest := createBinding("insert into test.t2 select a from *.t")
+	replaceDigest := createBinding("replace into test.t2 select a from *.t")
+	onDupDigest := createBinding("insert into test.t2 select a from *.t on duplicate key update a = 1")
+	updateT2Digests := []string{
+		createBinding("update test.t2, *.t set t2.a = 1 where t2.a = t.a"),
+		createBinding("update test.t2 x, *.t set x.a = 1 where x.a = t.a"),
+		createBinding("with c as (select a from *.t) update test.t2, c set t2.a = 1 where t2.a = c.a"),
+	}
+	deleteDigests := []string{
+		createBinding("delete test.t2 from test.t2, *.t where t2.a = t.a"),
+		createBinding("delete x from test.t2 x, *.t where x.a = t.a"),
+		createBinding("delete test.t2 from test.t2, *.t2 where test.t2.a = 1"),
+		createBinding("delete test.t2 from test.t2, *.t as `*.t2` where t2.a = `*.t2`.a"),
+	}
+	checkWrite := func(privs string, allowedDigests ...string) {
+		if privs != "" {
+			root.MustExec("grant " + privs + " on test.t2 to reader")
+		}
+		for _, digest := range slices.Concat([]string{insertDigest, replaceDigest, onDupDigest}, updateT2Digests, deleteDigests) {
+			if slices.Contains(allowedDigests, digest) {
+				allowed(digest)
+			} else {
+				denied(digest)
+			}
+		}
+		if privs != "" {
+			root.MustExec("revoke " + privs + " on test.t2 from reader")
+		}
+	}
+	checkWrite("")
+	checkWrite("insert", insertDigest)
+	checkWrite("insert, delete", append(deleteDigests, insertDigest, replaceDigest)...)
+	checkWrite("insert, update", append(updateT2Digests, insertDigest, onDupDigest)...)
+	// The written table can be the wildcard, or it is unknown which table has the column.
+	root.MustExec("grant insert, update, delete on test.* to reader")
+	for _, stmt := range []string{
+		"insert into *.t (a) select a from test.t2",
+		"update test.t2, *.t set t.b = 1 where t2.a = t.a",
+		"update test.t2, *.t set b = 1 where t2.a = t.a",
+		"delete `*`.t from test.t2, *.t where t2.a = t.a",
+		"delete t from test.t2, *.t where t2.a = t.a",
+		"delete x from test.t2, *.t x where t2.a = x.a",
+		"delete from *.t where a = 1",
+		// An alias must not hide the written or locked table.
+		"update *.t, test.t2 as `*.t` set t.b = 1 where t.a = `*.t`.a",
+		"update test.t, *.t set test.t.b = 1 where test.t.a = 1",
+		"update (select a from *.t) t, test.t set t.b = 1",
+		"delete `*`.t from *.t, test.t2 as `*.t` where t.a = `*.t`.a",
+		"delete test.t from test.t, *.t2 as `test.t`",
+		"select t.a from *.t, test.t2 as `*.t` for update of `*`.t",
+		"select x.a from *.t2 as y, test.t as x, test.t2 as t2 for update of y, x",
+		"select x.a from *.t2 as y, test.t as t2, test.t as x for update of `*`.t2",
+	} {
+		denied(createBinding(stmt))
+	}
+	root.MustExec("revoke insert, update, delete on test.* from reader")
+	root.MustExec("revoke select on *.* from reader")
+	tk.MustExec("set role none")
+
 	root.MustExec("grant create temporary tables on test.* to explorer")
 	tk.MustExec("create temporary table test.t (a int, b int)")
 	tk.MustQuery(query).Check(testkit.Rows())

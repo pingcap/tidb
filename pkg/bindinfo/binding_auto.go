@@ -65,6 +65,7 @@ type BindingPlanInfo struct {
 }
 
 // ExplorePrivilegeChecker checks a target statement in the caller's session.
+// The db is '*' if the statement comes from a cross-db binding.
 type ExplorePrivilegeChecker func(stmt ast.StmtNode, db string) error
 
 // BindingPlanEvolution represents a series of APIs that help manage bindings automatically.
@@ -180,6 +181,9 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, sqlOrDigest
 			stmt, err := parser.New().ParseOneStmt(b.BindSQL, b.Charset, b.Collation)
 			if err != nil {
 				return err
+			}
+			if isCrossDBBinding(stmt) {
+				return check(stmt, "*") // use '*' for cross-db bindings
 			}
 			return check(stmt, b.Db)
 		}
