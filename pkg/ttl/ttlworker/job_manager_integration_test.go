@@ -953,6 +953,17 @@ func TestTTLIndexScanPlannerContracts(t *testing.T) {
 			expectedIndex: "idx_ttl",
 		},
 		{
+			// The index orders state by ordinal, so 'z' comes before 'a'. A cursor
+			// formatted as the name ('z') would never reach the 'a' row.
+			name: "ENUM declared index column with ordinal order different from name order",
+			definition: `(id bigint primary key clustered, expired_at datetime not null, state enum('z', 'a') not null,
+				index idx_ttl(expired_at, state))`,
+			values: `(1, '2024-01-01 00:00:00', 'z'),
+				(2, '2024-01-01 00:00:00', 'a'),
+				(3, '2024-01-02 00:00:00', 'a')`,
+			expectedIndex: "idx_ttl",
+		},
+		{
 			name: "binary string common handle suffix",
 			definition: `(name varchar(16) binary not null, seq bigint not null, expired_at datetime not null,
 				primary key(name, seq) clustered, index idx_ttl(expired_at))`,

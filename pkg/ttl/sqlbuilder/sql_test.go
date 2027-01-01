@@ -1129,3 +1129,43 @@ func TestIndexScanQueryGenerator(t *testing.T) {
 	require.Empty(t, sql)
 	require.True(t, g.IsExhausted())
 }
+
+func TestIndexScanQueryGeneratorEnumCursor(t *testing.T) {
+	idCol := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("id"), FieldType: *types.NewFieldType(mysql.TypeInt24)}
+	timeCol := &model.ColumnInfo{ID: 2, Name: ast.NewCIStr("created_time"), FieldType: *types.NewFieldType(mysql.TypeDatetime)}
+	enumCol := &model.ColumnInfo{ID: 3, Name: ast.NewCIStr("e"), FieldType: *types.NewFieldType(mysql.TypeEnum)}
+	enumCol.SetFlag(mysql.NotNullFlag)
+	// The index orders e by ordinal, so 'z' (1) sorts before 'a' (2).
+	enumCol.SetElems([]string{"z", "a"})
+	tbl := &cache.PhysicalTable{
+		Schema: ast.NewCIStr("test"),
+		TableInfo: &model.TableInfo{
+			Name:    ast.NewCIStr("t1"),
+			Columns: []*model.ColumnInfo{idCol, timeCol, enumCol},
+		},
+		KeyColumns: []*model.ColumnInfo{idCol},
+		TimeColumn: timeCol,
+	}
+	index := &model.IndexInfo{
+		Name:   ast.NewCIStr("uidx_created_e"),
+		State:  model.StatePublic,
+		Unique: true,
+		Columns: []*model.IndexColumn{
+			{Name: timeCol.Name, Offset: 1, Length: types.UnspecifiedLength},
+			{Name: enumCol.Name, Offset: 2, Length: types.UnspecifiedLength},
+		},
+	}
+
+	expire := time.UnixMilli(0).In(time.UTC)
+	g, err := sqlbuilder.NewIndexScanQueryGenerator(tbl, expire, nil, nil, index)
+	require.NoError(t, err)
+	_, err = g.NextSQL(nil, 1)
+	require.NoError(t, err)
+
+	ts := types.NewTimeDatum(types.NewTime(types.FromGoTime(time.UnixMilli(0).In(time.UTC)), mysql.TypeDatetime, 0))
+	rows := [][]types.Datum{{ts, types.NewMysqlEnumDatum(types.Enum{Name: "z", Value: 1}), types.NewIntDatum(1)}}
+	sql, err := g.NextSQL(rows, 1)
+	require.NoError(t, err)
+	// Compare by ordinal: `e > 'z'` would never match 'a', which sorts after 'z' in the index.
+	require.Equal(t, "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `e`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created_e`) WHERE `created_time` = '1970-01-01 00:00:00' AND `e` > 1 AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `e` ASC LIMIT 1", sql)
+}
