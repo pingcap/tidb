@@ -1050,19 +1050,25 @@ func getPlanCostVer24PhysicalApply(pp base.PhysicalPlan, taskType property.TaskT
 	// nothing for the few rows of one execution.
 	requestCost := costusage.ZeroCostVer2
 	if readers := readersPerExecution(p.Children()[1]); readers > 0 && buildRows > 0 {
-		concurrency := float64(p.SCtx().GetSessionVars().IndexLookupConcurrency())
+		// The executions run one after another unless the Apply is parallel.
+		concurrency := 1.0
 		if p.SCtx().GetSessionVars().EnableParallelApply {
-			concurrency *= float64(p.SCtx().GetSessionVars().ExecutorConcurrency)
+			concurrency = max(float64(p.SCtx().GetSessionVars().ExecutorConcurrency), 1)
 		}
-		// One request weighs what the double read of an index lookup charges for one task.
 		requestCost = costusage.DivCostVer2(
-			doubleReadCostVer2(option, buildRows*readers, getTaskRequestFactorVer2(p, taskType)), max(concurrency, 1))
+			doubleReadCostVer2(option, buildRows*readers*applyRequestWeight, getTaskRequestFactorVer2(p, taskType)), concurrency)
 	}
 
 	p.PlanCostVer2 = costusage.SumCostVer2(buildChildCost, buildFilterCost, probeCost, probeFilterCost, requestCost)
 	p.PlanCostInit = true
 	return p.PlanCostVer2, nil
 }
+
+// applyRequestWeight is the share of the request factor that one request of an Apply execution
+// costs. The request factor prices a whole lookup task; a request that reads a handful of rows took
+// 0.15 to 0.5 ms in measurements against a local TiKV, where plans ran at about 260K cost units per
+// millisecond, which puts one request near 120K units.
+const applyRequestWeight = 0.02
 
 // readersPerExecution counts the requests that one execution of the inner side of an Apply sends at
 // least: one for each reader, two for an index lookup. It does not count the build side of a hash join
