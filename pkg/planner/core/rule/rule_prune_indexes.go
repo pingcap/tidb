@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/types"
 )
 
 const (
@@ -49,6 +50,7 @@ type indexWithScore struct {
 	interestingCount     int     // Total number of interesting columns covered (handle-prefix columns included)
 	consecutiveColumnIDs []int64 // IDs of consecutive columns from the start of the effective key
 	coveredColumnIDs     []int64 // IDs of all covered interesting columns in key order; consecutive ones come first
+	includedColumnIDs    []int64 // Sorted IDs of interesting included columns; see interestingIncludedColumnIDs
 	// coversNonDiscounted is true when the index covers at least one interesting column
 	// outside the equality-bound leading handle prefix. When it is false the index's only
 	// access is the handle prefix, which the clustered table path already serves directly,
@@ -414,15 +416,23 @@ func buildCoveredSetKey(info indexWithScore) string {
 }
 
 // interestingIncludedColumnIDs returns the sorted IDs of the interesting columns that are included
-// columns of the index, but not covered by its key.
-func interestingIncludedColumnIDs(info indexWithScore, req columnRequirements) []int64 {
-	if info.path.Index == nil {
+// columns of the index, but whose complete value is not in its key.
+func interestingIncludedColumnIDs(ds *logicalop.DataSource, path *util.AccessPath, req columnRequirements) []int64 {
+	if len(path.IncludeCols) == 0 {
 		return nil
 	}
+	handleCols, handleLens := ds.HandleColsToAppend(path, path.FullIdxCols)
+	inKey := func(cols []*expression.Column, lens []int, id int64) bool {
+		for i, col := range cols {
+			if col != nil && col.ID == id && lens[i] == types.UnspecifiedLength {
+				return true
+			}
+		}
+		return false
+	}
 	var ids []int64
-	cols, _ := info.path.CoveringCols()
-	for _, col := range cols[min(len(cols), len(info.path.FullIdxCols)):] {
-		if col == nil || slices.Contains(info.coveredColumnIDs, col.ID) {
+	for _, col := range path.IncludeCols {
+		if col == nil || inKey(path.FullIdxCols, path.FullIdxColLens, col.ID) || inKey(handleCols, handleLens, col.ID) {
 			continue
 		}
 		if _, ok := req.interestingColIDs[col.ID]; ok {
@@ -501,7 +511,7 @@ func scoreIndexPath(
 	req columnRequirements,
 	tableColumns []*model.ColumnInfo,
 ) indexWithScore {
-	score := indexWithScore{path: path}
+	score := indexWithScore{path: path, includedColumnIDs: interestingIncludedColumnIDs(ds, path, req)}
 
 	if path.Index != nil && path.Index.ConditionExprString != "" {
 		for _, col := range path.Index.AffectColumn {
@@ -582,7 +592,8 @@ type scoredIndex struct {
 	isSingleScan     bool
 	totalConsecutive int
 	// droppable marks an index whose only covered access is the equality-bound leading
-	// handle prefix (coversNonDiscounted is false) and that is not a covering scan. The
+	// handle prefix (coversNonDiscounted is false), that is not a covering scan, and that
+	// has no included column that could filter its entries before the table lookup. The
 	// clustered table path serves the same rows, so such an index is redundant and is
 	// skipped during selection.
 	droppable bool
@@ -615,9 +626,9 @@ func scoreAndSort(indexes []indexWithScore, req columnRequirements) []scoredInde
 		coveredKey := ""
 		if len(candidate.consecutiveColumnIDs) > 0 {
 			coveredKey = buildCoveredSetKey(candidate)
-			if included := interestingIncludedColumnIDs(candidate, req); len(included) > 0 {
+			if len(candidate.includedColumnIDs) > 0 {
 				// Its included columns can filter the entries, which an index without them cannot do.
-				coveredKey += "/" + buildOrderingKey(included)
+				coveredKey += "/" + buildOrderingKey(candidate.includedColumnIDs)
 			}
 		}
 		scored = append(scored, scoredIndex{
@@ -627,7 +638,7 @@ func scoreAndSort(indexes []indexWithScore, req columnRequirements) []scoredInde
 			includeColumns:   includeCols,
 			isSingleScan:     candidate.path.IsSingleScan,
 			totalConsecutive: len(candidate.consecutiveColumnIDs),
-			droppable:        !candidate.coversNonDiscounted && !candidate.path.IsSingleScan,
+			droppable:        !candidate.coversNonDiscounted && !candidate.path.IsSingleScan && len(candidate.includedColumnIDs) == 0,
 			coveredKey:       coveredKey,
 		})
 	}

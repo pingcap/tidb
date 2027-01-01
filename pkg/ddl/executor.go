@@ -6216,7 +6216,7 @@ func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 			Unique:                  unique,
 			IndexName:               indexName,
 			IndexPartSpecifications: bctx.resolvePreRenameIndexParts(indexPartSpecifications),
-			IndexOption:             indexOption,
+			IndexOption:             bctx.resolvePreRenameIncludeColumns(indexOption),
 			HiddenCols:              hiddenCols,
 			Global:                  global,
 			AutoPreSplit:            autoPreSplit,

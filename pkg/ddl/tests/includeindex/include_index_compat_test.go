@@ -564,3 +564,123 @@ func TestPruneIndexesKeepsNarrowInclude(t *testing.T) {
 	plan = fmt.Sprint(tk.MustQuery("explain select * from t where a = 1 and c = '77'").Rows())
 	require.Contains(t, plan, "index:wide")
 }
+
+// Tables that were created by old versions have the collation key of a string in the handle, but no
+// original value next to it.
+func TestIncludeIndexOnCommonHandleVersion0(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("create table t (id varchar(10) collate utf8mb4_general_ci primary key clustered, a int, b int, c int, index i(a) include (b), unique index u(a) include (b))")
+	getTable(t, tk, "t").Meta().CommonHandleVersion = 0
+	tk.MustExec("insert into t values ('Ab', 1, 2, 3), ('cD', 2, 3, 4)")
+	for _, idx := range []string{"i", "u"} {
+		tk.MustQuery("select * from t use index(" + idx + ") where a > 0 order by a").Check(testkit.Rows("Ab 1 2 3", "cD 2 3 4"))
+		tk.MustQuery("select id, b from t use index(" + idx + ") where a > 0 order by a").Check(testkit.Rows("Ab 2", "cD 3"))
+		tk.MustQuery("select * from t use index(" + idx + ") where a > 0 and b = 3").Check(testkit.Rows("cD 2 3 4"))
+	}
+	tk.MustExec("update t set b = 5 where a = 1")
+	for _, fast := range []string{"on", "off"} {
+		tk.MustExec("set tidb_enable_fast_table_check = " + fast)
+		tk.MustExec("admin check table t")
+	}
+}
+
+func TestIncludeColumnWithEqualExpression(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("create table t (id int primary key, a int, c int, g1 int as (a + 1) virtual, g2 int as (a + 1) virtual, index i(c) include (g1))")
+	tk.MustExec("insert into t (id, a, c) values (1, 1, 1), (2, 2, 1)")
+	tk.MustQuery("select * from t use index(i) where c = 1 and g2 = 3").Check(testkit.Rows("2 2 1 3 3"))
+	tk.MustQuery("select id, g2 from t use index(i) where c = 1 and g2 = 3").Check(testkit.Rows("2 3"))
+	tk.MustQuery("select * from t use index(i) where c = 1 and g1 = 3 and g2 = 3").Check(testkit.Rows("2 2 1 3 3"))
+}
+
+func TestAddIncludeIndexWithNewColumn(t *testing.T) {
+	tk, store := newKit(t)
+	tkw := testkit.NewTestKit(t, store)
+	tkw.MustExec("use test")
+	create := func() {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, a int, b int)")
+		tk.MustExec("insert into t values (1, 1, 1)")
+	}
+	next, writes := 1, 0
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type != model.ActionMultiSchemaChange || job.IsDone() || job.IsSynced() {
+			return
+		}
+		next++
+		writes++
+		tkw.MustExec(fmt.Sprintf("insert into t (id, a) values (%d, %d)", next, next))
+		tkw.MustExec("update t set a = a + 1 where id = 1")
+	})
+
+	// The value of a virtual column is not available to concurrent writes until it is public.
+	create()
+	tk.MustExec("alter table t add column g int as (a + 1) virtual, add index i(id) include (*)")
+	require.NotZero(t, writes)
+	tk.MustExec("admin check table t")
+	tk.MustQuery("select count(*) from t use index(i) where id > 0 and g = a + 1").Check(testkit.Rows(fmt.Sprint(next)))
+	create()
+	next = 1
+	require.ErrorContains(t, tk.ExecToErr("alter table t add column g int as (a + 1) virtual, add index i(id) include (g)"), "dependent generated column")
+
+	// Other new columns can be included.
+	for _, include := range []string{"c", "*"} {
+		create()
+		next = 1
+		tk.MustExec("alter table t add column c int default 7, add index i(a) include (" + include + ")")
+		tk.MustExec("admin check table t")
+		requireIndexOnly(tk, t, "t", "i", "a, c", "a > 0")
+	}
+	// The names are bound like those of the key columns.
+	create()
+	next = 1
+	tk.MustExec("alter table t rename column b to c, add index i(a) include (c)")
+	tk.MustExec("admin check table t")
+	requireIndexOnly(tk, t, "t", "i", "a, c", "a > 0")
+}
+
+func TestMutationCheckerWhileChangingType(t *testing.T) {
+	tk, store := newKit(t)
+	tkw := testkit.NewTestKit(t, store)
+	tkw.MustExec("use test")
+	tkw.MustExec("set tidb_enable_mutation_checker = on")
+	next, useChangingType := 1, 0
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type != model.ActionModifyColumn || job.IsDone() || job.IsSynced() {
+			return
+		}
+		for _, idx := range getTable(t, tkw, "t").Meta().Indices {
+			if idx.Columns[0].UseChangingType {
+				useChangingType++
+			}
+		}
+		next++
+		tkw.MustExec(fmt.Sprintf("insert into t values (%d, 'Ab', 1)", next))
+		tkw.MustExec("update t set b = b + 1 where id = 1")
+	})
+	// The first change rewrites the column, the second one only the indexes.
+	for _, c := range []struct{ from, to string }{
+		{"varchar(10) collate utf8mb4_general_ci", "varchar(10) collate utf8mb4_bin"},
+		{"varchar(10) collate utf8mb4_bin", "char(10) collate utf8mb4_bin"},
+	} {
+		next = 1
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, a " + c.from + ", b int, index i(a) include (b), index p(a(1)) include (b))")
+		tk.MustExec("insert into t values (1, 'xY', 1)")
+		tk.MustExec("alter table t modify a " + c.to)
+		require.Greater(t, next, 1)
+		tk.MustExec("admin check table t")
+	}
+	require.NotZero(t, useChangingType)
+}
+
+// The skyline pruning must not remove an index of which only an included column filters entries.
+func TestSkylinePruningComparesIncludedFilters(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("set tidb_opt_index_prune_threshold = -1")
+	tk.MustExec("create table t (id int primary key, a int, b int, c int, d varchar(200), index ix(a) include (b), index iy(a, c))")
+	tk.MustExec("insert into t with recursive s as (select 1 n union all select n + 1 from s where n < 900) select n, n % 2, n, 1, repeat('d', 200) from s")
+	tk.MustExec("analyze table t all columns")
+	plan := fmt.Sprint(tk.MustQuery("explain select d from t where a = 1 and b = 77 and abs(c) = 1").Rows())
+	require.Contains(t, plan, "index:ix(")
+}

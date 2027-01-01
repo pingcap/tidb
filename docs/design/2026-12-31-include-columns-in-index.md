@@ -145,7 +145,7 @@ If `ADD COLUMN` is cancelled, the column is removed from the indexes again when 
 
 During these steps an `UPDATE` also reads the column that is not public yet, and can read it from the index.
 
-Virtual generated columns are not appended, because their value is not a constant default. They can be included when the index is created.
+Virtual generated columns are not appended, because their value is not a constant default. They can be included when the index is created, but not by the statement that adds the column: concurrent writes do not compute the column until it is public. In that statement `INCLUDE (*)` skips the column, and naming it in `INCLUDE` is an error, as for key columns.
 
 **DROP COLUMN** only changes metadata for `INCLUDE (*)` indexes. The column is removed from the index at the step write only → delete only. Its values stay in existing entries and are ignored, because column IDs are not reused. This is what already happens in table rows. A column that is listed explicitly in `INCLUDE (...)` cannot be dropped before the index, like a column of a composite index.
 
@@ -174,7 +174,7 @@ For a non-unique index, overwriting an entry in place does not add a pessimistic
 - The coprocessor request lists the columns in the order: key columns, included columns, handle, partition ID. This is the order that TiKV expects, because it finds the handle at the end.
 - The cost model uses the size of the entry, including the columns that the query does not request, because TiKV reads the complete entry from disk. An index with few included columns is therefore preferred to `INCLUDE (*)` if both cover the query.
 - The merge of uncommitted changes (`UnionScan`), index join, index merge, prepared plan cache and cached tables use the same decoding function and need no special rule.
-- `ADMIN CHECK TABLE` and the check of mutations before commit compare the included columns with the row. `ADMIN RECOVER INDEX` and `ADMIN CLEANUP INDEX` support the new indexes.
+- `ADMIN CHECK TABLE` and the check of mutations before commit compare the included columns with the row. `ADMIN RECOVER INDEX` and `ADMIN CLEANUP INDEX` support the new indexes. `ADMIN CHECK TABLE` reads the key columns from the value of the entry, as it already does for every index whose value has restored data, so it does not find an entry whose key differs from its value. The check of mutations compares the key itself.
 
 ### Compatibility
 

@@ -322,6 +322,11 @@ func (p *multiSchemaPlanner) bindReferences() {
 			if c.Option != nil && c.Option.Condition != nil {
 				p.readExpr(n, c.Option.Condition)
 			}
+			if c.Option != nil && c.Option.Include != nil {
+				for _, name := range c.Option.Include.Columns {
+					p.readColumn(n, name)
+				}
+			}
 		case ast.AlterTableAddColumns, ast.AlterTableChangeColumn, ast.AlterTableModifyColumn:
 			if len(n.writes) == 0 {
 				continue
@@ -786,6 +791,20 @@ func (b *multiSchemaBuildCtx) resolvePreRenameIndexParts(parts []*ast.IndexPartS
 		out[i] = &cp
 	}
 	return out
+}
+
+func (b *multiSchemaBuildCtx) resolvePreRenameIncludeColumns(opt *ast.IndexOption) *ast.IndexOption {
+	if b == nil || len(b.planner.edges) == 0 || opt == nil || opt.Include == nil {
+		return opt
+	}
+	include := *opt.Include
+	include.Columns = make([]ast.CIStr, len(opt.Include.Columns))
+	for i, name := range opt.Include.Columns {
+		include.Columns[i] = b.resolvePreRenameColumn(&ast.ColumnName{Name: name}).Name
+	}
+	cp := *opt
+	cp.Include = &include
+	return &cp
 }
 
 func (e *executor) submitOrCollect(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, w *JobWrapper) error {

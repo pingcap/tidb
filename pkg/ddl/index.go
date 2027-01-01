@@ -330,8 +330,9 @@ func canIncludeAllCover(col *model.ColumnInfo) bool {
 	if col.Hidden || col.ChangeStateInfo != nil || !isIncludableColumnType(col) {
 		return false
 	}
-	// An earlier ADD COLUMN sub-job of a multi-schema change stops at write reorganization.
-	return col.State == model.StatePublic || col.State == model.StateWriteReorganization
+	// An earlier ADD COLUMN sub-job of a multi-schema change stops at write reorganization. Until it
+	// is public, concurrent writes do not evaluate a virtual column, so they cannot store its value.
+	return col.State == model.StatePublic || (col.State == model.StateWriteReorganization && !col.IsVirtualGenerated())
 }
 
 // CheckPKOnGeneratedColumn checks the specification of PK is valid.

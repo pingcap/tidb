@@ -403,9 +403,11 @@ func (p *PhysicalIndexScan) SetIncludeCols(ds *logicalop.DataSource, path *util.
 		return
 	}
 	// The other columns are read from the table.
+	// The coverage check accepts a virtual column with the same expression as an included one.
+	evalCtx := ds.SCtx().GetExprCtx().GetEvalCtx()
 	usedCols := expression.ExtractColumnsFromExpressions(indexFilters, nil)
 	for _, col := range path.IncludeCols {
-		if slices.ContainsFunc(usedCols, func(c *expression.Column) bool { return c.EqualColumn(col) }) {
+		if slices.ContainsFunc(usedCols, func(c *expression.Column) bool { return c.EqualByExprAndID(evalCtx, col) }) {
 			p.IncludeCols = append(p.IncludeCols, col)
 		}
 	}
@@ -427,10 +429,11 @@ func (p *PhysicalIndexScan) HandleOffset() int {
 
 // HandleColOffset returns the offset in the schema from which to read the i-th handle column.
 // The entry of an index with included columns only has the collation key of a string in the
-// handle, so read the original string that is stored next to it.
+// handle, so read the original string that is stored next to it. This does not apply to
+// CommonHandleVersion 0, for which the executor builds the handle from the collation key.
 func (p *PhysicalIndexScan) HandleColOffset(i int) int {
 	offset := p.HandleOffset() + i
-	if !p.Index.HasIncludeColumns() || !p.NeedCommonHandle || offset >= p.Schema().Len() {
+	if !p.Index.HasIncludeColumns() || !p.NeedCommonHandle || p.Table.CommonHandleVersion == 0 || offset >= p.Schema().Len() {
 		return offset
 	}
 	col := p.Schema().Columns[offset]
