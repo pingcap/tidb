@@ -30,6 +30,20 @@ func BenchmarkMemUsed(b *testing.B) {
 	}
 }
 
+func BenchmarkReadMemStats(b *testing.B) {
+	ForceReadMemStats()
+	b.ResetTimer()
+	for range b.N {
+		_ = ReadMemStats()
+	}
+}
+
+func BenchmarkForceReadMemStats(b *testing.B) {
+	for range b.N {
+		_ = ForceReadMemStats()
+	}
+}
+
 func BenchmarkConsume(b *testing.B) {
 	tracker := NewTracker(1, -1)
 	b.RunParallel(func(pb *testing.PB) {
