@@ -86,6 +86,7 @@ type mscEdge struct {
 }
 
 type multiSchemaPlanner struct {
+	schema                    string
 	origTable, projectedTable *model.TableInfo
 	objects                   map[mscObjKey]*mscObjEntry
 	origNames, finalNames     map[mscNameSlot]mscObjKey
@@ -94,8 +95,9 @@ type multiSchemaPlanner struct {
 	nextNewID                 int64
 }
 
-func newMultiSchemaPlanner(t *model.TableInfo) *multiSchemaPlanner {
+func newMultiSchemaPlanner(schema string, t *model.TableInfo) *multiSchemaPlanner {
 	p := &multiSchemaPlanner{
+		schema:         schema,
 		origTable:      t,
 		projectedTable: t.Clone(),
 		objects:        make(map[mscObjKey]*mscObjEntry),
@@ -227,6 +229,9 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 	})
 	for _, fk := range t.ForeignKeys {
 		p.projectForeignKeyColumns(fk.Cols)
+		if fk.RefSchema.L == p.schema && fk.RefTable.L == t.Name.L {
+			p.projectForeignKeyColumns(fk.RefCols)
+		}
 	}
 }
 
@@ -309,6 +314,15 @@ func (p *multiSchemaPlanner) bindReferences() {
 					continue
 				}
 				p.add(n, mscObjIndex, ast.NewCIStr(c.Name))
+			case ast.ConstraintForeignKey:
+				if c.Refer != nil && c.Refer.Table != nil && c.Refer.Table.Name.L == p.origTable.Name.L &&
+					(c.Refer.Table.Schema.L == "" || c.Refer.Table.Schema.L == p.schema) {
+					for _, part := range c.Refer.IndexPartSpecifications {
+						if part.Column != nil {
+							p.readColumn(n, part.Column.Name)
+						}
+					}
+				}
 			case ast.ConstraintPrimaryKey:
 				p.add(n, mscObjIndex, ast.NewCIStr(mysql.PrimaryKeyName))
 			}
@@ -885,10 +899,10 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 		if p.objects[mscObjKey{mscObjIndex, idx.ID}].dropped {
 			drop := idx.Clone()
 			p.projectIndexColumns(drop)
-			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, p); err != nil {
+			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, true); err != nil {
 				return err
 			}
 		}
 	}
-	return checkMViewMinMaxIndexes(is, sctx, schema, baseTable, t, info)
+	return checkMViewMinMaxIndexes(is, sctx, schema, baseTable, t, info, nil)
 }

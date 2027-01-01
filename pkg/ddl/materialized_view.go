@@ -1202,7 +1202,7 @@ func (e *executor) addMaterializedViewLogColumns(ctx sessionctx.Context, schemaN
 	if err != nil {
 		return errors.Trace(err)
 	}
-	planner := newMultiSchemaPlanner(t.Meta())
+	planner := newMultiSchemaPlanner(ident.Schema.L, t.Meta())
 	if err := planner.prepare(specs); err != nil {
 		return err
 	}

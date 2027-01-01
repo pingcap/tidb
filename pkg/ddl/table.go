@@ -1839,7 +1839,12 @@ func checkTableNotExistsFromInfoSchema(is infoschema.InfoSchema, schemaID int64,
 // updateVersionAndTableInfoWithCheck checks table info validate and updates the schema version and the table information
 func updateVersionAndTableInfoWithCheck(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, shouldUpdateVer bool, multiInfos ...schemaIDAndTableInfo) (
 	ver int64, err error) {
-	err = checkTableInfoValid(tblInfo)
+	// An MSC checks primary key visibility once all sub-jobs have published.
+	if job.MultiSchemaInfo != nil {
+		_, err = tables.TableFromMeta(autoid.NewAllocators(false), tblInfo)
+	} else {
+		err = checkTableInfoValid(tblInfo)
+	}
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
