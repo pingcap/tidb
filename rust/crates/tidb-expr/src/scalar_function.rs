@@ -1390,6 +1390,24 @@ fn uservar_as_kind(kind: EvalType, unsigned: bool, value: Datum, ctx: &dyn Colum
     crate::cast::eval_cast(&target, value, None, ctx)
 }
 
+/// Go `Expression.EvalInt`. An integer column, a connective and a comparison
+/// answer their integer without a `Datum` around it.
+pub(crate) fn eval_int_row(
+    expression: &Expression,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Option<i64>, EvalError> {
+    if let Some(index) = pb_builtin::slice_int_column(expression, row) {
+        return Ok(row.get_nullable_int64(index));
+    }
+    if let Expression::ScalarFunction(function) = expression {
+        if let Some(truth) = function.pb_builtin.eval_truth(function, ctx, row) {
+            return Ok(truth?.map(i64::from));
+        }
+    }
+    crate::arg_eval_type::eval_int(&eval_numeric_row(expression, ctx, row, EvalType::Int)?)
+}
+
 /// Evaluates the Go numeric typed entrypoint without changing generic Eval.
 pub fn eval_numeric_row(
     expression: &Expression,

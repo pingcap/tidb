@@ -361,7 +361,7 @@ pub(super) fn compare(
     let [lhs, rhs] = [&function.args[0], &function.args[1]];
     let left = vec_eval::argument(lhs, domain, ctx, input)?;
     let right = vec_eval::argument(rhs, domain, ctx, input)?;
-    let comparer = CompareFunc::of(domain, function.derived_collation());
+    let comparer = CompareFunc::of(domain, || function.derived_collation());
     result.resize_int64(input.num_rows(), false);
     if op != Op::NullEq {
         result.merge_nulls(&[&left, &right]);
@@ -472,7 +472,7 @@ pub(super) fn in_list(
     let unsigned = crate::wrap_cast::type_of(first).is_unsigned();
     let lhs = native_domain(domain).then(|| PackedValues::new(domain, &left_cells, unsigned));
     let collation = function.derived_collation();
-    let comparer = CompareFunc::of(domain, collation);
+    let comparer = CompareFunc::of(domain, || collation);
     let collator = tidb_datatype::get_collator(collation.name());
     let cache = function.extra.get().and_then(|e| e.in_cache.as_deref());
     let mut has_null = vec![cache.is_some_and(|cache| cache.has_null); input.num_rows()];

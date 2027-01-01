@@ -2153,16 +2153,16 @@ pub(crate) fn eval_comparison(
     domain: EvalType,
     ctx: &dyn Columns,
     row: tidb_chunk::row::Row<'_>,
-) -> Result<Datum, EvalError> {
+) -> Result<Option<bool>, EvalError> {
     let [lhs, rhs] = function.get_args() else {
         return Err(EvalError::Unsupported("comparison arity"));
     };
-    let compare = CompareFunc::of(domain, function.derived_collation());
+    let compare = CompareFunc::of(domain, || function.derived_collation());
     let (order, is_null) = compare.compare(ctx, lhs, rhs, row, row)?;
     if is_null && op != Op::NullEq {
-        return Ok(Datum::Null);
+        return Ok(None);
     }
-    Ok(Datum::Int(i64::from(res_of(op, order))))
+    Ok(Some(res_of(op, order)))
 }
 
 /// Go `builtinGreatest*Sig.eval*`, where `want` is `Greater`, and
@@ -2303,10 +2303,21 @@ impl CompareFunc {
         lhs_row: tidb_chunk::row::Row<'_>,
         rhs_row: tidb_chunk::row::Row<'_>,
     ) -> Result<(Ordering, bool), EvalError> {
-        if let (Expression::Column(lhs), Expression::Column(rhs)) = (lhs_arg, rhs_arg) {
-            if let Some(result) = self.compare_columns(lhs, rhs, lhs_row, rhs_row) {
-                return Ok(result);
+        match (self, lhs_arg, rhs_arg) {
+            (Self::Int, ..) => {
+                let lhs = crate::scalar_function::eval_int_row(lhs_arg, ctx, lhs_row)?;
+                let rhs = crate::scalar_function::eval_int_row(rhs_arg, ctx, rhs_row)?;
+                let (Some(left), Some(right)) = (lhs, rhs) else {
+                    return Ok((rhs.is_none().cmp(&lhs.is_none()), true));
+                };
+                return Ok((int_order(lhs_arg, rhs_arg, left, right), false));
             }
+            (Self::String(collation), Expression::Column(lhs), Expression::Column(rhs)) => {
+                if let Some(result) = compare_string_columns(collation, lhs, rhs, lhs_row, rhs_row) {
+                    return Ok(result);
+                }
+            }
+            _ => {}
         }
         let domain = self.eval_type();
         let lhs = crate::scalar_function::eval_numeric_row(lhs_arg, ctx, lhs_row, domain)?;
@@ -2318,12 +2329,12 @@ impl CompareFunc {
     }
 
     /// The comparer of `domain`, a string one under `collation`.
-    pub(crate) fn of(domain: EvalType, collation: tidb_charset::Collation) -> Self {
+    pub(crate) fn of(domain: EvalType, collation: impl FnOnce() -> tidb_charset::Collation) -> Self {
         match domain {
             EvalType::Int => Self::Int,
             EvalType::Real => Self::Real,
             EvalType::Decimal => Self::Decimal,
-            EvalType::String => Self::String(collation),
+            EvalType::String => Self::String(collation()),
             EvalType::Duration => Self::Duration,
             EvalType::Datetime | EvalType::Timestamp => Self::Time,
             EvalType::Json => Self::Json,
@@ -2356,11 +2367,11 @@ impl CompareFunc {
     ) -> Result<Ordering, EvalError> {
         use crate::arg_eval_type::{eval_int, eval_string_bytes};
         match self {
-            Self::Int => Ok(tidb_datatype::int_ordering(
+            Self::Int => Ok(int_order(
+                lhs_arg,
+                rhs_arg,
                 eval_int(lhs)?.unwrap_or_default(),
-                crate::wrap_cast::type_of(lhs_arg).is_unsigned(),
                 eval_int(rhs)?.unwrap_or_default(),
-                crate::wrap_cast::type_of(rhs_arg).is_unsigned(),
             )),
             Self::String(collation) => Ok(collation.compare(
                 eval_string_bytes(lhs)?.unwrap_or_default(),
@@ -2369,54 +2380,46 @@ impl CompareFunc {
             _ => crate::compare_datums(lhs, rhs, tidb_charset::Collation::Binary),
         }
     }
+}
 
-    /// Integer and string columns, compared in place.
-    fn compare_columns(
-        self,
-        lhs: &crate::column::Column,
-        rhs: &crate::column::Column,
-        lhs_row: tidb_chunk::row::Row<'_>,
-        rhs_row: tidb_chunk::row::Row<'_>,
-    ) -> Option<(Ordering, bool)> {
-        let (lhs_type, rhs_type) = (lhs.ret_type.as_deref()?, rhs.ret_type.as_deref()?);
-        let (lhs, rhs) = (usize::try_from(lhs.index).ok()?, usize::try_from(rhs.index).ok()?);
-        let var_string = |code| {
-            matches!(
-                code,
-                FieldTypeCode::Varchar
-                    | FieldTypeCode::VarString
-                    | FieldTypeCode::String
-                    | FieldTypeCode::TinyBlob
-                    | FieldTypeCode::Blob
-                    | FieldTypeCode::MediumBlob
-                    | FieldTypeCode::LongBlob
-            )
-        };
-        let in_place = match self {
-            Self::Int => lhs_type.code().is_integer_type() && rhs_type.code().is_integer_type(),
-            Self::String(_) => var_string(lhs_type.code()) && var_string(rhs_type.code()),
-            _ => false,
-        };
-        if !in_place {
-            return None;
-        }
-        let (lhs_null, rhs_null) = (lhs_row.is_null(lhs), rhs_row.is_null(rhs));
-        if lhs_null || rhs_null {
-            return Some((rhs_null.cmp(&lhs_null), true));
-        }
-        let order = match self {
-            Self::String(collation) => {
-                collation.compare(&lhs_row.get_bytes(lhs), &rhs_row.get_bytes(rhs))
-            }
-            _ => tidb_datatype::int_ordering(
-                lhs_row.get_int64(lhs),
-                lhs_type.is_unsigned(),
-                rhs_row.get_int64(rhs),
-                rhs_type.is_unsigned(),
-            ),
-        };
-        Some((order, false))
+/// Go `types.CompareInt` of two arguments' integers, each signed or unsigned
+/// as its argument's type is.
+fn int_order(lhs_arg: &Expression, rhs_arg: &Expression, lhs: i64, rhs: i64) -> Ordering {
+    tidb_datatype::int_ordering(
+        lhs,
+        crate::wrap_cast::type_of(lhs_arg).is_unsigned(),
+        rhs,
+        crate::wrap_cast::type_of(rhs_arg).is_unsigned(),
+    )
+}
+
+/// String columns, compared in place.
+fn compare_string_columns(
+    collation: tidb_charset::Collation,
+    lhs: &crate::column::Column,
+    rhs: &crate::column::Column,
+    lhs_row: tidb_chunk::row::Row<'_>,
+    rhs_row: tidb_chunk::row::Row<'_>,
+) -> Option<(Ordering, bool)> {
+    let in_place = |column: &crate::column::Column| {
+        matches!(
+            column.ret_type.as_deref()?.code(),
+            FieldTypeCode::Varchar
+                | FieldTypeCode::VarString
+                | FieldTypeCode::String
+                | FieldTypeCode::TinyBlob
+                | FieldTypeCode::Blob
+                | FieldTypeCode::MediumBlob
+                | FieldTypeCode::LongBlob
+        )
+        .then(|| usize::try_from(column.index).ok())?
+    };
+    let (lhs, rhs) = (in_place(lhs)?, in_place(rhs)?);
+    let (lhs_null, rhs_null) = (lhs_row.is_null(lhs), rhs_row.is_null(rhs));
+    if lhs_null || rhs_null {
+        return Some((rhs_null.cmp(&lhs_null), true));
     }
+    Some((collation.compare(&lhs_row.get_bytes(lhs), &rhs_row.get_bytes(rhs)), false))
 }
 
 /// Go `GetCmpFunction`: the comparer of `lhs` and `rhs` by
@@ -2439,5 +2442,5 @@ pub fn get_cmp_function(lhs: &Expression, rhs: &Expression) -> CompareFunc {
         .and_then(|derived| tidb_charset::Collation::from_name(&derived.collation))
         .unwrap_or(collation);
     }
-    CompareFunc::of(domain, collation)
+    CompareFunc::of(domain, || collation)
 }

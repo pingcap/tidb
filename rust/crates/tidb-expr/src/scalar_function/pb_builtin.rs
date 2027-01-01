@@ -15,7 +15,7 @@
 //! Go `getSignatureByPB`: select an implementation from the wire enum.
 //! SQL function names are diagnostic metadata, never an overload selector here.
 
-use super::{builtin_time_vec, class_kernels, cast_json_argument_value, eval_numeric_row, ScalarFunction};
+use super::{builtin_time_vec, class_kernels, cast_json_argument_value, eval_int_row, eval_numeric_row, ScalarFunction};
 use std::borrow::Cow;
 use std::ops::Range;
 use tidb_exprctx::context::{Columns, EvalError};
@@ -69,7 +69,7 @@ pub fn string_column(arg: &Expression) -> Option<(usize, &FieldType)> {
     Some((usize::try_from(column.index).ok()?, field))
 }
 
-fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
+pub(super) fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     let Expression::Column(column) = arg else {
         return None;
     };
@@ -1993,7 +1993,6 @@ impl PbBuiltin {
                 }
                 Ok(Datum::Null)
             }
-            Kernel::Logic(op) => self.eval_logic(function, op, ctx, row),
             Kernel::IntegerMultiply { unsigned } => {
                 if args.len() != 2 {
                     return Err(EvalError::Unsupported("protobuf multiply arity"));
@@ -2017,7 +2016,10 @@ impl PbBuiltin {
             }
             Kernel::Binary(op, domain) => self.eval_binary(function, op, domain, ctx, row),
             Kernel::Unary(op) => super::builtin_op_vec::unary_row(function, op, ctx, row),
-            Kernel::Compare(op, domain) => eval_comparison(function, op, domain, ctx, row),
+            Kernel::Logic(_) | Kernel::Compare(..) => {
+                let truth = self.eval_truth(function, ctx, row).expect("a connective or a comparison")?;
+                Ok(truth.map_or(Datum::Null, |truth| Datum::Int(i64::from(truth))))
+            }
             Kernel::In(domain) => self.eval_in(function, domain, ctx, row),
             Kernel::Conv => self.eval_conv(function, ctx, row),
             Kernel::Like => function.eval_like(ctx, row, false),
@@ -2042,6 +2044,21 @@ impl PbBuiltin {
         }
     }
 
+    /// `evalInt` of a connective or a comparison, which answer a truth value
+    /// or NULL; `None` for every other signature.
+    pub(super) fn eval_truth(
+        self,
+        function: &ScalarFunction,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Option<Result<Option<bool>, EvalError>> {
+        match self.kernel {
+            Kernel::Logic(op) => Some(self.eval_logic(function, op, ctx, row)),
+            Kernel::Compare(op, domain) => Some(eval_comparison(function, op, domain, ctx, row)),
+            _ => None,
+        }
+    }
+
     /// Go `builtinLogic{And,Or,Xor}Sig.evalInt`.
     fn eval_logic(
         self,
@@ -2049,21 +2066,21 @@ impl PbBuiltin {
         op: Op,
         ctx: &dyn Columns,
         row: Row<'_>,
-    ) -> Result<Datum, EvalError> {
+    ) -> Result<Option<bool>, EvalError> {
         let left = eval_condition(&function.args, 0, ctx, row)?;
         if (op == Op::LogicAnd && left == Some(false))
             || (op == Op::LogicOr && left == Some(true))
         {
-            return Ok(Datum::Int(i64::from(left.unwrap())));
+            return Ok(left);
         }
         let right = eval_condition(&function.args, 1, ctx, row)?;
         Ok(match (op, left, right) {
-            (Op::LogicAnd, _, Some(false)) => Datum::Int(0),
-            (Op::LogicOr, _, Some(true)) => Datum::Int(1),
-            (_, None, _) | (_, _, None) => Datum::Null,
+            (Op::LogicAnd, _, Some(false)) => Some(false),
+            (Op::LogicOr, _, Some(true)) => Some(true),
+            (_, None, _) | (_, _, None) => None,
             // Go `builtinLogicXorSig`: true when exactly one is.
-            (Op::LogicXor, Some(left), Some(right)) => Datum::Int(i64::from(left != right)),
-            (_, _, Some(value)) => Datum::Int(i64::from(value)),
+            (Op::LogicXor, Some(left), Some(right)) => Some(left != right),
+            (_, _, right) => right,
         })
     }
 
@@ -2119,7 +2136,7 @@ impl PbBuiltin {
             if cache.contains(&left, domain, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
             cache.non_const_args.iter().map(|index| &args[*index]).collect()
         } else { args[1..].iter().collect() };
-        let compare = CompareFunc::of(domain, function.derived_collation());
+        let compare = CompareFunc::of(domain, || function.derived_collation());
         for candidate in candidates {
             let right = eval_numeric_row(candidate, ctx, row, domain)?;
             if right.is_null() {
@@ -2301,6 +2318,10 @@ impl PbBuiltin {
     }
 }
 
+fn argument(args: &[Expression], index: usize) -> Result<&Expression, EvalError> {
+    args.get(index).ok_or(EvalError::Unsupported("missing protobuf builtin argument"))
+}
+
 fn eval_argument(
     args: &[Expression],
     index: usize,
@@ -2308,10 +2329,7 @@ fn eval_argument(
     row: Row<'_>,
     domain: EvalType,
 ) -> Result<Datum, EvalError> {
-    let arg = args
-        .get(index)
-        .ok_or(EvalError::Unsupported("missing protobuf builtin argument"))?;
-    eval_numeric_row(arg, ctx, row, domain)
+    eval_numeric_row(argument(args, index)?, ctx, row, domain)
 }
 
 fn eval_condition(
@@ -2320,8 +2338,7 @@ fn eval_condition(
     ctx: &dyn Columns,
     row: Row<'_>,
 ) -> Result<Option<bool>, EvalError> {
-    let value = eval_argument(args, index, ctx, row, EvalType::Int)?;
-    Ok(crate::arg_eval_type::eval_int(&value)?.map(|value| value != 0))
+    Ok(eval_int_row(argument(args, index)?, ctx, row)?.map(|value| value != 0))
 }
 
 

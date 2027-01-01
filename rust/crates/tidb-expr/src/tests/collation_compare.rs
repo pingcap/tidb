@@ -136,7 +136,7 @@ fn compare_string_source_column_pairs_agree_with_scalar() {
         assert_eq!(
             crate::builtin_compare::CompareFunc::of(
                 tidb_datatype::EvalType::String,
-                tidb_charset::Collation::Utf8GeneralCi,
+                || tidb_charset::Collation::Utf8GeneralCi,
             )
             .compare_values(&args[0], &args[1], &values[0], &values[1]),
             Ok(std::cmp::Ordering::Equal),
