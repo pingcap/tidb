@@ -174,7 +174,7 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 				continue
 			}
 			if col.ChangeStateInfo != nil {
-				probeRow[col.Offset], err = table.CastValue(ctx, probeRow[col.DependencyColumnOffset], col.ColumnInfo, false, false)
+				probeRow[col.Offset], err = table.CastChangingColumnValue(ctx.GetExprCtx(), probeRow[col.DependencyColumnOffset], col)
 			} else {
 				probeRow[col.Offset], err = table.GetColOriginDefaultValue(ctx.GetExprCtx(), col.ToInfo())
 			}

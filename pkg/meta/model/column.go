@@ -80,6 +80,9 @@ func GenRemovingObjName(name string) string {
 type ChangeStateInfo struct {
 	// DependencyColumnOffset is the changing column offset that the current column depends on when executing modify/change column.
 	DependencyColumnOffset int `json:"relative_col_offset"`
+	// Location is the time zone the modify-column job converts values in, so DML
+	// during reorg converts like the backfill (#74205). Nil in old metadata.
+	Location *TimeZoneLocation `json:"location,omitempty"`
 }
 
 // ColumnInfo provides meta data describing of a table column.
