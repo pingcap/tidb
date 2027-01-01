@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "mviewutil",
     srcs = [
+        "masking.go",
         "refresh_source.go",
         "util.go",
     ],
@@ -10,8 +11,10 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/infoschema",
+        "//pkg/meta/masking",
         "//pkg/meta/metadef",
         "//pkg/meta/model",
+        "//pkg/parser",
         "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/util/dbterror",

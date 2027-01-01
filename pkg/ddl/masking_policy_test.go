@@ -2151,3 +2151,107 @@ func TestMaskingPolicySingleTableModifyColumnFailureIsAtomic(t *testing.T) {
 func lastDDLJobQuery(tk *testkit.TestKit) string {
 	return tk.MustQuery("admin show ddl job queries limit 1").Rows()[0][1].(string)
 }
+
+func TestMaskingPolicyMaterializedViewDependencyGuard(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_mview_enable = on")
+	tk.MustExec("create table mv_policy_src (g int not null, v int, spare int)")
+	tk.MustExec("create materialized view log on mv_policy_src (g, v)")
+	const createMV = "create materialized view mv_policy (g, c) refresh fast as select g, count(*) from mv_policy_src where v > 0 group by g"
+
+	t.Run("policy first", func(t *testing.T) {
+		tk.MustExec("create masking policy p on mv_policy_src(v) as v")
+		t.Cleanup(func() { tk.MustExec("alter table mv_policy_src drop masking policy p") })
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return")
+		require.ErrorContains(t, tk.ExecToErr(createMV), "enabled masking policy")
+	})
+	t.Run("MV first", func(t *testing.T) {
+		tk.MustExec(createMV)
+		t.Run("alter MV output", func(t *testing.T) {
+			err := tk.ExecToErr("alter table mv_policy add masking policy p_output on (g) as g")
+			require.ErrorContains(t, err, "on materialized view table")
+		})
+		t.Run("create", func(t *testing.T) {
+			err := tk.ExecToErr("create masking policy p on mv_policy_src(v) as v")
+			require.ErrorContains(t, err, "depends on masking policy target")
+			tk.MustQuery("select status from mysql.tidb_masking_policy where policy_name='p'").Check(testkit.Rows())
+		})
+		tk.MustExec("create or replace masking policy p on mv_policy_src(v) as v disable")
+		for _, tc := range []struct{ name, sql string }{
+			{"replace", "create or replace masking policy p on mv_policy_src(v) as v + 1 enable"},
+			{"enable", "alter table mv_policy_src enable masking policy p"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Cleanup(func() {
+					tk.MustExec("create or replace masking policy p on mv_policy_src(v) as v disable")
+				})
+				require.ErrorContains(t, tk.ExecToErr(tc.sql), "depends on masking policy target")
+				tk.MustQuery("select status, expression from mysql.tidb_masking_policy where policy_name='p'").Check(testkit.Rows("DISABLED `v`"))
+			})
+		}
+		tk.MustExec("create masking policy p_spare on mv_policy_src(spare) as spare disable")
+		require.NoError(t, tk.ExecToErr("alter table mv_policy_src enable masking policy p_spare"))
+		tk.MustQuery("select status from mysql.tidb_masking_policy where policy_name='p_spare'").Check(testkit.Rows("ENABLED"))
+		tk.MustExec("alter table mv_policy_src disable masking policy p_spare")
+		tk.MustExec("alter table mv_policy_src drop masking policy p_spare")
+	})
+
+	for _, policyFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("concurrent policy first=%t", policyFirst), func(t *testing.T) {
+			tk.MustExec("create table concurrent_masking_src (g int not null)")
+			t.Cleanup(func() {
+				tk.MustExec("drop materialized view if exists concurrent_masking_mv")
+				tk.MustExec("drop materialized view log on concurrent_masking_src")
+				tk.MustExec("drop table concurrent_masking_src")
+			})
+			tk.MustExec("create materialized view log on concurrent_masking_src (g)")
+			firstSQL := "create materialized view concurrent_masking_mv (g, c) as select g, count(*) from concurrent_masking_src group by g"
+			secondSQL := "create masking policy concurrent_p on concurrent_masking_src(g) as g"
+			firstAction, secondAction := model.ActionCreateMaterializedView, model.ActionCreateMaskingPolicy
+			if policyFirst {
+				firstSQL, secondSQL = secondSQL, firstSQL
+				firstAction, secondAction = secondAction, firstAction
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return")
+			}
+			admitted, proceed := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(proceed) })
+			defer release()
+			var blocked atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == firstAction && blocked.CompareAndSwap(false, true) {
+					close(admitted)
+					<-proceed
+				}
+			})
+			firstTK, secondTK := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+			firstTK.MustExec("use test")
+			secondTK.MustExec("use test")
+			firstTK.MustExec("set tidb_mview_enable = on")
+			secondTK.MustExec("set tidb_mview_enable = on")
+			firstResult, secondResult := make(chan error, 1), make(chan error, 1)
+			go func() { firstResult <- firstTK.ExecToErr(firstSQL) }()
+			select {
+			case <-admitted:
+			case err := <-firstResult:
+				t.Fatalf("first DDL returned before reaching owner: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("first DDL did not reach owner")
+			}
+			go func() { secondResult <- secondTK.ExecToErr(secondSQL) }()
+			// The second job must be queued while the first still owns the source claim.
+			require.Eventually(t, func() bool {
+				return len(tk.MustQuery("select job_id from mysql.tidb_ddl_job where type=? and processing=0", int(secondAction)).Rows()) == 1
+			}, 10*time.Second, 10*time.Millisecond)
+			release()
+			require.NoError(t, <-firstResult)
+			require.ErrorContains(t, <-secondResult, "masking policy")
+			if policyFirst {
+				tk.MustQuery("show tables like 'concurrent_masking_mv'").Check(testkit.Rows())
+			} else {
+				tk.MustQuery("select status from mysql.tidb_masking_policy where policy_name='concurrent_p'").Check(testkit.Rows())
+			}
+		})
+	}
+}

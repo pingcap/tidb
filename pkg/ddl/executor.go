@@ -2071,6 +2071,18 @@ func checkAlterTableMaterializedViewConstraints(
 		}
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view log table", op))
 	}
+	if err := checkProtectedMaterializedViewShadowConstraint(sv, tblInfo, op); err != nil {
+		return err
+	}
+	if tblInfo.MaterializedView == nil && len(specs) == 1 {
+		switch specs[0].Tp {
+		case ast.AlterTableAddMaskingPolicy, ast.AlterTableEnableMaskingPolicy, ast.AlterTableDisableMaskingPolicy,
+			ast.AlterTableDropMaskingPolicy, ast.AlterTableModifyMaskingPolicyExpression, ast.AlterTableModifyMaskingPolicyRestrictOn:
+			// Base table policy changes leave the physical table and log layouts intact.
+			// The owner validates newly enabled policies against dependent views.
+			return nil
+		}
+	}
 	if tblInfo.MaterializedView != nil {
 		if op, ok := hasAlterTableAddUniqueIndexOperation(specs); ok {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view table", op))
@@ -2079,9 +2091,6 @@ func checkAlterTableMaterializedViewConstraints(
 			return nil
 		}
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view table", op))
-	}
-	if err := checkProtectedMaterializedViewShadowConstraint(sv, tblInfo, op); err != nil {
-		return err
 	}
 	if tblInfo.MaterializedViewBase != nil && len(tblInfo.MaterializedViewBase.MViewIDs) > 0 {
 		if isAlterTiFlashReplica(specs) || isAlterTableOnlyAddColumnsAtEndOrIndexOperations(specs) {

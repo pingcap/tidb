@@ -24,6 +24,8 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -33,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/mviewutil"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 )
 
@@ -119,6 +122,13 @@ func prepareImportQuery(
 	if err != nil {
 		return nil, nil, err
 	}
+	if q.InMViewMaintenance {
+		// The reduced schema and the historical data snapshot cannot supply the
+		// tenant's current policy state. Read it before entering that snapshot.
+		if err = checkImportQueryMaskingPolicies(ctx, sctx, q, is, importStmt.Select); err != nil {
+			return nil, nil, err
+		}
+	}
 	// Reset with the IMPORT INTO statement, so the SELECT is evaluated under the
 	// same statement flags as classic IMPORT INTO.
 	if err := ResetContextOfStmt(sctx, importStmt); err != nil {
@@ -139,6 +149,41 @@ func prepareImportQuery(
 	vars.SnapshotTS = q.ReadTS
 	vars.SnapshotInfoschema = is
 	return is, importStmt.Select.(ast.StmtNode), nil
+}
+
+func checkImportQueryMaskingPolicies(
+	ctx context.Context, sctx sessionctx.Context, q *importer.QuerySource, is infoschema.InfoSchema, node ast.ResultSetNode,
+) error {
+	if len(q.Tables) == 0 {
+		return nil
+	}
+	// MV definitions have a single source. Internal imports with other SELECT
+	// shapes can still run, with policy checks covering all captured columns.
+	var selectStmt *ast.SelectStmt
+	if sel, ok := node.(*ast.SelectStmt); ok && sel.With == nil && len(q.Tables) == 1 {
+		if _, _, err := mviewutil.SingleSelectSource(sel); err == nil {
+			selectStmt = sel
+		}
+	}
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalDistTask)
+	reader := meta.NewReader(sctx.GetStore().GetSnapshot(kv.NewVersion(q.ReadTS)))
+	for _, src := range q.Tables {
+		schema, schemaOK := is.SchemaByID(src.DBID)
+		tbl, tableOK := is.TableByID(ctx, src.ID)
+		if !schemaOK || !tableOK {
+			return errors.New("materialized view import is missing captured source metadata")
+		}
+		deps, err := mviewutil.TableColumnDependencies(schema.Name, selectStmt, tbl.Meta(), func(id int64) (*model.TableInfo, error) {
+			return reader.GetTable(src.DBID, id)
+		})
+		if err != nil {
+			return err
+		}
+		if err := deps.CheckMaskingPolicies(ctx, sctx.GetSQLExecutor()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func buildImportQueryExecutor(

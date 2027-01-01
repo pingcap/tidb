@@ -566,6 +566,7 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 		require.NoError(t, executor.PlanImportQueryForTest(tk.Session(), sql))
 		captured, err := importer.CaptureQuerySource(tk.Session(), sql)
 		require.NoError(t, err)
+		captured.InMViewMaintenance = true
 
 		mgr := storage.NewTaskManager(handle.SysSessionPool())
 		require.NoError(t, mgr.WithNewSession(func(se sessionctx.Context) error {
@@ -593,6 +594,17 @@ func TestDomainAcquireKSRuntimeHandle(t *testing.T) {
 			}
 		}
 		require.Equal(t, map[int64]int64{1: 2, 2: 1}, result)
+
+		// The task already captured its source snapshot. Only the tenant's
+		// current system table contains the policy.
+		tk.MustExec("create masking policy query_source_policy on query_source(v) as v")
+		worker, err := pool.Get()
+		require.NoError(t, err)
+		defer pool.Destroy(worker)
+		blockedOutput := make(chan importer.QueryChunk, 4)
+		err = executor.RunImportQuery(ctx, worker.(sessionctx.Context), captured, sql, 2, 1<<20, blockedOutput)
+		require.ErrorContains(t, err, "enabled masking policy")
+		require.Empty(t, blockedOutput)
 	})
 	t.Run("job check and ordinary holder share a runtime", func(t *testing.T) {
 		ctx := util.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)

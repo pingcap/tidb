@@ -524,6 +524,20 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		}
 		err = errors.Annotate(err, invariantErr.Error())
 	}()
+	sourceSchema := refreshSctx.GetLatestInfoSchema().(infoschema.InfoSchema)
+	deps, err := mviewutil.ViewColumnDependencies(schemaName, tblInfo.MaterializedView, func(id int64) (*model.TableInfo, error) {
+		tbl, ok := sourceSchema.TableByID(kctx, id)
+		if !ok {
+			return nil, nil
+		}
+		return tbl.Meta(), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err = deps.CheckMaskingPolicies(kctx, sqlExec); err != nil {
+		return err
+	}
 	if refreshMode == ast.RefreshMaterializedViewModeCompleteOutOfPlace {
 		// A resumed MLog DDL can hold the DDL scheduling claim while waiting
 		// for this lock. Reject its intermediate schema before submitting any

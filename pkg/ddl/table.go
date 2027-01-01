@@ -2473,6 +2473,10 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 			*args.ExpectedOldMViewRevision, oldMViewTblInfo.Revision,
 		)
 	}
+	if err := w.checkMaterializedViewMaskingPolicies(jobCtx, job, oldMViewTblInfo.MaterializedView); err != nil {
+		job.State = model.JobStateCancelled
+		return ver, err
+	}
 	shadowTblInfo, err := getTableInfoAndCancelNonExistJob(jobCtx.metaMut, job, args.ShadowTableID, job.SchemaID)
 	if err != nil {
 		return ver, errors.Trace(err)

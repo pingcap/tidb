@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 )
@@ -3394,6 +3395,11 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceBuildFailureCleansShadow(t *te
 }
 
 func TestMaterializedViewRefreshCompleteFailureKeepsRefreshInfoReadTSO(t *testing.T) {
+	t.Run("data change failure", testMaterializedViewRefreshDataChangeFailure)
+	t.Run("policy check failure", testMaterializedViewMaskingPolicyRefreshGuard)
+}
+
+func testMaterializedViewRefreshDataChangeFailure(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
@@ -3897,4 +3903,97 @@ func testMaterializedViewRefreshStringMinMax(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testMaterializedViewMaskingPolicyRefreshGuard(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table masking_src (g int not null, v int not null)")
+	tk.MustExec("create materialized view log on masking_src (g, v)")
+	tk.MustExec("insert into masking_src values (1, 10)")
+	tk.MustExec("create materialized view masking_mv (g, s, c) refresh fast as select g, sum(v), count(*) from masking_src group by g")
+	tk.MustExec("refresh materialized view masking_mv complete in place")
+	tk.MustExec("create masking policy p on masking_src(v) as v disable")
+
+	const watermark = "select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info"
+	oldWatermark := tk.MustQuery(watermark).Rows()
+	mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("masking_mv"))
+	require.NoError(t, err)
+	oldID := mv.Meta().ID
+	tk.MustExec("insert into masking_src values (1, 5)")
+	tk.MustExec("update mysql.tidb_masking_policy set status='ENABLED' where policy_name='p'")
+
+	latestJobID := func(t *testing.T) uint64 {
+		t.Helper()
+		rows := tk.MustQuery("select max(REFRESH_JOB_ID) from mysql.tidb_mview_refresh_hist where MVIEW_ID = ?", oldID).Rows()
+		id, err := strconv.ParseUint(rows[0][0].(string), 10, 64)
+		require.NoError(t, err)
+		return id
+	}
+	checkFailure := func(t *testing.T, lastJobID uint64) {
+		t.Helper()
+		rows := tk.MustQuery(`select REFRESH_STATUS, REFRESH_FAILED_REASON from mysql.tidb_mview_refresh_hist
+			where MVIEW_ID = ? and REFRESH_JOB_ID > ?`, oldID, lastJobID).Rows()
+		require.Len(t, rows, 1)
+		require.Equal(t, "failed", rows[0][0])
+		require.Contains(t, rows[0][1], "enabled masking policy")
+	}
+	checkUnchanged := func(t *testing.T) {
+		t.Helper()
+		tk.MustQuery("select * from masking_mv").Check(testkit.Rows("1 10 1"))
+		require.Equal(t, oldWatermark, tk.MustQuery(watermark).Rows())
+		tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='masking_mv'").
+			Check(testkit.Rows(strconv.FormatInt(oldID, 10)))
+		tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
+	}
+	for _, tc := range []struct {
+		name, sql string
+		automatic bool
+	}{
+		{"complete in place", "complete in place", false},
+		{"complete out of place", "complete out of place", false},
+		{"complete delta apply", "complete delta apply", false},
+		{"fast", "fast", false},
+		{"fast with profile", "fast with profile", false},
+		{"automatic fast", "fast", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lastJobID := latestJobID(t)
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist", `return("unexpected refresh execution")`)
+			var err error
+			if tc.automatic {
+				ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnMViewMaintenance)
+				_, _, err = tk.Session().GetRestrictedSQLExecutor().ExecRestrictedSQL(
+					ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession}, "refresh materialized view test.masking_mv fast")
+			} else {
+				ctx := context.Background()
+				var rs sqlexec.RecordSet
+				rs, err = tk.Exec("refresh materialized view masking_mv " + tc.sql)
+				if rs != nil {
+					_, err = sqlexec.DrainRecordSet(ctx, rs, 8)
+					require.NoError(t, rs.Close())
+				}
+			}
+			require.ErrorContains(t, err, "enabled masking policy")
+			checkFailure(t, lastJobID)
+			checkUnchanged(t)
+		})
+	}
+
+	t.Run("cutover", func(t *testing.T) {
+		tk.MustExec("update mysql.tidb_masking_policy set status='DISABLED' where policy_name='p'")
+		injector := newMViewTestKit(t, store)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func(uint64) {
+			injector.MustExec("update mysql.tidb_masking_policy set status='ENABLED' where policy_name='p'")
+		})
+		oldLimit := vardef.GetDDLErrorCountLimit()
+		vardef.SetDDLErrorCountLimit(0)
+		defer vardef.SetDDLErrorCountLimit(oldLimit)
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError", "1*return()")
+		lastJobID := latestJobID(t)
+		require.ErrorContains(t, tk.ExecToErr("refresh materialized view masking_mv complete out of place"), "enabled masking policy")
+		checkFailure(t, lastJobID)
+		checkUnchanged(t)
+	})
 }

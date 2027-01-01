@@ -40,6 +40,18 @@ func PurgeAdvisoryLockName(mlogID int64) string {
 	return fmt.Sprintf("mlog_purge_%d", mlogID)
 }
 
+// SingleSelectSource returns the table name and alias of a single-table SELECT.
+func SingleSelectSource(sel *ast.SelectStmt) (*ast.TableName, ast.CIStr, error) {
+	if sel.From != nil && sel.From.TableRefs != nil && sel.From.TableRefs.Right == nil {
+		if ts, ok := sel.From.TableRefs.Left.(*ast.TableSource); ok {
+			if tbl, ok := ts.Source.(*ast.TableName); ok {
+				return tbl, ts.AsName, nil
+			}
+		}
+	}
+	return nil, ast.CIStr{}, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW only supports a single base table")
+}
+
 // CheckMaterializedViewSelect checks the SELECT clauses that are not supported
 // by materialized views. It is called before the planner builds the SELECT so
 // unsupported clauses do not get reported as unrelated planner errors.
