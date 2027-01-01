@@ -676,6 +676,53 @@ func TestProduceDecWithSpecifiedTp(t *testing.T) {
 			}
 		}
 	}
+
+	// A string with more integer digits than MyDecimal holds saturates.
+	// https://github.com/pingcap/tidb/issues/75872
+	long := "1" + strings.Repeat("0", 81)
+	zeros := strings.Repeat("0", 82)
+	maxDec := "9999999999999999999999.99"
+	castTests := []struct {
+		in         string
+		out        string
+		isOverflow bool
+	}{
+		{long, maxDec, true},
+		{"-" + long, "-" + maxDec, true},
+		{" +" + long, maxDec, true},
+		{long + ".5", maxDec, true},
+		{long + "e5", maxDec, true},
+		{long + "e-80", maxDec, true},
+		{"1" + strings.Repeat("0", 80), maxDec, true},
+		{zeros + "5", "5.00", false},
+		{"-" + zeros + "5", "-5.00", false},
+		{zeros, "0.00", false},
+		{zeros + "12e2", "1200.00", false},
+		{zeros + ".25", "0.25", false},
+	}
+	tp := NewFieldTypeBuilder().SetType(mysql.TypeNewDecimal).SetFlen(24).SetDecimal(2).BuildP()
+	for _, tt := range castTests {
+		datum := NewStringDatum(tt.in)
+		converted, err := datum.ConvertTo(ctx, tp)
+		if tt.isOverflow {
+			require.Truef(t, ErrOverflow.Equal(err), "input: %q, err: %v", tt.in, err)
+		} else {
+			require.NoErrorf(t, err, "input: %q", tt.in)
+		}
+		require.Equalf(t, tt.out, converted.GetMysqlDecimal().String(), "input: %q", tt.in)
+		require.Equalf(t, tt.in, datum.GetString(), "input must not be modified")
+	}
+	// Trailing characters are reported as truncation, which replaces the overflow error.
+	datum := NewStringDatum("-" + long + "abc")
+	converted, err := datum.ConvertTo(ctx, tp)
+	require.Error(t, err)
+	require.Equal(t, "-"+maxDec, converted.GetMysqlDecimal().String())
+
+	j, err := ParseBinaryJSONFromString(`"-` + long + `"`)
+	require.NoError(t, err)
+	dec, err := ConvertJSONToDecimal(DefaultStmtNoWarningContext, j)
+	require.Truef(t, ErrOverflow.Equal(err), "err: %v", err)
+	require.Equal(t, "-"+strings.Repeat("9", 81), dec.String())
 }
 
 func TestNULLNotEqualWithOthers(t *testing.T) {

@@ -870,7 +870,7 @@ func (d *Datum) compareString(ctx Context, s string, comparer collate.Collator) 
 		return comparer.Compare(d.GetString(), s), nil
 	case KindMysqlDecimal:
 		dec := new(MyDecimal)
-		err := ctx.HandleTruncate(dec.FromString(hack.Slice(s)))
+		err := ctx.HandleTruncate(dec.FromStringSaturated(hack.Slice(s)))
 		return d.GetMysqlDecimal().Compare(dec), errors.Trace(err)
 	case KindMysqlTime:
 		dt, err := ParseDatetime(ctx, s)
@@ -903,7 +903,7 @@ func (d *Datum) compareMysqlDecimal(ctx Context, dec *MyDecimal) (int, error) {
 		return d.GetMysqlDecimal().Compare(dec), nil
 	case KindString, KindBytes:
 		dDec := new(MyDecimal)
-		err := ctx.HandleTruncate(dDec.FromString(d.GetBytes()))
+		err := ctx.HandleTruncate(dDec.FromStringSaturated(d.GetBytes()))
 		return dDec.Compare(dec), errors.Trace(err)
 	default:
 		dVal, err := d.ConvertTo(ctx, NewFieldType(mysql.TypeNewDecimal))
@@ -1583,7 +1583,7 @@ func (d *Datum) convertToMysqlDecimal(ctx Context, target *FieldType) (Datum, er
 	case KindFloat32, KindFloat64:
 		err = dec.FromFloat64(d.GetFloat64())
 	case KindString, KindBytes:
-		err = dec.FromString(d.GetBytes())
+		err = dec.FromStringSaturated(d.GetBytes())
 	case KindMysqlDecimal:
 		*dec = *d.GetMysqlDecimal()
 	case KindMysqlTime:
@@ -1943,7 +1943,7 @@ func ConvertDatumToDecimal(ctx Context, d Datum) (*MyDecimal, error) {
 	case KindFloat64:
 		err = dec.FromFloat64(d.GetFloat64())
 	case KindString:
-		err = ctx.HandleTruncate(dec.FromString(d.GetBytes()))
+		err = ctx.HandleTruncate(dec.FromStringSaturated(d.GetBytes()))
 	case KindMysqlDecimal:
 		*dec = *d.GetMysqlDecimal()
 	case KindMysqlEnum:
