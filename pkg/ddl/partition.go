@@ -93,21 +93,15 @@ func checkAddPartition(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *m
 
 // TODO: Move this into reorganize partition!
 func (w *worker) onAddTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	if job.IsRollingback() {
+		return w.rollbackLikeDropPartition(jobCtx, job)
+	}
 	args, err := model.GetTablePartitionArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	jobCtx.jobArgs = args
-	// Handle the rolling back job
-	if job.IsRollingback() {
-		ver, err := w.rollbackLikeDropPartition(jobCtx, job)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		return ver, nil
-	}
-
 	// notice: addingDefinitions is empty when job is in state model.StateNone
 	tblInfo, partInfo, addingDefinitions, err := checkAddPartition(jobCtx, job)
 	if err != nil {
@@ -276,6 +270,9 @@ func alterTableLabelRule(codec tikv.Codec, schemaName string, meta *model.TableI
 
 	rule := buildTableLabelRule(codec, schemaName, meta, ids, oldRule)
 	if rule != nil {
+		failpoint.Inject("alterTableLabelRuleError", func() {
+			failpoint.Return(false, infosync.ErrHTTPServiceError.FastGen("mock label rule service error"))
+		})
 		err = infosync.PutLabelRule(context.TODO(), rule)
 		if err != nil {
 			return false, errors.Wrapf(err, "failed to notify PD label rule")
@@ -520,16 +517,22 @@ func clonePartitionDefinitions(defs []model.PartitionDefinition) []model.Partiti
 	return cloned
 }
 
-// removePartitionAddingDefinitionsFromTableInfo remove the `addingDefinitions` in the tableInfo.
-func removePartitionAddingDefinitionsFromTableInfo(tblInfo *model.TableInfo) ([]int64, []string) {
-	physicalTableIDs := make([]int64, 0, len(tblInfo.Partition.AddingDefinitions))
-	partNames := make([]string, 0, len(tblInfo.Partition.AddingDefinitions))
-	for _, one := range tblInfo.Partition.AddingDefinitions {
-		physicalTableIDs = append(physicalTableIDs, one.ID)
-		partNames = append(partNames, one.Name.L)
+// PD identifies label rules by name. A replacement can reuse a live name,
+// and an empty partition name identifies the table rule.
+func partitionLabelNamesToDrop(tblInfo *model.TableInfo, staged []model.PartitionDefinition) []string {
+	live := make(map[string]struct{})
+	if pi := tblInfo.GetPartitionInfo(); pi != nil {
+		for _, def := range pi.Definitions {
+			live[def.Name.L] = struct{}{}
+		}
 	}
-	tblInfo.Partition.AddingDefinitions = nil
-	return physicalTableIDs, partNames
+	var names []string
+	for _, def := range staged {
+		if _, exists := live[def.Name.L]; !exists && def.Name.L != "" {
+			names = append(names, def.Name.L)
+		}
+	}
+	return names
 }
 
 // checkAddPartitionValue check add Partition Values,
@@ -2322,6 +2325,17 @@ func dropLabelRules(ctx context.Context, codec tikv.Codec, schemaName, tableName
 	return infosync.UpdateLabelRules(ctx, patch)
 }
 
+// getPartitionJobTable keeps the usual table name and state checks. Once the
+// job has published intermediate metadata, lookup errors must leave it active.
+func getPartitionJobTable(t *meta.Mutator, job *model.Job) (*model.TableInfo, error) {
+	state := job.State
+	tbl, err := GetTableInfoAndCancelFaultJob(t, job, job.SchemaID)
+	if err != nil && (state == model.JobStateRollingback || job.SchemaState != model.StateNone) {
+		job.State = state
+	}
+	return tbl, err
+}
+
 // rollbackLikeDropPartition rolls back ADD PARTITION and the reorganize-partition
 // family (REORGANIZE PARTITION, REMOVE PARTITIONING, and ALTER TABLE PARTITION BY).
 // Those rollback paths land here.
@@ -2339,9 +2353,10 @@ func (w *worker) rollbackLikeDropPartition(jobCtx *jobContext, job *model.Job) (
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
+	jobCtx.jobArgs = args
 	partInfo := args.PartInfo
 	metaMut := jobCtx.metaMut
-	tblInfo, err := GetTableInfoAndCancelFaultJob(metaMut, job, job.SchemaID)
+	tblInfo, err := getPartitionJobTable(metaMut, job)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -2358,21 +2373,10 @@ func (w *worker) rollbackLikeDropPartition(jobCtx *jobContext, job *model.Job) (
 		return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	}
 	tblInfo.Partition.DroppingDefinitions = nil
-	// Collect physical IDs in the finished args. Reorganize-family rollback uses
-	// them for delete-range cleanup; ADD PARTITION rollback has no corresponding
-	// cleanup task.
-	physicalTableIDs, pNames := removePartitionAddingDefinitionsFromTableInfo(tblInfo)
-	// TODO: Will this drop LabelRules for existing partitions, if the new partitions have the same name?
-	err = dropLabelRules(w.ctx, jobCtx.store.GetCodec(), job.SchemaName, tblInfo.Name.L, pNames)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Wrapf(err, "failed to notify PD the label rules")
-	}
-
-	if _, err := alterTableLabelRule(jobCtx.store.GetCodec(), job.SchemaName, tblInfo, getIDs([]*model.TableInfo{tblInfo})); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, err
-	}
+	// GC needs every discarded ID, even when its name is still live.
+	staged := tblInfo.Partition.AddingDefinitions
+	tblInfo.Partition.AddingDefinitions = nil
+	physicalTableIDs := getPartitionIDsFromDefinitions(staged)
 	if partInfo.Type != ast.PartitionTypeNone {
 		// ALTER TABLE ... PARTITION BY
 		// Also record the new table ID for delete-range cleanup.
@@ -2399,13 +2403,29 @@ func (w *worker) rollbackLikeDropPartition(jobCtx *jobContext, job *model.Job) (
 		deleteIndices = append(deleteIndices, removePartitionIndexes(tblInfo, []*model.IndexInfo{indexInfo})...)
 	}
 	if tblInfo.Partition != nil {
+		tblInfo.Partition.OriginalPartitionIDsOrder = nil
 		tblInfo.Partition.ClearReorgIntermediateInfo()
 	}
 
-	_, err = alterTablePartitionBundles(metaMut, tblInfo, nil)
+	// Resolve the restored layout before changing PD. Retries may repeat
+	// any prefix of these operations after a partially successful attempt.
+	bundles, err := buildAlterTablePartitionBundles(metaMut, tblInfo, nil)
 	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Wrapf(err, "failed to notify PD the placement rules")
+		return ver, err
+	}
+	codec := jobCtx.store.GetCodec()
+	if names := partitionLabelNamesToDrop(tblInfo, staged); len(names) > 0 {
+		if err := dropLabelRules(w.ctx, codec, job.SchemaName, tblInfo.Name.L, names); err != nil {
+			return ver, errors.Wrapf(err, "failed to notify PD the label rules")
+		}
+	}
+	if _, err := alterTableLabelRule(codec, job.SchemaName, tblInfo, getIDs([]*model.TableInfo{tblInfo})); err != nil {
+		return ver, err
+	}
+	if len(bundles) > 0 {
+		if err := infosync.PutRuleBundlesWithDefaultRetry(context.TODO(), bundles); err != nil {
+			return ver, errors.Wrapf(err, "failed to notify PD the placement rules")
+		}
 	}
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
@@ -2974,11 +2994,35 @@ func updateTruncatePartitionLabelRules(jobCtx *jobContext, job *model.Job, newPa
 	return nil
 }
 
+func getExchangeDatabase(t *meta.Mutator, job *model.Job, schemaID int64) (*model.DBInfo, error) {
+	db, err := t.GetDatabase(schemaID)
+	failpoint.InjectCall("afterExchangeGetDatabase", job, schemaID, &db, &err)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if db == nil {
+		if job.SchemaState == model.StateNone {
+			job.State = model.JobStateCancelled
+		}
+		// Preserve the initial errors from the schema and table existence checks.
+		if schemaID == job.SchemaID {
+			return nil, infoschema.ErrDatabaseDropExists.GenWithStackByArgs("")
+		}
+		return nil, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(fmt.Sprintf("(Schema ID %d)", schemaID))
+	}
+	return db, nil
+}
+
 // onExchangeTablePartition exchange partition data
 func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	if job.IsRollingback() {
+		return rollbackExchangeTablePartition(jobCtx, job)
+	}
 	args, err := model.GetExchangeTablePartitionArgs(job)
 	if err != nil {
-		job.State = model.JobStateCancelled
+		if job.SchemaState == model.StateNone {
+			job.State = model.JobStateCancelled
+		}
 		return ver, errors.Trace(err)
 	}
 
@@ -2986,29 +3030,22 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 		args.PartitionID, args.PTSchemaID, args.PTTableID, args.PartitionName
 	metaMut := jobCtx.metaMut
 
-	ntDbInfo, err := checkSchemaExistAndCancelNotExistJob(metaMut, job)
+	ntDbInfo, err := getExchangeDatabase(metaMut, job, job.SchemaID)
 	if err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
-
-	ptDbInfo, err := metaMut.GetDatabase(ptSchemaID)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-
-	nt, err := GetTableInfoAndCancelFaultJob(metaMut, job, job.SchemaID)
+	ptDbInfo, err := getExchangeDatabase(metaMut, job, ptSchemaID)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
 
-	if job.IsRollingback() {
-		return rollbackExchangeTablePartition(jobCtx, job, nt)
+	nt, err := getPartitionJobTable(metaMut, job)
+	if err != nil {
+		return ver, errors.Trace(err)
 	}
 	pt, err := getTableInfo(metaMut, ptID, ptSchemaID)
 	if err != nil {
-		if infoschema.ErrDatabaseNotExists.Equal(err) || infoschema.ErrTableNotExists.Equal(err) {
+		if job.SchemaState == model.StateNone && (infoschema.ErrDatabaseNotExists.Equal(err) || infoschema.ErrTableNotExists.Equal(err)) {
 			job.State = model.JobStateCancelled
 		}
 		return ver, errors.Trace(err)
@@ -3375,16 +3412,15 @@ func updateReorgPartitionTableInfo(tblInfo *model.TableInfo, partInfo *model.Par
 // Note: Special handling is also required in tables.newPartitionedTable(),
 // to get per partition indexes in the right state.
 func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	if job.IsRollingback() {
+		return w.rollbackLikeDropPartition(jobCtx, job)
+	}
 	args, err := model.GetTablePartitionArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	jobCtx.jobArgs = args
-	// Handle the rolling back job
-	if job.IsRollingback() {
-		return w.rollbackLikeDropPartition(jobCtx, job)
-	}
 	partNames, partInfo := args.PartNames, args.PartInfo
 
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)

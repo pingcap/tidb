@@ -226,7 +226,17 @@ func isTerminalAnalyzeState(state int8) bool {
 // applyAbortedStepDiagnostics transfers post-runOneJobStep error accounting and
 // durable runtime choices from postStep onto the decoded entry baseline.
 func applyAbortedStepDiagnostics(restored, postStep *model.Job, runJobErr error, panicked bool) {
-	restored.Error = postStep.Error
+	partition := isPartitionRollbackAction(restored.Type)
+	switch {
+	case partition && restored.IsRollingback() && restored.Error != nil:
+		// Keep the original cause while counting failed cleanup attempts.
+	case partition && postStep.IsRunning() && restored.IsRollbackable():
+		// Older ADMIN CANCEL writers leave Error untouched. A retryable step
+		// may have advanced SchemaState in memory, so check the entry state.
+		restored.Error = nil
+	default:
+		restored.Error = postStep.Error
+	}
 	restored.ErrorCount = postStep.ErrorCount
 	restored.RealStartTS = postStep.RealStartTS
 	restored.LastSchemaVersion = 0

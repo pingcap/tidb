@@ -16,18 +16,23 @@ package ddl_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -282,4 +287,257 @@ func TestExchangePartitionMultiColumn(t *testing.T) {
 	tk.MustExec("CREATE TABLE t_np (a1 int(11) not null,a2 int(11) not null,a3 date default null, primary key (`a1`,`a2`))")
 	tk.MustExec(`insert into t_np values(10,4,null),(4,10,null)`)
 	tk.MustExec(`alter table t exchange partition p10 with table t_np`)
+}
+
+func TestExchangePartitionRecovery(t *testing.T) {
+	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
+	ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
+	t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
+
+	const prefix = "github.com/pingcap/tidb/pkg/ddl/"
+	t.Run("initial missing partitioned database", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create database other")
+		tk.MustExec("create table pt (id int) partition by hash (id) partitions 2")
+		tk.MustExec("create table other.nt (id int)")
+		injected := false
+		testfailpoint.EnableCall(t, prefix+"afterExchangeGetDatabase", func(job *model.Job, dbID int64, db **model.DBInfo, _ *error) {
+			if job.SchemaState == model.StateNone && dbID != job.SchemaID && !injected {
+				injected = true
+				*db = nil
+			}
+		})
+		tk.MustGetErrCode("alter table pt exchange partition p0 with table other.nt", errno.ErrBadDB)
+		job := latestHistoryJobByType(t, tk, model.ActionExchangeTablePartition)
+		require.Equal(t, model.JobStateCancelled, job.State)
+		require.Equal(t, model.StateNone, job.SchemaState)
+		require.Nil(t, external.GetTableByName(t, tk, "other", "nt").Meta().ExchangePartitionInfo)
+	})
+
+	for _, tc := range []struct {
+		name          string
+		failDB        string
+		readFailures  int64
+		cancelVersion model.JobVersion
+		legacyCancel  bool
+		withChecks    bool
+		wantErr       int
+	}{
+		{name: "retry nonpartitioned database", failDB: "nt", readFailures: 1},
+		{name: "retry partitioned database", failDB: "pt", readFailures: 1},
+		{name: "retry missing nonpartitioned database", failDB: "missing", readFailures: 1},
+		{name: "repeat cancel after read error limit", failDB: "pt", readFailures: 2, cancelVersion: model.JobVersion2, wantErr: errno.ErrTxnRetryable},
+		{name: "validation without checks", wantErr: errno.ErrRowDoesNotMatchPartition},
+		{name: "cancel without checks", cancelVersion: model.JobVersion2, wantErr: errno.ErrCancelledDDLJob},
+		{name: "cancel with checks V1", cancelVersion: model.JobVersion1, withChecks: true, wantErr: errno.ErrCancelledDDLJob},
+		{name: "cancel with checks V2 after read failure", failDB: "pt", readFailures: 1, cancelVersion: model.JobVersion2, withChecks: true, wantErr: errno.ErrCancelledDDLJob},
+		{name: "legacy cancel after read failure", failDB: "nt", readFailures: 1, legacyCancel: true, wantErr: errno.ErrCancelledDDLJob},
+		{name: "legacy cancel after precheck failure", failDB: "precheck", readFailures: 1, legacyCancel: true, wantErr: errno.ErrCancelledDDLJob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create database other")
+			withDDLErrorCountLimit(t, tk, 1)
+			check := ""
+			if tc.withChecks {
+				tk.MustExec("set global tidb_enable_check_constraint = 1")
+				t.Cleanup(func() { tk.MustExec("set global tidb_enable_check_constraint = default") })
+				check = ", check (id > 0)"
+			}
+			tk.MustExec("create table pt (id int primary key" + check + ") partition by range (id) (partition p0 values less than (10), partition p1 values less than (20))")
+			tk.MustExec("create table other.nt (id int primary key" + check + ")")
+			tk.MustExec("insert into pt values (1), (11)")
+			ntRow := "2"
+			if tc.wantErr == errno.ErrRowDoesNotMatchPartition {
+				ntRow = "12"
+			}
+			tk.MustExec("insert into other.nt values (" + ntRow + ")")
+			pt := external.GetTableByName(t, tk, "test", "pt").Meta()
+			nt := external.GetTableByName(t, tk, "other", "nt").Meta()
+			ptDB, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+			require.True(t, ok)
+			ntDB, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("other"))
+			require.True(t, ok)
+			var cancelHook *cancelOnceHook
+			if tc.cancelVersion != 0 {
+				defer model.SetJobVerInUse(model.GetJobVerInUse())
+				model.SetJobVerInUse(tc.cancelVersion)
+				cancelHook = newCancelJobHook(t, store, func(job *model.Job) bool {
+					return job.ErrorCount == tc.readFailures
+				})
+			}
+
+			var readFailures int64
+			testfailpoint.EnableCall(t, prefix+"afterSchemaReadOnlyPrecheckRead", func(job *model.Job, err *error) {
+				if tc.failDB == "precheck" && job.Type == model.ActionExchangeTablePartition && readFailures == 0 {
+					readFailures++
+					*err = kv.ErrTxnRetryable.GenWithStackByArgs("schema precheck")
+				}
+			})
+			testfailpoint.EnableCall(t, prefix+"afterExchangeGetDatabase", func(job *model.Job, dbID int64, db **model.DBInfo, err *error) {
+				assert.False(t, job.IsCancelling() || job.IsRollingback(), "cleanup must bypass forward database reads")
+				// A missing nonpartitioned database must stop this attempt before validation.
+				if tc.failDB == "missing" && dbID == ptDB.ID && readFailures == 1 && job.ErrorCount == 0 {
+					assert.Fail(t, "continued after missing database")
+					*err = errors.New("continued after missing database")
+					return
+				}
+				if job.SchemaState != model.StateWriteOnly || readFailures >= tc.readFailures {
+					return
+				}
+				if tc.failDB == "missing" && dbID == ntDB.ID {
+					readFailures++
+					*db = nil
+				} else if (tc.failDB == "nt" && dbID == ntDB.ID) || (tc.failDB == "pt" && dbID == ptDB.ID) {
+					readFailures++
+					*err = kv.ErrTxnRetryable.GenWithStackByArgs("exchange database read")
+				}
+			})
+
+			var jobID, writeVersion int64
+			var rawArgs string
+			var cancelling, resigned, cleanupFailed, cleanupRetried bool
+			testfailpoint.EnableCall(t, prefix+"beforeTransitOneJobStep", func(jobW *model.JobW) {
+				job := jobW.Job
+				if job.Type != model.ActionExchangeTablePartition || job.SchemaState != model.StateWriteOnly {
+					return
+				}
+				if jobID == 0 {
+					jobID, writeVersion, rawArgs = job.ID, job.LastSchemaVersion, string(job.RawArgs)
+				} else {
+					assert.Equal(t, jobID, job.ID)
+					assert.Equal(t, rawArgs, string(job.RawArgs))
+				}
+				// Every retry, including after owner handoff, must see the same write restrictions.
+				reader := meta.NewReader(store.GetSnapshot(kv.MaxVersion))
+				version, err := reader.GetSchemaVersionWithNonEmptyDiff()
+				assert.NoError(t, err)
+				assert.Equal(t, writeVersion, version)
+				current, err := reader.GetTable(ntDB.ID, nt.ID)
+				if assert.NoError(t, err) && assert.NotNil(t, current) {
+					assert.NotNil(t, current.ExchangePartitionInfo)
+				}
+				if tc.withChecks {
+					current, err = reader.GetTable(ptDB.ID, pt.ID)
+					if assert.NoError(t, err) && assert.NotNil(t, current) {
+						assert.NotNil(t, current.ExchangePartitionInfo)
+						assert.Equal(t, model.StateWriteOnly, current.Partition.DDLState)
+						assert.Equal(t, model.ActionExchangeTablePartition, current.Partition.DDLAction)
+					}
+				}
+				if cancelHook != nil {
+					assert.Equal(t, tc.cancelVersion, job.Version)
+					cancelHook.OnJobUpdated(job)
+				}
+				switch {
+				case job.IsCancelling():
+					cancelling = true
+					if assert.NotNil(t, job.Error) {
+						assert.Equal(t, tc.wantErr, int(job.Error.Code()))
+					}
+					if !cleanupFailed {
+						assert.Equal(t, tc.readFailures, job.ErrorCount)
+						return
+					}
+					assert.Equal(t, tc.readFailures+1, job.ErrorCount)
+					if !resigned {
+						resigned = true
+						owner := dom.DDL().OwnerManager()
+						assert.NoError(t, owner.ResignOwner(context.Background()))
+						assert.Eventually(t, func() bool { return !owner.IsOwner() }, 5*time.Second, time.Millisecond)
+					} else {
+						cleanupRetried = true
+					}
+				case job.IsRollingback():
+					// Older owners may leave write restrictions in place if cancellation persists Rollingback.
+					assert.Equal(t, errno.ErrRowDoesNotMatchPartition, tc.wantErr)
+					if assert.NotNil(t, job.Error) {
+						assert.Equal(t, tc.wantErr, int(job.Error.Code()))
+					}
+					if cleanupFailed {
+						cleanupRetried = true
+						assert.Equal(t, tc.readFailures+2, job.ErrorCount)
+					} else {
+						assert.Equal(t, tc.readFailures+1, job.ErrorCount)
+					}
+				default:
+					assert.Equal(t, readFailures, job.ErrorCount)
+					if tc.legacyCancel && job.ErrorCount == tc.readFailures {
+						// Older ADMIN CANCEL writers only changed these two fields.
+						job.State = model.JobStateCancelling
+						job.AdminOperator = model.AdminCommandByEndUser
+					}
+				}
+			})
+			testfailpoint.EnableCall(t, prefix+"beforeUpdateSchemaVersion", func(job *model.Job, err *error) {
+				if job.Type == model.ActionExchangeTablePartition && job.IsRollbackDone() && !cleanupFailed && dom.DDL().OwnerManager().IsOwner() {
+					cleanupFailed = true
+					*err = errors.New("exchange cleanup failed")
+				}
+			})
+
+			const exchange = "alter table pt exchange partition p0 with table other.nt"
+			if tc.wantErr == 0 {
+				tk.MustExec(exchange)
+			} else {
+				tk.MustGetErrCode(exchange, tc.wantErr)
+			}
+			if cancelHook != nil {
+				cancelHook.MustCancelDone(t)
+			}
+			require.NotEmpty(t, rawArgs)
+			require.Equal(t, tc.readFailures, readFailures)
+			history, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
+			require.NoError(t, err)
+			require.NotNil(t, history)
+			afterPT := external.GetTableByName(t, tk, "test", "pt").Meta()
+			afterNT := external.GetTableByName(t, tk, "other", "nt").Meta()
+			require.Nil(t, afterNT.ExchangePartitionInfo)
+			require.Nil(t, afterPT.ExchangePartitionInfo)
+			require.Equal(t, model.StateNone, afterPT.Partition.DDLState)
+			require.Equal(t, model.ActionNone, afterPT.Partition.DDLAction)
+			require.Equal(t, pt.ID, afterPT.ID)
+			require.Equal(t, pt.Partition.Definitions[1].ID, afterPT.Partition.Definitions[1].ID)
+			if tc.wantErr == 0 {
+				require.Equal(t, model.JobStateSynced, history.State)
+				require.Equal(t, tc.readFailures, history.ErrorCount)
+				require.Equal(t, nt.ID, afterPT.Partition.Definitions[0].ID)
+				require.Equal(t, pt.Partition.Definitions[0].ID, afterNT.ID)
+				tk.MustQuery("select * from pt order by id").Check(testkit.Rows("2", "11"))
+				tk.MustQuery("select * from other.nt").Check(testkit.Rows("1"))
+				return
+			}
+
+			require.Equal(t, tc.wantErr != errno.ErrRowDoesNotMatchPartition, cancelling)
+			require.Equal(t, cancelling, resigned)
+			require.True(t, cleanupRetried)
+			require.Equal(t, model.JobStateRollbackDone, history.State)
+			require.Equal(t, model.StatePublic, history.SchemaState)
+			require.Greater(t, history.LastSchemaVersion, writeVersion)
+			require.Equal(t, tc.readFailures+2, history.ErrorCount)
+			require.NotNil(t, history.Error)
+			require.Equal(t, tc.wantErr, int(history.Error.Code()))
+			require.Equal(t, nt.ID, afterNT.ID)
+			require.Equal(t, pt.Partition.Definitions[0].ID, afterPT.Partition.Definitions[0].ID)
+			tk.MustQuery("select * from pt order by id").Check(testkit.Rows("1", "11"))
+			tk.MustQuery("select * from other.nt").Check(testkit.Rows(ntRow))
+			tk.MustExec("insert into other.nt values (15)")
+			tk.MustExec("insert into pt values (3)")
+			diff, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaDiff(history.LastSchemaVersion)
+			require.NoError(t, err)
+			require.NotNil(t, diff)
+			require.Equal(t, ntDB.ID, diff.SchemaID)
+			require.Equal(t, nt.ID, diff.TableID)
+			require.Equal(t, nt.ID, diff.OldTableID)
+			if tc.withChecks {
+				require.NotEmpty(t, diff.AffectedOpts)
+				require.Equal(t, pt.ID, diff.AffectedOpts[0].TableID)
+				require.Equal(t, ptDB.ID, diff.AffectedOpts[0].OldSchemaID)
+			}
+		})
+	}
 }

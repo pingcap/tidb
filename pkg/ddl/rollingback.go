@@ -314,46 +314,50 @@ func rollingbackCreateMaterializedView(_ *jobContext, job *model.Job) (ver int64
 	}
 }
 
-// rollbackExchangeTablePartition will clear the non-partitioned
-// table's ExchangePartitionInfo state.
-func rollbackExchangeTablePartition(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo) (ver int64, err error) {
-	tblInfo.ExchangePartitionInfo = nil
-	job.State = model.JobStateRollbackDone
-	job.SchemaState = model.StatePublic
-	if len(tblInfo.Constraints) == 0 {
-		return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+func rollingbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (int64, error) {
+	if job.SchemaState == model.StateNone {
+		job.State = model.JobStateCancelled
+		return 0, dbterror.ErrCancelledDDLJob
 	}
-	args, err := model.GetExchangeTablePartitionArgs(job)
+	// Older owners can cancel a Rollingback job on a database read error
+	// before lifting the write restrictions. Clean up in Cancelling so the
+	// step savepoint restores Cancelling/WriteOnly on failure.
+	ver, err := rollbackExchangeTablePartition(jobCtx, job)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return 0, err
 	}
-	pt, err := getTableInfo(jobCtx.metaMut, args.PTTableID, args.PTSchemaID)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-	pt.ExchangePartitionInfo = nil
-	var ptInfo []schemaIDAndTableInfo
-	ptInfo = append(ptInfo, schemaIDAndTableInfo{
-		schemaID: args.PTSchemaID,
-		tblInfo:  pt,
-	})
-	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, ptInfo...)
-	return ver, errors.Trace(err)
+	// The cancellation path returns before runOneJobStep records the version.
+	job.LastSchemaVersion = ver
+	job.ErrorCount++ // Count the cancellation once, separately from failed attempts.
+	return ver, nil
 }
 
-func rollingbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	if job.SchemaState == model.StateNone {
-		// Nothing is changed
-		job.State = model.JobStateCancelled
-		return ver, dbterror.ErrCancelledDDLJob
-	}
-	var nt *model.TableInfo
-	nt, err = GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
+func rollbackExchangeTablePartition(jobCtx *jobContext, job *model.Job) (int64, error) {
+	args, err := model.GetExchangeTablePartitionArgs(job)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return 0, errors.Trace(err)
 	}
-	ver, err = rollbackExchangeTablePartition(jobCtx, job, nt)
-	return ver, errors.Trace(err)
+	nt, err := getPartitionJobTable(jobCtx.metaMut, job)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	nt.ExchangePartitionInfo = nil
+	var ptInfo []schemaIDAndTableInfo
+	if len(nt.Constraints) > 0 {
+		pt, err := getTableInfo(jobCtx.metaMut, args.PTTableID, args.PTSchemaID)
+		if err != nil {
+			return 0, errors.Trace(err)
+		}
+		pt.ExchangePartitionInfo = nil
+		pt.Partition.DDLState = model.StateNone
+		pt.Partition.DDLAction = model.ActionNone
+		ptInfo = append(ptInfo, schemaIDAndTableInfo{schemaID: args.PTSchemaID, tblInfo: pt})
+	}
+
+	// The schema diff uses RollbackDone to reload the original table IDs.
+	job.State = model.JobStateRollbackDone
+	job.SchemaState = model.StatePublic
+	return updateVersionAndTableInfo(jobCtx, job, nt, true, ptInfo...)
 }
 
 func rollingbackTruncateTablePartition(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
@@ -791,6 +795,11 @@ func deleteTruncatePartitionReplacementAffinityGroups(jobCtx *jobContext, job *m
 }
 
 func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+	// Older submitters may leave the cause unset. Set it before cleanup can fail.
+	// A panic can also put an irreversible job into Cancelling, but it will resume.
+	if job.Error == nil && isPartitionRollbackAction(job.Type) && job.IsRollbackable() {
+		job.Error = dbterror.ErrCancelledDDLJob
+	}
 	ver, err = runCancelStep(w, jobCtx, job)
 
 	logger := jobCtx.logger
@@ -806,6 +815,9 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				job.Error = terror.GetErrClass(job.Error).Synthesize(terror.ErrCode(job.Error.Code()),
 					fmt.Sprintf("DDL job rollback, error msg: %s", terror.ToSQLError(job.Error).Message))
 			}
+		} else if mustRetryRollback(job) {
+			// A failed converter may already have changed the in-memory job state.
+			job.State = model.JobStateCancelling
 		} else {
 			// A job canceling meet other error.
 			//
@@ -816,9 +828,7 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				logger.Error("load DDL global variable failed", zap.Error(err1))
 			}
 			errorCount := vardef.GetDDLErrorCountLimit()
-			// Once the read-only flag was published, recovery must finish before
-			// the job can enter a terminal state, even after repeated failures.
-			if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
+			if job.ErrorCount > errorCount {
 				logger.Warn("rollback DDL job error count exceed the limit, cancelled it now", zap.Int64("errorCountLimit", errorCount))
 				job.Error = toTError(errors.Errorf("rollback DDL job error count exceed the limit %d, cancelled it now", errorCount))
 				job.State = model.JobStateCancelled
@@ -898,8 +908,15 @@ func rollingBackAlterConstraint(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, errors.Trace(err)
 }
 
-func needsSchemaReadOnlyRollback(job *model.Job) bool {
-	return job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly
+func isPartitionRollbackAction(tp model.ActionType) bool {
+	return tp == model.ActionAddTablePartition || isPartitionReorgDDL(tp) || tp == model.ActionExchangeTablePartition
+}
+
+// Published write restrictions and staged partitions need cleanup even after the error limit.
+// EXCHANGE can already be Public in memory when the cleanup write fails.
+func mustRetryRollback(job *model.Job) bool {
+	return (job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly) ||
+		(isPartitionRollbackAction(job.Type) && job.SchemaState != model.StateNone)
 }
 
 func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {

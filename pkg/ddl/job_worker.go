@@ -804,7 +804,8 @@ func (w *worker) commitActiveJobStep(
 	if retryableErr {
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
-	if retryableErr || panicked || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
+	retryingCleanup := job.IsRollingback() || (job.IsCancelling() && mustRetryRollback(job))
+	if retryableErr || panicked || (runJobErr != nil && (retryingCleanup || (job.IsRunning() && !job.IsRollbackable()))) {
 		w.waitBeforeRetry(jobCtx, job.ID, runJobErr, panicked)
 	}
 
@@ -880,7 +881,7 @@ func (w *worker) countForPanic(jobCtx *jobContext, job *model.Job, entryState mo
 	}
 	errorCount := vardef.GetDDLErrorCountLimit()
 
-	if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
+	if job.ErrorCount > errorCount && !mustRetryRollback(job) {
 		msg := fmt.Sprintf("panic in handling DDL logic and error count beyond the limitation %d, cancelled", errorCount)
 		logger.Warn(msg)
 		job.Error = toTError(errors.New(msg))
