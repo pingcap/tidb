@@ -276,11 +276,10 @@ IndexLookUp	5.00	root		limit embedded(offset:0, count:5)
 └─TableRowIDScan(Probe)	5.00	cop[tikv]	table:t_no_prefix	keep order:false, stats:pseudo
 explain format='brief' select /*+ use_index(t_multi_col, idx_a_b_prefix) */ * from t_multi_col order by a, c limit 5;
 id	estRows	task	access object	operator info
-TopN	5.00	root		planner__core__partial_order_topn.t_multi_col.a, planner__core__partial_order_topn.t_multi_col.c, offset:0, count:5
-└─IndexLookUp	5.00	root		
-  ├─IndexFullScan(Build)	10000.00	cop[tikv]	table:t_multi_col, index:idx_a_b_prefix(a, b)	keep order:false, stats:pseudo
-  └─TopN(Probe)	5.00	cop[tikv]		planner__core__partial_order_topn.t_multi_col.a, planner__core__partial_order_topn.t_multi_col.c, offset:0, count:5
-    └─TableRowIDScan	10000.00	cop[tikv]	table:t_multi_col	keep order:false, stats:pseudo
+TopN	5.00	root		planner__core__partial_order_topn.t_multi_col.a, planner__core__partial_order_topn.t_multi_col.c, offset:0, count:5, sorted_prefix:1
+└─IndexLookUp	5.25	root		
+  ├─IndexFullScan(Build)	5.25	cop[tikv]	table:t_multi_col, index:idx_a_b_prefix(a, b)	keep order:true, stats:pseudo
+  └─TableRowIDScan(Probe)	5.25	cop[tikv]	table:t_multi_col	keep order:false, stats:pseudo
 explain format='brief' select /*+ force_index(t_varchar, idx_name_prefix) */ * from t_varchar order by name limit 5;
 id	estRows	task	access object	operator info
 TopN	5.00	root		planner__core__partial_order_topn.t_varchar.name, offset:0, count:5, prefix_col:planner__core__partial_order_topn.t_varchar.name, prefix_len:10
@@ -290,11 +289,10 @@ TopN	5.00	root		planner__core__partial_order_topn.t_varchar.name, offset:0, coun
   └─TableRowIDScan(Probe)	5.00	cop[tikv]	table:t_varchar	keep order:false, stats:pseudo
 explain format='brief' select  /*+ use_index(t_multi_col, idx_a_b_prefix) */ * from t_multi_col order by a asc, b desc limit 5;
 id	estRows	task	access object	operator info
-TopN	5.00	root		planner__core__partial_order_topn.t_multi_col.a, planner__core__partial_order_topn.t_multi_col.b:desc, offset:0, count:5
-└─IndexLookUp	5.00	root		
-  ├─IndexFullScan(Build)	10000.00	cop[tikv]	table:t_multi_col, index:idx_a_b_prefix(a, b)	keep order:false, stats:pseudo
-  └─TopN(Probe)	5.00	cop[tikv]		planner__core__partial_order_topn.t_multi_col.a, planner__core__partial_order_topn.t_multi_col.b:desc, offset:0, count:5
-    └─TableRowIDScan	10000.00	cop[tikv]	table:t_multi_col	keep order:false, stats:pseudo
+TopN	5.00	root		planner__core__partial_order_topn.t_multi_col.a, planner__core__partial_order_topn.t_multi_col.b:desc, offset:0, count:5, sorted_prefix:1
+└─IndexLookUp	5.25	root		
+  ├─IndexFullScan(Build)	5.25	cop[tikv]	table:t_multi_col, index:idx_a_b_prefix(a, b)	keep order:true, stats:pseudo
+  └─TableRowIDScan(Probe)	5.25	cop[tikv]	table:t_multi_col	keep order:false, stats:pseudo
 explain format='brief' select /*+ force_index(t_varchar, idx_name_prefix) */ * from t_varchar order by upper(name) limit 5;
 id	estRows	task	access object	operator info
 Projection	5.00	root		planner__core__partial_order_topn.t_varchar.id, planner__core__partial_order_topn.t_varchar.name, planner__core__partial_order_topn.t_varchar.data

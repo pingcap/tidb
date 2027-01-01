@@ -138,9 +138,23 @@ func TestNaturalJoinWithCorrelatedSubquery(tt *testing.T) {
 			require.ErrorContains(t, err, "unexpected alternative logical plan round")
 			require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/planner/failIfAlternativeLogicalPlanRoundTriggered"))
 
+			// The index join sends the keys of the outer rows in one batch, while the Apply sends the requests
+			// of its inner side for every outer row: the index join of the round wins.
 			onPlan := testdata.ConvertRowsToStrings(tk.MustQuery(explainSQL).Rows())
 			tk.MustQuery(sql).Check(testkit.Rows("1 4", "2 4"))
+			require.True(t, planContainsText(onPlan, "IndexJoin"), strings.Join(onPlan, "\n"))
+			require.False(t, planContainsText(onPlan, "Apply"), strings.Join(onPlan, "\n"))
+
+			// With costly joins the Apply of the round wins.
+			tk.MustExec("set @@tidb_opt_hash_join_cost_factor = 1000")
+			tk.MustExec("set @@tidb_opt_merge_join_cost_factor = 1000")
+			tk.MustExec("set @@tidb_opt_index_join_cost_factor = 1000")
+			onPlan = testdata.ConvertRowsToStrings(tk.MustQuery(explainSQL).Rows())
+			tk.MustQuery(sql).Check(testkit.Rows("1 4", "2 4"))
 			require.True(t, planContainsText(onPlan, "Apply"), strings.Join(onPlan, "\n"))
+			tk.MustExec("set @@tidb_opt_hash_join_cost_factor = default")
+			tk.MustExec("set @@tidb_opt_merge_join_cost_factor = default")
+			tk.MustExec("set @@tidb_opt_index_join_cost_factor = default")
 		})
 
 		t.Run("AlternativeLogicalPlansSkipSecondRoundWhenIndexJoinExists", func(t *testing.T) {

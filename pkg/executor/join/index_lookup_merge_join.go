@@ -750,6 +750,7 @@ func (e *IndexLookUpMergeJoin) Close() error {
 	// resultCh is the main thread get the results, used by main thread and inner worker.
 	// cancelFunc control the outer worker and outer worker close the task channel.
 	e.WorkerWg.Wait()
+	releaseSharedBuilds(e.InnerMergeCtx.ReaderBuilder)
 	e.memTracker = nil
 	e.prepared = false
 	return e.BaseExecutor.Close()

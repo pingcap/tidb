@@ -722,9 +722,9 @@ CTE_4	root		Recursive CTE
 └─Projection(Recursive Part)	root		cast(plus(Column, 1), bigint BINARY)->Column
   └─HashJoin	root		CARTESIAN inner join, other cond:lt(Column, Column)
     ├─Selection(Build)	root		not(isnull(Column))
-    │ └─CTEFullScan	root	CTE:maxa	data:CTE_1
+    │ └─CTETable	root		Scan on CTE_4
     └─Selection(Probe)	root		not(isnull(Column))
-      └─CTETable	root		Scan on CTE_4
+      └─CTEFullScan	root	CTE:maxa	data:CTE_1
 CTE_1	root		Non-Recursive CTE
 └─StreamAgg(Seed Part)	root		funcs:max(Column)->Column
   └─Projection	root		8->Column
@@ -838,9 +838,9 @@ CTE_1	root		Recursive CTE
 │ └─TableFullScan	cop[tikv]	table:test	keep order:false, stats:pseudo
 └─HashJoin(Recursive Part)	root		inner join, equal:[eq(planner__core__casetest__physicalplantest__physical_plan.test.a, planner__core__casetest__physicalplantest__physical_plan.test.a)]
   ├─Selection(Build)	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
-  │ └─CTEFullScan	root	CTE:cte	data:CTE_0
+  │ └─CTETable	root		Scan on CTE_1
   └─Selection(Probe)	root		not(isnull(planner__core__casetest__physicalplantest__physical_plan.test.a))
-    └─CTETable	root		Scan on CTE_1
+    └─CTEFullScan	root	CTE:cte	data:CTE_0
 CTE_0	root		Non-Recursive CTE
 └─TableReader(Seed Part)	root		data:TableFullScan
   └─TableFullScan	cop[tikv]	table:test	keep order:false, stats:pseudo

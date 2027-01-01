@@ -65,6 +65,7 @@ func findBestTask4LogicalCTETable(super base.LogicalPlan, prop *property.Physica
 
 	pcteTable := PhysicalCTETable{IDForStorage: p.IDForStorage}.Init(p.SCtx(), p.StatsInfo())
 	pcteTable.SetSchema(p.Schema())
+	p.SCtx().GetSessionVars().StmtCtx.HasRecursiveCTETable = true
 	rt := &RootTask{}
 	rt.SetPlan(pcteTable)
 	t = rt

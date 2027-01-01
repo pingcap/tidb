@@ -926,7 +926,7 @@ func (b *executorBuilder) buildLimit(v *physicalop.PhysicalLimit) exec.Executor 
 		begin:        v.Offset,
 		end:          v.Offset + v.Count,
 	}
-	b.attachAdaptiveLimitController(v, e, childExec)
+	e.adaptiveLimitController = b.buildAdaptiveLimitController(v.Offset+v.Count, false, childExec)
 
 	childSchemaLen := v.Children()[0].Schema().Len()
 	childUsedSchema := markChildrenUsedCols(v.Schema().Columns, v.Children()[0].Schema())[0]
@@ -941,25 +941,28 @@ func (b *executorBuilder) buildLimit(v *physicalop.PhysicalLimit) exec.Executor 
 	return e
 }
 
-func (b *executorBuilder) attachAdaptiveLimitController(
-	limitPlan *physicalop.PhysicalLimit, limitExec *LimitExec, childExec exec.Executor,
-) {
+// buildAdaptiveLimitController creates the controller that bounds the read-ahead of the child of an
+// operator that stops early after about demandRows rows, attaches it to the child and returns it.
+// It returns nil if the child is not eligible. openEnded means the operator may read past demandRows.
+// The operator has to Reset the controller when it opens and Stop it once it needs no more rows.
+func (b *executorBuilder) buildAdaptiveLimitController(
+	demandRows uint64, openEnded bool, childExec exec.Executor,
+) *exec.AdaptiveLimitController {
 	if !b.sctx.GetSessionVars().EnableAdaptiveLimitScan {
-		return
+		return nil
 	}
 	// Only projections may intervene between Limit and an eligible join or reader.
 	root := skipAdaptiveLimitProjections(childExec)
 	if indexJoin, ok := root.(*join.IndexLookUpJoin); ok && indexJoin != nil {
 		if !indexJoin.AdaptiveLimitEligible {
-			return
+			return nil
 		}
 		outer := skipAdaptiveLimitProjections(indexJoin.Children(0))
 		outerIndexLookup := adaptiveLimitIndexLookupCandidate(outer)
 		nestedJoins := adaptiveLimitNestedIndexJoins(outer)
 		if outerIndexLookup == nil && nestedJoins == nil && !adaptiveLimitSingleReadEligible(outer) {
-			return
+			return nil
 		}
-		demandRows := limitPlan.Offset + limitPlan.Count
 		vars := b.sctx.GetSessionVars()
 		initialOuterWindow := adaptiveLimitInitialWindow(demandRows, vars.IndexJoinBatchSize)
 		maxOuterWindow := uint64(vars.IndexJoinBatchSize) * uint64(vars.IndexLookupJoinConcurrency())
@@ -968,6 +971,7 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 			config := b.buildAdaptiveLimitConfig(demandRows, outerIndexLookup)
 			config.InitialOuterWindow = initialOuterWindow
 			config.MaxOuterWindow = maxOuterWindow
+			config.OpenEnded = openEnded
 			controller = exec.NewAdaptiveLimitController(config)
 			outerIndexLookup.adaptiveLimitController = controller
 		} else {
@@ -975,10 +979,10 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 				DemandRows:         demandRows,
 				InitialOuterWindow: min(initialOuterWindow, uint64(vars.MaxChunkSize)),
 				MaxOuterWindow:     maxOuterWindow,
+				OpenEnded:          openEnded,
 			})
 		}
 		indexJoin.AdaptiveLimitController = controller
-		limitExec.adaptiveLimitController = controller
 		// Each nested join keeps its parent's window supplied, so admission at the
 		// top join also bounds the lookups queued by the joins below it.
 		parent := controller
@@ -990,14 +994,15 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 			}, parent)
 			nestedJoin.AdaptiveLimitController = parent
 		}
-		return
+		return controller
 	}
 
 	indexLookup := adaptiveLimitIndexLookupCandidate(root)
 	if indexLookup == nil {
-		return
+		return nil
 	}
-	config := b.buildAdaptiveLimitConfig(limitPlan.Offset+limitPlan.Count, indexLookup)
+	config := b.buildAdaptiveLimitConfig(demandRows, indexLookup)
+	config.OpenEnded = openEnded
 	if indexLookup.indexPaging {
 		vars := b.sctx.GetSessionVars()
 		batchFloor := min(uint64(vars.InitChunkSize), config.MaxLookupBatchSize)
@@ -1009,7 +1014,7 @@ func (b *executorBuilder) attachAdaptiveLimitController(
 	controller := exec.NewAdaptiveLimitLookupController(config)
 	indexLookup.adaptiveLimitController = controller
 	indexLookup.reportAdaptiveLimitStats = true
-	limitExec.adaptiveLimitController = controller
+	return controller
 }
 
 func (b *executorBuilder) buildAdaptiveLimitConfig(
@@ -1146,18 +1151,24 @@ func adaptiveLimitIndexLookupEligible(indexLookup *IndexLookUpExecutor) bool {
 }
 
 func adaptiveLimitIndexLookupMayNeedMergeSort(indexLookup *IndexLookUpExecutor) bool {
-	if indexLookup.partitionTableMode || len(indexLookup.groupedRanges) > 0 {
+	if indexLookup.partitionTableMode {
 		return true
 	}
 	if len(indexLookup.byItems) == 0 {
-		return false
+		return len(indexLookup.groupedRanges) > 0
 	}
 	if len(indexLookup.idxPlans) == 0 {
 		return true
 	}
 	// Correlated access can rebuild groupedRanges from GroupByColIdxs and NullsHighColIdxs in Open.
 	indexScan, ok := indexLookup.idxPlans[0].(*physicalop.PhysicalIndexScan)
-	return !ok || len(indexScan.GroupByColIdxs) > 0 || len(indexScan.NullsHighColIdxs) > 0
+	if !ok || len(indexScan.GroupByColIdxs) > 0 {
+		return true
+	}
+	// A NULLs-high order only splits the ranges into the NULL and the non-NULL part of each such
+	// column, so the merge sort opens few index scans at once. The handles it returns are admitted
+	// through the controller like those of a single scan.
+	return len(indexLookup.groupedRanges) > 0 && len(indexScan.NullsHighColIdxs) != 1
 }
 
 func (b *executorBuilder) buildPrepare(v *plannercore.Prepare) exec.Executor {
@@ -2183,6 +2194,7 @@ func (b *executorBuilder) buildHashJoinV2FromChildExecs(leftExec, rightExec exec
 		},
 		IsGA: physicalop.IsGAForHashJoinV2(v.JoinType, v.LeftJoinKeys, v.IsNullEQ, v.LeftNAJoinKeys),
 	}
+	e.ReuseHashTable = v.CanReuseHashTableInRecursiveCTE() || v.CanReuseHashTableUnderApply()
 	e.HashJoinCtxV2.SessCtx = b.sctx
 	e.HashJoinCtxV2.JoinType = v.JoinType
 	e.HashJoinCtxV2.Concurrency = v.Concurrency
@@ -3178,6 +3190,20 @@ func (b *executorBuilder) buildTopN(v *physicalop.PhysicalTopN) exec.Executor {
 		t.RankInfo.TruncateKeyPrefixCharCounts = make([]int, 0, 1)
 		t.RankInfo.TruncateKeyPrefixCharCounts = append(t.RankInfo.TruncateKeyPrefixCharCounts, v.PrefixLen)
 	}
+	// The child returns the rows in the order of the leading sort items: stop after the rows that
+	// tie with the last needed row on them.
+	if v.SortedPrefix > 0 && v.PrefixCol == nil {
+		for _, item := range v.ByItems[:v.SortedPrefix] {
+			if _, isConst := item.Expr.(*expression.Constant); isConst {
+				continue
+			}
+			t.RankInfo.TruncateKeyExprs = append(t.RankInfo.TruncateKeyExprs, item.Expr)
+			t.RankInfo.TruncateKeyPrefixCharCounts = append(t.RankInfo.TruncateKeyPrefixCharCounts, -1)
+		}
+		if len(t.RankInfo.TruncateKeyExprs) > 0 {
+			t.AdaptiveLimitController = b.buildAdaptiveLimitController(v.Offset+v.Count, true, childExec)
+		}
+	}
 	return t
 }
 
@@ -4047,6 +4073,7 @@ func (b *executorBuilder) newDataReaderBuilder(p base.PhysicalPlan) (*dataReader
 		plan:            p,
 		executorBuilder: &builderForDataReader,
 		once:            &dataReaderBuilderOnce{},
+		sharedBuilds:    &join.SharedHashTables{},
 	}, nil
 }
 
@@ -5463,6 +5490,15 @@ type dataReaderBuilder struct {
 	indexJoinKeyUniqueIDs []int64
 	indexJoinPlanID       int
 	once                  *dataReaderBuilderOnce
+	// sharedBuilds holds the hash tables that the executors built for the batches of one index join share.
+	sharedBuilds *join.SharedHashTables
+}
+
+// ReleaseSharedBuilds implements join.SharedBuildReleaser.
+func (builder *dataReaderBuilder) ReleaseSharedBuilds() {
+	if builder.sharedBuilds != nil {
+		builder.sharedBuilds.Release()
+	}
 }
 
 type dataReaderBuilderOnce struct {
@@ -5495,6 +5531,7 @@ func (builder *dataReaderBuilder) cloneForIndexJoinBuild() *dataReaderBuilder {
 		indexJoinKeyUniqueIDs: builder.indexJoinKeyUniqueIDs,
 		indexJoinPlanID:       builder.indexJoinPlanID,
 		once:                  builder.once,
+		sharedBuilds:          builder.sharedBuilds,
 	}
 }
 
@@ -5583,12 +5620,19 @@ func (builder *dataReaderBuilder) buildHashJoinForIndexJoin(ctx context.Context,
 		}
 	}()
 
+	otherIdx := 1 - childIdx
+	if builder.sharedBuilds != nil && v.CanShareHashTableInIndexJoin(otherIdx) {
+		joinExec, shared, err := builder.buildSharedHashJoinForIndexJoin(ctx, v, childIdx, lookUpContents, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
+		if err != nil || shared {
+			return joinExec, err
+		}
+	}
+
 	childExecs[childIdx], err = builder.buildExecutorForIndexJoinInternal(ctx, v.Children()[childIdx], lookUpContents, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
 	if err != nil {
 		return nil, err
 	}
 
-	otherIdx := 1 - childIdx
 	childExecs[otherIdx] = builder.executorBuilder.build(v.Children()[otherIdx])
 	if builder.executorBuilder.err != nil {
 		err = builder.executorBuilder.err
@@ -5602,11 +5646,65 @@ func (builder *dataReaderBuilder) buildHashJoinForIndexJoin(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if hashJoinV2, ok := pendingJoinExec.(*join.HashJoinV2Exec); ok {
+		// This executor serves one batch of the index join and opened its build side above: it has no
+		// later execution to keep the hash table for, and its Close must close both children.
+		hashJoinV2.ReuseHashTable = false
+	}
 	if err = openIndexJoinHashJoinExec(pendingJoinExec); err != nil {
 		return nil, err
 	}
 	joinExec = pendingJoinExec
 	return joinExec, nil
+}
+
+// buildSharedHashJoinForIndexJoin builds the hash join for one batch of the index join so that it
+// probes the hash table that all the batches share. The child that does not read the batch is read
+// once, by the first batch that gets here. shared is false if the hash table can not be shared.
+func (builder *dataReaderBuilder) buildSharedHashJoinForIndexJoin(ctx context.Context, v *physicalop.PhysicalHashJoin, lookupIdx int,
+	lookUpContents []*join.IndexJoinLookUpContent, indexRanges []*ranger.Range, keyOff2IdxOff []int,
+	cwc *physicalop.ColWithCmpFuncManager, canReorderHandles bool, memTracker *memory.Tracker, interruptSignal *atomic.Value,
+) (joinExec exec.Executor, shared bool, err error) {
+	buildIdx := 1 - lookupIdx
+	noRows := func(p base.PhysicalPlan) exec.Executor {
+		return &TableDualExec{BaseExecutorV2: exec.NewBaseExecutorV2(builder.sctx.GetSessionVars(), p.Schema(), p.ID())}
+	}
+	sharedTable := builder.sharedBuilds.Get(v.ID())
+	shared, err = sharedTable.Prepare(ctx, func() (*join.HashJoinV2Exec, error) {
+		childExecs := make([]exec.Executor, 2)
+		childExecs[lookupIdx] = noRows(v.Children()[lookupIdx])
+		childExecs[buildIdx] = builder.executorBuilder.build(v.Children()[buildIdx])
+		if builder.executorBuilder.err != nil {
+			return nil, builder.executorBuilder.err
+		}
+		owner := builder.executorBuilder.buildHashJoinV2FromChildExecs(childExecs[0], childExecs[1], v)
+		if builder.executorBuilder.err != nil {
+			return nil, builder.executorBuilder.err
+		}
+		return owner, nil
+	})
+	if err != nil || !shared {
+		return nil, false, err
+	}
+
+	childExecs := make([]exec.Executor, 2)
+	childExecs[lookupIdx], err = builder.buildExecutorForIndexJoinInternal(ctx, v.Children()[lookupIdx], lookUpContents, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
+	if err != nil {
+		return nil, true, err
+	}
+	childExecs[buildIdx] = noRows(v.Children()[buildIdx])
+	built := builder.executorBuilder.buildHashJoinV2FromChildExecs(childExecs[0], childExecs[1], v)
+	if builder.executorBuilder.err != nil {
+		terror.Log(exec.Close(childExecs[lookupIdx]))
+		return nil, true, builder.executorBuilder.err
+	}
+	hashJoin := built
+	sharedTable.Attach(hashJoin)
+	if err = hashJoin.OpenSelf(); err != nil {
+		terror.Log(exec.Close(hashJoin))
+		return nil, true, err
+	}
+	return hashJoin, true, nil
 }
 
 func (builder *dataReaderBuilder) buildIndexJoinHashJoinExecFromChildExecs(childExecs []exec.Executor, v *physicalop.PhysicalHashJoin) (exec.Executor, error) {

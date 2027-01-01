@@ -967,6 +967,7 @@ func (e *IndexLookUpJoin) Close() error {
 		e.cancelFunc()
 	}
 	e.WorkerWg.Wait()
+	releaseSharedBuilds(e.InnerCtx.ReaderBuilder)
 	e.memTracker = nil
 	e.task = nil
 	e.Finished.Store(false)

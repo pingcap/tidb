@@ -772,6 +772,10 @@ func canPassNullsHighProp(p base.LogicalPlan) bool {
 	switch p.(type) {
 	case *logicalop.LogicalSelection, *logicalop.LogicalProjection:
 		return true
+	case *logicalop.LogicalJoin:
+		// Only the joins that keep the order of their outer side are generated for such a property,
+		// see exhaustPhysicalPlans4LogicalJoin.
+		return true
 	}
 	return false
 }

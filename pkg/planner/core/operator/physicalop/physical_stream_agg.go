@@ -83,7 +83,7 @@ func getEnforcedStreamAggs(la *logicalop.LogicalAggregation, prop *property.Phys
 			GroupByItems: newGbyItems,
 			AggFuncs:     newAggFuncs,
 		}
-		streamAgg := agg.InitForStream(la.SCtx(), la.StatsInfo().ScaleByExpectCnt(la.SCtx().GetSessionVars(), prop.ExpectedCnt), la.QueryBlockOffset(), la.Schema().Clone(), copiedChildProperty)
+		streamAgg := agg.InitForStream(la.SCtx(), la.StatsInfo().ScaleByExpectCnt(la.SCtx().GetSessionVars(), prop.ExpectedCntOfOneExecution()), la.QueryBlockOffset(), la.Schema().Clone(), copiedChildProperty)
 		enforcedAggs = append(enforcedAggs, streamAgg)
 	}
 	return enforcedAggs
@@ -191,7 +191,7 @@ func buildStreamAgg(la *logicalop.LogicalAggregation, prop, childProp *property.
 		GroupByItems: append([]expression.Expression(nil), la.GroupByItems...),
 		AggFuncs:     append([]*aggregation.AggFuncDesc(nil), la.AggFuncs...),
 	}
-	return baseAgg.InitForStream(la.SCtx(), la.StatsInfo().ScaleByExpectCnt(la.SCtx().GetSessionVars(), prop.ExpectedCnt),
+	return baseAgg.InitForStream(la.SCtx(), la.StatsInfo().ScaleByExpectCnt(la.SCtx().GetSessionVars(), prop.ExpectedCntOfOneExecution()),
 		la.QueryBlockOffset(), la.Schema().Clone(), childProp)
 }
 

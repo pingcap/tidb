@@ -25,18 +25,18 @@ where e.txn_type = 1
 ) limit 1000;
 id	task	access object	operator info
 Limit	root		offset:0, count:1000
-└─HashJoin	root		anti semi join, left side:IndexReader, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)]
-  ├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.batches.file_id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)
-  │ ├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
-  │ │ ├─IndexReader(Build)	root		index:Selection
-  │ │ │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
-  │ │ │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
-  │ │ └─TableReader(Probe)	root		data:TableRangeScan
-  │ │   └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
-  │ └─TableReader(Probe)	root		data:TableRangeScan
-  │   └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.batches.file_id], keep order:false, stats:pseudo
-  └─IndexReader(Probe)	root		index:IndexRangeScan
-    └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
+└─IndexJoin	root		anti semi join, inner:HashJoin, left side:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)
+  ├─IndexReader(Build)	root		index:IndexRangeScan
+  │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)]
+    ├─TableReader(Build)	root		data:TableRangeScan
+    │ └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.files.id], keep order:false, stats:pseudo
+    └─IndexJoin(Probe)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+      ├─IndexReader(Build)	root		index:Selection
+      │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+      │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+      └─TableReader(Probe)	root		data:TableRangeScan
+        └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select f2.id from files f2
@@ -69,19 +69,18 @@ where e.txn_type = 1
 ) limit 1000;
 id	task	access object	operator info
 Limit	root		offset:0, count:1000
-└─Apply	root		CARTESIAN anti semi join, left side:IndexReader
+└─IndexJoin	root		anti semi join, inner:HashJoin, left side:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)
   ├─IndexReader(Build)	root		index:IndexRangeScan
   │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexJoin	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.batches.file_id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)
-      ├─IndexHashJoin(Build)	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      │ ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-      │ └─IndexReader(Probe)	root		index:IndexRangeScan
-      │   └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
-      └─TableReader(Probe)	root		data:Selection
-        └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)
-          └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.batches.file_id], keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)]
+    ├─TableReader(Build)	root		data:TableRangeScan
+    │ └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.files.id], keep order:false, stats:pseudo
+    └─IndexJoin(Probe)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+      ├─IndexReader(Build)	root		index:Selection
+      │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+      │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+      └─TableReader(Probe)	root		data:TableRangeScan
+        └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select f2.id from files f2
@@ -105,19 +104,18 @@ where e.txn_type = 1
 id	task	access object	operator info
 StreamAgg	root		funcs:count(1)->Column
 └─Limit	root		offset:0, count:1
-  └─Apply	root		CARTESIAN anti semi join, left side:IndexReader
+  └─IndexJoin	root		anti semi join, inner:HashJoin, left side:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)
     ├─IndexReader(Build)	root		index:IndexRangeScan
     │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-    └─Limit(Probe)	root		offset:0, count:1
-      └─IndexJoin	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.batches.file_id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)
-        ├─IndexHashJoin(Build)	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-        │ ├─IndexReader(Build)	root		index:IndexRangeScan
-        │ │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-        │ └─IndexReader(Probe)	root		index:IndexRangeScan
-        │   └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
-        └─TableReader(Probe)	root		data:Selection
-          └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)
-            └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.batches.file_id], keep order:false, stats:pseudo
+    └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)]
+      ├─TableReader(Build)	root		data:TableRangeScan
+      │ └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.files.id], keep order:false, stats:pseudo
+      └─IndexJoin(Probe)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+        ├─IndexReader(Build)	root		index:Selection
+        │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+        │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+        └─TableReader(Probe)	root		data:TableRangeScan
+          └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
 select count(*) as cnt from (
 select f.id from files f
 where f.state = 1 and f.id not in (
@@ -169,27 +167,22 @@ set tidb_opt_enable_alternative_logical_plans = on;
 explain format = 'plan_tree'
 select id from files where id not in (select file_id from batches);
 id	task	access object	operator info
-Apply	root		CARTESIAN anti semi join, left side:IndexReader
+MergeJoin	root		anti semi join, left side:TableReader, left key:planner__core__casetest__rule__rule_correlate.files.id, right key:planner__core__casetest__rule__rule_correlate.batches.file_id
 ├─IndexReader(Build)	root		index:IndexFullScan
-│ └─IndexFullScan	cop[tikv]	table:files, index:state(state)	keep order:false, stats:pseudo
-└─Limit(Probe)	root		offset:0, count:1
-  └─IndexReader	root		index:Limit
-    └─Limit	cop[tikv]		offset:0, count:1
-      └─IndexRangeScan	cop[tikv]	table:batches, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
+│ └─IndexFullScan	cop[tikv]	table:batches, index:file_id(file_id)	keep order:true, stats:pseudo
+└─TableReader(Probe)	root		data:TableFullScan
+  └─TableFullScan	cop[tikv]	table:files	keep order:true, stats:pseudo
 select id from files where id not in (select file_id from batches);
 id
 3
 explain format = 'plan_tree'
 select f.id from files f where f.state = 1 and f.id not in (select file_id from batches);
 id	task	access object	operator info
-Projection	root		planner__core__casetest__rule__rule_correlate.files.id
-└─Apply	root		CARTESIAN anti semi join, left side:IndexReader
-  ├─IndexReader(Build)	root		index:IndexRangeScan
-  │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexReader	root		index:Limit
-      └─Limit	cop[tikv]		offset:0, count:1
-        └─IndexRangeScan	cop[tikv]	table:batches, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
+IndexHashJoin	root		anti semi join, inner:IndexReader, left side:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.batches.file_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)
+├─IndexReader(Build)	root		index:IndexRangeScan
+│ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
+└─IndexReader(Probe)	root		index:IndexRangeScan
+  └─IndexRangeScan	cop[tikv]	table:batches, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
 select f.id from files f where f.state = 1 and f.id not in (select file_id from batches);
 id
 3
@@ -212,16 +205,15 @@ select b.file_id from batches b join entries e on e.batch_id = b.id
 where e.txn_type = 1
 );
 id	task	access object	operator info
-Projection	root		planner__core__casetest__rule__rule_correlate.files.id
-└─Apply	root		CARTESIAN anti semi join, left side:IndexReader
-  ├─IndexReader(Build)	root		index:IndexRangeScan
-  │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-      └─IndexReader(Probe)	root		index:IndexRangeScan
-        └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
+HashJoin	root		anti semi join, left side:IndexReader, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)]
+├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+│ ├─IndexReader(Build)	root		index:Selection
+│ │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+│ │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+│ └─TableReader(Probe)	root		data:TableRangeScan
+│   └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
+└─IndexReader(Probe)	root		index:IndexRangeScan
+  └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select b.file_id from batches b join entries e on e.batch_id = b.id
@@ -237,16 +229,15 @@ select b.file_id from batches b join entries e on e.batch_id = b.id
 where e.txn_type = 9
 );
 id	task	access object	operator info
-Projection	root		planner__core__casetest__rule__rule_correlate.files.id
-└─Apply	root		CARTESIAN anti semi join, left side:IndexReader
-  ├─IndexReader(Build)	root		index:IndexRangeScan
-  │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-      └─IndexReader(Probe)	root		index:IndexRangeScan
-        └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 9)], keep order:false, stats:pseudo
+HashJoin	root		anti semi join, left side:IndexReader, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)]
+├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+│ ├─IndexReader(Build)	root		index:Selection
+│ │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 9)
+│ │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+│ └─TableReader(Probe)	root		data:TableRangeScan
+│   └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
+└─IndexReader(Probe)	root		index:IndexRangeScan
+  └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select b.file_id from batches b join entries e on e.batch_id = b.id
@@ -279,19 +270,18 @@ where e.txn_type = 1
 ) limit 1000;
 id	task	access object	operator info
 Limit	root		offset:0, count:1000
-└─Apply	root		CARTESIAN anti semi join, left side:IndexReader
+└─IndexJoin	root		anti semi join, inner:HashJoin, left side:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)
   ├─IndexReader(Build)	root		index:IndexRangeScan
   │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexJoin	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.batches.file_id, inner key:planner__core__casetest__rule__rule_correlate.files.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)
-      ├─IndexHashJoin(Build)	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      │ ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-      │ └─IndexReader(Probe)	root		index:IndexRangeScan
-      │   └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
-      └─TableReader(Probe)	root		data:Selection
-        └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.files.id)
-          └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.batches.file_id], keep order:false, stats:pseudo
+  └─HashJoin(Probe)	root		inner join, equal:[eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)]
+    ├─TableReader(Build)	root		data:TableRangeScan
+    │ └─TableRangeScan	cop[tikv]	table:f2	range: decided by [planner__core__casetest__rule__rule_correlate.files.id], keep order:false, stats:pseudo
+    └─IndexJoin(Probe)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+      ├─IndexReader(Build)	root		index:Selection
+      │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+      │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+      └─TableReader(Probe)	root		data:TableRangeScan
+        └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select f2.id from files f2
@@ -326,15 +316,11 @@ set tidb_opt_enable_alternative_logical_plans = on;
 explain format = 'plan_tree'
 select id from files where state = 1 and id not in (select file_id from batches where id > 10);
 id	task	access object	operator info
-Projection	root		planner__core__casetest__rule__rule_correlate.files.id
-└─Apply	root		CARTESIAN anti semi join, left side:IndexReader
-  ├─IndexReader(Build)	root		index:IndexRangeScan
-  │ └─IndexRangeScan	cop[tikv]	table:files, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─TableReader	root		data:Limit
-      └─Limit	cop[tikv]		offset:0, count:1
-        └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)
-          └─TableRangeScan	cop[tikv]	table:batches	range:(10,+inf], keep order:false, stats:pseudo
+IndexHashJoin	root		anti semi join, inner:IndexReader, left side:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.batches.file_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)
+├─IndexReader(Build)	root		index:IndexRangeScan
+│ └─IndexRangeScan	cop[tikv]	table:files, index:state(state)	range:[1,1], keep order:false, stats:pseudo
+└─IndexReader(Probe)	root		index:IndexRangeScan
+  └─IndexRangeScan	cop[tikv]	table:batches, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id) gt(planner__core__casetest__rule__rule_correlate.batches.id, 10)], keep order:false, stats:pseudo
 select id from files where state = 1 and id not in (select file_id from batches where id > 10);
 id
 1
@@ -971,18 +957,18 @@ where e.txn_type = 1
 )
 and f.id not in (select k from s);
 id	task	access object	operator info
-HashJoin	root		Null-aware anti semi join, left side:Apply, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.s.k)]
+HashJoin	root		Null-aware anti semi join, left side:HashJoin, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.s.k)]
 ├─IndexReader(Build)	root		index:IndexFullScan
 │ └─IndexFullScan	cop[tikv]	table:s, index:k(k)	keep order:false, stats:pseudo
-└─Apply(Probe)	root		CARTESIAN anti semi join, left side:IndexReader
-  ├─IndexReader(Build)	root		index:IndexRangeScan
-  │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-      └─IndexReader(Probe)	root		index:IndexRangeScan
-        └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
+└─HashJoin(Probe)	root		anti semi join, left side:IndexReader, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)]
+  ├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+  │ ├─IndexReader(Build)	root		index:Selection
+  │ │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+  │ │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+  │ └─TableReader(Probe)	root		data:TableRangeScan
+  │   └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
+  └─IndexReader(Probe)	root		index:IndexRangeScan
+    └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select b.file_id from batches b join entries e on e.batch_id = b.id
@@ -998,20 +984,20 @@ where e.txn_type = 1
 )
 and f.id not in (select id from s order by id limit 1 offset 1);
 id	task	access object	operator info
-MergeJoin	root		anti semi join, left side:Apply, left key:planner__core__casetest__rule__rule_correlate.files.id, right key:planner__core__casetest__rule__rule_correlate.s.id
+HashJoin	root		anti semi join, left side:HashJoin, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.s.id)]
 ├─Limit(Build)	root		offset:1, count:1
 │ └─TableReader	root		data:Limit
 │   └─Limit	cop[tikv]		offset:0, count:2
 │     └─TableFullScan	cop[tikv]	table:s	keep order:true, stats:pseudo
-└─Apply(Probe)	root		CARTESIAN anti semi join, left side:IndexReader
-  ├─IndexReader(Build)	root		index:IndexRangeScan
-  │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:true, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-      └─IndexReader(Probe)	root		index:IndexRangeScan
-        └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
+└─HashJoin(Probe)	root		anti semi join, left side:IndexReader, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)]
+  ├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+  │ ├─IndexReader(Build)	root		index:Selection
+  │ │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+  │ │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+  │ └─TableReader(Probe)	root		data:TableRangeScan
+  │   └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
+  └─IndexReader(Probe)	root		index:IndexRangeScan
+    └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select b.file_id from batches b join entries e on e.batch_id = b.id
@@ -1027,18 +1013,18 @@ select b.file_id from batches b join entries e on e.batch_id = b.id
 )
 and f.id not in (select k from s);
 id	task	access object	operator info
-HashJoin	root		Null-aware anti semi join, left side:Apply, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.s.k)]
+HashJoin	root		Null-aware anti semi join, left side:IndexJoin, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.s.k)]
 ├─IndexReader(Build)	root		index:IndexFullScan
 │ └─IndexFullScan	cop[tikv]	table:s, index:k(k)	keep order:false, stats:pseudo
-└─Apply(Probe)	root		CARTESIAN semi join, left side:IndexReader
+└─IndexJoin(Probe)	root		inner join, inner:HashAgg, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.batches.file_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)
   ├─IndexReader(Build)	root		index:IndexRangeScan
   │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
+  └─HashAgg(Probe)	root		group by:planner__core__casetest__rule__rule_correlate.batches.file_id, funcs:firstrow(planner__core__casetest__rule__rule_correlate.batches.file_id)->planner__core__casetest__rule__rule_correlate.batches.file_id
+    └─HashJoin	root		inner join, equal:[eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)]
+      ├─IndexReader(Build)	root		index:IndexFullScan
+      │ └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
       └─IndexReader(Probe)	root		index:IndexRangeScan
-        └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)], keep order:false, stats:pseudo
+        └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id in (
 select b.file_id from batches b join entries e on e.batch_id = b.id
@@ -1056,23 +1042,22 @@ select b.file_id from batches b join entries e on e.batch_id = b.id
 where e.txn_type = 2
 );
 id	task	access object	operator info
-Projection	root		planner__core__casetest__rule__rule_correlate.files.id
-└─Apply	root		CARTESIAN anti semi join, left side:Apply
-  ├─Apply(Build)	root		CARTESIAN anti semi join, left side:IndexReader
-  │ ├─IndexReader(Build)	root		index:IndexRangeScan
-  │ │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-  │ └─Limit(Probe)	root		offset:0, count:1
-  │   └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-  │     ├─IndexReader(Build)	root		index:IndexRangeScan
-  │     │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-  │     └─IndexReader(Probe)	root		index:IndexRangeScan
-  │       └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
-  └─Limit(Probe)	root		offset:0, count:1
-    └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-      ├─IndexReader(Build)	root		index:IndexRangeScan
-      │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-      └─IndexReader(Probe)	root		index:IndexRangeScan
-        └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 2)], keep order:false, stats:pseudo
+HashJoin	root		anti semi join, left side:HashJoin, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)]
+├─HashJoin(Build)	root		anti semi join, left side:IndexReader, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)]
+│ ├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+│ │ ├─IndexReader(Build)	root		index:Selection
+│ │ │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+│ │ │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+│ │ └─TableReader(Probe)	root		data:TableRangeScan
+│ │   └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
+│ └─IndexReader(Probe)	root		index:IndexRangeScan
+│   └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
+└─IndexJoin(Probe)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+  ├─IndexReader(Build)	root		index:Selection
+  │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 2)
+  │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+  └─TableReader(Probe)	root		data:TableRangeScan
+    └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
 select f.id from files f
 where f.state = 1 and f.id not in (
 select b.file_id from batches b join entries e on e.batch_id = b.id
@@ -1092,16 +1077,16 @@ select b.file_id from batches b join entries e on e.batch_id = b.id
 where e.txn_type = 1
 );
 id	task	access object	operator info
-IndexJoin	root		anti left outer semi join, inner:TableReader, left side:Apply, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.s.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.s.id)
-├─Apply(Build)	root		CARTESIAN anti semi join, left side:IndexReader
-│ ├─IndexReader(Build)	root		index:IndexRangeScan
-│ │ └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
-│ └─Limit(Probe)	root		offset:0, count:1
-│   └─IndexHashJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__rule__rule_correlate.batches.id, inner key:planner__core__casetest__rule__rule_correlate.entries.batch_id, equal cond:eq(planner__core__casetest__rule__rule_correlate.batches.id, planner__core__casetest__rule__rule_correlate.entries.batch_id)
-│     ├─IndexReader(Build)	root		index:IndexRangeScan
-│     │ └─IndexRangeScan	cop[tikv]	table:b, index:file_id(file_id)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.batches.file_id, planner__core__casetest__rule__rule_correlate.files.id)], keep order:false, stats:pseudo
-│     └─IndexReader(Probe)	root		index:IndexRangeScan
-│       └─IndexRangeScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	range: decided by [eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id) eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)], keep order:false, stats:pseudo
+IndexJoin	root		anti left outer semi join, inner:TableReader, left side:HashJoin, outer key:planner__core__casetest__rule__rule_correlate.files.id, inner key:planner__core__casetest__rule__rule_correlate.s.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.s.id)
+├─HashJoin(Build)	root		anti semi join, left side:IndexReader, equal:[eq(planner__core__casetest__rule__rule_correlate.files.id, planner__core__casetest__rule__rule_correlate.batches.file_id)]
+│ ├─IndexJoin(Build)	root		inner join, inner:TableReader, outer key:planner__core__casetest__rule__rule_correlate.entries.batch_id, inner key:planner__core__casetest__rule__rule_correlate.batches.id, equal cond:eq(planner__core__casetest__rule__rule_correlate.entries.batch_id, planner__core__casetest__rule__rule_correlate.batches.id)
+│ │ ├─IndexReader(Build)	root		index:Selection
+│ │ │ └─Selection	cop[tikv]		eq(planner__core__casetest__rule__rule_correlate.entries.txn_type, 1)
+│ │ │   └─IndexFullScan	cop[tikv]	table:e, index:batch_id(batch_id, txn_type)	keep order:false, stats:pseudo
+│ │ └─TableReader(Probe)	root		data:TableRangeScan
+│ │   └─TableRangeScan	cop[tikv]	table:b	range: decided by [planner__core__casetest__rule__rule_correlate.entries.batch_id], keep order:false, stats:pseudo
+│ └─IndexReader(Probe)	root		index:IndexRangeScan
+│   └─IndexRangeScan	cop[tikv]	table:f, index:state(state)	range:[1,1], keep order:false, stats:pseudo
 └─TableReader(Probe)	root		data:TableRangeScan
   └─TableRangeScan	cop[tikv]	table:s	range: decided by [planner__core__casetest__rule__rule_correlate.files.id], keep order:false, stats:pseudo
 select f.id, f.id not in (select id from s) as unmatched

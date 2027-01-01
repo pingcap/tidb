@@ -427,6 +427,10 @@ type StatementContext struct {
 	// Will clean up at the end of the execution.
 	CTEStorageMap any
 
+	// HasRecursiveCTETable is set when the plans of this statement have the working table of a
+	// recursive CTE. The cost model looks for it under joins only then.
+	HasRecursiveCTETable bool
+
 	SetVarHintRestore map[string]string
 
 	// If the statement read from table cache, this flag is set.

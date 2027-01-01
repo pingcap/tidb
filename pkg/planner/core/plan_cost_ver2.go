@@ -775,6 +775,15 @@ func getPlanCostVer24PhysicalMergeJoin(pp base.PhysicalPlan, taskType property.T
 		return costusage.ZeroCostVer2, err
 	}
 
+	// In the recursive part of a CTE the side without the working table is read (and sorted) again by
+	// every iteration.
+	leftIters, rightIters := float64(1), float64(1)
+	if p.SCtx().GetSessionVars().StmtCtx.HasRecursiveCTETable {
+		leftIters, rightIters = cteRescanIterations(physicalop.ContainsCTETable(p.Children()[0]), physicalop.ContainsCTETable(p.Children()[1]))
+	}
+	leftChildCost = cteRescanCost(leftChildCost, leftIters)
+	rightChildCost = cteRescanCost(rightChildCost, rightIters)
+
 	p.PlanCostVer2 = costusage.SumCostVer2(leftChildCost, rightChildCost, filterCost, groupCost)
 	p.PlanCostInit = true
 	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
@@ -830,6 +839,42 @@ func getPlanCostVer24PhysicalHashJoin(pp base.PhysicalPlan, taskType property.Ta
 		return costusage.ZeroCostVer2, err
 	}
 
+	// In the recursive part of a CTE the side without the working table is read again by every
+	// iteration, and so is the hash table built from it or the probing done with it.
+	buildIters, probeIters := float64(1), float64(1)
+	if p.SCtx().GetSessionVars().StmtCtx.HasRecursiveCTETable {
+		buildHas, probeHas := physicalop.ContainsCTETable(build), physicalop.ContainsCTETable(probe)
+		buildIters, probeIters = cteRescanIterations(buildHas, probeHas)
+		if buildIters > 1 && p.CanReuseHashTableWith(buildHas, probeHas) {
+			// The executor keeps the hash table of the first iteration, so the build side is read once.
+			buildIters = 1
+		}
+	}
+	buildChildCost = cteRescanCost(buildChildCost, buildIters)
+	buildHashCost = cteRescanCost(buildHashCost, buildIters)
+	buildFilterCost = cteRescanCost(buildFilterCost, buildIters)
+	probeChildCost = cteRescanCost(probeChildCost, probeIters)
+	probeHashCost = cteRescanCost(probeHashCost, probeIters)
+	probeFilterCost = cteRescanCost(probeFilterCost, probeIters)
+
+	p.ReusableBuildCost, p.AmortizedBuildCost = costusage.ZeroCostVer2, costusage.ZeroCostVer2
+	if outerRows := p.IndexJoinOuterRowsForBuildOnce(); outerRows > 0 {
+		// The hash table is built for the first batch of the index join and shared by the others. The
+		// cost of this join competes with the other plans of the inner side, which the index join
+		// multiplies by its executions: it holds the share of one execution in the build. The index
+		// join takes the share out and adds the build once.
+		p.ReusableBuildCost = costusage.SumCostVer2(buildChildCost, buildHashCost, buildFilterCost)
+		p.AmortizedBuildCost = costusage.DivCostVer2(p.ReusableBuildCost, max(outerRows/indexJoinBatchRatio, 1))
+		buildChildCost, buildHashCost, buildFilterCost = p.AmortizedBuildCost, costusage.ZeroCostVer2, costusage.ZeroCostVer2
+	} else if p.CanReuseHashTableUnderApply() {
+		// The hash table is built for the first outer row of the Apply and kept. The executions of the
+		// Apply are not known here: the cost of this join holds the whole build, as if every execution
+		// built, so the Apply never gets a join with a build that it can not pay back. The Apply takes
+		// the build out and adds it once.
+		p.ReusableBuildCost = costusage.SumCostVer2(buildChildCost, buildHashCost, buildFilterCost)
+		p.AmortizedBuildCost = p.ReusableBuildCost
+	}
+
 	if taskType == property.MppTaskType { // BCast or Shuffle Join, use mppConcurrency
 		p.PlanCostVer2 = costusage.SumCostVer2(buildChildCost, probeChildCost,
 			costusage.DivCostVer2(costusage.SumCostVer2(buildHashCost, buildFilterCost, probeHashCost, probeFilterCost, scanBuildSideCost), mppConcurrency))
@@ -843,6 +888,9 @@ func getPlanCostVer24PhysicalHashJoin(pp base.PhysicalPlan, taskType property.Ta
 	p.PlanCostInit = true
 	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
 	p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().HashJoinCostFactor)
+	// The parent takes the build out of the cost of this join: record it as this cost holds it.
+	p.ReusableBuildCost = costusage.MulCostVer2(p.ReusableBuildCost, p.SCtx().GetSessionVars().HashJoinCostFactor)
+	p.AmortizedBuildCost = costusage.MulCostVer2(p.AmortizedBuildCost, p.SCtx().GetSessionVars().HashJoinCostFactor)
 	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptHashJoinCostFactor)
 	return p.PlanCostVer2, nil
 }
@@ -883,6 +931,11 @@ func getIndexJoinCostVer24PhysicalIndexJoin(pp base.PhysicalPlan, taskType prope
 	if err != nil {
 		return costusage.ZeroCostVer2, err
 	}
+	// A hash join of the inner side that builds once left its build out of its own cost: add it once.
+	if reusable, amortized := buildOnceCost(probe); reusable.GetCost() > 0 {
+		probeChildCost = costusage.SumCostVer2(probeChildCost, costusage.MulCostVer2(amortized, -1))
+		buildChildCost = costusage.SumCostVer2(buildChildCost, reusable)
+	}
 
 	var hashTableCost costusage.CostVer2
 	switch indexJoinType {
@@ -898,7 +951,7 @@ func getIndexJoinCostVer24PhysicalIndexJoin(pp base.PhysicalPlan, taskType prope
 	//  `innerCostPerBatch * numberOfBatches` instead of `innerCostPerRow * numberOfOuterRow`.
 	// Use an empirical value batchRatio to handle this now.
 	// TODO: remove this empirical value.
-	batchRatio := 6.0
+	batchRatio := indexJoinBatchRatio
 	probeCost := costusage.DivCostVer2(costusage.MulCostVer2(probeChildCost, buildRows), batchRatio)
 	// For semi/anti-semi joins, all IndexJoin variants batch lookup keys and read
 	// ALL matching inner rows for the entire batch. Unlike Apply which executes
@@ -985,10 +1038,63 @@ func getPlanCostVer24PhysicalApply(pp base.PhysicalPlan, taskType property.TaskT
 		return costusage.ZeroCostVer2, err
 	}
 	probeCost := costusage.MulCostVer2(probeChildCost, buildRows)
+	// A hash join of the inner side whose build side does not depend on the outer row builds its hash
+	// table for the first outer row only: take its build out of every execution and add it once.
+	if reusable, amortized := buildOnceCost(p.Children()[1]); reusable.GetCost() > 0 {
+		probeCost = costusage.SumCostVer2(
+			costusage.MulCostVer2(costusage.SumCostVer2(probeChildCost, costusage.MulCostVer2(amortized, -1)), buildRows), reusable)
+	}
 
-	p.PlanCostVer2 = costusage.SumCostVer2(buildChildCost, buildFilterCost, probeCost, probeFilterCost)
+	// Every execution of the inner side sends at least one request for each of its readers, however
+	// few rows it reads. The readers cost their requests by the rows they read, which is close to
+	// nothing for the few rows of one execution.
+	requestCost := costusage.ZeroCostVer2
+	if readers := readersPerExecution(p.Children()[1]); readers > 0 && buildRows > 0 {
+		// The executions run one after another unless the Apply is parallel.
+		concurrency := 1.0
+		if p.SCtx().GetSessionVars().EnableParallelApply {
+			concurrency = max(float64(p.SCtx().GetSessionVars().ExecutorConcurrency), 1)
+		}
+		requestCost = costusage.DivCostVer2(
+			doubleReadCostVer2(option, buildRows*readers*applyRequestWeight, getTaskRequestFactorVer2(p, taskType)), concurrency)
+	}
+
+	p.PlanCostVer2 = costusage.SumCostVer2(buildChildCost, buildFilterCost, probeCost, probeFilterCost, requestCost)
 	p.PlanCostInit = true
 	return p.PlanCostVer2, nil
+}
+
+// applyRequestWeight is the share of the request factor that one request of an Apply execution
+// costs. The request factor prices a whole lookup task; a request that reads a handful of rows took
+// 0.15 to 0.5 ms in measurements against a local TiKV, where plans ran at about 260K cost units per
+// millisecond, which puts one request near 120K units.
+const applyRequestWeight = 0.02
+
+// readersPerExecution counts the requests that one execution of the inner side of an Apply sends at
+// least: one for each reader, two for an index lookup. It does not count the build side of a hash join
+// that builds once, nor the inner side of another Apply, which costs its own executions.
+func readersPerExecution(p base.PhysicalPlan) float64 {
+	children := p.Children()
+	switch x := p.(type) {
+	case *physicalop.PhysicalTableReader, *physicalop.PhysicalIndexReader, *physicalop.PointGetPlan, *physicalop.BatchPointGetPlan:
+		return 1
+	case *physicalop.PhysicalIndexLookUpReader:
+		return 2
+	case *physicalop.PhysicalIndexMergeReader:
+		return float64(len(x.PartialPlansRaw)) + 1
+	case *physicalop.PhysicalApply:
+		children = children[:1]
+	case *physicalop.PhysicalHashJoin:
+		if x.ReusableBuildCost.GetCost() > 0 {
+			_, probe := x.BuildAndProbeChildren()
+			return readersPerExecution(probe)
+		}
+	}
+	readers := 0.0
+	for _, child := range children {
+		readers += readersPerExecution(child)
+	}
+	return readers
 }
 
 // getPlanCostVer24PhysicalUnionAll calculates the cost of the plan if it has not been calculated yet and returns the cost.
@@ -1105,6 +1211,99 @@ func getPlanCostVer24PhysicalCTE(pp base.PhysicalPlan, taskType property.TaskTyp
 	p.PlanCostVer2 = projCost
 	p.PlanCostInit = true
 	return p.PlanCostVer2, nil
+}
+
+// indexJoinBatchRatio is the empirical number of outer rows that one execution of the inner side of an
+// index join serves, in the cost model.
+const indexJoinBatchRatio = 6.0
+
+// buildOnceCost sums ReusableBuildCost and AmortizedBuildCost of the hash joins that build once on the
+// inner side of an Apply or an index join, as the cost of p holds them: an operator between p and such
+// a join may multiply the cost of its children (see childCostScale). It does not look below another
+// Apply or the inner side of another index join, which count their own executions, nor below the build
+// side of such a hash join, which runs once as a whole.
+func buildOnceCost(p base.PhysicalPlan) (reusable, amortized costusage.CostVer2) {
+	children := p.Children()
+	scale := childCostScale(p)
+	switch x := p.(type) {
+	case *physicalop.PhysicalApply:
+		return costusage.ZeroCostVer2, costusage.ZeroCostVer2
+	case *physicalop.PhysicalIndexJoin:
+		children = children[1-x.InnerChildIdx : 2-x.InnerChildIdx]
+	case *physicalop.PhysicalIndexHashJoin:
+		children = children[1-x.InnerChildIdx : 2-x.InnerChildIdx]
+	case *physicalop.PhysicalIndexMergeJoin:
+		children = children[1-x.InnerChildIdx : 2-x.InnerChildIdx]
+	case *physicalop.PhysicalHashJoin:
+		if x.ReusableBuildCost.GetCost() > 0 {
+			_, probe := x.BuildAndProbeChildren()
+			reusable, amortized = buildOnceCost(probe)
+			return costusage.SumCostVer2(x.ReusableBuildCost, costusage.MulCostVer2(reusable, scale)),
+				costusage.SumCostVer2(x.AmortizedBuildCost, costusage.MulCostVer2(amortized, scale))
+		}
+	}
+	for _, child := range children {
+		r, a := buildOnceCost(child)
+		reusable, amortized = costusage.SumCostVer2(reusable, r), costusage.SumCostVer2(amortized, a)
+	}
+	if scale != 1 && reusable.GetCost() > 0 {
+		reusable, amortized = costusage.MulCostVer2(reusable, scale), costusage.MulCostVer2(amortized, scale)
+	}
+	return reusable, amortized
+}
+
+// childCostScale returns the factor by which the cost of p multiplies the cost of its children: the cost
+// factor of the operator, which applies to its whole cost, or the concurrency that a UnionAll divides by.
+// The other operators add the cost of their children as it is.
+func childCostScale(p base.PhysicalPlan) float64 {
+	vars := p.SCtx().GetSessionVars()
+	switch p.(type) {
+	case *physicalop.PhysicalSort:
+		return vars.SortCostFactor
+	case *physicalop.PhysicalTopN:
+		return vars.TopNCostFactor
+	case *physicalop.PhysicalStreamAgg:
+		return vars.StreamAggCostFactor
+	case *physicalop.PhysicalHashAgg:
+		return vars.HashAggCostFactor
+	case *physicalop.PhysicalMergeJoin:
+		return vars.MergeJoinCostFactor
+	case *physicalop.PhysicalHashJoin:
+		return vars.HashJoinCostFactor
+	case *physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin, *physicalop.PhysicalIndexMergeJoin:
+		return vars.IndexJoinCostFactor
+	case *physicalop.PhysicalUnionAll:
+		return 1 / float64(vars.UnionConcurrency())
+	}
+	return 1
+}
+
+// cteRecursiveIterations is the number of iterations assumed for the recursive part of a CTE. The real
+// number is not known when the plan is chosen: it is the depth of the data.
+const cteRecursiveIterations = 10
+
+// cteRescanIterations returns how many times each child of a join is executed for one execution of the
+// costed plan, given which children read the working table of a recursive CTE. The recursive part of a CTE runs once per iteration, and its working table (CTETable)
+// holds only the rows of the previous iteration, so the cost of the side that reads it follows the
+// rows of the CTE. The other side does not change between iterations, but a merge join or a hash join
+// reads all of it every time, which an index join driven by the working table does not.
+func cteRescanIterations(leftHas, rightHas bool) (leftIters, rightIters float64) {
+	if leftHas == rightHas {
+		return 1, 1
+	}
+	if leftHas {
+		return 1, cteRecursiveIterations
+	}
+	return cteRecursiveIterations, 1
+}
+
+// cteRescanCost returns the cost of a part of a join that runs iters times. A part that runs once is
+// returned as it is, so that the cost and its formula do not change outside of a recursive CTE.
+func cteRescanCost(cost costusage.CostVer2, iters float64) costusage.CostVer2 {
+	if iters == 1 {
+		return cost
+	}
+	return costusage.MulCostVer2(cost, iters)
 }
 
 func indexJoinSeekingCostVer2(option *costusage.PlanCostOption, buildRows, numRanges float64, scanFactor costusage.CostVer2Factor) costusage.CostVer2 {

@@ -95,10 +95,17 @@ type TopNExec struct {
 	typeCtx types.Context
 
 	RankInfo rankInfo
+
+	// AdaptiveLimitController bounds the read-ahead of the child when the TopN stops early over an
+	// input that is sorted on a prefix of the sort items. It is nil otherwise.
+	AdaptiveLimitController *exec.AdaptiveLimitController
 }
 
 // Open implements the Executor Open interface.
 func (e *TopNExec) Open(ctx context.Context) error {
+	if e.AdaptiveLimitController != nil {
+		e.AdaptiveLimitController.Reset()
+	}
 	if err := e.OpenSelf(); err != nil {
 		return err
 	}
@@ -163,6 +170,9 @@ func (e *TopNExec) OpenSelf() error {
 
 // Close implements the Executor Close interface.
 func (e *TopNExec) Close() error {
+	if e.AdaptiveLimitController != nil {
+		e.AdaptiveLimitController.Stop()
+	}
 	// `e.finishCh == nil` means that `Open` is not called.
 	if e.finishCh == nil {
 		return exec.Close(e.Children(0))
@@ -307,6 +317,10 @@ func (e *TopNExec) fetchChunks(ctx context.Context) error {
 
 	if len(e.RankInfo.TruncateKeyExprs) > 0 {
 		err := e.loadChunksUntilTotalLimitForRankTopN(ctx)
+		if e.AdaptiveLimitController != nil {
+			// No more rows are needed from the child.
+			e.AdaptiveLimitController.Stop()
+		}
 		if err != nil {
 			close(e.resultChannel)
 			return err
@@ -402,9 +416,17 @@ func (e *TopNExec) loadChunksUntilTotalLimitForRankTopN(ctx context.Context) err
 		return err
 	}
 
+	// The rows that tie with the last needed row on the truncate keys are all read, however many they
+	// are. Once the needed number of rows is loaded, only the best of them are kept, in a heap: the
+	// memory of the TopN does not grow with the number of ties.
+	inHeap := false
 	needMoreChunks := true
+	var srcChk *chunk.Chunk
 	for (uint64(e.chkHeap.rowChunks.Len()) < e.chkHeap.totalLimit) || needMoreChunks {
-		srcChk := exec.TryNewCacheChunk(e.Children(0))
+		if !inHeap || srcChk == nil {
+			// A chunk that is added to rowChunks is not used again.
+			srcChk = exec.TryNewCacheChunk(e.Children(0))
+		}
 		err := exec.Next(ctx, e.Children(0), srcChk)
 		if err != nil {
 			return err
@@ -426,14 +448,33 @@ func (e *TopNExec) loadChunksUntilTotalLimitForRankTopN(ctx context.Context) err
 			needMoreChunks = false
 		}
 
-		if srcChk.NumRows() > 0 {
+		if inHeap {
+			e.chkHeap.processChk(srcChk)
+			if e.chkHeap.rowChunks.Len() > len(e.chkHeap.rowPtrs)*topNCompactionFactor {
+				if err = e.chkHeap.doCompaction(e); err != nil {
+					return err
+				}
+			}
+		} else if srcChk.NumRows() > 0 {
 			e.chkHeap.rowChunks.Add(srcChk)
+			if needMoreChunks && uint64(e.chkHeap.rowChunks.Len()) >= e.chkHeap.totalLimit {
+				// The rows read from now on tie with the last needed row.
+				e.chkHeap.initPtrs()
+				heap.Init(e.chkHeap)
+				for uint64(len(e.chkHeap.rowPtrs)) > e.chkHeap.totalLimit {
+					heap.Pop(e.chkHeap)
+				}
+				inHeap = true
+				srcChk = nil
+			}
 		}
 
 		injectTopNRandomFail(1)
 	}
 
-	e.chkHeap.initPtrs()
+	if !inHeap {
+		e.chkHeap.initPtrs()
+	}
 	return nil
 }
 

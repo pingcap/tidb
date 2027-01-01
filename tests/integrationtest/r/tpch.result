@@ -178,8 +178,8 @@ id	task	access object	operator info
 Projection	root		tpch50.supplier.s_acctbal, tpch50.supplier.s_name, tpch50.nation.n_name, tpch50.part.p_partkey, tpch50.part.p_mfgr, tpch50.supplier.s_address, tpch50.supplier.s_phone, tpch50.supplier.s_comment
 └─TopN	root		tpch50.supplier.s_acctbal:desc, tpch50.nation.n_name, tpch50.supplier.s_name, tpch50.part.p_partkey, offset:0, count:100
   └─Projection	root		tpch50.part.p_partkey, tpch50.part.p_mfgr, tpch50.supplier.s_name, tpch50.supplier.s_address, tpch50.supplier.s_phone, tpch50.supplier.s_acctbal, tpch50.supplier.s_comment, tpch50.nation.n_name
-    └─HashJoin	root		inner join, equal:[eq(tpch50.part.p_partkey, tpch50.partsupp.ps_partkey) eq(tpch50.partsupp.ps_supplycost, Column)]
-      ├─HashJoin(Build)	root		inner join, equal:[eq(tpch50.partsupp.ps_partkey, tpch50.part.p_partkey)]
+    └─IndexJoin	root		inner join, inner:Selection, outer key:tpch50.part.p_partkey, inner key:tpch50.partsupp.ps_partkey, equal cond:eq(tpch50.part.p_partkey, tpch50.partsupp.ps_partkey), eq(tpch50.partsupp.ps_supplycost, Column)
+      ├─IndexHashJoin(Build)	root		inner join, inner:HashJoin, outer key:tpch50.part.p_partkey, inner key:tpch50.partsupp.ps_partkey, equal cond:eq(tpch50.part.p_partkey, tpch50.partsupp.ps_partkey)
       │ ├─TableReader(Build)	root		data:Selection
       │ │ └─Selection	cop[tikv]		eq(tpch50.part.p_size, 30), like(tpch50.part.p_type, "%STEEL", 92)
       │ │   └─TableFullScan	cop[tikv]	table:part	keep order:false
@@ -193,8 +193,9 @@ Projection	root		tpch50.supplier.s_acctbal, tpch50.supplier.s_name, tpch50.natio
       │   │ │   └─TableFullScan	cop[tikv]	table:nation	keep order:false
       │   │ └─TableReader(Probe)	root		data:TableFullScan
       │   │   └─TableFullScan	cop[tikv]	table:supplier	keep order:false
-      │   └─TableReader(Probe)	root		data:TableFullScan
-      │     └─TableFullScan	cop[tikv]	table:partsupp	keep order:false
+      │   └─IndexLookUp(Probe)	root		
+      │     ├─IndexRangeScan(Build)	cop[tikv]	table:partsupp, index:PRIMARY(PS_PARTKEY, PS_SUPPKEY)	range: decided by [eq(tpch50.partsupp.ps_partkey, tpch50.part.p_partkey)], keep order:false
+      │     └─TableRowIDScan(Probe)	cop[tikv]	table:partsupp	keep order:false
       └─Selection(Probe)	root		not(isnull(Column))
         └─HashAgg	root		group by:tpch50.partsupp.ps_partkey, funcs:min(tpch50.partsupp.ps_supplycost)->Column, funcs:firstrow(tpch50.partsupp.ps_partkey)->tpch50.partsupp.ps_partkey
           └─HashJoin	root		inner join, equal:[eq(tpch50.supplier.s_suppkey, tpch50.partsupp.ps_suppkey)]
@@ -207,8 +208,9 @@ Projection	root		tpch50.supplier.s_acctbal, tpch50.supplier.s_name, tpch50.natio
             │ │   └─TableFullScan	cop[tikv]	table:nation	keep order:false
             │ └─TableReader(Probe)	root		data:TableFullScan
             │   └─TableFullScan	cop[tikv]	table:supplier	keep order:false
-            └─TableReader(Probe)	root		data:TableFullScan
-              └─TableFullScan	cop[tikv]	table:partsupp	keep order:false
+            └─IndexLookUp(Probe)	root		
+              ├─IndexRangeScan(Build)	cop[tikv]	table:partsupp, index:PRIMARY(PS_PARTKEY, PS_SUPPKEY)	range: decided by [eq(tpch50.partsupp.ps_partkey, tpch50.part.p_partkey)], keep order:false
+              └─TableRowIDScan(Probe)	cop[tikv]	table:partsupp	keep order:false
 /*
 Q3 Shipping Priority Query
 This query retrieves the 10 unshipped orders with the highest value.

@@ -434,6 +434,9 @@ func (p *cteProducer) computeRecursivePart(ctx context.Context) (err error) {
 	if p.recursiveExec == nil || p.iterInTbl.NumChunks() == 0 {
 		return
 	}
+	// The hash tables kept for the next iteration are not needed once there is none. Release them
+	// here: the recursive part is closed only with the statement, after the outer query has run.
+	defer forEachReusingHashJoin(p.recursiveExec, (*join.HashJoinV2Exec).ReleaseHashTableAfterLastIteration)
 
 	if p.curIter > p.ctx.GetSessionVars().CTEMaxRecursionDepth {
 		return exeerrors.ErrCTEMaxRecursionDepth.GenWithStackByArgs(p.curIter)
@@ -481,7 +484,12 @@ func (p *cteProducer) computeRecursivePart(ctx context.Context) (err error) {
 			}
 			// Make sure iterInTbl is setup before Close/Open,
 			// because some executors will read iterInTbl in Open() (like IndexLookupJoin).
-			if err = exec.Close(p.recursiveExec); err != nil {
+			// Hash joins whose build side does not change between iterations keep their hash table
+			// over this Close and Open. Any other Close releases it.
+			setKeepHashTableOnClose(p.recursiveExec, true)
+			err = exec.Close(p.recursiveExec)
+			setKeepHashTableOnClose(p.recursiveExec, false)
+			if err != nil {
 				return
 			}
 			if err = exec.Open(ctx, p.recursiveExec); err != nil {
@@ -494,6 +502,27 @@ func (p *cteProducer) computeRecursivePart(ctx context.Context) (err error) {
 		}
 	}
 	return
+}
+
+func setKeepHashTableOnClose(e exec.Executor, keep bool) {
+	forEachReusingHashJoin(e, func(hashJoin *join.HashJoinV2Exec) { hashJoin.SetKeepHashTableOnClose(keep) })
+}
+
+// forEachReusingHashJoin calls f for the hash joins under e that keep their hash table between the
+// iterations of a recursive CTE.
+func forEachReusingHashJoin(e exec.Executor, f func(*join.HashJoinV2Exec)) {
+	if hashJoin, ok := e.(*join.HashJoinV2Exec); ok && hashJoin.ReuseHashTable {
+		f(hashJoin)
+	}
+	for _, child := range e.AllChildren() {
+		forEachReusingHashJoin(child, f)
+	}
+	// A ShuffleExec closes and opens its data sources itself: they are not among its children.
+	if shuffle, ok := e.(*ShuffleExec); ok {
+		for _, dataSource := range shuffle.dataSources {
+			forEachReusingHashJoin(dataSource, f)
+		}
+	}
 }
 
 func (p *cteProducer) setupTblsForNewIteration() (err error) {

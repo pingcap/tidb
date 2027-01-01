@@ -257,7 +257,7 @@ func getHashJoin(ge base.GroupExpression, p *logicalop.LogicalJoin, prop *proper
 			expCntScale := prop.ExpectedCnt / p.StatsInfo().RowCount
 			chReqProps[1-innerIdx].ExpectedCnt = outerStats.RowCount * expCntScale
 		}
-		hashJoin := physicalop.NewPhysicalHashJoin(p, innerIdx, useOuterToBuild, p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCnt), chReqProps[0], chReqProps[1])
+		hashJoin := physicalop.NewPhysicalHashJoin(p, innerIdx, useOuterToBuild, p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCntOfOneExecution()), chReqProps[0], chReqProps[1])
 		hashJoin.SetSchema(p.Schema())
 		return hashJoin
 	}
@@ -316,6 +316,55 @@ func constructIndexHashJoinStatic(
 // underlying index/pk range. When the inner side is built bottom-up, it returns the indexJoinInfo, which contains the
 // runtime information this physical index join needs. That's why we introduce the second function completePhysicalIndexJoin,
 // which fills physicalIndexJoin with all runtime information it lacks in the static enumeration phase.
+// baseColNDV returns the NDV of col in its table before any filter is applied, or 0 when unknown.
+func baseColNDV(lp base.LogicalPlan, col *expression.Column) float64 {
+	if ds, ok := lp.(*logicalop.DataSource); ok {
+		if ds.TableStats != nil && ds.Schema().Contains(col) {
+			return ds.TableStats.ColNDVs[col.UniqueID]
+		}
+		return 0
+	}
+	for _, ch := range lp.Children() {
+		if ch.Schema().Contains(col) {
+			return baseColNDV(ch, col)
+		}
+	}
+	return 0
+}
+
+// orderedJoinRowsForLimit returns the join row count used to decide how many ordered outer rows
+// are read to satisfy a limit above an index join.
+//
+// The join estimate assumes the side with fewer distinct keys is contained in the other side, so
+// when both sides are filtered it can report that every outer row finds a match. A plan that
+// stops early depends on that match rate: if it is lower, the outer side is read much further
+// than planned. When the sides are filtered independently, an outer row matches with probability
+// innerKeyNDV / unfilteredKeyNDV. That is usually too low, because the filters of the two sides
+// are often related, so the geometric mean of the two estimates is used. The join's own row
+// count is not changed.
+func orderedJoinRowsForLimit(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, outerIdx int,
+	outerKeys, innerKeys []*expression.Column, outerStats *property.StatsInfo) float64 {
+	est := p.StatsInfo().RowCount
+	if prop.IsSortItemEmpty() || prop.ExpectedCnt >= est || len(outerKeys) != 1 ||
+		(p.JoinType != base.InnerJoin && p.JoinType != base.SemiJoin) {
+		return est
+	}
+	innerStats := p.Children()[1-outerIdx].StatsInfo()
+	innerNDV := innerStats.ColNDVs[innerKeys[0].UniqueID]
+	domain := max(baseColNDV(p.Children()[outerIdx], outerKeys[0]), baseColNDV(p.Children()[1-outerIdx], innerKeys[0]))
+	if domain <= 0 || innerNDV <= 0 {
+		return est
+	}
+	independent := outerStats.RowCount * min(1, innerNDV/domain)
+	if p.JoinType == base.InnerJoin {
+		independent *= max(1, innerStats.RowCount/innerNDV)
+	}
+	if independent >= est {
+		return est
+	}
+	return math.Sqrt(est * independent)
+}
+
 func constructIndexJoinStatic(
 	p *logicalop.LogicalJoin,
 	prop *property.PhysicalProperty,
@@ -336,7 +385,7 @@ func constructIndexJoinStatic(
 	}
 	chReqProps := make([]*property.PhysicalProperty, 2)
 	chReqProps[outerIdx] = &property.PhysicalProperty{TaskTp: property.RootTaskType,
-		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount),
+		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, orderedJoinRowsForLimit(p, prop, outerIdx, outerJoinKeys, innerJoinKeys, outerStats)),
 		SortItems:         prop.SortItems,
 		CTEProducerStatus: prop.CTEProducerStatus,
 		NoCopPushDown:     prop.NoCopPushDown,
@@ -550,6 +599,7 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 		InnerJoinKeys:   innerJoinKeys,
 		OuterJoinKeys:   outerJoinKeys,
 		AvgInnerRowCnt:  avgInnerRowCnt,
+		OuterRowCnt:     buildRows,
 		TableRangeScan:  true,
 	}
 	// for normal index path
@@ -558,6 +608,7 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 		InnerJoinKeys:   innerJoinKeys,
 		OuterJoinKeys:   outerJoinKeys,
 		AvgInnerRowCnt:  avgInnerRowCnt,
+		OuterRowCnt:     buildRows,
 		TableRangeScan:  false,
 	}
 	indexJoins := constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)
@@ -654,19 +705,21 @@ func checkIndexJoinInnerTaskWithAgg(la *logicalop.LogicalAggregation, indexJoinP
 		}
 	}
 
-	var dataSourceSchema *expression.Schema
-	var iterChild base.LogicalPlan = la
-	for iterChild != nil {
-		if ds, ok := iterChild.(*logicalop.DataSource); ok {
-			dataSourceSchema = ds.Schema()
-			break
+	// The keys come from the tables below the aggregation. An inner join below it reads the keys from
+	// one of its sides (see admitIndexJoinInnerChildPattern), so every table of the subtree counts.
+	var dataSourceSchemas []*expression.Schema
+	var collect func(p base.LogicalPlan)
+	collect = func(p base.LogicalPlan) {
+		if ds, ok := p.(*logicalop.DataSource); ok {
+			dataSourceSchemas = append(dataSourceSchemas, ds.Schema())
+			return
 		}
-		if iterChild.Children() == nil || len(iterChild.Children()) != 1 {
-			return false
+		for _, child := range p.Children() {
+			collect(child)
 		}
-		iterChild = iterChild.Children()[0]
 	}
-	if dataSourceSchema == nil {
+	collect(la)
+	if len(dataSourceSchemas) == 0 {
 		return false
 	}
 
@@ -675,8 +728,11 @@ func checkIndexJoinInnerTaskWithAgg(la *logicalop.LogicalAggregation, indexJoinP
 	// and the newly generated keys will not cause the split.
 	innerKeysFromDataSource := make(map[int64]struct{}, len(indexJoinProp.InnerJoinKeys))
 	for _, key := range indexJoinProp.InnerJoinKeys {
-		if expression.ExprFromSchema(key, dataSourceSchema) {
-			innerKeysFromDataSource[key.UniqueID] = struct{}{}
+		for _, dataSourceSchema := range dataSourceSchemas {
+			if expression.ExprFromSchema(key, dataSourceSchema) {
+				innerKeysFromDataSource[key.UniqueID] = struct{}{}
+				break
+			}
 		}
 	}
 	if len(innerKeysFromDataSource) > len(groupByCols) {
@@ -2282,6 +2338,26 @@ func exhaustPhysicalPlans4LogicalJoin(super base.LogicalPlan, prop *property.Phy
 	}
 	if prop.MPPPartitionTp == property.BroadcastType {
 		return nil, false, nil
+	}
+	if prop.HasNullsHigh() {
+		// Only the joins that return the rows in the order of their outer side keep a NULLs-high order
+		// (see property.SortItem.NullsHigh): they pass the property to the outer child unchanged.
+		// A merge join orders the rows itself and only knows the default NULL order.
+		// With a hint for another join method, the join is planned without the order and a Sort is added.
+		// HASH_JOIN_BUILD and HASH_JOIN_PROBE ask for a hash join as well.
+		const otherJoinMethods = h.PreferMergeJoin | h.PreferHashJoin |
+			h.PreferLeftAsHJBuild | h.PreferRightAsHJBuild | h.PreferLeftAsHJProbe | h.PreferRightAsHJProbe
+		if prop.IndexJoinProp != nil || prop.IsFlashProp() || p.IsNAAJ() || p.PreferJoinType&otherJoinMethods != 0 {
+			return nil, true, nil
+		}
+		orderedJoins := make([]base.PhysicalPlan, 0, 4)
+		for _, join := range tryToEnumerateIndexJoin(super, prop, false) {
+			switch join.(type) {
+			case *physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin:
+				orderedJoins = append(orderedJoins, join)
+			}
+		}
+		return orderedJoins, true, nil
 	}
 	joins := make([]base.PhysicalPlan, 0, 8)
 	// we lift the p.canPushToTiFlash check here, because we want to generate all the plans to be decided by the attachment layer.
