@@ -106,7 +106,7 @@ func collectGenerateColumn(lp base.LogicalPlan, exprToColumn ExprColumnMap) {
 // the table, so the choice is stable across plan builds.
 func addGenerateColumn(ectx expression.EvalContext, exprToColumn ExprColumnMap, col *expression.Column) {
 	for candidateExpr, existing := range exprToColumn {
-		if !existing.EqualByExprAndID(ectx, col) {
+		if !existing.EqualByExprIgnoreNullability(ectx, col) {
 			continue
 		}
 		if existing.UniqueID <= col.UniqueID {

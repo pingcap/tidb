@@ -1305,12 +1305,10 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 			// substituted with only one of them. Those columns compute the same value, so an index
 			// carrying any of them still delivers the requested order.
 			idxCol := idxCols[colIdx]
-			// INSERT IGNORE can coerce NULL to a zero value in a NOT NULL generated
-			// column, so equal expressions alone do not guarantee equal ordering.
+			// It also compares the NOT NULL flags, because INSERT IGNORE can coerce NULL to a zero
+			// value in a NOT NULL generated column.
 			if idxColLens[colIdx] == types.UnspecifiedLength &&
-				(sortItem.Col.EqualColumn(idxCol) ||
-					mysql.HasNotNullFlag(sortItem.Col.RetType.GetFlag()) == mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) &&
-						sortItem.Col.EqualByExprAndID(evalCtx, idxCol)) {
+				sortItem.Col.EqualByExprAndID(evalCtx, idxCol) {
 				found = true
 				if sortItem.NullsHigh && !mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) {
 					// Splitting only works when the index columns before this one are constant in each range,

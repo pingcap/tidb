@@ -1196,3 +1196,52 @@ func TestSingleScanUnderJoin(t *testing.T) {
 		}
 	})
 }
+
+// See https://github.com/pingcap/tidb/issues/74139.
+func TestEqualVirtualExpressionWithDifferentNullability(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set sql_mode = ''")
+	tk.MustExec("create table s (id int primary key)")
+	tk.MustExec("insert into s values (1), (2), (3)")
+	tk.MustExec(`create table t (id int primary key, c int, a int,
+		n1 int as (a + 1) virtual not null, n2 int as (a + 1) virtual not null,
+		g1 int as (a + 1) virtual, g2 int as (a + 1) virtual,
+		index cn(c, n1), index cg(c, g1), index cng(c, n1, g1), index n(n1), index g(g1), index p(n1, id) where c is not null)`)
+	tk.MustExec("insert into t (id, c, a) values (1, 1, 5)")
+	// The NOT NULL columns get 0, the other ones get NULL.
+	tk.MustExec("insert ignore into t (id, c, a) values (2, 1, null), (3, 2, null)")
+	tk.MustQuery("select id, n1, n2, g1, g2 from t use index()").Sort().Check(testkit.Rows("1 6 6 6 6", "2 0 0 <nil> <nil>", "3 0 0 <nil> <nil>"))
+	for _, col := range []string{"n1", "n2", "g1", "g2"} {
+		for _, query := range []string{
+			"select id, %[1]s from t %[2]s where c = 1",
+			"select id, %[1]s from t %[2]s where c = 1 and %[1]s is null",
+			"select id, a from t %[2]s where c = 1 and %[1]s = 0",
+			"select id from t %[2]s where %[1]s is null and c is not null",
+			"select id from t %[2]s where %[1]s = 0",
+			"select id from t %[2]s where %[1]s in (0, 6) and c = 1",
+			"select %[1]s, count(*) from t %[2]s where c = 1 group by %[1]s",
+			// The outer join removes the NOT NULL flag from the columns in the filter.
+			"select s.id, t.%[1]s from s left join t %[2]s on s.id = t.id and t.c = 1 where t.%[1]s = 0",
+			"select s.id, t.%[1]s from s left join t %[2]s on s.id = t.id where t.%[1]s + t.c = 1",
+			"select s.id, t.%[1]s from s left join t %[2]s on s.id = t.id and t.%[1]s = 0",
+		} {
+			expected := tk.MustQuery(fmt.Sprintf(query, col, "use index()")).Sort().Rows()
+			for _, idx := range []string{"cn", "cg", "cng", "n", "g", "p"} {
+				sql := fmt.Sprintf(query, col, "use index("+idx+")")
+				require.Equal(t, expected, tk.MustQuery(sql).Sort().Rows(), sql)
+			}
+		}
+	}
+	// The same nullability can still be read from the index, also after an outer join.
+	for _, sql := range []string{
+		"select id from t use index(cn) where c = 1 and n2 = 0",
+		"select id from t use index(cg) where c = 1 and g2 = 0",
+		"select s.id from s left join t use index(cn) on s.id = t.id where t.n2 = 0 and t.c = 1",
+	} {
+		plan := fmt.Sprint(tk.MustQuery("explain format = 'brief' " + sql).Rows())
+		require.Contains(t, plan, "IndexReader", sql)
+		require.NotContains(t, plan, "IndexLookUp", sql)
+	}
+}
