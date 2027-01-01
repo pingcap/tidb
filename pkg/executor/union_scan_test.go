@@ -484,3 +484,86 @@ func TestBenchDaily(t *testing.T) {
 		BenchmarkInfoschemaTables,
 	)
 }
+
+func TestUnionScanVirtualColumnIndexOrder(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tu (id int primary key, a int, " +
+		"tag int default 0, g int as (a + 1) virtual, key idx_g (g))")
+	tk.MustExec("insert into tu (id, a) values (1, 5)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tu (id, a) values (2, 10)")
+	// The uncommitted row must be merged by the index order of g,
+	// not as a NULL sort key.
+	for _, tc := range []struct{ sql, want string }{
+		{"select id, a, g from tu order by g desc limit 1", "2 10 11"},
+		{"select id, a, g from tu order by g asc limit 1", "1 5 6"},
+	} {
+		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.want))
+	}
+	tk.MustExec("commit")
+}
+
+func TestUnionScanVirtualColumnNegativeUnsigned(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tu (id int primary key, a int, " +
+		"g bigint unsigned as (a) virtual, key idx_g (g))")
+	tk.MustExec("insert into tu (id, a) values (1, 5)")
+	tk.MustExec("set @@sql_mode = ''")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tu (id, a) values (2, -1)")
+	// The uncommitted row must clip the negative value to zero exactly like the
+	// snapshot rows do, otherwise the wrapped value decides the merge order.
+	for _, tc := range []struct{ sql, want string }{
+		{"select id, a, g from tu order by g desc limit 1", "1 5 5"},
+		{"select id, a, g from tu order by g asc limit 1", "2 -1 0"},
+	} {
+		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.want))
+	}
+}
+
+func TestUnionScanVirtualColumnUpdateLimit(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table tu (id int primary key, a int, " +
+		"tag int default 0, g int as (a + 1) virtual, key idx_g (g))")
+	tk.MustExec("insert into tu (id, a) values (1, 5)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tu (id, a) values (2, 10)")
+	tk.MustExec("update tu set tag = 99 order by g desc limit 1")
+	tk.MustExec("commit")
+	tk.MustQuery("select id, a, g, tag from tu order by id").Check(testkit.Rows(
+		"1 5 6 0",
+		"2 10 11 99",
+	))
+}
+
+func TestUnionScanVirtualColumnExtraSorting(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table tp (
+		id int primary key,
+		a int,
+		g int as (a + 1) virtual,
+		key idx_g (g)
+	) partition by range (id) (
+		partition p0 values less than (10),
+		partition p1 values less than (20)
+	)`)
+	tk.MustExec("insert into tp (id, a) values (1, 5)")
+	tk.MustExec("begin")
+	// The handle order of the uncommitted rows disagrees with the order of
+	// their generated column values, so the uncommitted rows must be sorted
+	// by their evaluated sort key before they are merged.
+	tk.MustExec("insert into tp (id, a) values (2, 10), (3, 3)")
+	tk.MustQuery("select id, a, g from tp order by g desc limit 1").
+		Check(testkit.Rows("2 10 11"))
+	tk.MustQuery("select id, a, g from tp order by g asc limit 1").
+		Check(testkit.Rows("3 3 4"))
+	tk.MustExec("commit")
+}
