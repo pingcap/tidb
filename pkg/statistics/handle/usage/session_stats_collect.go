@@ -17,6 +17,7 @@ package usage
 import (
 	"cmp"
 	"iter"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -100,6 +101,8 @@ const (
 // If forceDump is false, it dumps only eligible table deltas: ones that have not been dumped for a while,
 // or whose stats are missing/empty, or whose `Modify Count / Table Count` exceeds the ratio threshold.
 // If tableIDs is empty, it dumps every table that held in map to KV.
+// If forceDump is true, it first waits until the other running dumps of these tables have finished,
+// because the deltas that they took are not in KV before that.
 func (s *Tracker) DumpStatsDeltaToKV(forceDump bool, tableIDs ...int64) error {
 	defer util.Recover(metrics.LabelStats, "DumpStatsDeltaToKV", nil, false)
 	start := time.Now()
@@ -109,18 +112,15 @@ func (s *Tracker) DumpStatsDeltaToKV(forceDump bool, tableIDs ...int64) error {
 	}()
 
 	s.sessionStats.SweepSessionStatsList()
-	deltaMap := s.sessionStats.SessionTableDelta().GetDeltaAndReset()
-	defer func() {
-		s.sessionStats.SessionTableDelta().Merge(deltaMap)
-	}()
-	if time.Since(start) > tooSlowThreshold {
+	if dur := time.Since(start); dur > tooSlowThreshold {
 		statslogutil.StatsSampleLogger().Warn("Sweeping session list is too slow",
-			zap.Int("tableCount", len(deltaMap)),
-			zap.Duration("duration", time.Since(start)))
+			zap.Duration("duration", dur))
 	}
 
+	deltaMap := s.sessionStats.takeDeltaForDump(tableIDs, forceDump)
 	// Sort table IDs to ensure a consistent dump order to reduce the chance of deadlock.
-	tableIDs = collectPendingStatsDeltaTableIDs(deltaMap, tableIDs)
+	tableIDs = slices.Sorted(maps.Keys(deltaMap))
+	defer s.sessionStats.finishDump(tableIDs, deltaMap)
 
 	// Dump stats delta in batches.
 	for i := 0; i < len(tableIDs); i += dumpDeltaBatchSize {
@@ -237,33 +237,6 @@ func (s *Tracker) updateStatsMetaVerForSlowDump(tableIDs []int64) (statsVersion 
 		return err
 	}, utilstats.FlagWrapTxn)
 	return statsVersion, errors.Trace(err)
-}
-
-func collectPendingStatsDeltaTableIDs(deltaMap map[int64]variable.TableDelta, targetTableIDs []int64) []int64 {
-	// If targetTableIDs is empty, collect pending deltas for all tables.
-	if len(targetTableIDs) == 0 {
-		tableIDs := make([]int64, 0, len(deltaMap))
-		for id := range deltaMap {
-			tableIDs = append(tableIDs, id)
-		}
-		slices.Sort(tableIDs)
-		return tableIDs
-	}
-
-	tableIDs := make([]int64, 0, len(targetTableIDs))
-	seen := make(map[int64]struct{}, len(targetTableIDs))
-	for _, id := range targetTableIDs {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		if _, ok := deltaMap[id]; !ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		tableIDs = append(tableIDs, id)
-	}
-	slices.Sort(tableIDs)
-	return tableIDs
 }
 
 // dumpStatsDeltaToKV processes and writes multiple table stats count deltas to KV storage in batches.
@@ -541,6 +514,12 @@ type SessionStatsList struct {
 	// tableDelta contains all the delta map from collectors when we dump them to KV.
 	tableDelta *TableDeltaMap
 
+	// dumping holds the tables whose deltas a running dump has taken from tableDelta. Another dump
+	// cannot see these deltas, so it must not report them as written. The lock of tableDelta protects it.
+	dumping map[int64]struct{}
+	// dumpFinished wakes up the dumps that wait for tables in dumping.
+	dumpFinished *sync.Cond
+
 	// statsUsage contains all the column stats usage information from collectors when we dump them to KV.
 	statsUsage *StatsUsage
 
@@ -550,9 +529,12 @@ type SessionStatsList struct {
 
 // NewSessionStatsList initializes a new SessionStatsList.
 func NewSessionStatsList() *SessionStatsList {
+	tableDelta := NewTableDeltaMap()
 	return &SessionStatsList{
-		tableDelta: NewTableDeltaMap(),
-		statsUsage: NewStatsUsage(),
+		tableDelta:   tableDelta,
+		dumping:      make(map[int64]struct{}),
+		dumpFinished: sync.NewCond(&tableDelta.lock),
+		statsUsage:   NewStatsUsage(),
 		listHead: &SessionStatsItem{
 			mapper:     NewTableDeltaMap(),
 			statsUsage: NewStatsUsage(),
@@ -594,14 +576,52 @@ func (sl *SessionStatsList) SweepSessionStatsList() {
 			prev = curr
 		}
 	}
-	prev.Unlock()
+	// Merge before the last unlock. Then a later sweep, which follows this one through the list,
+	// cannot end before these changes are in tableDelta, and its dump cannot miss them.
 	sl.tableDelta.Merge(deltaMap.GetDeltaAndReset())
 	sl.statsUsage.Merge(colMap.GetUsageAndReset())
+	prev.Unlock()
 }
 
-// SessionTableDelta returns the current *TableDeltaMap.
-func (sl *SessionStatsList) SessionTableDelta() *TableDeltaMap {
-	return sl.tableDelta
+// takeDeltaForDump takes the deltas of tableIDs out of tableDelta, or of all tables if tableIDs is empty.
+// If another running dump holds one of these tables, it waits for that dump if wait is true, and leaves
+// the table out if not. The caller must call finishDump for the taken tables.
+func (sl *SessionStatsList) takeDeltaForDump(tableIDs []int64, wait bool) map[int64]variable.TableDelta {
+	pending := sl.tableDelta
+	pending.lock.Lock()
+	defer pending.lock.Unlock()
+	isHeld := func(id int64) bool {
+		_, ok := sl.dumping[id]
+		return ok
+	}
+	for wait && (slices.ContainsFunc(tableIDs, isHeld) || (len(tableIDs) == 0 && len(sl.dumping) > 0)) {
+		sl.dumpFinished.Wait()
+	}
+
+	if len(tableIDs) == 0 {
+		tableIDs = slices.Collect(maps.Keys(pending.delta))
+	}
+	taken := make(map[int64]variable.TableDelta, len(tableIDs))
+	for _, id := range tableIDs {
+		if item, ok := pending.delta[id]; ok && !isHeld(id) {
+			taken[id] = item
+			delete(pending.delta, id)
+			sl.dumping[id] = struct{}{}
+		}
+	}
+	return taken
+}
+
+// finishDump puts the deltas that the dump of tableIDs did not write back into tableDelta,
+// and lets other dumps take these tables again.
+func (sl *SessionStatsList) finishDump(tableIDs []int64, notDumped map[int64]variable.TableDelta) {
+	sl.tableDelta.Merge(notDumped)
+	sl.tableDelta.lock.Lock()
+	defer sl.tableDelta.lock.Unlock()
+	for _, id := range tableIDs {
+		delete(sl.dumping, id)
+	}
+	sl.dumpFinished.Broadcast()
 }
 
 // SessionStatsUsage returns the current *StatsUsage.
