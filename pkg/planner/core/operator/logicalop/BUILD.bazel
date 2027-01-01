@@ -49,6 +49,7 @@ go_library(
         "//pkg/meta/model",
         "//pkg/parser/ast",
         "//pkg/parser/auth",
+        "//pkg/parser/charset",
         "//pkg/parser/mysql",
         "//pkg/planner/cardinality",
         "//pkg/planner/cascades/base",
