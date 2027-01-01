@@ -326,6 +326,15 @@ func (p *multiSchemaPlanner) bindReferences() {
 				for _, name := range c.Option.Include.Columns {
 					p.readColumn(n, name)
 				}
+				if c.Option.Include.All {
+					// Columns that the statement adds are not bound here: they can be included before
+					// or after the index is created.
+					for _, col := range p.projectedTable.Columns {
+						if col.ID > 0 && !col.Hidden && isIncludableColumnType(col) {
+							p.readColumn(n, col.Name)
+						}
+					}
+				}
 			}
 		case ast.AlterTableAddColumns, ast.AlterTableChangeColumn, ast.AlterTableModifyColumn:
 			if len(n.writes) == 0 {

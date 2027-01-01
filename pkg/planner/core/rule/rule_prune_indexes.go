@@ -579,6 +579,13 @@ func scoreIndexPath(
 		}
 	}
 
+	// An interesting included column can filter the entries before the table lookup, like a key column
+	// that is not in the consecutive prefix.
+	for _, id := range score.includedColumnIDs {
+		if !slices.Contains(score.coveredColumnIDs, id) {
+			score.interestingCount++
+		}
+	}
 	return score
 }
 

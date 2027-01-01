@@ -24,12 +24,14 @@ import (
 
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
 	lightningkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -580,6 +582,66 @@ func TestPruneIndexesKeepsNarrowInclude(t *testing.T) {
 	tk.MustExec("set tidb_opt_index_prune_threshold = 3")
 	plan = fmt.Sprint(tk.MustQuery("explain select * from t where a = 1 and c = '77'").Rows())
 	require.Contains(t, plan, "index:wide")
+
+	// An included column can be the only useful column of the index.
+	tk.MustExec("create table t2 (id int primary key, a int, b int, c int, d varchar(1000), index ix(a) include (b), index iy(c))")
+	var kept []string
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune", func(paths []*util.AccessPath) {
+		kept = kept[:0]
+		for _, path := range paths {
+			if path.Index != nil {
+				kept = append(kept, path.Index.Name.L)
+			}
+		}
+	})
+	tk.MustExec("explain select d from t2 where b = 1 and c = 1")
+	require.ElementsMatch(t, []string{"ix", "iy"}, kept)
+	tk.MustExec("explain select d from t2 where c = 1")
+	require.Equal(t, []string{"iy"}, kept)
+}
+
+// A statement that modifies a column cannot create an index that includes it, whether the index names
+// the column or not.
+func TestAddIncludeAllIndexWhileModifyingColumn(t *testing.T) {
+	tk, _ := newKit(t)
+	create := func() {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, a int, b int, c int, v vector(1))")
+		tk.MustExec("insert into t values (1, 1, 1, 1, '[1]'), (2, 1, 2, 2, '[2]')")
+	}
+	for _, include := range []string{"b", "*"} {
+		for _, modify := range []string{"modify b varchar(20)", "modify b bigint", "change b bb varchar(20)"} {
+			create()
+			index := "add index i(a) include (" + include + ")"
+			tk.MustGetErrCode("alter table t "+modify+", "+index, errno.ErrUnsupportedDDLOperation)
+			tk.MustGetErrCode("alter table t "+index+", "+modify, errno.ErrUnsupportedDDLOperation)
+		}
+		// The index cannot include v.
+		tk.MustExec("alter table t modify v vector(1) comment 'v', add index i(a) include (" + include + ")")
+	}
+	for _, other := range []string{"rename column b to bb", "drop column b", "add column d int default 5"} {
+		for _, format := range []string{"alter table t %s, add index i(a) include (*)", "alter table t add index i(a) include (*), %s"} {
+			create()
+			tk.MustExec(fmt.Sprintf(format, other))
+			tk.MustExec("admin check table t")
+			rows := tk.MustQuery("select * from t use index() where a = 1 order by id").Rows()
+			tk.MustQuery("select * from t use index(i) where a = 1 order by id").Check(rows)
+		}
+	}
+}
+
+func TestMutationCheckerFindsWrongHandleInValue(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("set tidb_enable_mutation_checker = on")
+	for _, pk := range []string{"id int primary key", "id varchar(10) primary key clustered", "id int, primary key(id) nonclustered"} {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (" + pk + ", a int, b int, index i(a) include (b))")
+		tk.MustExec("insert into t values (1, 1, 1)")
+	}
+	tk.MustExec("drop table t")
+	tk.MustExec("create table t (id int primary key, a int, b int, index i(a) include (b))")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/table/tables/corruptMutations", `return("corruptIndexValue")`)
+	tk.MustGetErrCode("insert into t values (1, 1, 1)", errno.ErrInconsistentHandle)
 }
 
 // Tables that were created by old versions have the collation key of a string in the handle, but no

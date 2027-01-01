@@ -309,12 +309,46 @@ func checkIndexKeys(
 			return errors.Trace(err)
 		}
 		if indexInfo.HasIncludeColumns() && len(value) > 0 {
+			if err = checkHandlesOfIncludeIndex(m.key, value, indexInfo, t.Meta()); err != nil {
+				return errors.Trace(err)
+			}
 			if err = checkKeyOfIncludeIndex(
 				tc, t, m.key, input, indexInfo, extraIndexesLayout.GetIndexLayout(idxID),
 			); err != nil {
 				return errors.Trace(err)
 			}
 		}
+	}
+	return nil
+}
+
+// checkHandlesOfIncludeIndex checks that the key and the value of an entry have the same handle. The value
+// of an index with included columns always has the handle, also if the key has it.
+func checkHandlesOfIncludeIndex(key kv.Key, value []byte, indexInfo *model.IndexInfo, tblInfo *model.TableInfo) error {
+	_, suffix, err := tablecodec.CutIndexKeyNew(key, len(indexInfo.Columns))
+	if err != nil || len(suffix) == 0 {
+		return errors.Trace(err)
+	}
+	keyHandle, err := tablecodec.DecodeIndexHandle(key, nil, len(indexInfo.Columns))
+	if err != nil {
+		return errors.Trace(err)
+	}
+	valueHandle, err := tablecodec.DecodeHandleInIndexValue(value)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	// The key of a global index does not always have the partition ID.
+	if h, ok := keyHandle.(kv.PartitionHandle); ok {
+		keyHandle = h.Handle
+	}
+	if h, ok := valueHandle.(kv.PartitionHandle); ok {
+		valueHandle = h.Handle
+	}
+	// As in checkHandleConsistency, the types can be different for the same handle.
+	if valueHandle == nil || (keyHandle.IsInt() == valueHandle.IsInt() && !keyHandle.Equal(valueHandle)) {
+		err = ErrInconsistentHandle.GenWithStackByArgs(tblInfo.Name, indexInfo.Name.O, valueHandle, keyHandle, key, value)
+		logutil.BgLogger().Error("inconsistent handle in index value", zap.Error(err))
+		return err
 	}
 	return nil
 }

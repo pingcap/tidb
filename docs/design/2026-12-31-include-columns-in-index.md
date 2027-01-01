@@ -147,6 +147,8 @@ During these steps an `UPDATE` also reads the column that is not public yet, and
 
 Virtual generated columns are not appended, because their value is not a constant default. They can be included when the index is created, but not by the statement that adds the column: concurrent writes do not compute the column until it is public. In that statement `INCLUDE (*)` skips the column, and naming it in `INCLUDE` is an error, as for key columns.
 
+A statement that modifies a column cannot also create an index that includes it. This is an error for `INCLUDE (*)` too, as for key columns.
+
 **DROP COLUMN** only changes metadata for `INCLUDE (*)` indexes. The column is removed from the index at the step write only → delete only. Its values stay in existing entries and are ignored, because column IDs are not reused. This is what already happens in table rows. A column that is listed explicitly in `INCLUDE (...)` cannot be dropped before the index, like a column of a composite index.
 
 **MODIFY COLUMN** depends on what happens to the table rows:
