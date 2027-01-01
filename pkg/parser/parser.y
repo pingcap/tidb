@@ -17063,6 +17063,7 @@ RevokeRoleStmt:
 				ObjectType: ast.ObjectTypeNone,
 				Level:      &ast.GrantLevel{Level: ast.GrantLevelGlobal},
 				Users:      users,
+				AllScopes:  true,
 			}
 		} else {
 			r, err := convertToRole($2.([]*ast.RoleOrPriv))

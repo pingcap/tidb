@@ -451,14 +451,14 @@ func isRevokeAllGrant(roleOrPrivList []*ast.RoleOrPriv) bool {
 	if err != nil {
 		return false
 	}
-	if priv.Priv != mysql.AllPriv {
+	if priv.Priv != mysql.AllPriv || len(priv.Cols) != 0 {
 		return false
 	}
 	priv, err = roleOrPrivList[1].ToPriv()
 	if err != nil {
 		return false
 	}
-	if priv.Priv != mysql.GrantPriv {
+	if priv.Priv != mysql.GrantPriv || len(priv.Cols) != 0 {
 		return false
 	}
 	return true

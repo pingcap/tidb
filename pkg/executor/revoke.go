@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -32,8 +33,11 @@ import (
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.uber.org/zap"
 )
 
@@ -54,9 +58,10 @@ type RevokeExec struct {
 	Level      *ast.GrantLevel
 	Users      []*ast.UserSpec
 
-	ctx  sessionctx.Context
-	is   infoschema.InfoSchema
-	done bool
+	ctx       sessionctx.Context
+	is        infoschema.InfoSchema
+	done      bool
+	allScopes bool
 }
 
 // Next implements the Executor Next interface.
@@ -89,7 +94,17 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		e.ReleaseSysSession(internalCtx, internalSession)
 	}()
 
-	_, err = internalSession.GetSQLExecutor().ExecuteInternal(internalCtx, "begin")
+	beginSQL := "begin"
+	if e.allScopes {
+		// Use one snapshot for the grant checks and deletes. Retrying just the
+		// writes could delete grants that were never checked.
+		beginSQL = "begin optimistic"
+		vars := internalSession.GetSessionVars()
+		retryLimit := vars.RetryLimit
+		vars.RetryLimit = 0
+		defer func() { vars.RetryLimit = retryLimit }()
+	}
+	_, err = internalSession.GetSQLExecutor().ExecuteInternal(internalCtx, beginSQL)
 	if err != nil {
 		return err
 	}
@@ -103,7 +118,15 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 
 		// Check if user exists.
-		exists, err := userExistsWithRetryVariants(ctx, e.Ctx(), &user.User.Username, user.User.Hostname)
+		failpoint.InjectCall("beforeRevokeAccountLookup", user.User.Username)
+		var exists bool
+		if e.allScopes {
+			// Resolve the account in the same snapshot as its grants.
+			lookupCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
+			exists, _, _, err = userExistsInternalWithRetryVariants(lookupCtx, internalSession.GetSQLExecutor(), &user.User.Username, user.User.Hostname)
+		} else {
+			exists, err = userExistsWithRetryVariants(ctx, e.Ctx(), &user.User.Username, user.User.Hostname)
+		}
 		if err != nil {
 			return err
 		}
@@ -196,6 +219,94 @@ func (e *RevokeExec) revokeOneUser(ctx context.Context, internalSession sessionc
 		err := e.revokePriv(ctx, internalSession, priv, user, host)
 		if err != nil {
 			return err
+		}
+	}
+	if e.allScopes {
+		internalCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
+		tables := []string{mysql.DBTable, mysql.TablePrivTable, mysql.ColumnPrivTable}
+		if err := e.checkRevokeObjectPrivileges(internalCtx, internalSession, tables, user, host); err != nil {
+			return err
+		}
+		for _, privilegeTable := range tables {
+			_, err := internalSession.GetSQLExecutor().ExecuteInternal(internalCtx,
+				"DELETE FROM %n.%n WHERE User = %? AND Host = %?", mysql.SystemDB, privilegeTable, user, host)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (e *RevokeExec) checkRevokeObjectPrivileges(ctx context.Context, internalSession sessionctx.Context, tables []string, user, host string) error {
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	if checker == nil {
+		return nil
+	}
+	roles := e.Ctx().GetSessionVars().ActiveRoles
+	hasRestrictedPrivAdmin := !semv2.IsEnabled() || checker.RequestDynamicVerification(roles, "RESTRICTED_PRIV_ADMIN", false)
+	for _, privilegeTable := range tables {
+		rs, err := internalSession.GetSQLExecutor().ExecuteInternal(ctx,
+			"SELECT * FROM %n.%n WHERE User = %? AND Host = %?", mysql.SystemDB, privilegeTable, user, host)
+		if err != nil {
+			return err
+		}
+		fields := rs.Fields()
+		rows, err := sqlexec.DrainRecordSetAndClose(ctx, rs, internalSession.GetSessionVars().MaxChunkSize)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			var db, table, column string
+			var privs []mysql.PrivilegeType
+			for i, field := range fields {
+				switch field.ColumnAsName.L {
+				case "db":
+					db = row.GetString(i)
+				case "table_name":
+					table = row.GetString(i)
+				case "column_name":
+					column = row.GetString(i)
+				case "table_priv", "column_priv":
+					// The Column_priv in mysql.tables_priv summarizes grants
+					// that are checked with their column names in mysql.columns_priv.
+					if privilegeTable == mysql.TablePrivTable && field.ColumnAsName.L == "column_priv" {
+						continue
+					}
+					for name := range strings.SplitSeq(row.GetSet(i).Name, ",") {
+						if name == "" {
+							continue
+						}
+						priv, ok := mysql.NewPrivFromSetEnum(name)
+						if !ok {
+							return errors.Errorf("unknown privilege %q", name)
+						}
+						privs = append(privs, priv)
+					}
+				default:
+					if field.Column.GetType() == mysql.TypeEnum && row.GetEnum(i).Name == "Y" {
+						priv, ok := mysql.NewPrivFromColumn(field.ColumnAsName.O)
+						if !ok {
+							return errors.Errorf("unknown privilege column %q", field.ColumnAsName.O)
+						}
+						privs = append(privs, priv)
+					}
+				}
+			}
+			if len(privs) == 0 {
+				continue
+			}
+			if !checker.RequestVerification(roles, db, table, "", mysql.GrantPriv) {
+				return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.GrantPriv.String())
+			}
+			for _, priv := range privs {
+				if !hasRestrictedPrivAdmin && semv2.IsRestrictedPrivilege(strings.ToUpper(priv.String())) {
+					return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_PRIV_ADMIN")
+				}
+				if priv != mysql.GrantPriv && !checker.RequestVerification(roles, db, table, column, priv) {
+					return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(priv.String())
+				}
+			}
 		}
 	}
 	return nil

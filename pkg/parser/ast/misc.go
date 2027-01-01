@@ -3509,6 +3509,7 @@ type RevokeStmt struct {
 	ObjectType ObjectTypeType
 	Level      *GrantLevel
 	Users      []*UserSpec
+	AllScopes  bool // REVOKE ALL [PRIVILEGES], GRANT OPTION without an ON clause.
 }
 
 // Restore implements Node interface.
@@ -3522,15 +3523,17 @@ func (n *RevokeStmt) Restore(ctx *format.RestoreCtx) error {
 			return errors.Annotatef(err, "An error occurred while restore RevokeStmt.Privs[%d]", i)
 		}
 	}
-	ctx.WriteKeyWord(" ON ")
-	if n.ObjectType != ObjectTypeNone {
-		if err := n.ObjectType.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore RevokeStmt.ObjectType")
+	if !n.AllScopes {
+		ctx.WriteKeyWord(" ON ")
+		if n.ObjectType != ObjectTypeNone {
+			if err := n.ObjectType.Restore(ctx); err != nil {
+				return errors.Annotate(err, "An error occurred while restore RevokeStmt.ObjectType")
+			}
+			ctx.WritePlain(" ")
 		}
-		ctx.WritePlain(" ")
-	}
-	if err := n.Level.Restore(ctx); err != nil {
-		return errors.Annotate(err, "An error occurred while restore RevokeStmt.Level")
+		if err := n.Level.Restore(ctx); err != nil {
+			return errors.Annotate(err, "An error occurred while restore RevokeStmt.Level")
+		}
 	}
 	ctx.WriteKeyWord(" FROM ")
 	for i, v := range n.Users {
