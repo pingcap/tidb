@@ -1467,11 +1467,12 @@ func TestMVServiceRefreshAlertRestoresMissingPersistedState(t *testing.T) {
 
 				expectedUpsert := func(at time.Time) string {
 					return buildUpsertMVRefreshAlertSQL(at, []refreshAlertTask{{
-						mviewID:         101,
-						schemaName:      "test",
-						mviewName:       "mv",
-						lastSuccessTime: lastSuccessTime,
-						alertLevel:      alertLevel,
+						mviewID:            101,
+						schemaName:         "test",
+						mviewName:          "mv",
+						lastSuccessTime:    lastSuccessTime,
+						lastSuccessReadTSO: lastSuccessReadTSO,
+						alertLevel:         alertLevel,
 					}})
 				}
 				svc.maybeLogRefreshAlertTasks(now)
@@ -1546,7 +1547,7 @@ func TestMVServiceRefreshAlertRestoresMissingPersistedState(t *testing.T) {
 		checkerB.maybeLogRefreshAlertTasks(now)
 		require.Contains(t, se.executedRestrictedSQL, buildUpsertMVRefreshAlertSQL(now, []refreshAlertTask{{
 			mviewID: 101, schemaName: "test", mviewName: "mv",
-			lastSuccessTime: newSnapshotTime, alertLevel: mvRefreshAlertLevelWarning,
+			lastSuccessTime: newSnapshotTime, lastSuccessReadTSO: oracle.GoTimeToTS(newSnapshotTime), alertLevel: mvRefreshAlertLevelWarning,
 		}}))
 
 		// A's delayed write overwrites B's row, then A stops being a checker owner.
@@ -1562,7 +1563,7 @@ func TestMVServiceRefreshAlertRestoresMissingPersistedState(t *testing.T) {
 		checkerB.maybeLogRefreshAlertTasks(mvsNow())
 		require.Contains(t, se.executedRestrictedSQL, buildUpsertMVRefreshAlertSQL(mvsNow(), []refreshAlertTask{{
 			mviewID: 101, schemaName: "test", mviewName: "mv",
-			lastSuccessTime: newSnapshotTime, alertLevel: mvRefreshAlertLevelOverdue,
+			lastSuccessTime: newSnapshotTime, lastSuccessReadTSO: oracle.GoTimeToTS(newSnapshotTime), alertLevel: mvRefreshAlertLevelOverdue,
 		}}))
 
 		setPersistedState(newSnapshotTime, mvRefreshAlertLevelOverdue, newSnapshotTime)
