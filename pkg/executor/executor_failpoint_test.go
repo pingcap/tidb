@@ -1130,7 +1130,8 @@ func TestIndexLookUpPushDownExec(t *testing.T) {
 	}
 
 	v.RunSelectWithCheck("1", 0, -1)
-	v.RunSelectWithCheck("1", 0, r.Intn(total*2))
+	// Without an offset, LIMIT 0 becomes a TableDual and bypasses index lookup.
+	v.RunSelectWithCheck("1", 0, r.Intn(total*2)+1)
 	v.RunSelectWithCheck("1", total/2, r.Intn(total))
 	v.RunSelectWithCheck("1", total-10, 20)
 	v.RunSelectWithCheck("1", total, 10)
