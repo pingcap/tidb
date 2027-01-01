@@ -236,6 +236,24 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 	}
 
+	// Previously "WITH GRANT OPTION" implied setting the Grant_Priv in mysql.user.
+	// However, with DYNAMIC privileges the GRANT OPTION is individually grantable, and not a global
+	// property of the user. The logic observed in MySQL 8.0 is as follows:
+	// - The GRANT OPTION applies to all PrivElems in e.Privs.
+	// - Thus, if PrivElems contains any non-DYNAMIC privileges, the user GRANT option needs to be set.
+	// - If it contains ONLY dynamic privileges, don't set the GRANT option, as it is individually set in the handling of dynamic options.
+	privs := e.Privs
+	if e.WithGrant && containsNonDynamicPriv(privs) {
+		privs = append(slices.Clone(privs), &ast.PrivElem{Priv: mysql.GrantPriv})
+	}
+	hasScopedPriv := false
+	for _, priv := range privs {
+		if priv.Priv != mysql.UsagePriv {
+			hasScopedPriv = true
+			break
+		}
+	}
+
 	// Grant for each user
 	for _, user := range e.Users {
 		// If there is no privilege entry in corresponding table, insert a new one.
@@ -249,28 +267,19 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 				return err
 			}
 		}
-		switch e.Level.Level {
-		case ast.GrantLevelDB:
-			err := checkAndInitDBPriv(internalSession, dbName, user.User.Username, user.User.Hostname)
-			if err != nil {
-				return err
+		if hasScopedPriv {
+			switch e.Level.Level {
+			case ast.GrantLevelDB:
+				err := checkAndInitDBPriv(internalSession, dbName, user.User.Username, user.User.Hostname)
+				if err != nil {
+					return err
+				}
+			case ast.GrantLevelTable:
+				err := checkAndInitTablePriv(internalSession, dbName, e.Level.TableName, e.is, user.User.Username, user.User.Hostname)
+				if err != nil {
+					return err
+				}
 			}
-		case ast.GrantLevelTable:
-			err := checkAndInitTablePriv(internalSession, dbName, e.Level.TableName, e.is, user.User.Username, user.User.Hostname)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Previously "WITH GRANT OPTION" implied setting the Grant_Priv in mysql.user.
-		// However, with DYNAMIC privileges the GRANT OPTION is individually grantable, and not a global
-		// property of the user. The logic observed in MySQL 8.0 is as follows:
-		// - The GRANT OPTION applies to all PrivElems in e.Privs.
-		// - Thus, if PrivElems contains any non-DYNAMIC privileges, the user GRANT option needs to be set.
-		// - If it contains ONLY dynamic privileges, don't set the GRANT option, as it is individually set in the handling of dynamic options.
-		privs := e.Privs
-		if e.WithGrant && containsNonDynamicPriv(privs) {
-			privs = append(privs, &ast.PrivElem{Priv: mysql.GrantPriv})
 		}
 
 		// Grant TLS privs to use in global table
@@ -283,7 +292,7 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 			if len(priv.Cols) > 0 {
 				// Check column scope privilege entry.
 				// TODO: Check validity before insert new entry.
-				err := e.checkAndInitColumnPriv(ctx, user.User.Username, user.User.Hostname, priv.Cols, internalSession)
+				err := e.checkAndInitColumnPriv(ctx, user.User.Username, user.User.Hostname, priv.Cols, priv.Priv != mysql.UsagePriv, internalSession)
 				if err != nil {
 					return err
 				}
@@ -357,7 +366,7 @@ func checkAndInitTablePriv(ctx sessionctx.Context, dbName, tblName string, _ inf
 
 // checkAndInitColumnPriv checks if column scope privilege entry exists in mysql.Columns_priv.
 // If unexists, insert a new one.
-func (e *GrantExec) checkAndInitColumnPriv(ctx context.Context, user string, host string, cols []*ast.ColumnName, internalSession sessionctx.Context) error {
+func (e *GrantExec) checkAndInitColumnPriv(ctx context.Context, user string, host string, cols []*ast.ColumnName, initEntry bool, internalSession sessionctx.Context) error {
 	dbName, tbl, err := getTargetSchemaAndTable(ctx, e.Ctx(), e.Level.DBName, e.Level.TableName, e.is)
 	if err != nil {
 		return err
@@ -366,6 +375,9 @@ func (e *GrantExec) checkAndInitColumnPriv(ctx context.Context, user string, hos
 		col := table.FindCol(tbl.Cols(), c.Name.L)
 		if col == nil {
 			return errors.Errorf("Unknown column: %s", c.Name.O)
+		}
+		if !initEntry {
+			continue
 		}
 		ok, err := columnPrivEntryExists(internalSession, user, host, dbName, tbl.Meta().Name.O, col.Name.O)
 		if err != nil {
