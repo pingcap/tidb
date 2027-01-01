@@ -110,6 +110,11 @@ func TestOptimizerDebugTrace(t *testing.T) {
 }
 
 func TestIssue46197(t *testing.T) {
+	// Other test binaries may clean the shared plan replayer directory during the dump.
+	originalDir := replayer.GetPlanReplayerDirName()
+	replayer.PlanReplayerPath = t.TempDir()
+	t.Cleanup(func() { replayer.PlanReplayerPath = originalDir })
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tidbdrv := NewTiDBDriver(store)
