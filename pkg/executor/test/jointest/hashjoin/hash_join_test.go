@@ -704,12 +704,12 @@ func TestExplainAnalyzeJoin(t *testing.T) {
 	tk.MustExec("insert into t2 values (1,1),(2,2),(3,3),(4,4),(5,5)")
 	// Test for index lookup join.
 	rows := tk.MustQuery("explain analyze select /*+ INL_JOIN(t1, t2) */ * from t1,t2 where t1.a=t2.a;").Rows()
-	require.Equal(t, 8, len(rows))
+	require.Equal(t, 7, len(rows))
 	require.Regexp(t, "IndexJoin_.*", rows[0][0])
 	require.Regexp(t, "time:.*, loops:.*, inner:{total:.*, concurrency:.*, task:.*, construct:.*, fetch:.*, build:.*}, probe:.*", rows[0][5])
 	// Test for index lookup hash join.
 	rows = tk.MustQuery("explain analyze select /*+ INL_HASH_JOIN(t1, t2) */ * from t1,t2 where t1.a=t2.a;").Rows()
-	require.Equal(t, 8, len(rows))
+	require.Equal(t, 7, len(rows))
 	require.Regexp(t, "IndexHashJoin.*", rows[0][0])
 	require.Regexp(t, "time:.*, open:.*, close:.*, loops:.*, inner:{total:.*, concurrency:.*, task:.*, construct:.*, fetch:.*, build:.*, join:.*}", rows[0][5])
 	// Test for hash join.
@@ -733,7 +733,7 @@ func TestExplainAnalyzeJoin(t *testing.T) {
 	for i := 0; i <= 10; i++ {
 		// Test for index lookup hash join.
 		rows := tk.MustQuery("explain analyze select /*+ INL_HASH_JOIN(t1, t2) */ * from t t1 join t t2 on t1.a=t2.a limit 1;").Rows()
-		require.Equal(t, 7, len(rows))
+		require.Equal(t, 6, len(rows))
 		require.Regexp(t, "IndexHashJoin.*", rows[1][0])
 		// When innerWorkerRuntimeStats.join is negative, `join:` will not print.
 		require.Regexp(t, "time:.*, open:.*, close:.*, loops:.*, inner:{total:.*, concurrency:.*, task:.*, construct:.*, fetch:.*, build:.*, join:.*}", rows[1][5])

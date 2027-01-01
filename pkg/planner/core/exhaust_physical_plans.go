@@ -544,21 +544,39 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 	) {
 		return nil
 	}
+	var (
+		outerKeyFilters         []expression.Expression
+		outerKeyFilterHashes    map[string]struct{}
+		innerFilterOuterMatches map[string][]int
+	)
+	if ge == nil {
+		outerKeyFilters, outerKeyFilterHashes = collectIndexJoinOuterKeyFilters(p.SCtx().GetExprCtx().GetEvalCtx(), p.Children()[outerIdx], outerJoinKeys)
+		if len(outerKeyFilters) > 0 {
+			// Shared by the two properties below: they have the same join keys and outer filters.
+			innerFilterOuterMatches = make(map[string][]int)
+		}
+	}
 	// for pk path
 	indexJoinPropTS := &property.IndexJoinRuntimeProp{
-		OtherConditions: p.OtherConditions,
-		InnerJoinKeys:   innerJoinKeys,
-		OuterJoinKeys:   outerJoinKeys,
-		AvgInnerRowCnt:  avgInnerRowCnt,
-		TableRangeScan:  true,
+		OtherConditions:         p.OtherConditions,
+		InnerJoinKeys:           innerJoinKeys,
+		OuterJoinKeys:           outerJoinKeys,
+		OuterKeyFilters:         outerKeyFilters,
+		OuterKeyFilterHashes:    outerKeyFilterHashes,
+		InnerFilterOuterMatches: innerFilterOuterMatches,
+		AvgInnerRowCnt:          avgInnerRowCnt,
+		TableRangeScan:          true,
 	}
 	// for normal index path
 	indexJoinPropIS := &property.IndexJoinRuntimeProp{
-		OtherConditions: p.OtherConditions,
-		InnerJoinKeys:   innerJoinKeys,
-		OuterJoinKeys:   outerJoinKeys,
-		AvgInnerRowCnt:  avgInnerRowCnt,
-		TableRangeScan:  false,
+		OtherConditions:         p.OtherConditions,
+		InnerJoinKeys:           innerJoinKeys,
+		OuterJoinKeys:           outerJoinKeys,
+		OuterKeyFilters:         outerKeyFilters,
+		OuterKeyFilterHashes:    outerKeyFilterHashes,
+		InnerFilterOuterMatches: innerFilterOuterMatches,
+		AvgInnerRowCnt:          avgInnerRowCnt,
+		TableRangeScan:          false,
 	}
 	indexJoins := constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)
 	indexJoins = append(indexJoins, constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropIS, outerStats)...)
@@ -748,6 +766,8 @@ func buildDataSource2IndexScanByIndexJoinProp(
 	if indexJoinResult == nil {
 		return base.InvalidTask
 	}
+	indexJoinResult.chosenRemained = removeInnerFiltersImpliedByOuter(ds.SCtx().GetExprCtx(),
+		indexJoinResult.chosenRemained, prop.IndexJoinProp, indexJoinPathBoundKeys(indexJoinResult))
 	rangeInfo, maxOneRow := indexJoinPathGetRangeInfoAndMaxOneRow(ds.SCtx(), prop.IndexJoinProp.OuterJoinKeys, indexJoinResult)
 	accessRowsFloor := indexJoinProbeAccessRowsFloor(ds, prop.IndexJoinProp, indexJoinResult)
 	var innerTask base.Task
@@ -801,6 +821,8 @@ func buildDataSource2TableScanByIndexJoinProp(
 		if indexJoinResult == nil {
 			return base.InvalidTask
 		}
+		indexJoinResult.chosenRemained = removeInnerFiltersImpliedByOuter(ds.SCtx().GetExprCtx(),
+			indexJoinResult.chosenRemained, prop.IndexJoinProp, indexJoinPathBoundKeys(indexJoinResult))
 		// prepare the range info with outer join keys, it shows like: [xxx] decided by:
 		rangeInfo, maxOneRow := indexJoinPathGetRangeInfoAndMaxOneRow(ds.SCtx(), prop.IndexJoinProp.OuterJoinKeys, indexJoinResult)
 		accessRowsFloor := indexJoinProbeAccessRowsFloor(ds, prop.IndexJoinProp, indexJoinResult)
@@ -824,6 +846,9 @@ func buildDataSource2TableScanByIndexJoinProp(
 		if !ok {
 			return base.InvalidTask
 		}
+		// The int handle probe binds every join key on the handle column.
+		pushedDownConds := removeInnerFiltersImpliedByOuter(ds.SCtx().GetExprCtx(), ds.PushedDownConds, prop.IndexJoinProp,
+			func(keyOff int) bool { return keyOff2IdxOff[keyOff] == 0 })
 		// For IntHandle (integer primary key), it's always a unique match.
 		maxOneRow := true
 		rangeInfo := indexJoinIntPKRangeInfo(ds.SCtx().GetExprCtx().GetEvalCtx(), newOuterJoinKeys)
@@ -834,9 +859,9 @@ func buildDataSource2TableScanByIndexJoinProp(
 		if matchResult == property.PropMatched {
 			// The int handle is a single-column unique key, so the join key fully decides the range
 			// and no rows-after-access floor applies.
-			innerTask = constructDS2TableScanTask(ds, localRanges, ds.PushedDownConds, nil, rangeInfo, true, prop.SortItems[0].Desc, prop.IndexJoinProp.AvgInnerRowCnt, 0, maxOneRow)
+			innerTask = constructDS2TableScanTask(ds, localRanges, pushedDownConds, nil, rangeInfo, true, prop.SortItems[0].Desc, prop.IndexJoinProp.AvgInnerRowCnt, 0, maxOneRow)
 		} else {
-			innerTask = constructDS2TableScanTask(ds, localRanges, ds.PushedDownConds, nil, rangeInfo, false, false, prop.IndexJoinProp.AvgInnerRowCnt, 0, maxOneRow)
+			innerTask = constructDS2TableScanTask(ds, localRanges, pushedDownConds, nil, rangeInfo, false, false, prop.IndexJoinProp.AvgInnerRowCnt, 0, maxOneRow)
 		}
 	}
 	// since there is a possibility that inner task can't be built and the returned value is nil, we just return base.InvalidTask.
