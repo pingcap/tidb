@@ -16,6 +16,7 @@ package windows
 
 import (
 	"context"
+	"math"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -337,6 +338,9 @@ func (e *PipelinedWindowExec) getStart(ctx sessionctx.Context) (uint64, error) {
 		}
 		return 0, nil
 	case ast.Following:
+		if e.start.Num > math.MaxUint64-e.curRowIdx {
+			return math.MaxUint64, nil
+		}
 		return e.curRowIdx + e.start.Num, nil
 	default: // ast.CurrentRow
 		return e.curRowIdx, nil
@@ -377,6 +381,9 @@ func (e *PipelinedWindowExec) getEnd(ctx sessionctx.Context) (uint64, error) {
 		}
 		return 0, nil
 	case ast.Following:
+		if e.end.Num >= math.MaxUint64-e.curRowIdx {
+			return math.MaxUint64, nil
+		}
 		return e.curRowIdx + e.end.Num + 1, nil
 	default: // ast.CurrentRow:
 		return e.curRowIdx + 1, nil

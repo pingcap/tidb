@@ -397,6 +397,9 @@ func (p *rowFrameWindowProcessor) getStartOffset(numRows uint64) uint64 {
 		}
 		return 0
 	case ast.Following:
+		if p.start.Num >= numRows || p.curRowIdx >= numRows-p.start.Num {
+			return numRows
+		}
 		offset := p.curRowIdx + p.start.Num
 		if offset >= numRows {
 			return numRows
@@ -420,6 +423,9 @@ func (p *rowFrameWindowProcessor) getEndOffset(numRows uint64) uint64 {
 		}
 		return 0
 	case ast.Following:
+		if p.end.Num >= numRows || p.curRowIdx >= numRows-p.end.Num {
+			return numRows
+		}
 		offset := p.curRowIdx + p.end.Num
 		if offset >= numRows {
 			return numRows
