@@ -1511,7 +1511,7 @@ func checkModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (*mod
 	}
 
 	// double check.
-	_, err = checkAlterTableCharset(tblInfo, dbInfo, toCharset, toCollate, needsOverwriteCols)
+	_, err = checkAlterTableCharset(tblInfo, dbInfo, toCharset, toCollate, needsOverwriteCols, false)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return nil, nil, errors.Trace(err)
