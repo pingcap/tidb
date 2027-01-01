@@ -1494,6 +1494,11 @@ AAAAAAAAAAAA5gm5Mg==
 		{"SHOW PLACEMENT LABELS LIKE '%zone%'", true, "SHOW PLACEMENT LABELS LIKE _UTF8MB4'%zone%'"},
 		{"SHOW PLACEMENT LABELS WHERE label='l123'", true, "SHOW PLACEMENT LABELS WHERE `label`=_UTF8MB4'l123'"},
 
+		// for show affinity
+		{"SHOW AFFINITY", true, "SHOW AFFINITY"},
+		{"SHOW AFFINITY LIKE 't%'", true, "SHOW AFFINITY LIKE _UTF8MB4't%'"},
+		{"SHOW AFFINITY WHERE Table_name='t'", true, "SHOW AFFINITY WHERE `Table_name`=_UTF8MB4't'"},
+
 		// for show/set session_states
 		{"SHOW SESSION_STATES", true, "SHOW SESSION_STATES"},
 		{"SET SESSION_STATES 'x'", true, "SET SESSION_STATES 'x'"},
