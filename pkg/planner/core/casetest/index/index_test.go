@@ -92,6 +92,46 @@ func TestNullConditionForPrefixIndex(t *testing.T) {
 	})
 }
 
+// See https://github.com/pingcap/tidb/issues/74618.
+func TestPrefixKeyWithEqualVirtualExpression(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t (id int primary key, a varchar(10), c int,
+		g1 varchar(10) as (upper(a)) virtual, g2 varchar(10) as (upper(a)) virtual, g3 varchar(10) as (upper(a)) virtual,
+		index i1(c, g1(1), g2), index i2(c, g2, g1(1)))`)
+	tk.MustExec("insert into t (id, a, c) values (1, 'abcd', 1), (2, 'a', 1), (3, null, 1)")
+	for _, idx := range []string{"i1", "i2"} {
+		for _, col := range []string{"g1", "g2", "g3"} {
+			tk.MustQuery("select " + col + " from t use index(" + idx + ") where c = 1 order by id").Check(testkit.Rows("ABCD", "A", "<nil>"))
+			for _, cond := range []string{" = 'ABCD'", " in ('ABCD', 'X')", " like 'ABC%'"} {
+				tk.MustQuery("select id from t use index(" + idx + ") where c = 1 and " + col + cond).Check(testkit.Rows("1"))
+			}
+			tk.MustQuery("select id from t use index(" + idx + ") where c = 1 and concat(" + col + ", '') = 'ABCD'").Check(testkit.Rows("1"))
+			tk.MustQuery("select id from t use index(" + idx + ") where c = 1 and " + col + " is null").Check(testkit.Rows("3"))
+		}
+	}
+	// A complete column with the same expression can still be read from the index.
+	plan := fmt.Sprint(tk.MustQuery("explain format = 'brief' select id from t use index(i1) where c = 1 and g3 = 'ABCD'").Rows())
+	require.NotContains(t, plan, "IndexLookUp")
+}
+
+// See https://github.com/pingcap/tidb/issues/76168.
+func TestPrefixOfClusteredKeyWithEqualVirtualExpression(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t (id int, c int, a varchar(20), d int, g1 int as (c + 1) virtual, g2 int as (c + 1) virtual,
+		primary key (a) clustered, index i(c, a(1), g1))`)
+	tk.MustExec("insert into t (id, c, a, d) values (1, 1, 'abcd', 5), (2, 1, 'axyz', 6)")
+	// g2 is read from g1, so the whole filter is resolved by expression. It must not use the prefix of a.
+	for _, cond := range []string{"(a = 'abcd' or g2 = 99)", "(concat(a, '') = 'abcd' or g2 = 99)"} {
+		tk.MustQuery("select id, d from t use index(i) where c = 1 and " + cond).Check(testkit.Rows("1 5"))
+		tk.MustQuery("select a from t use index(i) where c = 1 and " + cond).Check(testkit.Rows("abcd"))
+		tk.MustQuery("select count(*) from t where c = 1 and " + cond).Check(testkit.Rows("1"))
+	}
+}
+
 func TestInvisibleIndex(t *testing.T) {
 	testkit.RunTestUnderCascades(t, func(t *testing.T, testKit *testkit.TestKit, cascades, caller string) {
 		testKit.MustExec("use test")
