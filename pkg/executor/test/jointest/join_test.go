@@ -991,3 +991,36 @@ func TestSingleTaskIncrementalIndexHashJoin(t *testing.T) {
 	tk.MustQuery("select /*+ inl_hash_join(t2,t1) */ * from t1 where t1.a not in (select t2.b from t2 where t2.b = t1.a)")
 	tk.MustQuery("select /*+ inl_hash_join(t2,t1) */ count(*) from t1 where t1.a not in (select t2.b from t2 where t2.b = t1.a)").Check(testkit.Rows("1"))
 }
+
+func TestIssue74750IndexJoinReopenInSerialApply(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists p, o, i")
+	tk.MustExec("create table p(id bigint primary key clustered)")
+	tk.MustExec("create table o(id bigint primary key clustered, grp bigint, k bigint)")
+	tk.MustExec("create table i(seq bigint primary key clustered, k bigint, v bigint, key idx_k(k))")
+	tk.MustExec("insert into p values (1),(2)")
+	tk.MustExec("insert into o values (1,1,10),(2,2,20)")
+	tk.MustExec("insert into i values (101,10,100),(102,10,100),(201,20,200),(202,20,200)")
+	tk.MustExec("set tidb_enable_parallel_apply=off")
+	tk.MustExec("set tidb_index_join_batch_size=32")
+	tk.MustExec("set tidb_index_lookup_size=32")
+	tk.MustExec("set tidb_index_lookup_join_concurrency=2")
+	tk.MustExec("set tidb_init_chunk_size=32")
+	tk.MustExec("set tidb_max_chunk_size=32")
+
+	// LIMIT 1 stops IndexLookUpJoin with one unread match; Apply then reopens it
+	// for the next correlation value, which must not reuse the old inner iterator.
+	query := `select p.id, (select /*+ NO_DECORRELATE() INL_JOIN(i) */ i.v
+		from o use index(primary) join i use index(idx_k) on i.k=o.k
+		where o.grp=p.id order by o.id limit 1) as v from p order by p.id`
+	rows := tk.MustQuery("explain format='brief' " + query).Rows()
+	var plan strings.Builder
+	for _, r := range rows {
+		plan.WriteString(fmt.Sprint(r...) + "\n")
+	}
+	require.Contains(t, plan.String(), "IndexJoin")
+	require.Contains(t, plan.String(), "Apply")
+	tk.MustQuery(query).Check(testkit.Rows("1 100", "2 200"))
+}
