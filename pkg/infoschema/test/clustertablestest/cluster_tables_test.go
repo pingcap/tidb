@@ -1341,6 +1341,41 @@ func TestCreateBindingFromHistory(t *testing.T) {
 			},
 			hint: "/*+ ignore_index(t, a) */",
 		},
+		// Set operations: the statement summary gives them no statement type of their own.
+		{
+			sqls: []string{
+				"select %s a from t1 where a = 1 union select a from t2 where a = 2",
+				"select %s a from test.t1 where a = 1 union select a from t2 where a = 2",
+			},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		{
+			sqls: []string{"select %s id from t1 where a = 1 except select id from t2 where a = 2"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		// The first branch is in parentheses and has its own WITH clause.
+		{
+			sqls: []string{"(with c as (select id from t2 where a = 2) select %s t1.a from t1 join c on t1.id = c.id where t1.a = 1) union all select a from t2 where a = 3"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		// A set operation nested in the first branch.
+		{
+			sqls: []string{"((select %s a from t1 where a = 1) union (select a from t2 where a = 2)) except select a from t2 where a = 3"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		// The hint is in the second SELECT: the binding must carry it to that query block.
+		{
+			sqls: []string{"select a from t1 where a = 1 union all select %s a from t2 where a = 2"},
+			hint: "/*+ ignore_index(t2, a) */",
+		},
+		{
+			sqls: []string{"(select %s a from t1 where a = 1) intersect (select a from t2 where a = 2) order by a limit 3"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
+		{
+			sqls: []string{"with c as (select a from t2 where a = 2) select %s a from t1 where a = 1 union all select a from c"},
+			hint: "/*+ ignore_index(t1, a) */",
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -1357,6 +1392,10 @@ func TestCreateBindingFromHistory(t *testing.T) {
 				tk.MustExec(fmt.Sprintf(sql, ""))
 				tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
 			}
+			// Under the binding the statement keeps the plan the binding was created from.
+			tk.MustQuery("select distinct plan_digest from information_schema.statements_summary " +
+				"where query_sample_text like '%t1%' and query_sample_text not like '%statements_summary%' and query_sample_text not like 'create%'").
+				Check(testkit.Rows(planDigest[0][0].(string)))
 		}
 		showRes := tk.MustQuery("show bindings").Rows()
 		require.Equal(t, len(showRes), 1)
@@ -1398,6 +1437,19 @@ func TestCreateBindingForPrepareFromHistory(t *testing.T) {
 	require.Equal(t, planDigest[0][0], showRes[0][10])
 	tk.MustExec("execute stmt using @a")
 	tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
+
+	// A prepared set operation, with a global binding.
+	setOprSQL := "select /*+ ignore_index(t,a) */ id from t where a = ? union all select id from t where a = 3"
+	tk.MustExec(fmt.Sprintf("prepare stmt2 from '%s'", setOprSQL))
+	tk.MustExec("execute stmt2 using @a")
+	planDigest = tk.MustQuery(fmt.Sprintf("select plan_digest from information_schema.statements_summary where query_sample_text = '%s [arguments: 1]'", setOprSQL)).Rows()
+	tk.MustExec(fmt.Sprintf("create global binding from history using plan digest '%s'", planDigest[0][0]))
+	showRes = tk.MustQuery("show global bindings").Rows()
+	require.Equal(t, len(showRes), 1)
+	require.Equal(t, planDigest[0][0], showRes[0][10])
+	tk.MustExec("execute stmt2 using @a")
+	tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
+	tk.MustExec(fmt.Sprintf("drop global binding for sql digest '%s'", showRes[0][9]))
 }
 
 func TestErrorCasesCreateBindingFromHistory(t *testing.T) {

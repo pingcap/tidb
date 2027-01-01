@@ -108,6 +108,22 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 		// Remove possible `explain` prefix.
 		bindSQL = bindSQL[updateIdx:]
 		return strings.Replace(bindSQL, "UPDATE", fmt.Sprintf("UPDATE /*+ %s*/", planHint), 1)
+	case *ast.SetOprStmt:
+		// The hints go into the first SELECT of the set operation: they name their query
+		// blocks. That SELECT is found in the AST and not in the text, because the text may
+		// begin with a WITH clause or with a parenthesis.
+		first := firstSelectOfSetOpr(n)
+		if first == nil {
+			return ""
+		}
+		first.TableHints = []*ast.TableOptimizerHint{{HintName: ast.NewCIStr(hintPlaceholder)}}
+		marked := RestoreDBForBinding(stmtNode, defaultDB)
+		first.TableHints = nil
+		restoredPlaceholder := hintPlaceholder + "()"
+		if strings.Count(marked, restoredPlaceholder) != 1 {
+			return ""
+		}
+		return strings.Replace(marked, restoredPlaceholder, planHint, 1)
 	case *ast.SelectStmt:
 		var selectIdx int
 		if n.With != nil {
@@ -140,6 +156,27 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 	}
 	bindingLogger().Debug("unexpected statement type when generating bind SQL", zap.Any("statement", stmtNode))
 	return ""
+}
+
+// hintPlaceholder marks, in the restored text of a set operation, where the plan hints go.
+const hintPlaceholder = "ignore_plan_cache"
+
+// firstSelectOfSetOpr returns the first SELECT of a set operation, however deeply it is nested
+// in parentheses.
+func firstSelectOfSetOpr(node ast.Node) *ast.SelectStmt {
+	switch x := node.(type) {
+	case *ast.SelectStmt:
+		return x
+	case *ast.SetOprStmt:
+		if x.SelectList != nil && len(x.SelectList.Selects) > 0 {
+			return firstSelectOfSetOpr(x.SelectList.Selects[0])
+		}
+	case *ast.SetOprSelectList:
+		if len(x.Selects) > 0 {
+			return firstSelectOfSetOpr(x.Selects[0])
+		}
+	}
+	return nil
 }
 
 func readBindingsFromStorage(sPool util.DestroyableSessionPool, check func(*Binding) error, condition string, args ...any) (bindings []*Binding, err error) {
