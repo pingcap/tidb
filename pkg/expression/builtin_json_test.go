@@ -17,6 +17,12 @@ package expression
 import (
 	"fmt"
 	"hash/crc32"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/failpoint"
@@ -1492,6 +1498,75 @@ func TestJSONSchemaValid(t *testing.T) {
 		// properties, pattern
 		{[]any{`{"properties": {"a": {"type": "string", "pattern": "^a"}}}`, `{"a": "abc"}`}, 1},
 		{[]any{`{"properties": {"a": {"type": "string", "pattern": "^a"}}}`, `{"a": "cba"}`}, 0},
+
+		// additionalProperties
+		{[]any{`{"properties": {"a": {}}, "additionalProperties": false}`, `{"a": 1}`}, 1},
+		{[]any{`{"properties": {"a": {}}, "additionalProperties": false}`, `{"a": 1, "b": 1}`}, 0},
+		{[]any{`{"patternProperties": {"^a": {}}, "additionalProperties": false}`, `{"a": 1}`}, 1},
+		{[]any{`{"patternProperties": {"^a": {}}, "additionalProperties": false}`, `{"a": 1, "b": 1}`}, 0},
+		{[]any{`{"patternProperties": {"^a": {"type": "number"}}}`, `{"a": "x"}`}, 0},
+		{[]any{`{"additionalProperties": {"type": "number"}}`, `{"a": 1}`}, 1},
+		{[]any{`{"additionalProperties": {"type": "number"}}`, `{"a": "x"}`}, 0},
+
+		// GO-2026-6941: names in a nested object must not count as evaluated in its parent
+		{[]any{`{"properties": {"a": {"properties": {"b": {}}}}, "additionalProperties": false}`, `{"a": {"b": 1}}`}, 1},
+		{[]any{`{"properties": {"a": {"properties": {"b": {}}}}, "additionalProperties": false}`, `{"a": {"b": 1}, "b": 1}`}, 0},
+		{[]any{`{"properties": {"a": {"properties": {"b": {}}}}, "unevaluatedProperties": false}`, `{"a": {"b": 1}, "b": 1}`}, 0},
+		{[]any{`{"properties": {"a": {"items": {"properties": {"b": {}}}}}, "additionalProperties": false}`, `{"a": [{"b": 1}], "b": 1}`}, 0},
+		{[]any{`{"patternProperties": {"^a": {"properties": {"b": {}}}}, "additionalProperties": false}`, `{"a": {"b": 1}, "b": 1}`}, 0},
+		{[]any{`{"additionalProperties": {"properties": {"b": {}}}, "unevaluatedProperties": false}`, `{"a": {"b": 1}, "b": {}}`}, 1},
+		// the result used to depend on the order in which the properties were validated
+		{[]any{`{"additionalProperties": {"type": "object", "properties": {"a": {}, "c": {}}}}`, `{"a": {"c": 1}, "c": 1}`}, 0},
+		{[]any{`{"additionalProperties": {"type": "object", "properties": {"a": {}, "c": {}}}}`, `{"a": {"c": 1}, "c": {"a": 1}}`}, 1},
+
+		// names in the parent must not count as evaluated in a nested object
+		{[]any{`{"patternProperties": {"^a": {"additionalProperties": false}}}`, `{"a": {}}`}, 1},
+		{[]any{`{"patternProperties": {"^a": {"additionalProperties": false}}}`, `{"a": {"a": 1}}`}, 0},
+
+		// subschemas for the same object still count as evaluated
+		{[]any{`{"allOf": [{"properties": {"a": {}}}], "properties": {"b": {}}, "unevaluatedProperties": false}`, `{"a": 1, "b": 1}`}, 1},
+		{[]any{`{"allOf": [{"properties": {"a": {}}}], "properties": {"b": {}}, "unevaluatedProperties": false}`, `{"a": 1, "c": 1}`}, 0},
+
+		// properties of other subschemas are additional for additionalProperties
+		{[]any{`{"allOf": [{"properties": {"a": {}}}], "additionalProperties": false}`, `{"a": 1}`}, 0},
+
+		// format
+		{[]any{`{"format": "date-time"}`, `"2026-12-23T10:00:00Z"`}, 1},
+		{[]any{`{"format": "date-time"}`, `"foobar"`}, 0},
+
+		// draft 4, as used by MySQL
+		{[]any{`{"$schema": "http://json-schema.org/draft-04/schema#", "minimum": 0, "exclusiveMinimum": true}`, `0`}, 0},
+		{[]any{`{"$schema": "http://json-schema.org/draft-04/schema#", "minimum": 0, "exclusiveMinimum": true}`, `1`}, 1},
+
+		// recursive references
+		{[]any{`{"properties": {"a": {"$ref": "#"}}, "additionalProperties": false}`, `{"a": {"a": {}}}`}, 1},
+		{[]any{`{"properties": {"a": {"$ref": "#"}}, "additionalProperties": false}`, `{"a": {"b": {}}}`}, 0},
+
+		{[]any{`{"not": {"properties": {"a": {"$ref": "#"}}, "required": ["a"]}}`, `{"a": {"a": {}}}`}, 1},
+		{[]any{`{"not": {"properties": {"a": {"$ref": "#"}}, "required": ["a"]}}`, `{"a": {}}`}, 0},
+		{[]any{`{"items": {"$ref": "#"}, "type": "array"}`, `[[], [[]]]`}, 1},
+		{[]any{`{"items": {"$ref": "#"}, "type": "array"}`, `[[], [1]]`}, 0},
+		{[]any{`{"$ref": "http://json-schema.org/draft-07/schema#"}`, `{"not": {"minLength": 1}}`}, 1},
+		{[]any{`{"$ref": "http://json-schema.org/draft-07/schema#"}`, `{"not": {"minLength": "x"}}`}, 0},
+		// not a keyword here
+		{[]any{`{"properties": {"$recursiveRef": {"const": 1}}}`, `{"$recursiveRef": 1}`}, 1},
+		// not recursive, but the same subschema is used more than once
+		{[]any{`{"allOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/a"}], "$defs": {"a": {"type": "object"}}}`, `{}`}, 1},
+
+		// integers
+		{[]any{`{"minLength": 1}`, `"x"`}, 1},
+		{[]any{`{"minLength": 1}`, `""`}, 0},
+		{[]any{`{"minLength": 9223372036854775807}`, `"x"`}, 0},
+		{[]any{`{"maxLength": 9223372036854775807}`, `"x"`}, 1},
+		// not a keyword here
+		{[]any{`{"const": {"minLength": 9223372036854775808}}`, `{"minLength": 9223372036854775808}`}, 1},
+		{[]any{`{"properties": {"minLength": {"const": 9223372036854775808}}}`, `{"minLength": 1}`}, 0},
+
+		// references
+		{[]any{`{"properties": {"a": {"type": "number"}, "b": {"$ref": "#/properties/a"}}}`, `{"b": 1}`}, 1},
+		{[]any{`{"properties": {"a": {"type": "number"}, "b": {"$ref": "#/properties/a"}}}`, `{"b": "x"}`}, 0},
+		{[]any{`{"patternProperties": {"a": {"type": "number"}}, "properties": {"b": {"$ref": "#/patternProperties/a"}}}`, `{"b": "x"}`}, 0},
+		{[]any{`{"additionalProperties": {"type": "number"}, "properties": {"b": {"$ref": "#/additionalProperties"}}}`, `{"b": "x"}`}, 0},
 	}
 	dtbl := tblToDtbl(tbl)
 	for _, tt := range dtbl {
@@ -1513,6 +1588,88 @@ func TestJSONSchemaValid(t *testing.T) {
 			)
 		}
 	}
+}
+
+func TestJSONSchemaValidInvalidSchema(t *testing.T) {
+	ctx := createContext(t)
+	fc := funcs[ast.JSONSchemaValid]
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	schemaFile := filepath.Join(t.TempDir(), "schema.json")
+	require.NoError(t, os.WriteFile(schemaFile, []byte(`{}`), 0o600))
+	urlWithPassword := strings.Replace(server.URL, "http://", "http://user:secret@", 1)
+
+	for _, tt := range []struct {
+		schema string
+		errMsg string
+	}{
+		{`1`, "an object is required"},
+		{`[]`, "an object is required"},
+		{`{"type": "foobar"}`, "an object with a valid schema (at '/type'"},
+		{`{"properties": {"a": null}}`, "an object with a valid schema (at '/properties/a'"},
+		{`{"properties": {"a": {"exclusiveMinimum": true}}}`, "an object with a valid schema (at '/properties/a/exclusiveMinimum': got boolean, want number) is required"},
+		{`{"$ref": "#/$defs/a"}`, "an object with a valid schema ("},
+		{`{"$ref": "` + urlWithPassword + `"}`, "an object without external references is required"},
+		{`{"$schema": "` + urlWithPassword + `"}`, "an object without external references is required"},
+		{`{"$ref": "file://` + schemaFile + `"}`, "an object without external references is required"},
+
+		// credentials in URLs must not be in the error
+		{`{"$ref": "http://user:secret@localhost/%zz"}`, "(at '/$ref': invalid value)"},
+		{`{"$ref": "http://user:secret@localhost/a#%zz"}`, "(at '/$ref': invalid value)"},
+		{`{"$schema": "http://user:secret@localhost/%zz"}`, "(invalid URL, identifier or reference)"},
+		{`{"$id": "http://user:secret@localhost/#a"}`, "(at '/$id': invalid value)"},
+		{`{"$id": "http://user:secret@localhost/%zz"}`, "(invalid URL, identifier or reference)"},
+		{`{"$id": "http://user:secret@localhost/", "$ref": "#a"}`, "(invalid URL, identifier or reference)"},
+		{`{"$id": "http://user:secret@localhost/", "$defs": {"a": {"$id": "http://user:secret@localhost/"}}}`, "(invalid URL, identifier or reference)"},
+		{`{"$vocabulary": {"http://user:secret@localhost/": 1}}`, "(at '/$vocabulary': invalid value)"},
+		{`{"$vocabulary": {"http://user:secret@localhost/%zz": true}}`, "(invalid property name)"},
+		{`{"pattern": "("}`, "(at '/pattern': '(' is not valid regex"},
+
+		// circular references
+		{`{"$ref": "#"}`, "an object without circular references is required"},
+		{`{"not": {"$ref": "#"}}`, "an object without circular references is required"},
+		{`{"if": {"$ref": "#"}, "else": true}`, "an object without circular references is required"},
+		{`{"anyOf": [{"$ref": "#"}, {"type": "string"}]}`, "an object without circular references is required"},
+		{`{"dependentSchemas": {"a": {"$ref": "#"}}}`, "an object without circular references is required"},
+		{`{"not": {"$ref": "#/$defs/a"}, "$defs": {"a": {"$ref": "#/$defs/a"}}}`, "an object without circular references is required"},
+		{`{"properties": {"a": {"not": {"$ref": "#/properties/a"}}}}`, "an object without circular references is required"},
+		{`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`, "an object without circular references is required"},
+
+		// references for which the target can change during validation
+		{`{"$recursiveRef": "#"}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"properties": {"a": {"$recursiveRef": "#"}}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$schema": "https://json-schema.org/draft/2020-12/schema", "items": {"$dynamicRef": "#"}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$id": "http://x/a", "$recursiveAnchor": true, "not": {"$ref": "b#/$defs/x"}, "$defs": {"b": {"$id": "b", "$recursiveAnchor": true, "type": "object", "$defs": {"x": {"$recursiveRef": "#"}}}}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "http://x/e", "$dynamicRef": "s#n", "$defs": {"x": {"$dynamicAnchor": "n", "minLength": 9223372036854775808}, "s": {"$id": "s", "$dynamicAnchor": "n"}}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$ref": "https://json-schema.org/draft/2019-09/schema"}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$ref": "https://json-schema.org/draft/2020-12/schema"}`, "an object without $recursiveRef or $dynamicRef is required"},
+
+		// integers that don't fit in an int64
+		{`{"minLength": 9223372036854775808}`, "(minLength is out of range)"},
+		{`{"maxLength": 18446744073709551615}`, "(maxLength is out of range)"},
+		{`{"minItems": 1e30}`, "(minItems is out of range)"},
+		{`{"maxItems": 1e30}`, "(maxItems is out of range)"},
+		{`{"minProperties": 1e30}`, "(minProperties is out of range)"},
+		{`{"maxProperties": 1e30}`, "(maxProperties is out of range)"},
+		{`{"contains": {}, "minContains": 1e30}`, "(minContains is out of range)"},
+		{`{"contains": {}, "maxContains": 1e30}`, "(maxContains is out of range)"},
+		{`{"properties": {"a/b~c %": {"allOf": [true, {"minLength": 1e30}]}}}`, "(minLength is out of range)"},
+		{`{"patternProperties": {"a": {"minLength": 1e30}}}`, "(minLength is out of range)"},
+		{`{"items": [{"minLength": 1e30}]}`, "(minLength is out of range)"},
+	} {
+		f, err := fc.getFunction(ctx, datumsToConstants(types.MakeDatums(tt.schema, `{}`)))
+		require.NoError(t, err)
+		_, err = evalBuiltinFunc(f, ctx, chunk.Row{})
+		require.ErrorContains(t, err, tt.errMsg, tt.schema)
+		require.True(t, types.ErrInvalidJSONType.Equal(err), tt.schema)
+		require.NotContains(t, err.Error(), "secret")
+	}
+	require.Zero(t, requests.Load())
 }
 
 // TestJSONSchemaValidCache is to test if the cached schema is used
