@@ -589,6 +589,11 @@ func (d *rangeDetacher) detachCNFCondAndBuildRangeForIndex(conditions []expressi
 			if bestCNFIsSubset && !pointRangeIsSubset {
 				// Update final result and just update: Ranges, AccessConds and RemainedConds
 				res.RemainedConds = removeConditions(d.sctx.ExprCtx.GetEvalCtx(), res.RemainedConds, bestCNFItemRes.rangeResult.AccessConds)
+				if expression.MaybeOverOptimized4PlanCache(d.sctx.ExprCtx, conditions...) {
+					covered := append([]expression.Expression{conditions[bestCNFItemRes.offset]}, bestCNFItemRes.rangeResult.AccessConds...)
+					displaced := removeConditions(d.sctx.ExprCtx.GetEvalCtx(), newConditions, covered)
+					res.RemainedConds = AppendConditionsIfNotExist(d.sctx.ExprCtx.GetEvalCtx(), res.RemainedConds, displaced)
+				}
 				// Access conditions may only yield approximate ranges, e.g. for prefix indexes.
 				// Preserve the chosen candidate's residual filters when replacing the ranges.
 				res.RemainedConds = AppendConditionsIfNotExist(d.sctx.ExprCtx.GetEvalCtx(), res.RemainedConds, bestCNFItemRes.rangeResult.RemainedConds)
