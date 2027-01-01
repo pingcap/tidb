@@ -37,6 +37,13 @@ pub fn run_unistore_cluster_session(
 ) -> Result<(), tidb_session::domain::real_tikv_node::RunConfiguredNodeError> {
     use tidb_session::domain::real_tikv_node::RunConfiguredNodeError;
 
+    // Diagnostic mode opens a store that is already bootstrapped; this one is
+    // new in every process.
+    if tidb_config_diagnosticmode::enabled() {
+        return Err(RunConfiguredNodeError::Engine(MysqlError::unknown(
+            "diagnostic mode needs a bootstrapped store, which unistore is not",
+        )));
+    }
     // Go's unistore client-go observes the single in-process store (id 1);
     // materialize the store-scoped dashboard series for it.
     tidb_metrics::client_go_metrics::init_embedded_store_series(

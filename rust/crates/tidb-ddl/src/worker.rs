@@ -100,10 +100,14 @@ pub trait Ddl: Executor + Send + Sync {
     /// `storage_class_transition_statuses` is Go
     /// `DDL.StorageClassTransitionStatuses`.
     fn storage_class_transition_manager(&self) -> &Arc<StorageClassTransitionManager>;
+
+    /// Go `ddl.affinityReconciler`.
+    fn affinity_reconciler(&self) -> &Arc<AffinityReconciler>;
 }
 
 pub(crate) use tidb_logutil::zap_error;
 
+use crate::affinity_reconcile::AffinityReconciler;
 use crate::storage_class_transition::StorageClassTransitionManager;
 
 /// Go `jobV2FirstVer`: every TiDB at or above it runs job version 2.
@@ -709,6 +713,8 @@ where
     schema_ver: Arc<crate::SchemaVersionManager>,
     /// Go `ddl.storageClassTransitionManager`.
     storage_class_transition_manager: Arc<StorageClassTransitionManager>,
+    /// Go `ddl.affinityReconciler`, bound before the node campaigns.
+    affinity_reconciler: std::sync::OnceLock<Arc<AffinityReconciler>>,
     /// Go `ownerListener.ddlExecutor`'s job submitter, which the owner's
     /// storage class interval recalculator submits through; bound before the
     /// node campaigns.
@@ -770,6 +776,7 @@ where
         start_mode: crate::StartMode,
         schema_ver: Arc<crate::SchemaVersionManager>,
         storage_class_transition_manager: Arc<StorageClassTransitionManager>,
+        affinity_reconciler: Arc<AffinityReconciler>,
         submitter: Option<crate::job_submitter::JobSubmitter>,
     ) {
         must_reload_schemas(schema_sync.as_ref(), &stopped, SCHEDULER_LOOP_RETRY_INTERVAL);
@@ -789,6 +796,15 @@ where
                 .spawn(move || manager.run(&ctx, &*session_pool))
                 .expect("spawning the storage class transition poller")
         });
+        let affinity_reconcile_loop = {
+            let reconciler = Arc::clone(&affinity_reconciler);
+            let (ctx, session_pool) = (recalc_ctx.clone(), Arc::clone(&session_pool));
+            tidb_goruntime::go::Builder::new()
+                .name("ddl-affinity-reconcile".to_owned())
+                .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+                .spawn(move || reconciler.run(&ctx, &*session_pool))
+                .expect("spawning the affinity reconciler")
+        };
         // Unlike the transition poller, recalculation only submits DDL jobs,
         // so it runs in both kernels; the jobs stage TiKV transitions only in
         // next-gen.
@@ -964,6 +980,7 @@ where
                             let running_jobs = Arc::clone(&running_jobs);
                             let schema_ver = Arc::clone(&schema_ver);
                             let storage_class_transition_manager = Arc::clone(&storage_class_transition_manager);
+                            let affinity_reconciler = (Arc::clone(&affinity_reconciler), recalc_ctx.clone());
                             let seq_allocator = Arc::clone(&seq_allocator);
                             let unsynced_jobs = Arc::clone(&unsynced_jobs);
                             let pool = Arc::clone(target_pool);
@@ -981,6 +998,7 @@ where
                                 let backfiller =
                                     IndexBackfiller::new(&row_ids, &session_pool, &schema_ver)
                                         .with_storage_class_transition_manager(storage_class_transition_manager)
+                                        .with_affinity_reconciler(affinity_reconciler)
                                         .with_seq_allocator(seq_allocator)
                                         .with_unsynced_jobs(unsynced_jobs)
                                         .with_region_store(region_store)
@@ -1105,7 +1123,7 @@ where
         for worker in job_workers {
             let _ = worker.join();
         }
-        for background in [transition_poller, recalculator].into_iter().flatten() {
+        for background in [transition_poller, Some(affinity_reconcile_loop), recalculator].into_iter().flatten() {
             let _ = background.join();
         }
     }
@@ -1176,6 +1194,8 @@ where
                 let start_mode = self.start_mode();
                 let schema_ver = Arc::clone(&self.schema_ver);
                 let storage_class_transition_manager = Arc::clone(&self.storage_class_transition_manager);
+                let affinity_reconciler =
+                    Arc::clone(self.affinity_reconciler.get().expect("the affinity reconciler is bound before campaigning"));
                 let submitter = self.submitter.get().cloned();
                 let owner = self
                     .owner
@@ -1204,6 +1224,7 @@ where
                         start_mode,
                         schema_ver,
                         storage_class_transition_manager,
+                        affinity_reconciler,
                         submitter,
                     )
                 }
@@ -1325,6 +1346,11 @@ where
     ///
     /// The refusal, or a failed read or write.
     pub fn switch_mdl(&self, enable: bool) -> Result<(), String> {
+        // A diagnostic instance must not change the cluster-wide setting; a
+        // normal node may still turn it off.
+        if tidb_config_diagnosticmode::enabled() {
+            return Err(tidb_config_diagnosticmode::ERR_DDL_NOT_ALLOWED.to_owned());
+        }
         if tidb_vardef::is_mdl_enabled() == enable {
             return Ok(());
         }
@@ -1455,6 +1481,7 @@ where
             start_mode: std::sync::OnceLock::new(),
             schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::clone(&opener) as _)),
             storage_class_transition_manager: Arc::new(StorageClassTransitionManager::new(schema_sync.info_cache())),
+            affinity_reconciler: std::sync::OnceLock::new(),
             submitter: std::sync::OnceLock::new(),
         });
         let submitter = crate::job_submitter::JobSubmitter::start(
@@ -1480,6 +1507,19 @@ where
             .owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&owner));
+        let _ = scheduler.affinity_reconciler.set(Arc::new(AffinityReconciler::new(
+            Arc::clone(&scheduler.opener) as _,
+            Arc::new(scheduler.opener.store().store().keyspace()),
+            schema_sync.info_cache(),
+            Arc::new({
+                let owner = Arc::clone(&owner);
+                move || owner.is_owner()
+            }),
+            Arc::new({
+                let refresher = Arc::clone(&scheduler.min_job_id_refresher);
+                move || refresher.get_curr_min_job_id()
+            }),
+        )));
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
                 opener:opener.clone(),timeout,etcd:notifier.clone(),
@@ -3654,6 +3694,7 @@ where
         let at = reload(&self.opener, &current, &self.catalog)
             .map_err(|error| error.to_string())?;
         tidb_infoschema_issyncer::real_tikv_catalog::note_reload(
+            &self.opener,
             &self.catalog,
             &self.schema_validator,
             current.schema_meta_version(),
@@ -3733,6 +3774,10 @@ fn take_slot<T>(slot: &Mutex<Option<T>>) -> Option<T> {
 impl<S: StoreClient> Ddl for RealClusterDdl<S> {
     fn storage_class_transition_manager(&self) -> &Arc<StorageClassTransitionManager> {
         &self.scheduler.storage_class_transition_manager
+    }
+
+    fn affinity_reconciler(&self) -> &Arc<AffinityReconciler> {
+        self.scheduler.affinity_reconciler.get().expect("the affinity reconciler is bound with the owner")
     }
 
     /// Go `ddl.close`: the server-state watch, the min-job-id refresher, the
@@ -3957,6 +4002,8 @@ pub struct IndexBackfiller {
     schema_ver: Arc<crate::SchemaVersionManager>,
     /// Go `jobScheduler.storageClassTransitionManager`.
     storage_class_transition_manager: Option<Arc<StorageClassTransitionManager>>,
+    /// Go `jobScheduler.affinityReconciler` and `schCtx`.
+    affinity_reconciler: Option<(Arc<AffinityReconciler>, GoContext)>,
     /// Go `jobScheduler.seqAllocator` of the delivering owner term.
     seq_allocator: Arc<AtomicU64>,
     /// Go `jobScheduler.unSyncedTracker` of the delivering owner term.
@@ -3972,6 +4019,7 @@ impl IndexBackfiller {
         Self {
             schema_ver: Arc::clone(schema_ver),
             storage_class_transition_manager: None,
+            affinity_reconciler: None,
             seq_allocator: Arc::default(),
             unsynced_jobs: Arc::default(),
             row_ids: Arc::clone(row_ids),
@@ -3985,6 +4033,11 @@ impl IndexBackfiller {
 
     fn with_storage_class_transition_manager(mut self, manager: Arc<StorageClassTransitionManager>) -> Self {
         self.storage_class_transition_manager = Some(manager);
+        self
+    }
+
+    fn with_affinity_reconciler(mut self, reconciler: (Arc<AffinityReconciler>, GoContext)) -> Self {
+        self.affinity_reconciler = Some(reconciler);
         self
     }
 
@@ -4125,6 +4178,11 @@ impl IndexBackfiller {
     /// Go `jobScheduler.storageClassTransitionManager`.
     pub(crate) fn storage_class_transition_manager(&self) -> Option<Arc<StorageClassTransitionManager>> {
         self.storage_class_transition_manager.clone()
+    }
+
+    /// Go `s.affinityReconciler.waitIdle(s.schCtx)`.
+    pub(crate) fn wait_affinity_reconcile_idle(&self) -> Result<(), String> {
+        self.affinity_reconciler.as_ref().map_or(Ok(()), |(reconciler, ctx)| reconciler.wait_idle(ctx))
     }
 
     /// Go `jobScheduler.seqAllocator`: the owner term's counter of finished

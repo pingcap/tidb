@@ -48,11 +48,13 @@ pub mod sync;
 #[cfg(any(test, feature = "testify"))]
 pub mod testify;
 pub mod deferred_drop;
+mod defer;
 mod block_profile;
 mod cgroup;
 mod sched_latency;
 #[allow(unsafe_code)]
 mod golock;
+pub use defer::defer;
 #[cfg(feature = "lock-count")]
 pub use golock::count as lock_count;
 #[allow(unsafe_code)]

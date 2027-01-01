@@ -90,6 +90,7 @@ fn tidb_info_fields() -> Vec<Field> {
         Field::string("GoVersion", RUST_VERSION),
         Field::bool("Race Enabled", tidb_israce::RACE_ENABLED),
         Field::bool("Check Table Before Drop", tidb_config::config_tree::config::check_table_before_drop()),
+        Field::bool("Diagnostic Mode", tidb_config_diagnosticmode::enabled()),
     ];
     if let Some(component_version) = component_version {
         fields.push(Field::string("TiDB Component Version", component_version));
@@ -168,6 +169,18 @@ pub fn get_print_result(columns: &[String], rows: &[Vec<String>]) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `TestPrintTiDBInfo`.
+    #[test]
+    fn test_print_tidb_info() {
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        let fields = tidb_info_fields();
+        let keys: Vec<&str> = fields.iter().map(|field| &*field.key).collect();
+        assert!(fields.iter().any(|field| &*field.key == "Diagnostic Mode" && matches!(field.value, Value::Bool(true))));
+        let next_gen = tidb_config_kerneltype::is_next_gen();
+        assert_eq!(keys.contains(&"TiDB Component Version"), next_gen);
+        assert_eq!(keys.contains(&"Deploy Mode"), next_gen);
+    }
 
     #[test]
     fn print_result() {

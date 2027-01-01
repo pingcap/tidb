@@ -15,46 +15,22 @@
 //! Table-scoped snapshot cache from `pkg/kv/cachedb.go`.
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
 use tidb_goruntime::sync::RwLock;
 
-use crate::{GetOptions, Getter, Key};
+use crate::Key;
 
 /// Source per-table cache capacity.
-pub const TABLE_CACHE_CAPACITY_BYTES: usize = 100 * 1024 * 1024;
+const TABLE_CACHE_CAPACITY_BYTES: usize = 100 * 1024 * 1024;
 const MAX_CACHE_KEY_BYTES: usize = u16::MAX as usize;
 const MAX_CACHE_ENTRY_BYTES: usize = TABLE_CACHE_CAPACITY_BYTES / 1024 - 24;
 
-/// Cache read/write failures.
-#[derive(Debug)]
-pub enum CacheDbError<E> {
-    /// Snapshot read failure.
-    Snapshot(E),
+/// Why freecache refuses an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheDbError {
     /// Freecache rejects keys larger than `uint16`.
     KeyTooLarge,
     /// Freecache rejects entries larger than one quarter of a segment.
     EntryTooLarge,
-}
-
-impl<E: fmt::Display> fmt::Display for CacheDbError<E> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Snapshot(error) => error.fmt(formatter),
-            Self::KeyTooLarge => formatter.write_str("The key is larger than 65535"),
-            Self::EntryTooLarge => {
-                formatter.write_str("The entry size is larger than 1/1024 of cache size")
-            }
-        }
-    }
-}
-
-impl<E: std::error::Error + 'static> std::error::Error for CacheDbError<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Snapshot(error) => Some(error),
-            Self::KeyTooLarge | Self::EntryTooLarge => None,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -69,7 +45,7 @@ impl TableCache {
         self.entries.get(key).cloned()
     }
 
-    fn set<E>(&mut self, key: Key, value: Vec<u8>) -> Result<(), CacheDbError<E>> {
+    fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), CacheDbError> {
         if key.as_bytes().len() > MAX_CACHE_KEY_BYTES {
             return Err(CacheDbError::KeyTooLarge);
         }
@@ -101,27 +77,11 @@ impl TableCache {
     }
 }
 
-/// A cache between a transaction buffer and its snapshot.
+/// Go `MemManager` and its `cacheDB`: a cache between a transaction buffer
+/// and its snapshot, by table ID (a partition's own).
 #[derive(Debug, Default)]
 pub struct CacheDb {
     tables: RwLock<HashMap<i64, TableCache>>,
-}
-
-/// Cache between a transaction buffer and persistent storage.
-pub trait MemManager {
-    /// Gets from the table cache first; on a miss reads the snapshot and tries
-    /// to cache the value.
-    fn union_get<S>(
-        &self,
-        table_id: i64,
-        snapshot: &mut S,
-        key: &Key,
-    ) -> Result<Vec<u8>, CacheDbError<S::Error>>
-    where
-        S: Getter;
-
-    /// Releases one table cache.
-    fn delete(&self, table_id: i64);
 }
 
 impl CacheDb {
@@ -131,40 +91,42 @@ impl CacheDb {
         Self::default()
     }
 
-    /// Gets from a table cache first, otherwise reads the snapshot and tries to
-    /// cache the value.
-    pub fn union_get<S>(
-        &self,
-        table_id: i64,
-        snapshot: &mut S,
-        key: &Key,
-    ) -> Result<Vec<u8>, CacheDbError<S::Error>>
-    where
-        S: Getter,
-    {
-        if let Some(value) = self
-            .tables
-            .read()
-            .expect("cache lock poisoned")
-            .get(&table_id)
-            .and_then(|table| table.get(key))
-        {
-            return Ok(value);
-        }
+    /// The table's cached value of `key`.
+    #[must_use]
+    pub fn get(&self, table_id: i64, key: &Key) -> Option<Vec<u8>> {
+        self.tables.read().expect("cache lock poisoned").get(&table_id)?.get(key)
+    }
 
-        let value = snapshot
-            .get(key, GetOptions::default())
-            .map_err(CacheDbError::Snapshot)?
-            .value;
-        // Cache admission is best-effort and must not fail a successful
-        // snapshot read.
-        let _ = self
-            .tables
+    fn set(&self, table_id: i64, key: Key, value: Vec<u8>) -> Result<(), CacheDbError> {
+        self.tables
             .write()
             .expect("cache lock poisoned")
             .entry(table_id)
             .or_default()
-            .set::<S::Error>(key.clone(), value.clone());
+            .set(key, value)
+    }
+
+    /// Gets from a table cache first, otherwise reads the snapshot (`read`)
+    /// and tries to cache the value. A key that does not exist is not cached.
+    ///
+    /// # Errors
+    ///
+    /// The snapshot's.
+    pub fn union_get<E>(
+        &self,
+        table_id: i64,
+        key: &Key,
+        read: impl FnOnce() -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<Option<Vec<u8>>, E> {
+        if let Some(value) = self.get(table_id, key) {
+            return Ok(Some(value));
+        }
+        let value = read()?;
+        if let Some(value) = &value {
+            // Cache admission is best-effort and must not fail a successful
+            // snapshot read.
+            let _ = self.set(table_id, key.clone(), value.clone());
+        }
         Ok(value)
     }
 
@@ -177,26 +139,39 @@ impl CacheDb {
     }
 }
 
-impl MemManager for CacheDb {
-    fn union_get<S>(
-        &self,
-        table_id: i64,
-        snapshot: &mut S,
-        key: &Key,
-    ) -> Result<Vec<u8>, CacheDbError<S::Error>>
-    where
-        S: Getter,
-    {
-        Self::union_get(self, table_id, snapshot, key)
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn delete(&self, table_id: i64) {
-        Self::delete(self, table_id);
-    }
-}
+    /// Go `TestCacheDBUnionGet`.
+    #[test]
+    fn test_cache_db_union_get() {
+        let key = Key::from_bytes(b"key".as_slice());
+        let none = || -> Result<Option<Vec<u8>>, &str> { Ok(None) };
 
-/// Creates an empty cache database.
-#[must_use]
-pub fn new_cache_db() -> CacheDb {
-    CacheDb::new()
+        // cache hit
+        let cache = CacheDb::new();
+        let value = b"value".to_vec();
+        assert_eq!(cache.union_get(1, &key, || Ok::<_, &str>(Some(value.clone()))), Ok(Some(value.clone())));
+        // A cache hit must not read the snapshot again.
+        assert_eq!(cache.union_get(1, &key, || panic!("read again")), Ok::<_, &str>(Some(value)));
+        cache.delete(1);
+        assert_eq!(cache.union_get(1, &key, none), Ok(None));
+
+        // oversized value
+        let cache = CacheDb::new();
+        let value = vec![b'v'; 200 * 1024];
+        assert_eq!(cache.set(1, key.clone(), value.clone()), Err(CacheDbError::EntryTooLarge));
+        // Values rejected by the cache must still be readable on every miss.
+        for _ in 0..2 {
+            assert_eq!(cache.union_get(1, &key, || Ok::<_, &str>(Some(value.clone()))), Ok(Some(value.clone())));
+            assert_eq!(cache.get(1, &key), None);
+        }
+
+        // snapshot errors
+        let cache = CacheDb::new();
+        assert_eq!(cache.union_get(1, &key, none), Ok(None));
+        assert_eq!(cache.union_get(1, &key, || Err("canceled")), Err("canceled"));
+        assert!(cache.tables.read().unwrap().is_empty());
+    }
 }

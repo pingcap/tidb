@@ -1290,7 +1290,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
             batch_cnt,
             Arc::clone(&collector) as Arc<dyn tidb_dxf_execute::Collector>,
         );
-        let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
+        let check = || ctx.check().map_err(|e| e.to_string());
         let stopped = AtomicBool::new(false);
         super::ingest::execute_and_close_pipeline(&wctx, &pipe, None, None, 0, &check, &stopped)
             .map_err(pipeline_error)?;
@@ -1649,7 +1649,7 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
             Some(tidb_ingestor_ingestctrl::region_job::get_codec(self.ddl.opener.store())),
         );
         *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
-        let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
+        let check = || ctx.check().map_err(|e| e.to_string());
         let stopped = AtomicBool::new(false);
         let result =
             super::ingest::execute_and_close_pipeline(wctx, &pipe, None, None, meta.estimate_row_size, &check, &stopped);
@@ -1827,7 +1827,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             )
             .map_err(pipeline_error)?;
             *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
-            let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
+            let check = || ctx.check().map_err(|e| e.to_string());
             let stopped = AtomicBool::new(false);
             let result = super::ingest::execute_and_close_pipeline(
                 &wctx,

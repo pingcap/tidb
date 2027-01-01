@@ -90,35 +90,56 @@ impl Channel {
     /// This channel, with `name: value` in the headers of every call and raw
     /// stream (`metadata.AppendToOutgoingContext` before each of them).
     pub(crate) fn with_header(self, name: http::HeaderName, value: http::HeaderValue) -> Self {
-        let add = move |headers: &mut http::HeaderMap| {
+        self.intercepted(move |_, headers| {
             headers.insert(name.clone(), value.clone());
+            Ok(())
+        })
+    }
+
+    /// This channel, with `intercept` asked about every call and raw stream
+    /// first, by its method's path (`grpc.WithChainUnaryInterceptor` and
+    /// `grpc.WithChainStreamInterceptor`): a status it answers ends the call
+    /// before anything is sent.
+    pub(crate) fn intercepted(
+        self,
+        intercept: impl Fn(&str, &mut http::HeaderMap) -> Result<(), tonic::Status> + Clone + Send + Sync + 'static,
+    ) -> Self {
+        fn apply<B>(
+            intercept: &impl Fn(&str, &mut http::HeaderMap) -> Result<(), tonic::Status>,
+            req: &mut http::Request<B>,
+        ) -> Result<(), tonic::Status> {
+            let path = req.uri().path().to_owned();
+            intercept(&path, req.headers_mut())
+        }
+        let shared = move |send: Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>,
+                           intercept: _| {
+            let call = move |mut req: http::Request<Body>| -> Response {
+                match apply(&intercept, &mut req) {
+                    Ok(()) => send(req),
+                    Err(status) => Box::pin(std::future::ready(Err(status.into()))),
+                }
+            };
+            Arc::new(call) as Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>
         };
         match self {
-            Self::Tonic(channel) => Self::Shared(Arc::new(move |mut req| {
-                add(req.headers_mut());
-                let mut channel = channel.clone();
-                Box::pin(async move {
-                    std::future::poll_fn(|cx| channel.poll_ready(cx)).await?;
-                    channel.call(req).await.map_err(Into::into)
-                })
-            })),
-            Self::Shared(send) => Self::Shared(Arc::new(move |mut req| {
-                add(req.headers_mut());
-                send(req)
-            })),
-            Self::Streams { call, open } => {
-                let add_to_stream = add.clone();
-                Self::Streams {
-                    call: Arc::new(move |mut req| {
-                        add(req.headers_mut());
-                        call(req)
-                    }),
-                    open: Arc::new(move |mut req| {
-                        add_to_stream(req.headers_mut());
-                        open(req)
-                    }),
-                }
+            Self::Tonic(channel) => {
+                let send = Arc::new(move |req| -> Response {
+                    let mut channel = channel.clone();
+                    Box::pin(async move {
+                        std::future::poll_fn(|cx| channel.poll_ready(cx)).await?;
+                        channel.call(req).await.map_err(Into::into)
+                    })
+                });
+                Self::Shared(shared(send, intercept))
             }
+            Self::Shared(send) => Self::Shared(shared(send, intercept)),
+            Self::Streams { call, open } => Self::Streams {
+                call: shared(call, intercept.clone()),
+                open: Arc::new(move |mut req| match apply(&intercept, &mut req) {
+                    Ok(()) => open(req),
+                    Err(status) => Box::pin(std::future::ready(Err(status))),
+                }),
+            },
         }
     }
 
@@ -208,5 +229,37 @@ pub(crate) async fn timeout<F: std::future::Future>(
             () = sleep(duration) => Err(()),
         },
         None => tokio::time::timeout(duration, future).await.map_err(|_| ()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Interceptors run before the call, outermost first, and a status one
+    /// answers is the call's own error.
+    #[tokio::test]
+    async fn an_interceptor_refuses_a_call_before_it_is_sent() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let backend = Channel::Shared(Arc::new({
+            let sent = Arc::clone(&sent);
+            move |_| {
+                sent.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::ready(Err(tonic::Status::unavailable("forwarded").into())))
+            }
+        }));
+        let channel = backend.intercepted(|path, _| {
+            if path.ends_with("/KvPrewrite") {
+                Err(tonic::Status::permission_denied("blocked"))
+            } else {
+                Ok(())
+            }
+        });
+        let mut client = crate::proto::tikvpb::tikv_client::TikvClient::new(channel);
+        let refused = client.kv_prewrite(crate::proto::kvrpcpb::PrewriteRequest::default()).await.unwrap_err();
+        assert_eq!((refused.code(), sent.load(Ordering::SeqCst)), (tonic::Code::PermissionDenied, 0));
+        let forwarded = client.kv_get(crate::proto::kvrpcpb::GetRequest::default()).await.unwrap_err();
+        assert_eq!((forwarded.code(), sent.load(Ordering::SeqCst)), (tonic::Code::Unavailable, 1));
     }
 }

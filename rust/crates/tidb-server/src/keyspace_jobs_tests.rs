@@ -12,17 +12,6 @@ fn unavailable(_: &Context, _: &str, _: &str) -> Result<KsRuntime, String> {
     Err("keyspace unavailable".to_owned())
 }
 
-/// Runs its closure when dropped: a failed assertion inside a thread scope
-/// still unblocks the request the scope joins, so the test fails instead of
-/// hanging.
-struct OnDrop<F: FnMut()>(F);
-
-impl<F: FnMut()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
 fn post(handler: &KeyspaceActiveJobsHandler<'_>, body: &str) -> Answer {
     handler.serve_http("POST", body, &Context::background())
 }
@@ -205,7 +194,7 @@ fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
     };
     let answer = tidb_goruntime::thread::scope(|scope| {
         let request = scope.spawn(|| with_acquire(&acquire).serve_http("POST", r#"{"keyspaces":["ks1","ks2","ks3"]}"#, &ctx));
-        let cancel_on_exit = OnDrop(|| cancel.cancel());
+        let cancel_on_exit = tidb_goruntime::defer(|| cancel.cancel());
         started_rx.recv_timeout(Duration::from_secs(5)).expect("keyspace check did not start");
         drop(cancel_on_exit);
         request.join().unwrap()
@@ -243,7 +232,7 @@ fn test_keyspace_active_jobs_overlapping_requests() {
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         tidb_goruntime::thread::scope(|scope| {
             let request = scope.spawn(|| with_acquire(&first).serve_http("POST", r#"{"keyspaces":["ks1"]}"#, &ctx));
-            let unblock = OnDrop(|| {
+            let unblock = tidb_goruntime::defer(|| {
                 let _ = unblock_tx.send(());
             });
             started_rx.recv_timeout(Duration::from_secs(5)).expect("active request did not start");
@@ -304,7 +293,7 @@ fn test_keyspace_active_jobs_concurrency() {
         let mut unblock_tx = Some(unblock_tx);
         let answer = tidb_goruntime::thread::scope(|scope| {
             let request = scope.spawn(|| post(&with_acquire(&acquire), &body));
-            let unblock = OnDrop(|| drop(unblock_tx.take()));
+            let unblock = tidb_goruntime::defer(|| drop(unblock_tx.take()));
             for _ in 0..want {
                 started_rx.recv_timeout(Duration::from_secs(5)).expect("workers did not reach requested concurrency");
             }
@@ -404,7 +393,7 @@ fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
     };
     tidb_goruntime::thread::scope(|scope| {
         let request = scope.spawn(|| post(&with_acquire(&acquire), r#"{"keyspaces":["user_ks"]}"#));
-        let unblock = OnDrop(|| {
+        let unblock = tidb_goruntime::defer(|| {
             let _ = unblock_tx.send(());
         });
         let close_if_idle = release_rx.recv_timeout(Duration::from_secs(5)).expect("polling did not release its runtime");

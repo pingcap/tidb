@@ -39,6 +39,13 @@ pub(crate) struct RealTiKV {
 
 impl RealTiKV {
     pub(crate) fn setup() -> Option<Self> {
+        let store = Self::bootstrap()?;
+        store.clean_up();
+        Some(store)
+    }
+
+    /// Go `session.BootstrapSession` on the cluster as an earlier node left it.
+    pub(crate) fn bootstrap() -> Option<Self> {
         let pd = std::env::var("TIDB_REALTIKV_PD").ok()?;
         // Go `realtikvtest.TestMain`: enable client-go failpoints.
         tikv_client::tikv::enable_failpoints();
@@ -66,8 +73,12 @@ impl RealTiKV {
         .expect("the realtikv node config");
         let (stack, authority) = tidb_server::realtikv_test_stack(&config).expect("the realtikv domain");
         let tikv_store = authority.tikv_store().clone();
-        let store = Self { stack, authority, tikv_store, pd, next_connection: std::sync::atomic::AtomicU64::new(7000) };
-        let mut tk = store.new_tk();
+        Some(Self { stack, authority, tikv_store, pd, next_connection: std::sync::atomic::AtomicU64::new(7000) })
+    }
+
+    /// Takes the cluster back to what each of Go's packages starts on.
+    fn clean_up(&self) {
+        let mut tk = self.new_tk();
         // set it to default value.
         tk.must_exec("set global innodb_lock_wait_timeout = 50");
         tk.must_exec("use test");
@@ -98,7 +109,6 @@ impl RealTiKV {
         for row in tk.must_query("show full tables where table_type = 'VIEW';") {
             tk.must_exec(&format!("drop view `{}`", row[0]));
         }
-        Some(store)
     }
 
     /// Go `tables/testutil.CheckIndexKVCount`'s count: the index's entries

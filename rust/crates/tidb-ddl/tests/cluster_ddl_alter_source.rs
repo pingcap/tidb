@@ -126,13 +126,7 @@ fn rebase_auto_increment_moves_the_counter_and_floors_without_force() {
 fn engine_attribute_resolves_table_and_partition_storage_classes() {
     // Go 8936d7bdcb1: storage-class DDL needs `enable-storage-class`.
     let restore = tidb_config::config_tree::config::restore_func();
-    struct Restore<F: Fn()>(F);
-    impl<F: Fn()> Drop for Restore<F> {
-        fn drop(&mut self) {
-            (self.0)();
-        }
-    }
-    let _restore = Restore(restore);
+    let _restore = tidb_goruntime::defer(restore);
     tidb_config::config_tree::config::update_global(|conf| conf.enable_storage_class = true);
     let mut store = bootstrapped();
     let write = plan(

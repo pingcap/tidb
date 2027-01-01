@@ -70,6 +70,7 @@ tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
+tidb-config-diagnosticmode = { path = "../tidb-config-diagnosticmode" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 tidb-domain-globalconfigsync = { path = "../tidb-domain-globalconfigsync" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
@@ -182,6 +183,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-sessionstates = { path = "../tidb-sessionstates" }
 tidb-variable = { path = "../tidb-variable" }
 nix = { workspace = true, features = ["user"] }
+tidb-kvcache = { path = "../tidb-kvcache" }
 tidb-log = { path = "../tidb-log" }
 tidb-codec = { path = "../tidb-codec" }
 # The PD-backed memory tables ask PD through the store's PD HTTP client

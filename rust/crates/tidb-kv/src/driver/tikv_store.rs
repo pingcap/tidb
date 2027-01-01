@@ -350,12 +350,17 @@ impl TikvStore {
         let _keyspace = lock_keyspace(config.keyspace.as_deref().unwrap_or(""));
         let runtime = store_runtime()?;
         let tls_config = config.security.to_tls_config().map_err(|error| error.to_string())?;
-        let pd = runtime.go_block_on(async {
-            match config.keyspace.as_ref() {
-                Some(name) => PdRpcClient::connect_with_keyspace(&pd_endpoints, config.clone(), tikv_client::request::KeyMode::Txn, name.clone()).await,
-                None => PdRpcClient::connect(&pd_endpoints, config.clone(), true).await,
-            }
-        }).map_err(|error| error.to_string())?;
+        let mut options =
+            tikv_client::ConnectOptions { pd: vec![pd_client_options()], admit: tidb_util_diagclient::wrap_kv() };
+        if tidb_config_diagnosticmode::enabled() {
+            options.pd.push(tidb_util_diagclient::pd_client_option());
+        }
+        let pd = runtime.go_block_on(PdRpcClient::connect_with_options(
+            &pd_endpoints,
+            config.clone(),
+            config.keyspace.clone(),
+            options,
+        )).map_err(|error| error.to_string())?;
         let uuid = format!("tikv-{}/{}", runtime.go_block_on(pd.cluster_id()), config.keyspace.as_deref().unwrap_or(""));
         let cached = STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&uuid).cloned();
         if let Some(cached) = cached {
@@ -1042,6 +1047,38 @@ mod keyspace_lock_tests {
         assert!(acquired.load(Ordering::SeqCst));
         let locks = KEYSPACE_LOCKS.lock().unwrap();
         assert!(!locks.contains_key("ks_a") && !locks.contains_key("ks_b"));
+    }
+}
+
+/// Go `TiKVDriver.pdClientOptions`: the defaults of the variables that tune
+/// the PD client, until the domain reads the cluster's. The client takes the
+/// timeout and the forwarding from the configuration.
+fn pd_client_options() -> tikv_client::pd_options::ClientOption {
+    use tidb_vardef::defaults;
+    Box::new(|options| {
+        let wait = std::time::Duration::from_secs_f64(defaults::DEF_TIDB_TSO_CLIENT_BATCH_MAX_WAIT_TIME / 1000.0);
+        options.set_max_tso_batch_wait_interval(wait).expect("a default within the PD client's bounds");
+        options.set_enable_tso_follower_proxy(defaults::DEF_TIDB_ENABLE_TSO_FOLLOWER_PROXY);
+        options.set_enable_follower_handle(defaults::DEF_PD_ENABLE_FOLLOWER_HANDLE_REGION);
+        options.set_tso_client_rpc_concurrency(tidb_vardef::tidb_vars::tso_client_rpc_mode_to_concurrency(
+            defaults::DEF_TIDB_TSO_CLIENT_RPC_MODE,
+        ));
+        options.set_enable_router_client(defaults::DEF_TIDB_ENABLE_BATCH_QUERY_REGION);
+    })
+}
+
+#[cfg(test)]
+mod pd_client_options_tests {
+    /// Go `TestSetDefaultAndOptions`'s PD client options.
+    #[test]
+    fn test_pd_client_options() {
+        let mut options = tikv_client::pd_options::Options::new();
+        super::pd_client_options()(&mut options);
+        assert_eq!(options.get_max_tso_batch_wait_interval(), std::time::Duration::ZERO);
+        assert!(!options.get_enable_tso_follower_proxy());
+        assert!(options.get_enable_follower_handle());
+        assert_eq!(options.get_tso_client_rpc_concurrency(), 1);
+        assert!(!options.get_enable_router_client());
     }
 }
 

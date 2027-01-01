@@ -273,7 +273,6 @@ dead	tidb-jemalloc::trace_sites	6	Go's server does not reach it either
 dead	tidb-keyspace::ApiContext	1	known gap: Go's import clients take it; here they are given the keyspace itself
 dead	tidb-kv::InjectedStore	1	Go's kv.InjectedStore: a store for tests
 dead	tidb-kv::InjectionState	1	Go's kv.InjectedStore: a store for tests
-dead	tidb-kv::TableCache	1	known gap: Go's point-get cache
 dead	tidb-kv::apply_assertion_once	7	a shorthand of tests over live code
 dead	tidb-kv::capture_storage_ops	8	test support
 dead	tidb-kv::delete_existing	5	a shorthand of tests over live code
@@ -640,6 +639,7 @@ fill	tikv-client-rs::Rule@into_rule	11	a placement rule from its JSON
 fill	tikv-client-rs::RuleJson@from_rule	11	a placement rule's JSON
 fill	tikv-client-rs::TrafficDetailsSnapshot@snapshot	8	one reading of the atomics
 fill	tikv-client-rs::Wire@marshal_json	6	the controller's settings as JSON
+hand	Context::check tidb-ddl::handle_one_range@backfilling_operators.rs	1	the operator's own Context, whose error is an OperatorError
 hand	Datum::int_bits tidb-executor-aggfuncs::update_partial_result@func_count.rs	1	takes the unsigned value apart from the signed one, whose rule differs here
 hand	Datum::int_bits tidb-expr::last_insert_id_with_id_method@pb_builtin.rs	1	takes the unsigned value apart from the signed one, whose rule differs here
 hand	Datum::int_bits tidb-planner::get_uint_from_node@point_get_plan.rs	1	takes the unsigned value apart from the signed one, whose rule differs here
@@ -844,12 +844,10 @@ idle	tidb-keyspace::make_keyspace_etcd_namespace_slash	6	the auto-ID service sha
 idle	tidb-kv::apply_assertion_op	8	a shorthand of tests over live code
 idle	tidb-kv::batch_get	4	Go's server does not reach it either
 idle	tidb-kv::commit	4	Go's server does not reach it either
-idle	tidb-kv::delete	6	its feature is not ported (the drift register)
 idle	tidb-kv::for_each_partition	5	only the BR and Lightning commands call it
 idle	tidb-kv::get	4	Go's server does not reach it either
 idle	tidb-kv::get_error	6	test support
 idle	tidb-kv::ranges_in	19	Go's server does not reach it either
-idle	tidb-kv::union_get	31	its feature is not ported (the drift register)
 idle	tidb-kv::with_return_commit_ts	5	Go's server does not reach it either
 idle	tidb-lightning-backend-kv::encode	5	the Lightning command's encoder; its Go capture tests the BaseKVEncoder that IMPORT INTO runs on
 idle	tidb-lightning-backend-kv::encode_row	38	the Lightning command's encoder; its Go capture tests the BaseKVEncoder that IMPORT INTO runs on
@@ -1537,6 +1535,7 @@ port	tidb-executor::client tidb-topsql-reporter::dial	19	an HTTP client, and top
 port	tidb-executor::datetime_datum tidb-stmtsummary::timestamp_datum	4	a DATETIME of the infoschema, and a TIMESTAMP of the summary
 port	tidb-executor::log_purge_warn tidb-stmtsummary::log_file_failure	9	two log lines
 port	tidb-executor::next tidb-variable::renew_coprocessor_worker_scope	8	the parallel apply, and the memory scope of its workers
+port	tidb-executor::prepare_statement tidb-session::prepare_exec	25	the two halves of Go's needReset: they share parse_statement_to_prepare and generate_plan_cache_stmt_with_ast
 port	tidb-executor::read_last_lines tidb-sysutil::read_last_lines	37	Go has both
 port	tidb-executor::require_brie_privilege tidb-planner::build_simple	16	the check of a BR statement, and Go's switch over simple statements
 port	tidb-executor::setup_mpp_coordinator@mpp_coordinator.rs tidb-executor::setup_mpp_coordinator@mpp_gather.rs	6	builds the coordinator, and retries with a new one
@@ -1565,7 +1564,6 @@ port	tidb-server::handle_stmt tidb-session::move_parse_warnings_behind_execution
 port	tidb-server::trace_info_ctx tidb-tracing::context_with_trace_info	10	the connection's trace info, in Go's context
 port	tidb-server::write_eof@conn.rs tidb-server::write_eof@resultset_writer.rs	9	a connection's write, and a result set's
 port	tidb-session::change_to_invalid tidb-sessmgr::finish_transaction	4	the session's transaction, and what the process list shows of it
-port	tidb-session::for_bootstrap tidb-session::start	10	the bootstrap's pool, and the domain's start
 port	tidb-session::new_provider_with_request tidb-session::txn_mode_for_begin	7	the provider, and the mode it begins with
 port	tidb-session::prepare_stmt@lib.rs tidb-session::prepare_stmt@prepared.rs	8	the session's, and the server session's over it
 port	tidb-session::redact_exec_error tidb-sessionctx::redact_exec_error	6	the session's setting, given to the redaction
@@ -1613,11 +1611,10 @@ relay	tidb-expr::SchemaNameResolver/ColumnResolver	15	leaves out what Go's build
 relay	tidb-expropt::AdvisoryLockPropProvider/AdvisoryLockContext	4	Go embeds the advisory lock context
 relay	tidb-kv::CodecPdClient/PdClient	16	Go embeds the client; a default that asks it would hide the interface's not-implemented answers
 relay	tidb-kv::I/StorageIterator	3	the one bridge from the client's iterators to the storage interface's
-relay	tidb-kv::InjectedStore/Storage	11	Go embeds the store
+relay	tidb-kv::InjectedStore/Storage	12	Go embeds kv.Storage; Rust writes each method it hands on
 relay	tidb-kv::PartitionHandle	10	Go embeds the handle
 relay	tidb-kv::TikvStore/RegionCacheStore	3	the store, to the crates below it
 relay	tidb-objstore::WithCompression/Storage	8	Go embeds the storage
-relay	tidb-planner-coretestsdk::MockContext/TableSource	3	support for tests: the mock context's infoschema
 relay	tidb-server::CommonNames/ClientCertVerifier	4	the TLS library's verifier, with Go's check of the common name
 relay	tidb-session::BoxedResultSetSource/ResultSetSource	7	a result set with the statement it belongs to
 relay	tidb-session::ClusterServerSession	5	the server's session interface over the session

@@ -103,12 +103,12 @@ pub fn stop_resource_groups_controller<PdC: tikv_client::PdClient>(
 
 /// Go `runaway.NewRunawayManager(control, ...)`: the domain's runaway manager
 /// over the started controller.
-pub fn start_runaway_manager<PdC: tikv_client::PdClient>(
+pub fn new_runaway_manager<PdC: tikv_client::PdClient>(
     domain: &Arc<tidb_domain_core::domain::Domain>,
     store: &tidb_kv::driver::tikv_store::TikvStore<PdC>,
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 ) {
-    domain.start_runaway_manager(Arc::new(RunawayResourceGroups {
+    domain.new_runaway_manager(Arc::new(RunawayResourceGroups {
         store: store.clone(),
         controller: Arc::clone(controller),
     }));

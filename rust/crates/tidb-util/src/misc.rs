@@ -19,6 +19,11 @@ use tidb_gocontext::GoContext as _;
 use tidb_datatype::DateModes;
 use tidb_model::ColumnInfo;
 
+/// Go `errors.Join`: the errors there are, one per line.
+pub fn join_errors(errors: impl IntoIterator<Item = String>) -> Option<String> {
+    errors.into_iter().reduce(|joined, error| joined + "\n" + &error)
+}
+
 /// Go `GetTypeFlagsForInsert` / `ResetUpdateStmtCtx`, in the two bits that
 /// decide whether a zero-in or invalid date PARSES at all.
 ///

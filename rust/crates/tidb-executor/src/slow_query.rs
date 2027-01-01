@@ -946,7 +946,8 @@ impl Parser<'_> {
         mem_consume: &dyn Fn(i64),
     ) -> i64 {
         let accounted = calculate_datums_size(rows);
-        if let Some(index) = self.in_memory_original_query_index {
+        // Diagnostic mode does not read the cache.
+        if let Some(index) = self.in_memory_original_query_index.filter(|_| !tidb_config_diagnosticmode::enabled()) {
             if let Some(unredacted_queries) = crate::slow_query_cache::global_unredacted_queries(keys) {
                 for (row, query) in rows.iter_mut().zip(unredacted_queries) {
                     row[index] = Datum::new_string_datum(str_to_bytes(&query).into_owned());

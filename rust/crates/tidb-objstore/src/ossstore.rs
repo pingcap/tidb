@@ -29,7 +29,7 @@ use tidb_objstore_recording::AccessStats;
 use tidb_proto::backup::S3;
 
 use crate::cloud::{self, CloudClient, CloudStorage, Flavor, RUNTIME};
-use crate::error::{berrors, check_ctx, Error, Result};
+use crate::error::{berrors, Error, Result};
 use crate::retry::{Retryer, SendError};
 use crate::storeapi::{BucketPrefix, Options, Permission};
 
@@ -218,7 +218,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
     if tidb_go_url::parse(&s3.endpoint).is_err() {
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "invalid OSS endpoint URL"));
     }
-    check_ctx(ctx)?;
+    ctx.check()?;
     let bucket = s3.bucket.as_str();
     if bucket.is_empty() {
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "bucket name is empty"));

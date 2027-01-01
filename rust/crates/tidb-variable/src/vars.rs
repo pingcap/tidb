@@ -796,6 +796,8 @@ pub struct SessionVars {
     pub(crate) tiflash_pre_agg_mode: String,
     /// Go `SessionVars.OptPartialOrderedIndexForTopN`, maintained by `tidb_opt_partial_ordered_index_for_topn`'s `SetSession`.
     pub(crate) opt_partial_ordered_index_for_topn: String,
+    /// Go `SessionVars.EnablePointGetCache`, maintained by `tidb_enable_point_get_cache`'s `SetSession`.
+    pub(crate) enable_point_get_cache: bool,
     /// Go `SessionVars.EnableUnsafeSubstitute`, maintained by `tidb_enable_unsafe_substitute`'s `SetSession`.
     pub(crate) enable_unsafe_substitute: bool,
     /// Go `SessionVars.enableForceInlineCTE`, maintained by `tidb_opt_force_inline_cte`'s `SetSession`.
@@ -1140,6 +1142,7 @@ impl Default for SessionVars {
             enable_3_stage_multi_distinct_agg: crate::vars_typed::registry_enable_3_stage_multi_distinct_agg(),
             tiflash_pre_agg_mode: crate::vars_typed::registry_tiflash_pre_agg_mode(),
             opt_partial_ordered_index_for_topn: crate::vars_typed::registry_opt_partial_ordered_index_for_topn(),
+            enable_point_get_cache: crate::vars_typed::registry_enable_point_get_cache(),
             enable_unsafe_substitute: crate::vars_typed::registry_enable_unsafe_substitute(),
             enable_force_inline_cte: crate::vars_typed::registry_enable_force_inline_cte(),
             enable_mpp_shared_cte_execution: crate::vars_typed::registry_enable_mpp_shared_cte_execution(),

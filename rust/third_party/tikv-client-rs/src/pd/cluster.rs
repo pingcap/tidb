@@ -1967,6 +1967,17 @@ impl Connection {
         &self,
         endpoint: &str,
     ) -> std::result::Result<Channel, tonic::Status> {
+        let channel = self.dial_channel(endpoint).await?;
+        Ok(self.options.grpc_interceptors.iter().rev().cloned().fold(
+            channel,
+            |channel, intercept| channel.intercepted(move |path, _| intercept(path)),
+        ))
+    }
+
+    async fn dial_channel(
+        &self,
+        endpoint: &str,
+    ) -> std::result::Result<Channel, tonic::Status> {
         let (keepalive, keepalive_timeout) = (Duration::from_secs(10), Duration::from_secs(3));
         // On the embedder's HTTP/2 driver when it supplies one: its timers and
         // sockets are the goroutine runtime's, like the TiKV connections'.

@@ -1810,6 +1810,7 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &Stmt,
         record_failure: bool,
     ) -> Result<Executed, MysqlError> {
+        self.session.check_diagnostic_sql(sent).map_err(MysqlError::from)?;
         self.prepare_txn_ctx(stmt);
         self.session
             .load_common_global_variables_if_needed()

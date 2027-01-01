@@ -29,7 +29,8 @@ use tidb_owner::Manager;
 use tidb_sqlescape::must_escape_sql_text;
 
 use crate::table::table_by_name;
-use crate::utils::{generate_partition_ranges, join_errors, parse_partition_name, partition_names};
+use tidb_util::misc::join_errors;
+use crate::utils::{generate_partition_ranges, parse_partition_name, partition_names};
 use crate::worker::{err_field, exec_retry, RepositoryTable, Worker};
 
 /// Go `calcNextTick`: only activated at 2am.

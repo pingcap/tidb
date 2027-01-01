@@ -412,32 +412,6 @@ pub struct SchemaSyncAck {
 }
 
 impl SchemaSyncAck {
-    /// Starts the ack loop.
-    ///
-    /// `tick` is Go's `MDLCheckLoop` cadence ([`mdl_check_look_duration`];
-    /// a caller may only slow it down); each tick costs an atomic load, and
-    /// the loop only touches TiKV when the loaded version moved or an ack is
-    /// still owed. Session, watch, monotonic-write, and owner-wait behavior
-    /// comes from the shared `tidb-schemaver` package implementation.
-    pub fn spawn(
-        catalog: Arc<InfoCache>,
-        sessions: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
-        pins: Arc<SchemaPinRegistry>,
-        min_job_id_refresher: Arc<MinJobIdRefresher>,
-        etcd: Option<Arc<EtcdClient>>,
-        ddl_id: String,
-        server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
-        schema_validator: Arc<SchemaValidator>,
-        reload_waker: CatalogReloadWaker,
-        reload_stats: CatalogReloadStatsSource,
-        tick: Duration,
-    ) -> Result<Self, String> {
-        Self::initialize(etcd, ddl_id, server_info)?.start(
-            catalog, sessions, pins, min_job_id_refresher, schema_validator,
-            reload_waker, reload_stats, tick,
-        )
-    }
-
     /// Go `createSessionManager`: initialize the schema lease before loading metadata.
     pub fn initialize(
         etcd: Option<Arc<EtcdClient>>,
@@ -467,6 +441,11 @@ impl SchemaSyncAck {
     }
 
     /// Go `SyncLoop` / `MDLCheckLoop`: start only after initial reload succeeds.
+    ///
+    /// `tick` is Go's `MDLCheckLoop` cadence ([`mdl_check_look_duration`];
+    /// a caller may only slow it down); each tick costs an atomic load, and
+    /// the loop only touches TiKV when the loaded version moved or an ack is
+    /// still owed.
     pub fn start(
         mut self,
         catalog: Arc<InfoCache>,
@@ -481,18 +460,6 @@ impl SchemaSyncAck {
         let syncer = self.syncer.clone();
         let syncer_context = self.syncer_context.clone();
         let syncer_cancel = self.syncer_cancel.clone();
-        let syncer_thread =
-            match tidb_worker_stack::sql_worker_thread("schema-version-mirror").spawn({
-                let syncer = Arc::clone(&syncer);
-                let context = syncer_context.clone();
-                move || syncer.sync_job_schema_ver_loop(&context)
-            }) {
-                Ok(thread) => thread,
-                Err(error) => {
-                    syncer_cancel.cancel();
-                    return Err(error.to_string());
-                }
-            };
 
         // Go's SyncLoop reloads immediately on GlobalVersionCh. Keep the
         // lease/2 reloader as the correctness backstop, but consume the
@@ -517,7 +484,6 @@ impl SchemaSyncAck {
             Err(error) => {
                 stop.store(true, Ordering::SeqCst);
                 syncer_cancel.cancel();
-                let _ = syncer_thread.join();
                 return Err(error.to_string());
             }
         };
@@ -546,15 +512,24 @@ impl SchemaSyncAck {
                 syncer_cancel.cancel();
                 stop.store(true, Ordering::SeqCst);
                 let _ = global_watch_thread.join();
-                let _ = syncer_thread.join();
                 return Err(error.to_string());
             }
         };
         self.stop = stop;
         self.thread = Some(thread);
         self.global_watch_thread = Some(global_watch_thread);
-        self.syncer_thread = Some(syncer_thread);
         Ok(self)
+    }
+
+    /// Go `jobScheduler.start`'s `schemaVerSyncer.SyncJobSchemaVerLoop`, for a
+    /// domain that runs DDL jobs.
+    pub fn start_job_schema_ver_loop(&mut self) -> Result<(), String> {
+        let (syncer, context) = (Arc::clone(&self.syncer), self.syncer_context.clone());
+        let thread = tidb_worker_stack::sql_worker_thread("schema-version-mirror")
+            .spawn(move || syncer.sync_job_schema_ver_loop(&context))
+            .map_err(|error| error.to_string())?;
+        self.syncer_thread = Some(thread);
+        Ok(())
     }
 
     /// The package-parity schema-version syncer shared with the DDL owner.
@@ -726,7 +701,7 @@ fn run_ack_loop(
             }
         }
 
-        if mdl_enabled {
+        if mdl_enabled && !tidb_config_diagnosticmode::enabled() {
             if should_refresh_mdl_jobs(
                 scanned_version,
                 loaded,

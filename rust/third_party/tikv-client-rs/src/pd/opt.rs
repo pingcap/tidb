@@ -16,6 +16,10 @@ use crate::{Error, Result};
 
 /// Native gRPC endpoint configuration, retained in append order like DialOption.
 pub type GrpcDialOption = Arc<dyn Fn(Endpoint) -> Endpoint + Send + Sync>;
+/// Asked about every PD call and stream by its method's path before it is sent
+/// (`grpc.WithChainUnaryInterceptor` and `grpc.WithChainStreamInterceptor`
+/// among the dial options); a status refuses the call.
+pub type GrpcInterceptor = Arc<dyn Fn(&str) -> std::result::Result<(), tonic::Status> + Send + Sync>;
 /// Go's labels map is assigned by reference, not copied by WithMetricsLabels.
 pub type MetricsLabels = Arc<RwLock<HashMap<String, String>>>;
 /// Shared backing storage preserves WithRangeEnd's slice assignment semantics.
@@ -65,6 +69,7 @@ impl OptionChange {
 /// their notification channels stay together under the same Arc in consumers.
 pub struct Options {
     pub grpc_dial_options: Vec<GrpcDialOption>,
+    pub grpc_interceptors: Vec<GrpcInterceptor>,
     pub timeout: Duration,
     pub max_retry_times: isize,
     pub enable_forwarding: bool,
@@ -86,6 +91,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             grpc_dial_options: Vec::new(),
+            grpc_interceptors: Vec::new(),
             timeout: Duration::from_secs(3),
             max_retry_times: 100,
             enable_forwarding: false,
@@ -204,6 +210,10 @@ pub type ClientOption = Box<dyn Fn(&mut Options) + Send + Sync>;
 /// Append gRPC dial options in the order supplied.
 pub fn with_grpc_dial_options(options: Vec<GrpcDialOption>) -> ClientOption {
     Box::new(move |op| op.grpc_dial_options.extend(options.iter().cloned()))
+}
+/// Append interceptors of PD calls and streams, asked in the order supplied.
+pub fn with_grpc_interceptors(interceptors: Vec<GrpcInterceptor>) -> ClientOption {
+    Box::new(move |op| op.grpc_interceptors.extend(interceptors.iter().cloned()))
 }
 /// Set the PD request timeout.
 pub fn with_custom_timeout_option(timeout: Duration) -> ClientOption {

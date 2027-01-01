@@ -44,13 +44,15 @@ pub fn realtikv_test_stack(
     let global_vars = tidb_domain::global_sysvars::GlobalSysvars::before_domain();
     crate::set_global_vars::set_global_vars(config, &global_vars);
     let (mut stack, authority) = cluster_session_stack(config, global_vars, spill_storage, None)?;
-    install_import_node(&stack, &authority, config);
-    install_brie_node(&stack, &authority);
-    let dist_task_loop = stack
-        .factory
-        .init_dist_task_loop()
-        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
-    stack.workers.insert(0, Box::new(dist_task_loop));
+    if !tidb_config_diagnosticmode::enabled() {
+        install_import_node(&stack, &authority, config);
+        install_brie_node(&stack, &authority);
+        let dist_task_loop = stack
+            .factory
+            .init_dist_task_loop()
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
+        stack.workers.insert(0, Box::new(dist_task_loop));
+    }
     Ok((stack, authority))
 }
 
@@ -137,25 +139,26 @@ pub(crate) fn run_cluster_session_node(
     crate::set_global_vars::set_global_vars(&config, &global_vars);
     let (mut stack, authority) =
         cluster_session_stack(&config, global_vars, spill_storage, memory_arbitrator)?;
-    // Go `tikvStore.StartGCWorker` (`pkg/store/driver`): the GC leader
-    // lease, safe points, lock resolution and delete ranges on TiKV. It
-    // retires with the stack's workers, right after the replica-read checker.
-    let gc_worker = tidb_gcworker::GcWorker::new(&stack.factory, authority.tikv_store()).map_err(|error| {
-        RunConfiguredNodeError::Engine(MysqlError::unknown(format!(
-            "start gc worker failed: {error}"
-        )))
-    })?;
-    stack.workers.insert(1, Box::new(gc_worker.start()));
-    install_import_node(&stack, &authority, &config);
-    install_brie_node(&stack, &authority);
-    // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`; the loop
-    // retires before the GC worker, as Go's `Domain.Close` stops it before
-    // the store closes.
-    let dist_task_loop = stack
-        .factory
-        .init_dist_task_loop()
-        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
-    stack.workers.insert(1, Box::new(dist_task_loop));
+    if !tidb_config_diagnosticmode::enabled() {
+        // Go `tikvStore.StartGCWorker` (`pkg/store/driver`): the GC leader
+        // lease, safe points, lock resolution and delete ranges on TiKV. It
+        // retires with the stack's workers, right after the replica-read
+        // checker.
+        let gc_worker = tidb_gcworker::GcWorker::new(&stack.factory, authority.tikv_store()).map_err(|error| {
+            RunConfiguredNodeError::Engine(MysqlError::unknown(format!("start gc worker failed: {error}")))
+        })?;
+        stack.workers.insert(1, Box::new(gc_worker.start()));
+        install_import_node(&stack, &authority, &config);
+        install_brie_node(&stack, &authority);
+        // Go `bootstrapSessionImpl` ends with `dom.InitDistTaskLoop()`; the
+        // loop retires before the GC worker, as Go's `Domain.Close` stops it
+        // before the store closes.
+        let dist_task_loop = stack
+            .factory
+            .init_dist_task_loop()
+            .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
+        stack.workers.insert(1, Box::new(dist_task_loop));
+    }
     // Go `TestHandler`'s `gcworker.RunResolveLocks(ctx, h.Store,
     // h.RegionCache.PDClient(), safePoint, "testGCWorker", 3)`.
     let tikv_store = authority.tikv_store().clone();
@@ -168,7 +171,7 @@ pub(crate) fn run_cluster_session_node(
     stack.workers.push(Box::new(Arc::clone(&workload_repository)));
     // Go `startStatusServerAndRPCServer`'s `setupAutoIDService`: a TiKV
     // node with a status port serves the AutoID service.
-    let auto_id = if config.report_status {
+    let auto_id = if config.report_status && !tidb_config_diagnosticmode::enabled() {
         setup_auto_id_service(&config, &stack, &authority)
     } else {
         None

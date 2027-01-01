@@ -45,6 +45,8 @@ pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
     resource_group_name: Option<Arc<str>>,
     /// Go `tikvStore.coprStore`.
     copr_store: Arc<tidb_copr::store::Store<S>>,
+    /// Go `tikvStore.memCache`.
+    mem_cache: Arc<tidb_kv::CacheDb>,
     /// client-go `KVStore.pdClient`.
     pd_client: Arc<tidb_kv::pd_client::CodecPdClient>,
 }
@@ -66,6 +68,7 @@ impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
             protocol: self.protocol,
             resource_group_name: self.resource_group_name.clone(),
             copr_store: Arc::clone(&self.copr_store),
+            mem_cache: Arc::clone(&self.mem_cache),
             pd_client: Arc::clone(&self.pd_client),
         }
     }
@@ -126,6 +129,7 @@ where
             protocol: CommitProtocol::two_phase_only(),
             resource_group_name: None,
             copr_store,
+            mem_cache: Arc::default(),
             pd_client,
         })
     }
@@ -351,6 +355,10 @@ where
 
     fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
         self.store.get_min_safe_ts(txn_scope)
+    }
+
+    fn get_mem_cache(&self) -> Option<&Arc<tidb_kv::CacheDb>> {
+        Some(&self.mem_cache)
     }
 
     fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {

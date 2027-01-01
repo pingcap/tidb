@@ -622,8 +622,16 @@ fn has_root_privilege() -> bool {
     }
 }
 
-fn validate_skip_grant_table(skip_grant_table: bool, has_root: bool) -> Result<(), String> {
-    if skip_grant_table && !has_root {
+fn validate_skip_grant_table(config: &Config, has_root: bool) -> Result<(), String> {
+    if !config.security.skip_grant_table {
+        return Ok(());
+    }
+    if tidb_config_diagnosticmode::enabled() {
+        if config.socket.is_empty() || (!config.host.is_empty() && config.port != 0) {
+            return Err("diagnostic mode with skip-grant-table requires a Unix socket and no MySQL TCP listener".into());
+        }
+        Ok(())
+    } else if !has_root {
         Err("TiDB run with skip-grant-table need root privilege".into())
     } else {
         Ok(())
@@ -808,7 +816,7 @@ impl Config {
             self.log.disable_timestamp = crate::config_tree::NB_UNSET;
         }
 
-        validate_skip_grant_table(self.security.skip_grant_table, has_root_privilege())?;
+        validate_skip_grant_table(self, has_root_privilege())?;
         if !self.error_message_extensions.is_empty() && self.deploy_mode != Mode::Starter {
             return Err(
                 "error-msg-extension can only be configured when deploy-mode is starter".into(),
@@ -1044,12 +1052,41 @@ mod tests {
 
     #[test]
     fn skip_grant_table_validation_has_both_effective_uid_outcomes() {
-        assert_eq!(validate_skip_grant_table(false, false), Ok(()));
-        assert_eq!(validate_skip_grant_table(true, true), Ok(()));
+        let mut config = Config::default();
+        assert_eq!(validate_skip_grant_table(&config, false), Ok(()));
+        config.security.skip_grant_table = true;
+        assert_eq!(validate_skip_grant_table(&config, true), Ok(()));
         assert_eq!(
-            validate_skip_grant_table(true, false),
+            validate_skip_grant_table(&config, false),
             Err("TiDB run with skip-grant-table need root privilege".to_owned())
         );
+    }
+
+    /// Go `TestDiagnosticSkipGrantTableConfig`.
+    #[test]
+    fn test_diagnostic_skip_grant_table_config() {
+        const REFUSED: &str = "requires a Unix socket and no MySQL TCP listener";
+        for (name, diagnostic, skip_grant, host, port, socket, want_error) in [
+            ("diagnostic socket only", true, true, "127.0.0.1", 0, "/tmp/tidb.sock", ""),
+            ("diagnostic empty host", true, true, "", 4000, "/tmp/tidb.sock", ""),
+            ("diagnostic TCP", true, true, "127.0.0.1", 4000, "/tmp/tidb.sock", REFUSED),
+            ("diagnostic no socket", true, true, "127.0.0.1", 0, "", REFUSED),
+            ("diagnostic grants enabled", true, false, "127.0.0.1", 4000, "", ""),
+            ("normal mode", false, true, "127.0.0.1", 4000, "", ""),
+        ] {
+            let _mode = tidb_config_diagnosticmode::set_for_test(diagnostic);
+            let mut config = Config { host: host.into(), port, socket: socket.into(), ..Default::default() };
+            config.security.skip_grant_table = skip_grant;
+            let want_error = if !diagnostic && skip_grant && !has_root_privilege() {
+                "skip-grant-table need root privilege"
+            } else {
+                want_error
+            };
+            match config.valid() {
+                Ok(()) => assert!(want_error.is_empty(), "{name}"),
+                Err(error) => assert!(!want_error.is_empty() && error.contains(want_error), "{name}: {error}"),
+            }
+        }
     }
 
     // Go TestEncodeDefTempStorageDir.

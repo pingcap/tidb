@@ -91,11 +91,6 @@ pub(crate) fn generate_partition_ranges(
     Ok(all_existed)
 }
 
-/// Go `errors.Join`: the errors there are, one per line.
-pub(crate) fn join_errors(errors: impl IntoIterator<Item = String>) -> Option<String> {
-    errors.into_iter().reduce(|joined, error| joined + "\n" + &error)
-}
-
 impl Worker {
     /// Go `setRetentionDays`.
     pub(crate) fn set_retention_days(&self, d: &str) -> Result<(), MysqlError> {

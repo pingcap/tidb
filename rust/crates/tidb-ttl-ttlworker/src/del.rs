@@ -142,7 +142,7 @@ impl DelRateLimiter for DefaultDelRateLimiter {
 
         debug_assert!(limit >= 0);
         if limit <= 0 {
-            return ctx.err().map_or(Ok(()), |err| Err(err.to_string()));
+            return ctx.check().map_err(|err| err.to_string());
         }
 
         let wait = self.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reserve();

@@ -439,7 +439,7 @@ impl Syncer {
     /// lease. `Marshal` reads the server-id getter first, so the published
     /// bytes carry this node's CURRENT server id.
     pub fn store_server_info(&self) -> Result<(), String> {
-        if self.etcd.is_none() {
+        if tidb_config_diagnosticmode::enabled() || self.etcd.is_none() {
             return Ok(());
         }
         let bytes = {
@@ -471,7 +471,7 @@ impl Syncer {
     /// unchanged label set writes nothing, and the local info is updated
     /// only after the PUT succeeded.
     pub fn update_server_label(&self, labels: &HashMap<String, String>) -> Result<(), String> {
-        if self.etcd.is_none() {
+        if tidb_config_diagnosticmode::enabled() || self.etcd.is_none() {
             return Ok(());
         }
         let mut candidate = self.get_local_server_info();
@@ -570,6 +570,9 @@ impl Syncer {
                 bg_logger().error("failed to remove advertised status endpoint claim", &fields);
             }
         }
+        if tidb_config_diagnosticmode::enabled() {
+            return;
+        }
         let path = &self.server_info_path;
         if let Err(error) = delete_key_from_etcd(etcd.as_ref(), KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT, path) {
             bg_logger().error("remove server info failed", &[zap_error(&error)]);
@@ -631,6 +634,9 @@ impl Syncer {
     /// `/ttl` key beside it, written under the topology session's lease,
     /// is what says the process is alive.
     pub fn store_topology_info(&self) -> Result<(), String> {
+        if tidb_config_diagnosticmode::enabled() {
+            return Ok(());
+        }
         let Some(etcd) = self.etcd.as_ref() else {
             return Ok(());
         };
@@ -645,6 +651,9 @@ impl Syncer {
     /// `time.Now().UnixNano()` as decimal text, under the topology
     /// session's lease so it vanishes with the process.
     pub fn update_topology_aliveness(&self) -> Result<(), String> {
+        if tidb_config_diagnosticmode::enabled() {
+            return Ok(());
+        }
         let Some(etcd) = self.etcd.as_ref() else {
             return Ok(());
         };
@@ -682,6 +691,9 @@ impl Syncer {
     /// Go `RemoveTopologyInfo`: the WHOLE prefix goes, `/info` and `/ttl`
     /// together -- the info key has no lease to expire it.
     pub fn remove_topology_info(&self) {
+        if tidb_config_diagnosticmode::enabled() {
+            return;
+        }
         let Some(etcd) = self.etcd.as_ref() else {
             return;
         };
@@ -912,36 +924,47 @@ pub struct SyncerRunner {
     threads: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
+fn skip_register_to_dashboard() -> bool {
+    tidb_config::config_tree::config::get_global_config().skip_register_to_dashboard
+}
+
 impl SyncerRunner {
-    /// Takes both sessions, publishes, and starts the two refresh loops.
+    /// Go `InfoSyncer.init`: takes both sessions and publishes; no topology
+    /// entry under `skip-register-to-dashboard`. The loops start with
+    /// [`Self::start_loops`].
     ///
     /// A failure to publish is returned rather than logged: startup has
     /// nothing to keep alive if the first store never landed.
-    pub fn start(syncer: Arc<Syncer>) -> Result<Self, String> {
-        Self::start_with_refresh(syncer, crate::serverinfo::TOPOLOGY_TIME_TO_REFRESH)
-    }
-
-    fn start_with_refresh(syncer: Arc<Syncer>, topology_refresh: std::time::Duration) -> Result<Self, String> {
+    pub fn init(syncer: Arc<Syncer>) -> Result<Self, String> {
         syncer.new_session_and_store_server_info()?;
-        // Go `InfoSyncer.init` and `Domain.Start`: no topology entry or loop
-        // under `skip-register-to-dashboard`.
-        let skip_register_to_dashboard =
-            tidb_config::config_tree::config::get_global_config().skip_register_to_dashboard;
-        if !skip_register_to_dashboard {
+        if !skip_register_to_dashboard() {
             syncer.new_topology_session_and_store_server_info()?;
         }
-        let mut runner = Self::start_cross_ks(syncer)?;
-        if !skip_register_to_dashboard {
-            runner.go("topology-syncer", move |syncer, exit| syncer.topology_sync_loop(exit, topology_refresh))?;
+        Ok(Self::new(syncer))
+    }
+
+    fn new(syncer: Arc<Syncer>) -> Self {
+        let (exit, cancel) = Context::with_cancel(&Context::background());
+        Self { syncer, exit, cancel, threads: Vec::with_capacity(3) }
+    }
+
+    /// Go `Domain.Start`'s `infoSyncerKeeper` and `topologySyncerKeeper`.
+    pub fn start_loops(&mut self) -> Result<(), String> {
+        self.start_loops_with_refresh(crate::serverinfo::TOPOLOGY_TIME_TO_REFRESH)
+    }
+
+    fn start_loops_with_refresh(&mut self, topology_refresh: std::time::Duration) -> Result<(), String> {
+        self.go("server-info-syncer", |syncer, exit| syncer.server_info_sync_loop(exit))?;
+        if !skip_register_to_dashboard() {
+            self.go("topology-syncer", move |syncer, exit| syncer.topology_sync_loop(exit, topology_refresh))?;
         }
-        Ok(runner)
+        Ok(())
     }
 
     /// Go `SessionManager` starts `ServerInfoSyncLoop` after registration and
     /// schema initialization. A virtual server does not publish topology.
     pub fn start_cross_ks(syncer: Arc<Syncer>) -> Result<Self, String> {
-        let (exit, cancel) = Context::with_cancel(&Context::background());
-        let mut runner = Self { syncer, exit, cancel, threads: Vec::with_capacity(3) };
+        let mut runner = Self::new(syncer);
         runner.go("server-info-syncer", |syncer, exit| syncer.server_info_sync_loop(exit))?;
         Ok(runner)
     }
@@ -1023,6 +1046,31 @@ mod tests {
         assert_eq!(next, (b"456".to_vec(), syncer.session_lease().unwrap()));
         syncer.remove_min_start_ts();
         assert!(etcd.value(key).is_none());
+    }
+
+    /// The server-info half of Go `TestDiagnosticServerID`: a diagnostic
+    /// instance publishes neither its info nor its topology, and removes none.
+    #[test]
+    fn test_diagnostic_server_info_is_not_published() {
+        let etcd = Etcd::new();
+        let mut info = ServerInfo::default();
+        info.static_info.id = "diagnostic".into();
+        let syncer = Syncer::new_with_status_endpoint_claim(info, Some(etcd.client.clone()), false);
+        let published = || etcd.client.get_prefix(b"/").unwrap().len();
+        {
+            let _mode = tidb_config_diagnosticmode::set_for_test(true);
+            syncer.new_session_and_store_server_info().unwrap();
+            syncer.store_topology_info().unwrap();
+            syncer.update_server_label(&HashMap::from([("zone".to_owned(), "a".to_owned())])).unwrap();
+            assert_eq!(published(), 0);
+        }
+        let _mode = tidb_config_diagnosticmode::set_for_test(false);
+        syncer.store_server_info().unwrap();
+        assert_eq!(published(), 1);
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        syncer.remove_server_info();
+        syncer.remove_topology_info();
+        assert_eq!(published(), 1);
     }
 
     /// An etcd member, a client of it, and what the member was asked.
@@ -1447,8 +1495,8 @@ mod tests {
             info_at("uuid-1", "10.0.0.1", 4000),
             Some(etcd.client.clone()),
         ));
-        let runner =
-            SyncerRunner::start_with_refresh(Arc::clone(&syncer), std::time::Duration::from_millis(20)).unwrap();
+        let mut runner = SyncerRunner::init(Arc::clone(&syncer)).unwrap();
+        runner.start_loops_with_refresh(std::time::Duration::from_millis(20)).unwrap();
         assert!(etcd.value("/tidb/server/info/uuid-1").is_some());
         assert!(etcd.value("/topology/tidb/10.0.0.1:4000/info").is_some());
         let (first_ttl, _) = etcd.value("/topology/tidb/10.0.0.1:4000/ttl").unwrap();
@@ -1482,7 +1530,8 @@ mod tests {
         ));
         // Unanswered keepalives are sent again soon.
         etcd.seen.failing_keepalives.store(i64::MAX, Ordering::SeqCst);
-        let runner = SyncerRunner::start(Arc::clone(&syncer)).unwrap();
+        let mut runner = SyncerRunner::init(Arc::clone(&syncer)).unwrap();
+        runner.start_loops().unwrap();
         let first = syncer.session_lease().unwrap();
 
         // The lease ends, and the entry with it.

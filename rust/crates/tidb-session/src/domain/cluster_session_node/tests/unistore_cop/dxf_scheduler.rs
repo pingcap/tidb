@@ -594,7 +594,7 @@ fn test_manager_schedule_loop() {
 /// Go `TestSchedulerCleaner`'s "drains bounded batches" subtest.
 #[test]
 fn test_scheduler_cleaner_drains_bounded_batches() {
-    let _restore = Restore(Some(Box::new(set_task_cleanup_batch_size_for_test(2))));
+    let _restore = tidb_goruntime::defer(set_task_cleanup_batch_size_for_test(2));
     let stack = mock_store();
     let ctrl = Controller::new();
     let mock_cleaner = MockCleaner::new(&ctrl);
@@ -620,16 +620,6 @@ fn test_scheduler_cleaner_drains_bounded_batches() {
     ctrl.finish();
 }
 
-/// Go `t.Cleanup` of a test-only setting.
-struct Restore(Option<Box<dyn FnOnce()>>);
-
-impl Drop for Restore {
-    fn drop(&mut self) {
-        if let Some(restore) = self.0.take() {
-            restore();
-        }
-    }
-}
 
 /// Go `TestSchedulerCleaner`.
 #[test]

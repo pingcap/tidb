@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
 use tidb_datatype::Datum;
-use tidb_ddl_build::session_pool::{execute, DdlSessionPool};
+use tidb_ddl_build::session_pool::{execute, session_error, DdlSessionPool};
 use tidb_ddl_session::DdlSession;
 use tidb_gocontext::GoContext as _;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
@@ -628,10 +628,6 @@ fn storage_class_transition_topology_is_stable(tbl_info: &TableInfo) -> bool {
     tbl_info.partition.as_ref().is_none_or(|partition| partition.read().ddl_state == SchemaState::NONE)
 }
 
-fn session_error(error: tidb_ddl_session::Error) -> MysqlError {
-    MysqlError::of_cause(error.source_error())
-}
-
 /// Go `reconcileStorageClassTransitionTopology`.
 fn reconcile_storage_class_transition_topology(
     se: &DdlSession,
@@ -1003,7 +999,7 @@ impl StorageClassTransitionManager {
         if active.is_empty() {
             return Ok(());
         }
-        let check_ctx = || ctx.err().map_or(Ok(()), |error| Err(MysqlError::unknown(error.to_string())));
+        let check_ctx = || ctx.check().map_err(|error| MysqlError::unknown(error.to_string()));
         let Some(is) = self.info_cache.as_ref().map(|info_cache| info_cache.get_latest()) else {
             return Err(MysqlError::unknown("latest information schema is unavailable"));
         };

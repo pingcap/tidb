@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tidb_gocontext::Context;
 
-use crate::error::{check_ctx, Error, Result};
+use crate::error::{Error, Result};
 use crate::objectio::{Reader, Writer};
 use crate::storeapi::{ReaderOption, Storage, WalkOption, WriterOption};
 
@@ -52,7 +52,7 @@ fn not_found(name: &str) -> Error {
 
 impl Storage for MemStorage {
     fn delete_file(&self, ctx: &Context, name: &str) -> Result<()> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         let mut store = self.data_store.write().unwrap_or_else(PoisonError::into_inner);
         store.remove(name).map(|_| ()).ok_or_else(|| not_found(name))
     }
@@ -65,24 +65,24 @@ impl Storage for MemStorage {
     }
 
     fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> Result<()> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         let mut store = self.data_store.write().unwrap_or_else(PoisonError::into_inner);
         store.entry(name.to_owned()).or_default().store(data.to_vec());
         Ok(())
     }
 
     fn read_file(&self, ctx: &Context, name: &str) -> Result<Vec<u8>> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         self.load(name).map(|f| f.get().as_ref().clone()).ok_or_else(|| not_found(name))
     }
 
     fn file_exists(&self, ctx: &Context, name: &str) -> Result<bool> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         Ok(self.load(name).is_some())
     }
 
     fn open(&self, ctx: &Context, path: &str, o: Option<&ReaderOption>) -> Result<Box<dyn Reader>> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         let data = self.load(path).ok_or_else(|| not_found(path))?.get();
         let mut start = 0;
         let mut end = data.len() as i64;
@@ -116,7 +116,7 @@ impl Storage for MemStorage {
         };
         names.sort();
         for name in names {
-            check_ctx(ctx)?;
+            ctx.check()?;
             let Some(file) = self.load(&name) else { continue };
             f(&name, file.get().len() as i64)?;
         }
@@ -128,14 +128,14 @@ impl Storage for MemStorage {
     }
 
     fn create(&self, ctx: &Context, name: &str, _option: Option<&WriterOption>) -> Result<Box<dyn Writer>> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         let file = Arc::new(MemFile::default());
         self.data_store.write().unwrap_or_else(PoisonError::into_inner).insert(name.to_owned(), file.clone());
         Ok(Box::new(MemFileWriter { buf: Vec::new(), file, closed: false }))
     }
 
     fn rename(&self, ctx: &Context, old: &str, new: &str) -> Result<()> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         let mut store = self.data_store.write().unwrap_or_else(PoisonError::into_inner);
         let file = store.remove(old).ok_or_else(|| Error::other(format!("the file doesn't exist: {old}")))?;
         store.insert(new.to_owned(), file);
@@ -215,7 +215,7 @@ struct MemFileWriter {
 
 impl Writer for MemFileWriter {
     fn write(&mut self, ctx: &Context, p: &[u8]) -> Result<usize> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         if self.closed {
             return Err(Error::other("writer closed"));
         }
@@ -224,7 +224,7 @@ impl Writer for MemFileWriter {
     }
 
     fn close(&mut self, ctx: &Context) -> Result<()> {
-        check_ctx(ctx)?;
+        ctx.check()?;
         self.file.store(std::mem::take(&mut self.buf));
         self.closed = true;
         Ok(())

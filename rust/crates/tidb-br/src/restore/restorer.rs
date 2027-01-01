@@ -217,7 +217,7 @@ impl<I: BalancedFileImporter + 'static> SstRestorer for MultiTablesRestorer<I> {
                 Ok(())
             });
         }
-        self.ectx.err().map_or(Ok(()), |e| Err(Arc::new(e)))
+        self.ectx.check().map_err(|e| Arc::new(e) as _)
     }
 
     fn wait_until_finish(&self) -> Result<()> {

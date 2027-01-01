@@ -722,6 +722,8 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
 
     def test_a_helper_written_by_hand(self):
         by_hand = (
+            ("a", "defer", "impl Drop for Guard { fn drop(&mut self) { if let Some(run) = self.0.take() { run(); } } }"),
+            ("a", "Context::check", "it.ctx.err().map_or(Ok(()), |error| Err(error.into()))"),
             ("tidb-ast", "restore_list", "for (i, one) in all.iter().enumerate() { if i > 0 { out.push_str(\", \"); } one.restore(out); }"),
             ("tidb-parser", "parse_comma_list", "while self.is_op(\",\") { self.advance(); all.push(self.parse_one()?); }"),
             ("tidb-parser", "parse_string_literal", "if token.kind != TokenKind::Str { return Err(self.refuse(token)); }"),
@@ -753,6 +755,12 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
                 home = next(home for name, home, *_ in audit.HAND if name == helper)
                 home += "it.rs" if home.endswith("/") else ""
                 self.assertNotIn("hand", {kind for kind, _ in self.found({home: body})})
+
+    def test_a_guard_that_only_calls_its_closure(self):
+        guard = "struct Guard<F: Fn()>(F);\nimpl<F: Fn()> Drop for Guard<F> {\n    fn drop(&mut self) {\n        (self.0)();\n%s    }\n}\n"
+        self.assertIn(("hand", "defer a::drop@lib.rs"), self.found({"a/src/lib.rs": guard % ""}))
+        # A guard that does more is a type of its own.
+        self.assertNotIn("hand", {kind for kind, _ in self.found({"a/src/lib.rs": guard % "        self.wake();\n"})})
 
     def test_a_wait_group_of_our_own(self):
         source = "struct TaskWaitGroup {\n    left: Mutex<usize>,\n}\n"

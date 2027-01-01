@@ -34,11 +34,16 @@ pub struct RunawayRuntime {
     /// Go `RunawayManager()`.
     pub manager: Arc<runaway::Manager>,
     exit: Arc<runaway::ExitSignal>,
-    threads: Vec<tidb_goruntime::proc::JoinHandle<()>>,
+    threads: std::sync::Mutex<Vec<tidb_goruntime::proc::JoinHandle<()>>>,
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> tidb_goruntime::proc::JoinHandle<()> {
+    tidb_worker_stack::sql_worker_thread(name.to_owned()).spawn(run).expect("runaway thread spawns")
 }
 
 impl RunawayRuntime {
-    fn start(domain: &Arc<Domain>, controller: Arc<dyn runaway::ResourceGroupsController>) -> Self {
+    /// Go `runaway.NewRunawayManager`, which runs the watch list's cleaner.
+    fn new(domain: &Arc<Domain>, controller: Arc<dyn runaway::ResourceGroupsController>) -> Self {
         // Go `net.JoinHostPort(serverInfo.IP, strconv.Itoa(int(serverInfo.Port)))`.
         let server_addr = domain
             .server_info()
@@ -56,24 +61,20 @@ impl RunawayRuntime {
             Arc::clone(&domain.catalog),
             domain.ddl.owner_manager(),
         );
-        let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
-            tidb_worker_stack::sql_worker_thread(name.to_owned()).spawn(run).expect("runaway thread spawns")
-        };
-        let threads = vec![
-            spawn("runaway-watch-list", {
-                let manager = Arc::clone(&manager);
-                Box::new(move || manager.watch_list_start())
-            }),
-            spawn("runawayRecordFlushLoop", {
-                let manager = Arc::clone(&manager);
-                Box::new(move || manager.runaway_record_flush_loop())
-            }),
-            spawn("runawayWatchSyncLoop", {
-                let manager = Arc::clone(&manager);
-                Box::new(move || manager.runaway_watch_sync_loop())
-            }),
-        ];
+        let threads = std::sync::Mutex::new(vec![spawn("runaway-watch-list", {
+            let manager = Arc::clone(&manager);
+            move || manager.watch_list_start()
+        })]);
         Self { manager, exit, threads }
+    }
+
+    /// Go `Domain.Start`'s `RunawayRecordFlushLoop` and `RunawayWatchSyncLoop`.
+    fn start_loops(&self) {
+        let (flush, sync) = (Arc::clone(&self.manager), Arc::clone(&self.manager));
+        self.threads.lock().unwrap().extend([
+            spawn("runawayRecordFlushLoop", move || flush.runaway_record_flush_loop()),
+            spawn("runawayWatchSyncLoop", move || sync.runaway_watch_sync_loop()),
+        ]);
     }
 }
 
@@ -82,7 +83,7 @@ impl Drop for RunawayRuntime {
         // Go `close(do.exit)`, then `do.runawayManager.Stop()`.
         self.exit.close();
         self.manager.stop();
-        for thread in self.threads.drain(..) {
+        for thread in self.threads.get_mut().unwrap().drain(..) {
             let _ = thread.join();
         }
     }
@@ -90,13 +91,17 @@ impl Drop for RunawayRuntime {
 
 impl Domain {
     /// Go `initResourceGroupsController`'s runaway manager over the started
-    /// resource-groups controller, with `Domain.Start`'s loops; a second call
-    /// keeps the first manager.
-    pub fn start_runaway_manager(self: &Arc<Self>, controller: Arc<dyn runaway::ResourceGroupsController>) {
-        let _ = self.runaway.get_or_init(|| RunawayRuntime::start(self, controller));
+    /// resource-groups controller; a second call keeps the first manager.
+    pub fn new_runaway_manager(self: &Arc<Self>, controller: Arc<dyn runaway::ResourceGroupsController>) {
+        let _ = self.runaway.get_or_init(|| RunawayRuntime::new(self, controller));
     }
 
-    /// Go `RunawayManager()`, absent until started.
+    /// Go `Domain.Start`'s runaway loops, over the manager already made.
+    pub fn start_runaway_loops(&self) {
+        self.runaway.get().expect("the runaway manager is made before its loops").start_loops();
+    }
+
+    /// Go `RunawayManager()`, absent until made.
     pub fn runaway_manager(&self) -> Option<Arc<runaway::Manager>> {
         self.runaway.get().map(|runtime| Arc::clone(&runtime.manager))
     }

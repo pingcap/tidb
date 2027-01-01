@@ -692,7 +692,7 @@ fn init_stats_with_session(
     table_ids: &[i64],
 ) -> Result<(), SqlExecError> {
     INIT_STATS_PERCENTAGE.store(0.0);
-    let _done = scopeguard(|| INIT_STATS_PERCENTAGE.store(100.0));
+    let _done = tidb_goruntime::defer(|| INIT_STATS_PERCENTAGE.store(100.0));
     let total_memory = tidb_memory::mem_total().map_err(|error| Box::new(error) as SqlExecError)?;
     tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/beforeInitStats");
 
@@ -786,15 +786,3 @@ fn is_full_cache(cache: &StatsCache, total: u64) -> bool {
     consumed.max(0) as u64 >= total / 4 || (consumed >= mem_quota && mem_quota != 0)
 }
 
-struct ScopeGuard<F: FnMut()>(F);
-
-impl<F: FnMut()> Drop for ScopeGuard<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
-/// Go `defer f()`.
-fn scopeguard<F: FnMut()>(f: F) -> ScopeGuard<F> {
-    ScopeGuard(f)
-}

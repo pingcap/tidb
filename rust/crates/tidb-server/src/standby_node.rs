@@ -632,6 +632,13 @@ pub(crate) fn init_external_workload_manager(
 /// Go `initializeExternalWorkloadGCV2`: the master hands the controller its
 /// first keyspace-level GC task.
 pub(crate) fn initialize_external_workload_gcv2(globals: &tidb_domain::global_sysvars::GlobalSysvars) {
+    if tidb_config_diagnosticmode::enabled() {
+        tidb_logutil::bg_logger().info(
+            "don't initialize external workload GCV2",
+            &[tidb_log::Field::string("reason", "diagnostic mode")],
+        );
+        return;
+    }
     let Some(manager) = tidb_extworkload::get_manager_from_store() else {
         return;
     };

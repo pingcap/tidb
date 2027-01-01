@@ -23,6 +23,7 @@ use futures::stream::BoxStream;
 
 #[allow(unused_imports)]
 pub use self::addr::StoreAddr;
+pub use self::client::AdmitRequest;
 pub use self::client::ClientEventListener;
 pub use self::client::KvClient;
 pub use self::client::KvConnect;

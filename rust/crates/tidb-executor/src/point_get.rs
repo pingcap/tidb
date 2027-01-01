@@ -1094,8 +1094,9 @@ pub(crate) fn point_lock(
 }
 
 /// Go `buildPointGet` / `buildBatchPointGet`: a cached table read inside
-/// its lease reads through `cacheTableSnapshot`, and a read that locks
-/// (`lock`) reads what its locks returned.
+/// its lease reads through `cacheTableSnapshot`, a table locked for reading
+/// through the store's `GetMemCache()` under `tidb_enable_point_get_cache`,
+/// and a read that locks (`lock`) reads what its locks returned.
 pub(crate) fn point_store(
     table: &tidb_table::tables::TableCommon,
     ctx: &crate::StmtContext,
@@ -1104,6 +1105,9 @@ pub(crate) fn point_store(
     let store = crate::statement_store(ctx);
     let store = match cached_table_data(table, ctx, false) {
         Some(cache) => store.with_cache_table_snapshot(cache).map_or(store, std::sync::Arc::from),
+        None if !lock && ctx.enable_point_get_cache() && table.is_locked_for_read() => {
+            store.with_mem_cache(table.read_meta().id).map_or(store, std::sync::Arc::from)
+        }
         None => store,
     };
     match ctx.pessimistic_lock_cache().filter(|_| lock) {

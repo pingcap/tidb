@@ -156,7 +156,7 @@ impl EngineResource {
         let ready = tidb_goruntime::select! {
             recv(ctx.done()) -> _ => {
                 tidb_log::info("context done when updating resource, skip update resource", &[]);
-                return ctx.err().map_or(Ok(()), |e| Err(Box::new(e) as crate::Error));
+                return ctx.check().map_err(|e| Box::new(e) as crate::Error);
             },
             recv(self.ready) -> ready => ready.is_ok(),
         };
@@ -198,7 +198,7 @@ impl EngineResource {
             &[tidb_log::Field::int("inFlightDataCount", in_flight)],
         );
         tidb_goruntime::select! {
-            recv(ctx.done()) -> _ => ctx.err().map_or(Ok(()), |e| Err(Box::new(e) as crate::Error)),
+            recv(ctx.done()) -> _ => ctx.check().map_err(|e| Box::new(e) as crate::Error),
             recv(self.data_release.1) -> _ => Ok(()),
         }
     }

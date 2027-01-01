@@ -91,10 +91,6 @@ fn package_root_data_and_option_contracts_are_distinct_and_complete() {
     assert_eq!(StagingHandle::LAST_ACTIVE.raw(), -1);
     assert_eq!(StagingHandle::LAST_ACTIVE.index(), None);
 
-    fn assert_mem_manager<T: MemManager>() {}
-    assert_mem_manager::<CacheDb>();
-    let _cache = new_cache_db();
-
     assert_eq!(RequestType::Select.raw(), REQ_TYPE_SELECT);
     assert_eq!(RequestType::Index.raw(), REQ_TYPE_INDEX);
     assert_eq!(RequestType::from_raw(9_001).raw(), 9_001);
@@ -949,68 +945,6 @@ fn TestIsRequestTypeSupported() {
     assert!(!checker.is_request_type_supported(REQ_TYPE_DAG, REQ_SUB_TYPE_ANALYZE_IDX));
     assert!(checker.is_request_type_supported(REQ_TYPE_ANALYZE, 0));
     assert!(!checker.is_request_type_supported(REQ_TYPE_CHECKSUM, 0));
-}
-
-#[test]
-fn cache_db_preserves_empty_values_and_table_deletion() {
-    struct Snapshot {
-        reads: usize,
-    }
-
-    impl Getter for Snapshot {
-        type Error = TerrorError;
-
-        fn get(&mut self, _: &Key, _: GetOptions) -> Result<ValueEntry, Self::Error> {
-            self.reads += 1;
-            Ok(ValueEntry::new(Vec::new(), 0))
-        }
-    }
-
-    let cache = CacheDb::new();
-    let key = Key::from_bytes(b"k".as_slice());
-    let mut snapshot = Snapshot { reads: 0 };
-    assert_eq!(
-        cache.union_get(1, &mut snapshot, &key).expect("first"),
-        Vec::<u8>::new()
-    );
-    assert_eq!(
-        cache.union_get(1, &mut snapshot, &key).expect("cached"),
-        Vec::<u8>::new()
-    );
-    assert_eq!(snapshot.reads, 1);
-    cache.delete(1);
-    cache.union_get(1, &mut snapshot, &key).expect("after delete");
-    assert_eq!(snapshot.reads, 2);
-}
-
-/// Go `TestCacheDBUnionGet`: "oversized value" and "snapshot errors".
-#[test]
-fn cache_db_admission_failures_do_not_fail_the_read() {
-    struct Snapshot {
-        reads: usize,
-        answer: Result<Vec<u8>, ()>,
-    }
-
-    impl Getter for Snapshot {
-        type Error = TerrorError;
-
-        fn get(&mut self, _: &Key, _: GetOptions) -> Result<ValueEntry, Self::Error> {
-            self.reads += 1;
-            self.answer.clone().map(|value| ValueEntry::new(value, 0)).map_err(|()| foo())
-        }
-    }
-
-    let cache = CacheDb::new();
-    let key = Key::from_bytes(b"key".as_slice());
-    // Values rejected by the cache must still be readable on every miss.
-    let value = vec![b'v'; 200 * 1024];
-    let mut snapshot = Snapshot { reads: 0, answer: Ok(value.clone()) };
-    for reads in 1..=2 {
-        assert_eq!(cache.union_get(1, &mut snapshot, &key).expect("oversized"), value);
-        assert_eq!(snapshot.reads, reads);
-    }
-    snapshot.answer = Err(());
-    assert!(matches!(cache.union_get(1, &mut snapshot, &key), Err(tidb_kv::CacheDbError::Snapshot(_))));
 }
 
 #[test]

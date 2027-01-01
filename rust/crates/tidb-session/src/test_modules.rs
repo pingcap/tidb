@@ -52,6 +52,7 @@ mod tests_compile_path;
 mod tests_compiler_plan_cacheable_checker;
 mod tests_core;
 mod tests_cop_statement_clock;
+mod diagnostic_sql_test;
 mod tests_datetime_year_compare;
 mod tests_ddl_forbidden_next_gen;
 mod tests_compact_table;

@@ -943,6 +943,8 @@ pub struct Session {
     /// Go's separate non-prepared statement metadata LRU.
     non_prepared_plan_cache: non_prepared_plan_cache::NonPreparedPlanCache,
     plan_cache_rebuild: tidb_executor::SessionPlanCache,
+    /// Go `SessionVars.prepareStmtDedupCache`, made by its first entry.
+    prepare_stmt_dedup_cache: Option<tidb_kvcache::SimpleLruCache<Vec<u8>, domain::session_api::PreparedGeneral>>,
     plan_cache_invalidation: Arc<tidb_executor::PlanCacheInvalidation>,
     /// Go `sessionctx.Context.GetStatsHandle()`.
     stats_handle: Arc<tidb_stats_handle::StatsHandle>,
@@ -1333,6 +1335,7 @@ impl Session {
             row_id_shards: Arc::default(),
             non_prepared_plan_cache: non_prepared_plan_cache::NonPreparedPlanCache::default(),
             plan_cache_rebuild: tidb_executor::SessionPlanCache::default(),
+            prepare_stmt_dedup_cache: None,
             plan_cache_invalidation,
             stats_handle,
             parse_warnings: None,
@@ -1520,6 +1523,7 @@ mod import_into;
 pub mod import_query;
 mod load_data;
 pub mod stats_statement_service;
+mod diagnostic_sql;
 mod dispatch;
 mod gcutil;
 mod mview_session;

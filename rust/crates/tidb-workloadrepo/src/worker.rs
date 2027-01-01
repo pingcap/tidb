@@ -39,7 +39,7 @@ use tidb_util::wait_group_wrapper::WaitGroupEnhancedWrapper;
 use crate::consts::{
     DEF_RETENTION_DAYS, DEF_SAMPLING_INTERVAL, DEF_SNAPSHOT_INTERVAL, HIST_SNAPSHOTS_TABLE, OWNER_KEY, PROMPT_KEY,
 };
-use crate::utils::join_errors;
+use tidb_util::misc::join_errors;
 use crate::workloadrepo_errors::{
     ERR_COULD_NOT_START_SNAPSHOT, ERR_UNSUPPORTED_ETCD_REQUIRED, ERR_WORKLOAD_NOT_STARTED, ERR_WRONG_VALUE_FOR_VAR,
 };

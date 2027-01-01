@@ -423,7 +423,7 @@ impl Storage for CleanupTestStorage {
 }
 
 fn ctx_error(ctx: &Context) -> std::result::Result<(), tidb_objstore::Error> {
-    ctx.err().map_or(Ok(()), |e| Err(tidb_objstore::Error::other(e.to_string())))
+    ctx.check().map_err(|e| tidb_objstore::Error::other(e.to_string()))
 }
 
 /// Go `TestCleanUpFilesBatched` (e722f8f1541).

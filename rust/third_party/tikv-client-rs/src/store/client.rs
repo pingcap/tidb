@@ -177,6 +177,11 @@ pub trait KvConnect: Sized + Send + Sync + 'static {
 /// client-go `keyspaceIdMetadataKey`.
 const KEYSPACE_ID_METADATA_KEY: http::HeaderName = http::HeaderName::from_static("tikv-keyspace-id");
 
+/// Asked about every request before a client sends it, in place of a
+/// `tikv.Client` that wraps the one `tikv.NewKVStore` is given; an error
+/// refuses the request.
+pub type AdmitRequest = Arc<dyn Fn(&dyn Request) -> Result<()> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TikvConnect {
     security_mgr: Arc<SecurityManager>,
@@ -193,6 +198,7 @@ pub struct TikvConnect {
     open_tracing_enable: bool,
     /// client-go `option.codec.GetKeyspaceID()`; `None` for `NullspaceID`.
     keyspace_id: Option<u32>,
+    admit: Option<AdmitRequest>,
 }
 
 impl TikvConnect {
@@ -268,6 +274,7 @@ impl TikvConnect {
         let mut client = KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
             .with_channels(channels)
             .with_open_tracing(self.open_tracing_enable);
+        client.admit = self.admit.clone();
         client.stream_settings = Some(StreamSettings {
             max_decoding_message_size: self.grpc_max_decoding_message_size,
             send_gzip: self.send_gzip_requests,
@@ -354,7 +361,14 @@ impl TikvConnect {
             batch_config: crate::config::TiKVClient::default(),
             open_tracing_enable: false,
             keyspace_id: None,
+            admit: None,
         }
+    }
+
+    /// The clients this connects ask `admit` about every request.
+    pub fn with_admit_request(mut self, admit: Option<AdmitRequest>) -> Self {
+        self.admit = admit;
+        self
     }
 
     /// Retains the complete TiKV-client subsection for the per-store
@@ -1702,6 +1716,7 @@ struct StreamSettings {
 #[derive(Clone)]
 pub struct KvRpcClient {
     read_connector: Option<Arc<TikvConnect>>,
+    admit: Option<AdmitRequest>,
     rpc_clients: Arc<[TikvClient<Channel>]>,
     /// The pool's channels, for client-go's `waitConnReady`; absent for a
     /// pool built from clients alone.
@@ -1854,6 +1869,7 @@ impl KvRpcClient {
             .into();
         Self {
             read_connector: None,
+            admit: None,
             rpc_clients: rpc_clients.into(),
             channels: None,
             stream_settings: None,
@@ -2242,6 +2258,9 @@ impl KvRpcClient {
         if owner.as_ref().is_some_and(crate::async_util::Cancellation::is_cancelled) {
             return Err(Error::ContextCanceled);
         }
+        if let Some(admit) = &self.admit {
+            admit(request)?;
+        }
         let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
         let Some(owner) = owner else {
             return dispatch.await;
@@ -2557,6 +2576,9 @@ impl KvRpcClient {
     ) -> Result<Box<dyn Any>> {
         if let Some(error) = ctx.err() {
             return Err(error);
+        }
+        if let Some(admit) = &self.admit {
+            admit(request)?;
         }
         if request.as_any().is::<kvrpcpb::ResolveLockRequest>()
             || crate::trace::current_client_span_context().is_some()

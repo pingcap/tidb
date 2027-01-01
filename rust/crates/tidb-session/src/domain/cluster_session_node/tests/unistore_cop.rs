@@ -44,6 +44,9 @@ use crate::domain::unistore_node::UnistoreClusterStack;
 
 mod access_path_answers;
 mod admin_alter_ddl_job;
+mod affinity_reconcile_test;
+mod diagnostic_bootstrap_test;
+mod point_get_cache_test;
 mod affinity_tests;
 mod aggregates;
 mod add_unique_index_duplicates;

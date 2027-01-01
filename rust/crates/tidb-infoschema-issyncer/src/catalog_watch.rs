@@ -320,6 +320,14 @@ impl InfoCache {
         self.publish(schema);
     }
 
+    /// The cached image of exactly `version`, or the newest one below an empty version: the cache's own `get_by_version`.
+    pub fn get_by_version(&self, version: i64) -> Option<Arc<SessionExtendedInfoSchema>> {
+        self.historical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_by_version(version)
+    }
+
     /// Go `InfoCache.GetBySnapshotTS`.
     pub fn get_by_snapshot_ts(&self, ts: u64) -> Option<Arc<SessionExtendedInfoSchema>> {
         let schema = self
@@ -387,11 +395,10 @@ impl InfoCache {
         self.coordinator.get().map(AsRef::as_ref)
     }
 
-    /// Go `Syncer.postReload`'s `ActionFlashbackCluster` half. Its
-    /// `ActionUnlockTable` half empties the store's `MemCache`, which this
-    /// port's point get does not read through.
+    /// Go `Syncer.postReload`.
     pub(crate) fn post_reload(
         &self,
+        store: &dyn tidb_kv::kv_storage::Storage,
         old_ver: i64,
         curr_ver: i64,
         change: &tidb_infoschema_isvalidator::RelatedSchemaChange,
@@ -399,7 +406,12 @@ impl InfoCache {
         if old_ver == curr_ver {
             return;
         }
-        for &ac in &change.action_types {
+        for (&table_id, &ac) in change.phy_tbl_ids.iter().zip(&change.action_types) {
+            if ac == u64::from(tidb_model::ActionType::ACTION_UNLOCK_TABLE.0) {
+                if let Some(cache) = store.get_mem_cache() {
+                    cache.delete(table_id);
+                }
+            }
             if ac == u64::from(tidb_model::ActionType::ACTION_FLASHBACK_CLUSTER.0) {
                 if let Some(coordinator) = self.coordinator() {
                     coordinator.kill_non_flashback_cluster_conn();
@@ -812,6 +824,13 @@ impl InfoCache {
             .cached_version(catalog.schema_meta_version())
             .filter(|cached| cached.uses_infoschema_v2() == catalog.uses_infoschema_v2())
             .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest()), false));
+        self.insert(built)
+    }
+
+    /// Go `InfoCache.Insert` of an image the builder made, then publication
+    /// unless a newer schema version is already published; returns whether it
+    /// was published.
+    pub fn insert(&self, built: Arc<SessionExtendedInfoSchema>) -> bool {
         let version = built.schema_meta_version();
         self.check_old_versions(version);
         if version >= self.latest_schema_meta_version() {

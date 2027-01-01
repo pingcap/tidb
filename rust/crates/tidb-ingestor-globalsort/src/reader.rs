@@ -249,7 +249,7 @@ pub fn read_kv_files_async(
             if !sent {
                 // Receivers leave only when one of them failed, which ends
                 // the context.
-                break ctx.err().map_or(Ok(()), |e| Err(Box::new(e) as crate::Error));
+                break ctx.check().map_err(|e| Box::new(e) as crate::Error);
             }
         };
         let _ = reader.close();

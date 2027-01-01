@@ -50,6 +50,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `session.PrepareStmt`.
     fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
+        self.session.check_diagnostic_prepare().map_err(MysqlError::from)?;
         // Go's PREPARE reports no warning its plan raises; EXECUTE does.
         let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         // Go `PrepareStmt`'s `loadCommonGlobalVariablesIfNeeded`.
@@ -66,6 +67,46 @@ impl<'s> ClusterServerSession<'s> {
             source: tidb_ast::PrepareSource::Sql(sql.to_owned()),
         }));
         self.on_txn_manager_stmt_start(&prepare)?;
+        if !self.session.session_bool(tidb_vardef::tidb_vars::TIDB_ENABLE_CACHE_PREPARE_STMT, false) {
+            return self.prepare_exec(sql);
+        }
+        let key = self.session.prepare_dedup_cache_key(sql);
+        if let Some(prepared) = self.prepare_from_dedup_cache(&key)? {
+            return Ok(prepared);
+        }
+        let prepared = self.prepare_exec(sql)?;
+        self.session.set_prepare_stmt_dedup_cache(key, prepared.clone());
+        Ok(prepared)
+    }
+
+    /// Go `PrepareStmt`'s use of its dedup cache: the same text prepared
+    /// before under the same parsing context and schema is not built again.
+    fn prepare_from_dedup_cache(&mut self, key: &[u8]) -> Result<Option<PreparedGeneral>, MysqlError> {
+        let Some(cached) = self.session.get_prepare_stmt_dedup_cache(key).cloned() else {
+            return Ok(None);
+        };
+        self.rebuild_catalog_if_stale();
+        let schema_version = self
+            .session
+            .with_catalog_mut(|catalog| Ok(catalog.schema_version()))
+            .map_err(MysqlError::from)?;
+        if cached.schema_version() != Some(schema_version) {
+            return Ok(None);
+        }
+        match cached.try_rebuild(|prepared| self.session.rebuild_from_prepare_cache(prepared)) {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(error) => {
+                tidb_logutil::bg_logger().warn(
+                    "prepare stmt dedup cache rebuild failed, fallback to full prepare",
+                    &[tidb_log::Field::string("error", error.to_mysql_error().error_string())],
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Go `PrepareExec.Next`.
+    fn prepare_exec(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
         let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
         // Go `PrepareExec` plans against the transaction's infoschema
         // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a

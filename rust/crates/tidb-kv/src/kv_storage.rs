@@ -321,6 +321,11 @@ pub trait Storage: Send + Sync {
         0
     }
 
+    /// Go `GetMemCache`; `None` for a storage that keeps none.
+    fn get_mem_cache(&self) -> Option<&std::sync::Arc<crate::CacheDb>> {
+        None
+    }
+
     /// Go `GetLockWaits`.
     fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
         Ok(Vec::new())
@@ -391,6 +396,10 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
 
     fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
         (**self).get_min_safe_ts(txn_scope)
+    }
+
+    fn get_mem_cache(&self) -> Option<&std::sync::Arc<crate::CacheDb>> {
+        (**self).get_mem_cache()
     }
 
     fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {

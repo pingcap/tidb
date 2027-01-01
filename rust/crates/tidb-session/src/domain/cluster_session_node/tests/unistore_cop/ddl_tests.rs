@@ -6331,6 +6331,14 @@ fn ddl_admission_and_switch_mdl_read_the_job_table_on_a_pooled_session_as_go() {
         .map(|_| ())
         .unwrap_err();
     assert_eq!(error.message, "please wait for all jobs done");
+    // Go `TestDiagnosticModeDisallowsSwitchMDL`.
+    {
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        let refused = probe
+            .exec_restricted_sql_rows(tidb_kv::INTERNAL_TXN_OTHERS, "set global tidb_enable_metadata_lock = 0")
+            .unwrap_err();
+        assert_eq!(refused.to_mysql_error().message, tidb_config_diagnosticmode::ERR_DDL_NOT_ALLOWED);
+    }
     // Go `GetAllDDLJobs` (`select job_meta from mysql.tidb_ddl_job where 1
     // order by job_id`) and `get2JobsFromTable` (`not reorg order by job_id
     // limit 1`).

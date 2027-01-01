@@ -795,7 +795,7 @@ impl Ingestor {
                     retryer.run();
                     // the worker pool and the job generation report only business
                     // errors, and the dispatcher doesn't always notify the parent's.
-                    ctx.err().map_or(Ok(()), |error| Err(error.into()))
+                    ctx.check().map_err(Into::into)
                 });
             });
             scope.spawn(|| group.run(|| dispatcher.run()));

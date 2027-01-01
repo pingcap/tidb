@@ -63,6 +63,7 @@ mod dead_table_lock;
 mod storage_class_interval_recalc;
 pub mod storage_class_transition;
 pub mod ddl_affinity;
+pub mod affinity_reconcile;
 pub mod ddl_delete_range;
 pub mod ddl_job_scheduler;
 pub mod ddl_reorg_table;

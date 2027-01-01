@@ -84,6 +84,10 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Err(error) = tidb_config_diagnosticmode::initialize(flags.diagnostic_mode) {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
     if flags.version {
         return match tidb_server::initialize_versions_for_display(arguments) {
             Ok(()) => {

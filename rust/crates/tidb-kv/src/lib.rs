@@ -41,7 +41,7 @@ pub mod keys_read;
 pub mod mem_buffer;
 pub mod cluster_storage;
 pub mod batch_getter;
-mod cache_db;
+mod cachedb;
 mod checker;
 pub mod tikv_errors;
 mod counter;
@@ -90,7 +90,7 @@ pub use batch_getter::{
     batch_get_to_get_options, with_return_commit_ts, BatchGetError, BatchGetOption,
     BatchGetOptions, BatchGetter, GetOption, GetOptions, GetOrBatchGetOption, Getter, ValueEntry,
 };
-pub use cache_db::{new_cache_db, CacheDb, CacheDbError, MemManager, TABLE_CACHE_CAPACITY_BYTES};
+pub use cachedb::CacheDb;
 pub use checker::{
     RequestTypeSupportedChecker, REQ_SUB_TYPE_ANALYZE_COL, REQ_SUB_TYPE_ANALYZE_IDX,
     REQ_SUB_TYPE_BASIC, REQ_SUB_TYPE_DESC, REQ_SUB_TYPE_GROUP_BY, REQ_SUB_TYPE_SIGNATURE,

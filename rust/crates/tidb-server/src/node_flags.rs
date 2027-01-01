@@ -169,6 +169,8 @@ pub const fn node_config_help_text() -> &'static str {
     	enforce config file validity (default false)
   -cors string
     	tidb server allow cors origin
+  -diagnostic-mode
+    	enable process-wide diagnostic mode (default false)
   -disconnect-on-expired-password
     	the server disconnects the client when the password is expired (default true)
   -help

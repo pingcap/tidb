@@ -725,13 +725,7 @@ fn test_optimistic_txn_retry_in_pessimistic_mode() {
     use tidb_config::config_tree::config;
     use tidb_sessiontxn::failpoint::{BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN, BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR};
     // Go `defer config.RestoreFunc()()`.
-    struct Restore<F: Fn()>(F);
-    impl<F: Fn()> Drop for Restore<F> {
-        fn drop(&mut self) {
-            (self.0)();
-        }
-    }
-    let _restore = Restore(config::restore_func());
+    let _restore = tidb_goruntime::defer(config::restore_func());
     config::update_global(|conf| {
         conf.pessimistic_txn.pessimistic_auto_commit.0 = false;
     });

@@ -362,6 +362,28 @@ impl PreparedGeneral {
         }
     }
 
+    /// The same prepared result over a definition of its own, which
+    /// `rebuild` makes of this one's.
+    pub(super) fn try_rebuild<E>(
+        &self,
+        rebuild: impl FnOnce(&crate::PreparedAst) -> Result<crate::PreparedAst, E>,
+    ) -> Result<Self, E> {
+        let definition = match &self.definition {
+            PreparedDefinition::Text => PreparedDefinition::Text,
+            PreparedDefinition::Routed(prepared) => PreparedDefinition::Routed(rebuild(prepared)?),
+            PreparedDefinition::Planned(prepared) => PreparedDefinition::Planned(rebuild(prepared)?),
+        };
+        Ok(Self { definition, ..self.clone() })
+    }
+
+    /// The prepared definition's `schema_version`; `None` for a bare text.
+    pub(super) fn schema_version(&self) -> Option<u64> {
+        match &self.definition {
+            PreparedDefinition::Text => None,
+            PreparedDefinition::Routed(prepared) | PreparedDefinition::Planned(prepared) => Some(prepared.schema_version()),
+        }
+    }
+
     /// Retains the definition of a statement that has no plan to keep.
     pub(super) fn with_routed_ast(prepared_ast: crate::PreparedAst, current_db: &str) -> Self {
         Self {

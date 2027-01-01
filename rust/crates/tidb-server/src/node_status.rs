@@ -321,13 +321,7 @@ pub(crate) mod tests {
             config.security.cluster_ssl_ca = "ca.pem".to_owned();
             config.security.cluster_verify_cn = vec!["tidb-client".to_owned()];
         });
-        struct Restore(std::sync::Arc<tidb_config::config_tree::config::Config>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                tidb_config::config_tree::config::store_global_config(self.0.clone());
-            }
-        }
-        let _restore = Restore(original);
+        let _restore = tidb_goruntime::defer(move || tidb_config::config_tree::config::store_global_config(original));
 
         assert_eq!(call("GET", "/internal/v1/users", ""), (405, "only POST is supported".to_owned()));
         assert_eq!(
@@ -686,13 +680,7 @@ pub(crate) mod tests {
         if !tidb_config_kerneltype::is_next_gen() {
             return; // the classic kernel records no transition
         }
-        struct Restore<F: Fn()>(F);
-        impl<F: Fn()> Drop for Restore<F> {
-            fn drop(&mut self) {
-                (self.0)();
-            }
-        }
-        let _config = Restore(tidb_config::config_tree::config::restore_func());
+        let _config = tidb_goruntime::defer(tidb_config::config_tree::config::restore_func());
         let (stack, _status) = served_stack();
         tidb_config::config_tree::config::update_global(|config| config.enable_storage_class = true);
         let open = |id| {

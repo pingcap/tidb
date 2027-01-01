@@ -94,7 +94,8 @@ idiom   a run of 14 tokens, whatever its texts, stands in more than 12 functions
         everybody writes by hand what should be one function. The key is the
         code itself.
 hand    a function does by hand what a helper of this repository does (`HAND`):
-        a list read or written with its separators, a lookup by name or ID; in
+        a list read or written with its separators, a lookup by name or ID, a
+        guard that only calls its closure when dropped (Go's `defer`); in
         test code (`TEST_HAND`), a loop that polls until a deadline.
 std     a crate writes a function of Go's standard library again: an error text
         of `strconv`, `net/url`, `encoding/hex` and the like, or their digit
@@ -245,6 +246,10 @@ PART_RUN, PART_NAMES, PART, PART_GO_RUN = 24, 6, 40, 14
 IDIOM_RUN, IDIOM_NAMES, IDIOM_ONE = 14, 6, 0.6
 # `hand`: the helper, where it lives, the crates it is for, and the code it replaces.
 HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code in (
+    ("defer", "tidb-goruntime/", "",
+     r'(?<=fn drop\(&mut self\) )\{\s*(?:\(self\.\w+\)\(\);|if let Some\((?:mut )?(\w+)\) = self\.\w+\.take\(\) \{\s*\1\(\);\s*\})\s*(?:\}|$)'),
+    ("Context::check", "tidb-gocontext/", "",
+     r'\.err\(\)\s*\.map_or\(Ok\(\(\)\), (?:Err\b|\|\w+\|\s*Err\()'),
     ("restore_list", "tidb-ast/src/util.rs", "tidb-ast",
      r'\.enumerate\(\)\s*\{\s*if \w+ (?:> 0|!= 0) \{\s*\w+\.push(?:_str)?\((?!b)'),
     ("parse_comma_list", "tidb-parser/src/lib.rs", "tidb-parser",

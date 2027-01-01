@@ -316,6 +316,7 @@ fn session_stmt_vars(vars: &tidb_variable::SessionVars) -> tidb_sessionctx::Stmt
             names::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN,
             defaults::DEF_TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN,
         ),
+        enable_point_get_cache: vars.enable_point_get_cache(),
         enable_stable_result_mode: vars.enable_stable_result_mode(),
         enable_unsafe_substitute: vars.enable_unsafe_substitute(),
         enable_alternative_logical_plans: vars.enable_alternative_logical_plans(),

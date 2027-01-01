@@ -382,14 +382,11 @@ pub trait PreparedAstCompile: super::CompilerSession {
             .collect();
         let plan_cache_stmt = cacheable
             .is_ok()
-            .then(|| PlanCacheStmt::new(&statement, parameter_count, self.session_vars().current_db.as_str()))
-            .flatten()
-            .map(|plan| {
-                let tables = related_tables
-                    .iter()
-                    .map(|(database, name)| tidb_infoschema::CatalogTableKey::new(database, name));
-                Arc::new(plan.with_related_tables(tables).with_sql(sql))
-            });
+            .then(|| {
+                let current_db = self.session_vars().current_db.as_str();
+                collect_plan_cache_stmt(&statement, parameter_count, current_db, &related_tables, sql)
+            })
+            .flatten();
         // The build reads each variable as its value now, and its visit infos
         // are what `checkPreparedPriv` checks: PREPARE itself is refused
         // without the statement's privileges.
@@ -423,6 +420,55 @@ pub trait PreparedAstCompile: super::CompilerSession {
             result_columns: Arc::new(result_columns),
         })
     }
+
+    /// Go `rebuildFromPrepareCache`: a definition of its own over what
+    /// `cached` was built to. The statement is only preprocessed again; Go
+    /// parses it again too, for parameter markers this tree does not hold.
+    ///
+    /// # Errors
+    ///
+    /// The preprocessor's, such as a local temporary table that is gone.
+    fn rebuild_from_prepare_cache(&mut self, cached: &PreparedAst) -> Result<PreparedAst, DriverError> {
+        let mut statement = Stmt::clone(&cached.statement);
+        let preprocessed =
+            tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
+                .map_err(crate::driver::planner_error_to_driver)?;
+        self.append_noop_warnings(&preprocessed);
+        let catalog = self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?;
+        self.check_prepared_tables(&statement, &catalog)?;
+        let plan_cache_stmt = cached.plan_cache_stmt.as_ref().and_then(|plan| {
+            collect_plan_cache_stmt(
+                &statement,
+                cached.parameter_count,
+                &plan.current_database,
+                &cached.related_tables,
+                &cached.sql,
+            )
+        });
+        Ok(PreparedAst {
+            schema_version: Arc::new(std::sync::atomic::AtomicU64::new(cached.schema_version())),
+            statement: Arc::new(statement),
+            plan_cache_stmt,
+            table_names: PreparedTableNames::default(),
+            ..cached.clone()
+        })
+    }
+}
+
+/// Go `CollectPlanCacheStmtInfo`: what the plan cache keeps of the statement,
+/// over the tables its build resolved.
+fn collect_plan_cache_stmt(
+    statement: &Stmt,
+    parameter_count: usize,
+    current_db: &str,
+    related_tables: &[(tidb_ast::Name, tidb_ast::Name)],
+    sql: &str,
+) -> Option<Arc<PlanCacheStmt>> {
+    let plan = PlanCacheStmt::new(statement, parameter_count, current_db)?;
+    let tables = related_tables
+        .iter()
+        .map(|(database, name)| tidb_infoschema::CatalogTableKey::new(database, name));
+    Some(Arc::new(plan.with_related_tables(tables).with_sql(sql)))
 }
 
 impl<T: super::CompilerSession> PreparedAstCompile for T {}

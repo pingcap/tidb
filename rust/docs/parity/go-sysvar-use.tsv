@@ -1,7 +1,5 @@
 # System variables Go acts on that no Rust code reads by name (go-sysvar-use-audit.py). It may only shrink.
-tidb_enable_cache_prepare_stmt	not ported: Go's per-session cache of prepared statements by text, off by default
 tidb_enable_on_duplicate_expression_reuse	not ported: Go's memo of ON DUPLICATE KEY UPDATE expressions, off by default
-tidb_enable_point_get_cache	not ported: Go's memory cache for point reads of a read-locked table, off by default
 tidb_evolve_plan_baselines	Go refuses ON outside its own tests
 tidb_mem_arbitrator_query_reserved	read through SessionVars::mem_arbitrator_query_reserved's caller in stmt_ctx_build.rs
 tidb_plan_cache_strategy	read through SessionVars::plan_cache_strategy_is_hint_only

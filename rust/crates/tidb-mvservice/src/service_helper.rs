@@ -1247,11 +1247,7 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
             ) {
                 purge_errs.push(format!("purge mlog purge history by count limit failed: {err}"));
             }
-            if purge_errs.is_empty() {
-                return Ok(());
-            }
-            // Go `errors.Join`: the messages, one per line.
-            Err(MvsError::Other(purge_errs.join("\n")))
+            tidb_util::misc::join_errors(purge_errs).map_or(Ok(()), |errors| Err(MvsError::Other(errors)))
         })
     }
 }

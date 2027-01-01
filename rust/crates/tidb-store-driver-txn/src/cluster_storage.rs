@@ -1325,24 +1325,43 @@ impl ClusterSnapshot for CommittedOnlySnapshot {
     }
 }
 
-/// Go `cacheTableSnapshot`: a point read of a cached table under its lease
-/// answered by the table's in-memory copy; everything else goes to the
-/// snapshot it wraps.
+/// A snapshot whose point reads another copy of the table answers.
 #[derive(Debug)]
 struct CacheTableSnapshot {
     snapshot: CommittedOnlySnapshot,
-    cache: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
+    cache: PointReadCache,
+}
+
+#[derive(Debug)]
+enum PointReadCache {
+    /// Go `cacheTableSnapshot`: a cached table's own copy under its lease,
+    /// which is the whole table.
+    Table(Arc<tidb_kv::mem_buffer::MemBufferSnapshot>),
+    /// Go `MemManager.UnionGet`: what was read of the table, by its ID, since
+    /// it was locked for reading.
+    Mem(Arc<tidb_kv::CacheDb>, i64),
 }
 
 impl CacheTableSnapshot {
-    fn get_cached(&self, key: &Key) -> Option<Vec<u8>> {
-        self.cache.get(key.as_bytes()).filter(|value| !value.is_empty()).map(<[u8]>::to_vec)
+    fn get_cached(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+        match &self.cache {
+            PointReadCache::Table(table) => {
+                Ok(table.get(key.as_bytes()).filter(|value| !value.is_empty()).map(<[u8]>::to_vec))
+            }
+            PointReadCache::Mem(cache, table_id) => cache.union_get(*table_id, key, || self.snapshot.get(key)),
+        }
     }
 
-    fn batch_get_cached(&self, keys: &[Key]) -> SnapshotPairs {
-        keys.iter()
-            .filter_map(|key| self.get_cached(key).map(|value| (key.as_bytes().to_vec(), value)))
-            .collect()
+    /// Go `cacheTableSnapshot.BatchGet` and `cacheBatchGetter.BatchGet`, which
+    /// both read key by key.
+    fn batch_get_cached(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
+        let mut pairs = SnapshotPairs::new();
+        for key in keys {
+            if let Some(value) = self.get_cached(key)? {
+                pairs.push((key.as_bytes().to_vec(), value));
+            }
+        }
+        Ok(pairs)
     }
 }
 
@@ -1388,11 +1407,11 @@ impl ClusterSnapshot for CacheTableSnapshot {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(self.get_cached(key))
+        self.get_cached(key)
     }
 
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        Ok(self.batch_get_cached(keys))
+        self.batch_get_cached(keys)
     }
 
     fn scan(
@@ -1414,11 +1433,11 @@ impl ClusterSnapshot for CacheTableSnapshot {
     }
 
     fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(self.get_cached(key))
+        self.get_cached(key)
     }
 
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        Ok(self.batch_get_cached(keys))
+        self.batch_get_cached(keys)
     }
 
     fn start_ts(&self) -> u64 {
@@ -1556,6 +1575,10 @@ impl ClusterTableStorage {
     /// with its point reads answered by a cached table's copy.
     #[must_use]
     pub fn with_cache_table_snapshot(&self, cache: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>) -> Self {
+        self.with_point_read_cache(PointReadCache::Table(cache))
+    }
+
+    fn with_point_read_cache(&self, cache: PointReadCache) -> Self {
         let mut next = (*self.shared).clone();
         next.snapshot = Arc::new(CacheTableSnapshot {
             snapshot: CommittedOnlySnapshot(Arc::clone(&self.shared.snapshot)),
@@ -1954,6 +1977,11 @@ impl TableStorage for ClusterTableStorage {
         cache: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
     ) -> Option<Box<dyn TableStorage>> {
         Some(Box::new(ClusterTableStorage::with_cache_table_snapshot(self, cache)))
+    }
+
+    fn with_mem_cache(&self, table_id: i64) -> Option<Box<dyn TableStorage>> {
+        let cache = Arc::clone(self.shared.node.kv_storage.as_ref()?.get_mem_cache()?);
+        Some(Box::new(self.with_point_read_cache(PointReadCache::Mem(cache, table_id))))
     }
 
     fn with_pessimistic_lock_cache(

@@ -2398,7 +2398,31 @@ where
     }
 }
 
+/// What an embedder adds to the clients a store is opened with.
+#[derive(Default)]
+pub struct ConnectOptions {
+    /// The options of `pd.NewClientWithAPIContext`.
+    pub pd: Vec<super::opt::ClientOption>,
+    /// Asked about every TiKV request.
+    pub admit: Option<crate::store::AdmitRequest>,
+}
+
 impl PdRpcClient<TikvConnect, Cluster> {
+    /// Connects for transactions, in the API V2 keyspace `keyspace_name` when
+    /// there is one, with the embedder's `options`.
+    pub async fn connect_with_options(
+        pd_endpoints: &[String],
+        config: Config,
+        keyspace_name: Option<String>,
+        options: ConnectOptions,
+    ) -> Result<PdRpcClient> {
+        let codec_config = match keyspace_name {
+            Some(keyspace_name) => PdCodecConfig::V2 { mode: KeyMode::Txn, keyspace_name },
+            None => PdCodecConfig::V1(KeyMode::Txn),
+        };
+        Self::connect_with_codec_config(pd_endpoints, config, codec_config, options).await
+    }
+
     pub async fn connect(
         pd_endpoints: &[String],
         config: Config,
@@ -2409,7 +2433,7 @@ impl PdRpcClient<TikvConnect, Cluster> {
         } else {
             KeyMode::Raw
         };
-        Self::connect_with_codec_config(pd_endpoints, config, PdCodecConfig::V1(mode)).await
+        Self::connect_with_codec_config(pd_endpoints, config, PdCodecConfig::V1(mode), ConnectOptions::default()).await
     }
 
     pub async fn connect_with_keyspace(
@@ -2425,6 +2449,7 @@ impl PdRpcClient<TikvConnect, Cluster> {
                 mode,
                 keyspace_name,
             },
+            ConnectOptions::default(),
         )
         .await
     }
@@ -2433,7 +2458,9 @@ impl PdRpcClient<TikvConnect, Cluster> {
         pd_endpoints: &[String],
         config: Config,
         codec_config: PdCodecConfig,
+        connect_options: ConnectOptions,
     ) -> Result<PdRpcClient> {
+        let ConnectOptions { pd: pd_options, admit } = connect_options;
         let enable_preload = config.enable_preload;
         let regions_refresh_interval = config.regions_refresh_interval;
         let stores_refresh_interval = config.stores_refresh_interval;
@@ -2443,11 +2470,14 @@ impl PdRpcClient<TikvConnect, Cluster> {
         };
         let client = PdRpcClient::new_with_codec_resolver(
             config.clone(),
-            |security_mgr| TikvConnect::from_config(security_mgr, &config),
+            |security_mgr| TikvConnect::from_config(security_mgr, &config).with_admit_request(admit),
             |security_mgr| async move {
                 let mut options = super::opt::Options::new();
                 options.timeout = config.timeout;
                 options.enable_forwarding = config.enable_forwarding;
+                for apply in pd_options {
+                    apply(&mut options);
+                }
                 RetryClient::connect_with_options(
                     pd_endpoints,
                     security_mgr,

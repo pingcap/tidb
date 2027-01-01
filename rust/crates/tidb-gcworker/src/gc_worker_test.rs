@@ -463,17 +463,8 @@ impl Suite {
     }
 }
 
-/// Restores the global config when dropped (Go `t.Cleanup(config.RestoreFunc())`).
-struct RestoreConfig(Box<dyn Fn()>);
-
-impl Drop for RestoreConfig {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
-fn restore_config() -> RestoreConfig {
-    RestoreConfig(Box::new(tidb_config::config_tree::config::restore_func()))
+fn restore_config() -> impl Drop {
+    tidb_goruntime::defer(tidb_config::config_tree::config::restore_func())
 }
 
 fn set_disable_gc(disable_gc: bool) {

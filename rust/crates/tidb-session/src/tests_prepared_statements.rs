@@ -1469,3 +1469,134 @@ fn a_binding_matches_a_prepared_statement_with_a_marker_field() {
     session.run("execute bound_field_stmt using @one, @one").unwrap();
     assert_eq!(row_text(session.run("select @@last_plan_from_binding")), [["1"]]);
 }
+
+/// Go `TestPrepareStmtDedupCacheClientCharset`, over text the server has
+/// already decoded: the client charset is part of the key.
+#[test]
+fn test_prepare_stmt_dedup_cache_client_charset() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("set tidb_enable_cache_prepare_stmt=on");
+    tk.must_exec("set character_set_client=gbk");
+    let query = "select length('中'), '中' as value";
+    let gbk = tk.session().prepare_stmt(query).unwrap();
+    let again = tk.session().prepare_stmt(query).unwrap();
+    assert!(std::sync::Arc::ptr_eq(gbk.source(), again.source()));
+    tk.must_exec("set character_set_client=latin1");
+    let latin1 = tk.session().prepare_stmt(query).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(gbk.source(), latin1.source()));
+}
+
+/// Go `TestPrepareStmtDedupCacheBasic`; the second PREPARE builds nothing.
+#[test]
+fn test_prepare_stmt_dedup_cache_basic() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (id bigint primary key, age int, city varchar(32))");
+    let sql = "select id, city from t where age > ? and city = ?";
+    for (enabled, reused) in [("0", false), ("1", true)] {
+        tk.must_exec(&format!("set tidb_enable_cache_prepare_stmt = {enabled}"));
+        let first = tk.session().prepare_stmt(sql).unwrap();
+        let second = tk.session().prepare_stmt(sql).unwrap();
+        for prepared in [&first, &second] {
+            assert_eq!(prepared.parameter_count(), 2);
+            let names: Vec<&str> = prepared.result_fields().iter().map(|field| &*field.name).collect();
+            assert_eq!(names, ["id", "city"]);
+        }
+        assert_eq!(std::sync::Arc::ptr_eq(first.source(), second.source()), reused);
+        // Each has plan cache state of its own.
+        assert!(!std::sync::Arc::ptr_eq(
+            first.plan_cache_stmt().unwrap(),
+            second.plan_cache_stmt().unwrap()
+        ));
+    }
+}
+
+/// Go `TestPrepareStmtDedupCacheExecute`.
+#[test]
+fn test_prepare_stmt_dedup_cache_execute() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("set tidb_enable_cache_prepare_stmt = 1");
+    tk.must_exec("create table t2 (id bigint primary key, val int)");
+    tk.must_exec("insert into t2 values (1, 10), (2, 20), (3, 30)");
+    let sql = "select id from t2 where val > ?";
+    let run = |tk: &mut crate::testkit::TestKit, id, threshold, expected: &[&str]| {
+        let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(threshold)]);
+        assert!(err.is_none());
+        rows.check(expected);
+    };
+    let (id1, _, _, err) = tk.prepare_stmt(sql);
+    assert!(err.is_none());
+    run(&mut tk, id1, 15, &["2", "3"]);
+    let (id2, _, _, err) = tk.prepare_stmt(sql);
+    assert!(err.is_none());
+    assert_ne!(id1, id2);
+    run(&mut tk, id2, 5, &["1", "2", "3"]);
+    // The original stmt must still work independently.
+    run(&mut tk, id1, 25, &["3"]);
+}
+
+/// Go `TestPrepareStmtDedupCacheSchemaChange`. A local temporary table moves
+/// no schema version: the preprocessor finds it gone.
+#[test]
+fn test_prepare_stmt_dedup_cache_schema_change() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("set tidb_enable_cache_prepare_stmt = 1");
+    tk.must_exec("create table t3 (id bigint primary key, name varchar(32))");
+    let sql = "select * from t3 where id = ?";
+    let (_, _, fields, err) = tk.prepare_stmt(sql);
+    assert!(err.is_none());
+    assert_eq!(fields.len(), 2);
+    tk.must_exec("alter table t3 add column email varchar(64)");
+    let (id, _, fields, err) = tk.prepare_stmt(sql);
+    assert!(err.is_none());
+    assert_eq!(fields.len(), 3);
+    tk.must_exec("insert into t3 (id, name, email) values (1, 'alice', 'alice@example.com')");
+    let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    assert!(err.is_none());
+    rows.check(["1 alice alice@example.com"]);
+
+    tk.must_exec("create temporary table gone (id int)");
+    let sql = "select * from gone";
+    assert!(tk.prepare_stmt(sql).3.is_none());
+    tk.must_exec("drop temporary table gone");
+    assert_eq!(tk.prepare_stmt(sql).3.expect("the table is gone").code, 1146);
+}
+
+/// Go `TestPrepareStmtDedupCacheIsolatedByDB`.
+#[test]
+fn test_prepare_stmt_dedup_cache_isolated_by_db() {
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("set tidb_enable_cache_prepare_stmt = 1");
+    tk.must_exec("create database db1");
+    tk.must_exec("create database db2");
+    tk.must_exec("create table db1.tblx (id bigint primary key, v int)");
+    tk.must_exec("create table db2.tblx (id bigint primary key, v bigint)");
+    let sql = "select v from tblx where id = ?";
+    for (db, tp) in [("db1", tidb_datatype::FieldTypeCode::Long), ("db2", tidb_datatype::FieldTypeCode::LongLong)] {
+        tk.must_exec(&format!("use {db}"));
+        let (_, _, fields, err) = tk.prepare_stmt(sql);
+        assert!(err.is_none());
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field_type.code, tp, "{db}");
+    }
+}
+
+/// Go `TestPrepareStmtDedupCachePrepareExecuteCloseLoop`.
+#[test]
+fn test_prepare_stmt_dedup_cache_prepare_execute_close_loop() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("set tidb_enable_cache_prepare_stmt = 1");
+    tk.must_exec("create table t4 (id bigint primary key, score int)");
+    tk.must_exec("insert into t4 values (1,100),(2,200),(3,300)");
+    let rounds: [(i64, &[&str]); 3] = [(50, &["1", "2", "3"]), (150, &["2", "3"]), (250, &["3"])];
+    for (threshold, expected) in rounds {
+        let (id, _, _, err) = tk.prepare_stmt("select id from t4 where score >= ?");
+        assert!(err.is_none());
+        let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(threshold)]);
+        assert!(err.is_none());
+        rows.check(expected);
+        assert!(tk.drop_prepared_stmt(id).is_none());
+    }
+}

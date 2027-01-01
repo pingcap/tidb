@@ -42,7 +42,7 @@ fn variable(session: &mut Session, name: &str) -> String {
 }
 
 /// Go `tk.Session().GetStore().GetOracle().GetTimestamp`.
-fn get_timestamp(session: &mut Session) -> u64 {
+pub(crate) fn get_timestamp(session: &mut Session) -> u64 {
     exec(session, "begin");
     let ts = rows(session, "select @@tidb_current_ts").remove(0).remove(0).parse().expect("a timestamp");
     exec(session, "rollback");
@@ -55,7 +55,7 @@ fn physical(ts: u64) -> i64 {
 }
 
 /// Go `flashback cluster to timestamp '<oracle.GetTimeFromTS(ts).Format(types.TimeFSPFormat)>'`.
-fn flashback_to(ts: u64) -> String {
+pub(crate) fn flashback_to(ts: u64) -> String {
     let time = chrono::Local.timestamp_millis_opt(physical(ts)).unwrap();
     // `.999999`: the fraction without trailing zeros, no point for a whole
     // second.
@@ -537,7 +537,7 @@ fn new_affinity_flashback_test() -> AffinityFlashbackTest {
 }
 
 /// Go `testfailpoint.Enable(t, ".../injectSafeTS", ...)` ten seconds after `ts`.
-fn inject_safe_ts(ts: u64) -> tidb_failpoint::Guard {
+pub(crate) fn inject_safe_ts(ts: u64) -> tidb_failpoint::Guard {
     let inject_safe_ts = ((physical(ts) + 10_000) as u64) << 18;
     tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/injectSafeTS", &format!("return({inject_safe_ts})"))
 }

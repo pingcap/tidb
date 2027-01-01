@@ -54,14 +54,11 @@ pub struct TestKit {
 impl TestKit {
     /// Go `ddl.GetHistoryJobByID`.
     pub fn get_history_job_by_id(&mut self, job_id: i64) -> tidb_model::Job {
-        let hex = self
-            .must_query(&format!("select hex(job_meta) from mysql.tidb_ddl_history where job_id = {job_id}"))
-            .rows()[0][0]
-            .clone();
-        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-        let mut job = tidb_model::Job::default();
-        job.decode(&bytes).unwrap();
-        job
+        let services = self.session.domain_services().expect("a session of a domain");
+        let domain = services.domain.upgrade().expect("the domain runs");
+        tidb_ddl::real_tikv_ddl::get_history_job_by_id(&*domain.transactions.store(), job_id)
+            .unwrap()
+            .expect("a finished job")
     }
 
     /// Go `testkit.CreateMockStore(t)` + `testkit.NewTestKit(t, store)` +

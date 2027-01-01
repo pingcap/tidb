@@ -16,6 +16,7 @@ intest = ["tidb-logutil/intest"]
 race = ["tidb-israce/race"]
 
 [dependencies]
+tidb-config-diagnosticmode = { path = "../tidb-config-diagnosticmode" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-israce = { path = "../tidb-israce" }

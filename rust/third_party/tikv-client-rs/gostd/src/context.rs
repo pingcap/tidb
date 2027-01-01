@@ -583,6 +583,11 @@ impl Context {
         self.node.as_ref().and_then(|node| node.err())
     }
 
+    /// Go `if err := ctx.Err(); err != nil { return err }`.
+    pub fn check(&self) -> Result<(), CtxError> {
+        self.err().map_or(Ok(()), Err)
+    }
+
     /// Go `context.Cause(ctx)`: why the context ended, `None` while it has
     /// not.
     #[must_use]

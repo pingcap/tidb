@@ -8,23 +8,6 @@ pkg/bindinfo	utils.go	Debug	unexpected statement type when generating bind SQL
 pkg/config	config.go	Warn	skip invalid error message extension config
 pkg/ddl	add_column.go	Error	set default value failed
 pkg/ddl	add_column.go	Warn	decode enum binary literal to utf-8 failed
-pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile because PD does not support affinity API
-pkg/ddl	affinity_reconcile.go	Debug	skip affinity reconcile round because InfoCache has not synced snapshot schema version
-pkg/ddl	affinity_reconcile.go	Info	abort affinity reconcile 
-pkg/ddl	affinity_reconcile.go	Info	defer affinity reconcile 
-pkg/ddl	affinity_reconcile.go	Info	reconcile creating missing affinity groups in PD
-pkg/ddl	affinity_reconcile.go	Info	reconcile deleting orphan affinity groups from PD
-pkg/ddl	affinity_reconcile.go	Info	skip affinity orphan deletion due to in-flight schema-level or batch-create DDL
-pkg/ddl	affinity_reconcile.go	Info	skip affinity reconcile on Classic TiDB with API V2 keyspace
-pkg/ddl	affinity_reconcile.go	Info	skip affinity reconcile round due to in-flight cluster flashback
-pkg/ddl	affinity_reconcile.go	Recover	affinityReconciler.runOneTick
-pkg/ddl	affinity_reconcile.go	Warn	affinity reconcile failed
-pkg/ddl	affinity_reconcile.go	Warn	existing affinity group in PD has no key ranges
-pkg/ddl	affinity_reconcile.go	Warn	failed to build expected affinity groups during reconcile; protecting table ID
-pkg/ddl	affinity_reconcile.go	Warn	get session for affinity reconcile failed
-pkg/ddl	affinity_reconcile.go	Warn	reconcile failed to create missing affinity groups in PD
-pkg/ddl	affinity_reconcile.go	Warn	reconcile failed to delete orphan affinity groups from PD
-pkg/ddl	affinity_reconcile.go	Warn	session pool is unavailable for affinity reconcile
 pkg/ddl	backfilling.go	Error	adjust ddl job config failed
 pkg/ddl	backfilling.go	Info	backfill worker exit on context done
 pkg/ddl	backfilling_clean_s3.go	Warn	failed to parse cloud storage uri
@@ -96,7 +79,6 @@ pkg/domain	domain.go	Info	loading system keyspace info schema
 pkg/domain	domain.go	Info	planCacheEvictTrigger exited.
 pkg/domain	domain.go	Info	planCacheMetricsAndVars exited.
 pkg/domain	domain.go	Info	topNSlowQueryLoop exited.
-pkg/domain	domain.go	Recover	loadBindingLoop
 pkg/domain	domain.go	Recover	planCacheEvictTrigger
 pkg/domain	domain.go	Recover	planCacheMetricsAndVars
 pkg/domain	domain.go	Recover	topNSlowQueryLoop
@@ -565,7 +547,6 @@ pkg/server/internal/testserverclient	server_client.go	Fatal	read empty query sta
 pkg/session	bootstrap.go	Error	failed to close etcd client
 pkg/session	bootstrap.go	Fatal	unable to close result
 pkg/session	bootstrap.go	Warn	build list column partition value map and sorted failed
-pkg/session	diagnostic.go	Info	initialize diagnostic session without bootstrap or upgrade
 pkg/session	mock_bootstrap.go	Info	mock upgrade exec
 pkg/session	mock_bootstrap.go	Info	mock upgrade to ver latest
 pkg/session	nontransactional.go	Error	Non-transactional DML, failed to restore the DML statement
@@ -579,7 +560,6 @@ pkg/session	session.go	Fatal	start domain error
 pkg/session	session.go	Info	sysvar does not exist. sysvar cache may be stale
 pkg/session	session.go	Info	use snapshot schema
 pkg/session	session.go	Warn	clean cached plan failed
-pkg/session	session.go	Warn	prepare stmt dedup cache rebuild failed, fallback to full prepare
 pkg/session	tidb.go	Error	init domain failed
 pkg/session	tidb.go	Info	new domain
 pkg/session	txn.go	Error	txnManager failed to handle OnStmtCommit

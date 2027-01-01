@@ -39,11 +39,17 @@ impl StatusServer {
         self.local_addr
     }
 }
+/// Go `Server.fullStatusServerEnabled`: whether the cluster's HTTP APIs and
+/// gRPC are available.
+pub(crate) fn full_status_server_enabled(report_status: bool) -> bool {
+    report_status && !tidb_config_diagnosticmode::enabled()
+}
+
 /// Go `Server.GetStatusServerAddr`: whether the status server is on, and
 /// the address a peer reaches it at.
 #[must_use]
 pub fn get_status_server_addr(report_status: bool, status_addr: &str, advertise_address: &str) -> (bool, String) {
-    if !report_status {
+    if !full_status_server_enabled(report_status) {
         return (false, String::new());
     }
     if status_addr.contains(tidb_config::config_tree::config::DEF_STATUS_HOST) {
@@ -234,41 +240,19 @@ pub(crate) fn start_status_server_and_rpc_server(
     let global = tidb_config::config_tree::config::get_global_config();
     let config = global.status.clone();
     let cors: Arc<str> = global.cors.as_str().into();
-    std::sync::LazyLock::force(&BALLAST);
-    let http_router = Arc::new(new_http_router(&routes));
-    // Go `NewRPCServer`: the diagnostics service searches the configured log file.
-    let diagnostics = tidb_sysutil::DiagnosticsServer::new(global.log.file.filename.clone());
+    // Go `startStatusHTTP`: a diagnostic instance answers its own short list of
+    // routes and serves no gRPC.
+    let (http_router, rpc_router) = if full_status_server_enabled(true) {
+        std::sync::LazyLock::force(&BALLAST);
+        (new_http_router(&routes), new_rpc_router(&routes, &global))
+    } else {
+        (new_diagnostic_http_router(), axum::Router::new())
+    };
+    let http_router = Arc::new(http_router);
     // Go `go s.startHTTPServer()`: the accept loop is a goroutine.
     let worker = tidb_goruntime::proc::go(STATUS_ACCEPT_STACK, move || {
             {
-                let max_send = config.grpc_max_send_msg_size.max(0) as usize;
-                let mut grpc = tonic::service::Routes::new(
-                    tidb_proto::diagnosticspb::diagnostics_server::DiagnosticsServer::new(
-                        diagnostics,
-                    )
-                    .max_encoding_message_size(max_send),
-                );
-                if let Some(peer) = routes.peer.clone() {
-                    grpc = grpc.add_service(
-                        tidb_proto::tikvpb::tikv_server::TikvServer::new(peer)
-                            .max_encoding_message_size(max_send),
-                    );
-                }
-                // Go `setupAutoIDService`'s `pb.RegisterAutoIDAllocServer`.
-                if let Some(service) = routes.auto_id.clone() {
-                    grpc = grpc.add_service(
-                        tikv_client::proto::autoid::auto_id_alloc_server::AutoIdAllocServer::new(
-                            tidb_autoid_service::GrpcService(service),
-                        )
-                        .max_encoding_message_size(max_send),
-                    );
-                }
-                // Go `topsql.RegisterPubSubServer(s)`.
-                if let Some(pub_sub) = tidb_topsql::register_pub_sub_server() {
-                    grpc = grpc.add_service(pub_sub.max_encoding_message_size(max_send));
-                }
-                let router = grpc.into_axum_router();
-                let router = router.fallback(move |request: axum::extract::Request| {
+                let router = rpc_router.fallback(move |request: axum::extract::Request| {
                     let (http_router, tracker, version, git_hash, routes) = (
                         Arc::clone(&http_router),
                         tracker.clone(),
@@ -296,6 +280,37 @@ pub(crate) fn start_status_server_and_rpc_server(
         interrupt,
         worker: Some(worker),
     })
+}
+
+/// Go `setupStatuServerAndRPCServer`'s gRPC services (`NewRPCServer` and the
+/// registrations after it).
+fn new_rpc_router(routes: &StatusRoutes, global: &tidb_config::config_tree::config::Config) -> axum::Router {
+    let max_send = global.status.grpc_max_send_msg_size.max(0) as usize;
+    // The diagnostics service searches the configured log file.
+    let diagnostics = tidb_sysutil::DiagnosticsServer::new(global.log.file.filename.clone());
+    let mut grpc = tonic::service::Routes::new(
+        tidb_proto::diagnosticspb::diagnostics_server::DiagnosticsServer::new(diagnostics)
+            .max_encoding_message_size(max_send),
+    );
+    if let Some(peer) = routes.peer.clone() {
+        grpc = grpc.add_service(
+            tidb_proto::tikvpb::tikv_server::TikvServer::new(peer).max_encoding_message_size(max_send),
+        );
+    }
+    // Go `setupAutoIDService`'s `pb.RegisterAutoIDAllocServer`.
+    if let Some(service) = routes.auto_id.clone() {
+        grpc = grpc.add_service(
+            tikv_client::proto::autoid::auto_id_alloc_server::AutoIdAllocServer::new(
+                tidb_autoid_service::GrpcService(service),
+            )
+            .max_encoding_message_size(max_send),
+        );
+    }
+    // Go `topsql.RegisterPubSubServer(s)`.
+    if let Some(pub_sub) = tidb_topsql::register_pub_sub_server() {
+        grpc = grpc.add_service(pub_sub.max_encoding_message_size(max_send));
+    }
+    grpc.into_axum_router()
 }
 
 async fn http_response(
@@ -1249,6 +1264,20 @@ fn metrics_response(_: &Request<'_>) -> axum::response::Response {
         }
     }
     respond((200, "text/plain; version=0.0.4", body))
+}
+
+/// Go `startDiagnosticHTTP`'s router: local diagnostics, kept apart from the
+/// management API's routes.
+fn new_diagnostic_http_router() -> Router<Handler> {
+    let mut router: Router<Handler> = Router::new();
+    router.handle("/status", handle_status).methods(&["GET"]);
+    router.handle("/metrics", metrics_response).methods(&["GET"]);
+    router.handle("/debug/pprof/cmdline", debug_pprof_cmdline_response).methods(&["GET"]);
+    router.handle("/debug/pprof/profile", debug_pprof_profile_response).methods(&["GET"]);
+    router.handle("/debug/pprof/symbol", debug_pprof_symbol_response).methods(&["GET"]);
+    router.handle("/debug/pprof/trace", debug_pprof_trace_response).methods(&["GET"]);
+    router.path_prefix("/debug/pprof/", debug_pprof_index_response).methods(&["GET"]);
+    router
 }
 
 /// Go `startHTTPServer`'s router: every route of the status port, in Go's

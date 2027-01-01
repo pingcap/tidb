@@ -5076,6 +5076,7 @@ dependencies = [
  "tempfile",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-go-strconv",
@@ -5120,6 +5121,16 @@ dependencies = [
  "tidb-hack",
  "tidb-jemalloc",
  "toml",
+]
+
+[[package]]
+name = "tidb-config-diagnosticmode"
+version = "0.0.0"
+dependencies = [
+ "tidb-dev-unify",
+ "tidb-goruntime",
+ "tidb-intest",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -5416,6 +5427,7 @@ dependencies = [
  "tidb-codec",
  "tidb-config",
  "tidb-config-configtypes",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
@@ -7168,6 +7180,7 @@ dependencies = [
  "serde_json",
  "tidb-cgroup",
  "tidb-config",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-ddl-logutil",
  "tidb-ddl-util",
@@ -8504,6 +8517,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
@@ -11009,6 +11023,7 @@ dependencies = [
  "tempfile",
  "tidb-cgroup",
  "tidb-codec",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-datatype",
  "tidb-dbterror",
@@ -11049,6 +11064,7 @@ dependencies = [
  "tidb-tiflashcompute",
  "tidb-tracing",
  "tidb-trxevents",
+ "tidb-util-diagclient",
  "tidb-vardef",
  "tikv-client",
  "tikv-client-farmhash",
@@ -11979,6 +11995,7 @@ dependencies = [
  "tidb-timeutil",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-util",
  "tidb-vardef",
  "tidb-variable",
  "tikv-client",
@@ -13547,6 +13564,7 @@ dependencies = [
  "tempfile",
  "tidb-config",
  "tidb-config-deploymode",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-goruntime",
@@ -13893,6 +13911,7 @@ dependencies = [
  "chrono",
  "tidb-ast",
  "tidb-cgroup",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-datatype",
@@ -14455,6 +14474,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
@@ -14768,6 +14788,7 @@ dependencies = [
  "tidb-config",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
+ "tidb-config-diagnosticmode",
  "tidb-config-kerneltype",
  "tidb-context",
  "tidb-copr",
@@ -14854,6 +14875,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-keyspace",
  "tidb-kv",
+ "tidb-kvcache",
  "tidb-layered-io",
  "tidb-lock",
  "tidb-log",
@@ -18658,6 +18680,19 @@ dependencies = [
  "tidb-vardef",
  "tidb-variable",
  "toml",
+]
+
+[[package]]
+name = "tidb-util-diagclient"
+version = "0.0.0"
+dependencies = [
+ "tidb-config-diagnosticmode",
+ "tidb-dev-unify",
+ "tidb-goruntime",
+ "tidb-intest",
+ "tidb-jemalloc",
+ "tikv-client",
+ "tonic",
 ]
 
 [[package]]

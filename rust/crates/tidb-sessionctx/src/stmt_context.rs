@@ -2420,6 +2420,8 @@ pub struct StmtVars {
     pub tiflash_fast_scan: bool,
     /// Go `SessionVars.EnableAdaptiveLimitScan` (`@@tidb_enable_adaptive_limit_scan`).
     pub enable_adaptive_limit_scan: bool,
+    /// Go `SessionVars.EnablePointGetCache` (`@@tidb_enable_point_get_cache`).
+    pub enable_point_get_cache: bool,
     /// Go `SessionVars.CTEMaxRecursionDepth` (`@@cte_max_recursion_depth`,
     /// default `1000`): how many rounds a `WITH RECURSIVE` fixpoint may run
     /// before `ErrCTEMaxRecursionDepth`. Go's variable is signed and a
@@ -6253,6 +6255,12 @@ impl StmtContext {
         self.vars.enable_adaptive_limit_scan
     }
 
+    /// What the statement saw of `@@tidb_enable_point_get_cache`.
+    #[must_use]
+    pub fn enable_point_get_cache(&self) -> bool {
+        self.vars.enable_point_get_cache
+    }
+
     /// Go `SessionVars.ProjectionConcurrency()`: `tidb_projection_concurrency`
     /// when set, else `tidb_executor_concurrency` (the session resolves that
     /// fallback into the cost environment).
@@ -10062,6 +10070,7 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             mpp_version: tidb_kv::MppVersion::NEWEST,
             tiflash_fast_scan: false,
             enable_adaptive_limit_scan: false,
+            enable_point_get_cache: false,
             div_precision_increment: 4,
             windowing_use_high_precision: true,
             enable_pipelined_window_exec: true,

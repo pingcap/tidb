@@ -51,6 +51,34 @@ impl Domain {
         })))
     }
 
+    /// Go `Domain.LoadBindingLoop`: "loads bindings and periodically refreshes
+    /// the cache"; "unlike InitBindingHandle, it does not start binding
+    /// ownership, GC, or usage persistence".
+    ///
+    /// # Errors
+    ///
+    /// The first load failed.
+    pub fn load_binding_loop(self: &Arc<Self>) -> Result<Option<DomainLoop>, String> {
+        let handle = self.load_binding_handle()?;
+        if lease().is_zero() {
+            return Ok(None);
+        }
+        Ok(Some(DomainLoop::spawn("bindinfo", "loadBindingLoop", move |exit| {
+            let ticker = Ticker::new(Some(lease()));
+            loop {
+                tidb_goruntime::select! {
+                    recv(exit) -> _ => break,
+                    recv(ticker.c) -> _ => {
+                        if let Err(error) = handle.load_from_storage_to_cache(false, false) {
+                            bg_logger().warn("update bindinfo failed", &[zap_error(error)]);
+                        }
+                    },
+                }
+            }
+            handle.close();
+        })))
+    }
+
     /// Go `Domain.LoadBindingHandle`: "loads existing bindings without
     /// starting binding maintenance".
     fn load_binding_handle(self: &Arc<Self>) -> Result<Arc<BindingHandle>, String> {

@@ -316,7 +316,7 @@ fn merge_overlapping_files_internal(
                 2 => panic!("mock panic in mergeOverlappingFilesInternal"),
                 3 => {
                     ctx.sleep(std::time::Duration::from_secs(5));
-                    return ctx.err().map_or(Ok(()), |e| Err(crate::other(e.to_string())));
+                    return ctx.check().map_err(|e| crate::other(e.to_string()));
                 }
                 _ => return Ok(()),
             }

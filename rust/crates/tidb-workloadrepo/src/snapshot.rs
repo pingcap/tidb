@@ -31,7 +31,7 @@ use tidb_terror::MysqlError;
 
 use crate::consts::{ERR_KEY_NOT_FOUND, ETCD_OP_TIMEOUT, HIST_SNAPSHOTS_TABLE, SNAPSHOT_RETRIES, SNAP_ID_KEY};
 use crate::table::build_insert_query;
-use crate::utils::join_errors;
+use tidb_util::misc::join_errors;
 use crate::worker::{
     atoi_unless_failed, err_field, run_query, wrong_value_for_var, RepositoryTable, TableType, Worker, REPOSITORY_SNAPSHOT_INTERVAL,
 };

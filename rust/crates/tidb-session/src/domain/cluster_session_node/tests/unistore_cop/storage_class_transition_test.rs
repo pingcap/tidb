@@ -715,3 +715,264 @@ fn test_storage_class_visibility() {
         }
     }
 }
+
+/// A two-part multi-schema change, which the storage-class tests below watch.
+fn two_sub_jobs(job: &Job) -> Option<[GoShared<tidb_model::SubJob>; 2]> {
+    if job.type_ != tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+        return None;
+    }
+    let subs: Vec<_> = job.multi_schema_info.as_ref()?.read().sub_jobs.handles().into_iter().flatten().collect();
+    subs.try_into().ok()
+}
+
+/// Go `TestStorageClassMultiSchemaBatchFailureRollbackAndRetry`'s "multi-schema
+/// add index recovers from missing reorg element".
+#[test]
+fn test_storage_class_multi_schema_recovers_from_missing_reorg_element() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return; // storage class transition history is NextGen-only
+    }
+    let _config = enable_storage_class();
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = new_tk(&stack, 3285);
+    let helper = Mutex::new(new_tk(&stack, 3286));
+    tk.must_exec("CREATE TABLE t_reorg (id INT PRIMARY KEY, c1 INT)");
+    tk.must_exec("INSERT INTO t_reorg VALUES (1, 10), (2, 20)");
+    tk.must_exec("ALTER TABLE t_reorg STORAGE_CLASS IA");
+
+    let deleted_reorg_once = Arc::new(AtomicBool::new(false));
+    let saw_reset_snapshot = Arc::new(AtomicBool::new(false));
+    let (deleted, reset) = (Arc::clone(&deleted_reorg_once), Arc::clone(&saw_reset_snapshot));
+    let _step = tidb_failpoint::enable_call_for_test(BEFORE_RUN_ONE_JOB_STEP, move |job| {
+        let job = job.downcast_ref::<Job>().unwrap();
+        let Some([sub, _]) = two_sub_jobs(job) else { return };
+        let (state, snapshot_version) = (sub.read().schema_state, sub.read().snapshot_version);
+        if deleted.load(Ordering::SeqCst) && snapshot_version == 0 {
+            reset.store(true, Ordering::SeqCst);
+        }
+        if state == SchemaState::WRITE_REORGANIZATION && snapshot_version != 0 && !deleted.swap(true, Ordering::SeqCst) {
+            helper.lock().unwrap().must_exec(&format!("DELETE FROM mysql.tidb_ddl_reorg WHERE job_id = {}", job.id));
+        }
+    });
+    tk.must_exec("ALTER TABLE t_reorg ADD INDEX idx_c1(c1), STORAGE_CLASS STANDARD");
+    assert!(deleted_reorg_once.load(Ordering::SeqCst));
+    assert!(
+        saw_reset_snapshot.load(Ordering::SeqCst),
+        "SnapshotVer = 0 recovery must survive step-savepoint restoration"
+    );
+    tk.must_exec("ADMIN CHECK TABLE t_reorg");
+}
+
+/// Go `TestStorageClassMultiSchemaBatchFailureRollbackAndRetry`'s "multi-schema
+/// backfill error restores RowCount and preserves Warnings".
+#[test]
+fn test_storage_class_multi_schema_backfill_error_keeps_warnings() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return; // storage class transition history is NextGen-only
+    }
+    let _config = enable_storage_class();
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = new_tk(&stack, 3287);
+    tk.must_exec("CREATE TABLE t_warn (id INT PRIMARY KEY, c1 VARCHAR(20))");
+    let values: Vec<String> = (1..=40).map(|id| format!("({id}, 'abc')")).collect();
+    tk.must_exec(&format!("INSERT INTO t_warn VALUES {}", values.join(", ")));
+    tk.must_exec("SPLIT TABLE t_warn BY (11), (21), (31)");
+    tk.must_query("SELECT COUNT(*) FROM t_warn").check(["40"]);
+    tk.must_exec("ALTER TABLE t_warn STORAGE_CLASS IA");
+    tk.must_exec("SET GLOBAL tidb_ddl_reorg_batch_size = 32");
+    tk.must_exec("SET GLOBAL tidb_ddl_reorg_worker_cnt = 1");
+    tk.must_exec("SET sql_mode = ''");
+
+    let job_id = Arc::new(AtomicI64::new(0));
+    let injected_err: Arc<Mutex<Option<_>>> = Arc::default();
+    let saw_preserved_state = Arc::new(AtomicBool::new(false));
+    let _meta = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", |meta| {
+        meta.downcast_mut::<tidb_model::DDLReorgMeta>().unwrap().set_concurrency(1);
+    });
+    let (watched, injected) = (Arc::clone(&job_id), Arc::clone(&injected_err));
+    let _handled = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask", move |id| {
+        if *id.downcast_ref::<i64>().unwrap() == watched.load(Ordering::SeqCst) {
+            injected.lock().unwrap().get_or_insert_with(|| {
+                tidb_failpoint::enable_for_test(
+                    "github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr",
+                    r#"1*return("txnRetryable")"#,
+                )
+            });
+        }
+    });
+    let (watched, preserved) = (Arc::clone(&job_id), Arc::clone(&saw_preserved_state));
+    let _step = tidb_failpoint::enable_call_for_test(BEFORE_RUN_ONE_JOB_STEP, move |job| {
+        let job = job.downcast_ref::<Job>().unwrap();
+        let Some([sub, _]) = two_sub_jobs(job) else { return };
+        watched.store(job.id, Ordering::SeqCst);
+        let warned = job.reorg_meta.as_ref().is_some_and(|meta| meta.read().warnings.as_ref().is_some_and(|warnings| !warnings.read().is_empty()));
+        if job.error_count > 0 && sub.read().row_count == 0 && warned {
+            preserved.store(true, Ordering::SeqCst);
+        }
+    });
+    tk.must_exec("ALTER TABLE t_warn MODIFY COLUMN c1 INT, STORAGE_CLASS STANDARD");
+    assert!(injected_err.lock().unwrap().is_some());
+    assert!(
+        saw_preserved_state.load(Ordering::SeqCst),
+        "retry must keep entry RowCount while preserving Warnings"
+    );
+    let [sub, _] = two_sub_jobs(&tk.get_history_job_by_id(job_id.load(Ordering::SeqCst))).expect("two sub-jobs");
+    let row_count = sub.read().row_count;
+    assert!((1..=40).contains(&row_count), "{row_count}");
+    tk.must_query("SHOW WARNINGS").rows().first().expect("the conversion warns");
+    tk.must_exec("ADMIN CHECK TABLE t_warn");
+}
+
+const PAUSE_DDL: &str = "ALTER TABLE t_pause ADD COLUMN c INT, STORAGE_CLASS STANDARD, COMMENT 'paused'";
+
+/// Pauses the comment's sub-job once, as a full TiKV disk does.
+fn pause_comment_once() -> (Arc<AtomicBool>, impl Drop) {
+    let paused_once = Arc::new(AtomicBool::new(false));
+    let paused = Arc::clone(&paused_once);
+    let guard = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate",
+        move |jobs| {
+            let (_, proxy) = jobs.downcast_mut::<(Job, Job)>().unwrap();
+            if proxy.type_ == tidb_model::ActionType::ACTION_MODIFY_TABLE_COMMENT && !paused.swap(true, Ordering::SeqCst) {
+                proxy.state = JobState::PAUSING;
+                proxy.admin_operator = tidb_model::AdminCommandOperator::BY_SYSTEM;
+                proxy.set_pause_reason(tidb_model::job::JOB_PAUSE_REASON_KV_DISK_FULL, "mock kv disk full");
+            }
+        },
+    );
+    (paused_once, guard)
+}
+
+/// Go `TestStorageClassMultiSchemaKVDiskFullPausePrefix`'s "commits prefix
+/// history and shared schema diff on KVDiskFull pause".
+#[test]
+fn test_storage_class_multi_schema_kv_disk_full_pause_commits_prefix() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return; // storage class transition history is NextGen-only
+    }
+    let _config = enable_storage_class();
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = new_tk(&stack, 3288);
+    let mut tk_run = new_tk(&stack, 3289);
+    tk.must_exec("CREATE TABLE t_pause (id INT PRIMARY KEY)");
+    tk.must_exec("ALTER TABLE t_pause STORAGE_CLASS IA");
+    let (_, _pause) = pause_comment_once();
+    // The statement returns once the system paused its job.
+    let error = tk_run.exec_to_err(PAUSE_DDL).expect("the paused job's error");
+    assert_eq!(error.code, tidb_errno::errcode::ErrDDLAutoPausedByKVDiskFull, "{error:?}");
+
+    let job = tk
+        .must_query("SELECT job_meta FROM mysql.tidb_ddl_job")
+        .rows()
+        .iter()
+        .map(|row| {
+            let mut job = Job::default();
+            job.decode(row[0].as_bytes()).unwrap();
+            job
+        })
+        .find(|job| job.query == PAUSE_DDL)
+        .expect("the paused job");
+    assert_eq!(job.state, JobState::PAUSED);
+    assert!(job.is_paused_by_system_for_kv_disk_full());
+    assert!(job.last_schema_version > 0);
+    let info = job.multi_schema_info.as_ref().unwrap().read();
+    let states: Vec<JobState> = info.sub_jobs.iter_deref().map(|sub| sub.read().state).collect();
+    assert_eq!(states, [JobState::DONE, JobState::DONE, JobState::RUNNING]);
+    assert!(!info.revertible);
+
+    // Verify the shared multi-schema diff and committed writes are readable at
+    // the job's LastSchemaVersion.
+    let mut diff = None;
+    let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_META);
+    tidb_kv::run_in_new_txn(&ctx, &**stack.factory.store.get().unwrap(), false, |_, txn| {
+        let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+        diff = meta.schema_diff(job.last_schema_version)?;
+        Ok(())
+    })
+    .unwrap();
+    let diff = diff.expect("the batch's diff");
+    assert_eq!(diff.action_type, tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE);
+    assert_eq!(
+        (&diff.sub_action_types).into_iter().copied().collect::<Vec<_>>(),
+        [tidb_model::ActionType::ACTION_ADD_COLUMN, tidb_model::ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE]
+    );
+
+    // The committed prefix is synced without a reload of the domain.
+    let table = durable_table(&stack, &mut tk, "t_pause");
+    assert_eq!(table.columns.len(), 2);
+    assert_eq!(table.storage_class_tier, tidb_model::engine_attribute::STORAGE_CLASS_TIER_STANDARD);
+    assert_eq!(table.comment, "paused");
+    tk.must_query("SELECT c FROM t_pause").check::<&str>([]);
+
+    // ADMIN CANCEL rejects cancelling the committed prefix.
+    let cancelled = tk.must_query(&format!("ADMIN CANCEL DDL JOBS {}", job.id));
+    assert!(cancelled.rows()[0][1].contains("is almost finished, can't be cancelled now"), "{:?}", cancelled.rows());
+    history(&mut tk, &format!("direction, state, schema_version = {}", job.last_schema_version), "t_pause")
+        .check(["TO_IA SUPERSEDED 0", "TO_STANDARD RUNNING 1"]);
+
+    tk.must_exec(&format!("ADMIN RESUME DDL JOBS {}", job.id));
+    tidb_goruntime::testify::eventually(
+        || tk.must_query("SELECT job_id FROM mysql.tidb_ddl_job").rows().is_empty(),
+        Duration::from_secs(60),
+        Duration::from_millis(20),
+    );
+    assert!(tk.get_history_job_by_id(job.id).is_synced());
+    assert_eq!(durable_table(&stack, &mut tk, "t_pause").comment, "paused");
+    tk.must_exec("ADMIN CHECK TABLE t_pause");
+}
+
+/// Go `TestStorageClassMultiSchemaKVDiskFullPausePrefix`'s "discards batch
+/// without pausing when prefix history flush fails".
+#[test]
+fn test_storage_class_multi_schema_discards_batch_when_history_fails() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return; // storage class transition history is NextGen-only
+    }
+    let _config = enable_storage_class();
+    let (stack, _users) = cop_backed_stack();
+    let stack = Arc::new(stack);
+    let mut tk = new_tk(&stack, 3290);
+    tk.must_exec("CREATE TABLE t_pause (id INT PRIMARY KEY)");
+    tk.must_exec("ALTER TABLE t_pause STORAGE_CLASS IA");
+    let (paused_once, _pause) = pause_comment_once();
+    let _failure = tidb_failpoint::enable_for_test(INSERT_ERROR, "1*return(true)");
+
+    // The job's sub-jobs are shared with the running one: read them here.
+    type Retry = (Job, Vec<JobState>, TableInfo, Vec<Vec<String>>);
+    let retry: Arc<Mutex<Option<Retry>>> = Arc::default();
+    let inspect = Mutex::new(new_tk(&stack, 3291));
+    let _step = tidb_failpoint::enable_call_for_test(BEFORE_RUN_ONE_JOB_STEP, {
+        let (retry, stack) = (Arc::clone(&retry), Arc::clone(&stack));
+        move |job| {
+            let job = job.downcast_ref::<Job>().unwrap();
+            let mut retry = retry.lock().unwrap();
+            if job.query != PAUSE_DDL || job.error_count != 1 || retry.is_some() {
+                return;
+            }
+            let mut tk = inspect.lock().unwrap();
+            let table = durable_table(&stack, &mut tk, "t_pause");
+            let history = history(&mut tk, "direction, state", "t_pause").rows().to_vec();
+            let info = job.multi_schema_info.as_ref().unwrap().read();
+            let sub_states = info.sub_jobs.iter_deref().map(|sub| sub.read().state).collect();
+            *retry = Some((job.clone(), sub_states, table, history));
+        }
+    });
+    tk.must_exec(PAUSE_DDL);
+    assert!(paused_once.load(Ordering::SeqCst));
+    let (job, sub_states, table, old_history) = retry.lock().unwrap().take().expect("the failed step is retried");
+    assert_eq!(job.state, JobState::RUNNING);
+    assert_eq!(job.last_schema_version, 0);
+    assert_eq!(sub_states.len(), 3);
+    assert!(sub_states.iter().all(|state| *state != JobState::DONE), "{sub_states:?}");
+    let states: Vec<SchemaState> = table.columns.iter_deref().map(|column| column.read().state).collect();
+    assert_eq!(states, [SchemaState::PUBLIC, SchemaState::WRITE_REORGANIZATION]);
+    assert_eq!(table.storage_class_tier, STORAGE_CLASS_TIER_IA);
+    assert_eq!(table.comment, "");
+    assert_eq!(old_history, [["TO_IA", "RUNNING"]]);
+
+    let table = durable_table(&stack, &mut tk, "t_pause");
+    assert_eq!(table.columns.len(), 2);
+    assert_eq!(table.storage_class_tier, tidb_model::engine_attribute::STORAGE_CLASS_TIER_STANDARD);
+    assert_eq!(table.comment, "paused");
+    tk.must_exec("ADMIN CHECK TABLE t_pause");
+}

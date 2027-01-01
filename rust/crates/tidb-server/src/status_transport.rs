@@ -195,7 +195,11 @@ pub(crate) fn server_tls_config(
     let key_pair = tikv_client::tls::KeyPairFiles::new(security.cert_path().as_ref(), security.key_path().as_ref())
         .map_err(io::Error::other)?;
     let mut config = builder.with_cert_resolver(Arc::new(key_pair));
-    config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // A diagnostic instance serves no gRPC.
+    if !tidb_config_diagnosticmode::enabled() {
+        config.alpn_protocols.push(b"h2".to_vec());
+    }
     Ok(Some(Arc::new(config)))
 }
 
@@ -367,6 +371,18 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// Go `TestDiagnosticHTTP`'s negotiated protocol.
+    #[test]
+    fn a_diagnostic_listener_offers_http1_only() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls");
+        let file = |name: &str| dir.join(name).display().to_string();
+        let security = ClusterSecurity::new(file("ca.crt"), file("server.crt"), file("server.key"), Vec::new());
+        let offered = || super::server_tls_config(&security).unwrap().unwrap().alpn_protocols.clone();
+        assert_eq!(offered(), [b"http/1.1".to_vec(), b"h2".to_vec()]);
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        assert_eq!(offered(), [b"http/1.1".to_vec()]);
     }
 
     #[test]

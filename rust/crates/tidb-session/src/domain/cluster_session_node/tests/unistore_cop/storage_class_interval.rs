@@ -39,17 +39,8 @@ PARTITION BY RANGE COLUMNS (dt) (
 	PARTITION p202312 VALUES LESS THAN ('2023-12-01'),
 	PARTITION pmax VALUES LESS THAN (MAXVALUE))"#;
 
-/// Go `config.RestoreFunc()` with `EnableStorageClass = true`.
-pub(super) struct StorageClassConfig(Box<dyn Fn()>);
-
-impl Drop for StorageClassConfig {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
-pub(super) fn enable_storage_class() -> StorageClassConfig {
-    let restore = StorageClassConfig(Box::new(tidb_config::config_tree::config::restore_func()));
+pub(super) fn enable_storage_class() -> impl Drop {
+    let restore = tidb_goruntime::defer(tidb_config::config_tree::config::restore_func());
     set_enable_storage_class(true);
     restore
 }

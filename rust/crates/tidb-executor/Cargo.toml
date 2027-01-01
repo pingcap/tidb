@@ -19,6 +19,7 @@ test-util = [
 ]
 
 [dependencies]
+tidb-config-diagnosticmode = { path = "../tidb-config-diagnosticmode" }
 tidb-stats-handle-analyze = { path = "../tidb-stats-handle-analyze" }
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-size = { path = "../tidb-size" }

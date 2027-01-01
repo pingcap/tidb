@@ -502,6 +502,13 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         None
     }
 
+    /// Go `GetStore().GetMemCache().UnionGet(.., table_id, snapshot, ..)`:
+    /// this view with its snapshot point reads answered by the store's cache
+    /// of `table_id` first. `None` for a backend that keeps no such cache.
+    fn with_mem_cache(&self, _table_id: i64) -> Option<Box<dyn TableStorage>> {
+        None
+    }
+
     /// Go `driver.NewBufferBatchGetter(memBuffer, &PessimisticLockCacheGetter{..},
     /// snapshot)`: this view with the pessimistic lock cache read between its
     /// MemBuffer and its snapshot. `None` for a backend that takes no locks.

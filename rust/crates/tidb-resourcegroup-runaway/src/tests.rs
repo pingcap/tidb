@@ -69,6 +69,38 @@ fn manager(groups: Arc<FakeGroups>) -> Arc<Manager> {
     )
 }
 
+/// Go `TestRunawayManagerInDiagnosticMode`.
+#[test]
+fn test_runaway_manager_in_diagnostic_mode() {
+    let _normal = tidb_config_diagnosticmode::set_for_test(false);
+    let groups = Arc::new(FakeGroups::default());
+    groups.put("default", Some(rmpb::RunawaySettings::default()));
+    let rm = manager(Arc::clone(&groups));
+    assert!(rm.in_normal_mode);
+    let watching = std::thread::spawn({
+        let rm = Arc::clone(&rm);
+        move || rm.watch_list_start()
+    });
+    // Shutdown depends on the actual startup state, not the current mode.
+    {
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        rm.stop();
+    }
+    watching.join().unwrap();
+
+    let diagnostic = tidb_config_diagnosticmode::set_for_test(true);
+    let asked = groups.1.load(std::sync::atomic::Ordering::SeqCst);
+    let rm = manager(Arc::clone(&groups));
+    assert!(!rm.in_normal_mode);
+    // The disabled checker must not ask the resource controller.
+    assert!(rm.derive_checker("default", "select 1", "sql-digest", "plan-digest", Local::now()).is_none());
+    assert_eq!(groups.1.load(std::sync::atomic::Ordering::SeqCst), asked);
+    drop(diagnostic);
+    // Neither blocks: the watch list never ran.
+    rm.watch_list_start();
+    rm.stop();
+}
+
 fn settings(action: rmpb::RunawayAction, processed_keys: i64) -> rmpb::RunawaySettings {
     rmpb::RunawaySettings {
         rule: Some(rmpb::RunawayRule { exec_elapsed_time_ms: 0, processed_keys, request_unit: 0 }),

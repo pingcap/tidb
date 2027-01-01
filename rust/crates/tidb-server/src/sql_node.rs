@@ -875,14 +875,23 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
 
     /// Go `initTiDBListener`: binds what is configured and not bound yet.
     pub fn init_tidb_listener(&mut self) -> Result<(), SqlNodeError> {
+        let config = &self.config;
+        let socket_only =
+            tidb_config_diagnosticmode::enabled() && config.global_config.security.skip_grant_table;
+        // Port 0 is no TCP listener, but for a test's ephemeral one.
+        let need_tcp_listener =
+            !config.host.is_empty() && (config.port != 0 || (tidb_intest::in_test() && !socket_only));
+        if socket_only && (need_tcp_listener || self.listener.is_some() || config.socket.is_empty()) {
+            return Err(SqlNodeError::Bind(std::io::Error::other(
+                "diagnostic mode with skip-grant-table requires a Unix socket and no MySQL TCP listener",
+            )));
+        }
         if self.listener.is_some() || self.socket.is_some() {
             return Ok(());
         }
-        let config = &self.config;
         // Go's listener blocks in `Accept`; shutdown and a panicked serving
         // thread wake it (`AcceptWaker`).
-        // Go `initTiDBListener`: an empty `host` is no TCP listener.
-        let listener = if !config.host.is_empty() {
+        let listener = if need_tcp_listener {
             crate::net_listen::listen_tcp(&config.host, config.port, config.global_config.enable_tcp4_only).map(Some)
         } else if config.socket.is_empty() {
             Err(std::io::Error::other(
@@ -1797,6 +1806,37 @@ mod tests {
         drop(client);
         shutdown.shutdown();
         server.join().unwrap().unwrap();
+    }
+
+    /// Go `TestInitTiDBListenerIsIdempotent`'s "diagnostic skip grant".
+    #[cfg(unix)]
+    #[test]
+    fn a_diagnostic_node_without_grants_serves_its_socket_only() {
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        let bind = |port: u16, socket: &str| {
+            let mut config = test_config();
+            config.global_config.security.skip_grant_table = true;
+            config.port = port;
+            config.socket = socket.to_owned();
+            let users = ConfiguredUserStore::parse(
+                "root\t127.0.0.1\tmysql_native_password\t*0000000000000000000000000000000000000000\n",
+            );
+            ConcurrentSqlNode::bind(&config, Arc::new(UnusedFactory), Arc::new(users.unwrap()))
+        };
+        let path = format!("/tmp/tidb-diagnostic-{}.sock", std::process::id());
+        let mut node = bind(0, &path).unwrap();
+        assert!(node.listener.is_none() && node.socket.is_some());
+        node.init_tidb_listener().unwrap();
+        assert!(node.listener.is_none() && node.socket.is_some());
+
+        let refused = |error: SqlNodeError| {
+            assert!(error.to_string().contains("requires a Unix socket and no MySQL TCP listener"), "{error}");
+        };
+        node.listener = Some(std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        refused(node.init_tidb_listener().unwrap_err());
+        drop(node);
+        refused(bind(4000, &path).err().unwrap());
+        refused(bind(0, "").err().unwrap());
     }
 
     /// Go `proxyprotocol.NewLazyListener`: a PROXY header names the client the

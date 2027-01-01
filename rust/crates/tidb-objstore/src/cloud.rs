@@ -18,7 +18,7 @@ use std::time::Duration;
 use tidb_gocontext::Context;
 use tidb_proto::backup::{AzureBlobStorage, Gcs, S3};
 
-use crate::error::{berrors, check_ctx, Error, ErrorKind, Result};
+use crate::error::{berrors, Error, ErrorKind, Result};
 use crate::gopath;
 use crate::objectio::{BufferedWriter, Reader, Writer};
 use crate::s3_transport::{is_protected, protect_key};
@@ -294,7 +294,7 @@ impl Storage for CloudStorage {
             .collect();
         keys.sort();
         for (key, size) in keys {
-            check_ctx(ctx)?;
+            ctx.check()?;
             let trimmed = key.strip_prefix(&trim).unwrap_or(&key);
             let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
             if matches!(self.flavor, Flavor::S3 | Flavor::Ks3) && size <= 0 && trimmed.ends_with('/') {
@@ -377,7 +377,7 @@ impl Storage for CloudStorage {
             return Err(Error::other("KS3 backend does not support PresignFile"));
         }
         if let CloudClient::Oss(client) = &self.client {
-            check_ctx(ctx)?;
+            ctx.check()?;
             return client.presign_object(&self.key(file_name), expire);
         }
         run(ctx, self.op.presign_read(&self.op_key(file_name), expire)).map(|req| req.uri().to_string())
@@ -476,11 +476,11 @@ impl storeapi::Copier for CloudStorage {
                 (CloudClient::Azure(_), _) => Err(Error::other("an Azure storage's source is not Azure")),
             }
         };
-        check_ctx(ctx)?;
+        ctx.check()?;
         RUNTIME.go_block_on(async {
             tokio::select! {
                 result = copy => result,
-                () = async { while check_ctx(ctx).is_ok() { tokio::time::sleep(Duration::from_millis(20)).await } } => check_ctx(ctx),
+                () = async { while ctx.check().is_ok() { tokio::time::sleep(Duration::from_millis(20)).await } } => ctx.check().map_err(Into::into),
             }
         })
     }
@@ -759,7 +759,7 @@ pub fn new_s3_storage(ctx: &Context, backend: &mut S3, opts: &Options) -> Result
         let message = if ks3 { "invalid KS3 endpoint URL" } else { "invalid S3 endpoint URL" };
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, message));
     }
-    check_ctx(ctx)?;
+    ctx.check()?;
     if s3.bucket.is_empty() {
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "bucket name is empty"));
     }
@@ -892,7 +892,7 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
     if tidb_go_url::parse(&gcs.endpoint).is_err() {
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "invalid GCS endpoint URL"));
     }
-    check_ctx(ctx)?;
+    ctx.check()?;
     let mut builder = opendal::services::Gcs::default().bucket(&gcs.bucket);
     if !gcs.endpoint.is_empty() {
         builder = builder.endpoint(&gcs.endpoint);
@@ -945,7 +945,7 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
 /// principal, `AZURE_STORAGE_KEY`, else `DefaultAzureCredential`), the
 /// container's `GetProperties`, and the access tier and encryption checks.
 pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Options) -> Result<CloudStorage> {
-    check_ctx(ctx)?;
+    ctx.check()?;
     if az.bucket.is_empty() {
         return Err(Error::other("bucket(container) cannot be empty to access azure blob storage"));
     }

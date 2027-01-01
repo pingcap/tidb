@@ -88,6 +88,10 @@ impl<S: Storage> Storage for InjectedStore<S> {
         self.storage.get_min_safe_ts(txn_scope)
     }
 
+    fn get_mem_cache(&self) -> Option<&std::sync::Arc<crate::CacheDb>> {
+        self.storage.get_mem_cache()
+    }
+
     fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
         self.storage.get_lock_waits()
     }

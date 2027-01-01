@@ -282,6 +282,7 @@ pub struct ReloadedCatalogAt {
 /// between holds a schema the validator already calls old, and its DDL
 /// answers 8028.
 pub fn note_reload(
+    store: &dyn Storage,
     cache: &crate::catalog_watch::InfoCache,
     validator: &tidb_infoschema_isvalidator::SchemaValidator,
     current_version: i64,
@@ -314,7 +315,7 @@ pub fn note_reload(
             let version = catalog.schema_meta_version();
             cache.upsert(catalog);
             validator.update(lease_grant_ts, previous_version, version, Some(&changes));
-            cache.post_reload(previous_version, version, &changes);
+            cache.post_reload(store, previous_version, version, &changes);
             crate::catalog_watch::CatalogReloadPass::Diffs(version)
         }
         ReloadedCatalog::Full { catalog, reason } => {
@@ -425,6 +426,7 @@ mod tests {
             seen.lock().unwrap().push((schema.schema_meta_version(), format!("{answer:?}")));
         }));
         let pass = note_reload(
+            &FlashbackStore,
             &cache,
             &validator,
             1,

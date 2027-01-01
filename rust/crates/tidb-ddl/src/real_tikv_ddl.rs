@@ -1141,6 +1141,20 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     schema_state.delivered_job = job_w.clone();
     wait_previous_version_synced(opener, schema_state, &job.read(), schema_sync)?;
 
+    // Wait for any in-flight affinity reconciliation round on this owner before
+    // executing DDLs that can claim or reuse leftover PD affinity groups without
+    // first bumping schema version (FLASHBACK CLUSTER StateDeleteOnly validation
+    // and ALTER TABLE ... AFFINITY).
+    let may_reuse_affinity_groups = {
+        let job = job.read();
+        (job.type_ == tidb_model::ActionType::ACTION_FLASHBACK_CLUSTER
+            && job.schema_state == tidb_model::SchemaState::DELETE_ONLY)
+            || job.type_ == tidb_model::ActionType::ACTION_ALTER_TABLE_AFFINITY
+    };
+    if may_reuse_affinity_groups {
+        backfiller.wait_affinity_reconcile_idle().map_err(ClusterDdlError::NotCommitted)?;
+    }
+
     // Go runs a reorganization inside the step that waits for it, so the step
     // starts before it.
     schema_state.step_started = std::time::Instant::now();
@@ -1289,7 +1303,7 @@ where
         return Ok(());
     }
     let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_DDL);
-    let ended = || ctx.err().map_or(Ok(()), |error| Err(ClusterDdlError::from(error)));
+    let ended = || ctx.check().map_err(ClusterDdlError::from);
     ended()?;
     let systable = |error: tidb_ddl_systable::SystemTableManagerError| {
         ClusterDdlError::from(tidb_ddl_jobsubmit::JobSubmitError::Encode(error.to_string()))

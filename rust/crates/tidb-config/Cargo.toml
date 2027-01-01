@@ -13,6 +13,7 @@ autotests = false
 nextgen = ["tidb-config-kerneltype/nextgen"]
 
 [dependencies]
+tidb-config-diagnosticmode = { path = "../tidb-config-diagnosticmode" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }

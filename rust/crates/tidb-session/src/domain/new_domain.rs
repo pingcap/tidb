@@ -102,12 +102,12 @@ pub struct StartedDomain<S: StoreClient> {
 /// The loops of Go `Domain.Start` that own a thread here, stopped in
 /// declaration order.
 pub struct DomainWorkers {
-    _replica_read_checker: crate::domain::cluster_topology::ReplicaReadChecker,
+    replica_read_checker: Option<crate::domain::cluster_topology::ReplicaReadChecker>,
     /// Go `Domain.initLogBackup`'s advancer, which the server installs.
     pub log_backup_advancer: Option<Box<dyn std::any::Any + Send + Sync>>,
     /// Go `PollTiFlashRoutine`.
-    _tiflash_replica_poll: tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller,
-    _global_config_keeper: crate::domain::global_config_sync::GlobalConfigKeeper,
+    tiflash_replica_poll: Option<tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller>,
+    global_config_keeper: crate::domain::global_config_sync::GlobalConfigKeeper,
     /// Go `loadSchemaInLoop`.
     pub reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
 }
@@ -117,9 +117,9 @@ pub struct DomainWorkers {
 /// the server info is gone.
 pub struct DomainLeases {
     _server_id_keeper: Option<tidb_domain::server_id::ServerIdKeeper>,
-    _server_info_runner: SyncerRunner,
+    server_info_runner: SyncerRunner,
     /// Go `mdlCheckLoop` over the schema-version syncer.
-    _schema_sync_ack: tidb_ddl::schema_sync::SchemaSyncAck,
+    schema_sync_ack: tidb_ddl::schema_sync::SchemaSyncAck,
 }
 
 /// The resource-groups controller, stopped before its store closes (Go
@@ -300,7 +300,6 @@ struct InitializedDomain<S: StoreClient> {
     server_id: Arc<dyn Fn() -> u64 + Send + Sync>,
     server_info: Arc<Syncer>,
     server_info_runner: SyncerRunner,
-    cluster_topology: Arc<tidb_domain::cluster_topology::ClusterTopology>,
     global_config_keeper: crate::domain::global_config_sync::GlobalConfigKeeper,
     resource_groups: ResourceGroups<S>,
 }
@@ -318,11 +317,26 @@ pub fn new_domain<S>(
 where
     S: StoreClient + ResourceGroupProvider + 'static,
 {
-    start(options, init(options)?, start_mode)
+    let (domain, cluster_topology) = init(options)?;
+    start(options, start_diagnostic(domain)?, cluster_topology, start_mode)
 }
 
+/// Go `NewDomain`, `Domain.Init` and `Domain.StartDiagnostic`.
+///
+/// # Errors
+///
+/// [`new_domain`]'s.
+pub fn new_diagnostic_domain<S>(options: &DomainOptions<'_, S>) -> Result<StartedDomain<S>, RunConfiguredNodeError>
+where
+    S: StoreClient + ResourceGroupProvider + 'static,
+{
+    start_diagnostic(init(options)?.0)
+}
+
+type Initialized<S> = (InitializedDomain<S>, Arc<tidb_domain::cluster_topology::ClusterTopology>);
+
 /// Go `NewDomain` and `Domain.Init`.
-fn init<S>(options: &DomainOptions<'_, S>) -> Result<InitializedDomain<S>, RunConfiguredNodeError>
+fn init<S>(options: &DomainOptions<'_, S>) -> Result<Initialized<S>, RunConfiguredNodeError>
 where
     S: StoreClient + ResourceGroupProvider + 'static,
 {
@@ -370,7 +384,7 @@ where
     let id = server_info.get_local_server_info().static_info.id.clone();
     // Serving without the first publication would hide the node, and its GC
     // protection, from the cluster.
-    let server_info_runner = SyncerRunner::start(Arc::clone(&server_info)).map_err(engine_error)?;
+    let server_info_runner = SyncerRunner::init(Arc::clone(&server_info)).map_err(engine_error)?;
     // After fetching the server ID.
     let resource_groups = ResourceGroups {
         controller: crate::domain::resource_groups_controller::init_resource_groups_controller(
@@ -385,8 +399,7 @@ where
         Some(Arc::clone(&options.discovery)),
     ));
     let global_config_keeper =
-        crate::domain::global_config_sync::GlobalConfigKeeper::start(options.global_config_pd.clone())
-            .map_err(engine_error)?;
+        crate::domain::global_config_sync::GlobalConfigKeeper::new(options.global_config_pd.clone());
 
     // The schema-version syncer -- etcd's, or Go's `NewMemSyncer` -- and the
     // MDL check that acknowledges a job once no transaction here holds its
@@ -483,8 +496,14 @@ where
             .map_err(engine_error)?,
     ))
     .bind(&factory);
+    crate::domain::resource_groups_controller::new_runaway_manager(
+        &factory,
+        &resource_groups.store,
+        &resource_groups.controller,
+    );
+    crate::domain::real_tikv_node::new_privilege_handle(options.users, factory.advanced_sys_session_pool());
 
-    Ok(InitializedDomain {
+    let domain = InitializedDomain {
         factory,
         ddl: cluster_ddl,
         ddl_session_pool,
@@ -496,18 +515,15 @@ where
         server_id,
         server_info,
         server_info_runner,
-        cluster_topology,
         global_config_keeper,
         resource_groups,
-    })
+    };
+    Ok((domain, cluster_topology))
 }
 
-/// Go `Domain.Start(startMode)`.
-fn start<S>(
-    options: &DomainOptions<'_, S>,
-    domain: InitializedDomain<S>,
-    start_mode: tidb_ddl::StartMode,
-) -> Result<StartedDomain<S>, RunConfiguredNodeError>
+/// Go `Domain.StartDiagnostic`: query services without DDL execution or
+/// system-table maintenance. The server-ID lease stays active.
+fn start_diagnostic<S>(domain: InitializedDomain<S>) -> Result<StartedDomain<S>, RunConfiguredNodeError>
 where
     S: StoreClient + ResourceGroupProvider + 'static,
 {
@@ -522,8 +538,7 @@ where
         server_identity,
         server_id,
         server_info,
-        mut server_info_runner,
-        cluster_topology,
+        server_info_runner,
         global_config_keeper,
         resource_groups,
     } = domain;
@@ -531,18 +546,9 @@ where
         .map(|identity| tidb_domain::server_id::ServerIdKeeper::start(identity, server_info, Default::default()))
         .transpose()
         .map_err(engine_error)?;
-    // The pool's sessions are the node's: the DDL that uses them starts once
-    // the pool is bound.
+    // The pool's sessions are the node's: what uses them starts once the
+    // pool is bound.
     ddl_session_pool.bind(&factory);
-    if !options.support_delete_range {
-        ddl.new_del_range_manager().map_err(engine_error)?;
-    }
-    ddl.start(start_mode, options.config.run_ddl).map_err(engine_error)?;
-    let tiflash_replica_poll = tidb_ddl::tiflash_replica_manager::TiFlashPoller::new(
-        Arc::clone(&factory.catalog),
-        Arc::clone(&ddl) as _,
-    )
-    .spawn();
     let schema_sync_ack = schema_sync_ack
         .start(
             Arc::clone(&factory.catalog),
@@ -555,25 +561,12 @@ where
             tidb_ddl::schema_sync::mdl_check_look_duration(),
         )
         .map_err(|error| engine_error(format!("start the MDL check loop failed: {error}")))?;
-    server_info_runner
-        .start_min_start_ts_reporter(report_min_start_ts(options, &factory))
-        .map_err(engine_error)?;
-    crate::domain::resource_groups_controller::start_runaway_manager(
-        &factory,
-        &resource_groups.store,
-        &resource_groups.controller,
-    );
-    factory.start_ru_stats_writer(Arc::clone(&options.resource_group_provider));
-    let replica_read_checker =
-        crate::domain::cluster_topology::ReplicaReadChecker::start(cluster_topology, options.users.global_vars())
-            .map_err(engine_error)?;
-    crate::domain::real_tikv_node::new_privilege_handle(options.users, factory.advanced_sys_session_pool());
     Ok(StartedDomain {
         workers: DomainWorkers {
-            _replica_read_checker: replica_read_checker,
+            replica_read_checker: None,
             log_backup_advancer: None,
-            _tiflash_replica_poll: tiflash_replica_poll,
-            _global_config_keeper: global_config_keeper,
+            tiflash_replica_poll: None,
+            global_config_keeper,
             reloader,
         },
         factory,
@@ -584,10 +577,46 @@ where
         resource_groups,
         leases: DomainLeases {
             _server_id_keeper: server_id_keeper,
-            _server_info_runner: server_info_runner,
-            _schema_sync_ack: schema_sync_ack,
+            server_info_runner,
+            schema_sync_ack,
         },
     })
+}
+
+/// The rest of Go `Domain.Start(startMode)`: what a diagnostic domain goes
+/// without.
+fn start<S>(
+    options: &DomainOptions<'_, S>,
+    mut domain: StartedDomain<S>,
+    cluster_topology: Arc<tidb_domain::cluster_topology::ClusterTopology>,
+    start_mode: tidb_ddl::StartMode,
+) -> Result<StartedDomain<S>, RunConfiguredNodeError>
+where
+    S: StoreClient + ResourceGroupProvider + 'static,
+{
+    let StartedDomain { workers, factory, ddl, leases, .. } = &mut domain;
+    if !options.support_delete_range {
+        ddl.new_del_range_manager().map_err(engine_error)?;
+    }
+    leases.schema_sync_ack.start_job_schema_ver_loop().map_err(engine_error)?;
+    ddl.start(start_mode, options.config.run_ddl).map_err(engine_error)?;
+    workers.tiflash_replica_poll = Some(
+        tidb_ddl::tiflash_replica_manager::TiFlashPoller::new(Arc::clone(&factory.catalog), Arc::clone(ddl) as _)
+            .spawn(),
+    );
+    leases.server_info_runner.start_loops().map_err(engine_error)?;
+    leases
+        .server_info_runner
+        .start_min_start_ts_reporter(report_min_start_ts(options, factory))
+        .map_err(engine_error)?;
+    workers.global_config_keeper.start().map_err(engine_error)?;
+    factory.start_runaway_loops();
+    factory.start_ru_stats_writer(Arc::clone(&options.resource_group_provider));
+    workers.replica_read_checker = Some(
+        crate::domain::cluster_topology::ReplicaReadChecker::start(cluster_topology, options.users.global_vars())
+            .map_err(engine_error)?,
+    );
+    Ok(domain)
 }
 
 /// The loops [`bootstrap_session_impl`] starts, stopped in declaration
@@ -604,10 +633,116 @@ pub struct SessionLoops {
     pub sysvar_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
     /// Go `loadStatsWorker`.
     pub stats_reloader: tidb_infoschema_issyncer::reload_signal::ReloadLoop,
-    /// Go `globalBindHandleWorkerLoop`.
-    _global_bind_handle_worker_loop: Option<tidb_domain_core::domain::DomainLoop>,
+    /// Go `globalBindHandleWorkerLoop`, or a diagnostic domain's
+    /// `loadBindingLoop`.
+    _binding_loop: Option<tidb_domain_core::domain::DomainLoop>,
     /// Go `asyncLoadHistogram`.
     pub async_stats_loader: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoader,
+}
+
+/// A cache's reload loop and the etcd watch that nudges it.
+type WatchedLoop<L> = (L, Option<tidb_pd_client::EtcdWatcher>);
+
+/// Go `LoadPrivilegeLoop` and `LoadSysVarCacheLoop` with their etcd watches.
+#[allow(clippy::type_complexity)]
+fn load_privileges_and_sysvars<S>(
+    options: &DomainOptions<'_, S>,
+    domain: &StartedDomain<S>,
+) -> Result<
+    (
+        WatchedLoop<
+            Option<
+                tidb_infoschema_issyncer::reload_signal::ReloadLoop<
+                    tidb_domain_core::cluster_privileges::PrivilegeEvent,
+                >,
+            >,
+        >,
+        WatchedLoop<tidb_infoschema_issyncer::reload_signal::ReloadLoop>,
+    ),
+    RunConfiguredNodeError,
+>
+where
+    S: StoreClient + 'static,
+{
+    use crate::domain::real_tikv_node;
+    let DomainOptions { config, users, etcd, .. } = options;
+    let factory = &domain.factory;
+    let privilege_reloader = real_tikv_node::load_privilege_loop(config, users, factory)?;
+    let privilege_watcher = real_tikv_node::spawn_privilege_watch(
+        etcd.as_deref(),
+        privilege_reloader.as_ref(),
+        Arc::clone(&domain.server_id),
+    );
+    // Each rebuild reads `mysql.global_variables` through the domain's
+    // sessions; the first runs before this returns.
+    let sysvar_reloader = tidb_domain_core::sysvar_cache::load_sys_var_cache_loop(
+        users.global_vars(),
+        factory.advanced_sys_session_pool(),
+        real_tikv_node::sysvar_reload_interval(config.schema_lease),
+    )
+    .map_err(engine_error)?;
+    let sysvar_watcher = real_tikv_node::spawn_sysvar_watch(etcd.as_deref(), Some(&sysvar_reloader));
+    Ok(((privilege_reloader, privilege_watcher), (sysvar_reloader, sysvar_watcher)))
+}
+
+/// Go `bootstrapSessionImplDiagnostic` up to its domain: the metadata, the
+/// system time zone and the collation mode of a store that another node
+/// bootstrapped at version `ver`.
+///
+/// # Errors
+///
+/// The store could not be read, or is not bootstrapped.
+pub fn load_bootstrapped_store<S: StoreClient>(
+    opener: &TikvStorage<S>,
+    ver: i64,
+) -> Result<(), RunConfiguredNodeError> {
+    tidb_logutil::bg_logger().info(
+        "initialize diagnostic session without bootstrap or upgrade",
+        &[tidb_log::Field::int("version", ver)],
+    );
+    crate::mysql_bootstrap::init_tidb_schema_cache_size(opener).map_err(engine_error)?;
+    crate::upgrade_run::init_mdl_variable(opener, crate::upgrade_run::MdlInitPolicy::EnableOnNull)
+        .map_err(engine_error)?;
+    crate::domain::real_tikv_node::init_global_var_from_system_db(opener)
+}
+
+/// Go `bootstrapSessionImplDiagnostic` on its domain, whose allowlist is kept
+/// apart from the normal bootstrap's so that a new step there does not run in
+/// diagnostic mode. It must not write a system table or run a startup hook.
+///
+/// # Errors
+///
+/// A loop did not start, or a blacklist did not load.
+pub fn bootstrap_session_impl_diagnostic<S>(
+    options: &DomainOptions<'_, S>,
+    domain: &StartedDomain<S>,
+) -> Result<SessionLoops, RunConfiguredNodeError>
+where
+    S: StoreClient + 'static,
+{
+    let factory = &domain.factory;
+    let (privilege, sysvar) = load_privileges_and_sysvars(options, domain)?;
+    let binding_loop = factory.load_binding_loop().map_err(engine_error)?;
+    crate::domain::cluster_session_node::load_pushdown_blacklists(factory).map_err(engine_error)?;
+    // Go `LoadStatsDiagnostic`: only readers.
+    let (stats_reloader, async_stats_loader) = crate::domain::real_tikv_node::spawn_node_stats(
+        Arc::clone(factory.stats_handle().cache()),
+        Arc::clone(&factory.catalog),
+        options.config.stats_lease,
+        factory.advanced_sys_session_pool(),
+    )
+    .map_err(engine_error)?;
+    factory.attach_login_storage(options.users);
+    Ok(SessionLoops {
+        stats_maintenance: None,
+        _privilege_watcher: privilege.1,
+        _privilege_reloader: privilege.0,
+        _sysvar_watcher: sysvar.1,
+        sysvar_reloader: sysvar.0,
+        stats_reloader,
+        _binding_loop: binding_loop,
+        async_stats_loader,
+    })
 }
 
 /// Go `bootstrapSessionImpl` on the started serving domain, up to the loops a
@@ -627,21 +762,7 @@ where
     let DomainOptions { config, users, etcd, .. } = options;
     let factory = &domain.factory;
     crate::domain::cluster_session_node::install_auto_analyze_dispatcher(factory);
-    let privilege_reloader = real_tikv_node::load_privilege_loop(config, users, factory)?;
-    let privilege_watcher = real_tikv_node::spawn_privilege_watch(
-        etcd.as_deref(),
-        privilege_reloader.as_ref(),
-        Arc::clone(&domain.server_id),
-    );
-    // Each rebuild reads `mysql.global_variables` through the domain's
-    // sessions; the first runs before this returns.
-    let sysvar_reloader = tidb_domain_core::sysvar_cache::load_sys_var_cache_loop(
-        users.global_vars(),
-        factory.advanced_sys_session_pool(),
-        real_tikv_node::sysvar_reload_interval(config.schema_lease),
-    )
-    .map_err(engine_error)?;
-    let sysvar_watcher = real_tikv_node::spawn_sysvar_watch(etcd.as_deref(), Some(&sysvar_reloader));
+    let (privilege, sysvar) = load_privileges_and_sysvars(options, domain)?;
     // After the sysvar cache, which sizes the binding cache
     // (`tidb_mem_quota_binding_cache`).
     let global_bind_handle_worker_loop = factory
@@ -694,12 +815,12 @@ where
     );
     Ok(SessionLoops {
         stats_maintenance,
-        _privilege_watcher: privilege_watcher,
-        _privilege_reloader: privilege_reloader,
-        _sysvar_watcher: sysvar_watcher,
-        sysvar_reloader,
+        _privilege_watcher: privilege.1,
+        _privilege_reloader: privilege.0,
+        _sysvar_watcher: sysvar.1,
+        sysvar_reloader: sysvar.0,
         stats_reloader,
-        _global_bind_handle_worker_loop: global_bind_handle_worker_loop,
+        _binding_loop: global_bind_handle_worker_loop,
         async_stats_loader,
     })
 }

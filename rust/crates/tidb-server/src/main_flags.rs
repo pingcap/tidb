@@ -48,6 +48,8 @@ pub struct MainFlags {
     pub config_path: Option<String>,
     pub config_check: bool,
     pub config_strict: bool,
+    /// `-diagnostic-mode` (`nmDiagnosticMode`), for `diagnosticmode.Initialize`.
+    pub diagnostic_mode: bool,
     // Base (`main.go:248-269`)
     pub store: Option<String>,
     pub store_path: Option<String>,
@@ -176,6 +178,7 @@ impl MainFlags {
                 "config" => flags.config_path = Some(take()?),
                 "config-check" => flags.config_check = boolean(&inline)?,
                 "config-strict" => flags.config_strict = boolean(&inline)?,
+                "diagnostic-mode" => flags.diagnostic_mode = boolean(&inline)?,
                 "store" => flags.store = Some(take()?),
                 "path" => flags.store_path = Some(take()?),
                 "host" => flags.host = Some(take()?),
@@ -550,6 +553,17 @@ mod tests {
         let mut cfg = Config::default();
         override_config(&mut cfg, &host).unwrap();
         assert_eq!(cfg.advertise_address, "127.0.0.1");
+    }
+
+    /// Go `TestDiagnosticModeFlag`.
+    #[test]
+    fn test_diagnostic_mode_flag() {
+        for (arguments, expected) in
+            [(&[][..], false), (&["--diagnostic-mode"][..], true), (&["--diagnostic-mode=false"][..], false)]
+        {
+            let arguments: Vec<String> = arguments.iter().map(|argument| (*argument).to_owned()).collect();
+            assert_eq!(MainFlags::parse(&arguments).unwrap().diagnostic_mode, expected, "{arguments:?}");
+        }
     }
 
     #[test]

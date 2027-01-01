@@ -16,10 +16,8 @@
 //! slow-query SQL that `tidb_redact_log` hid from the slow log, read back
 //! into `SLOW_QUERY.In_memory_original_query`.
 //!
-//! Go's `diagnosticmode` checks are absent: this node has no diagnostic
-//! mode, so `diagnosticmode.Enabled()` is always false here. Go's lookup
-//! takes the statement's `context.Context`; the slow-log reader has none,
-//! so a lookup waits for the worker's answer.
+//! Go's lookup takes the statement's `context.Context`; the slow-log reader
+//! has none, so a lookup waits for the worker's answer.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,7 +188,7 @@ impl SlowQueryCache {
     }
 
     fn start(&self) {
-        if self.check_running() {
+        if tidb_config_diagnosticmode::enabled() || self.check_running() {
             return;
         }
         let (stop_tx, stop_rx) = bounded::<()>(0);
@@ -223,7 +221,7 @@ impl SlowQueryCache {
     }
 
     fn put_into_cache(&self, key: SlowQueryKey, sql: String) {
-        if sql.is_empty() || !self.check_running() {
+        if sql.is_empty() || tidb_config_diagnosticmode::enabled() || !self.check_running() {
             return;
         }
         self.try_to_cache(SlowQueryCacheWriteTask { key, sql });
@@ -242,7 +240,7 @@ impl SlowQueryCache {
     /// Go `getUnredactedQueries`: one value per key from the worker, or
     /// `None` without a worker (Go's nil result).
     fn get_unredacted_queries(&self, keys: Vec<SlowQueryKey>) -> Option<Vec<String>> {
-        if keys.is_empty() || !self.check_running() {
+        if keys.is_empty() || tidb_config_diagnosticmode::enabled() || !self.check_running() {
             return None;
         }
         let len = keys.len();
@@ -450,9 +448,30 @@ pub(crate) fn update_slow_query_key(key: &mut SlowQueryKey, field: &str, value: 
 mod tests {
     use super::*;
 
-    // Go's `TestSlowQueryCacheDiagnosticModeDoesNotStartOrEnqueue` and
-    // `TestSlowQueryCacheLookupRespectsContext` have no counterpart: this
-    // node has no diagnostic mode, and the lookup takes no context.
+    // Go's `TestSlowQueryCacheLookupRespectsContext` has no counterpart: the
+    // lookup takes no context.
+
+    /// Go `TestSlowQueryCacheDiagnosticModeDoesNotStartOrEnqueue`.
+    #[test]
+    fn test_slow_query_cache_diagnostic_mode_does_not_start_or_enqueue() {
+        let normal = new_slow_query_cache();
+        let _normal = start_slow_query_cache_for_test(&normal);
+        assert!(normal.check_running());
+
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        let cache = new_slow_query_cache();
+        cache.start();
+        assert!(!cache.check_running());
+
+        let key = slow_query_key_of(1, 1.0, "diag");
+        cache.put_into_cache(key.clone(), "select 1;".to_owned());
+        assert!(!cache.check_running());
+        assert!(cache.write_rx.is_empty());
+
+        assert_eq!(cache.get_unredacted_queries(vec![key]), None);
+        assert!(!cache.check_running());
+        assert!(cache.read_rx.is_empty());
+    }
 
     fn handle_write(cache: &SlowQueryCache, key: &SlowQueryKey, sql: &str) {
         cache.lock().handle_write(SlowQueryCacheWriteTask { key: key.clone(), sql: sql.to_owned() });

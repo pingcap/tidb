@@ -583,7 +583,7 @@ impl AutoIdServiceBackoff {
 
 /// Go `ctx.Err()` as the service's error.
 fn stopped(call: &AutoIdCall) -> Result<(), AutoIdServiceError> {
-    call.cancellation().err().map_or(Ok(()), |error| Err(AutoIdServiceError::Context(error)))
+    call.cancellation().check().map_err(AutoIdServiceError::Context)
 }
 
 impl<C: AutoIdServiceRpc + ?Sized> std::fmt::Debug for SinglePointAlloc<C> {

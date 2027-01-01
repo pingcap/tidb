@@ -436,10 +436,19 @@ pub fn unistore_cluster_session_stack_from(
     // production boot's own order.
     // Go `runInBootstrapSession` in bootstrap mode: the store is fresh every
     // boot, or an image of one taken after its `finishBootstrap`.
-    crate::domain::real_tikv_node::init_startup_variables_from_cluster(
-        &opener,
-        tidb_ddl::StartMode::Bootstrap,
-    )?;
+    //
+    // Diagnostic mode opens a store that is already bootstrapped: an image.
+    let diagnostic = image.is_some() && tidb_config_diagnosticmode::enabled();
+    if diagnostic {
+        let ver = crate::upgrade_run::must_get_store_bootstrap_version(&opener)
+            .map_err(|error| engine(MysqlError::unknown(error)))?;
+        crate::domain::new_domain::load_bootstrapped_store(&opener, ver)?;
+    } else {
+        crate::domain::real_tikv_node::init_startup_variables_from_cluster(
+            &opener,
+            tidb_ddl::StartMode::Bootstrap,
+        )?;
+    }
 
     // Go `autoid.MockForTest`: a store without a cluster serves the AutoID
     // service itself, which `AUTO_ID_CACHE 1` tables allocate from and DDL
@@ -467,8 +476,15 @@ pub fn unistore_cluster_session_stack_from(
         spill_storage,
         memory_arbitrator,
     };
-    let domain = crate::domain::new_domain::new_domain(&options, tidb_ddl::StartMode::Normal)?;
-    let loops = crate::domain::new_domain::bootstrap_session_impl(&options, &domain)?;
+    let (domain, loops) = if diagnostic {
+        let domain = crate::domain::new_domain::new_diagnostic_domain(&options)?;
+        let loops = crate::domain::new_domain::bootstrap_session_impl_diagnostic(&options, &domain)?;
+        (domain, loops)
+    } else {
+        let domain = crate::domain::new_domain::new_domain(&options, tidb_ddl::StartMode::Normal)?;
+        let loops = crate::domain::new_domain::bootstrap_session_impl(&options, &domain)?;
+        (domain, loops)
+    };
     let set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync> = {
         let ddl = Arc::clone(&domain.ddl);
         Arc::new(move |enable| if enable { ddl.enable_tiflash_poll() } else { ddl.disable_tiflash_poll() })

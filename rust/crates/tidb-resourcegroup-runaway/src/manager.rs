@@ -140,6 +140,9 @@ pub struct Manager {
     /// one step, since the record also goes to the system table.
     query_lock: Mutex<()>,
     watch_list: Arc<Cache<QuarantineRecord>>,
+    /// Go `inNormalMode`: false when the manager was made in diagnostic mode,
+    /// which starts no watch list; stopping one that never ran would block.
+    pub(crate) in_normal_mode: bool,
     active_group: Arc<ActiveGroups>,
 
     /// Go `ResourceGroupCtl`.
@@ -225,6 +228,7 @@ impl Manager {
             exit,
             query_lock: Mutex::new(()),
             watch_list,
+            in_normal_mode: !tidb_config_diagnosticmode::enabled(),
             active_group,
             resource_group_ctl,
             server_id: server_addr.to_owned(),
@@ -239,7 +243,9 @@ impl Manager {
     /// Go `go watchList.Start()`: deletes expired watch items until
     /// [`Self::stop`].
     pub fn watch_list_start(&self) {
-        self.watch_list.start();
+        if self.in_normal_mode {
+            self.watch_list.start();
+        }
     }
 
     /// Waits up to `timeout` on the exit channel; whether it closed.
@@ -533,7 +539,9 @@ impl Manager {
 
     /// Go `Stop`: stops the watch list's cleaner.
     pub fn stop(&self) {
-        self.watch_list.stop();
+        if self.in_normal_mode {
+            self.watch_list.stop();
+        }
         self.channels.lock().exit = true;
         self.channels.readable.notify_all();
         self.channels.writable.notify_all();
@@ -662,6 +670,11 @@ impl Manager {
         write: bool,
         start_time: impl FnOnce() -> DateTime<Local>,
     ) -> Option<Checker> {
+        // Diagnostic queries enforce no runaway rules and produce no records
+        // for the flush loop, which does not run.
+        if tidb_config_diagnosticmode::enabled() {
+            return None;
+        }
         let runaway_settings = match self.resource_group_ctl.runaway_settings(resource_group_name) {
             Ok(Some(settings)) => settings,
             Ok(None) => {

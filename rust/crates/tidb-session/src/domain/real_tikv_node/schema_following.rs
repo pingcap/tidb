@@ -135,7 +135,12 @@ pub fn spawn_node_stats(
     stats_lease: tidb_domain_core::node_config::StatsLease,
     session_pool: Arc<tidb_domain_core::sys_session::DomainSysSessionPool>,
 ) -> Result<(ReloadLoop, AsyncStatsLoader), ReloadError> {
-    let Some(reload_interval) = stats_lease.reload_interval() else {
+    // Go `LoadStatsDiagnostic` calls `startStatsLoading` whatever the lease:
+    // a negative one still gets the initial load.
+    let initial_load_only = stats_lease.reload_interval().is_none() && tidb_config_diagnosticmode::enabled();
+    let Some(reload_interval) =
+        stats_lease.reload_interval().or(initial_load_only.then_some(Duration::from_secs(60 * 60)))
+    else {
         let loader = AsyncStatsLoader::disabled();
         // Nothing loads the statistics, so nothing waits for them. Go's
         // server never opens its port under a negative lease.
@@ -179,7 +184,7 @@ pub fn spawn_node_stats(
         }
     };
     let update = move || {
-        if skip_periodic_refresh {
+        if skip_periodic_refresh || initial_load_only {
             return Ok(());
         }
         cache
@@ -285,6 +290,7 @@ where
                 &loader,
             ) {
                 Ok(at) => Ok(note_reload(
+                    &transaction_opener,
                     &loader,
                     &pass_validator,
                     current.schema_meta_version(),

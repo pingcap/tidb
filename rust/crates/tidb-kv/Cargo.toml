@@ -15,6 +15,8 @@ workspace = true
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 foldhash.workspace = true
 tidb-keyspace = { path = "../tidb-keyspace" }
+tidb-config-diagnosticmode = { path = "../tidb-config-diagnosticmode" }
+tidb-util-diagclient = { path = "../tidb-util-diagclient" }
 tidb-metaservice = { path = "../tidb-metaservice" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }

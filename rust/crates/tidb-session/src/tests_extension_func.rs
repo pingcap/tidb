@@ -389,15 +389,7 @@ fn extension_func_privilege_under(sem_ver: &str) {
     check(&mut login("u4"), all);
 
     // Go `defer sem.SwitchToSEMForTest(t, semVer)()`.
-    struct SemOff(Option<Box<dyn FnOnce()>>);
-    impl Drop for SemOff {
-        fn drop(&mut self) {
-            if let Some(cleanup) = self.0.take() {
-                cleanup();
-            }
-        }
-    }
-    let _sem_off = SemOff(Some(tidb_sem_compat::switch_to_sem_for_test(sem_ver)));
+    let _sem_off = tidb_goruntime::defer(tidb_sem_compat::switch_to_sem_for_test(sem_ver));
     let restricted_2 = Err("RESTRICTED_CUSTOM_DYN_PRIV_2");
     let only_1 = Err("CUSTOM_DYN_PRIV_1");
     // root in sem

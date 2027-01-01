@@ -253,6 +253,14 @@ fn parse_opt_partial_ordered_index_for_topn(value: &str) -> String {
     value.to_owned()
 }
 
+pub(crate) fn registry_enable_point_get_cache() -> bool {
+    parse_enable_point_get_cache(&registry_default("tidb_enable_point_get_cache"))
+}
+
+fn parse_enable_point_get_cache(value: &str) -> bool {
+    value.eq_ignore_ascii_case("on") || value == "1"
+}
+
 pub(crate) fn registry_enable_unsafe_substitute() -> bool {
     parse_enable_unsafe_substitute(&registry_default("tidb_enable_unsafe_substitute"))
 }
@@ -1222,6 +1230,18 @@ impl SessionVars {
     #[must_use]
     pub fn opt_partial_ordered_index_for_topn(&self) -> &str {
         &self.opt_partial_ordered_index_for_topn
+    }
+
+    /// Go `tidb_enable_point_get_cache`'s `SetSession`.
+    pub(crate) fn set_session_enable_point_get_cache(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_point_get_cache = parse_enable_point_get_cache(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.EnablePointGetCache` (`tidb_enable_point_get_cache`).
+    #[must_use]
+    pub const fn enable_point_get_cache(&self) -> bool {
+        self.enable_point_get_cache
     }
 
     /// Go `tidb_enable_unsafe_substitute`'s `SetSession`.

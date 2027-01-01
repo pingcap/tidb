@@ -35,22 +35,27 @@ impl GlobalConfigStore for PdStore {
 /// A single node-owned keeper, joined before the PD process authority closes.
 pub struct GlobalConfigKeeper {
     syncer: Arc<GlobalConfigSyncer>,
+    notifications: Option<tidb_domain_globalconfigsync::Notifications>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl GlobalConfigKeeper {
-    /// Go `Domain.globalConfigSyncerKeeper`: starts the syncer, watching PD's
-    /// global config when `pd` is a cluster.
-    pub fn start(
-        pd: Option<tidb_kv::driver::tikv_store::TikvStore>,
-    ) -> std::io::Result<Self> {
+    /// Go `Domain.Init`'s `globalconfigsync.NewGlobalConfigSyncer(pdCli)`.
+    pub fn new(pd: Option<tidb_kv::driver::tikv_store::TikvStore>) -> Self {
         Self::with_store(pd.map(|pd| Arc::new(PdStore(pd)) as Arc<dyn GlobalConfigStore>))
     }
 
-    fn with_store(pd: Option<Arc<dyn GlobalConfigStore>>) -> std::io::Result<Self> {
+    fn with_store(pd: Option<Arc<dyn GlobalConfigStore>>) -> Self {
         let (syncer, notifications) = GlobalConfigSyncer::new(pd);
-        let running = Arc::clone(&syncer);
-        let worker = tidb_goruntime::go::Builder::new()
+        Self { syncer, notifications: Some(notifications), worker: None }
+    }
+
+    /// Go `Domain.globalConfigSyncerKeeper`, which stores what sessions
+    /// notify; a second call starts nothing.
+    pub fn start(&mut self) -> std::io::Result<()> {
+        let Some(notifications) = self.notifications.take() else { return Ok(()) };
+        let running = Arc::clone(&self.syncer);
+        self.worker = Some(tidb_goruntime::go::Builder::new()
             .name("global-config-syncer".into())
             .spawn(tidb_util::misc::logged_exit(tidb_logutil::bg_logger(), "globalConfigSyncerKeeper exited.", move || {
                 while let Some(item) = notifications.recv() {
@@ -63,11 +68,8 @@ impl GlobalConfigKeeper {
                         );
                     }
                 }
-            }))?;
-        Ok(Self {
-            syncer,
-            worker: Some(worker),
-        })
+            }))?);
+        Ok(())
     }
 
     /// The syncer sessions publish their global config through.
@@ -114,7 +116,8 @@ mod tests {
     #[test]
     fn global_config_keeper_consumes_sql_and_continues_after_a_failed_store() {
         let (send, receive) = mpsc::unbounded();
-        let keeper = GlobalConfigKeeper::with_store(Some(Arc::new(Store(send)))).unwrap();
+        let mut keeper = GlobalConfigKeeper::with_store(Some(Arc::new(Store(send))));
+        keeper.start().unwrap();
         let syncer = keeper.syncer();
         syncer.notify(GlobalConfigItem {
             name: "failed".into(),
@@ -157,11 +160,11 @@ mod tests {
         }
         let (started_tx, started_rx) = mpsc::unbounded();
         let (finish_tx, finish_rx) = mpsc::unbounded();
-        let keeper = GlobalConfigKeeper::with_store(Some(Arc::new(BlockingStore {
+        let mut keeper = GlobalConfigKeeper::with_store(Some(Arc::new(BlockingStore {
             started: started_tx,
             finish: tidb_goruntime::sync::Mutex::new(finish_rx),
-        })))
-        .unwrap();
+        })));
+        keeper.start().unwrap();
         let syncer = keeper.syncer();
         assert!(syncer.notify(GlobalConfigItem::default()));
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();

@@ -229,20 +229,12 @@ impl LitBackendCtx {
     /// Imports every engine under the distributed lock; `locked` runs once
     /// the lock is held.
     fn import_and_checkpoint(&self, ctx: &Context, locked: impl FnOnce()) -> Result<()> {
-        struct Release(Option<Box<dyn FnOnce() + Send>>);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                if let Some(release) = self.0.take() {
-                    release();
-                }
-            }
-        }
-        let _release = Release(
-            self.distributed_lock
-                .as_ref()
-                .map(|acquire| acquire(&self.ctx, self.job_id))
-                .transpose()?,
-        );
+        let _release = self
+            .distributed_lock
+            .as_ref()
+            .map(|acquire| acquire(&self.ctx, self.job_id))
+            .transpose()?
+            .map(tidb_goruntime::defer);
         locked();
         self.unsafe_import_and_reset_all_engines(ctx)?;
         self.advance_watermark(true)

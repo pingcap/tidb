@@ -369,7 +369,7 @@ pub use crate::pd::{grpc_error_text, LeaderUpdate, PdClient};
 pub use crate::pd::{get_store_liveness_timeout, set_store_liveness_timeout};
 #[doc(inline)]
 pub use crate::pd::{
-    Cluster, CodecPdClient, PdRegionCodec, PdRpcClient, GetRegionOp, GetStoreOp, RetryClient,
+    Cluster, CodecPdClient, ConnectOptions, PdRegionCodec, PdRpcClient, GetRegionOp, GetStoreOp, RetryClient,
     RetryClientTrait,
 };
 #[doc(inline)]

@@ -100,12 +100,15 @@ fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Resul
         .server_info()
         .map(|syncer| syncer.get_local_server_info().static_info.id.clone())
         .unwrap_or_default();
-    let _endpoint_check = crate::advertised_status::start(&crate::advertised_status::Options {
-        status_port: status_server.as_ref().map(|server| server.local_addr().port()),
-        advertise_address: &config.advertise_address,
-        local_id: &local_id,
-        report_status: config.report_status,
-        security: &config.cluster_security,
+    // A diagnostic instance does not expose /info for this identity check.
+    let _endpoint_check = crate::http_status::full_status_server_enabled(config.report_status).then(|| {
+        crate::advertised_status::start(&crate::advertised_status::Options {
+            status_port: status_server.as_ref().map(|server| server.local_addr().port()),
+            advertise_address: &config.advertise_address,
+            local_id: &local_id,
+            report_status: config.report_status,
+            security: &config.cluster_security,
+        })
     });
     let address = listener.local_addr().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)))?;
     // Not log content (Go's counterpart is the "server is running MySQL
@@ -211,6 +214,50 @@ mod status_tests {
         config.report_status = true;
         config.status_port = occupied.local_addr().unwrap().port();
         assert!(start_status_server(&config, tracker, test_routes()).is_err());
+    }
+
+    /// Go `TestDiagnosticHTTP` and `TestDiagnosticStatusDisabled`: a
+    /// diagnostic instance answers its short list of routes alone. Its TLS
+    /// listener offers HTTP/1.1 only
+    /// (`status_transport::tests::a_diagnostic_listener_offers_http1_only`).
+    #[test]
+    fn test_diagnostic_http() {
+        let _mode = tidb_config_diagnosticmode::set_for_test(true);
+        assert!(!crate::http_status::full_status_server_enabled(true));
+        let config = crate::parse_node_config([
+            "--store=tikv",
+            "--path=127.0.0.1:2379",
+            "--status=0",
+            "--status-host=127.0.0.1",
+        ])
+        .unwrap();
+        let tracker = Arc::new(crate::sql_node::ConnectionTracker::default());
+        let server = start_status_server(&config, tracker, test_routes()).unwrap().expect("report-status is on");
+        let address = server.local_addr();
+        assert_eq!(
+            crate::http_status::get_status_server_addr(true, &address.to_string(), "127.0.0.1"),
+            (false, String::new())
+        );
+        crate::standby_node::SERVER_HEALTH.store(true, std::sync::atomic::Ordering::Release);
+        for (method, path, code) in [
+            ("GET", "/status", 200),
+            ("GET", "/metrics", 200),
+            ("GET", "/debug/pprof/", 200),
+            ("GET", "/debug/pprof/cmdline", 200),
+            ("GET", "/info", 404),
+            ("GET", "/settings", 404),
+            ("POST", "/status", 405),
+            ("POST", "/debug/pprof/symbol", 405),
+        ] {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {code}")), "{method} {path}: {response}");
+        }
+        drop(server);
+        assert!(std::net::TcpStream::connect(address).is_err());
     }
 
     /// Go `setupAutoIDService`: the AutoID service answers on the status

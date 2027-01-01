@@ -98,23 +98,6 @@ impl tidb_stats_handle_autoanalyze_exec::Dispatcher for Dispatcher {
     }
 }
 
-/// Runs a closure when dropped: Go's `defer`.
-struct Defer<F: FnOnce()>(Option<F>);
-
-impl<F: FnOnce()> Defer<F> {
-    fn new(f: F) -> Self {
-        Self(Some(f))
-    }
-}
-
-impl<F: FnOnce()> Drop for Defer<F> {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            f();
-        }
-    }
-}
-
 fn does_not_exist(table_id: i64) -> SqlExecError {
     format!("table {table_id} does not exist").into()
 }
@@ -130,7 +113,7 @@ impl Dispatcher {
         let task_mgr = tidb_dxf_storage::get_dxf_svc_task_mgr()?;
 
         let proc_id = self.proc_ids.auto_analyze_proc_id();
-        let _release = Defer::new(|| self.proc_ids.release_auto_analyze_proc_id(proc_id));
+        let _release = tidb_goruntime::defer(|| self.proc_ids.release_auto_analyze_proc_id(proc_id));
         task_meta.process_id = proc_id;
         let task_meta = task_meta;
         let meta = serde_json::to_vec(&task_meta)?;
@@ -141,11 +124,11 @@ impl Dispatcher {
         tracker.track(proc_id, sctx.track_proc()?)?;
         // Untracking also resets the killer, so no kill signal is left to the next user of the
         // session.
-        let _untrack = Defer::new(|| tracker.un_track(proc_id));
+        let _untrack = tidb_goruntime::defer(|| tracker.un_track(proc_id));
         // Tracking resets the killer, so the channel must be taken after it.
         let sql_killer = sctx.sql_killer();
         let killed = sql_killer.get_kill_event_chan();
-        let _shown = Defer::new(show_as_running(sctx, &task_meta));
+        let _shown = tidb_goruntime::defer(show_as_running(sctx, &task_meta));
         // A graceful shutdown sets the flag, then kills the processes that show. A process that shows
         // only after that kill stops here: no later kill would end its wait.
         if (self.killed_by_shutdown)() {

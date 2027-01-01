@@ -1838,6 +1838,17 @@ impl TableCommon {
         self.meta.read().table_cache_status_type
     }
 
+    /// Go `TableInfo.Lock`'s `TableLockRead` or `TableLockReadOnly`: nobody
+    /// writes the table until it is unlocked.
+    #[must_use]
+    pub fn is_locked_for_read(&self) -> bool {
+        self.meta
+            .read()
+            .lock
+            .as_ref()
+            .is_some_and(|lock| matches!(lock.read().tp, tidb_ast::TableLockType::READ | tidb_ast::TableLockType::READ_ONLY))
+    }
+
     /// Whether this table is temporary at all, in either scope -- Go's
     /// `tbl.Meta().TempTableType != model.TempTableNone`, which is the exact
     /// test every 8006 refusal makes.

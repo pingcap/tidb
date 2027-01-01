@@ -30,7 +30,8 @@ use tidb_domain_core::cluster_session::SkippedTable;
 use tidb_domain_core::node_config::NodeConfig;
 use tidb_session::domain::new_domain::{
     engine_error,
-    bootstrap_session_impl, new_domain, start_server_loops, DomainOptions, StartedDomain,
+    bootstrap_session_impl, bootstrap_session_impl_diagnostic, new_diagnostic_domain, new_domain, start_server_loops,
+    DomainOptions, StartedDomain,
 };
 use tidb_session::domain::real_tikv_node::{node_accounts, RunConfiguredNodeError};
 
@@ -214,18 +215,25 @@ pub fn cluster_session_stack(
     // upgrade in a bootstrap domain that is closed again, then the persisted
     // global variables.
     bootstrap_session(&process)?;
-    // Go `bootstrapSessionImpl`'s serving domain: `createSessions` creates it
-    // and `dom.Start(ddl.Normal)` starts it, whatever mode the bootstrap
-    // domain ran in.
-    let domain = new_cluster_domain(&process, tidb_ddl::StartMode::Normal)?;
-    let session_loops = bootstrap_session_impl(&process.options, &domain)?;
-    // Go `Domain.Start`: load SYSTEM only after normal user-keyspace startup;
-    // the serving domain starts in normal mode.
-    if tidb_config_kerneltype::is_next_gen() && domain.factory.store_keyspace() != tidb_keyspace::SYSTEM {
-        domain.factory.load_sys_ks_info_schema().map_err(engine_error)?;
-    }
+    let (domain, session_loops, server_loops) = if tidb_config_diagnosticmode::enabled() {
+        let domain = new_diagnostic_domain(&process.options)?;
+        let session_loops = bootstrap_session_impl_diagnostic(&process.options, &domain)?;
+        (domain, session_loops, None)
+    } else {
+        // Go `bootstrapSessionImpl`'s serving domain: `createSessions`
+        // creates it and `dom.Start(ddl.Normal)` starts it, whatever mode the
+        // bootstrap domain ran in.
+        let domain = new_cluster_domain(&process, tidb_ddl::StartMode::Normal)?;
+        let session_loops = bootstrap_session_impl(&process.options, &domain)?;
+        // Go `Domain.Start`: load SYSTEM only after normal user-keyspace
+        // startup; the serving domain starts in normal mode.
+        if tidb_config_kerneltype::is_next_gen() && domain.factory.store_keyspace() != tidb_keyspace::SYSTEM {
+            domain.factory.load_sys_ks_info_schema().map_err(engine_error)?;
+        }
+        let server_loops = start_server_loops(&domain.factory, config.stats_lease)?;
+        (domain, session_loops, Some(server_loops))
+    };
     crate::standby_node::initialize_external_workload_gcv2(&domain.factory.global_vars);
-    let server_loops = start_server_loops(&domain.factory, config.stats_lease)?;
     drop(process);
     Ok((
         ClusterStack {
@@ -327,12 +335,6 @@ fn split_bootstrap_tables(process: &NodeProcess<'_>, splits: &tidb_ddl::pre_spli
 /// `initGlobalVarFromSystemDB`.
 fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeError> {
     let opener = process.authority.transaction_opener();
-    // Go `getStoreBootstrapVersionWithCache`.
-    let ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(&opener)
-        .map_err(engine_error)?;
-    if let Some(system_store) = tidb_store::get_system_storage() {
-        check_system_boot_version(system_store, ver)?;
-    }
     // Load before any bootstrap, upgrade, normal, or diagnostic domain can
     // start.
     tidb_session::bootstrap::init_legacy_ecdsa_session_token(
@@ -340,6 +342,15 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
         false,
     )
     .map_err(engine_error)?;
+    // Go `getStoreBootstrapVersionWithCache`.
+    let ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(&opener)
+        .map_err(engine_error)?;
+    if tidb_config_diagnosticmode::enabled() {
+        return tidb_session::domain::new_domain::load_bootstrapped_store(&opener, ver);
+    }
+    if let Some(system_store) = tidb_store::get_system_storage() {
+        check_system_boot_version(system_store, ver)?;
+    }
     let splits = tidb_session::bootstrap_publish::init_system_tables(&opener)
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);

@@ -79,8 +79,8 @@ pub use crate::retry::{
     BO_TIFLASH_RPC, BO_TIKV_RPC, BO_TXN_LOCK,
 };
 pub use crate::store::{
-    BatchCoprocessorStreamRequest, BatchCoprocessorStreamResponse, ClientEventListener,
-    ResourceControlPatch,
+    AdmitRequest, BatchCoprocessorStreamRequest, BatchCoprocessorStreamResponse, ClientEventListener,
+    CommandType, ResourceControlPatch,
     EndpointType, KvClient as Client, KvConnect, KvRpcClient, MppStreamRequest, MppStreamResponse,
     RegionStore, Request, Store, TikvConnect,
 };

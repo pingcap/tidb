@@ -1,13 +1,13 @@
 # Go functions and tests that no Rust source names: kind, package, count. Only shrinks.
 func	pkg/bindinfo	6
 func	pkg/config/deploymode	1
-func	pkg/ddl	171
+func	pkg/ddl	150
 func	pkg/ddl/ingest	5
 func	pkg/ddl/jobsubmit	2
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	18
 func	pkg/distsql	8
-func	pkg/domain	18
+func	pkg/domain	15
 func	pkg/domain/crossks	1
 func	pkg/domain/infosync	11
 func	pkg/domain/serverinfo	6
@@ -109,14 +109,14 @@ func	pkg/resourcemanager	1
 func	pkg/resourcemanager/pool/spool	1
 func	pkg/resourcemanager/pool/workerpool	1
 func	pkg/resourcemanager/util	1
-func	pkg/server	23
+func	pkg/server	22
 func	pkg/server/handler/optimizor	2
 func	pkg/server/handler/tikvhandler	7
 func	pkg/server/internal/packetio	8
 func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
 func	pkg/server/internal/util	3
-func	pkg/session	32
+func	pkg/session	29
 func	pkg/session/syssession	3
 func	pkg/session/txninfo	4
 func	pkg/sessionctx/slowlogrule	1
@@ -170,7 +170,6 @@ func	pkg/util/cpu	1
 func	pkg/util/cpuprofile	1
 func	pkg/util/dbutil	12
 func	pkg/util/deeptest	2
-func	pkg/util/diagclient	2
 func	pkg/util/disjointset	2
 func	pkg/util/encrypt	3
 func	pkg/util/execdetails	6
@@ -214,12 +213,12 @@ func	pkg/util/traceevent	2
 func	pkg/util/workloadrepo	1
 test	pkg/autoid_service	1
 test	pkg/bindinfo	28
-test	pkg/config	4
+test	pkg/config	3
 test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
-test	pkg/config/diagnosticmode	4
+test	pkg/config/diagnosticmode	1
 test	pkg/config/kerneltype	2
-test	pkg/ddl	456
+test	pkg/ddl	438
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
 test	pkg/ddl/notifier	12
@@ -229,7 +228,7 @@ test	pkg/ddl/session	3
 test	pkg/ddl/systable	1
 test	pkg/ddl/util	3
 test	pkg/distsql	5
-test	pkg/domain	31
+test	pkg/domain	29
 test	pkg/domain/affinity	1
 test	pkg/domain/crossks	2
 test	pkg/domain/infosync	5
@@ -365,9 +364,9 @@ test	pkg/plugin	12
 test	pkg/plugin/conn_ip_example	1
 test	pkg/privilege/privileges	61
 test	pkg/privilege/privileges/ldap	1
-test	pkg/resourcegroup/runaway	20
+test	pkg/resourcegroup/runaway	19
 test	pkg/resourcemanager/pool/workerpool	1
-test	pkg/server	54
+test	pkg/server	51
 test	pkg/server/handler	1
 test	pkg/server/handler/extractorhandler	1
 test	pkg/server/handler/optimizor	9
@@ -377,7 +376,7 @@ test	pkg/server/internal/dump	1
 test	pkg/server/internal/packetio	24
 test	pkg/server/internal/parse	2
 test	pkg/server/internal/util	12
-test	pkg/session	62
+test	pkg/session	60
 test	pkg/session/sessmgr	1
 test	pkg/session/syssession	19
 test	pkg/sessionctx	1
@@ -440,7 +439,6 @@ test	pkg/util/column-mapping	5
 test	pkg/util/cpuprofile	1
 test	pkg/util/dbutil	14
 test	pkg/util/deeptest	3
-test	pkg/util/diagclient	2
 test	pkg/util/disttask	1
 test	pkg/util/engine	2
 test	pkg/util/etcd	1

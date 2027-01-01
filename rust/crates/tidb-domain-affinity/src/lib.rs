@@ -397,8 +397,10 @@ fn validate_created_affinity_groups(groups: &AffinityGroups, states: &AffinityGr
     }
 }
 
-/// Go `isPDHTTPStatusError`.
-fn is_pd_http_status_error(error: &PdHttpError, status_code: u16) -> bool {
+/// Go `IsPDHTTPStatusError`: whether `error` carries the PD HTTP status
+/// `status_code`.
+#[must_use]
+pub fn is_pd_http_status_error(error: &PdHttpError, status_code: u16) -> bool {
     extract_pd_http_status_code(error) == Some(status_code)
 }
 

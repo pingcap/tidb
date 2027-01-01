@@ -22,22 +22,12 @@ fn create_text(session: &mut Session, table: &str) -> String {
     row_text(session.run(&format!("show create table {table}")))[0][1].clone()
 }
 
-/// Go `config.UpdateGlobal(... EnableStorageClass ...)` under
-/// `defer config.RestoreFunc()()`: the guard restores the config.
-struct RestoreConfig(Box<dyn Fn()>);
-
-impl Drop for RestoreConfig {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
 fn set_enable_storage_class(enabled: bool) {
     tidb_config::config_tree::config::update_global(|conf| conf.enable_storage_class = enabled);
 }
 
-fn with_storage_class(enabled: bool) -> RestoreConfig {
-    let restore = RestoreConfig(Box::new(tidb_config::config_tree::config::restore_func()));
+fn with_storage_class(enabled: bool) -> impl Drop {
+    let restore = tidb_goruntime::defer(tidb_config::config_tree::config::restore_func());
     set_enable_storage_class(enabled);
     restore
 }
