@@ -14,6 +14,8 @@ create table t(a varchar(100),b int, index idx1(b,a));
 split table t index idx1 by (10000,"abcd"),(10000000);
 -- error 1265
 split table t index idx1 by ("abcd");
+-- error 1105
+split table t index idx1 by (default);
 
 ## Test for split index region.
 ## Check min value is more than max value.
@@ -123,6 +125,12 @@ split table t between ('aaa', 0.0) and ('aaa', 0.1) regions 100000;
 split table t between (null, null) and (null, null) regions 1000;
 -- error 1048
 split table t by (null, null);
+
+## Split on bare DEFAULT values.
+-- error 1105
+split table t by (default, 1.0);
+-- error 1105
+split table t between (default, 0.0) and ('aaa', 0.1) regions 10;
 
 ## Success.
 split table t between ('aaa', 0.0) and ('aaa', 100.0) regions 10;

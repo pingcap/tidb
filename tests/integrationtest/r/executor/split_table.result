@@ -15,6 +15,8 @@ TOTAL_SPLIT_REGION	SCATTER_FINISH_RATIO
 3	1
 split table t index idx1 by ("abcd");
 Error 1265 (01000): Incorrect value: 'abcd' for column 'b'
+split table t index idx1 by (default);
+Error 1105 (HY000): Split region value doesn't support DEFAULT
 split table t index idx1 between (0) and (1000000000) regions 10;
 TOTAL_SPLIT_REGION	SCATTER_FINISH_RATIO
 9	1
@@ -90,6 +92,10 @@ split table t between (null, null) and (null, null) regions 1000;
 Error 1048 (23000): Column 'a' cannot be null
 split table t by (null, null);
 Error 1048 (23000): Column 'a' cannot be null
+split table t by (default, 1.0);
+Error 1105 (HY000): Split region value doesn't support DEFAULT
+split table t between (default, 0.0) and ('aaa', 0.1) regions 10;
+Error 1105 (HY000): Split region value doesn't support DEFAULT
 split table t between ('aaa', 0.0) and ('aaa', 100.0) regions 10;
 TOTAL_SPLIT_REGION	SCATTER_FINISH_RATIO
 9	1
