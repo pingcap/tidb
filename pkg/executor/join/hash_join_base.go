@@ -99,11 +99,22 @@ func (fetcher *probeSideTupleFetcherBase) handleProbeSideFetcherPanic(r any) {
 type isBuildSideEmpty func() bool
 type isSpillTriggered func() bool
 
-func wait4BuildSide(isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone bool, hashJoinCtx *hashJoinCtxBase) (skipProbe bool, buildSuccess bool) {
+// probeFetchBuildGracePeriod is how long the probe fetcher waits for the build before it
+// reads the probe side for the first time, in a join that skips the probe when the build
+// side is empty. A build that ends within it is checked before any probe row is read. A
+// longer build runs alongside the first probe read, as it always has.
+const probeFetchBuildGracePeriod = 50 * time.Millisecond
+
+// wait4BuildSide waits for the build to end and reports whether the probe is to be
+// skipped. With a non-nil timeout it gives up once the timeout fires: built is then false
+// and nothing else has happened, so the caller is to call it again later.
+func wait4BuildSide(isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone bool, hashJoinCtx *hashJoinCtxBase, timeout <-chan time.Time) (skipProbe bool, buildSuccess bool, built bool) {
 	var err error
 	skipProbe = false
 	buildSuccess = false
 	select {
+	case <-timeout:
+		return false, false, false
 	case <-hashJoinCtx.closeCh:
 		// current executor is closed, no need to probe
 		skipProbe = true
@@ -131,7 +142,7 @@ func wait4BuildSide(isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, 
 			hashJoinCtx.finished.Store(true)
 		}
 	}
-	return skipProbe, buildSuccess
+	return skipProbe, buildSuccess, true
 }
 
 func (fetcher *probeSideTupleFetcherBase) getProbeSideResource(shouldLimitProbeFetchSize bool, maxChunkSize int, hashJoinCtx *hashJoinCtxBase) *probeChkResource {
@@ -160,6 +171,28 @@ func (fetcher *probeSideTupleFetcherBase) getProbeSideResource(shouldLimitProbeF
 // and sends the chunks to multiple channels which will be read by multiple join workers.
 func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Context, maxChunkSize int, isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone, shouldLimitProbeFetchSize bool, hashJoinCtx *hashJoinCtxBase) {
 	hasWaitedForBuild := false
+	if canSkipIfBuildEmpty {
+		// An empty build side means the probe side is not needed at all, and its first
+		// chunk can take as long as the whole probe side does when a filter or a join
+		// below rejects nearly every row. So give the build a moment to end before the
+		// first probe read. Nothing is interrupted: the read either has not started when
+		// the build result is known, or it runs to its end as before.
+		gracePeriod := probeFetchBuildGracePeriod
+		failpoint.Inject("probeFetchBuildGracePeriodMs", func(val failpoint.Value) {
+			ms := val.(int)
+			gracePeriod = time.Duration(ms) * time.Millisecond
+		})
+		timer := time.NewTimer(gracePeriod)
+		skipProbe, buildSuccess, built := wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx, timer.C)
+		timer.Stop()
+		if built {
+			fetcher.buildSuccess = buildSuccess
+			if skipProbe {
+				return
+			}
+			hasWaitedForBuild = true
+		}
+	}
 	for {
 		probeSideResource := fetcher.getProbeSideResource(shouldLimitProbeFetchSize, maxChunkSize, hashJoinCtx)
 		if probeSideResource == nil {
@@ -189,7 +222,7 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 					probeSideResult.Reset()
 				}
 			})
-			skipProbe, buildSuccess := wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
+			skipProbe, buildSuccess, _ := wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx, nil)
 			fetcher.buildSuccess = buildSuccess
 			if skipProbe {
 				// there is no need to probe, so just return
