@@ -62,7 +62,7 @@ type SQLKiller struct {
 	// If the query is in writeResultSet and Finish() can acquire rs.finishLock, we can assume the query is waiting for the client to receive data from the server over network I/O.
 	InWriteResultSet atomic.Bool
 
-	lastCheckTime     atomic.Pointer[time.Time]
+	lastCheckNano     atomic.Int64
 	IsConnectionAlive atomic.Pointer[func() bool]
 }
 
@@ -220,17 +220,18 @@ func (killer *SQLKiller) HandleSignal() error {
 	// For performance reasons, the check interval should be at least `checkConnectionAliveDur`(1 second).
 	fn := killer.IsConnectionAlive.Load()
 	if fn != nil {
-		var checkConnectionAliveDur time.Duration = time.Second
-		now := time.Now()
-		if intest.InTest {
-			checkConnectionAliveDur = time.Millisecond
+		checkConnectionAliveDur := int64(time.Second)
+		now := time.Now().UnixNano()
+		if now == 0 {
+			now = 1
 		}
-		lastCheckTime := killer.lastCheckTime.Load()
-		if lastCheckTime == nil || now.Sub(*lastCheckTime) > checkConnectionAliveDur {
-			// Only the timestamp published to concurrent callers must escape.
-			checkedAt := now
-			killer.lastCheckTime.Store(&checkedAt)
-			if lastCheckTime != nil && !(*fn)() {
+		if intest.InTest {
+			checkConnectionAliveDur = int64(time.Millisecond)
+		}
+		lastCheck := killer.lastCheckNano.Load()
+		if lastCheck == 0 || now-lastCheck > checkConnectionAliveDur {
+			killer.lastCheckNano.Store(now)
+			if lastCheck != 0 && !(*fn)() {
 				killer.sendKillSignal(QueryInterrupted)
 			}
 		}
@@ -273,5 +274,5 @@ func (killer *SQLKiller) Reset() {
 	if status != UnspecifiedKillSignal {
 		logutil.BgLogger().Warn("kill finished", zap.Uint64("conn", killer.ConnID.Load()))
 	}
-	killer.lastCheckTime.Store(nil)
+	killer.lastCheckNano.Store(0)
 }

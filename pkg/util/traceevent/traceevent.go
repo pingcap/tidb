@@ -127,6 +127,13 @@ func IsEnabled(category tracing.TraceCategory) bool {
 	return true
 }
 
+// IsAnyEnabled reports whether any trace event category or flight recorder is currently active.
+// Unlike IsEnabled, this does not short-circuit on kerneltype.IsClassic() so runtime tracing
+// (such as TRACE statements or dynamic category/recorder activation) is never masked.
+func IsAnyEnabled() bool {
+	return tracing.GetEnabledCategories() != 0 || GetFlightRecorder() != nil
+}
+
 // GetEnabledCategories returns the currently enabled categories.
 func GetEnabledCategories() TraceCategory {
 	fr := GetFlightRecorder()
